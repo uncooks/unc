@@ -1,0 +1,1 @@
+ALTER TABLE "pr_reconciles" ADD COLUMN "hint_merged_at" timestamp with time zone;

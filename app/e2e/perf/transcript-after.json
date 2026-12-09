@@ -1,0 +1,32 @@
+{
+  "label": "after",
+  "recordedAt": "2026-08-18T15:44:25.823Z",
+  "fixture": {
+    "requestedRows": 1000,
+    "seededEvents": 1251
+  },
+  "wallClockToSettledMs": 5147,
+  "lcpMs": 2676,
+  "lcpElement": "p.: Looked at the projection and the row identity holds. See mem",
+  "lcpSize": 23091,
+  "firstContentfulPaintMs": 320,
+  "longestTaskMs": 474,
+  "totalLongTaskMs": 2542,
+  "longTaskCount": 12,
+  "domContentLoadedMs": 260.39999999990687,
+  "loadEventMs": 781.5,
+  "transcriptRows": 1000,
+  "milkdownInstances": 1,
+  "editableMilkdownInstances": 1,
+  "jsHeapUsedBytes": 35621996,
+  "jsHeapTotalBytes": 105369600,
+  "machine": {
+    "platform": "linux-x64",
+    "cpu": "AMD EPYC 7413 24-Core Processor",
+    "cpuCount": 33,
+    "totalMemBytes": 42835394560,
+    "node": "v24.19.0",
+    "browser": "148.0.7778.96"
+  },
+  "note": "This branch. Same box, same fixture, same harness as transcript-baseline.json."
+}

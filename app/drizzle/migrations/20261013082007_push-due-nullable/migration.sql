@@ -1,0 +1,1 @@
+ALTER TABLE "user_notifications" ALTER COLUMN "push_due_at" DROP NOT NULL;

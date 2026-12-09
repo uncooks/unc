@@ -1,0 +1,347 @@
+import { withUnsentDispatchContentionRetry } from "@/server/task-state/effects/lock-contention";
+import { dispatchPolicySchema } from "@/server/runtime/dispatch-policy-schema";
+import { runtimeUnavailableMessage } from "@/server/runtime/presence";
+import { z } from "zod";
+import {
+  defineDispatchPolicy,
+  executeDispatchPolicy,
+  type RuntimeOwnerCheck,
+} from "@/server/runtime/dispatch-policy";
+import { registerRuntimePolicyError } from "@/server/replica/runtime-policy-errors";
+import {
+  UserCredentialChangedError,
+  assertUserCredentialFence,
+} from "@/server/git/user-credential-fence";
+import { CoverageChangedError } from "@/server/git/coverage-changed-error";
+import { assertCoverageFence } from "@/server/git/connection";
+
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import { acquireRowLocks } from "@/server/db/row-lock-busy";
+import { lockProjectRow } from "@/server/engine/project-row-lock";
+import type { WireCommandId } from "@/server/runtime/command-id";
+import type {
+  CoverageFence,
+  GitCredentialPrincipal,
+  UserCredentialFence,
+} from "@/lib/connection-label";
+
+import { and, eq } from "drizzle-orm";
+import type { AppDb } from "@/server/db/client";
+import { agents, tasks } from "@/server/db/schema";
+import {
+  authorityForRuntime,
+  CommandAckLostError,
+  CommandNotDispatchedError,
+  CommandPayloadTooLargeError,
+  isRuntimeConnected,
+} from "@/server/runtime/connection";
+import { sendRuntimeCommand } from "@/server/runtime/commands";
+import type { RuntimeCommandBody } from "@/server/runtime/protocol";
+import {
+  SessionSupersededError,
+  type AppDbOrTx,
+  type SessionAuthority,
+} from "@/server/runtime/session-authority";
+import { isRuntimeReachableByProject, lockRuntimeReachabilityForProject } from "./runtime-pinning";
+
+type RepoTaskOwner = Pick<typeof tasks.$inferSelect, "id" | "projectId" | "runtimeId">;
+type RepoAgentOwner = Pick<typeof agents.$inferSelect, "id" | "taskId" | "runtimeId">;
+
+export interface RepoRuntimeTarget {
+  taskId: string;
+  projectId: string;
+  runtimeId: string;
+  /** The pin captured at resolution. A newly installed pin requires resolution again. */
+  taskRuntimeId: string | null;
+  /** Only needed when the task has no pin and the agent supplies the retained host. */
+  fallbackAgentId: number | null;
+  authority: SessionAuthority;
+}
+
+export type RepoRuntimeResolution =
+  | { outcome: "available"; target: RepoRuntimeTarget }
+  | { outcome: "unavailable" | "unreachable"; reason: string };
+
+export class RepoRuntimeTargetError extends Error {
+  constructor(
+    readonly outcome: "unavailable" | "unreachable",
+    reason: string,
+    options?: ErrorOptions,
+  ) {
+    super(reason, options);
+    this.name = "RepoRuntimeTargetError";
+  }
+}
+
+/** Repo refs stay on the pinned host even while its agent process is stopped. */
+export async function resolveRepoRuntimeTarget(
+  db: AppDbOrTx,
+  task: RepoTaskOwner,
+  agent: RepoAgentOwner | null = null,
+): Promise<RepoRuntimeResolution> {
+  if (task.runtimeId === null && agent !== null && agent.taskId !== task.id) {
+    return { outcome: "unreachable", reason: "Repository agent belongs to another task" };
+  }
+  const runtimeId = task.runtimeId ?? agent?.runtimeId;
+  if (!runtimeId) {
+    return { outcome: "unavailable", reason: "Repository runtime is unavailable" };
+  }
+  if (!(await isRuntimeReachableByProject(db, runtimeId, task.projectId))) {
+    return { outcome: "unreachable", reason: "Repository runtime is unreachable by the project" };
+  }
+  const authority = authorityForRuntime(runtimeId);
+  if (!isRuntimeConnected(runtimeId) || authority === null) {
+    return {
+      outcome: "unavailable",
+      reason: await runtimeUnavailableMessage(db, runtimeId, "Repository runtime is disconnected"),
+    };
+  }
+  return {
+    outcome: "available",
+    target: {
+      taskId: task.id,
+      projectId: task.projectId,
+      runtimeId,
+      taskRuntimeId: task.runtimeId,
+      fallbackAgentId: task.runtimeId === null ? (agent?.id ?? null) : null,
+      authority,
+    },
+  };
+}
+
+type RepoRuntimeCommand = Extract<
+  RuntimeCommandBody,
+  {
+    type:
+      | "FetchRepo"
+      | "RefreshWorktree"
+      | "InspectGitMerge"
+      | "InspectGitMergeability"
+      | "ListBranchCommits"
+      | "GitPush"
+      | "GitPushSsh"
+      | "RenewGitPushCredential"
+      | "RefuseGitPushCredentialRenewal"
+      | "GetGitPushStatus";
+  }
+>;
+
+export interface RepoRuntimeDispatchOptions {
+  timeoutMs?: number;
+  commandId?: WireCommandId;
+  beforeDispatch?: () => Promise<void>;
+  /** Caller-owned lease and domain checks run before the synchronous socket send. */
+  lockOwners?: RuntimeOwnerCheck;
+  /** Skip the in-request retry when the durable owner can re-arm a certified-unsent send. */
+  nonWaiting?: true;
+  /**
+   * Coverage revisions of the credential inside `command`. Checked first in the
+   * dispatch transaction, before any project lock. Null skips (PAT, legacy row).
+   */
+  coverageFence?: CoverageFence | null;
+  userCredential?: { principal: GitCredentialPrincipal | null; fence: UserCredentialFence | null };
+}
+
+/** Authorization and pin locks cover the socket send, then release before the ACK wait. */
+export async function sendRepoRuntimeCommand(
+  db: AppDb,
+  target: RepoRuntimeTarget,
+  command: RepoRuntimeCommand,
+  options: RepoRuntimeDispatchOptions = {},
+) {
+  try {
+    return await sendRuntimeCommand(
+      target.runtimeId,
+      command,
+      options.timeoutMs,
+      target.authority,
+      options.commandId,
+      options.beforeDispatch,
+      Object.assign(
+        (dispatch: () => void) =>
+          runRepoRuntimeDispatchFence(
+            db,
+            target.authority,
+            target,
+            options.coverageFence,
+            options.userCredential,
+            options.lockOwners,
+            dispatch,
+            options.nonWaiting,
+          ),
+        {
+          policy:
+            options.lockOwners === undefined || options.lockOwners.policy !== undefined
+              ? repoDispatchPolicy.descriptor({
+                  target,
+                  coverageFence: options.coverageFence,
+                  userCredential: options.userCredential,
+                  owners: options.lockOwners?.policy,
+                  nonWaiting: options.nonWaiting,
+                })
+              : undefined,
+        },
+      ),
+    );
+  } catch (error) {
+    // These subclasses carry uncertain dispatch or an invalid command payload.
+    if (error instanceof CommandAckLostError || error instanceof CommandPayloadTooLargeError) {
+      throw error;
+    }
+    if (error instanceof CommandNotDispatchedError || error instanceof SessionSupersededError) {
+      throw new RepoRuntimeTargetError("unavailable", "Repository runtime is unavailable", {
+        cause: error,
+      });
+    }
+    throw error;
+  }
+}
+
+registerRuntimePolicyError("RepoRuntimeTargetError", RepoRuntimeTargetError.prototype);
+registerRuntimePolicyError("UserCredentialChangedError", UserCredentialChangedError.prototype);
+registerRuntimePolicyError("CoverageChangedError", CoverageChangedError.prototype);
+const repoDispatchPolicy = defineDispatchPolicy(
+  "repo-runtime",
+  z.object({
+    target: z.object({
+      taskId: z.string(),
+      projectId: z.string(),
+      runtimeId: z.string(),
+      taskRuntimeId: z.string().nullable(),
+      fallbackAgentId: z.number().int().nullable(),
+    }),
+    coverageFence: z
+      .object({
+        integrationId: z.string(),
+        lifecycleRevision: z.number().int(),
+        accessRevision: z.number().int(),
+      })
+      .nullish(),
+    userCredential: z
+      .object({
+        principal: z
+          .union([
+            z.enum(["pat", "github_app", "gitlab_bot"]),
+            z.templateLiteral(["user:", z.string()]),
+          ])
+          .nullable(),
+        fence: z
+          .object({ linkId: z.string(), version: z.string(), tokenVersion: z.string() })
+          .nullable(),
+      })
+      .optional(),
+    owners: dispatchPolicySchema.optional(),
+    nonWaiting: z.literal(true).optional(),
+  }),
+  async (
+    { db, authority },
+    { target, coverageFence, userCredential, owners, nonWaiting },
+    dispatch,
+  ) => {
+    if (!dispatch) return;
+
+    return runRepoRuntimeDispatchFence(
+      db,
+      authority,
+      target,
+      coverageFence,
+      userCredential,
+      owners
+        ? (tx) => executeDispatchPolicy({ db, authority, writer: tx }, owners).then(() => undefined)
+        : undefined,
+      dispatch,
+      nonWaiting,
+    );
+  },
+);
+
+async function runRepoRuntimeDispatchFence(
+  db: AppDb,
+  authority: SessionAuthority,
+  target: Omit<RepoRuntimeTarget, "authority">,
+  coverageFence: RepoRuntimeDispatchOptions["coverageFence"],
+  userCredential: RepoRuntimeDispatchOptions["userCredential"],
+  lockOwners: RepoRuntimeDispatchOptions["lockOwners"],
+  dispatch: () => void,
+  nonWaiting?: true,
+): Promise<void> {
+  const lockAndSend = async (send: (() => void) | undefined) => {
+    const sent = await authority.runFenced(db, async (tx) => {
+      await assertCoverageFence(tx, coverageFence);
+      if (userCredential)
+        await assertUserCredentialFence(tx, userCredential.principal, userCredential.fence);
+      if (
+        !(await lockRuntimeReachabilityForProject(
+          tx,
+          target.runtimeId,
+          target.projectId,
+          {},
+          { nonWaiting: true },
+        ))
+      ) {
+        throw new RepoRuntimeTargetError(
+          "unreachable",
+          "Repository runtime is unreachable by the project",
+        );
+      }
+      // Owner checks in `lockOwners` read the project; take it before the task.
+      await lockProjectRow(tx, target.projectId, "share", { nonWaiting: true });
+      const taskPredicate = and(eq(tasks.id, target.taskId), eq(tasks.projectId, target.projectId));
+      const [task] = await acquireRowLocks(tx, {
+        site: "repository runtime task",
+        ids: [target.taskId],
+        lock: (db) =>
+          db
+            .select({ runtimeId: tasks.runtimeId })
+            .from(tasks)
+            .where(and(eq(tasks.id, target.taskId), eq(tasks.projectId, target.projectId)))
+            .for(TASK_ROW_LOCK, { skipLocked: true })
+            .limit(1),
+        idOf: () => target.taskId,
+        existing: async (_, db) =>
+          (await db.select({ id: tasks.id }).from(tasks).where(taskPredicate)).map((row) => row.id),
+      });
+      if (!task || task.runtimeId !== target.taskRuntimeId) {
+        throw new RepoRuntimeTargetError("unavailable", "Repository task pin changed");
+      }
+      if (task.runtimeId === null) {
+        if (target.fallbackAgentId === null) {
+          throw new RepoRuntimeTargetError("unavailable", "Repository runtime is unavailable");
+        }
+        const agentId = target.fallbackAgentId;
+        const agentPredicate = and(eq(agents.id, agentId), eq(agents.taskId, target.taskId));
+        const [agent] = await acquireRowLocks(tx, {
+          site: "repository runtime fallback agent",
+          ids: [agentId],
+          lock: (db) =>
+            db
+              .select({ runtimeId: agents.runtimeId })
+              .from(agents)
+              .where(agentPredicate)
+              .for("share", { skipLocked: true })
+              .limit(1),
+          idOf: () => agentId,
+          existing: async (_, db) =>
+            (await db.select({ id: agents.id }).from(agents).where(agentPredicate)).map(
+              (row) => row.id,
+            ),
+        });
+        if (agent?.runtimeId !== target.runtimeId) {
+          throw new RepoRuntimeTargetError("unavailable", "Repository agent host changed");
+        }
+      }
+      await lockOwners?.(tx);
+      send?.();
+      return true;
+    });
+    if (sent !== true) {
+      throw new RepoRuntimeTargetError("unavailable", "Repository runtime session changed");
+    }
+  };
+  return withUnsentDispatchContentionRetry(
+    "repository runtime dispatch fence",
+    lockAndSend,
+    dispatch,
+    nonWaiting,
+  );
+}

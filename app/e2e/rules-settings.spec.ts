@@ -1,0 +1,156 @@
+import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
+
+import { createTrpcClient } from "./helpers/trpc-client";
+import { loginViaApi } from "./helpers/login";
+import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
+import { hoverProjectRow, openProjectSettings } from "./helpers/sidebar";
+
+const MOBILE = { width: 390, height: 844 };
+
+function baseUrl(): string {
+  const value = test.info().project.use.baseURL;
+  if (!value) throw new Error("Playwright baseURL is not set");
+  return value;
+}
+
+async function seedProject(page: Page, request: APIRequestContext): Promise<string> {
+  const unique = `${String(Date.now()).slice(-8)}${crypto.randomUUID().replaceAll("-", "").slice(0, 6)}`;
+  const password = "password12345";
+  const user = await seedAuthUserAndOrg(request, {
+    email: `pw-rules-${unique}@example.com`,
+    password,
+    handle: `pwrules${unique.slice(0, 9)}`,
+    organizationHandle: `rules-org-${unique}`,
+  });
+  await loginViaApi(page, { email: user.email, password });
+  const cookies = await page.context().cookies();
+  const client = createTrpcClient(
+    baseUrl(),
+    cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join("; "),
+  );
+  const project = await client.project.createForAccount.mutate({
+    accountId: user.organizationId,
+    slug: `rules-${unique}`,
+    description: "Rules UI test project without a connected runtime",
+  });
+  if (!project) throw new Error("Could not create rules test project");
+  return project.id;
+}
+
+test.describe("Rules settings", () => {
+  test.describe.configure({ mode: "serial", timeout: 90_000 });
+
+  test("creates, edits, toggles, and removes prompt rules and command denials", async ({
+    page,
+    request,
+  }) => {
+    const projectId = await seedProject(page, request);
+    await page.goto("/home");
+    await openProjectSettings(page, projectId, "models");
+    await expect(page.getByTestId("settings-prompt-rules-section")).toBeVisible();
+
+    await page.getByTestId("settings-add-prompt-rule").click();
+    await page.locator("#prompt-rule-name").fill("Review carefully");
+    await page.locator("#prompt-rule-model").fill("sol, astra");
+    await page.locator("#prompt-rule-content").fill("Review every changed file before committing.");
+    await page.getByRole("button", { name: "See currently matching models" }).hover();
+    await expect(page.locator('[data-slot="tooltip-content"]')).toContainText(
+      "Eligible runtimes have no advertised models.",
+    );
+    await page.getByTestId("prompt-rule-submit").click();
+    const promptRow = page.getByTestId("prompt-rule-row").filter({ hasText: "Review carefully" });
+    await expect(promptRow).toBeVisible();
+    await expect(promptRow).toContainText("sol, astra");
+
+    // The row is the edit action; its Enabled switch is a row control.
+    await promptRow.getByText("Review carefully").click();
+    await page.locator("#prompt-rule-name").fill("Review twice");
+    await page.getByTestId("prompt-rule-submit").click();
+    const editedPrompt = page.getByTestId("prompt-rule-row").filter({ hasText: "Review twice" });
+    await expect(editedPrompt).toBeVisible();
+    const promptSwitch = editedPrompt.getByRole("switch");
+    await promptSwitch.click();
+    await expect(promptSwitch).toHaveAttribute("data-unchecked", "");
+    await expect(page.getByTestId("prompt-rule-form")).toBeHidden();
+
+    await editedPrompt.getByText("Review twice").click();
+    await page.getByTestId("prompt-rule-delete").click();
+    await page.getByRole("alertdialog").getByRole("button", { name: "Remove" }).click();
+    await expect(editedPrompt).toBeHidden();
+    await expect(page.getByTestId("prompt-rule-form")).toBeHidden();
+
+    await page.getByTestId("settings-modal-tab-behavior").click();
+    await expect(page.getByTestId("settings-command-denials-section")).toBeVisible();
+    await expect(page.getByTestId("settings-poll-loop-section")).toBeVisible();
+
+    await page.getByTestId("settings-add-command-denial").click();
+    await page.locator("#command-denial-name").fill("No force push");
+    await page.locator("#command-denial-prefix").fill("git push --force");
+    await page.locator("#command-denial-reason").fill("Shared history must not be rewritten.");
+    await page.locator("#command-denial-model").fill("sol, astra");
+    await page.getByRole("button", { name: "See currently matching models" }).hover();
+    await expect(page.locator('[data-slot="tooltip-content"]')).toContainText(
+      "Eligible runtimes have no advertised models.",
+    );
+    await page.getByTestId("command-denial-submit").click();
+    const denialRow = page.getByTestId("command-denial-row").filter({ hasText: "No force push" });
+    await expect(denialRow).toBeVisible();
+    await expect(denialRow).toContainText("git push --force");
+    await expect(denialRow).toContainText("sol, astra");
+
+    await denialRow.getByText("No force push").click();
+    await page.locator("#command-denial-reason").fill("Use a reviewed merge instead.");
+    await page.getByTestId("command-denial-submit").click();
+    await expect(page.getByTestId("command-denial-form")).toBeHidden();
+
+    await denialRow.getByText("No force push").click();
+    await expect(page.locator("#command-denial-reason")).toHaveValue(
+      "Use a reviewed merge instead.",
+    );
+    await page.getByTestId("command-denial-delete").click();
+    await expect(page.getByRole("alertdialog")).toContainText("No force push");
+    await page.getByRole("alertdialog").getByRole("button", { name: "Remove" }).click();
+    await expect(denialRow).toBeHidden();
+    await expect(page.getByTestId("command-denial-form")).toBeHidden();
+  });
+
+  test.describe("mobile", () => {
+    test.use({ viewport: MOBILE });
+
+    test("opens the Models tab through the mobile picker and completes prompt-rule CRUD", async ({
+      page,
+      request,
+    }) => {
+      const projectId = await seedProject(page, request);
+      await page.goto("/home");
+      await page.getByRole("button", { name: "Open navigation" }).click();
+      await hoverProjectRow(page, projectId);
+      await page.getByTestId(`sidebar-project-settings-${projectId}`).first().click();
+      const picker = page.getByRole("combobox", { name: "Settings section" });
+      await expect(picker).toBeVisible({ timeout: 20_000 });
+      await picker.click();
+      await page.getByRole("option", { name: "Models" }).click();
+      await expect(picker).toContainText("Models");
+      await expect(page.getByTestId("settings-modal-close")).toBeVisible();
+
+      await page.getByTestId("settings-add-prompt-rule").click();
+      await expect(page.getByTestId("settings-modal-back")).toBeFocused();
+      await page.locator("#prompt-rule-name").fill("Mobile rule");
+      await page.locator("#prompt-rule-content").fill("Keep the mobile workflow usable.");
+      await page.getByTestId("prompt-rule-submit").click();
+      const row = page.getByTestId("prompt-rule-row").filter({ hasText: "Mobile rule" });
+      await expect(row).toBeVisible();
+
+      const viewportWidth = await page.evaluate(() => document.documentElement.clientWidth);
+      const scrollWidth = await page.evaluate(() => document.documentElement.scrollWidth);
+      expect(scrollWidth).toBeLessThanOrEqual(viewportWidth);
+
+      await row.getByText("Mobile rule").click();
+      await page.locator("#prompt-rule-name").fill("Mobile rule edited");
+      await page.getByTestId("prompt-rule-submit").click();
+      await expect(
+        page.getByTestId("prompt-rule-row").filter({ hasText: "Mobile rule edited" }),
+      ).toBeVisible();
+    });
+  });
+});

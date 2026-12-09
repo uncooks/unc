@@ -1,0 +1,185 @@
+/*
+ * react-diff-view, on unc's tokens.
+ *
+ * Two things this file is careful about:
+ *
+ * 1. **Both themes.** Derive insert and delete washes from
+ *    `--tone-active` and `--tone-error`, not react-diff-view's default colors,
+ *    so diffs share the app's status tones in light and dark mode.
+ * 2. **The ramp, not shadcn aliases.** `--t1`/`--t2`/`--t3`/`--line`, never
+ *    `--foreground`/`--muted-foreground`/`--border`.
+ */
+
+.diff {
+  /* Mono runs one step below its sans context. The chrome around
+     a diff is 13px sans, so 12px mono sits optically level with it — SF Mono is
+     wider and heavier than SF, and a matched px reads a size larger. */
+  font-size: var(--text-12);
+  line-height: 1.6;
+
+  --diff-background-color: transparent;
+  --diff-text-color: var(--t1);
+  --diff-font-family: var(--font-mono);
+
+  --diff-selection-background-color: color-mix(in srgb, var(--primary) 26%, transparent);
+  --diff-selection-text-color: var(--t1);
+
+  /* Insert. The gutter carries roughly twice the wash of the line, so the
+     line-number column reads as the change marker and the code stays legible
+     under it. */
+  --diff-gutter-insert-background-color: color-mix(in srgb, var(--tone-active) 22%, transparent);
+  --diff-gutter-insert-text-color: var(--t1);
+  --diff-code-insert-background-color: color-mix(in srgb, var(--tone-active) 10%, transparent);
+  --diff-code-insert-text-color: var(--t1);
+  /* The word-level edit inside a changed line — the one place the tone goes
+     saturated, because it has to out-read the line wash it sits on. */
+  --diff-code-insert-edit-background-color: color-mix(in srgb, var(--tone-active) 34%, transparent);
+  --diff-code-insert-edit-text-color: var(--t1);
+
+  /* Delete. */
+  --diff-gutter-delete-background-color: color-mix(in srgb, var(--tone-error) 20%, transparent);
+  --diff-gutter-delete-text-color: var(--t1);
+  --diff-code-delete-background-color: color-mix(in srgb, var(--tone-error) 9%, transparent);
+  --diff-code-delete-text-color: var(--t1);
+  --diff-code-delete-edit-background-color: color-mix(in srgb, var(--tone-error) 32%, transparent);
+  --diff-code-delete-edit-text-color: var(--t1);
+
+  /* Selection stays neutral, never accent — same rule as `.itm.sel`. */
+  --diff-gutter-selected-background-color: var(--sel);
+  --diff-gutter-selected-text-color: var(--t1);
+  --diff-code-selected-background-color: var(--sel);
+  --diff-code-selected-text-color: var(--t1);
+
+  --diff-omit-gutter-line-color: var(--line);
+}
+
+.diff-line {
+  font-family: var(--font-mono);
+}
+
+.diff-gutter {
+  color: var(--t3);
+  user-select: none;
+  /* 4ch fits a five-digit line number; the library's 7ch left a dead column
+     wide enough to read as a third pane in split view. */
+  padding: 0 0.75ch;
+}
+
+/* Comment threads render as widgets under their line; they are app chrome, not
+   code, so they must not inherit the mono face or the diff's type size. */
+.diff-widget-content {
+  font-family: var(--font-sans);
+  font-size: var(--text-13);
+  white-space: normal;
+}
+
+/* Prism token colours. Both themes: the light ramp was missing entirely, so
+   every keyword and string fell back to Prism's stock palette on white. */
+:root {
+  --code-highlight-comment-color: var(--t3);
+  --code-highlight-prolog-color: var(--t3);
+  --code-highlight-doctype-color: var(--t3);
+  --code-highlight-cdata-color: var(--t3);
+  --code-highlight-punctuation-color: var(--t2);
+  --code-highlight-namespace-color: oklch(0.55 0.14 25);
+
+  --code-highlight-tag-color: oklch(0.52 0.18 25);
+  --code-highlight-entity-color: oklch(0.52 0.14 235);
+  --code-highlight-atrule-color: oklch(0.48 0.18 295);
+  --code-highlight-url-color: oklch(0.52 0.13 235);
+  --code-highlight-selector-color: oklch(0.48 0.13 150);
+  --code-highlight-string-color: oklch(0.48 0.13 150);
+  --code-highlight-property-color: oklch(0.52 0.14 60);
+  --code-highlight-important-color: oklch(0.52 0.18 25);
+  --code-highlight-number-color: oklch(0.5 0.18 295);
+  --code-highlight-function-color: oklch(0.52 0.14 235);
+  --code-highlight-function-name-color: oklch(0.52 0.14 235);
+  --code-highlight-class-name-color: oklch(0.52 0.14 60);
+  --code-highlight-keyword-color: oklch(0.48 0.2 295);
+  --code-highlight-boolean-color: oklch(0.52 0.14 60);
+  --code-highlight-operator-color: oklch(0.52 0.13 235);
+  --code-highlight-char-color: oklch(0.48 0.13 150);
+  --code-highlight-regex-color: oklch(0.48 0.13 150);
+  --code-highlight-variable-color: var(--t1);
+  --code-highlight-constant-color: oklch(0.52 0.14 60);
+  --code-highlight-symbol-color: oklch(0.5 0.18 295);
+  --code-highlight-builtin-color: oklch(0.48 0.2 295);
+  --code-highlight-attr-name-color: oklch(0.52 0.14 60);
+  --code-highlight-attr-value-color: oklch(0.48 0.13 150);
+  --code-highlight-inserted-color: oklch(0.48 0.13 150);
+  --code-highlight-deleted-color: oklch(0.52 0.18 25);
+}
+
+.dark {
+  --code-highlight-comment-color: var(--t3);
+  --code-highlight-prolog-color: var(--t3);
+  --code-highlight-doctype-color: var(--t3);
+  --code-highlight-cdata-color: var(--t3);
+  --code-highlight-punctuation-color: var(--t2);
+  --code-highlight-namespace-color: oklch(0.78 0.05 25);
+
+  --code-highlight-tag-color: oklch(0.78 0.18 25);
+  --code-highlight-entity-color: oklch(0.82 0.16 220);
+  --code-highlight-atrule-color: oklch(0.78 0.16 295);
+  --code-highlight-url-color: oklch(0.82 0.14 220);
+  --code-highlight-selector-color: oklch(0.85 0.14 150);
+  --code-highlight-string-color: oklch(0.85 0.14 150);
+  --code-highlight-property-color: oklch(0.85 0.14 60);
+  --code-highlight-important-color: oklch(0.78 0.18 25);
+  --code-highlight-number-color: oklch(0.8 0.18 295);
+  --code-highlight-function-color: oklch(0.82 0.14 220);
+  --code-highlight-function-name-color: oklch(0.82 0.14 220);
+  --code-highlight-class-name-color: oklch(0.85 0.14 60);
+  --code-highlight-keyword-color: oklch(0.8 0.2 295);
+  --code-highlight-boolean-color: oklch(0.85 0.14 60);
+  --code-highlight-operator-color: oklch(0.82 0.14 220);
+  --code-highlight-char-color: oklch(0.85 0.14 150);
+  --code-highlight-regex-color: oklch(0.85 0.14 150);
+  --code-highlight-variable-color: var(--t1);
+  --code-highlight-constant-color: oklch(0.85 0.14 60);
+  --code-highlight-symbol-color: oklch(0.8 0.18 295);
+  --code-highlight-builtin-color: oklch(0.8 0.2 295);
+  --code-highlight-attr-name-color: oklch(0.85 0.14 60);
+  --code-highlight-attr-value-color: oklch(0.85 0.14 150);
+  --code-highlight-inserted-color: oklch(0.85 0.14 150);
+  --code-highlight-deleted-color: oklch(0.78 0.18 25);
+}
+
+/* A gutter's 28px comment target occupies the line-number column. A commented
+   new-side number is covered by its comment badge, so both gutters keep the
+   library's width. */
+.diff-review-pane .diff-gutter {
+  min-width: 36px;
+}
+.diff-review-pane:not([data-commentable]) .diff-gutter,
+.diff-review-pane .diff-gutter:has(> [data-diff-side="old"]),
+.diff-review-pane .diff-gutter:has(> [data-diff-side="new"]:not([data-diff-line])) {
+  cursor: default;
+}
+.diff-comment-rail-overlay {
+  position: absolute;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 20;
+}
+.diff-comment-widget {
+  padding: 8px;
+  background: var(--content);
+  font-family: var(--font-sans);
+  font-size: var(--text-13);
+  color: var(--t1);
+}
+/* The active comment is a bordered well spanning its side. */
+.diff-comment-widget .comment-card {
+  width: 100%;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-8);
+  background: var(--bubble);
+}
+/* A split context row's widget spans the whole row; the comment keeps to the
+   new half. */
+.diff-comment-widget[data-shared-row] {
+  width: 50%;
+  margin-left: 50%;
+}

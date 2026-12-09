@@ -1,0 +1,1 @@
+DROP TABLE "analytics_archived_memory_calls";

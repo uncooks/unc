@@ -1,0 +1,1 @@
+ALTER TABLE "canvas_sync_requests" ADD COLUMN "access" boolean DEFAULT true NOT NULL;

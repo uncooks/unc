@@ -1,0 +1,1844 @@
+2026-09-25T02:05:10.271678Z 00O [0KRunning with gitlab-runner 19.4.0 (ac11717a)[0;m
+2026-09-25T02:05:10.271694Z 00O [0K  on redhat-runner-02 Xnn-T9B_r, system ID: r_3DgEAsdhsSS6[0;m
+2026-09-25T02:05:10.271697Z 00O [0K  UUID: 019f93b8-5689-7208-b5ad-fdf0f5f39ab5[0;m
+2026-09-25T02:05:10.271704Z 00O [0K  feature flags: FF_USE_GIT_NATIVE_CLONE:true[0;m
+2026-09-25T02:05:10.271748Z 00O section_start:1790301910:prepare_executor[0K
+2026-09-25T02:05:10.271752Z 00O+[0K[36;1mPreparing the "docker" executor[0;m[0;m
+2026-09-25T02:05:10.477431Z 00O [0KUsing Docker executor with image registry.gitlab.gnome.org/gnome/librsvg/gnomeos/core-nightly:x86_64-1.89.0-2026-09-21.0-librsvg-2.61 ...[0;m
+2026-09-25T02:05:10.735013Z 00O [0KUsing effective pull policy of [always] for container registry.gitlab.gnome.org/gnome/librsvg/gnomeos/core-nightly:x86_64-1.89.0-2026-09-21.0-librsvg-2.61[0;m
+2026-09-25T02:05:10.735652Z 00O [0KAuthenticating with credentials from job payload (GitLab Registry)[0;m
+2026-09-25T02:05:10.735665Z 00O [0KPulling docker image registry.gitlab.gnome.org/gnome/librsvg/gnomeos/core-nightly:x86_64-1.89.0-2026-09-21.0-librsvg-2.61 ...[0;m
+2026-09-25T02:08:37.180629Z 00O [0KUsing docker image sha256:28aaa794e3d925bec69086408adfc266c410b07f171434ae27a216c62a9986f7 for registry.gitlab.gnome.org/gnome/librsvg/gnomeos/core-nightly:x86_64-1.89.0-2026-09-21.0-librsvg-2.61 with digest registry.gitlab.gnome.org/gnome/librsvg/gnomeos/core-nightly@sha256:05d4883d1488e0110a1d449d89feaed6ae7aa624198b28b279c565700a65974e ...[0;m
+2026-09-25T02:08:37.180647Z 00O section_end:1790302117:prepare_executor[0K
+2026-09-25T02:08:37.180775Z 00O+section_start:1790302117:prepare_script[0K
+2026-09-25T02:08:37.180780Z 00O+[0K[36;1mPreparing environment[0;m[0;m
+2026-09-25T02:08:37.184457Z 00O [0KUsing effective pull policy of [always] for container sha256:2a5a2c4d0c84a3d60d73bf22f0fe90735795bf10c06be1831a63dafd348c22dc[0;m
+2026-09-25T02:08:37.543260Z 01O Running on runner-xnn-t9br-project-296-concurrent-2 via 726a2aab072b...
+2026-09-25T02:08:37.558578Z 00O section_end:1790302117:prepare_script[0K
+2026-09-25T02:08:37.559209Z 00O+section_start:1790302117:get_sources[0K
+2026-09-25T02:08:37.559215Z 00O+[0K[36;1mGetting source from Git repository[0;m[0;m
+2026-09-25T02:08:37.781153Z 01O [32;1mGitaly correlation ID: 01M3B4YCY5A8KS8R2BNG2KR5AC[0;m
+2026-09-25T02:08:37.786763Z 01O [32;1mFetching changes...[0;m
+2026-09-25T02:08:37.789592Z 01O Initialized empty Git repository in /builds/GNOME/librsvg/.git/
+2026-09-25T02:08:37.791869Z 01O [32;1mCreated fresh repository.[0;m
+2026-09-25T02:08:41.961185Z 01O [32;1mChecking out f3eab0bc as detached HEAD (ref is refs/merge-requests/1217/head)...[0;m
+2026-09-25T02:08:42.285756Z 01O 
+2026-09-25T02:08:42.285769Z 01O [32;1mSkipping Git submodules setup[0;m
+2026-09-25T02:08:42.304258Z 00O section_end:1790302122:get_sources[0K
+2026-09-25T02:08:42.304809Z 00O+section_start:1790302122:restore_cache[0K
+2026-09-25T02:08:42.304817Z 00O+[0K[36;1mRestoring cache[0;m[0;m
+2026-09-25T02:08:42.534570Z 01O [32;1mChecking cache for 0_Cargo-e45ced8c5c561eb1e60c531bf9555c1205306279-4-protected...[0;m
+2026-09-25T02:08:42.592942Z 01E No URL provided, cache will not be downloaded from shared cache server. Instead a local version of cache will be extracted.[0;m 
+2026-09-25T02:08:42.592951Z 01E [0;33mWARNING: Cache file does not exist                [0;m 
+2026-09-25T02:08:42.595164Z 01O [0;33mFailed to extract cache[0;m
+2026-09-25T02:08:42.616454Z 00O section_end:1790302122:restore_cache[0K
+2026-09-25T02:08:42.617302Z 00O+section_start:1790302122:step_script[0K
+2026-09-25T02:08:42.617311Z 00O+[0K[36;1mExecuting "step_script" stage of the job script[0;m[0;m
+2026-09-25T02:08:42.617326Z 00O [0KUsing effective pull policy of [always] for container registry.gitlab.gnome.org/gnome/librsvg/gnomeos/core-nightly:x86_64-1.89.0-2026-09-21.0-librsvg-2.61[0;m
+2026-09-25T02:08:42.621238Z 00O [0KUsing docker image sha256:28aaa794e3d925bec69086408adfc266c410b07f171434ae27a216c62a9986f7 for registry.gitlab.gnome.org/gnome/librsvg/gnomeos/core-nightly:x86_64-1.89.0-2026-09-21.0-librsvg-2.61 with digest registry.gitlab.gnome.org/gnome/librsvg/gnomeos/core-nightly@sha256:05d4883d1488e0110a1d449d89feaed6ae7aa624198b28b279c565700a65974e ...[0;m
+2026-09-25T02:08:42.763224Z 01O [32;1m$ source ./ci/env.sh[0;m
+2026-09-25T02:08:42.765064Z 01O [32;1m$ mkdir -p cargo_cache[0;m
+2026-09-25T02:08:42.766696Z 01O [32;1m$ source ./ci/setup-dependencies-env.sh[0;m
+2026-09-25T02:08:42.766800Z 01O [32;1m$ rustup default ${RUST_VERSION}[0;m
+2026-09-25T02:08:42.775550Z 01E info: using existing install for '1.88.0-x86_64-unknown-linux-gnu'
+2026-09-25T02:08:42.821101Z 01O 
+2026-09-25T02:08:42.821108Z 01E info: default toolchain set to '1.88.0-x86_64-unknown-linux-gnu'
+2026-09-25T02:08:42.832362Z 01O   1.88.0-x86_64-unknown-linux-gnu unchanged - rustc 1.88.0 (6b00bc388 2025-06-23)
+2026-09-25T02:08:42.832363Z 01O 
+2026-09-25T02:08:42.835199Z 01O [32;1m$ cargo test --workspace --exclude pixbufloader-svg --exclude 'librsvg-rebind*'[0;m
+2026-09-25T02:08:42.895795Z 01E     Updating crates.io index
+2026-09-25T02:08:44.973255Z 01E  Downloading crates ...
+2026-09-25T02:08:45.091038Z 01E   Downloaded adler2 v2.0.1
+2026-09-25T02:08:45.103479Z 01E   Downloaded futures-executor v0.3.31
+2026-09-25T02:08:45.105587Z 01E   Downloaded ciborium-ll v0.2.2
+2026-09-25T02:08:45.107358Z 01E   Downloaded fnv v1.0.7
+2026-09-25T02:08:45.108885Z 01E   Downloaded futf v0.1.5
+2026-09-25T02:08:45.141796Z 01E   Downloaded icu_properties v2.1.1
+2026-09-25T02:08:45.144941Z 01E   Downloaded clap_lex v0.7.6
+2026-09-25T02:08:45.146938Z 01E   Downloaded target-lexicon v0.13.3
+2026-09-25T02:08:45.155346Z 01E   Downloaded string_cache v0.8.9
+2026-09-25T02:08:45.157889Z 01E   Downloaded futures-core v0.3.31
+2026-09-25T02:08:45.160108Z 01E   Downloaded anstream v0.6.21
+2026-09-25T02:08:45.163929Z 01E   Downloaded assert_cmd v2.1.1
+2026-09-25T02:08:45.165625Z 01E   Downloaded cssparser-macros v0.6.1
+2026-09-25T02:08:45.166836Z 01E   Downloaded cssparser-color v0.3.0
+2026-09-25T02:08:45.169687Z 01E   Downloaded cipher v0.4.4
+2026-09-25T02:08:45.172019Z 01E   Downloaded cast v0.3.0
+2026-09-25T02:08:45.174079Z 01E   Downloaded serde_spanned v1.0.3
+2026-09-25T02:08:45.176474Z 01E   Downloaded strsim v0.11.1
+2026-09-25T02:08:45.178491Z 01E   Downloaded gif v0.13.3
+2026-09-25T02:08:45.181024Z 01E   Downloaded toml_datetime v0.7.3
+2026-09-25T02:08:45.183090Z 01E   Downloaded bitflags v2.10.0
+2026-09-25T02:08:45.189188Z 01E   Downloaded icu_provider v2.1.1
+2026-09-25T02:08:45.193416Z 01E   Downloaded generic-array v0.14.9
+2026-09-25T02:08:45.195393Z 01E   Downloaded futures-util v0.3.31
+2026-09-25T02:08:45.209200Z 01E   Downloaded heck v0.5.0
+2026-09-25T02:08:45.211010Z 01E   Downloaded byteorder-lite v0.1.0
+2026-09-25T02:08:45.212621Z 01E   Downloaded approx v0.5.1
+2026-09-25T02:08:45.215129Z 01E   Downloaded iana-time-zone v0.1.64
+2026-09-25T02:08:45.218396Z 01E   Downloaded glib-sys v0.21.2
+2026-09-25T02:08:45.221586Z 01E   Downloaded icu_normalizer v2.1.1
+2026-09-25T02:08:45.226391Z 01E   Downloaded either v1.15.0
+2026-09-25T02:08:45.229037Z 01E   Downloaded paste v1.0.15
+2026-09-25T02:08:45.232890Z 01E   Downloaded icu_normalizer_data v2.1.1
+2026-09-25T02:08:45.236609Z 01E   Downloaded fastrand v2.3.0
+2026-09-25T02:08:45.238394Z 01E   Downloaded anstyle v1.0.13
+2026-09-25T02:08:45.240618Z 01E   Downloaded fxhash v0.2.1
+2026-09-25T02:08:45.241817Z 01E   Downloaded futures-task v0.3.31
+2026-09-25T02:08:45.243802Z 01E   Downloaded bytemuck v1.24.0
+2026-09-25T02:08:45.248632Z 01E   Downloaded new_debug_unreachable v1.0.6
+2026-09-25T02:08:45.250139Z 01E   Downloaded version-compare v0.2.1
+2026-09-25T02:08:45.251778Z 01E   Downloaded utf8_iter v1.0.4
+2026-09-25T02:08:45.253512Z 01E   Downloaded unarray v0.1.4
+2026-09-25T02:08:45.255263Z 01E   Downloaded glib-macros v0.21.4
+2026-09-25T02:08:45.259069Z 01E   Downloaded potential_utf v0.1.4
+2026-09-25T02:08:45.260494Z 01E   Downloaded num-rational v0.4.2
+2026-09-25T02:08:45.263378Z 01E   Downloaded proc-macro-crate v3.4.0
+2026-09-25T02:08:45.265514Z 01E   Downloaded cpufeatures v0.2.17
+2026-09-25T02:08:45.267711Z 01E   Downloaded icu_locale_core v2.1.1
+2026-09-25T02:08:45.275276Z 01E   Downloaded phf_shared v0.13.1
+2026-09-25T02:08:45.277072Z 01E   Downloaded once_cell v1.21.3
+2026-09-25T02:08:45.280628Z 01E   Downloaded serde v1.0.228
+2026-09-25T02:08:45.285626Z 01E   Downloaded phf_shared v0.11.3
+2026-09-25T02:08:45.287386Z 01E   Downloaded md-5 v0.10.6
+2026-09-25T02:08:45.289742Z 01E   Downloaded predicates-core v1.0.9
+2026-09-25T02:08:45.291233Z 01E   Downloaded inout v0.1.4
+2026-09-25T02:08:45.293308Z 01E   Downloaded precomputed-hash v0.1.1
+2026-09-25T02:08:45.294467Z 01E   Downloaded quote v1.0.41
+2026-09-25T02:08:45.298587Z 01E   Downloaded pangocairo-sys v0.21.2
+2026-09-25T02:08:45.300158Z 01E   Downloaded ppv-lite86 v0.2.21
+2026-09-25T02:08:45.301946Z 01E   Downloaded serde_derive v1.0.228
+2026-09-25T02:08:45.307269Z 01E   Downloaded serde_core v1.0.228
+2026-09-25T02:08:45.312669Z 01E   Downloaded rusty-fork v0.3.1
+2026-09-25T02:08:45.316362Z 01E   Downloaded regex v1.12.2
+2026-09-25T02:08:45.324877Z 01E   Downloaded rand_core v0.9.3
+2026-09-25T02:08:45.328455Z 01E   Downloaded same-file v1.0.6
+2026-09-25T02:08:45.331026Z 01E   Downloaded syn v2.0.108
+2026-09-25T02:08:45.343006Z 01E   Downloaded rangemap v1.6.0
+2026-09-25T02:08:45.346833Z 01E   Downloaded regex-automata v0.4.13
+2026-09-25T02:08:45.362853Z 01E   Downloaded pkg-config v0.3.32
+2026-09-25T02:08:45.364891Z 01E   Downloaded libc v0.2.177
+2026-09-25T02:08:45.390899Z 01E   Downloaded rand_xorshift v0.4.0
+2026-09-25T02:08:45.393792Z 01E   Downloaded normalize-line-endings v0.3.0
+2026-09-25T02:08:45.395112Z 01E   Downloaded safe_arch v0.7.4
+2026-09-25T02:08:45.400049Z 01E   Downloaded pango v0.21.3
+2026-09-25T02:08:45.406197Z 01E   Downloaded linux-raw-sys v0.11.0
+2026-09-25T02:08:45.462989Z 01E   Downloaded rand_core v0.6.4
+2026-09-25T02:08:45.465276Z 01E   Downloaded rustix v1.1.2
+2026-09-25T02:08:45.490689Z 01E   Downloaded num-traits v0.2.19
+2026-09-25T02:08:45.496630Z 01E   Downloaded phf v0.11.3
+2026-09-25T02:08:45.496637Z 01E   Downloaded rand_chacha v0.9.0
+2026-09-25T02:08:45.496949Z 01E   Downloaded rand v0.9.2
+2026-09-25T02:08:45.500788Z 01E   Downloaded parking_lot v0.12.5
+2026-09-25T02:08:45.503324Z 01E   Downloaded num-conv v0.2.0
+2026-09-25T02:08:45.504125Z 01E   Downloaded parking_lot_core v0.9.12
+2026-09-25T02:08:45.506246Z 01E   Downloaded selectors v0.31.0
+2026-09-25T02:08:45.508899Z 01E   Downloaded rayon-core v1.13.0
+2026-09-25T02:08:45.512687Z 01E   Downloaded plotters v0.3.7
+2026-09-25T02:08:45.524096Z 01E   Downloaded phf_macros v0.11.3
+2026-09-25T02:08:45.524103Z 01E   Downloaded phf_generator v0.11.3
+2026-09-25T02:08:45.524179Z 01E   Downloaded pxfm v0.1.25
+2026-09-25T02:08:45.550796Z 01E   Downloaded moxcms v0.7.9
+2026-09-25T02:08:45.561221Z 01E   Downloaded web_atoms v0.1.3
+2026-09-25T02:08:45.562787Z 01E   Downloaded jiff v0.2.15
+2026-09-25T02:08:45.578949Z 01E   Downloaded itoa v1.0.15
+2026-09-25T02:08:45.580370Z 01E   Downloaded rctree v0.6.0
+2026-09-25T02:08:45.581521Z 01E   Downloaded oorandom v11.1.5
+2026-09-25T02:08:45.582529Z 01E   Downloaded powerfmt v0.2.0
+2026-09-25T02:08:45.584654Z 01E   Downloaded num-bigint v0.4.6
+2026-09-25T02:08:45.589684Z 01E   Downloaded encoding_rs v0.8.35
+2026-09-25T02:08:45.612086Z 01E   Downloaded yoke v0.8.1
+2026-09-25T02:08:45.614191Z 01E   Downloaded zune-jpeg v0.4.21
+2026-09-25T02:08:45.617524Z 01E   Downloaded zerofrom v0.1.6
+2026-09-25T02:08:45.618502Z 01E   Downloaded termtree v0.5.1
+2026-09-25T02:08:45.619611Z 01E   Downloaded tinyvec_macros v0.1.1
+2026-09-25T02:08:45.620494Z 01E   Downloaded version_check v0.9.5
+2026-09-25T02:08:45.621904Z 01E   Downloaded mac v0.1.1
+2026-09-25T02:08:45.622817Z 01E   Downloaded image v0.25.8
+2026-09-25T02:08:45.632107Z 01E   Downloaded jiff-static v0.2.15
+2026-09-25T02:08:45.634791Z 01E   Downloaded time v0.3.47
+2026-09-25T02:08:45.647256Z 01E   Downloaded serde_json v1.0.145
+2026-09-25T02:08:45.654552Z 01E   Downloaded pangocairo v0.21.2
+2026-09-25T02:08:45.656239Z 01E   Downloaded lock_api v0.4.14
+2026-09-25T02:08:45.657688Z 01E   Downloaded stable_deref_trait v1.2.1
+2026-09-25T02:08:45.658801Z 01E   Downloaded ryu v1.0.20
+2026-09-25T02:08:45.662105Z 01E   Downloaded ttf-parser v0.25.1
+2026-09-25T02:08:45.671269Z 01E   Downloaded simba v0.9.1
+2026-09-25T02:08:45.674286Z 01E   Downloaded num-integer v0.1.46
+2026-09-25T02:08:45.675871Z 01E   Downloaded num-complex v0.4.6
+2026-09-25T02:08:45.677584Z 01E   Downloaded regex-syntax v0.8.8
+2026-09-25T02:08:45.684957Z 01E   Downloaded winnow v0.7.13
+2026-09-25T02:08:45.693851Z 01E   Downloaded quick-error v2.0.1
+2026-09-25T02:08:45.695310Z 01E   Downloaded synstructure v0.13.2
+2026-09-25T02:08:45.696520Z 01E   Downloaded siphasher v1.0.1
+2026-09-25T02:08:45.697746Z 01E   Downloaded nom v8.0.0
+2026-09-25T02:08:45.703627Z 01E   Downloaded zerocopy v0.8.27
+2026-09-25T02:08:45.726060Z 01E   Downloaded writeable v0.6.2
+2026-09-25T02:08:45.728016Z 01E   Downloaded idna v1.1.0
+2026-09-25T02:08:45.731721Z 01E   Downloaded memchr v2.7.6
+2026-09-25T02:08:45.736666Z 01E   Downloaded itertools v0.14.0
+2026-09-25T02:08:45.743659Z 01E   Downloaded itertools v0.13.0
+2026-09-25T02:08:45.750544Z 01E   Downloaded indexmap v2.12.0
+2026-09-25T02:08:45.754840Z 01E   Downloaded lopdf v0.38.0
+2026-09-25T02:08:45.808814Z 01E   Downloaded unicode-ident v1.0.22
+2026-09-25T02:08:45.811513Z 01E   Downloaded proptest v1.9.0
+2026-09-25T02:08:45.820790Z 01E   Downloaded tendril v0.4.3
+2026-09-25T02:08:45.822547Z 01E   Downloaded toml_edit v0.23.7
+2026-09-25T02:08:45.826278Z 01E   Downloaded zerovec v0.11.5
+2026-09-25T02:08:45.831287Z 01E   Downloaded wide v0.7.33
+2026-09-25T02:08:45.835870Z 01E   Downloaded url v2.5.7
+2026-09-25T02:08:45.838420Z 01E   Downloaded unicode-normalization v0.1.25
+2026-09-25T02:08:45.841876Z 01E   Downloaded pin-utils v0.1.0
+2026-09-25T02:08:45.842963Z 01E   Downloaded phf_codegen v0.11.3
+2026-09-25T02:08:45.843745Z 01E   Downloaded pin-project-lite v0.2.16
+2026-09-25T02:08:45.848866Z 01E   Downloaded png v0.18.0
+2026-09-25T02:08:45.852763Z 01E   Downloaded miniz_oxide v0.8.9
+2026-09-25T02:08:45.855365Z 01E   Downloaded image-webp v0.2.4
+2026-09-25T02:08:45.858006Z 01E   Downloaded zerotrie v0.2.3
+2026-09-25T02:08:45.861344Z 01E   Downloaded zerocopy-derive v0.8.27
+2026-09-25T02:08:45.868044Z 01E   Downloaded unicode-bidi v0.3.18
+2026-09-25T02:08:45.870520Z 01E   Downloaded typenum v1.19.0
+2026-09-25T02:08:45.873355Z 01E   Downloaded toml v0.9.8
+2026-09-25T02:08:45.877207Z 01E   Downloaded tinyvec v1.10.0
+2026-09-25T02:08:45.879731Z 01E   Downloaded tempfile v3.23.0
+2026-09-25T02:08:45.882492Z 01E   Downloaded icu_properties_data v2.1.1
+2026-09-25T02:08:45.891803Z 01E   Downloaded gio v0.21.4
+2026-09-25T02:08:45.908460Z 01E   Downloaded clap_builder v4.5.51
+2026-09-25T02:08:45.914590Z 01E   Downloaded bstr v1.12.1
+2026-09-25T02:08:45.922691Z 01E   Downloaded proc-macro2 v1.0.103
+2026-09-25T02:08:45.925549Z 01E   Downloaded matrixmultiply v0.3.10
+2026-09-25T02:08:45.928981Z 01E   Downloaded log v0.4.28
+2026-09-25T02:08:45.931362Z 01E   Downloaded litemap v0.8.1
+2026-09-25T02:08:45.933473Z 01E   Downloaded libloading v0.8.9
+2026-09-25T02:08:45.935596Z 01E   Downloaded language-tags v0.3.2
+2026-09-25T02:08:45.937518Z 01E   Downloaded weezl v0.1.10
+2026-09-25T02:08:45.939857Z 01E   Downloaded unicode-properties v0.1.4
+2026-09-25T02:08:45.941590Z 01E   Downloaded toml_parser v1.0.4
+2026-09-25T02:08:45.943713Z 01E   Downloaded time-macros v0.2.27
+2026-09-25T02:08:45.945816Z 01E   Downloaded glib v0.21.4
+2026-09-25T02:08:45.957442Z 01E   Downloaded nalgebra-macros v0.2.2
+2026-09-25T02:08:45.958187Z 01E   Downloaded nalgebra v0.33.2
+2026-09-25T02:08:45.980840Z 01E   Downloaded stringprep v0.1.5
+2026-09-25T02:08:45.982667Z 01E   Downloaded servo_arc v0.4.1
+2026-09-25T02:08:45.983499Z 01E   Downloaded predicates-tree v1.0.12
+2026-09-25T02:08:45.984470Z 01E   Downloaded predicates v3.1.3
+2026-09-25T02:08:45.986972Z 01E   Downloaded rayon v1.11.0
+2026-09-25T02:08:45.995802Z 01E   Downloaded system-deps v7.0.7
+2026-09-25T02:08:45.997831Z 01E   Downloaded chrono v0.4.42
+2026-09-25T02:08:46.004351Z 01E   Downloaded bytecount v0.6.9
+2026-09-25T02:08:46.006123Z 01E   Downloaded quick-error v1.2.3
+2026-09-25T02:08:46.007265Z 01E   Downloaded tinytemplate v1.2.1
+2026-09-25T02:08:46.008796Z 01E   Downloaded slab v0.4.11
+2026-09-25T02:08:46.009913Z 01E   Downloaded zune-core v0.4.12
+2026-09-25T02:08:46.011269Z 01E   Downloaded zerovec-derive v0.11.2
+2026-09-25T02:08:46.012575Z 01E   Downloaded xml5ever v0.35.0
+2026-09-25T02:08:46.014786Z 01E   Downloaded toml_writer v1.0.4
+2026-09-25T02:08:46.016110Z 01E   Downloaded tinystr v0.8.2
+2026-09-25T02:08:46.017924Z 01E   Downloaded thiserror-impl v2.0.17
+2026-09-25T02:08:46.019284Z 01E   Downloaded thiserror v2.0.17
+2026-09-25T02:08:46.025021Z 01E   Downloaded string_cache_codegen v0.5.4
+2026-09-25T02:08:46.025696Z 01E   Downloaded wait-timeout v0.2.1
+2026-09-25T02:08:46.027083Z 01E   Downloaded hashbrown v0.16.0
+2026-09-25T02:08:46.031894Z 01E   Downloaded rand v0.8.5
+2026-09-25T02:08:46.035244Z 01E   Downloaded lazy_static v1.5.0
+2026-09-25T02:08:46.036871Z 01E   Downloaded utf8parse v0.2.2
+2026-09-25T02:08:46.037747Z 01E   Downloaded time-core v0.1.8
+2026-09-25T02:08:46.038755Z 01E   Downloaded flate2 v1.1.5
+2026-09-25T02:08:46.043227Z 01E   Downloaded criterion v0.7.0
+2026-09-25T02:08:46.049995Z 01E   Downloaded scopeguard v1.2.0
+2026-09-25T02:08:46.051050Z 01E   Downloaded rgb v0.8.52
+2026-09-25T02:08:46.053227Z 01E   Downloaded rawpointer v0.2.1
+2026-09-25T02:08:46.053946Z 01E   Downloaded nom_locate v5.0.0
+2026-09-25T02:08:46.055411Z 01E   Downloaded cssparser v0.35.0
+2026-09-25T02:08:46.057629Z 01E   Downloaded plotters-backend v0.3.7
+2026-09-25T02:08:46.058735Z 01E   Downloaded locale_config v0.3.0
+2026-09-25T02:08:46.059978Z 01E   Downloaded idna_adapter v1.2.1
+2026-09-25T02:08:46.060853Z 01E   Downloaded walkdir v2.5.0
+2026-09-25T02:08:46.063015Z 01E   Downloaded string_cache v0.9.0
+2026-09-25T02:08:46.064394Z 01E   Downloaded smallvec v1.15.1
+2026-09-25T02:08:46.066407Z 01E   Downloaded sha2 v0.10.9
+2026-09-25T02:08:46.068754Z 01E   Downloaded digest v0.10.7
+2026-09-25T02:08:46.070438Z 01E   Downloaded clap_derive v4.5.49
+2026-09-25T02:08:46.072489Z 01E   Downloaded percent-encoding v2.3.2
+2026-09-25T02:08:46.073300Z 01E   Downloaded matches v0.1.10
+2026-09-25T02:08:46.073947Z 01E   Downloaded markup5ever v0.35.0
+2026-09-25T02:08:46.075010Z 01E   Downloaded is_terminal_polyfill v1.70.2
+2026-09-25T02:08:46.075921Z 01E   Downloaded yoke-derive v0.8.1
+2026-09-25T02:08:46.076777Z 01E   Downloaded yeslogic-fontconfig-sys v6.0.0
+2026-09-25T02:08:46.077487Z 01E   Downloaded utf-8 v0.7.6
+2026-09-25T02:08:46.078511Z 01E   Downloaded simd-adler32 v0.3.7
+2026-09-25T02:08:46.080121Z 01E   Downloaded half v2.7.1
+2026-09-25T02:08:46.082640Z 01E   Downloaded cairo-rs v0.21.2
+2026-09-25T02:08:46.085754Z 01E   Downloaded plotters-svg v0.3.7
+2026-09-25T02:08:46.086575Z 01E   Downloaded zerofrom-derive v0.1.6
+2026-09-25T02:08:46.087456Z 01E   Downloaded deranged v0.5.5
+2026-09-25T02:08:46.088831Z 01E   Downloaded futures-macro v0.3.31
+2026-09-25T02:08:46.089927Z 01E   Downloaded ciborium-io v0.2.2
+2026-09-25T02:08:46.090573Z 01E   Downloaded aes v0.8.4
+2026-09-25T02:08:46.093842Z 01E   Downloaded cfg-expr v0.20.4
+2026-09-25T02:08:46.096495Z 01E   Downloaded aho-corasick v1.1.4
+2026-09-25T02:08:46.101624Z 01E   Downloaded derive_more-impl v2.0.1
+2026-09-25T02:08:46.106136Z 01E   Downloaded clap v4.5.51
+2026-09-25T02:08:46.115815Z 01E   Downloaded form_urlencoded v1.2.2
+2026-09-25T02:08:46.116557Z 01E   Downloaded derive_more v2.0.1
+2026-09-25T02:08:46.125537Z 01E   Downloaded crossbeam-utils v0.8.21
+2026-09-25T02:08:46.128073Z 01E   Downloaded ciborium v0.2.2
+2026-09-25T02:08:46.130195Z 01E   Downloaded pango-sys v0.21.2
+2026-09-25T02:08:46.131681Z 01E   Downloaded displaydoc v0.2.5
+2026-09-25T02:08:46.134475Z 01E   Downloaded bit-vec v0.8.0
+2026-09-25T02:08:46.135950Z 01E   Downloaded ecb v0.1.2
+2026-09-25T02:08:46.137223Z 01E   Downloaded difflib v0.4.0
+2026-09-25T02:08:46.138035Z 01E   Downloaded byteorder v1.5.0
+2026-09-25T02:08:46.139466Z 01E   Downloaded anes v0.1.6
+2026-09-25T02:08:46.141827Z 01E   Downloaded anstyle-parse v0.2.7
+2026-09-25T02:08:46.143395Z 01E   Downloaded dlib v0.5.2
+2026-09-25T02:08:46.144216Z 01E   Downloaded block-buffer v0.10.4
+2026-09-25T02:08:46.145160Z 01E   Downloaded futures-channel v0.3.31
+2026-09-25T02:08:46.147354Z 01E   Downloaded errno v0.3.14
+2026-09-25T02:08:46.148775Z 01E   Downloaded crossbeam-deque v0.8.6
+2026-09-25T02:08:46.150170Z 01E   Downloaded colorchoice v1.0.4
+2026-09-25T02:08:46.151113Z 01E   Downloaded color_quant v1.1.0
+2026-09-25T02:08:46.151970Z 01E   Downloaded cbc v0.1.2
+2026-09-25T02:08:46.153348Z 01E   Downloaded bit-set v0.8.0
+2026-09-25T02:08:46.154596Z 01E   Downloaded float-cmp v0.10.0
+2026-09-25T02:08:46.155606Z 01E   Downloaded fdeflate v0.3.7
+2026-09-25T02:08:46.157096Z 01E   Downloaded data-url v0.3.2
+2026-09-25T02:08:46.158440Z 01E   Downloaded clap_complete v4.5.60
+2026-09-25T02:08:46.161320Z 01E   Downloaded cairo-sys-rs v0.21.2
+2026-09-25T02:08:46.162370Z 01E   Downloaded icu_collections v2.1.1
+2026-09-25T02:08:46.169011Z 01E   Downloaded gio-sys v0.21.2
+2026-09-25T02:08:46.171240Z 01E   Downloaded getrandom v0.3.4
+2026-09-25T02:08:46.174629Z 01E   Downloaded futures-io v0.3.31
+2026-09-25T02:08:46.175418Z 01E   Downloaded equivalent v1.0.2
+2026-09-25T02:08:46.176350Z 01E   Downloaded dtoa-short v0.3.5
+2026-09-25T02:08:46.177026Z 01E   Downloaded dtoa v1.0.10
+2026-09-25T02:08:46.178404Z 01E   Downloaded crypto-common v0.1.6
+2026-09-25T02:08:46.179204Z 01E   Downloaded crossbeam-epoch v0.9.18
+2026-09-25T02:08:46.181968Z 01E   Downloaded criterion-plot v0.6.0
+2026-09-25T02:08:46.183279Z 01E   Downloaded cfg-if v1.0.4
+2026-09-25T02:08:46.184472Z 01E   Downloaded gobject-sys v0.21.2
+2026-09-25T02:08:46.187838Z 01E   Downloaded crc32fast v1.5.0
+2026-09-25T02:08:46.187846Z 01E   Downloaded autocfg v1.5.0
+2026-09-25T02:08:46.189592Z 01E   Downloaded anstyle-query v1.1.4
+2026-09-25T02:08:46.190806Z 01E   Downloaded block-padding v0.3.3
+2026-09-25T02:08:46.296170Z 01E    Compiling proc-macro2 v1.0.103
+2026-09-25T02:08:46.296180Z 01E    Compiling quote v1.0.41
+2026-09-25T02:08:46.296184Z 01E    Compiling unicode-ident v1.0.22
+2026-09-25T02:08:46.296192Z 01E    Compiling winnow v0.7.13
+2026-09-25T02:08:46.296257Z 01E    Compiling heck v0.5.0
+2026-09-25T02:08:46.296300Z 01E    Compiling toml_datetime v0.7.3
+2026-09-25T02:08:46.296340Z 01E    Compiling pkg-config v0.3.32
+2026-09-25T02:08:46.296376Z 01E    Compiling cfg-if v1.0.4
+2026-09-25T02:08:46.296416Z 01E    Compiling libc v0.2.177
+2026-09-25T02:08:46.299343Z 01E    Compiling target-lexicon v0.13.3
+2026-09-25T02:08:46.300930Z 01E    Compiling serde_spanned v1.0.3
+2026-09-25T02:08:46.301588Z 01E    Compiling smallvec v1.15.1
+2026-09-25T02:08:46.304768Z 01E    Compiling version-compare v0.2.1
+2026-09-25T02:08:46.309802Z 01E    Compiling autocfg v1.5.0
+2026-09-25T02:08:46.311915Z 01E    Compiling siphasher v1.0.1
+2026-09-25T02:08:46.316331Z 01E    Compiling memchr v2.7.6
+2026-09-25T02:08:46.316336Z 01E    Compiling typenum v1.19.0
+2026-09-25T02:08:46.319742Z 01E    Compiling rand_core v0.6.4
+2026-09-25T02:08:46.321491Z 01E    Compiling stable_deref_trait v1.2.1
+2026-09-25T02:08:46.324182Z 01E    Compiling serde_core v1.0.228
+2026-09-25T02:08:46.331584Z 01E    Compiling bitflags v2.10.0
+2026-09-25T02:08:46.334344Z 01E    Compiling regex-syntax v0.8.8
+2026-09-25T02:08:46.340075Z 01E    Compiling serde v1.0.228
+2026-09-25T02:08:46.345098Z 01E    Compiling hashbrown v0.16.0
+2026-09-25T02:08:46.355036Z 01E    Compiling equivalent v1.0.2
+2026-09-25T02:08:46.355096Z 01E    Compiling futures-core v0.3.31
+2026-09-25T02:08:46.355276Z 01E    Compiling parking_lot_core v0.9.12
+2026-09-25T02:08:46.358072Z 01E    Compiling crossbeam-utils v0.8.21
+2026-09-25T02:08:46.365461Z 01E    Compiling itoa v1.0.15
+2026-09-25T02:08:46.365601Z 01E    Compiling new_debug_unreachable v1.0.6
+2026-09-25T02:08:46.368818Z 01E    Compiling pin-utils v0.1.0
+2026-09-25T02:08:46.369893Z 01E    Compiling writeable v0.6.2
+2026-09-25T02:08:46.375715Z 01E    Compiling scopeguard v1.2.0
+2026-09-25T02:08:46.375997Z 01E    Compiling futures-task v0.3.31
+2026-09-25T02:08:46.381079Z 01E    Compiling pin-project-lite v0.2.16
+2026-09-25T02:08:46.389179Z 01E    Compiling slab v0.4.11
+2026-09-25T02:08:46.398583Z 01E    Compiling litemap v0.8.1
+2026-09-25T02:08:46.398740Z 01E    Compiling precomputed-hash v0.1.1
+2026-09-25T02:08:46.398776Z 01E    Compiling icu_properties_data v2.1.1
+2026-09-25T02:08:46.398864Z 01E    Compiling icu_normalizer_data v2.1.1
+2026-09-25T02:08:46.398986Z 01E    Compiling either v1.15.0
+2026-09-25T02:08:46.399045Z 01E    Compiling simd-adler32 v0.3.7
+2026-09-25T02:08:46.399108Z 01E    Compiling bytemuck v1.24.0
+2026-09-25T02:08:46.399168Z 01E    Compiling crc32fast v1.5.0
+2026-09-25T02:08:46.399257Z 01E    Compiling version_check v0.9.5
+2026-09-25T02:08:46.399348Z 01E    Compiling rayon-core v1.13.0
+2026-09-25T02:08:46.399416Z 01E    Compiling adler2 v2.0.1
+2026-09-25T02:08:46.417887Z 01E    Compiling once_cell v1.21.3
+2026-09-25T02:08:46.417969Z 01E    Compiling log v0.4.28
+2026-09-25T02:08:46.418023Z 01E    Compiling gio v0.21.4
+2026-09-25T02:08:46.418084Z 01E    Compiling mac v0.1.1
+2026-09-25T02:08:46.418375Z 01E    Compiling tinyvec_macros v0.1.1
+2026-09-25T02:08:46.436870Z 01E    Compiling paste v1.0.15
+2026-09-25T02:08:46.440796Z 01E    Compiling rand v0.8.5
+2026-09-25T02:08:46.499048Z 01E    Compiling phf_shared v0.11.3
+2026-09-25T02:08:46.499068Z 01E    Compiling lock_api v0.4.14
+2026-09-25T02:08:46.499079Z 01E    Compiling futures-channel v0.3.31
+2026-09-25T02:08:46.499096Z 01E    Compiling dtoa v1.0.10
+2026-09-25T02:08:46.510534Z 01E    Compiling futf v0.1.5
+2026-09-25T02:08:46.510560Z 01E    Compiling tinyvec v1.10.0
+2026-09-25T02:08:46.539368Z 01E    Compiling utf-8 v0.7.6
+2026-09-25T02:08:46.539786Z 01E    Compiling weezl v0.1.10
+2026-09-25T02:08:46.553411Z 01E    Compiling futures-io v0.3.31
+2026-09-25T02:08:46.554028Z 01E    Compiling libloading v0.8.9
+2026-09-25T02:08:46.554034Z 01E    Compiling utf8_iter v1.0.4
+2026-09-25T02:08:46.554035Z 01E    Compiling zerocopy v0.8.27
+2026-09-25T02:08:46.554036Z 01E    Compiling anstyle v1.0.13
+2026-09-25T02:08:46.554045Z 01E    Compiling rawpointer v0.2.1
+2026-09-25T02:08:46.554159Z 01E    Compiling quick-error v2.0.1
+2026-09-25T02:08:46.562164Z 01E    Compiling color_quant v1.1.0
+2026-09-25T02:08:46.584333Z 01E    Compiling miniz_oxide v0.8.9
+2026-09-25T02:08:46.584351Z 01E    Compiling fdeflate v0.3.7
+2026-09-25T02:08:46.606816Z 01E    Compiling dtoa-short v0.3.5
+2026-09-25T02:08:46.611325Z 01E    Compiling cast v0.3.0
+2026-09-25T02:08:46.623025Z 01E    Compiling percent-encoding v2.3.2
+2026-09-25T02:08:46.641179Z 01E    Compiling byteorder-lite v0.1.0
+2026-09-25T02:08:46.643110Z 01E    Compiling byteorder v1.5.0
+2026-09-25T02:08:46.675392Z 01E    Compiling safe_arch v0.7.4
+2026-09-25T02:08:46.675403Z 01E    Compiling tendril v0.4.3
+2026-09-25T02:08:46.675412Z 01E    Compiling zune-core v0.4.12
+2026-09-25T02:08:46.675415Z 01E    Compiling phf_shared v0.13.1
+2026-09-25T02:08:46.675419Z 01E    Compiling encoding_rs v0.8.35
+2026-09-25T02:08:46.689432Z 01E    Compiling servo_arc v0.4.1
+2026-09-25T02:08:46.689989Z 01E    Compiling utf8parse v0.2.2
+2026-09-25T02:08:46.696273Z 01E    Compiling num-traits v0.2.19
+2026-09-25T02:08:46.697030Z 01E    Compiling matrixmultiply v0.3.10
+2026-09-25T02:08:46.697039Z 01E    Compiling dlib v0.5.2
+2026-09-25T02:08:46.702038Z 01E    Compiling lazy_static v1.5.0
+2026-09-25T02:08:46.711040Z 01E    Compiling getrandom v0.3.4
+2026-09-25T02:08:46.711968Z 01E    Compiling rgb v0.8.52
+2026-09-25T02:08:46.727958Z 01E    Compiling itertools v0.14.0
+2026-09-25T02:08:46.735103Z 01E    Compiling anstyle-query v1.1.4
+2026-09-25T02:08:46.737935Z 01E    Compiling rctree v0.6.0
+2026-09-25T02:08:46.740120Z 01E    Compiling is_terminal_polyfill v1.70.2
+2026-09-25T02:08:46.749268Z 01E    Compiling data-url v0.3.2
+2026-09-25T02:08:46.749288Z 01E    Compiling language-tags v0.3.2
+2026-09-25T02:08:46.750184Z 01E    Compiling colorchoice v1.0.4
+2026-09-25T02:08:46.763674Z 01E    Compiling generic-array v0.14.9
+2026-09-25T02:08:46.763704Z 01E    Compiling clap_lex v0.7.6
+2026-09-25T02:08:46.807074Z 01E    Compiling aho-corasick v1.1.4
+2026-09-25T02:08:46.807093Z 01E    Compiling form_urlencoded v1.2.2
+2026-09-25T02:08:46.807098Z 01E    Compiling anstyle-parse v0.2.7
+2026-09-25T02:08:46.807587Z 01E    Compiling strsim v0.11.1
+2026-09-25T02:08:46.846752Z 01E    Compiling gif v0.13.3
+2026-09-25T02:08:46.879130Z 01E    Compiling fxhash v0.2.1
+2026-09-25T02:08:46.912244Z 01E    Compiling yeslogic-fontconfig-sys v6.0.0
+2026-09-25T02:08:46.912433Z 01E    Compiling zune-jpeg v0.4.21
+2026-09-25T02:08:46.912502Z 01E    Compiling rustix v1.1.2
+2026-09-25T02:08:46.912603Z 01E    Compiling iana-time-zone v0.1.64
+2026-09-25T02:08:46.916598Z 01E    Compiling indexmap v2.12.0
+2026-09-25T02:08:46.925615Z 01E    Compiling image-webp v0.2.4
+2026-09-25T02:08:46.944227Z 01E    Compiling linux-raw-sys v0.11.0
+2026-09-25T02:08:46.953350Z 01E    Compiling fastrand v2.3.0
+2026-09-25T02:08:46.960483Z 01E    Compiling predicates-core v1.0.9
+2026-09-25T02:08:46.993643Z 01E    Compiling cpufeatures v0.2.17
+2026-09-25T02:08:47.012616Z 01E    Compiling phf_generator v0.11.3
+2026-09-25T02:08:47.012641Z 01E    Compiling anstream v0.6.21
+2026-09-25T02:08:47.012685Z 01E    Compiling powerfmt v0.2.0
+2026-09-25T02:08:47.017897Z 01E    Compiling thiserror v2.0.17
+2026-09-25T02:08:47.017931Z 01E    Compiling unicode-normalization v0.1.25
+2026-09-25T02:08:47.019951Z 01E    Compiling nom v8.0.0
+2026-09-25T02:08:47.043760Z 01E    Compiling time-core v0.1.8
+2026-09-25T02:08:47.044052Z 01E    Compiling num-conv v0.2.0
+2026-09-25T02:08:47.056636Z 01E    Compiling unicode-properties v0.1.4
+2026-09-25T02:08:47.056658Z 01E    Compiling difflib v0.4.0
+2026-09-25T02:08:47.065168Z 01E    Compiling normalize-line-endings v0.3.0
+2026-09-25T02:08:47.087278Z 01E    Compiling crossbeam-epoch v0.9.18
+2026-09-25T02:08:47.087366Z 01E    Compiling flate2 v1.1.5
+2026-09-25T02:08:47.138339Z 01E    Compiling wide v0.7.33
+2026-09-25T02:08:47.139966Z 01E    Compiling unicode-bidi v0.3.18
+2026-09-25T02:08:47.147113Z 01E    Compiling bytecount v0.6.9
+2026-09-25T02:08:47.150448Z 01E    Compiling rangemap v1.6.0
+2026-09-25T02:08:47.151574Z 01E    Compiling jiff v0.2.15
+2026-09-25T02:08:47.186795Z 01E    Compiling ttf-parser v0.25.1
+2026-09-25T02:08:47.203048Z 01E    Compiling serde_json v1.0.145
+2026-09-25T02:08:47.203082Z 01E    Compiling ryu v1.0.20
+2026-09-25T02:08:47.203135Z 01E    Compiling ciborium-io v0.2.2
+2026-09-25T02:08:47.203248Z 01E    Compiling plotters-backend v0.3.7
+2026-09-25T02:08:47.234373Z 01E    Compiling phf_codegen v0.11.3
+2026-09-25T02:08:47.251782Z 01E    Compiling clap_builder v4.5.51
+2026-09-25T02:08:47.263728Z 01E    Compiling deranged v0.5.5
+2026-09-25T02:08:47.269992Z 01E    Compiling itertools v0.13.0
+2026-09-25T02:08:47.297472Z 01E    Compiling same-file v1.0.6
+2026-09-25T02:08:47.303996Z 01E    Compiling bit-vec v0.8.0
+2026-09-25T02:08:47.312231Z 01E    Compiling fnv v1.0.7
+2026-09-25T02:08:47.317227Z 01E    Compiling cfg-expr v0.20.4
+2026-09-25T02:08:47.319106Z 01E    Compiling quick-error v1.2.3
+2026-09-25T02:08:47.335742Z 01E    Compiling unarray v0.1.4
+2026-09-25T02:08:47.376847Z 01E    Compiling crossbeam-deque v0.8.6
+2026-09-25T02:08:47.388415Z 01E    Compiling selectors v0.31.0
+2026-09-25T02:08:47.395613Z 01E    Compiling oorandom v11.1.5
+2026-09-25T02:08:47.397468Z 01E    Compiling anes v0.1.6
+2026-09-25T02:08:47.412053Z 01E    Compiling matches v0.1.10
+2026-09-25T02:08:47.432512Z 01E    Compiling assert_cmd v2.1.1
+2026-09-25T02:08:47.447239Z 01E    Compiling walkdir v2.5.0
+2026-09-25T02:08:47.469640Z 01E    Compiling termtree v0.5.1
+2026-09-25T02:08:47.539117Z 01E    Compiling syn v2.0.108
+2026-09-25T02:08:47.551023Z 01E    Compiling string_cache_codegen v0.5.4
+2026-09-25T02:08:47.567622Z 01E    Compiling png v0.18.0
+2026-09-25T02:08:47.594328Z 01E    Compiling plotters-svg v0.3.7
+2026-09-25T02:08:47.606154Z 01E    Compiling bit-set v0.8.0
+2026-09-25T02:08:47.632564Z 01E    Compiling predicates-tree v1.0.12
+2026-09-25T02:08:47.843172Z 01E    Compiling web_atoms v0.1.3
+2026-09-25T02:08:47.886425Z 01E    Compiling stringprep v0.1.5
+2026-09-25T02:08:47.958162Z 01E    Compiling approx v0.5.1
+2026-09-25T02:08:47.958181Z 01E    Compiling num-integer v0.1.46
+2026-09-25T02:08:47.958185Z 01E    Compiling float-cmp v0.10.0
+2026-09-25T02:08:47.958194Z 01E    Compiling num-complex v0.4.6
+2026-09-25T02:08:47.958198Z 01E    Compiling pxfm v0.1.25
+2026-09-25T02:08:47.958470Z 01E    Compiling chrono v0.4.42
+2026-09-25T02:08:47.958471Z 01E    Compiling plotters v0.3.7
+2026-09-25T02:08:47.984045Z 01E    Compiling rayon v1.11.0
+2026-09-25T02:08:47.996038Z 01E    Compiling wait-timeout v0.2.1
+2026-09-25T02:08:48.049093Z 01E    Compiling toml_parser v1.0.4
+2026-09-25T02:08:48.116749Z 01E    Compiling rand_core v0.9.3
+2026-09-25T02:08:48.140723Z 01E    Compiling crypto-common v0.1.6
+2026-09-25T02:08:48.140746Z 01E    Compiling block-padding v0.3.3
+2026-09-25T02:08:48.140750Z 01E    Compiling block-buffer v0.10.4
+2026-09-25T02:08:48.232324Z 01E    Compiling inout v0.1.4
+2026-09-25T02:08:48.275900Z 01E    Compiling digest v0.10.7
+2026-09-25T02:08:48.296647Z 01E    Compiling parking_lot v0.12.5
+2026-09-25T02:08:48.301390Z 01E    Compiling regex-automata v0.4.13
+2026-09-25T02:08:48.314761Z 01E    Compiling cipher v0.4.4
+2026-09-25T02:08:48.321424Z 01E    Compiling rand_xorshift v0.4.0
+2026-09-25T02:08:48.331605Z 01E    Compiling num-rational v0.4.2
+2026-09-25T02:08:48.431387Z 01E    Compiling sha2 v0.10.9
+2026-09-25T02:08:48.431408Z 01E    Compiling md-5 v0.10.6
+2026-09-25T02:08:48.467274Z 01E    Compiling toml v0.9.8
+2026-09-25T02:08:48.467293Z 01E    Compiling toml_edit v0.23.7
+2026-09-25T02:08:48.491592Z 01E    Compiling cbc v0.1.2
+2026-09-25T02:08:48.491611Z 01E    Compiling ecb v0.1.2
+2026-09-25T02:08:48.491614Z 01E    Compiling aes v0.8.4
+2026-09-25T02:08:48.535862Z 01E    Compiling simba v0.9.1
+2026-09-25T02:08:48.716234Z 01E    Compiling time v0.3.47
+2026-09-25T02:08:48.768241Z 01E    Compiling system-deps v7.0.7
+2026-09-25T02:08:48.858189Z 01E    Compiling criterion-plot v0.6.0
+2026-09-25T02:08:49.045701Z 01E    Compiling proc-macro-crate v3.4.0
+2026-09-25T02:08:49.063196Z 01E    Compiling tempfile v3.23.0
+2026-09-25T02:08:49.253180Z 01E    Compiling rusty-fork v0.3.1
+2026-09-25T02:08:49.276242Z 01E    Compiling glib-sys v0.21.2
+2026-09-25T02:08:49.277021Z 01E    Compiling gobject-sys v0.21.2
+2026-09-25T02:08:49.277024Z 01E    Compiling gio-sys v0.21.2
+2026-09-25T02:08:49.277025Z 01E    Compiling pango-sys v0.21.2
+2026-09-25T02:08:49.277025Z 01E    Compiling cairo-sys-rs v0.21.2
+2026-09-25T02:08:49.280141Z 01E    Compiling pangocairo-sys v0.21.2
+2026-09-25T02:08:49.280153Z 01E    Compiling librsvg v2.61.4 (/builds/GNOME/librsvg/rsvg)
+2026-09-25T02:08:49.283526Z 01E    Compiling rsvg_convert v2.61.4 (/builds/GNOME/librsvg/rsvg_convert)
+2026-09-25T02:08:49.924322Z 01E    Compiling moxcms v0.7.9
+2026-09-25T02:08:49.934653Z 01E    Compiling nom_locate v5.0.0
+2026-09-25T02:08:50.699364Z 01E    Compiling regex v1.12.2
+2026-09-25T02:08:50.699408Z 01E    Compiling bstr v1.12.1
+2026-09-25T02:08:50.957023Z 01E    Compiling synstructure v0.13.2
+2026-09-25T02:08:50.964275Z 01E    Compiling locale_config v0.3.0
+2026-09-25T02:08:50.964280Z 01E    Compiling predicates v3.1.3
+2026-09-25T02:08:51.104956Z 01E    Compiling librsvg-c v2.61.4 (/builds/GNOME/librsvg/librsvg-c)
+2026-09-25T02:08:51.338400Z 01E    Compiling zerofrom-derive v0.1.6
+2026-09-25T02:08:51.338492Z 01E    Compiling yoke-derive v0.8.1
+2026-09-25T02:08:51.338538Z 01E    Compiling zerovec-derive v0.11.2
+2026-09-25T02:08:51.338561Z 01E    Compiling displaydoc v0.2.5
+2026-09-25T02:08:51.338614Z 01E    Compiling serde_derive v1.0.228
+2026-09-25T02:08:51.338637Z 01E    Compiling phf_macros v0.11.3
+2026-09-25T02:08:51.338687Z 01E    Compiling futures-macro v0.3.31
+2026-09-25T02:08:51.338727Z 01E    Compiling glib-macros v0.21.4
+2026-09-25T02:08:51.341740Z 01E    Compiling cssparser-macros v0.6.1
+2026-09-25T02:08:51.345099Z 01E    Compiling derive_more-impl v2.0.1
+2026-09-25T02:08:51.350595Z 01E    Compiling nalgebra-macros v0.2.2
+2026-09-25T02:08:51.353629Z 01E    Compiling zerocopy-derive v0.8.27
+2026-09-25T02:08:51.355712Z 01E    Compiling clap_derive v4.5.49
+2026-09-25T02:08:51.358069Z 01E    Compiling thiserror-impl v2.0.17
+2026-09-25T02:08:51.882490Z 01E    Compiling phf v0.11.3
+2026-09-25T02:08:51.975027Z 01E    Compiling cssparser v0.35.0
+2026-09-25T02:08:51.993951Z 01E    Compiling derive_more v2.0.1
+2026-09-25T02:08:52.011892Z 01E    Compiling futures-util v0.3.31
+2026-09-25T02:08:52.236418Z 01E    Compiling zerofrom v0.1.6
+2026-09-25T02:08:52.301400Z 01E    Compiling yoke v0.8.1
+2026-09-25T02:08:52.415506Z 01E    Compiling zerovec v0.11.5
+2026-09-25T02:08:52.415520Z 01E    Compiling zerotrie v0.2.3
+2026-09-25T02:08:52.519988Z 01E    Compiling nalgebra v0.33.2
+2026-09-25T02:08:52.523810Z 01E    Compiling cssparser-color v0.3.0
+2026-09-25T02:08:52.691093Z 01E    Compiling clap v4.5.51
+2026-09-25T02:08:52.717423Z 01E    Compiling clap_complete v4.5.60
+2026-09-25T02:08:52.855873Z 01E    Compiling tinystr v0.8.2
+2026-09-25T02:08:52.855891Z 01E    Compiling potential_utf v0.1.4
+2026-09-25T02:08:52.927455Z 01E    Compiling icu_collections v2.1.1
+2026-09-25T02:08:52.976586Z 01E    Compiling icu_locale_core v2.1.1
+2026-09-25T02:08:53.527497Z 01E    Compiling futures-executor v0.3.31
+2026-09-25T02:08:53.631881Z 01E    Compiling icu_provider v2.1.1
+2026-09-25T02:08:53.685771Z 01E    Compiling image v0.25.8
+2026-09-25T02:08:53.759683Z 01E    Compiling glib v0.21.4
+2026-09-25T02:08:53.816683Z 01E    Compiling icu_properties v2.1.1
+2026-09-25T02:08:53.816693Z 01E    Compiling icu_normalizer v2.1.1
+2026-09-25T02:08:53.822646Z 01E    Compiling ppv-lite86 v0.2.21
+2026-09-25T02:08:53.822930Z 01E    Compiling half v2.7.1
+2026-09-25T02:08:53.950074Z 01E    Compiling string_cache v0.8.9
+2026-09-25T02:08:53.950157Z 01E    Compiling string_cache v0.9.0
+2026-09-25T02:08:53.950231Z 01E    Compiling tinytemplate v1.2.1
+2026-09-25T02:08:54.013819Z 01E    Compiling ciborium-ll v0.2.2
+2026-09-25T02:08:54.083979Z 01E    Compiling rand_chacha v0.9.0
+2026-09-25T02:08:54.123897Z 01E    Compiling ciborium v0.2.2
+2026-09-25T02:08:54.237275Z 01E    Compiling rand v0.9.2
+2026-09-25T02:08:54.570276Z 01E    Compiling criterion v0.7.0
+2026-09-25T02:08:54.627939Z 01E    Compiling markup5ever v0.35.0
+2026-09-25T02:08:54.642811Z 01E    Compiling idna_adapter v1.2.1
+2026-09-25T02:08:54.695956Z 01E    Compiling idna v1.1.0
+2026-09-25T02:08:54.717167Z 01E    Compiling lopdf v0.38.0
+2026-09-25T02:08:54.717177Z 01E    Compiling proptest v1.9.0
+2026-09-25T02:08:54.746926Z 01E    Compiling xml5ever v0.35.0
+2026-09-25T02:08:54.953411Z 01E    Compiling url v2.5.7
+2026-09-25T02:08:59.647344Z 01E    Compiling cairo-rs v0.21.2
+2026-09-25T02:09:10.655477Z 01E    Compiling pango v0.21.3
+2026-09-25T02:09:12.219854Z 01E    Compiling pangocairo v0.21.2
+2026-09-25T02:09:19.173096Z 01E    Compiling rsvg-bench v2.61.4 (/builds/GNOME/librsvg/rsvg-bench)
+2026-09-25T02:09:19.189843Z 01E    Compiling ci v0.0.0 (/builds/GNOME/librsvg/ci)
+2026-09-25T02:09:23.732730Z 01E     Finished `test` profile [unoptimized + debuginfo] target(s) in 40.88s
+2026-09-25T02:09:23.797189Z 01E      Running unittests check_rsvg_convert_options.rs (target/debug/deps/check_rsvg_convert_options-e12c999deaaaf4e0)
+2026-09-25T02:09:23.800464Z 01O 
+2026-09-25T02:09:23.800467Z 01O running 0 tests
+2026-09-25T02:09:23.800472Z 01O 
+2026-09-25T02:09:23.800472Z 01O test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-09-25T02:09:23.800473Z 01O 
+2026-09-25T02:09:23.800706Z 01E      Running unittests src/lib.rs (target/debug/deps/rsvg-c32d64a4e9f70da1)
+2026-09-25T02:09:23.809814Z 01O 
+2026-09-25T02:09:23.809816Z 01O running 288 tests
+2026-09-25T02:09:23.813803Z 01O test accept_language::tests::ascii_only ... ok
+2026-09-25T02:09:23.813805Z 01O test accept_language::tests::empty_lists ... ok
+2026-09-25T02:09:23.813810Z 01O test accept_language::tests::invalid_tag ... ok
+2026-09-25T02:09:23.813814Z 01O test accept_language::tests::invalid_weight ... ok
+2026-09-25T02:09:23.813865Z 01O test accept_language::tests::iter ... ok
+2026-09-25T02:09:23.813870Z 01O test angle::tests::bisection_angle_is_correct_from_incoming_counterclockwise_to_outgoing ... ok
+2026-09-25T02:09:23.813916Z 01O test angle::tests::bisection_angle_is_correct_for_more_than_quarter_turn_angle ... ok
+2026-09-25T02:09:23.813967Z 01O test accept_language::tests::parses_accept_language ... ok
+2026-09-25T02:09:23.813983Z 01O test angle::tests::bisection_angle_is_correct_from_incoming_clockwise_to_outgoing ... ok
+2026-09-25T02:09:23.814063Z 01O test angle::tests::parses_angle ... ok
+2026-09-25T02:09:23.814082Z 01O test aspect_ratio::tests::aspect_ratio_none ... ok
+2026-09-25T02:09:23.814094Z 01O test aspect_ratio::tests::empty_viewbox ... ok
+2026-09-25T02:09:23.814167Z 01O test aspect_ratio::tests::parses_valid_strings ... ok
+2026-09-25T02:09:23.814174Z 01O test aspect_ratio::tests::invalid_viewbox ... ok
+2026-09-25T02:09:23.814197Z 01O test aspect_ratio::tests::empty_viewport ... ok
+2026-09-25T02:09:23.814211Z 01O test aspect_ratio::tests::aligns ... ok
+2026-09-25T02:09:23.814347Z 01O test aspect_ratio::tests::parsing_invalid_strings_yields_error ... ok
+2026-09-25T02:09:23.814467Z 01O test aspect_ratio::tests::valid_viewport_and_viewbox ... ok
+2026-09-25T02:09:23.814468Z 01O test bbox::tests::combine ... ok
+2026-09-25T02:09:23.814489Z 01O test cairo_path::tests::detects_suitable_coordinates ... ok
+2026-09-25T02:09:23.814493Z 01O test cairo_path::tests::detects_unsuitable_coordinates ... ok
+2026-09-25T02:09:23.814513Z 01O test color::tests::normalizes_hue ... ok
+2026-09-25T02:09:23.814526Z 01O test color::tests::large_hue_value ... ok
+2026-09-25T02:09:23.814577Z 01O test cairo_path::tests::rsvg_path_from_cairo_path ... ok
+2026-09-25T02:09:23.814681Z 01O test color::tests::parses_plain_color ... ok
+2026-09-25T02:09:23.814724Z 01O test color::tests::var_with_fallback_parses_as_color ... ok
+2026-09-25T02:09:23.814737Z 01O test cond::tests::required_extensions ... ok
+2026-09-25T02:09:23.814779Z 01O test color::tests::var_without_fallback_yields_error ... ok
+2026-09-25T02:09:23.814827Z 01O test cond::tests::required_features ... ok
+2026-09-25T02:09:23.814844Z 01O test coord_units::tests::converts_to_coord_units ... ok
+2026-09-25T02:09:23.814879Z 01O test coord_units::tests::has_correct_default ... ok
+2026-09-25T02:09:23.814927Z 01O test coord_units::tests::parses_paint_server_units ... ok
+2026-09-25T02:09:23.814967Z 01O test coord_units::tests::parsing_invalid_strings_yields_error ... ok
+2026-09-25T02:09:23.815043Z 01O test document::tests::parses_node_id ... ok
+2026-09-25T02:09:23.815064Z 01O test dasharray::tests::parses_dash_array ... ok
+2026-09-25T02:09:23.815082Z 01O test filter::tests::detects_invalid_filter_value_list ... ok
+2026-09-25T02:09:23.815094Z 01O test filter_func::tests::invalid_blur_yields_error ... ok
+2026-09-25T02:09:23.815157Z 01O test filter::tests::parses_filter_value_list ... ok
+2026-09-25T02:09:23.815160Z 01O test css::tests::xml_lang ... ok
+2026-09-25T02:09:23.815191Z 01O test css::tests::impl_element ... ok
+2026-09-25T02:09:23.815224Z 01O test filter_func::tests::invalid_brightness_yields_error ... ok
+2026-09-25T02:09:23.815251Z 01O test filter_func::tests::invalid_contrast_yields_error ... ok
+2026-09-25T02:09:23.815294Z 01O test filter_func::tests::invalid_grayscale_yields_error ... ok
+2026-09-25T02:09:23.815335Z 01O test filter_func::tests::invalid_dropshadow_yields_error ... ok
+2026-09-25T02:09:23.815382Z 01O test filter_func::tests::invalid_sepia_yields_error ... ok
+2026-09-25T02:09:23.815414Z 01O test filter_func::tests::parses_blur ... ok
+2026-09-25T02:09:23.815453Z 01O test filter_func::tests::parses_brightness ... ok
+2026-09-25T02:09:23.815495Z 01O test filter_func::tests::parses_huerotate ... ok
+2026-09-25T02:09:23.815529Z 01O test filter_func::tests::parses_invert ... ok
+2026-09-25T02:09:23.815566Z 01O test filter_func::tests::parses_opacity ... ok
+2026-09-25T02:09:23.815598Z 01O test filter_func::tests::parses_sepia ... ok
+2026-09-25T02:09:23.815642Z 01O test filter_func::tests::invalid_invert_yields_error ... ok
+2026-09-25T02:09:23.815686Z 01O test filter_func::tests::invalid_huerotate_yields_error ... ok
+2026-09-25T02:09:23.815719Z 01O test float_eq_cairo::tests::assert_approx_eq_cairo_should_not_panic ... ok
+2026-09-25T02:09:23.815764Z 01O test filter_func::tests::invalid_opacity_yields_error ... ok
+2026-09-25T02:09:23.815796Z 01O test float_eq_cairo::tests::numbers_approx_equal ... ok
+2026-09-25T02:09:23.815833Z 01O test font_props::tests::computes_letter_spacing ... ok
+2026-09-25T02:09:23.815881Z 01O test filter_func::tests::invalid_saturate_yields_error ... ok
+2026-09-25T02:09:23.815925Z 01O test font_props::tests::computes_line_height ... ok
+2026-09-25T02:09:23.815974Z 01O test filter_func::tests::parses_contrast ... ok
+2026-09-25T02:09:23.816015Z 01O test filters::turbulence::tests::turbulence_rng ... ok
+2026-09-25T02:09:23.816058Z 01O test font_props::tests::detects_invalid_font_weight ... ok
+2026-09-25T02:09:23.816086Z 01O test font_props::tests::computes_parent_relative_font_size ... ok
+2026-09-25T02:09:23.816129Z 01O test document::tests::ignores_stylesheet_with_invalid_utf8 ... ok
+2026-09-25T02:09:23.816178Z 01O test font_props::tests::detects_invalid_invalid_letter_spacing ... ok
+2026-09-25T02:09:23.816213Z 01O test font_props::tests::parses_font_weight ... ok
+2026-09-25T02:09:23.816241Z 01O test font_props::tests::parses_font_shorthand_with_normal_values ... ok
+2026-09-25T02:09:23.816279Z 01O test font_props::tests::parses_letter_spacing ... ok
+2026-09-25T02:09:23.816313Z 01O test font_props::tests::detects_invalid_font_family ... ok
+2026-09-25T02:09:23.816868Z 01O test font_props::tests::parses_multiple_font_family ... ok
+2026-09-25T02:09:23.816869Z 01O test float_eq_cairo::tests::assert_approx_eq_cairo_should_panic - should panic ... ok
+2026-09-25T02:09:23.816870Z 01O test gradient::tests::gradient_resolved_from_defaults_is_really_resolved ... ok
+2026-09-25T02:09:23.816871Z 01O test gradient::tests::parses_spread_method ... ok
+2026-09-25T02:09:23.816871Z 01O test iri::tests::parses_none ... ok
+2026-09-25T02:09:23.816872Z 01O test cond::tests::system_language ... ok
+2026-09-25T02:09:23.816873Z 01O test length::tests::empty_length_yields_error ... ok
+2026-09-25T02:09:23.816877Z 01O test length::tests::normalize_absolute_units_works ... ok
+2026-09-25T02:09:23.816935Z 01O test length::tests::normalize_font_em_ex_ch_works ... ok
+2026-09-25T02:09:23.816953Z 01O test length::tests::normalize_percent_works ... ok
+2026-09-25T02:09:23.816967Z 01O test length::tests::parses_font_ch ... ok
+2026-09-25T02:09:23.816998Z 01O test length::tests::parses_default ... ok
+2026-09-25T02:09:23.817056Z 01O test length::tests::parses_font_em ... ok
+2026-09-25T02:09:23.817086Z 01O test filter_func::tests::parses_dropshadow ... ok
+2026-09-25T02:09:23.817114Z 01O test length::tests::parses_percent ... ok
+2026-09-25T02:09:23.817145Z 01O test length::tests::parses_physical_units ... ok
+2026-09-25T02:09:23.817201Z 01O test font_props::tests::detects_invalid_invalid_font_size ... ok
+2026-09-25T02:09:23.817215Z 01O test length::tests::to_points_works ... ok
+2026-09-25T02:09:23.817253Z 01O test length::tests::parses_unsigned ... ok
+2026-09-25T02:09:23.817292Z 01O test log::tests::captures_cr_state ... ok
+2026-09-25T02:09:23.817321Z 01O test marker::directionality_tests::curve_with_123_coincident_has_directionality ... ok
+2026-09-25T02:09:23.817370Z 01O test marker::directionality_tests::curve_with_12_34_coincident_has_directionality ... ok
+2026-09-25T02:09:23.817405Z 01O test marker::directionality_tests::curve_with_234_coincident_has_directionality ... ok
+2026-09-25T02:09:23.817444Z 01O test marker::directionality_tests::curve_with_coincident_control_points_has_no_directionality ... ok
+2026-09-25T02:09:23.817511Z 01O test marker::directionality_tests::curves_with_loops_and_coincident_ends_have_directionality ... ok
+2026-09-25T02:09:23.817567Z 01O test marker::directionality_tests::degenerate_segment_has_no_directionality ... ok
+2026-09-25T02:09:23.817581Z 01O test marker::directionality_tests::path_to_segments_handles_multiple_open_subpaths ... ok
+2026-09-25T02:09:23.817612Z 01O test font_props::tests::detects_invalid_line_height ... ok
+2026-09-25T02:09:23.817651Z 01O test marker::directionality_tests::path_to_segments_handles_no_moveto_after_closepath ... ok
+2026-09-25T02:09:23.817694Z 01O test font_props::tests::parses_line_height ... ok
+2026-09-25T02:09:23.817725Z 01O test filter_func::tests::parses_saturate ... ok
+2026-09-25T02:09:23.817757Z 01O test font_props::tests::parses_font_family ... ok
+2026-09-25T02:09:23.817794Z 01O test font_props::tests::detects_invalid_glyph_orientation_vertical ... ok
+2026-09-25T02:09:23.817833Z 01O test iri::tests::parses_url ... ok
+2026-09-25T02:09:23.817868Z 01O test length::tests::invalid_unit_yields_error ... ok
+2026-09-25T02:09:23.817903Z 01O test marker::marker_tests::emits_for_open_subpath ... ok
+2026-09-25T02:09:23.817949Z 01O test length::tests::normalize_default_works ... ok
+2026-09-25T02:09:23.817987Z 01O test marker::parser_tests::parses_marker_orient ... ok
+2026-09-25T02:09:23.818315Z 01O test marker::parser_tests::parses_marker_units ... ok
+2026-09-25T02:09:23.819190Z 01O test filters::merge::tests::extracts_parameters ... ok
+2026-09-25T02:09:23.819207Z 01O test filters::tests::detects_source_alpha ... ok
+2026-09-25T02:09:23.819209Z 01O test length::tests::parses_font_ex ... ok
+2026-09-25T02:09:23.819213Z 01O test marker::parser_tests::parsing_invalid_marker_units_yields_error ... ok
+2026-09-25T02:09:23.819217Z 01O test filters::component_transfer::tests::extracts_functions ... ok
+2026-09-25T02:09:23.819230Z 01O test marker::directionality_tests::curve_has_directionality ... ok
+2026-09-25T02:09:23.819286Z 01O test paint_server::tests::catches_invalid_syntax ... ok
+2026-09-25T02:09:23.819291Z 01O test paint_server::tests::resolves_current_color ... ok
+2026-09-25T02:09:23.819394Z 01O test paint_server::tests::parses_solid_color ... ok
+2026-09-25T02:09:23.819398Z 01O test filter_func::tests::parses_grayscale ... ok
+2026-09-25T02:09:23.819401Z 01O test parsers::tests::errors_on_invalid_comma_separated_list ... ok
+2026-09-25T02:09:23.819456Z 01O test parsers::tests::invalid_custom_ident_yields_error ... ok
+2026-09-25T02:09:23.819489Z 01O test parsers::tests::invalid_integer ... ok
+2026-09-25T02:09:23.819518Z 01O test parsers::tests::invalid_integer_optional_integer ... ok
+2026-09-25T02:09:23.819552Z 01O test parsers::tests::invalid_number_optional_number ... ok
+2026-09-25T02:09:23.819556Z 01O test parsers::tests::parses_comma_separated_list ... ok
+2026-09-25T02:09:23.819589Z 01O test parsers::tests::parses_custom_ident ... ok
+2026-09-25T02:09:23.819625Z 01O test parsers::tests::parses_integer ... ok
+2026-09-25T02:09:23.819668Z 01O test parsers::tests::parses_integer_optional_integer ... ok
+2026-09-25T02:09:23.819713Z 01O test parsers::tests::parses_number_optional_number ... ok
+2026-09-25T02:09:23.819751Z 01O test path_builder::tests::all_commands ... ok
+2026-09-25T02:09:23.819900Z 01O test marker::directionality_tests::line_segment_has_directionality ... ok
+2026-09-25T02:09:23.819901Z 01O test path_builder::tests::empty_path ... ok
+2026-09-25T02:09:23.819902Z 01O test marker::directionality_tests::line_segment_with_coincident_ends_has_no_directionality ... ok
+2026-09-25T02:09:23.819964Z 01O test path_builder::tests::zero_length_subpaths ... ok
+2026-09-25T02:09:23.819965Z 01O test path_parser::tests::bugs ... ok
+2026-09-25T02:09:23.819970Z 01O test font_props::tests::parses_glyph_orientation_vertical ... ok
+2026-09-25T02:09:23.819999Z 01O test path_parser::tests::detects_bogus_numbers ... ok
+2026-09-25T02:09:23.820045Z 01O test path_parser::tests::first_command_must_be_moveto ... ok
+2026-09-25T02:09:23.820088Z 01O test path_parser::tests::elliptical_arc_args ... ok
+2026-09-25T02:09:23.820130Z 01O test marker::directionality_tests::path_to_segments_handles_multiple_closed_subpaths ... ok
+2026-09-25T02:09:23.820131Z 01O test font_props::tests::parses_font_shorthand ... ok
+2026-09-25T02:09:23.820173Z 01O test marker::parser_tests::parsing_invalid_marker_orient_yields_error ... ok
+2026-09-25T02:09:23.820224Z 01O test path_parser::tests::handles_absolute_moveto_with_implicit_lineto ... ok
+2026-09-25T02:09:23.820262Z 01O test paint_server::tests::parses_iri ... ok
+2026-09-25T02:09:23.820311Z 01O test paint_server::tests::parses_none ... ok
+2026-09-25T02:09:23.820312Z 01O test filters::lighting::tests::extracts_light_source ... ok
+2026-09-25T02:09:23.820347Z 01O test paint_server::tests::resolves_explicit_color ... ok
+2026-09-25T02:09:23.820384Z 01O test parsers::tests::detects_too_many_numbers_bug_1138 ... ok
+2026-09-25T02:09:23.820426Z 01O test path_builder::tests::empty_builder ... ok
+2026-09-25T02:09:23.820471Z 01O test path_builder::tests::subpath_iter ... ok
+2026-09-25T02:09:23.820508Z 01O test path_parser::tests::closepath_no_args ... ok
+2026-09-25T02:09:23.820550Z 01O test path_parser::tests::handles_absolute_moveto_lineto ... ok
+2026-09-25T02:09:23.820551Z 01O test path_parser::tests::curveto_args ... ok
+2026-09-25T02:09:23.820585Z 01O test marker::directionality_tests::path_to_segments_handles_closed_subpath ... ok
+2026-09-25T02:09:23.820624Z 01O test marker::directionality_tests::path_to_segments_handles_open_path ... ok
+2026-09-25T02:09:23.820743Z 01O test path_parser::tests::handles_absolute_moveto_with_implicit_linetos ... ok
+2026-09-25T02:09:23.820746Z 01O test path_parser::tests::handles_empty_data ... ok
+2026-09-25T02:09:23.820749Z 01O test path_parser::tests::handles_elliptical_arc ... ok
+2026-09-25T02:09:23.820758Z 01O test path_parser::tests::handles_absolute_moveto_moveto ... ok
+2026-09-25T02:09:23.820807Z 01O test path_parser::tests::handles_numbers ... ok
+2026-09-25T02:09:23.820839Z 01O test path_parser::tests::handles_numbers_with_comma ... ok
+2026-09-25T02:09:23.820878Z 01O test path_parser::tests::handles_relative_moveto_lineto_lineto_abs_lineto ... ok
+2026-09-25T02:09:23.820926Z 01O test path_parser::tests::handles_relative_moveto_lineto_moveto ... ok
+2026-09-25T02:09:23.820955Z 01O test path_parser::tests::handles_relative_moveto_moveto ... ok
+2026-09-25T02:09:23.821004Z 01O test path_parser::tests::handles_relative_moveto_with_implicit_lineto ... ok
+2026-09-25T02:09:23.821041Z 01O test path_parser::tests::handles_relative_moveto_with_implicit_linetos ... ok
+2026-09-25T02:09:23.821065Z 01O test path_parser::tests::handles_relative_moveto_with_relative_lineto_sequence ... ok
+2026-09-25T02:09:23.821107Z 01O test path_parser::tests::handles_smooth_curveto ... ok
+2026-09-25T02:09:23.821139Z 01O test path_parser::tests::handles_smooth_quadratic_curveto ... ok
+2026-09-25T02:09:23.821142Z 01O test path_parser::tests::handles_quadratic_curveto ... ok
+2026-09-25T02:09:23.821173Z 01O test path_parser::tests::handles_close_path ... ok
+2026-09-25T02:09:23.821209Z 01O test path_parser::tests::moveto_implicit_lineto_args ... ok
+2026-09-25T02:09:23.821264Z 01O test path_parser::tests::moveto_args ... ok
+2026-09-25T02:09:23.821426Z 01O test path_parser::tests::handles_curveto ... ok
+2026-09-25T02:09:23.821452Z 01O test path_parser::tests::handles_relative_moveto ... ok
+2026-09-25T02:09:23.821491Z 01O test path_parser::tests::handles_horizontal_lineto ... ok
+2026-09-25T02:09:23.821536Z 01O test path_parser::tests::smooth_quadratic_bezier_curveto_args ... ok
+2026-09-25T02:09:23.821566Z 01O test path_parser::tests::vertical_lineto_args ... ok
+2026-09-25T02:09:23.821606Z 01O test pattern::tests::pattern_resolved_from_defaults_is_really_resolved ... ok
+2026-09-25T02:09:23.821640Z 01O test path_parser::tests::handles_single_moveto ... ok
+2026-09-25T02:09:23.821687Z 01O test properties::tests::empty_values_computes_to_defaults ... ok
+2026-09-25T02:09:23.821740Z 01O test properties::tests::replace_existing_property ... ok
+2026-09-25T02:09:23.821782Z 01O test properties::tests::replaces_marker_shorthand ... ok
+2026-09-25T02:09:23.821812Z 01O test property_defs::parses_xml_lang ... ok
+2026-09-25T02:09:23.821858Z 01O test path_parser::tests::handles_vertical_lineto ... ok
+2026-09-25T02:09:23.821893Z 01O test shapes::tests::errors_on_invalid_points ... ok
+2026-09-25T02:09:23.821949Z 01O test shapes::tests::parses_points ... ok
+2026-09-25T02:09:23.821991Z 01O test space::tests::xml_space_default_with_elements ... ok
+2026-09-25T02:09:23.822081Z 01O test space::tests::xml_space_preserve ... ok
+2026-09-25T02:09:23.822141Z 01O test style::tests::invalid_style_type_yields_error ... ok
+2026-09-25T02:09:23.822145Z 01O test surface_utils::iterators::tests::pixel_rectangle ... ok
+2026-09-25T02:09:23.822188Z 01O test marker::marker_tests::emits_for_closed_subpath ... ok
+2026-09-25T02:09:23.822290Z 01O test path_parser::tests::horizontal_lineto_args ... ok
+2026-09-25T02:09:23.822432Z 01O test surface_utils::iterators::tests::pixels_count ... ok
+2026-09-25T02:09:23.822473Z 01O test properties::tests::set_one_property ... ok
+2026-09-25T02:09:23.822501Z 01O test path_parser::tests::lineto_args ... ok
+2026-09-25T02:09:23.822541Z 01O test text2::tests::handles_white_space_normal_ignores_bidi_control ... ok
+2026-09-25T02:09:23.822597Z 01O test path_parser::tests::smooth_curveto_args ... ok
+2026-09-25T02:09:23.822600Z 01O test path_parser::tests::quadratic_bezier_curveto_args ... ok
+2026-09-25T02:09:23.822680Z 01O test text2::tests::handles_white_space_normal_trivial_case ... ok
+2026-09-25T02:09:23.822683Z 01O test text2::tests::handles_white_space_normal_start_of_the_line ... ok
+2026-09-25T02:09:23.822709Z 01O test text2::tests::handles_white_space_pre_trivial_case ... ok
+2026-09-25T02:09:23.822752Z 01O test text2::tests::handles_white_space_pre_ignores_bidi_control ... ok
+2026-09-25T02:09:23.822755Z 01O test text::tests::adjusted_advance_horizontal_ltr ... ok
+2026-09-25T02:09:23.822797Z 01O test surface_utils::shared_surface::tests::test_extract_alpha ... ok
+2026-09-25T02:09:23.822838Z 01O test path_parser::tests::handles_relative_moveto_lineto ... ok
+2026-09-25T02:09:23.822868Z 01O test text::tests::adjusted_advance_horizontal_rtl ... ok
+2026-09-25T02:09:23.822927Z 01O test text2::tests::builds_bidi_formatted_text ... ok
+2026-09-25T02:09:23.822962Z 01O test properties::tests::computes_property_that_does_not_inherit_automatically ... ok
+2026-09-25T02:09:23.823007Z 01O test text2::tests::collects_text_in_a_single_string ... ok
+2026-09-25T02:09:23.823067Z 01O test text::tests::adjusted_advance_vertical ... ok
+2026-09-25T02:09:23.823119Z 01O test text2::tests::builds_non_bidi_formatted_text ... ok
+2026-09-25T02:09:23.823155Z 01O test properties::tests::expands_marker_shorthand ... ok
+2026-09-25T02:09:23.823188Z 01O test text::tests::pango_units_detects_overflow ... ok
+2026-09-25T02:09:23.823231Z 01O test text::tests::pango_units_works ... ok
+2026-09-25T02:09:23.823263Z 01O test property_defs::parses_paint_order ... ok
+2026-09-25T02:09:23.823306Z 01O test property_defs::parses_enable_background ... ok
+2026-09-25T02:09:23.823336Z 01O test space::tests::xml_space_default ... ok
+2026-09-25T02:09:23.823381Z 01O test transform::tests::parses_skew_x ... ok
+2026-09-25T02:09:23.823626Z 01O test style::tests::parses_style_type ... ok
+2026-09-25T02:09:23.823657Z 01O test transform::tests::parses_skew_y ... ok
+2026-09-25T02:09:23.823711Z 01O test surface_utils::tests::pixel_diff ... ok
+2026-09-25T02:09:23.823740Z 01O test transform::tests::parses_valid_transform ... ok
+2026-09-25T02:09:23.823772Z 01O test transform::tests::test_invert ... ok
+2026-09-25T02:09:23.823809Z 01O test transform::tests::syntax_error_yields_parse_error ... ok
+2026-09-25T02:09:23.823812Z 01O test transform::tests::test_multiply ... ok
+2026-09-25T02:09:23.823847Z 01O test structure::tests::computes_group_extents ... ok
+2026-09-25T02:09:23.823880Z 01O test transform::tests::test_parse_transform_property_scale ... ok
+2026-09-25T02:09:23.823987Z 01O test transform::tests::test_parse_transform_property_scale_x ... ok
+2026-09-25T02:09:23.824122Z 01O test text::tests::chars_default ... ok
+2026-09-25T02:09:23.824164Z 01O test text::tests::chars_new ... ok
+2026-09-25T02:09:23.824189Z 01O test transform::tests::test_parse_transform_property_skew_x ... ok
+2026-09-25T02:09:23.824232Z 01O test transform::tests::none_transform_is_identity ... ok
+2026-09-25T02:09:23.824269Z 01O test transform::tests::test_parse_transform_property_skew_y ... ok
+2026-09-25T02:09:23.824299Z 01O test transform::tests::test_parse_transform_property_translate ... ok
+2026-09-25T02:09:23.824343Z 01O test transform::tests::test_parse_transform_property_translate_x ... ok
+2026-09-25T02:09:23.824394Z 01O test transform::tests::test_parse_transform_property_translate_y ... ok
+2026-09-25T02:09:23.824426Z 01O test transform::tests::empty_transform_property_is_error ... ok
+2026-09-25T02:09:23.824472Z 01O test transform::tests::test_translate_only_supports_pixel_units ... ok
+2026-09-25T02:09:23.824475Z 01O test unit_interval::tests::clamps ... ok
+2026-09-25T02:09:23.824517Z 01O test unit_interval::tests::convert ... ok
+2026-09-25T02:09:23.824595Z 01O test property_defs::parses_text_decoration ... ok
+2026-09-25T02:09:23.824596Z 01O test unit_interval::tests::errors_on_invalid_input ... ok
+2026-09-25T02:09:23.824596Z 01O test transform::tests::parses_empty ... ok
+2026-09-25T02:09:23.824597Z 01O test unit_interval::tests::parses_number ... ok
+2026-09-25T02:09:23.824598Z 01O test unit_interval::tests::parses_percentages ... ok
+2026-09-25T02:09:23.824598Z 01O test transform::tests::parses_matrix ... ok
+2026-09-25T02:09:23.824599Z 01O test transform::tests::parses_rotate ... ok
+2026-09-25T02:09:23.824603Z 01O test url_resolver::tests::allows_relative ... ok
+2026-09-25T02:09:23.824603Z 01O test url_resolver::tests::allows_child_of_sibling ... ok
+2026-09-25T02:09:23.824604Z 01O test url_resolver::tests::allows_sibling ... ok
+2026-09-25T02:09:23.824604Z 01O test transform::tests::parses_scale ... ok
+2026-09-25T02:09:23.824608Z 01O test url_resolver::tests::disallows_base_is_root ... ok
+2026-09-25T02:09:23.824608Z 01O test transform::tests::parses_transform_list ... ok
+2026-09-25T02:09:23.824609Z 01O test transform::tests::parses_translate ... ok
+2026-09-25T02:09:23.824612Z 01O test url_resolver::tests::disallows_fragment ... ok
+2026-09-25T02:09:23.824613Z 01O test transform::tests::test_parse_transform_property_none ... ok
+2026-09-25T02:09:23.824614Z 01O test transform::tests::test_parse_transform_property_matrix ... ok
+2026-09-25T02:09:23.824637Z 01O test url_resolver::tests::disallows_hostname_in_base_url ... ok
+2026-09-25T02:09:23.824638Z 01O test url_resolver::tests::disallows_hostname_in_href_no_base_url ... ok
+2026-09-25T02:09:23.824694Z 01O test url_resolver::tests::disallows_hostname_in_href_with_base_url ... ok
+2026-09-25T02:09:23.824738Z 01O test transform::tests::test_parse_transform_property_rotate ... ok
+2026-09-25T02:09:23.824781Z 01O test transform::tests::test_parse_transform_property_skew ... ok
+2026-09-25T02:09:23.824809Z 01O test url_resolver::tests::disallows_relative_file_with_no_base_file ... ok
+2026-09-25T02:09:23.824810Z 01O test transform::tests::test_parse_transform_property_scale_y ... ok
+2026-09-25T02:09:23.824851Z 01O test transform::tests::test_transform_distance ... ok
+2026-09-25T02:09:23.824877Z 01O test transform::tests::test_transform_point ... ok
+2026-09-25T02:09:23.824937Z 01O test unit_interval::tests::parses_out_of_range_number ... ok
+2026-09-25T02:09:23.824973Z 01O test text2::tests::adds_bidi_control_characters ... ok
+2026-09-25T02:09:23.825031Z 01O test util::tests::cstr_works ... ok
+2026-09-25T02:09:23.825034Z 01O test url_resolver::tests::disallows_unc_path ... ok
+2026-09-25T02:09:23.825073Z 01O test url_resolver::tests::allows_data_url_with_no_base_file ... ok
+2026-09-25T02:09:23.825074Z 01O test util::tests::opt_utf8_cstr_works ... ok
+2026-09-25T02:09:23.825120Z 01O test util::tests::utf8_cstr_bounds_works ... ok
+2026-09-25T02:09:23.825123Z 01O test url_resolver::tests::disallows_weird_relative_uris ... ok
+2026-09-25T02:09:23.825167Z 01O test util::tests::utf8_cstr_len_works ... ok
+2026-09-25T02:09:23.825168Z 01O test util::tests::utf8_cstr_works ... ok
+2026-09-25T02:09:23.825171Z 01O test viewbox::tests::parses_valid_viewboxes ... ok
+2026-09-25T02:09:23.825210Z 01O test viewbox::tests::parsing_invalid_viewboxes_yields_error ... ok
+2026-09-25T02:09:23.825247Z 01O test url_resolver::tests::disallows_different_schemes ... ok
+2026-09-25T02:09:23.825248Z 01O test xml::attributes::tests::attributes_with_namespaces ... ok
+2026-09-25T02:09:23.825251Z 01O test url_resolver::tests::disallows_non_file_scheme ... ok
+2026-09-25T02:09:23.825307Z 01O test url_resolver::tests::disallows_queries ... ok
+2026-09-25T02:09:23.825307Z 01O test url_resolver::tests::disallows_non_sibling ... ok
+2026-09-25T02:09:23.825311Z 01O test xml::attributes::tests::empty_attributes ... ok
+2026-09-25T02:09:23.825344Z 01O test url_resolver::tests::disallows_dot_sibling ... ok
+2026-09-25T02:09:23.825345Z 01O test xml::tests::parses_processing_instruction_data ... ok
+2026-09-25T02:09:23.830507Z 01O test surface_utils::tests::pixel_unpremultiply ... ok
+2026-09-25T02:09:23.830732Z 01O test surface_utils::tests::pixel_premultiply ... ok
+2026-09-25T02:09:23.830733Z 01O 
+2026-09-25T02:09:23.830733Z 01O test result: ok. 288 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+2026-09-25T02:09:23.830740Z 01O 
+2026-09-25T02:09:23.831859Z 01E      Running tests/api.rs (target/debug/deps/api-7053ecd1f2dc868c)
+2026-09-25T02:09:23.840297Z 01O 
+2026-09-25T02:09:23.840298Z 01O running 6 tests
+2026-09-25T02:09:23.841887Z 01O test has_element_with_id_works ... ok
+2026-09-25T02:09:23.849208Z 01O test cancellation_works ... ok
+2026-09-25T02:09:23.849395Z 01O test set_stylesheet ... ok
+2026-09-25T02:09:23.861770Z 01O test render_layer ... ok
+2026-09-25T02:09:23.862385Z 01O test untransformed_element ... ok
+2026-09-25T02:09:23.979583Z 01O test text_doesnt_leave_points_in_current_path ... ok
+2026-09-25T02:09:23.979584Z 01O 
+2026-09-25T02:09:23.979584Z 01O test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+2026-09-25T02:09:23.979585Z 01O 
+2026-09-25T02:09:23.981629Z 01E      Running tests/bugs.rs (target/debug/deps/bugs-a4a1bae8866ca308)
+2026-09-25T02:09:23.991875Z 01O 
+2026-09-25T02:09:23.991876Z 01O running 13 tests
+2026-09-25T02:09:23.993211Z 01O test non_svg_root ... ok
+2026-09-25T02:09:23.999276Z 01O test inf_width ... ok
+2026-09-25T02:09:23.999916Z 01O test nonexistent_image_shouldnt_cancel_rendering ... ok
+2026-09-25T02:09:24.000975Z 01O test switch_element_should_ignore_elements_in_error ... ok
+2026-09-25T02:09:24.000976Z 01O test use_self_ref ... ok
+2026-09-25T02:09:24.001230Z 01O test recursive_use ... ok
+2026-09-25T02:09:24.002001Z 01O test test_text_bounds ... ok
+2026-09-25T02:09:24.002132Z 01O test doubly_recursive_use ... ok
+2026-09-25T02:09:24.006032Z 01O test recursive_paint_servers_fallback_to_color ... ok
+2026-09-25T02:09:24.009125Z 01O test accepted_children_inside_clip_path ... ok
+2026-09-25T02:09:24.025057Z 01O test can_draw_to_non_image_surface ... ok
+2026-09-25T02:09:24.039555Z 01O test nonexistent_filter_leaves_object_unfiltered ... ok
+2026-09-25T02:09:24.042768Z 01O test href_attribute_overrides_xlink_href ... ok
+2026-09-25T02:09:24.042794Z 01O 
+2026-09-25T02:09:24.042794Z 01O test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+2026-09-25T02:09:24.042798Z 01O 
+2026-09-25T02:09:24.045259Z 01E      Running tests/errors.rs (target/debug/deps/errors-571776b8ac17de1f)
+2026-09-25T02:09:24.053476Z 01O 
+2026-09-25T02:09:24.053478Z 01O running 3 tests
+2026-09-25T02:09:24.053508Z 01O test instancing_limit1 ... ignored
+2026-09-25T02:09:24.053509Z 01O test instancing_limit2 ... ignored
+2026-09-25T02:09:24.053509Z 01O test too_many_elements ... ignored
+2026-09-25T02:09:24.053510Z 01O 
+2026-09-25T02:09:24.053510Z 01O test result: ok. 0 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-09-25T02:09:24.053511Z 01O 
+2026-09-25T02:09:24.054163Z 01E      Running tests/filters.rs (target/debug/deps/filters-817427fe52ad8d33)
+2026-09-25T02:09:24.064779Z 01O 
+2026-09-25T02:09:24.064780Z 01O running 14 tests
+2026-09-25T02:09:24.081124Z 01O test mask_type ... ok
+2026-09-25T02:09:24.101409Z 01O test invalid_filter_reference_cancels_filter_chain ... ok
+2026-09-25T02:09:24.102289Z 01O test non_filter_reference_cancels_filter_chain ... ok
+2026-09-25T02:09:24.130607Z 01O test bug_743_fe_drop_shadow ... ok
+2026-09-25T02:09:24.175343Z 01O test contrast_filter_func ... ok
+2026-09-25T02:09:24.175595Z 01O test brightness_filter_func ... ok
+2026-09-25T02:09:24.177522Z 01O test blur_filter_func ... ok
+2026-09-25T02:09:24.188460Z 01O test opacity_filter_func ... ok
+2026-09-25T02:09:24.207454Z 01O test invert_filter_func ... ok
+2026-09-25T02:09:24.254552Z 01O test dropshadow_filter_func ... ok
+2026-09-25T02:09:24.751017Z 01O test grayscale_filter_func ... ok
+2026-09-25T02:09:24.753507Z 01O test saturate_filter_func ... ok
+2026-09-25T02:09:24.762963Z 01O test sepia_filter_func ... ok
+2026-09-25T02:09:24.802724Z 01O test huerotate_filter_func ... ok
+2026-09-25T02:09:24.802726Z 01O 
+2026-09-25T02:09:24.802727Z 01O test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.74s
+2026-09-25T02:09:24.802728Z 01O 
+2026-09-25T02:09:24.807467Z 01E      Running tests/geometries.rs (target/debug/deps/geometries-2ef69abbcdf720bb)
+2026-09-25T02:09:24.816262Z 01O 
+2026-09-25T02:09:24.816263Z 01O running 4 tests
+2026-09-25T02:09:24.836591Z 01O test single ... ok
+2026-09-25T02:09:24.844902Z 01O test dual ... ok
+2026-09-25T02:09:24.845981Z 01O test quad ... ok
+2026-09-25T02:09:24.849208Z 01O test grid ... ok
+2026-09-25T02:09:24.849209Z 01O 
+2026-09-25T02:09:24.849210Z 01O test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+2026-09-25T02:09:24.849211Z 01O 
+2026-09-25T02:09:24.851230Z 01E      Running tests/intrinsic_dimensions.rs (target/debug/deps/intrinsic_dimensions-6c895fa3c15d9c70)
+2026-09-25T02:09:24.859482Z 01O 
+2026-09-25T02:09:24.859491Z 01O running 21 tests
+2026-09-25T02:09:24.866190Z 01O test layer_geometry_for_invalid_id ... ok
+2026-09-25T02:09:24.866195Z 01O test layer_geometry_for_nonexistent_element ... ok
+2026-09-25T02:09:24.866428Z 01O test intrinsic_size_in_pixels ... ok
+2026-09-25T02:09:24.866495Z 01O test has_intrinsic_dimensions ... ok
+2026-09-25T02:09:24.866499Z 01O test no_intrinsic_size_in_pixels_with_one_missing_dimension ... ok
+2026-09-25T02:09:24.866500Z 01O test no_intrinsic_dimensions ... ok
+2026-09-25T02:09:24.866550Z 01O test no_intrinsic_size_in_pixels_with_no_dimensions ... ok
+2026-09-25T02:09:24.866551Z 01O test no_intrinsic_size_in_pixels_with_percent_dimensions ... ok
+2026-09-25T02:09:24.866588Z 01O test root_geometry_with_percent_viewport ... ok
+2026-09-25T02:09:24.866589Z 01O test layer_geometry_with_viewbox_and_offset_viewport ... ok
+2026-09-25T02:09:24.866645Z 01O test layer_geometry_with_offset_viewport ... ok
+2026-09-25T02:09:24.866704Z 01O test layer_geometry_with_no_intrinsic_dimensions ... ok
+2026-09-25T02:09:24.866705Z 01O test layer_geometry_with_percent_viewport ... ok
+2026-09-25T02:09:24.866787Z 01O test layer_geometry_with_percentage_viewport ... ok
+2026-09-25T02:09:24.866791Z 01O test layer_geometry_with_no_width_height ... ok
+2026-09-25T02:09:24.866859Z 01O test layer_geometry_viewport_viewbox ... ok
+2026-09-25T02:09:24.868453Z 01O test render_to_viewport_with_transform ... ok
+2026-09-25T02:09:24.868719Z 01O test render_to_offsetted_viewport ... ok
+2026-09-25T02:09:24.869780Z 01O test render_to_viewport_with_different_size ... ok
+2026-09-25T02:09:24.873554Z 01O test clip_on_transformed_viewport ... ok
+2026-09-25T02:09:24.874619Z 01O test mask_on_transformed_viewport ... ok
+2026-09-25T02:09:24.874620Z 01O 
+2026-09-25T02:09:24.874620Z 01O test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+2026-09-25T02:09:24.874621Z 01O 
+2026-09-25T02:09:24.875746Z 01E      Running tests/loading_crash.rs (target/debug/deps/loading_crash-309279441fde1319)
+2026-09-25T02:09:24.883367Z 01O 
+2026-09-25T02:09:24.883368Z 01O running 24 tests
+2026-09-25T02:09:24.885974Z 01O test tests::bug785276_short_file_svg ... ok
+2026-09-25T02:09:24.885982Z 01O test tests::xml_pi_without_data_svg ... ok
+2026-09-25T02:09:24.885990Z 01O test tests::bug467_xinclude_without_parent_element_svg ... ok
+2026-09-25T02:09:24.885991Z 01O test tests::bug349_empty_data_uri_svg ... ok
+2026-09-25T02:09:24.886003Z 01O test tests::bug785276_empty_svg ... ok
+2026-09-25T02:09:24.886199Z 01O test tests::bug463_characters_outside_first_element_svg ... ok
+2026-09-25T02:09:24.886205Z 01O test tests::bug349_too_big_image_in_href_data_svg ... ok
+2026-09-25T02:09:24.886206Z 01O test tests::bug335_non_svg_toplevel_svg ... ok
+2026-09-25T02:09:24.886216Z 01O test tests::bug352_feconvolvematrix_large_allocation_svg ... ok
+2026-09-25T02:09:24.886266Z 01O test tests::bug620238_svg ... ok
+2026-09-25T02:09:24.886277Z 01O test tests::bug524_invalid_stylesheet_href_svg ... ok
+2026-09-25T02:09:24.886360Z 01O test tests::bug800_marker_svg ... ok
+2026-09-25T02:09:24.886392Z 01O test tests::bug800_font_inherit_svg ... ok
+2026-09-25T02:09:24.886393Z 01O test tests::bug1064_private_lang_tag_in_lang_selector ... ok
+2026-09-25T02:09:24.886408Z 01O test tests::mask_cycles_svg ... ok
+2026-09-25T02:09:24.886510Z 01O test tests::marker_cycles_svg ... ok
+2026-09-25T02:09:24.886521Z 01O test tests::bug336_invalid_css_svg ... ok
+2026-09-25T02:09:24.886522Z 01O test tests::feconvolvematrix_empty_kernel_svg ... ok
+2026-09-25T02:09:24.886529Z 01O test tests::bug759084_svg ... ok
+2026-09-25T02:09:24.886574Z 01O test tests::pattern_fallback_cycles_svg ... ok
+2026-09-25T02:09:24.886717Z 01O test tests::xinclude_text_xml_svg ... ok
+2026-09-25T02:09:24.887200Z 01O test tests::bug377_xinclude_invalid_xml_svg ... ok
+2026-09-25T02:09:24.888460Z 01O test tests::bug942_xinclude_recursion_svg ... ok
+2026-09-25T02:09:24.888737Z 01O test tests::bug942_xinclude_mutual_recursion_svg ... ok
+2026-09-25T02:09:24.888738Z 01O 
+2026-09-25T02:09:24.888738Z 01O test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+2026-09-25T02:09:24.888739Z 01O 
+2026-09-25T02:09:24.889890Z 01E      Running tests/loading_disallowed.rs (target/debug/deps/loading_disallowed-e8f8d33340869a3c)
+2026-09-25T02:09:24.899347Z 01O 
+2026-09-25T02:09:24.899348Z 01O running 1 test
+2026-09-25T02:09:24.950556Z 01O test bug_996_malicious_url ... ok
+2026-09-25T02:09:24.950557Z 01O 
+2026-09-25T02:09:24.950557Z 01O test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+2026-09-25T02:09:24.950558Z 01O 
+2026-09-25T02:09:24.952395Z 01E      Running tests/primitive_geometries.rs (target/debug/deps/primitive_geometries-97e6c76a022e24e3)
+2026-09-25T02:09:24.961115Z 01O 
+2026-09-25T02:09:24.961116Z 01O running 4 tests
+2026-09-25T02:09:24.970239Z 01O test rect ... ok
+2026-09-25T02:09:24.970240Z 01O test rect_stroke_unfilled ... ok
+2026-09-25T02:09:24.970241Z 01O test rect_stroke ... ok
+2026-09-25T02:09:24.970242Z 01O test rect_isolate ... ok
+2026-09-25T02:09:24.970243Z 01O 
+2026-09-25T02:09:24.970243Z 01O test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+2026-09-25T02:09:24.970244Z 01O 
+2026-09-25T02:09:24.971713Z 01E      Running tests/primitives.rs (target/debug/deps/primitives-5186af961624faf9)
+2026-09-25T02:09:24.980276Z 01O 
+2026-09-25T02:09:24.980277Z 01O running 11 tests
+2026-09-25T02:09:24.987860Z 01O test image_element_with_no_href ... ok
+2026-09-25T02:09:24.987861Z 01O test invalid_element_type_for_paint_server ... ok
+2026-09-25T02:09:24.989629Z 01O test transform_property ... ok
+2026-09-25T02:09:24.989895Z 01O test compound_transform_property ... ok
+2026-09-25T02:09:24.991117Z 01O test opacity_inside_transformed_group ... ok
+2026-09-25T02:09:24.991301Z 01O test simple_opacity_with_transform ... ok
+2026-09-25T02:09:24.991545Z 01O test simple_opacity_with_offset_viewport ... ok
+2026-09-25T02:09:24.993694Z 01O test nested_masks ... ok
+2026-09-25T02:09:25.021647Z 01O test compound_opacity ... ok
+2026-09-25T02:09:25.028960Z 01O test simple_opacity_with_scale ... ok
+2026-09-25T02:09:25.089274Z 01O test markers_with_scale ... ok
+2026-09-25T02:09:25.089276Z 01O 
+2026-09-25T02:09:25.089276Z 01O test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+2026-09-25T02:09:25.089277Z 01O 
+2026-09-25T02:09:25.092072Z 01E      Running tests/reference.rs (target/debug/deps/reference-27c3d8ee500094d9)
+2026-09-25T02:09:25.100769Z 01O 
+2026-09-25T02:09:25.100770Z 01O running 752 tests
+2026-09-25T02:09:25.110983Z 01O test rect_auto_width_height ... ok
+2026-09-25T02:09:25.111291Z 01O test svg_auto_width_height ... ok
+2026-09-25T02:09:25.111489Z 01O test image_auto_width_height ... ok
+2026-09-25T02:09:25.112470Z 01O test tests::adwaita_accessories_calculator_symbolic_svg ... ok
+2026-09-25T02:09:25.112478Z 01O test tests::adwaita_airplane_mode_symbolic_svg ... ok
+2026-09-25T02:09:25.112764Z 01O test tests::adwaita_action_unavailable_symbolic_svg ... ok
+2026-09-25T02:09:25.112916Z 01O test bug_875_svg_use_width_height ... ok
+2026-09-25T02:09:25.113881Z 01O test tests::adwaita_accessories_character_map_symbolic_svg ... ok
+2026-09-25T02:09:25.113887Z 01O test tests::adwaita_applications_games_symbolic_svg ... ok
+2026-09-25T02:09:25.114417Z 01O test invalid_gradient_transform ... ok
+2026-09-25T02:09:25.114420Z 01O test tests::adwaita_application_exit_symbolic_svg ... ok
+2026-09-25T02:09:25.114458Z 01O test bug_92_symbol_clip ... ok
+2026-09-25T02:09:25.114665Z 01O test bug_992_use_symbol_cascade ... ok
+2026-09-25T02:09:25.115607Z 01O test marker_orient_auto_start_reverse ... ok
+2026-09-25T02:09:25.115741Z 01O test bug_1121_feimage_embedded_svg ... ok
+2026-09-25T02:09:25.115793Z 01O test tests::adwaita_alarm_symbolic_svg ... ok
+2026-09-25T02:09:25.116072Z 01O test tests::adwaita_applications_graphics_symbolic_svg ... ok
+2026-09-25T02:09:25.117644Z 01O test bug_930_invalid_clip_path_transform ... ok
+2026-09-25T02:09:25.118158Z 01O test tests::adwaita_applications_system_symbolic_svg ... ok
+2026-09-25T02:09:25.118474Z 01O test tests::adwaita_application_certificate_symbolic_svg ... ok
+2026-09-25T02:09:25.118477Z 01O test tests::adwaita_appointment_missed_symbolic_svg ... ok
+2026-09-25T02:09:25.119181Z 01O test tests::adwaita_accessories_text_editor_symbolic_svg ... ok
+2026-09-25T02:09:25.119388Z 01O test isolation ... ok
+2026-09-25T02:09:25.119392Z 01O test tests::adwaita_application_rss_xml_symbolic_svg ... ok
+2026-09-25T02:09:25.120107Z 01O test tests::adwaita_ac_adapter_symbolic_svg ... ok
+2026-09-25T02:09:25.120218Z 01O test markers_arc_segments ... ok
+2026-09-25T02:09:25.120314Z 01O test tests::adwaita_applications_utilities_symbolic_svg ... ok
+2026-09-25T02:09:25.120318Z 01O test color_types_unsupported ... ok
+2026-09-25T02:09:25.120974Z 01O test tests::adwaita_applets_screenshooter_symbolic_svg ... ok
+2026-09-25T02:09:25.121477Z 01O test tests::adwaita_audio_headphones_symbolic_svg ... ok
+2026-09-25T02:09:25.122322Z 01O test tests::adwaita_applications_engineering_symbolic_svg ... ok
+2026-09-25T02:09:25.122377Z 01O test tests::adwaita_applications_multimedia_symbolic_svg ... ok
+2026-09-25T02:09:25.123153Z 01O test tests::adwaita_applications_science_symbolic_svg ... ok
+2026-09-25T02:09:25.125785Z 01O test tests::adwaita_accessories_dictionary_symbolic_svg ... ok
+2026-09-25T02:09:25.125808Z 01O test tests::adwaita_application_x_executable_symbolic_svg ... ok
+2026-09-25T02:09:25.125809Z 01O test tests::adwaita_appointment_new_symbolic_svg ... ok
+2026-09-25T02:09:25.128034Z 01O test tests::adwaita_audio_headset_symbolic_svg ... ok
+2026-09-25T02:09:25.128053Z 01O test tests::adwaita_battery_caution_symbolic_svg ... ok
+2026-09-25T02:09:25.129224Z 01O test tests::adwaita_application_x_addon_symbolic_svg ... ok
+2026-09-25T02:09:25.129230Z 01O test tests::adwaita_audio_x_generic_symbolic_svg ... ok
+2026-09-25T02:09:25.129585Z 01O test tests::adwaita_audio_card_symbolic_svg ... ok
+2026-09-25T02:09:25.129590Z 01O test tests::adwaita_battery_empty_symbolic_svg ... ok
+2026-09-25T02:09:25.129701Z 01O test tests::adwaita_auth_smartcard_symbolic_svg ... ok
+2026-09-25T02:09:25.130746Z 01O test tests::adwaita_camera_photo_symbolic_svg ... ok
+2026-09-25T02:09:25.131432Z 01O test tests::adwaita_audio_volume_low_symbolic_svg ... ok
+2026-09-25T02:09:25.132041Z 01O test tests::adwaita_avatar_default_symbolic_svg ... ok
+2026-09-25T02:09:25.132250Z 01O test tests::adwaita_battery_full_symbolic_svg ... ok
+2026-09-25T02:09:25.132554Z 01O test tests::adwaita_appointment_soon_symbolic_svg ... ok
+2026-09-25T02:09:25.132796Z 01O test tests::adwaita_battery_full_charging_symbolic_svg ... ok
+2026-09-25T02:09:25.133097Z 01O test tests::adwaita_audio_volume_high_symbolic_svg ... ok
+2026-09-25T02:09:25.133441Z 01O test tests::adwaita_address_book_new_symbolic_svg ... ok
+2026-09-25T02:09:25.133789Z 01O test tests::adwaita_audio_input_microphone_symbolic_svg ... ok
+2026-09-25T02:09:25.134060Z 01O test tests::adwaita_audio_speakers_symbolic_svg ... ok
+2026-09-25T02:09:25.134321Z 01O test tests::adwaita_battery_full_charged_symbolic_svg ... ok
+2026-09-25T02:09:25.134741Z 01O test tests::adwaita_audio_volume_medium_symbolic_svg ... ok
+2026-09-25T02:09:25.134745Z 01O test tests::adwaita_battery_symbolic_svg ... ok
+2026-09-25T02:09:25.135243Z 01O test tests::adwaita_battery_good_symbolic_svg ... ok
+2026-09-25T02:09:25.136147Z 01O test tests::adwaita_call_missed_symbolic_svg ... ok
+2026-09-25T02:09:25.136975Z 01O test tests::adwaita_battery_low_symbolic_svg ... ok
+2026-09-25T02:09:25.136986Z 01O test tests::adwaita_battery_empty_charging_symbolic_svg ... ok
+2026-09-25T02:09:25.137254Z 01O test tests::adwaita_audio_volume_overamplified_symbolic_svg ... ok
+2026-09-25T02:09:25.137380Z 01O test color_property_color_types ... ok
+2026-09-25T02:09:25.137548Z 01O test tests::adwaita_audio_volume_muted_symbolic_svg ... ok
+2026-09-25T02:09:25.138278Z 01O test tests::adwaita_bluetooth_disabled_symbolic_svg ... ok
+2026-09-25T02:09:25.138643Z 01O test tests::adwaita_application_x_appliance_symbolic_svg ... ok
+2026-09-25T02:09:25.139423Z 01O test color_types ... ok
+2026-09-25T02:09:25.139831Z 01O test bug_880_horizontal_vertical_stroked_lines ... ok
+2026-09-25T02:09:25.139835Z 01O test marker_context_stroke_fill ... ok
+2026-09-25T02:09:25.141617Z 01O test tests::adwaita_battery_missing_symbolic_svg ... ok
+2026-09-25T02:09:25.141742Z 01O test tests::adwaita_bluetooth_active_symbolic_svg ... ok
+2026-09-25T02:09:25.141989Z 01O test tests::adwaita_changes_allow_symbolic_svg ... ok
+2026-09-25T02:09:25.142343Z 01O test tests::adwaita_battery_low_charging_symbolic_svg ... ok
+2026-09-25T02:09:25.142486Z 01O test tests::adwaita_camera_switch_symbolic_svg ... ok
+2026-09-25T02:09:25.142534Z 01O test tests::adwaita_call_start_symbolic_svg ... ok
+2026-09-25T02:09:25.143187Z 01O test tests::adwaita_camera_video_symbolic_svg ... ok
+2026-09-25T02:09:25.143368Z 01O test tests::adwaita_battery_good_charging_symbolic_svg ... ok
+2026-09-25T02:09:25.143524Z 01O test tests::adwaita_channel_secure_symbolic_svg ... ok
+2026-09-25T02:09:25.144709Z 01O test tests::adwaita_channel_insecure_symbolic_svg ... ok
+2026-09-25T02:09:25.145251Z 01O test tests::adwaita_colorimeter_colorhug_symbolic_svg ... ok
+2026-09-25T02:09:25.145303Z 01O test tests::adwaita_dialog_question_symbolic_svg ... ok
+2026-09-25T02:09:25.145347Z 01O test tests::adwaita_computer_apple_ipad_symbolic_svg ... ok
+2026-09-25T02:09:25.145361Z 01O test tests::adwaita_call_stop_symbolic_svg ... ok
+2026-09-25T02:09:25.145471Z 01O test tests::adwaita_computer_symbolic_svg ... ok
+2026-09-25T02:09:25.145522Z 01O test tests::adwaita_camera_web_symbolic_svg ... ok
+2026-09-25T02:09:25.145962Z 01O test tests::adwaita_battery_caution_charging_symbolic_svg ... ok
+2026-09-25T02:09:25.146001Z 01O test tests::adwaita_computer_fail_symbolic_svg ... ok
+2026-09-25T02:09:25.146067Z 01O test tests::adwaita_changes_prevent_symbolic_svg ... ok
+2026-09-25T02:09:25.146361Z 01O test tests::adwaita_bookmark_new_symbolic_svg ... ok
+2026-09-25T02:09:25.148025Z 01O test tests::adwaita_dialog_error_symbolic_svg ... ok
+2026-09-25T02:09:25.148210Z 01O test tests::adwaita_bluetooth_symbolic_svg ... ok
+2026-09-25T02:09:25.148217Z 01O test tests::adwaita_checkbox_checked_symbolic_svg ... ok
+2026-09-25T02:09:25.148738Z 01O test tests::adwaita_color_select_symbolic_svg ... ok
+2026-09-25T02:09:25.149840Z 01O test tests::adwaita_display_projector_symbolic_svg ... ok
+2026-09-25T02:09:25.149850Z 01O test tests::adwaita_content_loading_symbolic_svg ... ok
+2026-09-25T02:09:25.149852Z 01O test tests::adwaita_dialog_warning_symbolic_svg ... ok
+2026-09-25T02:09:25.150432Z 01O test tests::adwaita_checkbox_symbolic_svg ... ok
+2026-09-25T02:09:25.150479Z 01O test tests::adwaita_checkbox_mixed_symbolic_svg ... ok
+2026-09-25T02:09:25.150688Z 01O test tests::adwaita_auth_fingerprint_symbolic_svg ... ok
+2026-09-25T02:09:25.151252Z 01O test tests::adwaita_dialog_password_symbolic_svg ... ok
+2026-09-25T02:09:25.152275Z 01O test tests::adwaita_edit_delete_symbolic_svg ... ok
+2026-09-25T02:09:25.152298Z 01O test tests::adwaita_contact_new_symbolic_svg ... ok
+2026-09-25T02:09:25.152311Z 01O test bug_885_vector_effect_non_scaling_stroke ... ok
+2026-09-25T02:09:25.153088Z 01O test tests::adwaita_document_print_preview_symbolic_svg ... ok
+2026-09-25T02:09:25.153184Z 01O test tests::adwaita_document_edit_symbolic_svg ... ok
+2026-09-25T02:09:25.153395Z 01O test tests::adwaita_daytime_sunrise_symbolic_svg ... ok
+2026-09-25T02:09:25.153398Z 01O test tests::adwaita_document_page_setup_symbolic_svg ... ok
+2026-09-25T02:09:25.155047Z 01O test tests::adwaita_document_new_symbolic_svg ... ok
+2026-09-25T02:09:25.155395Z 01O test mask_and_opacity ... ok
+2026-09-25T02:09:25.155405Z 01O test tests::adwaita_daytime_sunset_symbolic_svg ... ok
+2026-09-25T02:09:25.155496Z 01O test tests::adwaita_document_properties_symbolic_svg ... ok
+2026-09-25T02:09:25.156142Z 01O test tests::adwaita_dialog_information_symbolic_svg ... ok
+2026-09-25T02:09:25.157817Z 01O test tests::adwaita_display_brightness_symbolic_svg ... ok
+2026-09-25T02:09:25.158004Z 01O test tests::adwaita_drive_harddisk_symbolic_svg ... ok
+2026-09-25T02:09:25.158045Z 01O test tests::adwaita_document_save_symbolic_svg ... ok
+2026-09-25T02:09:25.158048Z 01O test tests::adwaita_document_open_symbolic_svg ... ok
+2026-09-25T02:09:25.159144Z 01O test tests::adwaita_document_open_recent_symbolic_svg ... ok
+2026-09-25T02:09:25.160107Z 01O test tests::adwaita_edit_clear_symbolic_svg ... ok
+2026-09-25T02:09:25.160112Z 01O test tests::adwaita_document_send_symbolic_svg ... ok
+2026-09-25T02:09:25.160148Z 01O test tests::adwaita_edit_clear_symbolic_rtl_svg ... ok
+2026-09-25T02:09:25.160516Z 01O test tests::adwaita_document_print_symbolic_svg ... ok
+2026-09-25T02:09:25.161040Z 01O test tests::adwaita_document_revert_symbolic_svg ... ok
+2026-09-25T02:09:25.161074Z 01O test tests::adwaita_drive_removable_media_symbolic_svg ... ok
+2026-09-25T02:09:25.161367Z 01O test tests::adwaita_document_revert_symbolic_rtl_svg ... ok
+2026-09-25T02:09:25.161655Z 01O test tests::adwaita_edit_find_symbolic_svg ... ok
+2026-09-25T02:09:25.162074Z 01O test tests::adwaita_drive_harddisk_system_symbolic_svg ... ok
+2026-09-25T02:09:25.162078Z 01O test tests::adwaita_emblem_favorite_symbolic_svg ... ok
+2026-09-25T02:09:25.162641Z 01O test tests::adwaita_emblem_default_symbolic_svg ... ok
+2026-09-25T02:09:25.162993Z 01O test tests::adwaita_edit_undo_symbolic_rtl_svg ... ok
+2026-09-25T02:09:25.163472Z 01O test tests::adwaita_edit_paste_symbolic_svg ... ok
+2026-09-25T02:09:25.163475Z 01O test tests::adwaita_drive_harddisk_ieee1394_symbolic_svg ... ok
+2026-09-25T02:09:25.163632Z 01O test tests::adwaita_edit_copy_symbolic_svg ... ok
+2026-09-25T02:09:25.164263Z 01O test tests::adwaita_document_save_as_symbolic_svg ... ok
+2026-09-25T02:09:25.164398Z 01O test tests::adwaita_drive_harddisk_usb_symbolic_svg ... ok
+2026-09-25T02:09:25.165293Z 01O test tests::adwaita_drive_multidisk_symbolic_svg ... ok
+2026-09-25T02:09:25.165521Z 01O test tests::adwaita_emblem_important_symbolic_svg ... ok
+2026-09-25T02:09:25.165649Z 01O test tests::adwaita_drive_harddisk_solidstate_symbolic_svg ... ok
+2026-09-25T02:09:25.165759Z 01O test tests::adwaita_edit_redo_symbolic_svg ... ok
+2026-09-25T02:09:25.166109Z 01O test tests::adwaita_edit_find_replace_symbolic_svg ... ok
+2026-09-25T02:09:25.166543Z 01O test tests::adwaita_emblem_music_symbolic_svg ... ok
+2026-09-25T02:09:25.166725Z 01O test tests::adwaita_emblem_documents_symbolic_svg ... ok
+2026-09-25T02:09:25.167264Z 01O test tests::adwaita_edit_cut_symbolic_svg ... ok
+2026-09-25T02:09:25.167338Z 01O test tests::adwaita_drive_optical_symbolic_svg ... ok
+2026-09-25T02:09:25.167786Z 01O test tests::adwaita_emblem_shared_symbolic_svg ... ok
+2026-09-25T02:09:25.167961Z 01O test tests::adwaita_emblem_ok_symbolic_svg ... ok
+2026-09-25T02:09:25.168826Z 01O test tests::adwaita_emoji_body_symbolic_svg ... ok
+2026-09-25T02:09:25.169442Z 01O test tests::a_pseudo_class_svg ... ok
+2026-09-25T02:09:25.169721Z 01O test tests::adwaita_edit_redo_symbolic_rtl_svg ... ok
+2026-09-25T02:09:25.169971Z 01O test tests::adwaita_emblem_system_symbolic_svg ... ok
+2026-09-25T02:09:25.170020Z 01O test tests::adwaita_emoji_activities_symbolic_svg ... ok
+2026-09-25T02:09:25.170277Z 01O test tests::adwaita_edit_clear_all_symbolic_svg ... ok
+2026-09-25T02:09:25.171742Z 01O test tests::adwaita_edit_select_symbolic_svg ... ok
+2026-09-25T02:09:25.172181Z 01O test tests::adwaita_emblem_videos_symbolic_svg ... ok
+2026-09-25T02:09:25.172184Z 01O test tests::adwaita_face_cool_symbolic_svg ... ok
+2026-09-25T02:09:25.173578Z 01O test tests::adwaita_emoji_objects_symbolic_svg ... ok
+2026-09-25T02:09:25.174649Z 01O test tests::adwaita_emoji_nature_symbolic_svg ... ok
+2026-09-25T02:09:25.174737Z 01O test tests::adwaita_face_angel_symbolic_svg ... ok
+2026-09-25T02:09:25.174988Z 01O test tests::adwaita_face_devilish_symbolic_svg ... ok
+2026-09-25T02:09:25.175015Z 01O test gaussian_blur_nonpositive_913 ... ok
+2026-09-25T02:09:25.175314Z 01O test tests::adwaita_edit_undo_symbolic_svg ... ok
+2026-09-25T02:09:25.175342Z 01O test tests::adwaita_emblem_photos_symbolic_svg ... ok
+2026-09-25T02:09:25.175899Z 01O test tests::adwaita_emoji_flags_symbolic_svg ... ok
+2026-09-25T02:09:25.176487Z 01O test tests::adwaita_face_plain_symbolic_svg ... ok
+2026-09-25T02:09:25.176589Z 01O test tests::adwaita_face_shutmouth_symbolic_svg ... ok
+2026-09-25T02:09:25.176632Z 01O test tests::adwaita_face_laugh_symbolic_svg ... ok
+2026-09-25T02:09:25.176637Z 01O test tests::adwaita_face_embarrassed_symbolic_svg ... ok
+2026-09-25T02:09:25.176934Z 01O test tests::adwaita_emoji_food_symbolic_svg ... ok
+2026-09-25T02:09:25.177025Z 01O test tests::adwaita_face_kiss_symbolic_svg ... ok
+2026-09-25T02:09:25.177057Z 01O test tests::adwaita_emote_love_symbolic_svg ... ok
+2026-09-25T02:09:25.177208Z 01O test tests::adwaita_emoji_travel_symbolic_svg ... ok
+2026-09-25T02:09:25.177758Z 01O test tests::adwaita_face_confused_symbolic_svg ... ok
+2026-09-25T02:09:25.177790Z 01O test tests::adwaita_face_raspberry_symbolic_svg ... ok
+2026-09-25T02:09:25.178125Z 01O test tests::adwaita_face_angry_symbolic_svg ... ok
+2026-09-25T02:09:25.179032Z 01O test tests::adwaita_face_wink_symbolic_svg ... ok
+2026-09-25T02:09:25.179082Z 01O test tests::adwaita_emoji_people_symbolic_svg ... ok
+2026-09-25T02:09:25.179192Z 01O test tests::adwaita_face_smile_big_symbolic_svg ... ok
+2026-09-25T02:09:25.179550Z 01O test tests::adwaita_face_smirk_symbolic_svg ... ok
+2026-09-25T02:09:25.179602Z 01O test tests::adwaita_emoji_recent_symbolic_svg ... ok
+2026-09-25T02:09:25.180035Z 01O test tests::adwaita_emoji_symbols_symbolic_svg ... ok
+2026-09-25T02:09:25.180127Z 01O test tests::adwaita_face_tired_symbolic_svg ... ok
+2026-09-25T02:09:25.180295Z 01O test tests::adwaita_face_monkey_symbolic_svg ... ok
+2026-09-25T02:09:25.180362Z 01O test tests::adwaita_emblem_synchronizing_symbolic_svg ... ok
+2026-09-25T02:09:25.180504Z 01O test tests::adwaita_face_smile_symbolic_svg ... ok
+2026-09-25T02:09:25.181165Z 01O test tests::adwaita_face_sad_symbolic_svg ... ok
+2026-09-25T02:09:25.181561Z 01O test tests::adwaita_application_x_firmware_symbolic_svg ... ok
+2026-09-25T02:09:25.181832Z 01O test tests::adwaita_face_crying_symbolic_svg ... ok
+2026-09-25T02:09:25.181865Z 01O test tests::adwaita_face_glasses_symbolic_svg ... ok
+2026-09-25T02:09:25.182197Z 01O test tests::adwaita_face_sick_symbolic_svg ... ok
+2026-09-25T02:09:25.182261Z 01O test tests::adwaita_face_uncertain_symbolic_svg ... ok
+2026-09-25T02:09:25.182637Z 01O test tests::adwaita_face_surprise_symbolic_svg ... ok
+2026-09-25T02:09:25.183669Z 01O test tests::adwaita_error_correct_symbolic_svg ... ok
+2026-09-25T02:09:25.184075Z 01O test tests::adwaita_face_yawn_symbolic_svg ... ok
+2026-09-25T02:09:25.185343Z 01O test tests::adwaita_face_worried_symbolic_svg ... ok
+2026-09-25T02:09:25.185849Z 01O test tests::adwaita_focus_legacy_systray_symbolic_svg ... ok
+2026-09-25T02:09:25.186714Z 01O test tests::adwaita_folder_drag_accept_symbolic_svg ... ok
+2026-09-25T02:09:25.187894Z 01O test tests::adwaita_find_location_symbolic_svg ... ok
+2026-09-25T02:09:25.189017Z 01O test tests::adwaita_focus_top_bar_symbolic_svg ... ok
+2026-09-25T02:09:25.189240Z 01O test tests::adwaita_folder_documents_symbolic_svg ... ok
+2026-09-25T02:09:25.190584Z 01O test tests::adwaita_focus_windows_symbolic_svg ... ok
+2026-09-25T02:09:25.190629Z 01O test tests::adwaita_folder_pictures_symbolic_svg ... ok
+2026-09-25T02:09:25.190866Z 01O test tests::adwaita_folder_videos_symbolic_svg ... ok
+2026-09-25T02:09:25.191373Z 01O test tests::adwaita_format_text_bold_symbolic_svg ... ok
+2026-09-25T02:09:25.191536Z 01O test tests::adwaita_format_indent_more_symbolic_svg ... ok
+2026-09-25T02:09:25.191764Z 01O test tests::adwaita_format_text_italic_symbolic_svg ... ok
+2026-09-25T02:09:25.192751Z 01O test tests::adwaita_folder_download_symbolic_svg ... ok
+2026-09-25T02:09:25.192752Z 01O test tests::adwaita_format_justify_fill_symbolic_svg ... ok
+2026-09-25T02:09:25.192753Z 01O test tests::adwaita_format_justify_right_symbolic_svg ... ok
+2026-09-25T02:09:25.192754Z 01O test tests::adwaita_format_indent_less_symbolic_svg ... ok
+2026-09-25T02:09:25.192756Z 01O test tests::adwaita_folder_symbolic_svg ... ok
+2026-09-25T02:09:25.192835Z 01O test tests::adwaita_folder_music_symbolic_svg ... ok
+2026-09-25T02:09:25.192884Z 01O test tests::adwaita_format_justify_left_symbolic_svg ... ok
+2026-09-25T02:09:25.193297Z 01O test tests::adwaita_format_justify_center_symbolic_svg ... ok
+2026-09-25T02:09:25.193331Z 01O test tests::adwaita_format_indent_less_symbolic_rtl_svg ... ok
+2026-09-25T02:09:25.194074Z 01O test tests::adwaita_folder_saved_search_symbolic_svg ... ok
+2026-09-25T02:09:25.194457Z 01O test tests::adwaita_folder_open_symbolic_svg ... ok
+2026-09-25T02:09:25.194462Z 01O test tests::adwaita_format_text_strikethrough_symbolic_svg ... ok
+2026-09-25T02:09:25.195266Z 01O test tests::adwaita_format_text_underline_symbolic_svg ... ok
+2026-09-25T02:09:25.195357Z 01O test tests::adwaita_go_last_symbolic_rtl_svg ... ok
+2026-09-25T02:09:25.195786Z 01O test tests::adwaita_folder_new_symbolic_svg ... ok
+2026-09-25T02:09:25.195827Z 01O test tests::adwaita_go_down_symbolic_svg ... ok
+2026-09-25T02:09:25.195856Z 01O test tests::adwaita_folder_templates_symbolic_svg ... ok
+2026-09-25T02:09:25.196725Z 01O test tests::adwaita_folder_publicshare_symbolic_svg ... ok
+2026-09-25T02:09:25.196762Z 01O test tests::adwaita_go_bottom_symbolic_svg ... ok
+2026-09-25T02:09:25.196838Z 01O test tests::adwaita_go_next_symbolic_svg ... ok
+2026-09-25T02:09:25.197328Z 01O test tests::adwaita_go_first_symbolic_rtl_svg ... ok
+2026-09-25T02:09:25.197629Z 01O test tests::adwaita_font_x_generic_symbolic_svg ... ok
+2026-09-25T02:09:25.198162Z 01O test tests::adwaita_go_first_symbolic_svg ... ok
+2026-09-25T02:09:25.198653Z 01O test tests::adwaita_go_next_symbolic_rtl_svg ... ok
+2026-09-25T02:09:25.199043Z 01O test tests::adwaita_go_last_symbolic_svg ... ok
+2026-09-25T02:09:25.199203Z 01O test tests::adwaita_go_jump_symbolic_svg ... ok
+2026-09-25T02:09:25.199227Z 01O test tests::adwaita_format_text_direction_symbolic_rtl_svg ... ok
+2026-09-25T02:09:25.200137Z 01O test tests::adwaita_format_text_direction_symbolic_svg ... ok
+2026-09-25T02:09:25.200142Z 01O test tests::adwaita_go_home_symbolic_svg ... ok
+2026-09-25T02:09:25.200251Z 01O test tests::adwaita_gnome_power_manager_symbolic_svg ... ok
+2026-09-25T02:09:25.200616Z 01O test tests::adwaita_folder_visiting_symbolic_svg ... ok
+2026-09-25T02:09:25.200699Z 01O test tests::adwaita_folder_remote_symbolic_svg ... ok
+2026-09-25T02:09:25.201110Z 01O test tests::adwaita_format_indent_more_symbolic_rtl_svg ... ok
+2026-09-25T02:09:25.202984Z 01O test tests::adwaita_go_previous_symbolic_svg ... ok
+2026-09-25T02:09:25.203351Z 01O test tests::adwaita_font_select_symbolic_svg ... ok
+2026-09-25T02:09:25.203356Z 01O test tests::adwaita_help_browser_symbolic_svg ... ok
+2026-09-25T02:09:25.204123Z 01O test tests::adwaita_inode_directory_symbolic_svg ... ok
+2026-09-25T02:09:25.204405Z 01O test tests::adwaita_help_faq_symbolic_svg ... ok
+2026-09-25T02:09:25.204481Z 01O test tests::adwaita_go_top_symbolic_svg ... ok
+2026-09-25T02:09:25.204722Z 01O test tests::adwaita_go_up_symbolic_svg ... ok
+2026-09-25T02:09:25.205807Z 01O test tests::adwaita_list_remove_symbolic_svg ... ok
+2026-09-25T02:09:25.205812Z 01O test tests::adwaita_input_touchpad_symbolic_svg ... ok
+2026-09-25T02:09:25.206635Z 01O test tests::adwaita_edit_select_all_symbolic_svg ... ok
+2026-09-25T02:09:25.206686Z 01O test tests::adwaita_go_previous_symbolic_rtl_svg ... ok
+2026-09-25T02:09:25.207184Z 01O test tests::adwaita_mail_replied_symbolic_svg ... ok
+2026-09-25T02:09:25.207519Z 01O test tests::adwaita_input_keyboard_symbolic_svg ... ok
+2026-09-25T02:09:25.207524Z 01O test tests::adwaita_image_loading_symbolic_svg ... ok
+2026-09-25T02:09:25.208232Z 01O test tests::adwaita_help_about_symbolic_svg ... ok
+2026-09-25T02:09:25.208992Z 01O test tests::adwaita_goa_panel_symbolic_svg ... ok
+2026-09-25T02:09:25.209217Z 01O test tests::adwaita_insert_text_symbolic_svg ... ok
+2026-09-25T02:09:25.209254Z 01O test tests::adwaita_media_playback_pause_symbolic_svg ... ok
+2026-09-25T02:09:25.209882Z 01O test tests::adwaita_input_mouse_symbolic_svg ... ok
+2026-09-25T02:09:25.210550Z 01O test tests::adwaita_insert_image_symbolic_svg ... ok
+2026-09-25T02:09:25.210556Z 01O test tests::adwaita_keyboard_brightness_symbolic_svg ... ok
+2026-09-25T02:09:25.210813Z 01O test tests::adwaita_media_playback_stop_symbolic_svg ... ok
+2026-09-25T02:09:25.211022Z 01O test tests::adwaita_input_dialpad_symbolic_svg ... ok
+2026-09-25T02:09:25.211244Z 01O test tests::adwaita_media_record_symbolic_svg ... ok
+2026-09-25T02:09:25.211697Z 01O test tests::adwaita_mail_mark_important_symbolic_svg ... ok
+2026-09-25T02:09:25.211701Z 01O test tests::adwaita_list_add_symbolic_svg ... ok
+2026-09-25T02:09:25.212165Z 01O test tests::adwaita_insert_object_symbolic_svg ... ok
+2026-09-25T02:09:25.213211Z 01O test tests::adwaita_mail_send_receive_symbolic_svg ... ok
+2026-09-25T02:09:25.213892Z 01O test tests::adwaita_image_x_generic_symbolic_svg ... ok
+2026-09-25T02:09:25.214144Z 01O test tests::adwaita_mail_unread_symbolic_svg ... ok
+2026-09-25T02:09:25.214504Z 01O test tests::adwaita_media_eject_symbolic_svg ... ok
+2026-09-25T02:09:25.214609Z 01O test tests::adwaita_mark_location_symbolic_svg ... ok
+2026-09-25T02:09:25.214820Z 01O test tests::adwaita_input_gaming_symbolic_svg ... ok
+2026-09-25T02:09:25.215241Z 01O test tests::adwaita_media_optical_bd_symbolic_svg ... ok
+2026-09-25T02:09:25.215451Z 01O test tests::adwaita_media_playback_start_symbolic_svg ... ok
+2026-09-25T02:09:25.215500Z 01O test tests::adwaita_media_optical_symbolic_svg ... ok
+2026-09-25T02:09:25.216749Z 01O test tests::adwaita_media_playback_start_symbolic_rtl_svg ... ok
+2026-09-25T02:09:25.216790Z 01O test tests::adwaita_media_optical_cd_audio_symbolic_svg ... ok
+2026-09-25T02:09:25.216803Z 01O test tests::adwaita_media_playlist_repeat_symbolic_svg ... ok
+2026-09-25T02:09:25.217078Z 01O test tests::adwaita_media_playlist_consecutive_symbolic_svg ... ok
+2026-09-25T02:09:25.217389Z 01O test tests::adwaita_media_optical_dvd_symbolic_svg ... ok
+2026-09-25T02:09:25.217582Z 01O test tests::adwaita_input_tablet_symbolic_svg ... ok
+2026-09-25T02:09:25.218045Z 01O test tests::adwaita_media_seek_backward_symbolic_rtl_svg ... ok
+2026-09-25T02:09:25.218179Z 01O test tests::adwaita_mail_read_symbolic_svg ... ok
+2026-09-25T02:09:25.218255Z 01O test tests::adwaita_media_flash_symbolic_svg ... ok
+2026-09-25T02:09:25.218258Z 01O test tests::adwaita_help_contents_symbolic_svg ... ok
+2026-09-25T02:09:25.218330Z 01O test tests::adwaita_media_removable_symbolic_svg ... ok
+2026-09-25T02:09:25.218692Z 01O test tests::adwaita_insert_link_symbolic_svg ... ok
+2026-09-25T02:09:25.218947Z 01O test tests::adwaita_media_floppy_symbolic_svg ... ok
+2026-09-25T02:09:25.219013Z 01O test tests::adwaita_list_remove_all_symbolic_svg ... ok
+2026-09-25T02:09:25.219051Z 01O test tests::adwaita_network_cellular_gprs_symbolic_svg ... ok
+2026-09-25T02:09:25.219277Z 01O test tests::adwaita_mail_attachment_symbolic_svg ... ok
+2026-09-25T02:09:25.219884Z 01O test tests::adwaita_network_cellular_edge_symbolic_svg ... ok
+2026-09-25T02:09:25.220633Z 01O test tests::adwaita_media_playlist_consecutive_symbolic_rtl_svg ... ok
+2026-09-25T02:09:25.221028Z 01O test tests::adwaita_media_skip_forward_symbolic_rtl_svg ... ok
+2026-09-25T02:09:25.221845Z 01O test tests::adwaita_media_skip_backward_symbolic_rtl_svg ... ok
+2026-09-25T02:09:25.222068Z 01O test tests::adwaita_mail_send_symbolic_svg ... ok
+2026-09-25T02:09:25.222758Z 01O test tests::adwaita_media_seek_forward_symbolic_rtl_svg ... ok
+2026-09-25T02:09:25.222763Z 01O test tests::adwaita_media_playlist_repeat_song_symbolic_rtl_svg ... ok
+2026-09-25T02:09:25.223401Z 01O test tests::adwaita_media_playlist_repeat_symbolic_rtl_svg ... ok
+2026-09-25T02:09:25.223563Z 01O test tests::adwaita_network_cellular_4g_symbolic_svg ... ok
+2026-09-25T02:09:25.223818Z 01O test tests::adwaita_media_seek_backward_symbolic_svg ... ok
+2026-09-25T02:09:25.223861Z 01O test tests::adwaita_multimedia_player_apple_ipod_touch_symbolic_svg ... ok
+2026-09-25T02:09:25.224503Z 01O test tests::adwaita_network_cellular_3g_symbolic_svg ... ok
+2026-09-25T02:09:25.225250Z 01O test tests::adwaita_media_tape_symbolic_svg ... ok
+2026-09-25T02:09:25.225851Z 01O test tests::adwaita_media_skip_forward_symbolic_svg ... ok
+2026-09-25T02:09:25.225855Z 01O test tests::adwaita_media_playlist_repeat_song_symbolic_svg ... ok
+2026-09-25T02:09:25.226860Z 01O test tests::adwaita_media_skip_backward_symbolic_svg ... ok
+2026-09-25T02:09:25.227008Z 01O test tests::adwaita_media_view_subtitles_symbolic_svg ... ok
+2026-09-25T02:09:25.227368Z 01O test tests::adwaita_media_seek_forward_symbolic_svg ... ok
+2026-09-25T02:09:25.229440Z 01O test tests::adwaita_modem_symbolic_svg ... ok
+2026-09-25T02:09:25.229856Z 01O test tests::adwaita_media_playlist_shuffle_symbolic_svg ... ok
+2026-09-25T02:09:25.230078Z 01O test tests::adwaita_media_zip_symbolic_svg ... ok
+2026-09-25T02:09:25.230113Z 01O test tests::adwaita_media_playlist_shuffle_symbolic_rtl_svg ... ok
+2026-09-25T02:09:25.232408Z 01O test tests::adwaita_network_cellular_hspa_symbolic_svg ... ok
+2026-09-25T02:09:25.233077Z 01O test tests::adwaita_network_cellular_connected_symbolic_svg ... ok
+2026-09-25T02:09:25.233110Z 01O test tests::adwaita_microphone_sensitivity_medium_symbolic_svg ... ok
+2026-09-25T02:09:25.233756Z 01O test tests::adwaita_network_idle_symbolic_svg ... ok
+2026-09-25T02:09:25.234403Z 01O test tests::adwaita_network_offline_symbolic_svg ... ok
+2026-09-25T02:09:25.235509Z 01O test tests::adwaita_network_transmit_receive_symbolic_svg ... ok
+2026-09-25T02:09:25.235542Z 01O test tests::adwaita_network_no_route_symbolic_svg ... ok
+2026-09-25T02:09:25.235566Z 01O test tests::adwaita_multimedia_player_symbolic_svg ... ok
+2026-09-25T02:09:25.236470Z 01O test tests::adwaita_network_cellular_signal_ok_symbolic_svg ... ok
+2026-09-25T02:09:25.236568Z 01O test tests::adwaita_network_server_symbolic_svg ... ok
+2026-09-25T02:09:25.237521Z 01O test tests::adwaita_multimedia_volume_control_symbolic_svg ... ok
+2026-09-25T02:09:25.237738Z 01O test tests::adwaita_network_transmit_symbolic_svg ... ok
+2026-09-25T02:09:25.238160Z 01O test tests::adwaita_microphone_sensitivity_muted_symbolic_svg ... ok
+2026-09-25T02:09:25.238414Z 01O test tests::adwaita_network_wireless_encrypted_symbolic_svg ... ok
+2026-09-25T02:09:25.238967Z 01O test tests::adwaita_network_cellular_signal_weak_symbolic_svg ... ok
+2026-09-25T02:09:25.239643Z 01O test tests::adwaita_microphone_sensitivity_low_symbolic_svg ... ok
+2026-09-25T02:09:25.240315Z 01O test tests::adwaita_network_vpn_symbolic_svg ... ok
+2026-09-25T02:09:25.240327Z 01O test tests::adwaita_network_wireless_hotspot_symbolic_svg ... ok
+2026-09-25T02:09:25.240330Z 01O test tests::adwaita_network_wireless_connected_symbolic_svg ... ok
+2026-09-25T02:09:25.240530Z 01O test tests::adwaita_network_wireless_signal_good_symbolic_svg ... ok
+2026-09-25T02:09:25.240534Z 01O test tests::adwaita_network_receive_symbolic_svg ... ok
+2026-09-25T02:09:25.240729Z 01O test tests::adwaita_network_cellular_acquiring_symbolic_svg ... ok
+2026-09-25T02:09:25.240879Z 01O test tests::adwaita_network_cellular_signal_excellent_symbolic_svg ... ok
+2026-09-25T02:09:25.241153Z 01O test tests::adwaita_network_cellular_offline_symbolic_svg ... ok
+2026-09-25T02:09:25.241616Z 01O test tests::adwaita_network_wireless_signal_weak_symbolic_svg ... ok
+2026-09-25T02:09:25.241739Z 01O test tests::adwaita_network_wired_no_route_symbolic_svg ... ok
+2026-09-25T02:09:25.241789Z 01O test tests::adwaita_network_error_symbolic_svg ... ok
+2026-09-25T02:09:25.242029Z 01O test tests::adwaita_network_cellular_signal_none_symbolic_svg ... ok
+2026-09-25T02:09:25.242064Z 01O test tests::adwaita_network_wired_disconnected_symbolic_svg ... ok
+2026-09-25T02:09:25.242400Z 01O test tests::adwaita_network_vpn_acquiring_symbolic_svg ... ok
+2026-09-25T02:09:25.242424Z 01O test tests::adwaita_network_vpn_no_route_symbolic_svg ... ok
+2026-09-25T02:09:25.242853Z 01O test tests::adwaita_network_cellular_signal_good_symbolic_svg ... ok
+2026-09-25T02:09:25.242854Z 01O test tests::adwaita_network_wireless_acquiring_symbolic_svg ... ok
+2026-09-25T02:09:25.243418Z 01O test tests::adwaita_network_cellular_no_route_symbolic_svg ... ok
+2026-09-25T02:09:25.243827Z 01O test tests::adwaita_network_wired_offline_symbolic_svg ... ok
+2026-09-25T02:09:25.243906Z 01O test tests::adwaita_network_wireless_signal_excellent_symbolic_svg ... ok
+2026-09-25T02:09:25.244583Z 01O test tests::adwaita_network_workgroup_symbolic_svg ... ok
+2026-09-25T02:09:25.244668Z 01O test tests::adwaita_network_wireless_offline_symbolic_svg ... ok
+2026-09-25T02:09:25.245081Z 01O test tests::adwaita_preferences_desktop_accessibility_symbolic_svg ... ok
+2026-09-25T02:09:25.245286Z 01O test tests::adwaita_microphone_sensitivity_high_symbolic_svg ... ok
+2026-09-25T02:09:25.245337Z 01O test tests::adwaita_network_wireless_no_route_symbolic_svg ... ok
+2026-09-25T02:09:25.245368Z 01O test tests::adwaita_night_light_symbolic_svg ... ok
+2026-09-25T02:09:25.245782Z 01O test tests::adwaita_network_wired_acquiring_symbolic_svg ... ok
+2026-09-25T02:09:25.245788Z 01O test tests::adwaita_object_rotate_right_symbolic_svg ... ok
+2026-09-25T02:09:25.246038Z 01O test tests::adwaita_network_wireless_signal_ok_symbolic_svg ... ok
+2026-09-25T02:09:25.246839Z 01O test tests::adwaita_non_starred_symbolic_svg ... ok
+2026-09-25T02:09:25.247285Z 01O test tests::adwaita_object_select_symbolic_svg ... ok
+2026-09-25T02:09:25.247339Z 01O test tests::adwaita_object_flip_vertical_symbolic_svg ... ok
+2026-09-25T02:09:25.248037Z 01O test tests::adwaita_orientation_landscape_symbolic_svg ... ok
+2026-09-25T02:09:25.248042Z 01O test tests::adwaita_network_wireless_signal_none_symbolic_svg ... ok
+2026-09-25T02:09:25.248668Z 01O test tests::adwaita_open_menu_symbolic_svg ... ok
+2026-09-25T02:09:25.249234Z 01O test tests::adwaita_package_x_generic_symbolic_svg ... ok
+2026-09-25T02:09:25.250441Z 01O test tests::adwaita_network_wired_symbolic_svg ... ok
+2026-09-25T02:09:25.250445Z 01O test tests::adwaita_orientation_portrait_symbolic_svg ... ok
+2026-09-25T02:09:25.250828Z 01O test tests::adwaita_object_flip_horizontal_symbolic_svg ... ok
+2026-09-25T02:09:25.250916Z 01O test tests::adwaita_orientation_landscape_inverse_symbolic_svg ... ok
+2026-09-25T02:09:25.251034Z 01O test tests::adwaita_object_rotate_left_symbolic_svg ... ok
+2026-09-25T02:09:25.251271Z 01O test tests::adwaita_pan_end_symbolic_svg ... ok
+2026-09-25T02:09:25.252730Z 01O test tests::adwaita_pan_up_symbolic_svg ... ok
+2026-09-25T02:09:25.253327Z 01O test tests::adwaita_orientation_portrait_inverse_symbolic_svg ... ok
+2026-09-25T02:09:25.253656Z 01O test tests::adwaita_pan_end_symbolic_rtl_svg ... ok
+2026-09-25T02:09:25.253785Z 01O test tests::adwaita_pda_symbolic_svg ... ok
+2026-09-25T02:09:25.253789Z 01O test tests::adwaita_pan_down_symbolic_svg ... ok
+2026-09-25T02:09:25.254203Z 01O test tests::adwaita_pan_start_symbolic_rtl_svg ... ok
+2026-09-25T02:09:25.254983Z 01O test tests::adwaita_phone_apple_iphone_symbolic_svg ... ok
+2026-09-25T02:09:25.256157Z 01O test tests::adwaita_preferences_desktop_locale_symbolic_svg ... ok
+2026-09-25T02:09:25.256997Z 01O test tests::adwaita_phone_symbolic_svg ... ok
+2026-09-25T02:09:25.257618Z 01O test tests::adwaita_preferences_desktop_keyboard_symbolic_svg ... ok
+2026-09-25T02:09:25.258259Z 01O test tests::adwaita_pan_start_symbolic_svg ... ok
+2026-09-25T02:09:25.258260Z 01O test tests::adwaita_preferences_desktop_font_symbolic_svg ... ok
+2026-09-25T02:09:25.258543Z 01O test tests::adwaita_printer_symbolic_svg ... ok
+2026-09-25T02:09:25.259594Z 01O test tests::adwaita_preferences_system_symbolic_svg ... ok
+2026-09-25T02:09:25.259693Z 01O test tests::adwaita_preferences_desktop_display_symbolic_svg ... ok
+2026-09-25T02:09:25.259759Z 01O test tests::adwaita_printer_printing_symbolic_svg ... ok
+2026-09-25T02:09:25.260485Z 01O test tests::adwaita_preferences_system_time_symbolic_svg ... ok
+2026-09-25T02:09:25.260552Z 01O test tests::adwaita_preferences_desktop_wallpaper_symbolic_svg ... ok
+2026-09-25T02:09:25.260986Z 01O test tests::adwaita_preferences_desktop_keyboard_shortcuts_symbolic_svg ... ok
+2026-09-25T02:09:25.261193Z 01O test tests::adwaita_network_wireless_symbolic_svg ... ok
+2026-09-25T02:09:25.261197Z 01O test tests::adwaita_preferences_desktop_screensaver_symbolic_svg ... ok
+2026-09-25T02:09:25.261718Z 01O test tests::adwaita_preferences_system_devices_symbolic_svg ... ok
+2026-09-25T02:09:25.261943Z 01O test tests::adwaita_printer_network_symbolic_svg ... ok
+2026-09-25T02:09:25.262272Z 01O test tests::adwaita_preferences_desktop_remote_desktop_symbolic_svg ... ok
+2026-09-25T02:09:25.262379Z 01O test tests::adwaita_preferences_system_privacy_symbolic_svg ... ok
+2026-09-25T02:09:25.262500Z 01O test tests::adwaita_preferences_system_network_proxy_symbolic_svg ... ok
+2026-09-25T02:09:25.263113Z 01O test tests::adwaita_rotation_locked_symbolic_svg ... ok
+2026-09-25T02:09:25.264409Z 01O test tests::adwaita_printer_error_symbolic_svg ... ok
+2026-09-25T02:09:25.264411Z 01O test tests::adwaita_preferences_system_search_symbolic_svg ... ok
+2026-09-25T02:09:25.264412Z 01O test tests::adwaita_radio_checked_symbolic_svg ... ok
+2026-09-25T02:09:25.264610Z 01O test tests::adwaita_preferences_other_symbolic_svg ... ok
+2026-09-25T02:09:25.264930Z 01O test tests::adwaita_preferences_system_notifications_symbolic_svg ... ok
+2026-09-25T02:09:25.265435Z 01O test tests::adwaita_radio_mixed_symbolic_svg ... ok
+2026-09-25T02:09:25.265942Z 01O test tests::adwaita_software_update_urgent_symbolic_svg ... ok
+2026-09-25T02:09:25.266043Z 01O test tests::adwaita_radio_symbolic_svg ... ok
+2026-09-25T02:09:25.266066Z 01O test tests::adwaita_selection_end_symbolic_rtl_svg ... ok
+2026-09-25T02:09:25.266451Z 01O test tests::adwaita_preferences_color_symbolic_svg ... ok
+2026-09-25T02:09:25.266623Z 01O test tests::adwaita_semi_starred_symbolic_rtl_svg ... ok
+2026-09-25T02:09:25.267001Z 01O test tests::adwaita_preferences_system_details_symbolic_svg ... ok
+2026-09-25T02:09:25.267151Z 01O test tests::adwaita_printer_warning_symbolic_svg ... ok
+2026-09-25T02:09:25.267202Z 01O test tests::adwaita_preferences_system_sharing_symbolic_svg ... ok
+2026-09-25T02:09:25.267227Z 01O test tests::adwaita_selection_end_symbolic_svg ... ok
+2026-09-25T02:09:25.267691Z 01O test tests::adwaita_process_stop_symbolic_svg ... ok
+2026-09-25T02:09:25.267963Z 01O test tests::adwaita_security_high_symbolic_svg ... ok
+2026-09-25T02:09:25.268497Z 01O test tests::adwaita_preferences_system_network_symbolic_svg ... ok
+2026-09-25T02:09:25.269029Z 01O test tests::adwaita_selection_start_symbolic_svg ... ok
+2026-09-25T02:09:25.269051Z 01O test tests::adwaita_semi_starred_symbolic_svg ... ok
+2026-09-25T02:09:25.269459Z 01O test tests::adwaita_selection_start_symbolic_rtl_svg ... ok
+2026-09-25T02:09:25.269712Z 01O test tests::adwaita_scanner_symbolic_svg ... ok
+2026-09-25T02:09:25.270356Z 01O test tests::adwaita_software_update_available_symbolic_svg ... ok
+2026-09-25T02:09:25.270649Z 01O test tests::adwaita_system_file_manager_symbolic_svg ... ok
+2026-09-25T02:09:25.270851Z 01O test tests::adwaita_star_new_symbolic_svg ... ok
+2026-09-25T02:09:25.271066Z 01O test tests::adwaita_send_to_symbolic_svg ... ok
+2026-09-25T02:09:25.271368Z 01O test tests::adwaita_security_low_symbolic_svg ... ok
+2026-09-25T02:09:25.273127Z 01O test tests::adwaita_rotation_allowed_symbolic_svg ... ok
+2026-09-25T02:09:25.273131Z 01O test tests::adwaita_system_lock_screen_symbolic_svg ... ok
+2026-09-25T02:09:25.274264Z 01O test tests::adwaita_security_medium_symbolic_svg ... ok
+2026-09-25T02:09:25.275037Z 01O test tests::adwaita_text_x_generic_symbolic_svg ... ok
+2026-09-25T02:09:25.275256Z 01O test tests::adwaita_system_run_symbolic_svg ... ok
+2026-09-25T02:09:25.276123Z 01O test tests::adwaita_system_help_symbolic_svg ... ok
+2026-09-25T02:09:25.276127Z 01O test tests::adwaita_start_here_symbolic_svg ... ok
+2026-09-25T02:09:25.276423Z 01O test tests::adwaita_task_due_symbolic_svg ... ok
+2026-09-25T02:09:25.277342Z 01O test tests::adwaita_system_software_install_symbolic_svg ... ok
+2026-09-25T02:09:25.277345Z 01O test tests::adwaita_touchpad_disabled_symbolic_svg ... ok
+2026-09-25T02:09:25.277541Z 01O test tests::adwaita_system_search_symbolic_svg ... ok
+2026-09-25T02:09:25.277768Z 01O test tests::adwaita_system_shutdown_symbolic_svg ... ok
+2026-09-25T02:09:25.277942Z 01O test tests::adwaita_system_users_symbolic_svg ... ok
+2026-09-25T02:09:25.279280Z 01O test tests::adwaita_starred_symbolic_svg ... ok
+2026-09-25T02:09:25.279285Z 01O test tests::adwaita_user_desktop_symbolic_svg ... ok
+2026-09-25T02:09:25.279340Z 01O test tests::adwaita_task_past_due_symbolic_svg ... ok
+2026-09-25T02:09:25.281167Z 01O test tests::adwaita_user_trash_symbolic_svg ... ok
+2026-09-25T02:09:25.281169Z 01O test tests::adwaita_user_available_symbolic_svg ... ok
+2026-09-25T02:09:25.281170Z 01O test tests::adwaita_user_bookmarks_symbolic_svg ... ok
+2026-09-25T02:09:25.281171Z 01O test tests::adwaita_user_idle_symbolic_svg ... ok
+2026-09-25T02:09:25.281171Z 01O test tests::adwaita_user_away_symbolic_svg ... ok
+2026-09-25T02:09:25.281172Z 01O test tests::adwaita_tab_new_symbolic_svg ... ok
+2026-09-25T02:09:25.281172Z 01O test tests::adwaita_tools_check_spelling_symbolic_svg ... ok
+2026-09-25T02:09:25.281176Z 01O test tests::adwaita_user_trash_full_symbolic_svg ... ok
+2026-09-25T02:09:25.281702Z 01O test tests::adwaita_thunderbolt_acquiring_symbolic_svg ... ok
+2026-09-25T02:09:25.281707Z 01O test tests::adwaita_user_not_tracked_symbolic_svg ... ok
+2026-09-25T02:09:25.282068Z 01O test tests::adwaita_thunderbolt_symbolic_svg ... ok
+2026-09-25T02:09:25.282088Z 01O test tests::adwaita_video_x_generic_symbolic_svg ... ok
+2026-09-25T02:09:25.282162Z 01O test tests::adwaita_utilities_system_monitor_symbolic_svg ... ok
+2026-09-25T02:09:25.282258Z 01O test tests::adwaita_uninterruptible_power_supply_symbolic_svg ... ok
+2026-09-25T02:09:25.282261Z 01O test tests::adwaita_text_editor_symbolic_svg ... ok
+2026-09-25T02:09:25.282314Z 01O test tests::adwaita_user_status_pending_symbolic_svg ... ok
+2026-09-25T02:09:25.283472Z 01O test tests::adwaita_user_info_symbolic_svg ... ok
+2026-09-25T02:09:25.284408Z 01O test tests::adwaita_user_busy_symbolic_svg ... ok
+2026-09-25T02:09:25.284414Z 01O test tests::adwaita_video_display_symbolic_svg ... ok
+2026-09-25T02:09:25.284417Z 01O test tests::adwaita_user_invisible_symbolic_svg ... ok
+2026-09-25T02:09:25.285187Z 01O test tests::adwaita_video_joined_displays_symbolic_svg ... ok
+2026-09-25T02:09:25.286057Z 01O test tests::adwaita_utilities_terminal_symbolic_svg ... ok
+2026-09-25T02:09:25.286154Z 01O test tests::adwaita_view_continuous_symbolic_svg ... ok
+2026-09-25T02:09:25.286159Z 01O test tests::adwaita_system_switch_user_symbolic_svg ... ok
+2026-09-25T02:09:25.286398Z 01O test tests::adwaita_view_more_horizontal_symbolic_svg ... ok
+2026-09-25T02:09:25.286836Z 01O test tests::adwaita_user_offline_symbolic_svg ... ok
+2026-09-25T02:09:25.287612Z 01O test tests::adwaita_view_grid_symbolic_svg ... ok
+2026-09-25T02:09:25.287863Z 01O test tests::adwaita_user_home_symbolic_svg ... ok
+2026-09-25T02:09:25.288475Z 01O test tests::adwaita_video_single_display_symbolic_svg ... ok
+2026-09-25T02:09:25.288479Z 01O test tests::adwaita_window_close_symbolic_svg ... ok
+2026-09-25T02:09:25.289365Z 01O test tests::adwaita_tv_symbolic_svg ... ok
+2026-09-25T02:09:25.289856Z 01O test tests::adwaita_view_more_symbolic_svg ... ok
+2026-09-25T02:09:25.290413Z 01O test tests::bugs_bug112_svg_delayed_attributes_svg ... ok
+2026-09-25T02:09:25.290626Z 01O test tests::adwaita_view_mirror_symbolic_svg ... ok
+2026-09-25T02:09:25.290763Z 01O test tests::adwaita_view_sort_descending_symbolic_svg ... ok
+2026-09-25T02:09:25.290898Z 01O test tests::adwaita_weather_overcast_symbolic_svg ... ok
+2026-09-25T02:09:25.291422Z 01O test tests::adwaita_view_dual_symbolic_svg ... ok
+2026-09-25T02:09:25.291807Z 01O test tests::adwaita_view_refresh_symbolic_svg ... ok
+2026-09-25T02:09:25.292112Z 01O test tests::adwaita_view_sort_ascending_symbolic_svg ... ok
+2026-09-25T02:09:25.292519Z 01O test tests::bug525_specificity_svg ... ok
+2026-09-25T02:09:25.292952Z 01O test tests::bugs_bug245_negative_dashoffset_svg ... ok
+2026-09-25T02:09:25.293082Z 01O test tests::adwaita_weather_few_clouds_night_symbolic_svg ... ok
+2026-09-25T02:09:25.293226Z 01O test tests::bug483_attribute_selectors_svg ... ok
+2026-09-25T02:09:25.293290Z 01O test tests::adwaita_window_minimize_symbolic_svg ... ok
+2026-09-25T02:09:25.293955Z 01O test tests::adwaita_view_app_grid_symbolic_svg ... ok
+2026-09-25T02:09:25.293958Z 01O test tests::adwaita_view_fullscreen_symbolic_svg ... ok
+2026-09-25T02:09:25.293958Z 01O test tests::bugs_bug1128_elliptical_arcs_big_radius_svg ... ok
+2026-09-25T02:09:25.293959Z 01O test tests::adwaita_view_wrapped_symbolic_svg ... ok
+2026-09-25T02:09:25.294359Z 01O test tests::adwaita_weather_showers_scattered_symbolic_svg ... ok
+2026-09-25T02:09:25.294981Z 01O test tests::adwaita_weather_snow_symbolic_svg ... ok
+2026-09-25T02:09:25.295437Z 01O test tests::adwaita_view_wrapped_symbolic_rtl_svg ... ok
+2026-09-25T02:09:25.295441Z 01O test tests::adwaita_view_list_symbolic_svg ... ok
+2026-09-25T02:09:25.295637Z 01O test tests::adwaita_window_maximize_symbolic_svg ... ok
+2026-09-25T02:09:25.295640Z 01O test tests::adwaita_view_paged_symbolic_svg ... ok
+2026-09-25T02:09:25.295867Z 01O test tests::bugs_bug181_inheritable_attrs_in_svg_svg ... ok
+2026-09-25T02:09:25.295871Z 01O test tests::adwaita_web_browser_symbolic_svg ... ok
+2026-09-25T02:09:25.296192Z 01O test tests::adwaita_x_office_calendar_symbolic_svg ... ok
+2026-09-25T02:09:25.296547Z 01O test tests::adwaita_zoom_in_symbolic_svg ... ok
+2026-09-25T02:09:25.296899Z 01O test tests::adwaita_weather_severe_alert_symbolic_svg ... ok
+2026-09-25T02:09:25.296901Z 01O test tests::adwaita_zoom_fit_best_symbolic_svg ... ok
+2026-09-25T02:09:25.296982Z 01O test tests::adwaita_zoom_out_symbolic_svg ... ok
+2026-09-25T02:09:25.296987Z 01O test tests::adwaita_view_restore_symbolic_svg ... ok
+2026-09-25T02:09:25.297816Z 01O test tests::adwaita_x_office_drawing_symbolic_svg ... ok
+2026-09-25T02:09:25.297821Z 01O test tests::adwaita_window_restore_symbolic_svg ... ok
+2026-09-25T02:09:25.297958Z 01O test tests::bugs_bug548_data_url_without_mimetype_svg ... ok
+2026-09-25T02:09:25.298488Z 01O test tests::adwaita_x_office_spreadsheet_symbolic_svg ... ok
+2026-09-25T02:09:25.298610Z 01O test tests::adwaita_weather_clear_night_symbolic_svg ... ok
+2026-09-25T02:09:25.298736Z 01O test tests::adwaita_zoom_original_symbolic_svg ... ok
+2026-09-25T02:09:25.303744Z 01O test tests::adwaita_weather_fog_symbolic_svg ... ok
+2026-09-25T02:09:25.303747Z 01O test tests::adwaita_x_office_document_symbolic_svg ... ok
+2026-09-25T02:09:25.303748Z 01O test tests::adwaita_weather_few_clouds_symbolic_svg ... ok
+2026-09-25T02:09:25.303749Z 01O test tests::adwaita_view_pin_symbolic_svg ... ok
+2026-09-25T02:09:25.303749Z 01O test tests::bugs_bug609_clippath_transform_svg ... ok
+2026-09-25T02:09:25.303750Z 01O test tests::bugs_bug786372_default_style_type_svg ... ok
+2026-09-25T02:09:25.306505Z 01O test tests::adwaita_weather_showers_symbolic_svg ... ok
+2026-09-25T02:09:25.306535Z 01O test tests::adwaita_weather_clear_symbolic_svg ... ok
+2026-09-25T02:09:25.306586Z 01O test tests::bugs_bug776297_marker_on_non_path_elements_svg ... ok
+2026-09-25T02:09:25.306599Z 01O test tests::bugs_bug108_font_size_relative_svg ... ok
+2026-09-25T02:09:25.306670Z 01O test tests::bugs_bug373_gradient_userspaceonuse_svg ... ok
+2026-09-25T02:09:25.306696Z 01O test tests::adwaita_x_office_address_book_symbolic_svg ... ok
+2026-09-25T02:09:25.306743Z 01O test tests::adwaita_x_office_presentation_symbolic_svg ... ok
+2026-09-25T02:09:25.306789Z 01O test tests::bugs_ignore_577_multiple_font_families_svg ... ok
+2026-09-25T02:09:25.306799Z 01O test tests::bugs_bug788_inner_svg_viewbox_svg ... ok
+2026-09-25T02:09:25.306839Z 01O test tests::duplicate_id_svg ... ok
+2026-09-25T02:09:25.320482Z 01O test tests::adwaita_weather_windy_symbolic_svg ... ok
+2026-09-25T02:09:25.320485Z 01O test tests::bugs_bug763386_marker_coincident_svg ... ok
+2026-09-25T02:09:25.320486Z 01O test tests::bugs_bug718_rect_negative_rx_ry_svg ... ok
+2026-09-25T02:09:25.320487Z 01O test tests::bugs_bug590_mask_units_svg ... ok
+2026-09-25T02:09:25.320488Z 01O test tests::bugs_bug689832_unresolved_gradient_svg ... ok
+2026-09-25T02:09:25.320492Z 01O test tests::bugs_bug510_pattern_fill_opacity_svg ... ok
+2026-09-25T02:09:25.320494Z 01O test tests::bugs_bug668_small_caps_svg ... ok
+2026-09-25T02:09:25.320498Z 01O test tests::bugs_bug761871_reset_reflection_points_svg ... ok
+2026-09-25T02:09:25.320502Z 01O test tests::bugs_bug494_text_accumulate_dy_svg ... ok
+2026-09-25T02:09:25.320505Z 01O test tests::bugs_bug506_pattern_fallback_svg ... ok
+2026-09-25T02:09:25.320508Z 01O test tests::bugs_bug372_small_arcs_svg ... ok
+2026-09-25T02:09:25.320588Z 01O test tests::bugs_bug165_zero_length_subpath_square_linecap_svg ... ok
+2026-09-25T02:09:25.320592Z 01O test tests::bugs_bug761175_recursive_masks_svg ... ok
+2026-09-25T02:09:25.320809Z 01O test tests::bugs_bug563933_svg ... ok
+2026-09-25T02:09:25.320813Z 01O test tests::bugs_bug282_drop_shadow_svg ... ok
+2026-09-25T02:09:25.320878Z 01O test tests::ignore_filter_composite_color_interpolation_filters_svg ... ok
+2026-09-25T02:09:25.320899Z 01O test tests::adwaita_weather_storm_symbolic_svg ... ok
+2026-09-25T02:09:25.321259Z 01O test tests::bugs_bug667_tspan_visibility_svg ... ok
+2026-09-25T02:09:25.329306Z 01O test tests::include_compressed_svg ... ok
+2026-09-25T02:09:25.329312Z 01O test tests::bugs_bug403357_svg ... ok
+2026-09-25T02:09:25.329317Z 01O test tests::bugs_bug241_light_source_type_svg ... ok
+2026-09-25T02:09:25.329344Z 01O test tests::gzip_compressed_svg ... ok
+2026-09-25T02:09:25.334165Z 01O test tests::bugs_bug510_pattern_fill_svg ... ok
+2026-09-25T02:09:25.336635Z 01O test tests::css_import_url_svg ... ok
+2026-09-25T02:09:25.337427Z 01O test tests::specificity_svg ... ok
+2026-09-25T02:09:25.341533Z 01O test tests::hexchat_svg ... ok
+2026-09-25T02:09:25.341538Z 01O test tests::bugs_bug481_tspan_uses_at_least_first_x_svg ... ok
+2026-09-25T02:09:25.344766Z 01O test tests::structural_pseudo_classes_svg ... ok
+2026-09-25T02:09:25.346864Z 01O test tests::bugs_bug363_missing_space_svg ... ok
+2026-09-25T02:09:25.346869Z 01O test tests::bugs_a_inside_text_content_738_svg ... ok
+2026-09-25T02:09:25.353063Z 01O test tests::bugs_bug738367_svg ... ok
+2026-09-25T02:09:25.354960Z 01O test tests::style_with_xml_comments_svg ... ok
+2026-09-25T02:09:25.359548Z 01O test tests::bugs_a_inside_text_content_pseudo_class_738_svg ... ok
+2026-09-25T02:09:25.366660Z 01O test tests::filter_effects_region_svg ... ok
+2026-09-25T02:09:25.375124Z 01O test tests::include_fallback_svg ... ok
+2026-09-25T02:09:25.375129Z 01O test tests::include_text_svg ... ok
+2026-09-25T02:09:25.375159Z 01O test tests::filter_conv_bounds_svg ... ok
+2026-09-25T02:09:25.375731Z 01O test tests::filter_image_from_reference_page_svg ... ok
+2026-09-25T02:09:25.376858Z 01O test tests::css_import_svg ... ok
+2026-09-25T02:09:25.384030Z 01O test tests::rtl_tspan_svg ... ok
+2026-09-25T02:09:25.384880Z 01O test tests::filter_offset_svg ... ok
+2026-09-25T02:09:25.384941Z 01O test tests::bugs_bug642_nested_tspan_dx_dy_svg ... ok
+2026-09-25T02:09:25.385743Z 01O test tests::svg1_1_coords_trans_04_t_svg ... ok
+2026-09-25T02:09:25.393064Z 01O test tests::filter_component_transfer_from_reference_page_svg ... ok
+2026-09-25T02:09:25.393068Z 01O test tests::svg1_1_coords_trans_02_t_svg ... ok
+2026-09-25T02:09:25.401970Z 01O test tests::bugs_bug760180_svg ... ok
+2026-09-25T02:09:25.407229Z 01O test tests::svg1_1_coords_viewattr_01_b_svg ... ok
+2026-09-25T02:09:25.407233Z 01O test tests::svg1_1_coords_trans_08_t_svg ... ok
+2026-09-25T02:09:25.407280Z 01O test tests::font_shorthand_svg ... ok
+2026-09-25T02:09:25.408375Z 01O test tests::bugs_bug730_font_scaling_svg ... ok
+2026-09-25T02:09:25.414107Z 01O test tests::svg1_1_coords_trans_09_t_svg ... ok
+2026-09-25T02:09:25.419376Z 01O test tests::svg1_1_coords_trans_06_t_svg ... ok
+2026-09-25T02:09:25.423004Z 01O test tests::svg1_1_filters_color_02_b_svg ... ok
+2026-09-25T02:09:25.423030Z 01O test tests::svg1_1_coords_viewattr_03_b_svg ... ok
+2026-09-25T02:09:25.423079Z 01O test tests::svg1_1_coords_trans_01_b_svg ... ok
+2026-09-25T02:09:25.426497Z 01O test tests::svg1_1_coords_trans_03_t_svg ... ok
+2026-09-25T02:09:25.426541Z 01O test bug_985_image_rendering_property ... ok
+2026-09-25T02:09:25.426628Z 01O test tests::svg1_1_filters_composite_03_f_svg ... ok
+2026-09-25T02:09:25.428953Z 01O test tests::filter_kernel_unit_length_svg ... ok
+2026-09-25T02:09:25.429427Z 01O test tests::svg1_1_ignore_filters_displace_01_f_svg ... ok
+2026-09-25T02:09:25.430703Z 01O test tests::svg1_1_ignore_filters_example_01_b_svg ... ok
+2026-09-25T02:09:25.431571Z 01O test tests::svg1_1_coords_trans_05_t_svg ... ok
+2026-09-25T02:09:25.432158Z 01O test tests::svg1_1_coords_viewattr_04_f_svg ... ok
+2026-09-25T02:09:25.432162Z 01O test tests::svg1_1_ignore_masking_path_07_b_svg ... ok
+2026-09-25T02:09:25.433245Z 01O test tests::filter_conv_divisor_svg ... ok
+2026-09-25T02:09:25.441461Z 01O test tests::svg1_1_filters_comptran_01_b_svg ... ok
+2026-09-25T02:09:25.444694Z 01O test tests::svg1_1_coords_trans_07_t_svg ... ok
+2026-09-25T02:09:25.450097Z 01O test tests::bugs_bug476507_svg ... ok
+2026-09-25T02:09:25.452731Z 01O test tests::bugs_bug340047_svg ... ok
+2026-09-25T02:09:25.458838Z 01O test tests::svg1_1_filters_gauss_03_f_svg ... ok
+2026-09-25T02:09:25.460099Z 01O test tests::svg1_1_filters_blend_01_b_svg ... ok
+2026-09-25T02:09:25.465865Z 01O test tests::bugs_bug587721_text_transform_svg ... ok
+2026-09-25T02:09:25.471416Z 01O test tests::svg1_1_filters_composite_02_b_svg ... ok
+2026-09-25T02:09:25.471454Z 01O test tests::svg1_1_filters_image_04_f_svg ... ok
+2026-09-25T02:09:25.480284Z 01O test tests::svg1_1_filters_image_05_f_svg ... ok
+2026-09-25T02:09:25.480294Z 01O test tests::svg1_1_filters_diffuse_01_f_svg ... ok
+2026-09-25T02:09:25.480297Z 01O test tests::svg1_1_coords_viewattr_02_b_svg ... ok
+2026-09-25T02:09:25.482623Z 01O test tests::svg1_1_filters_image_03_f_svg ... ok
+2026-09-25T02:09:25.490164Z 01O test tests::svg1_1_masking_path_01_b_svg ... ok
+2026-09-25T02:09:25.491825Z 01O test tests::bugs_bug634324_blur_negative_transform_svg ... ok
+2026-09-25T02:09:25.494823Z 01O test tests::svg1_1_filters_light_02_f_svg ... ok
+2026-09-25T02:09:25.494864Z 01O test tests::svg1_1_filters_image_02_b_svg ... ok
+2026-09-25T02:09:25.496686Z 01O test tests::svg1_1_filters_light_04_f_svg ... ok
+2026-09-25T02:09:25.496696Z 01O test tests::svg1_1_filters_conv_05_f_svg ... ok
+2026-09-25T02:09:25.505454Z 01O test tests::svg1_1_filters_gauss_02_f_svg ... ok
+2026-09-25T02:09:25.506105Z 01O test tests::svg1_1_painting_control_02_f_svg ... ok
+2026-09-25T02:09:25.510691Z 01O test tests::svg1_1_masking_mask_02_f_svg ... ok
+2026-09-25T02:09:25.510697Z 01O test tests::svg1_1_filters_conv_03_f_svg ... ok
+2026-09-25T02:09:25.510705Z 01O test tests::svg1_1_masking_path_03_b_svg ... ok
+2026-09-25T02:09:25.516555Z 01O test tests::svg1_1_masking_path_02_b_svg ... ok
+2026-09-25T02:09:25.525359Z 01O test tests::svg1_1_filters_conv_01_f_svg ... ok
+2026-09-25T02:09:25.526295Z 01O test tests::svg1_1_masking_path_08_b_svg ... ok
+2026-09-25T02:09:25.529340Z 01O test tests::svg1_1_painting_marker_02_f_svg ... ok
+2026-09-25T02:09:25.530160Z 01O test tests::svg1_1_painting_marker_properties_01_f_svg ... ok
+2026-09-25T02:09:25.530174Z 01O test tests::svg1_1_painting_marker_07_f_svg ... ok
+2026-09-25T02:09:25.530735Z 01O test tests::svg1_1_painting_marker_03_f_svg ... ok
+2026-09-25T02:09:25.537770Z 01O test tests::svg1_1_filters_tile_01_b_svg ... ok
+2026-09-25T02:09:25.538782Z 01O test tests::svg1_1_masking_filter_01_f_svg ... ok
+2026-09-25T02:09:25.538788Z 01O test tests::svg1_1_painting_marker_04_f_svg ... ok
+2026-09-25T02:09:25.539996Z 01O test tests::svg1_1_filters_light_01_f_svg ... ok
+2026-09-25T02:09:25.539999Z 01O test tests::svg1_1_painting_stroke_06_t_svg ... ok
+2026-09-25T02:09:25.541965Z 01O test tests::svg1_1_painting_stroke_05_t_svg ... ok
+2026-09-25T02:09:25.542683Z 01O test tests::svg1_1_painting_marker_06_f_svg ... ok
+2026-09-25T02:09:25.546192Z 01O test tests::svg1_1_painting_stroke_09_t_svg ... ok
+2026-09-25T02:09:25.549328Z 01O test tests::svg1_1_masking_path_05_f_svg ... ok
+2026-09-25T02:09:25.549336Z 01O test tests::svg1_1_painting_stroke_07_t_svg ... ok
+2026-09-25T02:09:25.551481Z 01O test tests::svg1_1_masking_intro_01_f_svg ... ok
+2026-09-25T02:09:25.551487Z 01O test tests::svg1_1_painting_stroke_08_t_svg ... ok
+2026-09-25T02:09:25.551501Z 01O test tests::svg1_1_painting_stroke_01_t_svg ... ok
+2026-09-25T02:09:25.551534Z 01O test tests::svg1_1_masking_path_04_b_svg ... ok
+2026-09-25T02:09:25.551751Z 01O test tests::svg1_1_painting_stroke_02_t_svg ... ok
+2026-09-25T02:09:25.552238Z 01O test tests::svg1_1_filters_gauss_01_b_svg ... ok
+2026-09-25T02:09:25.553045Z 01O test tests::svg1_1_painting_stroke_03_t_svg ... ok
+2026-09-25T02:09:25.553767Z 01O test tests::svg1_1_painting_stroke_04_t_svg ... ok
+2026-09-25T02:09:25.554696Z 01O test tests::svg1_1_filters_turb_02_f_svg ... ok
+2026-09-25T02:09:25.563422Z 01O test tests::svg1_1_painting_marker_01_f_svg ... ok
+2026-09-25T02:09:25.564153Z 01O test tests::svg1_1_paths_data_01_t_svg ... ok
+2026-09-25T02:09:25.567231Z 01O test tests::svg1_1_paths_data_07_t_svg ... ok
+2026-09-25T02:09:25.572200Z 01O test tests::svg1_1_filters_specular_01_f_svg ... ok
+2026-09-25T02:09:25.572474Z 01O test tests::svg1_1_paths_data_02_t_svg ... ok
+2026-09-25T02:09:25.572604Z 01O test tests::svg1_1_paths_data_06_t_svg ... ok
+2026-09-25T02:09:25.572939Z 01O test tests::svg1_1_paths_data_13_t_svg ... ok
+2026-09-25T02:09:25.572953Z 01O test tests::svg1_1_paths_data_05_t_svg ... ok
+2026-09-25T02:09:25.574668Z 01O test tests::svg1_1_paths_data_04_t_svg ... ok
+2026-09-25T02:09:25.576055Z 01O test tests::svg1_1_paths_data_12_t_svg ... ok
+2026-09-25T02:09:25.576687Z 01O test tests::svg1_1_paths_data_14_t_svg ... ok
+2026-09-25T02:09:25.576694Z 01O test tests::svg1_1_paths_data_15_t_svg ... ok
+2026-09-25T02:09:25.580101Z 01O test tests::svg1_1_masking_opacity_01_b_svg ... ok
+2026-09-25T02:09:25.580505Z 01O test tests::svg1_1_paths_data_03_f_svg ... ok
+2026-09-25T02:09:25.583533Z 01O test tests::svg1_1_paths_data_18_f_svg ... ok
+2026-09-25T02:09:25.590953Z 01O test tests::svg1_1_pservers_grad_03_b_svg ... ok
+2026-09-25T02:09:25.590966Z 01O test tests::svg1_1_filters_overview_01_b_svg ... ok
+2026-09-25T02:09:25.592753Z 01O test tests::svg1_1_paths_data_10_t_svg ... ok
+2026-09-25T02:09:25.592762Z 01O test tests::svg1_1_pservers_grad_04_b_svg ... ok
+2026-09-25T02:09:25.594135Z 01O test tests::svg1_1_pservers_grad_07_b_svg ... ok
+2026-09-25T02:09:25.594369Z 01O test tests::svg1_1_pservers_grad_01_b_svg ... ok
+2026-09-25T02:09:25.597873Z 01O test tests::svg1_1_pservers_grad_06_b_svg ... ok
+2026-09-25T02:09:25.598145Z 01O test tests::svg1_1_paths_data_19_f_svg ... ok
+2026-09-25T02:09:25.598579Z 01O test tests::svg1_1_paths_data_16_t_svg ... ok
+2026-09-25T02:09:25.601985Z 01O test tests::svg1_1_paths_data_20_f_svg ... ok
+2026-09-25T02:09:25.602000Z 01O test tests::svg1_1_filters_felem_02_f_svg ... ok
+2026-09-25T02:09:25.602063Z 01O test tests::svg1_1_pservers_grad_09_b_svg ... ok
+2026-09-25T02:09:25.602935Z 01O test tests::svg1_1_filters_light_03_f_svg ... ok
+2026-09-25T02:09:25.603175Z 01O test tests::svg1_1_filters_background_01_f_svg ... ok
+2026-09-25T02:09:25.605032Z 01O test tests::svg1_1_masking_mask_01_b_svg ... ok
+2026-09-25T02:09:25.606082Z 01O test tests::svg1_1_pservers_grad_15_b_svg ... ok
+2026-09-25T02:09:25.606661Z 01O test tests::svg1_1_pservers_grad_08_b_svg ... ok
+2026-09-25T02:09:25.607200Z 01O test tests::svg1_1_paths_data_08_t_svg ... ok
+2026-09-25T02:09:25.610942Z 01O test tests::svg1_1_pservers_grad_05_b_svg ... ok
+2026-09-25T02:09:25.614357Z 01O test tests::svg1_1_filters_turb_01_f_svg ... ok
+2026-09-25T02:09:25.614370Z 01O test tests::svg1_1_pservers_grad_22_b_svg ... ok
+2026-09-25T02:09:25.618147Z 01O test tests::svg1_1_pservers_grad_16_b_svg ... ok
+2026-09-25T02:09:25.618405Z 01O test tests::svg1_1_pservers_grad_14_b_svg ... ok
+2026-09-25T02:09:25.618788Z 01O test tests::svg1_1_pservers_grad_11_b_svg ... ok
+2026-09-25T02:09:25.624237Z 01O test tests::svg1_1_pservers_grad_02_b_svg ... ok
+2026-09-25T02:09:25.624250Z 01O test tests::svg1_1_pservers_pattern_04_f_svg ... ok
+2026-09-25T02:09:25.628420Z 01O test tests::svg1_1_pservers_grad_10_b_svg ... ok
+2026-09-25T02:09:25.628761Z 01O test tests::svg1_1_pservers_pattern_07_f_svg ... ok
+2026-09-25T02:09:25.629607Z 01O test tests::svg1_1_pservers_pattern_05_f_svg ... ok
+2026-09-25T02:09:25.631030Z 01O test tests::svg1_1_pservers_grad_12_b_svg ... ok
+2026-09-25T02:09:25.632533Z 01O test tests::svg1_1_pservers_pattern_08_f_svg ... ok
+2026-09-25T02:09:25.633973Z 01O test tests::svg1_1_filters_offset_01_b_svg ... ok
+2026-09-25T02:09:25.633985Z 01O test tests::svg1_1_shapes_intro_02_f_svg ... ok
+2026-09-25T02:09:25.636635Z 01O test tests::svg1_1_shapes_intro_01_t_svg ... ok
+2026-09-25T02:09:25.637005Z 01O test tests::svg1_1_pservers_pattern_01_b_svg ... ok
+2026-09-25T02:09:25.639249Z 01O test tests::svg1_1_struct_cond_01_t_svg ... ok
+2026-09-25T02:09:25.640568Z 01O test tests::svg1_1_filters_overview_02_b_svg ... ok
+2026-09-25T02:09:25.641979Z 01O test tests::svg1_1_pservers_grad_18_b_svg ... ok
+2026-09-25T02:09:25.642033Z 01O test tests::svg1_1_struct_image_05_b_svg ... ok
+2026-09-25T02:09:25.645285Z 01O test tests::svg1_1_pservers_pattern_02_f_svg ... ok
+2026-09-25T02:09:25.648380Z 01O test tests::svg1_1_pservers_pattern_03_f_svg ... ok
+2026-09-25T02:09:25.648385Z 01O test tests::svg1_1_pservers_pattern_06_f_svg ... ok
+2026-09-25T02:09:25.648429Z 01O test tests::svg1_1_paths_data_09_t_svg ... ok
+2026-09-25T02:09:25.648467Z 01O test tests::svg1_1_pservers_grad_24_f_svg ... ok
+2026-09-25T02:09:25.648782Z 01O test tests::svg1_1_pservers_grad_23_f_svg ... ok
+2026-09-25T02:09:25.649546Z 01O test tests::svg1_1_struct_use_03_t_svg ... ok
+2026-09-25T02:09:25.649551Z 01O test tests::svg1_1_struct_use_04_b_svg ... ok
+2026-09-25T02:09:25.649731Z 01O test tests::svg1_1_pservers_grad_stops_01_f_svg ... ok
+2026-09-25T02:09:25.649761Z 01O test tests::svg1_1_styling_css_01_b_svg ... ok
+2026-09-25T02:09:25.650743Z 01O test tests::svg1_1_filters_overview_03_b_svg ... ok
+2026-09-25T02:09:25.651851Z 01O test tests::system_language_en_svg ... ok
+2026-09-25T02:09:25.651936Z 01O test tests::xml_lang_css_inherit_svg ... ok
+2026-09-25T02:09:25.651962Z 01O test tests::svg1_1_struct_use_10_f_svg ... ok
+2026-09-25T02:09:25.653552Z 01O test tests::system_language_other_svg ... ok
+2026-09-25T02:09:25.653554Z 01O test tests::system_language_de_svg ... ok
+2026-09-25T02:09:25.653616Z 01O test tests::xml_lang_css_svg ... ok
+2026-09-25T02:09:25.653619Z 01O test use_context_stroke ... ok
+2026-09-25T02:09:25.654125Z 01O test tests::svg1_1_filters_composite_04_f_svg ... ok
+2026-09-25T02:09:25.656230Z 01O test tests::svg1_1_paths_data_17_f_svg ... ok
+2026-09-25T02:09:25.656369Z 01O test tests::svg1_1_styling_css_02_b_svg ... ok
+2026-09-25T02:09:25.656380Z 01O test tests::svg1_1_styling_css_03_b_svg ... ok
+2026-09-25T02:09:25.657218Z 01O test xinclude_data_url ... ok
+2026-09-25T02:09:25.659651Z 01O test tests::svg1_1_filters_composite_05_f_svg ... ok
+2026-09-25T02:09:25.663575Z 01O test tests::svg1_1_pservers_pattern_09_f_svg ... ok
+2026-09-25T02:09:25.664157Z 01O test tests::svg1_1_styling_css_08_f_svg ... ok
+2026-09-25T02:09:25.666421Z 01O test tests::svg1_1_styling_css_04_f_svg ... ok
+2026-09-25T02:09:25.669309Z 01O test tests::svg1_1_struct_use_09_b_svg ... ok
+2026-09-25T02:09:25.669311Z 01O test tests::svg1_1_text_align_01_b_svg ... ok
+2026-09-25T02:09:25.669321Z 01O test tests::svg1_1_text_align_03_b_svg ... ok
+2026-09-25T02:09:25.670900Z 01O test tests::svg1_1_struct_svg_03_f_svg ... ok
+2026-09-25T02:09:25.671628Z 01O test xinclude_non_utf8 ... ok
+2026-09-25T02:09:25.675980Z 01O test tests::svg1_1_styling_css_07_f_svg ... ok
+2026-09-25T02:09:25.676381Z 01O test tests::svg1_1_struct_cond_03_t_svg ... ok
+2026-09-25T02:09:25.676444Z 01O test tests::text_objectboundingbox_svg ... ok
+2026-09-25T02:09:25.676512Z 01O test tests::svg2_multi_filter_svg ... ok
+2026-09-25T02:09:25.677500Z 01O test tests::svg1_1_filters_light_05_f_svg ... ok
+2026-09-25T02:09:25.677817Z 01O test tests::svg1_1_text_text_08_b_svg ... ok
+2026-09-25T02:09:25.679282Z 01O test tests::svg1_1_struct_symbol_01_b_svg ... ok
+2026-09-25T02:09:25.679509Z 01O test tests::svg2_text_paint_order_svg ... ok
+2026-09-25T02:09:25.684932Z 01O test tests::svg1_1_text_tref_01_b_svg ... ok
+2026-09-25T02:09:25.685926Z 01O test tests::svg1_1_text_fonts_02_t_svg ... ok
+2026-09-25T02:09:25.688958Z 01O test tests::svg1_1_filters_displace_02_f_svg ... ok
+2026-09-25T02:09:25.690003Z 01O test tests::svg1_1_struct_group_03_t_svg ... ok
+2026-09-25T02:09:25.690576Z 01O test tests::svg1_1_text_align_02_b_svg ... ok
+2026-09-25T02:09:25.691710Z 01O test tests::svg1_1_text_text_10_t_svg ... ok
+2026-09-25T02:09:25.693048Z 01O test tests::svg1_1_text_text_03_b_svg ... FAILED
+2026-09-25T02:09:25.694915Z 01O test tests::svg1_1_text_tref_03_b_svg ... ok
+2026-09-25T02:09:25.695187Z 01O test tests::svg1_1_struct_use_01_t_svg ... ok
+2026-09-25T02:09:25.699991Z 01O test tests::svg1_1_filters_color_01_b_svg ... ok
+2026-09-25T02:09:25.701458Z 01O test tests::svg1_1_text_tref_02_b_svg ... ok
+2026-09-25T02:09:25.705956Z 01O test tests::svg1_1_types_basic_02_f_svg ... ok
+2026-09-25T02:09:25.710087Z 01O test tests::svg2_paint_order_svg ... ok
+2026-09-25T02:09:25.717368Z 01O test tests::svg1_1_filters_morph_01_f_svg ... ok
+2026-09-25T02:09:25.750081Z 01O test tests::svg1_1_filters_conv_02_f_svg ... ok
+2026-09-25T02:09:25.760606Z 01O test tests::svg1_1_filters_image_01_b_svg ... ok
+2026-09-25T02:09:25.856885Z 01O test tests::svg1_1_text_dominant_baseline_01_svg ... ok
+2026-09-25T02:09:25.895821Z 01O test tests::svg1_1_filters_conv_04_f_svg ... ok
+2026-09-25T02:09:25.974303Z 01O test tests::svg2_mix_blend_mode_svg ... ok
+2026-09-25T02:09:26.564921Z 01O test tests::svg2_gradient_01_b_svg ... ok
+2026-09-25T02:09:28.326611Z 01O test tests::bugs_bug603550_mask_luminance_svg ... ok
+2026-09-25T02:09:28.326618Z 01O 
+2026-09-25T02:09:28.326619Z 01O failures:
+2026-09-25T02:09:28.326619Z 01O 
+2026-09-25T02:09:28.326620Z 01O ---- tests::svg1_1_text_text_03_b_svg stdout ----
+2026-09-25T02:09:28.326621Z 01O text-text-03-b: 12 pixels changed with maximum difference of 255
+2026-09-25T02:09:28.326622Z 01O out: /builds/GNOME/librsvg/tests/output/text-text-03-b-out.png
+2026-09-25T02:09:28.326623Z 01O diff: /builds/GNOME/librsvg/tests/output/text-text-03-b-diff.png
+2026-09-25T02:09:28.326623Z 01O 
+2026-09-25T02:09:28.326624Z 01O thread 'tests::svg1_1_text_text_03_b_svg' panicked at rsvg/src/test_utils/reference_utils.rs:85:25:
+2026-09-25T02:09:28.326624Z 01O surfaces are too different
+2026-09-25T02:09:28.326625Z 01O note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+2026-09-25T02:09:28.326626Z 01O 
+2026-09-25T02:09:28.326626Z 01O 
+2026-09-25T02:09:28.326627Z 01O failures:
+2026-09-25T02:09:28.326627Z 01O     tests::svg1_1_text_text_03_b_svg
+2026-09-25T02:09:28.326628Z 01O 
+2026-09-25T02:09:28.326628Z 01O test result: FAILED. 751 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.23s
+2026-09-25T02:09:28.326629Z 01O 
+2026-09-25T02:09:28.378629Z 01E error: test failed, to rerun pass `-p librsvg --test reference`
+2026-09-25T02:09:28.404871Z 00O section_end:1790302168:step_script[0K
+2026-09-25T02:09:28.405845Z 00O+section_start:1790302168:upload_artifacts_on_failure[0K
+2026-09-25T02:09:28.405851Z 00O+[0K[36;1mUploading artifacts for failed job[0;m[0;m
+2026-09-25T02:09:28.587608Z 01O [32;1mUploading artifacts...[0;m
+2026-09-25T02:09:28.649424Z 01E tests/output: found 5 matching artifact files and directories[0;m 
+2026-09-25T02:09:29.439837Z 01E Uploading artifacts as "archive" to coordinator... 201 Created[0;m  correlation_id[0;m=01M3B569Q7KVQ6NAFJF79SED24 id[0;m=7104250 status[0;m=201 token[0;m=69_bHKfxf
+2026-09-25T02:09:29.449076Z 00O section_end:1790302169:upload_artifacts_on_failure[0K
+2026-09-25T02:09:29.449505Z 00O+section_start:1790302169:cleanup_file_variables[0K
+2026-09-25T02:09:29.449511Z 00O+[0K[36;1mCleaning up project directory and file based variables[0;m[0;m
+2026-09-25T02:09:29.664950Z 00O section_end:1790302169:cleanup_file_variables[0K
+2026-09-25T02:09:29.674877Z 00O+[32;1mContainer runner-xnn-t9br-project-296-concurrent-2-9803989a0bbc7831-predefined disconnected from network bridge[0;m
+2026-09-25T02:09:30.464018Z 00O [31;1mERROR: Job failed: exit code 101[0;m

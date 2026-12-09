@@ -1,0 +1,2 @@
+CREATE UNIQUE INDEX "result_review_command_receipts_task_authority_uidx" ON "result_review_command_receipts" ("authority_task_id","actor_key","command_id") WHERE "authority_kind" = 'task_actor';--> statement-breakpoint
+CREATE UNIQUE INDEX "result_review_command_receipts_goal_authority_uidx" ON "result_review_command_receipts" ("command_id") WHERE "authority_kind" = 'goal_actor';

@@ -1,0 +1,12 @@
+.capturePage {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  margin: 0;
+  padding: 0;
+  background: #ffffff;
+}
+
+.capturePage > [data-wireframe-capture-root] {
+  margin: 0;
+}

@@ -1,0 +1,1 @@
+CREATE INDEX "forge_ci_head_states_outcome_delivery_idx" ON "forge_ci_head_states" ("outcome_delivery_id") WHERE "outcome_delivery_id" IS NOT NULL;

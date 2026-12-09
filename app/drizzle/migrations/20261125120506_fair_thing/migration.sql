@@ -1,0 +1,1 @@
+ALTER TABLE "pending_agent_inputs" ADD COLUMN "covered_attachment_notices" jsonb;

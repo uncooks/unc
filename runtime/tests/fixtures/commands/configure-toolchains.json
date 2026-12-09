@@ -1,0 +1,24 @@
+{
+  "command": {
+    "v": 34,
+    "kind": "command",
+    "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+    "command": {
+      "type": "ConfigureToolchains",
+      "toolchains": [
+        { "tool": "jq", "version": "1.7.1" },
+        { "tool": "npm:@unc/example", "version": "2.1.0-rc.1" }
+      ],
+      "repoRetentionDays": [
+        { "repo": "github.com-owner-repository", "days": 7 },
+        { "repo": "github.com-owner-archive", "days": null }
+      ]
+    }
+  },
+  "ackResults": [
+    { "outcome": "applied", "installRunId": "01ARZ3NDEKTSV4RRFFQ69G5FAW" },
+    { "outcome": "alreadyApplied" },
+    { "outcome": "ignored" },
+    { "outcome": "late" }
+  ]
+}

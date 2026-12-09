@@ -1,0 +1,72 @@
+# =============================================================================
+# unc — Documentation Site (docs.unc.sh)
+# =============================================================================
+# VitePress build of docs/, served as static files by nginx. No runtime deps.
+#
+# Build context: repo root (not docs/), same as Dockerfile.app.
+# =============================================================================
+
+# --- Builder ---
+FROM node:26-bookworm-slim AS builder
+
+# PNPM_HOME makes pnpm's content-addressable store resolve to /pnpm/store,
+# which the install step below mounts as a BuildKit cache.
+ENV PNPM_HOME=/pnpm
+ENV PATH="$PNPM_HOME:$PATH"
+RUN npm install -g pnpm@12.18.0
+
+WORKDIR /docs
+
+# pnpm-workspace.yaml carries `allowBuilds: esbuild` — without it pnpm 11+ blocks esbuild's
+# postinstall, vite has no binary, and `vitepress build` fails.
+COPY docs/pnpm-lock.yaml docs/package.json docs/pnpm-workspace.yaml ./
+
+# Optional registry override, inline so it is not baked into the image. pnpm 11+ only reads
+# pnpm_config_* env vars.
+ARG pnpm_config_registry=https://registry.npmjs.org
+
+# Cache the pnpm store in a BuildKit cache mount so it persists across builds; the network
+# tuning gives large tarballs a few retries on a flaky connection.
+RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
+    pnpm_config_registry="$pnpm_config_registry" \
+    pnpm_config_network_concurrency=3 \
+    pnpm_config_fetch_timeout=1200000 \
+    pnpm_config_fetch_retries=5 \
+    pnpm install --frozen-lockfile
+
+COPY docs/ ./
+
+# Path prefix the site is served under (see docs/.vitepress/config.ts). Defaults
+# to the root so a plain `docker build` yields a site that works on its own host;
+# the unc.sh deployment passes `/docs/`, where it is one prefix among several on
+# a single origin. Trailing slash is required — VitePress prefixes asset URLs
+# with it verbatim.
+ARG DOCS_BASE=/
+
+RUN DOCS_BASE="$DOCS_BASE" pnpm build
+
+# --- Runner ---
+# nginx-unprivileged, not the stock nginx image: that one starts its master as root and its
+# entrypoint chowns /var/cache/nginx, which needs CAP_CHOWN. This variant runs as uid 101
+# with its pid/temp paths under /tmp, so the container can drop every capability. Hence
+# :8080 — an unprivileged port.
+FROM nginxinc/nginx-unprivileged:1-alpine AS runner
+
+# Re-declared: ARGs are per-stage, and the builder's copy does not carry over.
+ARG DOCS_BASE=/
+
+COPY docs/nginx.conf /etc/nginx/conf.d/default.conf
+
+# The site lands at the prefix it was built for, so nginx's own `root` +
+# `try_files` resolve `/docs/guide/x.html` with no rewrite and no StripPrefix
+# middleware in front. `${DOCS_BASE}` expands to `/` for a standalone build.
+COPY --from=builder /docs/.vitepress/dist /usr/share/nginx/html${DOCS_BASE}
+
+# `error_page` takes a URI, not a path, so it has to carry the prefix too —
+# otherwise a miss under /docs/ looks for a 404 page at the origin root, which
+# belongs to a different site. Baked here rather than templated at runtime so
+# the prefix has exactly one source of truth: this build arg.
+RUN sed -i "s|error_page 404 /404.html;|error_page 404 ${DOCS_BASE}404.html;|" \
+    /etc/nginx/conf.d/default.conf
+
+EXPOSE 8080

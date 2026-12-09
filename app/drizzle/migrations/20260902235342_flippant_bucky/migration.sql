@@ -1,0 +1,1 @@
+CREATE INDEX "agents_runtime_validator_recycle_pending_idx" ON "agents" ("runtime_id","id") WHERE "validator_recycle_token" IS NOT NULL AND "validator_recycle_stop_confirmed_at" IS NULL;

@@ -1,0 +1,758 @@
+2026-10-07T12:15:41.3969004Z Current runner version: '2.337.0'
+2026-10-07T12:15:41.3994204Z ##[group]Runner Image Provisioner
+2026-10-07T12:15:41.3995157Z Hosted Compute Agent
+2026-10-07T12:15:41.3995755Z Version: 20261002.596
+2026-10-07T12:15:41.3996498Z Commit: c3d12f3313a95f25162a1503be624f3b0617f8c0
+2026-10-07T12:15:41.3997230Z Build Date: 2026-10-02T22:28:27Z
+2026-10-07T12:15:41.3997883Z Worker ID: {2fe1381e-e368-411a-98b1-53fe321649d0}
+2026-10-07T12:15:41.3998644Z Region: eastus2
+2026-10-07T12:15:41.3999191Z Cloud: Azure
+2026-10-07T12:15:41.3999763Z ##[endgroup]
+2026-10-07T12:15:41.4001588Z ##[group]Operating System
+2026-10-07T12:15:41.4002248Z Ubuntu
+2026-10-07T12:15:41.4002864Z 24.04.5
+2026-10-07T12:15:41.4003380Z LTS
+2026-10-07T12:15:41.4003922Z ##[endgroup]
+2026-10-07T12:15:41.4004511Z ##[group]Runner Image
+2026-10-07T12:15:41.4005097Z Image: ubuntu-24.04
+2026-10-07T12:15:41.4005713Z Version: 20261004.327.1
+2026-10-07T12:15:41.4007342Z Included Software: https://github.com/actions/runner-images/blob/ubuntu24/20261004.327/images/ubuntu/Ubuntu2404-Readme.md
+2026-10-07T12:15:41.4008992Z Image Release: https://github.com/actions/runner-images/releases/tag/ubuntu24%2F20261004.327
+2026-10-07T12:15:41.4010036Z ##[endgroup]
+2026-10-07T12:15:41.4011770Z ##[group]GITHUB_TOKEN Permissions
+2026-10-07T12:15:41.4014065Z Contents: read
+2026-10-07T12:15:41.4014725Z Issues: write
+2026-10-07T12:15:41.4015272Z Metadata: read
+2026-10-07T12:15:41.4015883Z ##[endgroup]
+2026-10-07T12:15:41.4018705Z Secret source: Actions
+2026-10-07T12:15:41.4019868Z Cache mode: write
+2026-10-07T12:15:41.4021524Z Prepare workflow directory
+2026-10-07T12:15:41.4357109Z Prepare all required actions
+2026-10-07T12:15:41.4405508Z Getting action download info
+2026-10-07T12:15:41.6846138Z Download action repository 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1' (SHA:3d3c42e5aac5ba805825da76410c181273ba90b1)
+2026-10-07T12:15:41.7718612Z Download action repository 'actions/setup-node@820762786026740c76f36085b0efc47a31fe5020' (SHA:820762786026740c76f36085b0efc47a31fe5020)
+2026-10-07T12:15:41.8506512Z Download action repository 'SimenB/github-actions-cpu-cores@97330871fe1b7d3529392ea000e3d2c4b357e403' (SHA:97330871fe1b7d3529392ea000e3d2c4b357e403)
+2026-10-07T12:15:41.9888504Z Download action repository 'nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60' (SHA:ad984534de44a9489a53aefd81eb77f87c70dc60)
+2026-10-07T12:15:42.2401734Z Uses: jestjs/jest/.github/workflows/test-nightly.yml@refs/heads/main (61050e9323e742539dc2360236671110e37329e6)
+2026-10-07T12:15:42.2406463Z ##[group] Inputs
+2026-10-07T12:15:42.2406987Z   os: ubuntu-latest
+2026-10-07T12:15:42.2407450Z ##[endgroup]
+2026-10-07T12:15:42.2408164Z Complete job name: test-ubuntu / Node Nightly on ubuntu-latest using jest-jasmine2 (3/4)
+2026-10-07T12:15:42.3187695Z ##[group]Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+2026-10-07T12:15:42.3188762Z with:
+2026-10-07T12:15:42.3189203Z   persist-credentials: false
+2026-10-07T12:15:42.3189712Z   repository: jestjs/jest
+2026-10-07T12:15:42.3193851Z   token: ***
+2026-10-07T12:15:42.3194317Z   ssh-strict: true
+2026-10-07T12:15:42.3194748Z   ssh-user: git
+2026-10-07T12:15:42.3195163Z   clean: true
+2026-10-07T12:15:42.3195610Z   sparse-checkout-cone-mode: true
+2026-10-07T12:15:42.3196116Z   fetch-depth: 1
+2026-10-07T12:15:42.3196536Z   fetch-tags: false
+2026-10-07T12:15:42.3196972Z   show-progress: true
+2026-10-07T12:15:42.3197403Z   lfs: false
+2026-10-07T12:15:42.3197811Z   submodules: false
+2026-10-07T12:15:42.3198253Z   set-safe-directory: true
+2026-10-07T12:15:42.3198816Z   allow-unsafe-pr-checkout: false
+2026-10-07T12:15:42.3199669Z ##[endgroup]
+2026-10-07T12:15:42.4221956Z Syncing repository: jestjs/jest
+2026-10-07T12:15:42.4224475Z ##[group]Getting Git version info
+2026-10-07T12:15:42.4226340Z Working directory is '/home/runner/work/jest/jest'
+2026-10-07T12:15:42.4228202Z [command]/usr/bin/git version
+2026-10-07T12:15:42.4267428Z git version 2.55.0
+2026-10-07T12:15:42.4290330Z ##[endgroup]
+2026-10-07T12:15:42.4301942Z Temporarily overriding HOME='/home/runner/work/_temp/3a99c486-e342-43b4-afce-19ebcd25a90a' before making global git config changes
+2026-10-07T12:15:42.4305003Z Adding repository directory to the temporary git global config as a safe directory
+2026-10-07T12:15:42.4308842Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/jest/jest
+2026-10-07T12:15:42.4358286Z Deleting the contents of '/home/runner/work/jest/jest'
+2026-10-07T12:15:42.4367614Z ##[group]Determining repository object format
+2026-10-07T12:15:42.4369258Z ##[endgroup]
+2026-10-07T12:15:42.4370917Z ##[group]Initializing the repository
+2026-10-07T12:15:42.4372264Z [command]/usr/bin/git init /home/runner/work/jest/jest
+2026-10-07T12:15:42.4484103Z hint: Using 'master' as the name for the initial branch. This default branch name
+2026-10-07T12:15:42.4485946Z hint: will change to "main" in Git 3.0. To configure the initial branch name
+2026-10-07T12:15:42.4487495Z hint: to use in all of your new repositories, which will suppress this warning,
+2026-10-07T12:15:42.4488978Z hint: call:
+2026-10-07T12:15:42.4489738Z hint:
+2026-10-07T12:15:42.4490972Z hint: 	git config --global init.defaultBranch <name>
+2026-10-07T12:15:42.4492147Z hint:
+2026-10-07T12:15:42.4493283Z hint: Names commonly chosen instead of 'master' are 'main', 'trunk' and
+2026-10-07T12:15:42.4495115Z hint: 'development'. The just-created branch can be renamed via this command:
+2026-10-07T12:15:42.4496482Z hint:
+2026-10-07T12:15:42.4497236Z hint: 	git branch -m <name>
+2026-10-07T12:15:42.4498093Z hint:
+2026-10-07T12:15:42.4499275Z hint: Disable this message with "git config set advice.defaultBranchName false"
+2026-10-07T12:15:42.4501368Z Initialized empty Git repository in /home/runner/work/jest/jest/.git/
+2026-10-07T12:15:42.4509735Z [command]/usr/bin/git remote add origin https://github.com/jestjs/jest
+2026-10-07T12:15:42.4587358Z ##[endgroup]
+2026-10-07T12:15:42.4588317Z ##[group]Disabling automatic garbage collection
+2026-10-07T12:15:42.4590702Z [command]/usr/bin/git config --local gc.auto 0
+2026-10-07T12:15:42.4620979Z ##[endgroup]
+2026-10-07T12:15:42.4622408Z ##[group]Setting up auth
+2026-10-07T12:15:42.4625745Z Removing SSH command configuration
+2026-10-07T12:15:42.4627089Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-10-07T12:15:42.4657412Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-10-07T12:15:42.4997435Z Removing HTTP extra header
+2026-10-07T12:15:42.5003280Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-10-07T12:15:42.5035616Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-10-07T12:15:42.5264337Z Removing includeIf entries pointing to credentials config files
+2026-10-07T12:15:42.5269860Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-10-07T12:15:42.5302139Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-10-07T12:15:42.5525871Z [command]/usr/bin/git config --file /home/runner/work/_temp/git-credentials-0d776b5e-1ce2-4c9d-9f4c-73f8d2aa5bae.config http.https://github.com/.extraheader AUTHORIZATION: basic ***
+2026-10-07T12:15:42.5563035Z [command]/usr/bin/git config --local includeIf.gitdir:/home/runner/work/jest/jest/.git.path /home/runner/work/_temp/git-credentials-0d776b5e-1ce2-4c9d-9f4c-73f8d2aa5bae.config
+2026-10-07T12:15:42.5594591Z [command]/usr/bin/git config --local includeIf.gitdir:/home/runner/work/jest/jest/.git/worktrees/*.path /home/runner/work/_temp/git-credentials-0d776b5e-1ce2-4c9d-9f4c-73f8d2aa5bae.config
+2026-10-07T12:15:42.5627895Z [command]/usr/bin/git config --local includeIf.gitdir:/github/workspace/.git.path /github/runner_temp/git-credentials-0d776b5e-1ce2-4c9d-9f4c-73f8d2aa5bae.config
+2026-10-07T12:15:42.5660322Z [command]/usr/bin/git config --local includeIf.gitdir:/github/workspace/.git/worktrees/*.path /github/runner_temp/git-credentials-0d776b5e-1ce2-4c9d-9f4c-73f8d2aa5bae.config
+2026-10-07T12:15:42.5688104Z ##[endgroup]
+2026-10-07T12:15:42.5689628Z ##[group]Fetching the repository
+2026-10-07T12:15:42.5696179Z [command]/usr/bin/git -c protocol.version=2 fetch --no-tags --prune --no-recurse-submodules --depth=1 origin +61050e9323e742539dc2360236671110e37329e6:refs/remotes/origin/main
+2026-10-07T12:15:43.6331548Z From https://github.com/jestjs/jest
+2026-10-07T12:15:43.6332729Z  * [new ref]         61050e9323e742539dc2360236671110e37329e6 -> origin/main
+2026-10-07T12:15:43.6341893Z [command]/usr/bin/git branch --list --remote origin/main
+2026-10-07T12:15:43.6370382Z   origin/main
+2026-10-07T12:15:43.6381287Z [command]/usr/bin/git rev-parse refs/remotes/origin/main
+2026-10-07T12:15:43.6405967Z 61050e9323e742539dc2360236671110e37329e6
+2026-10-07T12:15:43.6418037Z ##[endgroup]
+2026-10-07T12:15:43.6419373Z ##[group]Determining the checkout info
+2026-10-07T12:15:43.6421131Z ##[endgroup]
+2026-10-07T12:15:43.6423673Z [command]/usr/bin/git sparse-checkout disable
+2026-10-07T12:15:43.6481544Z [command]/usr/bin/git config --local --unset-all extensions.worktreeConfig
+2026-10-07T12:15:43.6506585Z ##[group]Checking out the ref
+2026-10-07T12:15:43.6509659Z [command]/usr/bin/git checkout --progress --force -B main refs/remotes/origin/main
+2026-10-07T12:15:43.9514560Z Switched to a new branch 'main'
+2026-10-07T12:15:43.9519289Z branch 'main' set up to track 'origin/main'.
+2026-10-07T12:15:43.9533920Z ##[endgroup]
+2026-10-07T12:15:43.9579029Z [command]/usr/bin/git log -1 --format=%H
+2026-10-07T12:15:43.9605567Z 61050e9323e742539dc2360236671110e37329e6
+2026-10-07T12:15:43.9618858Z ##[group]Removing auth
+2026-10-07T12:15:43.9619420Z Removing SSH command configuration
+2026-10-07T12:15:43.9620635Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-10-07T12:15:43.9652376Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-10-07T12:15:43.9878877Z Removing HTTP extra header
+2026-10-07T12:15:43.9882687Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-10-07T12:15:43.9913390Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-10-07T12:15:44.0133928Z Removing includeIf entries pointing to credentials config files
+2026-10-07T12:15:44.0137584Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-10-07T12:15:44.0163312Z includeif.gitdir:/home/runner/work/jest/jest/.git.path
+2026-10-07T12:15:44.0165752Z includeif.gitdir:/home/runner/work/jest/jest/.git/worktrees/*.path
+2026-10-07T12:15:44.0167951Z includeif.gitdir:/github/workspace/.git.path
+2026-10-07T12:15:44.0169523Z includeif.gitdir:/github/workspace/.git/worktrees/*.path
+2026-10-07T12:15:44.0181306Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/home/runner/work/jest/jest/.git.path
+2026-10-07T12:15:44.0196954Z /home/runner/work/_temp/git-credentials-0d776b5e-1ce2-4c9d-9f4c-73f8d2aa5bae.config
+2026-10-07T12:15:44.0207042Z [command]/usr/bin/git config --local --unset includeif.gitdir:/home/runner/work/jest/jest/.git.path \/home\/runner\/work\/_temp\/git\-credentials\-0d776b5e\-1ce2\-4c9d\-9f4c\-73f8d2aa5bae\.config
+2026-10-07T12:15:44.0246300Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/home/runner/work/jest/jest/.git/worktrees/*.path
+2026-10-07T12:15:44.0267804Z /home/runner/work/_temp/git-credentials-0d776b5e-1ce2-4c9d-9f4c-73f8d2aa5bae.config
+2026-10-07T12:15:44.0278176Z [command]/usr/bin/git config --local --unset includeif.gitdir:/home/runner/work/jest/jest/.git/worktrees/*.path \/home\/runner\/work\/_temp\/git\-credentials\-0d776b5e\-1ce2\-4c9d\-9f4c\-73f8d2aa5bae\.config
+2026-10-07T12:15:44.0308820Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/github/workspace/.git.path
+2026-10-07T12:15:44.0370504Z /github/runner_temp/git-credentials-0d776b5e-1ce2-4c9d-9f4c-73f8d2aa5bae.config
+2026-10-07T12:15:44.0391446Z [command]/usr/bin/git config --local --unset includeif.gitdir:/github/workspace/.git.path \/github\/runner_temp\/git\-credentials\-0d776b5e\-1ce2\-4c9d\-9f4c\-73f8d2aa5bae\.config
+2026-10-07T12:15:44.0423430Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/github/workspace/.git/worktrees/*.path
+2026-10-07T12:15:44.0445342Z /github/runner_temp/git-credentials-0d776b5e-1ce2-4c9d-9f4c-73f8d2aa5bae.config
+2026-10-07T12:15:44.0456268Z [command]/usr/bin/git config --local --unset includeif.gitdir:/github/workspace/.git/worktrees/*.path \/github\/runner_temp\/git\-credentials\-0d776b5e\-1ce2\-4c9d\-9f4c\-73f8d2aa5bae\.config
+2026-10-07T12:15:44.0487172Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-10-07T12:15:44.0707799Z Removing credentials config '/home/runner/work/_temp/git-credentials-0d776b5e-1ce2-4c9d-9f4c-73f8d2aa5bae.config'
+2026-10-07T12:15:44.0714640Z ##[endgroup]
+2026-10-07T12:15:44.1090966Z ##[group]Run actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+2026-10-07T12:15:44.1092106Z with:
+2026-10-07T12:15:44.1092560Z   node-version: 27-nightly
+2026-10-07T12:15:44.1093139Z   cache: yarn
+2026-10-07T12:15:44.1093614Z   check-latest: false
+2026-10-07T12:15:44.1101518Z   token: ***
+2026-10-07T12:15:44.1102043Z   package-manager-cache: true
+2026-10-07T12:15:44.1102679Z ##[endgroup]
+2026-10-07T12:15:44.3014987Z Acquiring 27.0.0-nightly20261007aa1bf2cc37 - x64 from https://nodejs.org/download/nightly/v27.0.0-nightly20261007aa1bf2cc37/node-v27.0.0-nightly20261007aa1bf2cc37-linux-x64.tar.gz
+2026-10-07T12:15:44.6643396Z Extracting ...
+2026-10-07T12:15:44.6809603Z [command]/usr/bin/tar xz --strip 1 --warning=no-unknown-keyword --overwrite -C /home/runner/work/_temp/ed973368-701d-4bfb-b792-bb45fa2c2e9c -f /home/runner/work/_temp/851defa9-a9d9-45ef-a6bf-ee42b13a8163
+2026-10-07T12:15:46.0741012Z Adding to the cache ...
+2026-10-07T12:15:48.0721024Z Done
+2026-10-07T12:15:48.0724375Z ##[group]Environment details
+2026-10-07T12:15:48.5232777Z node: v27.0.0-nightly20261007aa1bf2cc37
+2026-10-07T12:15:48.5233402Z npm: 12.1.0
+2026-10-07T12:15:48.5233729Z yarn: 4.18.0
+2026-10-07T12:15:48.5234504Z ##[endgroup]
+2026-10-07T12:15:48.5256221Z [command]/usr/local/bin/yarn --version
+2026-10-07T12:15:48.8722379Z 4.18.0
+2026-10-07T12:15:48.8890752Z [command]/usr/local/bin/yarn config get cacheFolder
+2026-10-07T12:15:49.2466111Z /home/runner/.yarn/berry/cache
+2026-10-07T12:15:49.2750254Z [command]/usr/local/bin/yarn config get enableGlobalCache
+2026-10-07T12:15:49.6269226Z [33mtrue[39m
+2026-10-07T12:15:49.7113296Z Cache hit for: node-cache-Linux-x64-yarn-fffa4ae95619d985d0dfcc2aa617c51e7c35d817bc422c27ee50e84aead839ff
+2026-10-07T12:15:50.4990799Z Received 159477425 of 159477425 (100.0%), 209.8 MBs/sec
+2026-10-07T12:15:50.4992338Z Cache Size: ~152 MB (159477425 B)
+2026-10-07T12:15:50.5027206Z [command]/usr/bin/tar -xf /home/runner/work/_temp/0eecfe6d-54fa-4d03-9e8b-e0d8ea741cd9/cache.tzst -P -C /home/runner/work/jest/jest --use-compress-program unzstd
+2026-10-07T12:15:50.7863194Z Cache restored successfully
+2026-10-07T12:15:50.7937499Z Cache restored from key: node-cache-Linux-x64-yarn-fffa4ae95619d985d0dfcc2aa617c51e7c35d817bc422c27ee50e84aead839ff
+2026-10-07T12:15:50.8113399Z ##[group]Run yarn --immutable
+2026-10-07T12:15:50.8113737Z [36;1myarn --immutable[0m
+2026-10-07T12:15:50.8366646Z shell: /usr/bin/bash -e {0}
+2026-10-07T12:15:50.8367168Z ##[endgroup]
+2026-10-07T12:15:51.3771728Z [94m➤[39m YN0000: · Yarn 4.18.0
+2026-10-07T12:15:51.3873151Z [94m➤[39m [90mYN0000[39m: ┌ Resolution step
+2026-10-07T12:15:51.3874117Z ##[group]Resolution step
+2026-10-07T12:15:51.7303718Z ##[endgroup]
+2026-10-07T12:15:51.7306399Z [94m➤[39m [90mYN0000[39m: └ Completed in 0s 343ms
+2026-10-07T12:15:51.7320672Z [94m➤[39m [90mYN0000[39m: ┌ Post-resolution validation
+2026-10-07T12:15:51.7321704Z ##[group]Post-resolution validation
+2026-10-07T12:15:51.7325212Z [93m➤[39m YN0060: │ [38;5;166m@babel/[39m[38;5;173mcore[39m is listed by your project with version [38;5;111m7.29.7[39m ([38;5;111mpf247de[39m), which doesn't satisfy what [38;5;166m@babel/[39m[38;5;173mpreset-react[39m and other dependencies request ([91mbut they have non-overlapping ranges![39m).
+2026-10-07T12:15:51.7328585Z [93m➤[39m YN0060: │ [38;5;173mgraphql[39m is listed by your project with version [38;5;111m17.0.2[39m ([38;5;111mp1ae269[39m), which doesn't satisfy what [38;5;173mgraphql-request[39m and other dependencies request ([38;5;37m^14.0.0 || ^15.0.0 || ^16.0.0[39m).
+2026-10-07T12:15:51.7331551Z [93m➤[39m YN0060: │ [38;5;173mreact[39m is listed by your project with version [38;5;111m19.3.0[39m ([38;5;111mpbfd061[39m), which doesn't satisfy what [38;5;173mreact-test-renderer[39m and other dependencies request ([91mbut they have non-overlapping ranges![39m).
+2026-10-07T12:15:51.7335463Z [93m➤[39m YN0002: │ [38;5;166m@jest/[39m[38;5;173mdiff-sequences[39m[38;5;111m@[39m[38;5;111mworkspace:packages/diff-sequences[39m doesn't provide [38;5;166m@jest/[39m[38;5;173mglobals[39m ([38;5;111mp03fd70[39m), requested by [38;5;166m@fast-check/[39m[38;5;173mjest[39m.
+2026-10-07T12:15:51.7337794Z [93m➤[39m YN0002: │ [38;5;173mbabel-preset-jest[39m[38;5;111m@[39m[38;5;111mworkspace:packages/babel-preset-jest[39m doesn't provide [38;5;166m@babel/[39m[38;5;173mcore[39m ([38;5;111mpa5adb7[39m), requested by [38;5;173mbabel-preset-current-node-syntax[39m.
+2026-10-07T12:15:51.7339806Z [93m➤[39m YN0002: │ [38;5;173mcreate-jest[39m[38;5;111m@[39m[38;5;111mworkspace:packages/create-jest[39m doesn't provide [38;5;166m@types/[39m[38;5;173mnode[39m ([38;5;111mp9c2ade[39m), requested by [38;5;173mjest-config[39m.
+2026-10-07T12:15:51.7342155Z [93m➤[39m YN0002: │ [38;5;173mexample-react-native[39m[38;5;111m@[39m[38;5;111mworkspace:examples/react-native[39m doesn't provide [38;5;166m@types/[39m[38;5;173mreact[39m ([38;5;111mp0285ab[39m), requested by [38;5;166m@react-native/[39m[38;5;173mjest-preset[39m and other dependencies.
+2026-10-07T12:15:51.7344269Z [93m➤[39m YN0002: │ [38;5;173mexpect[39m[38;5;111m@[39m[38;5;111mworkspace:packages/expect[39m doesn't provide [38;5;166m@jest/[39m[38;5;173mglobals[39m ([38;5;111mp9fb730[39m), requested by [38;5;166m@fast-check/[39m[38;5;173mjest[39m.
+2026-10-07T12:15:51.7346129Z [93m➤[39m YN0002: │ [38;5;173mjest-cli[39m[38;5;111m@[39m[38;5;111mworkspace:packages/jest-cli [023ef][39m doesn't provide [38;5;166m@types/[39m[38;5;173mnode[39m ([38;5;111mpdec1f7[39m), requested by [38;5;173mjest-config[39m.
+2026-10-07T12:15:51.7349048Z [93m➤[39m YN0002: │ [38;5;173mjest-cli[39m[38;5;111m@[39m[38;5;111mworkspace:packages/jest-cli [73877][39m doesn't provide [38;5;166m@types/[39m[38;5;173mnode[39m ([38;5;111mp6688de[39m), requested by [38;5;173mjest-config[39m.
+2026-10-07T12:15:51.7352963Z [93m➤[39m YN0002: │ [38;5;173mjest-cli[39m[38;5;111m@[39m[38;5;111mworkspace:packages/jest-cli[39m doesn't provide [38;5;166m@types/[39m[38;5;173mnode[39m ([38;5;111mpdd7483[39m), requested by [38;5;173mjest-config[39m.
+2026-10-07T12:15:51.7357000Z [93m➤[39m YN0002: │ [38;5;173mjest-config[39m[38;5;111m@[39m[38;5;111mworkspace:packages/jest-config[39m doesn't provide [38;5;166m@types/[39m[38;5;173mnode[39m ([38;5;111mp4a73ba[39m), requested by [38;5;173mts-node[39m.
+2026-10-07T12:15:51.7359639Z [93m➤[39m YN0002: │ [38;5;173mjest-website[39m[38;5;111m@[39m[38;5;111mworkspace:website[39m doesn't provide [38;5;166m@mdx-js/[39m[38;5;173mreact[39m ([38;5;111mp1a83d4[39m), requested by [38;5;166m@docusaurus/[39m[38;5;173mcore[39m.
+2026-10-07T12:15:51.7362326Z [93m➤[39m YN0086: │ Some peer dependencies are incorrectly met by your project; run [38;5;111myarn explain peer-requirements <hash>[39m for details, where [38;5;111m<hash>[39m is the six-letter p-prefixed code.
+2026-10-07T12:15:51.7364738Z [93m➤[39m YN0086: │ Some peer dependencies are incorrectly met by dependencies; run [38;5;111myarn explain peer-requirements[39m for details.
+2026-10-07T12:15:51.8032642Z ##[endgroup]
+2026-10-07T12:15:51.8033608Z [94m➤[39m [90mYN0000[39m: └ Completed
+2026-10-07T12:15:51.8034408Z [94m➤[39m [90mYN0000[39m: ┌ Fetch step
+2026-10-07T12:15:51.8035162Z ##[group]Fetch step
+2026-10-07T12:15:52.3741722Z ##[endgroup]
+2026-10-07T12:15:52.3742958Z [94m➤[39m [90mYN0000[39m: └ Completed in 0s 570ms
+2026-10-07T12:15:52.4524142Z [94m➤[39m [90mYN0000[39m: ┌ Link step
+2026-10-07T12:15:52.4525017Z ##[group]Link step
+2026-10-07T12:16:05.7427088Z [93m➤[39m YN0004: │ [38;5;173mcore-js[39m[38;5;111m@[39m[38;5;111mnpm:3.50.0[39m lists build scripts, but all build scripts have been disabled.
+2026-10-07T12:16:05.9222013Z [94m➤[39m YN0007: │ [38;5;173munrs-resolver[39m[38;5;111m@[39m[38;5;111mnpm:1.12.2[39m must be built because it never has been before or the last one failed
+2026-10-07T12:16:05.9229353Z [94m➤[39m YN0007: │ [38;5;166m@parcel/[39m[38;5;173mwatcher[39m[38;5;111m@[39m[38;5;111mnpm:2.6.0[39m must be built because it never has been before or the last one failed
+2026-10-07T12:16:05.9231969Z [94m➤[39m YN0007: │ [38;5;173mesbuild[39m[38;5;111m@[39m[38;5;111mnpm:0.28.2[39m must be built because it never has been before or the last one failed
+2026-10-07T12:16:06.1117996Z ##[endgroup]
+2026-10-07T12:16:06.1118952Z [94m➤[39m [90mYN0000[39m: └ Completed in 13s 659ms
+2026-10-07T12:16:06.2979701Z [93m➤[39m YN0000: · Done with warnings in 14s 922ms
+2026-10-07T12:16:06.3829943Z ##[group]Run yarn build:js
+2026-10-07T12:16:06.3830728Z [36;1myarn build:js[0m
+2026-10-07T12:16:06.3895158Z shell: /usr/bin/bash -e {0}
+2026-10-07T12:16:06.3895455Z ##[endgroup]
+2026-10-07T12:16:07.1294240Z  Bundling packages 
+2026-10-07T12:16:12.6214129Z  DONE 
+2026-10-07T12:16:12.7025845Z ##[group]Run SimenB/github-actions-cpu-cores@97330871fe1b7d3529392ea000e3d2c4b357e403
+2026-10-07T12:16:12.7026330Z ##[endgroup]
+2026-10-07T12:16:12.7815004Z ##[group]Run nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60
+2026-10-07T12:16:12.7815412Z with:
+2026-10-07T12:16:12.7815615Z   timeout_minutes: 10
+2026-10-07T12:16:12.7815829Z   max_attempts: 3
+2026-10-07T12:16:12.7816034Z   retry_on: error
+2026-10-07T12:16:12.7816314Z   command: yarn jest-jasmine-ci --max-workers 4 --shard=3/4
+2026-10-07T12:16:12.7816667Z   retry_wait_seconds: 10
+2026-10-07T12:16:12.7816904Z   polling_interval_seconds: 1
+2026-10-07T12:16:12.7817145Z   warning_on_retry: true
+2026-10-07T12:16:12.7817410Z   continue_on_error: false
+2026-10-07T12:16:12.7817642Z ##[endgroup]
+2026-10-07T12:16:12.8416503Z ##[group]Attempt 1
+2026-10-07T12:16:14.7897453Z [33m[1m[1m●[22m[1m Validation Warning[22m:[39m
+2026-10-07T12:16:14.7898249Z [33m[39m
+2026-10-07T12:16:14.7900551Z [33m  Option [1m"projects"[22m is not supported in an individual project configuration.[39m
+2026-10-07T12:16:14.7901717Z [33m  Move it to the root configuration.[39m
+2026-10-07T12:16:14.7902388Z [33m[39m
+2026-10-07T12:16:14.7902996Z [33m  [1mConfiguration Documentation:[22m[39m
+2026-10-07T12:16:14.7903808Z [33m  https://jestjs.io/docs/configuration[39m
+2026-10-07T12:16:14.7904518Z [33m[39m
+2026-10-07T12:16:14.7905243Z [33m[1m[1m●[22m[1m Validation Warning[22m:[39m
+2026-10-07T12:16:14.7905888Z [33m[39m
+2026-10-07T12:16:14.7906926Z [33m  Option [1m"watchPlugins"[22m is not supported in an individual project configuration.[39m
+2026-10-07T12:16:14.7907996Z [33m  Move it to the root configuration.[39m
+2026-10-07T12:16:14.7908536Z [33m[39m
+2026-10-07T12:16:14.7909158Z [33m  [1mConfiguration Documentation:[22m[39m
+2026-10-07T12:16:14.7910018Z [33m  https://jestjs.io/docs/configuration[39m
+2026-10-07T12:16:14.7911353Z [33m[39m
+2026-10-07T12:16:26.8193241Z ..........(node:2692) ExperimentalWarning: stripTypeScriptTypes is an experimental feature and might change at any time
+2026-10-07T12:16:26.8217608Z (Use `node --trace-warnings ...` to show where the warning was created)
+2026-10-07T12:17:03.7337906Z ....................[33m[jest-util] garbage collection deletion mode already initialized, ignoring new mode[39m
+2026-10-07T12:17:03.7338999Z [33m  Current: 'on'[39m
+2026-10-07T12:17:03.7511852Z [33m  Given: 'soft'[39m
+2026-10-07T12:17:03.7586832Z [33m[jest-util] garbage collection deletion mode already initialized, ignoring new mode[39m
+2026-10-07T12:17:03.7701212Z [33m  Current: 'on'[39m
+2026-10-07T12:17:03.7722988Z [33m  Given: 'off'[39m
+2026-10-07T12:17:08.2258481Z ...........[SKIP] Requires watchman to be installed
+2026-10-07T12:17:10.9545524Z ......[SKIP] Does not work on Jasmine
+2026-10-07T12:17:19.7275900Z ...........[33m[1mfoo[22m:[39m
+2026-10-07T12:17:19.7291263Z [33m[39m
+2026-10-07T12:17:19.7313198Z [33mDeprecation message[39m
+2026-10-07T12:17:19.7361723Z [33m[39m
+2026-10-07T12:17:19.7384571Z [33m  [1mCLI Options Documentation:[22m[39m
+2026-10-07T12:17:19.7400977Z [33m  https://jestjs.io/docs/cli[39m
+2026-10-07T12:17:19.7427039Z [33m[39m
+2026-10-07T12:17:24.5099728Z .....[SKIP] Does not work on Jasmine
+2026-10-07T12:17:26.0331499Z ..[SKIP] Does not work on Jasmine
+2026-10-07T12:17:32.0571647Z ............[SKIP] Does not work on Jasmine
+2026-10-07T12:17:32.7216665Z ....
+2026-10-07T12:17:32.7351428Z ##[error]expect(received).toMatch(expected)
+
+Expected pattern: /PASS\s__tests__\/a.test.js/
+Received string:  "FAIL __tests__/b.test.js
+  ● Test suite failed to run·
+    EXPERIMENTAL FEATURE!
+    Your test suite is leaking memory. Please ensure all references are cleaned.·
+    There is a number of things that can leak memory:
+      - Async operations that have not finished (e.g. fs.readFile).
+      - Timers not properly mocked (e.g. setInterval, setTimeout).
+      - Keeping references to the global scope.·
+      at onResult (../../home/runner/work/jest/jest/packages/jest-core/build/index.js:1063:18)
+          at Array.map (<anonymous>)·
+FAIL __tests__/a.test.js
+  ● Test suite failed to run·
+    EXPERIMENTAL FEATURE!
+    Your test suite is leaking memory. Please ensure all references are cleaned.·
+    There is a number of things that can leak memory:
+      - Async operations that have not finished (e.g. fs.readFile).
+      - Timers not properly mocked (e.g. setInterval, setTimeout).
+      - Keeping references to the global scope.·
+      at onResult (../../home/runner/work/jest/jest/packages/jest-core/build/index.js:1063:18)
+          at Array.map (<anonymous>)·
+Test Suites: 2 failed, 2 total
+Tests:       0 total
+Snapshots:   0 total
+Time:        4.042 s
+Ran all test suites."
+    at Object.toMatch (e2e/__tests__/detectLeaksSourceMaps.test.ts:50:18)
+2026-10-07T12:17:32.7372481Z .
+2026-10-07T12:17:32.7373399Z /home/runner/work/jest/jest/e2e/__tests__/detectLeaksSourceMaps.test.ts
+2026-10-07T12:17:32.7374072Z 
+2026-10-07T12:17:32.7375087Z [1m[31m  [1m● [22m[1mformatting a mapped stack does not retain the environment[39m[22m
+2026-10-07T12:17:32.7375738Z 
+2026-10-07T12:17:32.7376465Z     [2mexpect([22m[31mreceived[39m[2m).[22mtoMatch[2m([22m[32mexpected[39m[2m)[22m
+2026-10-07T12:17:32.7377080Z 
+2026-10-07T12:17:32.7377550Z     Expected pattern: [32m/PASS\s__tests__\/a.test.js/[39m
+2026-10-07T12:17:32.7378437Z     Received string:  [31m"FAIL __tests__/b.test.js[39m
+2026-10-07T12:17:32.7379199Z     [31m  ● Test suite failed to run·[39m
+2026-10-07T12:17:32.7379876Z     [31m    EXPERIMENTAL FEATURE![39m
+2026-10-07T12:17:32.7422142Z     [31m    Your test suite is leaking memory. Please ensure all references are cleaned.·[39m
+2026-10-07T12:17:32.7423397Z     [31m    There is a number of things that can leak memory:[39m
+2026-10-07T12:17:32.7424541Z     [31m      - Async operations that have not finished (e.g. fs.readFile).[39m
+2026-10-07T12:17:32.7426148Z     [31m      - Timers not properly mocked (e.g. setInterval, setTimeout).[39m
+2026-10-07T12:17:32.7427258Z     [31m      - Keeping references to the global scope.·[39m
+2026-10-07T12:17:32.7428619Z     [31m      at onResult (../../home/runner/work/jest/jest/packages/jest-core/build/index.js:1063:18)[39m
+2026-10-07T12:17:32.7430012Z     [31m          at Array.map (<anonymous>)·[39m
+2026-10-07T12:17:32.7431055Z     [31mFAIL __tests__/a.test.js[39m
+2026-10-07T12:17:32.7431800Z     [31m  ● Test suite failed to run·[39m
+2026-10-07T12:17:32.7432531Z     [31m    EXPERIMENTAL FEATURE![39m
+2026-10-07T12:17:32.7433697Z     [31m    Your test suite is leaking memory. Please ensure all references are cleaned.·[39m
+2026-10-07T12:17:32.7434792Z     [31m    There is a number of things that can leak memory:[39m
+2026-10-07T12:17:32.7435901Z     [31m      - Async operations that have not finished (e.g. fs.readFile).[39m
+2026-10-07T12:17:32.7437154Z     [31m      - Timers not properly mocked (e.g. setInterval, setTimeout).[39m
+2026-10-07T12:17:32.7438252Z     [31m      - Keeping references to the global scope.·[39m
+2026-10-07T12:17:32.7439524Z     [31m      at onResult (../../home/runner/work/jest/jest/packages/jest-core/build/index.js:1063:18)[39m
+2026-10-07T12:17:32.7440944Z     [31m          at Array.map (<anonymous>)·[39m
+2026-10-07T12:17:32.7441694Z     [31mTest Suites: 2 failed, 2 total[39m
+2026-10-07T12:17:32.7442336Z     [31mTests:       0 total[39m
+2026-10-07T12:17:32.7442928Z     [31mSnapshots:   0 total[39m
+2026-10-07T12:17:32.7443515Z     [31mTime:        4.042 s[39m
+2026-10-07T12:17:32.7444088Z     [31mRan all test suites."[39m
+2026-10-07T12:17:32.7444410Z 
+2026-10-07T12:17:32.7445352Z [2m    [0m [90m 48 |[39m   [90m// A leak is reported as a failed suite, so the exit code is what says the[39m[22m
+2026-10-07T12:17:32.7446684Z [2m     [90m 49 |[39m   [90m// environment was collectable.[39m[22m
+2026-10-07T12:17:32.7448338Z [2m    [31m[1m>[22m[2m[39m[90m 50 |[39m   expect(stderr)[33m.[39mtoMatch([35m/PASS\s__tests__\/a.test.js/[39m)[33m;[39m[22m
+2026-10-07T12:17:32.7449720Z [2m     [90m    |[39m                  [31m[1m^[22m[2m[39m[22m
+2026-10-07T12:17:32.7473787Z [2m     [90m 51 |[39m   expect(stderr)[33m.[39mtoMatch([35m/PASS\s__tests__\/b.test.js/[39m)[33m;[39m[22m
+2026-10-07T12:17:32.7475326Z [2m     [90m 52 |[39m   expect(exitCode)[33m.[39mtoBe([35m0[39m)[33m;[39m[22m
+2026-10-07T12:17:32.7476316Z [2m     [90m 53 |[39m })[33m;[39m[0m[22m
+2026-10-07T12:17:32.7476708Z 
+2026-10-07T12:17:32.7477874Z [2m      [2mat Object.toMatch ([22m[2m[0m[36me2e/__tests__/detectLeaksSourceMaps.test.ts[39m[0m[2m:50:18)[22m[2m[22m
+2026-10-07T12:17:32.7478747Z 
+2026-10-07T12:17:55.0243900Z ...........................................[SKIP] Does not work on Jasmine
+2026-10-07T12:17:58.5805242Z .............
+2026-10-07T12:17:58.5805576Z 
+2026-10-07T12:17:58.5805589Z 
+2026-10-07T12:17:58.5808592Z [1mSummary of all failing tests[22m
+2026-10-07T12:17:58.5821152Z [0m[7m[1m[31m FAIL [39m[22m[27m[0m [2me2e/__tests__/[22m[1mdetectLeaksSourceMaps.test.ts[22m
+2026-10-07T12:17:58.5826983Z [1m[31m  [1m● [22m[1mformatting a mapped stack does not retain the environment[39m[22m
+2026-10-07T12:17:58.5827685Z 
+2026-10-07T12:17:58.5832290Z     [2mexpect([22m[31mreceived[39m[2m).[22mtoMatch[2m([22m[32mexpected[39m[2m)[22m
+2026-10-07T12:17:58.5833024Z 
+2026-10-07T12:17:58.5843634Z     Expected pattern: [32m/PASS\s__tests__\/a.test.js/[39m
+2026-10-07T12:17:58.5844789Z     Received string:  [31m"FAIL __tests__/b.test.js[39m
+2026-10-07T12:17:58.5845586Z     [31m  ● Test suite failed to run·[39m
+2026-10-07T12:17:58.5846234Z     [31m    EXPERIMENTAL FEATURE![39m
+2026-10-07T12:17:58.5847453Z     [31m    Your test suite is leaking memory. Please ensure all references are cleaned.·[39m
+2026-10-07T12:17:58.5853310Z     [31m    There is a number of things that can leak memory:[39m
+2026-10-07T12:17:58.5854436Z     [31m      - Async operations that have not finished (e.g. fs.readFile).[39m
+2026-10-07T12:17:58.5857384Z     [31m      - Timers not properly mocked (e.g. setInterval, setTimeout).[39m
+2026-10-07T12:17:58.5862393Z     [31m      - Keeping references to the global scope.·[39m
+2026-10-07T12:17:58.5863976Z     [31m      at onResult (../../home/runner/work/jest/jest/packages/jest-core/build/index.js:1063:18)[39m
+2026-10-07T12:17:58.5865480Z     [31m          at Array.map (<anonymous>)·[39m
+2026-10-07T12:17:58.5866457Z     [31mFAIL __tests__/a.test.js[39m
+2026-10-07T12:17:58.5867401Z     [31m  ● Test suite failed to run·[39m
+2026-10-07T12:17:58.5871686Z     [31m    EXPERIMENTAL FEATURE![39m
+2026-10-07T12:17:58.5873734Z     [31m    Your test suite is leaking memory. Please ensure all references are cleaned.·[39m
+2026-10-07T12:17:58.5875243Z     [31m    There is a number of things that can leak memory:[39m
+2026-10-07T12:17:58.5876591Z     [31m      - Async operations that have not finished (e.g. fs.readFile).[39m
+2026-10-07T12:17:58.5878461Z     [31m      - Timers not properly mocked (e.g. setInterval, setTimeout).[39m
+2026-10-07T12:17:58.5879711Z     [31m      - Keeping references to the global scope.·[39m
+2026-10-07T12:17:58.5883875Z     [31m      at onResult (../../home/runner/work/jest/jest/packages/jest-core/build/index.js:1063:18)[39m
+2026-10-07T12:17:58.5885380Z     [31m          at Array.map (<anonymous>)·[39m
+2026-10-07T12:17:58.5886440Z     [31mTest Suites: 2 failed, 2 total[39m
+2026-10-07T12:17:58.5887324Z     [31mTests:       0 total[39m
+2026-10-07T12:17:58.5888539Z     [31mSnapshots:   0 total[39m
+2026-10-07T12:17:58.5889323Z     [31mTime:        4.042 s[39m
+2026-10-07T12:17:58.5890061Z     [31mRan all test suites."[39m
+2026-10-07T12:17:58.5890787Z 
+2026-10-07T12:17:58.5893732Z [2m    [0m [90m 48 |[39m   [90m// A leak is reported as a failed suite, so the exit code is what says the[39m[22m
+2026-10-07T12:17:58.5895460Z [2m     [90m 49 |[39m   [90m// environment was collectable.[39m[22m
+2026-10-07T12:17:58.5900284Z [2m    [31m[1m>[22m[2m[39m[90m 50 |[39m   expect(stderr)[33m.[39mtoMatch([35m/PASS\s__tests__\/a.test.js/[39m)[33m;[39m[22m
+2026-10-07T12:17:58.5902205Z [2m     [90m    |[39m                  [31m[1m^[22m[2m[39m[22m
+2026-10-07T12:17:58.5905360Z [2m     [90m 51 |[39m   expect(stderr)[33m.[39mtoMatch([35m/PASS\s__tests__\/b.test.js/[39m)[33m;[39m[22m
+2026-10-07T12:17:58.5907549Z [2m     [90m 52 |[39m   expect(exitCode)[33m.[39mtoBe([35m0[39m)[33m;[39m[22m
+2026-10-07T12:17:58.5908721Z [2m     [90m 53 |[39m })[33m;[39m[0m[22m
+2026-10-07T12:17:58.5909569Z 
+2026-10-07T12:17:58.5912708Z [2m      [2mat Object.toMatch ([22m[2m[0m[36me2e/__tests__/detectLeaksSourceMaps.test.ts[39m[0m[2m:50:18)[22m[2m[22m
+2026-10-07T12:17:58.5913334Z 
+2026-10-07T12:17:58.5913554Z 
+2026-10-07T12:17:58.5923353Z [1mTest Suites: [22m[1m[31m1 failed[39m[22m, [1m[33m1 skipped[39m[22m, [1m[32m136 passed[39m[22m, 137 of 138 total
+2026-10-07T12:17:58.5925163Z [1mTests:       [22m[1m[31m1 failed[39m[22m, [1m[33m37 skipped[39m[22m, [1m[32m2126 passed[39m[22m, 2164 total
+2026-10-07T12:17:58.5926503Z [1mSnapshots:   [22m[1m[32m994 passed[39m[22m, 994 total
+2026-10-07T12:17:58.5927327Z [1mTime:[22m        103.502 s
+2026-10-07T12:17:58.5928232Z [2mRan all test suites[22m[2m in [22m8[2m projects[22m[2m.[22m
+2026-10-07T12:18:08.9910846Z ##[warning]Attempt 1 failed. Reason: Child_process exited with error code 1
+2026-10-07T12:18:08.9913254Z ##[endgroup]
+2026-10-07T12:18:08.9914057Z ##[group]Attempt 2
+2026-10-07T12:18:10.9169754Z [33m[1m[1m●[22m[1m Validation Warning[22m:[39m
+2026-10-07T12:18:10.9170588Z [33m[39m
+2026-10-07T12:18:10.9171581Z [33m  Option [1m"projects"[22m is not supported in an individual project configuration.[39m
+2026-10-07T12:18:10.9172639Z [33m  Move it to the root configuration.[39m
+2026-10-07T12:18:10.9173178Z [33m[39m
+2026-10-07T12:18:10.9173749Z [33m  [1mConfiguration Documentation:[22m[39m
+2026-10-07T12:18:10.9174974Z [33m  https://jestjs.io/docs/configuration[39m
+2026-10-07T12:18:10.9175525Z [33m[39m
+2026-10-07T12:18:10.9176130Z [33m[1m[1m●[22m[1m Validation Warning[22m:[39m
+2026-10-07T12:18:10.9176670Z [33m[39m
+2026-10-07T12:18:10.9177504Z [33m  Option [1m"watchPlugins"[22m is not supported in an individual project configuration.[39m
+2026-10-07T12:18:10.9178183Z [33m  Move it to the root configuration.[39m
+2026-10-07T12:18:10.9178526Z [33m[39m
+2026-10-07T12:18:10.9178882Z [33m  [1mConfiguration Documentation:[22m[39m
+2026-10-07T12:18:10.9179367Z [33m  https://jestjs.io/docs/configuration[39m
+2026-10-07T12:18:10.9179713Z [33m[39m
+2026-10-07T12:18:15.9541544Z .
+2026-10-07T12:18:15.9559021Z ##[error]expect(received).toMatch(expected)
+
+Expected pattern: /PASS\s__tests__\/a.test.js/
+Received string:  "FAIL __tests__/b.test.js
+  ● Test suite failed to run·
+    EXPERIMENTAL FEATURE!
+    Your test suite is leaking memory. Please ensure all references are cleaned.·
+    There is a number of things that can leak memory:
+      - Async operations that have not finished (e.g. fs.readFile).
+      - Timers not properly mocked (e.g. setInterval, setTimeout).
+      - Keeping references to the global scope.·
+      at onResult (../../home/runner/work/jest/jest/packages/jest-core/build/index.js:1063:18)
+          at Array.map (<anonymous>)·
+FAIL __tests__/a.test.js
+  ● Test suite failed to run·
+    EXPERIMENTAL FEATURE!
+    Your test suite is leaking memory. Please ensure all references are cleaned.·
+    There is a number of things that can leak memory:
+      - Async operations that have not finished (e.g. fs.readFile).
+      - Timers not properly mocked (e.g. setInterval, setTimeout).
+      - Keeping references to the global scope.·
+      at onResult (../../home/runner/work/jest/jest/packages/jest-core/build/index.js:1063:18)
+          at Array.map (<anonymous>)·
+Test Suites: 2 failed, 2 total
+Tests:       0 total
+Snapshots:   0 total
+Time:        2.769 s
+Ran all test suites."
+    at Object.toMatch (e2e/__tests__/detectLeaksSourceMaps.test.ts:50:18)
+2026-10-07T12:18:15.9568766Z .
+2026-10-07T12:18:15.9591187Z /home/runner/work/jest/jest/e2e/__tests__/detectLeaksSourceMaps.test.ts
+2026-10-07T12:18:15.9680531Z 
+2026-10-07T12:18:15.9722124Z [1m[31m  [1m● [22m[1mformatting a mapped stack does not retain the environment[39m[22m
+2026-10-07T12:18:15.9747486Z 
+2026-10-07T12:18:15.9751271Z     [2mexpect([22m[31mreceived[39m[2m).[22mtoMatch[2m([22m[32mexpected[39m[2m)[22m
+2026-10-07T12:18:15.9780525Z 
+2026-10-07T12:18:15.9811043Z     Expected pattern: [32m/PASS\s__tests__\/a.test.js/[39m
+2026-10-07T12:18:15.9838999Z     Received string:  [31m"FAIL __tests__/b.test.js[39m
+2026-10-07T12:18:15.9872415Z     [31m  ● Test suite failed to run·[39m
+2026-10-07T12:18:15.9900901Z     [31m    EXPERIMENTAL FEATURE![39m
+2026-10-07T12:18:15.9941250Z     [31m    Your test suite is leaking memory. Please ensure all references are cleaned.·[39m
+2026-10-07T12:18:15.9963415Z     [31m    There is a number of things that can leak memory:[39m
+2026-10-07T12:18:16.0001221Z     [31m      - Async operations that have not finished (e.g. fs.readFile).[39m
+2026-10-07T12:18:16.0037638Z     [31m      - Timers not properly mocked (e.g. setInterval, setTimeout).[39m
+2026-10-07T12:18:16.0104672Z     [31m      - Keeping references to the global scope.·[39m
+2026-10-07T12:18:16.0131407Z     [31m      at onResult (../../home/runner/work/jest/jest/packages/jest-core/build/index.js:1063:18)[39m
+2026-10-07T12:18:16.0141279Z     [31m          at Array.map (<anonymous>)·[39m
+2026-10-07T12:18:16.0156524Z     [31mFAIL __tests__/a.test.js[39m
+2026-10-07T12:18:16.0157514Z     [31m  ● Test suite failed to run·[39m
+2026-10-07T12:18:16.0158453Z     [31m    EXPERIMENTAL FEATURE![39m
+2026-10-07T12:18:16.0159889Z     [31m    Your test suite is leaking memory. Please ensure all references are cleaned.·[39m
+2026-10-07T12:18:16.0161649Z     [31m    There is a number of things that can leak memory:[39m
+2026-10-07T12:18:16.0163537Z     [31m      - Async operations that have not finished (e.g. fs.readFile).[39m
+2026-10-07T12:18:16.0164963Z     [31m      - Timers not properly mocked (e.g. setInterval, setTimeout).[39m
+2026-10-07T12:18:16.0166234Z     [31m      - Keeping references to the global scope.·[39m
+2026-10-07T12:18:16.0167735Z     [31m      at onResult (../../home/runner/work/jest/jest/packages/jest-core/build/index.js:1063:18)[39m
+2026-10-07T12:18:16.0169106Z     [31m          at Array.map (<anonymous>)·[39m
+2026-10-07T12:18:16.0169790Z     [31mTest Suites: 2 failed, 2 total[39m
+2026-10-07T12:18:16.0170707Z     [31mTests:       0 total[39m
+2026-10-07T12:18:16.0171268Z     [31mSnapshots:   0 total[39m
+2026-10-07T12:18:16.0171801Z     [31mTime:        2.769 s[39m
+2026-10-07T12:18:16.0172334Z     [31mRan all test suites."[39m
+2026-10-07T12:18:16.0172648Z 
+2026-10-07T12:18:16.0173300Z [2m    [0m [90m 48 |[39m   [90m// A leak is reported as a failed suite, so the exit code is what says the[39m[22m
+2026-10-07T12:18:16.0174028Z [2m     [90m 49 |[39m   [90m// environment was collectable.[39m[22m
+2026-10-07T12:18:16.0174872Z [2m    [31m[1m>[22m[2m[39m[90m 50 |[39m   expect(stderr)[33m.[39mtoMatch([35m/PASS\s__tests__\/a.test.js/[39m)[33m;[39m[22m
+2026-10-07T12:18:16.0175570Z [2m     [90m    |[39m                  [31m[1m^[22m[2m[39m[22m
+2026-10-07T12:18:16.0176286Z [2m     [90m 51 |[39m   expect(stderr)[33m.[39mtoMatch([35m/PASS\s__tests__\/b.test.js/[39m)[33m;[39m[22m
+2026-10-07T12:18:16.0177023Z [2m     [90m 52 |[39m   expect(exitCode)[33m.[39mtoBe([35m0[39m)[33m;[39m[22m
+2026-10-07T12:18:16.0177514Z [2m     [90m 53 |[39m })[33m;[39m[0m[22m
+2026-10-07T12:18:16.0177705Z 
+2026-10-07T12:18:16.0178285Z [2m      [2mat Object.toMatch ([22m[2m[0m[36me2e/__tests__/detectLeaksSourceMaps.test.ts[39m[0m[2m:50:18)[22m[2m[22m
+2026-10-07T12:18:16.0178740Z 
+2026-10-07T12:18:54.3502130Z ...........(node:8012) ExperimentalWarning: stripTypeScriptTypes is an experimental feature and might change at any time
+2026-10-07T12:18:54.3525418Z (Use `node --trace-warnings ...` to show where the warning was created)
+2026-10-07T12:19:15.8673087Z ......................................................[33m[jest-util] garbage collection deletion mode already initialized, ignoring new mode[39m
+2026-10-07T12:19:15.8721207Z [33m  Current: 'on'[39m
+2026-10-07T12:19:15.8741130Z [33m  Given: 'soft'[39m
+2026-10-07T12:19:15.8755832Z [33m[jest-util] garbage collection deletion mode already initialized, ignoring new mode[39m
+2026-10-07T12:19:15.8757108Z [33m  Current: 'on'[39m
+2026-10-07T12:19:15.8758154Z [33m  Given: 'off'[39m
+2026-10-07T12:19:17.1881735Z ...........................[33m[1mfoo[22m:[39m
+2026-10-07T12:19:17.1911182Z [33m[39m
+2026-10-07T12:19:17.1924085Z [33mDeprecation message[39m
+2026-10-07T12:19:17.1941109Z [33m[39m
+2026-10-07T12:19:17.1971092Z [33m  [1mCLI Options Documentation:[22m[39m
+2026-10-07T12:19:17.2001098Z [33m  https://jestjs.io/docs/cli[39m
+2026-10-07T12:19:17.2007339Z [33m[39m
+2026-10-07T12:19:17.4405438Z ...........[SKIP] Does not work on Jasmine
+2026-10-07T12:19:17.6078764Z ..........[SKIP] Requires watchman to be installed
+2026-10-07T12:19:17.6908936Z ..[SKIP] Does not work on Jasmine
+2026-10-07T12:19:17.7222848Z ..[SKIP] Does not work on Jasmine
+2026-10-07T12:19:17.8641482Z ..........[SKIP] Does not work on Jasmine
+2026-10-07T12:19:17.9164090Z ....[SKIP] Does not work on Jasmine
+2026-10-07T12:19:18.2774264Z .....
+2026-10-07T12:19:18.2774535Z 
+2026-10-07T12:19:18.2774555Z 
+2026-10-07T12:19:18.2776218Z [1mSummary of all failing tests[22m
+2026-10-07T12:19:18.2800974Z [0m[7m[1m[31m FAIL [39m[22m[27m[0m [2me2e/__tests__/[22m[1mdetectLeaksSourceMaps.test.ts[22m
+2026-10-07T12:19:18.2802413Z [1m[31m  [1m● [22m[1mformatting a mapped stack does not retain the environment[39m[22m
+2026-10-07T12:19:18.2803022Z 
+2026-10-07T12:19:18.2803747Z     [2mexpect([22m[31mreceived[39m[2m).[22mtoMatch[2m([22m[32mexpected[39m[2m)[22m
+2026-10-07T12:19:18.2804755Z 
+2026-10-07T12:19:18.2806007Z     Expected pattern: [32m/PASS\s__tests__\/a.test.js/[39m
+2026-10-07T12:19:18.2819537Z     Received string:  [31m"FAIL __tests__/b.test.js[39m
+2026-10-07T12:19:18.2820849Z     [31m  ● Test suite failed to run·[39m
+2026-10-07T12:19:18.2821794Z     [31m    EXPERIMENTAL FEATURE![39m
+2026-10-07T12:19:18.2871706Z     [31m    Your test suite is leaking memory. Please ensure all references are cleaned.·[39m
+2026-10-07T12:19:18.2872408Z     [31m    There is a number of things that can leak memory:[39m
+2026-10-07T12:19:18.2873461Z     [31m      - Async operations that have not finished (e.g. fs.readFile).[39m
+2026-10-07T12:19:18.2874475Z     [31m      - Timers not properly mocked (e.g. setInterval, setTimeout).[39m
+2026-10-07T12:19:18.2875383Z     [31m      - Keeping references to the global scope.·[39m
+2026-10-07T12:19:18.2876428Z     [31m      at onResult (../../home/runner/work/jest/jest/packages/jest-core/build/index.js:1063:18)[39m
+2026-10-07T12:19:18.2877362Z     [31m          at Array.map (<anonymous>)·[39m
+2026-10-07T12:19:18.2878051Z     [31mFAIL __tests__/a.test.js[39m
+2026-10-07T12:19:18.2878769Z     [31m  ● Test suite failed to run·[39m
+2026-10-07T12:19:18.2879442Z     [31m    EXPERIMENTAL FEATURE![39m
+2026-10-07T12:19:18.2880427Z     [31m    Your test suite is leaking memory. Please ensure all references are cleaned.·[39m
+2026-10-07T12:19:18.2881077Z     [31m    There is a number of things that can leak memory:[39m
+2026-10-07T12:19:18.2881681Z     [31m      - Async operations that have not finished (e.g. fs.readFile).[39m
+2026-10-07T12:19:18.2882269Z     [31m      - Timers not properly mocked (e.g. setInterval, setTimeout).[39m
+2026-10-07T12:19:18.2882796Z     [31m      - Keeping references to the global scope.·[39m
+2026-10-07T12:19:18.2883454Z     [31m      at onResult (../../home/runner/work/jest/jest/packages/jest-core/build/index.js:1063:18)[39m
+2026-10-07T12:19:18.2884037Z     [31m          at Array.map (<anonymous>)·[39m
+2026-10-07T12:19:18.2884428Z     [31mTest Suites: 2 failed, 2 total[39m
+2026-10-07T12:19:18.2884777Z     [31mTests:       0 total[39m
+2026-10-07T12:19:18.2885094Z     [31mSnapshots:   0 total[39m
+2026-10-07T12:19:18.2885718Z     [31mTime:        2.769 s[39m
+2026-10-07T12:19:18.2886120Z     [31mRan all test suites."[39m
+2026-10-07T12:19:18.2886323Z 
+2026-10-07T12:19:18.2886915Z [2m    [0m [90m 48 |[39m   [90m// A leak is reported as a failed suite, so the exit code is what says the[39m[22m
+2026-10-07T12:19:18.2887696Z [2m     [90m 49 |[39m   [90m// environment was collectable.[39m[22m
+2026-10-07T12:19:18.2888583Z [2m    [31m[1m>[22m[2m[39m[90m 50 |[39m   expect(stderr)[33m.[39mtoMatch([35m/PASS\s__tests__\/a.test.js/[39m)[33m;[39m[22m
+2026-10-07T12:19:18.2889336Z [2m     [90m    |[39m                  [31m[1m^[22m[2m[39m[22m
+2026-10-07T12:19:18.2890316Z [2m     [90m 51 |[39m   expect(stderr)[33m.[39mtoMatch([35m/PASS\s__tests__\/b.test.js/[39m)[33m;[39m[22m
+2026-10-07T12:19:18.2891183Z [2m     [90m 52 |[39m   expect(exitCode)[33m.[39mtoBe([35m0[39m)[33m;[39m[22m
+2026-10-07T12:19:18.2891719Z [2m     [90m 53 |[39m })[33m;[39m[0m[22m
+2026-10-07T12:19:18.2891945Z 
+2026-10-07T12:19:18.2892578Z [2m      [2mat Object.toMatch ([22m[2m[0m[36me2e/__tests__/detectLeaksSourceMaps.test.ts[39m[0m[2m:50:18)[22m[2m[22m
+2026-10-07T12:19:18.2893078Z 
+2026-10-07T12:19:18.2893085Z 
+2026-10-07T12:19:18.2893648Z [1mTest Suites: [22m[1m[31m1 failed[39m[22m, [1m[33m1 skipped[39m[22m, [1m[32m136 passed[39m[22m, 137 of 138 total
+2026-10-07T12:19:18.2894619Z [1mTests:       [22m[1m[31m1 failed[39m[22m, [1m[33m37 skipped[39m[22m, [1m[32m2126 passed[39m[22m, 2164 total
+2026-10-07T12:19:18.2895316Z [1mSnapshots:   [22m[1m[32m994 passed[39m[22m, 994 total
+2026-10-07T12:19:18.2895791Z [1mTime:[22m        67.161 s, estimated 99 s
+2026-10-07T12:19:18.2897140Z [2mRan all test suites[22m[2m in [22m8[2m projects[22m[2m.[22m
+2026-10-07T12:19:29.0646117Z ##[warning]Attempt 2 failed. Reason: Child_process exited with error code 1
+2026-10-07T12:19:29.0648605Z ##[endgroup]
+2026-10-07T12:19:29.0649499Z ##[group]Attempt 3
+2026-10-07T12:19:31.0172664Z [33m[1m[1m●[22m[1m Validation Warning[22m:[39m
+2026-10-07T12:19:31.0173098Z [33m[39m
+2026-10-07T12:19:31.0173721Z [33m  Option [1m"projects"[22m is not supported in an individual project configuration.[39m
+2026-10-07T12:19:31.0174411Z [33m  Move it to the root configuration.[39m
+2026-10-07T12:19:31.0174983Z [33m[39m
+2026-10-07T12:19:31.0175429Z [33m  [1mConfiguration Documentation:[22m[39m
+2026-10-07T12:19:31.0175925Z [33m  https://jestjs.io/docs/configuration[39m
+2026-10-07T12:19:31.0176299Z [33m[39m
+2026-10-07T12:19:31.0176703Z [33m[1m[1m●[22m[1m Validation Warning[22m:[39m
+2026-10-07T12:19:31.0177059Z [33m[39m
+2026-10-07T12:19:31.0177697Z [33m  Option [1m"watchPlugins"[22m is not supported in an individual project configuration.[39m
+2026-10-07T12:19:31.0178388Z [33m  Move it to the root configuration.[39m
+2026-10-07T12:19:31.0178731Z [33m[39m
+2026-10-07T12:19:31.0179156Z [33m  [1mConfiguration Documentation:[22m[39m
+2026-10-07T12:19:31.0180315Z [33m  https://jestjs.io/docs/configuration[39m
+2026-10-07T12:19:31.0180760Z [33m[39m
+2026-10-07T12:19:35.7399751Z .
+2026-10-07T12:19:35.7416059Z ##[error]expect(received).toMatch(expected)
+
+Expected pattern: /PASS\s__tests__\/a.test.js/
+Received string:  "FAIL __tests__/b.test.js
+  ● Test suite failed to run·
+    EXPERIMENTAL FEATURE!
+    Your test suite is leaking memory. Please ensure all references are cleaned.·
+    There is a number of things that can leak memory:
+      - Async operations that have not finished (e.g. fs.readFile).
+      - Timers not properly mocked (e.g. setInterval, setTimeout).
+      - Keeping references to the global scope.·
+      at onResult (../../home/runner/work/jest/jest/packages/jest-core/build/index.js:1063:18)
+          at Array.map (<anonymous>)·
+FAIL __tests__/a.test.js
+  ● Test suite failed to run·
+    EXPERIMENTAL FEATURE!
+    Your test suite is leaking memory. Please ensure all references are cleaned.·
+    There is a number of things that can leak memory:
+      - Async operations that have not finished (e.g. fs.readFile).
+      - Timers not properly mocked (e.g. setInterval, setTimeout).
+      - Keeping references to the global scope.·
+      at onResult (../../home/runner/work/jest/jest/packages/jest-core/build/index.js:1063:18)
+          at Array.map (<anonymous>)·
+Test Suites: 2 failed, 2 total
+Tests:       0 total
+Snapshots:   0 total
+Time:        2.426 s
+Ran all test suites."
+    at Object.toMatch (e2e/__tests__/detectLeaksSourceMaps.test.ts:50:18)
+2026-10-07T12:19:35.7425920Z .
+2026-10-07T12:19:35.7427060Z /home/runner/work/jest/jest/e2e/__tests__/detectLeaksSourceMaps.test.ts
+2026-10-07T12:19:35.7428111Z 
+2026-10-07T12:19:35.7429255Z [1m[31m  [1m● [22m[1mformatting a mapped stack does not retain the environment[39m[22m
+2026-10-07T12:19:35.7430497Z 
+2026-10-07T12:19:35.7431499Z     [2mexpect([22m[31mreceived[39m[2m).[22mtoMatch[2m([22m[32mexpected[39m[2m)[22m
+2026-10-07T12:19:35.7432424Z 
+2026-10-07T12:19:35.7433189Z     Expected pattern: [32m/PASS\s__tests__\/a.test.js/[39m
+2026-10-07T12:19:35.7434417Z     Received string:  [31m"FAIL __tests__/b.test.js[39m
+2026-10-07T12:19:35.7435458Z     [31m  ● Test suite failed to run·[39m
+2026-10-07T12:19:35.7436362Z     [31m    EXPERIMENTAL FEATURE![39m
+2026-10-07T12:19:35.7437645Z     [31m    Your test suite is leaking memory. Please ensure all references are cleaned.·[39m
+2026-10-07T12:19:35.7439003Z     [31m    There is a number of things that can leak memory:[39m
+2026-10-07T12:19:35.7440709Z     [31m      - Async operations that have not finished (e.g. fs.readFile).[39m
+2026-10-07T12:19:35.7471375Z     [31m      - Timers not properly mocked (e.g. setInterval, setTimeout).[39m
+2026-10-07T12:19:35.7485968Z     [31m      - Keeping references to the global scope.·[39m
+2026-10-07T12:19:35.7497094Z     [31m      at onResult (../../home/runner/work/jest/jest/packages/jest-core/build/index.js:1063:18)[39m
+2026-10-07T12:19:35.7498693Z     [31m          at Array.map (<anonymous>)·[39m
+2026-10-07T12:19:35.7499692Z     [31mFAIL __tests__/a.test.js[39m
+2026-10-07T12:19:35.7500889Z     [31m  ● Test suite failed to run·[39m
+2026-10-07T12:19:35.7530973Z     [31m    EXPERIMENTAL FEATURE![39m
+2026-10-07T12:19:35.7561301Z     [31m    Your test suite is leaking memory. Please ensure all references are cleaned.·[39m
+2026-10-07T12:19:35.7572799Z     [31m    There is a number of things that can leak memory:[39m
+2026-10-07T12:19:35.7602873Z     [31m      - Async operations that have not finished (e.g. fs.readFile).[39m
+2026-10-07T12:19:35.7621388Z     [31m      - Timers not properly mocked (e.g. setInterval, setTimeout).[39m
+2026-10-07T12:19:35.7651258Z     [31m      - Keeping references to the global scope.·[39m
+2026-10-07T12:19:35.7671560Z     [31m      at onResult (../../home/runner/work/jest/jest/packages/jest-core/build/index.js:1063:18)[39m
+2026-10-07T12:19:35.7681028Z     [31m          at Array.map (<anonymous>)·[39m
+2026-10-07T12:19:35.7710979Z     [31mTest Suites: 2 failed, 2 total[39m
+2026-10-07T12:19:35.7711693Z     [31mTests:       0 total[39m
+2026-10-07T12:19:35.7712314Z     [31mSnapshots:   0 total[39m
+2026-10-07T12:19:35.7712883Z     [31mTime:        2.426 s[39m
+2026-10-07T12:19:35.7713466Z     [31mRan all test suites."[39m
+2026-10-07T12:19:35.7713802Z 
+2026-10-07T12:19:35.7714806Z [2m    [0m [90m 48 |[39m   [90m// A leak is reported as a failed suite, so the exit code is what says the[39m[22m
+2026-10-07T12:19:35.7716114Z [2m     [90m 49 |[39m   [90m// environment was collectable.[39m[22m
+2026-10-07T12:19:35.7717686Z [2m    [31m[1m>[22m[2m[39m[90m 50 |[39m   expect(stderr)[33m.[39mtoMatch([35m/PASS\s__tests__\/a.test.js/[39m)[33m;[39m[22m
+2026-10-07T12:19:35.7719182Z [2m     [90m    |[39m                  [31m[1m^[22m[2m[39m[22m
+2026-10-07T12:19:35.7720811Z [2m     [90m 51 |[39m   expect(stderr)[33m.[39mtoMatch([35m/PASS\s__tests__\/b.test.js/[39m)[33m;[39m[22m
+2026-10-07T12:19:35.7722599Z [2m     [90m 52 |[39m   expect(exitCode)[33m.[39mtoBe([35m0[39m)[33m;[39m[22m
+2026-10-07T12:19:35.7723657Z [2m     [90m 53 |[39m })[33m;[39m[0m[22m
+2026-10-07T12:19:35.7724045Z 
+2026-10-07T12:19:35.7725171Z [2m      [2mat Object.toMatch ([22m[2m[0m[36me2e/__tests__/detectLeaksSourceMaps.test.ts[39m[0m[2m:50:18)[22m[2m[22m
+2026-10-07T12:19:35.7725995Z 
+2026-10-07T12:20:02.4992937Z ......(node:12240) ExperimentalWarning: stripTypeScriptTypes is an experimental feature and might change at any time
+2026-10-07T12:20:02.5000970Z (Use `node --trace-warnings ...` to show where the warning was created)
+2026-10-07T12:20:35.0067262Z .........................................................................[33m[jest-util] garbage collection deletion mode already initialized, ignoring new mode[39m
+2026-10-07T12:20:35.0071785Z [33m  Current: 'on'[39m
+2026-10-07T12:20:35.0072433Z [33m  Given: 'soft'[39m
+2026-10-07T12:20:35.0073579Z [33m[jest-util] garbage collection deletion mode already initialized, ignoring new mode[39m
+2026-10-07T12:20:35.0087877Z [33m  Current: 'on'[39m
+2026-10-07T12:20:35.0088651Z [33m  Given: 'off'[39m
+2026-10-07T12:20:35.4661634Z .................[SKIP] Requires watchman to be installed
+2026-10-07T12:20:35.4891564Z .[33m[1mfoo[22m:[39m
+2026-10-07T12:20:35.4901526Z [33m[39m
+2026-10-07T12:20:35.4930972Z [33mDeprecation message[39m
+2026-10-07T12:20:35.4950830Z [33m[39m
+2026-10-07T12:20:35.4951513Z [33m  [1mCLI Options Documentation:[22m[39m
+2026-10-07T12:20:35.4990948Z [33m  https://jestjs.io/docs/cli[39m
+2026-10-07T12:20:35.5016791Z [33m[39m
+2026-10-07T12:20:35.5963222Z .....[SKIP] Does not work on Jasmine
+2026-10-07T12:20:35.7667926Z ...........[SKIP] Does not work on Jasmine
+2026-10-07T12:20:35.8361479Z ......[SKIP] Does not work on Jasmine
+2026-10-07T12:20:35.9081332Z ......[SKIP] Does not work on Jasmine
+2026-10-07T12:20:35.9282764Z ..[SKIP] Does not work on Jasmine
+2026-10-07T12:20:36.1627906Z .........
+2026-10-07T12:20:36.1628166Z 
+2026-10-07T12:20:36.1628184Z 
+2026-10-07T12:20:36.1630043Z [1mSummary of all failing tests[22m
+2026-10-07T12:20:36.1644158Z [0m[7m[1m[31m FAIL [39m[22m[27m[0m [2me2e/__tests__/[22m[1mdetectLeaksSourceMaps.test.ts[22m
+2026-10-07T12:20:36.1649865Z [1m[31m  [1m● [22m[1mformatting a mapped stack does not retain the environment[39m[22m
+2026-10-07T12:20:36.1650821Z 
+2026-10-07T12:20:36.1656193Z     [2mexpect([22m[31mreceived[39m[2m).[22mtoMatch[2m([22m[32mexpected[39m[2m)[22m
+2026-10-07T12:20:36.1656966Z 
+2026-10-07T12:20:36.1674000Z     Expected pattern: [32m/PASS\s__tests__\/a.test.js/[39m
+2026-10-07T12:20:36.1675075Z     Received string:  [31m"FAIL __tests__/b.test.js[39m
+2026-10-07T12:20:36.1675841Z     [31m  ● Test suite failed to run·[39m
+2026-10-07T12:20:36.1676514Z     [31m    EXPERIMENTAL FEATURE![39m
+2026-10-07T12:20:36.1730421Z     [31m    Your test suite is leaking memory. Please ensure all references are cleaned.·[39m
+2026-10-07T12:20:36.1731514Z     [31m    There is a number of things that can leak memory:[39m
+2026-10-07T12:20:36.1732444Z     [31m      - Async operations that have not finished (e.g. fs.readFile).[39m
+2026-10-07T12:20:36.1733403Z     [31m      - Timers not properly mocked (e.g. setInterval, setTimeout).[39m
+2026-10-07T12:20:36.1734249Z     [31m      - Keeping references to the global scope.·[39m
+2026-10-07T12:20:36.1735345Z     [31m      at onResult (../../home/runner/work/jest/jest/packages/jest-core/build/index.js:1063:18)[39m
+2026-10-07T12:20:36.1736275Z     [31m          at Array.map (<anonymous>)·[39m
+2026-10-07T12:20:36.1736878Z     [31mFAIL __tests__/a.test.js[39m
+2026-10-07T12:20:36.1737454Z     [31m  ● Test suite failed to run·[39m
+2026-10-07T12:20:36.1738134Z     [31m    EXPERIMENTAL FEATURE![39m
+2026-10-07T12:20:36.1739119Z     [31m    Your test suite is leaking memory. Please ensure all references are cleaned.·[39m
+2026-10-07T12:20:36.1740496Z     [31m    There is a number of things that can leak memory:[39m
+2026-10-07T12:20:36.1741768Z     [31m      - Async operations that have not finished (e.g. fs.readFile).[39m
+2026-10-07T12:20:36.1742777Z     [31m      - Timers not properly mocked (e.g. setInterval, setTimeout).[39m
+2026-10-07T12:20:36.1743645Z     [31m      - Keeping references to the global scope.·[39m
+2026-10-07T12:20:36.1744754Z     [31m      at onResult (../../home/runner/work/jest/jest/packages/jest-core/build/index.js:1063:18)[39m
+2026-10-07T12:20:36.1745733Z     [31m          at Array.map (<anonymous>)·[39m
+2026-10-07T12:20:36.1746460Z     [31mTest Suites: 2 failed, 2 total[39m
+2026-10-07T12:20:36.1747142Z     [31mTests:       0 total[39m
+2026-10-07T12:20:36.1747757Z     [31mSnapshots:   0 total[39m
+2026-10-07T12:20:36.1748376Z     [31mTime:        2.426 s[39m
+2026-10-07T12:20:36.1748959Z     [31mRan all test suites."[39m
+2026-10-07T12:20:36.1749289Z 
+2026-10-07T12:20:36.1750460Z [2m    [0m [90m 48 |[39m   [90m// A leak is reported as a failed suite, so the exit code is what says the[39m[22m
+2026-10-07T12:20:36.1751726Z [2m     [90m 49 |[39m   [90m// environment was collectable.[39m[22m
+2026-10-07T12:20:36.1753264Z [2m    [31m[1m>[22m[2m[39m[90m 50 |[39m   expect(stderr)[33m.[39mtoMatch([35m/PASS\s__tests__\/a.test.js/[39m)[33m;[39m[22m
+2026-10-07T12:20:36.1754525Z [2m     [90m    |[39m                  [31m[1m^[22m[2m[39m[22m
+2026-10-07T12:20:36.1755819Z [2m     [90m 51 |[39m   expect(stderr)[33m.[39mtoMatch([35m/PASS\s__tests__\/b.test.js/[39m)[33m;[39m[22m
+2026-10-07T12:20:36.1757180Z [2m     [90m 52 |[39m   expect(exitCode)[33m.[39mtoBe([35m0[39m)[33m;[39m[22m
+2026-10-07T12:20:36.1758080Z [2m     [90m 53 |[39m })[33m;[39m[0m[22m
+2026-10-07T12:20:36.1758442Z 
+2026-10-07T12:20:36.1759548Z [2m      [2mat Object.toMatch ([22m[2m[0m[36me2e/__tests__/detectLeaksSourceMaps.test.ts[39m[0m[2m:50:18)[22m[2m[22m
+2026-10-07T12:20:36.1760883Z 
+2026-10-07T12:20:36.1760898Z 
+2026-10-07T12:20:36.1761918Z [1mTest Suites: [22m[1m[31m1 failed[39m[22m, [1m[33m1 skipped[39m[22m, [1m[32m136 passed[39m[22m, 137 of 138 total
+2026-10-07T12:20:36.1763640Z [1mTests:       [22m[1m[31m1 failed[39m[22m, [1m[33m37 skipped[39m[22m, [1m[32m2126 passed[39m[22m, 2164 total
+2026-10-07T12:20:36.1764802Z [1mSnapshots:   [22m[1m[32m994 passed[39m[22m, 994 total
+2026-10-07T12:20:36.1765651Z [1mTime:[22m        64.954 s, estimated 65 s
+2026-10-07T12:20:36.1766585Z [2mRan all test suites[22m[2m in [22m8[2m projects[22m[2m.[22m
+2026-10-07T12:20:47.1321976Z ##[endgroup]
+2026-10-07T12:20:47.1324419Z ##[error]Final attempt failed. Child_process exited with error code 1
+2026-10-07T12:20:47.1514089Z Post job cleanup.
+2026-10-07T12:20:47.2348278Z [command]/usr/bin/git version
+2026-10-07T12:20:47.2387714Z git version 2.55.0
+2026-10-07T12:20:47.2429994Z Temporarily overriding HOME='/home/runner/work/_temp/ac05b5b2-8ba3-474e-a01a-b13f67e3b138' before making global git config changes
+2026-10-07T12:20:47.2431756Z Adding repository directory to the temporary git global config as a safe directory
+2026-10-07T12:20:47.2435101Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/jest/jest
+2026-10-07T12:20:47.2463846Z Removing SSH command configuration
+2026-10-07T12:20:47.2469723Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-10-07T12:20:47.2503980Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-10-07T12:20:47.2723452Z Removing HTTP extra header
+2026-10-07T12:20:47.2728047Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-10-07T12:20:47.2759991Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-10-07T12:20:47.2975314Z Removing includeIf entries pointing to credentials config files
+2026-10-07T12:20:47.2980921Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-10-07T12:20:47.3010427Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-10-07T12:20:47.3366124Z Cleaning up orphan processes

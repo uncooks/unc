@@ -1,0 +1,7 @@
+DROP INDEX "task_effects_runtime_start_demand_idx";--> statement-breakpoint
+CREATE INDEX "task_effects_runtime_start_demand_idx" ON "task_effects" ("runtime_id","demand_at",coalesce("demand_order_id", "id")) WHERE "effect_kind" IN ('runtime_spawn', 'runtime_wake') AND "state" IN ('pending', 'leased', 'ambiguous');--> statement-breakpoint
+CREATE INDEX "agents_runtime_process_capacity_idx" ON "agents" ("runtime_id","id") WHERE "pid" IS NOT NULL;--> statement-breakpoint
+CREATE INDEX "fork_spawn_attempts_dispatching_runtime_idx" ON "fork_spawn_attempts" ("runtime_id","agent_id") WHERE "state" = 'dispatching';--> statement-breakpoint
+CREATE INDEX "fork_spawn_attempts_runtime_demand_idx" ON "fork_spawn_attempts" ("runtime_id","demand_at",coalesce("demand_order_id", "attempt_id")) WHERE "state" IN ('waiting_slot', 'reissue_pending');--> statement-breakpoint
+CREATE INDEX "task_effects_fork_batch_capacity_idx" ON "task_effects" ((("payload"->'forkBatch'->>'sourceAgentId')::integer)) WHERE "effect_kind" = 'db_repair' AND "state" IN ('pending', 'leased', 'ambiguous') AND "payload"->>'repairKey' LIKE 'fork_batch:%' AND "payload"->'forkBatch'->>'sourceReserved' = 'true';--> statement-breakpoint
+CREATE INDEX "task_effects_runtime_request_demand_idx" ON "task_effects" ("demand_at",coalesce("demand_order_id", "id")) WHERE "effect_kind" = 'agent_spawn_request' AND "state" IN ('pending', 'leased');

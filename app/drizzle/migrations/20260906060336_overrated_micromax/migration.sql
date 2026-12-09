@@ -1,0 +1,5 @@
+ALTER TABLE "result_member_merge_commands" ADD COLUMN "result_publication_id" text;--> statement-breakpoint
+ALTER TABLE "result_member_merge_commands" ALTER COLUMN "expected_revision" DROP NOT NULL;--> statement-breakpoint
+CREATE UNIQUE INDEX "result_reviews_provider_event_receipt_uidx" ON "result_reviews" ("provider_event_receipt_id") WHERE "provider_event_receipt_id" IS NOT NULL;--> statement-breakpoint
+ALTER TABLE "result_member_merge_commands" ADD CONSTRAINT "result_member_merge_commands_publication_fkey" FOREIGN KEY ("project_id","task_id","result_publication_id") REFERENCES "result_attempt_publications"("project_id","task_id","id") ON DELETE RESTRICT;--> statement-breakpoint
+ALTER TABLE "result_member_merge_commands" DROP CONSTRAINT "result_member_merge_commands_revision_check", ADD CONSTRAINT "result_member_merge_commands_revision_check" CHECK ("expected_revision" IS NULL OR "expected_revision" >= 1);

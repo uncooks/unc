@@ -1,0 +1,1 @@
+ALTER TABLE "users" ALTER COLUMN "notification_prefs" SET DEFAULT '{"mentioned":true,"question":true,"planApproval":true,"taskReview":true,"taskErrored":true,"goalReached":true,"goalInput":true,"goalMilestone":true}';

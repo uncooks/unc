@@ -1,0 +1,2 @@
+ALTER TABLE "account_integration_entities" ADD COLUMN "is_person" boolean;--> statement-breakpoint
+ALTER TABLE "account_integration_entities" ADD CONSTRAINT "account_integration_entities_is_person_check" CHECK ("kind" = 'user' OR "is_person" IS NULL);

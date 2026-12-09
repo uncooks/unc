@@ -1,0 +1,14 @@
+lace
+[2C-[1C[38;2;177;185;249mtest-alpha[1C[39m—[1CIT[1Cworkbook[1Cbook[1Ccandy[1Crandom[1Ctoy[1Cstorybook
+[2C-[1C[38;2;177;185;249minput-note[1C[39m—[1Calpha[1Cinput[1Cgreen[1Cbook[1Coutput[1Ctoy[1Corange-output[1Cnotebook
+[2C-[1C[38;2;177;185;249mexampleplace[1C[39m—[1Cpaper-display[1C(demo[1Citem,[1Cplaceholde[1Cnotebook,[1Csampledata[1Calphabet)
+
+[2C---
+[2C[1mTemplate[1C/[1Cworkbook[1Cexampleplaceho[22m
+[2C-[1C[38;2;177;185;249mtoy-demo[1C[39m—[1Cblue[1Cdemo[1Cnote[1Cbook[1Cred[1Crandom[1Ctoy[1Cdraft[1Calphabet
+[2C-[1C[38;2;177;185;249mnote[1C[39m—[1Cblue[1Ctemplate[1Cnote[1C(input,[1Cnote-paper,[1Calpha,[1Cfiction)[1Cbook[1Cred[1Cdraft/sample
+[2C-[1C[38;2;177;185;249mnote-item[1C[39m—[1Cpurple[1Cmockvalue[1Ctoy[1Cstorybook[1Cmodel
+[2C-[1C[38;2;177;185;249minput[1C[39m—[1Cblue[1Cinput[1Cread[1Cbook[1Cfiction[1Cexamplebox[1Ctoy[1Cnotebook
+
+[2C---
+[2C[1mGO[1Ctestvalue[

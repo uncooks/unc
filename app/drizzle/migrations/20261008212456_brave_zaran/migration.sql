@@ -1,0 +1,1 @@
+ALTER TABLE "task_effects" ADD COLUMN "result" jsonb;

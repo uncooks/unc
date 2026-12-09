@@ -1,0 +1,1 @@
+ALTER TABLE "credential_accounts" ADD COLUMN "token_identity_bound" boolean DEFAULT false NOT NULL;

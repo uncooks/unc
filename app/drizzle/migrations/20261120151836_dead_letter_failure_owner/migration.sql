@@ -1,0 +1,3 @@
+ALTER TABLE "integration_inbox_deliveries" ADD COLUMN "failure_owner_task_id" text;--> statement-breakpoint
+CREATE INDEX "integration_inbox_deliveries_failure_owner_task_idx" ON "integration_inbox_deliveries" ("failure_owner_task_id") WHERE "failure_owner_task_id" IS NOT NULL;--> statement-breakpoint
+ALTER TABLE "integration_inbox_deliveries" ADD CONSTRAINT "integration_inbox_deliveries_NWgS3DhAUbfu_fkey" FOREIGN KEY ("failure_owner_task_id") REFERENCES "tasks"("id") ON DELETE SET NULL;

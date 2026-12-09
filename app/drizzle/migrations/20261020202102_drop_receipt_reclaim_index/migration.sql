@@ -1,0 +1,1 @@
+DROP INDEX "runtime_signal_receipts_reclaim_idx";

@@ -1,0 +1,281 @@
+/* Warm neutral palette mapped onto VitePress variables. */
+:root {
+  --vp-font-family-base:
+    -apple-system, system-ui, "Segoe UI", Roboto, Helvetica, Arial, sans-serif, "Apple Color Emoji",
+    "Segoe UI Emoji";
+  --vp-font-family-mono:
+    ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+
+  /* One ground for the whole page. VitePress ships `bg-alt` a step off `bg` to
+     separate the sidebar from the content; here nothing is a panel, so they are
+     the same value and only genuinely raised surfaces (cards, popovers) lift. */
+  --vp-c-bg: #fcfcfb;
+  --vp-c-bg-alt: #fcfcfb;
+  --vp-c-bg-soft: #ffffff;
+  --vp-c-bg-elv: #ffffff;
+
+  --vp-c-text-1: #23221e;
+  --vp-c-text-2: #605f58;
+  --vp-c-text-3: #96948b;
+
+  --vp-c-divider: rgba(35, 32, 22, 0.11);
+  --vp-c-border: rgba(35, 32, 22, 0.17);
+  --vp-c-gutter: rgba(35, 32, 22, 0.11);
+
+  /* The neutral ramp, which the theme leaves on a cool slate. `--vp-c-default-*`
+     derives from it, and that in turn is every unaccented surface: alt buttons,
+     code and info blocks, badges, the header's own hover. Left alone it is a
+     blue-grey sitting on a warm ground - barely visible in light, obvious in
+     dark. 3 is the resting fill, 2 hover, 1 active. */
+  --vp-c-gray-1: #dedad2;
+  --vp-c-gray-2: #e8e5df;
+  --vp-c-gray-3: #efece7;
+  --vp-c-gray-soft: rgba(35, 32, 22, 0.06);
+
+  /* VitePress drives nearly every accent off `--vp-c-brand-*`: active sidebar
+     links, buttons, focus rings, search highlights, inline-code links. The brand role is ink; the gradient below is where colour lands.
+     Setting this is what keeps the theme from being uniformly purple; do not
+     re-point it at the accent and patch the fallout rule by rule. */
+  --vp-c-brand-1: #23221e;
+  --vp-c-brand-2: #3b3934;
+  --vp-c-brand-3: #16150f;
+  --vp-c-brand-soft: rgba(35, 32, 22, 0.08);
+
+  /* Left at the theme's default (`--vp-c-bg-alt`), which is the page ground
+     above: one surface on desktop, and still opaque on mobile, where this same
+     sidebar is the overlay drawer. The header needs no rule - NavBar.vue paints
+     nothing, so the page runs under it. */
+}
+
+.dark {
+  --vp-c-bg: #131210;
+  --vp-c-bg-alt: #131210;
+  --vp-c-bg-soft: #1c1b18;
+  --vp-c-bg-elv: #1c1b18;
+
+  --vp-c-text-1: #f2f1ec;
+  --vp-c-text-2: #a9a79e;
+  --vp-c-text-3: #74726b;
+
+  --vp-c-divider: rgba(255, 255, 255, 0.12);
+  --vp-c-border: rgba(255, 255, 255, 0.18);
+  --vp-c-gutter: rgba(255, 255, 255, 0.12);
+
+  /* Warm tints of the ground rather than the theme's slate - see the light
+     ramp above for what rides on these. */
+  --vp-c-gray-1: #3a3833;
+  --vp-c-gray-2: #2f2e29;
+  --vp-c-gray-3: #262521;
+  --vp-c-gray-soft: rgba(255, 255, 255, 0.08);
+
+  --vp-c-brand-1: #f2f1ec;
+  --vp-c-brand-2: #d9d7d0;
+  --vp-c-brand-3: #ffffff;
+  --vp-c-brand-soft: rgba(255, 255, 255, 0.1);
+
+  /* Brand is ink, and here ink is near-white - so a filled brand button (the
+     home hero's "Get started") needs the ground as its label. The theme's own
+     value is `--vp-c-white`, which on this fill is white on white. */
+  --vp-button-brand-text: var(--vp-c-bg);
+  --vp-button-brand-hover-text: var(--vp-c-bg);
+  --vp-button-brand-active-text: var(--vp-c-bg);
+}
+
+/* Use an 8px corner. The theme's buttons are pills, which next to
+   the panels and cards on the root reads as a different site's furniture.
+   `!important` because the theme's rule is a scoped style, so its selector
+   carries a `[data-v-…]` attribute and outranks a bare class. */
+.VPButton {
+  border-radius: 8px !important;
+}
+
+.vp-doc table {
+  font-family: var(--vp-font-family-mono);
+  font-size: 0.85em;
+}
+
+/* Sections are separated by their headings alone, without a rule above each. */
+.vp-doc h2 {
+  border-top: 0;
+  padding-top: 0;
+}
+/* The theme offsets the `#` anchor by the padding removed above. */
+.vp-doc h2 .header-anchor {
+  top: 0;
+}
+
+/* Muted for where you could go. The active link takes `--vp-c-brand-1`, which is
+   ink, on a soft ink pill. Ink alone is one step from the muted text and reads as
+   unselected. The negative margin keeps the label aligned with its siblings. */
+.VPSidebarItem.is-link .link .text {
+  color: var(--vp-c-text-2);
+}
+.VPSidebar .VPSidebarItem.is-link.is-active > .item {
+  margin-inline: -10px;
+  padding-inline: 10px;
+  border-radius: 6px;
+  background-color: var(--vp-c-brand-soft);
+}
+.VPSidebar .VPSidebarItem.is-active .link .text {
+  font-weight: 600;
+}
+.VPSidebar .VPSidebarItem .indicator {
+  display: none;
+}
+
+/* The title starts right under the header, at the search box's height. The
+   search button is 32px tall, so a 32px line box puts both on one center. */
+.VPDoc {
+  padding-top: 0 !important;
+}
+.vp-doc h1 {
+  line-height: 32px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--vp-c-divider);
+}
+
+/* From 1280px the header's links sit over the outline column, which leaves the
+   middle of the header empty. The title moves up into that row. Its rule lines
+   up with the search box's bottom edge: the header height, plus the search
+   box's 10px offset and 32px height. The title is centred between the top of
+   the page and that rule. Below 1280px the outline is hidden, the links sit
+   over the text column, and a long title would run into them. */
+@media (min-width: 1280px) {
+  .VPDoc {
+    margin-top: calc(-1 * var(--vp-nav-height));
+  }
+  .vp-doc h1 {
+    padding-top: calc(var(--vp-nav-height) / 2 + 4.5px);
+    padding-bottom: calc(var(--vp-nav-height) / 2 + 4.5px);
+  }
+  .vp-doc h1 .header-anchor {
+    top: calc(var(--vp-nav-height) / 2 + 4.5px);
+  }
+}
+
+/* No rules between sidebar sections - the group headings already separate them. */
+.VPSidebar .group,
+.VPSidebarItem.level-0 {
+  border-top: 0 !important;
+}
+.VPSidebar .group {
+  padding-top: 0 !important;
+}
+
+/* Search, rendered into the sidebar by Layout.vue. It pins to the top of the
+   sidebar, and its ground hides the links that scroll up past it, the header
+   zone included. The ground stops at the box's bottom edge, so the box's own
+   border is the line the links scroll under. The 22px gap below is margin,
+   which paints nothing. The negative side margins take the ground out to the
+   sidebar's edges, so no link shows beside the box. `--unc-sidebar-top` and
+   `--unc-sidebar-left` repeat the theme's sidebar padding: 32px in the drawer,
+   the header height from 960px, and the centred gutter from 1440px. */
+.unc-sidebar-search {
+  --unc-sidebar-top: 32px;
+  --unc-sidebar-left: 32px;
+  position: sticky;
+  /* Sticky offsets count from inside the sidebar's padding, so this one cancels
+     it. The theme's curtain does the same with `top: -64px`. */
+  top: calc(-1 * var(--unc-sidebar-top));
+  z-index: 2;
+  margin: calc(-1 * var(--unc-sidebar-top)) -32px 22px calc(-1 * var(--unc-sidebar-left));
+  padding: calc(var(--unc-sidebar-top) + 10px) 32px 0 var(--unc-sidebar-left);
+  background-color: var(--vp-sidebar-bg-color);
+}
+/* A fade under the box, so the links dissolve into the ground before they
+   reach the border. */
+.unc-sidebar-search::after {
+  content: "";
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  height: 16px;
+  background: linear-gradient(var(--vp-sidebar-bg-color), transparent);
+  pointer-events: none;
+}
+@media (min-width: 960px) {
+  .unc-sidebar-search {
+    --unc-sidebar-top: var(--vp-nav-height);
+  }
+}
+@media (min-width: 1440px) {
+  .unc-sidebar-search {
+    --unc-sidebar-left: max(32px, calc((100vw - (var(--vp-layout-max-width) - 64px)) / 2));
+  }
+}
+.unc-sidebar-search .VPNavBarSearch {
+  position: static;
+  display: block;
+  flex-grow: 0;
+  padding-left: 0;
+}
+.unc-sidebar-search .DocSearch-Button {
+  /* The box hangs 11px past the column on each side, its 10px padding plus the
+     1px border, so the icon lines up with the links' text. */
+  width: calc(100% + 22px);
+  height: 32px;
+  margin: 0 -11px;
+  /* The 22px key chip is centred in the 30px inside of the box, 4px from top
+     and bottom; the right padding matches, so it sits in an even inset. */
+  padding: 0 4px 0 10px;
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 8px;
+  background: transparent;
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--vp-c-text-3);
+}
+.unc-sidebar-search .DocSearch-Button:hover {
+  border-color: var(--vp-c-border);
+  background: transparent;
+  box-shadow: none;
+  color: var(--vp-c-text-2);
+}
+.unc-sidebar-search .DocSearch-Button .DocSearch-Search-Icon {
+  width: 14px;
+  height: 14px;
+  color: inherit;
+}
+.unc-sidebar-search .DocSearch-Button-Placeholder {
+  font-size: 13px;
+  /* The icon already carries an 8px right margin from the theme. */
+  padding: 0 0 0 2px;
+}
+/* `margin-left` on the keys, not `flex` on the placeholder: the placeholder is
+   nested a level below this flex row. */
+.unc-sidebar-search .DocSearch-Button-Keys {
+  min-width: auto;
+  margin-left: auto;
+}
+/* Centred on the box's middle. The themes nudge both off it: VitePress pushes
+   the keys and the placeholder 2px down, and DocSearch lifts the keys 1px
+   (`top: -1px`) and pads their text 2px from the bottom. */
+.unc-sidebar-search .DocSearch-Button .DocSearch-Button-Key {
+  top: 0;
+  margin-top: 0;
+  padding-bottom: 0;
+  /* 22px tall with a 1px border leaves 20px inside; the theme's 22px line box
+     overflowed it and set the text 1px low. */
+  line-height: 20px;
+}
+.unc-sidebar-search .DocSearch-Button .DocSearch-Button-Placeholder {
+  margin-top: 0;
+}
+
+/* The theme only fixes the header at >=960px, relying on its sticky local-nav
+   bar below that - and that bar is gone, its controls having moved into the
+   header. Fixed at every width instead.
+   `!important` because the theme's rule is a scoped style, so its selector
+   carries a `[data-v-…]` attribute and outranks a bare class. */
+.VPNav {
+  position: fixed !important;
+}
+
+/* Below 960 the theme let the nav sit in the flow and take its own space. Now
+   that it is fixed there too, the content has to reserve that space itself. */
+@media (max-width: 959px) {
+  .VPContent {
+    padding-top: var(--vp-nav-height);
+  }
+}

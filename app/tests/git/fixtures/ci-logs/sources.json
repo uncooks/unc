@@ -1,0 +1,244 @@
+{
+  "logs": [
+    {
+      "file": "unc-gitlab-e2e-playwright.log",
+      "provider": "gitlab",
+      "private": true,
+      "source": "acme/unc e2e job (behavioral-runtime specs) (sanitized fixture)",
+      "firstFailure": "✘",
+      "protect": [
+        "behavioral-runtime.spec.ts:128:7",
+        "waiting for push",
+        "request-error",
+        "token="
+      ],
+      "lines": 5624,
+      "keep": [
+        [1, 712],
+        [4766, 5624]
+      ],
+      "bytes": 307073
+    },
+    {
+      "file": "unc-gitlab-vitest.log",
+      "provider": "gitlab",
+      "private": true,
+      "source": "acme/unc test-app job (vitest shard) (sanitized fixture)",
+      "firstFailure": "\\| 1 failed\\)",
+      "protect": ["Failed Tests 2", "mention-rows.tsx:task.status"],
+      "lines": 6689,
+      "keep": [
+        [1, 469],
+        [3565, 4990],
+        [5990, 6689]
+      ],
+      "bytes": 307424
+    },
+    {
+      "file": "unc-gitlab-vitest-postgres.log",
+      "provider": "gitlab",
+      "private": true,
+      "source": "acme/unc concurrency job (vitest on PostgreSQL) (sanitized fixture)",
+      "protect": [],
+      "lines": 1961,
+      "keep": [[1, 1961]],
+      "bytes": 215947
+    },
+    {
+      "file": "gitlab-ase-pytest-17005723964.log",
+      "provider": "gitlab",
+      "source": "https://gitlab.com/ase/ase/-/jobs/17005723964/raw",
+      "protect": [],
+      "lines": 1789,
+      "keep": [[1, 1789]],
+      "bytes": 205377
+    },
+    {
+      "file": "gitlab-ase-pytest-16811405882.log",
+      "provider": "gitlab",
+      "source": "https://gitlab.com/ase/ase/-/jobs/16811405882/raw",
+      "firstFailure": "= FAILURES =",
+      "protect": ["71 failed"],
+      "lines": 6295,
+      "keep": [
+        [1, 1954],
+        [5596, 6295]
+      ],
+      "bytes": 307122
+    },
+    {
+      "file": "gitlab-ase-pip-17026979905.log",
+      "provider": "gitlab",
+      "source": "https://gitlab.com/ase/ase/-/jobs/17026979905/raw",
+      "protect": [],
+      "lines": 280,
+      "keep": [[1, 280]],
+      "bytes": 22974
+    },
+    {
+      "file": "gitlab-runner-gotest-17021399454.log",
+      "provider": "gitlab",
+      "source": "https://gitlab.com/gitlab-org/gitlab-runner/-/jobs/17021399454/raw",
+      "firstFailure": "TestServe/with_context_being_canceled_from_the_outside",
+      "protect": [
+        "--- FAIL: TestServe/with_context_being_canceled_from_the_outside",
+        "exit status 0xc0000142"
+      ],
+      "lines": 5520,
+      "keep": [
+        [1, 426],
+        [3049, 4299],
+        [4821, 5520]
+      ],
+      "bytes": 422317,
+      "overCap": true
+    },
+    {
+      "file": "gitlab-vscode-jest-16718178042.log",
+      "provider": "gitlab",
+      "source": "https://gitlab.com/gitlab-org/gitlab-vscode-extension/-/jobs/16718178042/raw",
+      "firstFailure": "FAIL src/common/supported_languages_package_json",
+      "protect": ["supported_languages_package_json.test.ts:16:13", "Tests:       1 failed"],
+      "lines": 9762,
+      "keep": [
+        [1, 1489],
+        [7746, 9762]
+      ],
+      "bytes": 307151
+    },
+    {
+      "file": "gnome-librsvg-cargo-7104250.log",
+      "provider": "gitlab",
+      "source": "https://gitlab.gnome.org/GNOME/librsvg/-/jobs/7104250/raw",
+      "protect": [],
+      "lines": 1844,
+      "keep": [[1, 1844]],
+      "bytes": 144939
+    },
+    {
+      "file": "gitlab-rspec-17025192936.log",
+      "provider": "gitlab",
+      "source": "https://gitlab.com/gitlab-org/gitlab/-/jobs/17025192936/raw",
+      "firstFailure": "Failure/Error",
+      "protect": ["7 examples, 7 failures"],
+      "lines": 3171,
+      "keep": [
+        [1, 925],
+        [1031, 3171]
+      ],
+      "bytes": 307158
+    },
+    {
+      "file": "gitlab-webide-playwright-14987945311.log",
+      "provider": "gitlab",
+      "source": "https://gitlab.com/gitlab-org/gitlab-web-ide/-/jobs/14987945311/raw",
+      "firstFailure": "Test timeout of 60000ms exceeded",
+      "protect": ["web-ide-duo-chat.test.ts:53:5", "23 failed"],
+      "lines": 4380,
+      "keep": [
+        [1, 1879],
+        [2696, 3336],
+        [3460, 4380]
+      ],
+      "bytes": 632809,
+      "overCap": true
+    },
+    {
+      "file": "gitlab-htmlvalidate-eslint-16901637032.log",
+      "provider": "gitlab",
+      "source": "https://gitlab.com/html-validate/html-validate/-/jobs/16901637032/raw",
+      "protect": [],
+      "lines": 72,
+      "keep": [[1, 72]],
+      "bytes": 9049
+    },
+    {
+      "file": "gitlab-htmlvalidate-npm-16761622726.log",
+      "provider": "gitlab",
+      "source": "https://gitlab.com/html-validate/html-validate/-/jobs/16761622726/raw",
+      "protect": [],
+      "lines": 268,
+      "keep": [[1, 268]],
+      "bytes": 22311
+    },
+    {
+      "file": "github-pytest-112277341669.log",
+      "provider": "github",
+      "source": "https://api.github.com/repos/pytest-dev/pytest/actions/jobs/112277341669/logs",
+      "protect": [],
+      "lines": 865,
+      "keep": [[1, 865]],
+      "bytes": 121724
+    },
+    {
+      "file": "github-vitest-112794531708.log",
+      "provider": "github",
+      "source": "https://api.github.com/repos/vitest-dev/vitest/actions/jobs/112794531708/logs",
+      "protect": [],
+      "lines": 619,
+      "keep": [[1, 619]],
+      "bytes": 60030
+    },
+    {
+      "file": "github-jest-112786637300.log",
+      "provider": "github",
+      "source": "https://api.github.com/repos/jestjs/jest/actions/jobs/112786637300/logs",
+      "protect": [],
+      "lines": 758,
+      "keep": [[1, 758]],
+      "bytes": 64413
+    },
+    {
+      "file": "github-prometheus-gotest-112890736267.log",
+      "provider": "github",
+      "source": "https://api.github.com/repos/prometheus/prometheus/actions/jobs/112890736267/logs",
+      "firstFailure": "\\[setup failed\\]",
+      "protect": [],
+      "lines": 4504,
+      "keep": [
+        [1, 1555],
+        [3805, 4504]
+      ],
+      "bytes": 307031
+    },
+    {
+      "file": "github-playwright-113121818162.log",
+      "provider": "github",
+      "source": "https://api.github.com/repos/microsoft/playwright/actions/jobs/113121818162/logs",
+      "protect": [],
+      "lines": 1803,
+      "keep": [[1, 1803]],
+      "bytes": 184685
+    },
+    {
+      "file": "github-ripgrep-cargo-107015325653.log",
+      "provider": "github",
+      "source": "https://api.github.com/repos/BurntSushi/ripgrep/actions/jobs/107015325653/logs",
+      "firstFailure": "\\.\\.\\. FAILED",
+      "protect": ["panicked at tests/feature.rs:1195:9", "test result: FAILED"],
+      "lines": 3698,
+      "keep": [
+        [1, 1066],
+        [1981, 2593],
+        [2599, 3698]
+      ],
+      "bytes": 313999,
+      "overCap": true
+    }
+  ],
+  "reports": [
+    {
+      "file": "gitlab-ase-test-report-summary-2923022244.json",
+      "source": "https://gitlab.com/api/v4/projects/ase%2Fase/pipelines/2923022244/test_report_summary"
+    },
+    {
+      "file": "gitlab-ase-test-report-2923022244.json",
+      "source": "https://gitlab.com/api/v4/projects/ase%2Fase/pipelines/2923022244/test_report",
+      "passingPerSuite": 3
+    },
+    {
+      "file": "gitlab-runner-test-report-summary-2925266875.json",
+      "source": "https://gitlab.com/api/v4/projects/gitlab-org%2Fgitlab-runner/pipelines/2925266875/test_report_summary"
+    }
+  ]
+}

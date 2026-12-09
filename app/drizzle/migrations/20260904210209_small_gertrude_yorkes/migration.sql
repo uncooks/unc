@@ -1,0 +1,2 @@
+CREATE INDEX "agents_task_errored_without_retry_idx" ON "agents" ("task_id","id") WHERE "state" = 'errored' AND "retry_not_before" IS NULL;--> statement-breakpoint
+CREATE INDEX "agents_task_quota_blocked_idx" ON "agents" ("task_id","retry_not_before","id") WHERE "retry_not_before" IS NOT NULL AND ("retry_reason" = 'quota_exceeded' OR "retry_reason" IS NULL);

@@ -1,0 +1,1 @@
+CREATE INDEX "events_user_chat_cancelled_trigger_idx" ON "events" (("payload"->>'triggeringEventId')) WHERE "event_type" = 'UserChatCancelled';

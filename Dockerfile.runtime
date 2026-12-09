@@ -1,0 +1,217 @@
+# =============================================================================
+# unc — Runtime (Rust binary + AI CLI tools)
+# =============================================================================
+# Builds the Rust runtime binary, then layers it onto Debian buildpack-deps
+# (compilers and common -dev headers) with mise-managed toolchains and the
+# Claude Code, Codex, and OpenCode harnesses. Node, Python, uv and pnpm are
+# baked; Go and Rust install on demand from the runtime-wide toolchain list or
+# a project pin.
+#
+# Baked toolchains are read-only image content outside /home (hosted runtimes
+# mount the store over /home, hiding anything baked there); every cache and
+# registry lives on the store under ~/.cache, shared by all agents.
+#
+# Build context: repo root
+# =============================================================================
+
+# --- Rust builder ---
+FROM rust:1-bookworm AS builder
+
+WORKDIR /build
+
+COPY Cargo.toml Cargo.lock ./
+COPY runtime/ ./runtime/
+
+# Cache the cargo registry/git indexes and the target/ dir in BuildKit cache
+# mounts so they persist across builds on the reused `tunnel` builder — crates
+# aren't re-downloaded over the lossy tunnel and unchanged crates aren't
+# recompiled (incremental rebuild instead of from-scratch). target/ is a cache
+# mount that is unmounted after the RUN, so the binaries must be copied out to a
+# normal path within the same RUN for the final stage's COPY to find them.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/build/target \
+    cargo build --release --bin unc --bin mem --bin doc --bin unc-init && \
+    mkdir -p /build/bin && \
+    cp target/release/unc target/release/mem target/release/doc target/release/unc-init /build/bin/
+
+# --- Runner ---
+FROM buildpack-deps:bookworm
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git ca-certificates openssh-client bash curl libatomic1 \
+    # Chromium runtime libs for Playwright e2e (`pnpm test:e2e`). Without these
+    # the bundled `chrome-headless-shell` fails to launch with
+    # `error while loading shared libraries: libnspr4.so`. `pnpm exec playwright
+    # install-deps chromium` needs root and is not runnable from the agent
+    # container, so the deps must be baked into the image.
+    libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
+    libdbus-1-3 libxcb1 libxkbcommon0 libatspi2.0-0 libx11-6 libxcomposite1 \
+    libxdamage1 libxext6 libxfixes3 libxrandr2 libgbm1 libpango-1.0-0 \
+    libcairo2 libasound2 \
+    # Firefox runtime libs: Playwright 1.63.0's debian12 firefox deps. Lets
+    # agents `playwright install firefox` without root.
+    libatk1.0-0 libavcodec59 libcairo-gobject2 libdbus-glib-1-2 libfontconfig1 \
+    libfreetype6 libgdk-pixbuf-2.0-0 libglib2.0-0 libgtk-3-0 libharfbuzz0b \
+    libpangocairo-1.0-0 libx11-xcb1 libxcb-shm0 libxcursor1 libxi6 \
+    libxrender1 libxtst6 \
+    fonts-liberation fonts-noto-color-emoji \
+    # Common CLI tools agents reach for.
+    jq ripgrep zip less \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install the checksum-pinned mise binary and the image's locked toolchains.
+ARG MISE_VERSION=2026.11.10
+ARG MISE_SHA256_X64=b603a4f48563fc379a794d9ea2cf9f709ed276c9141068604cb0c59fa3e674a9
+ARG MISE_SHA256_ARM64=86ef275d541c5243cd20b1c0fcd16810e5f3601113d8db09278d0608617a3833
+RUN arch="$(dpkg --print-architecture)" && \
+    case "$arch" in \
+      amd64) target=x64; sha="$MISE_SHA256_X64" ;; \
+      arm64) target=arm64; sha="$MISE_SHA256_ARM64" ;; \
+      *) echo "no mise checksum for $arch" >&2; exit 1 ;; \
+    esac && \
+    curl -fsSLo /tmp/mise "https://github.com/jdx/mise/releases/download/v${MISE_VERSION}/mise-v${MISE_VERSION}-linux-${target}" && \
+    echo "$sha  /tmp/mise" | sha256sum -c - && \
+    install -m 0755 /tmp/mise /usr/local/bin/mise && rm /tmp/mise && \
+    install -d -m 0755 /etc/mise
+
+# System shims take priority over apt tools; agent-writable directories go last.
+ENV PATH=/usr/local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/home/unc/.local/share/mise/shims:/home/unc/.cache/cargo/bin:/home/unc/.cache/go/bin
+# Restore the workload PATH for non-root login shells after Debian resets it.
+# Root keeps Debian's system-only PATH; mise can dispatch store-installed tools.
+RUN printf '%s\n' '#!/bin/sh' 'if [ "$(/usr/bin/id -u)" -ne 0 ]; then' \
+    "  export PATH=\"$PATH\"" 'fi' > /etc/profile.d/unc-path.sh && \
+    chmod 0644 /etc/profile.d/unc-path.sh
+COPY --chmod=0644 docker/mise/runtime.config.toml /etc/mise/config.toml
+COPY --chmod=0644 docker/mise/runtime.mise.lock /etc/mise/mise.lock
+RUN cd / && \
+    mise install --system --locked && \
+    rm -rf /root/.cache/mise /root/.local/share/mise /root/.local/state/mise
+
+# Harness scripts use a stable path to the baked Node, regardless of cwd.
+RUN cd / && baked="$(mise where node@26)" && \
+    case "$baked" in /usr/local/share/mise/installs/*) ;; *) exit 1 ;; esac && \
+    mkdir -p /usr/local/lib/unc && \
+    ln -s "$baked/bin/node" /usr/local/lib/unc/node && \
+    rm -rf /root/.cache/mise /root/.local/share/mise /root/.local/state/mise
+
+# Non-root user. Pin UID so it stays stable across image rebuilds — the
+# /home/unc/repos volume persists between deploys, and a drifting UID
+# would leave its files unreadable to the new container (git's
+# safe.directory check would refuse to operate on the bare clones).
+RUN useradd -ms /bin/bash -u 1000 unc && \
+    mkdir -p /home/unc/repos /home/unc/.claude /home/unc/.codex /home/unc/.opencode && \
+    chown -R unc:unc /home/unc
+
+# `playwright` is pinned to match `app/package.json`'s `@playwright/test`
+# devDep so the browser cache pre-baked below maps to the version the project
+# actually uses (browsers are keyed by Playwright version, e.g. chromium-1243).
+# Keep this >= the app's pin: Playwright 1.58.x hangs forever in
+# `playwright install`'s archive extraction on Node 24+ (the bundled
+# extract-zip/stream.pipeline path stalls).
+#
+# `@playwright/cli` (installed with the agent CLIs below) bundles its OWN
+# playwright, and only ever pins a prerelease — so its version is the one whose
+# prerelease resolves to the same chromium revision (1243) as the app's pin,
+# keeping one baked browser. The three move together: cli version, playwright
+# version, and `app/package.json`'s `@playwright/test`.
+#
+# The browsers sit in their own layers ahead of the agent CLIs and the runtime
+# binaries, which change on nearly every build, so they are downloaded again
+# only when this pin moves.
+COPY --chmod=0755 docker/harness-install.sh /tmp/harness-install.sh
+RUN /tmp/harness-install.sh playwright@1.63.0 && \
+    rm -rf /root/.cache/mise /root/.local/share/mise /root/.local/state/mise
+
+# Pre-download chromium into /opt/ms-playwright, read-only image content
+# outside /home, so `pnpm test:e2e` and `playwright-cli` start cold without a
+# per-container download. The playwright hook links its revisions into the
+# shared browsers dir on the store (~/.cache/ms-playwright). One revision serves
+# both: the pins put the app's playwright and the CLI's nested one on the same
+# one.
+#
+# Both browser builds of that revision are needed, so no --only-shell/--no-shell
+# here: `pnpm test:e2e` runs headless and launches chromium_headless_shell, while
+# `playwright-cli open` (PLAYWRIGHT_MCP_BROWSER=chromium, set by the runtime for
+# every agent) launches the full chromium and cannot start from a shell-only
+# install.
+RUN PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright playwright install chromium && \
+    chmod -R a+rX,go-w /opt/ms-playwright && \
+    rm -rf /root/.cache/mise /root/.local/share/mise /root/.local/state/mise
+
+# AI CLI tools (agents are spawned in PTY by the runtime). `@playwright/cli`
+# gives agents a token-efficient browser-automation CLI.
+#
+# The agent CLIs always ship at their newest release. A bare `latest` would
+# leave this RUN's text unchanged between builds, so the builder would keep
+# serving the cached layer from whenever it first ran. Pass each package's
+# current version (`npm view <pkg> version`) as a build arg, which rebuilds the
+# layer exactly when a CLI releases, or build with --no-cache.
+ARG CLAUDE_CODE_VERSION=latest
+ARG CODEX_VERSION=latest
+ARG OPENCODE_VERSION=latest
+RUN /tmp/harness-install.sh "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
+    "@openai/codex@${CODEX_VERSION}" "opencode-ai@${OPENCODE_VERSION}" \
+    @playwright/cli@0.1.19 && \
+    rm -rf /root/.cache/mise /root/.local/share/mise /root/.local/state/mise
+
+# Register the CLI's nested playwright-core with the baked browsers (a
+# `.links` entry; nothing is downloaded while the revisions match), so
+# Playwright's unused-browser GC keeps them for it too.
+RUN PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
+      /usr/local/lib/unc/node /opt/unc/harness/lib/node_modules/@playwright/cli/node_modules/playwright-core/cli.js install chromium && \
+    chmod -R a+rX,go-w /opt/ms-playwright && \
+    /tmp/harness-install.sh --check && rm /tmp/harness-install.sh && \
+    rm -rf /root/.cache/mise /root/.local/share/mise /root/.local/state/mise
+
+# Dispatch project Rust and Go pins on first use, even without baked installs.
+RUN for t in cargo rustc rustup go; do \
+      ln -s /usr/local/bin/mise "/usr/local/share/mise/shims/$t" || exit 1; \
+    done
+
+# Pin uv's cache to the store rather than the disposable agent XDG_CACHE_HOME.
+RUN mkdir -p /etc/uv && \
+    printf '%s\n' 'cache-dir = "/home/unc/.cache/uv"' > /etc/uv/uv.toml && \
+    chmod 0755 /etc/uv && chmod 0644 /etc/uv/uv.toml
+
+# Disable Claude Code Remote Control at the MANAGED (policy) settings tier.
+# RC bridges the session transcript to Anthropic's servers instead of appending
+# to the local JSONL; the runtime's tailer then never sees a turn-completion
+# marker, so `main_turn_in_progress` stays set and the supervisor never emits
+# Idle — the agent is stuck reporting "Working" until a manual resume/restart.
+# In Claude Code 2.1.215 `disableRemoteControl` is honored ONLY here (the
+# `/etc/claude-code/managed-settings.json` policy tier) — a per-agent
+# `.claude/settings.local.json` write is a no-op for this key. Root-owned so
+# agents can read but not override it. This container is dedicated to agents, so
+# a system-wide policy file has no operator-Claude collateral.
+RUN mkdir -p /etc/claude-code && \
+    printf '%s\n' '{"disableRemoteControl": true}' > /etc/claude-code/managed-settings.json && \
+    chmod 0755 /etc/claude-code && chmod 0644 /etc/claude-code/managed-settings.json
+
+COPY --from=builder /build/bin/unc /usr/local/bin/unc
+COPY --from=builder /build/bin/mem /usr/local/bin/mem
+COPY --from=builder /build/bin/doc /usr/local/bin/doc
+# PID 1 of the Kata images layered on this one (Dockerfile.kata-base).
+COPY --from=builder /build/bin/unc-init /usr/local/bin/unc-init
+# Creates the toolchain dirs in HOME at start; agents cannot create them.
+COPY --chmod=0755 docker/runtime-home.sh /usr/local/bin/runtime-home
+# Toolchain hooks: the runtime runs `$UNC_TOOLCHAIN_HOOK seed`, then `gc`, in
+# its sandbox at startup (see docker/unc-toolchain.sh for the contract).
+COPY --chmod=0755 docker/unc-toolchain.sh /usr/local/bin/unc-toolchain
+COPY docker/toolchains.d/npm.sh docker/toolchains.d/pnpm.sh docker/toolchains.d/playwright.sh \
+    docker/toolchains.d/rustup.sh docker/toolchains.d/uv.sh /etc/unc/toolchains.d/
+# Store directories are for runtime use only, not the image build.
+ENV MISE_CACHE_DIR=/home/unc/.cache/mise \
+    MISE_DATA_DIR=/home/unc/.local/share/mise \
+    MISE_STATE_DIR=/home/unc/.local/state/mise \
+    RUSTUP_HOME=/home/unc/.cache/rustup \
+    CARGO_HOME=/home/unc/.cache/cargo \
+    UNC_HARNESS_NODE=/usr/local/lib/unc/node \
+    UNC_TOOLCHAIN_HOOK=/usr/local/bin/unc-toolchain
+
+USER unc
+ENV UNC_ALLOW_STDIO_MCP=1
+ENV HOME=/home/unc
+WORKDIR /home/unc
+
+ENTRYPOINT ["/usr/local/bin/runtime-home", "unc"]

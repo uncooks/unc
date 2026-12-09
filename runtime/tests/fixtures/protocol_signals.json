@@ -1,0 +1,867 @@
+[
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-426614174000",
+    "emittedAt": 1798905600000,
+    "signal": {
+      "type": "Handshake",
+      "store": {
+        "encrypted": false,
+        "tokenKid": null
+      },
+      "connectionId": "550e8400-e29b-41d4-a716-446655440000",
+      "runtimeId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      "admission": {
+        "kind": "local",
+        "admissionToken": "fixture-admission-token",
+        "runtimePublicKey": "vujAQfEjR5vq2yRM237AVbQODyiqhAcdvRMb6DLZxx0"
+      },
+      "version": "0.1.0",
+      "availableAdapters": [
+        {
+          "id": "claude",
+          "name": "Claude",
+          "models": [
+            {
+              "id": "sonnet",
+              "contextLength": 200000,
+              "outputLimit": 8192,
+              "efforts": ["low", "high"]
+            }
+          ]
+        }
+      ],
+      "capabilities": ["opencode-auth-v1", "mcp-stdio-v1", "toolchains-v1"],
+      "capacity": {
+        "cpuCores": 8,
+        "totalRamBytes": 17179869184
+      },
+      "instanceId": "00000000-0000-4000-8000-00000000beef"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-426614174001",
+    "emittedAt": 1798905600000,
+    "signal": {
+      "type": "ActiveAgents",
+      "connectionId": "550e8400-e29b-41d4-a716-446655440000",
+      "streamEpoch": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "stateSequenceHighWater": 0,
+      "snapshotDigest": "7ebadde6148305167b06b7c3c82bc885302b1979132c865ec4efa1881bca5bfd",
+      "agents": [
+        {
+          "agentId": "1",
+          "executionGeneration": 7,
+          "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+          "turnEpoch": 3,
+          "state": "working",
+          "pid": 4242,
+          "worktreePath": "/tmp/unc/worktrees/example/1"
+        }
+      ]
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-426614174002",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "AgentSpawned",
+      "streamEpoch": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "stateSequence": 1,
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "turnEpoch": 3,
+      "pid": 4242,
+      "checkedOutHeadSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "worktreePath": "/tmp/unc/worktrees/example/1"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-426614174003",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "SpawnFailed",
+      "streamEpoch": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "stateSequence": 2,
+      "agentId": "2",
+      "executionGeneration": 8,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "error": "git command failed: git fetch origin failed: unexpected http status code: 401",
+      "errorClass": "auth_rejected"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-426614174004",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "ForkContextCaptured",
+      "agentId": "1",
+      "attemptId": "6ba7b811-9dad-41d1-80b4-00c04fd430c8"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-426614174005",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "ForkContextFailed",
+      "agentId": "1",
+      "attemptId": "6ba7b812-9dad-41d1-80b4-00c04fd430c8",
+      "error": "session unavailable"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-426614174006",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "AgentStateChanged",
+      "streamEpoch": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "stateSequence": 3,
+      "agentId": "1",
+      "executionGeneration": 7,
+      "state": {
+        "newState": "working"
+      },
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "turnEpoch": 4
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-426614174007",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "InputSent",
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "turnEpoch": 4,
+      "text": "continue",
+      "timestamp": "2026-08-15T12:34:56.000Z",
+      "triggeringEventId": "event-01ARZ3NDEKTSV4RRFFQ69G5FAV"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-426614174008",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "AgentExited",
+      "streamEpoch": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "stateSequence": 4,
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "exitCode": 0,
+      "signal": null,
+      "exitReason": "clean"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-426614174009",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "AgentInactivityObserved",
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "lastActivity": "2026-08-15T12:34:56.000Z",
+      "agentState": "working"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-42661417400a",
+    "emittedAt": 1798905600000,
+    "signal": {
+      "type": "ContextLength",
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "turnEpoch": 4,
+      "tokensUsed": 12345,
+      "tokensMax": 200000,
+      "compactions": 3
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-42661417400b",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "AgentMessage",
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "turnEpoch": 4,
+      "responseId": 42,
+      "text": "Done.",
+      "usage": {
+        "inputTokens": 101,
+        "outputTokens": 37,
+        "cacheReadInputTokens": 11,
+        "cacheCreationInputTokens": 5
+      }
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-42661417400c",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "SubagentMessage",
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "turnEpoch": 4,
+      "subagentId": "researcher",
+      "agentType": "explorer",
+      "description": "Inspected the protocol",
+      "usage": {
+        "inputTokens": 101,
+        "outputTokens": 37,
+        "cacheReadInputTokens": 11,
+        "cacheCreationInputTokens": 5
+      },
+      "prompt": "Inspect wire.rs",
+      "response": "Found 31 variants",
+      "tokenUsage": {
+        "inputTokens": 101,
+        "outputTokens": 37,
+        "cacheReadInputTokens": 11,
+        "cacheCreationInputTokens": 5
+      }
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-42661417400d",
+    "emittedAt": 1798905600000,
+    "signal": {
+      "type": "AgentResponseDelta",
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "turnEpoch": 4,
+      "responseId": 42,
+      "delta": "Don"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-42661417400e",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "WorktreeChanged",
+      "streamEpoch": "00000000-0000-4000-8000-00000000feed",
+      "stateSequence": 5,
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "dirty": true,
+      "changedFiles": [
+        {
+          "path": "src/example.rs",
+          "diff": "@@ -1 +1 @@\n-old\n+new\n",
+          "kind": "modified",
+          "additions": 1,
+          "deletions": 1
+        }
+      ],
+      "uncommittedOnly": true,
+      "assignedBranch": "unc/t-1/coordinator",
+      "assignedBranchHead": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-42661417400f",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "CommitDetected",
+      "streamEpoch": "00000000-0000-4000-8000-00000000feed",
+      "stateSequence": 6,
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "sha": "0123456789abcdef0123456789abcdef01234567",
+      "branch": "feature/protocol",
+      "message": "Document protocol",
+      "changedFiles": [
+        {
+          "path": "src/example.rs",
+          "kind": "modified",
+          "binary": false,
+          "additions": 1,
+          "deletions": 1
+        }
+      ]
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-426614174010",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "BranchStatus",
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "branch": "feature/protocol",
+      "baseBranch": "main",
+      "ahead": 2,
+      "behind": 1
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-426614174011",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "AuthRequired",
+      "adapterType": "claude",
+      "url": "https://example.com/auth",
+      "needsCode": true,
+      "code": "ABCD-EFGH"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-426614174012",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "AuthComplete",
+      "adapterType": "codex"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-426614174013",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "AuthFailed",
+      "adapterType": "opencode",
+      "error": "credentials rejected"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-426614174014",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "SessionStarted",
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "sessionId": "session-123",
+      "resumable": true
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-42d3-a456-426614174099",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "SessionResumable",
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "sessionId": "session-123"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-426614174015",
+    "emittedAt": 1798905600000,
+    "signal": {
+      "type": "PtyOutput",
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "data": "ready\r\n"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-426614174016",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "FeedbackRequested",
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "turnEpoch": 4,
+      "request": {
+        "question": "Was this helpful?",
+        "options": [
+          {
+            "key": "1",
+            "label": "Yes"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-426614174017",
+    "emittedAt": 1798905600000,
+    "signal": {
+      "type": "TokenUsage",
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "usage": {
+        "inputTokens": 101,
+        "outputTokens": 37,
+        "cacheReadInputTokens": 11,
+        "cacheCreationInputTokens": 5
+      }
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-426614174018",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "ClaudeUsageReport",
+      "fiveHour": {
+        "utilizationPct": 42,
+        "resetsAt": "2026-08-15T17:00:00.000Z",
+        "windowDurationMins": 300
+      },
+      "capturedAt": "2026-08-15T12:34:56.000Z"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-426614174019",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "CodexUsageReport",
+      "primary": {
+        "utilizationPct": 21,
+        "resetsAt": "2026-08-15T17:00:00.000Z",
+        "windowDurationMins": 300
+      },
+      "capturedAt": "2026-08-15T12:34:56.000Z"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-42661417401a",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "DevServerStarted",
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "devServerId": "dev-1",
+      "url": "http://127.0.0.1:3000"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-42661417401b",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "DevServerStopped",
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "devServerId": "dev-1"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-42661417401c",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "DevServerFailed",
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "devServerId": "dev-2",
+      "phase": "boot",
+      "error": "port unavailable"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-42661417401d",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "AgentArtifact",
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "filename": "report.txt",
+      "title": "Protocol report",
+      "contents": "cHJvdG9jb2w=",
+      "mimeType": "text/plain",
+      "presentId": "present-123"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-42661417401e",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "PlaywrightSessionsChanged",
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "sessions": [
+        {
+          "name": "default",
+          "browser": "chromium",
+          "startedAt": 1723722896
+        }
+      ]
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-42661417401f",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "WireframePresented",
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "presentId": "wireframe-present-123",
+      "contents": "{\"version\":1,\"title\":\"Demo\",\"rootId\":\"form\",\"elements\":[]}"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-426614174000",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "InputDeliveryDropped",
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "deliveryAttemptIds": ["6ba7b813-9dad-41d1-80b4-00c04fd430c8"]
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-426614174020",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "PrePushHookStarted",
+      "pushId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      "branch": "unc/t-1/coordinator",
+      "timeoutSecs": 600
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "00000000-0000-4000-8000-00000000ca7a",
+    "emittedAt": 1798905600000,
+    "signal": {
+      "type": "AdapterCatalogUpdated",
+      "adapters": [
+        {
+          "id": "claude",
+          "name": "Claude",
+          "models": [
+            {
+              "id": "opus",
+              "family": "opus",
+              "version": "4.8",
+              "label": "Opus",
+              "resolvesTo": "claude-opus-4-8",
+              "contextLength": 1000000,
+              "outputLimit": 128000,
+              "efforts": ["high"],
+              "tier": "deep"
+            },
+            {
+              "id": "claude-opus-4-8",
+              "family": "opus",
+              "version": "4.8",
+              "label": "Opus 4.8",
+              "contextLength": 1000000,
+              "outputLimit": 128000,
+              "efforts": ["high"],
+              "tier": "deep"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "00000000-0000-4000-8000-00000000f37c",
+    "emittedAt": 1798905600000,
+    "signal": {
+      "type": "RepoFetchDue",
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "11111111-1111-4111-8111-111111111111"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "00000000-0000-4000-8000-00000000fa11",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "AgentArtifactFailed",
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "11111111-1111-4111-8111-111111111111",
+      "presentId": "present-failed",
+      "error": "upload failed"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "00000000-0000-4000-8000-00000000f38c",
+    "emittedAt": 1798905600000,
+    "signal": {
+      "type": "SpawnProgress",
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "11111111-1111-4111-8111-111111111111",
+      "phase": "cloning",
+      "percent": 42
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "00000000-0000-4000-8000-00000000d7a1",
+    "emittedAt": 1798905600000,
+    "signal": {
+      "type": "RuntimeDraining"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "00000000-0000-4000-8000-00000000fa12",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "RuntimeOperationFailed",
+      "failureId": "snapshot:00000000-0000-4000-8000-00000000fa13:upload",
+      "operation": "snapshot_upload",
+      "scope": {
+        "kind": "execution",
+        "agentId": "1",
+        "executionGeneration": 7,
+        "spawnIncarnationId": "11111111-1111-4111-8111-111111111111"
+      },
+      "cause": "runtime_auth_rejected",
+      "error": "snapshot task upload permanently rejected: HTTP 401 Unauthorized"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "00000000-0000-4000-8000-00000000fa14",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "RuntimeOperationFailed",
+      "failureId": "00000000-0000-4000-8000-00000000fa15",
+      "operation": "worktree_status",
+      "scope": {
+        "kind": "execution",
+        "agentId": "1",
+        "executionGeneration": 7,
+        "spawnIncarnationId": "11111111-1111-4111-8111-111111111111"
+      },
+      "cause": "timeout",
+      "error": "git diff: process deadline exceeded"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "e15b845f-9477-4b3c-9e5c-0b382cdd9441",
+    "emittedAt": 1798905600000,
+    "signal": {
+      "type": "ToolchainsInstallStarted",
+      "installRunId": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+      "instanceId": "898e0dae-a920-4836-9929-11bc2460b9e7"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "a0c74bd2-3242-466a-b479-c52d708225ca",
+    "emittedAt": 1798905600000,
+    "signal": {
+      "type": "ToolchainsInstallFinished",
+      "installRunId": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+      "instanceId": "898e0dae-a920-4836-9929-11bc2460b9e7",
+      "outcome": "timedOut",
+      "error": "mise install timed out after 10 min",
+      "errorTail": "Fetching tool\nConnection stalled",
+      "waitedAgents": [
+        {
+          "agentId": "42",
+          "executionGeneration": 3,
+          "spawnIncarnationId": "2bf144ba-45a8-4356-b2bd-0925547aa930"
+        }
+      ]
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "00000000-0000-4000-8000-00000000c005",
+    "signal": {
+      "type": "GitPushFinished",
+      "pushId": "push-remote-head-moved",
+      "branch": "feature/x",
+      "error": "ExpectedRemoteRefMoved: remote branch changed",
+      "errorClass": "remote_head_moved"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "00000000-0000-4000-8000-00000000c003",
+    "signal": {
+      "type": "GitPushCredentialRenewalRequested",
+      "pushId": "push-credential-renewal",
+      "renewalId": "00000000-0000-4000-8000-00000000c004"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "00000000-0000-4000-8000-00000000c001",
+    "signal": {
+      "type": "ExternalMcpCall",
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "11111111-1111-4111-8111-111111111111",
+      "alias": "oauth",
+      "integrationId": "integration-oauth",
+      "invocationId": "00000000-0000-4000-8000-00000000ca11",
+      "method": "tools/call",
+      "tool": "search",
+      "status": "error",
+      "httpStatus": 401,
+      "latencyMs": 125,
+      "error": "Upstream refused credentials"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "00000000-0000-4000-8000-00000000c002",
+    "signal": {
+      "type": "McpCredentialsStale",
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "11111111-1111-4111-8111-111111111111",
+      "alias": "oauth",
+      "integrationId": "integration-oauth",
+      "credentialRevision": 3,
+      "reason": "unauthorized"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "00000000-0000-4000-8000-00000000c006",
+    "signal": {
+      "type": "McpStdioExited",
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "11111111-1111-4111-8111-111111111111",
+      "alias": "fetch",
+      "integrationId": "integration-stdio",
+      "launchId": "00000000-0000-4000-8000-00000000c007",
+      "command": "uvx",
+      "package": "mcp-server-fetch",
+      "exitCode": 1,
+      "signal": null,
+      "error": null,
+      "stderrTail": "server startup failed"
+    }
+  }
+]

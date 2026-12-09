@@ -1,0 +1,2 @@
+ALTER TABLE "provider_event_receipts" DROP CONSTRAINT "provider_event_receipts_project_provider_delivery_event_uidx";--> statement-breakpoint
+ALTER TABLE "provider_event_receipts" ADD CONSTRAINT "provider_event_receipts_project_provider_delivery_uidx" UNIQUE("project_id","provider","delivery_id");

@@ -1,0 +1,1 @@
+CREATE INDEX "task_effects_runtime_input_refusal_idx" ON "task_effects" ("state","id") WHERE "effect_kind" = 'runtime_input' AND "attempt_state" = 'dispatched' AND ("ambiguity_detail"->>'kind') = 'runtime_input_unknown_agent';

@@ -1,0 +1,1 @@
+ALTER TABLE "git_push_requests" DROP CONSTRAINT "git_push_requests_error_class_check", ADD CONSTRAINT "git_push_requests_error_class_check" CHECK ("error_class" IS NULL OR ("state" = 'failed' AND "error_class" IN ('transient', 'permanent', 'conflict', 'credential_expired', 'redaction_capacity_exceeded')));

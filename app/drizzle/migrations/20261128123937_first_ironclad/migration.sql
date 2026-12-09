@@ -1,0 +1,1 @@
+ALTER TABLE "credential_accounts" ADD COLUMN "forge_created_at" timestamp with time zone;

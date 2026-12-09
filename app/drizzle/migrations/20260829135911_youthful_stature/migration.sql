@@ -1,0 +1,1 @@
+CREATE UNIQUE INDEX "task_effects_live_agent_spawn_repair_uidx" ON "task_effects" ("task_id","target") WHERE "effect_kind" = 'db_repair' AND "state" IN ('pending', 'leased') AND "payload"->>'repairKey' LIKE 'agent_spawn:%';

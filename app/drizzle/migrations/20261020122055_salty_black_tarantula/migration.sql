@@ -1,0 +1,1 @@
+ALTER TABLE "project_branch_rules" ADD COLUMN "read_error" text;

@@ -1,0 +1,2 @@
+ALTER TABLE "git_push_requests" ADD COLUMN "error_class" text;--> statement-breakpoint
+ALTER TABLE "git_push_requests" ADD CONSTRAINT "git_push_requests_error_class_check" CHECK ("error_class" IS NULL OR ("state" = 'failed' AND "error_class" IN ('transient', 'permanent')));

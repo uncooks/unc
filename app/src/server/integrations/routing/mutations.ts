@@ -1,0 +1,1218 @@
+import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
+import { recordHumanTaskActionInEntityMutation } from "@/server/engine/human-task-action-boundary";
+import { readWakeBotPrincipal, withWakeBotDelivery, claimWakeBotDelivery } from "./wake-bots";
+import { integrationActorSchema } from "./actor-schema";
+import { routePassiveContextMutation } from "./passive-context";
+import { readMutationOrigin } from "./mutation-origin";
+import { completeDeliveryMessage } from "./message-render";
+import { lockRoutingAccountPrefix } from "./access-fence";
+import { lockDecisionGroup } from "./decision-lock";
+import { resetDecisionRuntimeInput, settleDecisionRuntimeInput } from "./decision-runtime-order";
+import {
+  attachRoutingHumanDocumentRefs,
+  prepareRoutingHumanDocumentRefParticipants,
+} from "./human-document-refs";
+import {
+  emptyHumanTextAttachments,
+  publishHumanTextAttachments,
+} from "@/server/engine/human-text-attachments";
+import { inheritPrivateAccessPreparation } from "./private-access";
+import { lockIdentityHoldGroup, settleIdentityHeldDelivery } from "./identity-holds";
+import { loadEffectiveInboxByDeliveryId } from "./occurrence-preparation";
+import { narrowSenderResolution } from "./registry";
+import { lockTaskRoutingKeys } from "./claim-lifecycle";
+import {
+  resolveRoutingSourceAuthorization,
+  routingSourceChannelIds,
+  lockRoutingSourceChannel,
+  rememberStagedRoutingSource,
+  stagedRoutingSource,
+  StagedSenderIneligible,
+  type RoutingSourceAuthorization,
+} from "./source-channel";
+export { StagedSenderIneligible } from "./source-channel";
+import {
+  subjectChannelContext,
+  subjectPreviousChannelContext,
+  subjectRoutingBasis,
+} from "./subject-basis";
+import { routeRearmedMutation } from "./rearmed-mutation";
+import { decorateDeliveryAttachmentInput, linkDeliveryAttachments } from "./attachments";
+import { z } from "zod";
+import { and, eq, isNull, isNotNull, or, sql, asc } from "drizzle-orm";
+import type { JsonObject, JsonValue } from "@/lib/json-value";
+import type { AppDb } from "@/server/db/client";
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import { dbNow } from "@/server/db/sql-clock";
+import {
+  integrationSubjects,
+  integrationInboxDeliveries,
+  integrationReceipts,
+  pendingAgentInputs,
+  taskInputMailbox,
+  tasks,
+  taskStates,
+  members,
+  agents,
+} from "@/server/db/schema";
+import type { Tx } from "@/server/task-state/tx";
+import { terminallyRemovePendingInput } from "@/server/engine/pending-input-outbox";
+import {
+  liveCoveredAttachmentNoticeTriggers,
+  reserveDocumentAttachmentNoticesInTransaction,
+} from "@/server/engine/document-attachments";
+import { publishInsertedTaskEvent } from "@/server/engine/events";
+import { ensurePendingInputsDrainableForTask } from "@/server/engine/delivery";
+import {
+  destinationAuthorityIdentity,
+  lockDestinationAccess,
+  lockRoutingAuthorityFences,
+  type RoutingAuthorityFence,
+} from "./access-fence";
+import {
+  authorizedMemberText,
+  authorizeRoutingActor,
+  prepareRoutingWitness,
+  withEffectiveActor,
+} from "./eligibility";
+import {
+  getIntegrationProvider,
+  type InboxOccurrence,
+  type InboxDelivery,
+  type DestinationAuthorityCheck,
+} from "./registry";
+import type { RoutingStageContext, RoutingStageHook } from "./processor";
+import { lockRoutingDelivery, settleRoutingDelivery } from "./settlement";
+import { RoutingRefusal, RoutingRetry } from "./settlement-errors";
+import { lockIntegrationSubject } from "./subject-lock";
+import { deliverIntegrationFollowUp } from "./followup";
+import { formatForAgent, render } from "./template-language/render";
+import { withUntrustedNotice } from "@/server/engine/messages/untrusted-input";
+
+type Subject = typeof integrationSubjects.$inferSelect;
+const stagedSenderSchema = integrationActorSchema;
+const stagedSourceSchema = z.object({
+  stagedSender: stagedSenderSchema,
+  stagedAccessTarget: z.object({ kind: z.string(), frozen: z.json() }),
+  stagedType: z.string(),
+});
+export function stagedInbox(inbox: InboxOccurrence, slot: Subject): InboxOccurrence | null {
+  const parsed = stagedSourceSchema.safeParse(slot.winningContent);
+  if (!parsed.success) return null;
+  return withEffectiveActor(
+    {
+      ...withWinningContent(inbox, slot),
+      eventType: parsed.data.stagedType,
+      accessTarget: parsed.data.stagedAccessTarget,
+      envelope: { ...inbox.envelope, type: parsed.data.stagedType },
+    },
+    parsed.data.stagedSender,
+  );
+}
+
+/** Both frozen source fences precede any task lock, in deterministic authority order. */
+export async function lockOriginalDestination(
+  tx: Tx,
+  input: {
+    inbox: InboxOccurrence;
+    projectId: string;
+    stage: string;
+    machineUserId: string;
+    subscriptionId?: string;
+    deferPrincipal?: boolean;
+    additionalFences?: readonly RoutingAuthorityFence[];
+  },
+): Promise<DestinationAuthorityCheck> {
+  await lockRoutingAccountPrefix(tx, [input.inbox.accountId]);
+  const staged = stagedRoutingSource(input.inbox);
+  let refreshedFrozen: JsonValue | undefined;
+  let refusal: DestinationAuthorityCheck | undefined;
+  const fences: RoutingAuthorityFence[] = [input.inbox, ...(staged ? [staged.inbox] : [])].map(
+    (inbox) => ({
+      identity: destinationAuthorityIdentity({ ...input, inbox }),
+      acquire: async (ownerTx) => {
+        const result = await lockDestinationAccess(ownerTx, { ...input, inbox });
+        if ("refused" in result) {
+          if (inbox === staged?.inbox) throw new StagedSenderIneligible("staged_sender_ineligible");
+          refusal = result;
+        } else if (inbox === input.inbox) refreshedFrozen = result.refreshedFrozen;
+      },
+    }),
+  );
+  await lockRoutingAuthorityFences(tx, [...fences, ...(input.additionalFences ?? [])]);
+  if (refusal) return refusal;
+  // Root-owned provider prefixes may batch project locks until all fences return.
+  if (
+    staged?.stagingAuthority !== undefined &&
+    !(await checkStagedMutationAuthority(
+      tx,
+      staged.inbox,
+      staged.stagingAuthority ?? null,
+      input.projectId,
+    ))
+  )
+    throw new StagedSenderIneligible("staged_sender_ineligible");
+  if (!input.deferPrincipal) await authorizeStagedRoutingSource(tx, input);
+  return { ok: true, ...(refreshedFrozen !== undefined ? { refreshedFrozen } : {}) };
+}
+export async function authorizeStagedRoutingSource(
+  tx: Tx,
+  input: { inbox: InboxOccurrence; projectId: string; machineUserId: string },
+): Promise<void> {
+  const staged = stagedRoutingSource(input.inbox);
+  if (!staged) return;
+  const result = await authorizeRoutingActor(
+    tx,
+    staged.inbox,
+    input.projectId,
+    input.machineUserId,
+    staged.witness,
+  );
+  if ("refused" in result) throw new StagedSenderIneligible("staged_sender_ineligible");
+}
+
+export async function discardStagedSubject(db: AppDb, context: RoutingStageContext) {
+  await db.transaction(async (tx) => {
+    const live = await lockRoutingDelivery(tx, context.delivery);
+    await subjectLock(tx, context.inbox);
+    const slot = await readSubject(tx, context.inbox);
+    const original = await loadEffectiveInboxByDeliveryId(tx, context.delivery.id);
+    if (!original || slot?.winningRevision !== context.inbox.subjectRevision)
+      throw new RoutingRetry("subject_changed");
+    await tx
+      .update(integrationSubjects)
+      .set({
+        winningRevision: original.subjectRevision,
+        winningContent: content(original),
+        reopenAuthority: original.reopenAuthority,
+        tombstone: false,
+        updatedAt: dbNow(),
+      })
+      .where(subjectWhere(original));
+    context.delivery.routingTrace = [
+      ...live.routingTrace.slice(-63),
+      { step: "subject", reason: "staged_sender_ineligible" },
+    ];
+    await tx
+      .update(integrationInboxDeliveries)
+      .set({ routingTrace: context.delivery.routingTrace })
+      .where(eq(integrationInboxDeliveries.id, live.id));
+    inheritPrivateAccessPreparation(context.inbox, original);
+    context.inbox = original;
+  });
+}
+export const subjectWhere = (inbox: InboxOccurrence) =>
+  and(
+    eq(integrationSubjects.accountId, inbox.accountId),
+    eq(integrationSubjects.provider, inbox.provider),
+    eq(integrationSubjects.connectionKey, inbox.connectionKey),
+    eq(integrationSubjects.subjectKey, inbox.subjectKey ?? ""),
+  );
+const content = (inbox: InboxOccurrence): JsonObject => ({
+  text: inbox.envelope.text ?? "",
+  payload: inbox.payload,
+  envelope: inbox.envelope,
+  attachments: inbox.attachments?.map((attachment) => ({ ...attachment })) ?? [],
+  parentRootMarker: inbox.parentRootMarker ?? null,
+});
+const winningAttachmentsSchema = z.array(
+  z.object({
+    ref: z.string(),
+    name: z.string(),
+    size: z.number(),
+    mime: z.string(),
+  }),
+);
+export function withWinningContent(inbox: InboxOccurrence, slot: Subject): InboxOccurrence {
+  const attachments = winningAttachmentsSchema.safeParse(slot.winningContent?.attachments);
+  return slot.winningContent
+    ? {
+        ...inbox,
+        reopenAuthority: inbox.reopenAuthority && slot.reopenAuthority,
+        subjectRevision: slot.winningRevision,
+        attachments: attachments.success ? attachments.data : inbox.attachments,
+        parentRootMarker:
+          typeof slot.winningContent.parentRootMarker === "string"
+            ? slot.winningContent.parentRootMarker
+            : inbox.parentRootMarker,
+        envelope: {
+          ...inbox.envelope,
+          ...(typeof slot.winningContent.envelope === "object" &&
+          slot.winningContent.envelope !== null &&
+          !Array.isArray(slot.winningContent.envelope)
+            ? {
+                url:
+                  typeof slot.winningContent.envelope.url === "string"
+                    ? slot.winningContent.envelope.url
+                    : undefined,
+                command: slot.winningContent.envelope
+                  .command as InboxOccurrence["envelope"]["command"],
+              }
+            : {}),
+          text: typeof slot.winningContent.text === "string" ? slot.winningContent.text : "",
+        },
+        payload: slot.winningContent.payload ?? null,
+      }
+    : inbox;
+}
+export async function readSubject(tx: Tx, inbox: InboxOccurrence) {
+  return (await tx.select().from(integrationSubjects).where(subjectWhere(inbox)))[0];
+}
+export async function checkStagedMutationAuthority(
+  tx: Tx,
+  inbox: InboxOccurrence,
+  authority: JsonValue | null,
+  projectId?: string,
+): Promise<boolean> {
+  return (
+    getIntegrationProvider(inbox.provider).mutationStaging?.check(tx, {
+      inbox,
+      authority,
+      projectId,
+    }) ?? true
+  );
+}
+async function subjectLock(tx: Tx, inbox: InboxOccurrence) {
+  if (!inbox.subjectKey) return;
+  await lockIntegrationSubject(tx, { ...inbox, subjectKey: inbox.subjectKey });
+}
+
+/** Local original/subject arbitration shared by preview and the locked reservation. */
+export async function readOriginalSubjectProjection(
+  tx: Tx,
+  original: InboxOccurrence,
+  deliveryId: string,
+  subject: Subject,
+) {
+  const stored = await loadEffectiveInboxByDeliveryId(tx, deliveryId);
+  if (stored)
+    original = {
+      ...original,
+      envelope: stored.envelope,
+      payload: stored.payload,
+      attachments: stored.attachments,
+      parentRootMarker: stored.parentRootMarker,
+    };
+  let slot = { ...subject, reopenAuthority: subject.reopenAuthority && original.reopenAuthority };
+  const passive = subjectChannelContext(subject);
+  if (
+    passive &&
+    passive.originalActorId === original.actor.providerUserId &&
+    passive.originalEventType === original.eventType
+  ) {
+    return {
+      slot,
+      inbox: {
+        ...original,
+        subjectRevision: slot.winningRevision,
+        envelope: {
+          ...original.envelope,
+          text: typeof slot.winningContent?.text === "string" ? slot.winningContent.text : "",
+        },
+      },
+      staged: null,
+      discardedStaged: false,
+      alreadyRouted: Boolean(slot.canonicalDeliveryId && slot.canonicalDeliveryId !== deliveryId),
+    };
+  }
+
+  if (slot.canonicalDeliveryId && slot.canonicalDeliveryId !== deliveryId)
+    return { slot, inbox: original, staged: null, discardedStaged: false, alreadyRouted: true };
+  if (slot.winningContent === null && !slot.tombstone)
+    slot = {
+      ...slot,
+      winningRevision: original.subjectRevision,
+      winningContent: content(original),
+    };
+  const comparator = getIntegrationProvider(original.provider).eventTypes[original.eventType];
+  if (
+    slot.canonicalDeliveryId === null &&
+    original.subjectRevision !== null &&
+    slot.winningRevision !== null &&
+    comparator?.compareSubjectRevision &&
+    comparator.compareSubjectRevision(original.subjectRevision, slot.winningRevision) > 0
+  )
+    slot = {
+      ...slot,
+      winningRevision: original.subjectRevision,
+      winningContent: content(original),
+      tombstone: false,
+    };
+  let staged = stagedInbox(original, slot);
+  let discardedStaged = false;
+  const stagingAuthority = slot.taskId
+    ? undefined
+    : (slot.winningContent?.stagingAuthority ?? null);
+  // Unmarked provider staging cannot carry authority across an activation cycle.
+  if (
+    !staged &&
+    !slot.taskId &&
+    getIntegrationProvider(original.provider).mutationStaging &&
+    (slot.winningRevision !== original.subjectRevision || slot.tombstone)
+  ) {
+    slot = {
+      ...slot,
+      winningRevision: original.subjectRevision,
+      winningContent: content(original),
+      tombstone: false,
+    };
+    discardedStaged = true;
+  }
+  if (staged) {
+    try {
+      if (
+        stagingAuthority !== undefined &&
+        !(await checkStagedMutationAuthority(tx, staged, stagingAuthority))
+      )
+        throw new RoutingRefusal("staged_sender_ineligible");
+      await authorizeUnroutedActor(tx, { inbox: staged }, false);
+    } catch (error) {
+      if (!(error instanceof RoutingRefusal)) throw error;
+      slot = {
+        ...slot,
+        winningRevision: original.subjectRevision,
+        winningContent: content(original),
+        tombstone: false,
+      };
+      staged = null;
+      discardedStaged = true;
+    }
+  }
+  return {
+    slot,
+    inbox: withWinningContent(original, slot),
+    staged,
+    stagingAuthority,
+    discardedStaged,
+    alreadyRouted: false,
+  };
+}
+
+/** Reserve originals before routing, then recheck the content under their committing transaction. */
+export async function prepareOriginalSubject(
+  db: AppDb,
+  context: RoutingStageContext,
+): Promise<boolean> {
+  if (!context.inbox.subjectKey) return false;
+  if (context.inbox.eventClass === "capability_press") {
+    await db.transaction(async (tx) => {
+      await lockRoutingDelivery(tx, context.delivery);
+      await subjectLock(tx, context.inbox);
+      await tx
+        .insert(integrationSubjects)
+        .values({
+          accountId: context.inbox.accountId,
+          provider: context.inbox.provider,
+          connectionKey: context.inbox.connectionKey,
+          subjectKey: context.inbox.subjectKey ?? "",
+          handoff: "awaiting_original",
+        })
+        .onConflictDoNothing();
+    });
+    return false;
+  }
+  if (context.inbox.eventClass !== "fresh" && context.inbox.eventClass !== "state_fact")
+    return false;
+  const prepared = await db.transaction(async (tx) => {
+    const live = await lockRoutingDelivery(tx, context.delivery);
+    const original = await loadEffectiveInboxByDeliveryId(tx, context.delivery.id);
+    if (!original) throw new RoutingRetry("subject_changed");
+    await subjectLock(tx, original);
+    let slot = await readSubject(tx, original);
+    if (!slot)
+      [slot] = await tx
+        .insert(integrationSubjects)
+        .values({
+          accountId: original.accountId,
+          provider: original.provider,
+          connectionKey: original.connectionKey,
+          subjectKey: original.subjectKey ?? "",
+          canonicalDeliveryId: live.id,
+          reopenAuthority: original.reopenAuthority,
+          winningRevision: original.subjectRevision,
+          winningContent: content(original),
+        })
+        .returning();
+    if (!slot) throw new RoutingRetry("subject_changed");
+    const projection = await readOriginalSubjectProjection(tx, original, live.id, slot);
+    if (projection.alreadyRouted) {
+      await settleRoutingDelivery(tx, live, "ignored", "subject_already_routed", {
+        taskId: slot.taskId,
+      });
+      return { handled: true, original, slot };
+    }
+    slot = projection.slot;
+    if (projection.discardedStaged) {
+      context.delivery.routingTrace = [
+        ...live.routingTrace.slice(-63),
+        { step: "subject", reason: "staged_sender_ineligible" },
+      ];
+      await tx
+        .update(integrationInboxDeliveries)
+        .set({ routingTrace: context.delivery.routingTrace })
+        .where(eq(integrationInboxDeliveries.id, live.id));
+    }
+    await tx
+      .update(integrationSubjects)
+      .set({
+        canonicalDeliveryId: live.id,
+        reopenAuthority: slot.reopenAuthority,
+        winningRevision: slot.winningRevision,
+        winningContent: slot.winningContent,
+        tombstone: slot.tombstone,
+        updatedAt: dbNow(),
+      })
+      .where(subjectWhere(original));
+    return { handled: false, original, slot };
+  });
+  if (prepared.handled) return true;
+  const effective = withWinningContent(prepared.original, prepared.slot);
+  const staged = stagedInbox(prepared.original, prepared.slot);
+  if (staged)
+    rememberStagedRoutingSource(effective, {
+      inbox: staged,
+      witness: await prepareRoutingWitness(db, staged),
+      stagingAuthority: prepared.slot.taskId
+        ? undefined
+        : (prepared.slot.winningContent?.stagingAuthority ?? null),
+    });
+  inheritPrivateAccessPreparation(context.inbox, effective);
+  context.inbox = effective;
+  return false;
+}
+
+/** Caller holds routing keys, before acquiring any pending-input owner lock. */
+export async function lockOriginalSubject(tx: Tx, inbox: InboxOccurrence, delivery: InboxDelivery) {
+  if (!inbox.subjectKey || (inbox.eventClass !== "fresh" && inbox.eventClass !== "state_fact"))
+    return true;
+  await subjectLock(tx, inbox);
+  const slot = await readSubject(tx, inbox);
+  if (
+    !slot ||
+    slot.canonicalDeliveryId !== delivery.id ||
+    JSON.stringify(content(withWinningContent(inbox, slot))) !== JSON.stringify(content(inbox))
+  )
+    throw new RoutingRetry("subject_changed");
+  return !slot.tombstone;
+}
+export async function handoffOriginalSubject(
+  tx: Tx,
+  inbox: InboxOccurrence,
+  input: {
+    taskId: string;
+    delivery: InboxDelivery;
+    revisionId: string | null;
+    sourceChannelId?: string;
+    pendingInputId?: string | null;
+    mailboxId?: string | null;
+    materialized?: boolean;
+  },
+) {
+  if (!inbox.subjectKey || (inbox.eventClass !== "fresh" && inbox.eventClass !== "state_fact"))
+    return;
+  const channel = await lockRoutingSourceChannel(tx, input.taskId, {
+    channelId: input.sourceChannelId,
+    inbox,
+  });
+  const basis = {
+    revisionId: input.revisionId,
+    admittedAt: input.delivery.admittedAt.toISOString(),
+    sourceChannelId: channel?.id ?? null,
+  };
+  await tx
+    .update(integrationSubjects)
+    .set({
+      taskId: input.taskId,
+      pendingInputId: input.pendingInputId ?? null,
+      mailboxEntryId: input.mailboxId ?? null,
+      handoff: input.materialized || input.mailboxId ? "awaiting_first_start" : "routed",
+      winningContent: sql`coalesce(${integrationSubjects.winningContent}, '{}'::jsonb) || ${JSON.stringify({ routingBasis: basis, ...(inbox.actor.isBot && !inbox.actor.machine ? { wakeBotInput: true } : {}), ...(input.materialized ? { materializedOriginal: true } : {}) })}::jsonb`,
+      updatedAt: dbNow(),
+    })
+    .where(subjectWhere(inbox));
+}
+
+export async function authorizeUnroutedActor(
+  tx: Tx,
+  context: Pick<RoutingStageContext, "inbox">,
+  lock = true,
+) {
+  const { inbox } = context;
+  if (inbox.actor.isBot && !inbox.actor.machine) {
+    const authority = inbox.wakeBotAuthority;
+    const principal = authority?.projectId
+      ? await readWakeBotPrincipal(
+          tx,
+          authority.projectId,
+          inbox,
+          authority.sponsorUserId ?? "",
+          lock,
+        )
+      : null;
+    if (!principal) throw new RoutingRefusal("context_only");
+    return { userId: principal.sponsorUserId };
+  }
+  if (inbox.actor.machine) return { userId: undefined };
+  const provider = getIntegrationProvider(inbox.provider);
+  const userId =
+    inbox.actor.uncUserId ?? narrowSenderResolution(await provider.resolveSender?.(tx, inbox));
+  if (!userId) throw new RoutingRefusal("context_only");
+  const query = tx
+    .select()
+    .from(members)
+    .where(and(eq(members.organizationId, inbox.accountId), eq(members.userId, userId)));
+  const [member] = await (lock ? query.for("share") : query);
+  if (!member) throw new RoutingRefusal("context_only");
+  return { userId };
+}
+
+export function renderMutationMessage(
+  inbox: Pick<InboxOccurrence, "actor" | "envelope" | "payload" | "isDelete">,
+  correction: boolean,
+  userId: string | undefined,
+) {
+  // Server wording stays template literal; only the source text is a value.
+  if (inbox.isDelete)
+    return render(
+      "source message deleted",
+      { event: inbox.envelope, payload: inbox.payload },
+      {
+        mode: "markdown",
+      },
+    );
+  const text = inbox.envelope.text ?? JSON.stringify(inbox.payload);
+  return render(
+    correction ? "source message edited: {event.text}" : "{event.text}",
+    { event: { ...inbox.envelope, text }, payload: inbox.payload },
+    {
+      mode: "markdown",
+      trustedEventText: inbox.envelope.text !== undefined && authorizedMemberText(inbox, userId),
+    },
+  );
+}
+
+/** Retraction is a provider fact, not destination-activated work. */
+export async function routeIdentityHeldDeletion(db: AppDb, context: RoutingStageContext) {
+  if (!context.inbox.isDelete || context.inbox.eventClass !== "input_mutation") return false;
+  if (!context.inbox.subjectKey || context.inbox.subjectRevision === null)
+    throw new RoutingRefusal("invalid_subject");
+  return routeIdentityHeldMutation(db, context);
+}
+async function routeIdentityHeldMutation(db: AppDb, context: RoutingStageContext) {
+  const { inbox, delivery } = context;
+  const snapshot = await db.transaction((tx) => readSubject(tx, inbox));
+  if (snapshot?.handoff === "awaiting_identity" && snapshot.canonicalDeliveryId) {
+    const originalId = snapshot.canonicalDeliveryId;
+    const [originalSnapshot] = await db
+      .select()
+      .from(integrationInboxDeliveries)
+      .where(eq(integrationInboxDeliveries.id, originalId));
+    if (originalSnapshot?.identityKey) {
+      await db.transaction(async (tx) => {
+        const staging = inbox.isDelete
+          ? undefined
+          : getIntegrationProvider(inbox.provider).mutationStaging;
+        if (staging) await lockRoutingAccountPrefix(tx, [inbox.accountId]);
+        const stagingAuthority = await staging?.lock(tx, {
+          inbox,
+          delivery,
+          authority: context.mutationStagingAuthority ?? null,
+        });
+        const group = await lockIdentityHoldGroup(tx, originalSnapshot.identityKey ?? "");
+        const original = group.find((row) => row.id === originalId);
+        const retired =
+          original?.status === "settled" && original.reason === "deleted_before_identity";
+        if (!original || (original.status !== "awaiting_identity" && !retired))
+          throw new RoutingRetry("subject_changed");
+        const origin = original.destinationProjectId ?? original.createProjectId;
+        if (origin && delivery.createProjectId !== origin)
+          throw new RoutingRetry("subject_changed");
+        const source = await loadEffectiveInboxByDeliveryId(tx, originalId);
+        if (
+          !source ||
+          source.actor.providerUserId !== inbox.actor.providerUserId ||
+          inbox.actor.machine ||
+          inbox.actor.isBot ||
+          source.accountId !== inbox.accountId ||
+          source.connectionKey !== inbox.connectionKey ||
+          source.provider !== inbox.provider
+        )
+          throw new RoutingRefusal("context_only");
+        const live = await lockRoutingDelivery(tx, delivery);
+        await subjectLock(tx, inbox);
+        const slot = await readSubject(tx, inbox);
+        if (slot?.canonicalDeliveryId !== originalId || slot.handoff !== "awaiting_identity")
+          throw new RoutingRetry("subject_changed");
+        if (retired) {
+          if (!slot.tombstone) throw new RoutingRetry("subject_changed");
+          await settleRoutingDelivery(tx, live, "ignored", "deleted_before_identity", {
+            destinationProjectId: origin,
+            canonicalDeliveryId: originalId,
+          });
+          return;
+        }
+        const type = getIntegrationProvider(inbox.provider).eventTypes[inbox.eventType];
+        if (!type?.compareSubjectRevision) throw new RoutingRefusal("revision_comparator_missing");
+        if (
+          slot.winningRevision !== null &&
+          type.compareSubjectRevision(inbox.subjectRevision ?? "", slot.winningRevision) <= 0
+        ) {
+          await settleRoutingDelivery(tx, live, "ignored", "stale_revision");
+          return;
+        }
+        await tx
+          .update(integrationSubjects)
+          .set({
+            winningRevision: inbox.subjectRevision,
+            winningContent: {
+              ...content(inbox),
+              ...(stagingAuthority
+                ? {
+                    stagingAuthority,
+                    stagedSender: { ...inbox.actor },
+                    stagedAccessTarget: { ...inbox.accessTarget },
+                    stagedType: inbox.eventType,
+                  }
+                : {}),
+            },
+            tombstone: inbox.isDelete,
+            reopenAuthority: slot.reopenAuthority && inbox.reopenAuthority,
+            updatedAt: dbNow(),
+          })
+          .where(subjectWhere(inbox));
+        if (inbox.isDelete)
+          await settleIdentityHeldDelivery(tx, original, "deleted_before_identity");
+        await settleRoutingDelivery(
+          tx,
+          live,
+          inbox.isDelete ? "ignored" : "followup",
+          inbox.isDelete ? "deleted_before_identity" : "edited",
+          {
+            destinationProjectId: original.destinationProjectId ?? original.createProjectId,
+            canonicalDeliveryId: originalId,
+            appliedRevision: inbox.subjectRevision,
+          },
+        );
+      });
+      return true;
+    }
+  }
+  return false;
+}
+
+export const routeInputMutation: RoutingStageHook = async (db, context) => {
+  let { inbox } = context;
+  const { delivery } = context;
+  if (delivery.inputRearmedAt) return routeRearmedMutation(db, context);
+  if (!inbox.subjectKey || inbox.subjectRevision === null)
+    throw new RoutingRefusal("invalid_subject");
+  if (await routeIdentityHeldMutation(db, context)) return true;
+  if (await routePassiveContextMutation(db, context)) return true;
+  const snapshot = await db.transaction((tx) => readSubject(tx, inbox));
+  const [decisionOriginal] = snapshot?.canonicalDeliveryId
+    ? await db
+        .select()
+        .from(integrationInboxDeliveries)
+        .where(eq(integrationInboxDeliveries.id, snapshot.canonicalDeliveryId))
+    : [];
+  if (decisionOriginal && inbox.actor.isBot && !inbox.actor.machine) {
+    inbox = withWakeBotDelivery(inbox, decisionOriginal);
+    context.inbox = inbox;
+  }
+  const [decisionRoot] = decisionOriginal?.decisionKey
+    ? await db
+        .select()
+        .from(integrationInboxDeliveries)
+        .where(
+          eq(
+            integrationInboxDeliveries.id,
+            decisionOriginal.decisionGroupId ?? decisionOriginal.id,
+          ),
+        )
+    : [];
+  const lockDecision = async (tx: Tx) => {
+    if (decisionOriginal?.decisionKey) await lockDecisionGroup(tx, decisionOriginal.decisionKey);
+  };
+  const [owner] = snapshot?.taskId
+    ? await db.select().from(tasks).where(eq(tasks.id, snapshot.taskId))
+    : [];
+  if (snapshot?.taskId && !owner) {
+    await db.transaction(async (tx) => {
+      const live = await lockRoutingDelivery(tx, delivery);
+
+      await settleRoutingDelivery(tx, live, "ignored", "task_terminal");
+    });
+    return true;
+  }
+  let documentAttachments = emptyHumanTextAttachments();
+  const result = await db.transaction(async (tx) => {
+    if (owner && !inbox.isDelete)
+      await prepareRoutingHumanDocumentRefParticipants(tx, [
+        {
+          inbox,
+          taskId: owner.id,
+          projectId: owner.projectId,
+          machineUserId: owner.createdBy,
+        },
+      ]);
+    await lockRoutingAccountPrefix(tx, [inbox.accountId]);
+    documentAttachments = emptyHumanTextAttachments();
+    let userId: string | undefined;
+    let sourceAuthorization: RoutingSourceAuthorization | undefined;
+    let stagingAuthority: JsonObject | undefined;
+    if (owner) {
+      delivery.destinationProjectId = owner.projectId;
+      const destination = { inbox, projectId: owner.projectId, stage: "mutation" };
+      await lockRoutingAuthorityFences(tx, [
+        {
+          identity: destinationAuthorityIdentity(destination),
+          acquire: async (prefix) => {
+            const access = await lockDestinationAccess(prefix, destination);
+            if ("refused" in access) throw new RoutingRefusal(access.refused);
+          },
+        },
+      ]);
+      await lockDecision(tx);
+      const actor = await authorizeRoutingActor(
+        tx,
+        inbox,
+        owner.projectId,
+        owner.createdBy,
+        context.witness,
+      );
+      if ("refused" in actor) throw new RoutingRefusal("context_only");
+      userId = actor.userId;
+      const [locked] = await tx
+        .select()
+        .from(tasks)
+        .where(and(eq(tasks.id, owner.id), eq(tasks.projectId, owner.projectId)))
+        .for(TASK_ROW_LOCK);
+      if (!locked) throw new RoutingRetry("subject_changed");
+    } else {
+      stagingAuthority = await getIntegrationProvider(inbox.provider).mutationStaging?.lock(tx, {
+        inbox,
+        delivery,
+        authority: context.mutationStagingAuthority ?? null,
+      });
+      if (decisionOriginal?.decisionKey && decisionRoot?.createProjectId) {
+        const access = await lockDestinationAccess(tx, {
+          inbox,
+          projectId: decisionRoot.createProjectId,
+          stage: "decision_mutation",
+        });
+        if ("refused" in access) throw new RoutingRefusal(access.refused);
+      }
+      await lockDecision(tx);
+      userId = (await authorizeUnroutedActor(tx, context)).userId;
+    }
+    if (snapshot?.canonicalDeliveryId) {
+      const rootId = decisionOriginal?.decisionGroupId ?? decisionOriginal?.id;
+      const rows = await tx
+        .select()
+        .from(integrationInboxDeliveries)
+        .where(
+          or(
+            eq(integrationInboxDeliveries.id, delivery.id),
+            eq(integrationInboxDeliveries.id, snapshot.canonicalDeliveryId),
+            ...(decisionOriginal?.decisionKey && rootId
+              ? [
+                  eq(integrationInboxDeliveries.id, rootId),
+                  eq(integrationInboxDeliveries.decisionGroupId, rootId),
+                ]
+              : []),
+          ),
+        )
+        .orderBy(asc(integrationInboxDeliveries.id))
+        .for("update");
+      const original = rows.find((row) => row.id === snapshot.canonicalDeliveryId);
+      if (
+        (original?.decisionKey ?? null) !== (decisionOriginal?.decisionKey ?? null) ||
+        (original?.decisionGroupId ?? null) !== (decisionOriginal?.decisionGroupId ?? null) ||
+        original?.decisionGeneration !== decisionOriginal?.decisionGeneration ||
+        original?.decisionActivatedAt?.getTime() !==
+          decisionOriginal?.decisionActivatedAt?.getTime()
+      )
+        throw new RoutingRetry("decision_group_changed");
+    }
+    const live = await lockRoutingDelivery(tx, delivery);
+
+    if (owner) {
+      await lockTaskRoutingKeys(tx, owner.id);
+      const basis = snapshot ? subjectRoutingBasis(snapshot) : null;
+      const original = snapshot?.canonicalDeliveryId
+        ? await loadEffectiveInboxByDeliveryId(tx, snapshot.canonicalDeliveryId)
+        : undefined;
+      sourceAuthorization = await resolveRoutingSourceAuthorization(tx, context, owner, {
+        ...(basis ? { channelId: basis.sourceChannelId } : {}),
+        inbox: original,
+      });
+    }
+    await subjectLock(tx, inbox);
+    let slot = await readSubject(tx, inbox);
+    const origin = await readMutationOrigin(tx, inbox);
+    if (origin && origin !== delivery.createProjectId) throw new RoutingRetry("subject_changed");
+    if (
+      (slot?.taskId ?? null) !== (snapshot?.taskId ?? null) ||
+      (slot?.canonicalDeliveryId ?? null) !== (snapshot?.canonicalDeliveryId ?? null)
+    )
+      throw new RoutingRetry("subject_changed");
+    const type = getIntegrationProvider(inbox.provider).eventTypes[inbox.eventType];
+    if (!type?.compareSubjectRevision) throw new RoutingRefusal("revision_comparator_missing");
+    if (
+      slot?.winningRevision !== null &&
+      slot?.winningRevision !== undefined &&
+      type.compareSubjectRevision(inbox.subjectRevision ?? "", slot.winningRevision) <= 0
+    ) {
+      await settleRoutingDelivery(tx, live, "ignored", "stale_revision", { taskId: slot.taskId });
+      return;
+    }
+    if (owner) {
+      const [state] = await tx.select().from(taskStates).where(eq(taskStates.taskId, owner.id));
+      if (!state || state.phase === "closed") {
+        await settleRoutingDelivery(tx, live, "ignored", "task_terminal", { taskId: owner.id });
+        return;
+      }
+    }
+    if (owner)
+      await claimWakeBotDelivery(
+        tx,
+        owner.id,
+        inbox,
+        live,
+        owner.projectId,
+        inbox.wakeBotAuthority?.sponsorUserId ?? owner.createdBy,
+      );
+
+    if (!slot) {
+      [slot] = await tx
+        .insert(integrationSubjects)
+        .values({
+          accountId: inbox.accountId,
+          provider: inbox.provider,
+          connectionKey: inbox.connectionKey,
+          subjectKey: inbox.subjectKey ?? "",
+          handoff: "awaiting_original",
+          reopenAuthority: inbox.reopenAuthority,
+        })
+        .returning();
+    }
+    if (!slot) throw new RoutingRetry("subject_changed");
+    if (owner && !sourceAuthorization) throw new RoutingRetry("subject_changed");
+    const previousChannelContext = subjectPreviousChannelContext(slot);
+    await tx
+      .update(integrationSubjects)
+      .set({
+        reopenAuthority: slot.reopenAuthority && inbox.reopenAuthority,
+        winningRevision: inbox.subjectRevision,
+        winningContent: {
+          ...content(inbox),
+          ...(!inbox.isDelete && previousChannelContext
+            ? { previousChannelContext: { ...previousChannelContext } }
+            : {}),
+          ...(slot.winningContent?.wakeBotInput === true ? { wakeBotInput: true } : {}),
+          ...(slot.winningContent?.routingBasis
+            ? { routingBasis: slot.winningContent.routingBasis }
+            : {}),
+          stagedSender: {
+            ...inbox.actor,
+            ...(userId && !inbox.actor.isBot ? { uncUserId: userId } : {}),
+          },
+          stagedAccessTarget: { ...inbox.accessTarget },
+          stagedType: inbox.eventType,
+          ...(stagingAuthority ? { stagingAuthority } : {}),
+          materializedOriginal: slot.winningContent?.materializedOriginal === true,
+          correction: slot.winningContent?.correction === true,
+        },
+        tombstone: inbox.isDelete,
+        updatedAt: dbNow(),
+      })
+      .where(subjectWhere(inbox));
+    live.appliedRevision = inbox.subjectRevision;
+    live.canonicalDeliveryId = slot.canonicalDeliveryId;
+    if (!owner) {
+      if (slot.canonicalDeliveryId && slot.handoff === "awaiting_decision" && inbox.isDelete) {
+        const [original] = await tx
+          .select()
+          .from(integrationInboxDeliveries)
+          .where(eq(integrationInboxDeliveries.id, slot.canonicalDeliveryId));
+        if (original) {
+          const members = await tx
+            .select()
+            .from(integrationInboxDeliveries)
+            .where(
+              and(
+                or(
+                  eq(integrationInboxDeliveries.id, original.decisionGroupId ?? original.id),
+                  eq(
+                    integrationInboxDeliveries.decisionGroupId,
+                    original.decisionGroupId ?? original.id,
+                  ),
+                ),
+                eq(integrationInboxDeliveries.status, "awaiting_decision"),
+              ),
+            );
+          const keepAnchor =
+            original.decisionGroupId === null &&
+            members.some(
+              (row) => row.id !== original.id && row.reason !== "deleted_before_decision",
+            );
+          await tx
+            .update(integrationInboxDeliveries)
+            .set({
+              status: keepAnchor ? "awaiting_decision" : "settled",
+              decision: "ignored",
+              reason: "deleted_before_decision",
+              settledAt: dbNow(),
+              dueAt: keepAnchor ? original.decisionExpiresAt : null,
+            })
+            .where(eq(integrationInboxDeliveries.id, original.id));
+          if (original.receiptId)
+            await tx
+              .update(integrationReceipts)
+              .set({ decision: "ignored", reason: "deleted_before_decision" })
+              .where(eq(integrationReceipts.id, original.receiptId));
+          if (
+            original.decisionGroupId &&
+            !members.some(
+              (row) => row.id !== original.id && row.reason !== "deleted_before_decision",
+            )
+          ) {
+            const [anchor] = await tx
+              .update(integrationInboxDeliveries)
+              .set({
+                status: "settled",
+                decision: "ignored",
+                reason: "deleted_before_decision",
+                settledAt: dbNow(),
+                dueAt: null,
+              })
+              .where(eq(integrationInboxDeliveries.id, original.decisionGroupId))
+              .returning();
+            if (anchor?.receiptId)
+              await tx
+                .update(integrationReceipts)
+                .set({ decision: "ignored", reason: "deleted_before_decision" })
+                .where(eq(integrationReceipts.id, anchor.receiptId));
+          }
+        }
+      }
+      await settleRoutingDelivery(
+        tx,
+        live,
+        "followup",
+        slot.handoff === "awaiting_decision"
+          ? inbox.isDelete
+            ? "deleted"
+            : "edited"
+          : "staged_awaiting_original",
+      );
+      return;
+    }
+    const documents = inbox.isDelete
+      ? { attachments: emptyHumanTextAttachments(), note: "" }
+      : await attachRoutingHumanDocumentRefs(tx, {
+          inbox,
+          deliveryId: context.delivery.id,
+          mode: "mutation",
+          sourceChannelIds: [],
+          taskId: owner.id,
+          userId,
+          deferNotices: true,
+        });
+    documentAttachments = documents.attachments;
+    const mutationText = async (correction: boolean) =>
+      formatForAgent(
+        (
+          await completeDeliveryMessage(
+            tx,
+            live.id,
+            renderMutationMessage(inbox, correction, userId),
+          )
+        ).segments,
+      );
+    const payloadForMutation = (correction: boolean, rendered: string) =>
+      withUntrustedNotice(
+        [!correction ? previousChannelContext?.text : undefined, documents.note, rendered]
+          .filter(Boolean)
+          .join("\n\n"),
+      );
+    const [mailbox] = slot.mailboxEntryId
+      ? await tx
+          .select()
+          .from(taskInputMailbox)
+          .where(
+            and(eq(taskInputMailbox.id, slot.mailboxEntryId), isNull(taskInputMailbox.drainedAt)),
+          )
+          .for("update")
+      : [];
+    if (mailbox) {
+      const [canonical] = slot.canonicalDeliveryId
+        ? await tx
+            .select()
+            .from(integrationInboxDeliveries)
+            .where(eq(integrationInboxDeliveries.id, slot.canonicalDeliveryId))
+        : [];
+      const correction =
+        slot.winningContent?.materializedOriginal === true ||
+        slot.winningContent?.correction === true ||
+        canonical?.decision === "created";
+      if (inbox.isDelete && !correction) {
+        if (canonical?.decisionSequence)
+          await settleDecisionRuntimeInput(tx, {
+            id: mailbox.id,
+            taskId: owner.id,
+            integrationDeliveryId: canonical.id,
+            notificationId: null,
+          });
+        await tx.delete(taskInputMailbox).where(eq(taskInputMailbox.id, mailbox.id));
+        wakeDueWorkJobs(["integration-mailbox-drain"]);
+        await tx
+          .update(integrationSubjects)
+          .set({ mailboxEntryId: null })
+          .where(subjectWhere(inbox));
+      } else {
+        const payload = await decorateDeliveryAttachmentInput(
+          tx,
+          live.id,
+          payloadForMutation(correction, await mutationText(correction)),
+        );
+        await tx
+          .update(taskInputMailbox)
+          .set({
+            deliveryId: live.id,
+            payload,
+            sender: { userId },
+            sourceChannelIds: sourceAuthorization
+              ? routingSourceChannelIds(tx, owner.id, live.id, sourceAuthorization)
+              : [],
+          })
+          .where(eq(taskInputMailbox.id, mailbox.id));
+        await linkDeliveryAttachments(tx, live.id, { mailboxEntryId: mailbox.id });
+      }
+      // A mailbox entry stands in for no notice.
+      await reserveDocumentAttachmentNoticesInTransaction(
+        tx,
+        documents.attachments.notices,
+        documents.attachments.emitted,
+      );
+      await settleRoutingDelivery(tx, live, "followup", inbox.isDelete ? "deleted" : "edited", {
+        taskId: owner.id,
+        destinationProjectId: owner.projectId,
+      });
+      if (userId && authorizedMemberText(inbox, userId))
+        await recordHumanTaskActionInEntityMutation(tx, { taskId: owner.id, userId });
+      return;
+    }
+    const [pending] = slot.pendingInputId
+      ? await tx
+          .select()
+          .from(pendingAgentInputs)
+          .where(eq(pendingAgentInputs.id, slot.pendingInputId))
+      : [];
+    let removed = false;
+    // A delete without a correction withdraws the input for good; otherwise
+    // the replacement input below takes over the notices it stood in for.
+    const replacementFollows =
+      !inbox.isDelete ||
+      slot.winningContent?.correction === true ||
+      slot.winningContent?.materializedOriginal === true;
+    if (pending?.dispatchClaimedAt === null) {
+      await tx.select().from(taskStates).where(eq(taskStates.taskId, owner.id)).for("update");
+      await tx
+        .select()
+        .from(agents)
+        .where(and(eq(agents.id, pending.targetAgentId), eq(agents.taskId, owner.id)))
+        .for("update");
+      removed = (
+        await terminallyRemovePendingInput(tx, {
+          identity: { id: pending.id, deliveryAttemptId: null, sentSpawnIncarnationId: null },
+          reason: "dropped",
+          ...(replacementFollows ? {} : { restoreCoveredNotices: documents.attachments.emitted }),
+        })
+      ).removed;
+    }
+    const withdrawnNotices =
+      removed && replacementFollows
+        ? await liveCoveredAttachmentNoticeTriggers(tx, pending?.coveredAttachmentNotices)
+        : [];
+    const correctionRequired =
+      !removed ||
+      slot.winningContent?.correction === true ||
+      slot.winningContent?.materializedOriginal === true;
+    if (removed && !inbox.isDelete && !correctionRequired && pending)
+      await resetDecisionRuntimeInput(tx, pending);
+    let input: Awaited<ReturnType<typeof deliverIntegrationFollowUp>> | undefined;
+    if (!sourceAuthorization) throw new RoutingRetry("subject_changed");
+    const rendered =
+      !inbox.isDelete || correctionRequired ? await mutationText(correctionRequired) : undefined;
+    if (rendered !== undefined)
+      input = await deliverIntegrationFollowUp(tx, {
+        task: owner,
+        delivery: live,
+        sourceAuthorization,
+        payload: payloadForMutation(correctionRequired, rendered),
+        sender: { userId },
+        attachmentNotices: {
+          triggers: [
+            ...documents.attachments.notices,
+            ...withdrawnNotices.filter(
+              (withdrawn) =>
+                !documents.attachments.notices.some(
+                  (trigger) => trigger.notificationId === withdrawn.notificationId,
+                ),
+            ),
+          ],
+          emitted: documents.attachments.emitted,
+          authoredText: documents.attachments.authoredText,
+          deliveredText: rendered,
+        },
+      });
+    if (removed && !correctionRequired && slot.canonicalDeliveryId)
+      await tx
+        .update(integrationInboxDeliveries)
+        .set({ pendingInputId: input?.pendingInputId ?? null })
+        .where(
+          and(
+            eq(integrationInboxDeliveries.id, slot.canonicalDeliveryId),
+            isNotNull(integrationInboxDeliveries.decisionSequence),
+          ),
+        );
+    await tx
+      .update(integrationSubjects)
+      .set({
+        pendingInputId: input?.pendingInputId ?? null,
+        mailboxEntryId: input?.mailboxId ?? null,
+        reopenAuthority: slot.reopenAuthority && inbox.reopenAuthority,
+        winningContent: {
+          ...content(inbox),
+          ...(!inbox.isDelete && previousChannelContext
+            ? { previousChannelContext: { ...previousChannelContext } }
+            : {}),
+          ...(slot.winningContent?.routingBasis
+            ? { routingBasis: slot.winningContent.routingBasis }
+            : {}),
+          stagedSender: {
+            ...inbox.actor,
+            ...(userId && !inbox.actor.isBot ? { uncUserId: userId } : {}),
+          },
+          stagedAccessTarget: { ...inbox.accessTarget },
+          stagedType: inbox.eventType,
+          correction: correctionRequired,
+          materializedOriginal: slot.winningContent?.materializedOriginal === true,
+        },
+      })
+      .where(subjectWhere(inbox));
+    await settleRoutingDelivery(tx, live, "followup", inbox.isDelete ? "deleted" : "edited", {
+      taskId: owner.id,
+      destinationProjectId: owner.projectId,
+      pendingInputId: input?.pendingInputId ?? null,
+    });
+    if (userId && authorizedMemberText(inbox, userId))
+      await recordHumanTaskActionInEntityMutation(tx, { taskId: owner.id, userId });
+    return input;
+  });
+  await publishHumanTextAttachments(db, documentAttachments);
+  if (result?.event) await publishInsertedTaskEvent(db, result.event);
+  if (owner) await ensurePendingInputsDrainableForTask(db, owner.id);
+  return true;
+};

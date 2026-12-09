@@ -1,0 +1,10 @@
+{
+  "connectionId": "c4dbe97c-c90f-4f26-8037-e2ebcbf10eb4",
+  "kind": "handshakeAck",
+  "maxAgentFileBytes": 1073741824,
+  "popChallenge": {
+    "ct": "1ncE8OAKNGwewLIVSOzP0U1_5Eatbaw-D6dAY5yPvAWmQMbmL9s_4HVs9dhuhedr",
+    "enc": "JIgnEgsgpxSsC10ealXYexXFx21h54fQPuACiTALHR4"
+  },
+  "v": 34
+}

@@ -1,0 +1,1 @@
+CREATE INDEX "agents_idle_process_rest_candidates_idx" ON "agents" ("runtime_idle_since","id") WHERE "state" = 'idle' AND "pid" IS NOT NULL AND "runtime_idle_since" IS NOT NULL;

@@ -1,0 +1,242 @@
+# =============================================================================
+# unc — single-host production stack
+# =============================================================================
+# Traefik terminates TLS for APP_HOST and is the only thing listening on the
+# public interface; Postgres and the control plane stay on the internal
+# network. Read this file before running it — it is a starting point, not a
+# turnkey deployment.
+#
+#   cp .env.example .env      # then fill APP_HOST, ACME_EMAIL, UNC_VERSION, secrets
+#   docker compose -f docker-compose.prod.yml up -d
+#   docker compose -f docker-compose.prod.yml --profile runtime up -d
+#
+# Ports 80 and 443 must reach this host for the ACME TLS challenge to pass.
+# =============================================================================
+
+name: unc
+
+services:
+  traefik:
+    image: traefik:v3
+    command:
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --entrypoints.web.address=:80
+      - --entrypoints.web.http.redirections.entrypoint.to=websecure
+      - --entrypoints.web.http.redirections.entrypoint.scheme=https
+      - --entrypoints.websecure.address=:443
+      - --certificatesresolvers.le.acme.email=${ACME_EMAIL:?set ACME_EMAIL in .env}
+      - --certificatesresolvers.le.acme.storage=/letsencrypt/acme.json
+      - --certificatesresolvers.le.acme.tlschallenge=true
+      # Optional DNS-01 resolver for account subdomains. Supply the selected
+      # provider's credentials to the traefik container.
+      # - --certificatesresolvers.dns.acme.email=${ACME_EMAIL}
+      # - --certificatesresolvers.dns.acme.storage=/letsencrypt/dns-acme.json
+      # - --certificatesresolvers.dns.acme.dnschallenge.provider=${ACME_DNS_PROVIDER:?set a Traefik DNS-01 provider}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      # Read-only: Traefik reads container labels for routing and nothing else.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - acme:/letsencrypt
+    networks:
+      default:
+        # Fixed so the app can trust X-Forwarded-For from Traefik alone.
+        ipv4_address: ${UNC_TRAEFIK_IP:-172.31.250.2}
+    restart: unless-stopped
+
+  db:
+    image: pgvector/pgvector:pg18
+    environment:
+      POSTGRES_USER: unc
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: unc
+    volumes:
+      # pg18 keeps PGDATA at /var/lib/postgresql/18/docker and refuses a
+      # mount at /var/lib/postgresql/data, so the volume sits on the parent.
+      - db-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U unc -d unc"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  migrate:
+    image: ${UNC_IMAGE_REGISTRY:-ghcr.io/uncooks/unc}/app:${UNC_VERSION:?pin UNC_VERSION to a released tag}
+    working_dir: /app
+    command: ["./node_modules/.bin/tsx", "scripts/db-migrate.ts"]
+    environment:
+      DATABASE_URL: postgresql://unc:${POSTGRES_PASSWORD}@db:5432/unc
+      LOCAL_KBS_MASTER_KEY: ${LOCAL_KBS_MASTER_KEY:?set LOCAL_KBS_MASTER_KEY in .env (64 hex chars)}
+      APP_SECRETS_KEYRING: ${APP_SECRETS_KEYRING:?set APP_SECRETS_KEYRING in .env (kid:hex64)}
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  app:
+    image: ${UNC_IMAGE_REGISTRY:-ghcr.io/uncooks/unc}/app:${UNC_VERSION:?pin UNC_VERSION to a released tag}
+    environment:
+      DATABASE_URL: postgresql://unc:${POSTGRES_PASSWORD}@db:5432/unc
+      LOCAL_KBS_MASTER_KEY: ${LOCAL_KBS_MASTER_KEY:?set LOCAL_KBS_MASTER_KEY in .env (64 hex chars)}
+      APP_SECRETS_KEYRING: ${APP_SECRETS_KEYRING:?set APP_SECRETS_KEYRING in .env (kid:hex64)}
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?set BETTER_AUTH_SECRET in .env (min 32 chars)}
+      MCP_SESSION_JWT_SECRET: ${MCP_SESSION_JWT_SECRET:?set MCP_SESSION_JWT_SECRET in .env (min 16 chars)}
+      # Instance admin allowlist and the GitHub App env override. Empty means
+      # unset; see docs/integrations/github-app.md.
+      UNC_INSTANCE_ADMIN_EMAILS: ${UNC_INSTANCE_ADMIN_EMAILS:-}
+      GITHUB_APP_ID: ${GITHUB_APP_ID:-}
+      GITHUB_APP_SLUG: ${GITHUB_APP_SLUG:-}
+      GITHUB_APP_CLIENT_ID: ${GITHUB_APP_CLIENT_ID:-}
+      GITHUB_APP_CLIENT_SECRET: ${GITHUB_APP_CLIENT_SECRET:-}
+      GITHUB_APP_PRIVATE_KEY: ${GITHUB_APP_PRIVATE_KEY:-}
+      GITHUB_APP_WEBHOOK_SECRET: ${GITHUB_APP_WEBHOOK_SECRET:-}
+      # Optional gitlab.com OAuth pair and operator-only private GitLab hosts.
+      # See docs/integrations/gitlab.md; empty values leave them disabled.
+      GITLAB_COM_OAUTH_CLIENT_ID: ${GITLAB_COM_OAUTH_CLIENT_ID:-}
+      GITLAB_COM_OAUTH_CLIENT_SECRET: ${GITLAB_COM_OAUTH_CLIENT_SECRET:-}
+      # Outgoing email: invitations, password reset, email verification.
+      # EMAIL_BACKEND=none (default) disables them; see docs/reference/configuration.md.
+      EMAIL_BACKEND: ${EMAIL_BACKEND:-none}
+      EMAIL_FROM: ${EMAIL_FROM:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-}
+      SMTP_SECURE: ${SMTP_SECURE:-}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      # Client code reads window.location.origin, so these matter server-side:
+      # auth callbacks, webhook and OAuth redirect URLs, Slack links.
+      UNC_PUBLIC_URL: https://${APP_HOST:?set APP_HOST in .env}
+      UNC_DEPLOY_MODE: compose
+      UNC_CLOUD_ACCESS: ${UNC_CLOUD_ACCESS:-}
+      DO_NOT_TRACK: ${DO_NOT_TRACK:-}
+      # Only Traefik's X-Forwarded-For names the client for auth and runtime admission.
+      # The bundled runtime and its agents share this network and stay untrusted.
+      UNC_TRUSTED_PROXY_CIDRS: ${UNC_TRAEFIK_IP:-172.31.250.2}/32
+      RUNTIME_UPLOAD_ORIGIN: http://app:3000
+      # Redis requires S3. Empty optional values leave local storage enabled.
+      UNC_REDIS_URL: ${UNC_REDIS_URL:-}
+      UNC_REDIS_PREFIX: ${UNC_REDIS_PREFIX:-unc}
+      FILE_STORAGE_BACKEND: ${FILE_STORAGE_BACKEND:-local}
+      FILE_STORAGE_PROXY_PREVIEWS: ${FILE_STORAGE_PROXY_PREVIEWS:-false}
+      S3_ENDPOINT: ${S3_ENDPOINT:-}
+      S3_PUBLIC_ENDPOINT: ${S3_PUBLIC_ENDPOINT:-}
+      S3_BUCKET: ${S3_BUCKET:-}
+      S3_REGION: ${S3_REGION:-}
+      S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-true}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      S3_DOWNLOAD_URL_TTL_SECONDS: ${S3_DOWNLOAD_URL_TTL_SECONDS:-300}
+      S3_PREVIEW_URL_TTL_SECONDS: ${S3_PREVIEW_URL_TTL_SECONDS:-3600}
+      UPLOADS_DIR: /app/uploads
+      MEMORY_EMBED_THREADS: ${MEMORY_EMBED_THREADS:-2}
+      NODE_ENV: production
+      PORT: "3000"
+      HOSTNAME: 0.0.0.0
+      # Agent dev-server previews at <agentId>.${APP_HOST}. Needs wildcard DNS
+      # and a wildcard certificate, which the TLS-ALPN challenge above cannot
+      # issue — switch the resolver to a DNS-01 provider before enabling.
+      # PREVIEW_BASE_HOST: ${APP_HOST}
+      # Optional account subdomains. Enable this and the unc-tenants router
+      # below together, with wildcard DNS and the DNS-01 resolver above.
+      # UNC_ACCOUNT_SUBDOMAINS: "true"
+    volumes:
+      - uploads:/app/uploads
+      - hf-cache:/app/.cache/huggingface
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.unc.rule=Host(`${APP_HOST}`)
+      - traefik.http.routers.unc.entrypoints=websecure
+      - traefik.http.routers.unc.tls.certresolver=le
+      - traefik.http.routers.unc.service=unc
+      # Tenant HostRegexp uses an escaped APP_HOST (e.g. unc[.]example[.]com).
+      # Keep /ws/runtime on the rate-limited apex router.
+      # - traefik.http.routers.unc-tenants.rule=HostRegexp(`^[a-z][a-z0-9-]{0,62}[.]${APP_HOST_REGEX:?set APP_HOST_REGEX to the regex-escaped APP_HOST}$$`) && !Path(`/ws/runtime`)
+      # - traefik.http.routers.unc-tenants.entrypoints=websecure
+      # - traefik.http.routers.unc-tenants.service=unc
+      # - traefik.http.routers.unc-tenants.tls.certresolver=dns
+      # - traefik.http.routers.unc-tenants.tls.domains[0].main=${APP_HOST}
+      # - traefik.http.routers.unc-tenants.tls.domains[0].sans=*.${APP_HOST}
+      # WebSockets (/ws/ui, /ws/user) need no extra config; Traefik proxies the
+      # upgrade on this same router.
+      - traefik.http.services.unc.loadbalancer.server.port=3000
+      # /ws/runtime gets its own router with a per-client-IP upgrade rate limit
+      # at the edge. The app enforces its own admission budgets behind it.
+      - traefik.http.routers.unc-runtime.rule=Host(`${APP_HOST}`) && Path(`/ws/runtime`)
+      - traefik.http.routers.unc-runtime.entrypoints=websecure
+      - traefik.http.routers.unc-runtime.tls.certresolver=le
+      - traefik.http.routers.unc-runtime.service=unc
+      - traefik.http.routers.unc-runtime.middlewares=unc-runtime-ratelimit
+      - traefik.http.middlewares.unc-runtime-ratelimit.ratelimit.average=120
+      - traefik.http.middlewares.unc-runtime-ratelimit.ratelimit.period=1m
+      - traefik.http.middlewares.unc-runtime-ratelimit.ratelimit.burst=240
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    stop_grace_period: 20s
+    restart: unless-stopped
+
+  # Agents run here, with your repository checked out and network access. Give
+  # it its own host if that blast radius matters to you: point --url and
+  # --mcp-url at https://${APP_HOST} instead of the compose network.
+  runtime:
+    image: ${UNC_IMAGE_REGISTRY:-ghcr.io/uncooks/unc}/runtime:${UNC_VERSION:?pin UNC_VERSION to a released tag}
+    profiles: ["runtime"]
+    command:
+      - connect
+      - --url
+      - ws://app:3000/ws/runtime
+      - --runtime-id
+      - ${UNC_RUNTIME_ID}
+      - --mcp-url
+      - http://app:3000/mcp
+      - --repos-dir
+      - /home/unc/repos
+    environment:
+      UNC_RUNTIME_API_KEY: ${UNC_RUNTIME_API_KEY}
+      # ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
+      # OPENAI_API_KEY: ${OPENAI_API_KEY}
+    volumes:
+      - runtime-home:/home/unc
+    depends_on:
+      app:
+        condition: service_healthy
+    stop_grace_period: 60s
+    # Agents are the CPU and RAM consumer here — a single Claude session takes
+    # 50 MB to 2 GB, and they run your test suite. Size to your workflow.
+    # deploy:
+    #   resources:
+    #     limits:
+    #       cpus: "8"
+    #       memory: 16G
+    restart: unless-stopped
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${UNC_NETWORK_SUBNET:-172.31.250.0/24}
+          # Dynamic addresses come from this range only, so no container can
+          # take UNC_TRAEFIK_IP, which must sit in the subnet outside it.
+          ip_range: ${UNC_NETWORK_IP_RANGE:-172.31.250.128/25}
+
+volumes:
+  acme:
+  db-data:
+  uploads:
+  hf-cache:
+  runtime-home:

@@ -1,0 +1,4 @@
+ALTER TABLE "result_member_merge_commands" DROP CONSTRAINT "result_member_merge_commands_attempt_uidx";--> statement-breakpoint
+ALTER TABLE "result_member_merge_commands" ADD COLUMN "last_error_message" text;--> statement-breakpoint
+CREATE UNIQUE INDEX "result_member_merge_commands_attempt_live_uidx" ON "result_member_merge_commands" ("attempt_id") WHERE "state" <> 'rejected';--> statement-breakpoint
+ALTER TABLE "result_member_merge_commands" DROP CONSTRAINT "result_member_merge_commands_state_check", ADD CONSTRAINT "result_member_merge_commands_state_check" CHECK ("state" IN ('pending', 'reconciling', 'committed', 'abandoned', 'rejected'));

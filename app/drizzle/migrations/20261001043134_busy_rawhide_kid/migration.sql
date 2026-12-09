@@ -1,0 +1,1 @@
+ALTER TABLE "canvas_import_requests" ADD COLUMN "team_proven" boolean DEFAULT true NOT NULL;

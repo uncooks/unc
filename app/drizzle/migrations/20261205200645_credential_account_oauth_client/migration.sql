@@ -1,0 +1,1 @@
+ALTER TABLE "credential_accounts" ADD COLUMN "oauth_client_id" text;

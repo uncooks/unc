@@ -1,0 +1,1 @@
+ALTER TABLE "forge_ci_head_states" ADD COLUMN "eligible_checked_at" timestamp with time zone;

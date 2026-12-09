@@ -1,0 +1,156 @@
+{
+  "total": {
+    "time": 64385.033027,
+    "count": 28972,
+    "success": 27587,
+    "failed": 5,
+    "skipped": 1380,
+    "error": 0,
+    "suite_error": null
+  },
+  "test_suites": [
+    {
+      "name": "unit test",
+      "total_time": 493.77000000000004,
+      "total_count": 7398,
+      "success_count": 7379,
+      "failed_count": 0,
+      "skipped_count": 19,
+      "error_count": 0,
+      "build_ids": [17021399437],
+      "suite_error": null
+    },
+    {
+      "name": "integration test",
+      "total_time": 7279.35,
+      "total_count": 1429,
+      "success_count": 1171,
+      "failed_count": 0,
+      "skipped_count": 258,
+      "error_count": 0,
+      "build_ids": [17021399438, 17021399439, 17021399440, 17021399441],
+      "suite_error": null
+    },
+    {
+      "name": "integration test (docker, network-faults)",
+      "total_time": 38.66,
+      "total_count": 1,
+      "success_count": 1,
+      "failed_count": 0,
+      "skipped_count": 0,
+      "error_count": 0,
+      "build_ids": [17021399445],
+      "suite_error": null
+    },
+    {
+      "name": "integration test with race",
+      "total_time": 5142.78,
+      "total_count": 1387,
+      "success_count": 1090,
+      "failed_count": 0,
+      "skipped_count": 297,
+      "error_count": 0,
+      "build_ids": [17021399446, 17021399447, 17021399448, 17021399449],
+      "suite_error": null
+    },
+    {
+      "name": "windows 1809 unit tests",
+      "total_time": 709.29,
+      "total_count": 7624,
+      "success_count": 7567,
+      "failed_count": 2,
+      "skipped_count": 55,
+      "error_count": 0,
+      "build_ids": [17021399453, 17021399454],
+      "suite_error": null
+    },
+    {
+      "name": "windows 21H2 unit tests",
+      "total_time": 609.47,
+      "total_count": 7624,
+      "success_count": 7569,
+      "failed_count": 0,
+      "skipped_count": 55,
+      "error_count": 0,
+      "build_ids": [17021399455, 17021399456],
+      "suite_error": null
+    },
+    {
+      "name": "windows 1809 integration tests",
+      "total_time": 26468.54,
+      "total_count": 1366,
+      "success_count": 1049,
+      "failed_count": 0,
+      "skipped_count": 317,
+      "error_count": 0,
+      "build_ids": [17021399457, 17021399458, 17021399459, 17021399460],
+      "suite_error": null
+    },
+    {
+      "name": "windows 21H2 integration tests",
+      "total_time": 22906.53,
+      "total_count": 1366,
+      "success_count": 1049,
+      "failed_count": 0,
+      "skipped_count": 317,
+      "error_count": 0,
+      "build_ids": [17021399461, 17021399462, 17021399463, 17021399464],
+      "suite_error": null
+    },
+    {
+      "name": "integration kubernetes exec legacy",
+      "total_time": 144.34305200000017,
+      "total_count": 175,
+      "success_count": 164,
+      "failed_count": 0,
+      "skipped_count": 11,
+      "error_count": 0,
+      "build_ids": [17021399486],
+      "suite_error": null
+    },
+    {
+      "name": "integration kubernetes attach",
+      "total_time": 177.91656300000022,
+      "total_count": 178,
+      "success_count": 164,
+      "failed_count": 3,
+      "skipped_count": 11,
+      "error_count": 0,
+      "build_ids": [17021399487],
+      "suite_error": null
+    },
+    {
+      "name": "integration kubernetes concrete",
+      "total_time": 134.99472700000024,
+      "total_count": 165,
+      "success_count": 143,
+      "failed_count": 0,
+      "skipped_count": 22,
+      "error_count": 0,
+      "build_ids": [17021399488],
+      "suite_error": null
+    },
+    {
+      "name": "integration kubernetes",
+      "total_time": 135.04563299999995,
+      "total_count": 84,
+      "success_count": 77,
+      "failed_count": 0,
+      "skipped_count": 7,
+      "error_count": 0,
+      "build_ids": [17021399489],
+      "suite_error": null
+    },
+    {
+      "name": "destroy integration kubernetes",
+      "total_time": 144.34305200000017,
+      "total_count": 175,
+      "success_count": 164,
+      "failed_count": 0,
+      "skipped_count": 11,
+      "error_count": 0,
+      "build_ids": [17021399490],
+      "suite_error": null
+    }
+  ]
+}

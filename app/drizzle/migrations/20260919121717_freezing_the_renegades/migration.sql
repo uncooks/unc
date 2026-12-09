@@ -1,0 +1,1 @@
+ALTER TABLE "result_attempts" ADD COLUMN "goal_review_notice_consumed_at" timestamp with time zone;

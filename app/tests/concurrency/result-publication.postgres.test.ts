@@ -1,0 +1,2009 @@
+import { gitPushRequests } from "@/server/db/schema";
+import { RowLockBusyError } from "@/server/db/row-lock-busy";
+import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
+import {
+  installAgentErrorAudit,
+  contentionAccounting,
+  contentionRetryTime,
+} from "../helpers/postgres-task-state";
+import { waitFor } from "../helpers/assert";
+import { GitProviderError } from "@/server/git/errors";
+import { retryResultPublication } from "@/server/engine/results/publication";
+import { collectResultItems } from "@/server/engine/results/items";
+import { resolveResultPolicy } from "@/server/engine/results/policy";
+import { mcpSetTaskProgress } from "@/server/engine/goal-tools";
+import { resolveTaskState } from "@/server/task-state/resolve";
+import { GoalDocumentPublicationConflictError } from "@/server/engine/results/goal-document-publication";
+import { recordGoalDocumentReviewConflictAfterRollback } from "@/server/engine/results/review";
+import { formatDocumentRevisionRef } from "@/lib/unc-ref";
+import { applyResultDocumentProposalsInTransaction } from "@/server/engine/results/document-application";
+import {
+  completeEffect,
+  killEffect,
+  lockActiveEffectLeaseForCommit,
+} from "@/server/task-state/effects/lease";
+import { seedSubmittedResult } from "../helpers/result-fixtures";
+import { createHash } from "node:crypto";
+import { withTaskExecutionPolicy } from "@/lib/task-policy";
+import { isJsonObject } from "@/lib/json-value";
+import { splitMarkdownBlocks } from "@/lib/markdown-merge";
+import { parseDocumentTaskRefSource } from "@/lib/unc-ref";
+import { getTaskEntityStore } from "@/server/process-task-entity-store";
+import { createTaskWithLifecycle } from "@/server/task-state/create";
+import { createDocumentAsHuman, saveDocumentAsHuman } from "@/server/engine/documents";
+import { grantDocumentAttachmentAsHuman } from "@/server/engine/document-attachments";
+import {
+  documentProposalMutationCommand,
+  updateDocumentProposal,
+} from "@/server/engine/document-proposals";
+import {
+  resolveDocumentGoalContext,
+  stageProposalsAtGoalInTransaction,
+} from "@/server/engine/goal-document-staging";
+import { assertGoalDocumentsSettledForSuccess } from "@/server/engine/goal-document-terminal";
+import { acceptResultAttempt, requestResultChangesAs } from "@/server/engine/results/review";
+import { commitResultSubmission } from "@/server/engine/results/submission";
+import {
+  prepareProviderResultDocumentApplicationInTransaction,
+  executeProviderResultDocumentApplication,
+  handleResultDocumentApplyEffect,
+} from "@/server/engine/results/provider-document-application";
+import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
+import { mutateEditableSlackCanvas } from "@/server/integrations/slack/canvas-mutation-service";
+import type { ProviderDocumentResult } from "@/server/integrations/provider-registry";
+import { buildMcpSession } from "../helpers/fixtures";
+import {
+  acceptAndMergeResult,
+  handleResultMemberMergeEffect,
+} from "@/server/engine/results/member-merge";
+import { deferredPostCommitWork } from "@/server/task-state/effects/deferred-dispatch";
+import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
+import { expireLease } from "../helpers/postgres-task-state";
+import { seedProviderProposal } from "../helpers/provider-proposal-fixtures";
+import { seedSlackIntegration } from "../helpers/slack";
+import { updateTaskPolicy } from "../helpers/fixtures";
+import { runSendBoundary } from "../helpers/runtime-command-mocks";
+import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
+import { and, eq, inArray } from "drizzle-orm";
+import { ulid } from "ulid";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import {
+  agents,
+  documents,
+  events,
+  documentProposals,
+  documentRevisions,
+  goalDocumentHeads,
+  integrationActionReceipts,
+  resultAttempts,
+  resultReviews,
+  resultItems,
+  projects,
+  artifacts,
+  resultAttemptPublications,
+  runtimes,
+  taskEffects,
+  taskResults,
+  tasks,
+} from "@/server/db/schema";
+import { submitResult } from "@/server/engine/results/service";
+import { settleGitPush, startCoordinatorPush } from "@/server/engine/git-push-requests";
+import { createGitProviderForProject } from "@/server/git/provider";
+import { sendRuntimeCommand } from "@/server/runtime/commands";
+import {
+  authorityForRuntime,
+  localReadySessions,
+  registerStubRuntimeSocket,
+  resetRuntimeConnectionsForTests,
+} from "@/server/runtime/connection";
+import { claimEffects } from "@/server/task-state/effects/claim";
+import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
+import { sweepExpiredLeases } from "@/server/task-state/effects/recovery";
+import { recomputeTaskEntityFields } from "@/server/task-state/entity-recompute";
+import { effectRetryClock } from "../helpers/effect-retry-clock";
+import { scaffoldTask } from "../helpers/fixtures";
+import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
+import {
+  barrier,
+  gateBeforeCommit,
+  createPostgresTestEnv,
+  describePostgres,
+  instrumentPostgresPool,
+  rolledBackSkip,
+  type PostgresSession,
+  type PostgresTestEnv,
+} from "../helpers/postgres";
+
+vi.mock("@/server/runtime/connection", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
+  isRuntimeConnected: vi.fn(() => true),
+  runtimeHasCapability: vi.fn(() => true),
+  authorityForRuntime: vi.fn(),
+}));
+vi.mock("@/server/runtime/commands", async (importOriginal) => {
+  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
+  return {
+    ...(await importOriginal<typeof import("@/server/runtime/commands")>()),
+    sendRuntimeCommand: checkedRuntimeCommandMock(),
+  };
+});
+vi.mock("@/server/git/provider", async () => {
+  const { RuntimeRequiredError } = await import("@/server/git/runtime-required");
+  const unexpected = () => {
+    throw new Error("Unexpected repository provider factory in Result publication fixture");
+  };
+  return {
+    RuntimeRequiredError,
+    RuntimeGitProvider: vi.fn(unexpected),
+    createGitProviderForProject: vi.fn(),
+    createGitProviderForSnapshot: vi.fn(unexpected),
+    createGitlabHostProvider: vi.fn(unexpected),
+    prepareForgeRuntimeProvider: vi.fn(unexpected),
+  };
+});
+
+describePostgres("exact Result publication under real concurrency", () => {
+  let env: PostgresTestEnv;
+  let seeder: PostgresSession;
+  let worker1: PostgresSession;
+  let worker2: PostgresSession;
+
+  beforeAll(async () => {
+    env = await createPostgresTestEnv({ label: "result_publish", schema: { kind: "app" } });
+    [seeder, worker1, worker2] = await Promise.all([
+      env.session("seeder"),
+      env.session("publisher-1"),
+      env.session("publisher-2"),
+    ]);
+  }, 180_000);
+
+  afterAll(async () => {
+    resetRuntimeConnectionsForTests();
+    await env.destroy();
+  });
+
+  const busyPublicationCases = ["retry", "supersede", "retarget repo"] as const;
+  it.each(busyPublicationCases)("handles busy publication %s", async (next) => {
+    const s = await scaffoldTask(seeder.db, { withWorker: false, coordinatorState: "working" });
+    const newRepoUrl = "https://github.com/o/replacement";
+    let headSha = "a".repeat(40);
+    await seeder.db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
+    await updateTaskPolicy(seeder.db, s.taskId, {
+      deliveryCode: "required",
+      resultRequirement: "required",
+      validationEffort: "off",
+    });
+    const recordHead = () =>
+      seeder.db.insert(artifacts).values({
+        id: ulid(),
+        projectId: s.projectId,
+        taskId: s.taskId,
+        agentId: s.coordinator.id,
+        type: "commit",
+        title: "Frozen push head",
+        refData: { sha: headSha, branch: "b1", message: "Frozen push head" },
+      });
+    await recordHead();
+    const { runtimeId } = await createTestRuntime(seeder.db, {
+      accountId: s.accountId,
+    });
+    const authority = registerStubRuntimeSocket(runtimeId);
+    const { authorityForRuntime: currentAuthority } = await vi.importActual<
+      typeof import("@/server/runtime/connection")
+    >("@/server/runtime/connection");
+    vi.mocked(authorityForRuntime).mockImplementation(currentAuthority);
+    await connectTestRuntime(seeder.db, runtimeId, { session: authority });
+    await seeder.db
+      .update(agents)
+      .set({ runtimeId, turnIncarnationId: crypto.randomUUID() })
+      .where(eq(agents.id, s.coordinator.id));
+    const holder = await env.session("publication push holder");
+    const worker = await env.session("publication push worker");
+    const observed = instrumentPostgresPool(worker.db.$client);
+    const audit = await installAgentErrorAudit(seeder, s.taskId, s.coordinator.id);
+    let pushId: string | undefined;
+    let frozen: (typeof gitPushRequests.$inferSelect)["command"] = null;
+    let locked = false;
+    const sentIds: string[] = [];
+    let unsent: UnsentDispatchContentionError | undefined;
+    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      if (args[1].type === "GitPush" && !locked) {
+        pushId = String(args[4]);
+        const [row] = await seeder.db
+          .select()
+          .from(gitPushRequests)
+          .where(eq(gitPushRequests.id, pushId));
+        if (!row) throw new Error("missing frozen push");
+        frozen = row.command;
+        await holder.query("BEGIN");
+        if (next === "retarget repo") {
+          await holder.query("UPDATE projects SET repo_url=$1 WHERE id=$2", [
+            newRepoUrl,
+            s.projectId,
+          ]);
+        } else {
+          await holder.query("SELECT id FROM tasks WHERE id=$1 FOR UPDATE", [s.taskId]);
+        }
+        locked = true;
+      }
+      try {
+        await runSendBoundary(args);
+      } catch (error) {
+        if (args[1].type === "GitPush" && error instanceof UnsentDispatchContentionError)
+          unsent = error;
+        throw error;
+      }
+      if (args[1].type === "GitPush") {
+        sentIds.push(String(args[4]));
+        await settleGitPush(seeder.db, {
+          pushId: String(args[4]),
+          outcome: { state: "succeeded", headSha },
+        });
+      }
+      return {
+        v: RUNTIME_PROTOCOL_VERSION,
+        kind: "commandAck",
+        commandId: args[4] ?? "push",
+        accepted: true,
+        result:
+          args[1].type === "WorktreeStatus"
+            ? {
+                gitBacked: true,
+                head: headSha,
+                branch: "b1",
+                dirty: false,
+                assignedBranch: "b1",
+                assignedBranchHead: headSha,
+              }
+            : args[1].type === "GitPush"
+              ? { pushId: args[4], started: true }
+              : { branch: "b1", headSha },
+      };
+    });
+    vi.mocked(createGitProviderForProject).mockReturnValue({
+      findPullRequests: vi.fn(() =>
+        Promise.resolve([
+          {
+            id: "91",
+            number: 91,
+            state: "open",
+            webUrl: "https://github.com/o/r/pull/91",
+            sourceRepositoryId: "7",
+            targetRepositoryId: "7",
+            mergeable: null,
+            headBranch: "b1",
+            targetBranch: "main",
+            headSha,
+            mergeCommitSha: null,
+          },
+        ]),
+      ),
+    } as never);
+    let sweep: ReturnType<typeof runEffectSweep> | undefined;
+    const submit = (summary: string) =>
+      deferredPostCommitWork.run([], () =>
+        submitResult(
+          seeder.db,
+          {
+            taskId: s.taskId,
+            projectId: s.projectId,
+            coordinatorAgentId: s.coordinator.id,
+            executionGeneration: 0,
+          },
+          { commandId: ulid(), summary, include: [] },
+        ),
+      );
+    const publicationFor = async (attemptId: string) => {
+      const [effect] = await seeder.db
+        .select()
+        .from(taskEffects)
+        .where(
+          and(
+            eq(taskEffects.taskId, s.taskId),
+            eq(taskEffects.effectKind, "result_publish"),
+            eq(taskEffects.target, attemptId),
+          ),
+        );
+      if (!effect) throw new Error("missing publication");
+      return effect;
+    };
+    try {
+      const first = await submit("Unsent push contention");
+      const effect = await publicationFor(first.attemptId);
+      const baseline = await contentionAccounting(seeder, effect.id, s.coordinator.id);
+      observed.start();
+      sweep = runEffectSweep(worker.db, { effectIds: [effect.id] });
+      const drained = Promise.allSettled([sweep]);
+      const denied = await waitFor(() => unsent, {
+        message: "GitPush never certified an unsent busy claim",
+      });
+      expect(denied.cause).toBeInstanceOf(RowLockBusyError);
+      const projectEdit = next === "retarget repo";
+      expect(denied.cause).toMatchObject({
+        code: "55P03",
+        site: projectEdit ? "project row" : "repository runtime task",
+      });
+      const claimTable = projectEdit ? "projects" : "tasks";
+      expect(
+        rolledBackSkip(observed.queries, (sql) => sql.includes(`from "${claimTable}"`)),
+      ).toBeDefined();
+      expect(observed.queries.filter((q) => q.errorCode !== undefined)).toEqual([]);
+      expect(sentIds).toEqual([]);
+      // Release only after witnessing the rollback of the skipped claim.
+      await holder.query(projectEdit ? "COMMIT" : "ROLLBACK");
+      expect(await sweep).toMatchObject({ claimed: 1, failed: 0 });
+      await drained;
+      if (!pushId) throw new Error("missing publication push identity");
+      const [push] = await seeder.db
+        .select()
+        .from(gitPushRequests)
+        .where(eq(gitPushRequests.id, pushId));
+      expect(push).toMatchObject({ state: "dispatching", command: frozen, sendAttempts: 0 });
+      const [pending] = await seeder.db
+        .select()
+        .from(taskEffects)
+        .where(eq(taskEffects.id, effect.id));
+      expect(pending).toMatchObject({
+        state: "pending",
+        resultPublishPushSequence: effect.resultPublishPushSequence,
+      });
+      expect(pending?.availableAt.getTime()).toBeGreaterThan(effect.availableAt.getTime());
+      expect(await contentionAccounting(seeder, effect.id, s.coordinator.id)).toEqual(baseline);
+      await audit.assertClean(env);
+      let replacementEffect: typeof effect | undefined;
+      if (next === "supersede") {
+        await requestResultChangesAs(
+          seeder.db,
+          {
+            actor: { kind: "user", id: s.userId },
+            taskId: s.taskId,
+            resultId: first.resultId,
+            attemptId: first.attemptId,
+            commandId: ulid(),
+            feedback: "Revise the Result before publishing",
+          },
+          { feedback: "none" },
+        );
+        headSha = "b".repeat(40);
+        await recordHead();
+        const replacement = await submit("Revised Result");
+        expect(replacement.attemptId).not.toBe(first.attemptId);
+        replacementEffect = await publicationFor(replacement.attemptId);
+      }
+
+      await runEffectSweep(worker.db, {
+        effectIds: [effect.id],
+        now: await contentionRetryTime(seeder, effect.id),
+      });
+      const [done] = await seeder.db
+        .select()
+        .from(taskEffects)
+        .where(eq(taskEffects.id, effect.id));
+      const [pushed] = await seeder.db
+        .select()
+        .from(gitPushRequests)
+        .where(eq(gitPushRequests.id, pushId));
+      if (projectEdit) {
+        const [result] = await seeder.db
+          .select({ attemptId: taskResults.currentAttemptId })
+          .from(taskResults)
+          .where(eq(taskResults.id, first.resultId));
+        expect(result?.attemptId).toBe(first.attemptId);
+        expect(done?.state).toBe("dead");
+        expect(pushed).toMatchObject({ state: "failed", command: frozen, sendAttempts: 0 });
+        expect(sentIds).toEqual([]);
+        const manualPushId = ulid();
+        expect(
+          await startCoordinatorPush(seeder.db, {
+            taskId: s.taskId,
+            pushId: manualPushId,
+            origin: "manual",
+          }),
+        ).toMatchObject({ started: true, pushId: manualPushId });
+        const [manualPush] = await seeder.db
+          .select()
+          .from(gitPushRequests)
+          .where(eq(gitPushRequests.id, manualPushId));
+        expect(manualPush).toMatchObject({ repoUrl: newRepoUrl, state: "dispatching" });
+        // The committed edit invalidates this still-current Result's
+        // publication. Only the contention itself must be silent.
+        const failures = await seeder.db
+          .select({ payload: events.payload })
+          .from(events)
+          .where(and(eq(events.taskId, s.taskId), eq(events.eventType, "ResultPublicationFailed")));
+        expect(failures).toHaveLength(1);
+        expect(failures[0]?.payload).toMatchObject({ attemptId: first.attemptId });
+      } else if (replacementEffect) {
+        expect(done?.state).toBe("dead");
+        expect(pushed).toMatchObject({ state: "failed", command: frozen, sendAttempts: 0 });
+        expect(sentIds).toEqual([]);
+        await runEffectSweep(worker.db, { effectIds: [replacementEffect.id] });
+        const replacement = await publicationFor(replacementEffect.target);
+        expect(replacement.state).toBe("succeeded");
+        const [replacementPush] = await seeder.db
+          .select()
+          .from(gitPushRequests)
+          .where(eq(gitPushRequests.ownerEffectId, replacementEffect.id));
+        expect(replacementPush).toMatchObject({ state: "succeeded", sendAttempts: 1, headSha });
+        expect(sentIds).toEqual([replacementPush?.id]);
+      } else {
+        expect(done?.state).toBe("succeeded");
+        expect(pushed).toMatchObject({ state: "succeeded", command: frozen, sendAttempts: 1 });
+        expect(sentIds).toEqual([pushId]);
+      }
+      if (!projectEdit) await audit.assertClean(env);
+      expect(observed.queries.filter((q) => q.errorCode !== undefined)).toEqual([]);
+    } finally {
+      await holder.query("ROLLBACK");
+      await Promise.allSettled([sweep]);
+      observed.restore();
+      await audit.drop();
+      await Promise.all([worker.end(), holder.end()]);
+    }
+  });
+
+  it.each(["unit", "exhausted"] as const)(
+    "races explicit %s retry against claim and reconciles a lost create response without a duplicate PR",
+    async (failure) => {
+      const seeded = await scaffoldTask(seeder.db, {
+        taskNumber: 1,
+        taskSlug: "concurrent-result-publication",
+        coordinatorState: "working",
+      });
+      await seeder.db
+        .update(projects)
+        .set({ forgeRepoId: "7" })
+        .where(eq(projects.id, seeded.projectId));
+      const headSha = "a".repeat(40);
+      await updateTaskPolicy(seeder.db, seeded.taskId, {
+        deliveryCode: "required",
+        resultRequirement: "required",
+        validationEffort: "off",
+      });
+      await seeder.db.insert(artifacts).values({
+        id: ulid(),
+        projectId: seeded.projectId,
+        taskId: seeded.taskId,
+        agentId: seeded.coordinator.id,
+        type: "commit",
+        title: "Exact head",
+        refData: { sha: headSha, branch: "b1", message: "Exact head" },
+      });
+      const { runtimeId } = await createTestRuntime(seeder.db, {
+        accountId: seeded.accountId,
+      });
+      const authority = registerStubRuntimeSocket(runtimeId);
+      const { authorityForRuntime: currentAuthority } = await vi.importActual<
+        typeof import("@/server/runtime/connection")
+      >("@/server/runtime/connection");
+      vi.mocked(authorityForRuntime).mockImplementation(currentAuthority);
+      const ready = await connectTestRuntime(seeder.db, runtimeId, { session: authority });
+      expect(localReadySessions()).toContainEqual(ready);
+      expect(authorityForRuntime(runtimeId)).toMatchObject(ready);
+      const [presence] = await seeder.db.select().from(runtimes).where(eq(runtimes.id, runtimeId));
+      expect(presence).toMatchObject({
+        status: "connected",
+        activeConnectionId: ready.connectionId,
+        activeConnectionSeq: ready.activeConnectionSeq,
+      });
+      await seeder.db
+        .update(agents)
+        .set({ runtimeId, turnIncarnationId: crypto.randomUUID() })
+        .where(eq(agents.id, seeded.coordinator.id));
+
+      const runtimeCommandIds: string[] = [];
+      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        await runSendBoundary(args);
+        // Push commands only. Submission also probes the worktree for its fence,
+        // which carries no durable command id and is not what this asserts.
+        if (args[1].type === "GitPush") {
+          const pushId = String(args[4]);
+          runtimeCommandIds.push(pushId);
+          // The runtime's GitPushFinished, reported before the start ACK.
+          await settleGitPush(seeder.db, { pushId, outcome: { state: "succeeded", headSha } });
+          return {
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "commandAck",
+            commandId: pushId,
+            accepted: true,
+            result: { pushId, started: true },
+          };
+        }
+        return {
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck",
+          commandId: "push",
+          accepted: true,
+          result:
+            args[1].type === "WorktreeStatus"
+              ? {
+                  gitBacked: true,
+                  head: headSha,
+                  branch: "b1",
+                  dirty: false,
+                  assignedBranch: "b1",
+                  assignedBranchHead: headSha,
+                }
+              : { branch: "b1", headSha },
+        };
+      });
+
+      const result = await submitResult(
+        seeder.db,
+        {
+          taskId: seeded.taskId,
+          projectId: seeded.projectId,
+          coordinatorAgentId: seeded.coordinator.id,
+          executionGeneration: 0,
+        },
+        { commandId: "concurrent-result", summary: "Concurrent publication", include: [] },
+      );
+      const [effect] = await seeder.db
+        .select()
+        .from(taskEffects)
+        .where(
+          and(eq(taskEffects.taskId, seeded.taskId), eq(taskEffects.effectKind, "result_publish")),
+        );
+      if (!effect) throw new Error("publication effect missing");
+
+      const unitFailureAt = new Date(
+        failure === "exhausted" ? Date.now() - 25 * 60 * 60 * 1000 : Date.now(),
+      );
+      await seeder.db
+        .update(taskEffects)
+        .set({
+          state: "dead",
+          lastError: "push refused",
+          retryFirstFailedAt: unitFailureAt,
+          retryGaveUpAt: unitFailureAt,
+          retryLastError: failure === "unit" ? "external_operation:forge_publish:push" : null,
+        })
+        .where(eq(taskEffects.id, effect.id));
+      const retryInput = {
+        projectId: seeded.projectId,
+        taskId: seeded.taskId,
+        resultId: result.resultId,
+        attemptId: result.attemptId,
+      };
+      const retryGate = gateBeforeCommit(worker1, [], "changed");
+      const firstRetry = retryResultPublication(retryGate.db, retryInput);
+      const firstObserved = Promise.allSettled([firstRetry]);
+      await retryGate.entered;
+      try {
+        expect(await claimEffects(worker2.db, { effectIds: [effect.id], limit: 1 })).toEqual([]);
+        await env.assertNotBlocked(worker2);
+        const secondRetry = retryResultPublication(worker2.db, retryInput);
+        const secondObserved = Promise.allSettled([secondRetry]);
+        await env.waitUntilBlocked(worker2, { operation: secondRetry });
+        retryGate.release();
+        await expect(firstRetry).resolves.toMatchObject({ replayed: false });
+        await expect(secondRetry).resolves.toMatchObject({ replayed: true });
+        await secondObserved;
+      } finally {
+        retryGate.release();
+        await firstObserved;
+      }
+
+      const createEntered = barrier();
+      const releaseCreate = barrier();
+      let remoteCreated = false;
+      let postCreateLookups = 0;
+      const provider = {
+        findPullRequests: vi.fn(() => {
+          if (!remoteCreated) return Promise.resolve([]);
+          postCreateLookups += 1;
+          return Promise.resolve(
+            postCreateLookups <= 2
+              ? []
+              : [
+                  {
+                    id: "provider-91",
+                    number: 91,
+                    state: "open" as const,
+                    webUrl: "https://github.com/o/r/pull/91",
+                    sourceRepositoryId: "7",
+                    targetRepositoryId: "7",
+                    mergeable: null,
+                    headBranch: "b1",
+                    targetBranch: "main",
+                    headSha,
+                    mergeCommitSha: null,
+                  },
+                ],
+          );
+        }),
+        createPullRequest: vi.fn(async () => {
+          createEntered.release();
+          await releaseCreate.wait;
+          remoteCreated = true;
+          throw new GitProviderError("provider response lost", null, "ambiguous");
+        }),
+      };
+      vi.mocked(createGitProviderForProject).mockReturnValue(provider as never);
+
+      const firstSweep = runEffectSweep(worker1.db, {
+        kinds: ["result_publish"],
+        effectIds: [effect.id],
+      });
+      await Promise.race([
+        createEntered.wait,
+        firstSweep.then(() => {
+          throw new Error("publication sweep settled before entering the provider create gate");
+        }),
+      ]);
+      await expect(
+        runEffectSweep(worker2.db, {
+          kinds: ["result_publish"],
+          effectIds: [effect.id],
+        }),
+      ).resolves.toMatchObject({ claimed: 0 });
+      await env.assertNotBlocked(worker2);
+      releaseCreate.release();
+      await expect(firstSweep).resolves.toMatchObject({ claimed: 1, failed: 1 });
+
+      await worker2.db
+        .update(taskEffects)
+        .set({ availableAt: new Date(0) })
+        .where(eq(taskEffects.id, effect.id));
+      expect(await claimEffects(worker2.db, { effectIds: [effect.id], limit: 1 })).toEqual([]);
+      const [expired] = await claimEffects(worker2.db, {
+        now: await effectRetryClock(worker2.db, { effectIds: [effect.id] }),
+        kinds: ["result_publish"],
+        effectIds: [effect.id],
+        limit: 1,
+      });
+      if (!expired) throw new Error("publication recovery lease missing");
+      await worker2.db
+        .update(taskEffects)
+        .set({ leaseExpiresAt: new Date(0) })
+        .where(eq(taskEffects.id, effect.id));
+      await expect(sweepExpiredLeases(worker1.db, { limit: 1 })).resolves.toMatchObject({
+        inspected: 1,
+        rearmed: 1,
+      });
+      const [recovered] = await seeder.db
+        .select({ state: taskEffects.state, stage: taskEffects.resultPublishStage })
+        .from(taskEffects)
+        .where(eq(taskEffects.id, effect.id));
+      expect(recovered).toEqual({ state: "pending", stage: "ambiguous_reconciliation" });
+      const reviewBeforeRetry = await seeder.db.transaction((tx) =>
+        recomputeTaskEntityFields(tx, seeded.taskId, {
+          entityFields: [],
+          internalFields: ["deliverableReviewOwner"],
+        }),
+      );
+      expect(reviewBeforeRetry?.internal.deliverableReviewOwner).toEqual({
+        kind: "result_attempt",
+        id: result.attemptId,
+      });
+
+      for (let retry = 0; retry < 3; retry += 1) {
+        await worker2.db
+          .update(taskEffects)
+          .set({ availableAt: new Date(0) })
+          .where(eq(taskEffects.id, effect.id));
+        await expect(
+          runEffectSweep(worker2.db, {
+            now: await effectRetryClock(worker2.db, { effectIds: [effect.id] }),
+            kinds: ["result_publish"],
+            effectIds: [effect.id],
+          }),
+        ).resolves.toMatchObject(
+          retry < 2 ? { claimed: 1, failed: 1 } : { claimed: 1, completed: 1 },
+        );
+        const review = await seeder.db.transaction((tx) =>
+          recomputeTaskEntityFields(tx, seeded.taskId, {
+            entityFields: [],
+            internalFields: ["deliverableReviewOwner"],
+          }),
+        );
+        expect(review?.internal.deliverableReviewOwner).toEqual({
+          kind: "result_attempt",
+          id: result.attemptId,
+        });
+        if (retry < 2) {
+          expect(
+            await seeder.db
+              .select()
+              .from(resultAttemptPublications)
+              .where(eq(resultAttemptPublications.attemptId, result.attemptId)),
+          ).toHaveLength(0);
+        }
+      }
+
+      expect(provider.createPullRequest).toHaveBeenCalledOnce();
+      expect(provider.findPullRequests).toHaveBeenCalledTimes(4);
+      expect(new Set(runtimeCommandIds).size).toBe(1);
+      expect(
+        await seeder.db
+          .select()
+          .from(resultAttemptPublications)
+          .where(eq(resultAttemptPublications.attemptId, result.attemptId)),
+      ).toHaveLength(1);
+      const [settled] = await seeder.db
+        .select({ state: taskEffects.state, attempts: taskEffects.attempts })
+        .from(taskEffects)
+        .where(eq(taskEffects.id, effect.id));
+      expect(settled).toEqual({ state: "succeeded", attempts: 5 });
+    },
+    60_000,
+  );
+});
+
+describePostgres("frozen goal document publication races", () => {
+  let env: PostgresTestEnv;
+  let seed: PostgresSession;
+  beforeAll(async () => {
+    env = await createPostgresTestEnv({ label: "goal_doc_publish", schema: { kind: "app" } });
+    seed = await env.session("goal publication seed");
+  }, 180_000);
+  afterAll(async () => {
+    await env.destroy();
+  });
+
+  const observe = <T>(promise: Promise<T>) =>
+    promise.then(
+      (value) => ({ ok: true as const, value }),
+      (error: Error) => ({ ok: false as const, error }),
+    );
+
+  async function goalFixture() {
+    const goal = await scaffoldTask(seed.db, { withWorker: false, taskStatus: "review" });
+    await updateTaskPolicy(seed.db, goal.taskId, {
+      kind: "goal",
+      deliveryCode: "not_required",
+      resultRequirement: "required",
+      validationEffort: "off",
+    });
+    getTaskEntityStore().evict(goal.taskId);
+    let number = 1;
+    async function child() {
+      const taskId = ulid();
+      number += 1;
+      await createTaskWithLifecycle(seed.db, {
+        task: withTaskExecutionPolicy({
+          id: taskId,
+          projectId: goal.projectId,
+          number,
+          slug: `publication-child-${number}`,
+          title: "Document writer",
+          content: "",
+          createdBy: goal.userId,
+          workflowId: goal.workflowId,
+          relatedTaskId: goal.taskId,
+          goalTaskId: null,
+          parentTaskId: null,
+          deliveryCode: "not_required",
+          resultRequirement: "required",
+          validationEffort: "off",
+        }),
+        commandId: ulid(),
+        ingress: "browser",
+        receipt: { scope: "project", scopeId: goal.projectId },
+      });
+      await updateTaskPolicy(seed.db, taskId, {
+        resultRequirement: "required",
+        validationEffort: "off",
+      });
+      await installLegacyTaskStatusPreset(seed.db, taskId, "running");
+      const [coordinator] = await seed.db
+        .insert(agents)
+        .values({
+          taskId,
+          roleId: goal.coordinatorRoleId,
+          state: "working",
+          wireName: "coordinator",
+          worktreePath: "",
+          branchName: "",
+          agentConfig: { type: "claude", model: "opus" },
+        })
+        .returning();
+      if (!coordinator) throw new Error("child coordinator missing");
+      return {
+        taskId,
+        coordinator,
+        session: buildMcpSession(
+          { ...goal, taskId, taskNumber: number, coordinator },
+          "coordinator",
+        ),
+      };
+    }
+    const human = { projectId: goal.projectId, userId: goal.userId };
+    async function nativeDocument(index = 1) {
+      const document = await createDocumentAsHuman(seed.db, human, {
+        placement: "library",
+        title: `Goal publication ${index}`,
+        kind: "general",
+        body: "base",
+        rationale: "Publication fixture",
+      });
+      await grantDocumentAttachmentAsHuman(seed.db, human, {
+        taskId: goal.taskId,
+        documentId: document.id,
+        revisionId: document.revision.id,
+        role: "reference",
+        agentAccess: "edit",
+      });
+      const writer = await child();
+      const proposal = await propose(writer, document.resultRef, `published ${index}`);
+      const submitted = await submit(writer, proposal.result_ref);
+      await acceptResultAttempt(seed.db, acceptance(writer.taskId, submitted));
+      return { document, proposal };
+    }
+    function acceptance(taskId: string, result: { resultId: string; attemptId: string }) {
+      return {
+        taskId,
+        resultId: result.resultId,
+        attemptId: result.attemptId,
+        actor: { kind: "user" as const, id: goal.userId },
+        decision: "accept" as const,
+        commandId: ulid(),
+      };
+    }
+    async function propose(writer: Awaited<ReturnType<typeof child>>, ref: string, body: string) {
+      const proposed = await updateDocumentProposal(
+        seed.db,
+        writer.session,
+        { ref, body, rationale: "Goal child edit" },
+        documentProposalMutationCommand(writer.session, "update_document", Date.now()),
+      );
+      const parsed = parseDocumentTaskRefSource(proposed.result_ref);
+      if (parsed?.kind !== "documentProposal") throw new Error("proposal ref missing");
+      const [row] = await seed.db
+        .select()
+        .from(documentProposals)
+        .where(
+          and(
+            eq(documentProposals.taskId, writer.taskId),
+            eq(documentProposals.number, parsed.proposal),
+          ),
+        );
+      if (!row) throw new Error("proposal row missing");
+      return { ...proposed, row };
+    }
+    function submit(writer: Awaited<ReturnType<typeof child>>, ref: string) {
+      return commitResultSubmission(seed.db, {
+        taskId: writer.taskId,
+        projectId: goal.projectId,
+        coordinatorAgentId: writer.coordinator.id,
+        executionGeneration: 0,
+        expectedCycle: 1,
+        request: { commandId: ulid(), summary: "Stage edited document", include: [ref] },
+        repository: null,
+      });
+    }
+    async function goalAcceptance() {
+      await seed.db
+        .update(projects)
+        .set({ forgeRepoId: "7" })
+        .where(eq(projects.id, goal.projectId));
+      await updateTaskPolicy(seed.db, goal.taskId, { deliveryCode: "required" });
+      const branch = "goal-publication";
+      const headSha = "a".repeat(40);
+      const runtime = await createTestRuntime(seed.db, {
+        accountId: goal.accountId,
+      });
+      await seed.db
+        .update(agents)
+        .set({ runtimeId: runtime.runtimeId, branchName: branch })
+        .where(eq(agents.id, goal.coordinator.id));
+      await seed.db.insert(artifacts).values({
+        id: ulid(),
+        projectId: goal.projectId,
+        taskId: goal.taskId,
+        agentId: goal.coordinator.id,
+        type: "commit",
+        title: "Goal repository result",
+        refData: { sha: headSha, branch, message: "Goal repository result" },
+      });
+      const state = await resolveTaskState(seed.db, goal.taskId);
+      if (!state) throw new Error("goal state missing");
+      const result = await commitResultSubmission(seed.db, {
+        taskId: goal.taskId,
+        projectId: goal.projectId,
+        coordinatorAgentId: goal.coordinator.id,
+        executionGeneration: 0,
+        expectedCycle: state.cycle,
+        request: {
+          commandId: ulid(),
+          summary: "Publish repository and staged documents",
+          include: [],
+        },
+        repository: {
+          kind: "repository_snapshot",
+          branch,
+          headSha,
+          provider: "github",
+          prNumber: null,
+          prUrl: null,
+          mergeCommitSha: null,
+          providerReceipt: { state: "open" },
+        },
+      });
+      const [item] = await seed.db
+        .select()
+        .from(resultItems)
+        .where(
+          and(
+            eq(resultItems.attemptId, result.attemptId),
+            eq(resultItems.registeredType, "repository_snapshot"),
+          ),
+        );
+      if (!item) throw new Error("goal repository primary missing");
+      const publicationId = ulid();
+      await seed.db.insert(resultAttemptPublications).values({
+        id: publicationId,
+        projectId: goal.projectId,
+        taskId: goal.taskId,
+        resultId: result.resultId,
+        attemptId: result.attemptId,
+        primaryItemId: item.id,
+        provider: "github",
+        providerPullRequestId: "goal-pr-91",
+        providerPullRequestNumber: 91,
+        providerPullRequestUrl: "https://github.com/o/r/pull/91",
+        baseBranch: "main",
+        headBranch: branch,
+        submittedHeadSha: headSha,
+        publicationCommandId: ulid(),
+      });
+      const status = (state: "open" | "merged") => ({
+        id: "goal-pr-91",
+        number: 91,
+        state,
+        webUrl: "https://github.com/o/r/pull/91",
+        sourceRepositoryId: "7",
+        targetRepositoryId: "7",
+        mergeable: true,
+        targetBranch: "main",
+        headBranch: branch,
+        headSha,
+        mergeCommitSha: state === "merged" ? "b".repeat(40) : null,
+      });
+      vi.mocked(createGitProviderForProject).mockReturnValue({
+        getPullRequestStatus: vi.fn().mockResolvedValue(status("open")),
+        mergePullRequest: vi.fn().mockResolvedValue(status("merged")),
+      } as never);
+      const acceptance = {
+        projectId: goal.projectId,
+        taskId: goal.taskId,
+        resultId: result.resultId,
+        attemptId: result.attemptId,
+        resultPublicationId: publicationId,
+        actorUserId: goal.userId,
+        commandId: ulid(),
+      };
+      // Keep the public API's post-commit worker queued; these specs drive each
+      // worker with its own backend and explicit lease.
+      await deferredPostCommitWork.run([], () => acceptAndMergeResult(seed.db, acceptance));
+      const [effect] = await claimEffects(seed.db, { kinds: ["result_member_merge"], limit: 1 });
+      if (!effect) throw new Error("member merge lease missing");
+      return { ...acceptance, effect };
+    }
+    return { goal, human, child, nativeDocument, acceptance, propose, submit, goalAcceptance };
+  }
+  type GoalFixture = Awaited<ReturnType<typeof goalFixture>>;
+
+  async function publicationEffect(f: GoalFixture, diagnosis = "", attemptId?: string) {
+    const [effect] = await seed.db
+      .select()
+      .from(taskEffects)
+      .where(
+        and(
+          eq(taskEffects.taskId, f.goal.taskId),
+          eq(taskEffects.effectKind, "result_document_apply"),
+          attemptId ? eq(taskEffects.target, attemptId) : undefined,
+        ),
+      );
+    if (!effect) throw new Error(`frozen goal application missing: ${diagnosis}`);
+    return {
+      effect,
+      frozen: EFFECT_INTENT_SPECS.result_document_apply.payloadSchema.parse(effect.payload),
+    };
+  }
+
+  async function freezeDirect(
+    f: GoalFixture,
+    proposal?: typeof documentProposals.$inferSelect,
+    submitted?: { resultId: string; attemptId: string },
+  ) {
+    const source =
+      submitted ??
+      (await seedSubmittedResult(
+        seed.db,
+        f.goal.taskId,
+        "Direct frozen goal manifest worker fixture",
+      ));
+    const result = { resultId: source.resultId, attemptId: source.attemptId };
+    if (proposal)
+      await seed.db.insert(resultItems).values({
+        id: ulid(),
+        projectId: f.goal.projectId,
+        attemptId: result.attemptId,
+        position: 0,
+        role: "primary",
+        registeredType: "document_proposal",
+        title: proposal.title,
+        displayMetadata: {},
+        documentId: proposal.documentId,
+        documentProposalId: proposal.id,
+      });
+    const commandId = ulid();
+    const requestHash = "f".repeat(64);
+    await seed.db.insert(resultReviews).values({
+      id: ulid(),
+      projectId: f.goal.projectId,
+      taskId: f.goal.taskId,
+      ...result,
+      decision: "accept",
+      actorUserId: f.goal.userId,
+      ingress: "browser",
+      commandId,
+      requestHash,
+      actionRevision: 1,
+      state: "pending",
+    });
+    await seed.db.transaction((tx) =>
+      prepareProviderResultDocumentApplicationInTransaction(tx, {
+        projectId: f.goal.projectId,
+        taskId: f.goal.taskId,
+        ...result,
+        eventSource: "user",
+        eventAgentId: null,
+        acceptance: {
+          taskId: f.goal.taskId,
+          ...result,
+          actor: { kind: "user", id: f.goal.userId },
+          decision: "accept",
+          commandId,
+        },
+        acceptanceRequestHash: requestHash,
+      }),
+    );
+    return result;
+  }
+
+  // Direct application phase: keep the exact lease check, manifest application,
+  // and completion atomic without invoking repository lifecycle finalization.
+  async function settleFrozen(
+    session: PostgresSession,
+    effect: Awaited<ReturnType<typeof claimEffects>>[number],
+    confirmations: Awaited<
+      ReturnType<typeof executeProviderResultDocumentApplication>
+    >["confirmations"],
+  ) {
+    const payload = EFFECT_INTENT_SPECS.result_document_apply.payloadSchema.parse(effect.payload);
+    const leaseToken = effect.leaseToken;
+    if (!leaseToken) throw new Error("frozen application lease missing");
+    return session.db.transaction(async (tx) => {
+      await tx
+        .select({ id: tasks.id })
+        .from(tasks)
+        .where(eq(tasks.id, payload.taskId))
+        .for("no key update");
+      const lease = await lockActiveEffectLeaseForCommit(tx, { id: effect.id, leaseToken });
+      if (lease.outcome !== "applied") return lease;
+      await applyResultDocumentProposalsInTransaction(
+        tx,
+        {
+          taskId: payload.taskId,
+          resultId: payload.resultId,
+          attemptId: payload.attemptId,
+          decidedByUserId: payload.goalDocumentActor?.acceptingUserId ?? null,
+          eventSource: "user",
+          eventAgentId: null,
+        },
+        {
+          providerConfirmations: confirmations,
+          goalDocumentManifest: payload.goalDocumentManifest,
+          goalDocumentActor: payload.goalDocumentActor,
+        },
+      );
+      return completeEffect(tx, { id: effect.id, leaseToken });
+    });
+  }
+
+  it.each(["child", "merge-reconciling"] as const)(
+    "publishes a late child's accepted generation with the goal Result when %s wins the merge-in-flight window",
+    async (first) => {
+      const f = await goalFixture();
+      const initial = await f.nativeDocument();
+      const secondDocument = await f.nativeDocument(2);
+      const late = await f.child();
+      const next = await f.propose(late, initial.proposal.result_ref, "new generation");
+      const submitted = await f.submit(late, next.result_ref);
+      const childAcceptance = f.acceptance(late.taskId, submitted);
+      const goalAcceptance = await f.goalAcceptance();
+      const holder = await env.session("publication ordering holder");
+      const accepter = await env.session("late child accept");
+      const publisher = await env.session("freeze goal publication");
+      const merged = barrier();
+      const releaseMerge = barrier();
+      const publishing = observe(
+        handleResultMemberMergeEffect(publisher.db, goalAcceptance.effect, {
+          afterProviderMerge: async () => {
+            merged.release();
+            await releaseMerge.wait;
+          },
+        }),
+      );
+      await Promise.race([
+        merged.wait,
+        publishing.then(() => {
+          throw new Error("merge did not reach publication gate");
+        }),
+      ]);
+      await holder.query("BEGIN");
+      await holder.query("SELECT id FROM tasks WHERE id=$1 FOR UPDATE", [f.goal.taskId]);
+      const childAccept = () => observe(acceptResultAttempt(accepter.db, childAcceptance));
+      let accepting: ReturnType<typeof childAccept> | undefined;
+      try {
+        if (first === "child") {
+          accepting = childAccept();
+          expect(await env.waitUntilBlocked(accepter)).toContain(holder.pid);
+          releaseMerge.release();
+          expect(await env.waitUntilBlocked(publisher)).not.toHaveLength(0);
+        } else {
+          releaseMerge.release();
+          expect(await env.waitUntilBlocked(publisher)).toContain(holder.pid);
+          accepting = childAccept();
+          expect(await env.waitUntilBlocked(accepter)).not.toHaveLength(0);
+        }
+      } finally {
+        releaseMerge.release();
+        await holder.query("COMMIT");
+      }
+      const [accepted, frozen] = await Promise.all([accepting, publishing]);
+      expect(frozen.ok, !frozen.ok ? frozen.error.message : "").toBe(true);
+      expect(accepted.ok, !accepted.ok ? accepted.error.message : "").toBe(true);
+      // The child's acceptance leaves the goal's submitted attempt in place, so
+      // its own pending application carries the newer generation.
+      expect(
+        (
+          await seed.db
+            .select()
+            .from(resultAttempts)
+            .where(eq(resultAttempts.id, goalAcceptance.attemptId))
+        )[0]?.state,
+      ).toBe("submitted");
+      expect(
+        await seed.db
+          .select()
+          .from(events)
+          .where(and(eq(events.taskId, f.goal.taskId), eq(events.eventType, "ResultInvalidated"))),
+      ).toEqual([]);
+      const owners = await seed.db
+        .select()
+        .from(taskEffects)
+        .where(
+          and(
+            eq(taskEffects.taskId, f.goal.taskId),
+            eq(taskEffects.effectKind, "result_document_apply"),
+          ),
+        );
+      expect(owners).toHaveLength(1);
+      expect(owners[0]).toMatchObject({ state: "pending", target: goalAcceptance.attemptId });
+      expect(
+        EFFECT_INTENT_SPECS.result_document_apply.payloadSchema
+          .parse(owners[0]?.payload)
+          .proposalIds.toSorted(),
+      ).toEqual([next.row.id, secondDocument.proposal.row.id].toSorted());
+      const publication = await publicationEffect(
+        f,
+        JSON.stringify(frozen),
+        goalAcceptance.attemptId,
+      );
+      const [lease] = await claimEffects(publisher.db, {
+        effectIds: [publication.effect.id],
+        limit: 1,
+      });
+      if (!lease) throw new Error("goal publication lease missing");
+      await expect(handleResultDocumentApplyEffect(publisher.db, lease)).resolves.toEqual({
+        outcome: "settled",
+      });
+      expect(
+        (
+          await seed.db
+            .select()
+            .from(goalDocumentHeads)
+            .where(eq(goalDocumentHeads.goalTaskId, f.goal.taskId))
+        ).map((head) => head.state),
+      ).toEqual(["published", "published"]);
+      for (const document of [initial.document, secondDocument.document])
+        expect(
+          await seed.db
+            .select()
+            .from(documentRevisions)
+            .where(eq(documentRevisions.documentId, document.id)),
+        ).toHaveLength(2);
+      expect(
+        (await seed.db.select().from(documents).where(eq(documents.id, initial.document.id)))[0]
+          ?.body,
+      ).toBe(next.row.canonicalMarkdown);
+      expect(
+        (
+          await seed.db
+            .select()
+            .from(documentProposals)
+            .where(
+              inArray(documentProposals.id, [
+                initial.proposal.row.id,
+                next.row.id,
+                secondDocument.proposal.row.id,
+              ]),
+            )
+        ).map((proposal) => proposal.state),
+      ).toEqual(["applied", "applied", "applied"]);
+      expect(
+        (
+          await seed.db
+            .select()
+            .from(resultAttempts)
+            .where(eq(resultAttempts.id, goalAcceptance.attemptId))
+        )[0]?.state,
+      ).toBe("accepted");
+      expect(
+        await seed.db
+          .select()
+          .from(resultAttemptPublications)
+          .where(eq(resultAttemptPublications.taskId, f.goal.taskId)),
+      ).toHaveLength(1);
+    },
+  );
+
+  it("commits the real manifest freeze before a late child can settle a different generation", async () => {
+    const f = await goalFixture();
+    const initial = await f.nativeDocument();
+    const late = await f.child();
+    const proposed = await f.propose(
+      late,
+      initial.proposal.result_ref,
+      "late edit retained for recovery",
+    );
+    const submitted = await f.submit(late, proposed.result_ref);
+    const merge = await f.goalAcceptance();
+    const holder = await env.session("real freeze advisory holder");
+    const publisher = await env.session("real freeze publisher");
+    const accepter = await env.session("real freeze late accepter");
+    await holder.query(`CREATE FUNCTION hold_exact_goal_freeze() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN IF NEW.effect_kind = 'result_document_apply' AND NEW.task_id = '${f.goal.taskId}' THEN
+        PERFORM pg_advisory_xact_lock(1581, 5080);
+      END IF; RETURN NEW; END $$`);
+    await holder.query(
+      "CREATE TRIGGER hold_exact_goal_freeze BEFORE INSERT ON task_effects FOR EACH ROW EXECUTE FUNCTION hold_exact_goal_freeze()",
+    );
+    await holder.query("SELECT pg_advisory_lock(1581, 5080)");
+    const publishing = observe(handleResultMemberMergeEffect(publisher.db, merge.effect));
+    let accepting:
+      | ReturnType<typeof observe<Awaited<ReturnType<typeof acceptResultAttempt>>>>
+      | undefined;
+    try {
+      expect(await env.waitUntilBlocked(publisher)).toContain(holder.pid);
+      accepting = observe(acceptResultAttempt(accepter.db, f.acceptance(late.taskId, submitted)));
+      expect(await env.waitUntilBlocked(accepter)).not.toHaveLength(0);
+    } finally {
+      await holder.query("SELECT pg_advisory_unlock(1581, 5080)");
+    }
+    const [published, accepted] = await Promise.all([publishing, accepting]);
+    await holder.query("DROP TRIGGER hold_exact_goal_freeze ON task_effects");
+    await holder.query("DROP FUNCTION hold_exact_goal_freeze()");
+    const publication = await publicationEffect(f, JSON.stringify(published));
+    expect(publication.frozen.goalDocumentManifest?.[0]).toMatchObject({
+      proposalId: initial.proposal.row.id,
+      generation: 1,
+    });
+    expect(accepted.ok).toBe(false);
+    expect(
+      (
+        await seed.db
+          .select()
+          .from(goalDocumentHeads)
+          .where(eq(goalDocumentHeads.goalTaskId, f.goal.taskId))
+      )[0],
+    ).toMatchObject({ proposalId: initial.proposal.row.id, generation: 1, state: "pending" });
+    expect(
+      (
+        await seed.db
+          .select()
+          .from(documentProposals)
+          .where(eq(documentProposals.id, proposed.row.id))
+      )[0]?.canonicalMarkdown,
+    ).toBe("late edit retained for recovery");
+    const [lease] = await claimEffects(publisher.db, {
+      effectIds: [publication.effect.id],
+      limit: 1,
+    });
+    if (!lease) throw new Error("frozen publication lease missing");
+    await expect(handleResultDocumentApplyEffect(publisher.db, lease)).resolves.toEqual({
+      outcome: "settled",
+    });
+    expect(
+      (
+        await seed.db
+          .select()
+          .from(goalDocumentHeads)
+          .where(eq(goalDocumentHeads.goalTaskId, f.goal.taskId))
+      )[0],
+    ).toMatchObject({ proposalId: initial.proposal.row.id, generation: 1, state: "published" });
+    expect(
+      (await seed.db.select().from(documents).where(eq(documents.id, initial.document.id)))[0]
+        ?.body,
+    ).toBe("published 1");
+  });
+
+  it("reclaims a frozen provider snapshot without a second revision or head-generation receipt", async () => {
+    const f = await goalFixture();
+    const native = await f.nativeDocument();
+    const integration = await seedSlackIntegration(seed.db, f.goal);
+    const provider = await seedProviderProposal(seed.db, f.goal, f.goal, integration, 1, {
+      title: "Published title",
+    });
+    const goal = await resolveDocumentGoalContext(seed.db, f.goal.taskId);
+    if (!goal) throw new Error("goal context missing");
+    await seed.db.transaction((tx) =>
+      stageProposalsAtGoalInTransaction(tx, { goal, proposalIds: [provider.proposal.id] }),
+    );
+    const acceptance = await freezeDirect(f);
+    const { effect, frozen } = await publicationEffect(f);
+    expect(frozen.goalDocumentManifest).toHaveLength(2);
+    const worker1 = await env.session("goal provider publisher 1");
+    const worker2 = await env.session("goal provider publisher 2");
+    const [lease1] = await claimEffects(worker1.db, { effectIds: [effect.id], limit: 1 });
+    if (!lease1?.leaseToken) throw new Error("first publication lease missing");
+    const blocks = splitMarkdownBlocks(provider.document.body).map((markdown, index) => ({
+      id: `S_${provider.document.id}_${index + 1}`,
+      tag: markdown.startsWith("#") ? "h2" : "p",
+      markdown,
+    }));
+    let title = provider.document.title;
+    let mutations = 0;
+    const read: NonNullable<Parameters<typeof mutateEditableSlackCanvas>[2]>["readDocument"] = (
+      input,
+    ) => {
+      const fingerprint = createHash("sha256")
+        .update(JSON.stringify({ title, blocks }))
+        .digest("hex");
+      const result: ProviderDocumentResult = {
+        scope: input.scope,
+        entity: input.entity,
+        attribution: "untrusted_provider_data",
+        providerActorExternalId: "U_GOAL_PUBLISH",
+        providerRevisionToken: mutations ? fingerprint : `provider-base-${provider.document.id}`,
+        data: {
+          title,
+          markdown: blocks.map((block) => block.markdown).join("\n\n"),
+          blocks,
+          losses: [],
+          unresolvedContainers: false,
+          exactFingerprint: mutations ? fingerprint : `provider-base-${provider.document.id}`,
+          semanticFingerprint: mutations
+            ? fingerprint
+            : `provider-semantic-${provider.document.id}`,
+        },
+      };
+      return Promise.resolve(result);
+    };
+    const mutate: NonNullable<
+      Parameters<typeof mutateEditableSlackCanvas>[2]
+    >["mutateDocument"] = async (input) => {
+      if (
+        !isJsonObject(input.mutation) ||
+        input.mutation.change === undefined ||
+        !isJsonObject(input.mutation.change)
+      )
+        throw new Error("rename mutation missing");
+      const change = input.mutation.change;
+      if (
+        change.operation !== "rename" ||
+        change.title_content === undefined ||
+        !isJsonObject(change.title_content) ||
+        typeof change.title_content.markdown !== "string"
+      )
+        throw new Error("unexpected non-rename mutation");
+      title = change.title_content.markdown.replace(/\\(.)/g, "$1");
+      mutations += 1;
+      return read(input);
+    };
+    const application = (leaseToken: string) => ({
+      taskId: f.goal.taskId,
+      resultId: acceptance.resultId,
+      attemptId: acceptance.attemptId,
+      goalDocumentManifest: frozen.goalDocumentManifest,
+      goalDocumentActor: frozen.goalDocumentActor,
+      resultDocumentEffectLease: {
+        effectId: effect.id,
+        leaseToken,
+        projectId: f.goal.projectId,
+        taskId: f.goal.taskId,
+        resultId: acceptance.resultId,
+        attemptId: acceptance.attemptId,
+      },
+    });
+    const confirmed = await executeProviderResultDocumentApplication(
+      worker1.db,
+      application(lease1.leaseToken),
+      {
+        mutateProviderDocument: (db, input) =>
+          mutateEditableSlackCanvas(db, input, { readDocument: read, mutateDocument: mutate }),
+      },
+    );
+    expect(confirmed.confirmations).toHaveLength(1);
+    expect(mutations).toBe(1);
+    await expireLease(seed, effect.id);
+    await sweepExpiredLeases(worker2.db, { limit: 100 });
+    const [lease2] = await claimEffects(worker2.db, {
+      effectIds: [effect.id],
+      limit: 1,
+      now: await effectRetryClock(worker2.db, { effectIds: [effect.id] }),
+    });
+    if (!lease2?.leaseToken) throw new Error("reclaimed publication lease missing");
+    expect(lease2.leaseToken).not.toBe(lease1.leaseToken);
+    await expect(settleFrozen(worker1, lease1, confirmed.confirmations)).resolves.toEqual({
+      outcome: "lost_lease",
+    });
+    const replay = await executeProviderResultDocumentApplication(
+      worker2.db,
+      application(lease2.leaseToken),
+      {
+        mutateProviderDocument: (db, input) =>
+          mutateEditableSlackCanvas(db, input, { readDocument: read, mutateDocument: mutate }),
+      },
+    );
+    expect(replay.confirmations).toEqual(confirmed.confirmations);
+    expect((await settleFrozen(worker2, lease2, replay.confirmations)).outcome).toBe("applied");
+    await expect(settleFrozen(worker2, lease2, replay.confirmations)).resolves.toEqual({
+      outcome: "lost_lease",
+    });
+    expect(mutations).toBe(1);
+    const revisions = await seed.db
+      .select()
+      .from(documentRevisions)
+      .where(eq(documentRevisions.documentId, provider.document.id));
+    expect(revisions).toHaveLength(2);
+    const receipts = await seed.db
+      .select()
+      .from(integrationActionReceipts)
+      .where(eq(integrationActionReceipts.taskId, f.goal.taskId));
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0]).toMatchObject({
+      idempotencyKey: `result-goal-document-apply:${acceptance.attemptId}:${frozen.goalDocumentManifest?.find((entry) => entry.documentId === provider.document.id)?.headId}:1`,
+    });
+    expect(
+      (
+        await seed.db
+          .select()
+          .from(goalDocumentHeads)
+          .where(eq(goalDocumentHeads.goalTaskId, f.goal.taskId))
+      )[0],
+    ).toMatchObject({ generation: 1, state: "published" });
+    expect(
+      await seed.db
+        .select()
+        .from(documentRevisions)
+        .where(eq(documentRevisions.documentId, native.document.id)),
+    ).toHaveLength(2);
+    expect(
+      (
+        await seed.db
+          .select()
+          .from(goalDocumentHeads)
+          .where(eq(goalDocumentHeads.goalTaskId, f.goal.taskId))
+      ).map((head) => ({ state: head.state, generation: head.generation })),
+    ).toEqual([
+      { state: "published", generation: 1 },
+      { state: "published", generation: 1 },
+    ]);
+  });
+
+  it("rolls back both native heads on a second-head write failure and keeps them repairable", async () => {
+    const f = await goalFixture();
+    const first = await f.nativeDocument(1);
+    const second = await f.nativeDocument(2);
+    const result = await freezeDirect(f);
+    const { effect } = await publicationEffect(f);
+    const queries: string[] = [];
+    const publisher = await env.session("two head publisher", {
+      onQuery: (query) => {
+        queries.push(query);
+      },
+    });
+    const editor = await env.session("second head fault injector");
+    const [lease] = await claimEffects(publisher.db, { effectIds: [effect.id], limit: 1 });
+    if (!lease?.leaseToken) throw new Error("two head publication lease missing");
+    await editor.query("BEGIN");
+    await editor.query("SELECT id FROM documents WHERE id=$1 FOR UPDATE", [second.document.id]);
+    const publishing = observe(settleFrozen(publisher, lease, []));
+    try {
+      expect(await env.waitUntilBlocked(publisher)).toContain(editor.pid);
+      // Fail at the second revision INSERT, after the first native application
+      // has written inside the same transaction. The rollback owns both heads.
+      await editor.query(`CREATE FUNCTION fail_second_goal_revision() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN IF NEW.document_id = '${second.document.id}' THEN
+          RAISE EXCEPTION 'injected second head write failure';
+        END IF; RETURN NEW; END $$`);
+      await editor.query(
+        "CREATE TRIGGER fail_second_goal_revision BEFORE INSERT ON document_revisions FOR EACH ROW EXECUTE FUNCTION fail_second_goal_revision()",
+      );
+    } finally {
+      await editor.query("COMMIT");
+    }
+    const outcome = await publishing;
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) throw new Error("injected publication failure did not fire");
+    expect(outcome.error.cause).toMatchObject({ message: "injected second head write failure" });
+    expect(
+      queries.filter((query) => /^insert into "document_revisions"/i.test(query)),
+    ).toHaveLength(2);
+    expect(
+      (
+        await seed.db
+          .select()
+          .from(goalDocumentHeads)
+          .where(eq(goalDocumentHeads.goalTaskId, f.goal.taskId))
+      ).map((head) => head.state),
+    ).toEqual(["pending", "pending"]);
+    for (const document of [first.document, second.document]) {
+      expect(
+        (await seed.db.select().from(documents).where(eq(documents.id, document.id)))[0],
+      ).toMatchObject({ body: "base", version: 1 });
+      expect(
+        await seed.db
+          .select()
+          .from(documentRevisions)
+          .where(eq(documentRevisions.documentId, document.id)),
+      ).toHaveLength(1);
+    }
+    expect(
+      (
+        await seed.db.select().from(resultAttempts).where(eq(resultAttempts.id, result.attemptId))
+      )[0]?.state,
+    ).toBe("submitted");
+    // A failed application with no remaining live covering authority cannot
+    // convert intact pending heads into a successful goal close.
+    expect(
+      (
+        await killEffect(
+          publisher.db,
+          { id: effect.id, leaseToken: lease.leaseToken },
+          outcome.error,
+        )
+      ).outcome,
+    ).toBe("applied");
+    await expect(
+      seed.db.transaction((tx) => assertGoalDocumentsSettledForSuccess(tx, f.goal.taskId, 1)),
+    ).rejects.toThrow(/success close requires/);
+    expect(
+      (
+        await seed.db
+          .select()
+          .from(documentProposals)
+          .where(eq(documentProposals.id, second.proposal.row.id))
+      )[0]?.state,
+    ).toBe("staged");
+    await editor.query("DROP TRIGGER fail_second_goal_revision ON document_revisions");
+    await editor.query("DROP FUNCTION fail_second_goal_revision()");
+  });
+  async function repairRecords(f: GoalFixture) {
+    return seed.db
+      .select()
+      .from(events)
+      .where(
+        and(
+          eq(events.taskId, f.goal.taskId),
+          eq(events.eventType, "GoalDocumentPublicationRepairOpened"),
+        ),
+      );
+  }
+  async function nativePublication(f: GoalFixture) {
+    const result = await freezeDirect(f);
+    const { effect } = await publicationEffect(f);
+    const worker = await env.session("native manifest worker");
+    const [lease] = await claimEffects(worker.db, { effectIds: [effect.id], limit: 1 });
+    if (!lease?.leaseToken) throw new Error("native manifest lease missing");
+    return { result, lease, worker };
+  }
+  function saveGlobal(
+    db: PostgresSession["db"],
+    f: GoalFixture,
+    document: Awaited<ReturnType<GoalFixture["nativeDocument"]>>["document"],
+    version = 1,
+    body = "global edit",
+  ) {
+    return saveDocumentAsHuman(db, f.human, {
+      documentId: document.id,
+      version,
+      title: document.title,
+      kind: document.kind,
+      body,
+      rationale: "Concurrent global edit",
+    });
+  }
+  async function recordDrift(
+    f: GoalFixture,
+    error: Error,
+    lease: Awaited<ReturnType<typeof claimEffects>>[number],
+  ) {
+    const leaseToken = lease.leaseToken;
+    if (!leaseToken) throw new Error("repair owner lease missing");
+    const options = {
+      repairOwner: {
+        effectKind: "result_document_apply" as const,
+        effectId: lease.id,
+        leaseToken,
+        reason: "document_conflict" as const,
+      },
+    };
+    if (!(error instanceof GoalDocumentPublicationConflictError)) throw error;
+    const [recorder1, recorder2] = await Promise.all([
+      env.session("repair recorder 1"),
+      env.session("repair recorder 2"),
+    ]);
+    await Promise.all([
+      recordGoalDocumentReviewConflictAfterRollback(recorder1.db, error, options),
+      recordGoalDocumentReviewConflictAfterRollback(recorder2.db, error, options),
+    ]);
+    expect(await repairRecords(f)).toHaveLength(1);
+    expect((await completeEffect(seed.db, { id: lease.id, leaseToken })).outcome).toBe("applied");
+  }
+
+  it.each(["global", "publication"] as const)(
+    "serializes %s first in global revision versus publication",
+    async (first) => {
+      const f = await goalFixture();
+      const initial = await f.nativeDocument();
+      const untouched = await f.nativeDocument(2);
+      const application = await nativePublication(f);
+      const holder = await env.session("global publication document holder");
+      const editor = await env.session("concurrent global editor");
+      await holder.query("BEGIN");
+      await holder.query("SELECT id FROM documents WHERE id=$1 FOR UPDATE", [initial.document.id]);
+      const publish = () => observe(settleFrozen(application.worker, application.lease, []));
+      const save = () => observe(saveGlobal(editor.db, f, initial.document));
+      const firstOperation = first === "global" ? save() : publish();
+      let secondOperation: ReturnType<typeof save> | ReturnType<typeof publish> | undefined;
+      try {
+        expect(
+          await env.waitUntilBlocked(first === "global" ? editor : application.worker),
+        ).toContain(holder.pid);
+        secondOperation = first === "global" ? publish() : save();
+        expect(
+          await env.waitUntilBlocked(first === "global" ? application.worker : editor),
+        ).not.toHaveLength(0);
+      } finally {
+        await holder.query("COMMIT");
+      }
+      const outcomes = await Promise.all([firstOperation, secondOperation]);
+      const published = outcomes[first === "publication" ? 0 : 1];
+      const saved = outcomes[first === "global" ? 0 : 1];
+      expect(outcomes[0].ok).toBe(true);
+      if (first === "global") {
+        expect(published.ok).toBe(false);
+        if (published.ok) throw new Error("publication ignored global drift");
+        expect(published.error).toBeInstanceOf(GoalDocumentPublicationConflictError);
+        await recordDrift(f, published.error, application.lease);
+        expect(
+          (
+            await seed.db
+              .select()
+              .from(resultAttempts)
+              .where(eq(resultAttempts.id, application.result.attemptId))
+          )[0]?.state,
+        ).toBe("changes_requested");
+        expect(
+          (
+            await seed.db
+              .select()
+              .from(goalDocumentHeads)
+              .where(eq(goalDocumentHeads.goalTaskId, f.goal.taskId))
+          ).map((head) => head.state),
+        ).toEqual(["pending", "pending"]);
+        expect(
+          await seed.db
+            .select()
+            .from(documentRevisions)
+            .where(eq(documentRevisions.documentId, untouched.document.id)),
+        ).toHaveLength(1);
+        expect(
+          (await seed.db.select().from(documents).where(eq(documents.id, initial.document.id)))[0]
+            ?.body,
+        ).toBe("global edit");
+      } else {
+        expect(saved.ok).toBe(false);
+        if (saved.ok) throw new Error("stale global edit overwrote the publication");
+        expect(saved.error.message).toMatch(/revision|version|changed/);
+        expect(await repairRecords(f)).toEqual([]);
+        const current = (
+          await seed.db.select().from(documents).where(eq(documents.id, initial.document.id))
+        )[0];
+        if (!current?.version) throw new Error("published document missing");
+        expect(current).toMatchObject({ version: 2, body: "published 1" });
+        await saveGlobal(
+          editor.db,
+          f,
+          initial.document,
+          current.version,
+          `${current.body} plus global edit`,
+        );
+        expect(
+          (await seed.db.select().from(documents).where(eq(documents.id, initial.document.id)))[0],
+        ).toMatchObject({ version: 3, body: "published 1 plus global edit" });
+      }
+    },
+  );
+
+  async function repairFixture() {
+    const f = await goalFixture();
+    const initial = await f.nativeDocument();
+    const application = await nativePublication(f);
+    const changed = await saveGlobal(seed.db, f, initial.document);
+    const outcome = await observe(settleFrozen(application.worker, application.lease, []));
+    if (outcome.ok) throw new Error("repair fixture did not detect global drift");
+    await recordDrift(f, outcome.error, application.lease);
+    const session = buildMcpSession(f.goal, "coordinator", {
+      isGoalie: true,
+      scopeTaskId: f.goal.taskId,
+      scopeProjectId: f.goal.projectId,
+    });
+    const currentRef = formatDocumentRevisionRef(f.goal.projectSlug, 1, changed.version);
+    const args = {
+      ref: currentRef,
+      body: "global edit plus staged changes",
+      rationale: "Merge both exact sources",
+    };
+    return { f, initial, application, changed, session, args };
+  }
+
+  async function submitRepair(r: Awaited<ReturnType<typeof repairFixture>>, include: string[]) {
+    const state = await resolveTaskState(seed.db, r.f.goal.taskId);
+    if (!state) throw new Error("goal state missing");
+    if (state.phase === "execute")
+      await mcpSetTaskProgress(
+        seed.db,
+        r.session,
+        {
+          pct: 100,
+          note: "Repair ready",
+          expected_cycle: state.cycle,
+          expected_revision: state.revision,
+        },
+        { commandId: ulid() },
+      );
+    return commitResultSubmission(seed.db, {
+      taskId: r.f.goal.taskId,
+      projectId: r.f.goal.projectId,
+      coordinatorAgentId: r.f.goal.coordinator.id,
+      executionGeneration: 0,
+      expectedCycle: state.cycle,
+      request: { commandId: ulid(), summary: "Repaired staged document", include },
+      repository: null,
+    });
+  }
+
+  it("permits independent ordinary draft proposals from the same exact revision", async () => {
+    const task = await scaffoldTask(seed.db, { withWorker: false });
+    await updateTaskPolicy(seed.db, task.taskId, { resultRequirement: "required" });
+    const document = await createDocumentAsHuman(
+      seed.db,
+      { projectId: task.projectId, userId: task.userId },
+      {
+        placement: "task",
+        taskId: task.taskId,
+        title: "Ordinary fork control",
+        kind: "general",
+        body: "base",
+        rationale: "Fork control",
+      },
+    );
+    const session = buildMcpSession(task, "coordinator");
+    const update = (command: number) =>
+      updateDocumentProposal(
+        seed.db,
+        session,
+        { ref: document.resultRef, body: `draft ${command}`, rationale: "Independent draft" },
+        documentProposalMutationCommand(session, "update_document", command),
+      );
+    const first = await update(8101);
+    const second = await update(8102);
+    expect(first.result_ref).not.toBe(second.result_ref);
+    const proposals = await seed.db
+      .select()
+      .from(documentProposals)
+      .where(eq(documentProposals.documentId, document.id));
+    expect(proposals).toHaveLength(2);
+    expect(
+      proposals.map((proposal) => ({
+        state: proposal.state,
+        base: proposal.baseRevisionId,
+        parent: proposal.parentProposalId,
+      })),
+    ).toEqual([
+      { state: "pending", base: document.revision.id, parent: null },
+      { state: "pending", base: document.revision.id, parent: null },
+    ]);
+    expect(
+      await seed.db
+        .select()
+        .from(documentRevisions)
+        .where(eq(documentRevisions.documentId, document.id)),
+    ).toHaveLength(1);
+  });
+
+  it.each(["same-command", "distinct-commands"] as const)(
+    "fences concurrent %s repair drafts and retires their exact capability",
+    async (kind) => {
+      const r = await repairFixture();
+      const holder = await env.session("repair update holder");
+      const first = await env.session("repair update 1");
+      const second = await env.session("repair update 2");
+      const command = documentProposalMutationCommand(r.session, "update_document", 8001);
+      const secondCommand =
+        kind === "same-command"
+          ? command
+          : documentProposalMutationCommand(r.session, "update_document", 8002);
+      await holder.query("BEGIN");
+      await holder.query("SELECT id FROM documents WHERE id=$1 FOR UPDATE", [
+        r.initial.document.id,
+      ]);
+      const one = observe(updateDocumentProposal(first.db, r.session, r.args, command));
+      let two: typeof one | undefined;
+      try {
+        expect(await env.waitUntilBlocked(first)).toContain(holder.pid);
+        two = observe(updateDocumentProposal(second.db, r.session, r.args, secondCommand));
+        expect(await env.waitUntilBlocked(second)).not.toHaveLength(0);
+      } finally {
+        await holder.query("COMMIT");
+      }
+      const outcomes = await Promise.all([one, two]);
+      const proposals = await seed.db
+        .select()
+        .from(documentProposals)
+        .where(
+          and(
+            eq(documentProposals.taskId, r.f.goal.taskId),
+            eq(documentProposals.documentId, r.initial.document.id),
+          ),
+        );
+      expect(proposals).toHaveLength(kind === "same-command" ? 1 : 2);
+      expect(outcomes.filter((outcome) => outcome.ok)).toHaveLength(2);
+      expect(proposals[0]).toMatchObject({
+        baseRevisionId: r.changed.revision.id,
+        baseProposalId: r.initial.proposal.row.id,
+        state: "pending",
+      });
+      expect(await repairRecords(r.f)).toHaveLength(1);
+      if (kind === "distinct-commands") {
+        if (!outcomes[0].ok || !outcomes[1].ok) throw new Error("repair drafts missing");
+        const refs = [outcomes[0].value.result_ref, outcomes[1].value.result_ref] as const;
+        await expect(submitRepair(r, [...refs])).rejects.toThrow("one proposal per document");
+        const replacement = await submitRepair(r, [refs[0]]);
+        await freezeDirect(r.f, undefined, replacement);
+        const { effect } = await publicationEffect(r.f, "", replacement.attemptId);
+        const publisher = await env.session("selected repair publisher");
+        const [lease] = await claimEffects(publisher.db, { effectIds: [effect.id], limit: 1 });
+        if (!lease) throw new Error("selected repair lease missing");
+        expect((await settleFrozen(publisher, lease, [])).outcome).toBe("applied");
+        expect(
+          await seed.db
+            .select()
+            .from(events)
+            .where(
+              and(
+                eq(events.taskId, r.f.goal.taskId),
+                eq(events.eventType, "GoalDocumentPublicationRepairSettled"),
+              ),
+            ),
+        ).toHaveLength(1);
+        await expect(submitRepair(r, [refs[1]])).rejects.toThrow();
+        const policy = await resolveResultPolicy(seed.db, r.f.goal.taskId);
+        await expect(
+          collectResultItems(seed.db, {
+            projectId: r.f.goal.projectId,
+            taskId: r.f.goal.taskId,
+            attemptId: ulid(),
+            policy,
+            include: [refs[1]],
+            exclude: [],
+            previousAttempt: null,
+            repository: null,
+            expectedCycle: 1,
+          }),
+        ).rejects.toThrow(/base|current|goal tip/);
+
+        expect(
+          await seed.db
+            .select()
+            .from(documentRevisions)
+            .where(eq(documentRevisions.documentId, r.initial.document.id)),
+        ).toHaveLength(3);
+        expect(
+          (
+            await seed.db
+              .select()
+              .from(goalDocumentHeads)
+              .where(eq(goalDocumentHeads.goalTaskId, r.f.goal.taskId))
+          )[0]?.state,
+        ).toBe("published");
+      }
+    },
+  );
+
+  it.each(["repair", "child"] as const)(
+    "keeps the manifest generation when %s publishes first against late child acceptance",
+    async (first) => {
+      const r = await repairFixture();
+      const late = await r.f.child();
+      const proposed = await r.f.propose(late, r.initial.proposal.result_ref, "late child content");
+      const submitted = await r.f.submit(late, proposed.result_ref);
+      const repaired = await updateDocumentProposal(
+        seed.db,
+        r.session,
+        r.args,
+        documentProposalMutationCommand(r.session, "update_document", 8010),
+      );
+      const parsed = parseDocumentTaskRefSource(repaired.result_ref);
+      if (parsed?.kind !== "documentProposal") throw new Error("repair proposal ref missing");
+      const [repair] = await seed.db
+        .select()
+        .from(documentProposals)
+        .where(
+          and(
+            eq(documentProposals.documentId, r.initial.document.id),
+            eq(documentProposals.number, parsed.proposal),
+          ),
+        );
+      if (!repair) throw new Error("repair proposal missing");
+      const replacement = await submitRepair(r, [repaired.result_ref]);
+      await freezeDirect(r.f, undefined, replacement);
+      const publication = await publicationEffect(r.f, "", replacement.attemptId);
+      expect(publication.frozen.goalDocumentManifest?.[0]).toMatchObject({
+        generation: 1,
+        proposalId: r.initial.proposal.row.id,
+        publicationProposalId: repair.id,
+      });
+      const publisher = await env.session("repair publisher");
+      const accepter = await env.session("late child accepter");
+      const holder = await env.session("repair child document holder");
+      const [lease] = await claimEffects(publisher.db, {
+        effectIds: [publication.effect.id],
+        limit: 1,
+      });
+      if (!lease) throw new Error("repair publication lease missing");
+      await holder.query("BEGIN");
+      await holder.query("SELECT id FROM documents WHERE id=$1 FOR UPDATE", [
+        r.initial.document.id,
+      ]);
+      const publish = () => observe(settleFrozen(publisher, lease, []));
+      const accept = () =>
+        observe(acceptResultAttempt(accepter.db, r.f.acceptance(late.taskId, submitted)));
+      const operation = first === "repair" ? publish() : accept();
+      let other: ReturnType<typeof publish> | ReturnType<typeof accept> | undefined;
+      try {
+        expect(await env.waitUntilBlocked(first === "repair" ? publisher : accepter)).toContain(
+          holder.pid,
+        );
+        other = first === "repair" ? accept() : publish();
+        expect(
+          await env.waitUntilBlocked(first === "repair" ? accepter : publisher),
+        ).not.toHaveLength(0);
+      } finally {
+        await holder.query("COMMIT");
+      }
+      const outcomes = await Promise.all([operation, other]);
+      expect(outcomes[0].ok).toBe(true);
+      expect(outcomes[1].ok).toBe(false);
+      const [head] = await seed.db
+        .select()
+        .from(goalDocumentHeads)
+        .where(eq(goalDocumentHeads.goalTaskId, r.f.goal.taskId));
+      expect(head).toMatchObject(
+        first === "repair"
+          ? { state: "published", generation: 1, proposalId: r.initial.proposal.row.id }
+          : { state: "pending", generation: 2, proposalId: proposed.row.id },
+      );
+      expect(
+        (await seed.db.select().from(documents).where(eq(documents.id, r.initial.document.id)))[0]
+          ?.body,
+      ).toBe(first === "repair" ? r.args.body : "global edit");
+    },
+  );
+});

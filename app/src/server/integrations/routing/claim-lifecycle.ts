@@ -1,0 +1,623 @@
+import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
+import { clearChannelContext } from "./channel-context";
+import {
+  terminallyRemovePendingInput,
+  pendingInputTerminalRemovalIdentity,
+} from "@/server/engine/pending-input-outbox";
+import {
+  resetDecisionRuntimeInput,
+  settleAbsentDecisionAssignment,
+} from "./decision-runtime-order";
+import { dueWorkTime } from "@/server/scheduler/due-work-time";
+import { LifecyclePolicyBusyError } from "@/server/db/lifecycle-policy-busy";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import type { TaskState } from "@/lib/task-state/state";
+import {
+  integrationInbox,
+  integrationSubjects,
+  integrationInboxDeliveries,
+  integrationReceipts,
+  pendingAgentInputs,
+  projectLoopRevisions,
+  projectLoops,
+  projectSubscriptions,
+  taskInputMailbox,
+  taskSubscriptions,
+  taskChannels,
+  tasks,
+} from "@/server/db/schema";
+import { dbNow } from "@/server/db/sql-clock";
+import type { Tx } from "@/server/task-state/tx";
+import { lockRoutingKeys, releaseRoutingClaim } from "./claims";
+import { lockIntegrationSubject } from "./subject-lock";
+
+function sameEventTypes(left: readonly string[] | null, right: readonly string[]): boolean {
+  return (
+    left !== null && left.length === right.length && left.every((type) => right.includes(type))
+  );
+}
+
+/**
+ * Whether the task holds an unclaimed integration-routed input or an undrained
+ * mailbox entry: without one, a terminal close has no delivery to rearm.
+ */
+export function routedTerminalInputsExistSql(tx: Tx, taskId: string) {
+  return sql<boolean>`(exists (${tx
+    .select({ id: pendingAgentInputs.id })
+    .from(pendingAgentInputs)
+    .where(
+      and(
+        eq(pendingAgentInputs.taskId, taskId),
+        isNull(pendingAgentInputs.dispatchClaimedAt),
+        sql`(${pendingAgentInputs.integrationDeliveryId} IS NOT NULL OR EXISTS (${tx
+          .select({ accountId: integrationSubjects.accountId })
+          .from(integrationSubjects)
+          .where(
+            and(
+              eq(integrationSubjects.taskId, taskId),
+              eq(integrationSubjects.pendingInputId, pendingAgentInputs.id),
+            ),
+          )}))`,
+      ),
+    )}) or exists (${tx
+    .select({ id: taskInputMailbox.id })
+    .from(taskInputMailbox)
+    .where(and(eq(taskInputMailbox.taskId, taskId), isNull(taskInputMailbox.drainedAt)))}))`;
+}
+
+/** Task subscriptions a terminal close releases. */
+function terminalReleasableClaims(taskId: string) {
+  return and(
+    eq(taskSubscriptions.taskId, taskId),
+    inArray(taskSubscriptions.status, ["open", "reopenable", "pending_root"]),
+    sql`${taskSubscriptions.closureReason} IS DISTINCT FROM 'superseded'`,
+  );
+}
+
+export function terminalReleasableClaimsExistSql(tx: Tx, taskId: string) {
+  return sql<boolean>`exists (${tx
+    .select({ id: taskSubscriptions.id })
+    .from(taskSubscriptions)
+    .where(terminalReleasableClaims(taskId))})`;
+}
+
+/** The caller holds the task row; all delivery locks precede the sorted business-key locks. */
+export async function rearmIntegrationInputsOnTerminal(
+  tx: Tx,
+  taskId: string,
+  /** The caller already probed `routedTerminalInputsExistSql` true in this transaction. */
+  probed = false,
+): Promise<void> {
+  if (!probed) {
+    const [routed] = await tx
+      .select({ exists: routedTerminalInputsExistSql(tx, taskId) })
+      .from(sql`(SELECT 1) AS routed_terminal_inputs`);
+    if (!routed?.exists) return;
+  }
+  const pending = await tx
+    .select()
+    .from(pendingAgentInputs)
+    .where(
+      and(eq(pendingAgentInputs.taskId, taskId), isNull(pendingAgentInputs.dispatchClaimedAt)),
+    );
+  const mailbox = await tx
+    .select()
+    .from(taskInputMailbox)
+    .where(and(eq(taskInputMailbox.taskId, taskId), isNull(taskInputMailbox.drainedAt)));
+  const subjects = (
+    await tx.select().from(integrationSubjects).where(eq(integrationSubjects.taskId, taskId))
+  ).filter(
+    (subject) =>
+      pending.some((row) => row.id === subject.pendingInputId) ||
+      mailbox.some((row) => row.id === subject.mailboxEntryId),
+  );
+  const ids = [
+    ...new Set([
+      ...subjects.flatMap((row) => (row.canonicalDeliveryId ? [row.canonicalDeliveryId] : [])),
+      ...pending.flatMap((row) => (row.integrationDeliveryId ? [row.integrationDeliveryId] : [])),
+      ...mailbox.flatMap((row) => (row.deliveryId ? [row.deliveryId] : [])),
+    ]),
+  ].sort();
+  if (!ids.length) return;
+  const deliveries = await tx
+    .select()
+    .from(integrationInboxDeliveries)
+    .where(inArray(integrationInboxDeliveries.id, ids))
+    .orderBy(integrationInboxDeliveries.id)
+    .for("update");
+  await lockTaskRoutingKeys(tx, taskId);
+  for (const subject of subjects) await lockIntegrationSubject(tx, subject);
+  for (const delivery of deliveries) {
+    const inputs = pending.filter((row) => row.integrationDeliveryId === delivery.id);
+    const entries = mailbox.filter((row) => row.deliveryId === delivery.id);
+    if (!inputs.length && !entries.length) continue;
+    const [inbox] = await tx
+      .select()
+      .from(integrationInbox)
+      .where(eq(integrationInbox.id, delivery.inboxId));
+    const reopenAuthority =
+      inbox !== undefined &&
+      inbox.reopenAuthority &&
+      !subjects.some(
+        (subject) =>
+          subject.provider === inbox.provider &&
+          subject.connectionKey === inbox.connectionKey &&
+          subject.subjectKey === inbox.subjectKey &&
+          !subject.reopenAuthority,
+      );
+    await tx
+      .update(integrationInboxDeliveries)
+      .set({
+        status: reopenAuthority ? "pending" : "settled",
+        decision: reopenAuthority ? null : "ignored",
+        reason: reopenAuthority ? null : "context_only",
+        settledAt: reopenAuthority ? null : dbNow(),
+        pendingInputId: null,
+        inputRearmedAt:
+          reopenAuthority && (inbox.eventClass === "input_mutation" || delivery.decisionSequence)
+            ? dbNow()
+            : null,
+        dueAt: reopenAuthority ? dbNow() : null,
+        claimToken: null,
+        claimUntil: null,
+        retryAttempts: 0,
+        retryGaveUpAt: null,
+        retryNotBefore: null,
+        retryFirstFailedAt: null,
+        retryLastError: null,
+        routingTrace: [
+          ...delivery.routingTrace.slice(-62),
+          {
+            step: reopenAuthority ? "requeued" : "settlement",
+            reason: reopenAuthority ? "owner_closed_before_delivery" : "context_only",
+          },
+        ],
+      })
+      .where(eq(integrationInboxDeliveries.id, delivery.id));
+    if (reopenAuthority) wakeDueWorkJobs(["integration-inbox-delivery"]);
+    if (delivery.receiptId)
+      await tx
+        .update(integrationReceipts)
+        .set({
+          decision: reopenAuthority ? null : "ignored",
+          reason: reopenAuthority ? null : "context_only",
+          updatedAt: dbNow(),
+        })
+        .where(eq(integrationReceipts.id, delivery.receiptId));
+    for (const row of inputs)
+      if (row.integrationDeliveryId === delivery.id)
+        await terminallyRemovePendingInput(tx, {
+          identity: pendingInputTerminalRemovalIdentity(row),
+          reason: "task_terminal",
+        });
+    if (reopenAuthority) for (const input of inputs) await resetDecisionRuntimeInput(tx, input);
+    for (const subject of subjects) {
+      if (
+        !inputs.some((row) => row.id === subject.pendingInputId) &&
+        !entries.some((row) => row.id === subject.mailboxEntryId)
+      )
+        continue;
+      await tx
+        .update(integrationSubjects)
+        .set({ pendingInputId: null, mailboxEntryId: null, updatedAt: dbNow() })
+        .where(
+          and(
+            eq(integrationSubjects.accountId, subject.accountId),
+            eq(integrationSubjects.provider, subject.provider),
+            eq(integrationSubjects.connectionKey, subject.connectionKey),
+            eq(integrationSubjects.subjectKey, subject.subjectKey),
+          ),
+        );
+      if (subject.canonicalDeliveryId)
+        await tx
+          .update(integrationInboxDeliveries)
+          .set({ pendingInputId: null })
+          .where(eq(integrationInboxDeliveries.id, subject.canonicalDeliveryId));
+    }
+    await tx
+      .delete(taskInputMailbox)
+      .where(
+        and(
+          eq(taskInputMailbox.taskId, taskId),
+          eq(taskInputMailbox.deliveryId, delivery.id),
+          isNull(taskInputMailbox.drainedAt),
+        ),
+      );
+    if (entries.length) wakeDueWorkJobs(["integration-mailbox-drain"]);
+  }
+}
+
+export async function releaseRoutingClaimsOnTerminal(
+  tx: Tx,
+  task: typeof tasks.$inferSelect,
+  state: TaskState,
+  now: Date,
+  /** Applicability the caller probed in this transaction. */
+  facts?: { routedInputs: boolean; releasableClaims: boolean; channelContext?: boolean },
+): Promise<void> {
+  if (facts?.routedInputs !== false)
+    await rearmIntegrationInputsOnTerminal(tx, task.id, facts?.routedInputs === true);
+  if (state.outcome !== "success") await settleAbsentDecisionAssignment(tx, task);
+  if (facts?.releasableClaims === false) {
+    if (facts.channelContext !== false) await clearChannelContext(tx, { taskId: task.id });
+    return;
+  }
+  const eligible = terminalReleasableClaims(task.id);
+  const discovered = await tx
+    .select({
+      id: taskSubscriptions.id,
+      scope: taskSubscriptions.keyScope,
+      key: taskSubscriptions.key,
+    })
+    .from(taskSubscriptions)
+    .where(eligible);
+  await lockRoutingKeys(tx, discovered);
+  if (!discovered.length) {
+    if (facts?.channelContext !== false) await clearChannelContext(tx, { taskId: task.id });
+    return;
+  }
+  // Discovery provides keys, not closure authority. Retirement can commit while keys wait.
+  const claims = await tx
+    .select({ claim: taskSubscriptions, config: projectLoopRevisions.config })
+    .from(taskSubscriptions)
+    .innerJoin(projectLoopRevisions, eq(projectLoopRevisions.id, taskSubscriptions.loopRevisionId))
+    .where(
+      and(
+        eligible,
+        inArray(
+          taskSubscriptions.id,
+          discovered.map((claim) => claim.id),
+        ),
+      ),
+    )
+    .orderBy(taskSubscriptions.id)
+    .for("update", { of: taskSubscriptions });
+  for (const { claim, config } of claims) {
+    await applyTerminalClosureToClaim(tx, claim, config, state, now);
+  }
+  if (facts?.channelContext !== false) await clearChannelContext(tx, { taskId: task.id });
+}
+
+/** Shared closure policy for claims installed before or after the task closes. */
+export async function applyTerminalClosureToClaim(
+  tx: Tx,
+  claim: typeof taskSubscriptions.$inferSelect,
+  config: (typeof projectLoopRevisions.$inferSelect)["config"],
+  state: Pick<TaskState, "outcome" | "transitionId">,
+  now: Date,
+): Promise<void> {
+  const withinHardLimit = !claim.hardExpiresAt || claim.hardExpiresAt > now;
+  const reopenable =
+    withinHardLimit &&
+    claim.purpose === "continuation" &&
+    state.outcome === "success" &&
+    config.afterClose.mode === "reopen" &&
+    config.afterClose.ttlDays > 0;
+  await tx
+    .update(taskSubscriptions)
+    .set({
+      status: reopenable ? "reopenable" : "closed",
+      closedAt: now,
+      closedEventId: state.transitionId,
+      closureReason: state.outcome,
+      expiresAt: reopenable
+        ? new Date(
+            Math.min(
+              now.getTime() + config.afterClose.ttlDays * 86_400_000,
+              claim.hardExpiresAt?.getTime() ?? Infinity,
+            ),
+          )
+        : null,
+      generation: claim.generation + 1,
+    })
+    .where(
+      and(
+        eq(taskSubscriptions.id, claim.id),
+        eq(taskSubscriptions.generation, claim.generation),
+        inArray(taskSubscriptions.status, ["open", "reopenable", "pending_root"]),
+        sql`${taskSubscriptions.closureReason} IS DISTINCT FROM 'superseded'`,
+      ),
+    );
+}
+
+/** Every canonical reopen fences provenance keys, including stop/zero-TTL revisions. */
+export async function lockTaskRoutingKeys(
+  tx: Tx,
+  taskId: string,
+  extra: import("@/server/db/json-types").IntegrationScopedKey[] = [],
+): Promise<void> {
+  const claims = await tx
+    .select()
+    .from(taskSubscriptions)
+    .where(eq(taskSubscriptions.taskId, taskId));
+  const [task] = await tx.select().from(tasks).where(eq(tasks.id, taskId));
+  const [revision] = task?.loopRevisionId
+    ? await tx
+        .select()
+        .from(projectLoopRevisions)
+        .where(eq(projectLoopRevisions.id, task.loopRevisionId))
+    : [];
+  const provenance =
+    revision && task?.integrationDedupeKey
+      ? [
+          { scope: `loop:${revision.loopId}`, key: task.integrationDedupeKey },
+          { scope: `dedupe:loop:${revision.loopId}`, key: task.integrationDedupeKey },
+        ]
+      : [];
+  await lockRoutingKeys(tx, [
+    ...claims.map((claim) => ({ scope: claim.keyScope, key: claim.key })),
+    ...provenance,
+    ...extra,
+  ]);
+}
+
+/**
+ * Called under the task and sorted key fences. Parent fences never wait: publication owns
+ * parents before keys. A visible parent skipped by the fence aborts the entire owner for retry.
+ * A successful SHARE fence holds the checked publication through reconstruction, even when
+ * retention has removed every earlier claim. Immutable revisions alone are not authority.
+ */
+async function currentBusinessSubscription(
+  tx: Tx,
+  task: typeof tasks.$inferSelect,
+  revision: typeof projectLoopRevisions.$inferSelect,
+  claims: (typeof taskSubscriptions.$inferSelect)[],
+) {
+  const frozen = revision.config;
+  if (
+    frozen.action !== "create" ||
+    !frozen.dedupeKeyTemplate?.trim() ||
+    revision.projectId !== task.projectId
+  )
+    return;
+  const [head] = await tx
+    .select()
+    .from(projectLoops)
+    .where(and(eq(projectLoops.id, revision.loopId), eq(projectLoops.projectId, task.projectId)))
+    .for("share", { skipLocked: true });
+  if (!head) {
+    const [visible] = await tx
+      .select({ id: projectLoops.id })
+      .from(projectLoops)
+      .where(and(eq(projectLoops.id, revision.loopId), eq(projectLoops.projectId, task.projectId)));
+    if (visible) throw new LifecyclePolicyBusyError();
+    return;
+  }
+  if (!head.currentRevisionId || !head.enabled || head.deletedAt) return;
+  const [subscription] = await tx
+    .select()
+    .from(projectSubscriptions)
+    .where(
+      and(
+        eq(projectSubscriptions.loopId, head.id),
+        eq(projectSubscriptions.projectId, head.projectId),
+        eq(projectSubscriptions.accountId, head.accountId),
+      ),
+    )
+    .for("share", { skipLocked: true });
+  if (!subscription) {
+    const [visible] = await tx
+      .select({ id: projectSubscriptions.id })
+      .from(projectSubscriptions)
+      .where(
+        and(
+          eq(projectSubscriptions.loopId, head.id),
+          eq(projectSubscriptions.projectId, head.projectId),
+          eq(projectSubscriptions.accountId, head.accountId),
+        ),
+      );
+    if (visible) throw new LifecyclePolicyBusyError();
+    return;
+  }
+  if (!subscription.enabled) return;
+  const [current] = await tx
+    .select()
+    .from(projectLoopRevisions)
+    .where(eq(projectLoopRevisions.id, head.currentRevisionId));
+  if (
+    !current ||
+    current.loopId !== revision.loopId ||
+    current.projectId !== task.projectId ||
+    current.config.action !== "create"
+  )
+    return;
+  const policy = current.config;
+  if (
+    policy.dedupeKeyTemplate !== frozen.dedupeKeyTemplate ||
+    policy.followups.repeats.enabled !== frozen.followups.repeats.enabled ||
+    policy.afterClose.mode !== frozen.afterClose.mode ||
+    policy.afterClose.ttlDays !== frozen.afterClose.ttlDays ||
+    policy.trigger.provider !== frozen.trigger.provider ||
+    policy.trigger.connectionKey !== frozen.trigger.connectionKey ||
+    !sameEventTypes(policy.trigger.eventTypes, frozen.trigger.eventTypes) ||
+    subscription.provider !== frozen.trigger.provider ||
+    subscription.connectionKey !== frozen.trigger.connectionKey ||
+    !sameEventTypes(subscription.eventTypes, frozen.trigger.eventTypes) ||
+    claims.some(
+      (claim) =>
+        claim.accountId !== subscription.accountId ||
+        claim.projectId !== subscription.projectId ||
+        (claim.projectSubscriptionId !== null && claim.projectSubscriptionId !== subscription.id) ||
+        claim.loopId !== revision.loopId ||
+        claim.loopRevisionId !== revision.id ||
+        claim.triggerProvider !== frozen.trigger.provider ||
+        claim.triggerConnectionKey !== frozen.trigger.connectionKey ||
+        !sameEventTypes(claim.triggerEventTypes, frozen.trigger.eventTypes),
+    )
+  )
+    return;
+  return subscription;
+}
+
+export async function reactivateRoutingClaimsOnReopen(tx: Tx, taskId: string): Promise<void> {
+  const [task] = await tx.select().from(tasks).where(eq(tasks.id, taskId));
+  if (!task) return;
+  const claims = await tx
+    .select()
+    .from(taskSubscriptions)
+    .where(
+      and(
+        eq(taskSubscriptions.taskId, taskId),
+        eq(taskSubscriptions.purpose, "continuation"),
+        eq(taskSubscriptions.status, "reopenable"),
+      ),
+    );
+  const [revision] = task.loopRevisionId
+    ? await tx
+        .select()
+        .from(projectLoopRevisions)
+        .where(eq(projectLoopRevisions.id, task.loopRevisionId))
+    : [];
+  const provenanceKeys =
+    revision && task.integrationDedupeKey
+      ? [
+          { scope: `loop:${revision.loopId}`, key: task.integrationDedupeKey },
+          { scope: `dedupe:loop:${revision.loopId}`, key: task.integrationDedupeKey },
+        ]
+      : [];
+  await lockTaskRoutingKeys(tx, taskId, provenanceKeys);
+  for (const claim of claims) {
+    if (claim.hardExpiresAt && claim.hardExpiresAt <= (await dueWorkTime(tx))) {
+      await releaseRoutingClaim(tx, claim.id, "hard_expired");
+      continue;
+    }
+    // Business continuations share the current-publication gate with dedupe reconstruction.
+    if (claim.keyScope.startsWith("loop:") || claim.keyScope.startsWith("dedupe:loop:")) continue;
+    const [channel] = claim.channelId
+      ? await tx.select().from(taskChannels).where(eq(taskChannels.id, claim.channelId))
+      : [];
+    if (claim.channelId && (!channel || channel.status === "closed")) {
+      await tx
+        .update(taskSubscriptions)
+        .set({
+          status: "closed",
+          closureReason: "channel_closed",
+          expiresAt: null,
+          generation: claim.generation + 1,
+        })
+        .where(eq(taskSubscriptions.id, claim.id));
+      continue;
+    }
+    const [other] = await tx
+      .select({ taskId: taskSubscriptions.taskId })
+      .from(taskSubscriptions)
+      .where(
+        and(
+          eq(taskSubscriptions.accountId, claim.accountId),
+          eq(taskSubscriptions.keyScope, claim.keyScope),
+          eq(taskSubscriptions.key, claim.key),
+          inArray(taskSubscriptions.status, ["open", "reopenable", "pending_root"]),
+          sql`${taskSubscriptions.taskId} <> ${taskId}`,
+        ),
+      );
+    await tx
+      .update(taskSubscriptions)
+      .set(
+        other
+          ? { status: "closed", closureReason: "superseded", generation: claim.generation + 1 }
+          : {
+              status: "open",
+              closedAt: null,
+              closedEventId: null,
+              closureReason: null,
+              expiresAt: claim.hardExpiresAt,
+              generation: claim.generation + 1,
+            },
+      )
+      .where(eq(taskSubscriptions.id, claim.id));
+  }
+  if (!revision || !task.integrationDedupeKey || revision.config.action !== "create") return;
+  const key = task.integrationDedupeKey;
+  const provenanceClaims = await tx
+    .select()
+    .from(taskSubscriptions)
+    .where(
+      and(
+        eq(taskSubscriptions.taskId, taskId),
+        inArray(taskSubscriptions.keyScope, [
+          `loop:${revision.loopId}`,
+          `dedupe:loop:${revision.loopId}`,
+        ]),
+        eq(taskSubscriptions.key, key),
+      ),
+    );
+  // Either namespace can retain retirement, but the publication fence is authoritative
+  // even when retention has deleted both namespaces and all delivery provenance.
+  if (provenanceClaims.some((claim) => claim.closureReason === "superseded")) return;
+  const subscription = await currentBusinessSubscription(tx, task, revision, provenanceClaims);
+  if (!subscription) {
+    for (const claim of provenanceClaims)
+      if (claim.status !== "closed") await releaseRoutingClaim(tx, claim.id, "policy_not_current");
+    return;
+  }
+  const [other] = await tx
+    .select({ taskId: taskSubscriptions.taskId })
+    .from(taskSubscriptions)
+    .where(
+      and(
+        eq(taskSubscriptions.accountId, subscription.accountId),
+        inArray(
+          taskSubscriptions.keyScope,
+          provenanceKeys.map((entry) => entry.scope),
+        ),
+        eq(taskSubscriptions.key, key),
+        inArray(taskSubscriptions.status, ["open", "reopenable", "pending_root"]),
+        sql`${taskSubscriptions.taskId} <> ${taskId}`,
+      ),
+    );
+  if (other) {
+    for (const claim of provenanceClaims)
+      if (claim.closureReason !== "superseded")
+        await releaseRoutingClaim(tx, claim.id, "superseded");
+    return;
+  }
+  const trigger = revision.config.trigger;
+  const base = {
+    accountId: subscription.accountId,
+    projectId: task.projectId,
+    taskId,
+    projectSubscriptionId: subscription.id,
+    loopId: revision.loopId,
+    loopRevisionId: revision.id,
+    triggerProvider: trigger.provider,
+    triggerConnectionKey: trigger.connectionKey,
+    triggerEventTypes: trigger.eventTypes,
+    followupRow: "repeats" as const,
+    key,
+    acceptance: { eventTypes: trigger.eventTypes },
+  };
+  for (const purpose of ["dedupe", "continuation"] as const) {
+    const keyScope =
+      purpose === "dedupe" ? `loop:${revision.loopId}` : `dedupe:loop:${revision.loopId}`;
+    const [own] = await tx
+      .select()
+      .from(taskSubscriptions)
+      .where(
+        and(
+          eq(taskSubscriptions.taskId, taskId),
+          eq(taskSubscriptions.keyScope, keyScope),
+          eq(taskSubscriptions.key, key),
+          eq(taskSubscriptions.purpose, purpose),
+        ),
+      );
+    if (own?.status === "open") continue;
+    if (own)
+      await tx
+        .update(taskSubscriptions)
+        .set({
+          status: "open",
+          projectSubscriptionId: subscription.id,
+          closedAt: null,
+          closedEventId: null,
+          closureReason: null,
+          expiresAt: null,
+          generation: own.generation + 1,
+        })
+        .where(eq(taskSubscriptions.id, own.id));
+    else
+      await tx
+        .insert(taskSubscriptions)
+        .values({ ...base, purpose, keyScope, status: "open" })
+        .onConflictDoNothing();
+  }
+}

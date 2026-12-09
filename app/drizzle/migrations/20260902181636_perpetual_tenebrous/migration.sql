@@ -1,0 +1,4 @@
+ALTER TABLE "integration_result_reports" ADD COLUMN "account_integration_id" text;--> statement-breakpoint
+ALTER TABLE "integration_result_reports" ADD COLUMN "provider_lookup_identity" text;--> statement-breakpoint
+CREATE UNIQUE INDEX "integration_result_reports_provider_message_uidx" ON "integration_result_reports" ("account_integration_id","provider_message_identity") WHERE "account_integration_id" IS NOT NULL AND "provider_message_identity" IS NOT NULL;--> statement-breakpoint
+CREATE UNIQUE INDEX "integration_result_reports_provider_lookup_uidx" ON "integration_result_reports" ("account_integration_id","provider_lookup_identity") WHERE "account_integration_id" IS NOT NULL AND "provider_lookup_identity" IS NOT NULL;

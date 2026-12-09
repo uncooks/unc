@@ -1,0 +1,1 @@
+ALTER TABLE "slack_task_notifications" ADD COLUMN "answered_at" timestamp with time zone;

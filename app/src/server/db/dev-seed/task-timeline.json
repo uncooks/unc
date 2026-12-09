@@ -1,0 +1,392 @@
+[
+  {
+    "eventType": "UserCreateTask",
+    "source": "user",
+    "agentRef": null,
+    "offsetMs": 0,
+    "payload": {
+      "type": "UserCreateTask",
+      "number": "1",
+      "status": "created",
+      "userId": "demo-user",
+      "requirePlanApproval": "true"
+    }
+  },
+  {
+    "eventType": "SystemInput",
+    "source": "system",
+    "agentRef": "coordinator",
+    "offsetMs": 1200,
+    "payload": {
+      "type": "SystemInput",
+      "kind": "task_assignment",
+      "text": "Add an editable description to the report view."
+    }
+  },
+  {
+    "eventType": "AgentSpawned",
+    "source": "runtime",
+    "agentRef": "coordinator",
+    "offsetMs": 2400,
+    "payload": {
+      "type": "AgentSpawned",
+      "agentId": "__AGENT__",
+      "pid": 4242,
+      "worktreePath": "/home/joe/repos/worktrees/demo/101"
+    }
+  },
+  {
+    "eventType": "AgentStateChanged",
+    "source": "runtime",
+    "agentRef": "coordinator",
+    "offsetMs": 3600,
+    "payload": {
+      "type": "AgentStateChanged",
+      "agentId": "__AGENT__",
+      "state": {
+        "newState": "starting"
+      }
+    }
+  },
+  {
+    "eventType": "WorktreeChanged",
+    "source": "runtime",
+    "agentRef": "coordinator",
+    "offsetMs": 4800,
+    "payload": {
+      "type": "WorktreeChanged",
+      "agentId": "__AGENT__",
+      "dirty": false,
+      "changedFiles": []
+    }
+  },
+  {
+    "eventType": "AgentStateChanged",
+    "source": "runtime",
+    "agentRef": "coordinator",
+    "offsetMs": 6000,
+    "payload": {
+      "type": "AgentStateChanged",
+      "agentId": "__AGENT__",
+      "state": {
+        "newState": "working"
+      }
+    }
+  },
+  {
+    "eventType": "SessionStarted",
+    "source": "runtime",
+    "agentRef": "coordinator",
+    "offsetMs": 7200,
+    "payload": {
+      "type": "SessionStarted",
+      "agentId": "__AGENT__",
+      "sessionId": "00000000-0000-4000-8000-000000000001"
+    }
+  },
+  {
+    "eventType": "AgentResponseDelta",
+    "source": "runtime",
+    "agentRef": "coordinator",
+    "offsetMs": 8400,
+    "payload": {
+      "type": "AgentResponseDelta",
+      "agentId": "__AGENT__",
+      "delta": "I will inspect the report view and prepare a small implementation plan.",
+      "responseId": 1
+    }
+  },
+  {
+    "eventType": "AgentMessage",
+    "source": "runtime",
+    "agentRef": "coordinator",
+    "offsetMs": 9600,
+    "payload": {
+      "type": "AgentMessage",
+      "agentId": "__AGENT__",
+      "text": "I will inspect the report view and prepare a small implementation plan.",
+      "responseId": 1
+    }
+  },
+  {
+    "eventType": "TokenUsage",
+    "source": "runtime",
+    "agentRef": "coordinator",
+    "offsetMs": 10800,
+    "payload": {
+      "type": "TokenUsage",
+      "agentId": "__AGENT__",
+      "usage": {
+        "inputTokens": 800,
+        "outputTokens": 120,
+        "cacheReadInputTokens": 0,
+        "cacheCreationInputTokens": 0
+      }
+    }
+  },
+  {
+    "eventType": "ContextLength",
+    "source": "runtime",
+    "agentRef": "coordinator",
+    "offsetMs": 12000,
+    "payload": {
+      "type": "ContextLength",
+      "agentId": "__AGENT__",
+      "tokensMax": 100000,
+      "tokensUsed": 920
+    }
+  },
+  {
+    "eventType": "McpToolCall",
+    "source": "agent",
+    "agentRef": "coordinator",
+    "offsetMs": 13200,
+    "payload": {
+      "type": "McpToolCall",
+      "args": "{\"id\":2}",
+      "tool": "get_memory",
+      "entityRef": {
+        "kind": "memory",
+        "memoryId": 2
+      }
+    }
+  },
+  {
+    "eventType": "AgentResponseDelta",
+    "source": "runtime",
+    "agentRef": "coordinator",
+    "offsetMs": 14400,
+    "payload": {
+      "type": "AgentResponseDelta",
+      "agentId": "__AGENT__",
+      "delta": "The editor should preserve the existing read-only view for viewers. I will add an editable field for project members.",
+      "responseId": 2
+    }
+  },
+  {
+    "eventType": "AgentMessage",
+    "source": "runtime",
+    "agentRef": "coordinator",
+    "offsetMs": 15600,
+    "payload": {
+      "type": "AgentMessage",
+      "agentId": "__AGENT__",
+      "text": "The editor should preserve the existing read-only view for viewers. I will add an editable field for project members.",
+      "responseId": 2
+    }
+  },
+  {
+    "eventType": "McpToolCall",
+    "source": "agent",
+    "agentRef": "coordinator",
+    "offsetMs": 16800,
+    "payload": {
+      "type": "McpToolCall",
+      "args": "{}",
+      "tool": "submit_plan",
+      "entityRef": {
+        "kind": "plan",
+        "planId": "01J00000000000000000000001",
+        "taskDbId": "00000000-0000-4000-8000-000000000002"
+      }
+    }
+  },
+  {
+    "eventType": "AgentStateChanged",
+    "source": "runtime",
+    "agentRef": "coordinator",
+    "offsetMs": 18000,
+    "payload": {
+      "type": "AgentStateChanged",
+      "agentId": "__AGENT__",
+      "state": {
+        "newState": "idle"
+      }
+    }
+  },
+  {
+    "eventType": "UserApprovePlan",
+    "source": "user",
+    "agentRef": null,
+    "offsetMs": 19200,
+    "payload": {
+      "type": "UserApprovePlan",
+      "planId": "01J00000000000000000000001",
+      "userId": "demo-user"
+    }
+  },
+  {
+    "eventType": "AgentStateChanged",
+    "source": "runtime",
+    "agentRef": "coordinator",
+    "offsetMs": 20400,
+    "payload": {
+      "type": "AgentStateChanged",
+      "agentId": "__AGENT__",
+      "state": {
+        "newState": "working"
+      }
+    }
+  },
+  {
+    "eventType": "AgentResponseDelta",
+    "source": "runtime",
+    "agentRef": "coordinator",
+    "offsetMs": 21600,
+    "payload": {
+      "type": "AgentResponseDelta",
+      "agentId": "__AGENT__",
+      "delta": "The description field and validation are implemented. I am running the focused tests.",
+      "responseId": 3
+    }
+  },
+  {
+    "eventType": "AgentMessage",
+    "source": "runtime",
+    "agentRef": "coordinator",
+    "offsetMs": 22800,
+    "payload": {
+      "type": "AgentMessage",
+      "agentId": "__AGENT__",
+      "text": "The description field and validation are implemented. I am running the focused tests.",
+      "responseId": 3
+    }
+  },
+  {
+    "eventType": "WorktreeChanged",
+    "source": "runtime",
+    "agentRef": "coordinator",
+    "offsetMs": 24000,
+    "payload": {
+      "type": "WorktreeChanged",
+      "agentId": "__AGENT__",
+      "dirty": true,
+      "changedFiles": ["src/report.ts"]
+    }
+  },
+  {
+    "eventType": "CommitDetected",
+    "source": "runtime",
+    "agentRef": "coordinator",
+    "offsetMs": 25200,
+    "payload": {
+      "type": "CommitDetected",
+      "agentId": "__AGENT__",
+      "sha": "0123456789abcdef0123456789abcdef01234567",
+      "branch": "unc/update-report-1/coordinator",
+      "message": "feat: edit report description",
+      "changedFiles": []
+    }
+  },
+  {
+    "eventType": "ArtifactCreated",
+    "source": "system",
+    "agentRef": "coordinator",
+    "offsetMs": 26400,
+    "payload": {
+      "type": "ArtifactCreated",
+      "url": "https://git.example.test/acme/demo/commit/0123456789abcdef0123456789abcdef01234567",
+      "title": "feat: edit report description",
+      "subtitle": "unc/update-report-1/coordinator",
+      "artifactId": "01J00000000000000000000002",
+      "artifactType": "commit"
+    }
+  },
+  {
+    "eventType": "WebhookMergeabilityChanged",
+    "source": "system",
+    "agentRef": null,
+    "offsetMs": 27600,
+    "payload": {
+      "type": "WebhookMergeabilityChanged",
+      "status": "mergeable",
+      "prNumber": 1
+    }
+  },
+  {
+    "eventType": "WebhookCheckCompleted",
+    "source": "system",
+    "agentRef": "coordinator",
+    "offsetMs": 28800,
+    "payload": {
+      "type": "WebhookCheckCompleted",
+      "failed": [
+        "test / browser compatibility / chromium integration suite",
+        "quality / TypeScript and ESLint validation"
+      ],
+      "succeeded": [
+        "build / production bundle",
+        "test / runtime unit suite",
+        "security / dependency audit"
+      ],
+      "prNumber": 1
+    }
+  },
+  {
+    "eventType": "WebhookCheckCompleted",
+    "source": "system",
+    "agentRef": "coordinator",
+    "offsetMs": 29400,
+    "payload": {
+      "type": "WebhookCheckCompleted",
+      "failed": [],
+      "succeeded": [
+        "build / production bundle",
+        "quality / TypeScript and ESLint validation",
+        "test / application unit suite",
+        "test / browser compatibility / chromium integration suite",
+        "test / runtime unit suite",
+        "security / dependency audit"
+      ],
+      "prNumber": 1
+    }
+  },
+  {
+    "eventType": "AgentResponseDelta",
+    "source": "runtime",
+    "agentRef": "coordinator",
+    "offsetMs": 30000,
+    "payload": {
+      "type": "AgentResponseDelta",
+      "agentId": "__AGENT__",
+      "delta": "The focused tests pass and the change is ready to merge.",
+      "responseId": 4
+    }
+  },
+  {
+    "eventType": "AgentMessage",
+    "source": "runtime",
+    "agentRef": "coordinator",
+    "offsetMs": 31200,
+    "payload": {
+      "type": "AgentMessage",
+      "agentId": "__AGENT__",
+      "text": "The focused tests pass and the change is ready to merge.",
+      "responseId": 4
+    }
+  },
+  {
+    "eventType": "WebhookPrMerged",
+    "source": "system",
+    "agentRef": null,
+    "offsetMs": 32400,
+    "payload": {
+      "type": "WebhookPrMerged",
+      "prUrl": "https://git.example.test/acme/demo/merge_requests/1",
+      "prNumber": 1
+    }
+  },
+  {
+    "eventType": "AgentExited",
+    "source": "runtime",
+    "agentRef": "coordinator",
+    "offsetMs": 33600,
+    "payload": {
+      "type": "AgentExited",
+      "agentId": "__AGENT__",
+      "signal": null,
+      "exitCode": 0,
+      "exitReason": "stopped"
+    }
+  }
+]

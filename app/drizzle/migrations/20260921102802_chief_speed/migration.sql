@@ -1,0 +1,2 @@
+ALTER TABLE "runtimes" ADD COLUMN "scoped_account_id" text;--> statement-breakpoint
+ALTER TABLE "runtimes" ADD CONSTRAINT "runtimes_scoped_account_id_accounts_id_fkey" FOREIGN KEY ("scoped_account_id") REFERENCES "accounts"("id") ON DELETE CASCADE;

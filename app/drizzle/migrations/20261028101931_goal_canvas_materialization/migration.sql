@@ -1,0 +1,1 @@
+ALTER TABLE "slack_canvas_publication_documents" ADD COLUMN "materialized_at" timestamp with time zone;

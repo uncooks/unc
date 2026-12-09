@@ -1,0 +1,2 @@
+ALTER TABLE "agents" ADD CONSTRAINT "agents_running_ms_nonnegative" CHECK ("running_ms" >= 0);--> statement-breakpoint
+ALTER TABLE "analytics_archived_agents" ADD CONSTRAINT "analytics_archived_agents_running_ms_nonnegative" CHECK ("running_ms" >= 0);

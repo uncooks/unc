@@ -1,0 +1,1 @@
+ALTER TABLE "result_attempts" ADD COLUMN "goalie_review_consumed_notice_id" text;

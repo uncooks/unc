@@ -1,0 +1,384 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="supported-color-schemes" content="light dark" />
+    <title>Join Acme on unc</title>
+    <style>
+      /* Tokens from app/src/app/globals.css, inlined because mail clients drop :root vars. */
+      body {
+        margin: 0;
+        padding: 0;
+        background: #eae9e8;
+      }
+      a {
+        color: #23221e;
+      }
+      @media (prefers-color-scheme: dark) {
+        body,
+        .shell {
+          background: #100f0d !important;
+        }
+        .card {
+          background: #201e1a !important;
+          border-color: rgba(255, 255, 255, 0.18) !important;
+        }
+        .t1 {
+          color: #f2f1ec !important;
+        }
+        .t2 {
+          color: #a9a7a3 !important;
+        }
+        .t3 {
+          color: #74726e !important;
+        }
+        .rule {
+          border-color: rgba(255, 255, 255, 0.12) !important;
+        }
+        .btn {
+          background: #f2f1ec !important;
+        }
+        .btn a {
+          color: #131210 !important;
+        }
+        .mark path {
+          stroke: #f2f1ec;
+        }
+        a {
+          color: #f2f1ec !important;
+        }
+      }
+      @media (max-width: 620px) {
+        .pad {
+          padding-left: 24px !important;
+          padding-right: 24px !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <!-- preheader: inbox preview line, hidden in the body -->
+    <div style="display: none; max-height: 0; overflow: hidden; opacity: 0">
+      Maria invited you to the Acme account. The link expires in 7 days.
+    </div>
+
+    <table
+      role="presentation"
+      class="shell"
+      width="100%"
+      cellpadding="0"
+      cellspacing="0"
+      style="background: #eae9e8"
+    >
+      <tr>
+        <td align="center" style="padding: 40px 16px">
+          <table
+            role="presentation"
+            width="100%"
+            cellpadding="0"
+            cellspacing="0"
+            style="max-width: 560px"
+          >
+            <!-- header: wordmark (PNG in the real send; Gmail drops SVG) -->
+            <tr>
+              <td style="padding: 0 4px 20px">
+                <table role="presentation" width="100%" cellpadding="0" cellspacing="0">
+                  <tr>
+                    <td valign="middle">
+                      <svg
+                        class="mark"
+                        width="54"
+                        height="24"
+                        viewBox="0 0 543 244"
+                        fill="none"
+                        aria-label="unc"
+                        role="img"
+                      >
+                        <path
+                          d="M25 39.0042V129.004C25 178.71 65.2944 219.004 115 219.004C164.706 219.004 205 178.71 205 129.004V111.004"
+                          stroke="#23221e"
+                          stroke-width="50"
+                          stroke-linecap="round"
+                        />
+                        <path
+                          d="M295 205.004V115.004C295 65.2985 254.706 25.0042 205 25.0042C155.294 25.0042 115 65.2985 115 115.004V133.004"
+                          stroke="#23221e"
+                          stroke-width="50"
+                          stroke-linecap="round"
+                        />
+                        <path
+                          d="M517.531 180.889L501.942 189.889C458.896 214.741 403.853 199.993 379 156.946C354.147 113.9 368.896 58.8569 411.942 34.0041L427.531 25.0041"
+                          stroke="#23221e"
+                          stroke-width="50"
+                          stroke-linecap="round"
+                        />
+                      </svg>
+                    </td>
+                    <!-- slot: account logo (organizations.logo, 24px high); the account name in t2 when unset -->
+                    <td align="right" valign="middle">
+                      <img
+                        src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='88' height='24' viewBox='0 0 88 24'%3E%3Crect width='24' height='24' rx='6' fill='%234f46e5'/%3E%3Cpath d='M7 17l5-10 5 10' stroke='white' stroke-width='2.2' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ctext x='31' y='17' font-family='-apple-system,system-ui,sans-serif' font-size='15' font-weight='600' fill='%23605f5b'%3EAcme%3C/text%3E%3C/svg%3E"
+                        height="24"
+                        alt="Acme"
+                        style="display: block; height: 24px; width: auto; border: 0"
+                      />
+                    </td>
+                  </tr>
+                </table>
+              </td>
+            </tr>
+
+            <!-- card -->
+            <tr>
+              <td
+                class="card"
+                style="
+                  background: #ffffff;
+                  border: 1px solid rgba(35, 34, 30, 0.2);
+                  border-radius: 14px;
+                "
+              >
+                <table role="presentation" width="100%" cellpadding="0" cellspacing="0">
+                  <!-- slot: heading -->
+                  <tr>
+                    <td
+                      class="pad t1"
+                      style="
+                        padding: 36px 40px 0;
+                        font:
+                          600 20px/28px -apple-system,
+                          system-ui,
+                          &quot;Segoe UI&quot;,
+                          Roboto,
+                          Helvetica,
+                          Arial,
+                          sans-serif;
+                        color: #23221e;
+                      "
+                    >
+                      Join Acme on unc
+                    </td>
+                  </tr>
+
+                  <!-- slot: body paragraphs -->
+                  <tr>
+                    <td
+                      class="pad t1"
+                      style="
+                        padding: 12px 40px 0;
+                        font:
+                          400 15px/24px -apple-system,
+                          system-ui,
+                          &quot;Segoe UI&quot;,
+                          Roboto,
+                          Helvetica,
+                          Arial,
+                          sans-serif;
+                        color: #23221e;
+                      "
+                    >
+                      Maria Chen invited you to the <strong>Acme</strong> account as a member.
+                      Accept to see its projects and tasks.
+                    </td>
+                  </tr>
+
+                  <!-- slot: details (optional key/value rows) -->
+                  <tr>
+                    <td class="pad" style="padding: 20px 40px 0">
+                      <table
+                        role="presentation"
+                        width="100%"
+                        cellpadding="0"
+                        cellspacing="0"
+                        style="
+                          font:
+                            400 13px/20px -apple-system,
+                            system-ui,
+                            &quot;Segoe UI&quot;,
+                            Roboto,
+                            Helvetica,
+                            Arial,
+                            sans-serif;
+                        "
+                      >
+                        <tr>
+                          <td
+                            class="t2 rule"
+                            width="96"
+                            style="
+                              padding: 8px 0;
+                              color: #605f5b;
+                              border-top: 1px solid rgba(35, 34, 30, 0.11);
+                            "
+                          >
+                            Account
+                          </td>
+                          <td
+                            class="t1 rule"
+                            style="
+                              padding: 8px 0;
+                              color: #23221e;
+                              border-top: 1px solid rgba(35, 34, 30, 0.11);
+                            "
+                          >
+                            Acme
+                          </td>
+                        </tr>
+                        <tr>
+                          <td
+                            class="t2 rule"
+                            style="
+                              padding: 8px 0;
+                              color: #605f5b;
+                              border-top: 1px solid rgba(35, 34, 30, 0.11);
+                            "
+                          >
+                            Role
+                          </td>
+                          <td
+                            class="t1 rule"
+                            style="
+                              padding: 8px 0;
+                              color: #23221e;
+                              border-top: 1px solid rgba(35, 34, 30, 0.11);
+                            "
+                          >
+                            Member
+                          </td>
+                        </tr>
+                        <tr>
+                          <td
+                            class="t2 rule"
+                            style="
+                              padding: 8px 0;
+                              color: #605f5b;
+                              border-top: 1px solid rgba(35, 34, 30, 0.11);
+                              border-bottom: 1px solid rgba(35, 34, 30, 0.11);
+                            "
+                          >
+                            Expires
+                          </td>
+                          <td
+                            class="t1 rule"
+                            style="
+                              padding: 8px 0;
+                              color: #23221e;
+                              border-top: 1px solid rgba(35, 34, 30, 0.11);
+                              border-bottom: 1px solid rgba(35, 34, 30, 0.11);
+                            "
+                          >
+                            Nov 5, 2026
+                          </td>
+                        </tr>
+                      </table>
+                    </td>
+                  </tr>
+
+                  <!-- slot: action (optional, one primary) -->
+                  <tr>
+                    <td class="pad" align="center" style="padding: 28px 40px 0">
+                      <table role="presentation" cellpadding="0" cellspacing="0" align="center">
+                        <tr>
+                          <td class="btn" style="background: #23221e; border-radius: 8px">
+                            <a
+                              href="https://unc.example.com/invitations/tok"
+                              style="
+                                display: inline-block;
+                                padding: 10px 18px;
+                                font:
+                                  500 14px/20px -apple-system,
+                                  system-ui,
+                                  &quot;Segoe UI&quot;,
+                                  Roboto,
+                                  Helvetica,
+                                  Arial,
+                                  sans-serif;
+                                color: #ffffff;
+                                text-decoration: none;
+                              "
+                              >Accept invitation</a
+                            >
+                          </td>
+                        </tr>
+                      </table>
+                    </td>
+                  </tr>
+
+                  <!-- slot: fallback link, rendered whenever there is an action -->
+                  <tr>
+                    <td
+                      class="pad t3"
+                      align="center"
+                      style="
+                        padding: 16px 40px 36px;
+                        text-align: center;
+                        font:
+                          400 12px/18px -apple-system,
+                          system-ui,
+                          &quot;Segoe UI&quot;,
+                          Roboto,
+                          Helvetica,
+                          Arial,
+                          sans-serif;
+                        color: #969491;
+                      "
+                    >
+                      Or paste this link into your browser:<br />
+                      <a
+                        href="https://unc.example.com/invitations/tok"
+                        class="t2"
+                        style="
+                          color: #605f5b;
+                          font-family:
+                            ui-monospace, &quot;SF Mono&quot;, Menlo, Consolas, monospace;
+                          word-break: break-all;
+                        "
+                        >https://unc.example.com/invitations/7f3c9a1e-…</a
+                      >
+                    </td>
+                  </tr>
+                </table>
+              </td>
+            </tr>
+
+            <!-- footer: why you got this + instance origin -->
+            <tr>
+              <td style="padding: 20px 4px 0">
+                <table
+                  role="presentation"
+                  width="100%"
+                  cellpadding="0"
+                  cellspacing="0"
+                  style="
+                    font:
+                      400 12px/18px -apple-system,
+                      system-ui,
+                      &quot;Segoe UI&quot;,
+                      Roboto,
+                      Helvetica,
+                      Arial,
+                      sans-serif;
+                  "
+                >
+                  <tr>
+                    <td class="t3" valign="top" style="color: #969491">
+                      Not expecting this? Ignore it.
+                    </td>
+                    <td class="t3" align="right" valign="top" style="color: #969491">
+                      Sent by
+                      <a href="https://unc.example.com" class="t3" style="color: #969491"
+                        >unc.example.com</a
+                      >
+                    </td>
+                  </tr>
+                </table>
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>
+    </table>
+  </body>
+</html>

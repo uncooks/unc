@@ -1,0 +1,2 @@
+ALTER TABLE "integration_result_reports" ALTER COLUMN "lifecycle_revision" SET NOT NULL;--> statement-breakpoint
+ALTER TABLE "integration_result_reports" ADD CONSTRAINT "integration_result_reports_lifecycle_revision_check" CHECK ("lifecycle_revision" >= 0);

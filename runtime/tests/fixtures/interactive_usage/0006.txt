@@ -1,0 +1,7 @@
+/                
+
+/book-paper                Test picture purple, placeholde, toy display toy book SKY (read)      /draft                     Template exampleplace test purple notebook orange map example placeholder (read)                    
+/add-dirAddanewworkingdirectory
+/agentsManageagentconfigurations
+/branchCreateabranchofthecurrentconversationatthispoint
+/btwAskaquicksidequestionwithoutinterruptingthemainconversation

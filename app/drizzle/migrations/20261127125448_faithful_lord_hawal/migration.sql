@@ -1,0 +1,1 @@
+CREATE INDEX "documents_orphaned_task_idx" ON "documents" ("retention_state","id") WHERE "placement" = 'task' AND "task_id" IS NULL AND "source_task_id" IS NULL;

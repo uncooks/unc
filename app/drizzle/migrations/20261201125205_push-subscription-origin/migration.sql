@@ -1,0 +1,1 @@
+ALTER TABLE "user_push_subscriptions" ADD COLUMN "origin" text;

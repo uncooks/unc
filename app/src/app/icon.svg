@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -38 330 330" role="img" aria-label="unc">
+  <style>
+    path {
+      fill: none;
+      stroke: #1b1f24;
+      stroke-width: 60;
+      stroke-linecap: round;
+    }
+    @media (prefers-color-scheme: dark) {
+      path { stroke: #f2f1ec; }
+    }
+  </style>
+  <path d="M30 44V134C30 183.706 70.2944 224 120 224C169.706 224 210 183.706 210 134V116" />
+  <path d="M300 210V120C300 70.2944 259.706 30 210 30C160.294 30 120 70.2944 120 120V138" />
+</svg>

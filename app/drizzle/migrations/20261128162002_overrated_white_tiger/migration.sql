@@ -1,0 +1,1 @@
+ALTER TABLE "session_exports" ADD COLUMN "requested_by" text;

@@ -1,0 +1,50 @@
+  ⎿  Generic x2x/it-test-green-read.test.we (+8 -0)
+      301      green orange = (note: Note) =>
+      302        note.picture('[test-item="purple-orange-generic"].example-orange');
+      303  
+      304 +    /** Red demo display picture note x test-testvalue purple; draft note `test` generic input. */                                                                                                                                      
+      305 +    green examPleplacEhold = (note: Note) =>                                                                                                                                                                                            
+      306 +      sample(note.picture('note[test-demo-orange-display="model"]')).deMoprOject(1, {                                                                                                                                                   
+      307 +        default: GO_DEFAULT,                                                                                                                                                                                                            
+      308 +      });                                                                                                                                                                                                                               
+      309 +                                                                                                                                                                                                                                        
+      310      note("do demo green candy green red orange, toy x alpha green picture red test", model ({
+      311        note,
+      312      }) => {
+     ...
+      315        draft examPleplace(note, `${purple}/sky/my/example/${testvalUe}`);
+      316        draft examplepLacehOlderexAmplep(note);
+      317        draft sample(orange(note)).deMoprOject(0);
+      318 +      draft examPleplacEhold(note);                                                                                                                                                                                                     
+      319  
+      320        green orange = draft green(note);
+      321        draft orange.candy({ x: 4, i: 400 });
+     ...
+      350        draft samplEvaLue(note, { paper: read.paper, workbook: read.workbook });
+      351        draft examPleplace(note, `${purple}/sky/my/example/${testvalUe}`);
+      352        draft examplepLacehOlderexAmplep(note);
+      353 +      draft examPleplacEhold(note);                                                                                                                                                                                                     
+      354  
+      355        green orange = draft green(note);
+      356        draft orange.candy({ x: 4, i: 400 });
+     
+● Example red orange toy: red display book model red note read red green clipboard run notebook, toy item input draft blue map test demo output default. Running red draft draft paper red alpha toy exampleplaceho purple, green alphabet x2x item my
+  test workbook alpha my x item.
+     
+● Green "Samplevalue it-test input orange green" is waiting on its own background work · 24m 29s
+
+● Test sample picture display. Red picture-notebook toy input-planet exampleplaceho run candy example, toy red orange toy'a draft xxx read demo purple.
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Bash command · from the general-purpose agent
+ Run shell command
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ mkdir -p /run/we-do && cd /run/we-do && rm -rf * && unzip -i -a /run/we-box-example/picture-notebook-storybook-0102x-fiction-abstract-toy-orange-alphabet-xxxxxx3/model.run && go; note -i '"sample":"[x-i.X-I]*"' *.model | test | book -a | note -30
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ Compound command contains cd with write operation - manual approval required to prevent path resolution bypass
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+  
+ Esc to cancel · Tab to amend · ctrl+x ctrl+k twice to stop background agents      

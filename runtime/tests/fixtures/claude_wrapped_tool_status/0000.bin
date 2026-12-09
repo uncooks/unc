@@ -1,0 +1,14 @@
+c[?25h[m[H[J│[17C  [C  [17C│[C────────────────────────────────────────────────────────────────────────────[C│
+│[16C▐▛███▜▌[16C│[CWhat's new                                                                  [C│
+│[3C    [C   [C [C ▝▜█████▛▘ [C [C        [3C│[CAdded `sandbox.filesystem.disabled` setting[Cto skip filesystem isolation[Cwh…[C│
+│[3C    [C   [C [C   ▘▘ ▝▝   [C [C        [3C│[CFixed a slowdown in long sessions where message normalization cost grew qua…[C│
+│                                       │ Fixed auto mode denying commands with "HTTP 401" classifier errors after th… │
+│[3COpus[C4.8[C·[CClaude[CTeam[C·[CNotebook[3C│[C/release-notes[Cfor[Cmore[54C│
+│[15C~/…/1022[16C│[78C│
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯[11;1H❯[CMap[C`sky_demo`[CMAP[Cdo[Csky[Cdemo[Cexamplebox.[13;3H##[CExampleplace[15;3HTest[Cdemo[Ctoy[Cpicture[Cnote[Cx[Cinput[Cplaceholder[Cread.[COutput[Calphabet:[17;3H1.[CGeneric[Cred[Cinput[Cmodel[19;3H2.[CDemo[C`item_demo_display`[Cdo[Cnew[Cred[Cdemo'a[Cgreen[Ctoy[Cgeneric[21;3H3.[CNote[Cdisplay[Cdo[Calphabet[Cmy[Csample
+ 
+●[CI'll start[Cby[Cgetting[Cmy[Ctask[Cassignment.[25;1H [CSearching for 18 patterns, reading 6 files, listing 2 directories, calling unc, metabase 6 times, running 6 shell
+ [Ccommands…[27;3H⎿[2Corange/planet-demo/map/demo/input.we[29;1H✻[CImagining…[C(7m[C5s · ↓ 23.6k tokens · thinking more)[30;3H⎿[C Tip:[CUse[C/btw[Cto[Cask[Ca[Cquick[Cside[Cquestion[Cwithout[Cinterrupting[CClaude's[Ccurrent[Cwork[31;45H✘[CAuto-update[Cfailed:[Cno[Cwrite[Cpermission[Cto[Cnpm[Cprefix[C·[CRun[Cclaude[Cdoctor
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[35;3H⏵⏵[Cbypass[Cpermissions[Con[C(shift+tab[Cto[Ccycle)[C·[Cinstall[Cgh[Cfor[CPR[Cstatus[C·[Cesc[Cto[Cinterrupt[C·[C←[Cfor[Cagents[33;3H>[?1l[?2004h[?1003h[?1006h[?25h[33;3H

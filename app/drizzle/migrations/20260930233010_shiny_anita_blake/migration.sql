@@ -1,0 +1,3 @@
+ALTER TABLE "result_member_merge_commands" ADD COLUMN "publish_to_canvas" boolean DEFAULT false NOT NULL;--> statement-breakpoint
+ALTER TABLE "result_reviews" ADD COLUMN "publish_to_canvas" boolean DEFAULT false NOT NULL;--> statement-breakpoint
+ALTER TABLE "canvas_sync_requests" DROP CONSTRAINT "canvas_sync_requests_reason_check", ADD CONSTRAINT "canvas_sync_requests_reason_check" CHECK ("reason" IS NULL OR "reason" IN ('mention', 'publish'));

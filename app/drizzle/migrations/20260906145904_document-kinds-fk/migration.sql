@@ -1,0 +1,1 @@
+ALTER TABLE "documents" ADD CONSTRAINT "documents_project_kind_fkey" FOREIGN KEY ("project_id","kind") REFERENCES "document_kinds"("project_id","name") ON DELETE RESTRICT ON UPDATE CASCADE;

@@ -1,0 +1,22 @@
+/** First path segments that are served without an account prefix. */
+export const GLOBAL_ROUTE_SEGMENTS: ReadonlySet<string> = new Set([
+  ".well-known",
+  "_next",
+  "account",
+  "api",
+  "claim",
+  "email",
+  "email-change",
+  "embed",
+  "fixtures",
+  "forgot-password",
+  "home",
+  "internal",
+  "invitations",
+  "login",
+  "mcp",
+  "oauth",
+  "onboarding",
+  "reset-password",
+  "ws",
+]);

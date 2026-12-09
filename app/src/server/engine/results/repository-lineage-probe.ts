@@ -1,0 +1,305 @@
+import { forgeFailureNotice } from "@/server/engine/chat-failure-stages/forge";
+import { reportPublicFailure } from "@/server/public-error";
+import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
+import {
+  assertEffectExternalOperation,
+  externalEffectAdmissionSql,
+  captureEffectExternalOperation,
+  withExternalEffect,
+  runEffectExternalOperation,
+  effectExternalFailure,
+  ExternalEffectLeaseLostError,
+} from "@/server/task-state/effects/external";
+import { z } from "zod";
+import { defineDispatchOwnerPolicy } from "@/server/runtime/dispatch-policy";
+import { resolveGitCredential } from "@/server/git/credentials";
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import { projectRepoSelection } from "@/server/engine/repo";
+import { createHash } from "node:crypto";
+import { and, eq, inArray } from "drizzle-orm";
+import { parseProviderEventPayload } from "@/lib/provider-event-receipts";
+import type { Tx } from "@/server/task-state/tx";
+import type { AppDb } from "@/server/db/client";
+import {
+  agents,
+  projects,
+  providerEventReceipts,
+  resultAttempts,
+  runtimes,
+  taskEffects,
+  tasks,
+} from "@/server/db/schema";
+import { requireRepo } from "@/server/engine/repo";
+import {
+  armOriginKeyEffects,
+  preallocateEffectIntents,
+  stableTaskEffectOriginKey,
+} from "@/server/task-state/effects/arm";
+import type { TaskEffectRow } from "@/server/task-state/effects/claim";
+import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
+import {
+  completeEffect,
+  lockActiveEffectLeaseForCommit,
+  renewLease,
+} from "@/server/task-state/effects/lease";
+import { rearmEffect } from "@/server/task-state/effects/rearm";
+import type { EffectHandlerResult } from "@/server/task-state/effects/routing";
+import {
+  inspectRepositoryMergeLineage,
+  RepositoryEvidenceStageAbortedError,
+} from "./repository-evidence";
+import type { Publication, Receipt } from "./provider-merge-reconciliation";
+
+export function repositoryLineageProbeOrigin(
+  receiptId: string,
+  candidateSha: string,
+  targetSha: string,
+) {
+  const hash = createHash("sha256")
+    .update(JSON.stringify([receiptId, candidateSha, targetSha]))
+    .digest("hex");
+  return stableTaskEffectOriginKey("repository_lineage_probe", hash);
+}
+
+/** Unknown evidence parks the walk at its first unproven candidate. */
+export async function readOrArmRepositoryLineageProbe(
+  db: AppDb,
+  parent: TaskEffectRow,
+  receipt: Receipt,
+  publication: Publication,
+): Promise<"ancestor" | "not_ancestor" | "unknown" | "lost_lease"> {
+  const receiptPayload = parseProviderEventPayload(receipt.eventKind, receipt.eventPayload);
+  const originKey = repositoryLineageProbeOrigin(
+    receipt.id,
+    publication.submittedHeadSha,
+    receiptPayload.terminalHeadSha,
+  );
+  return db.transaction(async (tx) => {
+    await tx
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(eq(tasks.id, parent.taskId))
+      .for(TASK_ROW_LOCK);
+    const lease = await lockActiveEffectLeaseForCommit(tx, {
+      id: parent.id,
+      leaseToken: parent.leaseToken ?? "",
+    });
+    if (lease.outcome === "lost_lease") return "lost_lease";
+    const [existing] = await tx
+      .select()
+      .from(taskEffects)
+      .where(
+        and(
+          eq(taskEffects.taskId, parent.taskId),
+          eq(taskEffects.originKey, originKey),
+          eq(taskEffects.effectKind, "repository_lineage_probe"),
+        ),
+      )
+      .limit(1);
+    if (existing) {
+      if (existing.state === "succeeded" && existing.result && "verdict" in existing.result)
+        return existing.result.verdict;
+      // Burial and compensation contain no evidence. A new attempt may obtain it.
+      if (existing.state === "dead" || existing.state === "succeeded") {
+        await rearmEffect(tx, existing.id, {
+          reset: true,
+          predicate: inArray(taskEffects.state, ["dead", "succeeded"]),
+        });
+      }
+      return "unknown";
+    }
+    const [owner] = await tx
+      .select({ task: tasks, agent: agents })
+      .from(resultAttempts)
+      .innerJoin(tasks, eq(tasks.id, resultAttempts.taskId))
+      .leftJoin(agents, eq(agents.id, resultAttempts.coordinatorAgentId))
+      .where(and(eq(resultAttempts.id, publication.attemptId), eq(tasks.id, parent.taskId)))
+      .limit(1);
+    if (!owner) return "unknown";
+    await armOriginKeyEffects(
+      tx,
+      { taskId: parent.taskId, originCycle: parent.originCycle, originKey },
+      preallocateEffectIntents([
+        {
+          kind: "repository_lineage_probe",
+          target: originKey,
+          payload: {
+            parentEffectId: parent.id,
+            receiptId: receipt.id,
+            candidateSha: publication.submittedHeadSha,
+            targetSha: receiptPayload.terminalHeadSha,
+            mergeSha: receiptPayload.mergeCommitSha ?? receiptPayload.terminalHeadSha,
+            attemptId: publication.attemptId,
+          },
+        },
+      ]),
+    );
+    return "unknown";
+  });
+}
+
+async function handleRepositoryLineageProbeInner(
+  db: AppDb,
+  effect: TaskEffectRow,
+): Promise<EffectHandlerResult> {
+  const payload = EFFECT_INTENT_SPECS.repository_lineage_probe.payloadSchema.parse(effect.payload);
+  if (
+    effect.originKey !==
+    repositoryLineageProbeOrigin(payload.receiptId, payload.candidateSha, payload.targetSha)
+  ) {
+    return { outcome: "compensated", error: "repository lineage probe origin mismatch" };
+  }
+  const [owner] = await db
+    .select({
+      externalAdmission: externalEffectAdmissionSql(effect, "VerifyRepositoryLineage"),
+      task: tasks,
+      project: projectRepoSelection(),
+      attempt: resultAttempts,
+      agent: agents,
+      receipt: providerEventReceipts,
+    })
+    .from(resultAttempts)
+    .innerJoin(tasks, eq(tasks.id, resultAttempts.taskId))
+    .innerJoin(projects, eq(projects.id, tasks.projectId))
+    .innerJoin(
+      providerEventReceipts,
+      and(
+        eq(providerEventReceipts.id, payload.receiptId),
+        eq(providerEventReceipts.taskId, tasks.id),
+      ),
+    )
+    .leftJoin(agents, eq(agents.id, resultAttempts.coordinatorAgentId))
+    .where(and(eq(resultAttempts.id, payload.attemptId), eq(tasks.id, effect.taskId)))
+    .limit(1);
+  if (!owner) return { outcome: "compensated", error: "repository lineage probe owner missing" };
+  await captureEffectExternalOperation("VerifyRepositoryLineage", owner.externalAdmission);
+  await assertEffectExternalOperation("VerifyRepositoryLineage");
+  const runtimeId = owner.task.runtimeId ?? owner.agent?.runtimeId ?? null;
+  const [runtime] =
+    runtimeId === null
+      ? []
+      : await db
+          .select({ id: runtimes.id })
+          .from(runtimes)
+          .where(eq(runtimes.id, runtimeId))
+          .limit(1);
+  if (!runtime) return { outcome: "compensated", error: "source_runtime_deleted" };
+  const receiptPayload = parseProviderEventPayload(
+    owner.receipt.eventKind,
+    owner.receipt.eventPayload,
+  );
+  if (
+    receiptPayload.terminalHeadSha !== payload.targetSha ||
+    (receiptPayload.mergeCommitSha ?? receiptPayload.terminalHeadSha) !== payload.mergeSha
+  ) {
+    return { outcome: "compensated", error: "repository lineage probe target mismatch" };
+  }
+  if (owner.receipt.provider === "slack")
+    return { outcome: "compensated", error: "repository lineage probe provider mismatch" };
+  const provider = owner.receipt.provider;
+  const repo = requireRepo(owner.project);
+  const ref = { id: effect.id, leaseToken: effect.leaseToken ?? "" };
+  const credential = await resolveGitCredential(db, {
+    projectId: owner.project.id,
+    op: "fetch",
+    actor: null,
+  });
+  const lineage = await runEffectExternalOperation(
+    "VerifyRepositoryLineage",
+    credential,
+    async () => {
+      const lineage = await inspectRepositoryMergeLineage({
+        db,
+        task: owner.task,
+        agent: owner.agent,
+        agentId: owner.attempt.coordinatorAgentId,
+        repoUrl: repo.repoUrl,
+        credential,
+        submittedSha: payload.candidateSha,
+        acceptedHeadSha: payload.targetSha,
+        mergeSha: payload.mergeSha,
+        expectedRuntimeId: runtime.id,
+        beforeStage: async () => (await renewLease(db, ref, 40)).outcome === "applied",
+        nonWaiting: true,
+        lockOwners: lineageOwnerPolicy.bind(ref),
+        context: {
+          projectId: owner.project.id,
+          taskId: effect.taskId,
+          attemptId: owner.attempt.id,
+          provider,
+          prNumber: receiptPayload.number,
+        },
+      });
+      if (
+        lineage.submittedSha !== payload.candidateSha ||
+        lineage.acceptedHeadSha !== payload.targetSha ||
+        lineage.mergeCommitSha !== payload.mergeSha
+      ) {
+        throw new Error("Repository lineage probe response does not match its exact SHAs");
+      }
+      return lineage;
+    },
+  );
+  return db.transaction(async (tx) => {
+    await tx
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(eq(tasks.id, effect.taskId))
+      .for(TASK_ROW_LOCK);
+    if ((await lockActiveEffectLeaseForCommit(tx, ref)).outcome === "lost_lease")
+      return { outcome: "lost_lease" };
+    const completed = await completeEffect(tx, ref, undefined, {
+      kind: "repository_lineage_probe",
+      value: { verdict: lineage.submittedIsAncestor ? "ancestor" : "not_ancestor" },
+    });
+    if (completed.outcome === "lost_lease") return { outcome: "lost_lease" };
+    await rearmEffect(tx, payload.parentEffectId, {
+      predicate: and(
+        eq(taskEffects.taskId, effect.taskId),
+        eq(taskEffects.effectKind, "provider_merge_reconcile"),
+        inArray(taskEffects.state, ["pending", "leased"]),
+      ),
+    });
+    return { outcome: "settled" };
+  });
+}
+
+const lineageOwnerPolicy = defineDispatchOwnerPolicy(
+  "lineage-owner",
+  z.object({ id: z.string(), leaseToken: z.string() }),
+  async (tx, ref) => {
+    if ((await lockActiveEffectLeaseForCommit(tx as Tx, ref)).outcome === "lost_lease")
+      throw new RepositoryEvidenceStageAbortedError();
+  },
+);
+
+export function handleRepositoryLineageProbe(db: AppDb, effect: TaskEffectRow) {
+  return withExternalEffect(db, effect, async () => {
+    try {
+      return await handleRepositoryLineageProbeInner(db, effect);
+    } catch (error) {
+      if (error instanceof UnsentDispatchContentionError)
+        return { outcome: "contention_waiting" as const, site: error.site };
+      if (
+        error instanceof RepositoryEvidenceStageAbortedError ||
+        error instanceof ExternalEffectLeaseLostError
+      )
+        return { outcome: "lost_lease" as const };
+      const external = await effectExternalFailure(
+        error instanceof Error ? error : new Error("probe failed"),
+        "VerifyRepositoryLineage",
+      );
+      return {
+        outcome: "retryable" as const,
+        error: external?.failure.message ?? reportPublicFailure(error, "repository-lineage-probe"),
+        external,
+        chatFailure: forgeFailureNotice(
+          "lineage_check",
+          error instanceof Error ? error : undefined,
+          external?.failure.disposition,
+          "uncertain",
+        ),
+      };
+    }
+  });
+}

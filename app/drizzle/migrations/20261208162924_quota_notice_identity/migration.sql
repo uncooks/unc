@@ -1,0 +1,2 @@
+ALTER TABLE "integration_outbox" ADD COLUMN "quota_cap_key" text;--> statement-breakpoint
+CREATE UNIQUE INDEX "integration_outbox_quota_cap_uidx" ON "integration_outbox" ("account_id","quota_cap_key") WHERE "quota_cap_key" IS NOT NULL;

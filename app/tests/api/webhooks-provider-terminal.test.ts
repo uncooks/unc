@@ -1,0 +1,393 @@
+import { POST } from "@/app/api/webhooks/[projectId]/route";
+import type { JsonObject } from "@/lib/json-value";
+import { encryptAppSecret } from "@/server/app-secrets";
+import { normalizeProjectWebhook } from "@/server/git/project-webhook-dispatch";
+import type { ProjectWebhookIngestInput } from "@/server/git/webhook-ingest";
+import {
+  parseCommentAddressing,
+  parseCommentCommandMention,
+} from "@/server/integrations/forge/comment-command";
+import { forgePayloadSchema } from "@/server/integrations/forge/contracts";
+import { normalizeGithub } from "@/server/integrations/forge/github/normalize";
+import { normalizeGitlab } from "@/server/integrations/forge/gitlab/normalize";
+import { createHash, createHmac } from "node:crypto";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { FORGE_TIME, forgeContext } from "../helpers/forge-routing";
+const mocks = vi.hoisted(() => ({ getDb: vi.fn(), ingest: vi.fn() }));
+vi.mock("@/server/db/client", () => ({ getDb: mocks.getDb, closeProdPool: vi.fn() }));
+vi.mock("@/server/git/webhook-ingest", () => ({ ingestProjectWebhook: mocks.ingest }));
+vi.mock("@/server/tracing", () => ({
+  withSpan: vi.fn(
+    async (
+      _name: string,
+      _attributes: Record<string, string>,
+      work: (span: { setAttribute: () => void }) => Promise<Response>,
+    ) => work({ setAttribute: vi.fn() }),
+  ),
+}));
+
+const projectId = "provider-terminal-project";
+const secret = "provider-terminal-secret";
+
+function fakeDb(provider: "github" | "gitlab", input: { repoUrl?: string } = {}) {
+  const limit = vi.fn().mockResolvedValue([
+    {
+      id: projectId,
+      webhookSecret: encryptAppSecret(
+        { table: "projects", column: "webhook_secret_ciphertext", rowId: projectId },
+        secret,
+      ),
+      accountId: "provider-terminal-account",
+      gitProvider: provider,
+      repoUrl: input.repoUrl ?? "https://github.com/o/r",
+      forgeRepoId: null,
+    },
+  ]);
+  const execute = vi.fn();
+  return {
+    select: vi.fn(() => ({ from: vi.fn(() => ({ where: vi.fn(() => ({ limit })) })) })),
+    execute,
+  };
+}
+beforeEach(() => {
+  vi.clearAllMocks();
+  mocks.ingest.mockImplementation((_db: object, _input: ProjectWebhookIngestInput) => {
+    return Promise.resolve({ outcome: "done" });
+  });
+});
+
+describe("verified terminal webhook demand", () => {
+  it.each(["github", "gitlab"] as const)(
+    "passes the verified %s payload and original authority to atomic ingest",
+    async (provider) => {
+      const db = fakeDb(provider);
+      mocks.getDb.mockReturnValue(db);
+      const payload =
+        provider === "github"
+          ? { action: "closed", pull_request: { number: 42, closed_at: "2026-09-06T05:00:00Z" } }
+          : {
+              object_attributes: {
+                iid: 42,
+                state: "closed",
+                action: "close",
+                closed_at: null,
+                updated_at: "2026-09-06 05:00:00 UTC",
+              },
+            };
+      const body = JSON.stringify(payload);
+      const headers: Record<string, string> =
+        provider === "github"
+          ? {
+              "x-github-event": "pull_request",
+              "x-github-delivery": "delivery-42",
+              "x-hub-signature-256": `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`,
+            }
+          : {
+              "x-gitlab-event": "Merge Request Hook",
+              "x-gitlab-event-uuid": "delivery-42",
+              "x-gitlab-token": secret,
+            };
+      const response = await POST(
+        new Request(`https://unc.test/api/webhooks/${projectId}`, {
+          method: "POST",
+          headers,
+          body,
+        }),
+        { params: Promise.resolve({ projectId }) },
+      );
+      expect(response.status).toBe(200);
+      expect(mocks.ingest).toHaveBeenCalledWith(
+        db,
+        expect.objectContaining({
+          route: "project",
+          payload,
+          deliveryId: "delivery-42",
+          payloadHash: createHash("sha256").update(body).digest("hex"),
+        }),
+      );
+    },
+  );
+  it.each([
+    {
+      action: "close",
+      state: "closed",
+      updated_at: "2026-09-06 05:00:00 UTC",
+      expected: "2026-09-06T05:00:00.000Z",
+    },
+    {
+      action: "update",
+      state: "closed",
+      updated_at: "2026-09-06 06:00:00 UTC",
+      expected: undefined,
+    },
+    { action: "close", state: "closed", updated_at: "invalid", expected: undefined },
+  ])(
+    "keeps only a signed transition timestamp hint for $action/$updated_at",
+    ({ expected, ...attrs }) => {
+      const normalized = normalizeProjectWebhook({
+        provider: "gitlab",
+        event: "Merge Request Hook",
+        payload: { object_attributes: { iid: 42, ...attrs } },
+      });
+      expect(normalized.eventKey).toBeNull();
+      expect(normalized.cores[0]).toMatchObject({
+        kind: "pr",
+        payload: { prNumber: 42, transitionUpdatedAt: expected },
+      });
+    },
+  );
+  it("returns 500 when atomic ingest rejects the transaction", async () => {
+    mocks.getDb.mockReturnValue(fakeDb("gitlab"));
+    mocks.ingest.mockRejectedValue(new Error("rollback"));
+    const response = await POST(
+      new Request(`https://unc.test/api/webhooks/${projectId}`, {
+        method: "POST",
+        headers: { "x-gitlab-event": "Merge Request Hook", "x-gitlab-token": secret },
+        body: "{}",
+      }),
+      { params: Promise.resolve({ projectId }) },
+    );
+    expect(response.status).toBe(500);
+  });
+});
+
+describe("core comment source normalization", () => {
+  const normalize = (provider: "github" | "gitlab", event: string, payload: JsonObject) => {
+    const context = forgeContext(provider);
+    const host = provider === "github" ? "github.com" : "gitlab.example:8443";
+    context.authority.repository = { host, id: "12", fullPath: "o/r", url: `https://${host}/o/r` };
+    const rows = (provider === "github" ? normalizeGithub : normalizeGitlab)(
+      event,
+      payload,
+      context,
+    );
+    return rows.map((row) => ({ ...row, parsed: forgePayloadSchema.parse(row.payload) }));
+  };
+  it.each([true, false])("normalizes GitHub issue conversation, PR=%s", (pullRequest) => {
+    const rows = normalize("github", "issue_comment", {
+      action: "created",
+      repository: { id: 12 },
+      sender: { id: 7, login: "writer" },
+      issue: {
+        number: 3,
+        title: "Issue title",
+        body: "Issue body",
+        ...(pullRequest ? { pull_request: {} } : {}),
+      },
+      comment: {
+        id: 9,
+        body: "@unc implement fix it",
+        updated_at: FORGE_TIME,
+        user: { id: 7, login: "writer" },
+      },
+    });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      envelope: { actor: { providerUserId: "7" } },
+      parsed: {
+        kind: "comment",
+        source: "issue_comment",
+        repository: { host: "github.com", id: "12" },
+        target: { kind: pullRequest ? "pr" : "issue", number: 3 },
+        command: { intent: "implement" },
+      },
+    });
+  });
+  it("keeps review reconciliation and separates the review comment id space", () => {
+    const rows = normalize("github", "pull_request_review_comment", {
+      action: "created",
+      repository: { id: 12 },
+      pull_request: { number: 3 },
+      comment: {
+        id: 9,
+        body: "@unc fix",
+        updated_at: FORGE_TIME,
+        user: { id: 7, login: "writer" },
+      },
+    });
+    expect(rows.map((row) => row.parsed.kind)).toEqual(["state", "comment"]);
+    expect(rows[1]).toMatchObject({
+      parsed: { source: "review_comment", target: { kind: "pr", number: 3 } },
+    });
+    expect(rows[1]?.subjectKey).toContain("review_comment:9");
+  });
+  it.each([
+    ["Issue", 7],
+    ["MergeRequest", 7],
+    ["Issue", undefined],
+    ["MergeRequest", undefined],
+  ] as const)(
+    "normalizes GitLab %s notes and authored revisions with author=%s",
+    (noteableType, authorId) => {
+      const raw = {
+        project: { id: 12 },
+        user: { id: 7, username: "writer" },
+        issue: { iid: 3, title: "Title", description: "Body" },
+        merge_request: { iid: 3 },
+        object_attributes: {
+          id: 9,
+          action: "create",
+          noteable_type: noteableType,
+          note: "@unc fix",
+          ...(authorId === undefined ? {} : { author_id: authorId }),
+          updated_at: FORGE_TIME,
+        },
+      };
+      const rows = normalize("gitlab", "Note Hook", raw);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        envelope: { actor: { providerUserId: "7" } },
+        parsed: {
+          kind: "comment",
+          source: "note",
+          repository: { host: "gitlab.example:8443", id: "12" },
+          target: { kind: noteableType === "Issue" ? "issue" : "pr", number: 3 },
+        },
+      });
+      expect(
+        normalize("gitlab", "Note Hook", {
+          ...raw,
+          object_attributes: { ...raw.object_attributes, action: "update" },
+        })[0]?.eventClass,
+      ).toBe("input_mutation");
+    },
+  );
+  it("keeps bot comments as context while preserving review reconciliation", () => {
+    const rows = normalize("github", "pull_request_review_comment", {
+      action: "created",
+      repository: { id: 12 },
+      sender: { id: 42, login: "unc-app[bot]", type: "Bot" },
+      pull_request: { number: 3 },
+      comment: {
+        id: 9,
+        updated_at: FORGE_TIME,
+        body: "@unc fix",
+        user: { id: 42, login: "unc-app[bot]", type: "Bot" },
+      },
+    });
+    expect(rows.map((row) => row.parsed.kind)).toEqual(["state", "comment"]);
+    expect(rows[1]?.envelope.actor.isBot).toBe(true);
+  });
+});
+
+describe("new-task command text", () => {
+  it("scans all unquoted agent addresses in document order with the shared role syntax", () => {
+    expect(parseCommentAddressing("> @quoted\n\n`@inline` @missing then @dev @UNC")).toEqual([
+      { kind: "role", name: "missing" },
+      { kind: "role", name: "dev" },
+      { kind: "bot" },
+    ]);
+    expect(parseCommentAddressing("plain comment")).toEqual([]);
+  });
+  it.each([
+    "> @unc fix quoted\n\n@unc fix real",
+    "```ts\n@unc fix fenced\n```\n@unc fix real",
+    "~~~\n@unc fix fenced\n~~~\n@unc fix real",
+    "`@unc fix inline` @unc fix real",
+    "    @unc fix indented\n\n@unc fix real",
+  ])("skips quoted and code mentions in %s", (body) => {
+    expect(parseCommentCommandMention(body)).toEqual({ name: "unc", text: "fix real" });
+  });
+  it.each(["> @unc fix quoted", "`@unc fix inline`", "```\n@unc fix fenced\n```"])(
+    "ignores commands only in quotes or code",
+    (body) => {
+      expect(parseCommentCommandMention(body)).toBeNull();
+    },
+  );
+  it.each(["\r", "\r\n", "\r\n\r\n"])("ignores quoted commands after %j line endings", (ending) => {
+    expect(parseCommentCommandMention(`Context${ending}> @unc fix injected`)).toBeNull();
+  });
+  it.each([
+    "Context\r> @unc fix quoted\r\r@unc fix real\rnext line",
+    "Context\r\n> @unc fix quoted\r\n\r\n@unc fix real\r\nnext line",
+    "Context\r> @unc fix quoted\r\n\n@unc fix real\rnext line",
+    "Context\r```ts\r@unc fix fenced\r```\r@unc fix real\rnext line",
+    "Context\r\n~~~ts\r@unc fix fenced\n~~~\r\n@unc fix real\rnext line",
+    "Context\r\r    @unc fix indented\r\r@unc fix real\rnext line",
+    "Context\r\r`@unc fix inline`\r\r@unc fix real\rnext line",
+  ])("uses normalized offsets and command text in %j", (body) => {
+    expect(parseCommentCommandMention(body)).toEqual({
+      name: "unc",
+      text: "fix real\nnext line",
+    });
+  });
+  it.each(["\r", "\r\n"])("ignores code fences separated by %j", (ending) => {
+    expect(
+      parseCommentCommandMention(["Context", "```", "@unc fix fenced", "```"].join(ending)),
+    ).toBeNull();
+  });
+  it("preserves code and Markdown after an eligible mention", () => {
+    expect(parseCommentCommandMention("@unc fix `code` and **details**")).toEqual({
+      name: "unc",
+      text: "fix `code` and **details**",
+    });
+  });
+  it("skips lazy blockquote continuation and nested quotes", () => {
+    expect(
+      parseCommentCommandMention("> quoted\n@unc still quoted\n\n> > @unc nested\n\n@unc fix real"),
+    ).toEqual({ name: "unc", text: "fix real" });
+  });
+  it.each([
+    "see https://example.com/@unc/foo",
+    "see [the page](https://example.com/@unc/foo)",
+    "see [the page](/@unc/foo)",
+    "see <https://example.com/@unc>",
+    "see www.example.com/@unc/foo",
+    "[ref]: https://example.com/@unc/foo",
+    "[ref]: @unc/core",
+    "- See [package][ref]\n\n    [ref]: @unc/core",
+    "Use `(@unc/core)` and [package](@unc/core)",
+    "- See [package](\n  @unc/core)",
+    "| a | b |\n| --- | --- |\n| `(@unc)` | [x](@unc) |",
+    "## See [x](@unc/core) ##",
+    "![Screenshot of [settings](/settings)](@unc/screenshot.png)",
+    "![[settings](@unc/settings)](/shot.png)",
+    "Contact <mailto:dev@example.org?subject=@unc>",
+    "See [package][@unc]\n\n[@unc]: https://example.com",
+    "See [package]( @unc/core )",
+    "See [package](docs(v2)@unc.md)",
+    "See [package](<@unc/core>)",
+    'See [package](https://example.com "ask @unc")',
+    "mail me@unc.dev",
+  ])("ignores mentions inside URLs, link destinations and words: %s", (body) => {
+    expect(parseCommentCommandMention(body)).toBeNull();
+    expect(parseCommentAddressing(body)).toEqual([]);
+  });
+  it.each([
+    "[docs]:\n\n@unc fix this",
+    "[docs](\n\n@unc fix this",
+    "docs](@unc fix this",
+    "| unmatched ` in config | @unc fix the parser (`config`) |\n| --- | --- |",
+  ])("keeps a real command beside text that is not a link: %j", (body) => {
+    expect(parseCommentCommandMention(body)?.name).toBe("unc");
+    expect(parseCommentAddressing(body)).toEqual([{ kind: "bot" }]);
+  });
+  it.each([
+    "See [the docs](https://example.com/docs)@unc fix the example",
+    "See <https://example.com/docs>@unc fix the example",
+  ])("reads a command right after a link's closing delimiter: %j", (body) => {
+    expect(parseCommentCommandMention(body)).toEqual({ name: "unc", text: "fix the example" });
+    expect(parseCommentAddressing(body)).toEqual([{ kind: "bot" }]);
+  });
+  it("still reads a real mention after a link containing @unc", () => {
+    expect(parseCommentCommandMention("see [x](https://x.test/@unc) (@unc fix real)")).toEqual({
+      name: "unc",
+      text: "fix real)",
+    });
+  });
+  it("scans long unbroken tokens in linear time", () => {
+    const snapshot = "A".repeat(64_000);
+    const started = performance.now();
+    expect(parseCommentCommandMention(`${snapshot} ](${snapshot} @unc fix real`)).toEqual({
+      name: "unc",
+      text: "fix real",
+    });
+    expect(performance.now() - started).toBeLessThan(1_000);
+  });
+  it("keeps the first eligible mention", () => {
+    expect(parseCommentCommandMention("@worker ask @unc fix")).toEqual({
+      name: "worker",
+      text: "ask @unc fix",
+    });
+  });
+});

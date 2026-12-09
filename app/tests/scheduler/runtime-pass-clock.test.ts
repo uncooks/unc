@@ -1,0 +1,491 @@
+import { runRuntimeServicePass } from "@/server/scheduler/runtime-service-pass";
+import { DEFAULT_POLL_GUARDRAIL_SETTINGS } from "@/lib/guardrails";
+import type { AgentLifecycleEventPayload } from "@/lib/lifecycle-events";
+import {
+  agents,
+  pollGuardrailEpisodes,
+  runtimes,
+  schedulerWakeups,
+  taskEffects,
+  tasks,
+} from "@/server/db/schema";
+import { WORKTREE_SWEEP_INTERVAL_MS } from "@/server/engine/worktree-sweep";
+import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
+import { sendRuntimeCommand } from "@/server/runtime/commands";
+import { markRuntimeReady, resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
+import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
+import { sessionAuthority } from "@/server/runtime/session-authority";
+import { runRuntimePass } from "@/server/scheduler/runtime-pass";
+import type { RuntimeStageResult } from "@/server/scheduler/types";
+import { claimDueWakeups, completeWakeup, requestDispatch } from "@/server/scheduler/wakeups";
+import { recoverExpiredEffectLeases } from "@/server/task-state/effects/recovery";
+import { EFFECT_HANDLERS } from "@/server/task-state/effects/routing";
+import { eq } from "drizzle-orm";
+import { ulid } from "ulid";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  createTestDatabase,
+  destroyTestDatabase,
+  observeTestDatabase,
+  type LoggedQuery,
+} from "../helpers/db";
+import { scaffoldTask } from "../helpers/fixtures";
+import { runSendBoundary } from "../helpers/runtime-command-mocks";
+import { NOW, seedSchedulerRuntime } from "../helpers/scheduler-foundation";
+
+vi.mock("@/server/runtime/connection", async (original) => {
+  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
+  return currentRuntimeConnectionMock(
+    await original<typeof import("@/server/runtime/connection")>(),
+    {
+      authorityForRuntime: vi.fn((id: string) => sessionAuthority(id, `${id}-connection`, 1)),
+    },
+  );
+});
+
+vi.mock("@/server/runtime/commands", async (original) => {
+  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
+  return {
+    ...(await original<typeof import("@/server/runtime/commands")>()),
+    sendRuntimeCommand: checkedRuntimeCommandMock(
+      async (...args: Parameters<typeof sendRuntimeCommand>) => {
+        await runSendBoundary(args);
+        return {
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck" as const,
+          commandId: "worktree-clock-test",
+          accepted: true,
+          result: { entries: [], unparsed: [], nextCursor: null },
+        };
+      },
+    ),
+  };
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  resetRuntimeConnectionsForTests();
+  vi.unstubAllEnvs();
+});
+
+describe("runtime pass SQL clock bindings", () => {
+  it("schedules the next worktree sweep from completion after a slow runtime command", async () => {
+    vi.stubEnv("WORKTREE_SWEEP_DISABLED", "false");
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const session = await seedSchedulerRuntime(db, "slow-worktree-runtime", NOW);
+      markRuntimeReady(session.runtimeId, session.connectionId, session.activeConnectionSeq);
+      await requestDispatch(db, session.runtimeId, { lane: "service", now: NOW });
+      const [wakeup] = await claimDueWakeups(db, {
+        lane: "service",
+        localSessions: [session],
+        limit: 1,
+        now: NOW,
+      });
+      if (!wakeup) throw new Error("expected runtime wakeup");
+      let now = NOW;
+      vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+        await runSendBoundary(args);
+        now = new Date(NOW.getTime() + 31_000);
+        return {
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck" as const,
+          commandId: "slow-worktree-clock-test",
+          accepted: true,
+          result: { entries: [], unparsed: [], nextCursor: null },
+        };
+      });
+      const result = await runRuntimeServicePass(wakeup, { db, now: () => now });
+      const nextSweep = new Date(now.getTime() + WORKTREE_SWEEP_INTERVAL_MS);
+      expect(result).toEqual({ more: false, nextDueAt: nextSweep, selfRearm: false });
+      const [runtime] = await db.select().from(runtimes).where(eq(runtimes.id, session.runtimeId));
+      expect(runtime?.worktreeSweepDueAt).toEqual(nextSweep);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("executes every maintenance helper and all four stages with an injected timestamp", async () => {
+    vi.stubEnv("WORKTREE_SWEEP_DISABLED", "false");
+    const { pglite } = await createTestDatabase();
+    try {
+      const { db, queries } = observeTestDatabase(pglite);
+      const session = await seedSchedulerRuntime(db, "clock-runtime", NOW);
+      markRuntimeReady(session.runtimeId, session.connectionId, session.activeConnectionSeq);
+      await requestDispatch(db, session.runtimeId, { now: NOW });
+      const [wakeup] = await claimDueWakeups(db, { localSessions: [session], limit: 1, now: NOW });
+      if (!wakeup) throw new Error("expected runtime wakeup");
+      queries.length = 0;
+      const stages: number[] = [];
+      const stageQueries: LoggedQuery[][] = [];
+      let stageStart = 0;
+      const result = await runRuntimePass(wakeup, {
+        db,
+        now: () => NOW,
+        beforeStage: (index, context) => {
+          expect(context.now).toEqual(NOW);
+          stages.push(index);
+          stageStart = queries.length;
+          return Promise.resolve();
+        },
+        afterStage: () => {
+          stageQueries.push(queries.slice(stageStart));
+          return Promise.resolve();
+        },
+      });
+      expect(stages).toEqual([1, 2, 3, 4]);
+      const maintenanceProbe = stageQueries[0]?.find(({ sql }) => sql.includes("AS effects_at"));
+      if (!maintenanceProbe) throw new Error("expected maintenance probe");
+      for (const column of [
+        '"dispatch_claimed_at"',
+        '"target_agent_id"',
+        '"intentional_stop_at"',
+        '"validator_recycle_token"',
+        '"validation_rounds"',
+        '"poll_guardrail_episodes"',
+        '"usage_probe_due_at"',
+        '"runtime_idle_since"',
+        '"next_attempt_at"',
+        '"claim_until"',
+      ]) {
+        expect(maintenanceProbe.sql).toContain(column);
+      }
+
+      function expectClockBind(queries: readonly LoggedQuery[], predicate: RegExp) {
+        for (const { sql, params } of queries) {
+          const bind = predicate.exec(sql)?.[1];
+          if (bind === undefined) continue;
+          const value = params[Number(bind) - 1];
+          expect(value instanceof Date ? value.toISOString() : value, String(predicate)).toBe(
+            NOW.toISOString(),
+          );
+          return;
+        }
+        throw new Error(`missing bound clock for ${predicate}`);
+      }
+      // Cancellation readiness compares the earliest indexed deadline to the
+      // injected clock. Check each stage's SQL bind, not only its context.
+      expectClockBind([maintenanceProbe], /work\.cancellation_at <= \$(\d+)::timestamptz/);
+      expectClockBind(stageQueries[1] ?? [], /agents\.runtime_observed_at <= \$(\d+)::timestamptz/);
+      expectClockBind(stageQueries[2] ?? [], /agents\.retry_not_before <= \$(\d+)::timestamptz/);
+      expectClockBind(stageQueries[3] ?? [], /e\.interrupt_due_at > \$(\d+)::timestamptz/);
+      expect(sendRuntimeCommand).not.toHaveBeenCalled();
+      expect(result).toEqual({ more: false, nextDueAt: null, selfRearm: false });
+      const [runtime] = await db.select().from(runtimes).where(eq(runtimes.id, session.runtimeId));
+      expect(runtime?.worktreeSweepDueAt).toBeNull();
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});
+
+it.each(["retry", "interrupt"] as const)(
+  "retains a crossing %s deadline and executes the skipped work on the follow-up",
+  async (kind) => {
+    vi.stubEnv("WORKTREE_SWEEP_DISABLED", "true");
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const session = await seedSchedulerRuntime(db, "crossing-runtime", NOW);
+      const retry = kind === "retry";
+      const fixture = await scaffoldTask(db, {
+        taskStatus: "running",
+        withWorker: false,
+        coordinatorState: retry ? "unknown" : "working",
+        withRuntime: { coordinatorRuntimeId: session.runtimeId },
+      });
+      const due = new Date(NOW.getTime() + 2_000);
+      const completed = new Date(NOW.getTime() + 3_000);
+      await db
+        .update(runtimes)
+        .set({
+          accountId: fixture.accountId,
+          assigneeUserId: null,
+          safetyCheckAt: null,
+          availableAdapters: [
+            {
+              id: "claude",
+              name: "Claude",
+              models: [
+                { efforts: [], id: "opus" },
+                { efforts: [], id: "sonnet" },
+              ],
+            },
+          ],
+        })
+        .where(eq(runtimes.id, session.runtimeId));
+      const incarnation = crypto.randomUUID();
+      const identity = {
+        agentId: fixture.coordinator.id,
+        runtimeId: session.runtimeId,
+        executionGeneration: 0,
+        spawnIncarnationId: incarnation,
+      };
+      const payloads: AgentLifecycleEventPayload[] = [
+        { type: "AgentLifecycleSpawnRequested", ...identity },
+        { type: "AgentLifecycleSpawned", ...identity, pid: 42, turnEpoch: 0 },
+        ...(retry
+          ? [
+              {
+                type: "AgentLifecycleExited" as const,
+                ...identity,
+                state: "errored" as const,
+                reason: "error" as const,
+                exitCode: 1,
+                signal: null,
+              },
+            ]
+          : []),
+      ];
+      for (const payload of payloads) {
+        await db.transaction(async (tx) => {
+          const [agent] = await tx
+            .select()
+            .from(agents)
+            .where(eq(agents.id, fixture.coordinator.id));
+          if (!agent) throw new Error("missing lifecycle agent");
+          await appendAndProjectAgentLifecycle(tx, {
+            taskId: fixture.taskId,
+            agentId: agent.id,
+            previousLifecycleEventId: agent.lastLifecycleEventId,
+            dedupeKey: ulid(),
+            source: "runtime",
+            payload,
+          });
+        });
+      }
+      const episodeId = ulid();
+      if (retry)
+        await db
+          .update(agents)
+          .set({ retryNotBefore: due })
+          .where(eq(agents.id, fixture.coordinator.id));
+      if (kind === "interrupt") {
+        await db
+          .update(agents)
+          .set({ sessionId: "crossing-session" })
+          .where(eq(agents.id, fixture.coordinator.id));
+        await db.insert(pollGuardrailEpisodes).values({
+          id: episodeId,
+          taskId: fixture.taskId,
+          agentId: fixture.coordinator.id,
+          audience: "coordinator",
+          waitingReason: "question",
+          sessionId: "crossing-session",
+          turnIncarnationId: incarnation,
+          turnEpoch: 0,
+          settingsSnapshot: DEFAULT_POLL_GUARDRAIL_SETTINGS,
+          firstPollAt: NOW,
+          lastPollAt: NOW,
+          consecutivePolls: 8,
+          interruptDueAt: due,
+          actions: {
+            interrupt: {
+              version: 1,
+              status: "pending",
+              requestedAt: NOW.toISOString(),
+              triggerEventId: null,
+              runLength: 8,
+              runtimeId: session.runtimeId,
+              pid: 42,
+              claimAttempts: 0,
+            },
+          },
+        });
+      }
+      await requestDispatch(db, session.runtimeId, { now: NOW });
+      const [wakeup] = await claimDueWakeups(db, { localSessions: [session], limit: 1, now: NOW });
+      if (!wakeup) throw new Error("missing wakeup");
+      let now = NOW;
+      const first = await runRuntimePass(wakeup, {
+        db,
+        now: () => now,
+        beforeStage: (index) => {
+          if (index === 4) now = completed;
+          return Promise.resolve();
+        },
+      });
+      expect(first.nextDueAt).toEqual(completed);
+      await completeWakeup(db, session.runtimeId, wakeup.leaseToken, {
+        nextDueAt: first.nextDueAt,
+        failed: false,
+        now,
+      });
+      expect(
+        (
+          await db
+            .select()
+            .from(schedulerWakeups)
+            .where(eq(schedulerWakeups.runtimeId, session.runtimeId))
+        )[0],
+      ).toMatchObject({ seq: wakeup.seq, dueAt: completed, leaseToken: null });
+      expect(
+        (await db.select().from(runtimes).where(eq(runtimes.id, session.runtimeId)))[0]
+          ?.safetyCheckAt,
+      ).toBeNull();
+      const [followup] = await claimDueWakeups(db, { localSessions: [session], limit: 1, now });
+      if (!followup) throw new Error("missing retained wakeup");
+      const { acceptRuntimeCommandWithProcessEvidence } =
+        await import("../helpers/runtime-command-lifecycle");
+      const outcomes: RuntimeStageResult[] = [];
+      await vi.mocked(sendRuntimeCommand).withImplementation(
+        async (...args: Parameters<typeof sendRuntimeCommand>) => {
+          const ack = await acceptRuntimeCommandWithProcessEvidence(db, ...args);
+          return args[1].type === "InterruptAgent"
+            ? { ...ack, result: { status: "applied" } }
+            : ack;
+        },
+        async () => {
+          outcomes.push(await runRuntimePass(followup, { db, now: () => now }));
+        },
+      );
+      const second = outcomes[0];
+      if (!second) throw new Error("missing follow-up result");
+      if (kind === "retry")
+        expect(
+          (await db.select().from(agents).where(eq(agents.id, fixture.coordinator.id)))[0],
+        ).toMatchObject({ executionGeneration: 1, retryNotBefore: null });
+      if (kind === "interrupt")
+        expect(
+          (
+            await db
+              .select()
+              .from(pollGuardrailEpisodes)
+              .where(eq(pollGuardrailEpisodes.id, episodeId))
+          )[0]?.actions.interrupt?.status,
+        ).toBe("applied");
+      await completeWakeup(db, session.runtimeId, followup.leaseToken, {
+        nextDueAt: second.nextDueAt,
+        failed: false,
+        now,
+      });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  },
+);
+
+it.each(["available", "retry-floor", "lease", "gave-up"] as const)(
+  "keeps an effect %s deadline when the clock advances after its empty enumeration",
+  async (kind) => {
+    vi.stubEnv("WORKTREE_SWEEP_DISABLED", "true");
+    const { pglite } = await createTestDatabase();
+    try {
+      const { db, queries } = observeTestDatabase(pglite);
+      const session = await seedSchedulerRuntime(db, "effect-clock-runtime", NOW);
+      const fixture = await scaffoldTask(db, {
+        withWorker: false,
+        coordinatorState: "unknown",
+        withRuntime: { coordinatorRuntimeId: session.runtimeId },
+      });
+      await db
+        .update(runtimes)
+        .set({
+          accountId: fixture.accountId,
+          assigneeUserId: null,
+          safetyCheckAt: null,
+        })
+        .where(eq(runtimes.id, session.runtimeId));
+      await db
+        .update(tasks)
+        .set({ runtimeId: session.runtimeId })
+        .where(eq(tasks.id, fixture.taskId));
+      const due = new Date(NOW.getTime() + 2_000);
+      const completed = new Date(NOW.getTime() + 3_000);
+      const effectId = ulid();
+      await db.insert(taskEffects).values({
+        id: effectId,
+        taskId: fixture.taskId,
+        originCycle: 1,
+        effectKind: "commit_artifact_reconcile",
+        target: "clock-artifact",
+        runtimeId: session.runtimeId,
+        state: kind === "lease" ? "leased" : "pending",
+        availableAt: kind === "retry-floor" || kind === "lease" ? NOW : due,
+        retryNotBefore: kind === "retry-floor" ? due : null,
+        retryGaveUpAt: kind === "gave-up" ? NOW : null,
+        leaseToken: kind === "lease" ? "expired-clock-token" : null,
+        leaseExpiresAt: kind === "lease" ? due : null,
+        attemptState: kind === "lease" ? "claimed" : null,
+        attempts: kind === "lease" ? 1 : 0,
+        payload: {},
+      });
+      const handler = vi
+        .spyOn(EFFECT_HANDLERS, "commit_artifact_reconcile")
+        .mockResolvedValue({ outcome: "succeeded" });
+      await db.delete(schedulerWakeups);
+      await requestDispatch(db, session.runtimeId, { now: NOW });
+      const [wakeup] = await claimDueWakeups(db, { localSessions: [session], limit: 1, now: NOW });
+      if (!wakeup) throw new Error("missing effect wakeup");
+      queries.length = 0;
+      let now = NOW;
+      const clock = () => {
+        if (
+          // The maintenance probe is the pass's (empty) effect enumeration.
+          queries.some((query) => query.sql.includes("AS effects_at"))
+        )
+          now = completed;
+        return now;
+      };
+      const first = await runRuntimePass(wakeup, { db, now: clock });
+      expect(now).toEqual(completed);
+      expect(handler).not.toHaveBeenCalled();
+      expect(first.nextDueAt).toEqual(kind === "gave-up" ? null : completed);
+      await completeWakeup(db, session.runtimeId, wakeup.leaseToken, {
+        nextDueAt: first.nextDueAt,
+        failed: false,
+        now,
+      });
+      expect(
+        (await db.select().from(runtimes).where(eq(runtimes.id, session.runtimeId)))[0]
+          ?.safetyCheckAt,
+      ).toBeNull();
+      if (kind === "gave-up") {
+        expect(await claimDueWakeups(db, { localSessions: [session], limit: 1, now })).toEqual([]);
+        return;
+      }
+      expect(
+        (
+          await db
+            .select()
+            .from(schedulerWakeups)
+            .where(eq(schedulerWakeups.runtimeId, session.runtimeId))
+        )[0],
+      ).toMatchObject({ seq: wakeup.seq, dueAt: completed, leaseToken: null });
+      const [followup] = await claimDueWakeups(db, { localSessions: [session], limit: 1, now });
+      if (!followup) throw new Error("missing effect follow-up");
+      if (kind === "lease") {
+        const recovery = await recoverExpiredEffectLeases(db, { now, limit: 1 });
+        expect(recovery.rearmed).toBe(1);
+        expect(
+          (await db.select().from(taskEffects).where(eq(taskEffects.id, effectId)))[0],
+        ).toMatchObject({ state: "pending", leaseToken: null });
+      }
+      const second = await runRuntimePass(followup, { db, now: () => now });
+      await completeWakeup(db, session.runtimeId, followup.leaseToken, {
+        nextDueAt: second.nextDueAt,
+        failed: false,
+        now,
+      });
+      if (kind === "lease") {
+        const [effect] = await db.select().from(taskEffects).where(eq(taskEffects.id, effectId));
+        if (!effect) throw new Error("missing recovered effect");
+        now = new Date(
+          Math.max(effect.availableAt.getTime(), effect.retryNotBefore?.getTime() ?? 0),
+        );
+        await db
+          .update(runtimes)
+          .set({ connectionLeaseAt: now })
+          .where(eq(runtimes.id, session.runtimeId));
+        const [retry] = await claimDueWakeups(db, { localSessions: [session], limit: 1, now });
+        if (!retry) throw new Error("missing recovered effect retry wakeup");
+        await runRuntimePass(retry, { db, now: () => now });
+      }
+      expect(handler).toHaveBeenCalledTimes(1);
+      expect(
+        (await db.select().from(taskEffects).where(eq(taskEffects.id, effectId)))[0]?.state,
+      ).toBe("succeeded");
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  },
+);

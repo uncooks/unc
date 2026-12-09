@@ -1,0 +1,2 @@
+DROP INDEX "result_member_merge_commands_attempt_live_uidx";--> statement-breakpoint
+CREATE UNIQUE INDEX "result_member_merge_commands_attempt_live_uidx" ON "result_member_merge_commands" ("attempt_id") WHERE "state" <> 'rejected' AND NOT ("state" = 'abandoned' AND "provider_mutation_state" = 'not_started');

@@ -1,0 +1,2 @@
+ALTER TABLE "integration_action_receipt_steps" ADD COLUMN "planned_observation_id" text;--> statement-breakpoint
+ALTER TABLE "integration_action_receipt_steps" ADD CONSTRAINT "integration_action_receipt_steps_planned_observation_fkey" FOREIGN KEY ("project_id","planned_observation_id") REFERENCES "document_observations"("project_id","id") ON DELETE RESTRICT;

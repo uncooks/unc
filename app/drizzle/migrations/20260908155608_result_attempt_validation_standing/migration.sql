@@ -1,0 +1,2 @@
+ALTER TABLE "result_attempts" ADD COLUMN "validation_standing" text;--> statement-breakpoint
+ALTER TABLE "result_attempts" ADD CONSTRAINT "result_attempts_validation_standing_check" CHECK ("validation_standing" IS NULL OR "validation_standing" IN ('unavailable', 'running', 'failed'));

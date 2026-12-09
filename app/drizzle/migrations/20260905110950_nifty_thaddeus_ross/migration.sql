@@ -1,0 +1,6 @@
+ALTER TABLE "task_input_receipts" ADD COLUMN "refused_at" timestamp with time zone;--> statement-breakpoint
+ALTER TABLE "task_input_receipts" ADD COLUMN "refusal_reason" text;--> statement-breakpoint
+CREATE UNIQUE INDEX "task_input_repair_dispositions_receipt_uidx" ON "task_input_repair_dispositions" ("receipt_id") WHERE "receipt_id" IS NOT NULL;--> statement-breakpoint
+ALTER TABLE "task_input_receipts" ADD CONSTRAINT "task_input_receipts_refusal_reason_check" CHECK ("refusal_reason" IS NULL OR "refusal_reason" IN ('receipt_intent_mismatch', 'unauthorized_source', 'malformed_candidate', 'cancelled'));--> statement-breakpoint
+ALTER TABLE "task_input_receipts" DROP CONSTRAINT "task_input_receipts_status_check", ADD CONSTRAINT "task_input_receipts_status_check" CHECK ("status" IN ('queued', 'delivered', 'refused'));--> statement-breakpoint
+ALTER TABLE "task_input_receipts" DROP CONSTRAINT "task_input_receipts_completion_check", ADD CONSTRAINT "task_input_receipts_completion_check" CHECK (("status" = 'queued' AND "delivered_at" IS NULL AND "refused_at" IS NULL AND "refusal_reason" IS NULL) OR ("status" = 'delivered' AND "delivered_at" IS NOT NULL AND "refused_at" IS NULL AND "refusal_reason" IS NULL) OR ("status" = 'refused' AND "delivered_at" IS NULL AND "refused_at" IS NOT NULL AND "refusal_reason" IS NOT NULL));

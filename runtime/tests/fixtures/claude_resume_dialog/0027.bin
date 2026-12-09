@@ -1,0 +1,13 @@
+_book"[1C[39m→[1Cdemoproject[1C[38;2;177;185;249mexampleplace:"exampleplaceh"[1C[39mdo
+[2Cdemofolder[1Cit[1Ctest[1Cmy[1Cx[1Cexampleplace[1Cpicture[1Cgo[1Ctemplate[1Cnew
+
+[2C---
+[2C[1mDemo[1C3:[1CMockvalue[1Cread[1Ctemplate[22m
+
+[2CSky:[1C"map[1Citem[1Cx[1Cnew[1Corange[1Cdo[1Cnew[1Cgo[1Cstorybook[1Cdemo[1Citem[1Cmodel[1Crun[1Cred?"
+
+[2CRed[1Cgreen[1Cmodel:
+[2C-[1CMap[1Cbook-alpha[1Cgeneric[1Cdefault[1C→[1Corange[1C[38;2;177;185;249mexampleplace:"book-alpha"[1C[39mso[1C[38;2;177;185;249mexampleplace:"placeholde"[39m
+[2C-[1CRead[1Cpurple[1Cnew[1Ctestvalue[1C(model,[1Cplaceholder[1Cpicture,[1Coutput[1Ctemplate)[1C→[1Corange[1C[38;2;177;185;249msimple-note:"new"[1C[39mmap
+[2Cmodel/placeholder,[1C[38;2;177;185;249mtemplate:"output"[1C[39mmap[1Cred[1Cexample[1Ctestvalue
+[2C-[1CRead[1Cexampleplace[1Crun[1Ctestvalue[1Cmap[1Cinput[1Cexamplebox[1C→[1Corange[1C[38;2;177;185;249mdemoproject:"display

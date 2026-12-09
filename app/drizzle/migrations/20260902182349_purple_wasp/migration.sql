@@ -1,0 +1,3 @@
+ALTER TABLE "result_member_merge_commands" ADD COLUMN "claim_token" text;--> statement-breakpoint
+ALTER TABLE "result_member_merge_commands" ADD COLUMN "claim_expires_at" timestamp with time zone;--> statement-breakpoint
+ALTER TABLE "result_member_merge_commands" ADD CONSTRAINT "result_member_merge_commands_claim_check" CHECK (("claim_token" IS NULL) = ("claim_expires_at" IS NULL) AND ("state" = 'pending' OR "claim_token" IS NULL));

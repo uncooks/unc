@@ -1,0 +1,2 @@
+ALTER TABLE "project_task_card_counters" ADD COLUMN "journal_floor_seq" bigint DEFAULT 0 NOT NULL;--> statement-breakpoint
+CREATE INDEX "task_card_changes_delete_created_idx" ON "task_card_changes" ("created_at") WHERE "kind" = 'delete';

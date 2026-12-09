@@ -1,0 +1,1 @@
+ALTER TABLE "agents" ADD COLUMN "memory_save_reflected_at" timestamp with time zone;

@@ -1,0 +1,260 @@
+//! Credentialed forge REST requests stay inside the runtime process.
+mod artifacts;
+mod ci;
+mod commit_checks;
+mod error_body;
+mod forge_items;
+mod github;
+mod gitlab;
+mod logs;
+mod routing;
+#[cfg(test)]
+mod tests;
+mod transport;
+
+use crate::{
+    kbs::SecretString,
+    types::{GitProviderKind, ProviderOperation, ProviderResultFeature},
+};
+use serde_json::{json, Value};
+use std::time::Instant;
+use transport::{ProviderError, Transport};
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "This boundary accepts the admitted provider command and its runtime transport policy."
+)]
+pub async fn execute(
+    provider: GitProviderKind,
+    repo_url: &str,
+    token: SecretString,
+    auth_scheme: crate::types::GitAuthScheme,
+    deadline_ms: u64,
+    admitted_at: Instant,
+    op: ProviderOperation,
+    result_features: Vec<ProviderResultFeature>,
+    ca_bundle: Option<&std::path::Path>,
+) -> Value {
+    let merge = matches!(op, ProviderOperation::MergePullRequest { .. });
+    let pr_mutation = matches!(
+        op,
+        ProviderOperation::CreatePullRequest { .. }
+            | ProviderOperation::UpdatePullRequest { state: Some(_), .. }
+    );
+    let mut mutation_started = false;
+    let result = async {
+        let origin = crate::kbs::envelope::canonical_origin(repo_url)
+            .map_err(|_| ProviderError::invalid("invalid repository origin"))?;
+        let mut transport = Transport::new(
+            provider,
+            repo_url,
+            &origin,
+            token,
+            auth_scheme,
+            admitted_at,
+            deadline_ms,
+            ca_bundle,
+            op.is_host_op(),
+        )?;
+        transport.result_features = result_features;
+        let result = match provider {
+            GitProviderKind::Github => github::execute(&transport, op).await,
+            GitProviderKind::Gitlab => gitlab::execute(&transport, op).await,
+        };
+        mutation_started = transport.mutation_started();
+        if result.is_ok() {
+            transport.remaining()?;
+        }
+        result
+    }
+    .await;
+    let mut value = match result {
+        Ok(value) => json!({"ok":true,"value":value}),
+        Err(mut error) => {
+            // A malformed successful response after PR mutation is not a
+            // definitive HTTP refusal. The owner must reconcile by identity.
+            if pr_mutation
+                && mutation_started
+                && error.class == "invalid"
+                && error.http_status.is_none()
+            {
+                error.class = "ambiguous";
+            }
+            let mut value = error_result(error);
+            // A PR operation that failed before any mutating HTTP request is
+            // certified unsent, so the control plane can release its admission.
+            if (merge || pr_mutation) && !mutation_started {
+                value["error"]["unsent"] = json!(true);
+            }
+            value
+        }
+    };
+    crate::redaction_policy::redact_provider_result(crate::redaction::global(), &mut value);
+    value
+}
+
+fn error_result(error: ProviderError) -> Value {
+    let code = error.public_code();
+    let mut value = json!({"ok":false,"error":error});
+    value["error"]["publicCode"] = json!(code);
+    value
+}
+
+fn ci_component_error(t: &Transport, component: &str, error: &ProviderError) -> Value {
+    let mut item = json!({"component":component,"publicCode":error.public_code()});
+    if t.result_features
+        .contains(&ProviderResultFeature::ComponentDetail)
+    {
+        if let Some(status) = error.http_status {
+            item["httpStatus"] = json!(status);
+        }
+        if let Some(diagnostic) = &error.diagnostic {
+            item["message"] = json!(crate::redaction_policy::provider_diagnostic(
+                crate::redaction::global(),
+                diagnostic,
+            ));
+        }
+    }
+    item
+}
+
+/// Enforce read bounds again after result redaction expands secret matches.
+pub(crate) fn enforce_forge_item_result_caps(result: &mut Value) {
+    if let Some(value) = result
+        .pointer_mut("/value")
+        .filter(|v| v["item"].get("targetKind").is_some() && v["truncated"].is_boolean())
+    {
+        if let Err(error) = forge_items::enforce_read_caps(value) {
+            *result = error_result(error);
+        }
+    }
+}
+
+/// Publication and CI operations require immutable repository authority.
+async fn bind_operation(
+    t: &Transport,
+    op: &ProviderOperation,
+) -> transport::Result<Option<Transport>> {
+    use ProviderOperation::*;
+    let expected = match op {
+        FindPullRequests {
+            expected_repository_id,
+            ..
+        }
+        | CreatePullRequest {
+            expected_repository_id,
+            ..
+        }
+        | UpdatePullRequest {
+            expected_repository_id,
+            ..
+        }
+        | GetPullRequest {
+            expected_repository_id,
+            ..
+        }
+        | RequestReviewers {
+            expected_repository_id,
+            ..
+        }
+        | ReadFailedJobDetails {
+            expected_repository_id,
+            ..
+        }
+        | ListCiJobArtifacts {
+            expected_repository_id,
+            ..
+        }
+        | UploadCiArtifacts {
+            expected_repository_id,
+            ..
+        } => expected_repository_id,
+        ReadCommitChecks {
+            expected_repository_id,
+            sha,
+            pull_request_number,
+        } => {
+            commit_checks::validate_sha(sha)?;
+            if *pull_request_number == Some(0) {
+                return Err(transport::ProviderError::invalid(
+                    "invalid pull request number",
+                ));
+            }
+            expected_repository_id
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(t.bind_repository(expected).await?))
+}
+
+/// Resolve a user without repository authority, under the admitted host credential.
+async fn resolve_user(t: &Transport, login: &str) -> transport::Result<Value> {
+    use transport::*;
+    fn validate_login(login: &str) -> Result<()> {
+        if login.is_empty() || login.len() > 256 || login.chars().any(char::is_control) {
+            return Err(ProviderError::invalid("invalid user login"));
+        }
+        Ok(())
+    }
+    fn identity(data: &Value, key: &str) -> Result<Value> {
+        let user_id = id(data, "id")?;
+        if user_id.len() > 20
+            || user_id.starts_with('0')
+            || !user_id.bytes().all(|c| c.is_ascii_digit())
+        {
+            return Err(ProviderError::invalid("invalid provider user id"));
+        }
+        let login = string(data, key)?;
+        validate_login(&login)?;
+        Ok(json!({"userId":user_id,"login":login}))
+    }
+    validate_login(login)?;
+    if t.provider == GitProviderKind::Github {
+        let data = t
+            .request(
+                reqwest::Method::GET,
+                &format!("/users/{}", segment(login)?),
+                &[],
+                None,
+                true,
+                None,
+                false,
+            )
+            .await?
+            .json()?;
+        return identity(&data, "login");
+    }
+    let reply = t
+        .request(
+            reqwest::Method::GET,
+            "/users",
+            &[("username", login)],
+            None,
+            true,
+            None,
+            false,
+        )
+        .await?;
+    reply.check()?;
+    if reply.next_page()?.is_some() {
+        return Err(ProviderError::invalid("incomplete user lookup response"));
+    }
+    let data = reply.json()?;
+    let mut found = None;
+    for user in array(&data)? {
+        let user = identity(user, "username")?;
+        if user["login"]
+            .as_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case(login))
+        {
+            if found.is_some() {
+                return Err(ProviderError::class(
+                    "ambiguous",
+                    "multiple matching provider users",
+                ));
+            }
+            found = Some(user);
+        }
+    }
+    found.ok_or_else(|| ProviderError::class("not_found", "provider user not found"))
+}

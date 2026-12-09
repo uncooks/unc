@@ -1,0 +1,1 @@
+DROP TABLE "integration_result_reports";

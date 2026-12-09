@@ -1,0 +1,296 @@
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import { and, eq, sql } from "drizzle-orm";
+
+import { normalizeMarkdown } from "@/lib/normalize-markdown";
+import { taskSupportsValidation } from "@/lib/validation-effort";
+import { isProviderConversationTask, taskPolicyForIdentity } from "@/lib/task-policy";
+import type { AppDb } from "@/server/db/client";
+import { taskStates, tasks, type ValidationEffort } from "@/server/db/schema";
+import {
+  productionTaskEntityMutationBoundary,
+  publishCommittedTaskMutation,
+} from "@/server/engine/user-signals";
+import { InvalidTaskStateProjectionError } from "@/server/task-state/query";
+import { textSeqBump } from "@/server/task-state/text-seq";
+import type { Tx } from "@/server/task-state/tx";
+
+type TaskRow = typeof tasks.$inferSelect;
+type TaskDeliverable = "code" | "answer";
+
+type SetupTaskPatch = Partial<
+  Pick<
+    TaskRow,
+    | "title"
+    | "brief"
+    | "content"
+    | "baseBranch"
+    | "executionPolicy"
+    | "requirePlanApproval"
+    | "deliveryCode"
+    | "resultRequirement"
+    | "validationEffort"
+    | "runDevServer"
+    | "userManaged"
+    | "autoStartRequestedAt"
+  >
+>;
+
+export interface SetupTaskMutationHooks {
+  /** Root preparation precedes the entity/card and task owners. */
+  rootPrelock?: (tx: Tx) => Promise<void>;
+  afterEligibility?: () => void | Promise<void>;
+  /** `previous` is the locked row before this edit's patch. */
+  beforeCommit?: (tx: Tx, task: TaskRow, previous: TaskRow) => void | Promise<void>;
+}
+
+export class SetupTaskMutationRejectedError extends Error {
+  constructor(
+    readonly reason:
+      | "not_found"
+      | "not_setup"
+      | "conflict"
+      | "invalid_edit"
+      | "immutable_code_target",
+    message: string,
+  ) {
+    super(message);
+    this.name = "SetupTaskMutationRejectedError";
+  }
+}
+
+/**
+ * A child's automatic start follows its management mode while it waits in
+ * setup: user-managed children wait for a member's Start, parent-managed
+ * pinned children carry durable start demand.
+ */
+export function childStartDemandPatch(
+  task: Pick<TaskRow, "parentTaskId" | "runtimeId" | "userManaged" | "autoStartRequestedAt">,
+  userManaged: boolean | undefined,
+): Pick<SetupTaskPatch, "autoStartRequestedAt"> {
+  if (userManaged === undefined || userManaged === task.userManaged || task.parentTaskId === null)
+    return {};
+  if (userManaged) return task.autoStartRequestedAt === null ? {} : { autoStartRequestedAt: null };
+  return task.runtimeId === null ? {} : { autoStartRequestedAt: new Date() };
+}
+
+export interface SetupTaskEditInput {
+  projectId: string;
+  taskId: string;
+  title?: string;
+  brief?: string;
+  content?: string;
+  deliverable?: TaskDeliverable;
+  baseBranch?: string;
+  requireSetup?: boolean;
+  requireBrief?: boolean;
+  projectSupportsDeliverable: (deliverable: TaskDeliverable) => boolean;
+}
+
+function exactPatchConditions(task: TaskRow, patch: SetupTaskPatch) {
+  const conditions = [eq(tasks.id, task.id), eq(tasks.projectId, task.projectId)];
+  if (patch.title !== undefined) {
+    conditions.push(sql`${tasks.title} IS NOT DISTINCT FROM ${task.title}`);
+  }
+  if (patch.brief !== undefined) {
+    conditions.push(sql`${tasks.brief} IS NOT DISTINCT FROM ${task.brief}`);
+  }
+  if (patch.content !== undefined) {
+    conditions.push(sql`${tasks.content} IS NOT DISTINCT FROM ${task.content}`);
+  }
+  if (patch.baseBranch !== undefined) {
+    conditions.push(sql`${tasks.baseBranch} IS NOT DISTINCT FROM ${task.baseBranch}`);
+  }
+  if (patch.executionPolicy !== undefined) {
+    conditions.push(eq(tasks.executionPolicy, task.executionPolicy));
+    conditions.push(eq(tasks.requirePlanApproval, task.requirePlanApproval));
+  }
+  if (patch.deliveryCode !== undefined) {
+    conditions.push(sql`${tasks.deliveryCode} IS NOT DISTINCT FROM ${task.deliveryCode}`);
+    conditions.push(sql`${tasks.resultRequirement} IS NOT DISTINCT FROM ${task.resultRequirement}`);
+  }
+  if (patch.validationEffort !== undefined) {
+    conditions.push(sql`${tasks.validationEffort} IS NOT DISTINCT FROM ${task.validationEffort}`);
+  }
+  if (patch.runDevServer !== undefined) {
+    conditions.push(sql`${tasks.runDevServer} IS NOT DISTINCT FROM ${task.runDevServer}`);
+  }
+  if (patch.userManaged !== undefined) {
+    conditions.push(eq(tasks.userManaged, task.userManaged));
+  }
+  return conditions;
+}
+
+async function lockAuthoritativeTask(
+  tx: Tx,
+  input: { projectId: string; taskId: string; requireSetup: boolean },
+): Promise<TaskRow> {
+  const [task] = await tx
+    .select()
+    .from(tasks)
+    .where(and(eq(tasks.id, input.taskId), eq(tasks.projectId, input.projectId)))
+    .for(TASK_ROW_LOCK)
+    .limit(1);
+  if (!task) {
+    throw new SetupTaskMutationRejectedError("not_found", "Task not found");
+  }
+  const [stateRow] = await tx
+    .select()
+    .from(taskStates)
+    .where(eq(taskStates.taskId, task.id))
+    .for("update")
+    .limit(1);
+  if (!stateRow) throw new InvalidTaskStateProjectionError(task.id);
+  if (input.requireSetup && stateRow.phase !== "setup") {
+    throw new SetupTaskMutationRejectedError("not_setup", "Task setup has already finished");
+  }
+  return task;
+}
+
+async function writeExactTaskPatch(tx: Tx, task: TaskRow, patch: SetupTaskPatch): Promise<TaskRow> {
+  const written = await tx
+    .update(tasks)
+    .set({ ...patch, ...textSeqBump(task, patch) })
+    .where(and(...exactPatchConditions(task, patch)))
+    .returning();
+  const updated = written[0];
+  if (!updated) {
+    throw new SetupTaskMutationRejectedError(
+      "conflict",
+      "Task setup changed while the edit was applied",
+    );
+  }
+  const [projected] = await tx.select().from(tasks).where(eq(tasks.id, task.id)).limit(1);
+  return projected ?? updated;
+}
+
+export async function commitSetupTaskEdit(
+  db: AppDb,
+  input: SetupTaskEditInput,
+  hooks: SetupTaskMutationHooks = {},
+): Promise<TaskRow> {
+  const editsSetupOnlyFields =
+    input.brief !== undefined ||
+    input.content !== undefined ||
+    input.baseBranch !== undefined ||
+    input.deliverable !== undefined;
+  const boundary = productionTaskEntityMutationBoundary(db);
+  const settlement = await boundary.settleForPublication(
+    db.transaction(async (tx) => {
+      await hooks.rootPrelock?.(tx);
+      return boundary.mutateInTransaction(tx, input.taskId, async (ownerTx) => {
+        const task = await lockAuthoritativeTask(ownerTx, {
+          projectId: input.projectId,
+          taskId: input.taskId,
+          requireSetup: input.requireSetup ?? editsSetupOnlyFields,
+        });
+        if (input.requireBrief && !task.brief) {
+          throw new SetupTaskMutationRejectedError(
+            "invalid_edit",
+            "task has no brief — fill_task_details is only for brief-created tasks",
+          );
+        }
+        if (
+          input.deliverable !== undefined &&
+          (task.kind !== "regular" ||
+            task.goalTaskId !== null ||
+            isProviderConversationTask(task)) &&
+          !(
+            task.kind === "goal" &&
+            task.parentTaskId !== null &&
+            task.goalTaskId === null &&
+            input.deliverable === "code"
+          )
+        ) {
+          throw new SetupTaskMutationRejectedError(
+            "invalid_edit",
+            "Can only edit the product of ordinary regular tasks",
+          );
+        }
+        if (
+          input.deliverable !== undefined &&
+          !input.projectSupportsDeliverable(input.deliverable)
+        ) {
+          throw new SetupTaskMutationRejectedError(
+            "invalid_edit",
+            "Code tasks require a project with a repository",
+          );
+        }
+        if (task.goalTaskId !== null && input.baseBranch !== undefined) {
+          throw new SetupTaskMutationRejectedError(
+            "invalid_edit",
+            "Goal children use the goal branch",
+          );
+        }
+        if (
+          task.parentTaskId !== null &&
+          task.goalTaskId === null &&
+          input.baseBranch !== undefined &&
+          (input.deliverable ?? (task.deliveryCode === "required" ? "code" : "answer")) === "answer"
+        ) {
+          throw new SetupTaskMutationRejectedError(
+            "invalid_edit",
+            "Other tasks cannot specify a branch",
+          );
+        }
+        await hooks.afterEligibility?.();
+
+        const patch: SetupTaskPatch = {};
+        if (input.title !== undefined) patch.title = input.title;
+        if (input.brief !== undefined) patch.brief = normalizeMarkdown(input.brief);
+        if (input.content !== undefined) patch.content = normalizeMarkdown(input.content);
+        if (input.baseBranch !== undefined) patch.baseBranch = input.baseBranch.trim() || null;
+        if (input.deliverable !== undefined) {
+          Object.assign(
+            patch,
+            taskPolicyForIdentity(task, {
+              product: input.deliverable === "code" ? "code" : "other",
+            }),
+          );
+          if (input.deliverable === "answer") {
+            if (!taskSupportsValidation({ kind: task.kind, deliveryCode: "not_required" }))
+              patch.validationEffort = "off" satisfies ValidationEffort;
+            patch.runDevServer = false;
+            patch.baseBranch = null;
+          }
+        }
+        Object.assign(patch, childStartDemandPatch(task, patch.userManaged));
+        if (task.codeTarget) {
+          if (
+            input.baseBranch !== undefined &&
+            input.baseBranch.trim() !== task.codeTarget.baseBranch
+          ) {
+            throw new SetupTaskMutationRejectedError(
+              "immutable_code_target",
+              `Task ${String(task.number)} follows PR branch ${task.codeTarget.branch}, so its base branch stays ${task.codeTarget.baseBranch}`,
+            );
+          }
+          if (
+            (patch.baseBranch === undefined ? task.baseBranch : patch.baseBranch) !==
+            task.codeTarget.baseBranch
+          )
+            patch.baseBranch = task.codeTarget.baseBranch;
+        }
+        if (Object.keys(patch).length === 0) {
+          await hooks.beforeCommit?.(ownerTx, task, task);
+          return { value: { task, changed: false }, sources: [] };
+        }
+        const updated = await writeExactTaskPatch(ownerTx, task, patch);
+        await hooks.beforeCommit?.(ownerTx, updated, task);
+        return {
+          value: { task: updated, changed: true },
+          sources: ["tasks"],
+        };
+      });
+    }),
+    [input.taskId],
+  );
+  if (settlement.value.changed) {
+    await publishCommittedTaskMutation(db, {
+      taskId: input.taskId,
+      projectId: input.projectId,
+      signals: [{ tag: "taskChanged" }, { tag: "taskListChanged" }],
+      settlement,
+    });
+  }
+  return settlement.value.task;
+}

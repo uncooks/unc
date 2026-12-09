@@ -1,0 +1,1 @@
+ALTER TABLE "runtime_state_stream_cursors" ADD COLUMN "snapshot_sequence" bigint DEFAULT 0 NOT NULL;

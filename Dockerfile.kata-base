@@ -1,0 +1,79 @@
+# =============================================================================
+# unc — Kata docker-in-guest base (composable)
+# =============================================================================
+# Adds a full docker ENGINE (daemon, not just the CLI) + a storage/daemon
+# entrypoint on top of an arbitrary BASE_IMAGE. Under Kata there is no host
+# docker.sock, so the guest runs its own dockerd against a hot-plugged
+# virtio-blk data-root (spike 2: overlay2 needs a block device; virtiofs falls
+# back to vfs).
+#
+# Composable by design (one transform, selected by BASE_IMAGE):
+#   tier 1 (now):   BASE_IMAGE = reg.ex.test/acme/unc/runtime:latest-<IID>
+#                   -> reg.ex.test/acme/unc/runtime:dind-latest-<IID>
+#   tier 2 (later): BASE_IMAGE = the app/pg image -> per-account appliance
+#
+# dockerd here serves ONLY the agent's UNTRUSTED nested testcontainers. Under
+# CoCo it is never used to launch trusted components: trusted images are signed payloads pinned by
+# digest in HOST_DATA and launched by a measured component.
+#
+# Build (context = repo root):
+#   docker build -f Dockerfile.kata-base \
+#     --build-arg BASE_IMAGE=reg.ex.test/acme/unc/runtime:latest-<IID> \
+#     -t reg.ex.test/acme/unc/runtime:dind-latest-<IID> .
+# =============================================================================
+
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+
+USER root
+
+# Docker CE ENGINE (daemon + CLI + containerd + buildx) and the tools the
+# entrypoint needs: e2fsprogs (mkfs.ext4), util-linux (blkid/mount/mountpoint),
+# cryptsetup-bin (LUKS2). PID 1 is unc-init from BASE_IMAGE and owns the
+# privilege drop. Pinned apt suite; this image is a
+# signed CoCo payload later, so keep the build reproducible.
+RUN install -m 0755 -d /etc/apt/keyrings && \
+    curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc && \
+    chmod a+r /etc/apt/keyrings/docker.asc && \
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian bookworm stable" \
+      > /etc/apt/sources.list.d/docker.list && \
+    apt-get update && apt-get install -y --no-install-recommends \
+      docker-ce docker-ce-cli containerd.io docker-buildx-plugin \
+      e2fsprogs util-linux gosu cryptsetup-bin && \
+    rm -rf /var/lib/apt/lists/*
+
+# The workload user (created by the runtime base as uid 1000) needs docker
+# group membership so its proxy reaches the daemon; agent children drop that
+# group through the runtime fence.
+RUN if id unc >/dev/null 2>&1; then usermod -aG docker unc; fi
+
+# Pin overlay2 + data-root + cgroupfs (Kata guests have no systemd init) + log
+# rotation so the storage driver can't silently regress to vfs.
+#
+# daemon.json also RELOCATES the socket to /run/unc-docker/dockerd.sock. That is
+# not cosmetic: it frees the well-known /var/run/docker.sock for the runtime's
+# labeling proxy (runtime/src/docker), which stamps `unc.agent-id` onto every
+# container an agent creates so it can be reclaimed when that agent exits.
+# Agents that honour DOCKER_HOST get a per-agent socket; one that hardcodes the
+# default path lands on the fallback proxy and is labeled `unattributed`
+# instead of leaking unnoticed. entrypoint-dind.sh prepares both paths as root.
+COPY docker/daemon.json /etc/docker/daemon.json
+COPY docker/entrypoint-dind.sh /usr/local/bin/entrypoint-dind.sh
+COPY docker/entrypoint-lib.sh /usr/local/lib/unc/entrypoint-lib.sh
+COPY docker/runtime-home.sh /usr/local/bin/runtime-home
+RUN chmod 0755 /usr/local/bin/entrypoint-dind.sh /usr/local/bin/runtime-home
+
+# Where dockerd actually listens (see daemon.json) and the runtime's licence to
+# prune. `UNC_DOCKER_OWNED` says this daemon serves nobody but this runtime's
+# agents, so `docker system prune`-equivalents at startup and at agent exit are
+# safe here. It is deliberately absent from the bind-mounted-host-socket image,
+# where a prune would eat the operator's own containers and images.
+ENV UNC_DOCKER_SOCKET=unix:///run/unc-docker/dockerd.sock \
+    UNC_DOCKER_OWNED=1
+
+# unc-init as PID 1 mounts storage, runs the dockerd prepare step, then starts
+# the command as RUN_AS_USER (default unc). Pods pass `[unc, connect, …]`.
+# kata-agent sends SIGKILL instead of a pod stop's SIGTERM when PID 1 has no
+# caught SIGTERM disposition; unc-init installs real handlers, forwards to the
+# workload and reaps the dockerd tree (runtime/src/bin/unc_init.rs).
+ENTRYPOINT ["/usr/local/bin/unc-init", "--mode", "kata", "--prepare", "/usr/local/bin/entrypoint-dind.sh", "--"]

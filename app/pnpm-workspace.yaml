@@ -1,0 +1,31 @@
+# Trust the committed lockfile: skip pnpm's supply-chain verification pass
+# (minimumReleaseAge / trustPolicy) for already-locked entries. That pass fetches
+# each of the ~1400 lockfile entries' `time` field from registry.npmjs.org on
+# every `--frozen-lockfile` install — a multi-minute stall on the lossy CI host
+# for zero benefit (minimum-release-age is 0, so nothing is gated anyway). With
+# this, verification runs only when the lockfile is *modified* (adding/updating a
+# dep locally), not on locked CI installs. Safe here: sole maintainer, no outside
+# contributors who could author the lockfile under a weaker policy than CI.
+trustLockfile: true
+
+allowBuilds:
+  esbuild: true
+  msw: true
+  onnxruntime-node: false
+  protobufjs: true
+  sharp: false
+  unrs-resolver: false
+ignoredBuiltDependencies:
+  - onnxruntime-node
+  - sharp
+  - unrs-resolver
+patchedDependencies:
+  drizzle-orm@1.0.0-rc.4: patches/drizzle-orm@1.0.0-rc.4.patch
+  mermaid@11.17.2: patches/mermaid@11.17.2.patch
+# @huggingface/transformers imports `onnxruntime-common` without declaring it;
+# declaring it here links it next to transformers instead of relying on hoisting.
+# Pinned to onnxruntime-node's version so Tensor is the same class the node backend uses.
+packageExtensions:
+  "@huggingface/transformers@4":
+    dependencies:
+      onnxruntime-common: 1.30.0

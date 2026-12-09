@@ -1,0 +1,1 @@
+ALTER TABLE "goal_validation_requests" ADD COLUMN "selected_evidence_refs" jsonb DEFAULT '[]' NOT NULL;

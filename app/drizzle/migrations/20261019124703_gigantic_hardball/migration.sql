@@ -1,0 +1,1 @@
+ALTER TABLE "git_push_requests" ADD COLUMN "link_change_pending" boolean DEFAULT false NOT NULL;

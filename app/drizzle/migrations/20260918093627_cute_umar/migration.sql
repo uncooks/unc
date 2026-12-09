@@ -1,0 +1,2 @@
+ALTER TABLE "finding_decisions" DROP CONSTRAINT "finding_decisions_decision_check", ADD CONSTRAINT "finding_decisions_decision_check" CHECK ("decision" IN ('fix', 'fixed', 'wont_fix', 'overrule', 'approve_change', 'needs_decision'));--> statement-breakpoint
+ALTER TABLE "validation_findings" DROP CONSTRAINT "validation_findings_decision_check", ADD CONSTRAINT "validation_findings_decision_check" CHECK ("decision" IS NULL OR "decision" IN ('fix', 'fixed', 'wont_fix', 'overrule', 'approve_change'));

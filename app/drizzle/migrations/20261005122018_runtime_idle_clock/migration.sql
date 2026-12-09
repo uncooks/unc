@@ -1,0 +1,1 @@
+ALTER TABLE "agents" ADD COLUMN "runtime_idle_since" timestamp with time zone;

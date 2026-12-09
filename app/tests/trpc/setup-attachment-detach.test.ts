@@ -1,0 +1,313 @@
+import { resetServerEnvCache } from "@/env/server";
+import { reclaimStoredFiles } from "../helpers/upload-storage";
+import os from "node:os";
+import fs from "fs";
+import fsPromises from "fs/promises";
+import path from "path";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { and, eq, isNull } from "drizzle-orm";
+import { ulid } from "ulid";
+
+import { GENERAL_DOCUMENT_KIND_NAME } from "@/lib/document-markdown";
+import { wireframeDocumentSchema } from "@/lib/wireframe/document-schema";
+import { getAuth } from "@/server/auth/auth";
+import {
+  documentRevisions,
+  taskDocumentAttachments,
+  tasks,
+  taskWireframeAttachments,
+  uploads,
+} from "@/server/db/schema";
+import { createDocumentAsHuman } from "@/server/engine/documents";
+import * as documentRefIngress from "@/server/engine/document-ref-ingress";
+import { purgeDetachedTaskUploads } from "@/server/engine/upload-detach";
+import { createWireframe } from "@/server/engine/wireframes";
+import { createTRPCContext } from "@/server/trpc/context";
+import { appRouter } from "@/server/trpc/router";
+import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
+import { scaffoldTask, signUpAndCreateOrganization } from "../helpers/fixtures";
+
+let fixtureNumber = 0;
+
+async function setupFixture(db: TestDb) {
+  fixtureNumber += 1;
+  const suffix = String(fixtureNumber);
+  const identity = await signUpAndCreateOrganization({
+    auth: await getAuth(),
+    email: `setup-detach-${suffix}@example.com`,
+    password: "password12345",
+    handle: `setup-detach-${suffix}`,
+    organizationHandle: `setup-detach-${suffix}`,
+  });
+  const host = await scaffoldTask(db, {
+    accountId: identity.organizationId,
+    userId: identity.userId,
+    taskNumber: 1,
+    taskSlug: `host-${suffix}`,
+    taskStatus: "created",
+    withWorker: false,
+  });
+  const document = await createDocumentAsHuman(
+    db,
+    { projectId: host.projectId, userId: identity.userId },
+    {
+      placement: "library",
+      title: `Detach document ${suffix}`,
+      kind: GENERAL_DOCUMENT_KIND_NAME,
+      body: "# Body",
+      rationale: "Setup detach coverage.",
+    },
+  );
+  const ctx = await createTRPCContext(identity.headers);
+  ctx.db = db;
+  return { caller: appRouter.createCaller(ctx), identity, host, document };
+}
+
+type Fixture = Awaited<ReturnType<typeof setupFixture>>;
+
+function update(f: Fixture, fields: { brief?: string; content?: string; uploadIds?: string[] }) {
+  return f.caller.task.update({ projectId: f.host.projectId, taskId: f.host.taskId, ...fields });
+}
+
+async function activeDocumentAttachments(db: TestDb, f: Fixture) {
+  return db
+    .select({ documentId: taskDocumentAttachments.documentId })
+    .from(taskDocumentAttachments)
+    .where(
+      and(
+        eq(taskDocumentAttachments.taskId, f.host.taskId),
+        isNull(taskDocumentAttachments.revokedAt),
+      ),
+    );
+}
+
+async function insertUpload(db: TestDb, f: Fixture, dir: string) {
+  const id = crypto.randomUUID();
+  const storedPath = path.join(dir, id, "file.txt");
+  fs.mkdirSync(path.dirname(storedPath), { recursive: true });
+  fs.writeFileSync(storedPath, "bytes");
+  await db.insert(uploads).values({
+    id,
+    projectId: f.host.projectId,
+    taskId: f.host.taskId,
+    uploadedBy: f.identity.userId,
+    filename: "file.txt",
+    storedPath,
+    sizeBytes: 5,
+    mimeType: "text/plain",
+  });
+  return { id, storedPath, pill: `[file.txt](upload://${id})` };
+}
+
+async function detachedAt(db: TestDb, id: string) {
+  const [row] = await db
+    .select({ detachedAt: uploads.detachedAt })
+    .from(uploads)
+    .where(eq(uploads.id, id));
+  return row?.detachedAt;
+}
+
+function wireframeDocument(title: string) {
+  return wireframeDocumentSchema.parse({
+    version: 1,
+    title,
+    rootId: "form",
+    elements: [
+      { id: "form", type: "container", parent: null, name: title, x: 0, y: 0, w: 800, h: 600 },
+    ],
+  });
+}
+
+describe("setup edits detach removed pills", () => {
+  let db: TestDb;
+  let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
+  let dir: string;
+
+  beforeAll(async () => {
+    ({ db, pglite } = await createTestDatabase());
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "unc-uploads-detach-"));
+    vi.stubEnv("UPLOADS_DIR", dir);
+    resetServerEnvCache();
+  });
+
+  afterAll(async () => {
+    vi.unstubAllEnvs();
+    resetServerEnvCache();
+    fs.rmSync(dir, { recursive: true, force: true });
+    await destroyTestDatabase(pglite);
+  });
+
+  it("revokes a document whose last pill left brief and content, and regrants on undo", async () => {
+    const f = await setupFixture(db);
+    const pill = `[Doc](${f.document.wire})`;
+    await update(f, { brief: `See ${pill}`, content: `Also ${pill}` });
+    expect(await activeDocumentAttachments(db, f)).toEqual([{ documentId: f.document.id }]);
+
+    // Still in content: stays attached.
+    await update(f, { brief: "See nothing" });
+    expect(await activeDocumentAttachments(db, f)).toHaveLength(1);
+
+    // The only pill in content goes: the field saves as "" and the grant goes.
+    const cleared = await update(f, { content: "" });
+    expect(cleared.content).toBe("");
+    expect(await activeDocumentAttachments(db, f)).toHaveLength(0);
+
+    await update(f, { content: `Also ${pill}` });
+    expect(await activeDocumentAttachments(db, f)).toEqual([{ documentId: f.document.id }]);
+  });
+
+  it("deletes the wireframe attachment row when its pill leaves the text", async () => {
+    const f = await setupFixture(db);
+    const wireframe = await createWireframe({
+      db,
+      actor: { kind: "human", projectId: f.host.projectId, userId: f.identity.userId },
+      document: wireframeDocument("Detach"),
+      command: { id: ulid(), requestHash: "a".repeat(64) },
+      rationale: "Fixture",
+    });
+    const rows = () =>
+      db
+        .select({ wireframeId: taskWireframeAttachments.wireframeId })
+        .from(taskWireframeAttachments)
+        .where(eq(taskWireframeAttachments.taskId, f.host.taskId));
+
+    await update(f, { content: `Layout [Detach](${wireframe.ref})` });
+    expect(await rows()).toEqual([{ wireframeId: wireframe.wireframeId }]);
+    await update(f, { content: "Layout" });
+    expect(await rows()).toHaveLength(0);
+    await update(f, { content: `Layout [Detach](${wireframe.ref})` });
+    expect(await rows()).toEqual([{ wireframeId: wireframe.wireframeId }]);
+  });
+
+  it("detaches removed uploads, restores them on undo, and purges the rest after setup", async () => {
+    const f = await setupFixture(db);
+    const inherited = await insertUpload(db, f, dir);
+    await update(f, { brief: `Brief ${inherited.pill}` });
+
+    await update(f, { brief: "Brief" });
+    expect(await detachedAt(db, inherited.id)).toBeInstanceOf(Date);
+    const listed = await f.caller.upload.list({
+      projectId: f.host.projectId,
+      taskId: f.host.taskId,
+    });
+    expect(listed.map((row) => row.id)).not.toContain(inherited.id);
+
+    // Undo + save without uploadIds still restores it.
+    await update(f, { brief: `Brief ${inherited.pill}` });
+    expect(await detachedAt(db, inherited.id)).toBeNull();
+
+    // Uploaded into the editor and removed before any save: the text is
+    // unchanged, the client reports its id.
+    const fresh = await insertUpload(db, f, dir);
+    await update(f, { brief: `Brief ${inherited.pill}`, uploadIds: [fresh.id] });
+    expect(await detachedAt(db, fresh.id)).toBeInstanceOf(Date);
+    expect(await detachedAt(db, inherited.id)).toBeNull();
+
+    await purgeDetachedTaskUploads(db, f.host.taskId);
+    expect(await db.select().from(uploads).where(eq(uploads.id, fresh.id))).toHaveLength(0);
+    expect(fs.existsSync(fresh.storedPath)).toBe(true);
+    await reclaimStoredFiles(db);
+    expect(fs.existsSync(fresh.storedPath)).toBe(false);
+    expect(fs.existsSync(inherited.storedPath)).toBe(true);
+    expect(await db.select().from(uploads).where(eq(uploads.id, inherited.id))).toHaveLength(1);
+  });
+
+  it("purges a detached upload despite a document citation", async () => {
+    const f = await setupFixture(db);
+    const moved = await insertUpload(db, f, dir);
+    await update(f, { brief: `Brief ${moved.pill}` });
+    await update(f, { brief: "Brief" });
+    expect(await detachedAt(db, moved.id)).toBeInstanceOf(Date);
+
+    await db
+      .update(documentRevisions)
+      .set({ canonicalMarkdown: `# Body\n\n${moved.pill}` })
+      .where(eq(documentRevisions.documentId, f.document.id));
+    await purgeDetachedTaskUploads(db, f.host.taskId);
+
+    expect(await db.select().from(uploads).where(eq(uploads.id, moved.id))).toEqual([]);
+    expect(fs.existsSync(moved.storedPath)).toBe(true);
+  });
+
+  it("removes detached rows without local filesystem deletion", async () => {
+    const f = await setupFixture(db);
+    const stuck = await insertUpload(db, f, dir);
+    await update(f, { brief: "Brief", uploadIds: [stuck.id] });
+    const rm = vi.spyOn(fsPromises, "rm").mockRejectedValue(new Error("denied"));
+    try {
+      await purgeDetachedTaskUploads(db, f.host.taskId);
+      expect(rm).not.toHaveBeenCalled();
+      expect(await db.select().from(uploads).where(eq(uploads.id, stuck.id))).toHaveLength(0);
+      expect(fs.existsSync(stuck.storedPath)).toBe(true);
+    } finally {
+      rm.mockRestore();
+    }
+  });
+
+  it("detaches an upload despite a document citation", async () => {
+    const f = await setupFixture(db);
+    const cited = await insertUpload(db, f, dir);
+    await db
+      .update(documentRevisions)
+      .set({ canonicalMarkdown: `# Body\n\n${cited.pill}` })
+      .where(eq(documentRevisions.documentId, f.document.id));
+    await update(f, { brief: `Brief ${cited.pill}` });
+    await update(f, { brief: "Brief" });
+    expect(await detachedAt(db, cited.id)).toBeInstanceOf(Date);
+
+    // Uploads absent from brief/content and editor ownership remain untouched.
+    const documentUpload = await insertUpload(db, f, dir);
+    await update(f, { brief: "Brief again" });
+    expect(await detachedAt(db, documentUpload.id)).toBeNull();
+  });
+
+  it("revokes a cross-project document and rejects a revoke the prelock did not cover", async () => {
+    const f = await setupFixture(db);
+    const home = await scaffoldTask(db, {
+      accountId: f.identity.organizationId,
+      userId: f.identity.userId,
+      taskNumber: 1,
+      taskSlug: `home-${f.host.taskId}`,
+      withWorker: false,
+    });
+    const other = await createDocumentAsHuman(
+      db,
+      { projectId: home.projectId, userId: f.identity.userId },
+      {
+        placement: "library",
+        title: "Cross-project document",
+        kind: GENERAL_DOCUMENT_KIND_NAME,
+        body: "# Body",
+        rationale: "Cross-project revoke coverage.",
+      },
+    );
+    const pill = `[Other](${other.wire})`;
+    await update(f, { content: `See ${pill}` });
+    expect(await activeDocumentAttachments(db, f)).toEqual([{ documentId: other.id }]);
+    await update(f, { content: "See nothing" });
+    expect(await activeDocumentAttachments(db, f)).toHaveLength(0);
+
+    // A concurrent edit adds the pill after this edit's prelock read the text.
+    const prepare = documentRefIngress.prepareNormalDirectHumanDocumentRefsInTransaction;
+    const spy = vi
+      .spyOn(documentRefIngress, "prepareNormalDirectHumanDocumentRefsInTransaction")
+      .mockImplementationOnce(async (tx, input) => {
+        const prepared = await prepare(tx, input);
+        await tx
+          .update(tasks)
+          .set({ content: `See ${pill}` })
+          .where(eq(tasks.id, f.host.taskId));
+        return prepared;
+      });
+    try {
+      await expect(update(f, { content: "Edited" })).rejects.toMatchObject({ code: "CONFLICT" });
+    } finally {
+      spy.mockRestore();
+    }
+    const [row] = await db
+      .select({ content: tasks.content })
+      .from(tasks)
+      .where(eq(tasks.id, f.host.taskId));
+    expect(row?.content).toBe("See nothing");
+  });
+});

@@ -1,0 +1,1 @@
+CREATE INDEX "task_effects_agent_active_runtime_input_idx" ON "task_effects" ("agent_id","task_id","id") WHERE "effect_kind" = 'runtime_input' AND "state" IN ('pending', 'leased', 'ambiguous');

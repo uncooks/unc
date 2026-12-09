@@ -1,0 +1,2 @@
+CREATE INDEX "goal_validation_requests_runtime_running_idx" ON "goal_validation_requests" ("reserved_runtime_id","id") WHERE "status" = 'running';--> statement-breakpoint
+ALTER TABLE "goal_validation_requests" ADD CONSTRAINT "goal_validation_requests_running_runtime_check" CHECK ("status" <> 'running' OR "reserved_runtime_id" IS NOT NULL);

@@ -1,0 +1,130 @@
+import { z } from "zod";
+import { defineDispatchOwnerPolicy } from "@/server/runtime/dispatch-policy";
+import { eq } from "drizzle-orm";
+import type { AppDb } from "@/server/db/client";
+import { agents, projects, roles, tasks } from "@/server/db/schema";
+import type { AppDbOrTx } from "@/server/runtime/session-authority";
+import type { RuntimeSignal } from "@/server/runtime/protocol";
+import { resolveGitCredential, validateGitCredentialEnvelope } from "@/server/git/credentials";
+import { EXECUTION_REPO_INVALIDATED } from "@/server/engine/agent-execution-repo";
+import { projectRepoSelection, hasRepo } from "@/server/engine/repo";
+import { lockRuntimeReachabilityForProject } from "@/server/engine/runtime-pinning";
+import { fetchRepoCommand } from "@/server/runtime/commands";
+import { resolveRepoRuntimeTarget, sendRepoRuntimeCommand } from "@/server/engine/repo-runtime";
+import { withRepoFetchThrottle } from "@/server/engine/repo-fetch-throttle";
+
+const FETCH_INTERVAL_MS = 55_000;
+type FetchHint = Extract<RuntimeSignal, { type: "RepoFetchDue" }>;
+
+async function eligibleExecution(db: AppDbOrTx, runtimeId: string, hint: FetchHint, lock: boolean) {
+  const query = db
+    .select()
+    .from(agents)
+    .where(eq(agents.id, Number(hint.agentId)))
+    .limit(1);
+  const [agent] = lock ? await query.for("share") : await query;
+  if (
+    agent?.source !== "runtime" ||
+    agent.runtimeId !== runtimeId ||
+    agent.executionGeneration !== hint.executionGeneration ||
+    agent.turnIncarnationId !== hint.spawnIncarnationId ||
+    agent.pid === null ||
+    agent.stoppedAt !== null ||
+    agent.state === "unknown" ||
+    agent.state === "errored" ||
+    agent.shutdownRequestedAt !== null ||
+    agent.intentionalStopAt !== null ||
+    agent.errorType === EXECUTION_REPO_INVALIDATED ||
+    !agent.branchName.trim() ||
+    agent.executionRepo?.kind !== "git" ||
+    agent.executionRepo.readOnly
+  )
+    return null;
+  const roleQuery = db
+    .select({ isValidator: roles.isValidator })
+    .from(roles)
+    .where(eq(roles.id, agent.roleId))
+    .limit(1);
+  const [role] = lock ? await roleQuery.for("share") : await roleQuery;
+  if (!role || role.isValidator) return null;
+  const projectQuery = db
+    .select(projectRepoSelection())
+    .from(projects)
+    .where(eq(projects.id, agent.executionRepo.projectId))
+    .limit(1);
+  const [project] = lock ? await projectQuery.for("share") : await projectQuery;
+  const snapshot = agent.executionRepo;
+  if (
+    !project ||
+    !hasRepo(project) ||
+    !project.connectionReady ||
+    project.repoUrl !== snapshot.repoUrl ||
+    project.gitProvider !== snapshot.gitProvider ||
+    agent.executionProjectId !== project.id
+  )
+    return null;
+  const [task] = await db.select().from(tasks).where(eq(tasks.id, agent.taskId)).limit(1);
+  if (!task || !(task.baseBranch ?? project.defaultBranch)) return null;
+  return { agent, project, task, repoUrl: snapshot.repoUrl };
+}
+
+/** Best-effort supervisor fetch with no task publication or reconcile side effects. */
+export async function handleRepoFetchDue(
+  db: AppDb,
+  runtimeId: string,
+  hint: FetchHint,
+): Promise<void> {
+  const owner = await eligibleExecution(db, runtimeId, hint, false);
+  if (!owner) return;
+  const target = await resolveRepoRuntimeTarget(db, owner.task, owner.agent);
+  if (target.outcome !== "available" || target.target.runtimeId !== runtimeId) return;
+  const key = JSON.stringify(["supervisor", runtimeId, owner.project.id]);
+  await withRepoFetchThrottle(key, FETCH_INTERVAL_MS, async () => {
+    const credential = await resolveGitCredential(db, {
+      projectId: owner.project.id,
+      op: "fetch",
+      actor: null,
+    });
+    await validateGitCredentialEnvelope(db, {
+      accountId: owner.project.accountId,
+      repoUrl: owner.repoUrl,
+      envelope: credential.envelope,
+    });
+    await sendRepoRuntimeCommand(
+      db,
+      target.target,
+      fetchRepoCommand(hint.agentId, owner.repoUrl, credential),
+      {
+        coverageFence: credential.coverageFence,
+        lockOwners: repoFetchOwnerPolicy.bind({
+          runtimeId,
+          hint,
+          projectId: owner.project.id,
+          repoUrl: owner.repoUrl,
+        }),
+      },
+    );
+  });
+}
+
+const repoFetchOwnerPolicy = defineDispatchOwnerPolicy(
+  "repo-fetch-owner",
+  z.object({
+    runtimeId: z.string(),
+    projectId: z.string(),
+    repoUrl: z.string(),
+    hint: z.object({
+      type: z.literal("RepoFetchDue"),
+      agentId: z.string(),
+      executionGeneration: z.number().int(),
+      spawnIncarnationId: z.uuid(),
+    }),
+  }),
+  async (tx, { runtimeId, hint, projectId, repoUrl }) => {
+    if (!(await lockRuntimeReachabilityForProject(tx, runtimeId, projectId)))
+      throw new Error("Repository fetch project is no longer reachable");
+    const current = await eligibleExecution(tx, runtimeId, hint, true);
+    if (!current || current.project.id !== projectId || current.repoUrl !== repoUrl)
+      throw new Error("Repository fetch execution changed before dispatch");
+  },
+);

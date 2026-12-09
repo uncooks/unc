@@ -1,0 +1,3 @@
+ALTER TABLE "integration_action_receipts" ADD COLUMN "access_revision" integer;--> statement-breakpoint
+ALTER TABLE "integration_action_receipts" DROP CONSTRAINT "integration_action_receipts_target_fence_check", ADD CONSTRAINT "integration_action_receipts_target_fence_check" CHECK (("integration_entity_id" IS NULL AND "document_binding_id" IS NULL AND "lifecycle_revision" IS NULL AND "access_revision" IS NULL AND "binding_revision" IS NULL)
+        OR ("integration_entity_id" IS NOT NULL AND "document_binding_id" IS NOT NULL AND "lifecycle_revision" >= 0 AND ("access_revision" IS NULL OR "access_revision" >= 0) AND "binding_revision" >= 0));

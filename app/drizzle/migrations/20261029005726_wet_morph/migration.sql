@@ -1,0 +1,1 @@
+ALTER TABLE "projects" ADD COLUMN "forge_automation_epoch" text DEFAULT gen_random_uuid() NOT NULL;

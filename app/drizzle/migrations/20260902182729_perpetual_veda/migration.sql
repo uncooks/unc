@@ -1,0 +1,1 @@
+ALTER TABLE "dev_task_terminal_notifications" ADD COLUMN "terminal_result" jsonb;

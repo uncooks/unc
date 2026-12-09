@@ -1,0 +1,1 @@
+ALTER TABLE "evidence_snapshots" ADD COLUMN "source_artifact_legacy_task_seq" integer;

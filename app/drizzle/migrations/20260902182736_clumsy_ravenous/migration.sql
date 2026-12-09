@@ -1,0 +1,1 @@
+ALTER TABLE "slack_pending_dm_decisions" ADD COLUMN "access_revision" integer DEFAULT 0 NOT NULL;

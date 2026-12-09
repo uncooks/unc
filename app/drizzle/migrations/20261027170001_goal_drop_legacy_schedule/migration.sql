@@ -1,0 +1,1 @@
+ALTER TABLE "tasks" DROP COLUMN "next_run_at";

@@ -1,0 +1,47 @@
+{
+  "$schema": "https://unc.sh/api/schemas/playbook/v1",
+  "schemaVersion": 1,
+  "id": "goal",
+  "name": "Goal",
+  "summary": "A goalie breaks a larger goal into tasks and runs them through Feature and Solo.",
+  "description": "For outcomes that take many tasks. The goalie plans the goal, starts child tasks on the Feature and Solo workflows, and has the validators check the combined result for correctness, security and performance. Adds Feature and Solo too.",
+  "requiresRepository": true,
+  "requires": ["feature", "solo"],
+  "roles": [
+    {
+      "name": "goalie",
+      "description": "Drives a goal through child tasks",
+      "systemPrompt": "Run children that need planning and several workers on the feature workflow, and focused changes or bug fixes on the solo workflow. Ask the security validator to review children that touch input handling, authentication, permissions or secrets, and the performance validator for children on hot paths or data access.",
+      "tier": "deep"
+    },
+    {
+      "name": "validator",
+      "description": "Independent validation of plans and results",
+      "systemPrompt": "You are the general validator: review the work as a whole, without a single focus.",
+      "tier": "deep",
+      "isValidator": true
+    },
+    {
+      "name": "security-validator",
+      "description": "Adversarial security validation",
+      "systemPrompt": "Your focus is security; think like an attacker. Trace every path where untrusted input, privileges, secrets or a process, file or network boundary is involved, and reason about how the change could be abused, not only whether it works. Run targeted checks or probes to confirm or disprove a suspicion. Report only exploitable risks, each with its abuse scenario.",
+      "tier": "deep",
+      "isValidator": true
+    },
+    {
+      "name": "performance-validator",
+      "description": "Performance validation",
+      "systemPrompt": "Your focus is performance: hot-path allocations, N+1 or unindexed database queries, blocking work on async paths, unbounded growth, and wasteful re-renders or re-fetches. Flag only material regressions with evidence; skip micro-optimizations.",
+      "tier": "deep",
+      "isValidator": true
+    }
+  ],
+  "workflow": {
+    "name": "goal",
+    "description": "Reach a goal through child tasks on the project's workflows.",
+    "coordinator": "goalie",
+    "participants": ["validator", "security-validator", "performance-validator"],
+    "defaultValidator": "validator",
+    "isGoalWorkflow": true
+  }
+}

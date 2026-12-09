@@ -1,0 +1,462 @@
+// Covers PUB-01.
+import { expect, test } from "@playwright/test";
+import {
+  awaitsRelease,
+  commits,
+  editsFiles,
+  responds,
+  script,
+  submitsPlan,
+  submitsResult,
+} from "./helpers/agent-script";
+import { waitForMemoryReviewCompletion } from "./helpers/behavioral-dormancy";
+import { observeBehavioralNotifications } from "./helpers/behavioral-observer";
+import { idleReplies, PLAN_APPROVED } from "./helpers/behavioral-programs";
+import { openResultReview } from "./helpers/behavioral-review";
+import { releaseObservedCommit, required } from "./helpers/behavioral-result-cases";
+import { assertScriptedTurns } from "./helpers/behavioral-result-evidence";
+import { behavioralScenario, withBehavioralRuntime } from "./helpers/behavioral-runtime";
+import { behavioralState } from "./helpers/behavioral-state";
+import { createGitLabWebhooks } from "./helpers/gitlab-webhooks";
+import { suppressToastPointerEvents } from "./helpers/toasts";
+
+const PATH = "src/tray/publication-window.ts";
+const CHECK = "tray-tests";
+const CI_FAILURE = /CI check "[^"]+" failed\./;
+const CI_REMINDER = /^CI is still failing/;
+const PREVIEW = /^Do `mem search dev server`/;
+
+test("PUB-01 Publication recovers and CI sends the Result back", async ({ page }, info) => {
+  test.setTimeout(1_200_000);
+  await withBehavioralRuntime(
+    page,
+    info,
+    {
+      fakeGitLab: true,
+      scenario: (unique, provider) => {
+        const scenario = behavioralScenario(unique, provider);
+        const task = required(scenario.tasks[0], "Task");
+        task.requirePlanApproval = false;
+        task.validationEffort = "off";
+        return scenario;
+      },
+    },
+    async (fixture) => {
+      const provider = required(fixture.provider, "GitLab provider");
+      const mrUrl = `${provider.repoUrl}/-/merge_requests/1`;
+      const state = behavioralState(fixture);
+      const observer = observeBehavioralNotifications(page, fixture);
+      const hooks = createGitLabWebhooks({
+        provider,
+        baseURL: required(info.project.use.baseURL, "baseURL"),
+      });
+      const initialCommit = fixture.gate("pub-01-initial-commit");
+      const manualPreviewTurn = fixture.gate("pub-01-manual-preview-turn");
+      const repairReady = fixture.gate("pub-01-repair-ready");
+      const repairCommit = fixture.gate("pub-01-repair-commit");
+      const repairTurn = fixture.gate("pub-01-repair-turn");
+      const { client } = fixture.seeded;
+      const setPreview = (runDevServer: boolean) =>
+        client.task.setRunDevServer.mutate({ ...state.owner, runDevServer });
+      const coordinatorState = async () =>
+        (await state.agents()).agents.find((agent) => agent.wireName === "coordinator")?.state;
+      const publication = async () =>
+        required((await state.results()).currentResult?.attempts.at(-1), "Result attempt")
+          .publication;
+      const publicationEffects = (observe = false) =>
+        fixture.seeded.client.e2e.dispatchTaskEffects.mutate({
+          ...state.owner,
+          kinds: ["result_publish"],
+          observe,
+          timeoutMs: 300_000,
+        });
+      const creates = () =>
+        provider.requests.filter(
+          (request) => request.method === "POST" && request.path.endsWith("/merge_requests"),
+        );
+      const pr = async () =>
+        required(
+          (await state.artifacts()).artifacts.find((artifact) => artifact.type === "pr"),
+          "PR artifact",
+        );
+      const ciSnapshot = async () => {
+        const artifact = await pr();
+        return {
+          headSha: artifact.refData.headSha,
+          ci: Object.fromEntries(
+            Object.entries(artifact.refData).filter(([key]) => key.startsWith("ci_")),
+          ),
+        };
+      };
+      const expectCiStatus = async (label: string) => {
+        const row = page.getByTestId("pr-row").filter({ has: page.locator(`a[href="${mrUrl}"]`) });
+        await expect(row).toBeVisible({ timeout: 20_000 });
+        await expect(
+          row.getByTestId("pr-ci-dot").getByRole("img", { name: label, exact: true }),
+        ).toBeVisible();
+      };
+      await fixture.program(
+        "coordinator",
+        idleReplies(
+          script()
+            .turn(submitsPlan("# Plan\n\nPublish the thermostat window and repair any CI failure."))
+            .on(
+              PLAN_APPROVED,
+              editsFiles({ [PATH]: "export const servingWindow = 1;\n" }),
+              commits("feat: implement the serving window", [PATH]),
+              awaitsRelease(initialCommit, { timeoutMs: 120_000 }),
+              submitsResult({
+                command_id: "pub-01-initial",
+                summary: "Serving window ready for review.",
+              }),
+            )
+            .on(
+              CI_FAILURE,
+              awaitsRelease(repairReady, { timeoutMs: 120_000 }),
+              editsFiles({ [PATH]: "export const servingWindow = 3;\n" }),
+              commits("fix: repair the serving window CI failure", [PATH]),
+              awaitsRelease(repairCommit, { timeoutMs: 120_000 }),
+              submitsResult({
+                command_id: "pub-01-repaired",
+                summary: "Serving window repaired after CI feedback.",
+              }),
+              awaitsRelease(repairTurn, { busy: true, timeoutMs: 120_000 }),
+              responds("The repaired head is ready for review."),
+            )
+            .on(
+              PREVIEW,
+              awaitsRelease(manualPreviewTurn, { busy: true, timeoutMs: 120_000 }),
+              responds("Preview instruction received."),
+            )
+            .onEach(PREVIEW, responds("Preview instruction received.")),
+        ).build(),
+      );
+      provider.rejectPushes();
+      try {
+        await fixture.boot({
+          afterConnect: async (runtimeId) => {
+            await hooks.ensureRegistered(fixture.seeded.client, fixture.seeded.projectId);
+            const { client, projectId } = fixture.seeded;
+            const member = required(await client.user.getSelf.query(), "CI follow-up member");
+            const [connection] = await client.loop.listConnections.query({
+              projectId,
+              authorityKind: "gitlab_repository",
+            });
+            // CI notices are loop-routed; registering the hook only admits observations.
+            await client.loop.create.mutate({
+              projectId,
+              name: "PUB-01 failed CI follow-up",
+              action: "follow_up",
+              runAsUserId: member.id,
+              trigger: {
+                provider: "gitlab",
+                eventTypes: ["gitlab.ci"],
+                authorityConfig: required(connection, "GitLab connection").authorityConfig,
+                conditions: [{ path: "payload.outcome", op: "eq", value: "failed" }],
+              },
+              config: {
+                ownerResolver: "task_code",
+                messages: {
+                  "gitlab.ci": `CI check "${CHECK}" failed.\n\n{payload.failureSummary}\n\n{payload.uploadRefs}`,
+                },
+                afterClose: { mode: "stop", ttlDays: 0 },
+              },
+            });
+            const workflow = required(
+              await client.workflow.get.query({ projectId, id: fixture.seeded.workflowId }),
+              "Code workflow",
+            );
+            const conversation = required(
+              await client.workflow.create.mutate({
+                projectId,
+                name: "PUB-01-conversation",
+                coordinatorRoleId: workflow.coordinatorRoleId,
+                roleIds: [],
+                isCollabWorkflow: true,
+              }),
+              "Conversation workflow",
+            );
+            const { status } = await client.project.forgeAutomation.query({ projectId });
+            const authority = required(status, "Forge authority");
+            // Machine follow-ups require explicit Connect for this repository destination.
+            await client.project.connectForgeAutomation.mutate({
+              projectId,
+              connectionKey: authority.connectionKey,
+              host: authority.host,
+              repositoryId: required(authority.repositoryId, "Repository ID"),
+              runtimeId,
+              implementWorkflowId: workflow.id,
+              converseWorkflowId: conversation.id,
+              runAsUserId: member.id,
+            });
+          },
+        });
+        await fixture.go();
+        const initial = await releaseObservedCommit(fixture, initialCommit);
+        await state.waitForAttempts(1);
+        await state.waitForPhase("assess");
+
+        await test.step("PUB-01-Push-Failure", async () => {
+          await expect
+            .poll(async () => (await publication()).state, { timeout: 120_000 })
+            .toBe("failed");
+          await expect
+            .poll(
+              async () => {
+                const [effect] = await publicationEffects(true);
+                return (
+                  effect?.state === "dead" &&
+                  Boolean(effect.lastError) &&
+                  effect.leaseToken === null &&
+                  effect.leaseExpiresAt === null
+                );
+              },
+              { timeout: 300_000 },
+            )
+            .toBe(true);
+          await fixture.seeded.client.e2e.setResultPublishHold.mutate({
+            ...state.owner,
+            hold: true,
+          });
+          await openResultReview(page);
+          const panel = page.getByTestId("result-panel");
+          await expect(panel).toContainText("Pull request failed");
+          await expect(
+            panel.getByRole("button", { name: "Retry publication", exact: true }),
+          ).toBeEnabled();
+          const failed = await publication();
+          expect(failed.failure).toBeTruthy();
+          await expect(panel).toContainText(required(failed.failure, "Publication failure"));
+          const effects = await publicationEffects(true);
+          expect(effects).toHaveLength(1);
+          expect(effects[0]?.lastError).toBeTruthy();
+          expect(provider.receivePackAttempts.some((attempt) => attempt.rejected)).toBe(true);
+          expect(creates()).toHaveLength(0);
+          expect(provider.mergeRequestState(1)).toBeNull();
+          await expect(page.getByTestId("sidebar-result-findings")).not.toHaveAccessibleName(
+            /^Accepted/,
+          );
+          await expect(page.getByRole("dialog", { name: "Result", exact: true })).not.toContainText(
+            "Accepted",
+          );
+        });
+
+        await test.step("PUB-01-Retry-Publication", async () => {
+          const retry = page
+            .getByTestId("result-panel")
+            .getByRole("button", { name: "Retry publication", exact: true });
+          await expect(retry).toBeEnabled();
+          provider.allowPushes();
+          const responsePromise = page.waitForResponse((response) =>
+            response.url().includes("task.retryResultPublication"),
+          );
+          await retry.click();
+          const response = await responsePromise;
+          expect(response.ok()).toBe(true);
+          expect(await response.json()).toMatchObject([
+            { result: { data: { json: { replayed: false } } } },
+          ]);
+          const [rearmed] = await publicationEffects(true);
+          expect(rearmed).toMatchObject({ state: "pending", lastError: null, leaseToken: null });
+          await fixture.seeded.client.e2e.setResultPublishHold.mutate({
+            ...state.owner,
+            hold: false,
+          });
+          const effects = await publicationEffects();
+          expect(effects).toHaveLength(1);
+          expect(effects[0]).toMatchObject({ kind: "result_publish", state: "succeeded" });
+          expect(await publication()).toMatchObject({
+            state: "designated",
+            designation: {
+              provider: "gitlab",
+              headBranch: fixture.branch("coordinator"),
+              submittedHeadSha: initial.sha,
+              pullRequestNumber: 1,
+              pullRequestUrl: mrUrl,
+            },
+          });
+          expect(provider.branchHead(fixture.branch("coordinator"))).toBe(initial.sha);
+          const initialLookups = provider.requests.filter(
+            (request) => request.method === "GET" && request.path.includes("/merge_requests?"),
+          );
+          expect(initialLookups).toHaveLength(1);
+          expect(creates()).toHaveLength(1);
+          await publicationEffects();
+          expect(creates()).toHaveLength(1);
+        });
+
+        await test.step("PUB-01-Published-Is-Unaccepted", async () => {
+          await page.reload();
+          await suppressToastPointerEvents(page);
+          await openResultReview(page);
+          const repository = page
+            .getByTestId("result-panel")
+            .getByTestId("result-item-repository_snapshot");
+          await expect(repository).toContainText("MR #1");
+          // The external-link policy gives loopback provider evidence a local task target.
+          await expect(repository).toHaveAttribute(
+            "href",
+            `/api/go/task/${encodeURIComponent(fixture.task.id)}`,
+          );
+          await expect(page.getByTestId("sidebar-result-findings")).not.toHaveAccessibleName(
+            /^Accepted/,
+          );
+          await expect(page.getByRole("dialog", { name: "Result", exact: true })).not.toContainText(
+            "Accepted",
+          );
+          await page.keyboard.press("Escape");
+          await expect(page.getByTestId("result-panel")).not.toBeVisible();
+          await expect(page.getByTestId("sidebar-result-findings")).toBeVisible();
+          await expect(page.getByTestId("sidebar-result-findings")).not.toHaveAccessibleName(
+            /^Accepted/,
+          );
+        });
+
+        await test.step("PUB-01-Manual-Preview", async () => {
+          provider.setPipeline({
+            sha: initial.sha,
+            id: 101,
+            jobs: [{ id: 1001, name: CHECK, status: "running" }],
+          });
+          await hooks.deliver(hooks.pipelineHook());
+          await expectCiStatus("CI in progress");
+          await waitForMemoryReviewCompletion(fixture);
+          expect((await state.results()).currentResult?.attempts[0]?.state).toBe("submitted");
+          expect(await observer.prompts("coordinator", PREVIEW)).toHaveLength(0);
+          await setPreview(true);
+          const prompt = await observer.waitForPrompt("coordinator", PREVIEW);
+          expect(prompt.promptText).toContain("call `run_dev_server`");
+          await expectCiStatus("CI in progress");
+          await fixture.waitForGate(manualPreviewTurn);
+          await expect.poll(coordinatorState, { timeout: 40_000 }).toBe("working");
+          expect(await observer.prompts("coordinator", PREVIEW)).toHaveLength(1);
+          await setPreview(false);
+        });
+
+        await test.step("PUB-01-CI-Failure", async () => {
+          provider.setPipeline({
+            sha: initial.sha,
+            id: 101,
+            jobs: [{ id: 1001, name: CHECK, status: "failed" }],
+          });
+          const failed = await hooks.deliver(hooks.pipelineHook());
+          await expectCiStatus("CI / merge issues");
+          // The red badge can precede the CI verdict. Keep the preview turn
+          // working until the verdict moves the first Result out of review.
+          await state.waitForPhase("execute");
+          expect((await state.results()).currentResult?.attempts[0]?.state).toBe(
+            "changes_requested",
+          );
+          await fixture.release(manualPreviewTurn);
+          await observer.waitForTurn("coordinator", PREVIEW);
+          const notice = await observer.waitForPrompt("coordinator", CI_FAILURE);
+          expect(notice.promptText).toContain(`CI check "${CHECK}" failed.`);
+          await fixture.waitForGate(repairReady);
+          expect(await observer.prompts("coordinator", CI_FAILURE)).toHaveLength(1);
+          await hooks.replay(failed);
+          expect(await observer.prompts("coordinator", CI_FAILURE)).toHaveLength(1);
+          await state.waitForPhase("execute");
+          expect((await state.results()).currentResult?.attempts[0]?.state).toBe(
+            "changes_requested",
+          );
+        });
+
+        const repairedSha = await test.step("PUB-01-CI-Repaired", async () => {
+          await fixture.release(repairReady);
+          const repaired = await releaseObservedCommit(fixture, repairCommit);
+          expect(repaired.sha).not.toBe(initial.sha);
+          await state.waitForAttempts(2);
+          expect(await observer.prompts("coordinator", CI_REMINDER)).toHaveLength(0);
+          const effects = await publicationEffects();
+          expect(effects).toHaveLength(2);
+          expect(effects.every((effect) => effect.state === "succeeded")).toBe(true);
+          expect(await publication()).toMatchObject({
+            state: "designated",
+            designation: {
+              submittedHeadSha: repaired.sha,
+              pullRequestNumber: 1,
+              pullRequestUrl: mrUrl,
+            },
+          });
+          expect(provider.branchHead(fixture.branch("coordinator"))).toBe(repaired.sha);
+          expect(creates()).toHaveLength(1);
+          const beforeLateFailure = await ciSnapshot();
+          expect(beforeLateFailure.headSha).toBe(repaired.sha);
+          provider.setPipeline({
+            sha: initial.sha,
+            id: 102,
+            jobs: [{ id: 1002, name: CHECK, status: "failed" }],
+          });
+          await hooks.deliver(hooks.pipelineHook());
+          expect(await ciSnapshot()).toEqual(beforeLateFailure);
+          expect(await observer.prompts("coordinator", CI_FAILURE)).toHaveLength(1);
+          expect(await observer.prompts("coordinator", CI_REMINDER)).toHaveLength(0);
+          return repaired.sha;
+        });
+
+        await test.step("PUB-01-Preview-While-Working", async () => {
+          provider.setPipeline({
+            sha: repairedSha,
+            id: 103,
+            jobs: [{ id: 1003, name: CHECK, status: "running" }],
+          });
+          await hooks.deliver(hooks.pipelineHook());
+          await expectCiStatus("CI in progress");
+          await state.waitForPhase("assess");
+          await fixture.waitForGate(repairTurn);
+          // The coordinator is still working on the repaired Result while CI runs
+          // on its head; the toggle's instruction reaches it after this turn.
+          await expect.poll(coordinatorState, { timeout: 40_000 }).toBe("working");
+          const [manual] = await observer.prompts("coordinator", PREVIEW);
+          const manualSequence = required(manual, "Manual preview prompt").sequence;
+          await setPreview(true);
+          await fixture.release(repairTurn);
+          const instruction = await observer.waitForPrompt("coordinator", PREVIEW, manualSequence);
+          expect(instruction.promptText).toContain("call `run_dev_server`");
+          await expectCiStatus("CI in progress");
+          provider.setPipeline({
+            sha: repairedSha,
+            id: 103,
+            jobs: [{ id: 1003, name: CHECK, status: "success" }],
+          });
+          await hooks.deliver(hooks.pipelineHook());
+          await expectCiStatus("All checks passing");
+          await expect
+            .poll(
+              async () =>
+                (
+                  await client.task.entity.query({
+                    projectId: state.owner.projectId,
+                    id: fixture.task.id,
+                  })
+                )?.reviewChecksPending,
+              { timeout: 40_000, message: "CI inventory settled for the repaired Result" },
+            )
+            .toBe(false);
+          await state.waitForPhase("assess");
+          expect((await state.results()).currentResult?.attempts.at(-1)?.state).toBe("submitted");
+          await page.reload();
+          await openResultReview(page);
+          await expect(page.getByTestId("result-attempt-switcher")).toHaveText(/Attempt 2 of 2/);
+          await expect(page.getByRole("dialog", { name: "Result", exact: true })).toContainText(
+            "Ready for review",
+          );
+          await expect(page.getByTestId("sidebar-result-findings")).not.toHaveAccessibleName(
+            /^Accepted/,
+          );
+          expect(await observer.prompts("coordinator", CI_FAILURE)).toHaveLength(1);
+          expect(creates()).toHaveLength(1);
+        });
+        await observer.waitForTurn("coordinator", CI_FAILURE);
+        expect(await observer.prompts("coordinator", CI_REMINDER)).toHaveLength(0);
+        await assertScriptedTurns(fixture, ["coordinator"]);
+      } finally {
+        observer.dispose();
+        await fixture.seeded.client.e2e.setResultPublishHold.mutate({
+          ...state.owner,
+          hold: false,
+        });
+      }
+    },
+  );
+});

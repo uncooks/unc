@@ -1,0 +1,3 @@
+ALTER TABLE "result_member_merge_commands" ADD COLUMN "provider_merge_repair_checked_at" timestamp with time zone;--> statement-breakpoint
+CREATE INDEX "result_member_merge_commands_provider_repair_idx" ON "result_member_merge_commands" ("created_at","id") WHERE "state" = 'reconciling' AND "provider_merge_repair_checked_at" IS NULL;--> statement-breakpoint
+CREATE INDEX "result_reviews_provider_merge_attempt_idx" ON "result_reviews" ("attempt_id","id") WHERE "decision" = 'provider_merge';

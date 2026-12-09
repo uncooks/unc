@@ -1,0 +1,2 @@
+ALTER TABLE "task_followup_cycle_owners" ADD COLUMN "reopened_event_id" text;--> statement-breakpoint
+ALTER TABLE "task_followup_cycle_owners" ADD CONSTRAINT "task_followup_cycle_owners_reopened_event_fkey" FOREIGN KEY ("task_id","reopened_event_id") REFERENCES "events"("lifecycle_task_id","id");

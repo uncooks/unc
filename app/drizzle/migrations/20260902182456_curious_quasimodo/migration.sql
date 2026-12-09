@@ -1,0 +1,1 @@
+ALTER TABLE "goal_review_repair_items" ADD COLUMN "evidence_refs" jsonb DEFAULT '[]' NOT NULL;

@@ -1,0 +1,2 @@
+ALTER TABLE "forge_ci_head_states" ADD COLUMN "outcome_delivery_id" uuid;--> statement-breakpoint
+ALTER TABLE "forge_ci_head_states" ADD CONSTRAINT "forge_ci_head_states_sw8TvFhzuPFB_fkey" FOREIGN KEY ("outcome_delivery_id") REFERENCES "integration_inbox_deliveries"("id") ON DELETE SET NULL;

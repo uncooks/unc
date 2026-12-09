@@ -1,0 +1,1 @@
+ALTER TABLE "tasks" ADD COLUMN "degraded_parent_notice_at" timestamp with time zone;

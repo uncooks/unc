@@ -1,0 +1,1 @@
+ALTER TABLE "result_input_invalidation_intents" ADD COLUMN "task_cursor" text;

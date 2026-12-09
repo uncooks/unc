@@ -1,0 +1,1 @@
+CREATE INDEX "slack_event_notices_task_purpose_idx" ON "slack_event_notices" ("task_id","purpose");

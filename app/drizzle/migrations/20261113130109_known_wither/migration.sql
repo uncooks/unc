@@ -1,0 +1,4 @@
+DROP INDEX "agents_runtime_live_capacity_idx";--> statement-breakpoint
+CREATE INDEX "agents_runtime_live_capacity_idx" ON "agents" ("runtime_id","id","task_id","execution_generation","turn_incarnation_id","pid","process_unconfirmed_at") WHERE "state" IN ('idle', 'working', 'dreaming');--> statement-breakpoint
+CREATE INDEX "task_effects_runtime_committed_start_idx" ON "task_effects" ("runtime_id") WHERE "effect_kind" IN ('runtime_spawn','runtime_wake') AND "state" IN ('pending','leased','ambiguous') AND ("dispatched_at" IS NOT NULL OR "state"='ambiguous');--> statement-breakpoint
+CREATE INDEX "task_effects_runtime_unsent_owner_idx" ON "task_effects" ("runtime_id","task_id","agent_id","execution_generation","spawn_incarnation_id") WHERE "effect_kind" IN ('runtime_spawn','runtime_wake') AND "state" IN ('pending','leased') AND "dispatched_at" IS NULL AND "agent_id"="target";

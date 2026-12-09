@@ -1,0 +1,1 @@
+ALTER TABLE "result_reviews" ADD COLUMN "request_hash" char(64) NOT NULL;

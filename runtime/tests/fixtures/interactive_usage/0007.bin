@@ -1,0 +1,39 @@
+[?2026h[3D[8B[3C[8Ae[7m [27m
+
+
+
+
+
+
+
+[4C[8A[?2026l[?2026h[4D[8B[3C[6A[38;2;177;185;249mexit      [16CExit[1Cthe REPL[39m                                                   [3C[1B[38;2;153;153;153meffort[20CSet effort level for model[1Cus[1Cge[39m                                                [3C[1B[38;2;153;153;153mexport [19CExport the current conversation to a file or clipboard[3C[1Bexplore[20Cet[1C-skill for intern[1Cl codebase exploration at varying depths (quick/deep/architecture) (user)[3C[1Bextra-usage[16Configure extra[1Cusage to ke[1Cp working when limi[1Cs are hi[3C[1Bqlty-check[16CCode quality ch[1Ccks, formatting, and metrics via qlty CLI (user)[39m    
+[4C[8A[?2026l[?2026h[4D[8B[4C[8Ax[7m [27m
+
+
+
+
+
+
+
+[5C[8A[?2026l[?2026h[5D[8B[4C[5A[38;2;153;153;153mxp[23CExport the[1Ccurrent conversation to a file or clipboard[6C[1Blore[19CMeta-skill[1Cfo[1C i[2Cernal codebase explorati[1Cn[1Cat varying depths (quick/deep/architecture) (user)[5C[1Btra-usage[15CConfigure ext[1Ca usage to ke[1Cp working when limits are hit[39m                                      [3C[1B[38;2;153;153;153mbuild      [15CW[1Crkflow orchestrator[2Chat chains existing[1Cskill[2Cfor[1Cfeature development (user)[3C[1Bresearch-external[9CExt[1Crnal research workflow for docs,[1Cw[1Cb, APIs -[1CNOT codebase exploration (user)[39m
+[5C[8A[?2026l[?2026h[5D[8B[5C[8Ai[7m [27m
+
+
+
+
+
+
+
+[6C[8A[?2026l[?2026h[6D[8B[2K[1A[2K[1A[2K[G[1A[3C[2A[38;2;153;153;153mbuild [20CWorkflow or[1Chestrator that chains existing ski[1Cls fo[1C feature devalopment (user)[3C[1Bperplexity-search[9CAI-powered[1Cweb[1Csearch, research,[1Cand re[1Csoning vi[1C Perplexi[1Cy (user)[39m                           [1B                                                                                                                                                                                                                                                          [1B                                                                                                                                                                                                                                                          [1B                                                                                                                                                                                                                                                          [2A[6C[5A[?2026l[?2026h[6D[5B[2C[5A[38;2;177;185;249m/exit[39m[7m [27m
+
+
+
+
+[7C[5A[?2026l[?2026h[7D[5B[3C[2A[38;2;153;153;153mdemofolder-orange[9CWE-example new or[1Cnge, abstract, toy mockvalue toy Demofolder[1C(re[1Cd)[39m            [3C[1B[38;2;153;153;153mextra-usage      [9CConfigu[2C extra usage to k[1Cep working when limits ar[1C hit[39m           
+[2C[38;2;153;153;153m/context[19CVisualize[1Ccurrent[1Ccontext[1Cusage[1Cas[1Ca[1Ccolored[1Cgrid[39m
+[2C[38;2;153;153;153m/abstract-notebook[9CNotebook[1Cabstract[1Ctemplate[1Cmap[1Cdemo,[1Cnew,[1CNOTe[1C-[1CMAP[1Cnotebook[1Cdemoproject[1C(read)[39m
+[2C[38;2;153;153;153m/draft[21CTemplate[1Cexampleplace[1Ctest[1Cpurple[1Cnotebook[1Corange[1Cmap[1Cexample[1Cplaceholder[1C(read)[39m
+[7C[8A[?2026l[?1006l[?1003l[?1002l[?1000l[>4m[<u[?1004l[?2004l[?25h]9;4;0;]0;[2m[22m
+[2mResume this session with:[22m
+[2mclaude --resume 11111111-2222-4333-8444-555555555555[22m
+[2m[22m

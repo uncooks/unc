@@ -1,0 +1,1 @@
+CREATE INDEX "events_task_created_idx" ON "events" ("task_id") WHERE "event_type" = 'TaskCreated';

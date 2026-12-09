@@ -1,0 +1,5 @@
+DROP INDEX "task_effects_live_agent_spawn_repair_uidx";--> statement-breakpoint
+ALTER TABLE "agents" ADD COLUMN "session_provisional" boolean DEFAULT false NOT NULL;--> statement-breakpoint
+CREATE UNIQUE INDEX "task_effects_live_agent_spawn_request_uidx" ON "task_effects" ("task_id","target") WHERE "state" IN ('pending', 'leased', 'ambiguous') AND ("effect_kind" = 'agent_spawn_request' OR ("effect_kind" = 'db_repair' AND "payload"->>'repairKey' LIKE 'agent_spawn:%'));--> statement-breakpoint
+CREATE UNIQUE INDEX "task_effects_live_runtime_spawn_owner_uidx" ON "task_effects" ("task_id","agent_id","execution_generation") WHERE "effect_kind" IN ('runtime_spawn', 'runtime_wake') AND "state" IN ('pending', 'leased', 'ambiguous');--> statement-breakpoint
+ALTER TABLE "agents" ADD CONSTRAINT "agents_session_provisional_requires_session_check" CHECK (NOT "session_provisional" OR "session_id" IS NOT NULL);

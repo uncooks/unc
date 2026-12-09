@@ -1,0 +1,1 @@
+ALTER TABLE "pending_agent_inputs" ADD COLUMN "dispatch_guard" jsonb;

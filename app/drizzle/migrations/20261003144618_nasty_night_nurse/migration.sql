@@ -1,0 +1,2 @@
+ALTER TABLE "inbound_provider_messages" ADD COLUMN "question_obligation_pending_at" timestamp with time zone;--> statement-breakpoint
+CREATE INDEX "inbound_provider_messages_question_pending_idx" ON "inbound_provider_messages" ("question_obligation_pending_at","id") WHERE question_obligation_pending_at IS NOT NULL;

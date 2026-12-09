@@ -1,0 +1,769 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+@import "./components.css";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  /* The colour utilities (`bg-background`, `text-background`,
+     `ring-background`) read the flat `--shell`. `--background` is `--grad`,
+     a radial-gradient list under the gradient theme, and a colour property
+     given a gradient computes to invalid: the tooltip's `text-background`
+     would inherit `--t1` and vanish on its `--t1` box. `body` paints the
+     gradient itself through `background: var(--background)`. */
+  --color-background: var(--shell);
+  --color-foreground: var(--foreground);
+  /* System stacks — sans = system SF, mono = SF Mono for identifiers */
+  --font-sans:
+    -apple-system, system-ui, "Segoe UI", Roboto, Helvetica, Arial, sans-serif, "Apple Color Emoji",
+    "Segoe UI Emoji";
+  --font-mono:
+    ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+  --font-heading:
+    -apple-system, system-ui, "Segoe UI", Roboto, Helvetica, Arial, sans-serif, "Apple Color Emoji",
+    "Segoe UI Emoji";
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar: var(--sidebar);
+  --color-chart-5: var(--chart-5);
+  --color-chart-4: var(--chart-4);
+  --color-chart-3: var(--chart-3);
+  --color-chart-2: var(--chart-2);
+  --color-chart-1: var(--chart-1);
+  --color-ring: var(--ring);
+  --color-input: var(--input);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--accent);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary: var(--secondary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary: var(--primary);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-popover: var(--popover);
+  --color-card-foreground: var(--card-foreground);
+  --color-card: var(--card);
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+  --radius-2xl: calc(var(--radius) * 1.8);
+  --radius-3xl: calc(var(--radius) * 2.2);
+  --radius-4xl: calc(var(--radius) * 2.6);
+
+  /* --- Design-token system --- */
+  /* Content-surface neutrals */
+  --color-primary-soft: var(--primary-soft);
+  --color-content: var(--content);
+  --color-bubble: var(--bubble);
+  --color-sel: var(--sel);
+  --color-tint: var(--tint);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-t1: var(--t1);
+  --color-t2: var(--t2);
+  --color-t3: var(--t3);
+  /* Status tones — fixed across every theme/preset, never follow primary */
+  --color-tone-active: var(--tone-active);
+  --color-tone-active-soft: var(--tone-active-soft);
+  --color-tone-done: var(--tone-done);
+  --color-tone-attention: var(--tone-attention);
+  --color-tone-attention-soft: var(--tone-attention-soft);
+  --color-tone-error: var(--tone-error);
+  --color-tone-error-text: var(--tone-error-text);
+  --color-tone-error-soft: var(--tone-error-soft);
+  --color-tone-inactive: var(--tone-inactive);
+  /* Type scale — 11/12/13/14/15/16/18px only, no half-sizes.
+     15 is the chat step: the transcript and its composer read one size up from
+     the 14px used by the rest of the UI. 18 is the settings section header. */
+  --text-11: 11px;
+  --text-12: 12px;
+  --text-13: 13px;
+  --text-14: 14px;
+  --text-15: 15px;
+  --text-16: 16px;
+  --text-18: 18px;
+  /* Radius scale — 6/8/12. Additive to the existing
+     --radius-sm/md/lg/... calc()-based scale above; do not remove those. */
+  --radius-6: 6px;
+  --radius-8: 8px;
+  --radius-12: 12px;
+}
+
+:root {
+  /* --- shadcn base (kept as-is; overridden by re-points below where the
+     design system replaces them) --- */
+  --background: oklch(1 0 0);
+  --foreground: oklch(0.145 0 0);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.145 0 0);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.145 0 0);
+  --primary: oklch(0.205 0 0);
+  --primary-foreground: oklch(0.985 0 0);
+  --secondary: oklch(0.97 0 0);
+  --secondary-foreground: oklch(0.205 0 0);
+  --muted: oklch(0.97 0 0);
+  --muted-foreground: oklch(0.556 0 0);
+  --accent: oklch(0.55 0.18 260);
+  --accent-foreground: oklch(0.98 0.01 260);
+  --destructive: oklch(0.577 0.245 27.325);
+  --border: oklch(0.922 0 0);
+  --input: oklch(0.922 0 0);
+  --ring: oklch(0.708 0 0);
+  --chart-1: oklch(0.87 0 0);
+  --chart-2: oklch(0.556 0 0);
+  --chart-3: oklch(0.439 0 0);
+  --chart-4: oklch(0.371 0 0);
+  --chart-5: oklch(0.269 0 0);
+  /* Data series hues: the analytics charts (`CHART_COLORS`) and diagram
+     series share them. One set for every theme. */
+  --series-blue: oklch(0.6 0.17 260);
+  --series-violet: oklch(0.66 0.15 292);
+  --series-amber: oklch(0.72 0.17 70);
+  --series-teal: oklch(0.7 0.13 165);
+  --radius: 0.625rem;
+  --sidebar: oklch(0.985 0 0);
+  --sidebar-foreground: oklch(0.145 0 0);
+  --sidebar-primary: oklch(0.205 0 0);
+  --sidebar-primary-foreground: oklch(0.985 0 0);
+  --sidebar-accent: oklch(0.97 0 0);
+  --sidebar-accent-foreground: oklch(0.205 0 0);
+  --sidebar-border: oklch(0.922 0 0);
+  --sidebar-ring: oklch(0.708 0 0);
+
+  /* --- Design-token neutrals (light) --- */
+  --content: #ffffff;
+  --bubble: rgba(35, 34, 30, 0.04);
+  --sel: rgba(35, 34, 30, 0.07);
+  --tint: rgba(35, 34, 30, 0.055);
+  /* Two hairline weights, because a hairline has two different jobs against two
+     different backgrounds:
+     - `--line` divides things sitting ON a content surface (input/field borders,
+       ghost-button outlines and table rules). It only has to separate from
+       white, so it stays light — 0.11 composites to ~231, 24 levels off white.
+     - `--line-strong` divides a content surface from the SHELL (the B&W
+       `.surface-page`/`.surface-card` edges below). That line has to out-contrast
+       `--grad`, not white. At the old shared 0.08 it composited to ~236 — LIGHTER
+       than the 233 shell, i.e. inverted and invisible as a divider. 0.20 lands
+       at ~211, a clear 22 levels below the shell.
+
+     Both are laid down in `--t1` itself (35,34,30) rather than a cool slate, so
+     a hairline reads as a lighter weight of the text beside it instead of a
+     second, bluer colour. 0.20 is a step past what the same line needs over a
+     near-white ground: the shell it divides against is a mid-grey plane, not
+     paper. */
+  --line: rgba(35, 34, 30, 0.11);
+  --line-strong: rgba(35, 34, 30, 0.2);
+  /* Every neutral below `--t1` keeps blue five levels below red, matching
+     the ink. The sidebar relies on lighter tiers against the shell, so keep
+     the hue consistent with the transcript on `--content`.
+     On `--content`, the overlays land around bubble 246, tint 243, sel 240,
+     and the rule edges around 231/211; the shell sits around 233. */
+  --t1: #23221e;
+  --t2: #605f5b;
+  --t3: #969491;
+  /* lucide `chevron-down` at `--t3`, for `select.field` (components.css):
+     a background image cannot read `currentColor`, so the tone is baked in
+     per theme. */
+  --field-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23969491' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+
+  /* Status tones (light) — mirror status-tone.ts (emerald/amber/destructive/gray) */
+  --tone-active: #10b981;
+  --tone-active-soft: rgba(16, 185, 129, 0.15);
+  --tone-done: rgba(16, 185, 129, 0.4);
+  --tone-attention: #f59e0b;
+  --tone-attention-soft: rgba(245, 158, 11, 0.15);
+  --tone-error: #ef4444;
+  --tone-error-text: #b91c1c;
+  /* Error needed a real soft twin once a full-bleed surface (the notice bar)
+     took a tone as its background — an opacity suffix on the solid tone is fine
+     inside a card, but a band that composites over the SHELL needs a token. */
+  --tone-error-soft: rgba(239, 68, 68, 0.15);
+  /* The one neutral among the tones, so it follows the ramp above rather than
+     the emerald/amber/red beside it. */
+  --tone-inactive: #bcb9b7;
+
+  /* Apply the well as an opaque layer over a copy of `--grad` (see
+     `.notice-well`), not over live page content. The B&W well lands around
+     213 against the 233 shell: a 20-level step that keeps the band
+     distinct from the surrounding shell and sidebars. */
+  --notice-scrim: rgba(0, 0, 0, 0.09);
+  /* SSR SEED only — the live value is measured from the card and written back as
+     `--banner-h` (notice-shell.tsx), because a fixed height cannot serve both a
+     one-line and a two-line message. This is the one-line case, which is the
+     common one, so the first paint is right far more often than not.
+     Phone: 2-line card (~64px) + 14px above and below. */
+  --notice-bar-h: 41px;
+  /* 0 unless a NoticeShell is mounted and showing something. Every
+     viewport-anchored part of the shell subtracts it. */
+  --banner-h: 0px;
+
+  /* Universal effects — same across theme/light-dark; --hover-soft and any
+     shadcn alias below that reference light/dark-varying tokens (--bubble,
+     --tone-error, ...) still resolve correctly per-mode because custom
+     properties are substituted using the cascaded value at the point of use,
+     not at declaration time. */
+  --shadow-md: 0 8px 24px rgba(45, 42, 35, 0.16);
+  --shadow-lg: 0 20px 60px rgba(45, 42, 35, 0.3);
+  /* Raised content surfaces (`.surface-card`, dialogs): a 1px contact shadow
+     plus a wide, heavily-offset ambient one. The pair is what lets a surface
+     sit on a ground close to its own value without needing a value step under
+     it — the contact line reads the edge, the ambient one the height. */
+  --shadow-panel: 0 1px 2px rgba(45, 42, 35, 0.04), 0 18px 48px -18px rgba(45, 42, 35, 0.16);
+  /* Menus and popovers (`.floating`). They open over the SHELL as often as over
+     content, and a white surface on the 233 shell needs `--line-strong` for its
+     edge plus a contact shadow, or it reads as a hole cut into the sidebar.
+     The ground is a hair off white so a menu over content does not read as
+     more of the page, and the shadow is short: a long ambient one is how a
+     panel sits, not a control. */
+  --float-bg: #fcfcfb;
+  --float-line: var(--line-strong);
+  --shadow-float: 0 1px 2px rgba(45, 42, 35, 0.08), 0 4px 12px -2px rgba(45, 42, 35, 0.14);
+  --shadow-cover: drop-shadow(0 1px 1px rgba(45, 42, 35, 0.08))
+    drop-shadow(0 4px 5px rgba(45, 42, 35, 0.14));
+  --dur: 0.12s;
+  --hover-soft: color-mix(in srgb, var(--bubble) 65%, transparent);
+
+  /* Focus outline shorthand. Kept OUT of --ring — shadcn's
+     --ring must stay a plain color for `@apply outline-ring/50` to compile.
+     Follows the theme's own ink. There is no accent family to draw it from:
+     an off-theme hue reads as a validation state on a field, not as focus. */
+  --focus-ring: 2px solid var(--primary);
+
+  /* Defensive default-theme fallback (bw/light) in case `data-theme` is ever
+     absent — SSR always sets it (see layout.tsx), so this should not be
+     load-bearing in practice. Mirrors `html[data-theme="bw"]` below.
+     `--shell` is the shell's flat colour: the whole `--grad` for a flat theme,
+     the trailing solid layer for a gradient one. Anything that needs the shell
+     as a COLOUR reads it (see `--color-background`). */
+  --shell: #eae9e8;
+  --grad: var(--shell);
+  --primary-fg: #ffffff;
+  --primary-soft: rgba(35, 34, 30, 0.08);
+  /* Keep the compact user avatar as the strong primary anchor while the much
+     larger message surface uses a pronounced tint. Mixing against `--content`
+     keeps the result opaque and predictable on every shell backdrop. */
+  --bubble-user: color-mix(in srgb, var(--primary) 28%, var(--content));
+  /* The far end of the unsent pulse. It deepens rather than fading out: a
+     queued message that periodically drops toward transparent reads as
+     disabled, and at a light `--bubble-user` it very nearly disappears. Going
+     the other way it can never vanish, and "more present than settled" is the
+     right metaphor for waiting its turn. Needs a twin wherever
+     `--bubble-user` has one. */
+  --bubble-user-strong: color-mix(in srgb, var(--primary) 44%, var(--content));
+  --bubble-user-fg: var(--t1);
+
+  /* --- Re-point shadcn vars onto the new tokens --- */
+  --background: var(--grad);
+  --foreground: var(--t1);
+  --card: var(--content);
+  --card-foreground: var(--t1);
+  --popover: var(--content);
+  --popover-foreground: var(--t1);
+  --primary-foreground: var(--primary-fg);
+  --muted-foreground: var(--t3);
+  --secondary-foreground: var(--t2);
+  --border: var(--line);
+  --input: var(--line);
+  --destructive: var(--tone-error);
+  /* Map shadcn's muted, secondary, and accent fills to translucent theme
+     overlays. They need to read over different surfaces; an opaque fill
+     chosen for one background can disappear on another. */
+  --muted: var(--tint);
+  --secondary: var(--sel);
+  --accent: var(--sel);
+  --accent-foreground: var(--t1);
+  /* The sidebar group too. `ui/sidebar.tsx` puts `text-sidebar-foreground` on
+     the sidebar root, so every label that doesn't set its own colour inherits
+     it — left on shadcn's cool ramp, the sidebars read blue against the warm
+     ink everywhere else. The `--sidebar` fill itself only lands on hover and on
+     the inset variant, but it has to be the shell for the same reason. */
+  --sidebar: var(--grad);
+  --sidebar-foreground: var(--t1);
+  --sidebar-primary: var(--primary);
+  --sidebar-primary-foreground: var(--primary-fg);
+  --sidebar-accent: var(--sel);
+  --sidebar-accent-foreground: var(--t1);
+  --sidebar-border: var(--line);
+  --sidebar-ring: var(--primary);
+  /* shadcn's --ring must remain a COLOR (used by `outline-ring/50`); alias it
+     onto --primary instead of clobbering it with the --focus-ring shorthand. */
+  --ring: var(--primary);
+}
+
+.dark {
+  --background: oklch(0.17 0.02 280);
+  --foreground: oklch(0.93 0.01 270);
+  --card: oklch(0.2 0.025 280);
+  --card-foreground: oklch(0.93 0.01 270);
+  --popover: oklch(0.2 0.025 280);
+  --popover-foreground: oklch(0.93 0.01 270);
+  --primary: oklch(0.9 0.01 270);
+  --primary-foreground: oklch(0.18 0.02 280);
+  --secondary: oklch(0.24 0.025 280);
+  --secondary-foreground: oklch(0.93 0.01 270);
+  --muted: oklch(0.24 0.025 280);
+  --muted-foreground: oklch(0.72 0.03 270);
+  --accent: oklch(0.6 0.2 260);
+  --accent-foreground: oklch(0.95 0.01 260);
+  --destructive: oklch(0.704 0.191 22.216);
+  --border: oklch(0.6 0.04 275 / 15%);
+  --input: oklch(0.6 0.04 275 / 18%);
+  --ring: oklch(0.55 0.15 260);
+  --chart-1: oklch(0.87 0 0);
+  --chart-2: oklch(0.556 0 0);
+  --chart-3: oklch(0.439 0 0);
+  --chart-4: oklch(0.371 0 0);
+  --chart-5: oklch(0.269 0 0);
+  --sidebar: oklch(0.14 0.025 280);
+  --sidebar-foreground: oklch(0.93 0.01 270);
+  --sidebar-primary: oklch(0.6 0.2 260);
+  --sidebar-primary-foreground: oklch(0.95 0.01 260);
+  --sidebar-accent: oklch(0.24 0.025 280);
+  --sidebar-accent-foreground: oklch(0.93 0.01 270);
+  --sidebar-border: oklch(0.6 0.04 275 / 12%);
+  --sidebar-ring: oklch(0.55 0.15 260);
+
+  /* --- Design-token neutrals (dark) --- */
+  /* The content plane and the shell below it are 16 levels apart, and the step
+     is SPLIT between them (content up, shell down) rather than spent on one.
+     A panel that floats on a wide ambient shadow can get away with nine levels;
+     this surface is read by value alone — the sidebars are transparent and the
+     carve-out tab is this very colour cut into them — and nine
+     levels does not register in dark. Splitting keeps either value from
+     drifting far enough to read as a different palette. */
+  --content: #201e1a;
+  --bubble: rgba(255, 255, 255, 0.045);
+  --sel: rgba(255, 255, 255, 0.09);
+  --tint: rgba(255, 255, 255, 0.06);
+  /* See the light-mode note above for the split. Dark needs a smaller step: the
+     B&W dark shell (#100f0d) already sits below the content surface (#201e1a),
+     so the edge only has to be read as a line rather than rescue an inverted
+     one. */
+  --line: rgba(255, 255, 255, 0.12);
+  --line-strong: rgba(255, 255, 255, 0.18);
+  /* Same one-hue rule as light (see the note by the light `--t1`), at dark's own
+     deficit: blue SIX below red, which is what `--t1` carries here. `--t2` was
+     at eleven and `--t3` at nine, so dark had the identical drift.
+
+     Two things light needs and dark does not. The overlays above are already
+     neutral white, so nothing lays warmth onto a surface. And the planes stay
+     put: `--content` #201e1a is on the axis at blue six already, and the shell
+     #100f0d is blue three at value 16 — two more levels of blue down there is
+     below what the eye resolves, so cooling it would be churn, not a change. */
+  --t1: #f2f1ec;
+  --t2: #a9a7a3;
+  --t3: #74726e;
+  --field-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2374726e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+
+  /* Status tones (dark) */
+  --tone-active: #34d399;
+  --tone-active-soft: rgba(52, 211, 153, 0.16);
+  --tone-done: rgba(52, 211, 153, 0.4);
+  --tone-attention: #fbbf24;
+  --tone-attention-soft: rgba(251, 191, 36, 0.16);
+  --tone-error: #f87171;
+  --tone-error-text: #f87171;
+  --tone-error-soft: rgba(248, 113, 113, 0.16);
+  /* Twin of the light neutral tone: follows the ramp, not the tones beside it. */
+  --tone-inactive: #575551;
+
+  /* The dark shell is already #100f0d (16/255), so there is little room to
+     recede below it. The dark step gets split, not
+     spent. A much heavier scrim buys what range exists; the card's own value
+     (#201e1a, ~25 levels above the well) carries the rest. */
+  --notice-scrim: rgba(0, 0, 0, 0.45);
+
+  /* Defensive default-theme fallback (bw/dark) */
+  --shell: #100f0d;
+  --grad: var(--shell);
+  --primary: #f2f1ec;
+  --primary-fg: #131210;
+  --primary-soft: rgba(255, 255, 255, 0.09);
+
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.4);
+  --shadow-lg: 0 20px 60px rgba(0, 0, 0, 0.6);
+  --shadow-panel: 0 1px 2px rgba(0, 0, 0, 0.4), 0 18px 48px -18px rgba(0, 0, 0, 0.7);
+  /* Dark menus already sit above the shell by value, so they keep the lighter
+     hairline and the plain drop shadow. */
+  --float-bg: var(--content);
+  --float-line: var(--line);
+  --shadow-float: var(--shadow-md);
+  --shadow-cover: drop-shadow(0 8px 12px rgba(0, 0, 0, 0.4));
+}
+
+/* The re-points live on `html.dark`, NOT `.dark`, and the extra element
+   selector is load-bearing. Tailwind emits every colour LITERAL twice — once as
+   hex, once as `lab()` inside an `@supports` block that is printed AFTER the
+   plain rule — and it only re-emits literals, so a `var()` re-point stays in the
+   earlier copy and loses to the shadcn oklch value it was meant to replace.
+   Every browser that supports `lab()` therefore fell back to the cool shadcn
+   ramp in dark: the shell, the sidebars and the popovers all went blue-grey
+   while everything reading `--content`/`--t1` directly stayed warm. The `html`
+   prefix out-specifies the `@supports` copy, so the re-points win by
+   specificity rather than by source order. Anything added below needs to stay
+   in this block for the same reason. */
+html.dark {
+  /* --- Re-point shadcn vars onto the new tokens --- */
+  --background: var(--grad);
+  --foreground: var(--t1);
+  --card: var(--content);
+  --card-foreground: var(--t1);
+  --popover: var(--content);
+  --popover-foreground: var(--t1);
+  --primary-foreground: var(--primary-fg);
+  --muted-foreground: var(--t3);
+  --secondary-foreground: var(--t2);
+  --border: var(--line);
+  --input: var(--line);
+  --destructive: var(--tone-error);
+  --muted: var(--tint);
+  --secondary: var(--sel);
+  --accent: var(--sel);
+  --accent-foreground: var(--t1);
+  /* The sidebar group too. `ui/sidebar.tsx` puts `text-sidebar-foreground` on
+     the sidebar root, so every label that doesn't set its own colour inherits
+     it — left on shadcn's cool ramp, the sidebars read blue against the warm
+     ink everywhere else. The `--sidebar` fill itself only lands on hover and on
+     the inset variant, but it has to be the shell for the same reason. */
+  --sidebar: var(--grad);
+  --sidebar-foreground: var(--t1);
+  --sidebar-primary: var(--primary);
+  --sidebar-primary-foreground: var(--primary-fg);
+  --sidebar-accent: var(--sel);
+  --sidebar-accent-foreground: var(--t1);
+  --sidebar-border: var(--line);
+  --sidebar-ring: var(--primary);
+  --ring: var(--primary);
+}
+
+/* --- THEME axis: page background + primary color bundle.
+   Independent from the light/dark axis above — each of these
+   is defined for both light and its `.dark` companion so all four resolved
+   combinations (gradient/bw × light/dark) are explicit rather than relying on
+   fallthrough. SSR always sets `data-theme` (see layout.tsx). */
+
+html[data-theme="gradient"] {
+  --shell: #e4e9ee;
+  --grad:
+    radial-gradient(120% 90% at 82% 8%, #cddef6 0%, rgba(205, 222, 246, 0) 60%),
+    radial-gradient(95% 85% at 92% 96%, #dde9d2 0%, rgba(221, 233, 210, 0) 55%),
+    radial-gradient(90% 90% at 4% 55%, #ccd1d7 0%, rgba(204, 209, 215, 0) 60%), var(--shell);
+  --primary: #2f6fed;
+  --primary-fg: #ffffff;
+  --primary-soft: rgba(47, 111, 237, 0.1);
+}
+
+html[data-theme="gradient"].dark {
+  --shell: #111419;
+  --grad:
+    radial-gradient(120% 90% at 82% 8%, #1b2b45 0%, rgba(27, 43, 69, 0) 60%),
+    radial-gradient(95% 85% at 92% 96%, #1e2b1e 0%, rgba(30, 43, 30, 0) 55%),
+    radial-gradient(90% 90% at 4% 55%, #1c2026 0%, rgba(28, 32, 38, 0) 60%), var(--shell);
+  --primary: #5d8bf4;
+  --primary-fg: #ffffff;
+  --primary-soft: rgba(93, 139, 244, 0.14);
+}
+
+html[data-theme="bw"] {
+  /* In B&W the shell at 233 stays below content 255, bubble 246,
+     tint 243, and sel 240. The sidebars are transparent, so their selected
+     `--content` cutouts rely on that ~22-level step to read without a
+     shadow or border. Blue sits just two levels below red: a little
+     warmth for the ink, not enough to cast yellow over both sidebars. */
+  --shell: #eae9e8;
+  --grad: var(--shell);
+  /* Primary is the ink in B&W: the same value `--t1` carries,
+     and the one the shell above is a tint of. 15.2:1 on white, far past AAA.
+     `--primary-soft` is that ink at 8%, on the one-hue ramp like every other
+     overlay — an off-axis triplet here would tint the `.iconbtn.on` fill away
+     from the `--bubble`/`--sel` beside it. */
+  --primary: #23221e;
+  --primary-fg: #ffffff;
+  --primary-soft: rgba(35, 34, 30, 0.08);
+  /* 12%, not the gradient theme's 28%. Primary IS the ink here, so the shared
+     value composited to ~184 — a mid-grey slab, the darkest surface on the
+     page, when §6 wants the bubble QUIETER than the compact avatar beside it.
+     12% lands at ~230: below the shell (233) and `--sel` (239) so it still
+     reads as its own surface, without the weight. Under `gradient` 28% is a
+     blue tint and stays. */
+  --bubble-user: color-mix(in srgb, var(--primary) 12%, var(--content));
+  --bubble-user-strong: color-mix(in srgb, var(--primary) 22%, var(--content));
+  /* No `--t1` override: the `:root` ramp is already this theme's ink, and
+     primary above is the same value. */
+  /* B&W focus rings step off primary onto `--t2`. Everywhere else `--primary`
+     is the right focus colour, but in this theme primary IS near-black ink, so
+     a 2px solid ring draws a heavy black box around whatever has focus — most
+     visibly the sidebar's tint-filled search field, which has no border of its
+     own. Width stays 2px: the ring is an accessibility affordance, so it is the
+     COLOUR that softens, not the size. */
+  --focus-ring: 2px solid var(--t2);
+}
+
+html[data-theme="bw"].dark {
+  --shell: #100f0d;
+  --grad: var(--shell);
+  --primary: #f2f1ec;
+  --primary-fg: #131210;
+  --primary-soft: rgba(255, 255, 255, 0.09);
+  /* Twin of the light B&W bubble, mirrored: primary is near-WHITE here, so the
+     shared 28% composited to a pale slab over `--content`. 14% lands a step
+     above `--sel`. */
+  --bubble-user: color-mix(in srgb, var(--primary) 14%, var(--content));
+  --bubble-user-strong: color-mix(in srgb, var(--primary) 26%, var(--content));
+  /* Same reasoning as the light B&W ring above, mirrored: dark-mode primary is
+     near-WHITE, so an unsoftened ring glares. */
+  --focus-ring: 2px solid var(--t2);
+}
+
+/* One line fits from `lg` up: 44px card + 14px above and below. */
+@media (min-width: 1024px) {
+  :root {
+    --notice-bar-h: 41px;
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  /* One keyboard focus indicator. Replaces the UA default (`outline: auto`,
+     the system accent — blue on most platforms) on every element that states
+     no focus style of its own; components restate it with their own offset. */
+  :focus-visible {
+    outline: var(--focus-ring);
+    outline-offset: 1px;
+  }
+  body {
+    @apply text-foreground;
+    /* `--background` (= `--grad`) can be a flat color (bw theme) or a
+       multi-layer radial-gradient list with a trailing solid color (gradient
+       theme). Tailwind's `bg-background` utility only sets `background-color`,
+       which cannot render the gradient-theme layers — so body sets the
+       `background` shorthand directly instead. The `background` shorthand
+       resets `background-attachment` to its initial value, so `fixed` is set
+       as a separate declaration *after* it (mock uses a fixed page bg). */
+    background: var(--background);
+    background-attachment: fixed;
+  }
+  html {
+    @apply font-sans;
+    /* No faux bold/italic: the system stack has real weights, and a synthesised
+       one at 11px caps (`.sect`) or in a heading smears the letterforms. */
+    font-synthesis: none;
+  }
+  /* Ragging, not justification: `balance` keeps a heading from dropping one
+     orphan word onto its own line, `pretty` does the same for the last line of
+     a paragraph. Both are inherited, so a heading or paragraph anywhere in the
+     app gets them without opting in. */
+  h1,
+  h2,
+  h3,
+  h4 {
+    text-wrap: balance;
+  }
+  p {
+    text-wrap: pretty;
+  }
+  /* The theme's ink at a wash, so selected text sits on a tint of the same
+     colour family as everything around it — in B&W that is a neutral grey in
+     both modes, never a hue the palette does not otherwise contain. */
+  ::selection {
+    background: color-mix(in srgb, var(--primary) 26%, transparent);
+  }
+  html,
+  body {
+    /* Not `@apply antialiased` — the utility only reliably lands when a
+       literal `antialiased` class candidate is present in compiled JSX/TSX
+       for Tailwind v4's extractor to find; layout.tsx builds its `<html>`
+       className via a template literal, which is a fragile source for that.
+       Set the properties directly so smoothing never depends on candidate
+       extraction; antialiased system SF is required. */
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+  button,
+  a {
+    @apply cursor-pointer;
+  }
+}
+
+/* Keeps iOS 26+'s Liquid Glass edge blur off the top of the installed app.
+   WebKit hides that blur when the point 4px in from the top-centre of the web
+   view hits a fixed or sticky box that is at least 90% of the viewport wide,
+   at least 0.1 opaque and taller than 10px. For such a box it reads the colour
+   from `background-color` instead of painted pixels, and fills the status-bar
+   band with it. This strip meets those conditions and paints nothing:
+   `background-clip: text` on an empty box leaves the colour with no pixels.
+   It needs a non-zero top obscured inset, which `statusBarStyle: "default"` in
+   layout.tsx provides. The strip never toggles, because WebKit holds the last
+   edge it sampled until the box's renderer goes away. Its z-index has to stay
+   strictly the highest of any fixed box: a full-width fixed overlay above it
+   (`.connection-edge`) wins the probe instead. */
+.ios-top-edge {
+  display: none;
+}
+
+@supports (-webkit-touch-callout: none) {
+  @media (display-mode: standalone) {
+    .ios-top-edge {
+      display: block;
+      position: fixed;
+      top: 0;
+      right: 0;
+      left: 0;
+      height: 11px;
+      z-index: 2147483647;
+      pointer-events: none;
+      background-color: var(--shell);
+      -webkit-background-clip: text;
+      background-clip: text;
+      transition: background-color 200ms ease-out;
+    }
+
+    /* An open mobile drawer (left sidebar, narrow right sidebar) is painted
+       `--content`, so the band follows it. Only the colour changes; the strip
+       itself stays mounted, so WebKit re-reads the style on the next update. */
+    body:has(> [data-slot="mobile-drawer"][data-state="open"]) .ios-top-edge {
+      background-color: var(--content);
+    }
+  }
+}
+
+/*
+ * Content-surface classes. The app shell
+ * (sidebar.tsx, app-main-inset.tsx, app-sidebar-right.tsx) is transparent so
+ * the themed page background (--grad) shows through the gaps; these two
+ * classes are the actual "paper" each route paints on top of it.
+ */
+
+/* The band a global notice floats in. It paints the SHELL background, so the
+   strip reads as the page peeled back to show the layer underneath — the card
+   inside is `--content`, putting it back at the page's own level.
+ *
+ * `background-attachment: fixed` is load-bearing, not polish. Under the gradient
+ * theme `--grad` is a multi-layer radial mesh, and a band-sized paint would show
+ * a squashed slice of it that visibly failed to line up with the shell around
+ * it. `fixed` sizes the mesh to the VIEWPORT, which is what `body` does two
+ * rules up, so the two are continuous. Same ordering trap as there: the
+ * `background` shorthand resets the attachment, so `fixed` follows it. */
+/* The restart notice's indeterminate bottom edge (`notice-bar.tsx`). */
+@keyframes notice-indeterminate {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(300%);
+  }
+}
+.notice-indeterminate {
+  animation: notice-indeterminate 1.4s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .notice-indeterminate {
+    animation: none;
+    width: 100%;
+  }
+}
+
+.notice-well {
+  /* Two layers, and both matter. The bottom one is a copy of the shell so the
+     band is OPAQUE — an earlier version was a bare translucent scrim, which
+     dimmed the live page showing through and read as a broken render. The top
+     one darkens that copy by `--notice-scrim`, which is what puts the well a
+     step below the sidebars instead of matching them.
+   *
+     `background-attachment: fixed` is load-bearing under the gradient theme,
+     where `--grad` is a multi-layer radial mesh: a band-sized paint would show a
+     squashed slice that visibly failed to line up with the shell beside it.
+     `fixed` sizes both layers to the VIEWPORT, exactly as `body` does, so the
+     mesh stays continuous. Same ordering trap as `body`: the `background`
+     shorthand resets the attachment, so `fixed` has to follow it. */
+  /* Three layers, top to bottom: the level's tone cast, the darkening scrim,
+     then an opaque copy of the shell. `--notice-tone` is set per notice by
+     `notice-shell.tsx` and defaults to nothing, so an untinted well still
+     renders as the plain recess. */
+  background:
+    linear-gradient(var(--notice-tone, transparent), var(--notice-tone, transparent)),
+    linear-gradient(var(--notice-scrim), var(--notice-scrim)), var(--grad);
+  background-attachment: fixed;
+  /* An INSET shadow, because this is a recess, not a raised strip: the page
+     below sits on top of the well and casts into it. Without it the two greys
+     met at a bare hard line, which read as a seam between two flat fills rather
+     than as depth.
+     Neutral BLACK, deliberately not the warm rgba(45,42,35) of `--shadow-md`
+     and `--shadow-panel`. Those are drop shadows cast onto light neutral
+     surfaces, where the warmth reads as depth. This one falls INSIDE a
+     tone-tinted well, and a warm grey laid over green or amber reads as a grey
+     smear rather than as that colour in shadow. Black at low alpha darkens the
+     hue instead of tinting it, which is the whole job here. */
+  box-shadow:
+    inset 0 -5px 9px -6px rgba(0, 0, 0, 0.22),
+    inset 0 1px 0 rgba(0, 0, 0, 0.07);
+}
+
+/* Task pages: a full-height, edge-to-edge surface. Square corners — it butts
+   directly against the (transparent) sidebar gutters, no floating-card look.
+   The page itself owns scrolling/overflow, not this wrapper. */
+.surface-page {
+  background: var(--content);
+  flex: 1;
+  min-height: 0;
+  height: 100%;
+}
+
+/* Tabbed pages (account, project settings): a rounded card with a right-hand
+   margin so it reads as a panel floating over the shell background, distinct
+   from the full-bleed .surface-page. It floats, so it casts the panel shadow —
+   the hairline below draws its edge, the shadow is what lifts it. Scrolls its
+   own content. */
+.surface-card {
+  background: var(--content);
+  border-radius: 14px;
+  margin-right: 0.5rem;
+  overflow-y: auto;
+  box-shadow: var(--shadow-panel);
+}
+
+/* Content surfaces draw a hairline outline in EVERY theme, not just B&W: the
+   edge plus the panel shadow is what separates a surface from its ground, and
+   a gradient-theme card with neither read as a colour change.
+   The vertical hairline against the transparent sidebars is wanted — it's what
+   reads the content area as a distinct surface. `outline-offset: -1px` draws it
+   inside the box so a full-bleed surface doesn't clip it. */
+.surface-card {
+  outline: 1px solid var(--line-strong);
+  outline-offset: -1px;
+}
+
+/* `.surface-page` draws NO edge of its own — no hairline, no shadow. It is
+   full-bleed: the sidebars bound it left and right, the viewport top and
+   bottom, so there is no junction for an edge to explain. The two it could
+   draw both break something. A vertical hairline reads as a seam
+   and both a horizontal rule and a shadow are
+   lines the sidebars' carve-out tabs cannot cross — each selected row
+   (`.task-sel` from the left, `.agent-chip.sel` from the right) is a
+   borderless `--content` cutout that bleeds INTO this surface from inside its
+   own scroll container, and anything drawn along the junction cuts the tab off
+   from the surface it is meant to be part of. The surface reads by value: white
+   against the shell's 233, which is also what makes the carve-out tabs work. */
+
+/* Base UI's ScrollArea and Select popup put this class on their viewports. The
+   Slack review embed turns Base UI's inline `<style>` elements off for its
+   nonce CSP, so the rule they would inject lives here. */
+.base-ui-disable-scrollbar {
+  scrollbar-width: none;
+}
+.base-ui-disable-scrollbar::-webkit-scrollbar {
+  display: none;
+}

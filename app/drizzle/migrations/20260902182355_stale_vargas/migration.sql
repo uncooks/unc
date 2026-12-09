@@ -1,0 +1,5 @@
+ALTER TABLE "result_member_merge_commands" ADD COLUMN "provider_call_deadline_at" timestamp with time zone;--> statement-breakpoint
+ALTER TABLE "result_member_merge_commands" ADD COLUMN "takeover_ready_at" timestamp with time zone;--> statement-breakpoint
+ALTER TABLE "result_member_merge_commands" ADD COLUMN "last_error_code" text;--> statement-breakpoint
+ALTER TABLE "result_member_merge_commands" ADD COLUMN "last_error_at" timestamp with time zone;--> statement-breakpoint
+ALTER TABLE "result_member_merge_commands" DROP CONSTRAINT "result_member_merge_commands_claim_check", ADD CONSTRAINT "result_member_merge_commands_claim_check" CHECK (("claim_token" IS NULL) = ("claim_expires_at" IS NULL) AND ("state" = 'pending' OR ("claim_token" IS NULL AND "provider_call_deadline_at" IS NULL AND "takeover_ready_at" IS NULL)));

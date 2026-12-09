@@ -1,0 +1,1 @@
+ALTER TABLE "runtimes" ADD COLUMN "capabilities" text[] DEFAULT '{}'::text[] NOT NULL;

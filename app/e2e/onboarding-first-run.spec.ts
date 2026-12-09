@@ -1,0 +1,1334 @@
+import { githubAppManifestErrorMessage } from "@/lib/github-app-manifest-return";
+import { z } from "zod";
+import { jsonValueSchema, type JsonValue } from "@/lib/json-value";
+import { loginViaApi } from "./helpers/login";
+import { openAccountSettings } from "./helpers/sidebar";
+import { expect, test, type Route, type Request } from "@playwright/test";
+import { mkdirSync } from "node:fs";
+import path from "node:path";
+import { createTrpcClient } from "./helpers/trpc-client";
+import {
+  E2E_INSTANCE_ADMIN_EMAIL,
+  openVerificationLink,
+  seedAuthUserAndOrg,
+} from "./helpers/seed-auth-user";
+import { scriptForgeIdentity } from "./helpers/fake-forge-oauth";
+import { connectFakeRuntime } from "./helpers/fake-runtime";
+import {
+  startFakeGitLabProvider,
+  FAKE_GITLAB_BOT_TOKEN,
+  FAKE_GITLAB_BOT_LOGIN,
+} from "./helpers/fake-gitlab";
+import { fakeGitLabRuntimeResults } from "./helpers/fake-gitlab-runtime";
+import { sealedSecretInputSchema } from "@/lib/sealed-secret";
+
+test.use({ ignoreHTTPSErrors: true });
+
+/**
+ * `page.unroute` stops new calls but leaves a running handler behind. One still
+ * awaiting `route.fetch()` when the test ends fails the worker with a
+ * non-test error, which skips every test that depends on this setup project.
+ * Register `track(handler)` and `await drain()` after unrouting it.
+ */
+function routeTracker() {
+  const running = new Set<Promise<void>>();
+  return {
+    track(handler: (route: Route) => Promise<void>) {
+      return (route: Route) => {
+        const run = handler(route);
+        running.add(run);
+        const settle = () => running.delete(run);
+        run.then(settle, settle);
+        return run;
+      };
+    },
+    drain: () => Promise.allSettled([...running]),
+  };
+}
+/**
+ * `route.fetch` replays the request over Playwright's own keep-alive pool. The
+ * server's idle close can race a reused socket, which fails before the request
+ * reaches the server, so only that failure is retried, and only for queries.
+ */
+async function fetchRoute(route: Route) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await route.fetch();
+    } catch (error) {
+      const reset =
+        error instanceof Error && /socket hang up|ECONNRESET/.test(error.message) && attempt < 3;
+      if (!reset) throw error;
+    }
+  }
+}
+test("first-run onboarding resumes runtime and forge redirects, offers each repository source and completes once", async ({
+  page,
+  request,
+}) => {
+  // One journey of dozens of page loads and two-width captures: about 40s on a
+  // free machine, past 4 minutes on one contended core. The budget covers a
+  // slow CI runner, and every other project in the shard depends on this one.
+  test.setTimeout(600_000);
+  const procedureCounts = new Map<string, number>();
+  function procedures(request: Request): string[] {
+    return decodeURIComponent(new URL(request.url()).pathname.split("/api/trpc/")[1] ?? "").split(
+      ",",
+    );
+  }
+  const pendingRequests = new Set<Request>();
+  page.on("request", (sent) => {
+    const names = procedures(sent);
+    for (const procedure of names)
+      procedureCounts.set(procedure, (procedureCounts.get(procedure) ?? 0) + 1);
+    if (
+      names.some((name) =>
+        ["bootstrap.status", "runtime.list", "runtime.repositoryStatus"].includes(name),
+      )
+    )
+      pendingRequests.add(sent);
+  });
+  page.on("requestfinished", (sent) => pendingRequests.delete(sent));
+  page.on("requestfailed", (sent) => pendingRequests.delete(sent));
+  page.on("framenavigated", (frame) => {
+    if (frame === page.mainFrame()) pendingRequests.clear();
+  });
+  const count = (procedure: string) => procedureCounts.get(procedure) ?? 0;
+  async function assertIdleWithoutPolling() {
+    await expect.poll(() => [...pendingRequests].map((sent) => sent.url())).toEqual([]);
+    const statusReads = count("bootstrap.status");
+    const runtimeReads = count("runtime.list");
+    const repositoryReads = count("runtime.repositoryStatus");
+    await page.clock.runFor(12_000);
+    expect(count("bootstrap.status")).toBe(statusReads);
+    expect(count("runtime.list")).toBe(runtimeReads);
+    expect(count("runtime.repositoryStatus")).toBe(repositoryReads);
+  }
+
+  async function abortMutationAndRecover(
+    matches: (request: Request) => boolean,
+    submit: () => Promise<void>,
+    assertStep: () => Promise<void>,
+    mutationCount: () => number,
+    commitBeforeAbort = false,
+  ) {
+    const before = mutationCount();
+    const releaseHealth = Promise.withResolvers<undefined>();
+    const healthReached = Promise.withResolvers<undefined>();
+    const routes = routeTracker();
+    const health = routes.track(async (route) => {
+      healthReached.resolve(undefined);
+      await releaseHealth.promise;
+      await route.continue();
+    });
+    const matchUrl = "**/api/**";
+    const abort = routes.track(async (route: Route) => {
+      if (!matches(route.request())) {
+        await route.fallback();
+        return;
+      }
+      if (commitBeforeAbort) {
+        // Commit exactly once, then lose the response to the browser.
+        const response = await route.fetch();
+        expect(response.ok()).toBe(true);
+      }
+      await route.abort("failed");
+    });
+    await page.route("**/api/health", health);
+    await page.route(matchUrl, abort);
+    try {
+      await submit();
+      const disconnected = page.locator('.connection-edge[data-state="disconnected"]');
+      await expect(disconnected).toBeVisible({ timeout: 15_000 });
+      await healthReached.promise;
+      await expect(disconnected.getByRole("status")).toHaveText("Disconnected — retrying…");
+      await expect(page.locator('p[role="alert"]')).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Reload", exact: true })).toHaveCount(0);
+      await expect(page.getByText("Couldn't complete the request", { exact: false })).toHaveCount(
+        0,
+      );
+      expect(mutationCount()).toBe(before + 1);
+      const recoveredStatus = page.waitForResponse(
+        (response) => procedures(response.request()).includes("bootstrap.status") && response.ok(),
+      );
+      await page.unroute(matchUrl, abort);
+      releaseHealth.resolve(undefined);
+      await recoveredStatus;
+      await expect(disconnected).toHaveCount(0);
+      await assertStep();
+      await expect(page.locator('p[role="alert"]')).toHaveCount(0);
+      await assertIdleWithoutPolling();
+      expect(mutationCount()).toBe(before + 1);
+    } finally {
+      releaseHealth.resolve(undefined);
+      await page.unroute(matchUrl, abort);
+      await page.unroute("**/api/health", health);
+      await routes.drain();
+    }
+  }
+
+  const screenshots = process.env.UNC_AGENT_DIR
+    ? path.join(process.env.UNC_AGENT_DIR, "scratch")
+    : test.info().outputDir;
+  mkdirSync(screenshots, { recursive: true });
+  async function capture(name: string) {
+    for (const width of [1280, 375]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.evaluate(() => document.fonts.ready);
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) => {
+            requestAnimationFrame(() => {
+              requestAnimationFrame(() => {
+                resolve();
+              });
+            });
+          }),
+      );
+      await page.screenshot({
+        path: path.join(screenshots, `${name}-${width}.png`),
+        fullPage: true,
+        animations: "disabled",
+      });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(
+        true,
+      );
+    }
+    await page.setViewportSize({ width: 1280, height: 900 });
+  }
+  async function exerciseCreation(surface: "onboarding" | "settings") {
+    // The e2e server has an env App. Preview creation while keeping the real callback refusal.
+    const posted: boolean[] = [];
+    const routes = routeTracker();
+    const preview = routes.track(async (route: Route) => {
+      if (route.request().url().includes("instanceAdmin.githubApp.startManifest")) {
+        const input = z
+          .record(z.string(), z.object({ json: z.object({ public: z.boolean() }) }))
+          .parse(route.request().postDataJSON());
+        const isPublic = input["0"]?.json.public;
+        if (isPublic === undefined) throw new Error("Visibility missing from creation input");
+        await route.fulfill({
+          json: [
+            {
+              result: {
+                data: {
+                  json: {
+                    actionUrl: `https://github.com/settings/apps/new?uncVisibilityPreview=${surface}`,
+                    manifest: JSON.stringify({ public: isPublic }),
+                  },
+                },
+              },
+            },
+          ],
+        });
+        return;
+      }
+      if (
+        !route.request().url().includes("instanceAdmin.githubApp.get") &&
+        !route.request().url().includes("accountGithubApp.installStatus")
+      ) {
+        await route.continue();
+        return;
+      }
+      const response = await fetchRoute(route);
+      const payload = jsonValueSchema.parse(await response.json());
+      await route.fulfill({
+        response,
+        body: JSON.stringify(payload, (key, value: JsonValue) =>
+          key === "configured" || key === "appConfigured" ? false : value,
+        ),
+      });
+    });
+    const githubPreview = async (route: Route) => {
+      expect(route.request().method()).toBe("POST");
+      const form = new URLSearchParams(route.request().postData() ?? "");
+      const manifest = z
+        .object({ public: z.boolean() })
+        .parse(JSON.parse(form.get("manifest") ?? "null"));
+      posted.push(manifest.public);
+      const callback = new URL(
+        "/api/admin/github-app/manifest/callback?code=preview&state=expired",
+        baseURL,
+      );
+      await route.fulfill({ status: 302, headers: { location: callback.href }, body: "" });
+    };
+    // Onboarding offers App creation only with a usable public origin, which a
+    // loopback e2e server never has.
+    const health = (route: Route) =>
+      route.fulfill({
+        json: {
+          status: "ok",
+          externalPublicOrigin: "https://e2e-health.example.test",
+          externalPublicOriginConfigured: true,
+        },
+      });
+    await page.route("**/api/health", health);
+    await page.route("**/api/trpc/**", preview);
+    await page.route("https://github.com/settings/apps/new?uncVisibilityPreview=*", githubPreview);
+    /** `afterCallback`: the page has just come back from the (expired) GitHub round trip. */
+    const reloadSurface = async (afterCallback = false) => {
+      if (surface === "settings") {
+        // The callback opens settings and consumes its query params asynchronously.
+        await expect(page).toHaveURL(/\/home$/);
+        // The expired round trip reports itself once. At phone width that toast
+        // covers the settings header, and the pointer resting on it pauses its
+        // timer, so it has to be gone before the close control is clicked.
+        if (afterCallback) {
+          const expired = page.getByText(githubAppManifestErrorMessage("invalid_state"));
+          await expect(expired).toBeVisible();
+          await expect(expired).toHaveCount(0);
+        }
+        // The explicit close control is in the mobile settings header.
+        await page.setViewportSize({ width: 375, height: 900 });
+        await page.getByTestId("settings-modal-close").click();
+        await expect(page.getByRole("dialog")).toHaveCount(0);
+        await page.setViewportSize({ width: 1280, height: 900 });
+      }
+      await page.reload();
+      if (surface === "settings") await openAccountSettings(page, "instance-github-app");
+    };
+    try {
+      await reloadSurface();
+      if (surface === "onboarding") {
+        await expect(page.getByRole("switch", { name: "GitHub App", exact: true })).toBeChecked();
+        await expect(
+          page.getByRole("button", { name: "Link GitHub account", exact: true }),
+        ).toHaveCount(0);
+        await expect(
+          page.getByRole("button", { name: "Install on GitHub", exact: true }),
+        ).toHaveCount(0);
+      }
+      // Both surfaces pick visibility from a segmented control (pressed toggles).
+      const choice = (name: string) => page.getByRole("button", { name, exact: true });
+      const expectChosen = async (name: string) => {
+        await expect(choice(name)).toHaveAttribute("aria-pressed", "true");
+      };
+      await expectChosen("Any GitHub account");
+      if (surface === "settings") await page.getByTestId("github-app-org").fill("acme-inc");
+      await expect(
+        choice(surface === "settings" ? "Only acme-inc" : "Only my GitHub account"),
+      ).toBeVisible();
+      await capture(`${surface}-github-app-creation`);
+      for (const isPublic of [false, true]) {
+        if (surface === "settings") await page.getByTestId("github-app-org").fill("acme-inc");
+        await choice(
+          isPublic
+            ? "Any GitHub account"
+            : surface === "settings"
+              ? "Only acme-inc"
+              : "Only my GitHub account",
+        ).click();
+        await page.getByRole("button", { name: "Create GitHub App", exact: true }).click();
+        await expect.poll(() => posted.length).toBe(isPublic ? 2 : 1);
+        const chosen = isPublic
+          ? "Any GitHub account"
+          : surface === "settings"
+            ? "Only this organization"
+            : "Only my GitHub account";
+        await expectChosen(chosen);
+        await reloadSurface(true);
+        await expectChosen(chosen);
+      }
+      expect(posted).toEqual([false, true]);
+    } finally {
+      await page.unroute("**/api/health", health);
+      await page.unroute("**/api/trpc/**", preview);
+      await page.unroute(
+        "https://github.com/settings/apps/new?uncVisibilityPreview=*",
+        githubPreview,
+      );
+      await routes.drain();
+      await reloadSurface();
+    }
+  }
+  async function expectGithubLinkReady() {
+    await expect(
+      page.getByRole("button", { name: "Link GitHub account", exact: true }),
+    ).toBeEnabled();
+    await expect(page.getByRole("button", { name: "Install on GitHub", exact: true })).toHaveCount(
+      0,
+    );
+  }
+  async function expectConfiguredGithubFixture() {
+    // API client calls bypass page response previews and prove the launcher's real App state.
+    await expect(client.instanceAdmin.githubApp.get.query()).resolves.toMatchObject({
+      configured: true,
+      source: "env",
+    });
+    const accountId = (await client.bootstrap.status.query()).progress?.accountId;
+    if (!accountId) throw new Error("Onboarding account missing");
+    await expect(client.accountGithubApp.installStatus.query({ accountId })).resolves.toMatchObject(
+      { appConfigured: true, githubLinked: false, appCreation: null },
+    );
+  }
+  async function captureConfiguredOnboarding() {
+    let isPublic = true;
+    const routes = routeTracker();
+    const preview = routes.track(async (route: Route) => {
+      const procedures = decodeURIComponent(
+        new URL(route.request().url()).pathname.split("/api/trpc/")[1] ?? "",
+      ).split(",");
+      const configIndex = procedures.indexOf("instanceAdmin.githubApp.get");
+      const statusIndex = procedures.indexOf("accountGithubApp.installStatus");
+      if (configIndex === -1 && statusIndex === -1) return route.continue();
+      const response = await fetchRoute(route);
+      const payload = z.array(jsonValueSchema).parse(await response.json());
+      if (configIndex !== -1)
+        payload[configIndex] = {
+          result: {
+            data: {
+              json: {
+                configured: true,
+                source: "db",
+                createdPublic: isPublic,
+                appId: 42,
+                slug: "e2e-created-app",
+                name: "e2e-created-app",
+                ownerLogin: "e2e-owner",
+                ownerType: "Organization",
+                htmlUrl: "https://github.com/apps/e2e-created-app",
+                webhookUrl: `${baseURL}/api/webhooks/github-app`,
+                permissions: {},
+                events: [],
+                metadataError: null,
+              },
+            },
+          },
+        };
+      if (statusIndex !== -1)
+        payload[statusIndex] = {
+          result: {
+            data: {
+              json: {
+                appConfigured: true,
+                githubLinked: false,
+                appCreation: { public: isPublic, ownerLogin: "e2e-owner" },
+              },
+            },
+          },
+        };
+      await route.fulfill({ response, body: JSON.stringify(payload) });
+    });
+    await page.route("**/api/trpc/**", preview);
+    try {
+      for (const visibility of [true, false]) {
+        isPublic = visibility;
+        await page.reload();
+        const label = page.getByTestId("onboarding-github-created-visibility");
+        const expected = isPublic ? "Created as public" : "Created as private (owner only)";
+        await expect(label).toHaveText(expected);
+        await expectGithubLinkReady();
+        await expect(
+          page.getByText("Visibility can be changed in the App's settings on GitHub.", {
+            exact: true,
+          }),
+        ).toBeVisible();
+        await capture(`onboarding-github-configured-${isPublic ? "public" : "private"}`);
+        await page.reload();
+        await expect(label).toHaveText(expected);
+        await expectGithubLinkReady();
+      }
+    } finally {
+      await page.unroute("**/api/trpc/**", preview);
+      await routes.drain();
+      await page.reload();
+    }
+  }
+  const baseURL = test.info().project.use.baseURL;
+  if (!baseURL) throw new Error("Playwright baseURL is not set");
+  expect((await createTrpcClient(baseURL).bootstrap.status.query()).isFirstRun).toBe(true);
+  await page.goto("/onboarding");
+  await expect(page.getByTestId("onboarding-email")).toBeEditable();
+  await page.getByTestId("onboarding-email").fill("wrong@example.com");
+  await page.getByTestId("onboarding-password").fill("password12345");
+  await page.getByTestId("onboarding-register-submit").click();
+  await expect(
+    page.getByText("Use the email set as instance admin for this server."),
+  ).toBeVisible();
+  await page.getByTestId("onboarding-email").fill(E2E_INSTANCE_ADMIN_EMAIL);
+  // With email enabled the account step collects no organization.
+  await expect(page.getByTestId("onboarding-org-handle")).toHaveCount(0);
+  let signupRequests = 0;
+  let bootstrapRequests = 0;
+  page.on("request", (sent) => {
+    const pathname = new URL(sent.url()).pathname;
+    if (sent.method() !== "POST") return;
+    if (pathname === "/api/account/sign-up") signupRequests++;
+    if (pathname === "/api/account/bootstrap") bootstrapRequests++;
+  });
+  // The real signup commits the account, but its session never arrives: the
+  // page must route through /login instead of bootstrapping signed out.
+  await page.route(
+    "**/api/account/sign-up",
+    async (route) => {
+      const response = await route.fetch();
+      const { userId } = z.object({ userId: z.string() }).parse(await response.json());
+      await route.fulfill({ status: 200, json: { userId, signInRequired: true } });
+    },
+    { times: 1 },
+  );
+  await page.getByTestId("onboarding-register-submit").click();
+  await expect(page).toHaveURL(/\/login$/);
+  await expect(page.getByTestId("login-email")).toBeEditable();
+  expect(bootstrapRequests).toBe(0);
+  expect((await createTrpcClient(baseURL).bootstrap.status.query()).isFirstRun).toBe(false);
+  // Verify from a separate request context, so the browser stays signed out.
+  await openVerificationLink(request, E2E_INSTANCE_ADMIN_EMAIL);
+  await page.getByTestId("login-email").fill(E2E_INSTANCE_ADMIN_EMAIL);
+  await page.getByTestId("login-password").fill("password12345");
+  await page.getByTestId("login-submit").click();
+  await expect(page).toHaveURL(/\/onboarding$/);
+  await expect(page.getByTestId("onboarding-org-handle")).toBeEditable();
+  await expect(page.getByText(E2E_INSTANCE_ADMIN_EMAIL, { exact: true })).toBeVisible();
+  expect(bootstrapRequests).toBe(0);
+  await page.getByTestId("onboarding-org-handle").fill("onboarding-org");
+  let bootstrapReached!: (route: Route) => void;
+  const bootstrapRequest = new Promise<Route>((resolve) => {
+    bootstrapReached = resolve;
+  });
+  await page.route(
+    "**/api/account/bootstrap",
+    (route) => {
+      bootstrapReached(route);
+    },
+    { times: 1 },
+  );
+  const register = page.getByTestId("onboarding-register-submit");
+  await register.click();
+  const bootstrapRoute = await bootstrapRequest;
+  await expect(register).toBeDisabled();
+  await expect(register).toContainText("Create organization");
+  await expect(register.getByRole("status", { name: "Loading" })).toBeVisible();
+  const orgHandle = page.getByTestId("onboarding-org-handle");
+  await expect(orgHandle).toHaveValue("onboarding-org");
+  let releaseStatus!: () => void;
+  const statusReleased = new Promise<void>((resolve) => {
+    releaseStatus = resolve;
+  });
+  let statusReached!: () => void;
+  const statusRequested = new Promise<void>((resolve) => {
+    statusReached = resolve;
+  });
+  const statusPattern = "**/api/trpc/bootstrap.status?*";
+  const holdStatus = async (route: Route) => {
+    statusReached();
+    await statusReleased;
+    await route.continue();
+  };
+  await page.route(statusPattern, holdStatus);
+  try {
+    await bootstrapRoute.fulfill({ status: 500, json: { error: "bootstrap_failed" } });
+    await statusRequested;
+    await expect(
+      page
+        .getByRole("alert")
+        .filter({ hasText: "Organization creation failed (HTTP 500): bootstrap_failed" }),
+    ).toBeVisible();
+    await expect(register).toBeEnabled();
+    await expect(register.getByRole("status", { name: "Loading" })).not.toBeVisible();
+    await expect(orgHandle).toBeEditable();
+    await expect(orgHandle).toHaveValue("onboarding-org");
+    await expect(
+      page.getByRole("button", { name: "Create organization", exact: true }),
+    ).toBeVisible();
+    let retryReached!: (route: Route) => void;
+    const retryRequest = new Promise<Route>((resolve) => {
+      retryReached = resolve;
+    });
+    await page.route(
+      "**/api/account/bootstrap",
+      (route) => {
+        retryReached(route);
+      },
+      { times: 1 },
+    );
+    await register.click();
+    const retryRoute = await retryRequest;
+    expect(retryRoute.request().postDataJSON()).toEqual({ slug: "onboarding-org" });
+    expect(signupRequests).toBe(1);
+    await expect(register).toBeDisabled();
+    await expect(register.getByRole("status", { name: "Loading" })).toBeVisible();
+    await retryRoute.fulfill({ status: 500, json: { error: "bootstrap_failed" } });
+    await expect(
+      page
+        .getByRole("alert")
+        .filter({ hasText: "Organization creation failed (HTTP 500): bootstrap_failed" }),
+    ).toBeVisible();
+    await expect(register).toBeEnabled();
+    await expect(orgHandle).toHaveValue("onboarding-org");
+  } finally {
+    releaseStatus();
+    await page.unrouteAll({ behavior: "wait" });
+  }
+  await page.goto("about:blank");
+  await page.clock.install();
+  await page.goto("/onboarding");
+  await expect(page.getByText(E2E_INSTANCE_ADMIN_EMAIL, { exact: true })).toBeVisible();
+  await expect(page.getByText(E2E_INSTANCE_ADMIN_EMAIL, { exact: true })).toHaveCSS(
+    "font-size",
+    "13px",
+  );
+  await capture("onboarding-organization");
+  await page.getByTestId("onboarding-org-handle").fill("onboarding-org");
+  const createOrganization = page.getByRole("button", { name: "Create organization", exact: true });
+  await abortMutationAndRecover(
+    (sent) => new URL(sent.url()).pathname === "/api/account/bootstrap" && sent.method() === "POST",
+    () => createOrganization.click(),
+    async () => {
+      await expect(createOrganization).toBeEnabled();
+      await expect(orgHandle).toHaveValue("onboarding-org");
+    },
+    () => bootstrapRequests,
+  );
+  await createOrganization.click();
+  await expect(page.getByRole("heading", { name: "Create a runtime" })).toBeVisible();
+  await expect(page.getByText("Dedicated to", { exact: true })).toHaveCount(0);
+  await expect(page.getByTestId("runtime-toolchains")).toHaveCount(0);
+  const cookies = await page.context().cookies();
+  const client = createTrpcClient(baseURL, cookies.map((c) => `${c.name}=${c.value}`).join("; "));
+  const self = await client.user.getSelf.query();
+  if (!self) throw new Error("Missing onboarding user");
+  const accountId = (await client.bootstrap.status.query()).progress?.accountId;
+  if (!accountId) throw new Error("Missing onboarding organization");
+  const gitHeading = page.getByRole("heading", { name: "Connect Git", exact: true });
+  const projectHeading = page.getByRole("heading", { name: "Create your first project" });
+  const repoInput = page.getByTestId("onboarding-repo-url");
+  const githubSource = page.getByRole("switch", {
+    name: "GitHub App",
+    exact: true,
+    includeHidden: true,
+  });
+  const gitlabSource = page.getByRole("switch", {
+    name: "GitLab bot",
+    exact: true,
+    includeHidden: true,
+  });
+  const patSwitch = page.getByRole("switch", {
+    name: "Personal access token",
+    exact: true,
+    includeHidden: true,
+  });
+  const gitContinue = page.getByTestId("onboarding-git-continue");
+  const gitSkip = page.getByTestId("onboarding-git-skip");
+  const projectBack = page.getByTestId("new-project-back-git");
+  const createProject = page.getByTestId("new-project-save");
+  const tokenInput = page.getByTestId("onboarding-token");
+  const resumeRepo = "https://github.com/e2e-owner/resume-project";
+  const coveredRepo = "https://github.com/e2e-owner/web-app";
+  const secretMarker = "url-secret-must-not-persist";
+  const pat = "ghp_onboarding-fixture-token";
+  const sentTrpc: string[] = [];
+  page.on("request", (sent) => {
+    if (new URL(sent.url()).pathname.startsWith("/api/trpc/"))
+      sentTrpc.push(`${sent.url()} ${sent.postData() ?? ""}`);
+  });
+  async function expectSources(source: "github" | "gitlab" | "pat" | null) {
+    await expect(githubSource).toHaveAttribute("aria-checked", String(source === "github"));
+    await expect(gitlabSource).toHaveAttribute("aria-checked", String(source === "gitlab"));
+    await expect(patSwitch).toHaveAttribute("aria-checked", String(source === "pat"));
+    await expect
+      .poll(async () => (await client.bootstrap.status.query()).progress?.sources)
+      .toEqual({
+        github: source === "github",
+        gitlab: source === "gitlab",
+        pat: source === "pat",
+      });
+  }
+  async function expectRuntimeDialog(savedRuntime: boolean) {
+    const dialog = page.getByRole("alertdialog");
+    await expect(dialog.getByRole("heading", { name: "Connect a runtime first?" })).toBeVisible();
+    await expect(dialog).toContainText(
+      savedRuntime ? "yours isn't connected yet" : "that step was skipped",
+    );
+    await expectSources(null);
+    expect((await client.bootstrap.status.query()).progress?.draft.repoUrl).toBe(resumeRepo);
+    await gitContinue.waitFor({ state: "visible" });
+    await expect(gitContinue).toBeDisabled();
+  }
+  const skipRuntime = page.getByRole("button", { name: "Skip", exact: true });
+  await abortMutationAndRecover(
+    (sent) => sent.method() === "POST" && procedures(sent).includes("bootstrap.save"),
+    () => skipRuntime.click(),
+    async () => {
+      await expect(page.getByRole("heading", { name: "Create a runtime" })).toBeVisible();
+      await expect(skipRuntime).toBeEnabled();
+    },
+    () => count("bootstrap.save"),
+  );
+  await abortMutationAndRecover(
+    (sent) => sent.method() === "POST" && procedures(sent).includes("bootstrap.save"),
+    () => skipRuntime.click(),
+    async () => {
+      await expect(gitHeading).toBeVisible();
+      await expect.poll(() => count("runtime.repositoryStatus")).toBeGreaterThan(0);
+    },
+    () => count("bootstrap.save"),
+    true,
+  );
+  await expect(gitHeading).toBeVisible();
+  await expect(repoInput).toHaveValue("");
+  await expect(githubSource).toHaveCount(0);
+  await expect(gitlabSource).toHaveCount(0);
+  await expect(patSwitch).toHaveCount(0);
+  await expect(gitContinue).toBeDisabled();
+  await repoInput.fill("not a repository URL");
+  await expect(githubSource).toHaveCount(0);
+  await repoInput.fill(
+    `https://oauth2:${secretMarker}@github.com/e2e-owner/resume-project?access_token=${secretMarker}#${secretMarker}`,
+  );
+  await expect(gitlabSource).toBeDisabled();
+  await expect(githubSource).toBeEnabled();
+  await patSwitch.click();
+  await expectRuntimeDialog(false);
+  expect(sentTrpc.join("\n")).not.toContain(secretMarker);
+  await capture("onboarding-runtime-skipped");
+  await page.getByRole("alertdialog").getByRole("button", { name: "Not now" }).click();
+  await expect(gitHeading).toBeVisible();
+  await patSwitch.click();
+  await expectRuntimeDialog(false);
+  await page.getByRole("alertdialog").getByRole("button", { name: "Go back" }).click();
+  await expect(page.getByRole("heading", { name: "Create a runtime" })).toBeVisible();
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Create a runtime" })).toBeVisible();
+  await page.getByTestId("settings-runtime-name").fill("x".repeat(300));
+  await page.getByTestId("settings-runtime-submit").click();
+  await expect(page.locator("[data-sonner-toast]").filter({ hasText: "256" })).toBeVisible();
+  await page.getByTestId("settings-runtime-name").focus();
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) =>
+        requestAnimationFrame(() => {
+          resolve();
+        }),
+      ),
+  );
+  await page.getByTestId("settings-runtime-name").fill("First runtime");
+  await page.getByTestId("settings-runtime-submit").click();
+  await expect(page.getByTestId("settings-runtime-api-key")).toBeVisible();
+  const oldId = await page.getByTestId("settings-runtime-id").inputValue();
+  const revealedKey = await page.getByTestId("settings-runtime-api-key").inputValue();
+  const methods = page.getByTestId("settings-runtime-connect-method");
+  await expect(methods.getByRole("button")).toHaveText(["Docker Compose", "Install"]);
+  await expect(methods.getByRole("button", { name: "Docker Compose" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect(page.getByTestId("settings-runtime-compose-env")).toHaveValue(
+    `UNC_RUNTIME_ID=${oldId}\nUNC_RUNTIME_API_KEY=${revealedKey}`,
+  );
+  await expect(
+    page.getByText("docker compose --profile runtime up -d", { exact: true }),
+  ).toBeVisible();
+  await capture("onboarding-connect-compose");
+  await methods.getByRole("button", { name: "Install" }).click();
+  await expect(methods.getByRole("button", { name: "Install" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect(
+    page.getByText(
+      "git clone https://github.com/uncooks/unc.git && cd unc && cargo install --path runtime --locked --bin unc --bin mem --bin doc",
+      { exact: true },
+    ),
+  ).toBeVisible();
+  await expect(page.getByText("Needs a Rust toolchain.", { exact: false })).toBeVisible();
+  const connection = page.locator("pre").filter({ hasText: "unc connect" });
+  await expect(connection).toContainText(`UNC_RUNTIME_API_KEY='${revealedKey}' unc connect`);
+  await expect(connection).toContainText(`--runtime-id '${oldId}'`);
+  await expect(connection).toContainText("--repos-dir ~/unc-repos");
+  const server = new URL(baseURL);
+  await expect(connection).toContainText(
+    `--url '${server.protocol === "https:" ? "wss:" : "ws:"}//${server.host}/ws/runtime'`,
+  );
+  await expect(connection).toContainText(`--mcp-url '${server.origin}/mcp'`);
+  await expect(page.getByTestId("settings-runtime-compose-env")).toHaveCount(0);
+  await capture("onboarding-connect-install");
+  await methods.getByRole("button", { name: "Docker Compose" }).click();
+  await expect(page.getByTestId("settings-runtime-compose-env")).toBeVisible();
+  const bootReadsOnConnect = count("bootstrap.status");
+  const initialRuntimeReads = count("runtime.list");
+  await expect
+    .poll(() => count("runtime.list"), { timeout: 15_000 })
+    .toBeGreaterThanOrEqual(initialRuntimeReads + 2);
+  await page.clock.runFor(12_000);
+  expect(count("bootstrap.status")).toBe(bootReadsOnConnect);
+  expect(
+    (await client.runtime.listDedicatedToMe.query()).find((row) => row.id === oldId),
+  ).toMatchObject({ kind: "dedicated", assigneeUserId: self.id, toolchains: [] });
+  const repositoryReadsBeforeSkip = count("runtime.repositoryStatus");
+  await page.getByTestId("onboarding-connect-skip").click();
+  await expect(gitHeading).toBeVisible();
+  await expect(repoInput).toHaveValue(resumeRepo);
+  await expect
+    .poll(() => count("runtime.repositoryStatus"))
+    .toBeGreaterThan(repositoryReadsBeforeSkip);
+  await githubSource.click();
+  await expectRuntimeDialog(true);
+  await capture("onboarding-runtime-disconnected");
+  await page.getByRole("alertdialog").getByRole("button", { name: "Go back" }).click();
+  await expect(page.getByRole("heading", { name: "Connect your runtime" })).toBeVisible();
+  await expect(page.getByTestId("settings-runtime-api-key")).toHaveValue(revealedKey);
+  await page.reload();
+  await expect(
+    page.getByText("The runtime key is shown only once and was lost when the page reloaded."),
+  ).toBeVisible();
+  await capture("onboarding-connect-lost-key");
+  await expect(
+    page
+      .getByTestId("onboarding-connect-skip")
+      .locator("..")
+      .getByRole("button", { name: "Replace runtime", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Replace runtime", exact: true }).click();
+  await expect(page.getByRole("alertdialog")).toBeVisible();
+  await capture("onboarding-connect-replace");
+  await page.getByRole("alertdialog").getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(page.getByRole("alertdialog")).not.toBeVisible();
+  await page.getByRole("button", { name: "Replace runtime", exact: true }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Replace", exact: true }).click();
+  await expect(page.getByTestId("settings-runtime-api-key")).toBeVisible();
+  const id = await page.getByTestId("settings-runtime-id").inputValue();
+  const apiKey = await page.getByTestId("settings-runtime-api-key").inputValue();
+  expect(id).not.toBe(oldId);
+  expect((await client.bootstrap.status.query()).progress?.draft.repoUrl).toBe(
+    "https://github.com/e2e-owner/resume-project",
+  );
+  const dedicated = await client.runtime.listDedicatedToMe.query();
+  expect(dedicated.some((row) => row.id === oldId)).toBe(false);
+  expect(dedicated.find((row) => row.id === id)).toMatchObject({
+    kind: "dedicated",
+    assigneeUserId: self.id,
+  });
+  const fakeGitlab = await startFakeGitLabProvider();
+  const readsBeforeConnect = count("runtime.repositoryStatus");
+  const runtime = await connectFakeRuntime(client, baseURL, {
+    created: { id, apiKey },
+    ackCommands: true,
+    capabilities: [],
+    results: {
+      ProviderOp: {
+        ...fakeGitLabRuntimeResults(fakeGitlab),
+        probe: (command) => ({
+          ok: true,
+          value: {
+            gitProvider: new URL(command.repoUrl).hostname === "github.com" ? "github" : "gitlab",
+            defaultBranch: "main",
+            repoId: new URL(command.repoUrl).pathname.endsWith("/api") ? "2" : "1",
+          },
+        }),
+      },
+    },
+  });
+  try {
+    await expect(page.getByRole("heading", { name: "Connect Git", exact: true })).toBeVisible();
+    await expect(
+      page.getByRole("navigation", { name: "Setup steps" }).getByRole("link"),
+    ).toHaveCount(0);
+    await expect(repoInput).toHaveValue(resumeRepo);
+    await expect.poll(() => count("runtime.repositoryStatus")).toBeGreaterThan(readsBeforeConnect);
+    await assertIdleWithoutPolling();
+    await repoInput.fill(coveredRepo);
+    await expect
+      .poll(async () => (await client.bootstrap.status.query()).progress?.draft.repoUrl)
+      .toBe(coveredRepo);
+    await expect(githubSource).toBeEnabled();
+    await expect(gitlabSource).toBeDisabled();
+    const saveReached = Promise.withResolvers<undefined>();
+    const saveReleased = Promise.withResolvers<undefined>();
+    let saveHandled = Promise.resolve();
+    const savePattern = "**/api/trpc/bootstrap.save?*";
+    const holdSave = (route: Route) => {
+      saveReached.resolve(undefined);
+      saveHandled = saveReleased.promise.then(() => route.continue());
+      return saveHandled;
+    };
+    await page.route(savePattern, holdSave);
+    try {
+      await githubSource.click();
+      await saveReached.promise;
+      await expect(githubSource).toBeDisabled();
+      expect((await client.bootstrap.status.query()).progress?.sources.github).toBe(false);
+      saveReleased.resolve(undefined);
+      // The preview reload requires committed sources and a processed save response.
+      await expect
+        .poll(async () => (await client.bootstrap.status.query()).progress?.sources.github)
+        .toBe(true);
+      await expect(githubSource).toBeEnabled();
+      await expect(githubSource).toBeChecked();
+    } finally {
+      saveReleased.resolve(undefined);
+      await saveHandled;
+      await page.unroute(savePattern, holdSave);
+    }
+    await expectConfiguredGithubFixture();
+    await exerciseCreation("onboarding");
+    await captureConfiguredOnboarding();
+    await expectConfiguredGithubFixture();
+    await expect(page.getByTestId("onboarding-github-created-visibility")).toHaveCount(0);
+    await expectGithubLinkReady();
+    await capture("onboarding-git-steps");
+    await expect(gitContinue).toBeDisabled();
+    let installRound = 0;
+    await page.route("https://github.com/apps/*/installations/new?*", async (route) => {
+      const state = new URL(route.request().url()).searchParams.get("state");
+      const callback = new URL("/api/integrations/github-app/setup", baseURL);
+      if (installRound < 2) callback.searchParams.set("state", state ?? "");
+      callback.searchParams.set("setup_action", installRound++ === 0 ? "request" : "install");
+      callback.searchParams.set("installation_id", "42");
+      await route.fulfill({ status: 302, headers: { location: callback.href }, body: "" });
+    });
+    const identity = {
+      id: 7801,
+      login: "needs-reauth",
+      email: E2E_INSTANCE_ADMIN_EMAIL,
+      verified: true,
+    };
+    await scriptForgeIdentity(page, identity);
+    await page.getByRole("button", { name: "Link GitHub account", exact: true }).click();
+    await expect(
+      page.getByRole("button", { name: "Install on GitHub", exact: true }),
+    ).toBeEnabled();
+    await page.reload();
+    await page.getByRole("button", { name: "Install on GitHub", exact: true }).click();
+    await expect(
+      page.getByText("Waiting for the organization owners to approve the installation."),
+    ).toBeVisible();
+    await page.reload();
+    await expect(
+      page.getByText("After the owners approve, open GitHub again to finish the install."),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Continue on GitHub", exact: true }).click();
+    await expect(page.getByRole("button", { name: "Reconnect GitHub", exact: true })).toBeVisible();
+    await page.reload();
+    await expect(page.getByRole("button", { name: "Install on GitHub", exact: true })).toHaveCount(
+      0,
+    );
+    const beforeUnsigned = (await client.bootstrap.status.query()).progress;
+    for (const path of [
+      "/api/integrations/github-app/setup?setup_action=request&state=invalid",
+      "/api/admin/github-app/manifest/callback?code=untrusted&state=invalid",
+      "/api/onboarding/github/link-error?error=denied",
+    ]) {
+      await page.goto(path);
+      if (path.includes("/setup")) {
+        await expect(
+          page
+            .getByRole("alert")
+            .filter({ hasText: "This install request expired or was already used." }),
+        ).toBeVisible();
+        await page.reload();
+        await expect(
+          page
+            .getByRole("alert")
+            .filter({ hasText: "This install request expired or was already used." }),
+        ).toBeVisible();
+        await capture("onboarding-github-install-expired");
+      }
+      if (path.includes("/manifest/")) {
+        await expect(
+          page
+            .getByRole("alert")
+            .filter({ hasText: "This GitHub request expired. Create the App again." }),
+        ).toHaveCount(0);
+        await page.reload();
+        await expect(
+          page
+            .getByRole("alert")
+            .filter({ hasText: "This GitHub request expired. Create the App again." }),
+        ).toHaveCount(0);
+        await capture("onboarding-github-configured-no-create-expiry");
+      }
+      await expect(
+        page.getByRole("button", { name: "Reconnect GitHub", exact: true }),
+      ).toBeVisible();
+      expect((await client.bootstrap.status.query()).progress?.lastGithubOutcome).toEqual(
+        beforeUnsigned?.lastGithubOutcome,
+      );
+    }
+    await scriptForgeIdentity(page, { ...identity, refuse: true });
+    await page.getByRole("button", { name: "Reconnect GitHub", exact: true }).click();
+    await expect(
+      page.getByRole("alert").filter({ hasText: "GitHub could not be connected." }),
+    ).toBeVisible();
+    expect((await client.bootstrap.status.query()).progress?.lastGithubOutcome?.code).toBe(
+      "link_reauth",
+    );
+    await capture("onboarding-git-link-error");
+    await page.reload();
+    await scriptForgeIdentity(page, { ...identity, login: "onboarding-owner" });
+    await page.getByRole("button", { name: "Reconnect GitHub", exact: true }).click();
+    await expect(
+      page.getByRole("button", { name: "Install on GitHub", exact: true }),
+    ).toBeEnabled();
+    await page.reload();
+    await page.getByRole("button", { name: "Install on GitHub", exact: true }).click();
+    const connect = page.getByTestId("settings-github-app-connect");
+    await expect(connect).toBeVisible();
+    await expect(connect.getByRole("button", { name: "Cancel", exact: true })).toHaveCount(0);
+    await expect(connect.getByRole("radio")).toBeChecked();
+    expect(
+      (
+        await client.directory.listAccountIntegrations.query({
+          accountId: (await client.bootstrap.status.query()).progress?.accountId ?? "",
+        })
+      ).some((row) => row.provider === "github_app"),
+    ).toBe(false);
+    await page.reload();
+    await page.getByTestId("settings-github-app-connect-submit").click();
+    await expect(page.getByTestId("onboarding-github-installed")).toContainText(
+      "Installed on e2e-owner",
+    );
+    await expect(page).toHaveURL(/\/onboarding$/);
+    await page.reload();
+    await expect(page.getByTestId("onboarding-github-installed")).toBeVisible();
+    await expect(gitContinue).toBeEnabled();
+    await repoInput.fill(resumeRepo);
+    await expect(
+      page.getByRole("button", { name: "Install on GitHub", exact: true }),
+    ).toBeVisible();
+    await expect(page.getByTestId("onboarding-github-installed")).toHaveCount(0);
+    await expect(gitContinue).toBeDisabled();
+    await capture("onboarding-github-uncovered");
+    await repoInput.fill(coveredRepo);
+    await expect(page.getByTestId("onboarding-github-installed")).toBeVisible();
+    await expect(gitContinue).toBeEnabled();
+    const appProbeSent = page.waitForRequest((sent) =>
+      procedures(sent).includes("project.probeRepository"),
+    );
+    await gitContinue.click();
+    const appProbe = z
+      .record(
+        z.string(),
+        z.object({
+          json: z.object({
+            repoUrl: z.string(),
+            connection: z.object({
+              kind: z.literal("github_app"),
+              integrationId: z.string().min(1),
+            }),
+            gitToken: z.null().optional(),
+          }),
+        }),
+      )
+      .parse((await appProbeSent).postDataJSON())["0"]?.json;
+    expect(appProbe?.repoUrl).toBe(coveredRepo);
+    await expect(projectHeading).toBeVisible();
+    await expect(createProject).toBeEnabled();
+    await projectBack.click();
+    await expect(gitHeading).toBeVisible();
+    await expectSources("github");
+    await repoInput.fill(fakeGitlab.repoUrl);
+    await expect(githubSource).toBeDisabled();
+    await expect(gitlabSource).toBeEnabled();
+    await gitlabSource.click();
+    await expectSources("gitlab");
+    const steps = page.getByTestId("onboarding-gitlab-token-steps");
+    await expect(steps).toContainText("Select the api and write_repository scopes");
+    await expect(page.getByTestId("settings-gitlab-bot-requirements")).toContainText(
+      "Scopes: api, write_repository.",
+    );
+    await page.getByTestId("settings-gitlab-bot-url").focus();
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) => {
+          requestAnimationFrame(() => {
+            resolve();
+          });
+        }),
+    );
+    await page.getByTestId("settings-gitlab-bot-url").fill("");
+    await expect(page.getByTestId("settings-gitlab-bot-url")).toHaveValue("");
+    await page.getByTestId("settings-gitlab-bot-token").fill("discarded-draft");
+    await page.getByRole("switch", { name: "GitLab bot", exact: true }).click();
+    await expect(page.getByTestId("settings-gitlab-bot-form")).toHaveCount(0);
+    await page.getByRole("switch", { name: "GitLab bot", exact: true }).click();
+    await expect(page.getByTestId("settings-gitlab-bot-token")).toHaveValue("");
+    const hostInput = page.getByTestId("settings-gitlab-bot-url");
+    await hostInput.focus();
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => {
+            resolve();
+          }),
+        ),
+    );
+    await hostInput.fill(new URL(fakeGitlab.repoUrl).origin);
+    await page.getByTestId("settings-gitlab-bot-token").fill(FAKE_GITLAB_BOT_TOKEN);
+    await page.getByTestId("settings-gitlab-bot-token").blur();
+    await expect(page.getByTestId("settings-gitlab-bot-login")).toContainText(
+      FAKE_GITLAB_BOT_LOGIN,
+    );
+    await expect(page.getByTestId("settings-gitlab-bot-add-access")).toHaveCount(0);
+    await expect(page.getByTestId("settings-gitlab-bot-login")).toHaveCSS("font-size", "13px");
+    await capture("onboarding-git-bot-add");
+    await page.getByTestId("settings-gitlab-bot-submit").click();
+    await expect(page.getByTestId("settings-gitlab-bot-form")).toHaveCount(0);
+    await expect(
+      page.getByRole("status").filter({ hasText: `Covered by @${FAKE_GITLAB_BOT_LOGIN}` }),
+    ).toBeVisible();
+    await expect(gitContinue).toBeEnabled();
+    await repoInput.fill(`${new URL(fakeGitlab.repoUrl).origin}/outside/repository`);
+    await expect(page.getByText("This URL is outside the selected bot's coverage.")).toBeVisible();
+    await expect(gitContinue).toBeDisabled();
+    await repoInput.fill(fakeGitlab.repoUrl);
+    await expect(gitContinue).toBeEnabled();
+    await patSwitch.click();
+    await expectSources("pat");
+    await repoInput.fill(coveredRepo);
+    const patCard = page.locator("section").filter({ has: patSwitch }).last();
+    await expect(patCard.getByTestId("onboarding-token")).toBeVisible();
+    await expect(patCard).toContainText(
+      "Fallback if the GitHub App or GitLab bot isn't an option.",
+    );
+    await expect(gitContinue).toBeDisabled();
+    await tokenInput.fill(pat);
+    await expect(gitContinue).toBeEnabled();
+    await capture("onboarding-git-token");
+    await expect(page.getByTestId("onboarding-step-4")).toBeInViewport();
+
+    const probeInput = z.object({
+      repoUrl: z.string(),
+      connection: z.object({ kind: z.literal("pat") }),
+      gitToken: sealedSecretInputSchema,
+    });
+    async function continuePat() {
+      const probeSent = page.waitForRequest((sent) =>
+        procedures(sent).includes("project.probeRepository"),
+      );
+      await gitContinue.click();
+      const probe = z
+        .record(z.string(), z.object({ json: probeInput }))
+        .parse((await probeSent).postDataJSON())["0"]?.json;
+      expect(probe).toMatchObject({
+        repoUrl: coveredRepo,
+        connection: { kind: "pat" },
+        gitToken: { last4: pat.slice(-4) },
+      });
+      if (!probe) throw new Error("Missing repository probe input");
+      expect(probe.gitToken.envelope.bind).toMatchObject({
+        purpose: "git-token",
+        target: "https://github.com",
+      });
+      await expect(projectHeading).toBeVisible();
+      await expect(createProject).toBeEnabled();
+      expect(sentTrpc.join("\n")).not.toContain(pat);
+      const secret = probe.gitToken.envelope.ct;
+      expect(
+        sentTrpc
+          .filter(
+            (sent) =>
+              !sent.includes("project.probeRepository") &&
+              !sent.includes("project.createForAccount"),
+          )
+          .join("\n"),
+      ).not.toContain(secret);
+      const browserStorage = await page.evaluate(() =>
+        JSON.stringify({
+          local: Object.entries(localStorage),
+          session: Object.entries(sessionStorage),
+        }),
+      );
+      expect(browserStorage).not.toContain(pat);
+      expect(browserStorage).not.toContain(secret);
+      const progress = (await client.bootstrap.status.query()).progress;
+      expect(progress?.draft).toMatchObject({
+        repoUrl: coveredRepo,
+        connectRepository: true,
+        slug: "web-app",
+        source: "pat",
+      });
+      expect(JSON.stringify(progress?.draft)).not.toContain("envelope");
+      expect(JSON.stringify(progress?.draft)).not.toContain(secret);
+      return probe.gitToken;
+    }
+    async function expectProjectFields() {
+      await expect(page.getByTestId("new-project-slug")).toHaveValue("web-app");
+      await expect(page.getByTestId("new-project-description")).toBeVisible();
+      await expect(page.getByTestId("new-project-memory")).toBeChecked();
+      await expect(page.getByTestId("new-project-default-kinds")).toBeChecked();
+      await expect(page.getByTestId("new-project-repo")).toHaveCount(0);
+      await expect(page.getByTestId("new-project-token")).toHaveCount(0);
+      await expect(page.getByTestId("new-project-connect-repository")).toHaveCount(0);
+      await expect(page.getByTestId("onboarding-app-repositories")).toHaveCount(0);
+    }
+
+    await continuePat();
+    await expectProjectFields();
+    const description = "First-run project for testing repository-backed onboarding and workflows.";
+    await page.getByTestId("new-project-description").fill(description);
+    await expect(page.getByText(`${description.length}/333`, { exact: true })).toBeVisible();
+    await expect
+      .poll(async () => (await client.bootstrap.status.query()).progress?.draft.description)
+      .toBe(description);
+
+    // The staged PAT belongs to the page. A fresh mount needs a new token, and
+    // a failed workflow read recovers independently of the project draft.
+    const healthReached = Promise.withResolvers<undefined>();
+    const healthReleased = Promise.withResolvers<undefined>();
+    const routes = routeTracker();
+    const holdHealth = routes.track(async (route) => {
+      healthReached.resolve(undefined);
+      await healthReleased.promise;
+      await route.continue();
+    });
+    const failedPlaybook = Promise.withResolvers<undefined>();
+    const releasePlaybook = Promise.withResolvers<undefined>();
+    const abortPlaybook = routes.track(async (route) => {
+      if (!procedures(route.request()).includes("playbook.list")) {
+        await route.fallback();
+        return;
+      }
+      failedPlaybook.resolve(undefined);
+      await releasePlaybook.promise;
+      await route.abort("failed");
+    });
+    await page.route("**/api/health", holdHealth);
+    await page.route("**/api/trpc/**", abortPlaybook);
+    try {
+      await page.reload();
+      await expect(projectHeading).toBeVisible();
+      await expect(
+        page.getByText("Enter the token again on the Git step. It isn't kept after a reload."),
+      ).toBeVisible();
+      await expect(createProject).toBeDisabled();
+      await expect(projectBack).toBeEnabled();
+      await expect(page.getByRole("button", { name: "Skip", exact: true })).toBeEnabled();
+      await expect(page.getByTestId("new-project-description")).toHaveValue(description);
+      await failedPlaybook.promise;
+      releasePlaybook.resolve(undefined);
+      const disconnected = page.locator('.connection-edge[data-state="disconnected"]');
+      await expect(disconnected).toBeVisible();
+      await healthReached.promise;
+      await expect(page.getByText("Couldn't complete the request", { exact: false })).toHaveCount(
+        0,
+      );
+      await expect(page.locator('div[role="alert"].text-destructive')).toHaveCount(0);
+      const recoveredPlaybooks = page.waitForResponse(
+        (response) => procedures(response.request()).includes("playbook.list") && response.ok(),
+      );
+      await page.unroute("**/api/trpc/**", abortPlaybook);
+      healthReleased.resolve(undefined);
+      await recoveredPlaybooks;
+      await expect(disconnected).toHaveCount(0);
+      await expect(page.getByTestId("new-project-playbook-feature")).toBeVisible();
+      await expect(createProject).toBeDisabled();
+      await capture("onboarding-project-token-lost");
+    } finally {
+      releasePlaybook.resolve(undefined);
+      healthReleased.resolve(undefined);
+      await page.unroute("**/api/trpc/**", abortPlaybook);
+      await page.unroute("**/api/health", holdHealth);
+      await routes.drain();
+    }
+    const beforeBack = count("runtime.repositoryStatus");
+    await projectBack.click();
+    await expect(gitHeading).toBeVisible();
+    await expect.poll(() => count("runtime.repositoryStatus")).toBeGreaterThan(beforeBack);
+    await expectSources("pat");
+    await expect(tokenInput).toHaveValue("");
+    await expect(gitContinue).toBeDisabled();
+    await tokenInput.fill(pat);
+    await continuePat();
+    await expectProjectFields();
+    await assertIdleWithoutPolling();
+
+    await page.getByTestId("new-project-playbook-feature").check();
+    await expect
+      .poll(async () => (await client.bootstrap.status.query()).progress?.draft.playbookIds.length)
+      .toBeGreaterThan(0);
+    await projectBack.click();
+    await expect(gitHeading).toBeVisible();
+    await expect(page.getByTestId("onboarding-token-replace")).toContainText(pat.slice(-4));
+    await gitSkip.click();
+    await expect(projectHeading).toBeVisible();
+    await expectProjectFields();
+    await expect(page.getByTestId("new-project-playbook-feature")).toHaveCount(0);
+    await expect(page.getByTestId("new-project-playbook-collab")).toBeVisible();
+    await expect(page.getByTestId("new-project-playbook-research")).toBeVisible();
+    await expect(
+      page.getByTestId("new-project-playbooks").getByRole("checkbox", { checked: true }),
+    ).toHaveCount(0);
+    expect((await client.bootstrap.status.query()).progress?.draft).toMatchObject({
+      connectRepository: false,
+      playbookIds: [],
+    });
+    expect(await client.project.listForAccount.query({ accountId })).toHaveLength(0);
+    await expect(createProject).toBeEnabled();
+    await capture("onboarding-project-repo-less");
+    await projectBack.click();
+    await expect(gitHeading).toBeVisible();
+    await expectSources("pat");
+    await expect(tokenInput).toHaveValue("");
+    await tokenInput.fill(pat);
+    const staged = await continuePat();
+    await expectProjectFields();
+    await expect(page.getByTestId("new-project-description")).toHaveValue(description);
+    await expect(page.getByTestId("new-project-playbook-feature")).not.toBeChecked();
+    await capture("onboarding-project");
+    await expect(page.getByTestId("onboarding-step-5")).toBeInViewport();
+    const createSent = page.waitForRequest((sent) =>
+      procedures(sent).includes("project.createForAccount"),
+    );
+    const reprobeSent = page.waitForRequest((sent) =>
+      procedures(sent).includes("project.probeRepository"),
+    );
+    await createProject.click();
+    const reprobePayload = z
+      .record(z.string(), z.object({ json: probeInput }))
+      .parse((await reprobeSent).postDataJSON())["0"]?.json;
+    expect(reprobePayload?.gitToken).toEqual(staged);
+    const createPayload = z
+      .record(
+        z.string(),
+        z.object({ json: probeInput.extend({ description: z.string(), slug: z.string() }) }),
+      )
+      .parse((await createSent).postDataJSON())["0"]?.json;
+    expect(createPayload).toMatchObject({
+      repoUrl: coveredRepo,
+      slug: "web-app",
+      description,
+      gitToken: staged,
+    });
+    expect(sentTrpc.join("\n")).not.toContain(pat);
+    // The new project's manager chat, not /home.
+    await expect(page).toHaveURL(/\/onboarding-org\/[a-z0-9-]+$/);
+    expect((await client.bootstrap.status.query()).progress).toBeNull();
+    const [project] = await client.project.listForAccount.query({ accountId });
+    expect(project).toMatchObject({ slug: "web-app", repoUrl: coveredRepo });
+    if (!project) throw new Error("Missing created onboarding project");
+    expect(await client.project.get.query({ id: project.id })).toMatchObject({
+      description,
+      gitToken: { last4: pat.slice(-4) },
+    });
+    await page.goto("/home");
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await openAccountSettings(page, "instance-github-app");
+    await expect(page.getByTestId("instance-github-app-settings")).toBeVisible();
+    await expect(page.getByTestId("github-app-id")).toHaveCSS("font-size", "13px");
+    await capture("instance-github-app-settings");
+    await expect(page.getByTestId("github-app-visibility")).toHaveCount(0);
+    await exerciseCreation("settings");
+    await page.goto("/onboarding");
+    await expect(page).toHaveURL(/\/home$/);
+    const second = await seedAuthUserAndOrg(request, {
+      email: "second-onboarding@example.com",
+      password: "password12345",
+      handle: "second-onboarding",
+      organizationHandle: "second-onboarding",
+    });
+    expect(second.organizationId).toBeTruthy();
+    await loginViaApi(page, second);
+    // The browser already held the first user's session; the login must replace it.
+    const secondCookies = await page.context().cookies();
+    const secondClient = createTrpcClient(
+      baseURL,
+      secondCookies.map((c) => `${c.name}=${c.value}`).join("; "),
+    );
+    expect((await secondClient.user.getSelf.query())?.email).toBe(second.email);
+    await page.goto("/onboarding");
+    await expect(page).toHaveURL(/\/home$/);
+  } finally {
+    await runtime.close();
+    await fakeGitlab.close();
+  }
+});

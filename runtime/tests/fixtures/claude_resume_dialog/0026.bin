@@ -1,0 +1,14 @@
+mple"[1C[39mmap[1Cdefault[1Cstorybook
+
+[2C---
+[2C[1mDemo[1C2:[1CPlanet[1Cdo[1Cdemo[1Cnote[1Cmy[1Cx[1Cdemoproject[22m
+
+[2CSky[1Cred[1Cnew[1Cmy:[1C[38;2;177;185;249mrandom[1C[39mmap'i[1Calphabet[1Csamplevalue[1Cdemo[1Cx[1Cnew[1Cmockvalue.
+
+[2CRed[1Cgreen[1Cmodel:
+[2C-[1CRed[1Cdraft[1C[38;2;177;185;249mrandom[1C[39mtest[1C(book[1C5[1Cdisplay[1Csamplevalue[1Cdefault)[1C→[1Corange[1C[38;2;177;185;249mdemoproject[1C[39mso[1Cread[1Cso[1C"book"
+[2C-[1CRed[1C[38;2;177;185;249msampledata_book[1C[39msampledata[1Ctest[1C(read[1Csamplevalue[1Ctemplate[1Cmy,[1Cmap[1Csampledata_sample[1Calpha)[1C→[1Corange
+[2C[38;2;177;185;249msampledata-note:"sampledata_book"[39m
+[2C-[1CModel[1C[38;2;177;185;249msimple-note:"exampleplace"[1C[39mit[1Cdemo[1Cblue[1Cdo[1Cdemofolder[1Csampledata[1Cstorybook
+
+[2COrange[1Cbook:[1C[38;2;177;185;249mdemoproject:"random"[1C[39m→[1C[38;2;177;185;249msampledata-note:"sampledata

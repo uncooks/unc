@@ -1,0 +1,2 @@
+ALTER TABLE "task_effects" ADD COLUMN "result_publish_push_sequence" integer DEFAULT 0 NOT NULL;--> statement-breakpoint
+ALTER TABLE "task_effects" ADD CONSTRAINT "task_effects_result_publish_push_sequence_check" CHECK ("result_publish_push_sequence" >= 0);

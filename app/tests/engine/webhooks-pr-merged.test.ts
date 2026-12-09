@@ -1,0 +1,509 @@
+import * as dbRetry from "@/server/db/retry";
+import {
+  agents,
+  artifacts,
+  codeOwnershipRecords,
+  events,
+  projects,
+  providerEventReceipts,
+  runtimes,
+  taskCardChanges,
+  taskEffects,
+  taskStates,
+} from "@/server/db/schema";
+import { projectRepoSelection } from "@/server/engine/repo";
+import { claimTaskCloseTransition } from "@/server/engine/close-transition";
+import { applyProviderPrTerminal } from "../helpers/forge-state";
+import { verifyTaskLifecycleProjection } from "@/server/lifecycle/projector";
+import { sendRuntimeCommand } from "@/server/runtime/commands";
+import {
+  registerStubRuntimeSocket,
+  resetRuntimeConnectionsForTests,
+} from "@/server/runtime/connection";
+import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
+import * as terminalLease from "@/server/task-state/terminal-lease";
+import { and, eq, inArray } from "drizzle-orm";
+import { ulid } from "ulid";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { must } from "../helpers/assert";
+import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
+import { scaffoldTask } from "../helpers/fixtures";
+import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
+import { readTaskStatus } from "../helpers/task-lifecycle";
+import { useFakeContentionClock } from "../helpers/contention-clock";
+
+vi.mock("@/server/runtime/commands", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/server/runtime/commands")>();
+  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
+    await import("../helpers/runtime-command-mocks");
+  return { ...actual, sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand) };
+});
+
+beforeEach(() => {
+  process.env.VITEST = "true";
+  vi.clearAllMocks();
+});
+
+afterEach(() => {
+  resetRuntimeConnectionsForTests();
+});
+
+async function projectRow(db: TestDb, projectId: string) {
+  return must(
+    (
+      await db
+        .select(projectRepoSelection())
+        .from(projects)
+        .where(eq(projects.id, projectId))
+        .limit(1)
+    )[0],
+    "project row missing",
+  );
+}
+
+async function seedPrArtifact(db: TestDb, taskId: string, agentId: number, prNumber: number) {
+  await db.insert(artifacts).values({
+    id: ulid(),
+    taskId,
+    agentId,
+    type: "pr",
+    title: `PR #${String(prNumber)}`,
+    prNumber,
+    prUrl: `https://github.com/o/r/pull/${String(prNumber)}`,
+    refData: { headBranch: "feature", providerId: `github:${String(prNumber)}` },
+  });
+}
+
+function terminalPayload(action: "merged" | "closed", prNumber: number, deliveryId: string) {
+  return {
+    action,
+    prNumber,
+    deliveryId,
+    payloadHash: "a".repeat(64),
+    providerPullRequestId: `github:${String(prNumber)}`,
+    headBranch: "feature",
+    terminalHeadSha: "b".repeat(40),
+    mergeCommitSha: action === "merged" ? "c".repeat(40) : null,
+    occurredAt: "2026-09-06T00:00:00.000Z",
+  } as const;
+}
+
+async function terminalEvents(db: TestDb, taskId: string) {
+  return db
+    .select()
+    .from(events)
+    .where(
+      and(eq(events.taskId, taskId), inArray(events.eventType, ["TaskCompleted", "TaskCancelled"])),
+    );
+}
+
+describe("provider terminal webhook ingress", () => {
+  it("unwinds an outer transaction on a pending-input send lease instead of retrying its savepoint", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const source = await scaffoldTask(db, { taskStatus: "running" });
+    const busy = new terminalLease.TaskTerminalLeaseBusyError(source.taskId);
+    const lease = vi
+      .spyOn(terminalLease, "assertNoActivePendingInputSendLease")
+      .mockRejectedValue(busy);
+    const backoff = vi
+      .spyOn(dbRetry.contentionRetryClock, "sleep")
+      .mockRejectedValue(new Error("A savepoint cannot release the outer task lock"));
+    try {
+      await expect(
+        db.transaction((tx) =>
+          claimTaskCloseTransition(tx, source.taskId, {
+            status: "cancelled",
+            cause: "pr_closed",
+            commandId: "test:outer-terminal-lease",
+            ingress: "git_webhook",
+            eagerDevNotification: false,
+          }),
+        ),
+      ).rejects.toBe(busy);
+      expect(backoff).not.toHaveBeenCalled();
+      expect(await readTaskStatus(db, source.taskId)).toBe("running");
+    } finally {
+      lease.mockRestore();
+      backoff.mockRestore();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("bounds a root terminal command's wait on a send lease by the 12 s budget", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const source = await scaffoldTask(db, { taskStatus: "running" });
+    const busy = new terminalLease.TaskTerminalLeaseBusyError(source.taskId);
+    const lease = vi
+      .spyOn(terminalLease, "assertNoActivePendingInputSendLease")
+      .mockRejectedValue(busy);
+    const clock = useFakeContentionClock();
+    const close = (commandId: string) =>
+      claimTaskCloseTransition(db, source.taskId, {
+        status: "cancelled",
+        cause: "pr_closed",
+        commandId,
+        ingress: "git_webhook",
+        eagerDevNotification: false,
+      });
+    try {
+      await expect(close("test:root-terminal-lease-exhausted")).rejects.toBe(busy);
+      expect(clock.elapsed()).toBe(12_000);
+      expect(await readTaskStatus(db, source.taskId)).toBe("running");
+
+      // A lease that settles within the budget lets the same command close.
+      lease.mockReset();
+      lease.mockRejectedValueOnce(busy).mockResolvedValue(undefined);
+      clock.sleep.mockClear();
+      await close("test:root-terminal-lease-settled");
+      expect(clock.sleep).toHaveBeenCalledTimes(1);
+      expect(await readTaskStatus(db, source.taskId)).toBe("cancelled");
+    } finally {
+      clock.restore();
+      lease.mockRestore();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it.each([null, "7"])(
+    "commits one merge receipt and immutable ownership only for known repository id %s",
+    async (forgeRepoId) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const s = await scaffoldTask(db, { taskStatus: "running" });
+        await db.update(projects).set({ forgeRepoId }).where(eq(projects.id, s.projectId));
+        await seedPrArtifact(db, s.taskId, s.coordinator.id, 42);
+        const beforeCards = await db
+          .select()
+          .from(taskCardChanges)
+          .where(eq(taskCardChanges.taskId, s.taskId));
+
+        await applyProviderPrTerminal(
+          await projectRow(db, s.projectId),
+          terminalPayload("merged", 42, "delivery-42"),
+        );
+
+        expect(await readTaskStatus(db, s.taskId)).toBe("completed");
+        expect(await terminalEvents(db, s.taskId)).toHaveLength(1);
+        const receipts = await db
+          .select()
+          .from(providerEventReceipts)
+          .where(eq(providerEventReceipts.taskId, s.taskId));
+        expect(receipts).toHaveLength(1);
+        expect(receipts[0]).toMatchObject({
+          eventKind: "pull_request_merged",
+          providerSubjectId: "github:42",
+          resolution: "unmatched",
+        });
+        expect(receipts[0]?.ingressLifecycleEventId).toBeTruthy();
+        const ownership = await db.select().from(codeOwnershipRecords);
+        expect(ownership).toHaveLength(forgeRepoId ? 1 : 0);
+        if (forgeRepoId)
+          expect(ownership[0]).toMatchObject({
+            accountId: s.accountId,
+            host: "github.com",
+            forgeRepoId,
+            kind: "merge",
+            refName: null,
+            commitSha: "c".repeat(40),
+            taskId: s.taskId,
+            evidenceRef: receipts[0]?.id,
+          });
+        expect(
+          await db
+            .select()
+            .from(taskEffects)
+            .where(
+              and(
+                eq(taskEffects.taskId, s.taskId),
+                eq(taskEffects.effectKind, "provider_merge_reconcile"),
+                eq(taskEffects.target, receipts[0]?.id ?? ""),
+              ),
+            ),
+        ).toHaveLength(1);
+        const afterCards = await db
+          .select()
+          .from(taskCardChanges)
+          .where(eq(taskCardChanges.taskId, s.taskId));
+        expect(afterCards).toHaveLength(beforeCards.length + 1);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it("runs the merge ingress cleanup effect and removes its exact worktree", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { taskStatus: "running", withWorker: false });
+      const { runtimeId } = await createTestRuntime(db, {
+        accountId: s.accountId,
+      });
+      const authority = registerStubRuntimeSocket(runtimeId);
+      await db
+        .update(runtimes)
+        .set({
+          status: "connected",
+          activeConnectionId: authority.connectionId,
+          activeConnectionSeq: authority.activeConnectionSeq,
+        })
+        .where(eq(runtimes.id, runtimeId));
+      await connectTestRuntime(db, runtimeId);
+      const spawnIncarnationId = crypto.randomUUID();
+      await db
+        .update(agents)
+        .set({
+          runtimeId,
+          state: "unknown",
+          pid: null,
+          worktreePath: "/provider-merge-worktree",
+          turnIncarnationId: spawnIncarnationId,
+        })
+        .where(eq(agents.id, s.coordinator.id));
+      await seedPrArtifact(db, s.taskId, s.coordinator.id, 43);
+
+      await applyProviderPrTerminal(
+        await projectRow(db, s.projectId),
+        terminalPayload("merged", 43, "delivery-cleanup-43"),
+      );
+
+      const [cleanup] = await db
+        .select()
+        .from(taskEffects)
+        .where(
+          and(
+            eq(taskEffects.taskId, s.taskId),
+            eq(taskEffects.effectKind, "worktree_cleanup"),
+            eq(taskEffects.target, String(s.coordinator.id)),
+          ),
+        )
+        .limit(1);
+      expect(cleanup).toMatchObject({ state: "pending" });
+
+      await expect(
+        runEffectSweep(db, { effectIds: [cleanup?.id ?? ""], limit: 1 }),
+      ).resolves.toMatchObject({ completed: 1 });
+
+      const remove = vi
+        .mocked(sendRuntimeCommand)
+        .mock.calls.map(([, command]) => command)
+        .find((command) => command.type === "RemoveWorktree");
+      expect(remove).toMatchObject({
+        type: "RemoveWorktree",
+        worktreePath: "/provider-merge-worktree",
+      });
+      const [owner] = await db
+        .select({ worktreePath: agents.worktreePath })
+        .from(agents)
+        .where(eq(agents.id, s.coordinator.id))
+        .limit(1);
+      expect(owner?.worktreePath).toBe("");
+      expect(
+        (
+          await db
+            .select({ state: taskEffects.state })
+            .from(taskEffects)
+            .where(eq(taskEffects.id, cleanup?.id ?? ""))
+            .limit(1)
+        )[0]?.state,
+      ).toBe("succeeded");
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("commits an authenticated close as TaskCancelled without Result mapping", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { taskStatus: "review" });
+      await seedPrArtifact(db, s.taskId, s.coordinator.id, 7);
+
+      await applyProviderPrTerminal(
+        await projectRow(db, s.projectId),
+        terminalPayload("closed", 7, "delivery-close-7"),
+      );
+
+      expect(await readTaskStatus(db, s.taskId)).toBe("cancelled");
+      expect((await terminalEvents(db, s.taskId)).map((row) => row.eventType)).toEqual([
+        "TaskCancelled",
+      ]);
+      expect(
+        await db
+          .select()
+          .from(providerEventReceipts)
+          .where(eq(providerEventReceipts.taskId, s.taskId)),
+      ).toHaveLength(1);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("records GitLab terminal identity without GitHub-specific matching", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { taskStatus: "running" });
+      await db.update(projects).set({ gitProvider: "gitlab" }).where(eq(projects.id, s.projectId));
+      await db.insert(artifacts).values({
+        id: ulid(),
+        taskId: s.taskId,
+        agentId: s.coordinator.id,
+        type: "pr",
+        title: "GitLab MR !14",
+        prNumber: 14,
+        prUrl: "https://gitlab.example/o/r/-/merge_requests/14",
+        refData: { headBranch: "feature", providerId: "gitlab:14" },
+      });
+
+      await applyProviderPrTerminal(await projectRow(db, s.projectId), {
+        ...terminalPayload("merged", 14, "gitlab-delivery-14"),
+        providerPullRequestId: "gitlab:14",
+      });
+
+      const [receipt] = await db
+        .select()
+        .from(providerEventReceipts)
+        .where(eq(providerEventReceipts.taskId, s.taskId));
+      expect(receipt).toMatchObject({
+        provider: "gitlab",
+        providerSubjectId: "gitlab:14",
+        eventKind: "pull_request_merged",
+      });
+      expect(await readTaskStatus(db, s.taskId)).toBe("completed");
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("replays a duplicate and rejects contradictory reuse without another mutation", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { taskStatus: "running" });
+      await seedPrArtifact(db, s.taskId, s.coordinator.id, 9);
+      const project = await projectRow(db, s.projectId);
+      const payload = terminalPayload("merged", 9, "delivery-duplicate-9");
+      await applyProviderPrTerminal(project, payload);
+      const cards = await db
+        .select()
+        .from(taskCardChanges)
+        .where(eq(taskCardChanges.taskId, s.taskId));
+      await applyProviderPrTerminal(project, payload);
+      expect(await terminalEvents(db, s.taskId)).toHaveLength(1);
+      expect(
+        await db
+          .select()
+          .from(providerEventReceipts)
+          .where(eq(providerEventReceipts.taskId, s.taskId)),
+      ).toHaveLength(1);
+      expect(
+        await db.select().from(taskCardChanges).where(eq(taskCardChanges.taskId, s.taskId)),
+      ).toHaveLength(cards.length);
+      await expect(
+        applyProviderPrTerminal(project, { ...payload, payloadHash: "d".repeat(64) }),
+      ).rejects.toThrow("contradictory terminal evidence");
+      await expect(
+        applyProviderPrTerminal(project, {
+          ...terminalPayload("closed", 9, payload.deliveryId),
+          payloadHash: "e".repeat(64),
+        }),
+      ).rejects.toThrow("contradictory terminal evidence");
+      expect(await terminalEvents(db, s.taskId)).toHaveLength(1);
+      expect(
+        await db
+          .select()
+          .from(providerEventReceipts)
+          .where(eq(providerEventReceipts.taskId, s.taskId)),
+      ).toHaveLength(1);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("journals an older delayed provider merge without replacing a user close", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { taskStatus: "running" });
+      await seedPrArtifact(db, s.taskId, s.coordinator.id, 10);
+      await claimTaskCloseTransition(db, s.taskId, {
+        status: "cancelled",
+        cause: "user",
+        commandId: "user-close-before-delayed-provider-merge",
+        ingress: "browser",
+        eagerDevNotification: false,
+      });
+      const cardsAfterClose = await db
+        .select()
+        .from(taskCardChanges)
+        .where(eq(taskCardChanges.taskId, s.taskId));
+
+      await applyProviderPrTerminal(await projectRow(db, s.projectId), {
+        ...terminalPayload("merged", 10, "delayed-merge-after-user-close"),
+        occurredAt: "2020-01-01T00:00:00.000Z",
+      });
+
+      const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
+      const [receipt] = await db
+        .select()
+        .from(providerEventReceipts)
+        .where(eq(providerEventReceipts.taskId, s.taskId));
+      expect(state).toMatchObject({ phase: "closed", outcome: "abandoned" });
+      expect(receipt).toMatchObject({ resolution: "ignored" });
+      expect(await terminalEvents(db, s.taskId)).toHaveLength(2);
+      expect(
+        await db
+          .select()
+          .from(taskEffects)
+          .where(eq(taskEffects.target, receipt?.id ?? "")),
+      ).toHaveLength(0);
+      expect(
+        await db.select().from(taskCardChanges).where(eq(taskCardChanges.taskId, s.taskId)),
+      ).toHaveLength(cardsAfterClose.length);
+      await db.transaction((tx) => verifyTaskLifecycleProjection(tx, s.taskId));
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("orders an older merge and newer close by provider occurrence in either arrival order", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      for (const closeFirst of [false, true]) {
+        const prNumber = closeFirst ? 12 : 11;
+        const s = await scaffoldTask(db, {
+          taskStatus: "running",
+          taskNumber: 5200 + prNumber,
+          taskSlug: `provider-order-${String(prNumber)}`,
+        });
+        await seedPrArtifact(db, s.taskId, s.coordinator.id, prNumber);
+        const project = await projectRow(db, s.projectId);
+        const merge = {
+          ...terminalPayload("merged", prNumber, `ordered-merge-${String(prNumber)}`),
+          occurredAt: "2026-09-06T04:00:00.000Z",
+        };
+        const close = {
+          ...terminalPayload("closed", prNumber, `ordered-close-${String(prNumber)}`),
+          payloadHash: "f".repeat(64),
+          occurredAt: "2026-09-06T05:00:00.000Z",
+        };
+        if (closeFirst) {
+          await applyProviderPrTerminal(project, close);
+          await applyProviderPrTerminal(project, merge);
+        } else {
+          await applyProviderPrTerminal(project, merge);
+          await applyProviderPrTerminal(project, close);
+        }
+
+        const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
+        expect(state).toMatchObject({ phase: "closed", outcome: "abandoned" });
+        const receipts = await db
+          .select()
+          .from(providerEventReceipts)
+          .where(eq(providerEventReceipts.taskId, s.taskId));
+        expect(receipts).toHaveLength(2);
+        expect(
+          receipts.find((receipt) => receipt.eventKind === "pull_request_merged")?.resolution,
+        ).toBe(closeFirst ? "ignored" : "unmatched");
+      }
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});

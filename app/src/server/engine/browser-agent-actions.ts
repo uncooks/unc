@@ -1,0 +1,747 @@
+import { FIRST_START_PROVISION_UNVERIFIED } from "@/lib/agent-error-copy";
+import {
+  armFirstStartPrerequisiteRetry,
+  readRefusedFirstStartRecovery,
+} from "@/server/task-state/effects/first-start-provision-recovery";
+import { recoverableCatalogFirstStartSql } from "@/server/task-state/effects/first-start-finalization";
+import { effectiveFirstStartLaunchSpecSchema } from "@/server/task-state/effective-launch";
+import { resetCounterForUserActionInTransaction } from "@/server/engine/system-input-counter";
+import { NORMAL_RUNTIME_EFFECT_KINDS } from "@/server/task-state/effects/lanes";
+import {
+  assertMcpPauseOwnerSetHeld,
+  lockMcpPauseTaskOwners,
+  withMcpPauseScopeRetry,
+} from "@/server/mcp/pause-authority";
+import { readTaskExecutionPaused } from "@/server/task-state/pause-policy";
+import { recordHumanTaskAction } from "@/server/engine/task-participants";
+import { ensurePendingInputsDrainableForTask } from "@/server/engine/delivery";
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import {
+  armManualAgentReplacement,
+  armValidatorRestartLoss,
+  dispatchValidatorRestartLoss,
+  MANUAL_REPLACEMENT_PREFIX,
+} from "./manual-agent-replacement";
+import { runAfterCommit } from "@/server/task-state/effects/deferred-dispatch";
+import {
+  productionTaskEntityMutationBoundary,
+  publishCommittedTaskMutationWithoutPreImage,
+} from "@/server/engine/user-signals";
+import type { AgentConfig } from "@/server/db/json-types";
+import {
+  browserCommandMetadata,
+  sealBrowserCommandVersion,
+} from "@/server/task-state/browser-command-context";
+import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
+import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import type { AppDb } from "@/server/db/client";
+import { agents, events, taskEffects, taskStates, tasks } from "@/server/db/schema";
+import { publishInsertedTaskEvent, insertTaskEventRowIfAbsent } from "@/server/engine/events";
+import {
+  armAgentSpawnRepairInTransaction,
+  clearErrorOccurrenceForManualStart,
+  dispatchManualAgentSpawnEffect,
+  publishArmedAgentSpawnRepair,
+  type ArmedAgentSpawnRepair,
+} from "@/server/engine/spawn-repair";
+
+import { reviveFailedTaskInTransaction } from "@/server/engine/review";
+import {
+  dispatchDormantWakeRepair,
+  wakeConversationalTaskInTransaction,
+} from "@/server/engine/dormancy-wake";
+import { rearmEffect } from "@/server/task-state/effects/rearm";
+import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
+import { commitOptionalTaskCardMutation } from "@/server/task-state/card-publication";
+import { armLifecycleEffects, preallocateEffectIntents } from "@/server/task-state/effects/arm";
+import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
+import { EXECUTION_REPO_INVALIDATED } from "@/server/engine/agent-execution-repo";
+import {
+  lockReplacementStartFailureParentRows,
+  type ReplacementStartFailureParentLocks,
+} from "@/server/engine/goal-child-replacement-start-failure";
+import { terminallyRemovePendingInputsForAgent } from "@/server/engine/pending-input-outbox";
+import { EmittedSystemInputs } from "@/server/engine/pending-input-insert";
+import { isFinalDeliberateStop } from "@/server/engine/agent-input-capability";
+
+export class BrowserAgentActionConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "BrowserAgentActionConflictError";
+  }
+}
+
+export class BrowserAgentActionNotFoundError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "BrowserAgentActionNotFoundError";
+  }
+}
+
+export class BrowserAgentActionStateError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "BrowserAgentActionStateError";
+  }
+}
+
+interface BrowserAgentActionInput {
+  projectId: string;
+  taskId: string;
+  agentId: number;
+  commandId: string;
+  userId: string;
+  /** Resolved human principal; absent on internal manual replacements. */
+  participantUserId?: string;
+  coordinatorConfig?: AgentConfig;
+}
+
+/** Admit one browser stop against the exact live runtime process. */
+export function requestBrowserAgentStop(
+  db: AppDb,
+  input: BrowserAgentActionInput,
+): Promise<{ ok: true; stopped: true }> {
+  return withMcpPauseScopeRetry(() => requestBrowserAgentStopAttempt(db, input));
+}
+
+async function requestBrowserAgentStopAttempt(
+  db: AppDb,
+  input: BrowserAgentActionInput,
+): Promise<{ ok: true; stopped: true }> {
+  let replacementNotices = new EmittedSystemInputs();
+  let replacementParentLocks: ReplacementStartFailureParentLocks | undefined;
+  let heldPauseTasks: readonly string[] = [];
+  const admitted = await commitOptionalTaskCardMutation<
+    { replayed: true } | { replayed: false; effectId: string }
+  >(
+    db,
+    {
+      taskId: input.taskId,
+      projectId: input.projectId,
+      writerKind: "agent",
+      // The stop stamps the agent row and arms the runtime_stop effect.
+      entitySources: ["agents", "task_effects"],
+      signals: [{ tag: "agentChanged" }, { tag: "taskChanged" }],
+      retryTerminalLease: true,
+      beforeTaskLock: async (tx) => {
+        heldPauseTasks = await lockMcpPauseTaskOwners(tx, input);
+        replacementNotices = new EmittedSystemInputs();
+        replacementParentLocks = await lockReplacementStartFailureParentRows(tx, input.taskId);
+      },
+    },
+    async (tx) => {
+      const [task] = await tx
+        .select({ id: tasks.id, projectId: tasks.projectId })
+        .from(tasks)
+        .where(eq(tasks.id, input.taskId))
+        .limit(1);
+      if (task?.projectId !== input.projectId) {
+        throw new BrowserAgentActionNotFoundError("Task not found");
+      }
+      const [state] = await tx
+        .select({ cycle: taskStates.cycle })
+        .from(taskStates)
+        .where(eq(taskStates.taskId, input.taskId))
+        .for("update")
+        .limit(1);
+      if (!state) throw new BrowserAgentActionNotFoundError("Task state not found");
+      const [recorded] = await tx
+        .select({ agentId: events.agentId })
+        .from(events)
+        .where(
+          and(
+            eq(events.taskId, input.taskId),
+            eq(events.dedupeKey, `browser-agent-stop:${input.commandId}`),
+          ),
+        )
+        .limit(1);
+      if (recorded) {
+        if (recorded.agentId !== input.agentId) {
+          throw new BrowserAgentActionConflictError("Agent action command was reused");
+        }
+        return { changed: false, value: { replayed: true as const } };
+      }
+      const [agent] = await tx
+        .select()
+        .from(agents)
+        .where(and(eq(agents.id, input.agentId), eq(agents.taskId, input.taskId)))
+        .for("update")
+        .limit(1);
+      if (!agent) throw new BrowserAgentActionNotFoundError("Agent not found on this task");
+      await assertMcpPauseOwnerSetHeld(tx, input, heldPauseTasks);
+      if (await readTaskExecutionPaused(tx, input))
+        throw new BrowserAgentActionStateError(
+          "Task paused by user. Resume the task before stopping an agent.",
+        );
+      const replacing = agent.stopReason?.startsWith(MANUAL_REPLACEMENT_PREFIX) === true;
+      if (
+        (agent.state === "unknown" && !replacing) ||
+        agent.runtimeId === null ||
+        agent.turnIncarnationId === null ||
+        agent.lastLifecycleEventId === null
+      ) {
+        throw new BrowserAgentActionStateError("Agent has no current live process to stop");
+      }
+      if (!replacing && (agent.intentionalStopAt !== null || agent.stopReason !== null)) {
+        throw new BrowserAgentActionConflictError("Agent stop is already pending");
+      }
+      const [existingStop] = await tx
+        .select({ id: taskEffects.id })
+        .from(taskEffects)
+        .where(
+          and(
+            eq(taskEffects.taskId, input.taskId),
+            eq(taskEffects.effectKind, "runtime_stop"),
+            eq(taskEffects.runtimeId, agent.runtimeId),
+            eq(taskEffects.agentId, String(agent.id)),
+            eq(taskEffects.executionGeneration, agent.executionGeneration),
+            eq(taskEffects.spawnIncarnationId, agent.turnIncarnationId),
+            ne(taskEffects.state, "dead"),
+          ),
+        )
+        .limit(1);
+      if (existingStop && !replacing)
+        throw new BrowserAgentActionConflictError("Agent stop is already pending");
+      if (replacing) {
+        const stopId = agent.stopReason?.slice(MANUAL_REPLACEMENT_PREFIX.length) ?? "";
+        await tx
+          .update(taskEffects)
+          .set({
+            state: "dead",
+            leaseToken: null,
+            leaseExpiresAt: null,
+            lastError: "superseded by user stop",
+          })
+          .where(eq(taskEffects.id, stopId));
+      }
+      const runtimeId = agent.runtimeId;
+      const spawnIncarnationId = agent.turnIncarnationId;
+
+      const [intent] = preallocateEffectIntents([
+        {
+          kind: "runtime_stop" as const,
+          target: String(agent.id),
+          payload: { reason: "user stop" },
+          runtimeOwner: {
+            runtimeId,
+            agentId: String(agent.id),
+            executionGeneration: agent.executionGeneration,
+            spawnIncarnationId,
+          },
+        },
+      ]);
+      if (!intent) throw new Error("runtime stop intent was not allocated");
+      const lifecycle = await appendAndProjectAgentLifecycle<string>(tx, {
+        taskId: input.taskId,
+        agentId: agent.id,
+        dedupeKey: `browser-agent-stop:${input.commandId}`,
+        previousLifecycleEventId: agent.lastLifecycleEventId,
+        source: "user",
+        subjectAlreadyLocked: true,
+        payload: {
+          type: "AgentLifecycleStopRequested",
+          command: browserCommandMetadata(input.commandId) ?? {
+            actorId: input.userId,
+            requestHash: hashTaskStatePayload({
+              projectId: input.projectId,
+              taskId: input.taskId,
+              agentId: input.agentId,
+            }),
+          },
+          agentId: agent.id,
+          runtimeId,
+          executionGeneration: agent.executionGeneration,
+          spawnIncarnationId,
+          reason: "user stop",
+        },
+        lockOwners: () => Promise.resolve(),
+        onApplied: async (ownerTx, event) => {
+          await recordHumanTaskAction(ownerTx, { taskId: input.taskId, userId: input.userId });
+          const stoppedAt = new Date();
+          const marked = await ownerTx
+            .update(agents)
+            .set({ intentionalStopAt: stoppedAt, stopReason: "user_stop" })
+            .where(
+              and(
+                eq(agents.id, agent.id),
+                eq(agents.taskId, input.taskId),
+                eq(agents.runtimeId, runtimeId),
+                eq(agents.executionGeneration, agent.executionGeneration),
+                eq(agents.turnIncarnationId, spawnIncarnationId),
+              ),
+            )
+            .returning({ id: agents.id });
+          if (marked.length !== 1) {
+            throw new BrowserAgentActionConflictError("Agent process owner changed");
+          }
+          if (
+            isFinalDeliberateStop({
+              shutdownRequestedAt: agent.shutdownRequestedAt,
+              dreamingRequestedAt: agent.dreamingRequestedAt,
+              intentionalStopAt: stoppedAt,
+              stopReason: "user_stop",
+            })
+          ) {
+            await terminallyRemovePendingInputsForAgent(ownerTx, {
+              taskId: input.taskId,
+              agentId: agent.id,
+              reason: "deliberate_stop",
+              replacementFailure: {
+                executionGeneration: agent.executionGeneration,
+                spawnIncarnationId,
+                error: "replacement coordinator stopped before consuming its initial assignment",
+                commandIdPrefix: `${input.commandId}:replacement-start-failure`,
+                parentLocks: replacementParentLocks,
+                emitted: replacementNotices,
+              },
+            });
+          }
+          await armLifecycleEffects(
+            ownerTx,
+            { taskId: input.taskId, lifecycleEventId: event.id, originCycle: state.cycle },
+            [intent],
+          );
+          return { value: intent.id, taskViewsChanged: true };
+        },
+      });
+      if (!lifecycle.applied || lifecycle.appliedResult === undefined) {
+        throw new BrowserAgentActionConflictError("Agent process owner changed");
+      }
+      return {
+        changed: true,
+        value: { replayed: false as const, effectId: lifecycle.appliedResult },
+      };
+    },
+  ).then((settled) => settled.value);
+
+  await replacementNotices.publish(db);
+  if (!admitted.replayed) {
+    runAfterCommit(db, "browser agent stop", async (db) => {
+      await runEffectSweep(db, {
+        kinds: NORMAL_RUNTIME_EFFECT_KINDS,
+        effectIds: [admitted.effectId],
+        limit: 1,
+      });
+    });
+  }
+  return { ok: true, stopped: true };
+}
+
+/** Admit one browser respawn and persist its audit event with the spawn owner. */
+export async function requestBrowserAgentRespawn(
+  db: AppDb,
+  input: BrowserAgentActionInput,
+): Promise<{ ok: true }> {
+  const auditKey = `${input.coordinatorConfig ? "browser-spawn-coordinator" : "browser-agent-respawn"}:${input.commandId}`;
+  const admitted = await db.transaction(async (tx) => {
+    const [task] = await tx
+      .select()
+      .from(tasks)
+      .where(and(eq(tasks.id, input.taskId), eq(tasks.projectId, input.projectId)))
+      .for(TASK_ROW_LOCK)
+      .limit(1);
+    if (!task) throw new BrowserAgentActionNotFoundError("Task not found");
+    const [recorded] = await tx
+      .select({ agentId: events.agentId, payload: events.payload })
+      .from(events)
+      .where(and(eq(events.taskId, input.taskId), eq(events.dedupeKey, auditKey)))
+      .limit(1);
+    if (recorded) {
+      const [state] = await tx
+        .select({ taskId: taskStates.taskId })
+        .from(taskStates)
+        .where(eq(taskStates.taskId, input.taskId))
+        .limit(1);
+      if (!state) throw new BrowserAgentActionNotFoundError("Task state not found");
+      const [agent] = await tx
+        .select({ id: agents.id })
+        .from(agents)
+        .where(and(eq(agents.id, input.agentId), eq(agents.taskId, input.taskId)))
+        .limit(1);
+      if (!agent) throw new BrowserAgentActionNotFoundError("Agent not found on this task");
+      const command = browserCommandMetadata(input.commandId);
+      const expectedHash =
+        command?.requestHash ??
+        hashTaskStatePayload({
+          projectId: input.projectId,
+          taskId: input.taskId,
+          agentId: input.agentId,
+        });
+      const sameIdentity =
+        recorded.payload.type === "UserRespawnAgent" ||
+        recorded.payload.type === "UserSpawnCoordinator"
+          ? recorded.payload.command
+            ? recorded.payload.command.actorId === input.userId &&
+              recorded.payload.command.requestHash === expectedHash
+            : command === undefined && recorded.payload.userId === input.userId
+          : false;
+      if (
+        recorded.agentId !== agent.id ||
+        (recorded.payload.type !== "UserRespawnAgent" &&
+          recorded.payload.type !== "UserSpawnCoordinator") ||
+        !sameIdentity
+      ) {
+        throw new BrowserAgentActionConflictError("Agent action command was reused");
+      }
+      return { replayed: true as const };
+    }
+
+    let [state] = await tx
+      .select()
+      .from(taskStates)
+      .where(eq(taskStates.taskId, input.taskId))
+      .for("update")
+      .limit(1);
+    if (!state) throw new BrowserAgentActionNotFoundError("Task state not found");
+    if (task.errorArchivedAt !== null) {
+      throw new BrowserAgentActionStateError(
+        "Task was archived after it failed; duplicate it to continue",
+      );
+    }
+    if (state.phase === "closed" && state.outcome === "error") {
+      const revival = await reviveFailedTaskInTransaction(tx, task, {
+        userId: input.userId,
+        source: "user",
+        participantUserId: input.participantUserId,
+      });
+      if (revival === "archived") {
+        throw new BrowserAgentActionStateError(
+          "Task was archived after it failed; duplicate it to continue",
+        );
+      }
+      [state] = await tx
+        .select()
+        .from(taskStates)
+        .where(eq(taskStates.taskId, input.taskId))
+        .limit(1);
+      if (!state) throw new BrowserAgentActionNotFoundError("Task state not found");
+    }
+    const [agent] = await tx
+      .select()
+      .from(agents)
+      .where(and(eq(agents.id, input.agentId), eq(agents.taskId, input.taskId)))
+      .for("update")
+      .limit(1);
+    if (!agent) throw new BrowserAgentActionNotFoundError("Agent not found on this task");
+    if (state.phase === "closed") {
+      throw new BrowserAgentActionStateError("Cannot start an agent for a terminal task");
+    }
+    if (agent.state !== "unknown" && agent.state !== "errored") {
+      throw new BrowserAgentActionStateError(
+        `Cannot start agent in state ${agent.state}; only unknown or errored agents can be manually started`,
+      );
+    }
+    if (agent.stopReason?.startsWith(MANUAL_REPLACEMENT_PREFIX)) {
+      throw new BrowserAgentActionConflictError("Manual replacement is already pending");
+    }
+    if (agent.pid !== null && (!agent.runtimeId || !agent.turnIncarnationId)) {
+      throw new BrowserAgentActionStateError(
+        "Manual replacement requires an exact process incarnation",
+      );
+    }
+    if (agent.errorType === EXECUTION_REPO_INVALIDATED && agent.turnIncarnationId === null) {
+      throw new BrowserAgentActionStateError(
+        "Execution cleanup lacks exact incarnation authority; stop the agent manually before retrying Start",
+      );
+    }
+    const exactFirstStart =
+      agent.runtimeId !== null && agent.turnIncarnationId !== null
+        ? and(
+            eq(taskEffects.taskId, agent.taskId),
+            eq(taskEffects.effectKind, "runtime_spawn"),
+            eq(taskEffects.agentId, String(agent.id)),
+            eq(taskEffects.target, String(agent.id)),
+            eq(taskEffects.runtimeId, agent.runtimeId),
+            eq(taskEffects.executionGeneration, agent.executionGeneration),
+            eq(taskEffects.spawnIncarnationId, agent.turnIncarnationId),
+            eq(taskEffects.originCycle, state.cycle),
+            sql`${taskEffects.payload}->>'firstStart' = 'true'`,
+          )
+        : sql`false`;
+    const refused = await readRefusedFirstStartRecovery(tx, agent);
+    if (refused?.proof.provision === "unverified")
+      throw new BrowserAgentActionStateError(FIRST_START_PROVISION_UNVERIFIED);
+    if (refused && (await readTaskExecutionPaused(tx, input)))
+      throw new BrowserAgentActionStateError(
+        "Task paused by user. Resume the task before starting an agent.",
+      );
+    if (input.coordinatorConfig) {
+      const [owner] = await tx
+        .select({ selection: sql`${taskEffects.payload}->'effectiveLaunch'` })
+        .from(taskEffects)
+        .where(
+          and(
+            exactFirstStart,
+            or(
+              inArray(taskEffects.state, ["pending", "leased", "ambiguous"]),
+              recoverableCatalogFirstStartSql(),
+            ),
+          ),
+        )
+        .limit(1);
+      const refusedPayload = refused?.effect.payload;
+      const committed = effectiveFirstStartLaunchSpecSchema.safeParse(
+        refusedPayload && typeof refusedPayload === "object" && "effectiveLaunch" in refusedPayload
+          ? refusedPayload.effectiveLaunch
+          : owner?.selection,
+      );
+      if (
+        committed.success &&
+        (input.coordinatorConfig.type !== committed.data.adapterType ||
+          input.coordinatorConfig.model !== committed.data.model ||
+          (input.coordinatorConfig.effort ?? null) !== committed.data.effort)
+      ) {
+        throw new BrowserAgentActionConflictError(
+          "The coordinator's first-start selection is already committed",
+        );
+      }
+    }
+    const resetEvent = await resetCounterForUserActionInTransaction(tx, agent, {
+      commandId: `manual-start:${input.commandId}`,
+      replaceLive: false,
+    });
+    await clearErrorOccurrenceForManualStart(tx, {
+      agentId: agent.id,
+      executionGeneration: agent.executionGeneration,
+      lastErrorAt: agent.lastErrorAt,
+    });
+    if (input.coordinatorConfig) {
+      const config = input.coordinatorConfig;
+      await productionTaskEntityMutationBoundary(db).mutateInTransaction(
+        tx,
+        input.taskId,
+        async (ownerTx) => {
+          await ownerTx.update(agents).set({ agentConfig: config }).where(eq(agents.id, agent.id));
+          return { value: undefined, sources: ["agents"] as const };
+        },
+      );
+    }
+    let armed: ArmedAgentSpawnRepair | null = null;
+    let dormantWake = false;
+    let wakeOwnerAgentId: number | null = null;
+    let wakeAttemptId: string | null = null;
+    if (state.phase === "assess" && state.assessMode === "dormant") {
+      const wake = await wakeConversationalTaskInTransaction(tx, input.taskId, new Date(), {
+        commandId: `manual-start:${input.commandId}`,
+        recipient: task,
+      });
+      dormantWake = wake.resumed;
+      wakeOwnerAgentId = wake.wakeOwnerAgentId;
+      wakeAttemptId = wake.attemptId ?? null;
+      if (!wake.resumed && wake.wakeOwnerAgentId === null) {
+        throw new BrowserAgentActionConflictError("Dormant task wake could not be owned");
+      }
+      // The user's Start is new evidence for a wake already backing off: it
+      // runs now instead of after the remaining retry delay.
+      if (wakeAttemptId !== null) {
+        await rearmEffect(tx, wakeAttemptId, {
+          clearRetryGate: true,
+          predicate: eq(taskEffects.state, "pending"),
+        });
+      }
+    }
+    const replacementStopId =
+      agent.pid !== null
+        ? await armManualAgentReplacement(
+            db,
+            tx,
+            agent,
+            state.cycle,
+            input.commandId,
+            "manual_reset",
+          )
+        : null;
+    // Passes the stopped process owned end with it, as they would at its exit.
+    const restartLossId = replacementStopId
+      ? await armValidatorRestartLoss(tx, {
+          taskId: input.taskId,
+          originCycle: state.cycle,
+          agentId: agent.id,
+          executionGeneration: agent.executionGeneration,
+          ownerId: replacementStopId,
+          reason: "the validator was restarted by a user's Start",
+        })
+      : null;
+    if (refused) {
+      const effectId = await armFirstStartPrerequisiteRetry(
+        tx,
+        { ...agent, lastLifecycleEventId: resetEvent?.id ?? agent.lastLifecycleEventId },
+        refused,
+        input.commandId,
+      );
+      if (!effectId) throw new BrowserAgentActionConflictError("First-start retry owner changed");
+      armed = { effectId, agentId: agent.id, publish: null };
+    } else if (!replacementStopId && wakeOwnerAgentId !== agent.id) {
+      armed = await armAgentSpawnRepairInTransaction(tx, {
+        taskId: input.taskId,
+        agentId: agent.id,
+        executionGeneration: agent.executionGeneration,
+        restartBudget: "manual_reset",
+      });
+      if (!armed) throw new BrowserAgentActionConflictError("Agent process owner changed");
+    }
+    const attemptId = replacementStopId ?? armed?.effectId ?? wakeAttemptId;
+    if (!attemptId) throw new BrowserAgentActionConflictError("Spawn attempt owner missing");
+    const [attempt] = await tx
+      .select()
+      .from(taskEffects)
+      .where(eq(taskEffects.id, attemptId))
+      .limit(1);
+    if (!attempt) throw new BrowserAgentActionConflictError("Spawn attempt owner missing");
+    if (
+      armed !== null &&
+      agent.pid === null &&
+      agent.runtimeSpawnAcceptedIncarnationId !== agent.turnIncarnationId &&
+      attempt.state === "ambiguous"
+    ) {
+      // Catalog preflight can prove no send even though it recorded ambiguity.
+      await rearmEffect(tx, armed.effectId, {
+        reset: true,
+        clearRetryGate: true,
+        changes: {
+          payload: sql`${taskEffects.payload} || '{"restartBudget":"manual_reset"}'::jsonb`,
+        },
+        predicate: and(
+          exactFirstStart,
+          eq(taskEffects.state, "ambiguous"),
+          eq(taskEffects.attemptState, "claimed"),
+          isNull(taskEffects.dispatchedAt),
+          isNull(taskEffects.dispatchConnectionSeq),
+          isNull(taskEffects.dispatchInstanceId),
+          sql`${taskEffects.ambiguityDetail}->>'kind' = 'runtime_launch_capabilities_changed'`,
+        ),
+      });
+    }
+    if (armed !== null && attempt.id === armed.effectId && attempt.retryNotBefore !== null) {
+      // A user's explicit retry lifts this exact pending owner's backoff;
+      // an in-flight lease or unresolved physical attempt retains its fence.
+      await rearmEffect(tx, armed.effectId, {
+        clearRetryGate: true,
+        predicate: and(
+          eq(taskEffects.state, "pending"),
+          eq(taskEffects.taskId, agent.taskId),
+          or(
+            and(
+              eq(taskEffects.effectKind, "agent_spawn_request"),
+              eq(taskEffects.target, `${agent.id}:${agent.executionGeneration}`),
+            ),
+            and(
+              eq(taskEffects.effectKind, "runtime_spawn"),
+              eq(taskEffects.target, String(agent.id)),
+              eq(taskEffects.agentId, String(agent.id)),
+              eq(taskEffects.executionGeneration, agent.executionGeneration),
+              agent.runtimeId === null ? sql`false` : eq(taskEffects.runtimeId, agent.runtimeId),
+              agent.turnIncarnationId === null
+                ? sql`false`
+                : eq(taskEffects.spawnIncarnationId, agent.turnIncarnationId),
+            ),
+          ),
+        ),
+      });
+    }
+    const command = browserCommandMetadata(input.commandId) ?? {
+      actorId: input.userId,
+      requestHash: hashTaskStatePayload({
+        projectId: input.projectId,
+        taskId: input.taskId,
+        agentId: input.agentId,
+      }),
+    };
+    const process = {
+      attemptId: attempt.id,
+      executionGeneration: attempt.executionGeneration ?? agent.executionGeneration,
+      spawnIncarnationId: attempt.spawnIncarnationId,
+    };
+    const audit = await insertTaskEventRowIfAbsent(tx, {
+      taskId: input.taskId,
+      agentId: agent.id,
+      dedupeKey: auditKey,
+      source: "user",
+      eventType: input.coordinatorConfig ? "UserSpawnCoordinator" : "UserRespawnAgent",
+      payload: input.coordinatorConfig
+        ? { type: "UserSpawnCoordinator", command, agentId: agent.id, ...process }
+        : {
+            type: "UserRespawnAgent",
+            command,
+            userId: input.userId,
+            agentId: agent.wireName,
+            ...process,
+          },
+    });
+    if (!audit.inserted)
+      throw new BrowserAgentActionConflictError("Agent command already admitted");
+    const participantUserId = input.participantUserId;
+    if (participantUserId)
+      await productionTaskEntityMutationBoundary(db).mutateInTransaction(
+        tx,
+        input.taskId,
+        async (ownerTx) => {
+          await recordHumanTaskAction(ownerTx, {
+            taskId: input.taskId,
+            userId: participantUserId,
+          });
+          return { value: undefined, sources: [] };
+        },
+      );
+    sealBrowserCommandVersion();
+    return {
+      replayed: false as const,
+      armed,
+      replacementStopId,
+      restartLossId,
+      resetEvent,
+      dormantWake,
+      wakeOwnerAgentId,
+      wakeAttemptId,
+      executionGeneration: agent.executionGeneration,
+    };
+  });
+
+  if (!admitted.replayed) {
+    if (admitted.resetEvent) await publishInsertedTaskEvent(db, admitted.resetEvent);
+    await publishCommittedTaskMutationWithoutPreImage(db, {
+      taskId: input.taskId,
+      signals: [{ tag: "agentChanged" }, { tag: "taskChanged" }],
+    });
+    runAfterCommit(db, "browser agent respawn", async (db) => {
+      if (admitted.restartLossId) await dispatchValidatorRestartLoss(db, admitted.restartLossId);
+      if (admitted.replacementStopId) {
+        await runEffectSweep(db, {
+          kinds: NORMAL_RUNTIME_EFFECT_KINDS,
+          effectIds: [admitted.replacementStopId],
+          limit: 1,
+        });
+        return;
+      }
+      if (admitted.dormantWake) {
+        await ensurePendingInputsDrainableForTask(db, input.taskId);
+      } else if (admitted.wakeAttemptId !== null && admitted.wakeOwnerAgentId !== null) {
+        await dispatchDormantWakeRepair(db, {
+          taskId: input.taskId,
+          agentId: admitted.wakeOwnerAgentId,
+          repairEffectId: admitted.wakeAttemptId,
+        });
+      }
+      if (admitted.armed) {
+        await publishArmedAgentSpawnRepair(db, admitted.armed);
+        try {
+          await dispatchManualAgentSpawnEffect(
+            db,
+            {
+              taskId: input.taskId,
+              agentId: input.agentId,
+              executionGeneration: admitted.executionGeneration,
+            },
+            admitted.armed.effectId,
+          );
+        } catch (error) {
+          console.warn(
+            `[browser-agent-actions] respawn dispatch for ${String(input.agentId)} deferred:`,
+            error,
+          );
+        }
+      }
+    });
+  }
+  return { ok: true };
+}

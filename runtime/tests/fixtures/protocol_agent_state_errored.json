@@ -1,0 +1,197 @@
+[
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "12345678-0000-4000-8000-000000000000",
+    "signal": {
+      "type": "AgentStateChanged",
+      "streamEpoch": "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
+      "stateSequence": 1,
+      "agentId": "1",
+      "executionGeneration": 7,
+      "state": {
+        "newState": "errored",
+        "errorType": "overloaded",
+        "providerCode": "serverOverloaded",
+        "errorMessage": "The model is overloaded. Try again shortly."
+      },
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "turnEpoch": 4
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "12345678-0000-4000-8000-000000000001",
+    "signal": {
+      "type": "AgentStateChanged",
+      "streamEpoch": "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
+      "stateSequence": 2,
+      "agentId": "1",
+      "executionGeneration": 7,
+      "state": {
+        "newState": "errored",
+        "errorType": "rate_limited",
+        "providerCode": "rateLimitExceeded"
+      },
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "turnEpoch": 4
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "12345678-0000-4000-8000-000000000002",
+    "signal": {
+      "type": "AgentStateChanged",
+      "streamEpoch": "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
+      "stateSequence": 3,
+      "agentId": "1",
+      "executionGeneration": 7,
+      "state": {
+        "newState": "errored",
+        "errorType": "quota_exceeded",
+        "quotaResetTime": "2026-08-31T19:00:00Z"
+      },
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "turnEpoch": 4
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "12345678-0000-4000-8000-000000000003",
+    "signal": {
+      "type": "AgentStateChanged",
+      "streamEpoch": "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
+      "stateSequence": 4,
+      "agentId": "1",
+      "executionGeneration": 7,
+      "state": {
+        "newState": "errored",
+        "errorType": "auth_failure",
+        "providerCode": "unauthorized",
+        "errorMessage": "The supplied API key is invalid."
+      },
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "turnEpoch": 4
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "12345678-0000-4000-8000-000000000004",
+    "signal": {
+      "type": "AgentStateChanged",
+      "streamEpoch": "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
+      "stateSequence": 5,
+      "agentId": "1",
+      "executionGeneration": 7,
+      "state": {
+        "newState": "errored",
+        "errorType": "network"
+      },
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "turnEpoch": 4
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "12345678-0000-4000-8000-000000000005",
+    "signal": {
+      "type": "AgentStateChanged",
+      "streamEpoch": "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
+      "stateSequence": 6,
+      "agentId": "1",
+      "executionGeneration": 7,
+      "state": {
+        "newState": "errored",
+        "errorType": "context_exhausted",
+        "providerCode": "contextWindowExceeded",
+        "errorMessage": "prompt is too long for the model's context window"
+      },
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "turnEpoch": 4
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "12345678-0000-4000-8000-000000000006",
+    "signal": {
+      "type": "AgentStateChanged",
+      "streamEpoch": "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
+      "stateSequence": 7,
+      "agentId": "1",
+      "executionGeneration": 7,
+      "state": {
+        "newState": "errored",
+        "errorType": "insufficient_credits",
+        "providerCode": "APIError",
+        "errorMessage": "This request requires more credits, or fewer max_tokens."
+      },
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "turnEpoch": 4
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "12345678-0000-4000-8000-000000000007",
+    "signal": {
+      "type": "AgentStateChanged",
+      "streamEpoch": "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
+      "stateSequence": 8,
+      "agentId": "1",
+      "executionGeneration": 7,
+      "state": {
+        "newState": "errored",
+        "errorType": "policy_refusal",
+        "providerCode": "cyberPolicy",
+        "errorMessage": "This request has been flagged for potentially high-risk cyber activity."
+      },
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "turnEpoch": 4
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "12345678-0000-4000-8000-000000000008",
+    "signal": {
+      "type": "AgentStateChanged",
+      "streamEpoch": "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
+      "stateSequence": 9,
+      "agentId": "1",
+      "executionGeneration": 7,
+      "state": {
+        "newState": "errored",
+        "errorType": "permission_prompt",
+        "providerCode": "turn_stalled",
+        "errorMessage": "Bash command: Compound command contains cd with write operation"
+      },
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "turnEpoch": 4
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "12345678-0000-4000-8000-000000000009",
+    "signal": {
+      "type": "AgentStateChanged",
+      "streamEpoch": "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
+      "stateSequence": 10,
+      "agentId": "1",
+      "executionGeneration": 7,
+      "state": {
+        "newState": "errored",
+        "errorType": "unknown",
+        "errorMessage": "api error: 500 {\"type\":\"error\"}"
+      },
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "turnEpoch": 4
+    }
+  }
+]

@@ -1,0 +1,206 @@
+import { z } from "zod";
+import { GitProviderError } from "@/server/git/errors";
+import { normalizeGitHubRepoUrl } from "@/lib/sealed-secret";
+
+export type ParsedGitHubRepo = Readonly<{
+  owner: string;
+  repo: string;
+}>;
+
+export type ParsedGitLabRepo = Readonly<{
+  /** e.g. `https://gitlab.example.com/api/v4` */
+  apiBase: string;
+  /** Unencoded path like `group/subgroup/repo` */
+  projectPath: string;
+}>;
+
+function stripGitSuffix(path: string): string {
+  return path.replace(/\.git$/i, "");
+}
+
+const WEB_ORIGIN_HINT =
+  "Use an https:// repository URL (copy from the browser). SSH (git@…) and git:// URLs are not supported.";
+
+/** HTTP(S) only so `URL.origin` is real; `git://` and other schemes yield origin \"null\" and break API base URLs. */
+function requireHttpOrHttpsRepoUrl(u: URL): void {
+  if (u.protocol !== "http:" && u.protocol !== "https:") {
+    throw new GitProviderError(WEB_ORIGIN_HINT);
+  }
+  if (u.origin === "null" || !u.hostname) {
+    throw new GitProviderError(WEB_ORIGIN_HINT);
+  }
+}
+
+/** Persisted PR URLs bind instance-local provider ids to their repository. */
+export function pullRequestBelongsToRepository(
+  prUrl: string | null,
+  repoUrl: string,
+  provider: "github" | "gitlab",
+): boolean {
+  if (!prUrl) return false;
+  try {
+    const pr = new URL(normalizeGitHubRepoUrl(prUrl));
+    const repo = new URL(normalizeGitHubRepoUrl(repoUrl));
+    requireHttpOrHttpsRepoUrl(pr);
+    requireHttpOrHttpsRepoUrl(repo);
+    const path = pr.pathname.match(
+      provider === "github" ? /^(.*)\/pull\/\d+\/?$/ : /^(.*)\/-\/merge_requests\/\d+\/?$/,
+    )?.[1];
+    return (
+      pr.origin === repo.origin &&
+      path !== undefined &&
+      path.toLowerCase() === stripGitSuffix(repo.pathname.replace(/\/+$/, "")).toLowerCase()
+    );
+  } catch {
+    return false;
+  }
+}
+
+const DOT_SEGMENT_HINT =
+  "Repository URL path must not contain . or .. segments, encoded separators or control characters.";
+
+/**
+ * Refuses a repository URL whose raw path the WHATWG parser would rewrite:
+ * `.`/`..` segments, literal or percent-encoded, encoded `/` or `\\`, a
+ * backslash, and whitespace or control characters (the parser drops tabs and
+ * newlines, so `.\t.` becomes `..`). Every consumer then sees the same path.
+ */
+export function assertCanonicalRepoPath(repoUrl: string): void {
+  if (/[\u0000-\u0020\u007f\\]/.test(repoUrl)) throw new GitProviderError(DOT_SEGMENT_HINT);
+  const path = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*([^?#]*)/i.exec(repoUrl)?.[1] ?? "";
+  for (const segment of path.split("/")) {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      throw new GitProviderError(DOT_SEGMENT_HINT);
+    }
+    if (decoded === "." || decoded === ".." || /[/\\]/.test(decoded))
+      throw new GitProviderError(DOT_SEGMENT_HINT);
+  }
+}
+
+/**
+ * The one stored and dispatched form of a repository URL: trimmed, path
+ * checked by {@link assertCanonicalRepoPath}, then serialized by the WHATWG
+ * parser, which lowercases the host, drops a default port (`:443` on https)
+ * and compresses IPv6 literals. Coverage SQL reads this string directly.
+ */
+export function canonicalRepoUrl(repoUrl: string): string {
+  const raw = repoUrl.trim();
+  assertCanonicalRepoPath(raw);
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new GitProviderError("Could not parse repository URL. Paste a full https:// link.");
+  }
+  requireHttpOrHttpsRepoUrl(u);
+  return normalizeGitHubRepoUrl(u.href);
+}
+
+/**
+ * Repository identity of a URL: canonical host plus path without trailing `/`
+ * or `.git`, case-folded on GitHub. Project URLs and forge-reported web URLs
+ * (`web_url`/`html_url`) name one repository with different spellings.
+ */
+export function repositoryIdentityKey(url: string, provider: "github" | "gitlab"): string | null {
+  try {
+    const parsed = new URL(canonicalRepoUrl(url));
+    const path = stripGitSuffix(parsed.pathname.replace(/\/+$/, ""));
+    return `${parsed.host}${provider === "github" ? path.toLowerCase() : path}`;
+  } catch {
+    return null;
+  }
+}
+
+/** Both URLs name the same repository. An unparseable URL matches nothing. */
+export function sameRepositoryUrl(a: string, b: string, provider: "github" | "gitlab"): boolean {
+  const key = repositoryIdentityKey(a, provider);
+  return key !== null && key === repositoryIdentityKey(b, provider);
+}
+
+/** A user-supplied repository URL, stored in its {@link canonicalRepoUrl} form. */
+export const repoUrlInputSchema = z
+  .string()
+  .max(4096)
+  .transform((value, ctx) => {
+    try {
+      return canonicalRepoUrl(value);
+    } catch (error) {
+      ctx.addIssue({ code: "custom", message: (error as Error).message });
+      return z.NEVER;
+    }
+  });
+
+/**
+ * Parse `https://github.com/owner/repo` (optional `.git`, optional `www.`).
+ * Enterprise hosts are not supported in v1.
+ */
+export function parseGitHubRepoUrl(repoUrl: string): ParsedGitHubRepo {
+  assertCanonicalRepoPath(repoUrl);
+  let u: URL;
+  try {
+    u = new URL(repoUrl);
+  } catch {
+    throw new GitProviderError("Could not parse repository URL. Paste a full https:// link.");
+  }
+  requireHttpOrHttpsRepoUrl(u);
+  const host = u.hostname.replace(/^www\./i, "").toLowerCase();
+  if (host !== "github.com") {
+    throw new GitProviderError("GitHub provider requires a github.com repo URL");
+  }
+  const segments = stripGitSuffix(u.pathname.replace(/^\/+/, ""))
+    .split("/")
+    .filter((s) => s.length > 0);
+  if (segments.length < 2) {
+    throw new GitProviderError("GitHub repo URL must include owner and repository");
+  }
+  const owner = segments[0];
+  const repo = segments[1];
+  if (!owner || !repo) {
+    throw new GitProviderError("GitHub repo URL must include owner and repository");
+  }
+  return { owner, repo };
+}
+
+/**
+ * The provider a repo URL implies. github.com is the only GitHub host we
+ * support, so anything else that parses as a project path is GitLab
+ * (gitlab.com or self-hosted) — the same rule `probeProjectRepository` applies
+ * when a project is created. Purely syntactic: no network, no token.
+ *
+ * Provider is therefore never a user choice. A stored value that disagreed
+ * with the URL would send every API call to the wrong host.
+ */
+export function inferGitProvider(repoUrl: string): "github" | "gitlab" {
+  try {
+    parseGitHubRepoUrl(repoUrl);
+    return "github";
+  } catch {
+    // Throws its own GitProviderError if the URL isn't a usable project path.
+    parseGitLabRepoUrl(repoUrl);
+    return "gitlab";
+  }
+}
+
+/**
+ * Parse GitLab project URL; API calls use `apiBase` and URL-encoded `projectPath`.
+ * Supports gitlab.com and self-hosted (`origin` + `/api/v4`).
+ */
+export function parseGitLabRepoUrl(repoUrl: string): ParsedGitLabRepo {
+  assertCanonicalRepoPath(repoUrl);
+  let u: URL;
+  try {
+    u = new URL(repoUrl);
+  } catch {
+    throw new GitProviderError("Could not parse repository URL. Paste a full https:// link.");
+  }
+  requireHttpOrHttpsRepoUrl(u);
+  const path = stripGitSuffix(u.pathname.replace(/^\/+/, "")).replace(/\/$/, "");
+  if (!path) {
+    throw new GitProviderError("GitLab repo URL must include a project path");
+  }
+  const apiBase = `${u.origin}/api/v4`;
+  return { apiBase, projectPath: path };
+}

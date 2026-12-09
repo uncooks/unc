@@ -1,0 +1,175 @@
+_metadata:
+  major_version: 1
+  minor_version: 1
+display_information:
+  name: unc
+  description: Run unc collaborative tasks from Slack conversations.
+  background_color: "#171717"
+features:
+  bot_user:
+    display_name: unc
+    always_online: false
+  # A user CANNOT DM the app unless the Messages tab is enabled and not
+  # read-only. unc can open a W11 breakout DM either way, but without this the
+  # human cannot reply and `message.im` never fires from their side — a
+  # one-way channel that looks like the app is ignoring them. Unlike scopes and
+  # events, App Home is plain app config: changing it later needs no reinstall.
+  app_home:
+    home_tab_enabled: true
+    messages_tab_enabled: true
+    messages_tab_read_only_enabled: false
+  # The hosts whose links Slack will report. `unc.example.com` is the same
+  # placeholder as the two request URLs below and gets replaced along with
+  # them by the binding-specific manifest from unc's Slack settings panel
+  # (install step 4) — a manifest left pointing here unfurls nothing.
+  #
+  # A FEATURE, not an event-subscription setting: the manifest reference
+  # (docs.slack.dev/reference/app-manifest) takes only `request_url`,
+  # `bot_events`, `user_events` and `metadata_subscriptions` under
+  # `settings.event_subscriptions`, and Slack rejects the whole manifest —
+  # "Invalid additional property: unfurl_domains" — rather than ignoring a key
+  # it does not know there.
+  #
+  # From Slack's link-unfurling guide, read 2026-08-26
+  # (docs.slack.dev/messaging/unfurling-links-in-messages):
+  # up to FIVE domains; "all additive subdomains and paths to the domain you
+  # provide will be considered matches", so a subdomain like this one is
+  # accepted (and including it "excludes the naked domain", which is what we
+  # want); no protocol; no Unicode domains, so an IDN host registers its
+  # punycode form; you should own the domain. One entry here, always — a
+  # deployment has one public origin, so the five-domain ceiling never binds.
+  #
+  # Undocumented and unprobed: whether Slack refuses a platform-provided
+  # hostname such as `*.vercel.app` or `*.fly.dev`. The guide states no such
+  # restriction, which is not the same as it being permitted.
+  unfurl_domains:
+    - unc.example.com
+  # Work Objects. Result cards are posted as `slack#/entities/task`, and Slack
+  # shows only the fallback text for a type missing from `entity_types`
+  # ("App does not support rich preview type ..."). `domain_allowlist` lists
+  # the hosts Slack may load the details panel embed from: this deployment's
+  # own host, the same value as `unfurl_domains`.
+  rich_previews:
+    is_active: true
+    entity_types:
+      - slack#/entities/task
+    domain_allowlist:
+      - unc.example.com
+oauth_config:
+  scopes:
+    bot:
+      - app_mentions:read
+      - canvases:read
+      - canvases:write
+      - channels:history
+      - channels:read
+      - chat:write
+      - chat:write.customize
+      - files:read
+      - files:write
+      - groups:history
+      - groups:read
+      - im:history
+      - im:write
+      # Link unfurling, and it takes BOTH. `links:read` is what makes Slack
+      # deliver `link_shared` at all — the scope gates the event, not just the
+      # write — and `links:write` authorizes `chat.unfurl`. Requesting one alone
+      # yields an app that is inert in one direction and costs a second
+      # reinstall to correct. `chat.unfurl` writes a card into a message
+      # SOMEBODY ELSE wrote, which is why the disclosure rules around it are
+      # strict (see `server/integrations/slack/unfurl.ts`); neither scope grants
+      # anything beyond delivery of that event and that one call.
+      - links:read
+      - links:write
+      - mpim:history
+      - reactions:write
+      - usergroups:read
+      - users:read
+      - users:read.email
+settings:
+  event_subscriptions:
+    # This file is a PLACEHOLDER, used only for step 1 of unc's six-step
+    # install sequence (README.md): create the Slack app from it as-is, with
+    # these two example values unchanged. unc cannot know its own integration
+    # id before a binding exists, and a binding cannot be created before the
+    # app is installed (step 2) to produce a bot token — so this manifest
+    # necessarily precedes the real one. Do NOT hand-edit these values here;
+    # after binding (step 3), unc's Slack settings panel generates a
+    # binding-specific manifest with the real id and origin (step 4) — apply
+    # that one in Slack instead.
+    request_url: https://unc.example.com/api/integrations/slack/INTEGRATION_ID/events
+    # Every event here is either scope-free or covered by a scope above. An
+    # event subscription is as irreversible as a scope — adding one later is
+    # itself what forces every customer's admin to reinstall — so the day-one
+    # list is deliberately wider than the first transport implementation.
+    bot_events:
+      # Conversation traffic.
+      - app_mention
+      - message.channels
+      - message.groups
+      - message.im
+      - message.mpim
+      # App/installation lifecycle. Free. Once the token is revoked every API
+      # call returns `invalid_auth`, so "resolve current state on demand" has
+      # nothing left to resolve and cannot tell uninstall from a network fault.
+      # Slack does not guarantee the order of these two: handle them idempotently.
+      - app_uninstalled
+      - tokens_revoked
+      # Conversation lifecycle. With W8b, archive is the ONLY terminal
+      # transition in the design — there is no `/unc done` — so without these a
+      # thread ends only at 90-day retention. Unarchive is required by §4.1.3
+      # ("reopened → resume"); without it archive is one-way and an accidental
+      # archive is permanent.
+      - channel_archive
+      - channel_unarchive
+      - channel_deleted
+      - group_archive
+      - group_unarchive
+      - group_deleted
+      # The BOT leaving or being removed. Far more common in practice than an
+      # archive, and today indistinguishable from a quiet thread: unc would
+      # simply stop receiving messages with no signal that anything ended.
+      - channel_left
+      - group_left
+      # A channel's NAME. unc caches it so a transcript row can say `#eng`
+      # instead of "the thread", and a cached name with no rename signal goes
+      # wrong silently — the row keeps naming a channel that no longer exists
+      # under that name. The event carries the new name in its own payload, so
+      # handling it costs no API call. Both scopes are already requested.
+      - channel_rename
+      - group_rename
+      # ANY member leaving — a different signal, and the one high-volume
+      # subscription here. Accepted because it is the only way to see a human
+      # leave a W11 breakout. Slack's docs do NOT settle whether holding
+      # `channels:read` upgrades this to workspace-wide delivery; measure the
+      # rate at first install. See the README.
+      - member_left_channel
+      # Directory. `team_join` is free with `users:read` and carries the full
+      # user object, so email auto-match needs no follow-up call; subscribing to
+      # `user_change` without it is incoherent.
+      - team_join
+      - user_change
+      # User groups. Free with `usergroups:read`. The role-name collision scan
+      # is point-in-time, so a `@qa` or `@be` group created AFTER binding
+      # silently turns role addressing into a ping at humans.
+      - subteam_created
+      - subteam_updated
+      # Enterprise Grid workspace access. Free, and `org_deploy_enabled` is
+      # already true.
+      - team_access_granted
+      - team_access_revoked
+      # App Home.
+      - app_home_opened
+      # Someone pasted an unc URL. Fires only for hosts listed in
+      # `features.unfurl_domains`, so an app with the event and no domains is
+      # inert.
+      - link_shared
+      # Someone opened a Work Object card's details panel. Scope-free. The
+      # handler answers with `entity.presentDetails` on the event's trigger.
+      - entity_details_requested
+  interactivity:
+    is_enabled: true
+    request_url: https://unc.example.com/api/integrations/slack/INTEGRATION_ID/interactivity
+  org_deploy_enabled: true
+  socket_mode_enabled: false
+  token_rotation_enabled: false

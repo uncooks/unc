@@ -1,0 +1,2 @@
+ALTER TABLE "integration_inbox_deliveries" ADD COLUMN "decision_intake_key" text;--> statement-breakpoint
+CREATE INDEX "integration_inbox_deliveries_decision_intake_idx" ON "integration_inbox_deliveries" ("decision_intake_key","admitted_at","id") WHERE "decision_intake_key" IS NOT NULL AND "decision_sequence" IS NULL AND "status" <> 'settled';

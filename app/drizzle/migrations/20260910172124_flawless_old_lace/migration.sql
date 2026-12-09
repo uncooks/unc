@@ -1,0 +1,1 @@
+ALTER TABLE "task_card_changes" DROP CONSTRAINT "task_card_changes_project_id_projects_id_fkey";

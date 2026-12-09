@@ -1,0 +1,1 @@
+CREATE INDEX "result_items_document_id_idx" ON "result_items" ("document_id");

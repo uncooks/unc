@@ -1,0 +1,4 @@
+CREATE INDEX "analytics_archived_memory_calls_tool_created_idx" ON "analytics_archived_memory_calls" (("payload"->>'tool'),"created_at");--> statement-breakpoint
+CREATE INDEX "events_mcp_tool_call_tool_idx" ON "events" (("payload"->>'tool'),"task_id") WHERE "event_type" = 'McpToolCall';--> statement-breakpoint
+CREATE INDEX "events_agent_dreaming_started_idx" ON "events" ("task_id","created_at") WHERE "event_type" = 'AgentDreamingStarted';--> statement-breakpoint
+CREATE INDEX "events_goal_document_proposal_staged_idx" ON "events" (("payload"->>'documentId'),("payload"->>'proposalId')) WHERE "event_type" = 'GoalDocumentProposalStaged';

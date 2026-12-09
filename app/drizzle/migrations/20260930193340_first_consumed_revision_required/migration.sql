@@ -1,0 +1,1 @@
+ALTER TABLE "task_document_attachments" ALTER COLUMN "first_consumed_revision_id" SET NOT NULL;

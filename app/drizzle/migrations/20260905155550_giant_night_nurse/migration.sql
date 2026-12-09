@@ -1,0 +1,5 @@
+ALTER TABLE "pending_agent_inputs" ADD COLUMN "prepared_execution_generation" integer;--> statement-breakpoint
+ALTER TABLE "pending_agent_inputs" ADD COLUMN "prepared_spawn_incarnation_id" text;--> statement-breakpoint
+ALTER TABLE "pending_agent_inputs" ADD COLUMN "prepared_turn_epoch" integer;--> statement-breakpoint
+ALTER TABLE "pending_agent_inputs" ADD COLUMN "prepared_command_hash" char(64);--> statement-breakpoint
+ALTER TABLE "pending_agent_inputs" ADD CONSTRAINT "pending_agent_inputs_prepared_command_shape_check" CHECK (("prepared_execution_generation" IS NULL AND "prepared_spawn_incarnation_id" IS NULL AND "prepared_turn_epoch" IS NULL AND "prepared_command_hash" IS NULL) OR ("runtime_delivery_id" IS NOT NULL AND "prepared_execution_generation" IS NOT NULL AND "prepared_spawn_incarnation_id" IS NOT NULL AND "prepared_turn_epoch" IS NOT NULL AND "prepared_command_hash" IS NOT NULL));

@@ -1,0 +1,1 @@
+CREATE INDEX "result_reviews_publish_to_canvas_attempt_idx" ON "result_reviews" ("attempt_id") WHERE "publish_to_canvas";

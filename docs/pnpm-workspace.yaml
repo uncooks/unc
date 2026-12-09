@@ -1,0 +1,8 @@
+# pnpm 11+ reads build-script approval and lockfile trust from here - the old
+# `pnpm.onlyBuiltDependencies` field in package.json is ignored (pnpm warns on it).
+# esbuild must be allowed to run its postinstall, or vite/vitepress has no binary
+# and `vitepress build` fails in a clean CI install.
+trustLockfile: true
+
+allowBuilds:
+  esbuild: true

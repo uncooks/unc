@@ -1,0 +1,2 @@
+ALTER TABLE "forge_ci_head_states" ADD COLUMN "runtime_unplaceable_since" timestamp with time zone;--> statement-breakpoint
+CREATE INDEX "forge_ci_head_states_parked_idx" ON "forge_ci_head_states" ("account_id") WHERE "runtime_unplaceable_since" IS NOT NULL AND "due_at" IS NULL;

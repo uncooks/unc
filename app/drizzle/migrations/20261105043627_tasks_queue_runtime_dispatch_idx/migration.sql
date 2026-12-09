@@ -1,0 +1,1 @@
+CREATE INDEX "tasks_queue_runtime_dispatch_idx" ON "tasks" ("queue_id","runtime_id","queue_position","id") WHERE "queue_position" IS NOT NULL AND "runtime_id" IS NOT NULL;

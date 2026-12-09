@@ -1,0 +1,2 @@
+ALTER TABLE "account_keys" ADD COLUMN "reseal_retry_attempts" integer DEFAULT 0 NOT NULL;--> statement-breakpoint
+ALTER TABLE "account_keys" ADD COLUMN "reseal_retry_not_before" timestamp with time zone;

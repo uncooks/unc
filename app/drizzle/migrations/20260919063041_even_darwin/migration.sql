@@ -1,0 +1,1 @@
+ALTER TABLE "pending_agent_inputs" ADD COLUMN "interrupt_after_input" boolean DEFAULT false NOT NULL;

@@ -1,0 +1,1 @@
+ALTER TABLE "task_effects" ADD COLUMN "conversation_wake_requires_pending_input" boolean;

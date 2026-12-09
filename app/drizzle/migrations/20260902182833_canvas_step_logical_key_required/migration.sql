@@ -1,0 +1,1 @@
+ALTER TABLE "integration_action_receipt_steps" ALTER COLUMN "logical_step_key" SET NOT NULL;

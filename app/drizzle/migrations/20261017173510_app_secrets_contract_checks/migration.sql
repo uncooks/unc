@@ -1,0 +1,10 @@
+ALTER TABLE "credential_accounts" ADD CONSTRAINT "credential_accounts_access_token_encrypted" CHECK ("access_token" IS NULL OR "access_token_ciphertext" IS NOT NULL);--> statement-breakpoint
+ALTER TABLE "credential_accounts" ADD CONSTRAINT "credential_accounts_refresh_token_encrypted" CHECK ("refresh_token" IS NULL OR "refresh_token_ciphertext" IS NOT NULL);--> statement-breakpoint
+ALTER TABLE "credential_accounts" ADD CONSTRAINT "credential_accounts_id_token_encrypted" CHECK ("id_token" IS NULL OR "id_token_ciphertext" IS NOT NULL);--> statement-breakpoint
+ALTER TABLE "mcp_oauth_pending" ADD CONSTRAINT "mcp_oauth_pending_code_verifier_encrypted" CHECK ("code_verifier" IS NULL OR "code_verifier_ciphertext" IS NOT NULL);--> statement-breakpoint
+ALTER TABLE "project_api_keys" ADD CONSTRAINT "project_api_keys_webhook_auth_value_encrypted" CHECK ("webhook_auth_value" IS NULL OR "webhook_auth_value_ciphertext" IS NOT NULL);--> statement-breakpoint
+ALTER TABLE "projects" ADD CONSTRAINT "projects_webhook_secret_encrypted" CHECK ("webhook_secret" IS NULL OR "webhook_secret_ciphertext" IS NOT NULL);--> statement-breakpoint
+ALTER TABLE "slack_installation_secrets" ADD CONSTRAINT "slack_installation_secrets_bot_token_encrypted" CHECK ("bot_token" IS NULL OR "bot_token_ciphertext" IS NOT NULL);--> statement-breakpoint
+ALTER TABLE "slack_installation_secrets" ADD CONSTRAINT "slack_installation_secrets_signing_secret_encrypted" CHECK ("signing_secret" IS NULL OR "signing_secret_ciphertext" IS NOT NULL);--> statement-breakpoint
+ALTER TABLE "task_effects" ADD CONSTRAINT "task_effects_callback_auth_encrypted" CHECK ("effect_kind" <> 'api_completion_callback' OR NOT ("payload" ? 'authValue'));--> statement-breakpoint
+ALTER TABLE "user_push_subscriptions" ADD CONSTRAINT "user_push_subscriptions_auth_encrypted" CHECK ("auth" IS NULL OR "auth_ciphertext" IS NOT NULL);

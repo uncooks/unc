@@ -1,0 +1,1 @@
+CREATE INDEX "task_scheduler_claims_task_kind_cycle_idx" ON "task_scheduler_claims" ("task_id","kind","cycle");

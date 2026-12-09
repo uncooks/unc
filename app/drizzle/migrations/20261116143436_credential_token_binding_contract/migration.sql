@@ -1,0 +1,1 @@
+ALTER TABLE "credential_accounts" DROP COLUMN "token_identity_bound";

@@ -1,0 +1,2 @@
+DROP INDEX "pending_agent_inputs_content_hash_uidx";--> statement-breakpoint
+CREATE UNIQUE INDEX "pending_agent_inputs_content_hash_uidx" ON "pending_agent_inputs" ("target_agent_id","content_hash") WHERE "content_hash" IS NOT NULL;

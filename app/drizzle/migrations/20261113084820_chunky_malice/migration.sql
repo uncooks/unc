@@ -1,0 +1,2 @@
+ALTER TABLE "todos" ADD COLUMN "document_access" jsonb;--> statement-breakpoint
+ALTER TABLE "todos" ADD CONSTRAINT "todos_document_access_scope_chk" CHECK ("document_access" IS NULL OR ("kind" = 'question' AND "target_type" = 'user'));

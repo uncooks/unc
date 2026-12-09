@@ -1,0 +1,35 @@
+# =============================================================================
+# unc — build images from this checkout instead of pulling published ones
+# =============================================================================
+# Layer it over either stack:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+#
+# The runtime build is the slow one: it compiles the Rust binaries and
+# pre-downloads Chromium. RUNTIME_DOCKERFILE picks the runtime Dockerfile:
+# Dockerfile.runtime, or your own. Dockerfile.runtime+docker is not buildable
+# from here: it takes a BASE_IMAGE build arg and expects Dockerfile.runtime's
+# image as its base.
+# =============================================================================
+
+services:
+  migrate:
+    environment:
+      LOCAL_KBS_MASTER_KEY: ${LOCAL_KBS_MASTER_KEY:?set LOCAL_KBS_MASTER_KEY in .env (64 hex chars)}
+      APP_SECRETS_KEYRING: ${APP_SECRETS_KEYRING:?set APP_SECRETS_KEYRING in .env (kid:hex64)}
+    build:
+      context: .
+      dockerfile: Dockerfile.app
+
+  app:
+    environment:
+      LOCAL_KBS_MASTER_KEY: ${LOCAL_KBS_MASTER_KEY:?set LOCAL_KBS_MASTER_KEY in .env (64 hex chars)}
+      APP_SECRETS_KEYRING: ${APP_SECRETS_KEYRING:?set APP_SECRETS_KEYRING in .env (kid:hex64)}
+    build:
+      context: .
+      dockerfile: Dockerfile.app
+
+  runtime:
+    build:
+      context: .
+      dockerfile: ${RUNTIME_DOCKERFILE:-Dockerfile.runtime}

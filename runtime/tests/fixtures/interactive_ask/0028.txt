@@ -1,0 +1,11 @@
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────←  ☐ Language ☐Downtime☐Naming✔Submit→             If you could instantly master any programming language you haven't used before, which would you pick?                                                                                                                                                                                                                                                          ❯ 1.Rust     Systems programming with memory safety guarantees                                                                                                                                                                                                    2. Haskell                        
+Purefunctionalprogrammingwithstrongtypetheory
+3.Zig
+Low-levelcontrolwithcomptimeandnohiddenallocations
+4.Elixir
+Concurrent,fault-tolerantappsontheBEAMVM
+5.Typesomething.
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+6.Chataboutthis
+
+Entertoselect·Tab/Arrowkeystonavigate·Esctocancel

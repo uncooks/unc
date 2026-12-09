@@ -1,0 +1,1 @@
+CREATE INDEX "memory_chunk_neighbors_neighbor_chunk_id_idx" ON "memory_chunk_neighbors" ("neighbor_chunk_id");

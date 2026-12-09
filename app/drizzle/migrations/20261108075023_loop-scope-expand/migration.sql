@@ -1,0 +1,2 @@
+DROP INDEX "task_subscriptions_holder_revision_idx";--> statement-breakpoint
+CREATE INDEX "task_subscriptions_holder_revision_idx" ON "task_subscriptions" ("account_id","trigger_provider","trigger_connection_key","loop_revision_id") WHERE "status" IN ('open', 'reopenable') AND ("key_scope" LIKE 'template:%' OR "key_scope" LIKE 'dedupe:template:%' OR "key_scope" LIKE 'loop:%' OR "key_scope" LIKE 'dedupe:loop:%');

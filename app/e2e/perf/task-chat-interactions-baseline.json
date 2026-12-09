@@ -1,0 +1,40 @@
+{
+  "label": "baseline",
+  "recordedAt": "2026-10-08T19:47:22.991Z",
+  "fixture": {
+    "requestedRows": 1000,
+    "seededEvents": 1253
+  },
+  "mountedRows": 750,
+  "baseUiScrollbars": 0,
+  "smallScroll": {
+    "frames": 60,
+    "elapsedMs": 985.9000000022352,
+    "meanFrameMs": 16.14166666665424,
+    "p95FrameMs": 16.799999999999272,
+    "maxFrameMs": 16.800000000000182,
+    "longTasks": []
+  },
+  "disclosure": {
+    "expand": {
+      "syncMs": 1.1000000014901161,
+      "settledMs": 111.10000000149012,
+      "chatTranscriptRenders": 1,
+      "longTasks": []
+    },
+    "collapse": {
+      "syncMs": 1,
+      "settledMs": 89,
+      "chatTranscriptRenders": 1,
+      "longTasks": [63]
+    }
+  },
+  "machine": {
+    "platform": "linux-x64",
+    "cpu": "AMD EPYC 7413 24-Core Processor",
+    "cpuCount": 33,
+    "totalMemBytes": 42835394560,
+    "node": "v24.21.0",
+    "browser": "153.0.8010.12"
+  }
+}

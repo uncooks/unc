@@ -1,0 +1,3164 @@
+import {
+  KbsKeyGenerations,
+  KbsRotationForm,
+  kbsSettingsErrorMessage,
+} from "@/components/settings/kbs-settings-panel";
+import OnboardingPage from "@/app/onboarding/page";
+import { HideTransportErrors } from "@/hooks/use-request-error-message";
+import { browserServerReachability } from "@/lib/server-reachability";
+import { PlaybookPicker } from "@/components/playbook-picker";
+import { TRPCClientError } from "@trpc/client";
+import { onlineManager, QueryClient } from "@tanstack/react-query";
+import { RuntimeCreateForm } from "@/components/runtime-create-form";
+import { ProjectCreateForm } from "@/components/project-create-form";
+import {
+  createElement,
+  isValidElement,
+  type ReactNode,
+  type SetStateAction,
+  type EffectCallback,
+  type DependencyList,
+  type SyntheticEvent,
+} from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  LinkedAccountsView,
+  SetPasswordView,
+  type LinkedAccountView,
+} from "@/components/settings/linked-accounts-view";
+import {
+  GitlabInstanceDetailView,
+  gitlabInstanceErrorMessage,
+} from "@/components/settings/gitlab-instance-settings";
+import { forgeSignInErrorMessage, linkedAccountErrorMessage } from "@/lib/forge-auth-errors";
+import { githubAppManifestErrorMessage } from "@/lib/github-app-manifest-return";
+import { ForgeSignInOptions } from "@/components/forge-sign-in-options";
+import { ForgotPasswordForm, ResetPasswordForm } from "@/components/password-reset-forms";
+import { UncSignInButton } from "@/components/unc-cloud/unc-sign-in-button";
+import { reconnectForgeLink } from "@/components/settings/linked-accounts-settings";
+import { setTenantHostBridge } from "@/lib/tenant-host-bridge";
+import type { TenantHost } from "@/lib/tenant-host";
+import { safeNextPath } from "@/lib/safe-next-path";
+import { callChild, jsxNodes } from "../helpers/shallow-component";
+import {
+  AccountIntegrationListView,
+  integrationStatusPresentation,
+  gitlabBotPushablePaths,
+  gitlabBotSubtitle,
+  type FailureStatusSlot,
+  type GithubAppIntegrationView,
+  type GitlabInstanceIntegrationView,
+} from "@/components/settings/integration-settings-views";
+import { toast } from "sonner";
+import { OnboardingGit, onboardingGithubMessage } from "@/components/onboarding-git";
+import { AlertDialog } from "@/components/ui/alert-dialog";
+import { TEST_SEALED_ENVELOPE } from "../fixtures/sealed-envelope";
+import { RepoUrlRow } from "@/components/repository-fields";
+import {
+  EMPTY_ONBOARDING_DRAFT,
+  type OnboardingStagedToken,
+  type OnboardingDraft,
+  type OnboardingSources,
+} from "@/lib/onboarding";
+import {
+  GITHUB_APP_REAUTH_TOAST_MS,
+  GithubAppDetailView,
+  GithubAppInstallSubview,
+  GithubAppConnectSubview,
+  githubAppReturnMessage,
+  showGithubAppReturnToast,
+} from "@/components/settings/github-app-settings";
+
+import {
+  GitlabBotAddSubview,
+  GitlabBotDetailView,
+} from "@/components/settings/gitlab-bot-settings";
+import { ExternalFailureStatus } from "@/components/settings/external-failure-status";
+import { githubAppPermissionsUrl } from "@/lib/github-app-urls";
+import { GithubAppVisibility } from "@/components/github-app-visibility";
+import { InstanceGithubAppSettings } from "@/components/settings/instance-github-app-settings";
+
+const mocks = vi.hoisted(() => ({
+  appConfigured: false,
+  createdPublic: false,
+  omitCreatedPublic: false,
+  appSource: "db" as "db" | "env",
+  githubLinked: false,
+  availableInstallations: [
+    { id: "42", login: "acme", type: "Organization", boundElsewhere: false },
+    { id: "43", login: "personal", type: "User", boundElsewhere: true },
+  ],
+  installationError: null as Error | null,
+  playbookError: null as Error | null,
+  stateValues: null as Map<number, object | string | number | boolean | null | undefined> | null,
+  stateCursor: 0,
+  probeBot: vi.fn(),
+  probeRepository: vi.fn(),
+  runtimeConnected: true,
+  runtimeUnknown: false,
+  runtimeRefetch: vi.fn(),
+  coverage: null as {
+    kind: "github_app" | "gitlab_bot";
+    integrationId: string;
+    label: string;
+  } | null,
+  coveragePending: false,
+  onboardingStep: null as "runtime" | "connect" | "project" | "git" | null,
+  onboardingCompleted: false,
+  onboardingCreate: vi.fn<(input: object) => Promise<never>>(),
+  invalidateBootstrap: vi.fn<() => Promise<void>>(),
+  runtimeCreate: vi.fn<(input: object) => Promise<never>>(),
+  realHealth: false,
+  onboardingDraft: null as OnboardingDraft | null,
+  onboardingSources: null as OnboardingSources | null,
+  onboardingRevision: 1,
+  cachedRevision: 1,
+  saveProgress: vi.fn(),
+  captureEffects: false,
+  effects: [] as EffectCallback[],
+  replace: vi.fn(),
+  appLoading: false,
+  inventory: [] as {
+    id?: string;
+    accessMode?: "all_projects";
+    provider: string;
+    status: string;
+    githubApp?: {
+      targetLogin: string;
+      repositorySelection: "all" | "selected";
+      repoCount?: number;
+    };
+    gitlabBot?: {
+      botLogin: string;
+      host: string;
+      namespaces: { kind: "group"; path: string; accessLevel: number }[];
+    };
+  }[],
+  params: new URLSearchParams(),
+  clear: vi.fn(),
+  signInEmail: vi.fn(),
+  signInSocial: vi.fn(),
+  linkSocial: vi.fn(),
+  prepareLink: vi.fn(),
+  tenant: { policy: { canonicalOrigin: "", subdomains: false }, tenantSlug: null } as TenantHost,
+  rememberedHost: null as string | null,
+  publicOrigin: "https://unc.example.test" as string | null,
+  externalFailures: null as null | {
+    canRetry: boolean;
+    failures: {
+      id: string;
+      provider: string;
+      workLabel: string;
+      reason: string;
+      hint: string | null;
+      blockedAt: Date | null;
+    }[];
+  },
+}));
+vi.mock("@/hooks/use-debounced-value", () => ({ useDebouncedValue: <T>(value: T) => value }));
+vi.mock("@/components/settings/use-server-health", async (original) => {
+  const actual = await original<typeof import("@/components/settings/use-server-health")>();
+  return {
+    useServerHealth: () =>
+      mocks.realHealth
+        ? actual.useServerHealth()
+        : {
+            status: "ok",
+            externalPublicOrigin: mocks.publicOrigin,
+            externalPublicOriginConfigured: mocks.publicOrigin !== null,
+          },
+  };
+});
+vi.mock("react", async (original) => {
+  const react = await original<typeof import("react")>();
+  return {
+    ...react,
+    useState: <T>(initial: T | (() => T)): [T, (next: SetStateAction<T>) => void] => {
+      const state = react.useState(initial);
+      const values = mocks.stateValues;
+      if (!values) return state;
+      const index = mocks.stateCursor++;
+      const current = values.has(index) ? (values.get(index) as T) : state[0];
+      return [
+        current,
+        (next) => {
+          values.set(
+            index,
+            (typeof next === "function"
+              ? (next as (value: T) => T)(current)
+              : next) as typeof values extends Map<number, infer V> ? V : never,
+          );
+        },
+      ];
+    },
+    useRef: <T>(initial: T) => {
+      const ref = react.useRef(initial);
+      const values = mocks.stateValues;
+      if (!values) return ref;
+      const index = mocks.stateCursor++;
+      if (!values.has(index)) values.set(index, ref);
+      return values.get(index) as typeof ref;
+    },
+    useEffect: (effect: EffectCallback, deps?: DependencyList) => {
+      react.useEffect(effect, deps);
+      if (mocks.captureEffects) mocks.effects.push(effect);
+    },
+    useSyncExternalStore: <T>(
+      subscribe: (listener: () => void) => () => void,
+      getSnapshot: () => T,
+      getServerSnapshot?: () => T,
+    ) =>
+      getSnapshot.name === "getMountedSnapshot" &&
+      (mocks.onboardingStep !== null || mocks.onboardingCompleted)
+        ? true
+        : getSnapshot.name === "savedHostSnapshot" && mocks.rememberedHost !== null
+          ? mocks.rememberedHost
+          : react.useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot),
+  };
+});
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ push: vi.fn(), replace: mocks.replace, refresh: vi.fn() }),
+  useSearchParams: () => mocks.params,
+}));
+vi.mock("@/contexts/tenant-host", async (original) => ({
+  ...(await original<typeof import("@/contexts/tenant-host")>()),
+  useTenantHost: () => mocks.tenant,
+}));
+vi.mock("@/lib/auth-client", async (original) => ({
+  ...(await original<typeof import("@/lib/auth-client")>()),
+  authClient: {
+    signIn: { social: mocks.signInSocial },
+    linkSocial: mocks.linkSocial,
+    useSession: () => ({ data: { user: { email: "user@example.test" } }, isPending: false }),
+  },
+  passwordAuthClient: { signIn: { email: mocks.signInEmail } },
+}));
+vi.mock("@tanstack/react-query", async (original) => ({
+  ...(await original<typeof import("@tanstack/react-query")>()),
+  useQueryClient: () => ({
+    clear: mocks.clear,
+    getMutationCache: () => mutationClient.getMutationCache(),
+  }),
+}));
+vi.mock("@/lib/sealed-secret", async (original) => {
+  const actual = await original<typeof import("@/lib/sealed-secret")>();
+  const { TEST_SEALED_ENVELOPE } = await import("../fixtures/sealed-envelope");
+  return { ...actual, sealSecret: vi.fn().mockResolvedValue(TEST_SEALED_ENVELOPE) };
+});
+vi.mock("@/components/providers", () => ({
+  trpc: {
+    useUtils: () => ({
+      client: {
+        project: {
+          probeRepository: { mutate: mocks.probeRepository },
+          createForAccount: { mutate: mocks.onboardingCreate },
+        },
+      },
+      bootstrap: {
+        status: {
+          getData: () => ({
+            progress: mocks.onboardingCompleted
+              ? null
+              : {
+                  revision: mocks.cachedRevision,
+                  step: mocks.onboardingStep,
+                  draft: mocks.onboardingDraft ?? EMPTY_ONBOARDING_DRAFT,
+                  sources: mocks.onboardingSources ?? { github: false, gitlab: false, pat: false },
+                },
+          }),
+          setData: vi.fn(),
+          invalidate: mocks.invalidateBootstrap,
+        },
+      },
+      project: { repositoryCoverage: { invalidate: () => Promise.resolve() } },
+      account: {
+        publicKey: {
+          fetch: () =>
+            Promise.resolve({
+              accountId: "a",
+              kid: "11111111-1111-4111-8111-111111111111",
+              publicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            }),
+        },
+      },
+    }),
+    bootstrap: {
+      status: {
+        useQuery: () => ({
+          data: {
+            isFirstRun: false,
+            progress: mocks.onboardingCompleted
+              ? null
+              : {
+                  accountId: "a",
+                  runtimeId: "runtime",
+                  step: mocks.onboardingStep,
+                  revision: mocks.onboardingRevision,
+                  sources: mocks.onboardingSources ?? { github: false, gitlab: false, pat: false },
+                  draft: mocks.onboardingDraft ?? EMPTY_ONBOARDING_DRAFT,
+                },
+          },
+          isLoading: false,
+        }),
+      },
+      save: { useMutation: () => ({ mutateAsync: mocks.saveProgress }) },
+      replaceOnboardingRuntime: { useMutation: () => ({ mutateAsync: vi.fn(), isPending: false }) },
+    },
+    uncCloud: { prepareLink: { useMutation: () => ({ mutateAsync: mocks.prepareLink }) } },
+    instanceAdmin: {
+      githubApp: {
+        get: {
+          useQuery: () => ({
+            isLoading: mocks.appLoading,
+            data: {
+              configured: mocks.appConfigured,
+              name: "Server App",
+              source: mocks.appSource,
+              ...(mocks.omitCreatedPublic
+                ? {}
+                : {
+                    createdPublic: mocks.appSource === "db" ? mocks.createdPublic : null,
+                  }),
+              slug: "server-app",
+              appId: 42,
+              ownerLogin: "acme",
+              permissions: {},
+              htmlUrl: "https://github.com/apps/server-app",
+              webhookUrl: "https://unc.test/hook",
+            },
+          }),
+        },
+        remove: { useMutation: () => ({ isPending: false, mutate: vi.fn() }) },
+        startManifest: { useMutation: () => ({ isPending: false, mutate: vi.fn() }) },
+      },
+    },
+    account: {
+      kbsStatus: { useQuery: () => ({ data: { pending: false } }) },
+      listMine: { useQuery: () => ({ data: [{ id: "a", slug: "confirmed-org", role: "owner" }] }) },
+    },
+    accountGitlabBot: {
+      probe: { useMutation: () => ({ mutateAsync: mocks.probeBot }) },
+      create: { useMutation: () => ({ mutateAsync: vi.fn() }) },
+    },
+    accountGithubApp: {
+      listAvailableInstallations: {
+        useQuery: () => ({ data: mocks.availableInstallations, error: mocks.installationError }),
+      },
+      connectInstallation: { useMutation: () => ({ isPending: false, mutateAsync: vi.fn() }) },
+      installStatus: {
+        useQuery: () => ({
+          data: {
+            appConfigured: mocks.appConfigured,
+            githubLinked: mocks.githubLinked,
+            appCreation:
+              mocks.appConfigured && mocks.appSource === "db"
+                ? { public: mocks.createdPublic, ownerLogin: "acme" }
+                : null,
+          },
+        }),
+      },
+      startInstall: { useMutation: () => ({ isPending: false, mutateAsync: vi.fn() }) },
+    },
+    member: { list: { useQuery: () => ({ data: [] }) } },
+    runtime: {
+      create: {
+        useMutation: (options: { onError?: (error: Error) => void }) => ({
+          isPending: false,
+          mutate: (input: object) => {
+            const mutation = mutationClient.getMutationCache().build(mutationClient, {
+              mutationFn: (input: object) => mocks.runtimeCreate(input),
+              onError: options.onError,
+            });
+            void mutation.execute(input).catch(() => undefined);
+          },
+        }),
+      },
+      repositoryStatus: {
+        useQuery: () => ({
+          data: mocks.runtimeUnknown ? undefined : { connected: mocks.runtimeConnected },
+          isFetching: mocks.runtimeUnknown,
+          refetch: mocks.runtimeRefetch,
+        }),
+      },
+      list: {
+        useQuery: () => ({ data: [{ id: "runtime", status: "disconnected", connectedAt: null }] }),
+      },
+    },
+    playbook: {
+      list: { useQuery: () => ({ data: [], isLoading: false, error: mocks.playbookError }) },
+    },
+    project: {
+      probeRepository: { useMutation: () => ({ isPending: false, mutateAsync: vi.fn() }) },
+      createForAccount: { useMutation: () => ({ isPending: false, mutateAsync: vi.fn() }) },
+      repositoryCoverage: {
+        useQuery: () => ({
+          data: mocks.coverage,
+          isSuccess: true,
+          isPlaceholderData: mocks.coveragePending,
+        }),
+      },
+    },
+    directory: {
+      listAccountIntegrations: {
+        useQuery: () => ({ data: mocks.inventory, refetch: () => Promise.resolve() }),
+      },
+    },
+    externalFailure: {
+      listForProject: { useQuery: () => ({ data: mocks.externalFailures }) },
+      listForIntegration: { useQuery: () => ({ data: mocks.externalFailures }) },
+      retry: { useMutation: () => ({ isPending: false, mutateAsync: vi.fn() }) },
+    },
+  },
+}));
+const { LoginForm } = await import("@/components/login-form");
+const mutationClient = new QueryClient();
+
+beforeEach(() => {
+  mocks.appConfigured = false;
+  mocks.createdPublic = false;
+  mocks.omitCreatedPublic = false;
+  mocks.appSource = "db";
+  mocks.githubLinked = false;
+  mocks.installationError = null;
+  mocks.playbookError = null;
+  mocks.stateValues = null;
+  mocks.stateCursor = 0;
+  mocks.probeBot.mockReset();
+  mocks.probeRepository
+    .mockReset()
+    .mockResolvedValue({ defaultBranch: "main", gitProvider: "github" });
+  mocks.runtimeConnected = true;
+  mocks.runtimeUnknown = false;
+  mocks.runtimeRefetch.mockReset().mockResolvedValue({ data: { connected: true } });
+  mocks.coverage = null;
+  mocks.coveragePending = false;
+  mocks.onboardingStep = null;
+  mocks.onboardingCompleted = false;
+  mocks.onboardingCreate.mockReset();
+  mocks.realHealth = false;
+  mocks.invalidateBootstrap.mockReset().mockResolvedValue(undefined);
+  mocks.runtimeCreate.mockReset();
+  mutationClient.clear();
+  mocks.onboardingDraft = null;
+  mocks.onboardingSources = null;
+  mocks.onboardingRevision = 1;
+  mocks.cachedRevision = 1;
+  mocks.saveProgress.mockReset();
+  mocks.captureEffects = false;
+  mocks.effects = [];
+  mocks.replace.mockReset();
+  mocks.appLoading = false;
+  mocks.inventory = [];
+  mocks.params = new URLSearchParams();
+  mocks.rememberedHost = null;
+  mocks.publicOrigin = "https://unc.example.test";
+  mocks.externalFailures = null;
+  mocks.tenant = { policy: { canonicalOrigin: "", subdomains: false }, tenantSlug: null };
+  mocks.signInSocial.mockReset();
+  mocks.linkSocial.mockReset();
+  mocks.prepareLink.mockReset();
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+  setTenantHostBridge(null);
+});
+
+function gitProps(
+  overrides: Partial<Parameters<typeof OnboardingGit>[0]> = {},
+): Parameters<typeof OnboardingGit>[0] {
+  return {
+    accountId: "a",
+    sources: { github: true, gitlab: false, pat: false },
+    initialDraft: { ...EMPTY_ONBOARDING_DRAFT, repoUrl: "https://github.com/acme/repo" },
+    revision: 1,
+    runtimeId: "runtime",
+    stagedToken: null,
+    onStageToken: vi.fn(),
+    outcome: null,
+    save: vi.fn().mockResolvedValue(true),
+    refresh: vi.fn().mockResolvedValue(undefined),
+    ...overrides,
+  };
+}
+
+function text(html: string): string {
+  return html.replace(/<[^>]*>/g, "");
+}
+
+const tenantOrigin = "https://acme.unc.example.test";
+function setAcmeTenant() {
+  mocks.tenant = {
+    policy: { canonicalOrigin: "https://unc.example.test", subdomains: true },
+    tenantSlug: "acme",
+  };
+  setTenantHostBridge(mocks.tenant);
+  vi.stubGlobal("window", { location: { origin: tenantOrigin } });
+}
+
+describe("forge login", () => {
+  it("brands and lists the tenant's configured instances, and sends absolute OAuth returns", () => {
+    setAcmeTenant();
+    mocks.params = new URLSearchParams({ next: "/web/42?planId=p" });
+    mocks.signInSocial.mockResolvedValue({});
+    const props = {
+      tenantLogin: {
+        accountSlug: "acme",
+        exists: true,
+        gitlabInstances: [
+          { providerId: "gitlab:one", host: "git.acme.test" },
+          { providerId: "gitlab:two", host: "internal.acme.test" },
+        ],
+      },
+    };
+    let tree: ReactNode = null;
+    function Capture() {
+      tree = LoginForm(props);
+      return tree;
+    }
+    const html = renderToStaticMarkup(createElement(Capture));
+    expect(text(html)).toContain("Sign in to acme");
+    expect(text(html)).toContain("Sign in with git.acme.test");
+    expect(text(html)).toContain("Sign in with internal.acme.test");
+    expect(html).not.toContain('data-testid="login-self-hosted-form"');
+    const options = jsxNodes<{
+      children?: ReactNode;
+      onTenantInstance?: (providerId: string) => void;
+    }>(tree).find((node) => node.type === ForgeSignInOptions);
+    if (!options?.props.onTenantInstance) throw new Error("Missing tenant sign-in handler");
+    options.props.onTenantInstance("gitlab:two");
+    expect(mocks.signInSocial).toHaveBeenCalledExactlyOnceWith({
+      provider: "gitlab:two",
+      callbackURL: `${tenantOrigin}/login/complete?next=%2Fweb%2F42%3FplanId%3Dp`,
+      errorCallbackURL: `${tenantOrigin}/login?provider=gitlab-self-hosted&next=%2Fweb%2F42%3FplanId%3Dp`,
+    });
+  });
+
+  it("brands the tenant's password recovery forms", () => {
+    expect(
+      text(renderToStaticMarkup(createElement(ForgotPasswordForm, { accountSlug: "acme" }))),
+    ).toContain("Reset your password for acme");
+    expect(
+      text(
+        renderToStaticMarkup(
+          createElement(ResetPasswordForm, { accountSlug: "acme", token: null }),
+        ),
+      ),
+    ).toContain("Choose a new password for acme");
+  });
+
+  it("canonicalizes the verification resend target from the tenant", () => {
+    setAcmeTenant();
+    mocks.params = new URLSearchParams({ next: "/web/42?planId=p#note" });
+    mocks.signInEmail.mockReset();
+    mocks.signInEmail.mockResolvedValue({ data: null, error: { code: "EMAIL_NOT_VERIFIED" } });
+    let tree: ReactNode = null;
+    function Capture() {
+      tree = LoginForm({});
+      return tree;
+    }
+    renderToStaticMarkup(createElement(Capture));
+    const form = jsxNodes<{
+      children?: ReactNode;
+      onSubmit?: (event: { preventDefault: () => void }) => void;
+    }>(tree).find((node) => node.type === "form");
+    if (!form?.props.onSubmit) throw new Error("login form missing");
+    form.props.onSubmit({ preventDefault: vi.fn() });
+    expect(mocks.signInEmail).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        callbackURL: "/login?next=%2Facme%2Fweb%2F42%3FplanId%3Dp%23note",
+      }),
+    );
+  });
+
+  it("keeps forge link and reconnect returns on the admitted tenant", async () => {
+    setAcmeTenant();
+    mocks.linkSocial.mockResolvedValue({});
+    await expect(
+      reconnectForgeLink("github", {
+        callbackURL: "/onboarding",
+        errorCallbackURL: "/api/onboarding/github/link-error",
+      }),
+    ).resolves.toBeNull();
+    expect(mocks.linkSocial).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        provider: "github",
+        callbackURL: `${tenantOrigin}/onboarding`,
+        errorCallbackURL: `${tenantOrigin}/api/onboarding/github/link-error`,
+      }),
+    );
+  });
+
+  it("sends both unc cloud returns to the canonical app host", async () => {
+    setAcmeTenant();
+    mocks.prepareLink.mockResolvedValue({ ready: true });
+    mocks.linkSocial.mockResolvedValue({});
+    let tree: ReactNode = null;
+    function Capture() {
+      tree = UncSignInButton({
+        reason: "account",
+        label: "Link",
+        visibility: { state: "enabled" },
+        returnTo: { kind: "profile" },
+      });
+      return null;
+    }
+    renderToStaticMarkup(createElement(Capture));
+    const action = jsxNodes<{ children?: ReactNode; onClick?: () => void }>(tree).find(
+      (node) => node.props.onClick,
+    );
+    if (!action?.props.onClick) throw new Error("Missing unc cloud link handler");
+    action.props.onClick();
+    await vi.waitFor(() => {
+      expect(mocks.linkSocial).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          provider: "unc_cloud",
+          callbackURL: "https://unc.example.test/home?settings=account-linked-accounts&cloudLink=1",
+          errorCallbackURL:
+            "https://unc.example.test/home?settings=account-linked-accounts&cloudLinkError=1",
+        }),
+      );
+    });
+  });
+
+  it("server-renders self-hosted sign-in when it is the only configured provider", () => {
+    const html = renderToStaticMarkup(
+      createElement(LoginForm, {
+        providers: { github: false, gitlabCom: false, gitlabSelfHosted: true },
+      }),
+    );
+    expect(text(html)).toContain("Organization");
+    expect(text(html)).toContain("GitLab URL");
+    expect(html).toContain('data-testid="login-self-hosted-submit"');
+    expect(text(html)).toContain("Continue with self-hosted GitLab");
+    expect(html).not.toContain('data-testid="login-gitlab"');
+    expect(html).not.toContain('data-testid="login-github"');
+    expect(html).toContain('data-testid="login-email"');
+    expect(html).toContain('data-testid="login-password"');
+    expect(html).not.toMatch(/<input[^>]*name="(?:password|email|host|orgSlug)"/);
+  });
+
+  it("renders public GitLab without an unusable self-hosted toggle", () => {
+    const html = renderToStaticMarkup(
+      createElement(LoginForm, {
+        providers: { github: true, gitlabCom: true, gitlabSelfHosted: false },
+      }),
+    );
+    expect(text(html)).toContain("Continue with GitHub");
+    expect(text(html)).toContain("Continue with GitLab");
+    expect(html).not.toContain('data-testid="login-self-hosted-toggle"');
+    expect(html).not.toContain('data-testid="login-self-hosted-form"');
+  });
+
+  it("renders one GitLab row with a plain trailing toggle and a truncating label", () => {
+    const html = renderToStaticMarkup(
+      createElement(LoginForm, {
+        providers: { github: true, gitlabCom: true, gitlabSelfHosted: true },
+      }),
+    );
+    expect(html).toContain('data-testid="login-gitlab-row"');
+    expect(html).toContain('<span class="truncate sm:hidden">GitLab</span>');
+    expect(html).toContain('<span class="hidden truncate sm:inline">Continue with GitLab</span>');
+    expect(/<button[^>]*data-testid="login-github"/u.exec(html)?.[0]).toContain("h-8");
+    expect(/<button[^>]*data-testid="login-gitlab"/u.exec(html)?.[0]).toContain("h-full");
+    const toggle = /<button[^>]*data-testid="login-self-hosted-toggle"/u.exec(html)?.[0];
+    expect(toggle).toContain('aria-expanded="false"');
+    expect(toggle).toContain("h-full");
+    expect(toggle).not.toContain("btn-ghost");
+    expect(html).not.toContain("min-h-9");
+    expect(html).not.toContain("mb-5");
+  });
+
+  it("expands when the browser store supplies a remembered organization and host", () => {
+    mocks.rememberedHost = JSON.stringify({ orgSlug: "acme", host: "https://git.acme.internal" });
+    const html = renderToStaticMarkup(
+      createElement(LoginForm, {
+        providers: { github: true, gitlabCom: true, gitlabSelfHosted: true },
+      }),
+    );
+    expect(html).toContain('aria-expanded="true"');
+    expect(html).toContain('data-testid="login-self-hosted-form"');
+    expect(text(html)).toContain("Prefilled from your last self-hosted sign-in.");
+  });
+
+  it.each(['{"orgSlug":"","host":"git.acme.internal"}', '{"orgSlug":"acme"}', "broken-json"])(
+    "ignores an invalid remembered entry %s",
+    (entry) => {
+      mocks.rememberedHost = entry;
+      const html = renderToStaticMarkup(
+        createElement(LoginForm, {
+          providers: { github: false, gitlabCom: true, gitlabSelfHosted: true },
+        }),
+      );
+      expect(html).toContain('aria-expanded="false"');
+      expect(html).not.toContain('data-testid="login-self-hosted-form"');
+    },
+  );
+
+  it("renders the fixed refusal copy above the OAuth controls", () => {
+    mocks.params = new URLSearchParams({
+      provider: "github",
+      error: "no_linked_user",
+      error_description: "sensitive-provider-content",
+    });
+    const html = renderToStaticMarkup(
+      createElement(LoginForm, {
+        providers: { github: true, gitlabCom: false, gitlabSelfHosted: false },
+      }),
+    );
+    expect(text(html)).toContain(
+      "No unc user is linked to this GitHub account. Sign in to unc and link it in Profile settings. If you don’t have an account, ask an admin for an invitation.",
+    );
+    expect(html.indexOf('data-testid="login-alert-title"')).toBeLessThan(
+      html.indexOf('data-testid="login-github"'),
+    );
+    expect(html).not.toContain("sensitive-provider-content");
+    expect(forgeSignInErrorMessage("arbitrary-provider-message", "github")).toBe(
+      "Sign-in could not be completed. Try again.",
+    );
+    expect(forgeSignInErrorMessage("signup_disabled", "gitlab-self-hosted")).toContain(
+      "GitLab account",
+    );
+  });
+
+  it.each([
+    "https://evil.test",
+    "//evil.test",
+    "/\\evil.test",
+    "/%5cevil.test",
+    "javascript:alert(1)",
+  ])("rejects a foreign post-login destination %s", (path) => {
+    expect(safeNextPath(path)).toBeNull();
+  });
+  it("preserves a relative post-login path", () => {
+    expect(safeNextPath("/home?settings=account-linked-accounts")).toBe(
+      "/home?settings=account-linked-accounts",
+    );
+  });
+
+  it.each([
+    ["/oauth/consent?request=abc", "/login?next=%2Foauth%2Fconsent%3Frequest%3Dabc"],
+    ["https://evil.test", "/login"],
+    ["//evil.test", "/login"],
+  ])("sends password sign-in from next=%s a verification callback of %s", (next, callback) => {
+    mocks.params = new URLSearchParams({ next });
+    mocks.signInEmail.mockReset();
+    mocks.signInEmail.mockResolvedValue({ data: null, error: { code: "EMAIL_NOT_VERIFIED" } });
+    let tree: ReactNode = null;
+    // Calling the component inside a rendered wrapper runs its hooks under React's dispatcher.
+    function Capture() {
+      tree = LoginForm({});
+      return tree;
+    }
+    renderToStaticMarkup(createElement(Capture));
+    const form = jsxNodes<{
+      children?: ReactNode;
+      onSubmit?: (event: { preventDefault: () => void }) => void;
+    }>(tree).find((node) => node.type === "form");
+    if (!form?.props.onSubmit) throw new Error("login form missing");
+    // `submit` calls the client before its first await.
+    form.props.onSubmit({ preventDefault: vi.fn() });
+    expect(mocks.signInEmail).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ callbackURL: callback }),
+    );
+  });
+});
+
+const link: LinkedAccountView = {
+  providerId: "gitlab:instance",
+  kind: "gitlab_self_hosted",
+  displayName: "git.acme.internal",
+  host: "git.acme.internal",
+  orgSlug: "acme",
+  configured: true,
+  canLink: false,
+  canUnlink: false,
+  canReconnect: false,
+  link: { forgeLogin: "joe", linkedAt: "2026-10-18T00:00:00.000Z" },
+};
+function linkedRows(rows: LinkedAccountView[], hasPassword = false) {
+  return renderToStaticMarkup(
+    createElement(LinkedAccountsView, {
+      accounts: rows,
+      hasPassword,
+      pendingProvider: null,
+      onLink: vi.fn(),
+      onUnlink: vi.fn(),
+      onReconnect: vi.fn(),
+      onSetPassword: vi.fn(),
+    }),
+  );
+}
+
+interface SettingsControlProps {
+  onClick?: () => void;
+  disabled?: boolean;
+  onSubmit?: (event: { preventDefault: () => void }) => void;
+  onChange?: (event: { target: { value: string } }) => void;
+}
+/** Depth-first search of an element tree's props for a `data-testid`. */
+function findByTestId(node: ReactNode, testId: string): SettingsControlProps | null {
+  if (Array.isArray(node)) {
+    for (const child of node as ReactNode[]) {
+      const found = findByTestId(child, testId);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (!isValidElement(node)) return null;
+  const props = node.props as Record<string, ReactNode> & SettingsControlProps;
+  if (props["data-testid"] === testId) return props;
+  for (const [key, value] of Object.entries(props)) {
+    if (key === "onClick") continue;
+    const found = findByTestId(value, testId);
+    if (found) return found;
+  }
+  return null;
+}
+
+describe("linked accounts", () => {
+  it("disables the only method's Unlink and offers both password entry points", () => {
+    const html = linkedRows([link]);
+    expect(text(html)).toContain("@joe");
+    expect(text(html)).toContain("acme");
+    expect(text(html)).toContain("This is your only way to sign in.");
+    expect(text(html)).toContain("set a password");
+    expect(html).toContain('data-testid="linked-accounts-set-password"');
+    expect(html).toMatch(
+      /<button[^>]*disabled=""[^>]*data-testid="linked-account-unlink-gitlab:instance"/,
+    );
+  });
+
+  it("uses shared row alignment and one dot per metadata separator", () => {
+    const html = linkedRows([link]);
+    expect(html).toMatch(
+      /data-testid="linked-account-password"><div class="flex items-center gap-3"/u,
+    );
+    expect(html).toMatch(
+      /data-testid="linked-account-gitlab:instance"><div class="flex items-center gap-3"/u,
+    );
+    expect(html.match(/aria-hidden="true">·<\/span>/gu)).toHaveLength(2);
+    expect(html).not.toContain("· self-hosted GitLab");
+    expect(html).not.toContain("· acme");
+    expect(html).not.toContain("gap-x-2");
+  });
+
+  it("keeps Set password reachable with multiple linked providers", () => {
+    const html = linkedRows([
+      { ...link, canUnlink: true },
+      {
+        ...link,
+        providerId: "github",
+        kind: "github",
+        displayName: "GitHub",
+        host: null,
+        orgSlug: null,
+        canUnlink: true,
+      },
+    ]);
+    expect(html).toContain('data-testid="linked-accounts-set-password"');
+    expect(text(html)).not.toContain("This is your only way to sign in.");
+    expect(html).not.toContain('disabled=""');
+  });
+
+  it("shows removed providers with Unlink and no Link control", () => {
+    const html = linkedRows([{ ...link, configured: false, canUnlink: true }], true);
+    expect(text(html)).toContain("Provider removed");
+    expect(html).toContain('data-testid="linked-account-unlink-gitlab:instance"');
+    expect(html).not.toContain('data-testid="linked-account-link-gitlab:instance"');
+    expect(html).not.toContain('data-testid="linked-accounts-set-password"');
+  });
+
+  it("offers Reconnect only for a linked, configured GitHub row and calls onReconnect", () => {
+    const github: LinkedAccountView = {
+      ...link,
+      providerId: "github",
+      kind: "github",
+      displayName: "GitHub",
+      host: "github.com",
+      orgSlug: null,
+      canUnlink: true,
+      canReconnect: true,
+    };
+    const rows = [
+      github,
+      { ...link, canUnlink: true },
+      { ...github, providerId: "github-unlinked", link: null, canLink: true, canReconnect: false },
+    ];
+    const html = linkedRows(rows, true);
+    expect(html.match(/data-testid="linked-account-reconnect-[^"]*"/gu)).toEqual([
+      'data-testid="linked-account-reconnect-github"',
+    ]);
+    expect(html).toMatch(
+      /<span class="flex shrink-0 gap-2"><button[^>]*class="btn btn-ghost"[^>]*data-testid="linked-account-reconnect-github"/u,
+    );
+    const onReconnect = vi.fn();
+    const tree = LinkedAccountsView({
+      accounts: rows,
+      hasPassword: true,
+      pendingProvider: null,
+      onLink: vi.fn(),
+      onUnlink: vi.fn(),
+      onReconnect,
+      onSetPassword: vi.fn(),
+    });
+    findByTestId(tree, "linked-account-reconnect-github")?.onClick?.();
+    expect(onReconnect).toHaveBeenCalledWith("github");
+    const pending = renderToStaticMarkup(
+      createElement(LinkedAccountsView, {
+        accounts: rows,
+        hasPassword: true,
+        pendingProvider: "reconnect:github",
+        onLink: vi.fn(),
+        onUnlink: vi.fn(),
+        onReconnect,
+        onSetPassword: vi.fn(),
+      }),
+    );
+    expect(pending).toMatch(
+      /<button[^>]*disabled=""[^>]*data-testid="linked-account-reconnect-github"/u,
+    );
+    expect(pending).toMatch(
+      /<button[^>]*disabled=""[^>]*data-testid="linked-account-unlink-github"/u,
+    );
+  });
+
+  it("sets a twelve-character minimum without named password inputs", () => {
+    const html = renderToStaticMarkup(
+      createElement(SetPasswordView, {
+        email: "joe@acme.dev",
+        pending: false,
+        onSubmit: vi.fn(),
+        onCancel: vi.fn(),
+      }),
+    );
+    expect(text(html)).toContain("joe@acme.dev");
+    expect(html.match(/minLength="12"/g)).toHaveLength(2);
+    expect(html).toContain('autoComplete="new-password"');
+    expect(html).not.toMatch(/<input[^>]*name=/);
+    expect(linkedAccountErrorMessage("SESSION_NOT_FRESH")).toBe(
+      "Sign in again to unlink this account.",
+    );
+    expect(linkedAccountErrorMessage("linked_account_not_found", "github")).toBe(
+      "github is not linked to your account.",
+    );
+    expect(linkedAccountErrorMessage("invalid_session")).toBe(
+      "Your session is no longer valid. Sign in again.",
+    );
+    expect(linkedAccountErrorMessage("untrusted-description")).not.toContain(
+      "untrusted-description",
+    );
+  });
+});
+
+it("shows GitLab instance configuration without project-grant controls", () => {
+  const html = renderToStaticMarkup(
+    createElement(GitlabInstanceDetailView, {
+      integration: {
+        id: "instance",
+        provider: "gitlab_instance",
+        host: "git.acme.internal",
+        applicationId: "app-id",
+        secretLast4: "3f9c",
+        readOnly: false,
+        status: "connected",
+        selectedProjectCount: 0,
+        totalProjectCount: 3,
+        accessRevision: 0,
+      },
+      pending: false,
+      onRemove: vi.fn(),
+    }),
+  );
+  expect(text(html)).toContain("Configured");
+  expect(text(html)).toContain("Sign-in only");
+  expect(text(html)).toContain("••••3f9c");
+  expect(text(html)).not.toContain("All projects");
+  expect(html).toContain('data-testid="settings-gitlab-instance-remove"');
+  expect(gitlabInstanceErrorMessage("private_host_not_allowed")).toContain("Private GitLab hosts");
+  expect(gitlabInstanceErrorMessage("secret-provider-description")).not.toContain(
+    "secret-provider-description",
+  );
+});
+
+it("gives chip columns content width and preserves GitLab secret suffixes", () => {
+  const integration: GitlabInstanceIntegrationView = {
+    id: "long-id",
+    provider: "gitlab_instance",
+    host: "gitlab.gnome.org",
+    applicationId: `a41b9e07${"b".repeat(52)}c2d1`,
+    secretLast4: "3f9c",
+    readOnly: false,
+    status: "connected",
+    selectedProjectCount: 0,
+    totalProjectCount: 2,
+    accessRevision: 0,
+  };
+  const html = renderToStaticMarkup(
+    createElement(AccountIntegrationListView, {
+      integrations: [integration],
+      isLoading: false,
+      canManage: true,
+      onManage: vi.fn(),
+      onAddMcp: vi.fn(),
+      onConnectSlack: vi.fn(),
+      onAddGitlabInstance: vi.fn(),
+    }),
+  );
+  expect(html.match(/<th[^>]*class="[^"]*w-px whitespace-nowrap/gu)).toHaveLength(2);
+  expect(html.match(/<td[^>]*class="[^"]*w-px whitespace-nowrap/gu)).toHaveLength(2);
+  expect(html).toContain("w-full max-w-0");
+  expect(text(html)).toContain("OAuth app a41b9e07…c2d1");
+  expect(text(html)).toContain("secret ••••3f9c");
+  expect(html).toContain(`title="${integration.applicationId}"`);
+  expect(html).toContain(
+    '<span class="hidden sm:inline">GitLab instance · </span>gitlab.gnome.org',
+  );
+});
+
+const githubApp: GithubAppIntegrationView = {
+  id: "gh-row",
+  provider: "github_app",
+  status: "connected",
+  installationId: "42",
+  targetLogin: "acme-inc",
+  targetType: "Organization",
+  repositorySelection: "selected",
+  repoCount: 12,
+  suspendedAt: null,
+  coverageSyncedAt: "2026-10-19T09:00:00.000Z",
+  boundBy: "joe",
+  settingsUrl: "https://github.com/organizations/acme-inc/settings/installations/42",
+  accessMode: "all_projects",
+  selectedProjectIds: [],
+  repositories: ["acme-inc/api", "acme-inc/web"],
+  selectedProjectCount: 0,
+  totalProjectCount: 5,
+  accessRevision: 0,
+};
+
+function plain(html: string): string {
+  return text(html)
+    .replace(/&#x27;/gu, "'")
+    .replace(/&gt;/gu, ">")
+    .replace(/&amp;/gu, "&");
+}
+
+function githubAppDetail(overrides: Partial<GithubAppIntegrationView>): string {
+  return renderToStaticMarkup(
+    createElement(GithubAppDetailView, {
+      integration: { ...githubApp, ...overrides },
+      projects: [{ id: "p1", slug: "web" }],
+      now: new Date("2026-10-19T10:00:00.000Z"),
+      actions: {
+        previewAccess: vi.fn(),
+        saveAccess: vi.fn(),
+        refreshCoverage: vi.fn(),
+        remove: vi.fn(),
+      },
+    }),
+  );
+}
+
+describe("GitHub App integration", () => {
+  it("renders the list row, add menu entry and GitHub App status copy", () => {
+    const html = renderToStaticMarkup(
+      createElement(AccountIntegrationListView, {
+        integrations: [
+          {
+            ...githubApp,
+            missingCapabilities: { events: ["check_suite", "create"], permissions: [] },
+            appPermissionsUrl:
+              "https://github.com/organizations/acme-inc/settings/apps/unc-app/permissions",
+          },
+          {
+            ...githubApp,
+            id: "gh-user",
+            targetLogin: "alice",
+            targetType: "User",
+            repositorySelection: "all",
+            repoCount: 40,
+            boundBy: null,
+            status: "suspended",
+            accessMode: "selected_projects",
+            selectedProjectCount: 2,
+          },
+        ],
+        isLoading: false,
+        canManage: true,
+        onManage: vi.fn(),
+        onAddMcp: vi.fn(),
+        onConnectSlack: vi.fn(),
+        onAddGithubApp: vi.fn(),
+        onAddGitlabInstance: vi.fn(),
+      }),
+    );
+    expect(html).toContain('<span class="hidden sm:inline">GitHub App · </span>acme-inc (org)');
+    expect(html).toContain('<span class="hidden sm:inline">GitHub App · </span>alice (user)');
+    expect(text(html)).toContain("12 selected repositories·bound by joe");
+    // The warning is its own wrapping line under the repository line: inline
+    // it inherited the cell's nowrap and painted over the Health and Project
+    // access columns, and split "· bound by" off onto an orphaned line.
+    expect(html).toMatch(
+      /bound by joe<\/span><\/span><span class="[^"]*whitespace-normal[^"]*" role="status" data-testid="settings-github-app-capability-warning">Your GitHub App is missing events check_suite, create\./u,
+    );
+    // It says where: the App's own Permissions & events page, then the
+    // installation, where the owner accepts the new permissions.
+    expect(plain(html)).toContain(
+      "Your GitHub App is missing events check_suite, create. Add them under the App's Permissions & events, then accept the new permissions on the installation.",
+    );
+    expect(html).toContain(
+      'href="https://github.com/organizations/acme-inc/settings/apps/unc-app/permissions"',
+    );
+    expect(html).toContain(`href="${githubApp.settingsUrl}"`);
+    expect(text(html)).toContain("All repositories (40)");
+    expect(text(html)).not.toContain("bound by null");
+    expect(text(html)).toContain("Active");
+    expect(text(html)).toContain("Suspended");
+    expect(text(html)).toContain("All projects");
+    expect(text(html)).toContain("2 of 5 projects");
+    expect(html).toContain('aria-label="Manage GitHub App acme-inc"');
+    expect(integrationStatusPresentation("connected", "github_app").label).toBe("Active");
+    expect(integrationStatusPresentation("connected", "mcp").label).toBe("Connected");
+    expect(integrationStatusPresentation("uninstalled", "github_app").reason).toBe(
+      "Uninstalled on GitHub. Projects can't use it. Remove it, or install the App again.",
+    );
+    expect(integrationStatusPresentation("uninstalled", "slack").reason).toContain(
+      "provider app was uninstalled",
+    );
+    expect(integrationStatusPresentation("sync_failed").label).toBe("Sync failed");
+    expect(githubAppReturnMessage("installed", "acme-inc").message).toBe(
+      "GitHub App installed on acme-inc.",
+    );
+    expect(githubAppReturnMessage("<script>", null).message).not.toContain("<script>");
+  });
+
+  it("renders the add menu in Slack, MCP, GitHub App, GitLab order", () => {
+    // The menu content renders in a portal, so the order is read from the source tree.
+    const tree = AccountIntegrationListView({
+      integrations: [],
+      isLoading: false,
+      canManage: true,
+      onManage: vi.fn(),
+      onAddMcp: vi.fn(),
+      onConnectSlack: vi.fn(),
+      onAddGithubApp: vi.fn(),
+      onAddGitlabInstance: vi.fn(),
+    });
+    const ids: string[] = [];
+    const collect = (node: ReactNode): void => {
+      if (Array.isArray(node)) {
+        for (const child of node as ReactNode[]) collect(child);
+        return;
+      }
+      if (!isValidElement(node)) return;
+      const props = node.props as Record<string, ReactNode>;
+      const id = props["data-testid"];
+      if (typeof id === "string" && /^settings-(connect|add)-/u.test(id)) ids.push(id);
+      for (const value of Object.values(props)) collect(value);
+    };
+    collect(tree);
+    expect(ids).toEqual([
+      "settings-add-integration",
+      "settings-connect-slack",
+      "settings-add-mcp",
+      "settings-add-github-app",
+      "settings-add-gitlab-instance",
+    ]);
+  });
+
+  it("gives the link_reauth toast a finite duration with the Reconnect action", () => {
+    const error = vi.spyOn(toast, "error").mockReturnValue(1);
+    showGithubAppReturnToast("link_reauth", null, "acme");
+    expect(GITHUB_APP_REAUTH_TOAST_MS).toBe(20_000);
+    const [message, options] = error.mock.calls[0] ?? [];
+    expect(message).toBe(githubAppReturnMessage("link_reauth", null).message);
+    expect(options?.duration).toBe(GITHUB_APP_REAUTH_TOAST_MS);
+    expect(options?.action).toMatchObject({ label: "Reconnect GitHub" });
+    error.mockRestore();
+  });
+
+  it("renders the detail per state", () => {
+    const active = githubAppDetail({});
+    expect(plain(active)).toContain("acme-inc (organization)");
+    expect(plain(active)).toContain("Selected repositories");
+    expect(plain(active)).toContain("Last synced 1h ago");
+    expect(plain(active)).toContain("Refresh coverage");
+    expect(plain(active)).toContain("2 repositories");
+    expect(active).toContain(
+      'class="shrink-0 truncate px-2 py-1 font-mono text-13" title="acme-inc/api"',
+    );
+    expect(active).toContain("settings-col flex max-h-72 flex-col overflow-y-auto");
+    expect(active).toContain('data-testid="settings-github-app-open"');
+    expect(active).toContain('data-testid="settings-github_app-project-access"');
+    expect(plain(active)).toContain(
+      "Unbinds acme-inc from unc and deletes its project access. The App stays installed on GitHub",
+    );
+
+    const suspended = githubAppDetail({ status: "suspended" });
+    expect(plain(suspended)).toContain("GitHub suspended this installation.");
+    expect(plain(suspended)).toContain("Refresh details");
+    expect(plain(suspended)).not.toContain("Refresh coverage");
+
+    const failed = githubAppDetail({ status: "sync_failed", repositories: ["acme-inc/api"] });
+    expect(plain(failed)).toContain(
+      "The last sync failed. This installation covers no repositories until Refresh coverage succeeds.",
+    );
+    expect(plain(failed)).toContain("1 repository, not in use until a refresh succeeds");
+
+    const empty = githubAppDetail({ repositories: [] });
+    expect(plain(empty)).toContain("No repositories selected on GitHub");
+
+    const uninstalled = githubAppDetail({ status: "uninstalled", repositories: [] });
+    expect(plain(uninstalled)).toContain(
+      "Uninstalled on GitHub. Projects can't use it. Remove it, or install the App again from Add integration > GitHub App.",
+    );
+    expect(uninstalled).not.toContain('data-testid="settings-github-app-open"');
+    expect(uninstalled).not.toContain('data-testid="settings-github-app-repositories"');
+    expect(uninstalled).not.toContain("project-access");
+    expect(plain(uninstalled)).toContain(
+      "Deletes this uninstalled installation and its project access from unc.",
+    );
+    expect(uninstalled).toContain('data-testid="settings-github-app-remove"');
+  });
+});
+
+describe("Degraded status slot", () => {
+  const blocked = {
+    canRetry: true,
+    failures: [
+      {
+        id: "cause-1",
+        provider: "GitHub",
+        workLabel: "CI checks",
+        reason: "access refused",
+        hint: null,
+        blockedAt: null,
+      },
+    ],
+  };
+  const listRow = (status: GithubAppIntegrationView["status"]): string =>
+    renderToStaticMarkup(
+      createElement(AccountIntegrationListView, {
+        integrations: [{ ...githubApp, status }],
+        isLoading: false,
+        canManage: true,
+        renderFailureStatus: (integrationId, healthyChip) =>
+          createElement(ExternalFailureStatus, { integrationId, healthy: healthyChip }),
+        onManage: vi.fn(),
+        onAddMcp: vi.fn(),
+        onConnectSlack: vi.fn(),
+      }),
+    );
+  const detailSlot: FailureStatusSlot = (healthyChip) =>
+    createElement(ExternalFailureStatus, {
+      integrationId: "gh-row",
+      healthy: healthyChip,
+      retry: true,
+    });
+
+  it("replaces the healthy list chip with Degraded and offers no Retry on the row", () => {
+    expect(text(listRow("connected"))).toContain("Active");
+    mocks.externalFailures = blocked;
+    const html = listRow("connected");
+    expect(html).toContain('<span class="chip attention">Degraded</span>');
+    expect(text(html)).not.toContain("Active");
+    expect(html).not.toContain(">Retry<");
+    expect(html).toContain('title="GitHub · CI checks: access refused.');
+  });
+
+  it("lets attention and error statuses keep the chip over Degraded", () => {
+    mocks.externalFailures = blocked;
+    expect(text(listRow("unchecked"))).toContain("Degraded");
+    for (const [status, label] of [
+      ["suspended", "Suspended"],
+      ["uninstalled", "Uninstalled"],
+      ["sync_failed", "Sync failed"],
+    ] as const) {
+      const html = listRow(status);
+      expect(text(html)).toContain(label);
+      expect(html).not.toContain("external-failure-degraded");
+    }
+  });
+
+  it("renders Degraded with a ghost Retry inside the GitHub App Health row", () => {
+    mocks.externalFailures = blocked;
+    const html = renderToStaticMarkup(
+      createElement(GithubAppDetailView, {
+        integration: githubApp,
+        projects: [],
+        now: new Date("2026-10-19T10:00:00.000Z"),
+        failureStatus: detailSlot,
+        actions: {
+          previewAccess: vi.fn(),
+          saveAccess: vi.fn(),
+          refreshCoverage: vi.fn(),
+          remove: vi.fn(),
+        },
+      }),
+    );
+    expect(html).toMatch(
+      /Health<\/[a-z]+>[^]*?<span class="chip attention">Degraded<\/span><button type="button" class="btn btn-ghost">(?:<svg\b[^>]*>(?:<(?!\/svg>)[^>]*>)*<\/svg>)?Retry<\/button>/u,
+    );
+    expect(html.indexOf("external-failure-degraded")).toBeGreaterThan(html.indexOf("Installation"));
+    expect(text(html)).not.toContain("Active");
+  });
+
+  it("renders Degraded with Retry inside the GitLab bot Health row", () => {
+    mocks.externalFailures = blocked;
+    const html = renderToStaticMarkup(
+      createElement(GitlabBotDetailView, {
+        integration: {
+          id: "bot-row",
+          provider: "gitlab_bot",
+          status: "connected",
+          host: "gitlab.com",
+          botUserId: "7",
+          botLogin: "unc-bot",
+          tokenKind: "group_access_token",
+          tokenExpiresAt: null,
+          tokenLast4: "abcd",
+          coverageRefreshedAt: "2026-10-19T09:00:00.000Z",
+          namespaces: [],
+          accessMode: "all_projects",
+          selectedProjectIds: [],
+          selectedProjectCount: 0,
+          totalProjectCount: 1,
+          accessRevision: 0,
+        },
+        projects: [],
+        now: new Date("2026-10-19T10:00:00.000Z"),
+        failureStatus: detailSlot,
+        actions: {
+          previewAccess: vi.fn(),
+          saveAccess: vi.fn(),
+          refresh: vi.fn(),
+          remove: vi.fn(),
+        },
+      }),
+    );
+    expect(html).toMatch(
+      /Health<\/[a-z]+>[^]*?<span class="chip attention">Degraded<\/span><button type="button" class="btn btn-ghost">(?:<svg\b[^>]*>(?:<(?!\/svg>)[^>]*>)*<\/svg>)?Retry<\/button>/u,
+    );
+    expect(html.indexOf("external-failure-degraded")).toBeGreaterThan(html.indexOf("unc-bot"));
+  });
+});
+
+describe("GitHub App capability warning", () => {
+  it("builds the App permissions URL for org- and user-owned Apps", () => {
+    expect(
+      githubAppPermissionsUrl({ slug: "unc-app", ownerLogin: "acme", ownerType: "Organization" }),
+    ).toBe("https://github.com/organizations/acme/settings/apps/unc-app/permissions");
+    expect(
+      githubAppPermissionsUrl({ slug: "unc-app", ownerLogin: "alice", ownerType: "User" }),
+    ).toBe("https://github.com/settings/apps/unc-app/permissions");
+    expect(
+      githubAppPermissionsUrl({ slug: "unc-app", ownerLogin: null, ownerType: null }),
+    ).toBeNull();
+  });
+
+  it("shows the warning as an attention callout in the detail, with both links", () => {
+    const html = githubAppDetail({
+      missingCapabilities: { events: ["check_suite"], permissions: ["checks:read"] },
+      appPermissionsUrl: "https://github.com/settings/apps/unc-app/permissions",
+    });
+    expect(html).toContain('data-testid="settings-github-app-capability-callout"');
+    expect(plain(html)).toContain(
+      "Your GitHub App is missing events check_suite and permissions checks:read. Add them under the App's Permissions & events, then accept the new permissions on the installation.",
+    );
+    expect(html).toContain('href="https://github.com/settings/apps/unc-app/permissions"');
+    expect(html.indexOf("settings-github-app-capability-callout")).toBeLessThan(
+      html.indexOf("Installation"),
+    );
+  });
+
+  it("names the App page without a link while its owner is unknown, and hides when nothing is missing", () => {
+    const unknown = githubAppDetail({
+      missingCapabilities: { events: [], permissions: ["checks:read"] },
+      appPermissionsUrl: null,
+    });
+    expect(unknown).not.toContain("settings-github-app-permissions-link");
+    expect(unknown).toContain('data-testid="settings-github-app-installation-link"');
+    expect(plain(unknown)).toContain("under the App's Permissions & events, then accept");
+    expect(githubAppDetail({ missingCapabilities: { events: [], permissions: [] } })).not.toContain(
+      "settings-github-app-capability-callout",
+    );
+    expect(
+      githubAppDetail({
+        status: "uninstalled",
+        missingCapabilities: { events: ["push"], permissions: [] },
+      }),
+    ).not.toContain("settings-github-app-capability-callout");
+  });
+});
+
+describe("GitHub App creation visibility", () => {
+  it.each([true, false])("renders both choices with public=%s", (isPublic) => {
+    const html = renderToStaticMarkup(
+      createElement(GithubAppVisibility, { owner: "acme", isPublic, onChange: vi.fn() }),
+    );
+    expect(text(html)).toContain("Only acme");
+    expect(text(html)).toContain("Any GitHub account");
+    const privateHint = "Only this account can install the App and sign in with it.";
+    const publicHint =
+      "Needed for more than one organization. unc ignores installations no admin has bound.";
+    expect(text(html)).toContain(isPublic ? publicHint : privateHint);
+    expect(text(html)).not.toContain(isPublic ? privateHint : publicHint);
+    expect(html).toMatch(
+      isPublic
+        ? /aria-pressed="true"[^>]*>Any GitHub account</
+        : /aria-pressed="true"[^>]*>Only acme</,
+    );
+  });
+
+  it("renders the settings creation choices with a public default", () => {
+    const html = renderToStaticMarkup(createElement(InstanceGithubAppSettings));
+    expect(text(html)).toContain("Who can install");
+    expect(html).toMatch(/aria-pressed="true"[^>]*>Any GitHub account</);
+    expect(text(html)).toContain(
+      "An installation does nothing until an organization admin connects it in Integrations.",
+    );
+    expect(html).not.toContain("<fieldset");
+  });
+
+  it("renders the onboarding visibility choice as a segmented control", () => {
+    const html = renderToStaticMarkup(
+      createElement(GithubAppVisibility, { owner: "acme", isPublic: true, onChange: vi.fn() }),
+    );
+    expect(html).toContain('<span class="text-14">Who can install</span>');
+    expect(html).toContain('data-testid="github-app-visibility-choice"');
+    expect(html).not.toContain('type="radio"');
+    expect(html).not.toContain("<fieldset");
+  });
+
+  it("interprets missing creation visibility on a cached stored App as private", () => {
+    mocks.appConfigured = true;
+    mocks.omitCreatedPublic = true;
+    const html = renderToStaticMarkup(createElement(InstanceGithubAppSettings));
+    expect(text(html)).toContain("Created as private (owner only)");
+  });
+
+  it.each([true, false])("labels stored creation public=%s", (isPublic) => {
+    mocks.appConfigured = true;
+    mocks.createdPublic = isPublic;
+    const html = renderToStaticMarkup(createElement(InstanceGithubAppSettings));
+    expect(text(html)).toContain(
+      isPublic ? "Created as public" : "Created as private (owner only)",
+    );
+    expect(text(html)).toContain("Visibility can be changed in the App&#x27;s settings on GitHub.");
+  });
+
+  it.each([false, true])("hides visibility for env Apps with omitted field=%s", (omit) => {
+    mocks.appConfigured = true;
+    mocks.appSource = "env";
+    mocks.omitCreatedPublic = omit;
+    const html = renderToStaticMarkup(createElement(InstanceGithubAppSettings));
+    expect(html).not.toContain('data-testid="github-app-visibility"');
+    expect(text(html)).not.toContain("Created as");
+  });
+
+  it.each([
+    { source: "db" as const, isPublic: false, hint: true },
+    { source: "db" as const, isPublic: true, hint: false },
+    { source: "env" as const, isPublic: false, hint: false },
+  ])("shows install guidance for source=$source public=$isPublic", ({ source, isPublic, hint }) => {
+    mocks.appConfigured = true;
+    mocks.appSource = source;
+    mocks.createdPublic = isPublic;
+    const settings = renderToStaticMarkup(
+      createElement(GithubAppInstallSubview, {
+        accountId: "account",
+        accountSlug: "account",
+        onDone: vi.fn(),
+      }),
+    );
+    const onboarding = renderToStaticMarkup(
+      createElement(
+        OnboardingGit,
+        gitProps({
+          accountId: "account",
+          sources: { github: true, gitlab: false, pat: false },
+          outcome: null,
+          save: vi.fn().mockResolvedValue(true),
+          refresh: vi.fn(),
+        }),
+      ),
+    );
+    // Connect existing sits in the actions row, ahead of Cancel and the submit.
+    const actions = settings.slice(
+      settings.search(/<div class="mt-4 flex flex-row[^"]*justify-between/),
+    );
+    expect(actions.length).toBeLessThan(settings.length);
+    const connect = actions.indexOf('data-testid="settings-github-app-connect-existing"');
+    expect(connect).toBeGreaterThan(-1);
+    expect(connect).toBeLessThan(actions.indexOf(">Cancel<"));
+    expect(connect).toBeLessThan(
+      actions.indexOf('data-testid="settings-github-app-install-submit"'),
+    );
+    for (const html of [settings, onboarding]) {
+      expect(html.includes('data-testid="github-app-private-install-hint"')).toBe(hint);
+      if (hint)
+        expect(text(html)).toContain(
+          "This App was created as private, so GitHub only allows installing it on acme unless it was made public on GitHub.",
+        );
+    }
+  });
+});
+
+describe("onboarding Git panels", () => {
+  function panel(outcome: Parameters<typeof OnboardingGit>[0]["outcome"] = null) {
+    return renderToStaticMarkup(
+      createElement(
+        OnboardingGit,
+        gitProps({
+          accountId: "account",
+          sources: { github: true, gitlab: false, pat: false },
+          outcome,
+          save: vi.fn().mockResolvedValue(true),
+          refresh: vi.fn().mockResolvedValue(undefined),
+        }),
+      ),
+    );
+  }
+  it("renders owner segments, a checklist and only the first incomplete action", () => {
+    const html = panel();
+    expect(text(html)).toContain("Create the App under");
+    expect(html).toMatch(/aria-pressed="true"[^>]*>My GitHub account</);
+    expect(html).not.toContain('type="radio"');
+    expect(html).not.toContain('aria-label="GitHub organization"');
+    expect(text(html)).toContain("Who can install");
+    expect(html).toMatch(/aria-pressed="true"[^>]*>Any GitHub account</);
+    expect(text(html)).toContain("Org owners only.");
+    expect(html).not.toContain("GITHUB_APP_");
+    expect(html).toContain("max-sm:flex-col");
+    expect(text(html)).toContain("Link your GitHub account");
+    expect(text(html)).toContain("Install on GitHub");
+    expect(html).not.toContain("Link GitHub account</button>");
+    expect(html).not.toContain("Install on GitHub</button>");
+    expect(html.indexOf("Pick the account and the repositories agents may use.")).toBeLessThan(
+      html.indexOf("Create GitHub App</button>"),
+    );
+    expect(html).toMatch(
+      /<button[^>]*>(?:<svg\b[^>]*>(?:<(?!\/svg>)[^>]*>)*<\/svg>)?Continue<\/button>/,
+    );
+  });
+  it("disables an unconfigured GitHub App without a usable public origin", () => {
+    mocks.publicOrigin = null;
+    const html = panel();
+    expect(html).toContain('data-testid="onboarding-github-needs-origin"');
+    expect(html).toMatch(
+      /aria-label="GitHub App"[^>]*data-disabled=""|data-disabled=""[^>]*aria-label="GitHub App"/,
+    );
+    expect(text(html)).not.toContain("Create the App under");
+    expect(html).not.toContain("Create GitHub App");
+  });
+  it("keeps a configured GitHub App available without a usable public origin", () => {
+    mocks.publicOrigin = null;
+    mocks.appConfigured = true;
+    const html = panel();
+    expect(html).not.toContain('data-testid="onboarding-github-needs-origin"');
+    expect(text(html)).toContain("GitHub App configured.");
+  });
+  it.each([true, false])(
+    "displays creation visibility public=%s after success and remount",
+    (isPublic) => {
+      mocks.appConfigured = true;
+      mocks.createdPublic = isPublic;
+      for (const outcome of [{ step: "create" as const, code: "created" as const }, null]) {
+        const html = panel(outcome);
+        expect(text(html)).toContain(
+          isPublic ? "Created as public" : "Created as private (owner only)",
+        );
+        expect(text(html)).toContain(
+          "Visibility can be changed in the App&#x27;s settings on GitHub.",
+        );
+        expect(html).toContain('data-testid="onboarding-github-created-visibility"');
+        if (outcome) expect(text(html)).toContain("GitHub App created.");
+      }
+    },
+  );
+  it.each([false, true])(
+    "hides creation visibility for configured env Apps with omitted field=%s",
+    (omit) => {
+      mocks.appConfigured = true;
+      mocks.appSource = "env";
+      mocks.omitCreatedPublic = omit;
+      const html = panel();
+      expect(html).not.toContain('data-testid="onboarding-github-created-visibility"');
+      expect(text(html)).not.toContain("Created as");
+      expect(text(html)).not.toContain("Visibility can be changed");
+    },
+  );
+  it("defaults a cached stored onboarding App's missing visibility to private", () => {
+    mocks.appConfigured = true;
+    mocks.omitCreatedPublic = true;
+    expect(text(panel())).toContain("Created as private (owner only)");
+  });
+  it("keeps completed Create visible and places reauthorization inline at Link", () => {
+    mocks.appConfigured = true;
+    mocks.githubLinked = true;
+    const html = panel({ step: "link", code: "link_reauth" });
+    expect(text(html)).toContain("Create App");
+    expect(text(html)).not.toContain("Create the App under");
+    expect(text(html)).toContain("Reconnect GitHub");
+    expect(html.indexOf("Connect existing installation</button>")).toBeLessThan(
+      html.indexOf("Reconnect GitHub</button>"),
+    );
+    expect(html).toContain('role="alert"');
+    expect(html).toContain("text-destructive");
+    expect(html).not.toContain("Install on GitHub</button>");
+    expect(html).not.toContain("Add integration");
+  });
+  it.each([
+    ["create_expired", "This GitHub request expired. Create the App again."],
+    [
+      "install_expired",
+      "This install request expired or was already used. Install on GitHub again.",
+    ],
+  ])(
+    "renders %s as display-only guidance without clearing Link reauthorization",
+    (notice, copy) => {
+      mocks.appConfigured = notice === "install_expired";
+      mocks.githubLinked = true;
+      mocks.params.set("githubNotice", notice);
+      const html = panel({ step: "link", code: "link_reauth" });
+      expect(html).toContain(copy);
+      expect(html).toContain('role="alert"');
+      expect(html).toContain("text-destructive");
+      if (notice === "install_expired") expect(text(html)).toContain("Reconnect GitHub");
+      expect(html).not.toContain("Install on GitHub</button>");
+    },
+  );
+  it("hides create expiry guidance when the App is configured", () => {
+    mocks.appConfigured = true;
+    mocks.params.set("githubNotice", "create_expired");
+    const html = panel();
+    expect(text(html)).toContain("GitHub App configured.");
+    expect(text(html)).not.toContain("Create GitHub App");
+    expect(text(html)).not.toContain("This GitHub request expired.");
+    expect(html).not.toContain('role="alert"');
+  });
+  it("shows create expiry guidance in the checklist before the available Create action", () => {
+    mocks.params.set("githubNotice", "create_expired");
+    const html = panel();
+    expect(html).toMatch(
+      /<button[^>]*>(?:<svg\b[^>]*>(?:<(?!\/svg>)[^>]*>)*<\/svg>)?Create GitHub App<\/button>/,
+    );
+    expect(html).toContain(
+      '<p role="alert" class="mt-2 text-13 text-destructive">This GitHub request expired. Create the App again.</p>',
+    );
+    expect(html.indexOf("Create GitHub App")).toBeGreaterThan(
+      html.indexOf("This GitHub request expired."),
+    );
+  });
+  it.each(["create_expired", "install_expired"])(
+    "hides %s guidance when the App is installed",
+    (notice) => {
+      mocks.appConfigured = true;
+      mocks.githubLinked = true;
+      mocks.inventory = [
+        {
+          id: "app",
+          provider: "github_app",
+          status: "connected",
+          githubApp: { targetLogin: "acme", repositorySelection: "all" },
+        },
+      ];
+      mocks.params.set("githubNotice", notice);
+      mocks.coverage = { kind: "github_app", integrationId: "app", label: "App" };
+      const html = panel();
+      expect(text(html)).toContain("Installed on acme · All repositories");
+      expect(text(html)).not.toContain("Install on GitHub");
+      expect(text(html)).not.toContain("expired");
+      expect(html).not.toContain('role="alert"');
+    },
+  );
+  it("shows install expiry guidance in the checklist before the available Install action", () => {
+    mocks.appConfigured = true;
+    mocks.githubLinked = true;
+    mocks.params.set("githubNotice", "install_expired");
+    const html = panel();
+    expect(html).toMatch(
+      /<button[^>]*>(?:<svg\b[^>]*>(?:<(?!\/svg>)[^>]*>)*<\/svg>)?Install on GitHub<\/button>/,
+    );
+    expect(html).not.toMatch(
+      /<button[^>]*disabled=""[^>]*>(?:<svg\b[^>]*>(?:<(?!\/svg>)[^>]*>)*<\/svg>)?Install on GitHub/,
+    );
+    expect(html).toContain(
+      '<p role="alert" class="mt-2 text-13 text-destructive">This install request expired or was already used. Install on GitHub again.</p>',
+    );
+    expect(html.indexOf("Install on GitHub</button>")).toBeGreaterThan(
+      html.indexOf("This install request expired"),
+    );
+  });
+  it("shows expiry guidance instead of an earlier approval notice without accepting arbitrary URL outcomes", () => {
+    mocks.appConfigured = true;
+    mocks.githubLinked = true;
+    const outcome = { step: "install", code: "install_requested" } as const;
+    mocks.params.set("githubNotice", "install_expired");
+    expect(text(panel(outcome))).toContain("This install request expired or was already used.");
+    expect(text(panel(outcome))).not.toContain("Waiting for the organization owners");
+    for (const value of ["created", "linked", "installed", "link_reauth", "invalid_state"]) {
+      mocks.params.set("githubNotice", value);
+      const html = panel(outcome);
+      expect(text(html)).not.toContain("This install request expired");
+      expect(text(html)).toContain("Waiting for the organization owners");
+    }
+  });
+  it("renders generic approval guidance and the approved action label", () => {
+    mocks.appConfigured = true;
+    mocks.githubLinked = true;
+    const html = panel({ step: "install", code: "install_requested" });
+    expect(text(html)).toContain(
+      "Waiting for the organization owners to approve the installation.",
+    );
+    expect(text(html)).toContain("Continue on GitHub");
+    expect(text(html)).toContain(
+      "After the owners approve, open GitHub again to finish the install.",
+    );
+    expect(onboardingGithubMessage({ step: "install", code: "invalid_state" })).toContain(
+      "Install on GitHub again.",
+    );
+  });
+  it("shows loading inside the panel and an all-repository installation summary", () => {
+    mocks.appLoading = true;
+    expect(text(panel())).toContain("Loading");
+    mocks.appLoading = false;
+    mocks.inventory = [
+      {
+        id: "app",
+        provider: "github_app",
+        status: "connected",
+        githubApp: { targetLogin: "acme", repositorySelection: "all" },
+      },
+    ];
+    mocks.coverage = { kind: "github_app", integrationId: "app", label: "App" };
+    const html = panel();
+    expect(text(html)).toContain("Installed on acme · All repositories");
+    expect(text(html)).not.toContain("Create App");
+    expect(text(html)).not.toContain("Install on another owner");
+  });
+  it("uses equal-size icons and renders the PAT token field", () => {
+    const html = renderToStaticMarkup(
+      createElement(
+        OnboardingGit,
+        gitProps({
+          accountId: "account",
+          sources: { github: false, gitlab: false, pat: true },
+          outcome: null,
+          save: vi.fn().mockResolvedValue(true),
+          refresh: vi.fn(),
+        }),
+      ),
+    );
+    expect(html.match(/size-6 shrink-0/g)).toHaveLength(3);
+    expect(html).not.toMatch(/>(GH|GL|PAT)</);
+    expect(html).toContain('data-testid="onboarding-token"');
+  });
+  it("reuses singular repository summaries and shows add-bot for uncovered repositories", () => {
+    mocks.inventory = [
+      {
+        id: "app",
+        provider: "github_app",
+        status: "connected",
+        githubApp: { targetLogin: "acme", repositorySelection: "selected", repoCount: 1 },
+      },
+    ];
+    mocks.coverage = { kind: "github_app", integrationId: "app", label: "App" };
+    expect(text(panel())).toContain("1 selected repository");
+    expect(text(panel())).not.toContain("1 selected repositories");
+    expect(panel()).toContain("size-7 shrink-0");
+    mocks.inventory = [
+      {
+        id: "bot",
+        accessMode: "all_projects",
+        provider: "gitlab_bot",
+        status: "connected",
+        gitlabBot: { botLogin: "unc-bot", host: "gitlab.com", namespaces: [] },
+      },
+    ];
+    const html = renderToStaticMarkup(
+      createElement(
+        OnboardingGit,
+        gitProps({
+          accountId: "account",
+          sources: { github: false, gitlab: true, pat: false },
+          initialDraft: { ...EMPTY_ONBOARDING_DRAFT, repoUrl: "https://gitlab.com/acme/repo" },
+          outcome: null,
+          save: vi.fn().mockResolvedValue(true),
+          refresh: vi.fn(),
+        }),
+      ),
+    );
+    expect(text(html)).toContain("Your bot doesn&#x27;t cover this repository yet.");
+    expect(html).toContain('data-testid="settings-gitlab-bot-form"');
+    expect(html).toContain('data-testid="settings-gitlab-bot-requirements"');
+    expect(text(html)).toContain("Scopes: api, write_repository.");
+    expect(text(html)).toContain("Select the api and write_repository scopes");
+    mocks.coverage = { kind: "gitlab_bot", integrationId: "bot", label: "GitLab bot" };
+    const covered = renderToStaticMarkup(
+      createElement(
+        OnboardingGit,
+        gitProps({
+          sources: { github: false, gitlab: true, pat: false },
+          initialDraft: { ...EMPTY_ONBOARDING_DRAFT, repoUrl: "https://gitlab.com/acme/repo" },
+        }),
+      ),
+    );
+    expect(text(covered)).toContain("Covered by @unc-bot");
+    expect(covered).not.toContain('data-testid="settings-gitlab-bot-form"');
+  });
+});
+
+it.each([
+  [["acme"], "Must be under acme."],
+  [["acme", "platform/api"], "Must be under acme or platform/api."],
+  [["a", "b", "c"], "Must be under a, b or c."],
+  [["a", "b", "c", "d"], "Must be under a, b, c or d."],
+])("places the full GitLab hint under the URL label for %j", (paths, hint) => {
+  mocks.inventory = [
+    {
+      id: "bot",
+      accessMode: "all_projects",
+      provider: "gitlab_bot",
+      status: "connected",
+      gitlabBot: {
+        botLogin: "unc-bot",
+        host: "gitlab.com",
+        namespaces: paths.map((path) => ({ kind: "group", path, accessLevel: 30 })),
+      },
+    },
+  ];
+  const html = renderToStaticMarkup(
+    createElement(
+      OnboardingGit,
+      gitProps({
+        sources: { github: false, gitlab: true, pat: false },
+        initialDraft: { ...EMPTY_ONBOARDING_DRAFT, repoUrl: "https://outside.example/repo" },
+      }),
+    ),
+  );
+  expect(text(html)).toContain(hint);
+  expect(html.indexOf(hint)).toBeLessThan(html.indexOf('id="onboarding-repo-url"'));
+  expect(html.indexOf("outside the selected bot")).toBeLessThan(html.indexOf('id="git-github"'));
+});
+
+it("returns all top-level pushable paths while keeping subtitle abbreviation", () => {
+  const namespaces = [
+    { kind: "group" as const, path: "a", accessLevel: 30 },
+    { kind: "group" as const, path: "a/sub", accessLevel: 40 },
+    { kind: "project" as const, path: "a/repo", projectId: "1", accessLevel: 30 },
+    { kind: "group" as const, path: "b", accessLevel: 40 },
+    { kind: "project" as const, path: "c/repo", projectId: "2", accessLevel: 30 },
+    { kind: "group" as const, path: "read-only", accessLevel: 20 },
+  ];
+  expect(gitlabBotPushablePaths(namespaces)).toEqual(["a", "b", "c/repo"]);
+  expect(gitlabBotSubtitle({ host: "gitlab.com", namespaces })).toBe("gitlab.com · a, b +1");
+  expect(gitlabBotPushablePaths([])).toEqual([]);
+  expect(gitlabBotSubtitle({ host: "gitlab.com", namespaces: [] })).toBe(
+    "gitlab.com · no namespaces it can push to",
+  );
+});
+
+it("keeps the settings repository URL row free of onboarding description and alignment", () => {
+  const row = RepoUrlRow({
+    id: "project-attach-repo-url",
+    testId: "project-repo-attach-url",
+    value: "https://gitlab.com/acme/repo",
+    onChange: vi.fn(),
+    disabled: false,
+  });
+  const html = renderToStaticMarkup(row);
+  expect(html).toContain('for="project-attach-repo-url"');
+  expect(html).toContain('data-testid="project-repo-attach-url"');
+  expect(html).not.toContain("shead-desc");
+  expect(html).not.toContain("sm:items-start");
+});
+
+describe("GitHub App manifest callback copy", () => {
+  it.each([
+    [
+      "invalid_state",
+      "The GitHub round trip expired or started in another session. Start again from GitHub App settings.",
+    ],
+    ["forbidden", "Only an instance admin can create the GitHub App."],
+    ["env_override", "The GitHub App comes from environment variables; nothing was stored."],
+    [
+      "already_configured",
+      "A GitHub App is already configured. Remove it before creating another.",
+    ],
+    [
+      "github_exchange_failed",
+      "GitHub did not hand over the App credentials. The App may exist on GitHub; delete it there and try again.",
+    ],
+    ["provider supplied text", "Creating the GitHub App failed."],
+    ["toString", "Creating the GitHub App failed."],
+  ])("maps %s to fixed callback copy", (code, message) => {
+    expect(githubAppManifestErrorMessage(code)).toBe(message);
+  });
+});
+
+describe("Connect existing installation view", () => {
+  it("shows the target organization and linked identity step", () => {
+    mocks.appConfigured = true;
+    const html = text(
+      renderToStaticMarkup(
+        createElement(GithubAppConnectSubview, {
+          accountId: "a",
+          accountSlug: "confirmed-org",
+          installationHint: "42",
+          onDone: () => undefined,
+        }),
+      ),
+    );
+    expect(html).toContain("Installed on GitHub. Choose the unc organization to connect it to.");
+    expect(html).toContain("confirmed-org");
+    expect(html).toContain("Link GitHub");
+  });
+
+  it("keeps Cancel in settings but hides it in the onboarding chooser; Retry precedes Link", () => {
+    mocks.appConfigured = true;
+    const settings = renderToStaticMarkup(
+      createElement(GithubAppConnectSubview, { accountId: "a", onDone: vi.fn() }),
+    );
+    expect(settings).toContain("Cancel</button>");
+    mocks.params.set("githubApp", "connect");
+    const onboarding = renderToStaticMarkup(
+      createElement(
+        OnboardingGit,
+        gitProps({
+          accountId: "a",
+          sources: { github: true, gitlab: false, pat: false },
+          outcome: null,
+          save: vi.fn().mockResolvedValue(true),
+          refresh: vi.fn(),
+        }),
+      ),
+    );
+    expect(onboarding).not.toContain("Cancel</button>");
+    expect(onboarding.indexOf("Retry</button>")).toBeGreaterThan(-1);
+    expect(onboarding.indexOf("Link GitHub</button>")).toBeGreaterThan(
+      onboarding.indexOf("Retry</button>"),
+    );
+  });
+
+  it("clears the callback when the GitHub card switches off", () => {
+    mocks.appConfigured = true;
+    mocks.params = new URLSearchParams("githubApp=connect&installationId=42&linkError=1&keep=1");
+    const save = vi.fn().mockResolvedValue(true);
+    let tree: ReactNode = null;
+    function Capture() {
+      tree = OnboardingGit(
+        gitProps({
+          accountId: "a",
+          sources: { github: true, gitlab: false, pat: false },
+          outcome: null,
+          save,
+          refresh: vi.fn(),
+        }),
+      );
+      return null;
+    }
+    renderToStaticMarkup(createElement(Capture));
+    const toggle = jsxNodes<{
+      children?: ReactNode;
+      id?: string;
+      onCheckedChange?: (value: boolean) => void;
+    }>(tree).find((n) => n.props.id === "git-github");
+    toggle?.props.onCheckedChange?.(false);
+    expect(mocks.replace).toHaveBeenCalledWith("/onboarding?keep=1");
+    expect(save).toHaveBeenCalledWith(
+      {
+        sources: { github: false, gitlab: false, pat: false },
+        draft: {
+          repoUrl: "https://github.com/acme/repo",
+          slug: "repo",
+          source: "pat",
+          integrationId: "",
+        },
+      },
+      1,
+    );
+  });
+
+  it("preselects a visible hint and labels installations bound elsewhere", () => {
+    mocks.appConfigured = true;
+    mocks.githubLinked = true;
+    const html = renderToStaticMarkup(
+      createElement(GithubAppConnectSubview, {
+        accountId: "a",
+        installationHint: "42",
+        onDone: () => undefined,
+      }),
+    );
+    expect(html).toMatch(/checked=""[^>]*value="42"|value="42"[^>]*checked=""/);
+    expect(text(html)).toContain("acme Organization");
+    expect(text(html)).toContain("personal User");
+    expect(text(html)).toContain("Bound to another organization");
+    expect(text(html)).toContain("Connect to confirmed-org");
+  });
+
+  it("refuses an unseen hint and offers reconnect for a rejected user token", () => {
+    mocks.appConfigured = true;
+    mocks.githubLinked = true;
+    const props = { accountId: "a", installationHint: "99", onDone: () => undefined };
+    const html = renderToStaticMarkup(createElement(GithubAppConnectSubview, props));
+    expect(text(html)).toContain("cannot access the returned installation");
+    expect(html).toMatch(/data-testid="settings-github-app-connect-submit"[^>]*disabled/);
+    mocks.installationError = new Error("link_reauth");
+    expect(text(renderToStaticMarkup(createElement(GithubAppConnectSubview, props)))).toContain(
+      "Reconnect GitHub",
+    );
+  });
+});
+
+it.each([true, false])(
+  "honors an onboarding Connect return with an active installation and github source %s",
+  (github) => {
+    mocks.appConfigured = true;
+    mocks.githubLinked = true;
+    mocks.inventory = [
+      {
+        id: "personal-installation",
+        provider: "github_app",
+        status: "connected",
+        githubApp: { targetLogin: "existing-personal", repositorySelection: "all" },
+      },
+    ];
+    mocks.params = new URLSearchParams("githubApp=connect&installationId=42");
+    const html = renderToStaticMarkup(
+      createElement(
+        OnboardingGit,
+        gitProps({
+          accountId: "a",
+          sources: { github, gitlab: false, pat: false },
+          outcome: null,
+          save: vi.fn().mockResolvedValue(true),
+          refresh: vi.fn().mockResolvedValue(undefined),
+        }),
+      ),
+    );
+    expect(html).toContain('data-testid="settings-github-app-connect"');
+    expect(html).not.toContain('data-testid="onboarding-github-installed"');
+    expect(html).toMatch(/checked=""[^>]*value="42"|value="42"[^>]*checked=""/);
+    expect(text(html)).toContain("Connect to confirmed-org");
+  },
+);
+
+describe("Trustee key rotation settings", () => {
+  const activeKid = "22222222-2222-4222-8222-222222222222";
+  const oldKid = "11111111-1111-4111-8111-111111111111";
+  const newKid = "33333333-3333-4333-8333-333333333333";
+  const createdAt = new Date("2026-11-16T09:00:00.000Z");
+  type Status = Parameters<typeof KbsKeyGenerations>[0]["status"];
+  function status(overrides: Partial<Status> = {}): Status {
+    return {
+      accountId: "account",
+      url: "https://trustee.example.test",
+      trustAnchor: null,
+      hosted: true,
+      pending: false,
+      generations: [
+        { kid: activeKid, status: "active", createdAt, retireRequestedAt: null, retiredAt: null },
+      ],
+      runtimes: [],
+      rotation: null,
+      ...overrides,
+    };
+  }
+  function rotation(
+    overrides: Partial<NonNullable<Status["rotation"]>> = {},
+  ): NonNullable<Status["rotation"]> {
+    return {
+      retiringKid: oldKid,
+      oldSecrets: 3,
+      pendingPushes: 2,
+      resealError: null,
+      converged: false,
+      phase: "resealing",
+      ...overrides,
+    };
+  }
+  function view(data: Status, canManage = true, pending = false) {
+    const onRotate = vi.fn();
+    const onRetire = vi.fn();
+    const onConfirm = vi.fn();
+    const tree = KbsKeyGenerations({
+      status: data,
+      canManage,
+      pending,
+      onRotate,
+      onRetire,
+      onConfirm,
+    });
+    return { tree, html: renderToStaticMarkup(tree), onRotate, onRetire, onConfirm };
+  }
+  const draft = {
+    kid: newKid,
+    publicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    signature: "synthetic-authority-signature",
+  };
+  function form(hosted: boolean, options: Partial<Parameters<typeof KbsRotationForm>[0]> = {}) {
+    const onSubmit = vi.fn();
+    const onInvalid = vi.fn();
+    const onDraftChange = vi.fn();
+    const props = {
+      accountId: "account",
+      expectedKid: activeKid,
+      hosted,
+      draft,
+      pending: false,
+      error: null,
+      onSubmit,
+      onInvalid,
+      onDraftChange,
+      onCancel: vi.fn(),
+      ...options,
+    };
+    const tree = KbsRotationForm(props);
+    return {
+      tree,
+      html: renderToStaticMarkup(tree),
+      onSubmit,
+      onInvalid,
+      onDraftChange,
+      submit: () => {
+        findByTestId(tree, "kbs-rotation-form")?.onSubmit?.({ preventDefault: vi.fn() });
+      },
+    };
+  }
+  it("shows generation dates and secrets/push progress, gating retirement on all convergence checks", () => {
+    const data = status({
+      generations: [
+        {
+          kid: oldKid,
+          status: "retiring",
+          createdAt,
+          retireRequestedAt: new Date("2026-11-16T10:00:00.000Z"),
+          retiredAt: null,
+        },
+        { kid: activeKid, status: "active", createdAt, retireRequestedAt: null, retiredAt: null },
+        {
+          kid: "44444444-4444-4444-8444-444444444444",
+          status: "retired",
+          createdAt,
+          retireRequestedAt: createdAt,
+          retiredAt: new Date("2026-11-16T11:00:00.000Z"),
+        },
+      ],
+      rotation: rotation({ resealError: "1 secret could not be re-sealed" }),
+      runtimes: [
+        {
+          id: "one",
+          name: "Old store",
+          storeEncrypted: true,
+          storeKeyKid: oldKid,
+          state: "old_key",
+        },
+        {
+          id: "two",
+          name: "Unreported store",
+          storeEncrypted: null,
+          storeKeyKid: null,
+          state: "not_reported",
+        },
+        {
+          id: "three",
+          name: "New store",
+          storeEncrypted: true,
+          storeKeyKid: activeKid,
+          state: "converged",
+        },
+        {
+          id: "four",
+          name: "Plain store",
+          storeEncrypted: false,
+          storeKeyKid: null,
+          state: "plain",
+        },
+      ],
+    });
+    const progress = view(data);
+    expect(progress.html).toContain('data-testid="kbs-generations"');
+    expect(progress.html).toContain('dateTime="2026-11-16T09:00:00.000Z"');
+    expect(text(progress.html)).toContain("Retirement requested");
+    expect(text(progress.html)).toContain("2026-11-16 10:00 UTC");
+    expect(text(progress.html)).toContain("2026-11-16 11:00 UTC");
+    expect(text(progress.html)).toContain("Secrets on old key3");
+    expect(text(progress.html)).toContain("Pending pushes on old key2");
+    expect(text(progress.html)).toContain("1 secret could not be re-sealed");
+    for (const state of ["old key", "not reported", "converged", "plain"])
+      expect(text(progress.html)).toContain(state);
+    expect(findByTestId(progress.tree, "kbs-retire")?.disabled).toBe(true);
+    expect(findByTestId(progress.tree, "kbs-rotate")?.disabled).toBe(true);
+    const ready = view({
+      ...data,
+      rotation: rotation({ oldSecrets: 0, pendingPushes: 0, converged: true, phase: "ready" }),
+    });
+    expect(findByTestId(ready.tree, "kbs-retire")?.disabled).toBe(false);
+    findByTestId(ready.tree, "kbs-retire")?.onClick?.();
+    expect(ready.onRetire).toHaveBeenCalledExactlyOnceWith(oldKid);
+    expect(text(ready.html)).toContain("Ready to retire");
+  });
+  it("opens rotation with the active kid and submits the hosted confirmation without a BYO bundle", () => {
+    const ready = view(status());
+    findByTestId(ready.tree, "kbs-rotate")?.onClick?.();
+    expect(ready.onRotate).toHaveBeenCalledExactlyOnceWith(activeKid);
+    const hosted = form(true);
+    expect(hosted.html).not.toContain('id="kbs-rotation-public-key"');
+    hosted.submit();
+    expect(hosted.onSubmit).toHaveBeenCalledExactlyOnceWith({
+      accountId: "account",
+      expectedKid: activeKid,
+    });
+  });
+  it("submits a validated BYO public bundle and refuses malformed input before mutation", () => {
+    const byo = form(false);
+    expect(text(byo.html)).toContain("New key ID (kid)");
+    expect(text(byo.html)).toContain("Public key");
+    expect(text(byo.html)).toContain("Authority signature");
+    findByTestId(byo.tree, "kbs-rotation-public-key")?.onChange?.({
+      target: { value: "new public key" },
+    });
+    expect(byo.onDraftChange).toHaveBeenCalledExactlyOnceWith({
+      ...draft,
+      publicKey: "new public key",
+    });
+    byo.submit();
+    expect(byo.onSubmit).toHaveBeenCalledExactlyOnceWith({
+      accountId: "account",
+      expectedKid: activeKid,
+      bundle: draft,
+    });
+    const invalid = form(false, { draft: { ...draft, kid: "not-a-uuid" } });
+    invalid.submit();
+    expect(invalid.onSubmit).not.toHaveBeenCalled();
+    expect(invalid.onInvalid).toHaveBeenCalledWith(
+      "Enter a valid key ID, public key and authority signature.",
+    );
+    const waiting = form(false, { pending: true, error: "Authority refused the bundle" });
+    waiting.submit();
+    expect(waiting.onSubmit).not.toHaveBeenCalled();
+    expect(waiting.html).toContain('role="alert"');
+    expect(text(waiting.html)).toContain("Authority refused the bundle");
+    expect(findByTestId(waiting.tree, "kbs-rotation-submit")?.disabled).toBe(true);
+  });
+  it("offers hosted retry or BYO confirm after retirement has been requested", () => {
+    const awaiting = rotation({ phase: "awaiting_authority", converged: true });
+    const hosted = view(status({ rotation: awaiting }));
+    expect(text(hosted.html)).toContain("Authority retirement pending — retry");
+    findByTestId(hosted.tree, "kbs-retire-retry")?.onClick?.();
+    expect(hosted.onRetire).toHaveBeenCalledExactlyOnceWith(oldKid);
+    expect(findByTestId(hosted.tree, "kbs-retire-confirm")).toBeNull();
+    const byo = view(status({ hosted: false, rotation: awaiting }));
+    expect(text(byo.html)).toContain(
+      `Retire generation ${oldKid} at your authority, then confirm.`,
+    );
+    findByTestId(byo.tree, "kbs-retire-confirm")?.onClick?.();
+    expect(byo.onConfirm).toHaveBeenCalledExactlyOnceWith(oldKid);
+    expect(findByTestId(byo.tree, "kbs-retire-retry")).toBeNull();
+    const pending = view(status({ hosted: false, rotation: awaiting }), true, true);
+    expect(findByTestId(pending.tree, "kbs-retire-confirm")?.disabled).toBe(true);
+  });
+  it("keeps store warnings visible after retirement and presents members with read-only status", () => {
+    const data = status({
+      runtimes: [
+        {
+          id: "one",
+          name: "Offline old store",
+          storeEncrypted: true,
+          storeKeyKid: oldKid,
+          state: "old_key",
+        },
+      ],
+    });
+    const retired = view(data);
+    expect(retired.html).toContain("A runtime store reports an old key");
+    expect(retired.html).not.toContain('data-testid="kbs-rotation-progress"');
+    for (const current of [
+      data,
+      { ...data, rotation: rotation() },
+      { ...data, rotation: rotation({ phase: "awaiting_authority" }) },
+    ]) {
+      const member = view(current, false);
+      for (const id of ["kbs-rotate", "kbs-retire", "kbs-retire-retry", "kbs-retire-confirm"])
+        expect(findByTestId(member.tree, id)).toBeNull();
+      expect(member.html).toContain('data-testid="kbs-runtime-stores"');
+    }
+  });
+  it.each([
+    ["kbs_rotation_failed", "The authority could not rotate the key. Retry the rotation."],
+    [
+      "kbs_retirement_pending",
+      "Authority retirement is pending. Retry to finish retiring the old generation.",
+    ],
+    [
+      'key_not_converged:{"oldSecrets":1}',
+      "Retirement is blocked. Wait for secrets, pending pushes and runtime stores to converge.",
+    ],
+    ["Invalid account key bundle", "Invalid account key bundle"],
+  ])("maps %s to inline error copy", (message, expected) => {
+    expect(kbsSettingsErrorMessage(message)).toBe(expected);
+  });
+});
+
+it("suppresses only the transport text in the onboarding workflow picker", () => {
+  const picker = createElement(PlaybookPicker, {
+    hasRepository: false,
+    value: [],
+    onChange: vi.fn(),
+    disabled: false,
+  });
+  mocks.playbookError = new TRPCClientError("transport failure");
+  expect(renderToStaticMarkup(picker)).toContain("transport failure");
+  expect(renderToStaticMarkup(createElement(HideTransportErrors, null, picker))).not.toContain(
+    "transport failure",
+  );
+  mocks.playbookError = new Error("application failure");
+  expect(renderToStaticMarkup(createElement(HideTransportErrors, null, picker))).toContain(
+    "application failure",
+  );
+});
+
+it.each([
+  ["CONFLICT", -32009, 409, "Onboarding progress changed"],
+  ["INTERNAL_SERVER_ERROR", -32603, 500, "Runtime publication failed"],
+] as const)(
+  "refreshes a failed Runtime creation (%s) to the saved Connect step without replaying it",
+  async (code, rpcCode, httpStatus, message) => {
+    mocks.onboardingStep = "runtime";
+    mocks.captureEffects = true;
+    mocks.stateValues = new Map();
+    let tree: ReactNode = null;
+    function CapturePage() {
+      mocks.stateCursor = 0;
+      const page = OnboardingPage();
+      if (!isValidElement<{ children: ReactNode }>(page) || !isValidElement(page.props.children))
+        throw new Error("Missing page content");
+      tree = callChild(page.props.children);
+      return null;
+    }
+    renderToStaticMarkup(createElement(CapturePage));
+    mocks.effects[0]?.();
+    const unsubscribe = mocks.effects[1]?.();
+    const runtime = jsxNodes<Parameters<typeof RuntimeCreateForm>[0] & { children?: ReactNode }>(
+      tree,
+    ).find((node) => node.type === RuntimeCreateForm);
+    if (!runtime) throw new Error("Missing Runtime form");
+    const runtimeProps = runtime.props;
+    mocks.runtimeCreate.mockRejectedValue(
+      new TRPCClientError(message, {
+        result: { error: { code: rpcCode, message, data: { code, httpStatus } } },
+      }),
+    );
+    mocks.invalidateBootstrap.mockImplementation(async () => {
+      mocks.onboardingStep = "connect";
+      mocks.onboardingRevision = 2;
+      await Promise.resolve();
+    });
+    mocks.captureEffects = false;
+    mocks.stateValues = new Map();
+    let form: ReactNode = null;
+    function CaptureRuntime() {
+      mocks.stateCursor = 0;
+      form = RuntimeCreateForm(runtimeProps);
+      return null;
+    }
+    function renderForm() {
+      renderToStaticMarkup(createElement(CaptureRuntime));
+      return jsxNodes<{
+        children?: ReactNode;
+        id?: string;
+        onChange?: (name: string) => void;
+        onSubmit?: (event: SyntheticEvent<HTMLFormElement>) => void;
+      }>(form);
+    }
+    const errorToast = vi.spyOn(toast, "error").mockReturnValue(1);
+    try {
+      renderForm()
+        .find((node) => node.props.id === "runtime-name")
+        ?.props.onChange?.("stale-runtime");
+      const preventDefault: () => void = vi.fn();
+      renderForm()
+        .find((node) => node.type === "form")
+        ?.props.onSubmit?.({ preventDefault } as SyntheticEvent<HTMLFormElement>);
+      await vi.waitFor(() => {
+        expect(mocks.invalidateBootstrap).toHaveBeenCalledOnce();
+      });
+      expect(mocks.runtimeCreate).toHaveBeenCalledExactlyOnceWith({
+        name: "stale-runtime",
+        onboarding: { revision: 1 },
+      });
+      mocks.stateValues = null;
+      const html = renderToStaticMarkup(createElement(OnboardingPage));
+      expect(html).toContain('data-testid="onboarding-step-3" data-state="current"');
+      expect(text(html)).toContain("Connect your runtime");
+      expect(mocks.runtimeCreate).toHaveBeenCalledOnce();
+      expect(errorToast).toHaveBeenCalledExactlyOnceWith(message);
+    } finally {
+      unsubscribe?.();
+      errorToast.mockRestore();
+    }
+  },
+);
+
+it("resyncs a FORBIDDEN Project creation to completed onboarding and routes home", async () => {
+  mocks.onboardingStep = "project";
+  mocks.onboardingDraft = {
+    ...EMPTY_ONBOARDING_DRAFT,
+    connectRepository: false,
+    slug: "first-project",
+  };
+  mocks.captureEffects = true;
+  const pageState = new Map<number, object | string | number | boolean | null | undefined>();
+  mocks.stateValues = pageState;
+  let tree: ReactNode = null;
+  function CapturePage() {
+    mocks.stateCursor = 0;
+    const page = OnboardingPage();
+    if (!isValidElement<{ children: ReactNode }>(page) || !isValidElement(page.props.children))
+      throw new Error("Missing page content");
+    tree = callChild(page.props.children);
+    return null;
+  }
+  renderToStaticMarkup(createElement(CapturePage));
+  mocks.effects[0]?.();
+  const project = jsxNodes<Parameters<typeof ProjectCreateForm>[0] & { children?: ReactNode }>(
+    tree,
+  ).find((node) => node.type === ProjectCreateForm);
+  if (!project) throw new Error("Missing Project form");
+  const projectProps = project.props;
+  mocks.onboardingCreate.mockRejectedValue(
+    new TRPCClientError("Onboarding already completed", {
+      result: {
+        error: {
+          code: -32003,
+          message: "Onboarding already completed",
+          data: { code: "FORBIDDEN", httpStatus: 403 },
+        },
+      },
+    }),
+  );
+  mocks.invalidateBootstrap.mockImplementation(async () => {
+    mocks.onboardingCompleted = true;
+    mocks.onboardingStep = null;
+    await Promise.resolve();
+  });
+  mocks.captureEffects = false;
+  mocks.stateValues = new Map();
+  let form: ReactNode = null;
+  function CaptureProject() {
+    mocks.stateCursor = 0;
+    form = ProjectCreateForm(projectProps);
+    return null;
+  }
+  const errorToast = vi.spyOn(toast, "error").mockReturnValue(1);
+  try {
+    renderToStaticMarkup(createElement(CaptureProject));
+    const preventDefault: () => void = vi.fn();
+    jsxNodes<{ children?: ReactNode; onSubmit?: (event: SyntheticEvent<HTMLFormElement>) => void }>(
+      form,
+    )
+      .find((node) => node.type === "form")
+      ?.props.onSubmit?.({ preventDefault } as SyntheticEvent<HTMLFormElement>);
+    await vi.waitFor(() => {
+      expect(mocks.invalidateBootstrap).toHaveBeenCalledOnce();
+    });
+    expect(mocks.onboardingCreate).toHaveBeenCalledOnce();
+    expect(errorToast).toHaveBeenCalledExactlyOnceWith("Onboarding already completed");
+    mocks.stateValues = pageState;
+    mocks.captureEffects = true;
+    mocks.effects = [];
+    renderToStaticMarkup(createElement(CapturePage));
+    // Terminal status redirect runs when the create fence has cleared.
+    mocks.effects[2]?.();
+    expect(mocks.replace).toHaveBeenCalledExactlyOnceWith("/home");
+    expect(mocks.onboardingCreate).toHaveBeenCalledOnce();
+  } finally {
+    errorToast.mockRestore();
+    mocks.captureEffects = false;
+  }
+});
+
+it("renders status-only setup rail entries on the Project step", () => {
+  mocks.onboardingStep = "project";
+  const html = renderToStaticMarkup(createElement(OnboardingPage));
+  const rail = html.slice(html.indexOf("<nav"), html.indexOf("</nav>"));
+  expect(rail).toContain('data-testid="onboarding-step-4" data-state="done"');
+  expect(rail).not.toContain("<button");
+  expect(rail).not.toContain("<a ");
+});
+
+it.each([
+  ["pat", "Enter the token again on the Git step."],
+  ["github", "Check the repository again on the Git step."],
+  ["gitlab", "Check the repository again on the Git step."],
+] as const)("maps a reloaded %s repository draft to the Project callout", (source, message) => {
+  mocks.onboardingStep = "project";
+  mocks.onboardingDraft = {
+    ...EMPTY_ONBOARDING_DRAFT,
+    source,
+    slug: "acme",
+    description: "Example project",
+    repoUrl: "https://github.com/acme/repo",
+  };
+  mocks.onboardingSources = {
+    github: source === "github",
+    gitlab: source === "gitlab",
+    pat: source === "pat",
+  };
+  const html = renderToStaticMarkup(createElement(OnboardingPage));
+  expect(text(html)).toContain(message);
+  expect(html).toContain('data-testid="new-project-back-git"');
+  expect(html).toContain('data-testid="new-project-description"');
+  expect(html).toContain("Example project");
+  expect(html).not.toContain('data-testid="new-project-repo"');
+});
+
+it("places lost-key runtime replacement next to Skip in the Connect footer", () => {
+  mocks.onboardingStep = "connect";
+  const html = renderToStaticMarkup(createElement(OnboardingPage));
+  expect(text(html)).toContain("runtime key is shown only once");
+  const footer = html.slice(html.indexOf('class="mt-4 flex justify-end gap-2"'));
+  expect(footer).toContain("Replace runtime</button>");
+  expect(footer).toContain('data-testid="onboarding-connect-skip"');
+  expect(html.indexOf("Waiting for connection")).toBeLessThan(
+    html.indexOf("Replace runtime</button>"),
+  );
+  expect(footer.indexOf("Replace runtime</button>")).toBeLessThan(
+    footer.indexOf('data-testid="onboarding-connect-skip"'),
+  );
+});
+
+it.each([true, false])(
+  "reports a network failed forge link and keeps text in settings only (onboarding=%s)",
+  async (onboarding) => {
+    setAcmeTenant();
+    mocks.appConfigured = true;
+    mocks.linkSocial.mockRejectedValue(new TypeError("network failed"));
+    const reporter = browserServerReachability();
+    if (!reporter) throw new Error("Missing browser reachability");
+    const observe = vi.spyOn(reporter, "observeNetworkFailure").mockImplementation(() => undefined);
+    const refresh = vi.fn().mockResolvedValue(undefined);
+    const errorToast = vi.spyOn(toast, "error").mockReturnValue(1);
+    mocks.stateValues = new Map();
+    let tree: ReactNode = null;
+    function Capture() {
+      mocks.stateCursor = 0;
+      if (onboarding) {
+        const git = OnboardingGit(
+          gitProps({
+            accountId: "a",
+            sources: { github: true, gitlab: false, pat: false },
+            outcome: null,
+            save: vi.fn().mockResolvedValue(true),
+            refresh,
+          }),
+        );
+        const panel = jsxNodes<{ children?: ReactNode }>(git).find(
+          (node) => typeof node.type === "function" && node.type.name === "GithubPanel",
+        );
+        if (!panel) throw new Error("Missing GitHub panel");
+        tree = callChild(panel);
+      } else {
+        tree = GithubAppConnectSubview({ accountId: "a", onDone: vi.fn() });
+      }
+      return tree;
+    }
+    const view = createElement(Capture);
+    const render = () =>
+      renderToStaticMarkup(onboarding ? createElement(HideTransportErrors, null, view) : view);
+    try {
+      render();
+      const link = jsxNodes<{ children?: ReactNode; onClick?: () => void }>(tree).find(
+        (node) =>
+          node.type === "button" &&
+          node.props.children === (onboarding ? "Link GitHub account" : "Link GitHub"),
+      );
+      if (!link?.props.onClick) throw new Error("Missing link action");
+      link.props.onClick();
+      await vi.waitFor(() => {
+        expect(observe).toHaveBeenCalledWith(
+          expect.objectContaining({ message: "network failed" }),
+        );
+        if (onboarding) expect(refresh).toHaveBeenCalled();
+        else
+          expect(errorToast).toHaveBeenCalledWith(
+            "GitHub could not be reconnected: network failed",
+          );
+      });
+      if (onboarding) {
+        expect(render()).not.toContain("network failed");
+        expect(errorToast).not.toHaveBeenCalled();
+      }
+    } finally {
+      mocks.stateValues = null;
+      observe.mockRestore();
+      errorToast.mockRestore();
+    }
+  },
+);
+
+it.each([true, false])(
+  "hides unshaped GitLab bot probe errors only inside onboarding (onboarding=%s)",
+  async (onboarding) => {
+    mocks.stateValues = new Map();
+    mocks.probeBot.mockRejectedValue(new TRPCClientError("probe transport failure"));
+    let tree: ReactNode = null;
+    function Capture() {
+      mocks.stateCursor = 0;
+      tree = GitlabBotAddSubview({
+        accountId: "a",
+        projects: [],
+        onDone: vi.fn(),
+        embedded: onboarding,
+      });
+      return tree;
+    }
+    const view = createElement(Capture);
+    const render = () =>
+      renderToStaticMarkup(onboarding ? createElement(HideTransportErrors, null, view) : view);
+    const tokenControl = () =>
+      jsxNodes<{
+        children?: ReactNode;
+        id?: string;
+        onChange?: (value: string) => void;
+        onBlur?: () => void;
+      }>(tree).find((node) => node.props.id === "gitlab-bot-token");
+    try {
+      render();
+      tokenControl()?.props.onChange?.("test-token");
+      render();
+      tokenControl()?.props.onBlur?.();
+      await vi.waitFor(() => {
+        expect(mocks.probeBot).toHaveBeenCalledOnce();
+        expect(render()).not.toContain("Checking the token with GitLab");
+      });
+      expect(render().includes("probe transport failure")).toBe(!onboarding);
+    } finally {
+      mocks.stateValues = null;
+    }
+  },
+);
+
+it.each([
+  [new Response("proxy unavailable", { status: 503 }), true],
+  [Response.json({ message: "app refused" }, { status: 503 }), false],
+])(
+  "classifies forge link HTTP failure by response type (transport=%s)",
+  async (response, transport) => {
+    setAcmeTenant();
+    const reporter = browserServerReachability();
+    if (!reporter) throw new Error("Missing reachability reporter");
+    const observe = vi.spyOn(reporter, "observeResponse").mockImplementation(() => undefined);
+    mocks.linkSocial.mockImplementation(
+      (input: { fetchOptions: { onResponse: (context: { response: Response }) => void } }) => {
+        input.fetchOptions.onResponse({ response });
+        return Promise.resolve({ error: { message: "link failed", status: 503 } });
+      },
+    );
+    try {
+      await expect(
+        reconnectForgeLink("github", {
+          callbackURL: "/onboarding",
+          errorCallbackURL: "/onboarding",
+        }),
+      ).resolves.toEqual({ transport, message: "link failed" });
+      expect(observe).toHaveBeenCalledWith(response);
+    } finally {
+      observe.mockRestore();
+    }
+  },
+);
+
+describe("onboarding repository choice", () => {
+  const pat = { github: false, gitlab: false, pat: true };
+  const none = { github: false, gitlab: false, pat: false };
+  const staged: OnboardingStagedToken = {
+    envelope: TEST_SEALED_ENVELOPE,
+    origin: "https://github.com",
+    last4: "abcd",
+  };
+  function gitHtml(overrides: Partial<Parameters<typeof OnboardingGit>[0]> = {}) {
+    return renderToStaticMarkup(createElement(OnboardingGit, gitProps(overrides)));
+  }
+  function captureGit(overrides: Partial<Parameters<typeof OnboardingGit>[0]> = {}) {
+    mocks.stateValues = new Map();
+    let tree: ReactNode = null;
+    const props = gitProps(overrides);
+    function Capture() {
+      mocks.stateCursor = 0;
+      tree = OnboardingGit(props);
+      return null;
+    }
+    function render() {
+      renderToStaticMarkup(createElement(Capture));
+      return tree;
+    }
+    function nodes() {
+      return jsxNodes<{
+        children?: ReactNode;
+        id?: string;
+        "data-testid"?: string;
+        open?: boolean;
+        checked?: boolean;
+        disabled?: boolean;
+        onCheckedChange?: (value: boolean) => void;
+        onChange?: (value: string) => void;
+        onClick?: () => void;
+        beforeRedirect?: () => Promise<boolean>;
+      }>(render());
+    }
+    return { render, nodes, props };
+  }
+  it.each(["network", "proxy"] as const)(
+    "recovers the GitHub card when the health read alone fails (%s)",
+    async (failure) => {
+      setAcmeTenant();
+      const reporter = browserServerReachability();
+      if (!reporter) throw new Error("Missing reachability reporter");
+      const transitions: boolean[] = [];
+      onlineManager.setEventListener((setOnline) =>
+        reporter.subscribe((reachable) => {
+          transitions.push(reachable);
+          setOnline(reachable);
+        }),
+      );
+      mocks.realHealth = true;
+      mocks.captureEffects = true;
+      const probe = Promise.withResolvers<Response>();
+      const health = () =>
+        Response.json({
+          status: "ok",
+          externalPublicOrigin: "https://unc.example.test",
+          externalPublicOriginConfigured: true,
+        });
+      const fetchHealth = vi.fn<() => Promise<Response>>();
+      if (failure === "network")
+        fetchHealth.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+      else fetchHealth.mockResolvedValueOnce(new Response("Proxy unavailable", { status: 503 }));
+      fetchHealth.mockImplementationOnce(() => probe.promise).mockResolvedValueOnce(health());
+      vi.stubGlobal("fetch", fetchHealth);
+      const git = captureGit({ sources: none });
+      const first = git.nodes();
+      expect(first.find((node) => node.props.id === "git-github")?.props.disabled).toBe(true);
+      expect(
+        first.some((node) => node.props["data-testid"] === "onboarding-github-needs-origin"),
+      ).toBe(true);
+      const cleanup = mocks.effects[0]?.();
+      try {
+        await vi.waitFor(() => {
+          expect(fetchHealth).toHaveBeenCalledTimes(2);
+          expect(reporter.isReachable()).toBe(false);
+          expect(onlineManager.isOnline()).toBe(false);
+        });
+        probe.resolve(health());
+        await vi.waitFor(() => {
+          expect(reporter.isReachable()).toBe(true);
+          expect(onlineManager.isOnline()).toBe(true);
+          const nodes = git.nodes();
+          expect(nodes.find((node) => node.props.id === "git-github")?.props.disabled).toBe(false);
+          expect(
+            nodes.some((node) => node.props["data-testid"] === "onboarding-github-needs-origin"),
+          ).toBe(false);
+        });
+        expect(transitions).toEqual([false, true]);
+        expect(fetchHealth).toHaveBeenCalledTimes(3);
+      } finally {
+        cleanup?.();
+        probe.resolve(health());
+        onlineManager.setEventListener(() => () => undefined);
+        mocks.captureEffects = false;
+      }
+    },
+  );
+
+  it.each([
+    ["old", "new"],
+    ["custom-project", "custom-project"],
+  ])(
+    "flushes a URL change and follows only a repository-derived slug before a GitHub redirect (%s)",
+    async (slug, expectedSlug) => {
+      const save = vi.fn().mockResolvedValue(true);
+      const git = captureGit({
+        save,
+        initialDraft: {
+          ...EMPTY_ONBOARDING_DRAFT,
+          source: "github",
+          repoUrl: "https://github.com/acme/old",
+          slug,
+        },
+      });
+      git
+        .nodes()
+        .find((node) => node.type === RepoUrlRow)
+        ?.props.onChange?.("https://github.com/acme/new");
+      const flush = git.nodes().find((node) => node.props.beforeRedirect)?.props.beforeRedirect;
+      if (!flush) throw new Error("Missing GitHub redirect flush");
+      await expect(flush()).resolves.toBe(true);
+      expect(save).toHaveBeenCalledExactlyOnceWith(
+        {
+          sources: { github: true, gitlab: false, pat: false },
+          draft: {
+            repoUrl: "https://github.com/acme/new",
+            source: "github",
+            integrationId: "",
+            slug: expectedSlug,
+          },
+        },
+        1,
+      );
+    },
+  );
+  it("shows the repository URL before any connection cards and keeps Continue disabled without a URL", () => {
+    const html = gitHtml({ initialDraft: EMPTY_ONBOARDING_DRAFT, sources: none });
+    expect(html).toContain('data-testid="onboarding-repo-url"');
+    expect(html).not.toContain('id="git-github"');
+    expect(html).toMatch(/data-testid="onboarding-git-continue"[^>]*disabled/);
+    const cards = gitHtml({ sources: none });
+    expect(cards.indexOf('data-testid="onboarding-repo-url"')).toBeLessThan(
+      cards.indexOf('id="git-github"'),
+    );
+  });
+  it.each([
+    ["https://github.com/acme/repo", "git-gitlab"],
+    ["https://www.github.com:443/acme/repo", "git-gitlab"],
+    ["https://github.com.example/acme/repo", "git-github"],
+    ["https://github.com:8443/acme/repo", "git-github"],
+    ["https://gitlab.example/acme/repo", "git-github"],
+  ])("gates cards by parsed default-port HTTPS origin for %s", (repoUrl, blocked) => {
+    const git = captureGit({ initialDraft: { ...EMPTY_ONBOARDING_DRAFT, repoUrl }, sources: none });
+    const nodes = git.nodes();
+    expect(nodes.find((n) => n.props.id === blocked)?.props.disabled).toBe(true);
+    expect(
+      nodes.find((n) => n.props.id === (blocked === "git-github" ? "git-gitlab" : "git-github"))
+        ?.props.disabled,
+    ).toBe(false);
+    expect(nodes.find((n) => n.props.id === "git-pat")?.props.disabled).toBe(false);
+  });
+  it("shows only the first legacy choice and saves one-hot with the draft when another card turns on", async () => {
+    const save = vi.fn().mockResolvedValue(true);
+    const git = captureGit({ sources: { github: true, gitlab: true, pat: true }, save });
+    const controls = git.nodes();
+    expect(controls.find((n) => n.props.id === "git-github")?.props.checked).toBe(true);
+    expect(controls.find((n) => n.props.id === "git-pat")?.props.checked).toBe(false);
+    controls.find((n) => n.props.id === "git-pat")?.props.onCheckedChange?.(true);
+    await vi.waitFor(() => {
+      expect(save).toHaveBeenCalledWith(
+        {
+          sources: pat,
+          draft: {
+            repoUrl: "https://github.com/acme/repo",
+            slug: "repo",
+            source: "pat",
+            integrationId: "",
+          },
+        },
+        1,
+      );
+    });
+    expect(git.nodes().find((n) => n.props.id === "git-github")?.props.checked).toBe(false);
+    expect(git.nodes().find((n) => n.props.id === "git-pat")?.props.checked).toBe(true);
+  });
+  it.each([null, "runtime"])(
+    "saves the URL and leaves the source off when runtime connection is unknown (runtime=%s)",
+    async (runtimeId) => {
+      mocks.runtimeUnknown = true;
+      mocks.runtimeRefetch.mockResolvedValue({ data: { connected: false } });
+      const save = vi.fn().mockResolvedValue(true);
+      const git = captureGit({ sources: none, runtimeId, save });
+      git
+        .nodes()
+        .find((n) => n.props.id === "git-pat")
+        ?.props.onCheckedChange?.(true);
+      await vi.waitFor(() => {
+        expect(mocks.runtimeRefetch).toHaveBeenCalledOnce();
+        expect(save).toHaveBeenCalledWith(
+          {
+            sources: none,
+            draft: {
+              repoUrl: "https://github.com/acme/repo",
+              slug: "repo",
+              source: "pat",
+              integrationId: "",
+            },
+          },
+          1,
+        );
+        expect(git.nodes().find((n) => n.type === AlertDialog)?.props.open).toBe(true);
+      });
+      expect(git.nodes().find((n) => n.props.id === "git-pat")?.props.checked).toBe(false);
+      const copy = runtimeId
+        ? "Repositories are cloned and checked on a runtime, and yours isn't connected yet. Want to go back and connect it?"
+        : "Repositories are cloned and checked on a runtime, and that step was skipped. Want to go back and set one up?";
+      expect(git.nodes().some((node) => node.props.children === copy)).toBe(true);
+    },
+  );
+  it("uses selected-repository coverage, not the mere existence of an App or a placeholder result", () => {
+    mocks.appConfigured = true;
+    mocks.githubLinked = true;
+    mocks.inventory = [
+      {
+        id: "other",
+        provider: "github_app",
+        status: "connected",
+        githubApp: { targetLogin: "other", repositorySelection: "all" },
+      },
+    ];
+    const uncovered = gitHtml();
+    expect(text(uncovered)).toContain("Your App doesn&#x27;t cover this repository yet.");
+    expect(uncovered).toContain("Install on GitHub</button>");
+    expect(uncovered).not.toContain('data-testid="onboarding-github-installed"');
+    mocks.coverage = { kind: "github_app", integrationId: "other", label: "App" };
+    mocks.coveragePending = true;
+    expect(gitHtml()).toMatch(/data-testid="onboarding-git-continue"[^>]*disabled/);
+    mocks.coveragePending = false;
+    expect(gitHtml()).toContain("Installed on other");
+    expect(gitHtml()).not.toContain("Install on GitHub</button>");
+  });
+  it("shows a staged token replacement and clears the token on Replace or origin change", () => {
+    const onStageToken = vi.fn();
+    const initial = gitHtml({ sources: pat, stagedToken: staged });
+    const git = captureGit({ sources: pat, stagedToken: staged, onStageToken });
+    expect(text(initial)).toContain("••••abcd · Replace");
+    git
+      .nodes()
+      .find((n) => n.props["data-testid"] === "onboarding-token-replace")
+      ?.props.onClick?.();
+    expect(onStageToken).toHaveBeenCalledWith(null);
+    onStageToken.mockClear();
+    git
+      .nodes()
+      .find((n) => n.type === RepoUrlRow)
+      ?.props.onChange?.("https://gitlab.example/one/repo");
+    expect(onStageToken).toHaveBeenCalledWith(null);
+  });
+  it("flushes Skip, clears staged token and resets incompatible playbooks", async () => {
+    const save = vi.fn().mockResolvedValue(true);
+    const onStageToken = vi.fn();
+    const git = captureGit({
+      sources: pat,
+      stagedToken: staged,
+      onStageToken,
+      save,
+      initialDraft: {
+        ...EMPTY_ONBOARDING_DRAFT,
+        repoUrl: "https://github.com/acme/repo",
+        connectRepository: true,
+        playbookIds: ["feature"],
+      },
+    });
+    git
+      .nodes()
+      .find((n) => n.props["data-testid"] === "onboarding-git-skip")
+      ?.props.onClick?.();
+    await vi.waitFor(() => {
+      expect(save).toHaveBeenLastCalledWith(
+        { step: "project", draft: { connectRepository: false, playbookIds: [] } },
+        1,
+      );
+    });
+    expect(onStageToken).toHaveBeenCalledWith(null);
+  });
+  it("probes the chosen URL, stages the token and clears repo-less playbooks on Continue", async () => {
+    const save = vi.fn().mockResolvedValue(true);
+    const onStageToken = vi.fn();
+    const git = captureGit({
+      sources: pat,
+      stagedToken: staged,
+      onStageToken,
+      save,
+      initialDraft: {
+        ...EMPTY_ONBOARDING_DRAFT,
+        repoUrl: "https://github.com/acme/repo",
+        connectRepository: false,
+        playbookIds: ["discussion"],
+      },
+    });
+    git
+      .nodes()
+      .find((n) => n.props["data-testid"] === "onboarding-git-continue")
+      ?.props.onClick?.();
+    await vi.waitFor(() => {
+      expect(save).toHaveBeenLastCalledWith(
+        {
+          step: "project",
+          sources: pat,
+          draft: {
+            repoUrl: "https://github.com/acme/repo",
+            source: "pat",
+            integrationId: "",
+            connectRepository: true,
+            slug: "repo",
+            playbookIds: [],
+          },
+        },
+        1,
+      );
+    });
+    expect(mocks.probeRepository).toHaveBeenCalledWith({
+      accountId: "a",
+      repoUrl: "https://github.com/acme/repo",
+      gitToken: { envelope: staged.envelope, last4: staged.last4 },
+      connection: { kind: "pat" },
+    });
+    expect(onStageToken).toHaveBeenCalledWith(staged);
+  });
+  it("seals a freshly typed token and does not include it in progress patches", async () => {
+    const save = vi.fn().mockResolvedValue(true);
+    const onStageToken = vi.fn();
+    const git = captureGit({ sources: pat, save, onStageToken });
+    git
+      .nodes()
+      .find((n) => n.props.id === "onboarding-token")
+      ?.props.onChange?.("test-token-long");
+    git
+      .nodes()
+      .find((n) => n.props["data-testid"] === "onboarding-git-continue")
+      ?.props.onClick?.();
+    await vi.waitFor(() => {
+      expect(onStageToken).toHaveBeenCalledWith({
+        envelope: TEST_SEALED_ENVELOPE,
+        last4: "long",
+        origin: "https://github.com",
+      });
+      expect(save).toHaveBeenLastCalledWith(
+        {
+          step: "project",
+          sources: pat,
+          draft: {
+            repoUrl: "https://github.com/acme/repo",
+            source: "pat",
+            integrationId: "",
+            connectRepository: true,
+            slug: "repo",
+          },
+        },
+        1,
+      );
+    });
+    expect(JSON.stringify(save.mock.calls)).not.toContain("test-token-long");
+    expect(JSON.stringify(save.mock.calls)).not.toContain("envelope");
+  });
+  it("opens the runtime dialog when the selected repository probe loses its runtime", async () => {
+    const save = vi.fn().mockResolvedValue(true);
+    mocks.probeRepository.mockRejectedValue(
+      new TRPCClientError("runtime required", {
+        result: {
+          error: {
+            code: -32012,
+            message: "runtime required",
+            data: { code: "PRECONDITION_FAILED", httpStatus: 412 },
+          },
+        },
+      }),
+    );
+    const git = captureGit({ sources: pat, stagedToken: staged, save });
+    git
+      .nodes()
+      .find((n) => n.props["data-testid"] === "onboarding-git-continue")
+      ?.props.onClick?.();
+    await vi.waitFor(() => {
+      expect(git.nodes().find((n) => n.type === AlertDialog)?.props.open).toBe(true);
+      expect(save).toHaveBeenLastCalledWith(
+        {
+          sources: none,
+          draft: {
+            repoUrl: "https://github.com/acme/repo",
+            slug: "repo",
+            source: "pat",
+            integrationId: "",
+          },
+        },
+        1,
+      );
+    });
+  });
+  it("discards a probe completion after an edit", async () => {
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    mocks.probeRepository.mockReturnValue(pending);
+    const save = vi.fn().mockResolvedValue(true);
+    const onStageToken = vi.fn();
+    const git = captureGit({ sources: pat, stagedToken: staged, onStageToken, save });
+    git
+      .nodes()
+      .find((n) => n.props["data-testid"] === "onboarding-git-continue")
+      ?.props.onClick?.();
+    await vi.waitFor(() => {
+      expect(mocks.probeRepository).toHaveBeenCalledOnce();
+    });
+    git
+      .nodes()
+      .find((n) => n.type === RepoUrlRow)
+      ?.props.onChange?.("https://gitlab.example/new/repo");
+    release();
+    await pending;
+    await Promise.resolve();
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(onStageToken.mock.calls).toEqual([[null]]);
+  });
+  it("cancels the pending debounce when the form is remounted after a revision advance", async () => {
+    vi.useFakeTimers();
+    mocks.captureEffects = true;
+    const save = vi.fn().mockResolvedValue(true);
+    try {
+      const first = captureGit({ sources: pat, save });
+      void first.render();
+      const cleanups = mocks.effects.map((effect) => effect());
+      for (const cleanup of cleanups.reverse()) cleanup?.();
+      await vi.advanceTimersByTimeAsync(400);
+      expect(save).not.toHaveBeenCalled();
+      mocks.effects = [];
+      const second = captureGit({ sources: none, revision: 3, save });
+      void second.render();
+      const after = mocks.effects.map((effect) => effect());
+      await vi.advanceTimersByTimeAsync(400);
+      expect(save).toHaveBeenCalledWith(expect.objectContaining({ sources: none }), 3);
+      for (const cleanup of after.reverse()) cleanup?.();
+    } finally {
+      mocks.captureEffects = false;
+      vi.useRealTimers();
+    }
+  });
+  it("drops an already queued Git patch when the refreshed revision advances before it runs", async () => {
+    mocks.onboardingStep = "git";
+    mocks.captureEffects = true;
+    mocks.stateValues = new Map();
+    let tree: ReactNode = null;
+    function Capture() {
+      mocks.stateCursor = 0;
+      const page = OnboardingPage();
+      if (!isValidElement<{ children: ReactNode }>(page) || !isValidElement(page.props.children))
+        throw new Error("Missing page content");
+      tree = callChild(page.props.children);
+      return null;
+    }
+    renderToStaticMarkup(createElement(Capture));
+    // The page's progress-ref effect initializes the observed revision.
+    mocks.effects[0]?.();
+    const git = jsxNodes<Parameters<typeof OnboardingGit>[0] & { children?: ReactNode }>(tree).find(
+      (node) => node.type === OnboardingGit,
+    );
+    if (!git) throw new Error("Missing Git step");
+    let release!: (value: object) => void;
+    mocks.saveProgress.mockReturnValue(
+      new Promise<object>((resolve) => {
+        release = resolve;
+      }),
+    );
+    const first = git.props.save({ draft: { repoUrl: "https://github.com/acme/one" } }, 1);
+    await vi.waitFor(() => {
+      expect(mocks.saveProgress).toHaveBeenCalledOnce();
+    });
+    const second = git.props.save({ draft: { repoUrl: "https://github.com/acme/two" } }, 1);
+    mocks.cachedRevision = 3;
+    release({ revision: 2, step: "git", draft: EMPTY_ONBOARDING_DRAFT, sources: none });
+    await expect(first).resolves.toBe(false);
+    await expect(second).resolves.toBe(false);
+    expect(mocks.saveProgress).toHaveBeenCalledOnce();
+    mocks.captureEffects = false;
+  });
+});

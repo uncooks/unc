@@ -1,0 +1,2 @@
+ALTER TABLE "workflows" ADD COLUMN "delegation_style" text DEFAULT 'focused' NOT NULL;--> statement-breakpoint
+ALTER TABLE "workflows" ADD CONSTRAINT "workflows_delegation_style_check" CHECK ("delegation_style" IN ('focused', 'fan_out'));

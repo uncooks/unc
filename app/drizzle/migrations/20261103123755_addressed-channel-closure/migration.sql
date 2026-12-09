@@ -1,0 +1,1 @@
+ALTER TABLE "task_channels" ADD COLUMN "closed_reason" text;

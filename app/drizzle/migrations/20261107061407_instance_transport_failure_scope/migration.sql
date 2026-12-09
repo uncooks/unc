@@ -1,0 +1,1 @@
+ALTER TABLE "external_failure_causes" DROP CONSTRAINT "external_failure_causes_account_check", ADD CONSTRAINT "external_failure_causes_account_check" CHECK (("system" IN ('storage','email','web_push') AND "account_id" IS NULL) OR ("system" <> 'storage' AND "account_id" IS NOT NULL));

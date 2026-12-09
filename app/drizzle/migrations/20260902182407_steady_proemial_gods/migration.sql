@@ -1,0 +1,1 @@
+ALTER TABLE "result_member_merge_commands" DROP CONSTRAINT "result_member_merge_commands_state_check", ADD CONSTRAINT "result_member_merge_commands_state_check" CHECK ("state" IN ('pending', 'reconciling', 'committed', 'abandoned'));

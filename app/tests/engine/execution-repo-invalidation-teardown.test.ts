@@ -1,0 +1,789 @@
+import { connectTestRuntime } from "../helpers/runtime-fixtures";
+import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
+import { activeAgentsSignal, testSignalContext } from "../helpers/runtime-signal";
+/**
+ * `invalidateAgentExecutionTargets` — what it GUARANTEES vs what it ATTEMPTS.
+ *
+ * The attach-a-repository confirmation dialog
+ * (`project-settings-repository.tsx`) tells the user what happens to existing
+ * agent sessions, so the copy has to match the two very different halves of
+ * this function:
+ *
+ * - DURABLE, unconditional: the fenced `UPDATE ... RETURNING` that flips the
+ *   row to `errored` / `execution_repo_invalidated` and bumps
+ *   `executionGeneration`. This runs for every matching agent regardless of
+ *   runtime state, and it is what makes the session unresumable forever.
+ * - BEST EFFORT: `StopAgent` + `RemoveWorktree`. Both are skipped entirely
+ *   when `isRuntimeConnected(agent.runtimeId)` is false, and even when the
+ *   runtime IS connected both sends end in `.catch(() => undefined)`.
+ *
+ * So on a disconnected runtime the live process and its worktree survive the
+ * call, and whether anything ever cleans them up depends on what the runtime
+ * does next. The second describe block walks that: the `ActiveAgents` snapshot
+ * a runtime sends right after `Handshake` (`runtime/src/ws_client/mod.rs`) does
+ * re-issue teardown on all three reachable shapes — present-at-fenced-generation
+ * and absent-from-snapshot (both via `refireExecutionInvalidationFence`), and
+ * present-at-stale-generation (via the stale-incarnation branch). A runtime
+ * that never reconnects runs none of this at all.
+ *
+ * This file is the contract the attach confirmation copy is written against.
+ * The copy may state the fence as a guarantee; it may not state any guarantee
+ * about the teardown, because the runtime may never reconnect.
+ */
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { eq } from "drizzle-orm";
+import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
+import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
+import { createTestRuntime, seedWorkflowWithTwoAgents } from "../helpers/runtime-fixtures";
+import { agents, runtimes, taskEffects, tasks, type AgentExecutionRepo } from "@/server/db/schema";
+import type { RuntimeCommandBody, RuntimeSignal } from "@/server/runtime/protocol";
+import type { RuntimeSignalContext } from "@/server/runtime/connection";
+
+vi.mock("@/server/runtime/commands", async () => {
+  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
+    await import("../helpers/runtime-command-mocks");
+  const actual = await vi.importActual<typeof import("@/server/runtime/commands")>(
+    "@/server/runtime/commands",
+  );
+  return {
+    ...actual,
+    sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand),
+  };
+});
+
+vi.mock("@/server/runtime/connection", async () => {
+  const actual = await vi.importActual<typeof import("@/server/runtime/connection")>(
+    "@/server/runtime/connection",
+  );
+  return { ...actual, isRuntimeConnected: vi.fn(() => true) };
+});
+
+import { CommandAckRejectedError, sendRuntimeCommand } from "@/server/runtime/commands";
+import {
+  isRuntimeConnected,
+  authorityForRuntime,
+  CommandAckLostError,
+  registerStubRuntimeSocket,
+  resetRuntimeConnectionsForTests,
+} from "@/server/runtime/connection";
+import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
+import { invalidateAgentExecutionTargets } from "@/server/engine/agent-execution-repo";
+import { handleRuntimeSignal } from "@/server/runtime/signals";
+
+const SPAWN_INCARNATION_ID = "00000000-0000-4000-8000-000000000043";
+
+beforeEach(() => {
+  resetRuntimeConnectionsForTests();
+  vi.clearAllMocks();
+  vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
+  vi.mocked(isRuntimeConnected).mockReturnValue(true);
+});
+
+/** Commands actually put on the wire, as `{ type, agentId? }` pairs. */
+function sentCommandTypes(): string[] {
+  return vi.mocked(sendRuntimeCommand).mock.calls.map((c) => (c[1] as { type: string }).type);
+}
+
+/** Every command body sent, in order. */
+function sentCommands(): RuntimeCommandBody[] {
+  return vi.mocked(sendRuntimeCommand).mock.calls.map((c) => c[1]);
+}
+
+function fakeCtx(
+  runtimeId: string,
+  authority: NonNullable<ReturnType<typeof authorityForRuntime>>,
+): RuntimeSignalContext {
+  return testSignalContext({
+    runtimeId,
+    connectionId: authority.connectionId,
+    sessionAuthority: authority,
+    acceptHandshake: () => {
+      throw new Error("acceptHandshake should not be called on ActiveAgents");
+    },
+  });
+}
+
+/** Drive the real reconnect reconcile the way the runtime does after Handshake. */
+async function reconnectWithSnapshot(
+  db: Awaited<ReturnType<typeof createTestDatabase>>["db"],
+  runtimeId: string,
+  snapshot: Extract<RuntimeSignal, { type: "ActiveAgents" }>["agents"],
+): Promise<void> {
+  const authority = authorityForRuntime(runtimeId);
+  if (!authority) throw new Error("missing stub runtime authority");
+  await db
+    .update(runtimes)
+    .set({
+      status: "connected",
+      activeConnectionId: authority.connectionId,
+      activeConnectionSeq: authority.activeConnectionSeq,
+    })
+    .where(eq(runtimes.id, runtimeId));
+  await connectTestRuntime(db, runtimeId);
+  await handleRuntimeSignal(
+    activeAgentsSignal(snapshot, authority.connectionId),
+    fakeCtx(runtimeId, authority),
+  );
+}
+
+async function seedProjectWithOneAgent(db: Awaited<ReturnType<typeof createTestDatabase>>["db"]) {
+  const accountId = crypto.randomUUID();
+  const { runtimeId } = await createTestRuntime(db, { accountId });
+  const { workerAgentId, coordinatorAgentId, taskId } = await seedWorkflowWithTwoAgents(db, {
+    workerRuntimeId: runtimeId,
+    coordinatorRuntimeId: runtimeId,
+    executionIdentity: {
+      executionGeneration: 0,
+      spawnIncarnationId: SPAWN_INCARNATION_ID,
+      turnEpoch: 0,
+    },
+  });
+  const [task] = await db
+    .select({ projectId: tasks.projectId })
+    .from(tasks)
+    .where(eq(tasks.id, taskId));
+  if (!task) throw new Error("task missing");
+  const executionRepo: AgentExecutionRepo = {
+    kind: "git",
+    projectId: task.projectId,
+    repoUrl: "https://github.com/o/r",
+    defaultBranch: "main",
+    gitProvider: "github",
+    readOnly: false,
+  };
+  // Only the worker is scoped to the project — the coordinator stays out of
+  // the invalidation set so an over-broad sweep would show up as extra sends.
+  await db
+    .update(agents)
+    .set({ executionProjectId: task.projectId, executionRepo, state: "working", pid: 4242 })
+    .where(eq(agents.id, workerAgentId));
+  return { projectId: task.projectId, runtimeId, workerAgentId, coordinatorAgentId };
+}
+
+describe("invalidateAgentExecutionTargets — durable fence vs best-effort teardown", () => {
+  it("still invalidates the row when the runtime is DISCONNECTED, but sends no StopAgent/RemoveWorktree", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { projectId, workerAgentId } = await seedProjectWithOneAgent(db);
+      const before = (await db.select().from(agents).where(eq(agents.id, workerAgentId)))[0];
+      if (!before) throw new Error("agent missing");
+
+      vi.mocked(isRuntimeConnected).mockReturnValue(false);
+      await invalidateAgentExecutionTargets(db, { executionProjectId: projectId });
+
+      // Durable half: the fence lands unconditionally.
+      const [row] = await db.select().from(agents).where(eq(agents.id, workerAgentId));
+      expect(row).toMatchObject({
+        state: "errored",
+        stopReason: "execution_repo_invalidated",
+        errorType: "execution_repo_invalidated",
+        pid: null,
+      });
+      expect(row?.executionGeneration).toBe(before.executionGeneration + 1);
+      expect(row?.intentionalStopAt).toBeInstanceOf(Date);
+
+      // Best-effort half: nothing was even attempted. The still-live process
+      // and its worktree survive this call — the copy must not claim otherwise.
+      expect(sentCommandTypes()).toEqual([]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("sends both StopAgent and RemoveWorktree when the runtime IS connected", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { projectId, runtimeId, workerAgentId } = await seedProjectWithOneAgent(db);
+
+      registerStubRuntimeSocket(runtimeId);
+      const authority = authorityForRuntime(runtimeId);
+      if (!authority) throw new Error("missing stub runtime authority");
+      await db
+        .update(runtimes)
+        .set({
+          status: "connected",
+          activeConnectionId: authority.connectionId,
+          activeConnectionSeq: authority.activeConnectionSeq,
+        })
+        .where(eq(runtimes.id, runtimeId));
+      await connectTestRuntime(db, runtimeId);
+      vi.mocked(isRuntimeConnected).mockImplementation((id: string) => id === runtimeId);
+      await invalidateAgentExecutionTargets(db, { executionProjectId: projectId });
+
+      const [row] = await db.select().from(agents).where(eq(agents.id, workerAgentId));
+      expect(row?.state).toBe("errored");
+      expect(row?.stopReason).toBe("execution_repo_invalidated");
+
+      expect(sentCommandTypes()).toEqual(["StopAgent", "RemoveWorktree", "PurgeAgentSession"]);
+      for (const call of vi.mocked(sendRuntimeCommand).mock.calls) {
+        expect(call[0]).toBe(runtimeId);
+      }
+      const commandIds = vi.mocked(sendRuntimeCommand).mock.calls.map((call) => call[4]);
+      const stopCommandId = commandIds[0];
+      expect(stopCommandId).toMatch(/^[0-9A-HJKMNP-TV-Z]{26}$/);
+      expect(commandIds[1]).toBe(`${String(stopCommandId)}:remove-worktree`);
+      expect(commandIds[2]).toBe(`${String(stopCommandId)}:purge-session`);
+      const [effect] = await db
+        .select()
+        .from(taskEffects)
+        .where(eq(taskEffects.agentId, String(workerAgentId)));
+      expect(effect).toMatchObject({
+        effectKind: "runtime_stop",
+        state: "succeeded",
+        executionGeneration: 0,
+        spawnIncarnationId: SPAWN_INCARNATION_ID,
+      });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it.each([
+    { label: "coded permission denial", errorCode: "cleanup_permission_denied" as const },
+    { label: "uncoded rejection", errorCode: undefined },
+  ])("classifies invalidation RemoveWorktree $label durably", async ({ errorCode }) => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { projectId, runtimeId, workerAgentId } = await seedProjectWithOneAgent(db);
+      registerStubRuntimeSocket(runtimeId);
+      const authority = authorityForRuntime(runtimeId);
+      if (!authority) throw new Error("missing stub runtime authority");
+      await db
+        .update(runtimes)
+        .set({
+          status: "connected",
+          activeConnectionId: authority.connectionId,
+          activeConnectionSeq: authority.activeConnectionSeq,
+        })
+        .where(eq(runtimes.id, runtimeId));
+      await connectTestRuntime(db, runtimeId);
+      await db
+        .update(agents)
+        .set({
+          sessionId: "retained-session",
+          promptSnapshot: "retained worker prompt",
+          promptSnapshotFingerprint: {
+            version: 1,
+            audience: "worker",
+            agentConfig: { type: "claude", model: "opus", effort: null },
+          },
+        })
+        .where(eq(agents.id, workerAgentId));
+      const [before] = await db.select().from(agents).where(eq(agents.id, workerAgentId));
+      const diagnostic = "cannot remove /w: uid 999 gid 1000 mode 1775";
+      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        if (args[1].type === "RemoveWorktree") {
+          await runSendBoundary(args);
+          throw new CommandAckRejectedError(String(args[4]), diagnostic, errorCode);
+        }
+        return acceptRuntimeCommand(...args);
+      });
+
+      await invalidateAgentExecutionTargets(db, { executionProjectId: projectId });
+
+      expect(sentCommandTypes()).toEqual(["StopAgent", "RemoveWorktree"]);
+      const [effect] = await db
+        .select()
+        .from(taskEffects)
+        .where(eq(taskEffects.agentId, String(workerAgentId)));
+      if (!effect) throw new Error("missing invalidation cleanup effect");
+      expect(effect.effectKind).toBe("runtime_stop");
+      expect(effect.state).toBe(errorCode ? "dead" : "pending");
+      if (errorCode) {
+        expect(effect.lastError).toBe(`cleanup_permission_denied: ${diagnostic}`);
+      } else {
+        expect(effect.retryAttempts).toBe(1);
+        expect(effect.retryNotBefore).toBeInstanceOf(Date);
+      }
+      const [retained] = await db.select().from(agents).where(eq(agents.id, workerAgentId));
+      expect(retained).toMatchObject({
+        worktreePath: before?.worktreePath,
+        sessionId: before?.sessionId,
+        promptSnapshot: before?.promptSnapshot,
+        promptSnapshotFingerprint: before?.promptSnapshotFingerprint,
+      });
+
+      vi.mocked(sendRuntimeCommand).mockClear();
+      vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
+      const sweep = await runEffectSweep(db, {
+        effectIds: [effect.id],
+        now: new Date(
+          Math.max(effect.availableAt.getTime(), effect.retryNotBefore?.getTime() ?? 0) + 1,
+        ),
+      });
+      expect(sweep.claimed).toBe(errorCode ? 0 : 1);
+      expect(sentCommandTypes()).toEqual(
+        errorCode ? [] : ["StopAgent", "RemoveWorktree", "PurgeAgentSession"],
+      );
+      const [settled] = await db.select().from(taskEffects).where(eq(taskEffects.id, effect.id));
+      expect(settled).toMatchObject(
+        errorCode
+          ? { state: "dead", lastError: `cleanup_permission_denied: ${diagnostic}` }
+          : { state: "succeeded", lastError: null },
+      );
+      const [after] = await db.select().from(agents).where(eq(agents.id, workerAgentId));
+      expect(after?.worktreePath).toBe(errorCode ? before?.worktreePath : "");
+      expect(after?.sessionId).toBe(errorCode ? before?.sessionId : null);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("runs RemoveWorktree and PurgeAgentSession when StopAgent answers unknown agent", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { projectId, runtimeId, workerAgentId } = await seedProjectWithOneAgent(db);
+      registerStubRuntimeSocket(runtimeId);
+      const authority = authorityForRuntime(runtimeId);
+      if (!authority) throw new Error("missing stub runtime authority");
+      await db
+        .update(runtimes)
+        .set({
+          status: "connected",
+          activeConnectionId: authority.connectionId,
+          activeConnectionSeq: authority.activeConnectionSeq,
+        })
+        .where(eq(runtimes.id, runtimeId));
+      await connectTestRuntime(db, runtimeId);
+      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        if ((args[1] as { type: string }).type === "StopAgent") {
+          await runSendBoundary(args);
+          throw new CommandAckRejectedError(
+            String(args[4]),
+            `unknown agent: ${String(workerAgentId)}`,
+          );
+        }
+        return acceptRuntimeCommand(...args);
+      });
+
+      await invalidateAgentExecutionTargets(db, { executionProjectId: projectId });
+
+      expect(sentCommandTypes()).toEqual(["StopAgent", "RemoveWorktree", "PurgeAgentSession"]);
+      const [effect] = await db
+        .select()
+        .from(taskEffects)
+        .where(eq(taskEffects.agentId, String(workerAgentId)));
+      expect(effect).toMatchObject({ effectKind: "runtime_stop", state: "succeeded" });
+      const [row] = await db.select().from(agents).where(eq(agents.id, workerAgentId));
+      expect(row).toMatchObject({
+        errorType: "execution_repo_invalidated",
+        worktreePath: "",
+        sessionId: null,
+      });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("re-arms exact cleanup when reconnect proves an acknowledged teardown survived", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { projectId, runtimeId, workerAgentId } = await seedProjectWithOneAgent(db);
+      const firstAuthority = registerStubRuntimeSocket(runtimeId);
+      await db
+        .update(runtimes)
+        .set({
+          status: "connected",
+          activeConnectionId: firstAuthority.connectionId,
+          activeConnectionSeq: firstAuthority.activeConnectionSeq,
+        })
+        .where(eq(runtimes.id, runtimeId));
+      await connectTestRuntime(db, runtimeId);
+
+      await invalidateAgentExecutionTargets(db, { executionProjectId: projectId });
+      expect(sentCommandTypes()).toEqual(["StopAgent", "RemoveWorktree", "PurgeAgentSession"]);
+      const [cleared] = await db.select().from(agents).where(eq(agents.id, workerAgentId));
+      expect(cleared).toMatchObject({ worktreePath: "", sessionId: null });
+
+      // The ACKs lied about external truth. A replacement socket's first
+      // authoritative snapshot proves that the exact old process and its tree
+      // still exist. Keep that path projected until the new ordered cleanup
+      // has accepted StopAgent, RemoveWorktree, and PurgeAgentSession.
+      vi.clearAllMocks();
+      const projectedPaths: { command: string; worktreePath: string | undefined }[] = [];
+      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        await runSendBoundary(args);
+        const [owner] = await db
+          .select({ worktreePath: agents.worktreePath })
+          .from(agents)
+          .where(eq(agents.id, workerAgentId));
+        projectedPaths.push({
+          command: (args[1] as { type: string }).type,
+          worktreePath: owner?.worktreePath,
+        });
+        return {
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck",
+          commandId: "test",
+          accepted: true,
+        };
+      });
+      registerStubRuntimeSocket(runtimeId);
+      const survivor = [
+        {
+          agentId: String(workerAgentId),
+          executionGeneration: 0,
+          spawnIncarnationId: SPAWN_INCARNATION_ID,
+          state: "working" as const,
+          pid: 4242,
+          worktreePath: "/w-survived",
+        },
+      ];
+      await reconnectWithSnapshot(db, runtimeId, survivor);
+
+      expect(sentCommandTypes()).toEqual(["StopAgent", "RemoveWorktree", "PurgeAgentSession"]);
+      expect(projectedPaths).toEqual([
+        { command: "StopAgent", worktreePath: "/w-survived" },
+        { command: "RemoveWorktree", worktreePath: "/w-survived" },
+        { command: "PurgeAgentSession", worktreePath: "/w-survived" },
+      ]);
+      const reconciliationCommands = sentCommands();
+      expect(reconciliationCommands[0]).toMatchObject({
+        type: "StopAgent",
+        expectedExecutionGeneration: 0,
+        expectedSpawnIncarnationId: SPAWN_INCARNATION_ID,
+      });
+      expect(reconciliationCommands[1]).toMatchObject({
+        type: "RemoveWorktree",
+        worktreePath: "/w-survived",
+        expectedExecutionGeneration: 0,
+      });
+      // `id` is a ULID, so ordering by it is insertion order. Without the
+      // ORDER BY the two rows come back in heap order, which is only
+      // insertion order on a never-deleted-from table.
+      const effects = await db
+        .select()
+        .from(taskEffects)
+        .where(eq(taskEffects.agentId, String(workerAgentId)))
+        .orderBy(taskEffects.id);
+      expect(effects).toHaveLength(2);
+      expect(effects.every((effect) => effect.state === "succeeded")).toBe(true);
+      expect(JSON.stringify(effects[1]?.payload)).toContain('"worktreePath":"/w-survived"');
+      expect(JSON.stringify(effects[1]?.payload)).toContain(
+        '"reconciliationWitnessId":"active-agents:',
+      );
+      const [reconciled] = await db.select().from(agents).where(eq(agents.id, workerAgentId));
+      expect(reconciled).toMatchObject({
+        state: "errored",
+        errorType: "execution_repo_invalidated",
+        worktreePath: "",
+        sessionId: null,
+      });
+
+      // Replaying the same authoritative witness reuses its transition/effect.
+      vi.clearAllMocks();
+      await reconnectWithSnapshot(db, runtimeId, survivor);
+      expect(sentCommandTypes()).toEqual([]);
+      const [afterReplay] = await db.select().from(agents).where(eq(agents.id, workerAgentId));
+      expect(afterReplay?.worktreePath).toBe("");
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("does not reconcile a different spawn incarnation from an invalidation witness", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { projectId, runtimeId, workerAgentId } = await seedProjectWithOneAgent(db);
+      registerStubRuntimeSocket(runtimeId);
+      await reconnectWithSnapshot(db, runtimeId, []);
+      await invalidateAgentExecutionTargets(db, { executionProjectId: projectId });
+      vi.clearAllMocks();
+
+      registerStubRuntimeSocket(runtimeId);
+      await reconnectWithSnapshot(db, runtimeId, [
+        {
+          agentId: String(workerAgentId),
+          executionGeneration: 0,
+          spawnIncarnationId: crypto.randomUUID(),
+          state: "working",
+          pid: 4242,
+          worktreePath: "/replacement",
+        },
+      ]);
+
+      expect(sentCommandTypes()).toEqual([]);
+      const [owner] = await db.select().from(agents).where(eq(agents.id, workerAgentId));
+      expect(owner).toMatchObject({
+        errorType: "execution_repo_invalidated",
+        worktreePath: "",
+        turnIncarnationId: SPAWN_INCARNATION_ID,
+      });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("records ACK loss as ambiguous and never removes or projects cleanup first", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { projectId, runtimeId, workerAgentId } = await seedProjectWithOneAgent(db);
+      registerStubRuntimeSocket(runtimeId);
+      const authority = authorityForRuntime(runtimeId);
+      if (!authority) throw new Error("missing stub runtime authority");
+      await db
+        .update(runtimes)
+        .set({
+          status: "connected",
+          activeConnectionId: authority.connectionId,
+          activeConnectionSeq: authority.activeConnectionSeq,
+        })
+        .where(eq(runtimes.id, runtimeId));
+      await connectTestRuntime(db, runtimeId);
+      vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+        await runSendBoundary(args);
+        throw new CommandAckLostError({
+          runtimeId,
+          commandId: String(args[4]),
+          commandType: "StopAgent",
+          dispatchedAt: new Date(),
+          message: "socket closed after StopAgent send",
+        });
+      });
+
+      await invalidateAgentExecutionTargets(db, { executionProjectId: projectId });
+
+      expect(sentCommandTypes()).toEqual(["StopAgent"]);
+      const [effect] = await db
+        .select()
+        .from(taskEffects)
+        .where(eq(taskEffects.agentId, String(workerAgentId)));
+      expect(effect).toMatchObject({ state: "ambiguous", attemptState: "dispatched" });
+      const [agent] = await db.select().from(agents).where(eq(agents.id, workerAgentId));
+      expect(agent).toMatchObject({
+        state: "errored",
+        errorType: "execution_repo_invalidated",
+        worktreePath: "/w",
+      });
+
+      await invalidateAgentExecutionTargets(db, { executionProjectId: projectId });
+      expect(sentCommandTypes()).toEqual(["StopAgent"]);
+
+      // The ambiguous ACK alone cannot authorize a resend. A later
+      // authoritative live witness can, and gets a separate stable command
+      // identity rather than mutating the ambiguous attempt.
+      registerStubRuntimeSocket(runtimeId);
+      await reconnectWithSnapshot(db, runtimeId, [
+        {
+          agentId: String(workerAgentId),
+          executionGeneration: 0,
+          spawnIncarnationId: SPAWN_INCARNATION_ID,
+          state: "working",
+          pid: 4242,
+          worktreePath: "/w",
+        },
+      ]);
+      expect(sentCommandTypes()).toEqual([
+        "StopAgent",
+        "StopAgent",
+        "RemoveWorktree",
+        "PurgeAgentSession",
+      ]);
+      const settledEffects = await db
+        .select({ state: taskEffects.state })
+        .from(taskEffects)
+        .where(eq(taskEffects.agentId, String(workerAgentId)));
+      expect(settledEffects.map((candidate) => candidate.state).sort()).toEqual([
+        "ambiguous",
+        "succeeded",
+      ]);
+      const [reconciled] = await db.select().from(agents).where(eq(agents.id, workerAgentId));
+      expect(reconciled).toMatchObject({ worktreePath: "", sessionId: null });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});
+
+/**
+ * The retry half. `invalidateAgentExecutionTargets` skipping teardown on a
+ * disconnected runtime is only acceptable because the next `ActiveAgents`
+ * reconcile re-issues it — the runtime sends that snapshot immediately after
+ * `Handshake` on every connect. These tests drive the real
+ * `handleRuntimeSignal` (never `refireExecutionInvalidationFence` directly), so
+ * they fail if the reconcile stops reaching the refire, not merely if the
+ * helper breaks.
+ */
+describe("ActiveAgents reconnect — when the deferred teardown is retried, and when it never is", () => {
+  /** Invalidate with the runtime DOWN, then assert nothing was attempted. */
+  async function invalidateWhileDisconnected(
+    db: Awaited<ReturnType<typeof createTestDatabase>>["db"],
+    projectId: string,
+  ): Promise<void> {
+    vi.mocked(isRuntimeConnected).mockReturnValue(false);
+    await invalidateAgentExecutionTargets(db, { executionProjectId: projectId });
+    expect(sentCommandTypes()).toEqual([]);
+    vi.clearAllMocks();
+    vi.mocked(isRuntimeConnected).mockReturnValue(true);
+  }
+
+  it("retries StopAgent + RemoveWorktree when the agent is ABSENT from the reconnect snapshot", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { projectId, runtimeId, workerAgentId } = await seedProjectWithOneAgent(db);
+      await invalidateWhileDisconnected(db, projectId);
+
+      // The runtime is back, advertising the current capability set.
+      registerStubRuntimeSocket(runtimeId);
+      // Empty snapshot: the supervisor no longer tracks the agent (e.g. the
+      // runtime process itself restarted), but its worktree is still on disk.
+      await reconnectWithSnapshot(db, runtimeId, []);
+
+      expect(sentCommandTypes()).toEqual(["StopAgent", "RemoveWorktree", "PurgeAgentSession"]);
+      const [stop, remove] = sentCommands();
+      expect(stop).toMatchObject({
+        type: "StopAgent",
+        agentId: String(workerAgentId),
+        // The effect owns the exact process that existed before the fence.
+        expectedExecutionGeneration: 0,
+      });
+      expect(remove).toMatchObject({
+        type: "RemoveWorktree",
+        worktreePath: "/w",
+        repoUrl: "https://github.com/o/r",
+        expectedAgentId: String(workerAgentId),
+        expectedExecutionGeneration: 0,
+      });
+
+      // The row stays pinned invalidated — the retry must not resurrect it.
+      const [row] = await db.select().from(agents).where(eq(agents.id, workerAgentId));
+      expect(row).toMatchObject({
+        state: "errored",
+        errorType: "execution_repo_invalidated",
+        stopReason: "execution_repo_invalidated",
+        pid: null,
+      });
+      expect(row?.executionGeneration).toBe(1);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("retries teardown when the agent is PRESENT in the snapshot at the fenced generation", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { projectId, runtimeId, workerAgentId } = await seedProjectWithOneAgent(db);
+      await invalidateWhileDisconnected(db, projectId);
+
+      registerStubRuntimeSocket(runtimeId);
+      // A supervisor that already observed the fenced generation (a spawn that
+      // raced invalidation and was compensated) still reports the process as
+      // alive. The reconcile must tear it down instead of reviving the row.
+      await reconnectWithSnapshot(db, runtimeId, [
+        {
+          agentId: String(workerAgentId),
+          executionGeneration: 1,
+          spawnIncarnationId: SPAWN_INCARNATION_ID,
+          state: "working",
+          pid: 4242,
+          worktreePath: "/w-live",
+        },
+      ]);
+
+      expect(sentCommandTypes()).toEqual(["StopAgent", "RemoveWorktree", "PurgeAgentSession"]);
+      const [, remove] = sentCommands();
+      // The durable effect keeps the path captured by the invalidation winner.
+      expect(remove).toMatchObject({ type: "RemoveWorktree", worktreePath: "/w" });
+
+      const [row] = await db.select().from(agents).where(eq(agents.id, workerAgentId));
+      expect(row).toMatchObject({
+        state: "errored",
+        errorType: "execution_repo_invalidated",
+        pid: null,
+      });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("tears the survivor down via the stale-incarnation branch when the snapshot reports the PRE-invalidation generation", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { projectId, runtimeId, workerAgentId } = await seedProjectWithOneAgent(db);
+      await invalidateWhileDisconnected(db, projectId);
+
+      registerStubRuntimeSocket(runtimeId);
+      // The ordinary case: the runtime spawned this agent at generation 0 and
+      // never learned about the bump, so it reports 0 while the row is at 1.
+      // That takes the stale-generation branch rather than the invalidation
+      // refire — a different code path, same outcome for the user.
+      await reconnectWithSnapshot(db, runtimeId, [
+        {
+          agentId: String(workerAgentId),
+          executionGeneration: 0,
+          spawnIncarnationId: SPAWN_INCARNATION_ID,
+          state: "working",
+          pid: 4242,
+          worktreePath: "/w",
+        },
+      ]);
+
+      expect(sentCommandTypes()).toEqual(["StopAgent", "RemoveWorktree", "PurgeAgentSession"]);
+      const [stop, remove] = sentCommands();
+      expect(stop).toMatchObject({ type: "StopAgent", expectedExecutionGeneration: 0 });
+      expect(remove).toMatchObject({ type: "RemoveWorktree", worktreePath: "/w" });
+
+      const [row] = await db.select().from(agents).where(eq(agents.id, workerAgentId));
+      expect(row).toMatchObject({ state: "errored", errorType: "execution_repo_invalidated" });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  /**
+   * A live process reporting a spawn incarnation the row has already replaced —
+   * the shape a lost or rejected replacement SpawnAgent leaves behind. The
+   * execution generation still MATCHES here, so none of the superseded-generation
+   * branches above apply.
+   *
+   * Skipping it silently strands the process: it counts as present, so the
+   * absent-from-snapshot loop skips it too, while the row keeps `pid = null` —
+   * so the next manual Start skips its stop-first gate and the runtime rejects
+   * the spawn with `agent already exists`, permanently.
+   */
+  it("stops a live process whose spawn incarnation the row has already replaced", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { runtimeId, workerAgentId } = await seedProjectWithOneAgent(db);
+      const replacementIncarnation = crypto.randomUUID();
+      const abandonedIncarnation = crypto.randomUUID();
+      // The replacement was prepared (new incarnation persisted, pid cleared)
+      // but its SpawnAgent never took effect on the runtime.
+      await db
+        .update(agents)
+        .set({ state: "unknown", pid: null, turnIncarnationId: replacementIncarnation })
+        .where(eq(agents.id, workerAgentId));
+
+      registerStubRuntimeSocket(runtimeId);
+      await reconnectWithSnapshot(db, runtimeId, [
+        {
+          agentId: String(workerAgentId),
+          executionGeneration: 0,
+          spawnIncarnationId: abandonedIncarnation,
+          state: "working",
+          pid: 4242,
+          worktreePath: "/w",
+        },
+      ]);
+
+      // Exactly one StopAgent, and no RemoveWorktree: this execution generation
+      // is still live and its worktree belongs to the replacement.
+      expect(sentCommandTypes()).toEqual(["StopAgent"]);
+      expect(sentCommands()[0]).toMatchObject({
+        type: "StopAgent",
+        agentId: String(workerAgentId),
+        keepWorktree: true,
+        expectedExecutionGeneration: 0,
+      });
+
+      // The replacement's identity is untouched and the worktree survives.
+      const [row] = await db.select().from(agents).where(eq(agents.id, workerAgentId));
+      expect(row).toMatchObject({
+        turnIncarnationId: replacementIncarnation,
+        worktreePath: "/w",
+      });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});

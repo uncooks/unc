@@ -1,0 +1,1 @@
+ALTER TABLE "result_member_merge_commands" ADD COLUMN "merge_race_retries" integer DEFAULT 0 NOT NULL;

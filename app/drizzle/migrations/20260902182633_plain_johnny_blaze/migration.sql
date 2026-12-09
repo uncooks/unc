@@ -1,0 +1,1 @@
+ALTER TABLE "result_validation_links" ALTER COLUMN "validation_task_id" SET NOT NULL;

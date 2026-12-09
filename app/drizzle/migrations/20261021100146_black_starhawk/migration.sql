@@ -1,0 +1,1 @@
+ALTER TABLE "fork_spawn_attempts" ADD COLUMN "capture_error" text;

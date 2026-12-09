@@ -1,0 +1,1 @@
+ALTER TABLE "pending_agent_inputs" ADD COLUMN "coalesced_sources" jsonb;

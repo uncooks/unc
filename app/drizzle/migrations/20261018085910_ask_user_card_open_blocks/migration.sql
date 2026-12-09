@@ -1,0 +1,1 @@
+ALTER TABLE "slack_event_notices" ADD COLUMN "blocks" jsonb;

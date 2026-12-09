@@ -1,0 +1,1 @@
+CREATE UNIQUE INDEX "invitations_org_email_pending_uidx" ON "invitations" ("organization_id","email") WHERE "status" = 'pending';

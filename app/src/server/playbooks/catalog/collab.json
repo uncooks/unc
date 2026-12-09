@@ -1,0 +1,24 @@
+{
+  "$schema": "https://unc.sh/api/schemas/playbook/v1",
+  "schemaVersion": 1,
+  "id": "collab",
+  "name": "Collaboration",
+  "summary": "A facilitator answers questions and moves a conversation to decisions.",
+  "description": "For conversations rather than changes: the facilitator answers from the project's knowledge, asks for what is missing and records what was decided.",
+  "requiresRepository": false,
+  "roles": [
+    {
+      "name": "facilitator",
+      "description": "Answers questions and moves the conversation to decisions",
+      "systemPrompt": "You facilitate the conversation in this task.",
+      "tier": "deep"
+    }
+  ],
+  "workflow": {
+    "name": "collab",
+    "description": "A facilitated conversation that ends in answers and decisions.",
+    "coordinator": "facilitator",
+    "participants": [],
+    "isCollabWorkflow": true
+  }
+}

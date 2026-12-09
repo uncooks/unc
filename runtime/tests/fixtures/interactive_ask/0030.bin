@@ -1,0 +1,7 @@
+[?2026h[13B[14C[17A ☐ Downtime [48;2;177;185;249m[38;2;0;0;0m ☐ Naming [2B[49m[38;2;255;255;255m[1mIf you[1Chad to mass-rename every[1Cvariable i[1C a legacy codebase, what naming convention would you enforce?[5C[2B[22m[38;2;177;185;249msnake_c[1Cs[1C[39m [5C[1B[38;2;153;153;153mUnderscores [1Cverywhere, Python style[39m                 [5C[1BcamelCase [6C[1B[38;2;153;153;153mhe classic Java/JS approach[39m                      [5C[1BSCREAMING_CASE[5C[1B[38;2;153;153;153mAssert[1Cdom[1Cnanc[1C over the codebase[39m            [5C[1Bkebab-ca[1Ce  [5C[1B[38;2;153;153;153mChao[1C. Watch th[2Cc[1Cmpiler burn.[39m                 
+
+
+
+
+
+[13A[?2026l

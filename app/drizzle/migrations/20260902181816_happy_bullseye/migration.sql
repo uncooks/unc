@@ -1,0 +1,3 @@
+ALTER TABLE "tasks" DROP CONSTRAINT "tasks_api_key_id_project_api_keys_id_fkey";--> statement-breakpoint
+ALTER TABLE "project_api_keys" ADD CONSTRAINT "project_api_keys_project_id_uidx" UNIQUE("project_id","id");--> statement-breakpoint
+ALTER TABLE "tasks" ADD CONSTRAINT "tasks_project_api_key_id_fkey" FOREIGN KEY ("project_id","api_key_id") REFERENCES "project_api_keys"("project_id","id") ON DELETE RESTRICT;

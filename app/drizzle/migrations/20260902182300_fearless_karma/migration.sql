@@ -1,0 +1,1 @@
+ALTER TABLE "result_member_merge_commands" ADD COLUMN "claimed_at" timestamp with time zone;

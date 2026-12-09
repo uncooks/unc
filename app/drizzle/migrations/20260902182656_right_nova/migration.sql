@@ -1,0 +1,1 @@
+CREATE INDEX "integration_result_reports_ambiguous_due_idx" ON "integration_result_reports" ("next_attempt_at","id") WHERE "state" = 'leased' AND "provider_receipt" IS NOT NULL;

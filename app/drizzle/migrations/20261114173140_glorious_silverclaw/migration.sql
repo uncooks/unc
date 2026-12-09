@@ -1,0 +1,1 @@
+ALTER TABLE "agents" ADD COLUMN "idle_todos_nudge_key" text;

@@ -1,0 +1,9 @@
+-- No DDL. This migration exists only to rejoin the two snapshot heads the
+-- document cutover and the lifecycle cutover left behind, so the next
+-- `drizzle-kit generate` has a single base.
+--
+-- Generation emitted `ALTER TABLE "task_initial_assignment_intents" ADD
+-- PRIMARY KEY ("notification_id")` here because the document branch's
+-- snapshots still recorded the primary key on `transition_id`. The database
+-- has held it on `notification_id` since 20260904175505_complete_molly_hayes,
+-- so the statement is dropped and only the merged snapshot is kept.

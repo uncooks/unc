@@ -1,0 +1,1 @@
+ALTER TABLE "pending_agent_inputs" ADD CONSTRAINT "pending_agent_inputs_dispatch_claim_shape_check" CHECK (("dispatch_claimed_at" IS NULL AND "delivery_attempt_id" IS NULL AND "sent_spawn_incarnation_id" IS NULL) OR ("dispatch_claimed_at" IS NOT NULL AND "delivery_attempt_id" IS NOT NULL AND "sent_spawn_incarnation_id" IS NOT NULL));

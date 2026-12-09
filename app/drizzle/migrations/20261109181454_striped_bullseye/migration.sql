@@ -1,0 +1,1 @@
+CREATE INDEX "agents_runtime_unconfirmed_process_idx" ON "agents" ("runtime_id","id") WHERE "pid" IS NOT NULL AND "state" = 'unknown';

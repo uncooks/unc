@@ -1,0 +1,1 @@
+ALTER TABLE "forge_ci_head_states" ADD COLUMN "settled_demand" boolean DEFAULT false NOT NULL;

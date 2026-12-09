@@ -1,0 +1,1672 @@
+import { AUTO_START_MAX } from "@/server/engine/auto-start-budget";
+import {
+  observeShortLockTimeout,
+  installAgentErrorAudit,
+  contentionAccounting,
+  contentionRetryTime,
+} from "../helpers/postgres-task-state";
+import { handleRuntimeSignal } from "@/server/runtime/signals";
+import { setTestDb } from "@/server/db/client";
+import { testSignalContext } from "../helpers/runtime-signal";
+import { setRuntimeStateStream } from "../helpers/runtime-fixtures";
+import { ReplicaTransport } from "@/server/replica/transport";
+import { replicaTestNetwork } from "../helpers/replica";
+import {
+  BrowserPublications,
+  browserPublications,
+  installBrowserPublications,
+} from "@/server/replica/browser";
+import {
+  currentPublicationBatch,
+  publishInPublicationBatch,
+} from "@/server/replica/publication-batch";
+import { requestHardDeletion, deleteOrAcceptHardDeletion } from "@/server/engine/hard-deletion";
+import { executeSpawnWorker } from "@/server/engine/lifecycle";
+import { tryAutoRespawn } from "@/server/engine/lifecycle";
+import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
+/**
+ * One live spawn claim per agent generation, proven against real PostgreSQL.
+ *
+ * The claim is what owns a queued input until the agent is back, so two
+ * deliveries racing for the same dead agent must not each get one: two owners
+ * means two concurrent respawns of the same agent. PGlite cannot show this —
+ * one backend behind one connection never blocks — so the fence
+ * (`task_effects_live_agent_spawn_request_uidx`) is exercised here.
+ */
+/* eslint-disable @typescript-eslint/no-restricted-types -- transaction proxies narrow their opaque callback results */
+import { and, eq } from "drizzle-orm";
+import { connectTestRuntime } from "../helpers/runtime-fixtures";
+import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import type { AppDb } from "@/server/db/client";
+import {
+  agents,
+  pendingAgentInputs,
+  runtimes,
+  taskEffects,
+  taskStates,
+  projects,
+  events,
+} from "@/server/db/schema";
+import {
+  agentSpawnRepairTarget,
+  armAgentSpawnRepairInTransaction,
+  dispatchManualAgentSpawn,
+  recoverAgentSpawn,
+  settleRequestSpawnChildFailure,
+} from "@/server/engine/spawn-repair";
+import { flushBackgroundWork } from "@/server/engine/background";
+import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
+import { deliverOrQueueToAgent } from "@/server/engine/delivery";
+import { sessionAuthority } from "@/server/runtime/session-authority";
+import { ulid } from "ulid";
+import { sendRuntimeCommand } from "@/server/runtime/commands";
+import { dispatchRuntimeSpawnEffectById } from "@/server/task-state/effects/runtime-spawn";
+import { promptSnapshotFingerprint } from "@/lib/agent-rules";
+import { loadAgentAudience } from "@/server/engine/agent-rule-prompts";
+import { claimTaskCloseTransition } from "@/server/engine/close-transition";
+import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
+import { claimEffects } from "@/server/task-state/effects/claim";
+import { sweepExpiredLeases } from "@/server/task-state/effects/recovery";
+import { effectRetryClock } from "../helpers/effect-retry-clock";
+import { runSendBoundary } from "../helpers/runtime-command-mocks";
+import { scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
+import {
+  barrier,
+  createPostgresTestEnv,
+  describePostgres,
+  type PostgresSession,
+  type PostgresTestEnv,
+} from "../helpers/postgres";
+
+vi.mock("@/server/runtime/connection", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
+  isRuntimeConnected: vi.fn(() => true),
+  runtimeHasCapability: vi.fn(() => true),
+  authorityForRuntime: vi.fn((runtimeId: string) =>
+    sessionAuthority(runtimeId, "spawn-repair-connection", 1),
+  ),
+}));
+
+vi.mock("@/server/runtime/commands", async () => {
+  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
+    await import("../helpers/runtime-command-mocks");
+  const actual = await vi.importActual<typeof import("@/server/runtime/commands")>(
+    "@/server/runtime/commands",
+  );
+  return { ...actual, sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand) };
+});
+
+function gateFinalLaunchCas(
+  db: AppDb,
+  gates: {
+    beforeCas: ReturnType<typeof barrier>;
+    mayRunCas: ReturnType<typeof barrier>;
+    afterCas?: ReturnType<typeof barrier>;
+    mayFinishCas?: ReturnType<typeof barrier>;
+    matches?: (values: object) => boolean;
+  },
+): AppDb {
+  const gateQuery = <T extends object>(query: T): T =>
+    new Proxy(query, {
+      get(target, property, receiver): unknown {
+        if (property === "then") {
+          return async (
+            resolve: (value: unknown) => unknown,
+            reject: (error: unknown) => unknown,
+          ) => {
+            gates.beforeCas.release();
+            await gates.mayRunCas.wait;
+            return Promise.resolve(target as PromiseLike<unknown>).then(async (value) => {
+              gates.afterCas?.release();
+              await gates.mayFinishCas?.wait;
+              return resolve(value);
+            }, reject);
+          };
+        }
+        const value = Reflect.get(target, property, receiver);
+        return typeof value === "function"
+          ? (...args: unknown[]) => gateQuery(value.apply(target, args) as object)
+          : value;
+      },
+    });
+  return new Proxy(db, {
+    get(source, property, receiver): unknown {
+      if (property !== "transaction") return Reflect.get(source, property, receiver);
+      return async <T>(body: (tx: never) => Promise<T>): Promise<T> =>
+        db.transaction((tx) =>
+          body(
+            new Proxy(tx, {
+              get(txSource, txProperty, txReceiver): unknown {
+                if (txProperty !== "update") {
+                  return Reflect.get(txSource, txProperty, txReceiver);
+                }
+                return (table: unknown) => {
+                  const update = tx.update(table as never);
+                  return new Proxy(update, {
+                    get(updateSource, updateProperty, updateReceiver): unknown {
+                      if (updateProperty !== "set") {
+                        return Reflect.get(updateSource, updateProperty, updateReceiver);
+                      }
+                      return (values: Parameters<typeof update.set>[0]) => {
+                        const query = update.set(values);
+                        return (gates.matches?.(values) ??
+                          (Object.keys(values).length === 2 &&
+                            "turnIncarnationId" in values &&
+                            "turnEpoch" in values))
+                          ? gateQuery(query)
+                          : query;
+                      };
+                    },
+                  });
+                };
+              },
+            }) as never,
+          ),
+        );
+    },
+  });
+}
+
+describePostgres("agent spawn claim uniqueness", () => {
+  let env: PostgresTestEnv;
+  let first: PostgresSession;
+  let second: PostgresSession;
+  let taskNumber = 900;
+  const tracedSql: string[] = [];
+
+  beforeAll(async () => {
+    env = await createPostgresTestEnv({ label: "agent_spawn_repair", schema: { kind: "app" } });
+    first = await env.session("spawn claim first", {
+      onQuery: (query) => {
+        tracedSql.push(query);
+      },
+    });
+    second = await env.session("spawn claim second");
+  }, 180_000);
+
+  beforeEach(async () => {
+    await flushBackgroundWork();
+  });
+
+  afterAll(async () => {
+    await flushBackgroundWork();
+    await env.destroy();
+  });
+
+  async function fixture(): Promise<ScaffoldResult> {
+    taskNumber += 1;
+    const task = await scaffoldTask(first.db, {
+      withWorker: true,
+      workerState: "unknown",
+      taskNumber,
+      taskSlug: `agent-spawn-repair-${String(taskNumber)}`,
+    });
+    await first.db.insert(runtimes).values({
+      id: `spawn-repair-runtime-${String(taskNumber)}`,
+      accountId: task.accountId,
+      name: `spawn-repair-runtime-${String(taskNumber)}`,
+      apiKeyHash: "0".repeat(64),
+      status: "connected",
+      activeConnectionId: "spawn-repair-connection",
+      activeConnectionSeq: 1,
+      availableAdapters: [
+        {
+          id: "claude",
+          name: "Claude",
+          models: [
+            { efforts: [], id: "opus" },
+            { efforts: [], id: "sonnet" },
+          ],
+        },
+      ],
+    });
+    await connectTestRuntime(first.db, `spawn-repair-runtime-${String(taskNumber)}`);
+    await first.db
+      .update(agents)
+      .set({ runtimeId: null, sessionId: null, pid: null, state: "unknown" })
+      .where(eq(agents.id, task.worker?.id ?? 0));
+    return task;
+  }
+
+  async function leasedRequest(task: ScaffoldResult) {
+    const agentId = task.worker?.id ?? 0;
+    await first.db.insert(pendingAgentInputs).values({
+      id: ulid(),
+      taskId: task.taskId,
+      targetAgentId: agentId,
+      payload: "recover",
+      kind: "review_notice",
+    });
+    // Recovery demand charges; a parked agent's lazy start would spend nothing.
+    const armed = await first.db.transaction((tx) =>
+      armAgentSpawnRepairInTransaction(tx, {
+        taskId: task.taskId,
+        agentId,
+        executionGeneration: 0,
+        restartBudget: "charge",
+      }),
+    );
+    if (!armed) throw new Error("request was not armed");
+    const leaseToken = ulid();
+    const [effect] = await first.db
+      .update(taskEffects)
+      .set({ state: "leased", leaseToken, leaseExpiresAt: new Date(Date.now() + 30_000) })
+      .where(eq(taskEffects.id, armed.effectId))
+      .returning();
+    if (!effect) throw new Error("request was not leased");
+    return { agentId, effect, leaseToken };
+  }
+
+  it("retries the same recoveryRequestId child after runtime-owner lock timeout without another restart charge", async () => {
+    const task = await fixture();
+    const request = await leasedRequest(task);
+    const converted = await recoverAgentSpawn(first.db, {
+      taskId: task.taskId,
+      identity: { agentId: request.agentId, executionGeneration: 0 },
+      effect: request.effect,
+    });
+    if (converted.outcome !== "already_settled" || !converted.childEffectId)
+      throw new Error("missing repair child");
+    const id = converted.childEffectId;
+    const [before] = await first.db.select().from(taskEffects).where(eq(taskEffects.id, id));
+    if (!before?.runtimeId) throw new Error("missing child runtime");
+    expect(before.payload).toMatchObject({ recoveryRequestId: request.effect.id });
+    const worker = await env.session("contended repair worker");
+    const holder = await env.session("contended repair holder");
+    const audit = await installAgentErrorAudit(first, task.taskId, request.agentId);
+    const observed = await observeShortLockTimeout(worker.db.$client);
+    const baseline = await contentionAccounting(first, id, request.agentId);
+    let sends = 0;
+    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      await runSendBoundary(args);
+      if (args[1].type === "SpawnAgent") sends += 1;
+      return {
+        v: RUNTIME_PROTOCOL_VERSION,
+        kind: "commandAck",
+        commandId: args[4] ?? "repair",
+        accepted: true,
+      };
+    });
+    let sweep: ReturnType<typeof runEffectSweep> | undefined;
+    try {
+      await holder.query("BEGIN");
+      await holder.query("SELECT id FROM runtimes WHERE id=$1 FOR UPDATE", [before.runtimeId]);
+      sweep = runEffectSweep(worker.db, { effectIds: [id] });
+      const drained = Promise.allSettled([sweep]);
+      await env.waitUntilBlocked(worker, { operation: sweep });
+      expect(await sweep).toMatchObject({ claimed: 1, failed: 0, ambiguous: 0 });
+      await drained;
+      expect(observed.timeouts().some((query) => query.sql.includes("runtimes"))).toBe(true);
+      const [pending] = await first.db.select().from(taskEffects).where(eq(taskEffects.id, id));
+      expect(pending).toMatchObject({
+        state: "pending",
+        dispatchedAt: null,
+        payload: { recoveryRequestId: request.effect.id },
+      });
+      expect(pending?.availableAt.getTime()).toBeGreaterThan(before.availableAt.getTime());
+      expect(await contentionAccounting(first, id, request.agentId)).toEqual(baseline);
+      expect(sends).toBe(0);
+      await audit.assertClean(env);
+      await holder.query("ROLLBACK");
+      await runEffectSweep(worker.db, {
+        effectIds: [id],
+        now: await contentionRetryTime(first, id),
+      });
+      const [sent] = await first.db.select().from(taskEffects).where(eq(taskEffects.id, id));
+      if (!sent?.spawnIncarnationId || sent.executionGeneration === null)
+        throw new Error("missing retried repair child");
+      const runtimeId = before.runtimeId;
+      expect(sends).toBe(1);
+      const epoch = crypto.randomUUID();
+      await setRuntimeStateStream(worker.db, runtimeId, { epoch, sequence: 0 });
+      setTestDb(worker.db);
+      await handleRuntimeSignal(
+        {
+          type: "AgentSpawned",
+          agentId: String(request.agentId),
+          executionGeneration: sent.executionGeneration,
+          spawnIncarnationId: sent.spawnIncarnationId,
+          streamEpoch: epoch,
+          stateSequence: 1,
+          pid: 4343,
+          turnEpoch: 0,
+        },
+        testSignalContext({
+          runtimeId,
+          connectionId: "spawn-repair-connection",
+          signalId: crypto.randomUUID(),
+          sessionAuthority: sessionAuthority(runtimeId, "spawn-repair-connection", 1),
+        }),
+      );
+      const [done] = await first.db.select().from(taskEffects).where(eq(taskEffects.id, id));
+      expect(done).toMatchObject({
+        state: "succeeded",
+        payload: { recoveryRequestId: request.effect.id },
+      });
+      await audit.assertClean(env);
+    } finally {
+      await holder.query("ROLLBACK");
+      await Promise.allSettled([sweep]);
+      await observed.restore();
+      await audit.drop();
+      setTestDb(null);
+      await Promise.all([worker.end(), holder.end()]);
+    }
+  });
+
+  for (const scope of ["account", "project"] as const) {
+    for (const mode of ["generic", "durable"] as const) {
+      it(`${scope} deletion admitted before ${mode} send refuses prompt publication and completes`, async () => {
+        const task = await fixture();
+        const deletion = {
+          target:
+            scope === "account"
+              ? { kind: "account" as const, accountId: task.accountId }
+              : { kind: "project" as const, accountId: task.accountId, projectId: task.projectId },
+          actorUserId: task.userId,
+          forceAbandonSlackCanvases: false,
+          forceAbandonSlackTokens: false,
+        };
+        let childId: string | undefined;
+        const agentId = task.worker?.id ?? 0;
+        if (mode === "durable") {
+          const request = await leasedRequest(task);
+          const converted = await recoverAgentSpawn(first.db, {
+            taskId: task.taskId,
+            identity: { agentId, executionGeneration: 0 },
+            effect: request.effect,
+          });
+          if (converted.outcome !== "already_settled" || !converted.childEffectId)
+            throw new Error("missing child");
+          childId = converted.childEffectId;
+        }
+        const prepared = barrier();
+        const maySend = barrier();
+        let sends = 0;
+        vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+          if (args[1].type === "SpawnAgent") {
+            prepared.release();
+            await maySend.wait;
+          }
+          await runSendBoundary(args, () => {
+            if (args[1].type === "SpawnAgent") sends += 1;
+          });
+          return {
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "commandAck",
+            commandId: args[4] ?? ulid(),
+            accepted: true,
+          };
+        });
+        const dispatch = childId
+          ? dispatchRuntimeSpawnEffectById(first.db, childId)
+          : executeSpawnWorker({
+              db: first.db,
+              coordinatorRuntimeId: `spawn-repair-runtime-${taskNumber}`,
+              workerAgentId: agentId,
+              executionGeneration: 0,
+              initialPrompt: "private memory body",
+              mcpSessionToken: "test-jwt",
+              adapterType: "claude",
+              model: "sonnet",
+              autoResumeOnQuota: false,
+              authority: sessionAuthority(
+                `spawn-repair-runtime-${taskNumber}`,
+                "spawn-repair-connection",
+                1,
+              ),
+            });
+        // Install rejection observer before the barrier is released.
+        const observed = dispatch.then(
+          (value) => ({ value }),
+          (error: unknown) => ({ error }),
+        );
+        try {
+          await prepared.wait;
+          await requestHardDeletion(second.db, deletion);
+        } finally {
+          maySend.release();
+        }
+        const result = await observed;
+        if (mode === "durable") expect(result).toEqual({ value: "settled" });
+        else
+          expect(result).toMatchObject({
+            error: {
+              name:
+                scope === "account" ? "AccountDeletionStartedError" : "ProjectDeletionStartedError",
+            },
+          });
+        expect(sends).toBe(0);
+        if (childId) {
+          expect(
+            (await first.db.select().from(taskEffects).where(eq(taskEffects.id, childId)))[0],
+          ).toMatchObject({ state: "dead", leaseToken: null, leaseExpiresAt: null });
+          const active = await env.readCommitted<{ count: number }>(
+            `select count(*)::int as count from task_effects
+            where task_id = $1 and effect_kind in ('agent_spawn_request','runtime_spawn','runtime_wake')
+              and state in ('pending','leased','ambiguous')`,
+            [task.taskId],
+          );
+          expect(active).toEqual([{ count: 0 }]);
+        }
+        expect(await deleteOrAcceptHardDeletion(second.db, deletion)).toEqual({
+          status: "deleted",
+        });
+        expect(
+          await first.db.select().from(projects).where(eq(projects.id, task.projectId)),
+        ).toEqual([]);
+      });
+
+      it(`${mode} send retains ${scope} deletion authority until its transaction commits`, async () => {
+        const task = await fixture();
+        const agentId = task.worker?.id ?? 0;
+        let childId: string | undefined;
+        if (mode === "durable") {
+          const request = await leasedRequest(task);
+          const converted = await recoverAgentSpawn(first.db, {
+            taskId: task.taskId,
+            identity: { agentId, executionGeneration: 0 },
+            effect: request.effect,
+          });
+          if (converted.outcome !== "already_settled" || !converted.childEffectId)
+            throw new Error("missing child");
+          childId = converted.childEffectId;
+        }
+        const sent = barrier();
+        const commit = barrier();
+        let sentInTransaction = false;
+        let sends = 0;
+        const heldDb = new Proxy(first.db, {
+          get(source, property, receiver): unknown {
+            if (property !== "transaction") return Reflect.get(source, property, receiver);
+            return async <T>(body: (tx: never) => Promise<T>): Promise<T> =>
+              first.db.transaction(async (tx) => {
+                const result = await body(tx as never);
+                if (sentInTransaction) {
+                  sentInTransaction = false;
+                  sent.release();
+                  await commit.wait;
+                }
+                return result;
+              });
+          },
+        });
+        vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+          await runSendBoundary(args, () => {
+            if (args[1].type === "SpawnAgent") {
+              sends += 1;
+              sentInTransaction = true;
+            }
+          });
+          return {
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "commandAck",
+            commandId: args[4] ?? ulid(),
+            accepted: true,
+          };
+        });
+        const dispatch = childId
+          ? dispatchRuntimeSpawnEffectById(heldDb, childId)
+          : executeSpawnWorker({
+              db: heldDb,
+              coordinatorRuntimeId: `spawn-repair-runtime-${taskNumber}`,
+              workerAgentId: agentId,
+              executionGeneration: 0,
+              initialPrompt: "private memory body",
+              mcpSessionToken: "test-jwt",
+              adapterType: "claude",
+              model: "sonnet",
+              autoResumeOnQuota: false,
+              authority: sessionAuthority(
+                `spawn-repair-runtime-${taskNumber}`,
+                "spawn-repair-connection",
+                1,
+              ),
+            });
+        const observedDispatch = dispatch.then(
+          () => ({ kind: "settled" as const }),
+          (error: unknown) => ({ kind: "failed" as const, error }),
+        );
+        let deletion: Promise<unknown> | undefined;
+        try {
+          await Promise.race([
+            sent.wait,
+            observedDispatch.then((result) => {
+              if (result.kind === "failed") throw result.error;
+              throw new Error("Spawn dispatch settled before reaching its send boundary");
+            }),
+          ]);
+          deletion = requestHardDeletion(second.db, {
+            target:
+              scope === "account"
+                ? { kind: "account", accountId: task.accountId }
+                : { kind: "project", accountId: task.accountId, projectId: task.projectId },
+            actorUserId: task.userId,
+            forceAbandonSlackCanvases: false,
+            forceAbandonSlackTokens: false,
+          });
+          expect(await env.waitUntilBlocked(second)).toContain(first.pid);
+          expect(sends).toBe(1);
+        } finally {
+          commit.release();
+          await observedDispatch;
+          await deletion;
+        }
+        await dispatch;
+        await deletion;
+        expect(sends).toBe(1);
+      });
+    }
+  }
+
+  it("charges one shared restart owner behind the agent lock and durably refuses an exhausted recovery", async () => {
+    const wireCommands: Parameters<typeof sendRuntimeCommand>[1][] = [];
+    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      await runSendBoundary(args, () => {
+        wireCommands.push(args[1]);
+      });
+      return {
+        v: RUNTIME_PROTOCOL_VERSION,
+        kind: "commandAck",
+        commandId: args[4] ?? ulid(),
+        accepted: true,
+      };
+    });
+    const erroredRecovery = async (attempts: number) => {
+      const task = await fixture();
+      const agentId = task.worker?.id ?? 0;
+      const [before] = await first.db.select().from(agents).where(eq(agents.id, agentId));
+      if (!before) throw new Error("restart-cap fixture agent missing");
+      await first.db.transaction((tx) =>
+        appendAndProjectAgentLifecycle(tx, {
+          taskId: task.taskId,
+          agentId,
+          previousLifecycleEventId: before.lastLifecycleEventId,
+          dedupeKey: `restart-cap-error:${agentId}`,
+          source: "system",
+          payload: {
+            type: "AgentLifecycleStateChanged",
+            agentId,
+            runtimeId: before.runtimeId,
+            executionGeneration: before.executionGeneration,
+            spawnIncarnationId: before.turnIncarnationId,
+            state: "errored",
+            stateSource: "control_plane",
+            turnEpoch: before.turnEpoch,
+          },
+        }),
+      );
+      await first.db.update(agents).set({ autoStartCount: attempts }).where(eq(agents.id, agentId));
+      return { task, agentId };
+    };
+    const { task, agentId } = await erroredRecovery(AUTO_START_MAX - 1);
+    const holder = await env.session("restart cap holder");
+    const locked = barrier();
+    const release = barrier();
+    const hold = holder.db.transaction(async (tx) => {
+      await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, agentId)).for("update");
+      locked.release();
+      await release.wait;
+    });
+    let a: ReturnType<typeof tryAutoRespawn> | undefined;
+    let b: ReturnType<typeof tryAutoRespawn> | undefined;
+    try {
+      await locked.wait;
+      a = tryAutoRespawn(first.db, agentId);
+      expect(await env.waitUntilBlocked(first)).toContain(holder.pid);
+      b = tryAutoRespawn(second.db, agentId);
+      expect(await env.waitUntilBlocked(second)).not.toHaveLength(0);
+      expect(
+        await env.readCommitted<{ auto_start_count: number }>(
+          "select auto_start_count from agents where id = $1",
+          [agentId],
+        ),
+      ).toEqual([{ auto_start_count: AUTO_START_MAX - 1 }]);
+      release.release();
+      await hold;
+      // Both callers adopt durable ownership; the child alone charges at send.
+      expect(await Promise.all([a, b])).toEqual([{ ok: true }, { ok: true }]);
+      const effects = await first.db
+        .select()
+        .from(taskEffects)
+        .where(eq(taskEffects.taskId, task.taskId));
+      const parents = effects.filter((effect) => effect.effectKind === "agent_spawn_request");
+      const children = effects.filter((effect) => effect.effectKind === "runtime_spawn");
+      expect(parents).toMatchObject([{ state: "succeeded", payload: { restartBudget: "charge" } }]);
+      expect(children).toMatchObject([
+        {
+          state: "ambiguous",
+          attemptState: "dispatched",
+          payload: { recoveryRequestId: parents[0]?.id, restartBudget: "charge" },
+        },
+      ]);
+      expect(children[0]?.autoStartChargedAt).toBeInstanceOf(Date);
+      expect(
+        effects
+          .filter((effect) => ["pending", "leased", "ambiguous"].includes(effect.state))
+          .map((effect) => effect.id),
+      ).toEqual([children[0]?.id]);
+      const acceptedSends = wireCommands.filter(
+        (command) => command.type === "SpawnAgent" && command.agentId === String(agentId),
+      );
+      expect(acceptedSends).toMatchObject([
+        {
+          type: "SpawnAgent",
+          agentId: String(agentId),
+          executionGeneration: children[0]?.executionGeneration,
+          spawnIncarnationId: children[0]?.spawnIncarnationId,
+        },
+      ]);
+      expect(
+        await env.readCommitted<{ auto_start_count: number }>(
+          "select auto_start_count from agents where id = $1",
+          [agentId],
+        ),
+      ).toEqual([{ auto_start_count: AUTO_START_MAX }]);
+
+      const exhausted = await erroredRecovery(AUTO_START_MAX);
+      // A distinct recovery has no accepted child to adopt: its send must be refused.
+      expect(await tryAutoRespawn(first.db, exhausted.agentId)).toEqual({ ok: true });
+      const refusedEffects = await first.db
+        .select()
+        .from(taskEffects)
+        .where(eq(taskEffects.taskId, exhausted.task.taskId));
+      const refusedChildren = refusedEffects.filter(
+        (effect) => effect.effectKind === "runtime_spawn",
+      );
+      expect(
+        refusedEffects.filter((effect) => effect.effectKind === "agent_spawn_request"),
+      ).toMatchObject([{ state: "succeeded" }]);
+      expect(refusedChildren).toMatchObject([
+        {
+          state: "dead",
+          autoStartChargedAt: null,
+        },
+      ]);
+      expect(refusedChildren[0]?.lastError).toContain("AutoRespawnRefused:");
+      expect(
+        refusedEffects.filter((effect) =>
+          ["pending", "leased", "ambiguous"].includes(effect.state),
+        ),
+      ).toEqual([]);
+      expect(
+        await first.db
+          .select({ payload: events.payload })
+          .from(events)
+          .where(
+            and(
+              eq(events.taskId, exhausted.task.taskId),
+              eq(events.eventType, "AutoRespawnRefused"),
+            ),
+          ),
+      ).toMatchObject([{ payload: { attempts: AUTO_START_MAX } }]);
+      expect(
+        await first.db
+          .select({ autoStartCount: agents.autoStartCount, state: agents.state })
+          .from(agents)
+          .where(eq(agents.id, exhausted.agentId)),
+      ).toEqual([{ autoStartCount: AUTO_START_MAX, state: "errored" }]);
+      expect(
+        wireCommands.filter(
+          (command) =>
+            command.type === "SpawnAgent" &&
+            [String(agentId), String(exhausted.agentId)].includes(command.agentId),
+        ),
+      ).toEqual(acceptedSends);
+    } finally {
+      release.release();
+      await hold;
+      await Promise.allSettled([a, b]);
+      await flushBackgroundWork();
+      await holder.end();
+    }
+  });
+
+  it("admits one claim when two deliveries arm the same generation concurrently", async () => {
+    const task = await fixture();
+    const agentId = task.worker?.id ?? 0;
+    const input = { taskId: task.taskId, agentId, executionGeneration: 0 };
+    const gate = barrier();
+
+    const arm = async (session: PostgresSession) =>
+      session.db.transaction(async (tx) => {
+        await gate.wait;
+        return armAgentSpawnRepairInTransaction(tx, input);
+      });
+
+    const race = Promise.all([arm(first), arm(second)]);
+    gate.release();
+    const [a, b] = await race;
+
+    // Both callers leave with an owner, and it is the same one: the loser
+    // adopts the winner's claim rather than queueing behind nothing.
+    expect(a?.effectId).toBeTypeOf("string");
+    expect(b?.effectId).toBe(a?.effectId);
+
+    const live = await first.db
+      .select({ id: taskEffects.id, state: taskEffects.state, target: taskEffects.target })
+      .from(taskEffects)
+      .where(
+        and(eq(taskEffects.taskId, task.taskId), eq(taskEffects.effectKind, "agent_spawn_request")),
+      );
+    expect(live).toHaveLength(1);
+    expect(live[0]).toMatchObject({
+      state: "pending",
+      target: agentSpawnRepairTarget({ agentId, executionGeneration: 0 }),
+    });
+  });
+
+  it("lets a newer execution generation arm beside a live older claim", async () => {
+    const task = await fixture();
+    const agentId = task.worker?.id ?? 0;
+
+    const older = await first.db.transaction((tx) =>
+      armAgentSpawnRepairInTransaction(tx, {
+        taskId: task.taskId,
+        agentId,
+        executionGeneration: 0,
+      }),
+    );
+    expect(older?.effectId).toBeTypeOf("string");
+
+    const aheadOfOwner = await second.db.transaction((tx) =>
+      armAgentSpawnRepairInTransaction(tx, {
+        taskId: task.taskId,
+        agentId,
+        executionGeneration: 1,
+      }),
+    );
+    expect(aheadOfOwner).toBeNull();
+
+    const newer = await second.db.transaction(async (tx) => {
+      await tx.update(agents).set({ executionGeneration: 1 }).where(eq(agents.id, agentId));
+      return armAgentSpawnRepairInTransaction(tx, {
+        taskId: task.taskId,
+        agentId,
+        executionGeneration: 1,
+      });
+    });
+    expect(newer?.effectId).toBeTypeOf("string");
+    expect(newer?.effectId).not.toBe(older?.effectId);
+
+    const live = await first.db
+      .select({ target: taskEffects.target })
+      .from(taskEffects)
+      .where(
+        and(eq(taskEffects.taskId, task.taskId), eq(taskEffects.effectKind, "agent_spawn_request")),
+      );
+    expect(live.map((row) => row.target).sort()).toEqual([
+      `${String(agentId)}:0`,
+      `${String(agentId)}:1`,
+    ]);
+  });
+
+  it("does not expose an owner until the task-locked arm commits", async () => {
+    const task = await fixture();
+    const agentId = task.worker?.id ?? 0;
+    await first.query("begin");
+    try {
+      await first.query("select id from tasks where id = $1 for update", [task.taskId]);
+      const arm = second.db.transaction((tx) =>
+        armAgentSpawnRepairInTransaction(tx, {
+          taskId: task.taskId,
+          agentId,
+          executionGeneration: 0,
+        }),
+      );
+      expect(await env.waitUntilBlocked(second)).toContain(first.pid);
+      expect(
+        await env.readCommitted<{ count: string }>(
+          "select count(*)::text as count from task_effects where task_id = $1 and effect_kind = 'agent_spawn_request'",
+          [task.taskId],
+        ),
+      ).toEqual([{ count: "0" }]);
+      await first.query("commit");
+      const armed = await arm;
+      expect(armed?.effectId).toBeTypeOf("string");
+      await env.assertNotBlocked(second);
+      expect(
+        await env.readCommitted<{ count: string }>(
+          "select count(*)::text as count from task_effects where task_id = $1 and effect_kind = 'agent_spawn_request'",
+          [task.taskId],
+        ),
+      ).toEqual([{ count: "1" }]);
+    } finally {
+      await first.query("rollback");
+    }
+  });
+
+  it.each(["runtime_spawn", "runtime_wake"] as const)(
+    "concurrent delivery adopts an existing %s wire owner",
+    async (effectKind) => {
+      const task = await fixture();
+      const agentId = task.worker?.id ?? 0;
+      const [runtime] = await first.db
+        .select({ id: runtimes.id })
+        .from(runtimes)
+        .where(eq(runtimes.accountId, task.accountId))
+        .limit(1);
+      const [state] = await first.db
+        .select()
+        .from(taskStates)
+        .where(eq(taskStates.taskId, task.taskId))
+        .limit(1);
+      if (!runtime || !state) throw new Error("missing fixture owner rows");
+      const ownerId = crypto.randomUUID().replaceAll("-", "").slice(0, 26).toUpperCase();
+      await first.db.insert(taskEffects).values({
+        id: ownerId,
+        taskId: task.taskId,
+        effectKind,
+        target: String(agentId),
+        runtimeId: runtime.id,
+        agentId: String(agentId),
+        executionGeneration: 0,
+        spawnIncarnationId: crypto.randomUUID(),
+        originCycle: state.cycle,
+        payload: effectKind === "runtime_spawn" ? { requestId: ownerId } : { reason: "test" },
+      });
+
+      const adopted = await second.db.transaction((tx) =>
+        armAgentSpawnRepairInTransaction(tx, {
+          taskId: task.taskId,
+          agentId,
+          executionGeneration: 0,
+        }),
+      );
+      // The adopting commit's publication group carries the owner's publication.
+      expect(adopted).toMatchObject({ effectId: ownerId, publish: null });
+      const committed = await env.readCommitted<{ effect_kind: string; state: string }>(
+        "select effect_kind, state from task_effects where id = $1",
+        [ownerId],
+      );
+      expect(committed).toEqual([{ effect_kind: effectKind, state: "pending" }]);
+      await env.assertNotBlocked(second);
+    },
+  );
+
+  // Both callers queue on the task row lock, and Postgres grants it in queue
+  // order. Each case launches its second caller only after the first one is
+  // observed blocked, so the order is fixed. Either order ends with one child
+  // that owns the generation; a child manual Start dispatched is `ambiguous`.
+  it.each([
+    {
+      order: "manual Start queued first",
+      firstWaiter: "manual",
+      // Manual Start sees the conversion's leased request and leaves it alone.
+      child: { state: "pending", attempt_state: null },
+      spawnSends: 0,
+    },
+    {
+      order: "conversion queued first",
+      firstWaiter: "conversion",
+      // Manual Start's adopt read the agent before the lock, so its first
+      // owner CAS loses (`cas_lost` on stderr). The one retry reads after the
+      // conversion committed, adopts its child and dispatches it. The runtime
+      // acks without process evidence, so the child stays the live owner as
+      // `ambiguous`.
+      child: { state: "ambiguous", attempt_state: "dispatched" },
+      spawnSends: 1,
+    },
+  ] as const)(
+    "converts a request racing manual Start into one child identity ($order)",
+    async ({ firstWaiter, child, spawnSends }) => {
+      const task = await fixture();
+      const { agentId, effect } = await leasedRequest(task);
+      const holder = await env.session("conversion gate");
+      await holder.query("begin");
+      await holder.query("select id from tasks where id = $1 for update", [task.taskId]);
+      vi.mocked(sendRuntimeCommand).mockClear();
+      try {
+        const convert = () =>
+          recoverAgentSpawn(first.db, {
+            taskId: task.taskId,
+            identity: { agentId, executionGeneration: 0 },
+            effect,
+          });
+        const start = () =>
+          dispatchManualAgentSpawn(second.db, {
+            taskId: task.taskId,
+            agentId,
+            executionGeneration: 0,
+          });
+        let conversion: ReturnType<typeof convert>;
+        let manual: ReturnType<typeof start>;
+        if (firstWaiter === "conversion") {
+          conversion = convert();
+          expect(await env.waitUntilBlocked(first)).toContain(holder.pid);
+          manual = start();
+        } else {
+          manual = start();
+          expect(await env.waitUntilBlocked(second)).toContain(holder.pid);
+          conversion = convert();
+        }
+        await env.waitUntilBlockedBy([first, second], holder);
+        await holder.query("commit");
+        const [converted] = await Promise.all([conversion, manual]);
+        expect(converted.outcome).toBe("already_settled");
+
+        const owners = await env.readCommitted<{
+          id: string;
+          effect_kind: string;
+          state: string;
+          attempt_state: string | null;
+          recovery_request_id: string | null;
+        }>(
+          `select id, effect_kind, state, attempt_state, payload->>'recoveryRequestId' as recovery_request_id
+             from task_effects
+            where task_id = $1
+              and effect_kind in ('agent_spawn_request', 'runtime_spawn', 'runtime_wake')
+            order by id`,
+          [task.taskId],
+        );
+        // Live means what `task_effects_live_agent_spawn_request_uidx` and
+        // owner adoption count: pending, leased or ambiguous.
+        const live = owners.filter((row) => ["pending", "leased", "ambiguous"].includes(row.state));
+        expect(live.map(({ id: _id, ...owner }) => owner)).toEqual([
+          { effect_kind: "runtime_spawn", ...child, recovery_request_id: effect.id },
+        ]);
+        expect(owners.filter((row) => row.effect_kind === "runtime_spawn")).toHaveLength(1);
+        if (converted.outcome !== "already_settled") throw new Error("conversion did not settle");
+        expect(converted.childEffectId).toBe(live[0]?.id);
+        expect(
+          vi
+            .mocked(sendRuntimeCommand)
+            .mock.calls.filter(([, command]) => command.type === "SpawnAgent"),
+        ).toHaveLength(spawnSends);
+      } finally {
+        await holder.query("rollback");
+        await holder.end();
+      }
+    },
+  );
+
+  it("re-reads the agent when its row changes while manual Start waits to adopt", async () => {
+    const task = await fixture();
+    const { agentId, effect } = await leasedRequest(task);
+    const holder = await env.session("adopt gate");
+    await holder.query("begin");
+    try {
+      await holder.query("select id from tasks where id = $1 for update", [task.taskId]);
+      // The live request routes manual Start to adoption, which reads the agent
+      // before the task lock and then waits on it.
+      const manual = dispatchManualAgentSpawn(second.db, {
+        taskId: task.taskId,
+        agentId,
+        executionGeneration: 0,
+      });
+      expect(await env.waitUntilBlocked(second)).toContain(holder.pid);
+      // A writer commits an owner change under the lock, as a settling
+      // conversion does, so the adopt's first read is stale.
+      await holder.query("update agents set pid = 4343 where id = $1", [agentId]);
+      await holder.query("commit");
+      await expect(manual).resolves.toBeUndefined();
+      await env.assertNotBlocked(second);
+
+      const live = await env.readCommitted<{ id: string; effect_kind: string; state: string }>(
+        `select id, effect_kind, state
+           from task_effects
+          where task_id = $1
+            and effect_kind in ('agent_spawn_request', 'runtime_spawn', 'runtime_wake')
+            and state in ('pending', 'leased')`,
+        [task.taskId],
+      );
+      expect(live).toEqual([
+        { id: effect.id, effect_kind: "agent_spawn_request", state: "leased" },
+      ]);
+    } finally {
+      await holder.query("rollback");
+      await holder.end();
+    }
+  });
+
+  it("does not mint a child when the task closes before the conversion transaction", async () => {
+    const task = await fixture();
+    const { agentId, effect } = await leasedRequest(task);
+    const conversionReady = barrier();
+    const mayConvert = barrier();
+    const delayedDb = new Proxy(first.db, {
+      get(source, property, receiver): unknown {
+        if (property !== "transaction") return Reflect.get(source, property, receiver);
+        return async <T>(body: (tx: never) => Promise<T>): Promise<T> => {
+          conversionReady.release();
+          await mayConvert.wait;
+          return first.db.transaction((tx) => body(tx as never));
+        };
+      },
+    }) as AppDb;
+
+    const conversion = recoverAgentSpawn(delayedDb, {
+      taskId: task.taskId,
+      identity: { agentId, executionGeneration: 0 },
+      effect,
+    });
+    await conversionReady.wait;
+    await claimTaskCloseTransition(second.db, task.taskId, {
+      status: "cancelled",
+      cause: "user",
+      commandId: `close-before-spawn-conversion:${task.taskId}`,
+      ingress: "browser",
+    });
+    mayConvert.release();
+
+    await expect(conversion).resolves.toEqual({ outcome: "already_settled" });
+    expect(
+      await env.readCommitted<{ phase: string }>(
+        "select phase from task_states where task_id = $1",
+        [task.taskId],
+      ),
+    ).toEqual([{ phase: "closed" }]);
+    expect(
+      await env.readCommitted<{ count: string }>(
+        "select count(*)::text as count from task_effects where task_id = $1 and effect_kind = 'runtime_spawn'",
+        [task.taskId],
+      ),
+    ).toEqual([{ count: "0" }]);
+    expect(
+      await env.readCommitted<{ runtime_id: string | null; incarnation: string | null }>(
+        "select runtime_id, turn_incarnation_id as incarnation from agents where id = $1",
+        [agentId],
+      ),
+    ).toEqual([{ runtime_id: null, incarnation: null }]);
+  });
+
+  it("prepares conversion publication in its owner commit and retains its marker after a failed flush", async () => {
+    const task = await fixture();
+    const { agentId, effect } = await leasedRequest(task);
+    const previous = browserPublications();
+    const batches = new Set<string>();
+    const markersBefore = await env.readCommitted<{ id: string }>(
+      "select id from replica_publication_recoveries",
+    );
+    const beforeIds = new Set(markersBefore.map((row) => row.id));
+    tracedSql.length = 0;
+    installBrowserPublications({
+      ...previous,
+      enabled: true,
+      publish: async (db) =>
+        publishInPublicationBatch(db, () => {
+          for (const id of currentPublicationBatch()?.markerIds ?? []) batches.add(id);
+          return Promise.reject(new Error("forced conversion publication failure"));
+        }),
+    });
+    try {
+      await recoverAgentSpawn(first.db, {
+        taskId: task.taskId,
+        identity: { agentId, executionGeneration: 0 },
+        effect,
+      });
+      await flushBackgroundWork();
+      const inserts = tracedSql
+        .map((query, index) => ({ query, index }))
+        .filter(({ query }) => /insert into "replica_publication_recoveries"/i.test(query));
+      expect(inserts).toHaveLength(1);
+      const insert = inserts[0];
+      if (!insert) throw new Error("conversion publication marker missing");
+      const previousControl = tracedSql
+        .slice(0, insert.index)
+        .findLast((query) => /^(begin|commit|rollback)$/i.test(query));
+      expect(previousControl).toBe("begin");
+      expect(batches.size).toBe(1);
+      const remaining = await env.readCommitted<{ id: string }>(
+        "select id from replica_publication_recoveries",
+      );
+      expect(remaining.filter((row) => !beforeIds.has(row.id)).map((row) => row.id)).toEqual([
+        ...batches,
+      ]);
+      installBrowserPublications(previous);
+      const markerId = [...batches][0];
+      if (!markerId) throw new Error("conversion publication marker missing");
+      await first.query(
+        "update replica_publication_recoveries set deadline = now() - interval '1 second' where id = $1",
+        [markerId],
+      );
+      const transport = new ReplicaTransport(replicaTestNetwork().endpoint().io);
+      await transport.start();
+      const recovery = new BrowserPublications(first.db, transport, {
+        deliver: () => Promise.resolve(),
+        pty: () => undefined,
+        reconnect: () => undefined,
+        localPtyViewers: () => [],
+      });
+      try {
+        await recovery.recover();
+        const recovered = await env.readCommitted<{ id: string }>(
+          "select id from replica_publication_recoveries",
+        );
+        expect(recovered.some((row) => batches.has(row.id))).toBe(false);
+      } finally {
+        await recovery.close();
+        await transport.close();
+      }
+    } finally {
+      installBrowserPublications(previous);
+    }
+  });
+
+  it("keeps parent, child and owner invisible together and rolls all three back", async () => {
+    const task = await fixture();
+    const { agentId, effect, leaseToken } = await leasedRequest(task);
+    const transactionReady = barrier();
+    const mayRollback = barrier();
+    const failing = new Proxy(first.db, {
+      get(source, property, receiver): unknown {
+        if (property !== "transaction") return Reflect.get(source, property, receiver);
+        return async <T>(body: (tx: never) => Promise<T>): Promise<T> =>
+          first.db.transaction(async (tx) => {
+            await body(tx as never);
+            transactionReady.release();
+            await mayRollback.wait;
+            throw new Error("forced conversion rollback");
+          });
+      },
+    }) as AppDb;
+
+    const conversion = recoverAgentSpawn(failing, {
+      taskId: task.taskId,
+      identity: { agentId, executionGeneration: 0 },
+      effect,
+    });
+    await transactionReady.wait;
+    expect(
+      await env.readCommitted<{ kind: string; state: string }>(
+        "select effect_kind as kind, state from task_effects where task_id = $1",
+        [task.taskId],
+      ),
+    ).toEqual([{ kind: "agent_spawn_request", state: "leased" }]);
+    expect(
+      await env.readCommitted<{ runtime_id: string | null; incarnation: string | null }>(
+        "select runtime_id, turn_incarnation_id as incarnation from agents where id = $1",
+        [agentId],
+      ),
+    ).toEqual([{ runtime_id: null, incarnation: null }]);
+
+    mayRollback.release();
+    await expect(conversion).rejects.toThrow("forced conversion rollback");
+    expect(
+      await env.readCommitted<{ kind: string; state: string }>(
+        "select effect_kind as kind, state from task_effects where task_id = $1",
+        [task.taskId],
+      ),
+    ).toEqual([{ kind: "agent_spawn_request", state: "leased" }]);
+    expect(
+      await env.readCommitted<{ runtime_id: string | null; incarnation: string | null }>(
+        "select runtime_id, turn_incarnation_id as incarnation from agents where id = $1",
+        [agentId],
+      ),
+    ).toEqual([{ runtime_id: null, incarnation: null }]);
+    const liveOwnerCount = await env.readCommitted<{ count: string }>(
+      `select count(*)::text as count from task_effects
+        where task_id = $1 and state in ('pending', 'leased', 'ambiguous')
+          and effect_kind in ('agent_spawn_request', 'runtime_spawn', 'runtime_wake')`,
+      [task.taskId],
+    );
+    expect(liveOwnerCount).toEqual([{ count: "1" }]);
+    expect(leaseToken).toBe(effect.leaseToken);
+  });
+
+  it("rolls parent terminalization back when the child insert fails", async () => {
+    const task = await fixture();
+    const { agentId, effect, leaseToken } = await leasedRequest(task);
+    await first.query(`
+      create or replace function reject_spawn_child_for_test() returns trigger language plpgsql as $$
+      begin
+        if new.effect_kind = 'runtime_spawn' then
+          raise exception 'forced child insert failure';
+        end if;
+        return new;
+      end $$;
+      create trigger reject_spawn_child_for_test
+        before insert on task_effects for each row execute function reject_spawn_child_for_test();
+    `);
+    try {
+      await expect(
+        recoverAgentSpawn(first.db, {
+          taskId: task.taskId,
+          identity: { agentId, executionGeneration: 0 },
+          effect,
+        }),
+      ).rejects.toMatchObject({ cause: { message: "forced child insert failure" } });
+      expect(
+        await env.readCommitted<{ kind: string; state: string; lease_token: string | null }>(
+          "select effect_kind as kind, state, lease_token from task_effects where task_id = $1",
+          [task.taskId],
+        ),
+      ).toEqual([{ kind: "agent_spawn_request", state: "leased", lease_token: leaseToken }]);
+      expect(
+        await env.readCommitted<{ runtime_id: string | null; incarnation: string | null }>(
+          "select runtime_id, turn_incarnation_id as incarnation from agents where id = $1",
+          [agentId],
+        ),
+      ).toEqual([{ runtime_id: null, incarnation: null }]);
+    } finally {
+      await first.query("drop trigger if exists reject_spawn_child_for_test on task_effects");
+      await first.query("drop function if exists reject_spawn_child_for_test()");
+    }
+  });
+
+  it("hands failed child ownership to a delivery that commits while failure waits", async () => {
+    const task = await fixture();
+    const { agentId, effect } = await leasedRequest(task);
+    const converted = await recoverAgentSpawn(first.db, {
+      taskId: task.taskId,
+      identity: { agentId, executionGeneration: 0 },
+      effect,
+    });
+    if (converted.outcome !== "already_settled" || !converted.childEffectId) {
+      throw new Error("request did not mint a child");
+    }
+    await first.db.delete(pendingAgentInputs).where(eq(pendingAgentInputs.targetAgentId, agentId));
+    await first.db.update(agents).set({ state: "errored" }).where(eq(agents.id, agentId));
+    const childLease = ulid();
+    const [child] = await first.db
+      .update(taskEffects)
+      .set({
+        state: "leased",
+        leaseToken: childLease,
+        leaseExpiresAt: new Date(Date.now() + 30_000),
+        attemptState: "claimed",
+        dispatchedAt: null,
+      })
+      .where(eq(taskEffects.id, converted.childEffectId))
+      .returning();
+    if (!child) throw new Error("child missing");
+
+    const deliveryWritten = barrier();
+    const deliveryMayCommit = barrier();
+    const heldDeliveryDb = new Proxy(first.db, {
+      get(source, property, receiver): unknown {
+        if (property !== "transaction") return Reflect.get(source, property, receiver);
+        return async <T>(body: (tx: never) => Promise<T>): Promise<T> =>
+          first.db.transaction(async (tx) => {
+            const result = await body(tx as never);
+            deliveryWritten.release();
+            await deliveryMayCommit.wait;
+            return result;
+          });
+      },
+    }) as AppDb;
+    const delivery = deliverOrQueueToAgent(heldDeliveryDb, {
+      taskId: task.taskId,
+      targetAgentId: agentId,
+      payload: "arrived during definitive failure",
+      interruptAfterInput: false,
+      kind: "review_notice",
+    });
+    await deliveryWritten.wait;
+    const failure = settleRequestSpawnChildFailure(second.db, {
+      effect: child,
+      leaseToken: childLease,
+      error: "definitive runtime refusal",
+    });
+    expect(await env.waitUntilBlocked(second)).toContain(first.pid);
+    expect(
+      await env.readCommitted<{ count: string }>(
+        `select count(*)::text as count from task_effects
+          where task_id = $1 and state in ('pending', 'leased', 'ambiguous')
+            and effect_kind in ('agent_spawn_request', 'runtime_spawn', 'runtime_wake')`,
+        [task.taskId],
+      ),
+    ).toEqual([{ count: "1" }]);
+    deliveryMayCommit.release();
+    await delivery;
+    await expect(failure).resolves.toBe("applied");
+    const finalOwners = await env.readCommitted<{ id: string; effect_kind: string; state: string }>(
+      `select id, effect_kind, state from task_effects
+        where task_id = $1 and state in ('pending', 'leased', 'ambiguous')
+          and effect_kind in ('agent_spawn_request', 'runtime_spawn', 'runtime_wake')`,
+      [task.taskId],
+    );
+    expect(finalOwners).toHaveLength(1);
+    expect(finalOwners[0]?.id).not.toBe(child.id);
+    expect(["agent_spawn_request", "runtime_spawn"]).toContain(finalOwners[0]?.effect_kind);
+  });
+
+  it("reprepares the same provisional child as required when promotion locks first", async () => {
+    const task = await fixture();
+    const { agentId, effect } = await leasedRequest(task);
+    const converted = await recoverAgentSpawn(first.db, {
+      taskId: task.taskId,
+      identity: { agentId, executionGeneration: 0 },
+      effect,
+    });
+    if (converted.outcome !== "already_settled" || !converted.childEffectId) {
+      throw new Error("request did not mint a child");
+    }
+    const [childBefore] = await first.db
+      .select()
+      .from(taskEffects)
+      .where(eq(taskEffects.id, converted.childEffectId));
+    if (!childBefore) throw new Error("request child is missing");
+    const [owner] = await first.db
+      .select({
+        agentConfig: agents.agentConfig,
+        autoStartCount: agents.autoStartCount,
+      })
+      .from(agents)
+      .where(eq(agents.id, agentId));
+    if (!owner) throw new Error("agent missing");
+    const fingerprint = promptSnapshotFingerprint(
+      await loadAgentAudience(first.db, agentId),
+      owner.agentConfig,
+    );
+    await first.db
+      .update(agents)
+      .set({
+        state: "errored",
+        sessionId: "provisional-session",
+        sessionProvisional: true,
+        promptSnapshot: "saved prompt",
+        promptSnapshotFingerprint: fingerprint,
+      })
+      .where(eq(agents.id, agentId));
+    vi.mocked(sendRuntimeCommand).mockClear();
+    const outbound: unknown[] = [];
+    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      await runSendBoundary(args, () => {
+        outbound.push(args[1]);
+      });
+      return {
+        v: RUNTIME_PROTOCOL_VERSION,
+        kind: "commandAck",
+        commandId: typeof args[4] === "string" ? args[4] : "test",
+        accepted: true,
+      };
+    });
+
+    const promoter = await env.session("session promoter");
+    try {
+      await promoter.query("begin");
+      await promoter.query(
+        "update agents set session_provisional = false where id = $1 and session_id = $2 and session_provisional = true",
+        [agentId, "provisional-session"],
+      );
+      const dispatch = dispatchRuntimeSpawnEffectById(first.db, converted.childEffectId);
+      expect(await env.waitUntilBlocked(first)).toContain(promoter.pid);
+      expect(outbound).toHaveLength(0);
+      await promoter.query("commit");
+      await expect(dispatch).resolves.toBe("accepted_unsettled");
+      const sends = vi
+        .mocked(sendRuntimeCommand)
+        .mock.calls.filter(([, command]) => command.type === "SpawnAgent");
+      expect(sends).toHaveLength(1);
+      expect(sends[0]?.[1]).toMatchObject({
+        type: "SpawnAgent",
+        sessionId: "provisional-session",
+        sessionResumePolicy: "required",
+      });
+      expect(sends[0]?.[4]).toBe((childBefore.payload as { requestId?: string }).requestId);
+      // The owed assignment waits for AgentSpawned; the accepted ACK sends no input.
+      expect(outbound).toEqual([expect.objectContaining({ type: "SpawnAgent" })]);
+      const [sameChild] = await first.db
+        .select()
+        .from(taskEffects)
+        .where(eq(taskEffects.id, converted.childEffectId));
+      expect(sameChild).toMatchObject({
+        id: converted.childEffectId,
+        state: "ambiguous",
+        payload: childBefore.payload,
+        executionGeneration: childBefore.executionGeneration,
+        spawnIncarnationId: childBefore.spawnIncarnationId,
+      });
+      expect(
+        await env.readCommitted<{ count: string }>(
+          `select count(*)::text as count from task_effects
+            where task_id = $1 and state in ('pending', 'leased', 'ambiguous')
+              and effect_kind in ('agent_spawn_request', 'runtime_spawn', 'runtime_wake')`,
+          [task.taskId],
+        ),
+      ).toEqual([{ count: "1" }]);
+      const [charged] = await first.db
+        .select({ autoStartCount: agents.autoStartCount })
+        .from(agents)
+        .where(eq(agents.id, agentId));
+      expect(charged?.autoStartCount).toBe(owner.autoStartCount + 1);
+    } finally {
+      await promoter.query("rollback");
+      await promoter.end();
+    }
+  });
+
+  it("commits promotion after the provisional dispatch that already holds the agent lock", async () => {
+    const task = await fixture();
+    const { agentId, effect } = await leasedRequest(task);
+    const converted = await recoverAgentSpawn(first.db, {
+      taskId: task.taskId,
+      identity: { agentId, executionGeneration: 0 },
+      effect,
+    });
+    if (converted.outcome !== "already_settled" || !converted.childEffectId) {
+      throw new Error("request did not mint a child");
+    }
+    const [owner] = await first.db
+      .select({ agentConfig: agents.agentConfig })
+      .from(agents)
+      .where(eq(agents.id, agentId));
+    if (!owner) throw new Error("agent missing");
+    await first.db
+      .update(agents)
+      .set({
+        state: "errored",
+        sessionId: "dispatch-first-session",
+        sessionProvisional: true,
+        promptSnapshot: "saved prompt",
+        promptSnapshotFingerprint: promptSnapshotFingerprint(
+          await loadAgentAudience(first.db, agentId),
+          owner.agentConfig,
+        ),
+      })
+      .where(eq(agents.id, agentId));
+    vi.mocked(sendRuntimeCommand).mockClear();
+    const outbound: unknown[] = [];
+    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      await runSendBoundary(args, () => {
+        outbound.push(args[1]);
+      });
+      return {
+        v: RUNTIME_PROTOCOL_VERSION,
+        kind: "commandAck",
+        commandId: typeof args[4] === "string" ? args[4] : "test",
+        accepted: true,
+      };
+    });
+
+    const beforeCas = barrier();
+    const mayRunCas = barrier();
+    const afterCas = barrier();
+    const mayFinishCas = barrier();
+    const racedDb = gateFinalLaunchCas(first.db, {
+      beforeCas,
+      mayRunCas,
+      afterCas,
+      mayFinishCas,
+      matches: (values) =>
+        "attemptState" in values &&
+        (values as { attemptState?: string }).attemptState === "dispatched",
+    });
+    const promoter = await env.session("dispatch-loser promotion");
+    try {
+      const dispatch = dispatchRuntimeSpawnEffectById(racedDb, converted.childEffectId);
+      await beforeCas.wait;
+      mayRunCas.release();
+      await afterCas.wait;
+
+      let promotionCommitted = false;
+      const promotion = promoter
+        .query(
+          "update agents set session_provisional = false where id = $1 and session_id = $2 and session_provisional = true returning id",
+          [agentId, "dispatch-first-session"],
+        )
+        .then((rows) => {
+          promotionCommitted = true;
+          return rows;
+        });
+      expect(await env.waitUntilBlocked(promoter)).toContain(first.pid);
+      expect(promotionCommitted).toBe(false);
+      expect(outbound).toHaveLength(0);
+
+      mayFinishCas.release();
+      await expect(dispatch).resolves.toBe("accepted_unsettled");
+      const sends = vi
+        .mocked(sendRuntimeCommand)
+        .mock.calls.filter(([, command]) => command.type === "SpawnAgent");
+      expect(sends).toHaveLength(1);
+      expect(sends[0]?.[1]).toMatchObject({
+        type: "SpawnAgent",
+        sessionId: "dispatch-first-session",
+        sessionResumePolicy: "provisional",
+      });
+      await expect(promotion).resolves.toHaveLength(1);
+      expect(promotionCommitted).toBe(true);
+      expect(
+        await env.readCommitted<{ session_provisional: boolean }>(
+          "select session_provisional from agents where id = $1",
+          [agentId],
+        ),
+      ).toEqual([{ session_provisional: false }]);
+      // The owed assignment waits for AgentSpawned; the accepted ACK sends no input.
+      expect(outbound).toEqual([expect.objectContaining({ type: "SpawnAgent" })]);
+    } finally {
+      mayRunCas.release();
+      mayFinishCas.release();
+      await promoter.end();
+    }
+  });
+  /** An armed, unleased request: the dispatcher leases it and runs the fenced handler. */
+  async function pendingRequest(task: ScaffoldResult): Promise<string> {
+    const agentId = task.worker?.id ?? 0;
+    await first.db.insert(pendingAgentInputs).values({
+      id: ulid(),
+      taskId: task.taskId,
+      targetAgentId: agentId,
+      payload: "recover",
+      kind: "review_notice",
+    });
+    const armed = await first.db.transaction((tx) =>
+      armAgentSpawnRepairInTransaction(tx, {
+        taskId: task.taskId,
+        agentId,
+        executionGeneration: 0,
+        restartBudget: "charge",
+      }),
+    );
+    if (!armed) throw new Error("request was not armed");
+    return armed.effectId;
+  }
+
+  async function requestRow(effectId: string) {
+    const [row] = await env.readCommitted<{
+      state: string;
+      attempt_state: string | null;
+      dispatched_at: Date | null;
+    }>("select state, attempt_state, dispatched_at from task_effects where id = $1", [effectId]);
+    return row;
+  }
+
+  async function childCount(taskId: string): Promise<number> {
+    const [row] = await env.readCommitted<{ count: number }>(
+      `select count(*)::int as count from task_effects
+        where task_id = $1 and effect_kind = 'runtime_spawn'`,
+      [taskId],
+    );
+    return row?.count ?? -1;
+  }
+
+  async function sweepRequest(db: AppDb, effectId: string) {
+    return runEffectSweep(db, {
+      effectIds: [effectId],
+      kinds: ["agent_spawn_request"],
+      now: await effectRetryClock(first.db, { effectIds: [effectId] }),
+    });
+  }
+
+  it("re-arms a fenced request whose handler transaction dies after its recheck, then completes once", async () => {
+    const task = await fixture();
+    const effectId = await pendingRequest(task);
+    let crashed = false;
+    const crashing = new Proxy(first.db, {
+      get(source, property, receiver): unknown {
+        if (property !== "transaction") return Reflect.get(source, property, receiver);
+        return async <T>(body: (tx: never) => Promise<T>): Promise<T> =>
+          first.db.transaction(async (tx) => {
+            const result = await body(tx as never);
+            if (!crashed) {
+              crashed = true;
+              throw new Error("handler process died before commit");
+            }
+            return result;
+          });
+      },
+    }) as AppDb;
+
+    const died = await sweepRequest(crashing, effectId);
+    expect(crashed).toBe(true);
+    expect(died).toMatchObject({ claimed: 1, completed: 0 });
+    // Nothing the handler wrote survived, the dispatch stamp included.
+    expect(await requestRow(effectId)).toMatchObject({
+      state: "pending",
+      attempt_state: "claimed",
+      dispatched_at: null,
+    });
+    expect(await childCount(task.taskId)).toBe(0);
+
+    const retried = await sweepRequest(first.db, effectId);
+    expect(retried).toMatchObject({ claimed: 1, completed: 1 });
+    expect(await requestRow(effectId)).toMatchObject({ state: "succeeded" });
+    expect(await childCount(task.taskId)).toBe(1);
+  });
+
+  it("recovers a fenced request whose holder died holding the lease, then completes once", async () => {
+    const task = await fixture();
+    const effectId = await pendingRequest(task);
+    const [leased] = await claimEffects(first.db, {
+      limit: 1,
+      effectIds: [effectId],
+      kinds: ["agent_spawn_request"],
+    });
+    expect(leased?.id).toBe(effectId);
+    await first.query(
+      "update task_effects set lease_expires_at = now() - interval '1 second' where id = $1",
+      [effectId],
+    );
+
+    expect(await sweepExpiredLeases(second.db, { limit: 10 })).toMatchObject({ rearmed: 1 });
+    expect(await requestRow(effectId)).toMatchObject({ state: "pending", dispatched_at: null });
+
+    const recovered = await sweepRequest(second.db, effectId);
+    expect(recovered).toMatchObject({ claimed: 1, completed: 1 });
+    expect(await requestRow(effectId)).toMatchObject({ state: "succeeded" });
+    expect(await childCount(task.taskId)).toBe(1);
+  });
+
+  it("rolls back a stale holder's conversion after recovery hands its lease to another sweeper", async () => {
+    const task = await fixture();
+    const effectId = await pendingRequest(task);
+    const entered = barrier();
+    const mayConvert = barrier();
+    const stalled = new Proxy(first.db, {
+      get(source, property, receiver): unknown {
+        if (property !== "transaction") return Reflect.get(source, property, receiver);
+        return async <T>(body: (tx: never) => Promise<T>): Promise<T> => {
+          entered.release();
+          await mayConvert.wait;
+          return first.db.transaction((tx) => body(tx as never));
+        };
+      },
+    }) as AppDb;
+
+    const stale = sweepRequest(stalled, effectId);
+    await entered.wait;
+    await first.query(
+      "update task_effects set lease_expires_at = now() - interval '1 second' where id = $1",
+      [effectId],
+    );
+    expect(await sweepExpiredLeases(second.db, { limit: 10 })).toMatchObject({ rearmed: 1 });
+    expect(await sweepRequest(second.db, effectId)).toMatchObject({ claimed: 1, completed: 1 });
+    expect(await childCount(task.taskId)).toBe(1);
+
+    mayConvert.release();
+    expect(await stale).toMatchObject({ claimed: 1, completed: 0 });
+    expect(await requestRow(effectId)).toMatchObject({ state: "succeeded" });
+    expect(await childCount(task.taskId)).toBe(1);
+  });
+});

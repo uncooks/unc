@@ -1,0 +1,1 @@
+ALTER TABLE "task_results" ADD COLUMN "document_omission_warned_attempt" integer;

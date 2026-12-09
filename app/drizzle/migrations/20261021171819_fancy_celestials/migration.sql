@@ -1,0 +1,1 @@
+ALTER TABLE "agents" ADD COLUMN "idle_rest_input_grace_until" timestamp with time zone;

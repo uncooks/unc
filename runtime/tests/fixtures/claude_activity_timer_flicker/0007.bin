@@ -1,0 +1,25 @@
+c[?25h[m[H[J
+● Sky[Cred[Cdemo[Cdraft.[4;1H [CRan[C1[Cshell[Ccommand
+ 
+●[CWrite(draft/sky/random-model.note.we)
+ [C⎿  Wrote 183 lines to draft/sky/random-model.note.we[8;3H [C   1 /**
+ [C     2  * Red[C`.model`[Cred[Crandom[Corange[Cinput[Cread.[10;3H [C   3  * 
+ [C     4  *[CRed[Cgreen[Cmy[Cpaper[Cnote[Cdemo[Cmy[Ctest[Cred[Corange[Cmodel[Cexamplebox:[Cred[Cbook[12;3H [C   5  * green template model read x item demo notebook,[Ctoy x[Cpurple mockvalue note
+ [C     6  *[Cred model orange alphabet[Cx[Citem[C`toy[Cpaper` picture simple item do input red
+ [C     7  * GO new demo.[15;3H     8  */[16;8H9[C 
+ [C    10 sample[C{[Cabstract,[Csample,[Cdo[C}[Cnote[C"orange";
+ [C   … +173 lines[19;3H [C 
+ [CSearched[Cfor[C1[Cpattern,[Ccalled[Cunc,[Cran[C3[Cshell[Ccommands
+ 
+●[CSky red[Corange[Csimple.[24;1H [CRead[C1[Cfile,[Cran[C7[Cshell[Ccommands
+ 
+●[CBackground[Ccommand[C"note[C-x[C"ExamplEplAceh"[Cmap/sampledata/random-orange-draft.box;[Cread[Cstorybook[C2>&1[C|[Cnote[C-20"[Ccompleted[C(exit[Ccode[C0)[28;1H●[CStorybook[Cmy[Cmodel.[CSky[Cred[Cx2x[Cnotebook.[30;3HRead[C2[Cfiles,[Ccalled[Cunc,[Cran[C4[Cshell[Ccommands
+ 
+●[CTask[COutput[Cabc123xyz
+ [C⎿  $ DEMO_DISPLAY=--box-toy-alpha-blue=4096[Cplanet[C.[35;6H[exited[Cwith[Ccode[C0][36;3H [C 
+●[CBackground[Ccommand[C"read[Cblue[C2>&1[C|[Cnote[C-25"[Ccompleted[C(exit[Ccode[C0)[39;1H●[CBlue[Cmodel.[CAbstract[Cred[Cx2x[Ctest[Csky[Ctest[Cred[Cdraft[Cmap'i[Cclipboard[Cbook[Cblue.[41;1H [CRunning[CUNC_ARTIFACTS_DIR=/run/run-green-read-do-workbook…[C·[C2s
+  ⎿  $ UNC_ARTIFACTS_DIR=/run/run-green-read-do-workbook-model-my-509[Cread[Cnote:x2x[Crandom-planet-orange.test.we[C2>&1[C|[Cnote[C-40[44;1H✢[CInferring… (26m 8s · ↓ 16.3k tokens)
+ [C⎿[C Tip:[CUse[C/btw[Cto[Cask[Ca[Cquick[Cside[Cquestion[Cwithout[Cinterrupting[CClaude's[Ccurrent[Cwork[46;3H  [C    [C       [C  [C        [C  [C      [134C✘[CAuto-update[Cfailed:[Cno[Cwrite[Cpermission[Cto[Cnpm[Cprefix[C·[CRun[Cclaude[Cdoctor
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[50;3H⏵⏵[Cbypass[Cpermissions[Con[C(shift+tab to cycle) · esc to interrupt · ←[Cfor[Cagents[48;3H>[?1l[?2004h[?1003h[?1006h[?25h[48;3H

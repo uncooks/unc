@@ -1,0 +1,407 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_PREFIX: ${{ github.repository }}
+
+jobs:
+  test-app:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - run: npm install -g pnpm@12.18.0
+      - run: pnpm install --frozen-lockfile
+        working-directory: app
+      # The authoritative formatting gate. `.githooks/pre-commit` checks the
+      # same thing locally, but it only sees whole staged files and can be
+      # bypassed with --no-verify, so unformatted code reaches main without
+      # this. Runs first because it is the cheapest way to fail.
+      - run: pnpm format:check
+        working-directory: app
+      # `check` is oxlint --type-aware --type-check: lint rules and TypeScript's
+      # own diagnostics, run as two sequential batches (src, then everything
+      # else) so each tsgolint process type-checks only its batch's files,
+      # which bounds peak memory. `lint` and `typecheck` are aliases for it, so
+      # running both would repeat the work.
+      - run: pnpm check
+        working-directory: app
+      - run: pnpm test
+        working-directory: app
+
+  # Keep the full fake-backed Playwright suite separate from Vitest.
+  # It executes fresh-database migrations and catches cross-file regressions and
+  # rendered-browser behavior that targeted unit/integration tests cannot cover.
+  # This is deliberately not a live Slack probe and requires no Slack secrets.
+  # Four shards, each a fresh server on a freshly migrated database of a real
+  # pgvector Postgres (E2E_DB=postgres), so queries run
+  # off the server's event loop and several Playwright workers share it. Every
+  # shard runs the onboarding setup project first. Jobs that need
+  # `test-app-e2e` wait for every shard. The service is tuned like
+  # test-app-postgres-concurrency's: the database is thrown away, so durability
+  # buys nothing. The three settings apply on a configuration reload, so the
+  # service keeps running.
+  # The job runs in Debian bookworm, the distro of the agent hosts and
+  # Dockerfile.runtime, where the visual baselines are recorded: `--with-deps`
+  # then installs Debian's fonts and FreeType, and the screenshots match the
+  # committed PNGs. Ubuntu's fonts render different pixels. Inside the
+  # container the service answers on its hostname, and the image carries Node.
+  test-app-e2e:
+    runs-on: ubuntu-latest
+    container: node:26-bookworm
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    services:
+      postgres:
+        image: pgvector/pgvector:pg18
+        env:
+          POSTGRES_USER: unc
+          POSTGRES_PASSWORD: unc
+          POSTGRES_DB: unc_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U unc -d unc_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+          --health-start-period 10s
+    env:
+      E2E_DB: postgres
+      E2E_POSTGRES_URL: postgres://unc:unc@postgres:5432/unc_test
+      # Two per 4-vCPU runner: three starve the browsers (see playwright.config.ts).
+      E2E_WORKERS: "2"
+    steps:
+      # The image ships without apt indexes and without a PostgreSQL client.
+      - name: Tune the PostgreSQL service for the e2e lane
+        run: |
+          apt-get update && apt-get install -y --no-install-recommends postgresql-client
+          psql "$E2E_POSTGRES_URL" -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET fsync = off"
+          psql "$E2E_POSTGRES_URL" -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET synchronous_commit = off"
+          psql "$E2E_POSTGRES_URL" -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET full_page_writes = off"
+          psql "$E2E_POSTGRES_URL" -v ON_ERROR_STOP=1 -c "SELECT pg_reload_conf()"
+      - uses: actions/checkout@v4
+      - run: npm install -g pnpm@12.18.0
+      - run: pnpm install --frozen-lockfile
+        working-directory: app
+      - run: pnpm exec playwright install chromium --with-deps
+        working-directory: app
+      - run: pnpm test:e2e --shard=${{ matrix.shard }}/4
+        working-directory: app
+      - name: Test account subdomains
+        if: matrix.shard == 1
+        working-directory: app
+        run: |
+          unset PLAYWRIGHT_BASE_URL
+          pnpm test:e2e account-subdomains.spec.ts
+
+  # The ONLY lane that can prove a concurrency claim.
+  #
+  # `test-app` runs on PGlite: one WASM Postgres backend behind one connection,
+  # with an exclusive mutex around both query() and transaction(). There,
+  # FOR UPDATE never blocks and SKIP LOCKED never skips, so any "race" it
+  # appears to exercise is ordered by that JS mutex, not by the database. Every
+  # genuine lock / commit-order / lease-race spec lives in
+  # `app/tests/**/*.postgres.test.ts` and executes here against a real server.
+  #
+  # The image is pinned (not :latest) because the schema this applies is the
+  # real one — it declares pgvector columns and HNSW indexes, so the server MUST
+  # ship the `vector` extension. pgvector/pgvector:pg18 matches the deployed
+  # Postgres major.
+  #
+  # `pnpm test:postgres-concurrency` preflights the connection and exits
+  # non-zero when it is missing or unusable; it never skips. A green run here
+  # therefore means the specs actually executed.
+  #
+  # A service container takes no server arguments, so the first step tunes it
+  # with ALTER SYSTEM and restarts it while dependencies install. 400
+  # connections let the lane size itself to four Vitest workers (about 100
+  # each). Durability is off because the database is thrown away: commits and
+  # CREATE DATABASE stop waiting on fsync, while locking, MVCC and commit order,
+  # which the specs prove, are unchanged. The lane's preflight waits for the
+  # restarted server.
+  test-app-postgres-concurrency:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg18
+        env:
+          POSTGRES_USER: unc
+          POSTGRES_PASSWORD: unc
+          POSTGRES_DB: unc_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U unc -d unc_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+          --health-start-period 10s
+    env:
+      UNC_TEST_POSTGRES_URL: postgres://unc:unc@127.0.0.1:5432/unc_test
+    steps:
+      - name: Tune the PostgreSQL service for the test lane
+        run: |
+          docker exec "${{ job.services.postgres.id }}" psql -U unc -d unc_test -v ON_ERROR_STOP=1 \
+            -c "ALTER SYSTEM SET max_connections = 400" \
+            -c "ALTER SYSTEM SET fsync = off" \
+            -c "ALTER SYSTEM SET synchronous_commit = off" \
+            -c "ALTER SYSTEM SET full_page_writes = off"
+          docker restart "${{ job.services.postgres.id }}"
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - run: npm install -g pnpm@12.18.0
+      - run: pnpm install --frozen-lockfile
+        working-directory: app
+      # Vitest's results cache holds each spec's last duration. The lane runs the
+      # longest first, so its short-but-slow scale specs do not end the run on
+      # one busy worker. Without the cache it falls back to file size.
+      - uses: actions/cache@v4
+        with:
+          path: app/node_modules/.vite/vitest
+          key: postgres-lane-vitest-${{ github.run_id }}
+          restore-keys: postgres-lane-vitest-
+      - run: pnpm test:postgres-concurrency
+        working-directory: app
+
+  test-app-s3:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - run: npm install -g pnpm@12.18.0
+      - run: pnpm install --frozen-lockfile
+        working-directory: app
+      - run: pnpm test:s3
+        working-directory: app
+
+  # Every shell script under docker/, plus the Kata entrypoint's function tests
+  # (docker/tests/*.bats). Debian, because the runtime image is Debian and its
+  # awk is mawk: the same awk dialect the entrypoint runs under, which a GNU-awk
+  # runner would not catch.
+  test-entrypoint:
+    runs-on: ubuntu-latest
+    container: debian:bookworm-slim
+    steps:
+      - uses: actions/checkout@v4
+      - run: apt-get update && apt-get install -y --no-install-recommends bats shellcheck
+      - run: find docker -name "*.sh" -exec shellcheck -x --source-path=SCRIPTDIR {} +
+      - run: bats docker/tests
+
+  test-runtime:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The action installs the minimal profile, which leaves out rustfmt.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      # Unpinned stable is safe for a formatting gate: runtime/Cargo.toml sets
+      # edition 2021, rustfmt derives style_edition from the edition, and the
+      # 2021 style rules are frozen. A newer rustfmt cannot reformat this crate
+      # out from under the check.
+      - run: cargo fmt --all --check
+        working-directory: runtime
+      - run: cargo test
+        working-directory: runtime
+      - run: cargo build --bin unc
+        working-directory: runtime
+      # The Kata images' PID 1. test-entrypoint has no Rust toolchain and skips
+      # these tests, so they run here against the binary just built.
+      - name: Test unc-init
+        run: |
+          cargo build --bin unc-init
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends bats
+          UNC_INIT_BIN="$PWD/../target/debug/unc-init" bats ../docker/tests/unc-init.bats
+        working-directory: runtime
+      - name: Test unc-init root setup
+        run: |
+          cargo build --bin unc-init --bin unc-release-authority --example kbs_mock --example trustee_mock
+          sudo apt-get install -y --no-install-recommends cryptsetup-bin e2fsprogs
+          id unc >/dev/null 2>&1 || sudo useradd -m unc
+          getent group docker >/dev/null || sudo groupadd docker
+          sudo usermod -aG docker unc
+          sudo -E unshare -m --propagation private bats docker/tests/unc-init-root.bats
+      - name: Verify and strip runtime binary
+        run: |
+          test -x ../target/debug/unc
+          du -h ../target/debug/unc
+          strip ../target/debug/unc
+          test -x ../target/debug/unc
+          du -h ../target/debug/unc
+        working-directory: runtime
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unc-runtime-debug
+          path: target/debug/unc
+          if-no-files-found: error
+          retention-days: 1
+
+  test-app-e2e-runtime:
+    needs: [test-runtime]
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg18
+        env:
+          POSTGRES_USER: unc
+          POSTGRES_PASSWORD: unc
+          POSTGRES_DB: unc_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U unc -d unc_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+          --health-start-period 10s
+    env:
+      HF_HOME: ${{ github.workspace }}/.cache/huggingface
+      UNC_E2E_ALLOW_NESTED_RUNTIME: "1"
+      E2E_DB: postgres
+      E2E_POSTGRES_URL: postgres://unc:unc@127.0.0.1:5432/unc_test
+      # Two per 4-vCPU runner: three starve the browsers (see playwright.config.ts).
+      E2E_WORKERS: "2"
+    steps:
+      - name: Tune the PostgreSQL service for the e2e lane
+        run: |
+          docker exec "${{ job.services.postgres.id }}" psql -U unc -d unc_test -v ON_ERROR_STOP=1 \
+            -c "ALTER SYSTEM SET fsync = off" \
+            -c "ALTER SYSTEM SET synchronous_commit = off" \
+            -c "ALTER SYSTEM SET full_page_writes = off"
+          docker restart "${{ job.services.postgres.id }}"
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - run: npm install -g pnpm@12.18.0
+      - run: pnpm install --frozen-lockfile
+        working-directory: app
+      - run: pnpm exec playwright install chromium --with-deps
+        working-directory: app
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.HF_HOME }}
+          key: transformers-${{ runner.os }}-Xenova-bge-small-en-v1.5-v1
+      - uses: actions/download-artifact@v4
+        with:
+          name: unc-runtime-debug
+          path: target/debug
+      - name: Prepare runtime harness
+        run: |
+          chmod +x target/debug/unc
+          test -x target/debug/unc
+          test -x "$(git --exec-path)/git-http-backend"
+          mkdir -p "$RUNNER_TEMP/unc-fake-agent-bin"
+          install -m 0755 app/e2e/fake-agent/opencode.mjs "$RUNNER_TEMP/unc-fake-agent-bin/opencode"
+          install -m 0644 app/e2e/fake-agent/scripted-agent.mjs "$RUNNER_TEMP/unc-fake-agent-bin/scripted-agent.mjs"
+          install -m 0644 app/e2e/fake-agent/heartbeat.mjs "$RUNNER_TEMP/unc-fake-agent-bin/heartbeat.mjs"
+      - name: Run behavioral runtime specs
+        env:
+          UNC_E2E_FAKE_AGENT_BIN: ${{ runner.temp }}/unc-fake-agent-bin
+        run: |
+          export PATH="$UNC_E2E_FAKE_AGENT_BIN:$PATH"
+          test "$(command -v opencode)" = "$UNC_E2E_FAKE_AGENT_BIN/opencode"
+          pnpm test:e2e behavioral-
+        working-directory: app
+
+  build-app:
+    needs:
+      [
+        test-app,
+        test-app-e2e,
+        test-app-e2e-runtime,
+        test-app-postgres-concurrency,
+        test-app-s3,
+        test-runtime,
+      ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Patch version from tag
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          cd app && node -e "
+            const pkg = require('./package.json');
+            pkg.version = '${VERSION}';
+            require('fs').writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
+          "
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/app
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.app
+          build-args: UNC_COMMIT_SHA=${{ github.sha }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+  build-runtime:
+    needs:
+      [
+        test-app,
+        test-app-e2e,
+        test-app-e2e-runtime,
+        test-app-postgres-concurrency,
+        test-app-s3,
+        test-runtime,
+      ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Patch version from tag
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          sed -i "s/^version = \".*\"/version = \"${VERSION}\"/" runtime/Cargo.toml
+          sed -i "/^name = \"unc\"/{n;s/^version = \".*\"/version = \"${VERSION}\"/}" Cargo.lock
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/runtime
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.runtime
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}

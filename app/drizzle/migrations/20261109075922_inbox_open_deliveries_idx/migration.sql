@@ -1,0 +1,1 @@
+CREATE INDEX "integration_inbox_deliveries_open_idx" ON "integration_inbox_deliveries" ("id") WHERE "status" IN ('pending', 'held', 'awaiting_decision', 'awaiting_identity');

@@ -1,0 +1,1 @@
+ALTER TABLE "runtimes" ADD COLUMN "draining_instance_id" text;

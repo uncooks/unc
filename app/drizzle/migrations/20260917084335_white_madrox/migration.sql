@@ -1,0 +1,2 @@
+DROP INDEX "validations_target_role_purpose_active_uidx";--> statement-breakpoint
+CREATE UNIQUE INDEX "validations_target_reviewer_purpose_active_uidx" ON "validations" ("task_id","kind",coalesce("plan_id", ''),coalesce("attempt_id", ''),coalesce("requested_role_id", ''),coalesce("purpose", ''),coalesce("validator_agent_id", 0)) WHERE "round_id" IS NOT NULL AND "status" IN ('queued', 'running');

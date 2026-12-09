@@ -1,0 +1,577 @@
+import { readFileSync } from "node:fs";
+import { createElement, type ReactNode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+type Target =
+  | { kind: "memory_diff"; seq: number }
+  | { kind: "proposal_diff"; proposalRef: string }
+  | {
+      kind: "revision_diff";
+      documentRef: string;
+      fromRef: string | null;
+      toRef: string;
+    };
+
+interface DrawerEntryFixture {
+  projectId: string;
+  taskId: string;
+  target: Target;
+  resultAttemptRef?: string;
+  expanded: boolean;
+}
+
+interface QueryInput {
+  projectId: string;
+  taskId: string;
+  target: Target;
+  resultAttemptRef?: string;
+}
+
+interface QueryResult {
+  isPending: boolean;
+  isError: boolean;
+  data?: {
+    target: Target;
+    resultAttemptRef: string | null;
+    documentRef: string;
+    fromRef: string | null;
+    toRef: string;
+    document: {
+      placement: string;
+      backing: string;
+      sourceTaskRef: string;
+    };
+    from?: { title: string } | null;
+    to: { title: string };
+    fields: { key: string }[];
+  };
+  error?: Error & { data?: { code: string } };
+  refetch?: () => void;
+}
+
+interface DrawerContextFixture {
+  stack: DrawerEntryFixture[];
+  closeAt: ReturnType<typeof vi.fn>;
+  setExpandedAt: ReturnType<typeof vi.fn>;
+}
+
+interface DrawerPropsCapture {
+  onOpenChange?: (open: boolean) => void;
+}
+
+interface DrawerContentPropsCapture {
+  expanded?: boolean;
+  expandable?: boolean;
+  expandLabel?: string;
+  style?: { maxWidth: string };
+  onExpandedChange?: (expanded: boolean) => void;
+}
+
+const mocks = vi.hoisted(() => ({
+  context: null as DrawerContextFixture | null,
+  queryInputs: [] as QueryInput[],
+  queryResults: [] as QueryResult[],
+  drawerProps: [] as DrawerPropsCapture[],
+  drawerContentProps: [] as DrawerContentPropsCapture[],
+  isNarrow: false,
+  reset: vi.fn(),
+  reviewProps: [] as {
+    mode: string;
+    switchGuardRef: { current: (() => boolean) | null };
+    onRequestView: (view: { expanded: boolean; mode?: string }) => void;
+  }[],
+}));
+
+vi.mock("@/contexts/document-diff-drawer", () => ({
+  useDocumentDiffDrawer: () => mocks.context,
+}));
+vi.mock("@/hooks/use-mobile", () => ({ useIsNarrow: () => mocks.isNarrow }));
+vi.mock("@/components/providers", () => ({
+  trpc: {
+    useUtils: () => ({ document: { diff: { reset: mocks.reset } } }),
+    document: {
+      diff: {
+        useQuery: (input: QueryInput) => {
+          mocks.queryInputs.push(input);
+          return mocks.queryResults[mocks.queryInputs.length - 1];
+        },
+      },
+    },
+  },
+}));
+vi.mock("@/components/task-link", () => ({ TaskLink: () => null }));
+vi.mock("@/components/memory-change-review", async (original) => {
+  const { createElement: h } = await import("react");
+  return {
+    ...(await original<typeof import("@/components/memory-change-review")>()),
+    MemoryChangeReview: ({ entry, mode }: { entry: DrawerEntryFixture; mode: string }) =>
+      h("div", {
+        "data-testid": "mock-memory-review",
+        "data-memory-seq": entry.target.kind === "memory_diff" ? entry.target.seq : "",
+        "data-mode": mode,
+      }),
+  };
+});
+vi.mock("@/components/diff-review/field-diff-section", async () => {
+  const { createElement: h } = await import("react");
+  return {
+    FieldDiffSection: ({ testId }: { testId: string }) =>
+      h("div", { "data-testid": testId, "data-view": "lines" }),
+    RenderedFieldDiffSection: ({
+      testId,
+      view,
+      before,
+      after,
+    }: {
+      testId: string;
+      view: string;
+      before: string;
+      after: string;
+    }) =>
+      h(
+        "div",
+        { "data-testid": testId, "data-view": view },
+        view === "before" ? before : view === "after" ? after : `${before} → ${after}`,
+      ),
+  };
+});
+vi.mock("@/components/document-diff-review", async () => {
+  const { createElement: h } = await import("react");
+  return {
+    DocumentDiffReview: (props: {
+      diff: { toRef: string };
+      mode: string;
+      switchGuardRef: { current: (() => boolean) | null };
+      onRequestView: (view: { expanded: boolean; mode?: string }) => void;
+    }) => {
+      mocks.reviewProps.push(props);
+      const diff = props.diff;
+      return h("div", { "data-testid": "mock-document-review", "data-to-ref": diff.toRef });
+    },
+  };
+});
+vi.mock("@/components/ui/drawer", async () => {
+  const { createElement: h } = await import("react");
+  return {
+    Drawer: ({
+      children,
+      onOpenChange,
+    }: {
+      children?: ReactNode;
+      onOpenChange?: (open: boolean) => void;
+    }) => {
+      mocks.drawerProps.push({ onOpenChange });
+      return h("section", { "data-testid": "mock-drawer" }, children);
+    },
+    DrawerContent: ({
+      children,
+      expanded,
+      expandLabel,
+      expandControls,
+      expandable,
+      style,
+      onExpandedChange,
+    }: {
+      children?: ReactNode;
+      expanded?: boolean;
+      expandable?: boolean;
+      expandLabel?: string;
+      expandControls?: ReactNode;
+      style?: { maxWidth: string };
+      onExpandedChange?: (expanded: boolean) => void;
+    }) => {
+      mocks.drawerContentProps.push({ expanded, expandable, expandLabel, style, onExpandedChange });
+      return h(
+        "article",
+        { "data-testid": "mock-drawer-content", style },
+        h("aside", { "data-testid": "mock-expand-controls" }, expandControls),
+        children,
+      );
+    },
+    DrawerHeader: ({ children }: { children?: ReactNode }) => h("header", null, children),
+    DrawerTitle: ({ children }: { children?: ReactNode }) => h("h2", null, children),
+    DrawerDescription: ({ children }: { children?: ReactNode }) => h("div", null, children),
+  };
+});
+
+import {
+  DOCUMENT_DIFF_UNAVAILABLE_COPY,
+  DocumentDiffDrawerContent,
+  DocumentDiffDrawerStack,
+} from "@/components/document-diff-drawer-stack";
+import { UNC_REF_DRAWER_COPY } from "@/components/unc-ref-state";
+import { MemoryChangeFieldDiffs } from "@/components/memory-change-review";
+import type { DirectMemoryChange } from "@/lib/task-memory-changes";
+
+const proposalEntry: DrawerEntryFixture = {
+  projectId: "project-1",
+  taskId: "task-1",
+  target: { kind: "proposal_diff", proposalRef: "unc://docs/document/7/proposal/3" },
+  resultAttemptRef: "unc://docs/result/4-2",
+  expanded: false,
+};
+
+const revisionEntry: DrawerEntryFixture = {
+  projectId: "project-1",
+  taskId: "task-1",
+  target: {
+    kind: "revision_diff",
+    documentRef: "unc://docs/document/7",
+    fromRef: null,
+    toRef: "unc://docs/document/7-1",
+  },
+  expanded: true,
+};
+
+function loaded(toRef: string, resultAttemptRef: string | null = null) {
+  return {
+    isPending: false,
+    isError: false,
+    data: {
+      target: revisionEntry.target,
+      resultAttemptRef,
+      documentRef: "unc://docs/document/7",
+      fromRef: null,
+      toRef,
+      document: {
+        placement: "task",
+        backing: "native",
+        sourceTaskRef: "unc://docs/task/1",
+      },
+      to: { title: `Title ${toRef}` },
+      fields: [],
+    },
+  };
+}
+
+/** A revision with a predecessor and a changed body: the switcher and Expand apply. */
+function comparable(toRef: string) {
+  const query = loaded(toRef);
+  return {
+    ...query,
+    data: {
+      ...query.data,
+      fromRef: "unc://docs/document/7-1",
+      from: { title: "Old title" },
+      fields: [{ key: "body" }],
+    },
+  };
+}
+
+function notFound() {
+  return Object.assign(new Error("secret database detail"), { data: { code: "NOT_FOUND" } });
+}
+
+function render() {
+  return renderToStaticMarkup(createElement(DocumentDiffDrawerStack));
+}
+
+describe("DocumentDiffDrawerStack", () => {
+  beforeEach(() => {
+    mocks.queryInputs.length = 0;
+    mocks.queryResults.length = 0;
+    mocks.drawerProps.length = 0;
+    mocks.drawerContentProps.length = 0;
+    mocks.isNarrow = false;
+    mocks.context = {
+      stack: [],
+      closeAt: vi.fn(),
+      setExpandedAt: vi.fn(),
+    };
+  });
+
+  it("renders nothing without a provider or open entries", () => {
+    mocks.context = null;
+    expect(render()).toBe("");
+
+    mocks.context = { stack: [], closeAt: vi.fn(), setExpandedAt: vi.fn() };
+    expect(render()).toBe("");
+  });
+
+  it("dispatches a memory entry without querying document.diff and retains expand/close", () => {
+    if (!mocks.context) throw new Error("context fixture missing");
+    mocks.context.stack = [
+      {
+        projectId: "p",
+        taskId: "t",
+        target: { kind: "memory_diff", seq: 7 },
+        expanded: true,
+      },
+    ];
+    const html = render();
+    expect(html).toContain('data-memory-seq="7"');
+    expect(html).not.toContain("content-mode-");
+    expect(mocks.queryInputs).toEqual([]);
+    expect(mocks.drawerContentProps[0]).toMatchObject({
+      expanded: true,
+      style: { maxWidth: "min(96vw, 1500px)" },
+    });
+    mocks.drawerProps[0]?.onOpenChange?.(false);
+    mocks.drawerContentProps[0]?.onExpandedChange?.(false);
+    expect(mocks.context.closeAt).toHaveBeenCalledWith(0);
+    expect(mocks.context.setExpandedAt).toHaveBeenCalledWith(0, false);
+  });
+
+  it("starts the collapsed memory drawer on Changes, between Old and New", () => {
+    if (!mocks.context) throw new Error("context fixture missing");
+    mocks.context.stack = [
+      {
+        projectId: "p",
+        taskId: "t",
+        target: { kind: "memory_diff", seq: 7 },
+        expanded: false,
+      },
+    ];
+    const html = render();
+    expect(html).toContain('data-mode="changes"');
+    expect(
+      [...html.matchAll(/data-testid="content-mode-(.*?)"/g)].map((match) => match[1]),
+    ).toEqual(["old", "changes", "new"]);
+    expect(html).toMatch(/aria-selected="true"[^>]*data-testid="content-mode-changes"/);
+    expect(html).not.toContain('data-testid="comment-bar"');
+    expect(mocks.queryInputs).toEqual([]);
+  });
+
+  it("applies the selected memory mode to all recorded changed fields, including scalars", () => {
+    const change: DirectMemoryChange = {
+      source: "changelog",
+      id: "change",
+      changelogId: "change",
+      seq: 7,
+      op: "update",
+      status: "applied",
+      title: "Memory",
+      updatedAt: new Date(),
+      before: {
+        description: "Old description",
+        content: "Old body",
+        kind: "entity",
+        visibility: 1,
+      },
+      after: { description: "New description", content: "New body", kind: "flow", visibility: 2 },
+    };
+    const renderMode = (mode: "old" | "changes" | "new", expanded = false) =>
+      renderToStaticMarkup(
+        createElement(MemoryChangeFieldDiffs, { changes: [change], mode, expanded }),
+      );
+    const old = renderMode("old");
+    const fresh = renderMode("new");
+    const changes = renderMode("changes");
+    for (const [before, after] of [
+      ["Old description", "New description"],
+      ["Old body", "New body"],
+      ["entity", "flow"],
+      ["Worker", "Coordinator"],
+    ]) {
+      expect(old).toContain(before);
+      expect(old).not.toContain(after);
+      expect(fresh).toContain(after);
+      expect(fresh).not.toContain(before);
+      expect(changes).toContain(`${before} → ${after}`);
+    }
+    expect([...old.matchAll(/data-view="before"/g)]).toHaveLength(4);
+    expect([...fresh.matchAll(/data-view="after"/g)]).toHaveLength(4);
+    expect([...changes.matchAll(/data-view="diff"/g)]).toHaveLength(4);
+    expect([...renderMode("old", true).matchAll(/data-view="lines"/g)]).toHaveLength(4);
+  });
+
+  it("mounts one shared provider and stack around the app drawer consumers", () => {
+    const source = readFileSync(new URL("../../src/app/(app)/layout.tsx", import.meta.url), "utf8");
+    const providerOpen = source.indexOf("<DocumentDiffDrawerProvider>");
+    const stack = source.indexOf("<DocumentDiffDrawerStack />");
+    const providerClose = source.indexOf("</DocumentDiffDrawerProvider>");
+
+    expect(providerOpen).toBeGreaterThan(-1);
+    expect(stack).toBeGreaterThan(providerOpen);
+    expect(providerClose).toBeGreaterThan(stack);
+    expect(source.match(/<DocumentDiffDrawerProvider>/g)).toHaveLength(1);
+    expect(source.match(/<DocumentDiffDrawerStack \/>/g)).toHaveLength(1);
+  });
+
+  it("queries proposal diffs with the exact target and Result attempt", () => {
+    if (!mocks.context) throw new Error("context fixture missing");
+    mocks.context.stack = [proposalEntry];
+    mocks.queryResults.push(loaded("unc://docs/document/7/proposal/3"));
+
+    render();
+
+    expect(mocks.queryInputs).toEqual([
+      {
+        projectId: "project-1",
+        taskId: "task-1",
+        target: proposalEntry.target,
+        resultAttemptRef: "unc://docs/result/4-2",
+      },
+    ]);
+  });
+
+  it("preserves exact null-to-revision refs and does not invent Result context", () => {
+    if (!mocks.context) throw new Error("context fixture missing");
+    mocks.context.stack = [revisionEntry];
+    mocks.queryResults.push(loaded("unc://docs/document/7-1"));
+    const html = render();
+
+    expect(mocks.queryInputs).toEqual([
+      {
+        projectId: "project-1",
+        taskId: "task-1",
+        target: revisionEntry.target,
+      },
+    ]);
+    // The header is the title alone; the document ref rides in the corner copy button.
+    expect(html).toContain("Title unc://docs/document/7-1");
+    expect(html).not.toContain("empty");
+    expect(html).not.toContain("unc://docs/task/1");
+    expect(html).not.toContain(">native<");
+    expect(html).not.toContain(">library<");
+    expect(html).not.toContain("→");
+    expect(html).toMatch(
+      /<aside data-testid="mock-expand-controls"><button[^>]*aria-label="Copy document ref"[^>]*data-copy-ref="unc:\/\/docs\/document\/7"/,
+    );
+  });
+
+  it("shows no Result attempt ref in the header of a Result proposal review", () => {
+    if (!mocks.context) throw new Error("context fixture missing");
+    mocks.context.stack = [proposalEntry];
+    mocks.queryResults.push(loaded("unc://docs/document/7/proposal/3", "unc://docs/result/4-2"));
+    const html = render();
+    expect(html).not.toContain("unc://docs/result/4-2");
+    expect(html).not.toContain(">proposal<");
+    expect(html).toContain('data-copy-ref="unc://docs/document/7"');
+  });
+
+  it("keeps stacked drawers independent and addresses close and expand by index", () => {
+    if (!mocks.context) throw new Error("context fixture missing");
+    mocks.context.stack = [proposalEntry, revisionEntry];
+    mocks.queryResults.push(
+      loaded("unc://docs/document/7/proposal/3"),
+      loaded("unc://docs/document/7-1"),
+    );
+    const html = render();
+
+    expect(html.match(/data-testid="mock-drawer"/g) ?? []).toHaveLength(2);
+    expect(mocks.queryInputs).toHaveLength(2);
+
+    mocks.drawerProps[0]?.onOpenChange?.(false);
+    mocks.drawerContentProps[1]?.onExpandedChange?.(false);
+    expect(mocks.context.closeAt).toHaveBeenCalledWith(0);
+    expect(mocks.context.setExpandedAt).toHaveBeenCalledWith(1, false);
+  });
+
+  it("uses the wide review layout only when expanded and caps narrow screens", () => {
+    if (!mocks.context) throw new Error("context fixture missing");
+    mocks.context.stack = [revisionEntry];
+    mocks.queryResults.push(comparable("unc://docs/document/7-2"));
+    render();
+    expect(mocks.drawerContentProps[0]).toMatchObject({
+      expanded: true,
+      expandable: true,
+      expandLabel: "Collapse",
+      style: { maxWidth: "min(96vw, 1500px)" },
+    });
+
+    mocks.drawerContentProps.length = 0;
+    mocks.queryInputs.length = 0;
+    mocks.queryResults.push(loaded("unc://docs/document/7-1"));
+    mocks.isNarrow = true;
+    render();
+    expect(mocks.drawerContentProps[0]?.style).toEqual({ maxWidth: "100vw" });
+  });
+
+  it("shows a source-neutral unavailable state for NOT_FOUND and neutral copy for other failures", () => {
+    if (!mocks.context) throw new Error("context fixture missing");
+    mocks.context.stack = [proposalEntry];
+    mocks.queryResults.push({ isPending: false, isError: true, error: notFound() });
+    const html = render();
+
+    expect(html).toContain(DOCUMENT_DIFF_UNAVAILABLE_COPY);
+    expect(html).not.toContain("secret database detail");
+    expect(html).not.toMatch(/latest/i);
+
+    mocks.queryInputs.length = 0;
+    mocks.queryResults.length = 0;
+    mocks.queryResults.push({
+      isPending: false,
+      isError: true,
+      error: new Error("secret database detail"),
+    });
+    const failed = render();
+    expect(failed).toContain(UNC_REF_DRAWER_COPY.error);
+    expect(failed).not.toContain(DOCUMENT_DIFF_UNAVAILABLE_COPY);
+    expect(failed).not.toContain("secret database detail");
+    expect(failed).toContain('data-testid="document-diff-retry"');
+  });
+
+  it("offers the mode switcher and Expand only when there is something to compare", () => {
+    if (!mocks.context) throw new Error("context fixture missing");
+    mocks.context.stack = [{ ...proposalEntry, expanded: false }];
+    mocks.queryResults.push(comparable("unc://docs/document/7-2"));
+    const html = render();
+    expect(html).toMatch(
+      /<aside data-testid="mock-expand-controls"><div[^>]*aria-label="Content view".*data-testid="content-mode-new".*aria-label="Copy document ref"/,
+    );
+    expect(html).toMatch(
+      /data-testid="content-mode-new"[^>]*aria-selected="true"|aria-selected="true"[^>]*data-testid="content-mode-new"/,
+    );
+    expect(mocks.drawerContentProps[0]).toMatchObject({ expandable: true, expanded: false });
+
+    // A new document has nothing to diff against: no switcher, no Expand, and
+    // an expanded entry renders collapsed.
+    mocks.drawerContentProps.length = 0;
+    mocks.queryInputs.length = 0;
+    mocks.queryResults.length = 0;
+    mocks.context.stack = [revisionEntry];
+    mocks.queryResults.push(loaded("unc://docs/document/7-1"));
+    const created = render();
+    expect(created).not.toContain("content-mode-");
+    expect(created).toContain('aria-label="Copy document ref"');
+    expect(mocks.drawerContentProps[0]).toMatchObject({ expandable: false, expanded: false });
+  });
+
+  it("opens on New and refuses expand and collapse while the body holds an upload", () => {
+    if (!mocks.context) throw new Error("context fixture missing");
+    mocks.reviewProps.length = 0;
+    mocks.context.stack = [{ ...proposalEntry, expanded: false }];
+    mocks.queryResults.push(comparable("unc://docs/document/7-2"));
+    render();
+    const review = mocks.reviewProps[0];
+    if (!review) throw new Error("review not rendered");
+    expect(review.mode).toBe("new");
+
+    review.switchGuardRef.current = () => true;
+    mocks.drawerContentProps[0]?.onExpandedChange?.(true);
+    expect(mocks.context.setExpandedAt).not.toHaveBeenCalled();
+
+    review.switchGuardRef.current = () => false;
+    mocks.drawerContentProps[0]?.onExpandedChange?.(true);
+    expect(mocks.context.setExpandedAt).toHaveBeenCalledExactlyOnceWith(0, true);
+
+    // A reveal the body asks for is its own decision, already past the gate.
+    review.switchGuardRef.current = () => true;
+    review.onRequestView({ expanded: false, mode: "new" });
+    expect(mocks.context.setExpandedAt).toHaveBeenLastCalledWith(0, false);
+  });
+
+  it("renders the host fallback instead of the drawer when the read answers NOT_FOUND", () => {
+    mocks.queryResults.push({ isPending: false, isError: true, error: notFound() });
+    const html = renderToStaticMarkup(
+      createElement(DocumentDiffDrawerContent, {
+        projectId: "project-1",
+        taskId: "task-1",
+        target: {
+          kind: "revision_diff",
+          documentRef: "unc://docs/document/7",
+          fromRef: null,
+          toRef: "unc://docs/document/7-1",
+        },
+        expanded: false,
+        onExpandedChange: vi.fn(),
+        onClose: vi.fn(),
+        onUnavailable: createElement("p", { "data-testid": "read-only-revision" }),
+      }),
+    );
+    expect(html).toBe('<p data-testid="read-only-revision"></p>');
+    expect(mocks.drawerContentProps).toEqual([]);
+  });
+});

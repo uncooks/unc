@@ -1,0 +1,291 @@
+{
+  "label": "after",
+  "recordedAt": "2026-10-05T21:05:42.920Z",
+  "mountedRows": 750,
+  "domSize": 22348,
+  "band": {
+    "show": {
+      "well": [
+        0, 0, 1, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92,
+        92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92,
+        92
+      ],
+      "sidebarTop": [
+        0, 0, 0, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92,
+        92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92,
+        92
+      ]
+    },
+    "hide": {
+      "well": [
+        92, 92, 92, 92, 92, 92, 68, 51, 29, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+      ],
+      "sidebarTop": [
+        92, 92, 92, 92, 92, 92, 80, 68, 47, 21, 9, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+      ]
+    }
+  },
+  "phases": {
+    "idle3s": {
+      "recalcs": 0,
+      "totalMs": 0,
+      "maxMs": 0,
+      "totalElements": 0,
+      "maxElements": 0,
+      "frames": [],
+      "invalidations": []
+    },
+    "scroll": {
+      "recalcs": 0,
+      "totalMs": 0,
+      "maxMs": 0,
+      "totalElements": 0,
+      "maxElements": 0,
+      "frames": [],
+      "invalidations": []
+    },
+    "hoverSweep": {
+      "recalcs": 38,
+      "totalMs": 14.56,
+      "maxMs": 4.57,
+      "totalElements": 419,
+      "maxElements": 118,
+      "frames": [
+        [1.86, 59],
+        [0.11, 2],
+        [0.13, 2],
+        [0.04, 2],
+        [0.05, 2],
+        [0.04, 2],
+        [0.08, 2],
+        [0.09, 2],
+        [0.27, 2],
+        [0.06, 2],
+        [0.08, 2],
+        [4.57, 118],
+        [0.02, 0],
+        [0.33, 4],
+        [0.33, 4],
+        [0.21, 4],
+        [0.34, 4],
+        [0.25, 4],
+        [0.1, 4],
+        [0.23, 4],
+        [0.16, 4],
+        [0.2, 4],
+        [1.34, 72],
+        [0.01, 0],
+        [0.22, 3],
+        [0.28, 3],
+        [0.18, 3],
+        [0.38, 13],
+        [0.18, 3],
+        [0.12, 3],
+        [1.1, 62],
+        [0.22, 5],
+        [0.31, 5],
+        [0.22, 5],
+        [0.24, 3],
+        [0.07, 2],
+        [0.06, 2],
+        [0.04, 2]
+      ],
+      "invalidations": [
+        ["StyleRecalcInvalidationTracking: Animation", 98],
+        ["LayoutInvalidationTracking: Style changed", 8],
+        ["ScheduleStyleInvalidationTracking: 0x305400f70e40", 7],
+        ["ScheduleStyleInvalidationTracking: 0x3054007c0dc0", 7],
+        [
+          "StyleInvalidatorInvalidationTracking: Invalidation set invalidates subtree .group-hover\\/row\\:opacity-100:is(:where(.group\\/row):hover *) | .group-hover\\/menu-item\\:opacity-100:is(:where(.group\\/menu-item):hover *) | .group-hover\\:border-\\[var\\(--t3\\)\\]\\/50:is(:where(.group):hover *) | .group-hover\\:text-t1:is(:where(.group):hover *) | .group-hover\\:border-\\[var\\(--t3\\)\\]\\/50:is(:where(.group):hover *) | .group-hover\\/ref\\:opacity-100:is(:where(.group\\/ref):hover *) | .group-hover\\/member\\:visible:is(:where(.group\\/member):hover *)",
+          7
+        ],
+        ["StyleRecalcInvalidationTracking: Related style rule", 7]
+      ]
+    },
+    "typing": {
+      "recalcs": 19,
+      "totalMs": 6.96,
+      "maxMs": 1.66,
+      "totalElements": 110,
+      "maxElements": 59,
+      "frames": [
+        [0.96, 59],
+        [0.13, 3],
+        [0.07, 3],
+        [0.01, 0],
+        [0.13, 3],
+        [0.02, 0],
+        [1.61, 4],
+        [0.22, 0],
+        [1.66, 7],
+        [1.54, 13],
+        [0.07, 2],
+        [0.11, 2],
+        [0.05, 2],
+        [0.03, 2],
+        [0.07, 2],
+        [0.1, 2],
+        [0.09, 2],
+        [0.03, 2],
+        [0.06, 2]
+      ],
+      "invalidations": [
+        ["StyleRecalcInvalidationTracking: Animation", 18],
+        ["LayoutInvalidationTracking: Text changed", 17],
+        ["LayoutInvalidationTracking: Added to layout", 11],
+        ["StyleRecalcInvalidationTracking: Related style rule", 7],
+        ["StyleRecalcInvalidationTracking: Affected by :has()", 6],
+        ["StyleInvalidatorInvalidationTracking: Invalidation set invalidates self", 5],
+        ["StyleRecalcInvalidationTracking: Node was inserted into tree", 5],
+        ["LayoutInvalidationTracking: Removed from layout", 5],
+        ["StyleRecalcInvalidationTracking: PseudoClass", 3],
+        ["StyleInvalidatorInvalidationTracking: Element has pending invalidation list", 3],
+        ["ScheduleStyleInvalidationTracking: 0x305400f70a80", 3],
+        ["LayoutInvalidationTracking: Style changed", 2],
+        ["ScheduleStyleInvalidationTracking: 0x305400154f80", 2],
+        ["ScheduleStyleInvalidationTracking: 0x305400f70e40", 1],
+        ["ScheduleStyleInvalidationTracking: 0x3054007c0dc0", 1]
+      ]
+    },
+    "bannerShow": {
+      "recalcs": 3,
+      "totalMs": 201.55,
+      "maxMs": 193.99,
+      "totalElements": 33925,
+      "maxElements": 33901,
+      "frames": [
+        [7.35, 18],
+        [193.99, 33901],
+        [0.21, 6]
+      ],
+      "invalidations": [
+        ["LayoutInvalidationTracking: Added to layout", 15],
+        ["StyleInvalidatorInvalidationTracking: Invalidation set invalidates self", 13],
+        ["StyleRecalcInvalidationTracking: Related style rule", 13],
+        ["StyleRecalcInvalidationTracking: Animation", 4],
+        ["StyleRecalcInvalidationTracking: Inline CSS style declaration was mutated", 3],
+        ["LayoutInvalidationTracking: Style changed", 3],
+        ["StyleRecalcInvalidationTracking: Node was inserted into tree", 1],
+        ["ScheduleStyleInvalidationTracking: 0x305400154f80", 1],
+        ["LayoutInvalidationTracking: Removed from layout", 1],
+        ["StyleRecalcInvalidationTracking: Control", 1]
+      ]
+    },
+    "bannerHide": {
+      "recalcs": 16,
+      "totalMs": 181.95,
+      "maxMs": 178.78,
+      "totalElements": 33968,
+      "maxElements": 33901,
+      "frames": [
+        [0.48, 5],
+        [0.37, 2],
+        [0.19, 4],
+        [178.78, 33901],
+        [0.08, 2],
+        [0.24, 8],
+        [0.4, 5],
+        [0.18, 8],
+        [0.2, 8],
+        [0.15, 1],
+        [0.15, 4],
+        [0.12, 4],
+        [0.16, 4],
+        [0.18, 4],
+        [0.18, 4],
+        [0.1, 4]
+      ],
+      "invalidations": [
+        ["StyleRecalcInvalidationTracking: Animation", 33],
+        ["StyleInvalidatorInvalidationTracking: Invalidation set invalidates self", 22],
+        ["StyleRecalcInvalidationTracking: Related style rule", 22],
+        ["LayoutInvalidationTracking: Style changed", 19],
+        ["LayoutInvalidationTracking: Removed from layout", 15],
+        ["StyleRecalcInvalidationTracking: PseudoClass", 10],
+        ["ScheduleStyleInvalidationTracking: 0x305400154f80", 3],
+        ["StyleRecalcInvalidationTracking: Inline CSS style declaration was mutated", 3],
+        ["StyleInvalidatorInvalidationTracking: Element has pending invalidation list", 2],
+        ["ScheduleStyleInvalidationTracking: 0x305400793d40", 1],
+        ["ScheduleStyleInvalidationTracking: 0x305400154c40", 1],
+        ["ScheduleStyleInvalidationTracking: 0x305400f70fc0", 1],
+        ["ScheduleStyleInvalidationTracking: 0x3054007c0d70", 1],
+        ["ScheduleStyleInvalidationTracking: 0x305400154f00", 1],
+        ["StyleRecalcInvalidationTracking: Control", 1]
+      ]
+    },
+    "sidebarToggle": {
+      "recalcs": 17,
+      "totalMs": 13.92,
+      "maxMs": 5.97,
+      "totalElements": 339,
+      "maxElements": 151,
+      "frames": [
+        [0.17, 1],
+        [5.95, 151],
+        [0.08, 1],
+        [0.13, 3],
+        [0.15, 3],
+        [0.13, 3],
+        [0.11, 3],
+        [0.14, 1],
+        [5.97, 151],
+        [0.01, 0],
+        [0.19, 4],
+        [0.2, 3],
+        [0.12, 3],
+        [0.13, 3],
+        [0.17, 3],
+        [0.17, 3],
+        [0.1, 3]
+      ],
+      "invalidations": [
+        ["StyleRecalcInvalidationTracking: Animation", 22],
+        ["StyleRecalcInvalidationTracking: Related style rule", 12],
+        ["LayoutInvalidationTracking: Style changed", 11],
+        ["StyleInvalidatorInvalidationTracking: Invalidation set invalidates self", 6],
+        ["ScheduleStyleInvalidationTracking: 0x305400154f80", 4],
+        ["ScheduleStyleInvalidationTracking: 0x305400f70380", 4],
+        ["StyleInvalidatorInvalidationTracking: Element has pending invalidation list", 4],
+        [
+          "StyleInvalidatorInvalidationTracking: Invalidation set invalidates subtree .peer-data-active\\/menu-button\\:text-sidebar-accent-foreground:is(:is(:where(.peer\\/menu-button):where([data-state=\"active\"]), :where(.peer\\/menu-button):where([data-active]:not([data-active=\"false\"]))) ~ *) | .md\\:peer-data-\\[variant\\=inset\\]\\:peer-data-\\[state\\=collapsed\\]\\:ml-2:is(:where(.peer)[data-variant=\"inset\"] ~ *):is(:where(.peer)[data-state=\"collapsed\"] ~ *)",
+          4
+        ],
+        ["StyleRecalcInvalidationTracking: Affected by :has()", 2],
+        ["ScheduleStyleInvalidationTracking: 0x305400f70e80", 2],
+        ["ScheduleStyleInvalidationTracking: 0x3054007c0d20", 2],
+        ["ScheduleStyleInvalidationTracking: 0x3054007919c0", 2],
+        [
+          "StyleInvalidatorInvalidationTracking: Invalidation set invalidates subtree .group-data-\\[collapsible\\=offcanvas\\]\\:after\\:left-full:is(:where(.group)[data-collapsible=\"offcanvas\"] *)::after | .group-data-\\[collapsible\\=icon\\]\\:w-\\[calc\\(var\\(--sidebar-width-icon\\)\\+\\(--spacing\\(4\\)\\)\\+2px\\)\\]:is(:where(.group)[data-collapsible=\"icon\"] *) | .group-data-\\[collapsible\\=icon\\]\\:hidden:is(:where(.group)[data-collapsible=\"icon\"] *) | .group-data-\\[collapsible\\=icon\\]\\:p-0\\!:is(:where(.group)[data-collapsible=\"icon\"] *) | .data-\\[side\\=left\\]\\:group-data-\\[collapsible\\=offcanvas\\]\\:left-\\[calc\\(var\\(--sidebar-width\\)\\*-1\\)\\][data-side=\"left\"]:is(:where(.group)[data-collapsible=\"offcanvas\"] *) | .group-data-\\[collapsible\\=icon\\]\\:size-8\\!:is(:where(.group)[data-collapsible=\"icon\"] *) | .group-data-\\[collapsible\\=offcanvas\\]\\:w-0:is(:where(.group)[data-collapsible=\"offcanvas\"] *) | .group-data-\\[collapsible\\=icon\\]\\:-mt-8:is(:where(.group)[data-collapsible=\"icon\"] *) | .group-data-\\[collapsible\\=icon\\]\\:opacity-0:is(:where(.group)[data-collapsible=\"icon\"] *) | .group-data-\\[collapsible\\=icon\\]\\:overflow-hidden:is(:where(.group)[data-collapsible=\"icon\"] *) | .data-\\[side\\=right\\]\\:group-data-\\[collapsible\\=offcanvas\\]\\:right-\\[calc\\(var\\(--sidebar-width\\)\\*-1\\)\\][data-side=\"right\"]:is(:where(.group)[data-collapsible=\"offcanvas\"] *) | .hover\\:group-data-\\[collapsible\\=offcanvas\\]\\:bg-sidebar:hover:is(:where(.group)[data-collapsible=\"offcanvas\"] *) | .group-data-\\[collapsible\\=icon\\]\\:w-\\[calc\\(var\\(--sidebar-width-icon\\)\\+\\(--spacing\\(4\\)\\)\\)\\]:is(:where(.group)[data-collapsible=\"icon\"] *) | .group-data-\\[collapsible\\=offcanvas\\]\\:translate-x-0:is(:where(.group)[data-collapsible=\"offcanvas\"] *) | .group-data-\\[collapsible\\=icon\\]\\:p-2\\!:is(:where(.group)[data-collapsible=\"icon\"] *) | .group-data-\\[collapsible\\=icon\\]\\:w-\\(--sidebar-width-icon\\):is(:where(.group)[data-collapsible=\"icon\"] *)",
+          2
+        ]
+      ]
+    },
+    "themeToggle": {
+      "recalcs": 2,
+      "totalMs": 405.44,
+      "maxMs": 214.28,
+      "totalElements": 67768,
+      "maxElements": 33884,
+      "frames": [
+        [214.28, 33884],
+        [191.17, 33884]
+      ],
+      "invalidations": [
+        ["LayoutInvalidationTracking: Table changed", 1000],
+        ["StyleRecalcInvalidationTracking: Animation", 9],
+        ["StyleRecalcInvalidationTracking: Related style rule", 6],
+        ["StyleInvalidatorInvalidationTracking: Invalidation set invalidates self", 4],
+        ["ScheduleStyleInvalidationTracking: 0x305400154f80", 2],
+        ["ScheduleStyleInvalidationTracking: 0x305400792580", 2],
+        [
+          "StyleInvalidatorInvalidationTracking: Invalidation set invalidates subtree .dark\\:after\\:mix-blend-lighten:is(.dark *)::after | .dark\\:group-data-\\[variant\\=chrome\\]\\/tabs-list\\:data-active\\:bg-\\[var\\(--sel\\)\\]:is(.dark *):is(:where(.group\\/tabs-list)[data-variant=\"chrome\"] *):where([data-active]:not([data-active=\"false\"])) | .dark\\:data-\\[variant\\=destructive\\]\\:focus\\:bg-destructive\\/20:is(.dark *)[data-variant=\"destructive\"]:focus | .dark\\:hover\\:bg-destructive\\/30:is(.dark *):hover | .dark\\:group-data-\\[variant\\=line\\]\\/tabs-list\\:data-active\\:border-transparent:is(.dark *):is(:where(.group\\/tabs-list)[data-variant=\"line\"] *):where([data-active]:not([data-active=\"false\"])) | .dark\\:bg-gray-950:is(.dark *) | .dark\\:data-active\\:bg-input\\/30:is(.dark *):where([data-state=\"active\"]) | .dark\\:data-active\\:bg-input\\/30:is(.dark *):where([data-active]:not([data-active=\"false\"])) | .dark\\:hover\\:text-foreground:is(.dark *):hover | .dark\\:data-active\\:border-input:is(.dark *):where([data-state=\"active\"]) | .dark\\:aria-invalid\\:ring-destructive\\/40:is(.dark *)[aria-invalid=\"true\"] | .dark\\:group-data-\\[variant\\=chrome\\]\\/tabs-list\\:data-active\\:bg-\\[var\\(--sel\\)\\]:is(.dark *):is(:where(.group\\/tabs-list)[data-variant=\"chrome\"] *):where([data-state=\"active\"]) | .dark\\:group-data-\\[variant\\=chrome\\]\\/tabs-list\\:data-active\\:border-transparent:is(.dark *):is(:where(.group\\/tabs-list)[data-variant=\"chrome\"] *):where([data-active]:not([data-active=\"false\"])) | .dark\\:bg-destructive\\/20:is(.dark *) | .dark\\:data-checked\\:bg-primary:is(.dark *):where([data-state=\"checked\"]) | .dark\\:group-data-\\[variant\\=line\\]\\/tabs-list\\:data-active\\:border-transparent:is(.dark *):is(:where(.group\\/tabs-list)[data-variant=\"line\"] *):where([data-state=\"active\"]) | .dark\\:bg-input\\/30:is(.dark *) | .dark\\:hover\\:bg-muted\\/50:is(.dark *):hover | .dark\\:has-data-checked\\:border-primary\\/20:is(.dark *):has(:where([data-state=\"checked\"]), :where([data-checked]:not([data-checked=\"false\"]))) | .dark\\:data-active\\:bg-input\\/30:is(.dark *):where([data-active]:not([data-active=\"false\"])) | .dark\\:text-amber-300:is(.dark *) | .dark\\:group-data-\\[variant\\=line\\]\\/tabs-list\\:data-active\\:bg-transparent:is(.dark *):is(:where(.group\\/tabs-list)[data-variant=\"line\"] *):where([data-active]:not([data-active=\"false\"])) | .dark\\:hover\\:bg-destructive\\/30:is(.dark *):hover | .dark\\:bg-input\\/30:is(.dark *) | .dark\\:hover\\:bg-input\\/50:is(.dark *):hover | .dark\\:has-data-checked\\:bg-primary\\/10:is(.dark *):has(:where([data-state=\"checked\"]), :where([data-checked]:not([data-checked=\"false\"]))) | .dark\\:data-active\\:text-foreground:is(.dark *):where([data-state=\"active\"]) | .dark\\:data-active\\:border-input:is(.dark *):where([data-active]:not([data-active=\"false\"])) | .dark\\:has-data-checked\\:bg-primary\\/10:is(.dark *):has(:where([data-state=\"checked\"]), :where([data-checked]:not([data-checked=\"false\"]))) | .dark\\:group-data-\\[variant\\=chrome\\]\\/tabs-list\\:data-active\\:border-transparent:is(.dark *):is(:where(.group\\/tabs-list)[data-variant=\"chrome\"] *):where([data-state=\"active\"]) | .dark\\:focus-visible\\:ring-destructive\\/40:is(.dark *):focus-visible | .dark\\:aria-invalid\\:border-destructive\\/50:is(.dark *)[aria-invalid=\"true\"] | .dark\\:data-checked\\:bg-primary:is(.dark *):where([data-checked]:not([data-checked=\"false\"])) | .dark\\:hover\\:bg-input\\/50:is(.dark *):hover | .dark\\:text-muted-foreground:is(.dark *) | .dark\\:group-data-\\[variant\\=chrome\\]\\/tabs-list\\:hover\\:text-\\[var\\(--t1\\)\\]:is(.dark *):is(:where(.group\\/tabs-list)[data-variant=\"chrome\"] *):hover | .dark\\:group-data-\\[variant\\=line\\]\\/tabs-list\\:data-active\\:bg-transparent:is(.dark *):is(:where(.group\\/tabs-list)[data-variant=\"line\"] *):where([data-state=\"active\"]) | .dark\\:group-data-\\[variant\\=chrome\\]\\/tabs-list\\:text-\\[var\\(--t2\\)\\]:is(.dark *):is(:where(.group\\/tabs-list)[data-variant=\"chrome\"] *) | .dark\\:aria-invalid\\:ring-destructive\\/40:is(.dark *)[aria-invalid=\"true\"] | .dark\\:data-active\\:text-foreground:is(.dark *):where([data-active]:not([data-active=\"false\"])) | .dark\\:group-data-\\[variant\\=chrome\\]\\/tabs-list\\:data-active\\:text-\\[var\\(--t1\\)\\]:is(.dark *):is(:where(.group\\/tabs-list)[data-variant=\"chrome\"] *):where([data-active]:not([data-active=\"false\"])) | .dark\\:hover\\:bg-muted\\/50:is(.dark *):hover | .dark\\:focus-visible\\:ring-destructive\\/40:is(.dark *):focus-visible | .dark\\:disabled\\:bg-input\\/80:is(.dark *):disabled | .dark\\:aria-invalid\\:border-destructive\\/50:is(.dark *)[aria-invalid=\"true\"] | .dark\\:data-\\[variant\\=destructive\\]\\:focus\\:bg-destructive\\/20:is(.dark *)[data-variant=\"destructive\"]:focus | .dark\\:bg-destructive\\/20:is(.dark *) | .dark\\:data-active\\:bg-input\\/30:is(.dark *):where([data-state=\"active\"]) | .dark\\:text-amber-400:is(.dark *) | .dark\\:text-emerald-400:is(.dark *) | .dark\\:has-data-checked\\:border-primary\\/20:is(.dark *):has(:where([data-state=\"checked\"]), :where([data-checked]:not([data-checked=\"false\"]))) | .dark\\:group-data-\\[variant\\=chrome\\]\\/tabs-list\\:data-active\\:text-\\[var\\(--t1\\)\\]:is(.dark *):is(:where(.group\\/tabs-list)[data-variant=\"chrome\"] *):where([data-state=\"active\"]) | .dark\\:disabled\\:bg-input\\/80:is(.dark *):disabled",
+          2
+        ],
+        ["StyleRecalcInvalidationTracking: Control", 2]
+      ]
+    }
+  },
+  "browser": "153.0.8010.12"
+}

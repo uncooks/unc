@@ -1,0 +1,105 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
+
+import { createWireframe as createNeutralElements, wireframeCopy } from "@/lib/wireframe/model";
+import { getAuth } from "@/server/auth/auth";
+import { taskWireframeAttachments, tasks } from "@/server/db/schema";
+import { createWireframe } from "@/server/engine/wireframes";
+import { createTRPCContext } from "@/server/trpc/context";
+import { appRouter } from "@/server/trpc/router";
+import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
+import { scaffoldTask, signUpAndCreateOrganization } from "../helpers/fixtures";
+
+describe("authenticated browser wireframe ref ingress", () => {
+  let db: TestDb;
+  let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
+  let sequence = 0;
+
+  beforeAll(async () => {
+    ({ db, pglite } = await createTestDatabase());
+  });
+
+  afterAll(async () => destroyTestDatabase(pglite));
+
+  async function fixture() {
+    sequence += 1;
+    const identity = await signUpAndCreateOrganization({
+      auth: await getAuth(),
+      email: `wireframe-human-${String(sequence)}@example.com`,
+      password: "password12345",
+      handle: `wireframe-human-${String(sequence)}`,
+      organizationHandle: `wireframe-human-org-${String(sequence)}`,
+    });
+    const scaffold = await scaffoldTask(db, {
+      accountId: identity.organizationId,
+      userId: identity.userId,
+      taskStatus: "created",
+      withWorker: false,
+    });
+    const elements = createNeutralElements();
+    const root = elements[0];
+    if (!root) throw new Error("wireframe fixture has no root");
+    root.name = `Draft ${String(sequence)}`;
+    const draft = await createWireframe({
+      db,
+      actor: {
+        kind: "human",
+        projectId: scaffold.projectId,
+        userId: identity.userId,
+      },
+      document: wireframeCopy(elements),
+      command: {
+        id: crypto.randomUUID(),
+        requestHash: sequence.toString(16).padStart(64, "0"),
+      },
+      rationale: "Browser ingress fixture",
+    });
+    const ctx = await createTRPCContext(identity.headers);
+    ctx.db = db;
+    return { caller: appRouter.createCaller(ctx), identity, scaffold, draft };
+  }
+
+  it("rolls task creation and its earlier association back when a later ref is unavailable", async () => {
+    const f = await fixture();
+    const before = await db.select({ id: tasks.id }).from(tasks);
+
+    await expect(
+      f.caller.task.create({
+        projectId: f.scaffold.projectId,
+        slug: `wireframe-rollback-${String(sequence)}`,
+        title: "Wireframe rollback",
+        content: `${f.draft.ref}\nunc://${f.scaffold.projectSlug}/wireframe/2147483647`,
+      }),
+    ).rejects.toThrow("wireframe is unavailable");
+
+    expect(await db.select({ id: tasks.id }).from(tasks)).toHaveLength(before.length);
+    expect(
+      await db
+        .select()
+        .from(taskWireframeAttachments)
+        .where(eq(taskWireframeAttachments.wireframeId, f.draft.wireframeId)),
+    ).toEqual([]);
+  });
+
+  it("drops a setup association when later task text removes the ref", async () => {
+    const f = await fixture();
+
+    await f.caller.task.update({
+      projectId: f.scaffold.projectId,
+      taskId: f.scaffold.taskId,
+      content: `Implement ${f.draft.ref}`,
+    });
+    await f.caller.task.update({
+      projectId: f.scaffold.projectId,
+      taskId: f.scaffold.taskId,
+      content: "Implement the approved layout.",
+    });
+
+    expect(
+      await db
+        .select({ taskId: taskWireframeAttachments.taskId })
+        .from(taskWireframeAttachments)
+        .where(eq(taskWireframeAttachments.wireframeId, f.draft.wireframeId)),
+    ).toEqual([]);
+  });
+});

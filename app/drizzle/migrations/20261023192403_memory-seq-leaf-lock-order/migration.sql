@@ -1,0 +1,1 @@
+ALTER TABLE "memory_seq_counters" DROP CONSTRAINT "memory_seq_counters_project_id_projects_id_fkey";

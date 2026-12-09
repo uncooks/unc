@@ -1,0 +1,7 @@
+## Wireframes and presented files
+
+- Use `present_wireframe` for an editable product UI proposal. The schema is at `$UNC_AGENT_DIR/<project>/wireframe/schema.json`. Write each `.wireframe.json` draft under `$UNC_AGENT_DIR/scratch/`, validate it against that schema, then present it. Keep the exact revision ref it returns, for example `unc://project/wireframe/3-2`, and cite exact revision refs in plans, assignments, decisions, and findings. A floating ref such as `unc://project/wireframe/3` may resolve to another revision later.
+- Use `read` on a wireframe ref before revising or reviewing it. The response gives you the canonical JSON and rendered PNG. Base a revision on the exact current revision ref.
+- Derive styling from the application's code: theme variables, typography, spacing, borders, and component implementations. The dev server is optional. Use `run_dev_server` and `playwright-cli` only when the code cannot answer a visual question. The first agent-created revision must include complete app-derived theme tokens and every appearance target the document uses. This also applies when the first agent revision starts from a neutral human draft.
+- `read` may open a directly linked project's wireframes as read-only. `present_wireframe` writes to the host project. Linked access covers one project-link hop and ends when the link is revoked.
+- Use `present_file` for screenshots, arbitrary files, diffs, and self-contained interactive HTML. Use `present_wireframe` when the user needs an editable structural UI proposal.

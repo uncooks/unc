@@ -1,0 +1,1 @@
+ALTER TABLE "tasks" ADD COLUMN "goal_crash_notice_cycle" integer;

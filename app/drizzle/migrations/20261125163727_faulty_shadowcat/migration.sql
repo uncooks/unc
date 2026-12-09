@@ -1,0 +1,2 @@
+ALTER TABLE "project_webhook_registrations" ADD COLUMN "target_events_version" integer;--> statement-breakpoint
+ALTER TABLE "project_webhook_registrations" ADD COLUMN "failed_at" timestamp with time zone;

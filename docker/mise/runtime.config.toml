@@ -1,0 +1,18 @@
+# Regenerate this image's lock with `mise lock --global --platform linux-x64,linux-arm64`
+# inside a container with this file at /etc/mise/config.toml.
+# Update the lock and the versions documented in docs/concepts/runtimes.md together.
+# The build applies --locked explicitly; runtime installs follow their own locks.
+
+[tools]
+node = "26.13.1"
+python = "3.15.2"
+uv = "0.13.8"
+pnpm = "12.18.0"
+
+[env]
+npm_config_cache = "/home/unc/.cache/npm"
+GOPATH = "/home/unc/.cache/go"
+GOCACHE = "/home/unc/.cache/go-build"
+
+[settings]
+idiomatic_version_file_enable_tools = ["rust"]

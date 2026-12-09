@@ -1,0 +1,1 @@
+ALTER TABLE "events" ADD COLUMN "followup_input_enqueued_at" timestamp with time zone;

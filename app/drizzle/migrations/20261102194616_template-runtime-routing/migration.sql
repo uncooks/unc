@@ -1,0 +1,2 @@
+ALTER TABLE "project_template_revisions" ADD COLUMN "runtime_routing" text DEFAULT 'queue' NOT NULL;--> statement-breakpoint
+ALTER TABLE "project_template_revisions" ADD CONSTRAINT "project_template_revisions_runtime_routing_check" CHECK ("runtime_routing" IN ('queue', 'initiator'));

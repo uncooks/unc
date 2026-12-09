@@ -1,0 +1,1 @@
+ALTER TABLE "git_push_requests" ADD COLUMN "dispatch_instance_id" text;

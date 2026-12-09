@@ -1,0 +1,911 @@
+import { agentExecutionStatusSql } from "./agent-execution-status";
+import { agentSlotWaitingSql } from "./agent-slot-wait";
+import { taskHasSucceededWakeCandidateSql } from "@/server/engine/spawn-owner-query";
+import {
+  latestTaskCardCursor,
+  taskCardTouchesUpdatedAt,
+  type CursorRef,
+} from "./card-cursor-intents";
+import {
+  isErroredWithoutEnabledRetrySql,
+  quotaAutoResumeForProjectSql,
+} from "@/server/db/agent-retry";
+import { eq, inArray, sql, type SQL } from "drizzle-orm";
+import type { TaskClosure } from "@/lib/task-state/axes";
+import type { TaskStateDeliverableReviewOwner } from "@/lib/task-state/state";
+import type { CiOutcomeHandoff } from "@/lib/task-state/entity";
+import { agents, taskStates, tasks } from "@/server/db/schema";
+import { dbNow } from "@/server/db/sql-clock";
+import type {
+  TaskEntityField,
+  TaskEntityInternalField,
+  TaskEntityInternalRecomputeFields,
+  TaskEntityRecomputeFields,
+} from "@/server/task-state/entity-dependencies";
+import {
+  TASK_ENTITY_FIELDS,
+  TASK_ENTITY_INTERNAL_FIELDS,
+} from "@/server/task-state/entity-dependencies";
+import { REVIEW_RELEASE_GRACE_MS } from "@/server/task-state/review-release-grace";
+import type { Tx } from "@/server/task-state/tx";
+import {
+  taskEntityAgentReadRowsSql,
+  decodeTaskEntityAgentReadRows,
+  type TaskEntityAgentReadRows,
+} from "./entity-agent-read";
+
+export const TASK_BRIEF_EXCERPT_MAX_LENGTH = 200;
+
+export const taskParticipantUserIdsSql = sql<string[]>`coalesce((
+  SELECT array_agg(participation.user_id ORDER BY participation.user_id)
+  FROM task_participants participation WHERE participation.task_id = tasks.id
+), ARRAY[]::text[])`;
+
+const currentPlanId = sql<string | null>`CASE WHEN task_states.phase <> 'closed' THEN (
+  SELECT plans.id
+  FROM plans
+  WHERE plans.task_id = tasks.id
+    AND plans.is_current = true
+    AND plans.cycle = task_states.cycle
+  LIMIT 1
+) ELSE NULL END`;
+
+function activeValidationRoundId(kind: "plan" | "result") {
+  return sql<string | null>`CASE WHEN task_states.phase <> 'closed' THEN (
+    SELECT validation_rounds.id
+    FROM validation_rounds
+    WHERE validation_rounds.task_id = tasks.id
+      AND validation_rounds.target_kind = ${kind}
+      AND validation_rounds.status = 'running'
+  ) ELSE NULL END`;
+}
+
+const activePlanValidationRoundId = activeValidationRoundId("plan");
+const activeResultValidationRoundId = activeValidationRoundId("result");
+
+function validationRunning(kind: "plan" | "result") {
+  const planGate =
+    kind === "plan"
+      ? sql`AND task_states.phase = 'plan' AND task_states.plan_gate = 'validating'`
+      : sql`AND task_states.phase <> 'closed'`;
+  return sql<boolean>`EXISTS (
+    SELECT 1
+    FROM validation_rounds
+    JOIN validations ON validations.round_id = validation_rounds.id
+    JOIN agents validator_agent
+      ON validator_agent.id = validations.validator_agent_id
+      -- A deferred pass is stored at generation 0 and takes the validator's
+      -- generation on promotion, so only a running pass is fenced by it.
+      AND (
+        validations.status = 'queued'
+        OR validator_agent.execution_generation = validations.validator_execution_generation
+      )
+    WHERE validation_rounds.task_id = tasks.id
+      AND validation_rounds.target_kind = ${kind}
+      AND validation_rounds.status = 'running'
+      AND validations.kind = ${kind}
+      AND validations.status IN ('queued', 'running')
+      ${planGate}
+  )`;
+}
+
+/**
+ * The SQL twin of `deferredResultRoundOwed` (`engine/results/deferred-round-state.ts`):
+ * the open Result's current attempt requires validation, no round of this task
+ * was ever linked to it, and no `ValidationUnavailable` fact settled it (that
+ * fact sets `validation_standing` in its transaction). A solo Result waits here
+ * for the coordinator review dream before its round opens; the dot reads it as
+ * validation, not as the user's turn. No round exists yet, so it stays off
+ * `codeValidationRunning`, whose activity requires an active round ref.
+ */
+const resultValidationOwed = sql<boolean>`task_states.phase <> 'closed' AND EXISTS (
+  SELECT 1
+  FROM task_results owed_result
+  JOIN result_attempts owed_attempt
+    ON owed_attempt.id = owed_result.current_attempt_id
+    AND owed_attempt.result_id = owed_result.id
+    AND owed_attempt.task_id = owed_result.task_id
+  WHERE owed_result.task_id = tasks.id
+    AND owed_result.state = 'open'
+    AND owed_attempt.state = 'submitted'
+    AND owed_attempt.validation_required
+    AND owed_attempt.validation_standing IS DISTINCT FROM 'unavailable'
+    AND NOT EXISTS (
+      SELECT 1 FROM result_validation_links owed_link
+      WHERE owed_link.attempt_id = owed_attempt.id
+        AND owed_link.validation_task_id = tasks.id
+    )
+)`;
+
+/**
+ * An agent of the task has input it has not started on yet: claimed rows count
+ * until runtime consumption deletes them in the transaction that projects
+ * `working`. Errored targets and stops only a person reverses (user stop,
+ * retirement, archive failure) leave the row waiting on a human, so only the
+ * reversible automatic stops (idle rest, dormancy park) count.
+ */
+const agentInputPending = sql<boolean>`task_states.phase <> 'closed' AND EXISTS (
+  SELECT 1
+  FROM agents input_target
+  JOIN pending_agent_inputs ON pending_agent_inputs.target_agent_id = input_target.id
+  WHERE input_target.task_id = tasks.id
+    AND input_target.state <> 'errored'
+    AND NOT ${agentSlotWaitingSql("input_target")}
+    AND (
+      input_target.intentional_stop_at IS NULL
+      OR input_target.stop_reason IN ('idle_ttl', 'dormancy_park')
+    )
+)`;
+
+/**
+ * The task waits in a Result review: deliverable assessment, or dormancy parked
+ * from it (an exact episode returning to assess).
+ */
+const reviewParkedAssessSql = sql<boolean>`(task_states.phase = 'assess' AND (
+  task_states.assess_mode = 'deliverable'
+  OR (
+    task_states.assess_mode = 'dormant'
+    AND EXISTS (
+      SELECT 1
+      FROM task_dormant_episode_owners
+      WHERE task_dormant_episode_owners.task_id = tasks.id
+        AND task_dormant_episode_owners.return_phase = 'assess'
+    )
+  )
+))`;
+
+/**
+ * The reviewed Result's publication and PR facts, the SQL twin of
+ * `readReviewReadiness` (`engine/review-notify.ts`). Only a parked deliverable
+ * with no live Result round has one; the select reads from the lateral row set
+ * `open_result` (current attempt), `designation` (its newest publication),
+ * `publish` (its newest `result_publish` effect) and `pr` (the designated PR, or
+ * the newest PR without a designation).
+ */
+function reviewedResultSql<T>(select: SQL<T>): SQL<T | null> {
+  return sql<T | null>`CASE WHEN ${reviewParkedAssessSql}
+    AND NOT EXISTS (
+      SELECT 1 FROM validation_rounds live_round
+      WHERE live_round.task_id = tasks.id
+        AND live_round.target_kind = 'result'
+        AND live_round.status NOT IN ('settled', 'cancelled')
+    ) THEN (
+      SELECT ${select}
+      FROM (SELECT 1) review_anchor
+      LEFT JOIN LATERAL (
+        SELECT task_results.current_attempt_id AS attempt_id
+        FROM task_results
+        WHERE task_results.task_id = tasks.id AND task_results.state = 'open'
+        LIMIT 1
+      ) open_result ON true
+      LEFT JOIN LATERAL (
+        SELECT
+          result_attempt_publications.provider_pull_request_number AS pr_number,
+          result_attempt_publications.submitted_head_sha AS head_sha,
+          result_attempt_publications.created_at AS created_at
+        FROM result_attempt_publications
+        WHERE result_attempt_publications.task_id = tasks.id
+          AND result_attempt_publications.attempt_id = open_result.attempt_id
+        ORDER BY result_attempt_publications.created_at DESC
+        LIMIT 1
+      ) designation ON true
+      LEFT JOIN LATERAL (
+        SELECT task_effects.state
+        FROM task_effects
+        WHERE task_effects.task_id = tasks.id
+          AND task_effects.effect_kind = 'result_publish'
+          AND task_effects.target = open_result.attempt_id
+        ORDER BY task_effects.created_at DESC, task_effects.id DESC
+        LIMIT 1
+      ) publish ON true
+      LEFT JOIN LATERAL (
+        SELECT artifacts.ref_data
+        FROM artifacts
+        WHERE artifacts.task_id = tasks.id
+          AND artifacts.type = 'pr'
+          AND (designation.pr_number IS NULL OR artifacts.pr_number = designation.pr_number)
+        ORDER BY artifacts.created_at DESC, artifacts.id DESC
+        LIMIT 1
+      ) pr ON true
+      LEFT JOIN LATERAL (
+        SELECT h.inventory_status, h.covered_demand_revision, h.demand_revision
+        FROM forge_ci_head_states h
+        INNER JOIN projects p ON p.id = tasks.project_id AND p.account_id = h.account_id
+        WHERE h.provider = pr.ref_data->'repository'->>'provider'
+          AND h.host = pr.ref_data->'repository'->>'host'
+          AND h.forge_repo_id = pr.ref_data->'repository'->>'forgeRepoId'
+          AND h.head_sha = lower(pr.ref_data->>'headSha')
+        LIMIT 1
+      ) ci_head ON true
+    ) ELSE NULL END`;
+}
+
+/** The designated PR records the submitted head, the way `readReviewReadiness` compares it. */
+const designatedHeadReported = sql`(
+  jsonb_typeof(pr.ref_data->'headSha') = 'string'
+  AND lower(pr.ref_data->>'headSha') = lower(designation.head_sha)
+)`;
+
+/**
+ * The Result is not yet in front of CI: its publication is still running, the
+ * designated PR does not record the submitted head yet, or the head's CI has not
+ * settled. A settled failure is not pending: `ciOutcomeHandoff` covers its way
+ * to the coordinator, and after that it is the reviewer's call.
+ */
+const reviewChecksPendingCase = sql<boolean>`CASE
+  WHEN pr.ref_data IS NOT NULL AND EXISTS (SELECT 1 FROM projects p WHERE p.id = tasks.project_id AND p.repo_url IS NOT NULL)
+    AND NOT COALESCE(ci_head.covered_demand_revision = ci_head.demand_revision
+      AND ci_head.inventory_status IN ('passed', 'empty', 'failed', 'cancelled'), false) THEN true
+  WHEN open_result.attempt_id IS NULL THEN false
+  WHEN designation.pr_number IS NOT NULL THEN NOT COALESCE(${designatedHeadReported}, false)
+  ELSE COALESCE(publish.state IN ('pending', 'leased'), false)
+END`;
+
+const reviewGrace = sql`make_interval(secs => ${REVIEW_RELEASE_GRACE_MS / 1000})`;
+const reviewAnchor = sql`greatest(task_states.phase_changed_at, designation.created_at)`;
+
+/**
+ * Until when the reviewed PR may still receive its first CI report: the
+ * `isCiSettled` no-CI-data dwell. Null without a reviewed PR at the submitted
+ * head, once any CI gate or merge-conflict state is recorded, and once the
+ * deadline passed.
+ */
+const ciReportDueByCase = sql<Date | null>`CASE
+  WHEN pr.ref_data IS NULL THEN NULL
+  WHEN open_result.attempt_id IS NOT NULL
+    AND designation.pr_number IS NULL
+    AND publish.state IN ('pending', 'leased') THEN NULL
+  WHEN designation.pr_number IS NOT NULL AND NOT COALESCE(${designatedHeadReported}, false) THEN NULL
+  WHEN ci_head.inventory_status IS DISTINCT FROM 'empty'
+    OR ci_head.covered_demand_revision IS DISTINCT FROM ci_head.demand_revision THEN NULL
+  WHEN pr.ref_data->>'merge_conflict' IN ('true', 'checking') THEN NULL
+  WHEN ${reviewAnchor} + ${reviewGrace} <= ${dbNow()} THEN NULL
+  ELSE ${reviewAnchor} + ${reviewGrace}
+END`;
+
+/** `[reviewChecksPending, ciReportDueBy]` from one reviewed-Result evaluation; NULL when the gate does not apply. */
+export type EntityReviewChecks = [boolean | null, string | null] | null;
+
+const entityReviewChecks = reviewedResultSql<EntityReviewChecks>(
+  sql`json_build_array(${reviewChecksPendingCase}, ${ciReportDueByCase})`,
+);
+
+/** Decode `entityReviewChecks`: no reviewed Result is `false`/`null`. */
+export function decodeReviewChecks(raw: EntityReviewChecks): {
+  reviewChecksPending: boolean;
+  ciReportDueBy: Date | null;
+} {
+  const dueBy = raw?.[1] ?? null;
+  return {
+    reviewChecksPending: raw?.[0] === true,
+    ciReportDueBy: dueBy === null ? null : new Date(dueBy),
+  };
+}
+
+const ciKeyHasValue = (value: "failure" | "running") =>
+  sql.raw(
+    `'$.keyvalue() ? (@.key like_regex "^ci_" && !(@.key like_regex "_err$") && @.value == "${value}")'`,
+  );
+
+/**
+ * A failed CI outcome for one of the task's PR heads on its way to the
+ * coordinator, in every assess mode. `sending` while the delivery admitted for
+ * the head's failed generation is open; `preparing` while a live head has not
+ * settled the demand that the failing webhook merged (terminal debounce,
+ * inventory read, log and artifact upload). The webhook writes the red badge and
+ * that demand in one transaction, and admission clears the demand in the
+ * transaction that opens the delivery, whose settlement commits the
+ * coordinator's pending input.
+ */
+const ciOutcomeHandoff = sql<CiOutcomeHandoff | null>`CASE WHEN task_states.phase <> 'closed' THEN (
+  SELECT jsonb_build_object('headSha', handoff_head.head_sha, 'stage', handoff_head.stage)
+  FROM artifacts handoff_pr
+  INNER JOIN projects handoff_project ON handoff_project.id = tasks.project_id
+  CROSS JOIN LATERAL (
+    SELECT h.head_sha, CASE
+      WHEN h.last_outcome = 'failed' AND EXISTS (
+        SELECT 1 FROM integration_inbox_deliveries handoff_delivery
+        WHERE handoff_delivery.id = h.outcome_delivery_id
+          AND handoff_delivery.status <> 'settled'
+          AND handoff_delivery.retry_gave_up_at IS NULL
+      ) THEN 'sending'
+      WHEN h.retry_gave_up_at IS NULL
+        AND (h.due_at IS NOT NULL OR h.claim_token IS NOT NULL)
+        AND (
+          h.terminal_demand
+          OR h.covered_demand_revision IS DISTINCT FROM h.demand_revision
+          OR h.inventory_status IS NULL
+          OR h.inventory_status IN ('pending', 'unknown')
+        )
+        AND jsonb_path_exists(handoff_pr.ref_data, ${ciKeyHasValue("failure")})
+        AND NOT jsonb_path_exists(handoff_pr.ref_data, ${ciKeyHasValue("running")})
+        THEN 'preparing'
+    END AS stage
+    FROM forge_ci_head_states h
+    WHERE h.account_id = handoff_project.account_id
+      AND h.provider = handoff_pr.ref_data->'repository'->>'provider'
+      AND h.host = handoff_pr.ref_data->'repository'->>'host'
+      AND h.forge_repo_id = handoff_pr.ref_data->'repository'->>'forgeRepoId'
+      AND h.head_sha = lower(handoff_pr.ref_data->>'headSha')
+    LIMIT 1
+  ) handoff_head
+  WHERE handoff_pr.task_id = tasks.id
+    AND handoff_pr.type = 'pr'
+    AND handoff_head.stage IS NOT NULL
+  ORDER BY handoff_pr.created_at DESC, handoff_pr.id DESC
+  LIMIT 1
+) ELSE NULL END`;
+
+const pendingUserQuestionIds = sql<readonly string[]>`CASE
+  WHEN task_states.phase = 'closed' THEN '[]'::jsonb
+  ELSE COALESCE((
+    SELECT jsonb_agg(todos.id ORDER BY todos.id)
+    FROM todos
+    WHERE todos.task_id = tasks.id
+      AND todos.kind = 'question'
+      AND todos.target_type = 'user'
+      AND todos.completed = false
+  ), '[]'::jsonb)
+END`;
+
+const pendingRuntimeInputEffectIds = sql<readonly string[]>`CASE
+  WHEN task_states.phase = 'closed' THEN '[]'::jsonb
+  ELSE COALESCE((
+    SELECT jsonb_agg(task_effects.id ORDER BY task_effects.id)
+    FROM task_effects
+    WHERE task_effects.task_id = tasks.id
+      AND task_effects.effect_kind = 'runtime_input'
+      AND task_effects.state IN ('pending', 'leased', 'ambiguous')
+  ), '[]'::jsonb)
+END`;
+
+// Only a pending root waits on a person. A coordinator `wont_fix` is the case
+// it puts to the validator that re-verifies the finding, so it asks nothing of
+// the owner and raises no owner notification.
+const findingDecisionNeeded = sql<boolean>`task_states.phase <> 'closed' AND EXISTS (
+  SELECT 1
+  FROM validation_findings decision_finding
+  JOIN validations decision_pass ON decision_pass.id = decision_finding.validation_id
+  JOIN validation_findings decision_root
+    ON decision_root.id = decision_finding.lineage_root_finding_id
+  WHERE decision_pass.task_id = tasks.id
+    AND decision_finding.status = 'open'
+    AND decision_root.decision_status = 'pending'
+)`;
+
+function reviewTargetSql<T>(select: SQL<T>): SQL<T | null> {
+  return sql`(
+  SELECT ${select}
+  FROM task_results
+  JOIN result_attempts
+    ON result_attempts.id = task_results.current_attempt_id
+    AND result_attempts.result_id = task_results.id
+    AND result_attempts.task_id = task_results.task_id
+    AND result_attempts.project_id = task_results.project_id
+    AND result_attempts.cycle = task_results.cycle
+  WHERE task_results.task_id = tasks.id
+    AND task_results.project_id = tasks.project_id
+    AND task_results.cycle = task_states.cycle
+    AND task_results.state = 'open'
+    AND result_attempts.state = 'submitted'
+  LIMIT 1
+)`;
+}
+
+const currentReviewAttemptId = reviewTargetSql(sql<string>`result_attempts.id`);
+const reviewTargetId = sql<string | null>`CASE WHEN task_states.phase <> 'closed'
+  THEN ${currentReviewAttemptId}
+END`;
+
+/**
+ * A parked deliverable review keeps its owner: the member decides on the
+ * submitted attempt without waking the coordinator first, so the owner also
+ * derives while the task is dormant with an exact episode returning to assess.
+ */
+const deliverableReviewOwner = sql<TaskStateDeliverableReviewOwner | null>`CASE
+  WHEN ${reviewParkedAssessSql}
+    THEN ${reviewTargetSql(sql<TaskStateDeliverableReviewOwner>`jsonb_build_object('kind', 'result_attempt', 'id', result_attempts.id)`)}
+END`;
+
+/** The parked deliverable review's attempt id: the owner's `id`, NULL included. */
+export const deliverableReviewAttemptIdSql = sql<string | null>`CASE
+  WHEN ${reviewParkedAssessSql} THEN ${currentReviewAttemptId}
+END`;
+
+export interface TaskEntityRecomputeSelection {
+  entityFields: Iterable<TaskEntityField>;
+  internalFields: Iterable<TaskEntityInternalField>;
+  includeAgentParts?: boolean;
+  agentPartsForWakeInputOnly?: boolean;
+}
+
+export interface TaskEntityRecomputeResult {
+  /** Pending in-root fence; SQL version remains the committed pre-image until finalization. */
+  cursorRef?: CursorRef;
+  /** Current notification marker for locked reconciliation; excluded from entity snapshots. */
+  redNotifiedAt: Date | null;
+  entity: Partial<TaskEntityRecomputeFields>;
+  internal: Partial<TaskEntityInternalRecomputeFields>;
+  agentParts?: TaskEntityAgentReadRows | null;
+}
+
+/**
+ * Build the correlated Drizzle selection shared by task-scoped recompute and
+ * bulk entity readers. Callers supply their own FROM, joins and WHERE clause.
+ */
+export function taskEntityRecomputeSelect(selection: TaskEntityRecomputeSelection) {
+  const entityFields = new Set(selection.entityFields);
+  const internalFields = new Set(selection.internalFields);
+
+  return {
+    ...(entityFields.has("id") ? { entityId: tasks.id } : {}),
+    ...(entityFields.has("projectId") ? { entityProjectId: tasks.projectId } : {}),
+    ...(entityFields.has("number") ? { entityNumber: tasks.number } : {}),
+    ...(entityFields.has("slug") ? { entitySlug: tasks.slug } : {}),
+    ...(entityFields.has("kind") ? { entityKind: tasks.kind } : {}),
+    ...(entityFields.has("source") ? { entitySource: tasks.source } : {}),
+    ...(entityFields.has("loopId")
+      ? {
+          entityLoopId: sql<string | null>`(
+          SELECT loop_id FROM project_loop_revisions
+          WHERE id = ${tasks.loopRevisionId}
+        )`,
+        }
+      : {}),
+    ...(entityFields.has("title") ? { entityTitle: tasks.title } : {}),
+    ...(entityFields.has("briefExcerpt")
+      ? {
+          entityBriefExcerpt: sql<
+            string | null
+          >`NULLIF(left(btrim(${tasks.brief}), ${TASK_BRIEF_EXCERPT_MAX_LENGTH}), '')`,
+        }
+      : {}),
+    ...(entityFields.has("deliveryCode") ? { entityDeliveryCode: tasks.deliveryCode } : {}),
+    ...(entityFields.has("createdBy") ? { entityCreatedBy: tasks.createdBy } : {}),
+    ...(entityFields.has("participantUserIds")
+      ? { entityParticipantUserIds: taskParticipantUserIdsSql }
+      : {}),
+    ...(entityFields.has("relatedTaskId") ? { entityRelatedTaskId: tasks.relatedTaskId } : {}),
+    ...(entityFields.has("labelId") ? { entityLabelId: tasks.labelId } : {}),
+    ...(entityFields.has("textSeq") ? { entityTextSeq: tasks.textSeq } : {}),
+    ...(entityFields.has("goalTaskId") ? { entityGoalTaskId: tasks.goalTaskId } : {}),
+    ...(entityFields.has("parentTaskId") ? { entityParentTaskId: tasks.parentTaskId } : {}),
+    ...(entityFields.has("userManaged") ? { entityUserManaged: tasks.userManaged } : {}),
+    ...(entityFields.has("errorArchived")
+      ? { entityErrorArchived: sql<boolean>`${tasks.errorArchivedAt} IS NOT NULL` }
+      : {}),
+    ...(entityFields.has("promotedToBacklogAt")
+      ? { entityPromotedToBacklogAt: tasks.promotedToBacklogAt }
+      : {}),
+    ...(entityFields.has("progressPct") ? { entityProgressPct: tasks.progressPct } : {}),
+    ...(entityFields.has("progressNote") ? { entityProgressNote: tasks.progressNote } : {}),
+    ...(entityFields.has("cycle") ? { entityCycle: taskStates.cycle } : {}),
+    ...(entityFields.has("phase") ? { entityPhase: taskStates.phase } : {}),
+    ...(entityFields.has("outcome") ? { entityOutcome: taskStates.outcome } : {}),
+    ...(entityFields.has("closure")
+      ? {
+          entityClosure: sql<TaskClosure | null>`CASE
+            WHEN ${taskStates.outcome} IS NULL OR ${taskStates.closureCause} IS NULL THEN NULL
+            ELSE jsonb_build_object('outcome', ${taskStates.outcome}, 'cause', ${taskStates.closureCause})
+          END`,
+        }
+      : {}),
+    ...(entityFields.has("planGate") ? { entityPlanGate: taskStates.planGate } : {}),
+    ...(entityFields.has("assessMode") ? { entityAssessMode: taskStates.assessMode } : {}),
+    ...(entityFields.has("phaseChangedAt")
+      ? { entityPhaseChangedAt: taskStates.phaseChangedAt }
+      : {}),
+    ...(entityFields.has("pausedAt") ? { entityPausedAt: taskStates.pausedAt } : {}),
+    ...(entityFields.has("pausedBy") ? { entityPausedBy: taskStates.pausedBy } : {}),
+    ...(entityFields.has("finishedAt") ? { entityFinishedAt: taskStates.finishedAt } : {}),
+    ...(entityFields.has("agentSlotWaiting")
+      ? {
+          entityAgentSlotWaiting: sql<boolean>`task_states.phase <> 'closed' AND EXISTS (
+        SELECT 1 FROM agents WHERE agents.task_id = tasks.id AND ${agentSlotWaitingSql()}
+      )`,
+        }
+      : {}),
+    ...(entityFields.has("agentWorking")
+      ? {
+          entityAgentWorking: sql<boolean>`task_states.phase <> 'closed' AND task_states.paused_at IS NULL AND EXISTS (
+            SELECT 1 FROM agents
+            WHERE agents.task_id = tasks.id
+              AND agents.state = 'working' AND ${agentExecutionStatusSql(sql`agents.id`)} = 'active'
+              AND (agents.pid IS NOT NULL OR agents.state NOT IN ('unknown', 'errored'))
+          )`,
+        }
+      : {}),
+    ...(entityFields.has("agentDreaming")
+      ? {
+          entityAgentDreaming: sql<boolean>`task_states.phase <> 'closed' AND task_states.paused_at IS NULL AND EXISTS (
+            SELECT 1 FROM agents
+            WHERE agents.task_id = tasks.id
+              AND agents.state = 'dreaming' AND ${agentExecutionStatusSql(sql`agents.id`)} = 'active'
+              AND (agents.pid IS NOT NULL OR agents.state NOT IN ('unknown', 'errored'))
+          )`,
+        }
+      : {}),
+    ...(entityFields.has("codeTargetPushRefused")
+      ? {
+          entityCodeTargetPushRefused: sql<boolean>`task_states.phase <> 'closed' AND tasks.code_target_push_refused_at IS NOT NULL`,
+        }
+      : {}),
+    ...(entityFields.has("degraded")
+      ? {
+          entityDegraded: sql<boolean>`task_states.phase <> 'closed' AND EXISTS (
+            SELECT 1 FROM agents
+            WHERE agents.task_id = tasks.id
+              AND ${isErroredWithoutEnabledRetrySql("agents", quotaAutoResumeForProjectSql(sql`tasks.project_id`))}
+          )`,
+        }
+      : {}),
+    ...(entityFields.has("openUserQuestion")
+      ? {
+          entityOpenUserQuestion: sql<boolean>`task_states.phase <> 'closed' AND EXISTS (
+            SELECT 1 FROM todos
+            WHERE todos.task_id = tasks.id
+              AND todos.kind = 'question'
+              AND todos.target_type = 'user'
+              AND todos.completed = false
+          )`,
+        }
+      : {}),
+    ...(entityFields.has("findingDecisionNeeded")
+      ? { entityFindingDecisionNeeded: findingDecisionNeeded }
+      : {}),
+    ...(entityFields.has("ciRunning")
+      ? {
+          entityCiRunning: sql<boolean>`task_states.phase <> 'closed' AND EXISTS (
+            SELECT 1 FROM artifacts
+            WHERE artifacts.task_id = tasks.id
+              AND artifacts.type = 'pr'
+              AND jsonb_path_exists(
+                artifacts.ref_data,
+                '$.keyvalue() ? (((@.key like_regex "^ci_") && !(@.key like_regex "_err$") && @.value == "running") || (@.key == "merge_conflict" && @.value == "checking"))'
+              )
+          )`,
+        }
+      : {}),
+    ...(entityFields.has("hasAmbiguousRuntimeInputEffect")
+      ? {
+          entityHasAmbiguousRuntimeInputEffect: sql<boolean>`task_states.phase <> 'closed' AND EXISTS (
+            SELECT 1 FROM task_effects
+            WHERE task_effects.task_id = tasks.id
+              AND task_effects.effect_kind = 'runtime_input'
+              AND task_effects.state = 'ambiguous'
+          )`,
+        }
+      : {}),
+    ...(entityFields.has("planValidationRunning")
+      ? { entityPlanValidationRunning: validationRunning("plan") }
+      : {}),
+    ...(entityFields.has("codeValidationRunning")
+      ? { entityCodeValidationRunning: validationRunning("result") }
+      : {}),
+    ...(entityFields.has("quotaPausedUntil")
+      ? {
+          entityQuotaPausedUntil: sql<Date | null>`CASE WHEN task_states.phase <> 'closed' THEN (
+            SELECT max(agents.retry_not_before)
+            FROM agents
+            WHERE agents.task_id = tasks.id
+              AND agents.retry_not_before > ${dbNow()}
+              AND (agents.retry_reason = 'quota_exceeded' OR agents.retry_reason IS NULL)
+          ) ELSE NULL END`.mapWith(agents.retryNotBefore),
+        }
+      : {}),
+    ...(entityFields.has("followup")
+      ? {
+          entityFollowup: sql<boolean>`task_states.phase = 'execute' AND EXISTS (
+            SELECT 1
+            FROM task_followup_cycle_owners followup_owner
+            JOIN events reopened_event
+              ON reopened_event.id = followup_owner.reopened_event_id
+              AND reopened_event.task_id = followup_owner.task_id
+              AND reopened_event.lifecycle_subject_kind = 'task'
+              AND reopened_event.lifecycle_task_id = followup_owner.task_id
+              AND reopened_event.event_type = 'TaskReopened'
+            WHERE followup_owner.task_id = tasks.id
+              AND followup_owner.cycle = task_states.cycle
+              AND (reopened_event.payload->>'cycle')::integer = task_states.cycle
+              AND (reopened_event.payload->>'previousCycle')::integer = task_states.cycle - 1
+          )`,
+        }
+      : {}),
+    ...(entityFields.has("reviewTargetId") ? { entityReviewTargetId: reviewTargetId } : {}),
+    ...(entityFields.has("agentInputPending")
+      ? { entityAgentInputPending: agentInputPending }
+      : {}),
+    ...(entityFields.has("resultValidationOwed")
+      ? { entityResultValidationOwed: resultValidationOwed }
+      : {}),
+    ...(entityFields.has("reviewChecksPending") || entityFields.has("ciReportDueBy")
+      ? { entityReviewChecks }
+      : {}),
+    ...(entityFields.has("ciOutcomeHandoff") ? { entityCiOutcomeHandoff: ciOutcomeHandoff } : {}),
+    ...(entityFields.has("version") ? { entityVersion: tasks.cardChangeSeq } : {}),
+    ...(entityFields.has("updatedAt") ? { entityUpdatedAt: tasks.updatedAt } : {}),
+    ...(internalFields.has("currentPlanId") ? { internalCurrentPlanId: currentPlanId } : {}),
+    ...(internalFields.has("activePlanValidationRoundId")
+      ? { internalActivePlanValidationRoundId: activePlanValidationRoundId }
+      : {}),
+    ...(internalFields.has("activeResultValidationRoundId")
+      ? { internalActiveResultValidationRoundId: activeResultValidationRoundId }
+      : {}),
+    ...(internalFields.has("pendingUserQuestionIds")
+      ? { internalPendingUserQuestionIds: pendingUserQuestionIds }
+      : {}),
+    ...(internalFields.has("pendingRuntimeInputEffectIds")
+      ? { internalPendingRuntimeInputEffectIds: pendingRuntimeInputEffectIds }
+      : {}),
+    ...(internalFields.has("deliverableReviewOwner")
+      ? { internalDeliverableReviewOwner: deliverableReviewOwner }
+      : {}),
+  };
+}
+
+type TaskEntityRecomputeSelectMap = ReturnType<typeof taskEntityRecomputeSelect>;
+/** `reviewChecksPending` and `ciReportDueBy` share the one `entityReviewChecks` fragment. */
+type EntitySelectionKey =
+  | Exclude<
+      `entity${Capitalize<TaskEntityField>}`,
+      "entityReviewChecksPending" | "entityCiReportDueBy"
+    >
+  | "entityReviewChecks";
+type InternalSelectionKey = `internal${Capitalize<TaskEntityInternalField>}`;
+
+/** Every entity and internal fragment, with optional builder keys made concrete. */
+export const completeTaskEntityRecomputeSelect = taskEntityRecomputeSelect({
+  entityFields: TASK_ENTITY_FIELDS,
+  internalFields: TASK_ENTITY_INTERNAL_FIELDS,
+}) as Required<Pick<TaskEntityRecomputeSelectMap, EntitySelectionKey | InternalSelectionKey>>;
+
+function selectedValue<T>(value: T | undefined, field: string): T {
+  if (value === undefined) throw new Error(`Task entity recompute omitted selected field ${field}`);
+  return value;
+}
+
+/** One selection is shared by all tasks in this statement; owner subqueries correlate to tasks.id. */
+function taskEntityRowsQuery(
+  tx: Tx,
+  taskIds: readonly string[],
+  selection: TaskEntityRecomputeSelection,
+) {
+  const selected = taskEntityRecomputeSelect(selection);
+  const touched = new Set(selection.entityFields).has("updatedAt")
+    ? taskIds.filter((taskId) => taskCardTouchesUpdatedAt(tx, taskId))
+    : [];
+  const taskId = sql`tasks.id`;
+  return tx
+    .select({
+      ...selected,
+      taskId: tasks.id,
+      ...(touched.length
+        ? {
+            entityUpdatedAt:
+              sql<Date>`CASE WHEN ${inArray(tasks.id, touched)} THEN ${dbNow()} ELSE ${tasks.updatedAt} END`.mapWith(
+                tasks.updatedAt,
+              ),
+          }
+        : {}),
+      redNotifiedAt: tasks.redNotifiedAt,
+      ...(selection.includeAgentParts
+        ? {
+            agentParts: selection.agentPartsForWakeInputOnly
+              ? sql<
+                  Parameters<typeof decodeTaskEntityAgentReadRows>[0] | null
+                >`CASE WHEN ${taskHasSucceededWakeCandidateSql(taskId)} THEN ${taskEntityAgentReadRowsSql(taskId)} ELSE NULL END`.mapWith(
+                  decodeTaskEntityAgentReadRows,
+                )
+              : taskEntityAgentReadRowsSql(taskId),
+          }
+        : {}),
+    })
+    .from(tasks)
+    .innerJoin(taskStates, eq(taskStates.taskId, tasks.id))
+    .where(inArray(tasks.id, taskIds));
+}
+
+function decodeTaskEntityRow(
+  tx: Tx,
+  row: Awaited<ReturnType<typeof taskEntityRowsQuery>>[number],
+  selection: TaskEntityRecomputeSelection,
+): TaskEntityRecomputeResult {
+  const taskId = row.taskId;
+  const entityFields = new Set(selection.entityFields);
+  const internalFields = new Set(selection.internalFields);
+  const entity: Partial<TaskEntityRecomputeFields> = {};
+  if (entityFields.has("id")) entity.id = selectedValue(row.entityId, "id");
+  if (entityFields.has("projectId"))
+    entity.projectId = selectedValue(row.entityProjectId, "projectId");
+  if (entityFields.has("number")) entity.number = selectedValue(row.entityNumber, "number");
+  if (entityFields.has("slug")) entity.slug = selectedValue(row.entitySlug, "slug");
+  if (entityFields.has("kind")) entity.kind = selectedValue(row.entityKind, "kind");
+  if (entityFields.has("source")) entity.source = selectedValue(row.entitySource, "source");
+  if (entityFields.has("loopId")) entity.loopId = selectedValue(row.entityLoopId, "loopId");
+  if (entityFields.has("title")) entity.title = selectedValue(row.entityTitle, "title");
+  if (entityFields.has("briefExcerpt"))
+    entity.briefExcerpt = selectedValue(row.entityBriefExcerpt, "briefExcerpt");
+  if (entityFields.has("deliveryCode"))
+    entity.deliveryCode = selectedValue(row.entityDeliveryCode, "deliveryCode");
+  if (entityFields.has("createdBy"))
+    entity.createdBy = selectedValue(row.entityCreatedBy, "createdBy");
+  if (entityFields.has("participantUserIds"))
+    entity.participantUserIds = selectedValue(row.entityParticipantUserIds, "participantUserIds");
+  if (entityFields.has("relatedTaskId"))
+    entity.relatedTaskId = selectedValue(row.entityRelatedTaskId, "relatedTaskId");
+  if (entityFields.has("labelId")) entity.labelId = selectedValue(row.entityLabelId, "labelId");
+  if (entityFields.has("textSeq")) entity.textSeq = selectedValue(row.entityTextSeq, "textSeq");
+  if (entityFields.has("parentTaskId"))
+    entity.parentTaskId = selectedValue(row.entityParentTaskId, "parentTaskId");
+  if (entityFields.has("userManaged"))
+    entity.userManaged = selectedValue(row.entityUserManaged, "userManaged");
+  if (entityFields.has("goalTaskId"))
+    entity.goalTaskId = selectedValue(row.entityGoalTaskId, "goalTaskId");
+  if (entityFields.has("errorArchived"))
+    entity.errorArchived = selectedValue(row.entityErrorArchived, "errorArchived");
+  if (entityFields.has("promotedToBacklogAt"))
+    entity.promotedToBacklogAt = selectedValue(
+      row.entityPromotedToBacklogAt,
+      "promotedToBacklogAt",
+    );
+  if (entityFields.has("progressPct"))
+    entity.progressPct = selectedValue(row.entityProgressPct, "progressPct");
+  if (entityFields.has("progressNote"))
+    entity.progressNote = selectedValue(row.entityProgressNote, "progressNote");
+  if (entityFields.has("cycle")) entity.cycle = selectedValue(row.entityCycle, "cycle");
+  if (entityFields.has("phase")) entity.phase = selectedValue(row.entityPhase, "phase");
+  if (entityFields.has("outcome")) entity.outcome = selectedValue(row.entityOutcome, "outcome");
+  if (entityFields.has("closure")) entity.closure = selectedValue(row.entityClosure, "closure");
+  if (entityFields.has("planGate")) entity.planGate = selectedValue(row.entityPlanGate, "planGate");
+  if (entityFields.has("assessMode"))
+    entity.assessMode = selectedValue(row.entityAssessMode, "assessMode");
+  if (entityFields.has("phaseChangedAt"))
+    entity.phaseChangedAt = selectedValue(row.entityPhaseChangedAt, "phaseChangedAt");
+  if (entityFields.has("pausedAt")) entity.pausedAt = selectedValue(row.entityPausedAt, "pausedAt");
+  if (entityFields.has("pausedBy")) entity.pausedBy = selectedValue(row.entityPausedBy, "pausedBy");
+  if (entityFields.has("finishedAt"))
+    entity.finishedAt = selectedValue(row.entityFinishedAt, "finishedAt");
+  if (entityFields.has("agentSlotWaiting"))
+    entity.agentSlotWaiting = selectedValue(row.entityAgentSlotWaiting, "agentSlotWaiting");
+  if (entityFields.has("agentWorking"))
+    entity.agentWorking = selectedValue(row.entityAgentWorking, "agentWorking");
+  if (entityFields.has("agentDreaming"))
+    entity.agentDreaming = selectedValue(row.entityAgentDreaming, "agentDreaming");
+  if (entityFields.has("codeTargetPushRefused"))
+    entity.codeTargetPushRefused = selectedValue(
+      row.entityCodeTargetPushRefused,
+      "codeTargetPushRefused",
+    );
+  if (entityFields.has("degraded")) entity.degraded = selectedValue(row.entityDegraded, "degraded");
+  if (entityFields.has("openUserQuestion"))
+    entity.openUserQuestion = selectedValue(row.entityOpenUserQuestion, "openUserQuestion");
+  if (entityFields.has("findingDecisionNeeded"))
+    entity.findingDecisionNeeded = selectedValue(
+      row.entityFindingDecisionNeeded,
+      "findingDecisionNeeded",
+    );
+  if (entityFields.has("ciRunning"))
+    entity.ciRunning = selectedValue(row.entityCiRunning, "ciRunning");
+  if (entityFields.has("hasAmbiguousRuntimeInputEffect"))
+    entity.hasAmbiguousRuntimeInputEffect = selectedValue(
+      row.entityHasAmbiguousRuntimeInputEffect,
+      "hasAmbiguousRuntimeInputEffect",
+    );
+  if (entityFields.has("planValidationRunning"))
+    entity.planValidationRunning = selectedValue(
+      row.entityPlanValidationRunning,
+      "planValidationRunning",
+    );
+  if (entityFields.has("codeValidationRunning"))
+    entity.codeValidationRunning = selectedValue(
+      row.entityCodeValidationRunning,
+      "codeValidationRunning",
+    );
+  if (entityFields.has("quotaPausedUntil"))
+    entity.quotaPausedUntil = selectedValue(row.entityQuotaPausedUntil, "quotaPausedUntil");
+  if (entityFields.has("followup")) entity.followup = selectedValue(row.entityFollowup, "followup");
+  if (entityFields.has("reviewTargetId"))
+    entity.reviewTargetId = selectedValue(row.entityReviewTargetId, "reviewTargetId");
+  if (entityFields.has("agentInputPending"))
+    entity.agentInputPending = selectedValue(row.entityAgentInputPending, "agentInputPending");
+  if (entityFields.has("resultValidationOwed"))
+    entity.resultValidationOwed = selectedValue(
+      row.entityResultValidationOwed,
+      "resultValidationOwed",
+    );
+  if (entityFields.has("reviewChecksPending") || entityFields.has("ciReportDueBy")) {
+    const reviewChecks = decodeReviewChecks(selectedValue(row.entityReviewChecks, "reviewChecks"));
+    if (entityFields.has("reviewChecksPending"))
+      entity.reviewChecksPending = reviewChecks.reviewChecksPending;
+    if (entityFields.has("ciReportDueBy")) entity.ciReportDueBy = reviewChecks.ciReportDueBy;
+  }
+  if (entityFields.has("ciOutcomeHandoff"))
+    entity.ciOutcomeHandoff = selectedValue(row.entityCiOutcomeHandoff, "ciOutcomeHandoff");
+  if (entityFields.has("version")) entity.version = selectedValue(row.entityVersion, "version");
+  if (entityFields.has("updatedAt"))
+    entity.updatedAt = selectedValue(row.entityUpdatedAt, "updatedAt");
+
+  const internal: Partial<TaskEntityInternalRecomputeFields> = {};
+  if (internalFields.has("currentPlanId"))
+    internal.currentPlanId = selectedValue(row.internalCurrentPlanId, "currentPlanId");
+  if (internalFields.has("activePlanValidationRoundId"))
+    internal.activePlanValidationRoundId = selectedValue(
+      row.internalActivePlanValidationRoundId,
+      "activePlanValidationRoundId",
+    );
+  if (internalFields.has("activeResultValidationRoundId"))
+    internal.activeResultValidationRoundId = selectedValue(
+      row.internalActiveResultValidationRoundId,
+      "activeResultValidationRoundId",
+    );
+  if (internalFields.has("pendingUserQuestionIds"))
+    internal.pendingUserQuestionIds = selectedValue(
+      row.internalPendingUserQuestionIds,
+      "pendingUserQuestionIds",
+    );
+  if (internalFields.has("pendingRuntimeInputEffectIds"))
+    internal.pendingRuntimeInputEffectIds = selectedValue(
+      row.internalPendingRuntimeInputEffectIds,
+      "pendingRuntimeInputEffectIds",
+    );
+  if (internalFields.has("deliverableReviewOwner"))
+    internal.deliverableReviewOwner = selectedValue(
+      row.internalDeliverableReviewOwner,
+      "deliverableReviewOwner",
+    );
+
+  return {
+    entity,
+    internal,
+    redNotifiedAt: row.redNotifiedAt,
+    agentParts: row.agentParts,
+    cursorRef: latestTaskCardCursor(tx, taskId),
+  };
+}
+
+export interface TaskEntityRecomputeRequest {
+  taskId: string;
+  selection: TaskEntityRecomputeSelection;
+}
+
+/** True set reads: each distinct field selection compiles and executes once. */
+export async function recomputeTaskEntityFieldsBatch(
+  tx: Tx,
+  requests: readonly TaskEntityRecomputeRequest[],
+): Promise<Map<string, TaskEntityRecomputeResult>> {
+  const groups = new Map<string, { selection: TaskEntityRecomputeSelection; taskIds: string[] }>();
+  const seen = new Set<string>();
+  for (const { taskId, selection: requested } of requests) {
+    const selection = {
+      ...requested,
+      entityFields: [...requested.entityFields],
+      internalFields: [...requested.internalFields],
+    };
+    if (seen.has(taskId)) throw new Error(`duplicate task entity recompute request ${taskId}`);
+    seen.add(taskId);
+    const key = JSON.stringify([
+      [...selection.entityFields].sort(),
+      [...selection.internalFields].sort(),
+      selection.includeAgentParts === true,
+      selection.agentPartsForWakeInputOnly === true,
+    ]);
+    const group = groups.get(key) ?? { selection, taskIds: [] };
+    group.taskIds.push(taskId);
+    groups.set(key, group);
+  }
+  const results = new Map<string, TaskEntityRecomputeResult>();
+  for (const { selection, taskIds } of groups.values()) {
+    for (const row of await taskEntityRowsQuery(tx, taskIds, selection)) {
+      results.set(row.taskId, decodeTaskEntityRow(tx, row, selection));
+    }
+  }
+  return results;
+}
+
+export async function recomputeTaskEntityFields(
+  tx: Tx,
+  taskId: string,
+  selection: TaskEntityRecomputeSelection,
+): Promise<TaskEntityRecomputeResult | null> {
+  return (await recomputeTaskEntityFieldsBatch(tx, [{ taskId, selection }])).get(taskId) ?? null;
+}

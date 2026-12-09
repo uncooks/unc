@@ -1,0 +1,1 @@
+ALTER TABLE "task_results" DROP COLUMN "document_omission_warned_attempt";

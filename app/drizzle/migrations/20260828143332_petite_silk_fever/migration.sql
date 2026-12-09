@@ -1,0 +1,1 @@
+CREATE INDEX "events_input_sent_created_at_idx" ON "events" ("created_at") WHERE "event_type" = 'InputSent';

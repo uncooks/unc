@@ -1,0 +1,1 @@
+ALTER TABLE "goal_validation_requests" ADD COLUMN "reserved_runtime_id" text;

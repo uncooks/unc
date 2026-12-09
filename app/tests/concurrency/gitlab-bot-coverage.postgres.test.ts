@@ -1,0 +1,237 @@
+import { eq, sql } from "drizzle-orm";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { setTestDb } from "@/server/db/client";
+import { parseGitlabBotConfig } from "@/server/git/gitlab-bot/config";
+import { setGitlabHostOpsForTests } from "@/server/git/gitlab-bot/host-ops";
+import { refreshGitlabBot, removeGitlabBot } from "@/server/git/gitlab-bot/lifecycle";
+import { consumeGitlabBotChanges } from "@/server/git/project-webhook-reconcile";
+import { accountIntegrations, integrationChangeEvents, projects } from "@/server/db/schema";
+import { CONNECTION_CHANGED_MESSAGE } from "@/server/git/connection";
+import { createGitProviderForProject } from "@/server/git/provider";
+import { sendRuntimeCommand } from "@/server/runtime/commands";
+import { providerOpResultSchemas, RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
+import { scaffoldTask } from "../helpers/fixtures";
+import { fakeBotUser, installFakeGitlabHost, seedGitlabBot } from "../helpers/fake-gitlab-bot";
+import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
+import { runSendBoundary } from "../helpers/runtime-command-mocks";
+import {
+  createPostgresTestEnv,
+  describePostgres,
+  type PostgresSession,
+  type PostgresTestEnv,
+} from "../helpers/postgres";
+
+vi.mock("@/server/runtime/connection", async (original) => {
+  const actual = await original<typeof import("@/server/runtime/connection")>();
+  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
+  return currentRuntimeConnectionMock(actual);
+});
+vi.mock("@/server/runtime/commands", async (original) => {
+  const actual = await original<typeof import("@/server/runtime/commands")>();
+  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
+  return { ...actual, sendRuntimeCommand: checkedRuntimeCommandMock() };
+});
+
+const HOST = "gitlab.example";
+const REPO = `https://${HOST}/team/app`;
+
+/**
+ * A bot credential carries the bot row's revisions. Refresh, Remove and a grant
+ * revocation lock the row FOR UPDATE and bump or delete it, so a dispatch that
+ * resolved the old revisions waits behind them and is refused. Two refreshes
+ * serialize on the row and the `refreshSeq` fence. Two change consumers never
+ * claim the same event.
+ */
+describePostgres("GitLab bot coverage concurrency", () => {
+  let env: PostgresTestEnv;
+  let seed: PostgresSession;
+  let first: PostgresSession;
+  let second: PostgresSession;
+  let holder: PostgresSession;
+  let sent: string[];
+
+  beforeEach(async () => {
+    env = await createPostgresTestEnv({ label: "gitlab_bot_coverage", schema: { kind: "app" } });
+    seed = await env.session("fixture");
+    first = await env.session("dispatcher");
+    second = await env.session("bot writer");
+    holder = await env.session("bot row holder");
+    setTestDb(seed.db);
+    sent = [];
+    vi.mocked(sendRuntimeCommand).mockReset();
+    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      const command = args[1];
+      await runSendBoundary(args, () => {
+        sent.push(command.type);
+      });
+      return {
+        v: RUNTIME_PROTOCOL_VERSION,
+        kind: "commandAck",
+        commandId: args[4] ?? "test",
+        accepted: true,
+        result: providerOpResultSchemas.checkBranch.parse({ ok: true, value: { exists: true } }),
+      };
+    });
+  }, 120_000);
+
+  afterEach(async () => {
+    setGitlabHostOpsForTests(null);
+    setTestDb(null);
+    await holder.query("ROLLBACK");
+    await env.destroy();
+  });
+
+  /** A GitLab project covered by a Developer bot, with a connected account runtime. */
+  async function fixture(grants = false) {
+    const s = await scaffoldTask(seed.db, { withWorker: false, coordinatorState: "idle" });
+    await seed.db
+      .update(projects)
+      .set({ gitProvider: "gitlab", repoUrl: REPO, forgeRepoId: "77" })
+      .where(eq(projects.id, s.projectId));
+    const { runtimeId } = await createTestRuntime(seed.db, {
+      accountId: s.accountId,
+    });
+    await connectTestRuntime(seed.db, runtimeId);
+    const botId = await seedGitlabBot(seed.db, {
+      accountId: s.accountId,
+      memberships: [{ kind: "group", path: "team", accessLevel: 30 }],
+      ...(grants ? { grants: [s.projectId] } : {}),
+    });
+    installFakeGitlabHost(
+      fakeBotUser({
+        userId: "901",
+        username: "group_901_bot_x",
+        memberships: [{ kind: "group", path: "team", accessLevel: 40 }],
+      }),
+    );
+    return { ...s, botId };
+  }
+
+  async function holdBot(botId: string) {
+    await holder.query("BEGIN");
+    await holder.query("SELECT id FROM account_integrations WHERE id = $1 FOR UPDATE", [botId]);
+  }
+
+  async function botRow(botId: string) {
+    const [row] = await seed.db
+      .select({
+        config: accountIntegrations.config,
+        lifecycleRevision: accountIntegrations.lifecycleRevision,
+      })
+      .from(accountIntegrations)
+      .where(eq(accountIntegrations.id, botId));
+    return row;
+  }
+
+  it("a refresh that bumps the revision refuses a dispatch that resolved the old one", async () => {
+    const f = await fixture();
+    const provider = await createGitProviderForProject(first.db, {
+      projectId: f.projectId,
+      actor: null,
+    });
+    await holdBot(f.botId);
+    const refresh = refreshGitlabBot(second.db, { integrationId: f.botId });
+    expect(await env.waitUntilBlocked(second)).toContain(holder.pid);
+    const operation = provider.checkBranch("main");
+    const refused = expect(operation).rejects.toThrow(CONNECTION_CHANGED_MESSAGE);
+    await env.waitUntilBlockedBy([first], holder);
+    await holder.query("COMMIT");
+    await expect(refresh).resolves.toMatchObject({ kind: "synced", changed: true });
+    await refused;
+    expect(sent).toEqual([]);
+    expect((await botRow(f.botId))?.lifecycleRevision).toBe(1);
+  });
+
+  it("a Remove refuses a dispatch that resolved the bot before it", async () => {
+    const f = await fixture();
+    const provider = await createGitProviderForProject(first.db, {
+      projectId: f.projectId,
+      actor: null,
+    });
+    await holdBot(f.botId);
+    const removal = removeGitlabBot(second.db, f.botId);
+    expect(await env.waitUntilBlocked(second)).toContain(holder.pid);
+    const operation = provider.checkBranch("main");
+    const refused = expect(operation).rejects.toThrow(CONNECTION_CHANGED_MESSAGE);
+    await env.waitUntilBlockedBy([first], holder);
+    await holder.query("COMMIT");
+    await removal;
+    await refused;
+    expect(sent).toEqual([]);
+    expect(await botRow(f.botId)).toBeUndefined();
+  });
+
+  it("a grant revocation refuses a dispatch that resolved the grant before it", async () => {
+    const f = await fixture(true);
+    const provider = await createGitProviderForProject(first.db, {
+      projectId: f.projectId,
+      actor: null,
+    });
+    await holdBot(f.botId);
+    await holder.query(
+      "DELETE FROM account_integration_projects WHERE account_integration_id = $1 AND project_id = $2",
+      [f.botId, f.projectId],
+    );
+    await holder.query(
+      "UPDATE account_integrations SET access_revision = access_revision + 1 WHERE id = $1",
+      [f.botId],
+    );
+    const operation = provider.checkBranch("main");
+    const refused = expect(operation).rejects.toThrow(CONNECTION_CHANGED_MESSAGE);
+    expect(await env.waitUntilBlocked(first)).toContain(holder.pid);
+    await holder.query("COMMIT");
+    await refused;
+    expect(sent).toEqual([]);
+  });
+
+  it("two refreshes serialize on the row: one writes the change, the other retries on refreshSeq", async () => {
+    const f = await fixture();
+    await holdBot(f.botId);
+    const refreshes = [first, second].map((session) =>
+      refreshGitlabBot(session.db, { integrationId: f.botId }),
+    );
+    await env.waitUntilBlockedBy([first, second], holder);
+    await holder.query("COMMIT");
+    const outcomes = await Promise.all(refreshes);
+    expect(outcomes.map((outcome) => outcome.kind)).toEqual(["synced", "synced"]);
+    expect(outcomes.map((outcome) => outcome.kind === "synced" && outcome.changed).sort()).toEqual([
+      false,
+      true,
+    ]);
+    const row = await botRow(f.botId);
+    expect(parseGitlabBotConfig(row?.config)?.refreshSeq).toBe(2);
+    expect(row?.lifecycleRevision).toBe(1);
+    const events = await env.readCommitted<{ kind: string }>(
+      "SELECT kind FROM integration_change_events WHERE integration_id = $1",
+      [f.botId],
+    );
+    expect(events).toEqual([{ kind: "synced" }]);
+  });
+
+  it("a change consumer skips events another consumer holds", async () => {
+    const f = await fixture();
+    const event = (kind: "synced" | "removed") => ({
+      accountId: f.accountId,
+      integrationId: f.botId,
+      provider: "gitlab_bot" as const,
+      kind,
+      lifecycleRevision: 0,
+      accessRevision: null,
+    });
+    await seed.db.insert(integrationChangeEvents).values([event("synced"), event("synced")]);
+    await holder.query("BEGIN");
+    await holder.query(
+      "SELECT id FROM integration_change_events WHERE provider = 'gitlab_bot' FOR UPDATE",
+    );
+    await seed.db.insert(integrationChangeEvents).values(event("removed"));
+    const consumed = consumeGitlabBotChanges(first.db);
+    await expect(consumed).resolves.toBe(1);
+    await env.assertNotBlocked(first);
+    await holder.query("ROLLBACK");
+    await expect(consumeGitlabBotChanges(second.db)).resolves.toBe(2);
+    const pending = await seed.db.execute<{ count: number }>(
+      sql`SELECT count(*)::int AS count FROM integration_change_events WHERE consumed_at IS NULL`,
+    );
+    expect(pending.rows[0]?.count).toBe(0);
+  });
+});
