@@ -182,6 +182,21 @@ import { appendAndProjectTaskLifecycle } from "@/server/lifecycle/projector";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 import { EFFECT_HANDLERS } from "@/server/task-state/effects/routing";
 import { deliverChildStatusNotice } from "@/server/engine/child-status-notice";
+
+// The concurrency lane never loads the real model (the runner sets
+// SKIP_EMBED_TESTS). save_memory embeds between its project read and its task
+// lock, so a cold model load would hold the staged write short of the lock past
+// the blocked-wait deadline. It gets a fixed unit vector.
+vi.mock("@/server/engine/memory/embedding/embed", async (importOriginal) => {
+  const original = await importOriginal<typeof import("@/server/engine/memory/embedding/embed")>();
+  const vector = (): number[] => Array.from({ length: 384 }, (_, index) => (index === 0 ? 1 : 0));
+  return {
+    ...original,
+    embed: (texts: string[]) => Promise.resolve(texts.map(() => vector())),
+    embedOne: () => Promise.resolve(vector()),
+  };
+});
+
 /**
  * Project-then-tasks lock order against quota policy.
  *

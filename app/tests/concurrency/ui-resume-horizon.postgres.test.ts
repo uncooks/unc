@@ -174,6 +174,8 @@ describePostgres("certified resume cursor under real commit order", () => {
     const mayLock = barrier();
     const locked = barrier();
     const mayInsert = barrier();
+    const holderInserted = barrier();
+    const mayCommit = barrier();
     let waiterId = "";
     const waiterRun = first.db.transaction(async (tx) => {
       await tx.execute(sql`SELECT 1`);
@@ -190,6 +192,8 @@ describePostgres("certified resume cursor under real commit order", () => {
       locked.release();
       await mayInsert.wait;
       holderId = (await insertEvent(tx, taskId, chat("B"))).id;
+      holderInserted.release();
+      await mayCommit.wait;
     });
     void Promise.allSettled([holderRun]);
     try {
@@ -197,9 +201,13 @@ describePostgres("certified resume cursor under real commit order", () => {
       mayLock.release();
       await env.waitUntilBlocked(first, { operation: waiterRun });
       mayInsert.release();
-      await holderRun;
-      // The waiter's statement clock now reads an hour before the holder's row.
+      await holderInserted.wait;
+      // The waiter's statement clock reads an hour before the holder's row. It is
+      // pinned before the holder commits: the commit wakes the waiter, whose
+      // insert can be built before the holder's commit resolves here.
       setTaskEventClockForTest(decodeTime(holderId) - 3_600_000);
+      mayCommit.release();
+      await holderRun;
       await waiterRun;
       expect(waiterId > holderId).toBe(true);
       expect(decodeTime(waiterId)).toBe(decodeTime(holderId) + 1);
@@ -207,6 +215,7 @@ describePostgres("certified resume cursor under real commit order", () => {
       started.release();
       mayLock.release();
       mayInsert.release();
+      mayCommit.release();
       await settleState(holderRun);
       await settleState(waiterRun);
     }
