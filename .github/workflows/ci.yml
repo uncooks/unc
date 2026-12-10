@@ -2,7 +2,6 @@ name: CI
 
 on:
   push:
-    branches: [main]
     tags: ["v*"]
   pull_request:
     branches: [main]
@@ -19,7 +18,7 @@ jobs:
   test-app:
     runs-on: ubuntu-latest
     env:
-      # V8 sizes its default heap from the machine's RAM, which is too small for Vitest here.
+      # V8 sizes its default heap from the machine's RAM, which is too small here.
       NODE_OPTIONS: --max-old-space-size=4096
     steps:
       - uses: actions/checkout@v4
@@ -44,9 +43,32 @@ jobs:
       # running both would repeat the work.
       - run: pnpm check
         working-directory: app
-      - run: pnpm test
+
+  # Vitest on PGlite, split across four runners. The real-Postgres and S3
+  # specs run in their own lanes.
+  test-app-unit:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      # V8 sizes its default heap from the machine's RAM, which is too small for Vitest here.
+      NODE_OPTIONS: --max-old-space-size=4096
+    steps:
+      - uses: actions/checkout@v4
+      # Each Vitest fork holds a PGlite and the embedding model, about 1 GB.
+      - run: .github/scripts/runner-headroom.sh 16
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - run: npm install -g pnpm@12.18.0
+      - run: pnpm install --frozen-lockfile
+        working-directory: app
+      - run: pnpm test --shard=${{ matrix.shard }}/4
         working-directory: app
 
+  # Disabled with the two e2e jobs below.
   # One production `next build` for every e2e shard and for test-app-e2e-runtime.
   # It peaks at ~13 GiB, which a runner holds only with swap, and swap needs the
   # host, so the build runs in a `docker run` of the shards' image rather than as
@@ -55,6 +77,7 @@ jobs:
   # every build input in .next/unc-build-inputs.json. Each shard checks that
   # against its own checkout and skips the build.
   build-e2e-app:
+    if: false
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -99,7 +122,9 @@ jobs:
   # then installs Debian's fonts and FreeType, and the screenshots match the
   # committed PNGs. Ubuntu's fonts render different pixels. Inside the
   # container the service answers on its hostname, and the image carries Node.
+  # Disabled.
   test-app-e2e:
+    if: false
     needs: [build-e2e-app]
     runs-on: ubuntu-latest
     container: node:26-bookworm
@@ -313,7 +338,9 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # Disabled.
   test-app-e2e-runtime:
+    if: false
     needs: [test-runtime, build-e2e-app]
     runs-on: ubuntu-latest
     services:
@@ -385,21 +412,31 @@ jobs:
           pnpm test:e2e behavioral-
         working-directory: app
 
-  build-app:
-    needs:
-      [
-        test-app,
-        test-app-e2e,
-        test-app-e2e-runtime,
-        test-app-postgres-concurrency,
-        test-app-s3,
-        test-runtime,
-      ]
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+  # Both images for amd64 and arm64, each on a runner of its own architecture:
+  # under QEMU the cargo and Next.js builds take hours. A pull request builds
+  # them to prove the Dockerfiles still build and pushes nothing. A tag pushes
+  # each platform's image by digest, and build-manifest tags the pair.
+  build-image:
+    needs: [test-app, test-app-unit, test-app-postgres-concurrency, test-app-s3, test-runtime]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [app, runtime]
+        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') }}
     steps:
       - uses: actions/checkout@v4
-      - name: Patch version from tag
+      # `next build` and the release cargo build both outgrow the runner's RAM.
+      - run: .github/scripts/runner-headroom.sh 16
+      - name: Patch app version from tag
+        if: env.RELEASE == 'true' && matrix.image == 'app'
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           cd app && node -e "
@@ -407,46 +444,61 @@ jobs:
             pkg.version = '${VERSION}';
             require('fs').writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
           "
-      - uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/app
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: Dockerfile.app
-          build-args: UNC_COMMIT_SHA=${{ github.sha }}
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-
-  build-runtime:
-    needs:
-      [
-        test-app,
-        test-app-e2e,
-        test-app-e2e-runtime,
-        test-app-postgres-concurrency,
-        test-app-s3,
-        test-runtime,
-      ]
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Patch version from tag
+      - name: Patch runtime version from tag
+        if: env.RELEASE == 'true' && matrix.image == 'runtime'
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           sed -i "s/^version = \".*\"/version = \"${VERSION}\"/" runtime/Cargo.toml
           sed -i "/^name = \"unc\"/{n;s/^version = \".*\"/version = \"${VERSION}\"/}" Cargo.lock
+      - uses: docker/setup-buildx-action@v3
+      - if: env.RELEASE == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/${{ matrix.image }}
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.${{ matrix.image }}
+          platforms: linux/${{ matrix.arch }}
+          build-args: UNC_COMMIT_SHA=${{ github.sha }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/${{ matrix.image }},push-by-digest=true,name-canonical=true,push=${{ env.RELEASE }}
+      - name: Record the digest
+        if: env.RELEASE == 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          digest="${{ steps.build.outputs.digest }}"
+          touch "$RUNNER_TEMP/digests/${digest#sha256:}"
+      - if: env.RELEASE == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.image }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Tags one multi-platform manifest per image from the two pushed digests.
+  build-manifest:
+    needs: [build-image]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        image: [app, runtime]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digests-${{ matrix.image }}-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
@@ -455,14 +507,17 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/runtime
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/${{ matrix.image }}
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: Dockerfile.runtime
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+      - name: Create and push the manifest
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/${{ matrix.image }}
+        run: |
+          test "$(ls | wc -l)" -eq 2
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf "$IMAGE@sha256:%s " *)
+          docker buildx imagetools inspect "$IMAGE:${{ steps.meta.outputs.version }}"

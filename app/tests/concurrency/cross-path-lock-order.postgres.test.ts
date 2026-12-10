@@ -86,6 +86,20 @@ vi.mock("@/server/runtime/commands", async (importOriginal) => {
   };
 });
 
+// The concurrency lane never loads the real model (the runner sets
+// SKIP_EMBED_TESTS). save_memory embeds before it takes its task locks, so a
+// cold model load would hold the staged write short of the lock past the
+// blocked-wait deadline. It gets a fixed unit vector.
+vi.mock("@/server/engine/memory/embedding/embed", async (importOriginal) => {
+  const original = await importOriginal<typeof import("@/server/engine/memory/embedding/embed")>();
+  const vector = (): number[] => Array.from({ length: 384 }, (_, index) => (index === 0 ? 1 : 0));
+  return {
+    ...original,
+    embed: (texts: string[]) => Promise.resolve(texts.map(() => vector())),
+    embedOne: () => Promise.resolve(vector()),
+  };
+});
+
 vi.mock("@/server/mcp/auth", () => ({
   signMcpJwt: vi.fn(() => Promise.resolve("test-jwt")),
   getMcpJwtSecret: vi.fn(() => "test-secret"),

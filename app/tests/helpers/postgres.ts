@@ -71,8 +71,8 @@ export function postgresTestUrl(): string | undefined {
 /**
  * `describe` for a real-Postgres spec.
  *
- * Skips under the ordinary broad unit run (no `UNC_TEST_POSTGRES_URL`), so
- * `pnpm test` stays runnable with no database. Throws instead of skipping when
+ * `pnpm test` excludes these specs. Run through another config without
+ * `UNC_TEST_POSTGRES_URL`, the suite skips. Throws instead of skipping when
  * invoked through the dedicated lane, so a misconfigured CI job fails loudly
  * rather than reporting a green run of zero assertions.
  */

@@ -19,7 +19,12 @@ export default defineConfig({
     // there, and a failing test's still prints next to its failure.
     silent: ci ? "passed-only" : false,
     include: ["tests/**/*.test.ts"],
-    exclude: process.env.UNC_REQUIRE_S3 === "1" ? [] : ["tests/**/*.s3.test.ts"],
+    // The real-Postgres and S3 specs run only in their own lanes, which set
+    // these flags. Elsewhere each would load and skip, which is pure cost.
+    exclude: [
+      ...(process.env.UNC_REQUIRE_S3 === "1" ? [] : ["tests/**/*.s3.test.ts"]),
+      ...(process.env.UNC_REQUIRE_POSTGRES === "1" ? [] : ["tests/**/*.postgres.test.ts"]),
+    ],
     fileParallelism: true,
     // Force module-level isolation between test files so the module-local
     // `vitestTestDb` slot in `src/server/db/client.ts` stays per-file and
