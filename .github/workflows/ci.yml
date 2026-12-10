@@ -15,16 +15,16 @@ env:
   IMAGE_PREFIX: ${{ github.repository }}
 
 jobs:
-  test-app:
+  check-app:
     runs-on: ubuntu-latest
     env:
       # V8 sizes its default heap from the machine's RAM, which is too small here.
       NODE_OPTIONS: --max-old-space-size=4096
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # The type-aware check peaks at ~17 GiB.
       - run: .github/scripts/runner-headroom.sh 16
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 26
       - run: npm install -g pnpm@12.18.0
@@ -56,10 +56,10 @@ jobs:
       # V8 sizes its default heap from the machine's RAM, which is too small for Vitest here.
       NODE_OPTIONS: --max-old-space-size=4096
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Each Vitest fork holds a PGlite and the embedding model, about 1 GB.
       - run: .github/scripts/runner-headroom.sh 16
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 26
       - run: npm install -g pnpm@12.18.0
@@ -80,7 +80,7 @@ jobs:
     if: false
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: .github/scripts/runner-headroom.sh 16
       - name: Build the app with the e2e harness
         run: |
@@ -95,7 +95,7 @@ jobs:
               test -f .next/unc-build-inputs.json
             '
       # .next/cache is webpack's incremental cache: only a later build reads it.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: e2e-app-next
           path: |
@@ -161,12 +161,12 @@ jobs:
           psql "$E2E_POSTGRES_URL" -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET synchronous_commit = off"
           psql "$E2E_POSTGRES_URL" -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET full_page_writes = off"
           psql "$E2E_POSTGRES_URL" -v ON_ERROR_STOP=1 -c "SELECT pg_reload_conf()"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # The checkout belongs to the runner user and the container runs as root, so
       # git refuses the repository as dubiously owned. The e2e harness lists the
       # build inputs with git to accept the shared build.
       - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: e2e-app-next
           path: app/.next
@@ -186,7 +186,7 @@ jobs:
 
   # The ONLY lane that can prove a concurrency claim.
   #
-  # `test-app` runs on PGlite: one WASM Postgres backend behind one connection,
+  # `test-app-unit` runs on PGlite: one WASM Postgres backend behind one connection,
   # with an exclusive mutex around both query() and transaction(). There,
   # FOR UPDATE never blocks and SKIP LOCKED never skips, so any "race" it
   # appears to exercise is ordered by that JS mutex, not by the database. Every
@@ -237,8 +237,8 @@ jobs:
             -c "ALTER SYSTEM SET synchronous_commit = off" \
             -c "ALTER SYSTEM SET full_page_writes = off"
           docker restart "${{ job.services.postgres.id }}"
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 26
       - run: npm install -g pnpm@12.18.0
@@ -247,7 +247,7 @@ jobs:
       # Vitest's results cache holds each spec's last duration. The lane runs the
       # longest first, so its short-but-slow scale specs do not end the run on
       # one busy worker. Without the cache it falls back to file size.
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: app/node_modules/.vite/vitest
           key: postgres-lane-vitest-${{ github.run_id }}
@@ -258,8 +258,8 @@ jobs:
   test-app-s3:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 26
       - run: npm install -g pnpm@12.18.0
@@ -276,7 +276,7 @@ jobs:
     runs-on: ubuntu-latest
     container: debian:bookworm-slim
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: apt-get update && apt-get install -y --no-install-recommends bats shellcheck
       - run: find docker -name "*.sh" -exec shellcheck -x --source-path=SCRIPTDIR {} +
       - run: bats docker/tests
@@ -290,7 +290,7 @@ jobs:
       # Line tables keep file:line in panics and backtraces.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # The cold build and test run peak at ~23 GiB with full debug info.
       - run: .github/scripts/runner-headroom.sh 16
       # The action installs the minimal profile, which leaves out rustfmt.
@@ -331,7 +331,7 @@ jobs:
           test -x ../target/debug/unc
           du -h ../target/debug/unc
         working-directory: runtime
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: unc-runtime-debug
           path: target/debug/unc
@@ -373,8 +373,8 @@ jobs:
             -c "ALTER SYSTEM SET synchronous_commit = off" \
             -c "ALTER SYSTEM SET full_page_writes = off"
           docker restart "${{ job.services.postgres.id }}"
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 26
       - run: npm install -g pnpm@12.18.0
@@ -382,15 +382,15 @@ jobs:
         working-directory: app
       - run: pnpm exec playwright install chromium --with-deps
         working-directory: app
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: ${{ env.HF_HOME }}
           key: transformers-${{ runner.os }}-Xenova-bge-small-en-v1.5-v1
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: unc-runtime-debug
           path: target/debug
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: e2e-app-next
           path: app/.next
@@ -417,7 +417,7 @@ jobs:
   # them to prove the Dockerfiles still build and pushes nothing. A tag pushes
   # each platform's image by digest, and build-manifest tags the pair.
   build-image:
-    needs: [test-app, test-app-unit, test-app-postgres-concurrency, test-app-s3, test-runtime]
+    needs: [check-app, test-app-unit, test-app-postgres-concurrency, test-app-s3, test-runtime]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -432,7 +432,7 @@ jobs:
     env:
       RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # `next build` and the release cargo build both outgrow the runner's RAM.
       - run: .github/scripts/runner-headroom.sh 16
       - name: Patch app version from tag
@@ -450,19 +450,19 @@ jobs:
           VERSION="${GITHUB_REF_NAME#v}"
           sed -i "s/^version = \".*\"/version = \"${VERSION}\"/" runtime/Cargo.toml
           sed -i "/^name = \"unc\"/{n;s/^version = \".*\"/version = \"${VERSION}\"/}" Cargo.lock
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
       - if: env.RELEASE == 'true'
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/${{ matrix.image }}
       - id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile.${{ matrix.image }}
@@ -477,7 +477,7 @@ jobs:
           digest="${{ steps.build.outputs.digest }}"
           touch "$RUNNER_TEMP/digests/${digest#sha256:}"
       - if: env.RELEASE == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: digests-${{ matrix.image }}-${{ matrix.arch }}
           path: ${{ runner.temp }}/digests/*
@@ -493,19 +493,19 @@ jobs:
       matrix:
         image: [app, runtime]
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: digests-${{ matrix.image }}-*
           path: ${{ runner.temp }}/digests
           merge-multiple: true
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/${{ matrix.image }}
           tags: |
