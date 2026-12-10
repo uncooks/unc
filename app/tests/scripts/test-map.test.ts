@@ -44,6 +44,8 @@ describe("test:affected default base", () => {
     bare = path.join(root, "bare.git");
     git(root, "clone", "-q", "--bare", origin, bare);
     git(bare, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+    // Git 2.48+ fetch creates refs/remotes/origin/HEAD by default; this layout has none.
+    git(bare, "config", "remote.origin.followRemoteHEAD", "never");
     git(bare, "fetch", "-q", "origin");
     coord = path.join(root, "coord");
     worker = path.join(root, "worker");

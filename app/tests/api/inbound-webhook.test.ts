@@ -23,6 +23,7 @@ import {
   webhookProvider,
   normalizeWebhookOccurrence,
 } from "@/server/integrations/webhook/provider";
+import * as rateLimit from "@/server/integrations/webhook/rate-limit";
 import {
   consumeWebhookToken,
   resetWebhookRateLimitsForTests,
@@ -569,6 +570,13 @@ describe("inbound webhook HTTP", () => {
 
   it("limits endpoint burst traffic and refills 60 tokens per minute", async () => {
     const hook = await seedWebhook();
+    // The burst shares one instant: on a slow runner 20 posts outlast the
+    // 1 s it takes to refill a token. Explicit clocks below pass through.
+    const consume = rateLimit.consumeWebhookToken;
+    const burstAt = Date.now();
+    vi.spyOn(rateLimit, "consumeWebhookToken").mockImplementation(
+      (endpointId: string, nowMs = burstAt) => consume(endpointId, nowMs),
+    );
     for (let i = 0; i < 20; i++)
       expect((await post(hook.endpointId, request(hook.secret))).status).toBe(202);
     expect((await post(hook.endpointId, request(hook.secret))).status).toBe(429);

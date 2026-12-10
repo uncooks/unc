@@ -9,6 +9,18 @@ import { defineConfig } from "vitest/config";
 // well under a second locally; the budget is for the long tail.
 const ci = Boolean(process.env.CI);
 
+// Fork count. A lane on a smaller machine sets UNC_TEST_WORKERS (see maxWorkers).
+const DEFAULT_WORKERS = 8;
+function testWorkers(): number {
+  const raw = process.env.UNC_TEST_WORKERS;
+  if (raw === undefined || raw === "") return DEFAULT_WORKERS;
+  const workers = Number(raw);
+  if (!Number.isInteger(workers) || workers <= 0) {
+    throw new Error(`UNC_TEST_WORKERS must be a positive integer, got "${raw}".`);
+  }
+  return workers;
+}
+
 export default defineConfig({
   test: {
     environment: "node",
@@ -67,7 +79,10 @@ export default defineConfig({
     // 8 forks ≈ 8 GB per run, which leaves room for concurrent agents. Vitest 4+
     // takes this as a top-level `maxWorkers`; the v3 `poolOptions.forks` shape
     // is gone from the config type and would be ignored at runtime.
-    maxWorkers: 8,
+    // UNC_TEST_WORKERS lowers it for a smaller machine: on a 2-vCPU, 7.7 GB
+    // GitHub runner 8 forks oversubscribe the CPU fourfold and swap, and
+    // tests then trip their timeouts and timing budgets.
+    maxWorkers: testWorkers(),
   },
   resolve: {
     alias: {

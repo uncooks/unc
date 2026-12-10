@@ -514,17 +514,22 @@ describe("idle process rest admission", () => {
       ["intentional stop", { intentionalStopAt: new Date(), stopReason: "user_stop" }],
       ["pending recycle", { validatorRecycleToken: "recycle" }],
       ["invalid execution repository", { errorType: "execution_repo_invalidated" }],
-      ["quota retry", { retryNotBefore: new Date(Date.now() + 60_000) }],
-    ] satisfies [string, Partial<typeof agents.$inferSelect>][])(
-      "rejects %s",
-      async (_name, change) => {
-        const s = sharedAdmissionFixture;
-        if (!s) throw new Error("shared admission fixture missing");
-        await db.update(agents).set(change).where(eq(agents.id, s.coordinator.id));
-        expect((await sweep(s.now)).parkedAgentIds).toEqual([]);
-        expect(await effects(s.taskId)).toEqual([]);
-      },
-    );
+      // Relative to the sweep's clock: this table is built when the file loads,
+      // long before the sweep runs on a slow runner.
+      ["quota retry", (now: Date) => ({ retryNotBefore: new Date(now.getTime() + 60_000) })],
+    ] satisfies [
+      string,
+      Partial<typeof agents.$inferSelect> | ((now: Date) => Partial<typeof agents.$inferSelect>),
+    ][])("rejects %s", async (_name, change) => {
+      const s = sharedAdmissionFixture;
+      if (!s) throw new Error("shared admission fixture missing");
+      await db
+        .update(agents)
+        .set(typeof change === "function" ? change(s.now) : change)
+        .where(eq(agents.id, s.coordinator.id));
+      expect((await sweep(s.now)).parkedAgentIds).toEqual([]);
+      expect(await effects(s.taskId)).toEqual([]);
+    });
   });
 
   it("rejects a disconnected runtime and a closed task", async () => {

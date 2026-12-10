@@ -745,9 +745,14 @@ mod tests {
     fn fake_helper_group(dir: &Path, executable: &str) -> std::process::Child {
         use std::os::unix::process::CommandExt as _;
         let bin = dir.join(executable);
-        std::fs::copy("/bin/sleep", &bin).expect("copy a long-lived binary");
+        // Not a renamed /bin/sleep: where that is a multicall coreutils
+        // (uutils, Ubuntu 25.10+) it dispatches on argv[0] and exits at once.
+        // The shell's builtin `read` blocks on the open stdin pipe without
+        // forking, so the group's only member is named `executable`.
+        std::fs::copy("/bin/sh", &bin).expect("copy a shell");
         let mut cmd = std::process::Command::new(&bin);
-        cmd.arg("30");
+        cmd.args(["-c", "read line"])
+            .stdin(std::process::Stdio::piped());
         unsafe {
             cmd.pre_exec(|| {
                 nix::unistd::setsid()

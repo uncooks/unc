@@ -21287,11 +21287,10 @@ esac
             })
             .await
             .expect("exact owner may start a server");
-        for _ in 0..20 {
-            if marker.exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        // A loaded runner can take well over 200 ms to start the shell.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(marker.exists(), "accepted run spawned its child");
     }

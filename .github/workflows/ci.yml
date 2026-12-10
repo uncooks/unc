@@ -55,6 +55,9 @@ jobs:
     env:
       # V8 sizes its default heap from the machine's RAM, which is too small for Vitest here.
       NODE_OPTIONS: --max-old-space-size=4096
+      # One fork per vCPU. The runner has 2 vCPUs and 7.7 GB; the default 8
+      # forks oversubscribe the CPU fourfold and swap, and tests time out.
+      UNC_TEST_WORKERS: "2"
     steps:
       - uses: actions/checkout@v7
       # Each Vitest fork holds a PGlite and the embedding model, about 1 GB.

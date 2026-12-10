@@ -23,9 +23,8 @@ async function loadWorkflow(): Promise<Workflow> {
 
 /** Every job a tagged release image must be gated behind. */
 const REQUIRED_TEST_JOBS = [
-  "test-app",
-  "test-app-e2e",
-  "test-app-e2e-runtime",
+  "check-app",
+  "test-app-unit",
   "test-app-postgres-concurrency",
   "test-app-s3",
   "test-runtime",
@@ -88,15 +87,14 @@ describe("Playwright CI gate", () => {
     expect(workflow.jobs?.["test-app-e2e-runtime"]?.container).toBeUndefined();
   });
 
-  it.each(["build-app", "build-runtime"])(
-    "keeps tagged release-image job %s behind every test gate",
-    async (jobName) => {
-      const workflow = await loadWorkflow();
-      const job = workflow.jobs?.[jobName];
-      expect(job, `${jobName} must exist`).toBeDefined();
-      expect(job?.needs).toEqual(REQUIRED_TEST_JOBS);
-    },
-  );
+  it("keeps the tagged release images behind every test gate", async () => {
+    const workflow = await loadWorkflow();
+    const build = workflow.jobs?.["build-image"];
+    expect(build, "build-image must exist").toBeDefined();
+    expect(build?.needs).toEqual(REQUIRED_TEST_JOBS);
+    // The manifest tags only the per-platform images built behind the gates.
+    expect(workflow.jobs?.["build-manifest"]?.needs).toEqual(["build-image"]);
+  });
 });
 
 /**
@@ -232,10 +230,8 @@ describe("real-S3 CI gate", () => {
 
     const commands = job?.steps?.flatMap((step) => (step.run == null ? [] : [step.run])) ?? [];
     expect(commands).toContain("pnpm test:s3");
-    for (const jobName of ["build-app", "build-runtime"]) {
-      expect(workflow.jobs?.[jobName]?.needs, `${jobName} must wait for S3 tests`).toContain(
-        "test-app-s3",
-      );
-    }
+    expect(workflow.jobs?.["build-image"]?.needs, "build-image must wait for S3 tests").toContain(
+      "test-app-s3",
+    );
   });
 });

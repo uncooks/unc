@@ -1408,9 +1408,11 @@ describe("runtime process effect dispatch", () => {
           await close();
           // A crashed dispatcher leaves only the send marker, not process-absence proof.
           dispatched = true;
+          // Oldest first: earlier tests in this file leave 30 s leases that a
+          // slow run outlives, and the one-row recovery must pick this lease.
           await db
             .update(taskEffects)
-            .set({ leaseExpiresAt: new Date(Date.now() - 1000) })
+            .set({ leaseExpiresAt: new Date(0) })
             .where(eq(taskEffects.id, effect.id));
           expect(await recoverExpiredEffectLeases(db, { limit: 1 })).toMatchObject({
             succeeded: 1,
