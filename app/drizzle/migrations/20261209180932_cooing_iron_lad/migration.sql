@@ -1,0 +1,1 @@
+ALTER TABLE "projects" ADD COLUMN "branch_name_template" text;

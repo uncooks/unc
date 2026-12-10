@@ -1,4 +1,5 @@
-import { and, asc, count, eq, gt, isNull } from "drizzle-orm";
+import { resealRuntimeNotHeldSql } from "@/server/runtime/repository-reach";
+import { and, asc, count, eq, gt, sql } from "drizzle-orm";
 import { decodeBase64Url, sealedEnvelopeSchema, type SealedEnvelope } from "@/lib/sealed-secret";
 import type { AppDb } from "@/server/db/client";
 import { accountKeys, secrets } from "@/server/db/schema";
@@ -198,8 +199,10 @@ async function runReseal(db: AppDb, claim: ResealClaim): Promise<DueWorkOutcome>
 export function createAccountKeyResealJob(db: AppDb): DueWorkJob<ResealClaim> {
   const claim = defineDueClaim({
     ...accountKeyResealColumns,
+    directRangeClaim: true,
     name: "account-key-reseal",
-    extraPredicate: and(eq(accountKeys.status, "retiring"), isNull(accountKeys.retireRequestedAt)),
+    extraPredicate: (now) =>
+      sql`${accountKeys.status} = 'retiring' AND ${accountKeys.retireRequestedAt} IS NULL AND ${resealRuntimeNotHeldSql(now)}`,
   });
   return {
     planCases: () => claim.planCases(),

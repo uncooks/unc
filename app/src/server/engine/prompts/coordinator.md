@@ -110,8 +110,8 @@ Go idle once you've submitted an assignment or a question, their answer will be 
 ### Git
 
 - **You work in a git worktree. You DO NOT have git credentials to fetch or push.** Your working directory IS your worktree. Use relative paths or your cwd for all file operations. NEVER use the canonical project root path, NEVER change working directory.
-- Your worktree is the integration branch (`unc/<task_slug>-<task_number>/coordinator`).
-- Workers commit to their own branches (`unc/<task_slug>-<task_number>/<wire_name>`).
+- Your worktree is the integration branch (its name is `Current branch` in your git status).
+- Workers commit to their own branches. Read a worker's exact branch from `get_agent` (`branch_name`) before merging; never infer it from your own branch.
 - Workers own delegated changes in their roles; you commit your own implementation while solo and any uncovered work.
 - You cannot `git push` from your shell — auth credentials are not available in worktrees. Integrate every branch into yours, commit, then finish as the Result contract in your assignment says. Publishing the Result is what pushes your branch and opens its PR; nothing you commit reaches the remote before that.
 - You DO NOT control branches creation, deletion, switching and such. You commit your own changes and may merge or cherry-pick worker commits. You DO NOT switch folders.

@@ -1862,7 +1862,9 @@ describe("idle runtime predicates", () => {
 
   it("allows sleep for an OpenCode quota wait, with or without a reset time", async () => {
     for (const reset of [null, new Date(now.getTime() + 13 * 60 * 60 * 1000)]) {
-      const { runtimeId, fixture } = await quietRuntime(`idle-opencode-quota-${String(reset)}`);
+      const { runtimeId, fixture } = await quietRuntime(
+        `idle-opencode-quota-${reset?.toISOString() ?? "none"}`,
+      );
       await db
         .update(agents)
         .set({
@@ -2137,6 +2139,71 @@ describe("repository reach claim gates", () => {
     await db.update(runtimes).set({ status: "idle" }).where(eq(runtimes.id, runtimeId));
     return { f, runtimeId };
   }
+
+  const idScope = "repo:github:github.com:7";
+  const urlScope = "repo-url:github.com/o/r";
+  it.each([
+    ["pr_reconciles", "known ID", idScope, urlScope],
+    ["pr_reconciles", "URL only", urlScope, idScope],
+    ["project_hook_cleanups", "same repository", idScope, urlScope],
+    ["project_hook_cleanups", "replacement repository", urlScope, idScope],
+    ["project_hook_cleanups", "orphan", urlScope, idScope],
+  ] as const)(
+    "%s matches the exact %s scope for demand and admission",
+    async (table, mode, exact, unrelated) => {
+      const { f, runtimeId } = await servedTask();
+      const source = must(
+        retrySources.find((s) => s.stale.table === table),
+        "source",
+      );
+      await source.seed(f);
+      await db
+        .update(projects)
+        .set({
+          forgeRepoId: mode === "URL only" ? null : "7",
+          repoUrl:
+            mode === "replacement repository"
+              ? "https://github.com/o/new"
+              : "https://github.com/o/r",
+        })
+        .where(eq(projects.id, f.projectId));
+      if (mode === "orphan") await db.update(projectHookCleanups).set({ projectId: null });
+      const owner = must(
+        (await db.execute<{ id: string }>(sql`SELECT id FROM ${sql.raw(table)}`)).rows[0],
+        "owner",
+      );
+      const pat = must(
+        (await db.select().from(secrets).where(eq(secrets.scopeId, f.projectId)))[0],
+        "PAT",
+      );
+      const cause = ulid();
+      await db.insert(externalFailureCauses).values({
+        id: cause,
+        accountId: f.accountId,
+        system: "github",
+        scopeKey: unrelated,
+        workKind:
+          table === "pr_reconciles"
+            ? "forge_pr_read:getPullRequest"
+            : "forge_hook_cleanup:deleteWebhook",
+        credentialKey: mode === "orphan" ? "none" : `pat:${pat.id}`,
+        blockedAt: now,
+      });
+      const check = async (blocked: boolean) => {
+        expect(await demand(runtimeId)).toBe(!blocked);
+        expect(await forgeDueAdmission(db, table, owner.id, now)).toMatchObject({
+          blocked,
+          key: { scopeKey: exact },
+        });
+      };
+      await check(false);
+      await db
+        .update(externalFailureCauses)
+        .set({ scopeKey: exact })
+        .where(eq(externalFailureCauses.id, cause));
+      await check(true);
+    },
+  );
 
   it.each([
     ["pr_reconciles", "normal", "app"],

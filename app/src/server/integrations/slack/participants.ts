@@ -1,11 +1,16 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, ne } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { taskChannels, tasks, projects } from "@/server/db/schema";
+import type { Tx } from "@/server/task-state/tx";
+import { filterTasksForUser } from "@/server/trpc/access";
 import type { SlackBindingContext, SlackBindingAuthorityContext } from "./access";
 import { defaultSlackClientFactory, type SlackClientFactory, type SlackClient } from "./client";
 import { readSlackRoutingBinding, readSlackRoutingBindingRuntime } from "./routing-authority";
 import { slackClientIntegration } from "./binding-context";
 import { canViewerSeeTaskChannel } from "../outbound/channel-read";
+import { prepareChannelViewerAccess } from "../routing/viewer-access";
+import { readEntityNamesForIds } from "../entity-names";
+import { slackCoordinatesSchema } from "./routing-types";
 
 export interface SlackTaskContext {
   context: SlackBindingContext;
@@ -108,4 +113,76 @@ export async function loadSlackOriginBindingContext(
     row.channel.coordinates.installationId,
     row.projectId,
   );
+}
+
+/** Resolve cached names from a specific visible task channel, including side channels. */
+export async function readSlackChannelMentionNames(
+  db: AppDb,
+  input: {
+    taskId: string;
+    projectId: string;
+    channelId: string;
+    viewerUserId: string;
+    ids: readonly string[];
+  },
+): Promise<Record<string, string>> {
+  const { taskId, projectId, channelId, viewerUserId, ids } = input;
+  const readChannel = async (reader: AppDb | Tx) => {
+    const [row] = await reader
+      .select({ channel: taskChannels, accountId: projects.accountId })
+      .from(taskChannels)
+      .innerJoin(tasks, eq(tasks.id, taskChannels.taskId))
+      .innerJoin(projects, eq(projects.id, tasks.projectId))
+      .where(
+        and(
+          eq(taskChannels.id, channelId),
+          eq(taskChannels.taskId, taskId),
+          eq(tasks.projectId, projectId),
+          eq(taskChannels.provider, "slack"),
+          ne(taskChannels.status, "closed"),
+        ),
+      );
+    return row;
+  };
+  if (!(await filterTasksForUser(db, viewerUserId, [taskId])).length) return {};
+  const initial = await readChannel(db);
+  if (!initial) return {};
+  const prepared =
+    initial.channel.privacy === "private"
+      ? await prepareChannelViewerAccess(db, channelId, viewerUserId).catch(() => null)
+      : undefined;
+  if (prepared === null) return {};
+
+  const readNames = async (tx: Tx) => {
+    if (!(await filterTasksForUser(tx, viewerUserId, [taskId])).length) return {};
+    const row = await readChannel(tx);
+    if (
+      !row ||
+      !(await canViewerSeeTaskChannel(
+        tx,
+        { accountId: row.accountId, projectId, userId: viewerUserId },
+        row.channel,
+        prepared,
+      ))
+    )
+      return {};
+    const coordinates = slackCoordinatesSchema.safeParse(row.channel.coordinates);
+    if (!coordinates.success) return {};
+    const binding = await readSlackRoutingBinding(
+      tx,
+      row.accountId,
+      coordinates.data.installationId,
+      projectId,
+    );
+    if (!binding) return {};
+    return Object.fromEntries(
+      await readEntityNamesForIds(tx, {
+        accountIntegrationId: binding.integration.id,
+        kind: "user",
+        externalIds: ids,
+      }),
+    );
+  };
+  // As in the channel roster, a failed private access verification is invisible.
+  return prepared ? db.transaction(readNames).catch(() => ({})) : db.transaction(readNames);
 }

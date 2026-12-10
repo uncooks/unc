@@ -243,6 +243,47 @@ const planCommentsWireSchema = z
   )
   .max(50);
 
+const integrationInputPresentationWireSchema = z.strictObject({
+  provider: z.string(),
+  eventType: z.string(),
+  channel: z
+    .strictObject({
+      id: z.string(),
+      provider: z.string(),
+      kind: z.string(),
+      closed: z.literal(true).optional(),
+    })
+    .optional(),
+  author: z.discriminatedUnion("kind", [
+    z.strictObject({
+      kind: z.literal("member"),
+      userId: z.string(),
+      providerUserId: z.string().optional(),
+      login: z.string().optional(),
+    }),
+    z.strictObject({
+      kind: z.literal("external"),
+      providerUserId: z.string(),
+      login: z.string().optional(),
+    }),
+    z.strictObject({
+      kind: z.literal("bot"),
+      providerUserId: z.string().optional(),
+      login: z.string().optional(),
+    }),
+    z.strictObject({ kind: z.literal("machine") }),
+  ]),
+});
+
+const channelPostWireSchema = z.strictObject({
+  channelId: z.string(),
+  provider: z.string(),
+  kind: z.string(),
+  text: z.string(),
+  fileCount: z.number().int().nonnegative(),
+  opIds: z.array(z.string()),
+});
+
 /** An agent's MCP tool audit as the transcript reads it. */
 export const mcpToolCallWireSchema = z
   .object({
@@ -255,6 +296,7 @@ export const mcpToolCallWireSchema = z
     resultSeqs: z.array(z.number().int().positive()).optional(),
     resultHits: z.array(memorySearchResultHitWireSchema).optional(),
     targetProjectId: z.string().min(1).optional(),
+    channelPost: channelPostWireSchema.optional(),
   })
   .strict();
 
@@ -650,6 +692,7 @@ export const controlEventShortSchema = z.discriminatedUnion("type", [
       senderUserId: z.string().optional(),
       todoSeq: z.number().int().optional(),
       body: z.string().optional(),
+      integration: integrationInputPresentationWireSchema.optional(),
     })
     .strict(),
   z

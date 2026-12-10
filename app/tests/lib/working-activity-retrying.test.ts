@@ -203,6 +203,22 @@ describe("working-activity-since", () => {
       expect(snapshot).toEqual({ activity: null, since: "2026-05-04T10:00:40.000Z" });
     });
 
+    it("decodes a responding preview and does not hold it once retracted", () => {
+      const preview = working(
+        "s1",
+        "responding",
+        "Still exploring: the inbound path",
+        "2026-05-04T10:00:00.000Z",
+      );
+      expect(latestWorkingActivityFromUiEvents([preview])).toEqual({
+        activity: { type: "responding", detail: "Still exploring: the inbound path" },
+        since: "2026-05-04T10:00:00.000Z",
+      });
+      expect(
+        latestWorkingActivityFromUiEvents([preview, bareWorking("s2", "2026-05-04T10:00:40.000Z")]),
+      ).toEqual({ activity: null, since: "2026-05-04T10:00:40.000Z" });
+    });
+
     it("drops a retracted tool on streamed text and on leaving working", () => {
       const retracted = [
         working("s1", "tool_call", "Bash", "2026-05-04T10:00:00.000Z"),
@@ -318,6 +334,15 @@ describe("working-activity-tool-label", () => {
 
     it("keeps the generic tool prefix for legacy adapter details", () => {
       expect(formatWorkingActivityLabel({ type: "tool_call", detail: "Bash" })).toBe("Tool · Bash");
+    });
+
+    it("labels a responding preview with the line itself", () => {
+      expect(
+        formatWorkingActivityLabel({
+          type: "responding",
+          detail: "Still exploring: the inbound path",
+        }),
+      ).toBe("Still exploring: the inbound path");
     });
   });
 });

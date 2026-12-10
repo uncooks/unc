@@ -1,0 +1,1 @@
+ALTER TABLE "runtimes" ADD CONSTRAINT "runtimes_name_length_check" CHECK (char_length("name") BETWEEN 1 AND 64);

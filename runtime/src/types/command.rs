@@ -142,6 +142,57 @@ pub struct SpawnFile {
     pub content: String,
 }
 
+/// Opaque filesystem witnesses are decimal device/inode pairs rather than JSON
+/// numbers: a control plane must echo even a 64-bit inode without rounding.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RetainedDirectory {
+    pub root: Box<str>,
+    pub target: Option<Box<str>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum RetainedEntry {
+    Workspace {
+        agent_id: String,
+        execution_generation: Option<u64>,
+        spawn_incarnation_id: Option<uuid::Uuid>,
+        revision: uuid::Uuid,
+        ordinal: u64,
+        owner_ordinal: u64,
+        path: String,
+        workspace: RetainedDirectory,
+        agent_dir: RetainedDirectory,
+        runtime_dir: RetainedDirectory,
+    },
+    SessionLocator {
+        agent_id: String,
+        revision: uuid::Uuid,
+    },
+}
+
+impl RetainedEntry {
+    pub fn agent_id(&self) -> &str {
+        match self {
+            Self::Workspace { agent_id, .. } | Self::SessionLocator { agent_id, .. } => agent_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RetainedScope {
+    Workspace,
+    Agent,
+    Locator,
+}
+
 /// Inbound commands (from control plane / harness).
 // SpawnAgent carries substantially more data than other variants by design;
 // the enum itself is short-lived and typically moved, not cloned en-masse.
@@ -418,6 +469,14 @@ pub enum Command {
         expected_agent_id: AgentId,
         expected_execution_generation: u64,
         timeout_secs: u64,
+    },
+    ListRetainedMetadata {
+        page_size: usize,
+        cursor: Option<String>,
+    },
+    ReconcileRetainedMetadata {
+        entry: crate::types::RetainedEntry,
+        scope: crate::types::RetainedScope,
     },
     /// Enumerate worktree directories on disk. Read-only: it never deletes,
     /// prunes, or repairs anything — the control plane inspects the listing and
@@ -826,6 +885,8 @@ impl Command {
             | Command::ConfigureToolchains { .. }
             | Command::OpencodeAuth { .. }
             | Command::RemoveWorktree { .. }
+            | Command::ListRetainedMetadata { .. }
+            | Command::ReconcileRetainedMetadata { .. }
             | Command::ListWorktrees { .. }
             | Command::QueryClaudeUsage { .. } => None,
         }
@@ -869,6 +930,8 @@ impl Command {
             Command::ProvideFeedback { .. } => "ProvideFeedback",
             Command::RemoveWorktree { .. } => "RemoveWorktree",
             Command::CleanWorktree { .. } => "CleanWorktree",
+            Command::ListRetainedMetadata { .. } => "ListRetainedMetadata",
+            Command::ReconcileRetainedMetadata { .. } => "ReconcileRetainedMetadata",
             Command::ListWorktrees { .. } => "ListWorktrees",
             Command::WorktreeStatus { .. } => "WorktreeStatus",
             Command::InspectGitMerge { .. } => "InspectGitMerge",
@@ -953,6 +1016,8 @@ impl Command {
                 "CleanWorktree(worktree_path={:?}, expected_agent_id={}, expected_execution_generation={}, timeout_secs={})",
                 worktree_path, expected_agent_id, expected_execution_generation, timeout_secs
             ),
+            Command::ListRetainedMetadata { .. } => "ListRetainedMetadata".to_owned(),
+            Command::ReconcileRetainedMetadata { entry,.. } => format!("ReconcileRetainedMetadata(agent_id={})",entry.agent_id()),
             Command::ListWorktrees {
                 repo_url,
                 include_sizes,

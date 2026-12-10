@@ -4,6 +4,7 @@ import { projectChatAttemptState } from "@/lib/chat-attempt-state";
 import type { UiEventWire } from "@/lib/ui-event-wire";
 import { stripSupersededDeltasFromWireEvents } from "@/lib/ui-event-wire-dedupe";
 import {
+  channelDeliveryFailureReason,
   mapUiEventWireToTranscriptEvent,
   suppressionFailureCopy,
   type ChatTranscriptEvent,
@@ -77,6 +78,7 @@ function projectWireEvents(
     suppressions.set(target, event.payload);
     placedMarkers.add(event.id);
   }
+  const channelPosts = projectChannelPosts(pruned);
   const chatEvidence = new Map<string, UiEventWire[]>();
   for (const ev of pruned) {
     const id =
@@ -174,10 +176,13 @@ function projectWireEvents(
     // entirely regardless of whether it would otherwise render as pending or
     // delivered.
     if (ev.payload.type === "UserChat" && cancelledChatIds.has(ev.id)) continue;
-    // Chat-attempt and suppression evidence participate in the cache signature.
+    if (channelPosts.hidden.has(ev.id)) continue;
+    // Chat-attempt, suppression and channel-delivery evidence participate in
+    // the cache signature.
     const state = chatStates.get(ev.id);
     const suppression = suppressions.get(ev.id);
-    const deps = JSON.stringify([state, suppression]);
+    const postFailure = channelPosts.failures.get(ev.id);
+    const deps = JSON.stringify([state, suppression, postFailure]);
     const cached = previous?.get(ev.id);
     if (cached?.deps === deps) {
       next?.set(ev.id, cached);
@@ -189,6 +194,9 @@ function projectWireEvents(
     let emitted = row;
     if (suppression && isSuppressionTarget(row)) {
       emitted = { ...row, deliveryFailure: suppressionFailureCopy(suppression) };
+    }
+    if (postFailure !== undefined && row.kind === "channel-post") {
+      emitted = { ...row, deliveryFailure: postFailure };
     }
     if (row.kind === "user" && state) {
       const failed = state.deliveryFailure !== undefined || state.recipientFailures.length > 0;
@@ -217,6 +225,72 @@ function projectWireEvents(
 /** Rows that can carry a delivery failure: the message a person or agent sent. */
 function isSuppressionTarget(
   row: ChatTranscriptEvent | null,
-): row is Extract<ChatTranscriptEvent, { kind: "system" | "directed" | "user-act" }> {
-  return row?.kind === "system" || row?.kind === "directed" || row?.kind === "user-act";
+): row is Extract<
+  ChatTranscriptEvent,
+  { kind: "system" | "directed" | "user-act" | "channel-message" | "channel-event" }
+> {
+  return (
+    row?.kind === "system" ||
+    row?.kind === "directed" ||
+    row?.kind === "user-act" ||
+    row?.kind === "channel-message" ||
+    row?.kind === "channel-event"
+  );
+}
+
+/**
+ * Channel posts of the visible session, reconciled with their outbox outcome.
+ *
+ * Only the events after the last `ConversationReset` take part: that is all the
+ * transcript shows, and a post before it must not absorb a failure after it.
+ *
+ * A replayed `post_to_channel` journals its audit again with the same op ids,
+ * so a post whose op ids an earlier one already carried is hidden. A
+ * `TaskChannelDeliveryFailed` naming one of a shown post's op ids becomes that
+ * post's failure line and is hidden as a row of its own; a failure no shown
+ * post claims keeps its standalone error row.
+ */
+function projectChannelPosts(events: readonly UiEventWire[]): {
+  hidden: ReadonlySet<string>;
+  failures: ReadonlyMap<string, string>;
+} {
+  const resetIndex = events.findLastIndex(
+    (ev) => ev.payload.type === "ConversationReset" && ev.source === "system",
+  );
+  const segment = resetIndex >= 0 ? events.slice(resetIndex) : events;
+  const hidden = new Set<string>();
+  const postKeys = new Set<string>();
+  const postByOpId = new Map<string, string>();
+  for (const ev of segment) {
+    if (ev.payload.type !== "McpToolCall" || ev.source !== "agent") continue;
+    const post = ev.payload.channelPost;
+    if (!post) continue;
+    const key = JSON.stringify([...post.opIds].sort());
+    if (postKeys.has(key)) {
+      hidden.add(ev.id);
+      continue;
+    }
+    postKeys.add(key);
+    for (const opId of post.opIds) if (!postByOpId.has(opId)) postByOpId.set(opId, ev.id);
+  }
+  const failures = new Map<string, { copy: string; post: boolean }>();
+  for (const ev of segment) {
+    if (ev.payload.type !== "TaskChannelDeliveryFailed") continue;
+    const postId = postByOpId.get(ev.payload.outboxId);
+    if (postId === undefined) continue;
+    hidden.add(ev.id);
+    // The message itself failing outranks one of its files failing.
+    const isPost = ev.payload.operation !== "upload";
+    const current = failures.get(postId);
+    if (current && (current.post || !isPost)) continue;
+    const reason = channelDeliveryFailureReason(ev.payload.errorCode);
+    failures.set(postId, {
+      copy: isPost ? `Not delivered. ${reason}` : `A file was not delivered. ${reason}`,
+      post: isPost,
+    });
+  }
+  return {
+    hidden,
+    failures: new Map([...failures].map(([id, failure]) => [id, failure.copy])),
+  };
 }

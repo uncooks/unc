@@ -7,8 +7,11 @@ import {
   artifacts,
   documentKinds,
   events,
+  integrationInboxDeliveries,
+  integrationOutbox,
   projectCommandGuardrails,
   projects,
+  taskChannels,
   tasks,
   users,
 } from "@/server/db/schema";
@@ -16,6 +19,10 @@ import { audienceMaskFromNames } from "@/lib/guardrails";
 import { DEV_RUNTIME_ID, seedDevData } from "@/server/db/dev-seed";
 import { verifyAgentLifecycleProjection } from "@/server/lifecycle/projector";
 import { handleRuntimeSocketClosed } from "@/server/runtime/signals";
+import { readEntityNamesForIds } from "@/server/integrations/entity-names";
+import { listHumanTaskChannels } from "@/server/integrations/routing/channel-roster";
+import { readSlackRoutingBinding } from "@/server/integrations/slack/routing-authority";
+import { uiEventWireFromRow } from "@/server/ui/event-wire";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { readTaskStatus } from "../helpers/task-lifecycle";
 
@@ -159,13 +166,10 @@ describe("dev-seed commit artifact", () => {
       .select({ payload: events.payload })
       .from(events)
       .where(eq(events.eventType, "WebhookCheckCompleted"));
-    const payloads = checkEvents.map(
-      (event) =>
-        event.payload as {
-          failed?: string[];
-          succeeded?: string[];
-        },
-    );
+    const payloads = checkEvents
+      .map((event) => event.payload)
+      .filter((payload) => payload.type === "WebhookCheckCompleted")
+      .filter((payload) => payload.prNumber === 1);
 
     expect(payloads).toContainEqual(
       expect.objectContaining({
@@ -180,7 +184,7 @@ describe("dev-seed commit artifact", () => {
         ],
       }),
     );
-    const successful = payloads.find((payload) => payload.failed?.length === 0);
+    const successful = payloads.find((payload) => payload.failed.length === 0);
     expect(successful?.succeeded).toEqual(
       expect.arrayContaining([
         "test / browser compatibility / chromium integration suite",
@@ -256,6 +260,161 @@ describe("dev-seed commit artifact", () => {
       reason: "goal_failed",
       originTaskId: goal.id,
     });
+  });
+
+  it("seeds the integration showcase transcript, channels, and scoped Slack names", async () => {
+    const [task] = await db
+      .select()
+      .from(tasks)
+      .where(eq(tasks.slug, "integration-delivery-showcase"));
+    expect(task).toMatchObject({ number: 11, title: "Integration delivery showcase" });
+    if (!task) throw new Error("Missing integration showcase");
+    const [project] = await db.select().from(projects).where(eq(projects.id, task.projectId));
+    expect(project?.slug).toBe("web-app");
+    if (!project) throw new Error("Missing integration showcase project");
+    const channels = await db.select().from(taskChannels).where(eq(taskChannels.taskId, task.id));
+    const slack = channels.find((channel) => channel.provider === "slack");
+    const github = channels.find((channel) => channel.provider === "github");
+    expect(channels).toHaveLength(2);
+    expect(slack).toMatchObject({ kind: "thread", privacy: "public", status: "active" });
+    expect(github).toMatchObject({ kind: "pr_comment", privacy: "public", status: "active" });
+    if (!slack || !github) throw new Error("Missing integration showcase channels");
+    const roster = await listHumanTaskChannels(db, task.createdBy, task.id);
+    expect(roster.channels).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: slack.id, label: "#frontend thread" }),
+        expect.objectContaining({
+          id: github.id,
+          label: "dev-org/web-app #42",
+          url: "https://github.com/dev-org/web-app/pull/42",
+        }),
+      ]),
+    );
+    const installationId = slack.coordinates.installationId;
+    if (typeof installationId !== "string") throw new Error("Missing Slack installation");
+    expect(
+      await readSlackRoutingBinding(db, project.accountId, installationId, project.id),
+    ).not.toBeNull();
+    expect(
+      Object.fromEntries(
+        await readEntityNamesForIds(db, {
+          accountIntegrationId: installationId,
+          kind: "user",
+          externalIds: ["U0SHOWCASE01", "U0SHOWCASE02"],
+        }),
+      ),
+    ).toEqual({ U0SHOWCASE01: "Jamie Chen", U0SHOWCASE02: "Morgan Lee" });
+
+    const rows = await db
+      .select()
+      .from(events)
+      .where(eq(events.taskId, task.id))
+      .orderBy(asc(events.id));
+    const checks = rows
+      .map((row) => row.payload)
+      .filter((payload) => payload.type === "WebhookCheckCompleted");
+    expect(checks).toMatchObject([
+      { prNumber: 42, failed: ["browser / mobile accessibility"] },
+      { prNumber: 42, failed: [] },
+    ]);
+    expect(checks[0]?.succeeded).toHaveLength(12);
+    expect(checks[1]?.succeeded).toEqual([
+      ...(checks[0]?.succeeded ?? []),
+      "browser / mobile accessibility",
+    ]);
+    expect(checks[0]?.headSha).toMatch(/^[a-f0-9]{40}$/);
+    expect(checks[1]?.headSha).toMatch(/^[a-f0-9]{40}$/);
+    expect(checks[0]?.headSha).not.toBe(checks[1]?.headSha);
+    const inputs = rows
+      .map((row) => ({ id: row.id, payload: row.payload }))
+      .filter(
+        (row) => row.payload.type === "SystemInput" && row.payload.kind === "integration_delivery",
+      );
+    expect(inputs).toHaveLength(7);
+    const presentations = inputs.map((row) => row.payload).filter((p) => p.type === "SystemInput");
+    expect(presentations.map((p) => p.integration?.author.kind)).toEqual([
+      "member",
+      "external",
+      "external",
+      "machine",
+      "machine",
+      "machine",
+      undefined,
+    ]);
+    expect(presentations.map((p) => p.integration?.provider)).toEqual([
+      "slack",
+      "slack",
+      "github",
+      "github",
+      "webhook",
+      "schedule",
+      undefined,
+    ]);
+    const [alice] = await db.select().from(users).where(eq(users.email, "alice@unc.dev"));
+    if (!alice) throw new Error("Missing seeded member");
+    expect(presentations[0]).toMatchObject({
+      integration: { channel: { id: slack.id }, author: { kind: "member", userId: alice.id } },
+      senderUserId: alice.id,
+    });
+    expect(presentations[0]?.body).toContain("390px");
+    expect(presentations[1]).toMatchObject({
+      integration: { channel: { id: slack.id }, author: { providerUserId: "U0SHOWCASE01" } },
+    });
+    expect(presentations[1]?.body).toContain("@U0SHOWCASE02");
+    expect(presentations[2]).toMatchObject({
+      integration: { channel: { id: github.id }, author: { login: "river-dev" } },
+    });
+    expect(presentations[6]?.text).toContain("<<<external-data");
+    expect(presentations[6]?.integration).toBeUndefined();
+
+    const posts = rows
+      .map((row) => row.payload)
+      .filter((p) => p.type === "McpToolCall")
+      .filter((p) => p.tool === "post_to_channel");
+    expect(posts).toHaveLength(3);
+    expect(posts.map((p) => p.channelPost?.channelId)).toEqual([slack.id, github.id, slack.id]);
+    expect(posts[1]?.channelPost?.fileCount).toBe(1);
+    const failure = rows.find((row) => row.payload.type === "TaskChannelDeliveryFailed");
+    expect(failure?.payload).toMatchObject({
+      channelId: slack.id,
+      outboxId: posts[2]?.channelPost?.opIds[0],
+      errorCode: "provider_rejected",
+    });
+    const markers = rows
+      .map((row) => row.payload)
+      .filter((p) => p.type === "SystemInputSuppressed");
+    expect(markers.map((p) => p.systemInputEventIds)).toEqual([[inputs[2]?.id], [inputs[5]?.id]]);
+    expect(markers.map((p) => p.pendingInputId)).toEqual([
+      presentations[2]?.pendingInputId,
+      presentations[5]?.pendingInputId,
+    ]);
+    expect(rows.some((row) => row.payload.type === "AgentMessage")).toBe(true);
+    expect(
+      rows.some(
+        (row) => row.payload.type === "McpToolCall" && row.payload.tool === "list_channels",
+      ),
+    ).toBe(true);
+    for (const row of rows.filter((row) =>
+      [
+        "SystemInput",
+        "SystemInputSuppressed",
+        "AgentMessage",
+        "McpToolCall",
+        "TaskChannelDeliveryFailed",
+        "WebhookCheckCompleted",
+      ].includes(row.eventType),
+    )) {
+      expect(uiEventWireFromRow(row).payload.type).toBe(row.eventType);
+    }
+    expect(
+      await db.select().from(integrationOutbox).where(eq(integrationOutbox.taskId, task.id)),
+    ).toHaveLength(0);
+    expect(
+      await db
+        .select()
+        .from(integrationInboxDeliveries)
+        .where(eq(integrationInboxDeliveries.taskId, task.id)),
+    ).toHaveLength(0);
   });
 
   async function seededAgentsBySlug() {

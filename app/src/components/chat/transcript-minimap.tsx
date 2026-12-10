@@ -4,6 +4,7 @@ import { useCallback, useState, type RefObject } from "react";
 
 import type { ChatTranscriptEvent } from "@/lib/chat-transcript-events";
 import { stripMarkdownToPlainText } from "@/lib/strip-markdown";
+import { firstTextLine, integrationAuthorLabel } from "@/lib/channel-presentation";
 import { cn } from "@/lib/utils";
 import {
   PITCH_PX,
@@ -67,6 +68,13 @@ function keyMark(ev: ChatTranscriptEvent): MinimapMark | null {
       return null;
     case "result":
       return mark("Result submitted", ev.summary);
+    // A person writing in from outside is a turn like one typed here.
+    case "channel-message": {
+      const author = ev.integration
+        ? integrationAuthorLabel(ev.integration.author, ev.integration.provider).name
+        : "Integration message";
+      return mark(author, firstTextLine(ev.body));
+    }
     default:
       return null;
   }

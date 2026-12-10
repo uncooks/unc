@@ -376,7 +376,10 @@ export function SettingsModalShell({
                       <ArrowLeft className="size-4" />
                     </button>
                     <div className="flex min-w-0 flex-1 flex-col">
-                      <span className="text-14 font-semibold text-[var(--t1)]">
+                      <span
+                        className="text-14 font-semibold text-[var(--t1)]"
+                        data-testid="settings-subview-title"
+                      >
                         {subview.title}
                       </span>
                       {subview.subtitle != null ? (

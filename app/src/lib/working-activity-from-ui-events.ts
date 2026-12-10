@@ -38,6 +38,7 @@ function payloadToActivity(p: {
   if (at === "tool_call") return { type: "tool_call", detail: ad };
   if (at === "subagent") return { type: "subagent", detail: ad };
   if (at === "mcp_tool_call") return { type: "mcp_tool_call", detail: ad };
+  if (at === "responding") return { type: "responding", detail: ad };
   if (at === "asking_user") {
     try {
       const questions = JSON.parse(ad) as WireUserQuestion[];
@@ -327,6 +328,8 @@ export function formatWorkingActivityLabel(activity: WireWorkingActivity): strin
         max != null ? `${String(attempt)}/${String(max)}` : `attempt ${String(attempt)}`;
       return `Retrying · ${reason} (${count})`;
     }
+    case "responding":
+      return activity.detail;
     default: {
       const _x: never = activity;
       return _x;

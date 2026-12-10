@@ -26,6 +26,7 @@ import { SystemInputRow, formatLatency } from "@/components/chat/system-input-ro
 import { DreamingBubble } from "@/components/chat/dreaming-row";
 import { CheckTranscriptRow } from "@/components/chat/check-row";
 import { RailRow } from "@/components/chat/rail-row";
+import { ChannelEventRow, ChannelMessageRow, ChannelPostRow } from "@/components/chat/channel-rows";
 import { userActFailureReason } from "@/lib/user-act-body";
 import { UserActRow } from "@/components/chat/user-act-row";
 import { DirectedMessageRow } from "@/components/chat/directed-message-row";
@@ -533,6 +534,37 @@ export const ChatTranscriptEventRow = memo(function ChatTranscriptEventRow({
     }
     case "rail":
       return <RailRow ev={ev} taskId={taskId} gitProvider={gitProvider} />;
+    case "channel-message":
+      return (
+        <ChannelMessageRow
+          ev={ev}
+          projectId={projectId}
+          taskId={taskId}
+          repoUrl={repoUrl}
+          defaultBranch={defaultBranch}
+        />
+      );
+    case "channel-event":
+      return (
+        <ChannelEventRow
+          ev={ev}
+          projectId={projectId}
+          taskId={taskId}
+          repoUrl={repoUrl}
+          defaultBranch={defaultBranch}
+        />
+      );
+    case "channel-post":
+      return (
+        <ChannelPostRow
+          ev={ev}
+          actorName={actorName}
+          projectId={projectId}
+          taskId={taskId}
+          repoUrl={repoUrl}
+          defaultBranch={defaultBranch}
+        />
+      );
     case "user-act": {
       const reason = userActFailureReason(ev);
       if (reason)

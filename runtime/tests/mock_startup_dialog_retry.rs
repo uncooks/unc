@@ -21,7 +21,7 @@ use unc_runtime::adapter::{Adapter, DialogHandler};
 use unc_runtime::engine::agent_supervisor::{
     StallPolicy, MAX_STARTUP_DIALOG_ATTEMPTS, STARTUP_DIALOG_RETRY_INTERVAL,
 };
-use unc_runtime::types::Signal;
+use unc_runtime::types::{AgentState, Signal, WorkingActivity};
 
 #[path = "support/startup_dialog_harness.rs"]
 mod harness;
@@ -83,10 +83,12 @@ async fn startup_dialog_answer_is_retried_on_a_frozen_screen_and_stops_at_the_ca
     let deadline = tokio::time::Instant::now() + window + Duration::from_secs(10);
     while tokio::time::Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_millis(250), sig.recv()).await {
-            Ok(Ok(Signal::AgentResponseDelta {
-                agent_id: a, delta, ..
-            })) if a == agent_id && delta.starts_with("count:") => {
-                let digits: String = delta.chars().filter(|c| c.is_ascii_digit()).collect();
+            Ok(Ok(Signal::AgentStateChanged {
+                agent_id: a,
+                new_state: AgentState::Working(Some(WorkingActivity::Responding(preview))),
+                ..
+            })) if a == agent_id && preview.starts_with("count:") => {
+                let digits: String = preview.chars().filter(|c| c.is_ascii_digit()).collect();
                 if let Ok(n) = digits.parse::<u32>() {
                     count = Some(n);
                     break;

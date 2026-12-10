@@ -4,6 +4,9 @@
  */
 export const MAX_RUNTIME_AGENTS = 128;
 
+/** Longest runtime name accepted on create and rename, before trimming. */
+export const RUNTIME_NAME_MAX_LENGTH = 64;
+
 export function effectiveRuntimeMaxAgents(maxAgents: number | null): number {
   return Math.min(maxAgents ?? MAX_RUNTIME_AGENTS, MAX_RUNTIME_AGENTS);
 }

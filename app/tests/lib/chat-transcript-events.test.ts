@@ -12,6 +12,131 @@ import { mapUiEventWiresToTranscriptEvents } from "@/lib/chat-transcript-project
 import type { SystemInputKind } from "@/server/db/json-types";
 import { publicFailureReason } from "@/server/engine/chat-failure-copy";
 import { uiEventWireSchema, type UiEventWire } from "@/lib/ui-event-wire";
+import { integrationAuthorLabel } from "@/lib/channel-presentation";
+import { groupTranscriptDisplayItems } from "@/lib/chat-transcript-groups";
+
+describe("integration transcript mapping", () => {
+  const envelope = {
+    id: "inbound",
+    source: "system" as const,
+    eventType: "SystemInput",
+    agentId: 42,
+    taskId: "task",
+    createdAt: "2026-12-01T10:00:00.000Z",
+  };
+  const input = {
+    type: "SystemInput" as const,
+    kind: "integration_delivery",
+    text: "Message from user_alice, in channel c1.\n\nPlease review",
+  };
+  const member = {
+    provider: "slack",
+    eventType: "slack.thread_reply",
+    author: { kind: "member" as const, userId: "alice" },
+    channel: { id: "c1", provider: "slack", kind: "thread" },
+  };
+  const machine = {
+    provider: "github",
+    eventType: "github.ci",
+    author: { kind: "machine" as const },
+  };
+  const post = {
+    channelId: "c1",
+    provider: "slack",
+    kind: "thread",
+    text: "Reviewed",
+    fileCount: 0,
+    opIds: ["op1"],
+  };
+  const inbound = (integration: typeof member | typeof machine) =>
+    uiEventWireSchema.parse({
+      ...envelope,
+      payload: { ...input, integration, body: "Please review" },
+    });
+  const outbound = uiEventWireSchema.parse({
+    ...envelope,
+    id: "outbound",
+    source: "agent",
+    eventType: "McpToolCall",
+    payload: { type: "McpToolCall", tool: "post_to_channel", args: "{}", channelPost: post },
+  });
+
+  it("maps people, machine events, legacy delivery, and posts to separate rows", () => {
+    expect(mapUiEventWireToTranscriptEvent(inbound(member))).toMatchObject({
+      kind: "channel-message",
+      integration: member,
+      body: "Please review",
+      deliveredText: input.text,
+      agentId: null,
+      recipientAgentId: 42,
+    });
+    expect(mapUiEventWireToTranscriptEvent(inbound(machine))).toMatchObject({
+      kind: "channel-event",
+      integration: machine,
+      body: "Please review",
+      agentId: null,
+      recipientAgentId: 42,
+    });
+    expect(
+      mapUiEventWireToTranscriptEvent(uiEventWireSchema.parse({ ...envelope, payload: input })),
+    ).toMatchObject({
+      kind: "channel-message",
+      legacy: true,
+      body: "Please review",
+      deliveredText: input.text,
+    });
+    expect(mapUiEventWireToTranscriptEvent(outbound)).toMatchObject({
+      kind: "channel-post",
+      agentId: 42,
+      channelPost: post,
+    });
+    expect(
+      mapUiEventWireToTranscriptEvent(
+        uiEventWireSchema.parse({
+          ...outbound,
+          payload: { type: "McpToolCall", tool: "post_to_channel", args: "{}" },
+        }),
+      ),
+    ).toMatchObject({ kind: "tool", tool: "post_to_channel" });
+  });
+
+  it("never puts channel rows in an activity cluster", () => {
+    const wires = [inbound(member), { ...inbound(machine), id: "machine" }, outbound];
+    const rows = mapUiEventWiresToTranscriptEvents(wires);
+    expect(rows).toHaveLength(3);
+    const tool = mapUiEventWireToTranscriptEvent(
+      uiEventWireSchema.parse({
+        ...outbound,
+        id: "tool",
+        payload: { type: "McpToolCall", tool: "list_channels", args: "{}" },
+      }),
+    );
+    if (tool?.kind !== "tool") throw new Error("missing passive tool row");
+    for (const row of rows) {
+      const neighbours = [tool, row, { ...tool, id: "other-tool" }];
+      expect(groupTranscriptDisplayItems(neighbours)).toEqual(
+        neighbours.map((ev, idx) => ({ type: "event", ev, idx })),
+      );
+    }
+  });
+
+  it("labels member, external, bot and machine authors without inventing identities", () => {
+    expect(integrationAuthorLabel(member.author, "slack", { memberName: "Alice" })).toEqual({
+      name: "Alice",
+    });
+    const external = { kind: "external" as const, providerUserId: "U0123456789" };
+    expect(integrationAuthorLabel(external, "slack")).toEqual({ name: external.providerUserId });
+    expect(integrationAuthorLabel(external, "slack", { providerName: "Alice" })).toEqual({
+      name: "Alice",
+      id: external.providerUserId,
+    });
+    expect(integrationAuthorLabel({ ...external, login: "octocat" }, "github")).toEqual({
+      name: "@octocat",
+    });
+    expect(integrationAuthorLabel({ kind: "bot" }, "slack")).toEqual({ name: "Slack bot" });
+    expect(integrationAuthorLabel(machine.author, "github")).toEqual({ name: "GitHub" });
+  });
+});
 
 describe("chat-transcript-events SystemInput mapping", () => {
   const createSystemInputEvent = (kind: SystemInputKind, text: string) => ({

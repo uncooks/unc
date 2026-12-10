@@ -52,6 +52,7 @@ export function activityItemSummary(item: AtomicDisplayItem): string {
           return "outcome";
         case "external-mcp-call":
           return "MCP call";
+        // Also unreachable: a check run sits on the rail and never clusters.
         case "check":
           return "checks passed";
         case "artifact":

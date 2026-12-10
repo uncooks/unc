@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { Schema } from "@milkdown/kit/prose/model";
+import { Schema, type Node as ProseNode } from "@milkdown/kit/prose/model";
 import { EditorState, type Transaction } from "@milkdown/kit/prose/state";
 import type { EditorView } from "@milkdown/kit/prose/view";
-import { EchoGate, markdownChangeEmitter } from "@/lib/milkdown-change-emitter";
+import { EchoGate, liveEmptiness, markdownChangeEmitter } from "@/lib/milkdown-change-emitter";
 
 const schema = new Schema({
   nodes: {
@@ -134,5 +134,103 @@ describe("EchoGate", () => {
     h.gate.record(h.view.state.doc);
     expect(h.gate.isEcho(h.view.state.doc)).toBe(true);
     expect(h.gate.isEcho(h.view.state.doc)).toBe(false);
+  });
+});
+
+describe("liveEmptiness", () => {
+  const atomSchema = new Schema({
+    nodes: {
+      doc: { content: "paragraph+" },
+      paragraph: { content: "inline*" },
+      text: { group: "inline" },
+      image: { group: "inline", inline: true, atom: true },
+    },
+  });
+  /** Markdown as the editor's serializer would write it: text, and `![](x)` per image. */
+  const serialize = (doc: ProseNode) => {
+    let out = "";
+    doc.descendants((node) => {
+      if (node.isText) out += node.text ?? "";
+      else if (node.type.name === "image") out += "![](x)";
+    });
+    return out;
+  };
+
+  /** A view stand-in whose root records `data-empty` like the editor's DOM. */
+  function emptinessHarness(onEmptyChange?: (isEmpty: boolean) => void) {
+    const attrs = new Set<string>(["data-empty"]);
+    const dom = {
+      hasAttribute: (name: string) => attrs.has(name),
+      toggleAttribute: (name: string, force: boolean) => {
+        if (force) attrs.add(name);
+        else attrs.delete(name);
+        return force;
+      },
+    };
+    const plugin = liveEmptiness({ serialize, onEmptyChange });
+    const view = {
+      state: EditorState.create({ schema: atomSchema, plugins: [plugin] }),
+      dom,
+      isDestroyed: false,
+    } as EditorView;
+    const update = plugin.spec.view?.(view).update;
+    if (!update) throw new Error("plugin view missing");
+    const dispatch = (build: (tr: Transaction) => Transaction) => {
+      const prev = view.state;
+      (view as { state: EditorState }).state = prev.apply(build(prev.tr));
+      update(view, prev);
+    };
+    return {
+      empty: () => attrs.has("data-empty"),
+      type: (text: string) => {
+        dispatch((tr) => tr.insertText(text, tr.doc.content.size - 1));
+      },
+      image: () => {
+        dispatch((tr) => tr.insert(tr.doc.content.size - 1, atomSchema.nodes.image.create()));
+      },
+      clear: () => {
+        dispatch((tr) => tr.delete(1, tr.doc.content.size - 1));
+      },
+    };
+  }
+  const settle = () => Promise.resolve();
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("drops the placeholder with the first character and restores it on clear, with no timer", async () => {
+    const h = emptinessHarness();
+    h.type("a");
+    expect(h.empty()).toBe(true);
+    await settle();
+    expect(h.empty()).toBe(false);
+    h.clear();
+    await settle();
+    expect(h.empty()).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("counts a textless document with an image as filled, and blank text as empty", async () => {
+    const h = emptinessHarness();
+    h.image();
+    await settle();
+    expect(h.empty()).toBe(false);
+    h.clear();
+    h.type("   ");
+    await settle();
+    expect(h.empty()).toBe(true);
+  });
+
+  it("reports each change's emptiness to onEmptyChange", () => {
+    const seen: boolean[] = [];
+    const h = emptinessHarness((isEmpty) => seen.push(isEmpty));
+    h.type("a");
+    h.type("b");
+    h.clear();
+    expect(seen).toEqual([false, false, true]);
   });
 });

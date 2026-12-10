@@ -3,7 +3,12 @@ import type { ChildTaskTransitionPayload } from "@/lib/child-task-transition";
 import { externalFailurePrefixes } from "@/lib/chat-failure-operation";
 import { publicFailureReason } from "@/lib/public-failure-copy";
 import { isSystemInputKind } from "@/lib/is-system-input-kind";
-import type { SystemInputKind } from "@/server/db/json-types";
+import type {
+  ChannelPostJson,
+  IntegrationInputPresentationJson,
+  SystemInputKind,
+} from "@/server/db/json-types";
+import { withoutUntrustedNotice } from "@/server/engine/messages/untrusted-input";
 import type { CommandOverlayEntry } from "@/lib/command-contract";
 import type { UiEventWire } from "@/lib/ui-event-wire";
 import type { JsonValue } from "@/lib/json-value";
@@ -230,6 +235,48 @@ export type ChatTranscriptEvent =
       deliveredText?: string;
       /** Set when this input was removed without a delivery receipt; the
        *  outcome copy shown under the row. Never contains the input text. */
+      deliveryFailure?: string;
+      createdAt: string;
+      agentId: number | null;
+    }
+  /** A person, or a bot, writing in through one of the task's integrations — a
+   *  Slack message, a PR comment. `agentId` is null: the row belongs to its
+   *  external author, and `recipientAgentId` is the agent it was routed to. */
+  | {
+      id: string;
+      kind: "channel-message";
+      recipientAgentId: number | null;
+      /** Absent on a row admitted before presentation facts were recorded;
+       *  `legacy` is then set and `body` is recovered from the framed text. */
+      integration?: IntegrationInputPresentationJson;
+      legacy?: true;
+      /** What was written, before the control plane framed it for the agent. */
+      body: string;
+      /** The framed text the agent received. */
+      deliveredText: string;
+      deliveryFailure?: string;
+      createdAt: string;
+      agentId: null;
+    }
+  /** A machine event an integration delivered: CI, a webhook, a schedule. */
+  | {
+      id: string;
+      kind: "channel-event";
+      recipientAgentId: number | null;
+      integration: IntegrationInputPresentationJson;
+      body: string;
+      deliveredText: string;
+      deliveryFailure?: string;
+      createdAt: string;
+      agentId: null;
+    }
+  /** An agent's `post_to_channel` call: what it asked to send, and where. An
+   *  intent, not a receipt; `deliveryFailure` is set once the outbox reports
+   *  that the post did not land. */
+  | {
+      id: string;
+      kind: "channel-post";
+      channelPost: ChannelPostJson;
       deliveryFailure?: string;
       createdAt: string;
       agentId: number | null;
@@ -490,6 +537,15 @@ export function mapUiEventWireToTranscriptEvent(ev: UiEventWire): ChatTranscript
   }
   if (ev.payload.type === "UserChatDeliveryFailed" || ev.payload.type === "UserChatRouted") {
     return null;
+  }
+  if (ev.payload.type === "McpToolCall" && ev.source === "agent" && ev.payload.channelPost) {
+    return {
+      id: ev.id,
+      kind: "channel-post",
+      channelPost: ev.payload.channelPost,
+      createdAt: ev.createdAt,
+      agentId: aid,
+    };
   }
   if (ev.payload.type === "McpToolCall" && ev.source === "agent") {
     return {
@@ -883,16 +939,10 @@ export function mapUiEventWireToTranscriptEvent(ev: UiEventWire): ChatTranscript
     };
   }
   if (ev.payload.type === "TaskChannelDeliveryFailed") {
-    const reasons: Record<string, string> = {
-      retry_exhausted: "Delivery retries were exhausted.",
-      provider_rejected: "The provider rejected the delivery.",
-      destination_access_revoked: "Access to the destination is unavailable.",
-      destination_deleted: "The destination is unavailable.",
-    };
     return {
       id: ev.id,
       kind: "error",
-      message: `Channel delivery failed. ${reasons[ev.payload.errorCode] ?? "The message could not be delivered."}`,
+      message: `Channel delivery failed. ${channelDeliveryFailureReason(ev.payload.errorCode)}`,
       createdAt: ev.createdAt,
       agentId: aid,
     };
@@ -1013,6 +1063,30 @@ export function mapUiEventWireToTranscriptEvent(ev: UiEventWire): ChatTranscript
   if (ev.payload.type === "SystemInput" && ev.source === "system") {
     if (ev.payload.kind === "memory_review") return null;
     if (!isSystemInputKind(ev.payload.kind)) return null;
+    if (ev.payload.kind === "integration_delivery") {
+      const { integration, body, text } = ev.payload;
+      if (integration?.author.kind === "machine")
+        return {
+          id: ev.id,
+          kind: "channel-event",
+          recipientAgentId: aid,
+          integration,
+          body: body ?? text,
+          deliveredText: text,
+          createdAt: ev.createdAt,
+          agentId: null,
+        };
+      return {
+        id: ev.id,
+        kind: "channel-message",
+        recipientAgentId: aid,
+        ...(integration ? { integration } : { legacy: true as const }),
+        body: body ?? (integration ? text : legacyIntegrationBody(text)),
+        deliveredText: text,
+        createdAt: ev.createdAt,
+        agentId: null,
+      };
+    }
     const { senderWire, senderAgentId, senderUserId, todoSeq, body } = ev.payload;
     // A directed message requires both the sender and a comms kind.
     if (senderWire && isCommsSystemInputKind(ev.payload.kind)) {
@@ -1253,6 +1327,39 @@ export function mergeConsecutiveDeltas(events: ChatTranscriptEvent[]): ChatTrans
   }
   if (pending !== null) out.push(pending);
   return out;
+}
+
+const CHANNEL_DELIVERY_FAILURE_REASONS: Record<string, string> = {
+  retry_exhausted: "Delivery retries were exhausted.",
+  provider_rejected: "The provider rejected the delivery.",
+  destination_access_revoked: "Access to the destination is unavailable.",
+  destination_deleted: "The destination is unavailable.",
+};
+
+/** Why a channel post did not land, as a sentence. */
+export function channelDeliveryFailureReason(errorCode: string): string {
+  return CHANNEL_DELIVERY_FAILURE_REASONS[errorCode] ?? "The message could not be delivered.";
+}
+
+/** The source line `formatIntegrationInputSource` puts above the payload. */
+const LEGACY_SOURCE_LINE = /^(?:Message from |Event )/;
+/** The `formatForAgent` markers around an untrusted span. */
+const UNTRUSTED_FENCE_LINE = /^(?:<<<[a-z][a-z0-9-]*|[a-z][a-z0-9-]*>>>)$/;
+
+/**
+ * What a person wrote, recovered from an integration input admitted before
+ * presentation facts were recorded: the framed text minus the untrusted
+ * notice, the source line above the payload and the fence markers around it.
+ * Display only — the framed text itself stays the row's `deliveredText`.
+ */
+export function legacyIntegrationBody(text: string): string {
+  const lines = withoutUntrustedNotice(text).split("\n");
+  const first = lines.findIndex((line) => line.trim() !== "");
+  if (first !== -1 && LEGACY_SOURCE_LINE.test(lines[first]?.trim() ?? "")) lines.splice(first, 1);
+  return lines
+    .filter((line) => !UNTRUSTED_FENCE_LINE.test(line.trim()))
+    .join("\n")
+    .trim();
 }
 
 /** The outcome line for an input removed without a delivery receipt. */

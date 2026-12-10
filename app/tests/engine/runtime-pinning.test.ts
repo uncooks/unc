@@ -706,12 +706,17 @@ describe("respawnAgent honors task pin", () => {
           .set({ runtimeId: null, branchName: "" })
           .where(eq(agents.id, workerId));
 
+        await db
+          .update(projects)
+          .set({ branchNameTemplate: "work/{number}-{slug}" })
+          .where(eq(projects.id, s.projectId));
         await respawnAgent(db, workerId);
 
         const after = must(
           (await db.select().from(agents).where(eq(agents.id, workerId)).limit(1))[0],
           "worker not found",
         );
+        expect(after.branchName).toBe("work/1-task-1-worker");
         expect(after.runtimeId).toBe(rtA);
         expect(after.runtimeId).not.toBe(rtB);
       }

@@ -20,6 +20,7 @@ import * as invalidationModule from "@/server/engine/results/invalidation";
 import {
   loadSlackTaskContext,
   loadSlackOriginBindingContext,
+  readSlackChannelMentionNames,
 } from "@/server/integrations/slack/participants";
 import type { Tx } from "@/server/task-state/tx";
 import { buildTaskPath } from "@/server/routing/task-url";
@@ -2136,9 +2137,10 @@ const taskCrudRouter = router({
    * discipline `slackChannelName` follows, and the same degradation — an id with
    * no cached name is simply absent from the answer and renders encoded.
    *
-   * Scoped through the TASK's frozen core origin channel, not the project: a project may hold
-   * bindings to two Slack installations, and a name cached for `U04ABC` in one
-   * workspace is a different person in the other.
+   * Scoped through the viewer's accessible task channel, or the task's frozen
+   * origin when no channel is specified. A project may hold bindings to two
+   * Slack installations, and a name cached for `U04ABC` in one workspace is a
+   * different person in the other.
    *
    * The ids come from the client, which is what makes the query lazy — a
    * transcript with no Slack mentions costs nothing. They are ids of people
@@ -2150,6 +2152,7 @@ const taskCrudRouter = router({
       z.object({
         projectId: z.string().min(1),
         taskId: z.string().min(1),
+        channelId: z.string().optional(),
         ids: z
           .array(z.string().regex(/^[UW][A-Z0-9]{1,20}$/))
           .max(SLACK_MENTION_LOOKUP_MAX)
@@ -2159,6 +2162,14 @@ const taskCrudRouter = router({
     .query(async ({ ctx, input }): Promise<Record<string, string>> => {
       if (input.ids.length === 0) return {};
       await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      if (input.channelId !== undefined) {
+        if (!z.uuid().safeParse(input.channelId).success) return {};
+        return readSlackChannelMentionNames(ctx.db, {
+          ...input,
+          channelId: input.channelId,
+          viewerUserId: ctx.session.user.id,
+        });
+      }
       const context = await loadSlackOriginBindingContext(
         ctx.db,
         input.taskId,

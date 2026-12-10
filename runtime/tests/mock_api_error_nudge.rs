@@ -8,13 +8,13 @@
 //!
 //! Detection strategy (mirrors `mock_quota_gate.rs`): the mock script echoes any
 //! stdin line back as "working: <line>", which the mock parser surfaces as a
-//! response block → the detector emits `AgentResponseDelta { delta: "continue…" }`.
+//! response block → the agent reports `Working(Responding("continue"))`.
 //!
 //! * Positive: the agent goes Errored → Idle directly, so the supervisor sends
-//!   "continue" and the echo delta IS observed.
+//!   "continue" and the echo preview IS observed.
 //! * Negative: the harness resumes on its own (a "working: …" line flips
 //!   Errored → Working before idle), so the nudge is disarmed and NO "continue"
-//!   delta is observed.
+//!   preview is observed.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,7 +30,7 @@ use unc_runtime::engine::RuntimeEngine;
 use unc_runtime::pty::PtySession;
 use unc_runtime::types::{
     AgentError, AgentErrorKind, AgentId, AgentRecord, AgentState, McpConfig,
-    Result as RuntimeResult, Signal, SpawnConfig,
+    Result as RuntimeResult, Signal, SpawnConfig, WorkingActivity,
 };
 
 /// Unique marker the mock script prints to trigger an `api_error` frame.
@@ -71,7 +71,7 @@ done
 ///   1. print the api-error marker → supervisor arms the nudge.
 ///   2. print an idle prompt → after idle_threshold, Errored → Idle → nudge.
 ///   3. echo any stdin line back as "working: <line>" → surfaces the "continue"
-///      nudge as an `AgentResponseDelta`.
+///      nudge as a `Responding` preview.
 const IDLE_THEN_NUDGE_SCRIPT: &str = r#"#!/usr/bin/env bash
 set -euo pipefail
 printf 'API_ERROR_NUDGE_MARKER\n'
@@ -113,7 +113,10 @@ done
 /// there.
 ///   1. idle prompt; the first stdin line is the `/compact` the test sends.
 ///   2. it answers with an api-error frame and an idle prompt, no response.
-///   3. later lines echo as `working: <line>`, surfacing the `continue` nudge.
+///   3. later lines echo as `working: <line>` on a cleared screen, surfacing
+///      the `continue` nudge. The nudge has its own enter confirmation, which
+///      reads the echo but adopts no preview; with no prompt left on screen the
+///      turn stays working until the main loop adopts it.
 const NESTED_DRAIN_SCRIPT: &str = r#"#!/usr/bin/env bash
 set -euo pipefail
 printf 'ready> \n'
@@ -125,9 +128,7 @@ printf 'API_ERROR_NUDGE_MARKER\n'
 printf 'ready> \n'
 while IFS= read -r line || true; do
   [[ -z "${line:-}" ]] && continue
-  printf 'working: %s\n' "$line"
-  sleep 0.05
-  printf 'ready> \n'
+  printf '\033[2J\033[Hworking: %s\n' "$line"
 done
 "#;
 
@@ -199,7 +200,7 @@ impl ScreenParser for ApiErrorTestScreenParser {
 
     fn extract_responses(&self, content: &str) -> Vec<String> {
         // Lines starting with "working: " are response blocks. This surfaces the
-        // "continue" echo as a delta AND drives Errored → Working self-recovery.
+        // "continue" echo as a preview AND drives Errored → Working self-recovery.
         content
             .lines()
             .filter_map(|l| l.trim().strip_prefix("working: "))
@@ -383,14 +384,14 @@ async fn spawn_supervisor_with(
 }
 
 /// Positive: agent goes Errored(api_error) → Idle directly, so the supervisor
-/// nudges "continue" (echoed back as a delta starting with "continue").
+/// nudges "continue" (echoed back as a preview starting with "continue").
 #[tokio::test]
 async fn api_error_nudges_continue_when_idle() {
     let (agent_id, mut sig, _dir) =
         spawn_api_error_supervisor("api-error-nudge", IDLE_THEN_NUDGE_SCRIPT).await;
 
     let mut saw_api_error = false;
-    let mut saw_continue_delta = false;
+    let mut saw_continue_preview = false;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while tokio::time::Instant::now() < deadline {
@@ -406,10 +407,12 @@ async fn api_error_nudges_continue_when_idle() {
             })) if a == agent_id && k == "api_error" => {
                 saw_api_error = true;
             }
-            Ok(Ok(Signal::AgentResponseDelta {
-                agent_id: a, delta, ..
-            })) if a == agent_id && delta.starts_with("continue") => {
-                saw_continue_delta = true;
+            Ok(Ok(Signal::AgentStateChanged {
+                agent_id: a,
+                new_state: AgentState::Working(Some(WorkingActivity::Responding(preview))),
+                ..
+            })) if a == agent_id && preview.starts_with("continue") => {
+                saw_continue_preview = true;
                 break;
             }
             _ => {}
@@ -421,8 +424,8 @@ async fn api_error_nudges_continue_when_idle() {
         "expected Errored(Other(\"api_error\")) to be detected"
     );
     assert!(
-        saw_continue_delta,
-        "expected an AgentResponseDelta carrying 'continue' — the supervisor \
+        saw_continue_preview,
+        "expected a Responding preview carrying 'continue' — the supervisor \
          should nudge the idle agent after a mid-response connection drop"
     );
 }
@@ -436,7 +439,7 @@ async fn api_error_no_nudge_when_harness_self_recovers() {
 
     let mut saw_api_error = false;
     let mut saw_working_recovery = false;
-    let mut saw_continue_delta = false;
+    let mut saw_continue_preview = false;
 
     // 4.5 s comfortably covers the idle_threshold (2 s) + a nudge echo, so a
     // spurious nudge would be observed if the disarm failed.
@@ -461,10 +464,12 @@ async fn api_error_no_nudge_when_harness_self_recovers() {
             })) if a == agent_id => {
                 saw_working_recovery = true;
             }
-            Ok(Ok(Signal::AgentResponseDelta {
-                agent_id: a, delta, ..
-            })) if a == agent_id && delta.starts_with("continue") => {
-                saw_continue_delta = true;
+            Ok(Ok(Signal::AgentStateChanged {
+                agent_id: a,
+                new_state: AgentState::Working(Some(WorkingActivity::Responding(preview))),
+                ..
+            })) if a == agent_id && preview.starts_with("continue") => {
+                saw_continue_preview = true;
             }
             _ => {}
         }
@@ -479,7 +484,7 @@ async fn api_error_no_nudge_when_harness_self_recovers() {
         "expected the harness to self-recover (Errored → Working)"
     );
     assert!(
-        !saw_continue_delta,
+        !saw_continue_preview,
         "expected NO 'continue' nudge when the harness resumed on its own"
     );
 }
@@ -507,9 +512,11 @@ async fn observe_nudge(
             })) if a == *agent_id && k == "api_error" => {
                 api_error = Some(kind);
             }
-            Ok(Ok(Signal::AgentResponseDelta {
-                agent_id: a, delta, ..
-            })) if a == *agent_id && delta.starts_with("continue") => {
+            Ok(Ok(Signal::AgentStateChanged {
+                agent_id: a,
+                new_state: AgentState::Working(Some(WorkingActivity::Responding(preview))),
+                ..
+            })) if a == *agent_id && preview.starts_with("continue") => {
                 return (api_error, true);
             }
             _ => {}
@@ -579,9 +586,11 @@ async fn an_api_error_settled_during_enter_confirmation_nudges_continue() {
             })) if a == agent_id && k == "api_error" => {
                 error_after = sent_at.map(|at| at.elapsed());
             }
-            Ok(Ok(Signal::AgentResponseDelta {
-                agent_id: a, delta, ..
-            })) if a == agent_id && delta.starts_with("continue") => {
+            Ok(Ok(Signal::AgentStateChanged {
+                agent_id: a,
+                new_state: AgentState::Working(Some(WorkingActivity::Responding(preview))),
+                ..
+            })) if a == agent_id && preview.starts_with("continue") => {
                 nudged = true;
                 break;
             }

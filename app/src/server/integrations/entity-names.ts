@@ -49,7 +49,7 @@ export async function readEntityName(db: AppDb | Tx, key: EntityNameKey): Promis
  * absent from the map: the caller degrades to whatever it printed before.
  */
 export async function readEntityNamesForIds(
-  db: AppDb,
+  db: AppDb | Tx,
   args: {
     accountIntegrationId: string;
     kind: AccountIntegrationEntityKind;

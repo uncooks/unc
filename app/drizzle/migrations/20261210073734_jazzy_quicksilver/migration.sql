@@ -1,0 +1,1 @@
+ALTER TABLE "task_input_mailbox" ADD COLUMN "presentation" jsonb;

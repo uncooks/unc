@@ -23,6 +23,7 @@ import {
   events,
   pendingAgentInputs,
   projectMembers,
+  projects,
   runtimes,
   taskDocumentAttachments,
   taskEffects,
@@ -273,10 +274,18 @@ async function runtimeWakeEffects(taskId: string) {
 }
 
 describe("reopenConversationalTaskForAgent", () => {
-  it.each(["collab", "manager"] as const)(
-    "reopens a Code %s conversation on a unique branch with a durable fresh-base wake",
-    async (kind) => {
+  it.each([
+    ["collab", null],
+    ["manager", null],
+    ["collab", "work/{number}-{slug}"],
+  ] as const)(
+    "reopens a Code %s conversation on a unique branch with a durable fresh-base wake (template=%s)",
+    async (kind, template) => {
       const s = await setupRestedConversation(db);
+      await db
+        .update(projects)
+        .set({ branchNameTemplate: template })
+        .where(eq(projects.id, s.projectId));
       const workflowId =
         kind === "manager"
           ? await db.transaction(async (tx) => {
@@ -299,7 +308,8 @@ describe("reopenConversationalTaskForAgent", () => {
       ).resolves.toEqual({ reopened: true, respawned: true });
       const fresh = await loadCoordinator(db, s.coordinator.id);
       expect(fresh.branchName).not.toBe(coord.branchName);
-      expect(fresh.branchName).toContain("-followup-");
+      if (template) expect(fresh.branchName).toMatch(/^work\/1-task-1-followup-[0-9a-f-]{36}$/);
+      else expect(fresh.branchName).toMatch(/^unc\/task-1-1\/coordinator-followup-[0-9a-f-]{36}$/);
       expect(fresh.sessionId).toBe("sess-1");
       expect((await runtimeWakeEffects(s.taskId))[0]?.payload).toMatchObject({ freshBranch: true });
     },

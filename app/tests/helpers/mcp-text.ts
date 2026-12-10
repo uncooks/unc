@@ -147,13 +147,3 @@ export function readTodoText(text: string): JsonObject {
   }
   return result;
 }
-
-/** Extract only the explicitly enumerated post IDs; malformed counts must fail a scenario. */
-export function readPostedIds(text: string): string[] {
-  const match = /^queued (\d+) posts?: (.*)$/u.exec(text);
-  if (!match) throw new Error(`Invalid post confirmation: ${text}`);
-  const ids = match[2] ? match[2].split(", ") : [];
-  if (ids.length !== Number(match[1]) || ids.some((id) => !/^\S+$/u.test(id)))
-    throw new Error(`Invalid post IDs: ${text}`);
-  return ids;
-}

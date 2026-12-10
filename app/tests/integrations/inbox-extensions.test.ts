@@ -33,7 +33,7 @@ import {
   forgeTagConfirmations,
   runtimes,
 } from "@/server/db/schema";
-import { hasRuntimeDueWork } from "@/server/runtime/idle";
+import { hasRuntimeDueWork, isRuntimeQuiet } from "@/server/runtime/idle";
 import { RuntimeRequiredError } from "@/server/git/runtime-required";
 import { RETRY_GIVE_UP_MS } from "@/server/retry-policy";
 import { CommandNotDispatchedError } from "@/server/runtime/command-errors";
@@ -138,7 +138,11 @@ import { publishBlob, releaseBlob, reserveBlob } from "@/server/storage/blobs";
 import { projects, integrationInbox, integrationSubjects } from "@/server/db/schema";
 import { insertPendingAgentInput } from "@/server/engine/pending-input-insert";
 /* oxlint-disable typescript/no-non-null-assertion -- Fixture rows are asserted through targeted behavior tests. */
-import { armTaskInputMailbox, drainTaskInputMailbox } from "@/server/integrations/routing/mailbox";
+import {
+  armTaskInputMailbox,
+  createIntegrationMailboxJob,
+  drainTaskInputMailbox,
+} from "@/server/integrations/routing/mailbox";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { connectForgeAutomation } from "@/server/integrations/forge/automation";
@@ -1063,10 +1067,21 @@ describe("pending integration roots", () => {
       expect(
         (await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId)))[0],
       ).toMatchObject({ phase: "closed", cycle: 1 });
+      if (mode === "reopen")
+        await db
+          .update(runtimes)
+          .set({
+            status: "idle",
+            activeConnectionId: null,
+            activeConnectionSeq: null,
+            connectionLeaseAt: null,
+          })
+          .where(eq(runtimes.id, runtimeId));
       await processIntegrationDelivery(db, result.deliveryId!);
       expect(await delivery(result.deliveryId)).toMatchObject({
         decision: mode === "reopen" ? "followup" : "created",
       });
+      if (mode === "reopen") expect(await hasRuntimeDueWork(db, runtimeId)).toBe(true);
       expect((await delivery(result.deliveryId))?.taskId === s.taskId).toBe(mode === "reopen");
       expect(
         (await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId)))[0],
@@ -2117,7 +2132,10 @@ import {
   prepareOccurrence,
   loadEffectiveInbox,
 } from "@/server/integrations/routing/occurrence-preparation";
-import { createIntegrationDeliveryJob } from "@/server/integrations/routing/processor";
+import {
+  createIntegrationDeliveryJob,
+  settleExhaustedRoutingDeliveries,
+} from "@/server/integrations/routing/processor";
 import { dbNow } from "@/server/db/sql-clock";
 
 import {
@@ -4358,6 +4376,127 @@ describe("forge frozen ownership and enrichment seams", () => {
         (await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId)))[0],
       ).toMatchObject({ cycle: 1 });
     }
+    it("holds due forge intake only for the operation that actually needed a runtime", async () => {
+      await liveHeadHistory();
+      await setLiveHead();
+      const raw = headEvent("pull_request");
+      raw.pull_request = {
+        ...importObject(raw.pull_request),
+        body: "@unc inspect the current head",
+      };
+      const event = normalizeGithub("pull_request", raw, {
+        authority: frozen,
+        receivedAt: new Date(FORGE_TIME),
+      }).find((value) => value.eventClass === "fresh")!;
+      const { deliveryId } = await admit(event);
+      await db.update(runtimes).set({ status: "disconnected" });
+      await db.update(runtimes).set({ status: "idle" }).where(eq(runtimes.id, runtimeId));
+      // A blocked later permission does not mask the admitted enrichment operation.
+      await db.insert(externalFailureCauses).values({
+        id: randomUUID(),
+        accountId: s.accountId,
+        system: "github",
+        scopeKey: "repo:github:github.com:7",
+        workKind: "forge_inbound_permission:getCollaboratorPermission",
+        credentialKey: `pat:${frozen.secretId}`,
+        blockedAt: new Date(),
+      });
+      client.getPullRequestTarget.mockRejectedValueOnce(new RuntimeRequiredError());
+      await processIntegrationDelivery(db, deliveryId!);
+      const waiting = (await delivery(deliveryId))!;
+      expect(waiting.retryLastError).toContain("getPullRequestTarget");
+      const at = waiting.retryNotBefore!;
+      const job = createIntegrationDeliveryJob(db);
+      expect(await job.claim(db, { limit: 1, now: at })).toHaveLength(0);
+      expect(await hasRuntimeDueWork(db, runtimeId, at)).toBe(true);
+      await connectTestRuntime(db, runtimeId);
+      expect(await job.claim(db, { limit: 1, now: at })).toMatchObject([{ id: deliveryId }]);
+      expect(await hasRuntimeDueWork(db, runtimeId, at)).toBe(false);
+      expect(await isRuntimeQuiet(db, runtimeId, at)).toBe(false);
+    });
+    it("retains a due mailbox permission wait until its serving runtime connects", async () => {
+      const artifact = await liveHeadHistory();
+      await setLiveHead();
+      const saved = await savedDelivery("pull_request");
+      await observeArtifact(artifact.id, h2);
+      await processIntegrationDelivery(db, saved.id);
+      await db
+        .update(taskInputMailbox)
+        .set({ dueAt: new Date() })
+        .where(eq(taskInputMailbox.taskId, s.taskId));
+      client.getCollaboratorPermission.mockRejectedValueOnce(
+        new (await import("@/server/git/runtime-required")).RuntimeRequiredError(),
+      );
+      await db.update(runtimes).set({ status: "disconnected" });
+      await db.update(runtimes).set({ status: "idle" }).where(eq(runtimes.id, runtimeId));
+      const job = createIntegrationMailboxJob(db);
+      const [head] = await job.claim(db, { limit: 1 });
+      if (!head) throw new Error("Missing mailbox head");
+      const outcome = await job.run(head);
+      await job.complete(head, outcome);
+      const [wait] = await db
+        .select()
+        .from(taskInputMailbox)
+        .where(eq(taskInputMailbox.id, head.id));
+      expect(wait?.retryLastError).toContain("getCollaboratorPermission");
+      const at = wait!.retryNotBefore!;
+      expect(await hasRuntimeDueWork(db, runtimeId, at)).toBe(true);
+      expect(await job.claim(db, { now: at, limit: 1 })).toHaveLength(0);
+      const cause = randomUUID();
+      await db.insert(externalFailureCauses).values({
+        id: cause,
+        accountId: s.accountId,
+        system: "github",
+        scopeKey: "repo:github:github.com:7",
+        workKind: "forge_inbound_permission:getCollaboratorPermission",
+        credentialKey: `pat:${frozen.secretId}`,
+        blockedAt: at,
+      });
+      expect(await hasRuntimeDueWork(db, runtimeId, at)).toBe(false);
+      await db.delete(externalFailureCauses).where(eq(externalFailureCauses.id, cause));
+      await connectTestRuntime(db, runtimeId);
+      expect(await job.claim(db, { now: at, limit: 1 })).toMatchObject([{ id: head.id }]);
+    });
+    it("holds a conditional push after the admitted branch read waits for a runtime", async () => {
+      await liveHeadHistory();
+      const normalized = normalizeGithub("push", headEvent("push"), {
+        authority: frozen,
+        receivedAt: new Date(FORGE_TIME),
+      }).find((v) => v.eventClass === "fresh")!;
+      const { deliveryId } = await admit(normalized);
+      client.listOpenPullRequestsByHead.mockRejectedValueOnce(
+        new (await import("@/server/git/runtime-required")).RuntimeRequiredError(),
+      );
+      await db.update(runtimes).set({ status: "disconnected" });
+      await db.update(runtimes).set({ status: "idle" }).where(eq(runtimes.id, runtimeId));
+      await processIntegrationDelivery(db, deliveryId!);
+      const row = await delivery(deliveryId);
+      expect(row?.retryLastError).toContain("listOpenPullRequestsByHead");
+      const at = row!.retryNotBefore!;
+      expect(await hasRuntimeDueWork(db, runtimeId, at)).toBe(true);
+      expect(await createIntegrationDeliveryJob(db).claim(db, { now: at, limit: 1 })).toHaveLength(
+        0,
+      );
+      if (!row || !frozen.secretId) throw new Error("Missing PAT wait fixture");
+      expect(row.retryLastError).toContain(frozen.secretId);
+      const [pending] = await projectLoopEvents(db, [row]);
+      expect(pending?.retryLastError).toBe("deferred:runtime_offline");
+      expect(JSON.stringify(pending)).not.toContain(frozen.secretId);
+      await db
+        .update(integrationInboxDeliveries)
+        .set({ dueAt: null, retryGaveUpAt: at })
+        .where(eq(integrationInboxDeliveries.id, row.id));
+      await settleExhaustedRoutingDeliveries(db);
+      const exhausted = (await delivery(row.id))!;
+      expect(exhausted.status).toBe("settled");
+      expect(exhausted.routingTrace.at(-1)).toEqual({
+        step: "retry",
+        reason: "deferred:runtime_offline",
+      });
+      const [settled] = await projectLoopEvents(db, [exhausted]);
+      expect(settled?.retryLastError).toBe("deferred:runtime_offline");
+      expect(JSON.stringify(settled)).not.toContain(frozen.secretId);
+    });
     it("never constructs a provider client for an unowned push", async () => {
       const normalized = normalizeGithub("push", headEvent("push"), {
         authority: frozen,
@@ -7059,6 +7198,19 @@ describe("forge activated webhook to task", () => {
           (row) => row.integrationDeliveryId === result.deliveryId,
         ),
       ).toBe(true);
+      const [input] = await db
+        .select()
+        .from(pendingAgentInputs)
+        .where(eq(pendingAgentInputs.integrationDeliveryId, result.deliveryId!));
+      const [channel] = await db
+        .select()
+        .from(taskChannels)
+        .where(eq(taskChannels.taskId, s.taskId));
+      // The actual bot sender is named, not the sponsoring task creator.
+      expect(input?.payload.split("\n")[1]).toBe(
+        `Message from a ${provider} bot on channel ${channel?.id}.`,
+      );
+      expect(input?.payload).not.toContain("user_testuser");
       expect(await created()).toHaveLength(0);
     },
   );
@@ -9032,7 +9184,54 @@ describe("forge activated webhook to task", () => {
         updated_at: FORGE_TIME,
       },
     };
+    await db.update(runtimes).set({ status: "disconnected" });
+    await db.update(runtimes).set({ status: "idle" }).where(eq(runtimes.id, runtimeId));
+    client.getCollaboratorPermission.mockRejectedValueOnce(new RuntimeRequiredError());
     await ingest(raw, "issues");
+    const [intake] = await db
+      .select()
+      .from(integrationInboxDeliveries)
+      .where(eq(integrationInboxDeliveries.status, "pending"));
+    if (!intake) throw new Error("Missing pending issue label");
+    const at = intake.retryNotBefore!;
+    expect(intake.retryLastError).toContain("getCollaboratorPermission");
+    expect(await hasRuntimeDueWork(db, runtimeId, at)).toBe(true);
+    const authority = await freezeForgeConnection(db, {
+      accountId: s.accountId,
+      projectId: s.projectId,
+      provider: "github",
+      repository: forgeAuthority().repository,
+    });
+    if (!authority?.secretId) throw new Error("Missing issue credential");
+    const cause = randomUUID();
+    await db.insert(externalFailureCauses).values({
+      id: cause,
+      accountId: s.accountId,
+      system: "github",
+      scopeKey: "repo:github:github.com:7",
+      workKind: "forge_inbound_permission:getCollaboratorPermission",
+      credentialKey: `pat:${authority.secretId}`,
+      blockedAt: new Date(),
+    });
+    expect(await hasRuntimeDueWork(db, runtimeId, at)).toBe(false);
+    const calls = client.getCollaboratorPermission.mock.calls.length;
+    const sibling = normalizeGithub(
+      "issues",
+      { ...raw, issue: { ...raw.issue, id: 901, number: 14 } },
+      { authority, receivedAt: new Date(FORGE_TIME) },
+    ).find((value) => value.eventClass === "fresh")!;
+    const fresh = await admit(sibling);
+    await processIntegrationDelivery(db, fresh.deliveryId!);
+    expect(client.getCollaboratorPermission).toHaveBeenCalledTimes(calls);
+    expect((await delivery(fresh.deliveryId))?.status).toBe("settled");
+    expect(await hasRuntimeDueWork(db, runtimeId, at)).toBe(false);
+    await db
+      .update(externalFailureCauses)
+      .set({ credentialKey: "pat:unrelated" })
+      .where(eq(externalFailureCauses.id, cause));
+    expect(await hasRuntimeDueWork(db, runtimeId, at)).toBe(true);
+    await connectTestRuntime(db, runtimeId);
+    await retry(intake.id);
     const [task] = await created();
     expect(task).toBeDefined();
     const [source] = await db.select().from(integrationInbox);
@@ -9890,6 +10089,43 @@ describe("forge activated webhook to task", () => {
       expect(inputs.filter((row) => row.payload.includes("## Channel attached"))).toHaveLength(1);
     },
   );
+  it("attributes a mapped GitHub issue reply identically in pending input and SystemInput", async () => {
+    await setup();
+    await ingest(issueComment("@unc implement original"));
+    const [owner] = await created();
+    if (!owner) throw new Error("Missing issue task");
+    const { executeCanonicalFirstStart } = await import("@/server/task-state/seams/first-start");
+    await connectTestRuntime(db, runtimeId);
+    await executeCanonicalFirstStart(db, {
+      task: owner,
+      coordinatorRoleId: s.coordinatorRoleId,
+      runtimeId,
+      spawnConfig: { type: "claude", model: "sonnet" },
+      autoResumeOnQuota: false,
+      action: { commandId: randomUUID() },
+      ingress: "browser",
+    });
+    const [channel] = await db.select().from(taskChannels).where(eq(taskChannels.taskId, owner.id));
+    expect(channel).toMatchObject({ provider: "github", kind: "issue_comment", privacy: "public" });
+    await ingest(issueComment("**Follow-up from the issue**", 101));
+    const routed = (await db.select().from(integrationInboxDeliveries)).find(
+      (row) => row.decision === "followup",
+    );
+    expect(routed).toMatchObject({ taskId: owner.id });
+    const expected = `Message from user_testuser on channel ${channel!.id}.\n\n**Follow-up from the issue**`;
+    const inputs = await db
+      .select()
+      .from(pendingAgentInputs)
+      .where(eq(pendingAgentInputs.integrationDeliveryId, routed!.id));
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0]?.payload).toBe(expected);
+    const transcript = await db.select().from(events).where(eq(events.taskId, owner.id));
+    expect(
+      transcript
+        .filter((row) => row.payload.type === "SystemInput")
+        .map((row) => row.payload.type === "SystemInput" && row.payload.text),
+    ).toContain(expected);
+  });
   it("applies authored edits and deletes to the original continuation without creating new work", async () => {
     await setup();
     await ingest(issueComment("@unc implement original"));
@@ -9978,6 +10214,12 @@ describe("forge activated webhook to task", () => {
         (await db.select().from(taskInputMailbox)).filter((mail) => mail.taskId === s.taskId),
       ).toHaveLength(event === "tag" ? 1 : 0);
       if (event === "tag") {
+        const [mail] = await db
+          .select()
+          .from(taskInputMailbox)
+          .where(eq(taskInputMailbox.taskId, s.taskId));
+        expect(mail?.payload).toContain("Event github.tag, outside this task's channels.\n\n");
+        expect(mail?.payload).not.toContain("Event github.github.tag");
         expect((await db.select().from(forgeTagConfirmations))[0]).toMatchObject({
           inboxId: null,
           occurrenceKey: expect.any(String) as string,
@@ -11095,14 +11337,22 @@ describe("transactional decision groups", () => {
     }
   });
 
-  it("drains all staged members in durable sequence when a later member wakes first", async () => {
+  it.each([false, true])("drains all staged members in order (idle reopen: %s)", async (reopen) => {
     const restore = await groupedFixture(true);
     try {
       const first = await admit(
-        occurrence({ occurrenceId: "group-first", subjectKey: "group-first" }),
+        occurrence({
+          occurrenceId: "group-first",
+          subjectKey: "group-first",
+          reopenAuthority: true,
+        }),
       );
       const second = await admit(
-        occurrence({ occurrenceId: "group-second", subjectKey: "group-second" }),
+        occurrence({
+          occurrenceId: "group-second",
+          subjectKey: "group-second",
+          reopenAuthority: true,
+        }),
       );
       await processIntegrationDelivery(db, first.deliveryId!);
       await processIntegrationDelivery(db, second.deliveryId!);
@@ -11136,6 +11386,48 @@ describe("transactional decision groups", () => {
           inbox,
         );
       });
+      if (reopen) {
+        const candidate = root.candidates[0]!;
+        const [revision] = await db
+          .select()
+          .from(projectLoopRevisions)
+          .where(eq(projectLoopRevisions.id, candidate.revisionId));
+        if (revision?.config.action !== "create") throw new Error("Missing group profile");
+        await db
+          .update(projectLoopRevisions)
+          .set({ config: { ...revision.config, afterClose: { mode: "reopen", ttlDays: 7 } } })
+          .where(eq(projectLoopRevisions.id, revision.id));
+        await db.insert(taskSubscriptions).values({
+          accountId: s.accountId,
+          projectId: s.projectId,
+          taskId: s.taskId,
+          projectSubscriptionId: candidate.subscriptionId,
+          loopId: candidate.loopId,
+          loopRevisionId: revision.id,
+          triggerProvider: inbox.provider,
+          triggerConnectionKey: inbox.connectionKey,
+          triggerEventTypes: [inbox.eventType],
+          purpose: "continuation",
+          followupRow: "replies",
+          keyScope: "decision-group",
+          key: root.decisionKey!,
+          channelId,
+          status: "open",
+          acceptance: { eventTypes: [inbox.eventType] },
+          orderingGroupId: root.id,
+        });
+        await installLegacyTaskStatusPreset(db, s.taskId, "running");
+        await closeRootOwner();
+        await db
+          .update(runtimes)
+          .set({
+            status: "idle",
+            activeConnectionId: null,
+            activeConnectionSeq: null,
+            connectionLeaseAt: null,
+          })
+          .where(eq(runtimes.id, runtimeId));
+      }
       // An independently scheduled member is not given append authority.
       await db
         .update(integrationInboxDeliveries)
@@ -11145,6 +11437,26 @@ describe("transactional decision groups", () => {
       await processDecisionGroup(db, root.id);
       expect((await delivery(first.deliveryId))?.decision).toBe("followup");
       expect((await delivery(second.deliveryId))?.decision).toBe("followup");
+      if (reopen) {
+        expect(
+          (await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId)))[0],
+        ).toMatchObject({ phase: "execute", cycle: 2 });
+        expect((await delivery(root.id))?.decisionState?.drainedThrough).toBe(2);
+        expect(
+          await db
+            .select()
+            .from(taskEffects)
+            .where(
+              and(
+                eq(taskEffects.taskId, s.taskId),
+                eq(taskEffects.effectKind, "runtime_wake"),
+                eq(taskEffects.state, "pending"),
+              ),
+            ),
+        ).not.toHaveLength(0);
+        expect(await hasRuntimeDueWork(db, runtimeId)).toBe(true);
+        return;
+      }
       const mailbox = await db.select().from(taskInputMailbox);
       expect(mailbox.sort((a, b) => a.sequence - b.sequence).map((row) => row.deliveryId)).toEqual([
         first.deliveryId,
@@ -11578,7 +11890,9 @@ describe("forge self-activity operation correlation", () => {
 
   it("self-activity: early echo defers until its push settles, with a bounded fallback", async () => {
     const { gitPushRequests, forgeSelfOperations } = await import("@/server/db/schema");
-    const { classifySelfActivity } = await import("@/server/integrations/routing/self-activity");
+    const { classifySelfActivity, SELF_ACTIVITY_PUSH_WAIT_MS } =
+      await import("@/server/integrations/routing/self-activity");
+    const { dueWorkTime } = await import("@/server/scheduler/due-work-time");
     const inbox = await selfInbox("github", "pr", "synchronize");
     const pushId = randomUUID();
     await db.insert(gitPushRequests).values({
@@ -11606,9 +11920,13 @@ describe("forge self-activity operation correlation", () => {
       pushRequestId: pushId,
     });
     await expect(classify(inbox)).rejects.toThrow("self_activity_push_pending");
+    // The fallback is measured on the transaction's database clock.
     expect(
-      await db.transaction((tx) =>
-        classifySelfActivity(tx, { ...inbox, receivedAt: new Date(Date.now() - 600001) }),
+      await db.transaction(async (tx) =>
+        classifySelfActivity(tx, {
+          ...inbox,
+          receivedAt: new Date((await dueWorkTime(tx)).getTime() - SELF_ACTIVITY_PUSH_WAIT_MS),
+        }),
       ),
     ).toBe(false);
     await db

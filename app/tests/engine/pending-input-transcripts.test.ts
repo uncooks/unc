@@ -83,6 +83,40 @@ describe("pending-input-transcript-coverage", () => {
   });
 
   describe("pending input transcript coverage", () => {
+    it("records integration presentation beside the delivered text", async () => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const s = await scaffoldTask(db);
+        const integration = {
+          provider: "github",
+          eventType: "github.ci",
+          author: { kind: "machine" as const },
+        };
+        const inserted = await db.transaction((tx) =>
+          insertPendingAgentInput(
+            tx,
+            {
+              id: ulid(),
+              taskId: s.taskId,
+              targetAgentId: s.coordinator.id,
+              payload: "Event github.ci, outside this task's channels.\n\nChecks failed.",
+              kind: "integration_delivery",
+            },
+            { emit: { kind: "integration_delivery", body: "Checks failed.", integration } },
+          ),
+        );
+        expect(inserted.event?.payload).toMatchObject({
+          type: "SystemInput",
+          kind: "integration_delivery",
+          text: inserted.row?.payload,
+          body: "Checks failed.",
+          integration,
+        });
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    });
+
     it("stores an explicit row kind independently from its emission kind", async () => {
       const { db, pglite } = await createTestDatabase();
       try {

@@ -75,7 +75,9 @@ import {
   removeWorktreeCommand,
   sendRuntimeCommand,
 } from "@/server/runtime/commands";
-import { getConnectedRuntimeIds } from "@/server/runtime/connection";
+import { listRetainedCandidates, reconcileRetainedCandidates } from "./retained-workspace-sweep";
+import { RETAINED_METADATA_CAPABILITY } from "@/server/runtime/protocol";
+import { getConnectedRuntimeIds, runtimeHasCapability } from "@/server/runtime/connection";
 import {
   LIST_WORKTREES_MAX_PAGE_SIZE,
   LIST_WORKTREES_MAX_CHECK_PATHS,
@@ -329,6 +331,10 @@ export interface ByteTally {
 }
 
 export interface SweepSummary {
+  retainedRecordsAttempted: number;
+  retainedRecordsRetired: number;
+  /** Disk entries handled by exact metadata reconciliation, outside ordinary size/cap tallies. */
+  retainedPathsListed: number;
   /** Whether this run asked the runtimes to size the tree. */
   includeSizes: boolean;
   runtimesQueried: number;
@@ -1056,6 +1062,9 @@ export async function sweepWorktrees(
   const runtimeIds = options.runtimeId ? [options.runtimeId] : getConnectedRuntimeIds();
 
   const summary: SweepSummary = {
+    retainedRecordsAttempted: 0,
+    retainedRecordsRetired: 0,
+    retainedPathsListed: 0,
     includeSizes: SWEEP_INCLUDE_SIZES,
     runtimesQueried: 0,
     runtimesFailed: 0,
@@ -1088,6 +1097,30 @@ export async function sweepWorktrees(
   const candidates: SweepCandidate[] = [];
 
   for (const runtimeId of runtimeIds) {
+    const budget = WORKTREE_SWEEP_MAX_DELETES - summary.retainedRecordsAttempted;
+    let retained: Awaited<ReturnType<typeof listRetainedCandidates>> = [];
+    if (budget > 0 && runtimeHasCapability(runtimeId, RETAINED_METADATA_CAPABILITY)) {
+      try {
+        retained = await listRetainedCandidates(
+          db,
+          runtimeId,
+          options,
+          dispatchFence,
+          budget,
+          WORKTREE_SWEEP_MAX_CURSOR_PAGES,
+        );
+      } catch (err) {
+        if (err instanceof WakeupLeaseLostError || err instanceof SessionSupersededError) throw err;
+        console.warn(
+          `[worktree-sweep] runtime ${runtimeId}: retained metadata inventory failed`,
+          err,
+        );
+      }
+    }
+    const retainedPaths = new Set(
+      retained.flatMap((c) => (c.entry.kind === "workspace" ? [c.entry.path] : [])),
+    );
+    let overlaps = 0;
     const scan = emptyRuntimeScanAccumulator();
     // Store fixed-size digests rather than retaining up to 2 KiB per opaque
     // cursor. The page-count cap bounds this set even for a hostile runtime.
@@ -1127,7 +1160,9 @@ export async function sweepWorktrees(
           if (scan.unparsedNames.length >= WORKTREE_SWEEP_UNPARSED_LOG_LIMIT) break;
           scan.unparsedNames.push(`${item.repo}/${item.name}`);
         }
-        await classifyWorktreePage(db, runtimeId, page.entries, now, scan);
+        const ordinary = page.entries.filter((e) => !retainedPaths.has(e.path));
+        overlaps += page.entries.length - ordinary.length;
+        await classifyWorktreePage(db, runtimeId, ordinary, now, scan);
 
         if (page.nextCursor === null) {
           completed = true;
@@ -1180,6 +1215,14 @@ export async function sweepWorktrees(
       console.warn(`[worktree-sweep] runtime ${runtimeId}: exact path check failed —`, err);
     }
 
+    summary.retainedPathsListed += overlaps;
+    summary.retainedRecordsAttempted += retained.length;
+    summary.retainedRecordsRetired += await reconcileRetainedCandidates(
+      db,
+      runtimeId,
+      options,
+      retained,
+    );
     summary.runtimesQueried += 1;
     summary.entriesSeen += scan.entriesSeen;
     summary.unparsedSeen += scan.unparsedSeen;
@@ -1255,6 +1298,9 @@ export async function sweepWorktrees(
     );
   }
 
+  // Reserve one slot per retained command attempt, including rejections: a
+  // failed ACK does not prove that the runtime did no filesystem work.
+  candidates.splice(WORKTREE_SWEEP_MAX_DELETES - summary.retainedRecordsAttempted);
   const retainedTally = tallyOf(candidates);
   const truncatedTally = subtractTallies(
     summary.sweepableBytes,
@@ -1372,6 +1418,11 @@ export async function sweepWorktrees(
   );
 
   // A partial sweep must NEVER read as a completed one — say so explicitly.
+  if (summary.retainedRecordsAttempted) {
+    console.info(
+      `[worktree-sweep] retired ${String(summary.retainedRecordsRetired)}/${String(summary.retainedRecordsAttempted)} metadata records; ${String(summary.retainedPathsListed)} listed directories routed to metadata cleanup`,
+    );
+  }
   if (summary.truncatedByCap > 0) {
     console.warn(
       `[worktree-sweep] TRUNCATED: ${String(summary.truncatedByCap)} sweepable dir(s) ` +

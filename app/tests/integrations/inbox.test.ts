@@ -1,7 +1,8 @@
 import * as dueWorkPoke from "@/server/scheduler/due-work-poke";
 import { fixtureCredentials, insertFixtureCredential } from "../helpers/fixture-authority";
-import { readPostedIds, readTaskText } from "../helpers/mcp-text";
-import { integrationChannelContext } from "@/server/db/schema";
+import { readTaskText } from "../helpers/mcp-text";
+import { UNTRUSTED_NOTICE } from "@/server/engine/messages/untrusted-input";
+import { integrationChannelContext, users } from "@/server/db/schema";
 import {
   readPreviousChannelContext,
   boundedChannelContextText,
@@ -124,6 +125,9 @@ import {
   registerFixtureProvider,
   setFixtureChannelDestination,
 } from "../helpers/fixture-provider";
+import { seedExternalIdentity, seedSlackIntegration, seedSlackTaskChannel } from "../helpers/slack";
+import { normalizeSlackEvent } from "@/server/integrations/slack/normalize";
+import { taskActionsContext } from "../helpers/action-envelope";
 
 const outboundHttp = vi.hoisted(() => ({
   lookup:
@@ -528,17 +532,19 @@ describe("integration inbox core", () => {
     input.explicitTarget = { taskId: s.taskId };
     const result = await admitAndProcessNow(input);
     expect(result).toMatchObject({ decision: "followup", taskId: s.taskId });
-    expect(
-      (
-        await db
-          .select()
-          .from(pendingAgentInputs)
-          .where(eq(pendingAgentInputs.integrationDeliveryId, result.deliveryId ?? ""))
-      )[0],
-    ).toMatchObject({
+    const [pending] = await db
+      .select()
+      .from(pendingAgentInputs)
+      .where(eq(pendingAgentInputs.integrationDeliveryId, result.deliveryId ?? ""));
+    expect(pending).toMatchObject({
       targetAgentId: s.coordinator.id,
       notificationId: `integration:${result.deliveryId}`,
     });
+    expect(
+      pending?.payload.startsWith(
+        `${UNTRUSTED_NOTICE}\nEvent fixture.explicit, outside this task's channels.\n\n`,
+      ),
+    ).toBe(true);
     expect(await db.select().from(tasks)).toHaveLength(1);
   });
   it.each(["completed", "cancelled"] as const)(
@@ -1793,6 +1799,11 @@ describe("integration mailbox and payload retention", () => {
     taskId = s.taskId,
     payload = "external follow-up",
     started = false,
+    presentation: {
+      displayBody?: string;
+      authorizedMember?: boolean;
+      sourceChannelId?: string;
+    } = {},
   ) {
     const admitted = await admit(input);
     if (!admitted.deliveryId) throw new Error("missing delivery");
@@ -1837,13 +1848,19 @@ describe("integration mailbox and payload retention", () => {
         tx,
         { inbox, witness: null, delivery: origin },
         task,
+        {
+          inbox,
+          ...(presentation.sourceChannelId ? { channelId: presentation.sourceChannelId } : {}),
+        },
       );
       return insertIntegrationInput(tx, {
         sourceAuthorization,
         taskId,
         deliveryId,
         payload,
+        displayBody: presentation.displayBody ?? payload,
         sender: { userId: s.userId },
+        origin: { inbox, authorizedMember: presentation.authorizedMember ?? false },
         coordinatorId: coordinator?.id ?? null,
         started,
       });
@@ -2074,7 +2091,7 @@ describe("integration mailbox and payload retention", () => {
     await drainTaskInputMailbox(taskId, db);
     expect((await inputs(taskId)).map((row) => row.payload)).toEqual([
       "initial assignment",
-      "accepted entry",
+      "Event fixture.fresh, outside this task's channels.\n\naccepted entry",
     ]);
     expect(await delivery(revoked.deliveryId)).toMatchObject({
       decision: "refused",
@@ -2088,6 +2105,128 @@ describe("integration mailbox and payload retention", () => {
     expect((await db.select().from(taskInputMailbox)).every((row) => row.drainedAt !== null)).toBe(
       true,
     );
+  });
+
+  it("journals structured machine backlog and direct Slack input without provider URLs", async () => {
+    const loop = await loopRouter
+      .createCaller(taskActionsContext(db, s.userId, s.accountId))
+      .create({
+        projectId: s.projectId,
+        name: "Presentation webhook",
+        action: "create",
+        workflowId: s.workflowId,
+        runtimeId: routingRuntimeId,
+        runAsUserId: s.userId,
+        trigger: {
+          provider: "webhook",
+          eventTypes: ["request"],
+          samplePayload: { message: "Alert" },
+          authorityConfig: { authMode: "static_header", authHeaderName: "x-hook-secret" },
+        },
+        config: {
+          title: "Alert",
+          brief: "",
+          content: "Alert {payload.message}",
+        },
+      });
+    const [subscription] = await db
+      .select()
+      .from(projectSubscriptions)
+      .where(eq(projectSubscriptions.loopId, loop.id));
+    if (!subscription) throw new Error("missing webhook subscription");
+    const webhook = normalizeWebhookOccurrence({
+      subscription,
+      config: {
+        authMode: "static_header",
+        authHeaderName: "x-hook-secret",
+        occurrenceIdSource: { kind: "header", value: "x-occurrence" },
+      },
+      headers: new Headers({ "x-occurrence": randomUUID() }),
+      rawBody: '{"message":"Alert"}',
+      payload: { message: "Alert" },
+      receivedAt: new Date(),
+    });
+    webhook.envelope.url = "https://example.com/private-alert";
+    const body = "Alert " + "a".repeat(15_992);
+    const queued = await queueInput(webhook, s.taskId, "Alert", false, {
+      displayBody: body + "😀more\u0000",
+    });
+    if (!queued.mailboxId) throw new Error("missing queued webhook");
+    const [entry] = await db
+      .select()
+      .from(taskInputMailbox)
+      .where(eq(taskInputMailbox.id, queued.mailboxId));
+    const presentation = {
+      body: body + "…",
+      integration: {
+        provider: "webhook",
+        eventType: "webhook.request",
+        author: { kind: "machine" },
+      },
+    };
+    // The surrogate pair straddles the display cap; both code units are omitted.
+    expect(entry?.presentation).toEqual(presentation);
+    expect(entry?.presentation?.integration).not.toHaveProperty("url");
+    await startMailbox();
+    await drainTaskInputMailbox(s.taskId, db);
+    const settled = await delivery(queued.deliveryId);
+    if (!settled?.pendingInputId) throw new Error("webhook did not drain");
+    const [drained] = await db
+      .select()
+      .from(events)
+      .where(
+        and(
+          eq(events.taskId, s.taskId),
+          eq(events.eventType, "SystemInput"),
+          sql`${events.payload}->>'pendingInputId' = ${settled.pendingInputId}`,
+        ),
+      );
+    expect(drained?.payload).toMatchObject({ type: "SystemInput", ...presentation });
+    if (drained?.payload.type !== "SystemInput") throw new Error("missing drained input event");
+    expect(drained.payload.integration).toEqual(presentation.integration);
+
+    const { integration, binding } = await seedSlackIntegration(db, s);
+    const channel = await seedSlackTaskChannel(db, s, {
+      channel: "C_ROOM",
+      ts: "1700000000.000001",
+      bindingId: binding.id,
+    });
+    const providerUserId = "U123456789";
+    await seedExternalIdentity(db, s, { externalUserId: providerUserId });
+    const slack = normalizeSlackEvent({
+      integration,
+      payload: {
+        event_id: randomUUID(),
+        event: {
+          type: "message",
+          channel: "C_ROOM",
+          channel_type: "channel",
+          user: providerUserId,
+          ts: "1700000001.000001",
+          thread_ts: "1700000000.000001",
+          text: "Slack reply",
+        },
+      },
+    });
+    if (!slack) throw new Error("missing normalized Slack reply");
+    slack.envelope.url = "https://example.com/private-message";
+    const direct = await queueInput(slack, s.taskId, "Slack reply", true, {
+      authorizedMember: true,
+      sourceChannelId: channel.id,
+    });
+    expect(direct.pendingInputId).not.toBeNull();
+    expect(direct.mailboxId).toBeNull();
+    const expected = {
+      provider: "slack",
+      eventType: "slack.thread_reply",
+      author: { kind: "member", userId: s.userId, providerUserId },
+      channel: { id: channel.id, provider: "slack", kind: "thread" },
+    };
+    const payload = direct.event?.payload;
+    if (payload?.type !== "SystemInput") throw new Error("missing direct input event");
+    expect(payload.integration).toEqual(expected);
+    expect(payload.body).toBe("Slack reply");
+    expect(payload.text).toContain("Slack reply");
   });
 
   it("keeps new follow-ups behind backlog and follows the coordinator FIFO tail after draining", async () => {
@@ -2107,9 +2246,9 @@ describe("integration mailbox and payload retention", () => {
     const rows = await inputs();
     expect(rows.map((row) => row.payload)).toEqual([
       "initial assignment",
-      "first",
-      "second",
-      "third",
+      "Event fixture.fresh, outside this task's channels.\n\nfirst",
+      "Event fixture.fresh, outside this task's channels.\n\nsecond",
+      "Event fixture.fresh, outside this task's channels.\n\nthird",
     ]);
     expect(rows.map((row) => row.kind)).toEqual([
       "task_assignment",
@@ -2117,7 +2256,7 @@ describe("integration mailbox and payload retention", () => {
       "integration_delivery",
       "integration_delivery",
     ]);
-    expect(SYSTEM_INPUT_CLASS.integration_delivery).toBe("lifecycle");
+    expect(SYSTEM_INPUT_CLASS.integration_delivery).toBe("comms");
     expect(COUNTED_SYSTEM_INPUT_KINDS.has("integration_delivery")).toBe(false);
     for (const pending of rows.slice(1)) {
       const [event] = await db
@@ -2139,10 +2278,9 @@ describe("integration mailbox and payload retention", () => {
       const wire = uiEventWireFromRowOrNull(event);
       expect(wire).not.toBeNull();
       if (!wire) throw new Error("missing delivery wire");
-      // A framed integration input: a quiet system row, verbose only.
       expect(mapUiEventWireToTranscriptEvent(wire)).toMatchObject({
-        kind: "system",
-        inputKind: "integration_delivery",
+        kind: "channel-event",
+        integration: { provider: "fixture", eventType: "fixture.fresh" },
       });
       expect(
         isVisibleAtVerbosity(
@@ -2155,7 +2293,7 @@ describe("integration mailbox and payload retention", () => {
           { eventType: "SystemInput", payloadKind: "integration_delivery" },
           "concise",
         ),
-      ).toBe(false);
+      ).toBe(true);
     }
     expect(
       mapUiEventWireToTranscriptEvent({
@@ -2186,7 +2324,7 @@ describe("integration mailbox and payload retention", () => {
     for (const item of claimed) await job.complete(item, await job.run(item));
     expect((await inputs()).map((row) => row.payload)).toEqual([
       "initial assignment",
-      "external follow-up",
+      "Event fixture.fresh, outside this task's channels.\n\nexternal follow-up",
     ]);
     expect(await job.claim(db, { limit: 4 })).toHaveLength(0);
   });
@@ -2212,8 +2350,8 @@ describe("integration mailbox and payload retention", () => {
     await drainTaskInputMailbox(s.taskId, db);
     expect((await inputs()).map((row) => row.payload)).toEqual([
       "initial assignment",
-      "first",
-      "second",
+      "Event fixture.fresh, outside this task's channels.\n\nfirst",
+      "Event fixture.fresh, outside this task's channels.\n\nsecond",
     ]);
   });
 
@@ -2247,7 +2385,9 @@ describe("integration mailbox and payload retention", () => {
     const pending = (await inputs()).find(
       (row) => row.integrationDeliveryId === correction.deliveryId,
     );
-    expect(pending?.payload).toBe("source message edited");
+    expect(pending?.payload).toBe(
+      "Event fixture.fresh, outside this task's channels.\n\nsource message edited",
+    );
     expect((await db.select().from(integrationSubjects))[0]).toMatchObject({
       canonicalDeliveryId: original.deliveryId,
       pendingInputId: pending?.id,
@@ -4902,85 +5042,119 @@ describe("acceptance flows", () => {
     },
   );
 
-  it("re-renders an accepted grouped fresh obligation using the updated destination without rerunning its condition", async () => {
-    const accepted = await caller().create({
-      projectId: s.projectId,
-      name: "Accepted obligation",
-      action: "follow_up",
-      runAsUserId: s.userId,
-      trigger: {
-        provider: "fixture",
-        eventTypes: ["fresh"],
-        authorityConfig: { id: apiKeyId },
-        conditions: [{ path: "task.title", op: "eq", value: s.taskTitle }],
-      },
-      config: {
-        ownerResolver: "fixture",
-        messages: { fresh: "Continue {task.title}" },
-        channelReplies: "Reply {task.title}",
-        attachAsChannel: true,
-        afterClose: { mode: "reopen", ttlDays: 1 },
-      },
-    });
-    await db.update(projectLoops).set({ priority: -10 }).where(eq(projectLoops.id, accepted.id));
-    await startOwner(s.taskId);
-    const delivered = await admitAndProcessNow(
-      occurrence({
+  it.each([false, true])(
+    "re-renders an accepted grouped fresh obligation using the updated destination without rerunning its condition, with document refusal=%s",
+    async (withDocument) => {
+      const accepted = await caller().create({
+        projectId: s.projectId,
+        name: "Accepted obligation",
+        action: "follow_up",
+        runAsUserId: s.userId,
+        trigger: {
+          provider: "fixture",
+          eventTypes: ["fresh"],
+          authorityConfig: { id: apiKeyId },
+          conditions: [{ path: "task.title", op: "eq", value: s.taskTitle }],
+        },
+        config: {
+          ownerResolver: "fixture",
+          messages: { fresh: "Continue {task.title}" },
+          channelReplies: withDocument ? "Reply {task.title}\n{event.text}" : "Reply {task.title}",
+          attachAsChannel: true,
+          afterClose: { mode: "reopen", ttlDays: 1 },
+        },
+      });
+      await db.update(projectLoops).set({ priority: -10 }).where(eq(projectLoops.id, accepted.id));
+      await startOwner(s.taskId);
+      const input = occurrence({
         payload: { taskId: s.taskId },
         subjectKey: "accepted-task-snapshot",
         conversationKey: "accepted-task-snapshot",
-      }),
-    );
-    expect(delivered).toMatchObject({ decision: "followup", taskId: s.taskId });
-    expect(await delivery(delivered.deliveryId)).toMatchObject({ selectedLoopId: accepted.id });
-    expect(await inputsFor(delivered.deliveryId)).toHaveLength(1);
-    // Persist the drained chooser frontier over the accepted, task-owned input.
-    // A non-grouped fresh delivery deliberately follows ordinary rerouting on re-arm.
-    const [channel] = await db.select().from(taskChannels).where(eq(taskChannels.taskId, s.taskId));
-    if (!channel) throw new Error("Missing accepted source channel");
-    const { initialDecisionGroup, DEFAULT_DECISION_GROUP_POLICY } =
-      await import("@/server/integrations/routing/decision-group-state");
-    await db
-      .update(integrationInboxDeliveries)
-      .set({
-        decisionKey: "accepted-task-snapshot-group",
-        decisionGeneration: 1,
-        decisionSequence: 1,
-        decisionState: {
-          ...initialDecisionGroup(DEFAULT_DECISION_GROUP_POLICY),
-          phase: "active",
-          nextSequence: 2,
-          drainedThrough: 1,
-          outcome: { kind: "existing", taskId: s.taskId, channelId: channel.id },
-          actor: { providerUserId: "machine", machine: true, isBot: false },
-        },
-      })
-      .where(eq(integrationInboxDeliveries.id, delivered.deliveryId ?? ""));
-    await closeOwner(s.taskId);
-    const rearmed = await delivery(delivered.deliveryId);
-    expect(rearmed?.status).toBe("pending");
-    expect(rearmed?.inputRearmedAt).toBeInstanceOf(Date);
-    await db
-      .update(tasks)
-      .set({ title: "Updated accepted destination" })
-      .where(eq(tasks.id, s.taskId));
-    await processIntegrationDelivery(db, delivered.deliveryId ?? "");
-    expect(await delivery(delivered.deliveryId)).toMatchObject({
-      decision: "followup",
-      taskId: s.taskId,
-      selectedLoopId: accepted.id,
-      reason: "rearmed_input",
-    });
-    const inputs = await inputsFor(delivered.deliveryId);
-    expect(inputs).toHaveLength(1);
-    expect(inputs[0]?.payload).toContain("Updated accepted destination");
-    expect(inputs[0]?.payload).toContain("Reply");
-    expect(inputs[0]?.payload).not.toContain("Continue");
-    expect(await repeatCount(s.taskId)).toBe(0);
-    expect(
-      (await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId)))[0],
-    ).toMatchObject({ phase: "execute", cycle: 2 });
-  });
+      });
+      if (withDocument) {
+        const foreign = await scaffoldTask(db, { withWorker: false });
+        const doc = await createDocumentAsHuman(
+          db,
+          { projectId: foreign.projectId, userId: foreign.userId },
+          {
+            placement: "library",
+            kind: "general",
+            title: "Foreign reference",
+            body: "Foreign content",
+            rationale: "Cross-account refusal",
+          },
+        );
+        input.envelope.actor = {
+          providerUserId: "original-member",
+          uncUserId: s.userId,
+          machine: false,
+          isBot: false,
+        };
+        input.envelope.text = `Read ${doc.wire}`;
+      }
+      const delivered = await admitAndProcessNow(input);
+      expect(delivered).toMatchObject({ decision: "followup", taskId: s.taskId });
+      expect(await delivery(delivered.deliveryId)).toMatchObject({ selectedLoopId: accepted.id });
+      expect(await inputsFor(delivered.deliveryId)).toHaveLength(1);
+      // Persist the drained chooser frontier over the accepted, task-owned input.
+      // A non-grouped fresh delivery deliberately follows ordinary rerouting on re-arm.
+      const [channel] = await db
+        .select()
+        .from(taskChannels)
+        .where(eq(taskChannels.taskId, s.taskId));
+      if (!channel) throw new Error("Missing accepted source channel");
+      const { initialDecisionGroup, DEFAULT_DECISION_GROUP_POLICY } =
+        await import("@/server/integrations/routing/decision-group-state");
+      await db
+        .update(integrationInboxDeliveries)
+        .set({
+          decisionKey: "accepted-task-snapshot-group",
+          decisionGeneration: 1,
+          decisionSequence: 1,
+          decisionState: {
+            ...initialDecisionGroup(DEFAULT_DECISION_GROUP_POLICY),
+            phase: "active",
+            nextSequence: 2,
+            drainedThrough: 1,
+            outcome: { kind: "existing", taskId: s.taskId, channelId: channel.id },
+            actor: input.envelope.actor,
+          },
+        })
+        .where(eq(integrationInboxDeliveries.id, delivered.deliveryId ?? ""));
+      await closeOwner(s.taskId);
+      const rearmed = await delivery(delivered.deliveryId);
+      expect(rearmed?.status).toBe("pending");
+      expect(rearmed?.inputRearmedAt).toBeInstanceOf(Date);
+      await db
+        .update(tasks)
+        .set({ title: "Updated accepted destination" })
+        .where(eq(tasks.id, s.taskId));
+      await processIntegrationDelivery(db, delivered.deliveryId ?? "");
+      expect(await delivery(delivered.deliveryId)).toMatchObject({
+        decision: "followup",
+        taskId: s.taskId,
+        selectedLoopId: accepted.id,
+        reason: "rearmed_input",
+      });
+      const inputs = await inputsFor(delivered.deliveryId);
+      expect(inputs).toHaveLength(1);
+      expect(inputs[0]?.payload).toContain("Updated accepted destination");
+      expect(inputs[0]?.payload).toContain("Reply");
+      expect(inputs[0]?.payload).not.toContain("Continue");
+      if (withDocument) {
+        const payload = inputs[0]?.payload ?? "";
+        const note = "[Document reference not attached: unavailable or not authorized.]";
+        expect(payload).toContain(note);
+        expect(payload.indexOf(note)).toBeLessThan(payload.indexOf("Reply"));
+        expect(payload).toContain(input.envelope.text);
+        expect(payload.indexOf(note)).toBeLessThan(payload.indexOf(input.envelope.text ?? ""));
+      }
+      expect(await repeatCount(s.taskId)).toBe(0);
+      expect(
+        (await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId)))[0],
+      ).toMatchObject({ phase: "execute", cycle: 2 });
+    },
+  );
 
   it("keeps a forty-day task-owned input through close re-arm and replacement consumption", async () => {
     await followup();
@@ -6290,6 +6464,17 @@ describe("subject mutation arbitration", () => {
           .where(eq(taskInputMailbox.id, slot?.mailboxEntryId ?? ""))
       )[0]?.payload,
     ).toContain("mailbox replacement");
+    const [updated] = await db
+      .select()
+      .from(taskInputMailbox)
+      .where(eq(taskInputMailbox.id, slot?.mailboxEntryId ?? ""));
+    expect(
+      updated?.payload.startsWith(
+        `${UNTRUSTED_NOTICE}\nEvent fixture.edit, outside this task's channels.\n\n`,
+      ),
+    ).toBe(true);
+    expect(updated?.payload.match(/Event fixture\./g)).toHaveLength(1);
+    expect(updated?.payload.split(UNTRUSTED_NOTICE)).toHaveLength(2);
     await admitAndProcessNow(message("pre-start-followup", 3, "", true, true));
     expect(
       await db
@@ -7656,7 +7841,20 @@ describe("acceptance criteria", () => {
       expect(explicitRow).not.toContain("gets Result");
       const args = { channel: resultChannel.id, text: "Explicit Result-channel report" };
       const posted = await call("ac1-post", "post_to_channel", args);
-      expect(readPostedIds(posted)).toHaveLength(1);
+      expect(posted).toBe("posted");
+      expect(
+        (
+          await db
+            .select()
+            .from(integrationOutbox)
+            .where(
+              and(
+                eq(integrationOutbox.taskId, owner.id),
+                eq(integrationOutbox.channelId, resultChannel.id),
+              ),
+            )
+        ).filter((row) => "text" in row.payload && row.payload.text === args.text),
+      ).toHaveLength(1);
       expect(await call("ac1-post", "post_to_channel", args)).toEqual(posted);
       await call("ac1-secondary", "post_to_channel", {
         channel: explicitChannel.id,
@@ -8523,6 +8721,14 @@ describe("acceptance criteria", () => {
       .where(eq(taskInputMailbox.taskId, owner.id))
       .orderBy(asc(taskInputMailbox.sequence));
     expect(mailbox.map((row) => row.deliveryId)).toEqual([one.id, two.id]);
+    for (const entry of mailbox) {
+      expect(
+        entry.payload.startsWith(
+          `${UNTRUSTED_NOTICE}\nEvent webhook.request, outside this task's channels.\n\n`,
+        ),
+      ).toBe(true);
+      expect(entry.payload.split(UNTRUSTED_NOTICE)).toHaveLength(2);
+    }
     expect(mailbox.every((row) => row.drainedAt === null)).toBe(true);
     await start(owner.id);
     const initial = await db
@@ -8538,6 +8744,8 @@ describe("acceptance criteria", () => {
       .where(eq(pendingAgentInputs.taskId, owner.id))
       .orderBy(asc(pendingAgentInputs.createdAt), asc(pendingAgentInputs.id));
     expect(pending.map((row) => row.integrationDeliveryId)).toEqual([null, one.id, two.id]);
+    expect(pending[1]?.payload).toBe(mailbox[0]?.payload);
+    expect(pending[2]?.payload).toBe(mailbox[1]?.payload);
     expect(pending[1]?.payload).toContain("Mailbox one");
     expect(pending[2]?.payload).toContain("Mailbox two");
     expect(
@@ -9049,6 +9257,7 @@ describe("private channel follow-up authority", () => {
     it("activates a distinct eligible chooser selector with actor-bound permission evidence", async () => {
       await installLegacyTaskStatusPreset(db, s.taskId, "running");
       const other = await otherMember();
+      await db.update(users).set({ name: "chooser" }).where(eq(users.id, other));
       const { incoming, waiting, generation } = await chooser();
       const { resolveAwaitingDecision } = await import("@/server/integrations/routing/decisions");
       await resolveAwaitingDecision(
@@ -9069,6 +9278,12 @@ describe("private channel follow-up authority", () => {
         integrationDeliveryId: waiting.deliveryId,
       });
       expect(inputs[0]?.payload).toContain("Original sender follow-up");
+      expect(
+        inputs[0]?.payload.startsWith(
+          "Message from user_testuser via fixture, outside this task's channels.\n\n",
+        ),
+      ).toBe(true);
+      expect(inputs[0]?.payload).not.toContain("user_chooser");
       expect(witnessedActors).toContain(other);
       expect(revalidatedActors).toContain(other);
       expect(revalidatedActors).toContain(s.userId);
@@ -9572,7 +9787,9 @@ describe("private channel follow-up authority", () => {
           taskId: task.id,
           deliveryId: origin.id,
           payload: "forbidden",
+          displayBody: "forbidden",
           sender: {},
+          origin: { inbox, authorizedMember: false },
           coordinatorId: s.coordinator.id,
           started: true,
         }),
@@ -9640,6 +9857,12 @@ describe("private channel follow-up authority", () => {
     const inputs = await db.select().from(pendingAgentInputs);
     expect(inputs).toHaveLength(1);
     expect(inputs[0]?.payload).toContain("owner's edited input");
+    expect(
+      inputs[0]?.payload.startsWith(
+        "Message from user_testuser via fixture, outside this task's channels [owner-only channel; task content is visible to project members].\n\n",
+      ),
+    ).toBe(true);
+    expect(inputs[0]?.payload.match(/owner-only channel/g)).toHaveLength(1);
     expect((await db.select().from(integrationSubjects))[0]?.winningRevision).toBe("2");
   });
 
@@ -9688,12 +9911,105 @@ describe("private channel follow-up authority", () => {
   });
 
   it("delivers the private owner's reply", async () => {
-    const { scope } = await privateOwner();
+    const { scope, channel } = await privateOwner();
     expect(await admitAndProcessNow(human(s.userId, scope))).toMatchObject({
       decision: "followup",
       taskId: s.taskId,
     });
-    expect(await db.select().from(pendingAgentInputs)).toHaveLength(1);
+    const inputs = await db.select().from(pendingAgentInputs);
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0]?.payload).toBe(
+      "Message from user_testuser via fixture, outside this task's channels [owner-only channel; task content is visible to project members].\n\nPrivate reply external instructions",
+    );
+    // Authorization through the claim is not evidence of an arrival conversation.
+    expect(inputs[0]?.payload).not.toContain(channel.id);
+  });
+
+  it.each(["active", "closed", "detached", "pending"] as const)(
+    "uses the actual arrival identity with channel status %s",
+    async (status) => {
+      const { scope, channel } = await privateOwner();
+      const destination = { connectionKey: apiKeyId, conversation: "private-thread" };
+      if (status === "active")
+        setFixtureChannelDestination(apiKeyId, "private-thread", {
+          privacy: "private",
+          ownerUserId: s.userId,
+          accessRevision: null,
+          bindingRevision: null,
+        });
+      const { channelLogicalKey } = await import("@/server/integrations/routing/channels");
+      await db
+        .update(taskChannels)
+        .set({
+          provider: "fixture-channel",
+          kind: "thread",
+          logicalKey: channelLogicalKey({
+            provider: "fixture-channel",
+            kind: "thread",
+            destination,
+            result: true,
+            triggerOrigin: true,
+          }),
+          coordinates: destination,
+          privacy: status === "active" ? "private" : "public",
+          status: status === "detached" ? "closed" : status,
+          manual: status === "detached",
+          closedReason:
+            status === "detached"
+              ? "detached"
+              : status === "closed"
+                ? "provider_access_lost"
+                : null,
+        })
+        .where(eq(taskChannels.id, channel.id));
+      const input = human(s.userId, scope);
+      input.conversationKey = "private-thread";
+      expect(await admitAndProcessNow(input)).toMatchObject({
+        decision: "followup",
+        taskId: s.taskId,
+      });
+      const [pending] = await db.select().from(pendingAgentInputs);
+      const expected =
+        status === "active"
+          ? `Message from user_testuser on channel ${channel.id} [owner-only channel; task content is visible to project members].`
+          : status === "closed"
+            ? `Message from user_testuser on closed channel ${channel.id}; it is no longer one of this task's channels, so post_to_channel cannot reach it.`
+            : "Message from user_testuser via fixture, outside this task's channels.";
+      expect(pending?.payload.startsWith(expected + "\n\n")).toBe(true);
+      if (status === "detached" || status === "pending")
+        expect(pending?.payload).not.toContain(channel.id);
+    },
+  );
+
+  it("attributes staged edits to the original mapped member rather than the editor", async () => {
+    const { scope, channel } = await privateOwner();
+    await db.update(taskChannels).set({ privacy: "public" }).where(eq(taskChannels.id, channel.id));
+    const editor = await otherMember();
+    await db.update(users).set({ name: "editor" }).where(eq(users.id, editor));
+    const edit = human(editor, scope);
+    edit.eventClass = "input_mutation";
+    edit.envelope.type = "edit";
+    edit.subjectKey = "staged-member";
+    edit.subjectRevision = "2";
+    edit.envelope.text = "**edited words**";
+    expect(await admitAndProcessNow(edit)).toMatchObject({
+      decision: "followup",
+      reason: "staged_awaiting_original",
+    });
+    const first = human(s.userId, scope);
+    first.subjectKey = "staged-member";
+    first.subjectRevision = "1";
+    first.envelope.text = "original words";
+    expect(await admitAndProcessNow(first)).toMatchObject({
+      decision: "followup",
+      taskId: s.taskId,
+    });
+    const [pending] = await db.select().from(pendingAgentInputs);
+    expect(pending?.payload).toBe(
+      "Message from user_testuser via fixture, outside this task's channels.\n\nPrivate reply **edited words**",
+    );
+    expect(pending?.payload).not.toContain("user_editor");
+    expect((await db.select().from(integrationSubjects))[0]?.winningRevision).toBe("2");
   });
 
   it.each(["null", "departed"])("a %s private owner refuses every human", async (lost) => {
@@ -9750,9 +10066,20 @@ describe("private channel follow-up authority", () => {
       .update(taskChannels)
       .set({ privacy: "private", ownerUserId: null })
       .where(eq(taskChannels.id, channel.id));
+    const machine = await admitAndProcessNow(
+      occurrence({ routingKeys: [{ scope, key: "private-thread" }] }),
+    );
+    expect(machine).toMatchObject({ decision: "followup", taskId: s.taskId });
+    const [pending] = await db
+      .select()
+      .from(pendingAgentInputs)
+      .where(eq(pendingAgentInputs.integrationDeliveryId, machine.deliveryId ?? ""));
     expect(
-      await admitAndProcessNow(occurrence({ routingKeys: [{ scope, key: "private-thread" }] })),
-    ).toMatchObject({ decision: "followup", taskId: s.taskId });
+      pending?.payload.startsWith(
+        `${UNTRUSTED_NOTICE}\nEvent fixture.fresh, outside this task's channels [owner-only channel; task content is visible to project members].\n\n`,
+      ),
+    ).toBe(true);
+    expect(pending?.payload.split(UNTRUSTED_NOTICE)).toHaveLength(2);
   });
 
   it.each([

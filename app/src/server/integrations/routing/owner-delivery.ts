@@ -34,7 +34,6 @@ import {
   listTaskChannelDescriptions,
   renderChannelAttachedBlock,
 } from "@/server/engine/messages/channels";
-import { formatChannelPrivacyMarker } from "@/server/engine/messages/delivery";
 import {
   evaluateOwnerDisposition,
   isChargedRepeat,
@@ -52,13 +51,7 @@ import {
 } from "./mutations";
 import { and, eq, inArray, lt, sql } from "drizzle-orm";
 import { type AppDb } from "@/server/db/client";
-import {
-  integrationInboxDeliveries,
-  projects,
-  tasks,
-  taskSubscriptions,
-  taskChannels,
-} from "@/server/db/schema";
+import { integrationInboxDeliveries, projects, tasks, taskSubscriptions } from "@/server/db/schema";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import type { CandidateSnapshot } from "@/server/db/json-types";
 import type { Tx } from "@/server/task-state/tx";
@@ -417,20 +410,6 @@ export async function commitRoutingOwnerInput(
     live.id,
     sourceAuthorization,
   );
-  const sourceIds = [...new Set([...sourceChannelIds, ...attachedChannelIds])];
-  const [privateChannel] = sourceIds.length
-    ? await tx
-        .select({ id: taskChannels.id })
-        .from(taskChannels)
-        .where(
-          and(
-            eq(taskChannels.taskId, profile.task.id),
-            inArray(taskChannels.id, sourceIds),
-            eq(taskChannels.privacy, "private"),
-          ),
-        )
-        .limit(1)
-    : [];
   const documents =
     reopenedOwner?.documents ??
     (await attachRoutingHumanDocumentRefs(tx, {
@@ -459,7 +438,6 @@ export async function commitRoutingOwnerInput(
       ...channels
         .filter((channel) => attachedChannelIds.includes(channel.id))
         .map(renderChannelAttachedBlock),
-      formatChannelPrivacyMarker(privateChannel ? "private" : "public"),
       previousContext?.text,
       documents.note,
       formatForAgent(message.segments),
@@ -480,7 +458,13 @@ export async function commitRoutingOwnerInput(
         taskId: profile.task.id,
         deliveryId: live.id,
         payload,
+        displayBody: message.text,
         sender: { userId },
+        origin: {
+          inbox: context.inbox,
+          authorizedMember: authorizedMemberText(context.inbox, userId),
+          extraSourceChannelIds: attachedChannelIds,
+        },
         attachmentNotices,
         coordinatorId: reopenedOwner.coordinatorId,
         started: true,
@@ -490,7 +474,13 @@ export async function commitRoutingOwnerInput(
         task: profile.task,
         delivery: live,
         payload,
+        displayBody: message.text,
         sender: { userId },
+        origin: {
+          inbox: context.inbox,
+          authorizedMember: authorizedMemberText(context.inbox, userId),
+          extraSourceChannelIds: attachedChannelIds,
+        },
         attachmentNotices,
       });
   if (previousContext && contextChannel)

@@ -173,7 +173,9 @@ async function deliverSelectedOwner(
       task,
       delivery: live,
       payload: formatForAgent(message.segments),
+      displayBody: message.text,
       sender: { userId: sender.userId },
+      origin: { inbox, authorizedMember: authorizedMemberText(inbox, sender.userId) },
     });
     await handoffOriginalSubject(tx, inbox, {
       taskId,

@@ -5,6 +5,7 @@ import {
   formatUiUserMessage,
   formatUserChatInput,
 } from "@/server/engine/messages";
+import { formatIntegrationInputSource } from "@/server/engine/messages/channels";
 import { MANUAL_FORGE_CHANNEL, MANUAL_FORGE_NOTICE } from "../channel-fixtures";
 import { AT_MS, USER_WIRE } from "../fixtures";
 import type { Group } from "../types";
@@ -20,6 +21,130 @@ export const HUMAN_INPUT_GROUP: Group = {
   blurb:
     "Text a person typed, on its way into an agent's terminal. The recurring decision here is whether to fence it. A signed-in account member is the same authority the agent already works under, so their words are attributed and left plain. A stranger in a Slack workspace is not, so their words are wrapped in markers and labelled untrusted.",
   entries: [
+    {
+      symbol: "formatIntegrationInputSource",
+      module: "channels.ts",
+      onBarrel: false,
+      what: "The server-authored source line preceding integration input, including a posting warning for closed channels and a privacy marker for owner-only sources.",
+      senders: [
+        "server/integrations/routing/mailbox.ts",
+        "server/integrations/routing/mutations.ts",
+      ],
+      recipient: "the agent receiving an integration delivery",
+      trigger: "an external occurrence is admitted into an existing task",
+      branches: [
+        {
+          id: "B1",
+          when: "an authorized member authored the message",
+          source: "#formatIntegrationInputSource",
+        },
+        {
+          id: "B2",
+          when: "an external bot authored the message",
+          source: "#formatIntegrationInputSource",
+        },
+        { id: "B3", when: "a machine event occurred", source: "#formatIntegrationInputSource" },
+        {
+          id: "B4",
+          when: "the source is a closed task channel",
+          source: "#formatIntegrationInputSource",
+        },
+        {
+          id: "B5",
+          when: "the source is an active task channel",
+          source: "#formatIntegrationInputSource",
+        },
+        {
+          id: "B6",
+          when: "the source is outside the task channels (message)",
+          source: "#formatIntegrationInputSource",
+        },
+        {
+          id: "B7",
+          when: "the source is outside the task channels (event)",
+          source: "#formatIntegrationInputSource",
+        },
+      ],
+      variants: [
+        {
+          label: "Member on a task channel",
+          when: "the sender is a mapped member and the arrival channel is active",
+          covers: ["B1", "B5"],
+          text: formatIntegrationInputSource({
+            sender: { kind: "member", handle: USER_WIRE },
+            provider: "github",
+            arrival: { channelId: MANUAL_FORGE_CHANNEL.id, closed: false },
+            ownerOnly: false,
+          }),
+        },
+        {
+          label: "Owner-only source",
+          when: "an authorized source channel is private",
+          covers: ["B1", "B5"],
+          text: formatIntegrationInputSource({
+            sender: { kind: "member", handle: USER_WIRE },
+            provider: "github",
+            arrival: { channelId: MANUAL_FORGE_CHANNEL.id, closed: false },
+            ownerOnly: true,
+          }),
+        },
+        {
+          label: "Closed source channel",
+          when: "the arrival channel is closed",
+          covers: ["B1", "B4"],
+          text: formatIntegrationInputSource({
+            sender: { kind: "member", handle: USER_WIRE },
+            provider: "github",
+            arrival: { channelId: MANUAL_FORGE_CHANNEL.id, closed: true },
+            ownerOnly: false,
+          }),
+        },
+        {
+          label: "No task channel",
+          when: "no unique active or closed arrival channel belongs to the task",
+          covers: ["B1", "B6"],
+          text: formatIntegrationInputSource({
+            sender: { kind: "member", handle: USER_WIRE },
+            provider: "github",
+            arrival: null,
+            ownerOnly: false,
+          }),
+        },
+        {
+          label: "Bot message",
+          when: "a sponsored bot message arrives on a task channel",
+          covers: ["B2", "B5"],
+          text: formatIntegrationInputSource({
+            sender: { kind: "bot" },
+            provider: "slack",
+            arrival: { channelId: MANUAL_FORGE_CHANNEL.id, closed: false },
+            ownerOnly: false,
+          }),
+        },
+        {
+          label: "Machine event on a channel",
+          when: "the machine event matches a task channel",
+          covers: ["B3", "B5"],
+          text: formatIntegrationInputSource({
+            sender: { kind: "event", eventType: "github.ci" },
+            provider: "github",
+            arrival: { channelId: MANUAL_FORGE_CHANNEL.id, closed: false },
+            ownerOnly: false,
+          }),
+        },
+        {
+          label: "Machine event outside task channels",
+          when: "the machine event has no arrival channel",
+          covers: ["B3", "B7"],
+          text: formatIntegrationInputSource({
+            sender: { kind: "event", eventType: "webhook.request" },
+            provider: "webhook",
+            arrival: null,
+            ownerOnly: false,
+          }),
+        },
+      ],
+    },
     {
       symbol: "formatChannelContextBundle",
       module: "slack.ts",

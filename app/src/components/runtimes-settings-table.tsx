@@ -1,6 +1,6 @@
 "use client";
 
-import { MAX_RUNTIME_AGENTS } from "@/lib/runtime-limits";
+import { MAX_RUNTIME_AGENTS, RUNTIME_NAME_MAX_LENGTH } from "@/lib/runtime-limits";
 import { useToolchainsPreparing } from "@/hooks/use-toolchains-preparing";
 
 import { useEditorSubmission } from "@/hooks/use-editor-submission";
@@ -10,6 +10,7 @@ import { Trash2 } from "lucide-react";
 import { formatDistanceToNow } from "date-fns";
 import { useEffect, useMemo, useState, type SyntheticEvent } from "react";
 import { Input } from "@/components/ui/input";
+import { InlineEdit } from "@/components/ui/inline-edit";
 import { toast } from "sonner";
 import { trpc } from "@/components/providers";
 import { RuntimeOpencodeAuthSection } from "@/components/opencode-auth-view";
@@ -666,11 +667,12 @@ export function RuntimeSettingsForm({
 }: {
   row: Pick<
     RuntimeSettingsRow,
-    "id" | "permissions" | "maxAgents" | "agentIdleTimeoutSeconds" | "kind" | "assignee"
+    "id" | "name" | "permissions" | "maxAgents" | "agentIdleTimeoutSeconds" | "kind" | "assignee"
   >;
   showAssignee: boolean;
   onSaved: () => Promise<void>;
 }) {
+  const [nameDraft, setName] = useState<string | null>(null);
   const [limitDraft, setLimit] = useState<string | null>(null);
   const [idleDraft, setIdle] = useState<string | null>(null);
   const [limitBadInput, setLimitBadInput] = useState(false);
@@ -678,6 +680,9 @@ export function RuntimeSettingsForm({
   const submission = useEditorSubmission(`runtime:${row.id}:settings`);
   const pending = submission.asyncProps["data-async"] === "saving";
   const mutation = trpc.runtime.updateSettings.useMutation();
+  const name = nameDraft ?? row.name;
+  const trimmedName = name.trim();
+  const validName = trimmedName !== "" && name.length <= RUNTIME_NAME_MAX_LENGTH;
   const limit = limitDraft ?? (row.maxAgents === null ? "" : String(row.maxAgents));
   const idle = idleDraft ?? String(row.agentIdleTimeoutSeconds / 60);
   const maxAgents = limit === "" ? null : Number(limit);
@@ -694,7 +699,9 @@ export function RuntimeSettingsForm({
     agentIdleTimeoutSeconds >= 30 &&
     agentIdleTimeoutSeconds <= 86_400;
   const changed =
-    maxAgents !== row.maxAgents || agentIdleTimeoutSeconds !== row.agentIdleTimeoutSeconds;
+    trimmedName !== row.name ||
+    maxAgents !== row.maxAgents ||
+    agentIdleTimeoutSeconds !== row.agentIdleTimeoutSeconds;
   const { manage } = row.permissions;
   const updateLimit = (event: SyntheticEvent<HTMLInputElement>) => {
     submission.changed();
@@ -714,11 +721,17 @@ export function RuntimeSettingsForm({
         noValidate
         onSubmit={(event) => {
           event.preventDefault();
-          if (!manage || !validLimit || !validIdle || !changed || pending) return;
+          if (!manage || !validName || !validLimit || !validIdle || !changed || pending) return;
           submission.submit(async () => {
             try {
-              await mutation.mutateAsync({ runtimeId: row.id, maxAgents, agentIdleTimeoutSeconds });
+              await mutation.mutateAsync({
+                runtimeId: row.id,
+                name: trimmedName,
+                maxAgents,
+                agentIdleTimeoutSeconds,
+              });
               await onSaved();
+              setName((current) => (current === nameDraft ? null : current));
               setLimit((current) => (current === limitDraft ? null : current));
               setIdle((current) => (current === idleDraft ? null : current));
             } catch (error) {
@@ -728,6 +741,21 @@ export function RuntimeSettingsForm({
           });
         }}
       >
+        <SettingsRow label="Name" htmlFor="runtime-settings-name-input">
+          <InlineEdit
+            id="runtime-settings-name-input"
+            data-testid="runtime-settings-name"
+            data-async={submission.asyncProps["data-async"]}
+            value={name}
+            disabled={!manage}
+            placeholder="e.g. mac"
+            ariaLabel="Name"
+            onChange={(next) => {
+              submission.changed();
+              setName(next);
+            }}
+          />
+        </SettingsRow>
         <SettingsRow
           label="Max agents"
           htmlFor="runtime-max-agents"
@@ -780,6 +808,11 @@ export function RuntimeSettingsForm({
             </span>
           </SettingsRow>
         ) : null}
+        {!validName ? (
+          <p role="alert" className="text-13 text-[var(--tone-error)]">
+            {`Enter a name of at most ${String(RUNTIME_NAME_MAX_LENGTH)} characters.`}
+          </p>
+        ) : null}
         {!validLimit ? (
           <p role="alert" className="text-13 text-[var(--tone-error)]">
             {`Enter a whole number from 1 to ${String(MAX_RUNTIME_AGENTS)}, or leave blank for the default.`}
@@ -794,10 +827,11 @@ export function RuntimeSettingsForm({
           <SettingsFormActions
             submitLabel="Save"
             pending={pending}
-            disabled={!validLimit || !validIdle || !changed}
+            disabled={!validName || !validLimit || !validIdle || !changed}
             submitTestId="runtime-settings-save"
             onCancel={() => {
               submission.changed();
+              setName(null);
               setLimit(null);
               setIdle(null);
               setLimitBadInput(false);

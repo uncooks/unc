@@ -327,6 +327,8 @@ describe("connection edge during visibility catch-up", () => {
       loop: utils.loop,
       memory: utils.memory,
       workflow: utils.workflow,
+      runtime: utils.runtime,
+      directory: utils.directory,
       client,
     });
     mocks.queryClient.mockReturnValue(queryClient);
@@ -469,6 +471,29 @@ describe("connection edge during visibility catch-up", () => {
     expect(library.read).toHaveBeenCalledOnce();
     expect(otherLibrary.read).not.toHaveBeenCalled();
     library.release();
+    await settle();
+  });
+
+  it("refreshes open runtime-name readers on runtimeChanged", async () => {
+    const f = providerHarness();
+    const readers = [
+      f.holdRead(
+        getQueryKey(
+          trpc.directory.listProjectIntegrations,
+          { projectId: scope.projectId },
+          "query",
+        ),
+      ),
+      f.holdRead(getQueryKey(trpc.directory.getAccountIntegration, { id: "integration" }, "query")),
+      f.holdRead(getQueryKey(trpc.runtime.slotUsage, { runtimeId: "runtime" }, "query")),
+    ];
+    f.visible();
+    f.send({ type: "runtimeChanged" });
+    await vi.advanceTimersByTimeAsync(200);
+    for (const reader of readers) {
+      expect(reader.read).toHaveBeenCalledOnce();
+      reader.release();
+    }
     await settle();
   });
 

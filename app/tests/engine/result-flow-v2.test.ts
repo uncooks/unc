@@ -1692,6 +1692,7 @@ describe("durable conversation branch rollover", () => {
   it.each([
     { live: false, revoke: null, manager: true, budget: null },
     { live: false, revoke: null, manager: false, budget: null },
+    { live: false, revoke: null, manager: false, budget: null, customBranch: true },
     { live: true, revoke: null, manager: false, budget: null },
     { live: true, revoke: "repository", manager: false, budget: null },
     { live: true, revoke: "pin", manager: false, budget: null },
@@ -1705,6 +1706,7 @@ describe("durable conversation branch rollover", () => {
     async (scenario) => {
       const { live, revoke, manager, budget } = scenario;
       const fence = "fence" in scenario ? scenario.fence : undefined;
+      const customBranch = "customBranch" in scenario;
       const { armConversationBranchRollover, handleConversationBranchRollover } =
         await import("@/server/engine/results/conversation-branch-rollover");
       const { appendAndProjectTaskLifecycle, appendAndProjectAgentLifecycle } =
@@ -1716,6 +1718,10 @@ describe("durable conversation branch rollover", () => {
       const { db, pglite } = await createTestDatabase();
       try {
         const s = await scaffoldTask(db, { taskStatus: "running", withWorker: true });
+        await db
+          .update(projects)
+          .set({ branchNameTemplate: customBranch ? "work/{number}-{slug}" : null })
+          .where(eq(projects.id, s.projectId));
         const { runtimeId } = await createTestRuntime(db, {
           accountId: s.accountId,
         });
@@ -1863,6 +1869,16 @@ describe("durable conversation branch rollover", () => {
         expect(new Set(payload.participants.map((p) => p.branch)).size).toBe(
           payload.participants.length,
         );
+        for (const participant of payload.participants) {
+          const wire = participant.agentId === s.coordinator.id ? "coordinator" : "worker";
+          const expected = customBranch
+            ? wire === "coordinator"
+              ? "work/1-task-1-checkpoint-"
+              : "work/1-task-1-worker-checkpoint-"
+            : `unc/task-1-1/${wire}-checkpoint-`;
+          expect(participant.branch.startsWith(expected)).toBe(true);
+          expect(participant.branch.slice(expected.length)).toMatch(/^[0-9a-hjkmnp-tv-z]{26}$/);
+        }
         if (fence === "before arm")
           expect(payload.participants.map((p) => p.agentId)).not.toContain(workerId);
         if (fence === "after arm") await fenceWorker();

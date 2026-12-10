@@ -174,6 +174,7 @@ interface ControlProps {
   description?: ReactNode;
   "data-testid"?: string;
   submitTestId?: string;
+  onCancel?: () => void;
   open?: boolean;
   title?: string;
   href?: string;
@@ -191,12 +192,23 @@ function elements(node: ReactNode): ReactElement<ControlProps>[] {
   const { children, action, description } = node.props;
   return [node, ...Children.toArray([children, action, description]).flatMap(elements)];
 }
+interface NameFieldProps {
+  value: string;
+  disabled?: boolean;
+  onChange?: (value: string) => void;
+}
+function nameField(nodes: readonly ReactElement<ControlProps>[]): ReactElement<NameFieldProps> {
+  const node: ReactNode = nodes.find((n) => n.props["data-testid"] === "runtime-settings-name");
+  if (!isValidElement<NameFieldProps>(node)) throw new Error("Runtime name field missing");
+  return node;
+}
 function render() {
   mocks.cursor = 0;
   const nodes = elements(
     RuntimeSettingsForm({
       row: {
         id: "runtime",
+        name: "Build runner",
         kind: "shared",
         assignee: null,
         permissions: { manage: true, admin: true },
@@ -213,6 +225,7 @@ function render() {
   const form = nodes.find((node) => node.props["data-testid"] === "runtime-settings-form");
   if (!input || !idle || !save || !form) throw new Error("Runtime settings controls missing");
   return {
+    name: nameField(nodes),
     input,
     idle,
     save,
@@ -309,9 +322,47 @@ describe("runtime settings", () => {
     view.submit();
     expect(mocks.mutate).toHaveBeenCalledExactlyOnceWith({
       runtimeId: "runtime",
+      name: "Build runner",
       maxAgents: expected,
       agentIdleTimeoutSeconds: 210,
     });
+  });
+
+  it("saves a rename alone as the trimmed name", () => {
+    let view = render();
+    expect(view.name.props.value).toBe("Build runner");
+    expect(view.save.props.disabled).toBe(true);
+    view.name.props.onChange?.("  Mac mini  ");
+    view = render();
+    expect(view.save.props.disabled).toBe(false);
+    view.submit();
+    expect(mocks.mutate).toHaveBeenCalledExactlyOnceWith({
+      runtimeId: "runtime",
+      name: "Mac mini",
+      maxAgents: 1,
+      agentIdleTimeoutSeconds: 120,
+    });
+  });
+
+  it.each(["", "   ", "x".repeat(65)])("refuses the invalid name %j", (value) => {
+    let view = render();
+    view.name.props.onChange?.(value);
+    view = render();
+    expect(view.save.props.disabled).toBe(true);
+    expect(view.error?.props.children).toBe("Enter a name of at most 64 characters.");
+    view.submit();
+    expect(mocks.mutate).not.toHaveBeenCalled();
+  });
+
+  it("restores the persisted name on Cancel", () => {
+    let view = render();
+    view.name.props.onChange?.("Draft");
+    view = render();
+    expect(view.name.props.value).toBe("Draft");
+    view.save.props.onCancel?.();
+    view = render();
+    expect(view.name.props.value).toBe("Build runner");
+    expect(view.save.props.disabled).toBe(true);
   });
 });
 
@@ -765,6 +816,7 @@ describe("runtime Toolchains settings", () => {
     expect(detail().find(({ type }) => type === RuntimeToolchainsSection)).toBeUndefined();
     const settings = subtree(detail().find(({ type }) => type === RuntimeSettingsForm))();
     expect(control(settings, "runtime-settings-max-agents")?.props.readOnly).toBe(true);
+    expect(nameField(settings).props.disabled).toBe(true);
     expect(control(settings, "runtime-settings-save")).toBeUndefined();
     expect(control(subtree(opened().action)(), "delete-runtime")).toBeUndefined();
   });

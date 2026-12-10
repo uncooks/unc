@@ -16,6 +16,7 @@
 import { and, eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it } from "vitest";
 import { pendingAgentInputs, todos } from "@/server/db/schema";
+import { formatIntegrationInputSource } from "@/server/engine/messages/channels";
 import { mcpAskUser } from "@/server/engine/todo-create";
 import { answerQuestionAsUser } from "@/server/engine/todos";
 import {
@@ -208,4 +209,71 @@ describe("an ask_user answered in the unc UI", () => {
       await destroyTestDatabase(pglite);
     }
   });
+});
+
+describe("formatIntegrationInputSource", () => {
+  const channelId = "dbcae012-7d25-43cd-becb-ccf12b46ddcc";
+  const marker = " [owner-only channel; task content is visible to project members]";
+  const closedSuffix =
+    "; it is no longer one of this task's channels, so post_to_channel cannot reach it.";
+  it.each([
+    {
+      sender: { kind: "member" as const, handle: "user_joe" },
+      provider: "github",
+      subject: "Message from user_joe",
+      outside: "Message from user_joe via github",
+    },
+    {
+      sender: { kind: "bot" as const },
+      provider: "slack",
+      subject: "Message from a slack bot",
+      outside: "Message from a slack bot via slack",
+    },
+    {
+      sender: { kind: "event" as const, eventType: "github.ci" },
+      provider: "github",
+      subject: "Event github.ci",
+      outside: "Event github.ci",
+    },
+    {
+      sender: { kind: "event" as const, eventType: "webhook.request" },
+      provider: "webhook",
+      subject: "Event webhook.request",
+      outside: "Event webhook.request",
+    },
+    {
+      sender: { kind: "event" as const, eventType: "schedule.tick" },
+      provider: "schedule",
+      subject: "Event schedule.tick",
+      outside: "Event schedule.tick",
+    },
+  ])(
+    "renders public, private, closed and missing arrivals for $subject",
+    ({ sender, provider, subject, outside }) => {
+      for (const [ownerOnly, privacy] of [
+        [false, ""],
+        [true, marker],
+      ] as const) {
+        expect(
+          formatIntegrationInputSource({
+            sender,
+            provider,
+            arrival: { channelId, closed: false },
+            ownerOnly,
+          }),
+        ).toBe(`${subject} on channel ${channelId}${privacy}.`);
+        expect(
+          formatIntegrationInputSource({
+            sender,
+            provider,
+            arrival: { channelId, closed: true },
+            ownerOnly,
+          }),
+        ).toBe(`${subject} on closed channel ${channelId}${privacy}${closedSuffix}`);
+        expect(formatIntegrationInputSource({ sender, provider, arrival: null, ownerOnly })).toBe(
+          `${outside}, outside this task's channels${privacy}.`,
+        );
+      }
+    },
+  );
 });

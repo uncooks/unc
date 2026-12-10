@@ -159,7 +159,7 @@ import {
 import type { AgentAudience } from "@/lib/guardrails";
 import { wireframeAgentSchemaFile } from "@/lib/wireframe/agent-schema";
 import type { CodeTargetLaunch, RuntimeAdapterEntry } from "@/server/db/json-types";
-import { BRANCH_PREFIX } from "@/server/engine/paths";
+import { agentBranchName } from "@/server/engine/branch-names";
 import { UNC_KIND_NAME } from "@/server/engine/prompts/unc";
 import { loopAgentSchemaFile } from "@/server/mcp/loop-definition";
 
@@ -434,7 +434,7 @@ const WORKSPACE_GUIDANCE: Record<WorkspaceMode, string> = {
   "git-writable": `## Git
 
 - **You work in a git worktree, NOT the main repo. You DO NOT have git credentials to fetch or push.** Your working directory IS your worktree. Use relative paths or your cwd for all file operations. NEVER use the canonical project root path.
-- Branch: \`unc/<task_slug>-<task_number>/<wire_name>\`.
+- Branch: your own task branch, the one checked out in your worktree.
 - Commit per-todo. You cannot \`git push\` — the [COORDINATOR] integrates your work.`,
   "git-readonly": `## Git
 
@@ -1460,6 +1460,8 @@ export async function buildCoordinatorInitialPrompt(
   db: AppDb,
   opts: {
     taskId: string;
+    /** Frozen destination branch when the caller allocates it before rendering the prompt. */
+    branchName?: string;
     projectId: string;
     roleId: string;
     adapterType: RuntimeAdapterType;
@@ -1521,7 +1523,7 @@ export async function buildCoordinatorInitialPrompt(
     descriptionBlock,
     directoryBlock,
     taskCreatorHandle,
-    coordinatorBranchName,
+    coordinatorBranchName: storedCoordinatorBranchName,
     defaultBranch,
     agentRows,
     executionReadOnly,
@@ -1565,9 +1567,10 @@ export async function buildCoordinatorInitialPrompt(
   const baseBranch = defaultBranch ? taskBaseBranch(task, { defaultBranch }) : null;
 
   const coordinatorBranch =
+    opts.branchName ??
     task.codeTarget?.branch ??
-    coordinatorBranchName ??
-    `${BRANCH_PREFIX}${task.slug}-${String(task.number)}/coordinator`;
+    storedCoordinatorBranchName ??
+    (await agentBranchName(db, task, COORDINATOR_WIRE_NAME, "", project?.branchNameTemplate));
 
   const managerContext = managerAuthority
     ? await buildManagerContext(db, {
@@ -2399,7 +2402,7 @@ export async function claimForkAgentSpawn(
     ? fork.branchName
     : executionTarget.snapshot.readOnly
       ? ""
-      : `${BRANCH_PREFIX}${task.slug}-${String(task.number)}/${fork.wireName}`;
+      : await agentBranchName(db, task, fork.wireName, "", project.branchNameTemplate);
   const attemptId = existing?.attemptId ?? crypto.randomUUID();
   const spawnIncarnationId = existing?.incarnation ?? crypto.randomUUID();
   const runtimeCommandId = existing
@@ -5018,11 +5021,13 @@ export async function respawnAgent(
   // it to `buildSpawnGitConfig` means the branch is never computed for a spawn
   // that will not carry a git config at all.
   let gitWorktree: (repo: RepoConfig) => GitConfigInput["worktree"];
-  let branchName =
-    agent.branchName ||
-    (jwtRole === "coordinator"
-      ? `${BRANCH_PREFIX}${task.slug}-${String(task.number)}/coordinator`
-      : "");
+  let branchName = executionTarget.snapshot.readOnly
+    ? ""
+    : agent.branchName ||
+      (jwtRole === "coordinator"
+        ? (task.codeTarget?.branch ??
+          (await agentBranchName(db, task, COORDINATOR_WIRE_NAME, "", project.branchNameTemplate)))
+        : "");
   const freshConversationBranch =
     opts?.freshBranch === true && task.executionPolicy.retention === "conversation";
   // Manager authority adds linked context without changing placement or worktree type.
@@ -5058,6 +5063,7 @@ export async function respawnAgent(
     if (jwtRole === "coordinator") {
       renderInitialPrompt = () =>
         buildCoordinatorInitialPrompt(db, {
+          branchName,
           taskId: task.id,
           projectId: project.id,
           roleId: agent.roleId,
@@ -5077,8 +5083,14 @@ export async function respawnAgent(
           executionTarget,
         });
       // First activation of a pre-created worker: generate the branch name.
-      if (!branchName) {
-        branchName = `${BRANCH_PREFIX}${task.slug}-${String(task.number)}/${agent.wireName}`;
+      if (!branchName && !executionTarget.snapshot.readOnly) {
+        branchName = await agentBranchName(
+          db,
+          task,
+          agent.wireName,
+          "",
+          project.branchNameTemplate,
+        );
       }
     }
     gitWorktree = (repo) => ({
@@ -5106,6 +5118,7 @@ export async function respawnAgent(
   } else {
     renderInitialPrompt = () =>
       buildCoordinatorInitialPrompt(db, {
+        branchName,
         taskId: task.id,
         projectId: project.id,
         roleId: agent.roleId,
@@ -5154,6 +5167,30 @@ export async function respawnAgent(
     gitWorktree = (repo) => codeTargetWorktree(codeTargetLaunch, taskBaseBranch(task, repo));
   }
   if (executionTarget.snapshot.readOnly) branchName = "";
+
+  // Durable starts already own admission and bypass transitionAgentToLive.
+  // Reserve a freshly allocated branch independently so retries reuse it even
+  // when the project's template or the task label changes before dispatch.
+  if (opts?.spawnAttempt && !codeTargetLaunch && agent.branchName === "" && branchName !== "") {
+    // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- One-time branch reservation; the committed field is published through a source declaration.
+    const [reserved] = await db
+      .update(agents)
+      .set({ branchName })
+      .where(and(eq(agents.id, agent.id), eq(agents.branchName, "")))
+      .returning({ branchName: agents.branchName });
+    if (reserved) {
+      branchName = reserved.branchName;
+      await declareTaskEntitySources(db, task.id, ["agents"]);
+    } else {
+      const [current] = await db
+        .select({ branchName: agents.branchName })
+        .from(agents)
+        .where(eq(agents.id, agent.id))
+        .limit(1);
+      if (!current?.branchName) return "stale";
+      branchName = current.branchName;
+    }
+  }
 
   // Build the process-generation claim once.  A fresh execution reset must
   // publish this boundary BEFORE touching the runtime: otherwise a delivery

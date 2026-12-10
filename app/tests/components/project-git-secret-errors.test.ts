@@ -61,6 +61,7 @@ const mocks = vi.hoisted(() => {
       connection,
       repoUrl: "https://git.example.test/o/r",
       defaultBranch: "main",
+      branchNameTemplate: null,
       gitProvider: "github",
       gitToken: storedToken(),
       gitTokenLogin: null,
@@ -96,6 +97,8 @@ vi.mock("@/hooks/use-project-setting", () => ({
 vi.mock("sonner", () => ({ toast: { error: mocks.error, success: vi.fn() } }));
 vi.mock("@/hooks/use-debounced-value", () => ({ useDebouncedValue: <T>(value: T) => value }));
 vi.mock("@/contexts/settings-modal", () => ({ useSettingsModalOptional: () => null }));
+// This suite exercises repository attachment and credentials, not the editor.
+vi.mock("@/components/template-field-editor", () => ({ TemplateFieldEditor: () => null }));
 vi.mock("@/lib/sealed-secret", async (original) => ({
   ...(await original<typeof import("@/lib/sealed-secret")>()),
   computeLast4: () => null,

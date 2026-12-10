@@ -13,7 +13,7 @@ use unc_runtime::engine::RuntimeEngine;
 use unc_runtime::pty::PtySession;
 use unc_runtime::types::{
     AgentError, AgentErrorKind, AgentId, AgentRecord, AgentState, McpConfig,
-    Result as RuntimeResult, Signal, SpawnConfig,
+    Result as RuntimeResult, Signal, SpawnConfig, WorkingActivity,
 };
 
 // ---------------------------------------------------------------------------
@@ -27,7 +27,7 @@ const QUOTA_MARKER: &str = "QUOTA_GATE_TEST_MARKER";
 /// 1. Outputs the quota marker with a past reset time.
 /// 2. Waits briefly and outputs an idle prompt → `is_idle` returns true.
 /// 3. Echoes any stdin line back as `"working: <line>"` then a fresh prompt
-///    → detectable as an `AgentResponseDelta` if "continue" was written.
+///    → detectable as a `Responding` preview if "continue" was written.
 const QUOTA_SCRIPT: &str = r#"#!/usr/bin/env bash
 set -euo pipefail
 printf 'QUOTA_GATE_TEST_MARKER\n'
@@ -91,7 +91,7 @@ impl ScreenParser for QuotaTestScreenParser {
 
     fn extract_responses(&self, content: &str) -> Vec<String> {
         // Lines that start with "working: " are treated as response blocks.
-        // This is what surfaces the "continue" echo as an AgentResponseDelta.
+        // This is what surfaces the "continue" echo as a Responding preview.
         content
             .lines()
             .filter_map(|l| l.trim().strip_prefix("working: "))
@@ -434,11 +434,13 @@ async fn quota_recovery_requires_control_plane_continue() {
                     }),
                 ..
             })) if a == agent_id => saw_quota = true,
-            Ok(Ok(Signal::AgentResponseDelta {
-                agent_id: a, delta, ..
+            Ok(Ok(Signal::AgentStateChanged {
+                agent_id: a,
+                new_state: AgentState::Working(Some(WorkingActivity::Responding(preview))),
+                ..
             })) if a == agent_id => {
                 assert!(
-                    !delta.starts_with("continue"),
+                    !preview.starts_with("continue"),
                     "quota recovery must be directed by the control plane"
                 );
             }
@@ -478,7 +480,7 @@ async fn control_plane_continue_recovers_quota() {
     .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while let Ok(signal) = sig.recv().await {
-            if matches!(signal, Signal::AgentResponseDelta { agent_id: a, delta, .. } if a == agent_id && delta.starts_with("continue")) { return; }
+            if matches!(signal, Signal::AgentStateChanged { agent_id: a, new_state: AgentState::Working(Some(WorkingActivity::Responding(preview))), .. } if a == agent_id && preview.starts_with("continue")) { return; }
         }
         panic!("supervisor exited before the directed continue");
     }).await.unwrap();

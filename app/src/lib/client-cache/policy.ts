@@ -49,6 +49,9 @@ const NON_PERSISTED_QUERY_PATHS = new Set<string>([
   "task.uncoverSlice",
   // The roster is filtered by live human access, including private channels.
   "task.channels.list",
+  // A channel-scoped name answer is authorized by that same roster; restoring
+  // it from disk would show names before authorization runs again.
+  "task.slackMentionNames",
   "task.getValidationTarget",
   "task.projectSetupSlice",
   "task.childrenSlice",

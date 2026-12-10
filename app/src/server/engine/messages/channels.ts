@@ -7,6 +7,7 @@ import {
   listIntegrationProviders,
   type TaskChannelRow,
 } from "@/server/integrations/routing/registry";
+import { formatChannelPrivacyMarker } from "./delivery";
 import type { Tx } from "@/server/task-state/tx";
 
 export interface ChannelDescription {
@@ -172,4 +173,28 @@ export function formatChannelAttachmentRequestQuestion(
 ): string {
   const items = request.items.map(({ ref }) => `- ${ref}`).join("\n");
   return `${request.messages.join("\n\n")}\n\nChannels:\n${items}`;
+}
+
+export function formatIntegrationInputSource(input: {
+  sender:
+    | { kind: "member"; handle: string }
+    | { kind: "bot" }
+    | { kind: "event"; eventType: string };
+  provider: string;
+  arrival: { channelId: string; closed: boolean } | null;
+  ownerOnly: boolean;
+}): string {
+  const { sender, provider, arrival, ownerOnly } = input;
+  const subject =
+    sender.kind === "member"
+      ? `Message from ${sender.handle}`
+      : sender.kind === "bot"
+        ? `Message from a ${provider} bot`
+        : `Event ${sender.eventType}`;
+  const marker = formatChannelPrivacyMarker(ownerOnly ? "private" : "public");
+  if (arrival?.closed)
+    return `${subject} on closed channel ${arrival.channelId}${marker}; it is no longer one of this task's channels, so post_to_channel cannot reach it.`;
+  if (arrival) return `${subject} on channel ${arrival.channelId}${marker}.`;
+  const source = sender.kind === "event" ? subject : `${subject} via ${provider}`;
+  return `${source}, outside this task's channels${marker}.`;
 }

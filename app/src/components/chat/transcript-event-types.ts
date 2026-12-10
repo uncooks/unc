@@ -40,6 +40,7 @@ export const PROSE_TRANSCRIPT_KINDS = [
   "task-summary",
   "goal-findings",
   "child-transition",
+  "channel-post",
 ] as const satisfies readonly ChatTranscriptEvent["kind"][];
 
 /**
@@ -133,8 +134,8 @@ export const SENTENCE_TRANSCRIPT_KINDS = [
   // `coordinator submitted a Result for review · ts` — the card opens with a
   // sentence about its author, so the run frame folds its name line in.
   "result",
-  // `coordinator posted to Slack · #eng`. Its own byline used to sit directly
-  // under the frame's name line, spending two lines and two names on one act.
+  // `coordinator posted to ⬤ Slack thread` over the card holding the reply.
+  "channel-post",
 ] as const satisfies readonly ChatTranscriptEvent["kind"][];
 
 /**

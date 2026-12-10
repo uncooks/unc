@@ -200,8 +200,8 @@ describe("signalEnvelopeSchema — receipt identity", () => {
     ).toBe(true);
   });
 
-  it("pins the protocol version constant at 34", () => {
-    expect(RUNTIME_PROTOCOL_VERSION).toBe(34);
+  it("pins the protocol version constant at 35", () => {
+    expect(RUNTIME_PROTOCOL_VERSION).toBe(35);
   });
 
   it("validates scoped operation failures and UTF-8 byte limits", () => {

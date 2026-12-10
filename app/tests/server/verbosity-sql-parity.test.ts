@@ -215,17 +215,20 @@ describe("verbosityWhere ⟷ isVisibleAtVerbosity parity", () => {
   });
 
   it.each([
-    ["a routed integration delivery", "SystemInput", "integration_delivery"],
-    ["the pre-push hook notice", "PrePushHookStarted", undefined],
-  ] as const)("drops %s in concise and keeps it in verbose", async (_label, eventType, kind) => {
-    const row = seeded.find((r) => r.eventType === eventType && r.payloadKind === kind);
-    expect(row, `no seed row for ${eventType}`).toBeDefined();
-    if (!row) throw new Error("missing seed");
-    expect((await sqlKept("concise")).has(row.id)).toBe(false);
-    expect((await sqlKept("verbose")).has(row.id)).toBe(true);
-    expect(isVisibleAtVerbosity(row, "concise")).toBe(false);
-    expect(isVisibleAtVerbosity(row, "verbose")).toBe(true);
-  });
+    ["a routed integration delivery", "SystemInput", "integration_delivery", true],
+    ["the pre-push hook notice", "PrePushHookStarted", undefined, false],
+  ] as const)(
+    "applies concise visibility to %s and keeps it in verbose",
+    async (_label, eventType, kind, visible) => {
+      const row = seeded.find((r) => r.eventType === eventType && r.payloadKind === kind);
+      expect(row, `no seed row for ${eventType}`).toBeDefined();
+      if (!row) throw new Error("missing seed");
+      expect((await sqlKept("concise")).has(row.id)).toBe(visible);
+      expect((await sqlKept("verbose")).has(row.id)).toBe(true);
+      expect(isVisibleAtVerbosity(row, "concise")).toBe(visible);
+      expect(isVisibleAtVerbosity(row, "verbose")).toBe(true);
+    },
+  );
 
   it("keeps exactly the allowlisted MCP tools in concise", async () => {
     const concise = await sqlKept("concise");

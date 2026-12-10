@@ -1,3 +1,4 @@
+import { hasRuntimeDueWork, isRuntimeQuiet } from "@/server/runtime/idle";
 import * as dueWorkPoke from "@/server/scheduler/due-work-poke";
 import { createAccountKeyResealJob } from "@/server/engine/account-key-reseal";
 import { armAccountKeyReseal } from "@/server/kbs/account-key-reseal-demand";
@@ -1554,6 +1555,16 @@ describe("account-key reseal due job", () => {
     await job.complete(item, outcome);
     return { item, outcome };
   }
+  it("leaves actionable reseal due until its sleeping host connects", async () => {
+    const { job, runtimeId } = await setup();
+    await db.update(runtimes).set({ status: "idle" }).where(eq(runtimes.id, runtimeId));
+    expect(await job.claim(db, { limit: 1 })).toHaveLength(0);
+    expect(await hasRuntimeDueWork(db, runtimeId)).toBe(true);
+    await connectTestRuntime(db, runtimeId);
+    await claim(job);
+    expect(await hasRuntimeDueWork(db, runtimeId)).toBe(false);
+    expect(await isRuntimeQuiet(db, runtimeId)).toBe(false);
+  });
   async function ackFor(args: Parameters<typeof sendRuntimeCommand>) {
     const ack = await acceptRuntimeCommand(...args);
     const command = args[1];

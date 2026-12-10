@@ -160,7 +160,6 @@ const serverEnvSchema = z
      * All three VAPID_* vars must be set together; if any is absent, push
      * delivery is silently disabled (isPushConfigured() returns false).
      */
-    UNC_PUSH_DECLARATIVE: z.enum(["0", "1"]).default("0"),
     VAPID_PUBLIC_KEY: z.string().min(1).optional(),
     /**
      * VAPID private key (base64url) for Web Push. Server-only; never sent
@@ -269,7 +268,6 @@ function readServerEnv(): ServerEnv {
     PREVIEW_BASE_HOST: process.env.PREVIEW_BASE_HOST,
     PREVIEW_JWT_SECRET: process.env.PREVIEW_JWT_SECRET,
     UNC_TRUSTED_PROXY_CIDRS: process.env.UNC_TRUSTED_PROXY_CIDRS,
-    UNC_PUSH_DECLARATIVE: process.env.UNC_PUSH_DECLARATIVE,
     VAPID_PUBLIC_KEY: process.env.VAPID_PUBLIC_KEY,
     VAPID_PRIVATE_KEY: process.env.VAPID_PRIVATE_KEY,
     VAPID_SUBJECT: process.env.VAPID_SUBJECT,

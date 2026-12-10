@@ -30,6 +30,7 @@ import {
   OPENCODE_AUTH_CAPABILITY,
   TOOLCHAINS_CAPABILITY,
   LIST_WORKTREES_MAX_PAGE_SIZE,
+  RETAINED_METADATA_CAPABILITY,
   RUNTIME_PROTOCOL_VERSION,
   controlPlaneToRuntimeMessageSchema,
   type ControlPlaneToRuntimeMessage,
@@ -115,6 +116,9 @@ export async function sendRuntimeCommand(
         (command.type === "UpdateMcpServers" &&
           Object.values(command.servers).some((server) => "transport" in server))
           ? MCP_STDIO_CAPABILITY
+          : undefined,
+        command.type === "ListRetainedMetadata" || command.type === "ReconcileRetainedMetadata"
+          ? RETAINED_METADATA_CAPABILITY
           : undefined,
         additionalRequiredCapability,
       ].filter((capability): capability is string => capability !== undefined);
@@ -580,6 +584,20 @@ export function removeOrphanWorktreeCommand(
     ...(repoUrl ? { repoUrl } : {}),
     worktreePath,
   };
+}
+
+export function listRetainedMetadataCommand(cursor?: string): RuntimeCommandBody {
+  return {
+    type: "ListRetainedMetadata",
+    pageSize: 128,
+    ...(cursor === undefined ? {} : { cursor }),
+  };
+}
+export function reconcileRetainedMetadataCommand(
+  entry: import("./protocol").RetainedEntry,
+  scope: "workspace" | "agent" | "locator",
+): RuntimeCommandBody {
+  return { type: "ReconcileRetainedMetadata", entry, scope };
 }
 
 /**

@@ -275,6 +275,42 @@ describe("task-agent-filter", () => {
     it("keeps every marker for the recipient", () => {
       expect(ids(filterEventsForAgentView(events, WORKER, OWN_WORK))).toEqual(ids(events));
     });
+
+    it("keeps a worker's channel post failure but drops unrelated task failures", () => {
+      const post = {
+        ...at("post", WORKER, {
+          type: "McpToolCall",
+          tool: "post_to_channel",
+          args: "{}",
+          channelPost: {
+            channelId: "c1",
+            provider: "slack",
+            kind: "thread",
+            text: "Reply",
+            fileCount: 0,
+            opIds: ["op1"],
+          },
+        }),
+        source: "agent" as const,
+      };
+      const failure = (id: string, outboxId: string) =>
+        at(id, null, {
+          type: "TaskChannelDeliveryFailed",
+          channelId: "c1",
+          outboxId,
+          operation: "post",
+          errorCode: "provider_rejected",
+        });
+      expect(
+        ids(
+          filterEventsForAgentView(
+            [post, failure("matched", "op1"), failure("unrelated", "op2")],
+            WORKER,
+            OWN_WORK,
+          ),
+        ),
+      ).toEqual(["post", "matched"]);
+    });
   });
 
   describe("isEventVisibleForAgentFilter", () => {

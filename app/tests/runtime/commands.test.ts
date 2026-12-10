@@ -108,7 +108,7 @@ describe("commands", () => {
         files: [{ path: "host/wireframe/schema.json", content: "{}" }],
         spawnIncarnationId: incarnation,
       });
-      expect(RUNTIME_PROTOCOL_VERSION).toBe(34);
+      expect(RUNTIME_PROTOCOL_VERSION).toBe(35);
       expect(command).toMatchObject({
         type: "SpawnAgent",
         taskId: "7",

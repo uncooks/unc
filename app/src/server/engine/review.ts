@@ -99,7 +99,7 @@ import {
   formatGoalReopenedResultClosedMessage,
   formatResultReviewExitedMessage,
 } from "@/server/engine/messages";
-import { BRANCH_PREFIX } from "@/server/engine/paths";
+import { agentBranchName } from "@/server/engine/branch-names";
 import { admitClosedTaskInputsForReopen } from "@/server/engine/closed-task-input-admission";
 import {
   EmittedSystemInputs,
@@ -1913,20 +1913,17 @@ async function reopenCompletedTaskForAgentInOutboxBoundary(
 
   const followupIdx = Math.max(1, initialState.cycle);
 
-  // 6. New branch name. Derive the base from the agent's existing branchName
-  // (authoritative) rather than recomputing from task.slug — task.slug is
-  // fixed at creation and no longer mutable via fill_task_details, but we
-  // still prefer the stored branchName so a follow-up branch never diverges
-  // from the agent's real branch lineage. Fall back to the slug recompute
-  // only if the row has no branchName.
-  const branchBase = agent.branchName
-    ? agent.branchName.replace(/\/[^/]+$/, "")
-    : `${BRANCH_PREFIX}${task.slug}-${String(task.number)}`;
   const newBranch =
     task.codeTarget?.branch ??
     (executionTarget.snapshot.kind === "scratch" || executionTarget.snapshot.readOnly
       ? ""
-      : `${branchBase}/${agent.wireName}-followup-${String(followupIdx)}`);
+      : await agentBranchName(
+          db,
+          task,
+          agent.wireName,
+          `-followup-${String(followupIdx)}`,
+          project.branchNameTemplate,
+        ));
   const followupExecutionGeneration = agent.executionGeneration + 1;
   const wakeIncarnationId = crypto.randomUUID();
   const pendingInputPayload =
@@ -2482,7 +2479,13 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
     !codeTargetLaunch &&
     executionTarget.snapshot.kind === "git" &&
     !executionTarget.snapshot.readOnly
-      ? `${BRANCH_PREFIX}${task.slug}-${String(task.number)}/${agent.wireName}-followup-${crypto.randomUUID()}`
+      ? await agentBranchName(
+          db,
+          task,
+          agent.wireName,
+          `-followup-${crypto.randomUUID()}`,
+          project.branchNameTemplate,
+        )
       : null;
   const conversationBranch =
     codeTargetLaunch?.branch ?? freshConversationBranch ?? agent.branchName;
@@ -3071,6 +3074,7 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
       jwtRole = "coordinator";
       renderInitialPrompt = () =>
         buildCoordinatorInitialPrompt(db, {
+          branchName: conversationBranch,
           taskId: task.id,
           projectId: project.id,
           roleId: agent.roleId,

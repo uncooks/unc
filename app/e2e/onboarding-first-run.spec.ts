@@ -1,6 +1,7 @@
 import { githubAppManifestErrorMessage } from "@/lib/github-app-manifest-return";
 import { z } from "zod";
 import { jsonValueSchema, type JsonValue } from "@/lib/json-value";
+import { RUNTIME_NAME_MAX_LENGTH } from "@/lib/runtime-limits";
 import { loginViaApi } from "./helpers/login";
 import { openAccountSettings } from "./helpers/sidebar";
 import { expect, test, type Route, type Request } from "@playwright/test";
@@ -689,9 +690,11 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
   await expect(page.getByRole("heading", { name: "Create a runtime" })).toBeVisible();
   await page.reload();
   await expect(page.getByRole("heading", { name: "Create a runtime" })).toBeVisible();
-  await page.getByTestId("settings-runtime-name").fill("x".repeat(300));
+  await page.getByTestId("settings-runtime-name").fill("x".repeat(RUNTIME_NAME_MAX_LENGTH + 1));
   await page.getByTestId("settings-runtime-submit").click();
-  await expect(page.locator("[data-sonner-toast]").filter({ hasText: "256" })).toBeVisible();
+  await expect(
+    page.locator("[data-sonner-toast]").filter({ hasText: String(RUNTIME_NAME_MAX_LENGTH) }),
+  ).toBeVisible();
   await page.getByTestId("settings-runtime-name").focus();
   await page.evaluate(
     () =>

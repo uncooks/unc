@@ -1632,6 +1632,12 @@ function SlackBindingRow({
     !!draft && (draft.options.runtimes.length > 0 || draft.options.workflows.length > 0),
   );
   const [optionsPending, setOptionsPending] = useState(false);
+  // Options refresh on every open; the bound runtime's name follows the live binding meanwhile.
+  const runtimeOptions = options.runtimes.map((row) =>
+    row.id === binding.runtimeId && binding.runtimeName
+      ? { ...row, name: binding.runtimeName }
+      : row,
+  );
   const submission = useEditorSubmission(`slack-binding:${binding.projectId}`);
   const saving = writePending || submission.asyncProps["data-async"] === "saving";
   const dirty =
@@ -1640,7 +1646,7 @@ function SlackBindingRow({
     taskNotificationsEnabled !== binding.taskNotificationsEnabled;
 
   const loadOptions = (): void => {
-    if (optionsLoaded || optionsPending) return;
+    if (optionsPending) return;
     setOptionsPending(true);
     void loadProjectOptions(binding.projectId)
       .then(
@@ -1679,7 +1685,7 @@ function SlackBindingRow({
       <TableCell>
         <Select
           value={runtimeId}
-          disabled={optionsPending}
+          disabled={optionsPending && !optionsLoaded}
           onOpenChange={(open) => {
             if (open) loadOptions();
           }}
@@ -1699,7 +1705,7 @@ function SlackBindingRow({
             <SelectValue placeholder="Needs a runtime">
               {(value: string) =>
                 runtimeChoiceLabel(
-                  options.runtimes.find((row) => row.id === value) ?? {
+                  runtimeOptions.find((row) => row.id === value) ?? {
                     name: binding.runtimeName ?? "Needs a runtime",
                   },
                 )
@@ -1707,15 +1713,15 @@ function SlackBindingRow({
             </SelectValue>
           </SelectTrigger>
           <SelectContent>
-            {optionsLoaded && options.runtimes.length === 0 ? (
+            {optionsLoaded && runtimeOptions.length === 0 ? (
               <NoRuntimeAvailable testId="settings-slack-binding-no-runtime" />
             ) : null}
-            {binding.runtimeId && !options.runtimes.some((row) => row.id === binding.runtimeId) ? (
+            {binding.runtimeId && !runtimeOptions.some((row) => row.id === binding.runtimeId) ? (
               <SelectItem value={binding.runtimeId} disabled>
                 {binding.runtimeName ?? "Unavailable runtime"}
               </SelectItem>
             ) : null}
-            {options.runtimes.map((row) => (
+            {runtimeOptions.map((row) => (
               <SelectItem key={row.id} value={row.id}>
                 {runtimeChoiceLabel(row)}
               </SelectItem>
@@ -1726,7 +1732,7 @@ function SlackBindingRow({
       <TableCell>
         <Select
           value={workflowId}
-          disabled={optionsPending}
+          disabled={optionsPending && !optionsLoaded}
           onOpenChange={(open) => {
             if (open) loadOptions();
           }}
@@ -1919,6 +1925,32 @@ export function SlackAddProjectForm({
     setDraft(next);
   };
 
+  const fetchOptions = (forProjectId: string, blocking: boolean): void => {
+    const request = ++optionsRequest.current;
+    if (blocking) setOptionsPending(true);
+    void loadProjectOptions(forProjectId)
+      .then(
+        (nextOptions) => {
+          if (request === optionsRequest.current) editDraft({}, nextOptions);
+        },
+        (error) => {
+          if (request !== optionsRequest.current) return;
+          toast.error(
+            `Could not load runtimes and workflows for project ${forProjectId}: ${errorDetail(error)}`,
+          );
+        },
+      )
+      .finally(() => {
+        if (request === optionsRequest.current) setOptionsPending(false);
+      });
+  };
+
+  /** Reopening a picker refreshes the chosen project's options without blocking it. */
+  const refreshOptions = (open: boolean): void => {
+    const current = draftRef.current.input.projectId;
+    if (open && current && !optionsPending) fetchOptions(current, false);
+  };
+
   const chooseProject = (nextProjectId: string | null): void => {
     if (
       !projects.some((row) => row.id === nextProjectId) ||
@@ -1927,27 +1959,11 @@ export function SlackAddProjectForm({
     )
       return;
     submission.changed();
-    const request = ++optionsRequest.current;
     editDraft(
       { projectId: nextProjectId, runtimeId: "", workflowId: "" },
       { runtimes: [], workflows: [] },
     );
-    setOptionsPending(true);
-    void loadProjectOptions(nextProjectId)
-      .then(
-        (nextOptions) => {
-          if (request === optionsRequest.current) editDraft({}, nextOptions);
-        },
-        (error) => {
-          if (request !== optionsRequest.current) return;
-          toast.error(
-            `Could not load runtimes and workflows for project ${nextProjectId}: ${errorDetail(error)}`,
-          );
-        },
-      )
-      .finally(() => {
-        if (request === optionsRequest.current) setOptionsPending(false);
-      });
+    fetchOptions(nextProjectId, true);
   };
 
   return (
@@ -1993,6 +2009,7 @@ export function SlackAddProjectForm({
           <Select
             value={runtimeId || null}
             disabled={optionsPending || !project}
+            onOpenChange={refreshOptions}
             onValueChange={(value) => {
               if (value) {
                 submission.changed();
@@ -2030,6 +2047,7 @@ export function SlackAddProjectForm({
         <Select
           value={workflowId || null}
           disabled={optionsPending || !project}
+          onOpenChange={refreshOptions}
           onValueChange={(value) => {
             if (value) {
               submission.changed();

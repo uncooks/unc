@@ -25,7 +25,7 @@ use crate::types::{
 };
 
 /// Protocol version — must match `RUNTIME_PROTOCOL_VERSION` in protocol.ts.
-pub const PROTOCOL_VERSION: u8 = 34;
+pub const PROTOCOL_VERSION: u8 = 35;
 
 pub const REWRAP_BATCH_CT_BUDGET: usize = 512 * 1024;
 pub const REWRAP_ENVELOPE_CT_MAX: usize = 262_156;
@@ -1093,6 +1093,15 @@ pub enum WireCommand {
         #[serde(rename = "timeoutSecs")]
         timeout_secs: u64,
     },
+    ListRetainedMetadata {
+        #[serde(rename = "pageSize")]
+        page_size: usize,
+        cursor: Option<String>,
+    },
+    ReconcileRetainedMetadata {
+        entry: crate::types::RetainedEntry,
+        scope: crate::types::RetainedScope,
+    },
     /// Read-only worktree enumeration. `repoUrl` is optional: it is absent
     /// when the control plane is hunting orphans left by a deleted project,
     /// which no longer has a repo URL to name.
@@ -1894,6 +1903,10 @@ pub enum WireWorkingActivity {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max: Option<u32>,
     },
+    /// First line of the message the agent is writing — a status label, not
+    /// chat content.
+    #[serde(rename = "responding")]
+    Responding(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3016,6 +3029,7 @@ pub fn agent_state_to_wire(state: &AgentState) -> WireAgentState {
                     attempt: *attempt,
                     max: *max,
                 },
+                WorkingActivity::Responding(line) => WireWorkingActivity::Responding(line.clone()),
             });
             WireAgentState::Working { activity: wa }
         }
@@ -4209,6 +4223,8 @@ impl WireCommand {
             | Self::StopAgent { .. }
             | Self::RemoveWorktree { .. }
             | Self::CleanWorktree { .. }
+            | Self::ListRetainedMetadata { .. }
+            | Self::ReconcileRetainedMetadata { .. }
             | Self::ListWorktrees { .. }
             | Self::WorktreeStatus { .. }
             | Self::InspectGitMerge { .. }
@@ -4752,6 +4768,24 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
                 expected_execution_generation,
                 timeout_secs,
             })
+        }
+        WireCommand::ListRetainedMetadata { page_size, cursor } => {
+            if !(1..=128).contains(&page_size) || cursor.as_ref().is_some_and(|s| s.len() > 512) {
+                return Err("invalid retained metadata page request".into());
+            }
+            Ok(Command::ListRetainedMetadata { page_size, cursor })
+        }
+        WireCommand::ReconcileRetainedMetadata { entry, scope } => {
+            if entry
+                .agent_id()
+                .parse::<i32>()
+                .ok()
+                .filter(|n| *n > 0 && n.to_string() == entry.agent_id())
+                .is_none()
+            {
+                return Err("invalid retained agent id".into());
+            }
+            Ok(Command::ReconcileRetainedMetadata { entry, scope })
         }
         WireCommand::ListWorktrees {
             repo_url,
@@ -6059,7 +6093,7 @@ mod tests {
     #[test]
     fn deserialize_spawn_agent_command() {
         let raw = r#"{
-            "v": 34,
+            "v": 35,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -6565,7 +6599,7 @@ mod tests {
     #[test]
     fn pty_stream_stop_all_decodes_with_its_execution_fence() {
         let raw = r#"{
-            "v": 34,
+            "v": 35,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -6598,7 +6632,7 @@ mod tests {
     #[test]
     fn spawn_config_without_effort_field_decodes_to_none() {
         let raw = r#"{
-            "v": 34,
+            "v": 35,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -6633,7 +6667,7 @@ mod tests {
     #[test]
     fn spawn_guardrail_policy_and_incarnation_round_trip_contract() {
         let raw = r#"{
-            "v": 34,
+            "v": 35,
             "kind": "command",
             "commandId": "cmd-policy",
             "command": {
@@ -6731,7 +6765,7 @@ mod tests {
             r#"{"commandPrefixes":[["git"],["git"]]}"#.to_string(),
         ] {
             let raw = format!(
-                r#"{{"v":34,"kind":"command","commandId":"bad","command":{{
+                r#"{{"v":35,"kind":"command","commandId":"bad","command":{{
                     "type":"SpawnAgent", "taskId": "1", "executionGeneration": 0,"agentId":"42","adapterType":"claude",
                     "config":{{"model":"haiku","extraArgs":[],"env":{{}},"sealedEnv":{{}},"inactivityIdleSecs":1,"autoCompactTokens":300000,"guardrailPolicy":{policy}}},
                     "mcpConfig":{{"mcpConfigRevision":1,"servers":{{}}}}
@@ -6794,7 +6828,7 @@ mod tests {
     fn deserialize_send_input_command() {
         // Without triggeringEventId — field should default to None.
         let raw = r#"{
-            "v": 34,
+            "v": 35,
             "kind": "command",
             "commandId": "cmd-1",
             "command": {
@@ -6833,7 +6867,7 @@ mod tests {
 
         // With triggeringEventId — field should round-trip correctly.
         let raw_with_id = r#"{
-            "v": 34,
+            "v": 35,
             "kind": "command",
             "commandId": "cmd-1b",
             "command": {
@@ -6876,7 +6910,7 @@ mod tests {
         // The generation fence is optional on the wire — an omitted field must
         // deserialize as "unfenced", not fail.
         let raw = r#"{
-            "v": 34,
+            "v": 35,
             "kind": "command",
             "commandId": "cmd-c1",
             "command": {
@@ -6897,7 +6931,7 @@ mod tests {
         }
 
         let raw_fenced = r#"{
-            "v": 34,
+            "v": 35,
             "kind": "command",
             "commandId": "cmd-c2",
             "command": {
@@ -6922,7 +6956,7 @@ mod tests {
     #[test]
     fn deserialize_stop_agent_command() {
         let raw = r#"{
-            "v": 34,
+            "v": 35,
             "kind": "command",
             "commandId": "cmd-2",
             "command": {
@@ -6957,7 +6991,7 @@ mod tests {
     #[test]
     fn stop_agent_requires_exact_identity_on_the_wire() {
         let valid = serde_json::json!({
-            "v": 34,
+            "v": 35,
             "kind": "command",
             "commandId": "cmd-stop-identity",
             "command": {
@@ -6980,7 +7014,7 @@ mod tests {
     #[test]
     fn deserialize_authenticate_cli_command() {
         let raw = r#"{
-            "v": 34,
+            "v": 35,
             "kind": "command",
             "commandId": "cmd-3",
             "command": {
@@ -7113,6 +7147,20 @@ mod tests {
         let json2 = serde_json::to_value(&ws2).unwrap();
         assert_eq!(json2["activity"]["detail"]["attempt"], 2);
         assert!(json2["activity"]["detail"].get("max").is_none());
+    }
+
+    #[test]
+    fn working_responding_activity_wire_shape() {
+        let ws = agent_state_to_wire(&AgentState::Working(Some(WorkingActivity::Responding(
+            "Still exploring: the inbound path".into(),
+        ))));
+        assert_eq!(
+            serde_json::to_value(&ws).unwrap(),
+            serde_json::json!({
+                "newState": "working",
+                "activity": { "type": "responding", "detail": "Still exploring: the inbound path" },
+            })
+        );
     }
 
     #[test]
@@ -8121,7 +8169,7 @@ mod tests {
     #[test]
     fn deserialize_interrupt_agent_command() {
         let raw = r#"{
-            "v": 34,
+            "v": 35,
             "kind": "command",
             "commandId": "cmd-5",
             "command": {
@@ -8175,14 +8223,14 @@ mod tests {
         }
 
         let missing_epoch: ControlPlaneMessage = serde_json::from_str(
-            r#"{"v":34,"kind":"command","commandId":"interrupt","command":{"type":"InterruptAgent","agentId":"42","expectedSpawnIncarnationId":"550e8400-e29b-41d4-a716-446655440000"}}"#,
+            r#"{"v":35,"kind":"command","commandId":"interrupt","command":{"type":"InterruptAgent","agentId":"42","expectedSpawnIncarnationId":"550e8400-e29b-41d4-a716-446655440000"}}"#,
         )
         .unwrap();
         assert!(validate_protocol_compatibility(&missing_epoch).is_err());
         assert!(wire_command_to_command(missing_epoch.command).is_err());
 
         let noncanonical: ControlPlaneMessage = serde_json::from_str(
-            r#"{"v":34,"kind":"command","commandId":"interrupt","command":{"type":"InterruptAgent","agentId":"42","expectedSpawnIncarnationId":"550E8400-E29B-41D4-A716-446655440000","expectedTurnEpoch":9}}"#,
+            r#"{"v":35,"kind":"command","commandId":"interrupt","command":{"type":"InterruptAgent","agentId":"42","expectedSpawnIncarnationId":"550E8400-E29B-41D4-A716-446655440000","expectedTurnEpoch":9}}"#,
         )
         .unwrap();
         assert!(validate_protocol_compatibility(&noncanonical)
@@ -8290,7 +8338,7 @@ mod tests {
     #[test]
     fn deserialize_spawn_agent_without_session_id() {
         let raw = r#"{
-            "v": 34,
+            "v": 35,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -8331,7 +8379,7 @@ mod tests {
             "main.lock",
         ] {
             let raw = serde_json::json!({
-                "v": 34, "kind": "command", "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "v": 35, "kind": "command", "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
                 "command": {"type": "FetchRepo", "agentId": "42", "repoUrl": "https://example.com/repo",
                     "gitToken": null, "authScheme": null, "branch": branch}
             });
@@ -8350,7 +8398,7 @@ mod tests {
     #[test]
     fn bounded_fetch_validates_deadline() {
         for deadline in [0_u64, 1_800_000_000_000, 9_007_199_254_740_992] {
-            let raw = serde_json::json!({"v":34,"kind":"command","commandId":"fetch",
+            let raw = serde_json::json!({"v":35,"kind":"command","commandId":"fetch",
                 "command":{"type":"FetchRepo","agentId":"1","repoUrl":"https://forge/repo",
                     "gitToken":null,"authScheme":null,"deadlineMs":deadline}});
             let msg: ControlPlaneMessage = decode_message(&raw.to_string()).unwrap();
@@ -8362,7 +8410,7 @@ mod tests {
     #[test]
     fn deserialize_fetch_repo_command() {
         let raw = r#"{
-            "v": 34,
+            "v": 35,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -8397,7 +8445,7 @@ mod tests {
     #[test]
     fn deserialize_git_push_ssh_command() {
         let raw = r#"{
-            "v": 34,
+            "v": 35,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -8436,7 +8484,7 @@ mod tests {
     #[test]
     fn deserialize_git_push_command() {
         let raw = r#"{
-            "v": 34,
+            "v": 35,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -8682,7 +8730,7 @@ mod tests {
     #[test]
     fn start_preview_tunnel_service_playwright_parses() {
         let raw = r#"{
-            "v": 34,
+            "v": 35,
             "kind": "command",
             "commandId": "cmd-pt-2",
             "command": {
@@ -8711,7 +8759,7 @@ mod tests {
     #[test]
     fn start_preview_tunnel_service_dev_server_explicit_parses() {
         let raw = r#"{
-            "v": 34,
+            "v": 35,
             "kind": "command",
             "commandId": "cmd-pt-3",
             "command": {
@@ -8736,7 +8784,7 @@ mod tests {
     #[test]
     fn stop_preview_tunnel_service_dev_server_parses() {
         let raw = r#"{
-            "v": 34,
+            "v": 35,
             "kind": "command",
             "commandId": "cmd-pt-4",
             "command": {

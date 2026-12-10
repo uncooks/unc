@@ -55,7 +55,7 @@ import type { ResolvedMcpSession } from "@/server/mcp/session";
 import { tracer, recordError, recordRejection } from "@/server/tracing";
 import { SpanStatusCode } from "@opentelemetry/api";
 import type { JsonValue } from "@/lib/json-value";
-import type { EntityRefJson, MemorySearchResultHit } from "@/server/db/json-types";
+import type { ChannelPostJson, EntityRefJson, MemorySearchResultHit } from "@/server/db/json-types";
 import { parseDocumentTaskRefSource, parseUncRef } from "@/lib/unc-ref";
 import { maybePollLoopNudge } from "./poll-loop";
 import { registerCoordinatorTools } from "./tools/coordinator";
@@ -332,6 +332,7 @@ function isPlainText(v: object): v is PlainText {
  */
 const WITH_META_BRAND = "__unc_with_meta__" as const;
 interface McpToolMeta {
+  channelPost?: ChannelPostJson;
   uncover?: UncoverToolMetadata;
   /** Renderer-only facts; not part of raw results or invocation receipts. */
   presentation?: ToolPresentation;
@@ -922,6 +923,9 @@ export async function registerMcpTools(
                   ? redactUncoverArgs(safeStringify(input), meta?.uncover)
                   : safeStringify(input),
                 ...(meta?.uncover ? { uncover: meta.uncover } : {}),
+                ...(toolName === "post_to_channel" && meta?.channelPost
+                  ? { channelPost: meta.channelPost }
+                  : {}),
                 ...(receipt
                   ? { invocation: { canonicalInput: receipt.canonicalInput, response: wireData } }
                   : {}),
@@ -967,7 +971,12 @@ export async function registerMcpTools(
             ? validatorRequestAuthority.run(authority, invoke)
             : invoke());
           const { wireData, meta, materialization, plainText } = describeToolResult(data);
-          if (!journalOwned) await journal(db, data);
+          if (!journalOwned) {
+            // Channel post prose is retained in the audit. Keep SQL parameters
+            // out of diagnostics even if the separate journal write fails.
+            if (toolName === "post_to_channel") await outboxCallerBoundary(() => journal(db, data));
+            else await journal(db, data);
+          }
           if (meta?.failure) recordError(span, meta.failure.error, meta.failure.message);
           else span.setStatus({ code: SpanStatusCode.OK });
           if (materialization && session.source === "runtime") {

@@ -129,6 +129,7 @@ import {
   UncoverReportDialog,
 } from "@/components/uncover/uncover-report-dialog";
 import { SidebarAccountMenu } from "@/components/sidebar-account-menu";
+import { SidebarDiscussionsLink, SidebarHelpMenu } from "@/components/sidebar-help";
 import { useModKey } from "@/hooks/use-mod-key";
 import { useScrollOverflowEdges } from "@/hooks/use-scroll-overflow-edges";
 import { useNow } from "@/hooks/use-now";
@@ -387,8 +388,8 @@ export function TaskRow({
   onNavigate?: () => void;
   dim?: boolean;
   /** `draft`: a Tasks pane backlog row. A blank dot column keeps its `#N`
-   *  (t3) and title on the live rows' edges; the title rests at t2 and steps
-   *  up to t1 when hovered, selected or unseen. The quick-archive × sits at
+   *  (t3, t2 when unseen) and title on the live rows' edges; the title rests
+   *  at t2 and steps up to t1 when hovered, selected or unseen. The quick-archive × sits at
    *  the right end.
    *  `nested`: a never-started follow-up under its running parent — a `└`
    *  in the dot column, then `#N` and the title; fold-in and × at the right
@@ -420,6 +421,8 @@ export function TaskRow({
   // `isPending` also tints the row; the dot itself (its mark and animation) is
   // rendered by <StatusDot>.
   const isPending = hasPendingUserAttention(task);
+  // A bold title; a draft's `#N` steps up with it.
+  const boldTitle = !dim && (isPending || unseen);
   const taskHref = useTaskHref();
   // Creator avatar, shown ONLY while the scope is "everyone" — that is exactly
   // when the list is mixed and the question "whose is this?" arises. Scoped to
@@ -477,7 +480,9 @@ export function TaskRow({
           {isDraft ? (
             <>
               <span aria-hidden className="size-2 shrink-0" />
-              <span className="shrink-0 font-mono text-xs text-t3">#{task.number}</span>
+              <span className={cn("shrink-0 font-mono text-xs", boldTitle ? "text-t2" : "text-t3")}>
+                #{task.number}
+              </span>
             </>
           ) : isNested ? (
             <>
@@ -525,7 +530,7 @@ export function TaskRow({
               coversTitle && (isNested ? "row-title-cover-wide" : "row-title-cover"),
               dim
                 ? "text-t2"
-                : isPending || unseen
+                : boldTitle
                   ? "font-medium text-t1"
                   : isDraft && !isActive
                     ? "draft-title"
@@ -3155,8 +3160,9 @@ export function AppSidebarLeft({
 
           {/* No top border; the sidebar is transparent chrome, so a divider here
           reads as the same unwanted seam removed from the content edges. The
-          account dropup's trigger is fixed-width; the theme toggle keeps the
-          row's far end. */}
+          account dropup's trigger shrinks to leave room for the icon cluster:
+          bug report, Discussions, Help, and the theme toggle at the row's far
+          end. */}
           <SidebarFooter className="gap-1 px-3 pt-2 pb-2.5">
             <div className="flex items-center gap-1">
               <SidebarAccountMenu
@@ -3172,6 +3178,8 @@ export function AppSidebarLeft({
                     setReportOpen(true);
                   }}
                 />
+                <SidebarDiscussionsLink />
+                <SidebarHelpMenu />
                 <DarkModeToggle />
               </div>
             </div>

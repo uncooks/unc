@@ -1,3 +1,4 @@
+import { hasRuntimeDueWork } from "@/server/runtime/idle";
 import { fixtureCredentials, insertFixtureCredential } from "../helpers/fixture-authority";
 import { seedAccount } from "../helpers/secrets";
 import { SHARED_POLICY_ATTEMPTS, useFakeContentionClock } from "../helpers/contention-clock";
@@ -6128,7 +6129,9 @@ describe("loop schedule trigger", () => {
         const next = await e2e.runScheduleTick(input);
         expect(next.decision).toBe("followup");
         expect(next.taskId).toBe(first.taskId);
-        expect(next.messages).toEqual(["Prepare the next report"]);
+        const attributedReport =
+          "Event schedule.tick, outside this task's channels.\n\nPrepare the next report";
+        expect(next.messages).toEqual([attributedReport]);
         if (started) {
           const pending = await db
             .select()
@@ -6145,7 +6148,7 @@ describe("loop schedule trigger", () => {
           });
         }
         const repeated = await e2e.runScheduleTick(input);
-        expect(repeated.messages).toEqual(["Prepare the next report", "Prepare the next report"]);
+        expect(repeated.messages).toEqual([attributedReport, attributedReport]);
         await caller.setEnabled({ loopId: created.id, enabled: false });
         await expect(e2e.runScheduleTick(input)).rejects.toThrow("enabled Schedule loop");
       } finally {
@@ -6571,7 +6574,10 @@ describe("loop schedule trigger", () => {
         .where(eq(taskInputMailbox.taskId, required(first.taskId))),
     ).toMatchObject([
       // The schedule's own fire time is an allowlisted value: no fence, no notice.
-      { payload: "Next report 2030-01-14T09:00:00.000Z" },
+      {
+        payload:
+          "Event schedule.tick, outside this task's channels.\n\nNext report 2030-01-14T09:00:00.000Z",
+      },
     ]);
   });
   it.each([
@@ -9714,6 +9720,9 @@ describe("explicit forge automation Connect", () => {
       );
       const admitted = await db.transaction((tx) => admitInboxOccurrence(tx, event));
       const id = required(admitted.deliveryId);
+      await db.update(runtimes).set({ status: "disconnected" });
+      await db.update(runtimes).set({ status: "idle" }).where(eq(runtimes.id, runtimeId));
+      expect(await hasRuntimeDueWork(db, runtimeId)).toBe(false);
       const before = await tableCounts();
       await processIntegrationDelivery(db, id);
       expect(await tableCounts()).toEqual(before);

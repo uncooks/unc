@@ -1,3 +1,9 @@
+import {
+  forgeRuntimeWaitCode,
+  isForgeRuntimeWaitCode,
+  publicRoutingRetryReason,
+} from "./runtime-wait";
+import { routingRuntimeNotHeldSql } from "@/server/runtime/repository-reach";
 import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
 import { describeDbError } from "@/server/db/error";
 import {
@@ -70,7 +76,7 @@ import {
   discardStagedSubject,
   routeIdentityHeldDeletion,
 } from "./mutations";
-import { and, or, sql, eq, isNull, isNotNull, inArray, gt } from "drizzle-orm";
+import { and, or, sql, eq, isNull, isNotNull, inArray, gt, type SQL } from "drizzle-orm";
 import type { JsonValue } from "@/lib/json-value";
 import { getDb, type AppDb } from "@/server/db/client";
 import type { CandidateSnapshot, RenderedIntent, IntegrationActor } from "@/server/db/json-types";
@@ -891,12 +897,13 @@ async function runIntegrationDeliveryAttempt(
           : live?.status === "awaiting_identity" || live?.status === "pending"
             ? live.dueAt
             : null,
-      preserveRetry: true,
+      preserveRetry: !isForgeRuntimeWaitCode(live?.retryLastError ?? null),
     };
   } catch (error) {
     if (error instanceof RoutingDeferred)
       return {
-        retryable: `deferred:${error.reason}`,
+        retryable:
+          forgeRuntimeWaitCode(routingExternalReport(error.external)) ?? `deferred:${error.reason}`,
         external: routingExternalReport(error.external),
       };
     throw error;
@@ -909,24 +916,18 @@ const integrationDeliveryExternalClaim = {
     await settleExhaustedRoutingDelivery(owner, { row, retryGaveUpAtExact: null });
   },
 };
-const unlinkedDeliveryClaimSql = sql`NOT ${inboundDeliveryHasBlockedWorkSql(sql`${integrationInboxDeliveries.id}`)}`;
+const runnableDeliverySql = (now?: Date | SQL) =>
+  sql`${inArray(integrationInboxDeliveries.status, ["pending", "held", "awaiting_decision", "awaiting_identity"])}
+    AND ${integrationInboxDeliveries.retryGaveUpAt} IS NULL
+    AND ${routingRuntimeNotHeldSql("integration_inbox_deliveries", now)}
+    AND NOT ${inboundDeliveryHasBlockedWorkSql(sql`${integrationInboxDeliveries.id}`)}`;
 
 async function processIntegrationDeliveryInternal(db: AppDb, id: string): Promise<void> {
   const rows = await claimDueRows(db, {
     ...integrationDeliveryColumns,
     ...integrationDeliveryExternalClaim,
     limit: 1,
-    extraPredicate: and(
-      unlinkedDeliveryClaimSql,
-      isNull(integrationInboxDeliveries.retryGaveUpAt),
-      eq(integrationInboxDeliveries.id, id),
-      inArray(integrationInboxDeliveries.status, [
-        "pending",
-        "held",
-        "awaiting_decision",
-        "awaiting_identity",
-      ]),
-    ),
+    extraPredicate: and(runnableDeliverySql(), eq(integrationInboxDeliveries.id, id)),
   });
   for (const row of rows) {
     const outcome = await runIntegrationDeliveryAttempt(db, row);
@@ -990,17 +991,9 @@ export function createIntegrationDeliveryJob(
   const claim = defineDueClaim({
     ...integrationDeliveryColumns,
     ...integrationDeliveryExternalClaim,
+    directRangeClaim: true,
     name: "integration-inbox-delivery",
-    extraPredicate: and(
-      inArray(integrationInboxDeliveries.status, [
-        "pending",
-        "held",
-        "awaiting_decision",
-        "awaiting_identity",
-      ]),
-      isNull(integrationInboxDeliveries.retryGaveUpAt),
-      unlinkedDeliveryClaimSql,
-    ),
+    extraPredicate: runnableDeliverySql,
   });
   return {
     planCases: () => [
@@ -1246,7 +1239,10 @@ async function settleExhaustedRoutingDelivery(
           dueAt: null,
           routingTrace: [
             ...row.routingTrace.slice(-63),
-            { step: "retry", reason: row.retryLastError ?? "retry_exhausted" },
+            {
+              step: "retry",
+              reason: publicRoutingRetryReason(row.retryLastError ?? "retry_exhausted"),
+            },
           ],
         })
         .where(eq(integrationInboxDeliveries.id, row.id));

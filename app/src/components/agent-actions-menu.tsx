@@ -31,7 +31,7 @@ import type { AgentDisplayState } from "@/lib/status-tone";
 import type { PtyOutputCallback } from "@/hooks/use-task-ui-events";
 import { serializeUiWsMessage } from "@/lib/ui-event-wire";
 import { cn } from "@/lib/utils";
-import { useTaskCommand } from "@/hooks/use-task-command";
+import { useDiscardUnknownStart, useTaskCommand } from "@/hooks/use-task-command";
 
 /**
  * The parts of an agent row this menu reads. Deliberately structural rather
@@ -179,6 +179,7 @@ export function AgentActionsMenu({
     },
   });
   const command = useTaskCommand(projectId, taskId, "agent", `agent:${String(agent.id)}`);
+  const discardUnknownStart = useDiscardUnknownStart(taskId);
   const respawnAgent = {
     isPending: command.entries.some((entry) => entry.kind === "respawnAgent"),
   };
@@ -378,6 +379,9 @@ export function AgentActionsMenu({
                 if (agent.executionPaused || !readiness.canControlAgents || command.pending) return;
                 if (stoppingFromDialog) return;
                 setStoppingFromDialog(true);
+                // Stopping ends a start that may never have landed; its retries
+                // would otherwise hold the stop in the task's queue.
+                discardUnknownStart();
                 void command
                   .enqueueAndWait(
                     "stopAgent",

@@ -178,7 +178,8 @@ const projectTarget = {
 /** Inline each owner’s project and mode restrictions before selecting its credential. */
 export function demandProjectCredentialsSql(): SQL {
   return sql`demand_project_credentials AS NOT MATERIALIZED (
-    SELECT p.*, mode.force_pat, mode.prefer_pat, cred.kind, cred.credential_key
+    SELECT p.*, mode.force_pat, mode.prefer_pat, cred.kind, cred.credential_key,
+      ${repositoryScopeKeySql({ ...projectTarget, repoId: projectTarget.forgeRepoId })} AS scope_key
     FROM projects p CROSS JOIN (VALUES (false,false),(true,false),(false,true)) mode(force_pat,prefer_pat)
     CROSS JOIN LATERAL (${selectedCredentialRelation(projectTarget, {
       forcePat: sql`mode.force_pat`,
@@ -261,11 +262,15 @@ export function forgeDueKeyProjection(
     : sql`p.git_provider`;
   const url = frozenRepository ? sql`coalesce(${row}.repo_url, p.repo_url)` : sql`p.repo_url`;
   const repoId = sql`p.forge_repo_id`;
-  const scopeKey = repositoryScopeKeySql({
-    provider,
-    repoUrl: url,
-    repoId: frozenRepository ? sql`frozen_scope.repo_id` : repoId,
-  });
+  const shared = projection === "demand";
+  const scopeKey =
+    shared && !frozenRepository
+      ? sql`p.scope_key`
+      : repositoryScopeKeySql({
+          provider,
+          repoUrl: url,
+          repoId: frozenRepository ? sql`frozen_scope.repo_id` : repoId,
+        });
   const frozenScopeJoin = frozenRepository
     ? sql`CROSS JOIN LATERAL (
     SELECT CASE WHEN ${repositoryScopeKeySql({ provider, repoUrl: sql`p.repo_url` })}
@@ -278,9 +283,10 @@ export function forgeDueKeyProjection(
       ? sql`p.git_provider = 'github'`
       : sql`false`;
   const preferPat = frozenRepository ? sql`${row}.deletion_request_id IS NOT NULL` : sql`false`;
-  const shared = projection === "demand";
+  // A frozen target can outlive its project; every ordinary target requires its project URL.
+  const demandJoin = frozenRepository ? sql`LEFT JOIN` : sql`JOIN`;
   const projectJoin = shared
-    ? sql`LEFT JOIN demand_project_credentials p ON p.id = ${row}.project_id
+    ? sql`${demandJoin} demand_project_credentials p ON p.id = ${row}.project_id
       AND p.force_pat = (${forcePat}) AND p.prefer_pat = (${preferPat})`
     : sql`LEFT JOIN projects p ON p.id = ${row}.project_id
       CROSS JOIN LATERAL (${selectedCredentialRelation(projectTarget, { forcePat, preferPat, identityOnly: keysOnly })}) forge_credential`;

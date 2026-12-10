@@ -183,18 +183,33 @@ describe("runtime settings", () => {
       });
       const shared = await caller.create({ name: "shared", accountId: s.accountId });
       for (const runtimeId of [dedicated.id, shared.id]) {
-        const defaults = { runtimeId, maxAgents: 2, agentIdleTimeoutSeconds: 120 };
+        const defaults = { runtimeId, name: "runner", maxAgents: 2, agentIdleTimeoutSeconds: 120 };
         for (const [maxAgents, agentIdleTimeoutSeconds] of [
           [1, 30],
           [128, 86_400],
           [null, 120],
         ] as const) {
-          const values = { maxAgents, agentIdleTimeoutSeconds };
+          const values = { name: "runner", maxAgents, agentIdleTimeoutSeconds };
           await expect(caller.updateSettings({ runtimeId, ...values })).resolves.toEqual(values);
           expect(
             (await db.select().from(runtimes).where(eq(runtimes.id, runtimeId)))[0],
           ).toMatchObject(values);
         }
+        await expect(
+          caller.updateSettings({ ...defaults, name: "  renamed  " }),
+        ).resolves.toMatchObject({ name: "renamed" });
+        expect((await db.select().from(runtimes).where(eq(runtimes.id, runtimeId)))[0]?.name).toBe(
+          "renamed",
+        );
+        await expect(caller.slotUsage({ runtimeId })).resolves.toMatchObject({ name: "renamed" });
+        for (const name of ["", "   ", "x".repeat(65)])
+          await expect(caller.updateSettings({ ...defaults, name })).rejects.toMatchObject({
+            code: "BAD_REQUEST",
+          });
+        for (const name of ["", "x".repeat(65)])
+          await expect(
+            db.update(runtimes).set({ name }).where(eq(runtimes.id, runtimeId)),
+          ).rejects.toThrow();
         for (const maxAgents of [0, 129, 1.5])
           await expect(caller.updateSettings({ ...defaults, maxAgents })).rejects.toMatchObject({
             code: "BAD_REQUEST",
@@ -211,7 +226,7 @@ describe("runtime settings", () => {
         .update(members)
         .set({ role: "member" })
         .where(and(eq(members.userId, s.userId), eq(members.organizationId, s.accountId)));
-      const values = { maxAgents: 3, agentIdleTimeoutSeconds: 150 };
+      const values = { name: "member edit", maxAgents: 3, agentIdleTimeoutSeconds: 150 };
       await expect(
         caller.updateSettings({ runtimeId: shared.id, ...values }),
       ).rejects.toMatchObject({ code: "FORBIDDEN" });
@@ -229,11 +244,12 @@ describe("runtime settings", () => {
       const s = await scaffoldTask(db, { withWorker: false });
       const caller = callerFor(db, s);
       const { id: runtimeId } = await caller.create({ name: "atomic", accountId: s.accountId });
-      const values = { maxAgents: 5, agentIdleTimeoutSeconds: 240 };
+      const values = { name: "atomic renamed", maxAgents: 5, agentIdleTimeoutSeconds: 240 };
       const readSettings = async () =>
         (
           await db
             .select({
+              name: runtimes.name,
               maxAgents: runtimes.maxAgents,
               agentIdleTimeoutSeconds: runtimes.agentIdleTimeoutSeconds,
             })

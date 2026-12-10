@@ -1,3 +1,5 @@
+import { forgeRuntimeWaitCode, mailboxHeadSql } from "./runtime-wait";
+import { routingRuntimeNotHeldSql } from "@/server/runtime/repository-reach";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import {
   lockFailureRecipientCandidates,
@@ -25,7 +27,7 @@ import {
   StagedSenderIneligible,
   type RoutingSourceAuthorization,
 } from "./source-channel";
-import { and, asc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
 import { ulid } from "ulid";
 import {
   pendingAgentInputs,
@@ -37,6 +39,8 @@ import {
   integrationInboxDeliveries,
   integrationReceipts,
   integrationSubjects,
+  taskChannels,
+  users,
 } from "@/server/db/schema";
 import { dbNow } from "@/server/db/sql-clock";
 import {
@@ -52,6 +56,7 @@ import {
   type DocumentAttachmentNoticeTrigger,
 } from "@/server/engine/document-attachments";
 import type { SystemInputSender } from "@/server/engine/system-input-payload";
+import type { IntegrationInputPresentationJson } from "@/server/db/json-types";
 import type { Tx } from "@/server/task-state/tx";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { getDb, type AppDb } from "@/server/db/client";
@@ -75,8 +80,31 @@ import { subjectRoutingBasis } from "./subject-basis";
 import { logRoutingDiagnostic } from "./diagnostics";
 import { RoutingDeferred, RoutingRefusal, RoutingRetry } from "./settlement-errors";
 import { lockIntegrationSubject } from "./subject-lock";
-import { scopedKey, type InboxOccurrence } from "./registry";
+import { getIntegrationProvider, scopedKey, type InboxOccurrence } from "./registry";
 import { decorateDeliveryAttachmentInput, linkDeliveryAttachments } from "./attachments";
+
+import { formatUserWire } from "@/server/ids/wire";
+import { formatIntegrationInputSource } from "@/server/engine/messages/channels";
+import { withUntrustedNotice } from "@/server/engine/messages/untrusted-input";
+import { matchesChannelContextSource } from "./channel-context";
+import { isDetachedManualChannel, matchesTaskChannel } from "./channel-identity";
+
+type IntegrationPresentation = NonNullable<(typeof taskInputMailbox.$inferSelect)["presentation"]>;
+const INTEGRATION_DISPLAY_BODY_MAX_CHARS = 16_000;
+
+/** Template rendering may clip a UTF-16 string; keep the stored display facts JSONB-safe. */
+function safePresentationText(text: string): string {
+  return text.replaceAll("\u0000", "").toWellFormed();
+}
+
+function boundedPresentationBody(text: string): string {
+  const safe = safePresentationText(text);
+  if (safe.length <= INTEGRATION_DISPLAY_BODY_MAX_CHARS) return safe;
+  let end = INTEGRATION_DISPLAY_BODY_MAX_CHARS - 1;
+  const last = safe.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end--;
+  return `${safe.slice(0, end)}…`;
+}
 
 interface IntegrationInput {
   sourceAuthorization: RoutingSourceAuthorization;
@@ -84,9 +112,115 @@ interface IntegrationInput {
   deliveryId: string;
   payload: string;
   sender: SystemInputSender;
+  presentation?: IntegrationPresentation;
   createdAt?: Date;
   /** Deferred attachment notices of this delivery, reserved beside its input. */
   attachmentNotices?: IntegrationAttachmentNotices;
+}
+
+export type IntegrationAdmission = IntegrationInput & {
+  displayBody: string;
+  origin: {
+    inbox: InboxOccurrence;
+    authorizedMember: boolean;
+    extraSourceChannelIds?: string[];
+  };
+};
+
+/** Compose once at admission from the transaction's authorized source metadata. */
+export async function composeIntegrationInputPayload(
+  tx: Tx,
+  input: Pick<
+    IntegrationAdmission,
+    | "taskId"
+    | "deliveryId"
+    | "sourceAuthorization"
+    | "sender"
+    | "origin"
+    | "payload"
+    | "displayBody"
+  >,
+): Promise<{ payload: string; presentation: IntegrationPresentation }> {
+  const { inbox, authorizedMember, extraSourceChannelIds = [] } = input.origin;
+  const sourceIds = [
+    ...new Set([
+      ...routingSourceChannelIds(tx, input.taskId, input.deliveryId, input.sourceAuthorization),
+      ...extraSourceChannelIds,
+    ]),
+  ];
+  const sources = sourceIds.length
+    ? await tx
+        .select()
+        .from(taskChannels)
+        .where(and(eq(taskChannels.taskId, input.taskId), inArray(taskChannels.id, sourceIds)))
+    : [];
+  const eligible = sources.filter((channel) => !isDetachedManualChannel(channel));
+  const trigger = getIntegrationProvider(inbox.provider).deriveTriggerChannel?.(inbox);
+  const exact = trigger ? eligible.filter((channel) => matchesTaskChannel(channel, trigger)) : [];
+  const matching =
+    exact.length === 1
+      ? exact
+      : eligible.filter((channel) => matchesChannelContextSource(channel, inbox, trigger));
+  const channel = matching.length === 1 ? matching[0] : undefined;
+  const arrival =
+    channel && (channel.status === "active" || channel.status === "closed")
+      ? { channelId: channel.id, closed: channel.status === "closed" }
+      : null;
+  const [member] =
+    authorizedMember && input.sender.userId
+      ? await tx.select({ name: users.name }).from(users).where(eq(users.id, input.sender.userId))
+      : [];
+  const eventType = inbox.eventType.startsWith(`${inbox.provider}.`)
+    ? inbox.eventType
+    : `${inbox.provider}.${inbox.eventType}`;
+  const line = formatIntegrationInputSource({
+    sender: member
+      ? { kind: "member", handle: formatUserWire(member.name) }
+      : inbox.actor.isBot && !inbox.actor.machine
+        ? { kind: "bot" }
+        : { kind: "event", eventType },
+    provider: inbox.provider,
+    arrival,
+    ownerOnly: sources.some((source) => source.privacy === "private"),
+  });
+  const providerUserId = safePresentationText(inbox.actor.providerUserId);
+  const login =
+    typeof inbox.envelope.subject.actorLogin === "string"
+      ? { login: safePresentationText(inbox.envelope.subject.actorLogin) }
+      : {};
+  const author: IntegrationInputPresentationJson["author"] = inbox.actor.machine
+    ? { kind: "machine" }
+    : authorizedMember && input.sender.userId
+      ? {
+          kind: "member",
+          userId: safePresentationText(input.sender.userId),
+          providerUserId,
+          ...login,
+        }
+      : inbox.actor.isBot
+        ? { kind: "bot", providerUserId, ...login }
+        : { kind: "external", providerUserId, ...login };
+  return {
+    payload: withUntrustedNotice([line, input.payload].join("\n\n")),
+    presentation: {
+      body: boundedPresentationBody(input.displayBody),
+      integration: {
+        provider: safePresentationText(inbox.provider),
+        eventType: safePresentationText(eventType),
+        author,
+        ...(channel
+          ? {
+              channel: {
+                id: safePresentationText(channel.id),
+                provider: safePresentationText(channel.provider),
+                kind: safePresentationText(channel.kind),
+                ...(channel.status === "closed" ? { closed: true as const } : {}),
+              },
+            }
+          : {}),
+      },
+    },
+  };
 }
 
 /** The grants a delivery's text made, and that text as its input carries it. */
@@ -163,7 +297,7 @@ async function insertIntegrationPendingInput(
       createdAt,
       coveredAttachmentNotices,
     },
-    { emit: { kind: "integration_delivery", sender: input.sender } },
+    { emit: { kind: "integration_delivery", sender: input.sender, ...input.presentation } },
     { ignoreConflict: true },
   );
   if (inserted.row)
@@ -180,7 +314,7 @@ async function insertIntegrationPendingInput(
 /** Backlog admission is serialized by the caller's task lock. */
 export async function insertIntegrationInput(
   tx: Tx,
-  input: IntegrationInput & { coordinatorId: number | null; started: boolean },
+  input: IntegrationAdmission & { coordinatorId: number | null; started: boolean },
 ): Promise<{ pendingInputId: string | null; mailboxId: string | null; event?: EventRow }> {
   assertRoutingSourceAuthorization(tx, input.taskId, input.deliveryId, input.sourceAuthorization);
   await recordChannelInputStatus(
@@ -189,9 +323,11 @@ export async function insertIntegrationInput(
     input.deliveryId,
     routingSourceChannelIds(tx, input.taskId, input.deliveryId, input.sourceAuthorization),
   );
+  const composed = await composeIntegrationInputPayload(tx, input);
   input = {
     ...input,
-    payload: await decorateDeliveryAttachmentInput(tx, input.deliveryId, input.payload),
+    presentation: composed.presentation,
+    payload: await decorateDeliveryAttachmentInput(tx, input.deliveryId, composed.payload),
   };
   const [backlog] = await tx
     .select({ id: taskInputMailbox.id })
@@ -206,6 +342,7 @@ export async function insertIntegrationInput(
         deliveryId: input.deliveryId,
         payload: input.payload,
         sender: input.sender,
+        presentation: input.presentation,
         sourceChannelIds: routingSourceChannelIds(
           tx,
           input.taskId,
@@ -250,14 +387,17 @@ export async function armTaskInputMailbox(tx: Tx, taskId: string): Promise<void>
 
 const snapshotKey = (entries: MailboxEntry[]) =>
   JSON.stringify(
-    entries.map(({ id, deliveryId, sequence, payload, sender, sourceChannelIds }) => ({
-      id,
-      deliveryId,
-      sequence,
-      payload,
-      sender,
-      sourceChannelIds,
-    })),
+    entries.map(
+      ({ id, deliveryId, sequence, payload, sender, presentation, sourceChannelIds }) => ({
+        id,
+        deliveryId,
+        sequence,
+        payload,
+        sender,
+        presentation,
+        sourceChannelIds,
+      }),
+    ),
   );
 
 async function refuseMailboxDelivery(tx: Tx, entry: MailboxEntry, reason: string): Promise<void> {
@@ -544,6 +684,7 @@ async function drainClaim(db: AppDb, taskId: string, claim: MailboxClaim): Promi
               deliveryId: entry.deliveryId,
               payload: entry.payload,
               sender: entry.sender,
+              ...(entry.presentation ? { presentation: entry.presentation } : {}),
               coordinatorId: coordinator.id,
             });
             const pendingInputId =
@@ -675,18 +816,10 @@ async function reconcileExhaustedMailbox(db: AppDb): Promise<void> {
   }
 }
 
-function mailboxClaimPredicate(taskId?: string) {
-  return and(
-    taskId ? eq(taskInputMailbox.taskId, taskId) : undefined,
-    // Drive discovery from the due/lease ranges. Check the live FIFO head
-    // per candidate, not by scanning or anti-joining the undrained queue.
-    sql`(SELECT ${taskInputMailbox.drainedAt} IS NULL AND NOT EXISTS (
-        SELECT 1 FROM task_input_mailbox AS earlier
-        WHERE earlier.task_id = ${taskInputMailbox.taskId} AND earlier.drained_at IS NULL
-          AND earlier.sequence < ${taskInputMailbox.sequence}
-        ORDER BY earlier.sequence DESC LIMIT 1 OFFSET 0)
-        OFFSET 0)`,
-  );
+function mailboxClaimPredicate(taskId?: string, now?: Date | SQL) {
+  // Seek from due/lease ranges, then verify the candidate's live FIFO head.
+  return sql`${mailboxHeadSql()} AND ${routingRuntimeNotHeldSql("task_input_mailbox", now)}
+    ${taskId ? sql`AND ${taskInputMailbox.taskId} = ${taskId}` : sql``}`;
 }
 
 /** The job polls through its compiled claim; a per-task drain claims that task's head. */
@@ -700,7 +833,7 @@ async function claimMailbox(
     return claimDueRows(db, {
       ...integrationMailboxColumns,
       ...options,
-      extraPredicate: mailboxClaimPredicate(source.taskId),
+      extraPredicate: mailboxClaimPredicate(source.taskId, options.now),
     });
   return claimDueRows(db, source, options);
 }
@@ -743,8 +876,9 @@ async function mailboxWorkerBoundary<T>(work: () => Promise<T>): Promise<T> {
 export function createIntegrationMailboxJob(db: AppDb): DueWorkJob<MailboxEntry> {
   const claim = defineDueClaim({
     ...integrationMailboxColumns,
+    directRangeClaim: true,
     name: "integration-mailbox-drain",
-    extraPredicate: mailboxClaimPredicate(),
+    extraPredicate: (now) => mailboxClaimPredicate(undefined, now),
   });
   return {
     planCases: () => [
@@ -764,7 +898,15 @@ export function createIntegrationMailboxJob(db: AppDb): DueWorkJob<MailboxEntry>
     claim: (_db, options) => mailboxWorkerBoundary(() => claimMailbox(db, options, claim)),
     run: (entry) =>
       mailboxWorkerBoundary(async () => {
-        await drainClaim(db, entry.taskId, { id: entry.id, claimToken: entry.claimToken ?? "" });
+        try {
+          await drainClaim(db, entry.taskId, { id: entry.id, claimToken: entry.claimToken ?? "" });
+        } catch (error) {
+          const report =
+            error instanceof RoutingDeferred ? routingExternalReport(error.external) : undefined;
+          const wait = forgeRuntimeWaitCode(report);
+          if (wait) return { retryable: wait, external: report };
+          throw error;
+        }
         return { next: null };
       }),
     complete: (entry, outcome) =>

@@ -2035,6 +2035,30 @@ describe("archive session", () => {
   });
 });
 
+describe("TaskRow draft number", () => {
+  const draftNumber = (unseen: boolean) => {
+    const html = renderToStaticMarkup(
+      createElement(TaskRow, {
+        projectId: "p1",
+        task: makeTask({ id: "draft", number: 42 }),
+        isActive: false,
+        variant: "draft",
+        unseen,
+      }),
+    );
+    return /<span class="([^"]*)">#42<\/span>/.exec(html)?.[1];
+  };
+
+  it("steps up to t2 beside an unseen draft's bold title", () => {
+    expect(draftNumber(true)).toContain("text-t2");
+    expect(draftNumber(true)).not.toContain("text-t3");
+  });
+
+  it("rests at t3 on a seen draft", () => {
+    expect(draftNumber(false)).toContain("text-t3");
+  });
+});
+
 describe("tasksPaneMembers", () => {
   it("admits manager tasks beside ordinary tasks", () => {
     const manager = makeTask({ id: "manager", number: 99, kind: "manager" });

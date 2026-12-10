@@ -164,6 +164,8 @@ type ClaimShape = Pick<
   externalObservation?: DueClaimSql;
   externalSuppressed?: DueClaimSql;
   limitOrderedRanges?: boolean;
+  /** Filter selective due/expiry ranges directly; fence local settlements separately from locked work. */
+  directRangeClaim?: boolean;
 };
 
 interface ClaimInputs {
@@ -302,6 +304,38 @@ function claimSql(shape: ClaimShape, inputs: ClaimInputs, variant: ClaimVariant)
   );
   const expired = sql`(${shape.claimUntilColumn} IS NOT NULL AND ${shape.claimUntilColumn} < ${now})`;
   const ready = sql`(${due} OR ${expired})`;
+  if (shape.directRangeClaim) {
+    if (observation || ownersClosed || Boolean(suppressed) !== variant.slow)
+      throw new Error("Unsupported direct range claim policy");
+    const rows = sql`SELECT ${shape.table}.ctid AS tid, ${shape.idColumn} AS id, ${shape.dueColumn} AS original_due,
+        ${expired} AS expired ${suppressed ? sql`, ${suppressed} AS suppressed` : sql``} FROM ${shape.table}
+      WHERE ${ready} ${extra} ORDER BY original_due NULLS FIRST, id`;
+    const lock = sql`${dueRowLockSql(shape.rowLock)} SKIP LOCKED`;
+    return sql`WITH ${
+      suppressed
+        ? sql`eligible AS MATERIALIZED (${rows}), external_slow AS MATERIALIZED (
+        SELECT id, original_due FROM eligible WHERE suppressed IS TRUE ORDER BY original_due NULLS FIRST, id LIMIT ${limit}),`
+        : sql``
+    }
+      candidates AS MATERIALIZED (
+      ${
+        suppressed
+          ? sql`SELECT e.* FROM eligible e CROSS JOIN LATERAL (
+          SELECT ctid FROM ${shape.table} AS locked_owner WHERE locked_owner.${sql.identifier(shape.idColumn.name)} = e.id LIMIT 1 ${lock}
+        ) locked WHERE e.suppressed IS FALSE AND locked.ctid = e.tid ORDER BY e.original_due NULLS FIRST, e.id LIMIT ${limit}`
+          : sql`${rows} LIMIT ${limit} ${lock}`
+      }
+    ), claimed AS (
+      UPDATE ${shape.table} SET ${sql.identifier(shape.claimTokenColumn.name)} = ${token},
+        ${sql.identifier(shape.claimUntilColumn.name)} = ${now} + make_interval(secs => ${leaseSecs}),
+        ${sql.identifier(shape.dueColumn.name)} = NULL
+      WHERE ${shape.table}.ctid = ANY(ARRAY(SELECT tid FROM candidates))
+      RETURNING ${shape.idColumn} AS id
+    ) SELECT candidates.id, candidates.expired, true AS external_observation,
+      false AS external_settlement, false AS owners_closed, original_due FROM candidates JOIN claimed USING(id)
+      ${suppressed ? sql`UNION ALL SELECT id, false, true, true, false, original_due FROM external_slow` : sql``}
+      ORDER BY original_due NULLS FIRST, id`;
+  }
   const eligible = sql`${ready} ${extra}`;
   const unsuppressed = suppressed ? sql`AND NOT (${suppressed})` : sql``;
   const slow = suppressed && variant.slow;
@@ -457,6 +491,8 @@ export interface DueClaimDefinition<
   probeExtraPredicate?: boolean;
   /** Independent rows may lock up to one poll's limit from each index range. */
   limitOrderedRanges?: boolean;
+  /** Filter selective due/expiry ranges directly; fence local settlements separately from locked work. */
+  directRangeClaim?: boolean;
   /** Process state that changes the statement's structure, read once per poll. */
   variant?: () => string;
   /**
@@ -491,6 +527,7 @@ export class DueClaim<T extends PgTable = PgTable, K extends DueRowKey<T> = DueR
     delete columns.externalObservation;
     delete columns.externalSuppressed;
     delete columns.limitOrderedRanges;
+    delete columns.directRangeClaim;
     delete columns.probeExtraPredicate;
     delete columns.variant;
     delete columns.clockBinding;
@@ -586,7 +623,13 @@ export class DueClaim<T extends PgTable = PgTable, K extends DueRowKey<T> = DueR
     return [
       ...(options.variants ?? [this.definition.variant?.() ?? ""]).map((variant): PlanCase => ({
         key: `${this.definition.name}:claim${variant ? `:${variant}` : ""}`,
-        selectiveOn: [`${relation}.${dueColumn.name}`, `${relation}.${claimUntilColumn.name}`],
+        selectiveOn: [
+          `${relation}.${dueColumn.name}`,
+          `${relation}.${claimUntilColumn.name}`,
+          ...(this.definition.directRangeClaim && settlementOf(this.definition)
+            ? [`${relation}@locked_owner.${this.definition.idColumn.name}`]
+            : []),
+        ],
         build: (db) =>
           this.queryForVariant(
             db,

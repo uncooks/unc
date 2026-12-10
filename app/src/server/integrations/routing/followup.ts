@@ -18,7 +18,11 @@ import { getCoordinatorAgentForTask } from "@/server/engine/coordinator";
 import type { EventRow } from "@/server/engine/pending-input-insert";
 import type { SystemInputSender } from "@/server/engine/system-input-payload";
 import type { RoutingSourceAuthorization } from "./source-channel";
-import { insertIntegrationInput, type IntegrationAttachmentNotices } from "./mailbox";
+import {
+  insertIntegrationInput,
+  type IntegrationAdmission,
+  type IntegrationAttachmentNotices,
+} from "./mailbox";
 import { RoutingRefusal } from "./settlement";
 
 /** Caller holds authority, task and delivery locks, in that order. Text is already provenance-framed. */
@@ -29,7 +33,9 @@ export async function deliverIntegrationFollowUp(
     task: RoutingTask;
     delivery: InboxDelivery;
     payload: string;
+    displayBody: string;
     sender: SystemInputSender;
+    origin: IntegrationAdmission["origin"];
     createdAt?: Date;
     attachmentNotices?: IntegrationAttachmentNotices;
   },
@@ -46,7 +52,9 @@ export async function deliverIntegrationFollowUp(
     taskId: input.task.id,
     deliveryId: input.delivery.id,
     payload: input.payload,
+    displayBody: input.displayBody,
     sender: input.sender,
+    origin: input.origin,
     createdAt: input.createdAt,
     attachmentNotices: input.attachmentNotices,
     coordinatorId: coordinator?.id ?? null,

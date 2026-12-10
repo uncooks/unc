@@ -49,9 +49,9 @@ export const TODOS_GROUP: Group = {
       module: "delivery.ts",
       onBarrel: true,
       what: "An owner-only source-channel marker. Task content remains visible to project members; this does not designate a private task.",
-      senders: ["server/integrations/routing/owner-delivery.ts"],
+      senders: ["server/engine/messages/channels.ts"],
       recipient: "the coordinator receiving attributed input",
-      trigger: "owner delivery describes a source channel",
+      trigger: "appended to the integration input source line",
       branches: [
         {
           id: "B1",
@@ -77,7 +77,7 @@ export const TODOS_GROUP: Group = {
         {
           covers: ["B2"],
           reachability: "degenerate",
-          why: "Public or unspecified provenance appends no marker; owner-delivery.ts supplies public for a non-private source.",
+          why: "Public or unspecified provenance appends no marker; formatIntegrationInputSource supplies public for a non-private source.",
           exactReturn: formatChannelPrivacyMarker("public"),
         },
       ],

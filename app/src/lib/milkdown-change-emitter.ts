@@ -52,6 +52,49 @@ export function markdownChangeEmitter({
 }
 
 /**
+ * Emptiness, live: the editor's `data-empty` attribute (the placeholder's CSS
+ * hook) and `onEmptyChange` follow every document change, not the debounced
+ * flush above. Emptiness flips at most twice per message, so a consumer can
+ * gate a send button on it without paying per keystroke.
+ *
+ * The answer agrees with a send path that sends when the SERIALISED text is
+ * non-blank — otherwise a document of nothing but spaces offers an enabled
+ * Send that does nothing. Any text settles it without serialising; only a
+ * document with no text (empty, or only an image or pill) is serialised, and
+ * such a document is small by definition.
+ *
+ * The attribute is written after the dispatch, never inside it: the editor's
+ * DOMObserver watches attributes on its root, and a write landing mid-update
+ * makes it re-read a DOM that does not match the state yet. Writing it later
+ * also keeps the prompt from covering a freshly inserted pill.
+ */
+export function liveEmptiness({
+  serialize,
+  onEmptyChange,
+}: {
+  serialize: (doc: ProseNode) => string;
+  onEmptyChange?: (isEmpty: boolean) => void;
+}): Plugin {
+  return new Plugin({
+    key: new PluginKey("UNC_EMPTINESS"),
+    view: () => ({
+      update: (view: EditorView, prevState: EditorState) => {
+        if (prevState.doc.eq(view.state.doc)) return;
+        const { doc } = view.state;
+        const isEmpty = doc.textContent.trim() ? false : !serialize(doc).trim();
+        if (view.dom.hasAttribute("data-empty") !== isEmpty) {
+          queueMicrotask(() => {
+            if (!view.isDestroyed && view.state.doc === doc)
+              view.dom.toggleAttribute("data-empty", isEmpty);
+          });
+        }
+        onEmptyChange?.(isEmpty);
+      },
+    }),
+  });
+}
+
+/**
  * Echo suppression for the editor's own writes, by document identity.
  *
  * A value-sync write records the document it produced. A flush carrying

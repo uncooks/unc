@@ -4,6 +4,7 @@ import { encryptPushAuth } from "@/server/app-secrets";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
+import { closeEndedOsNotifications, NotificationCardsStore } from "@/lib/notification-card-store";
 import type { JsonValue } from "@/lib/json-value";
 import { resetServerEnvCache } from "@/env/server";
 import { DEFAULT_NOTIFICATION_PREFS } from "@/lib/notification-categories";
@@ -149,10 +150,9 @@ describe("notification push queue", () => {
       expect(send).toHaveBeenCalledOnce();
       const payload = JSON.parse(String(send.mock.calls[0]?.[1])) as JsonValue;
       expect(payload).toMatchObject({
-        title: "Current progress",
-        notificationId: first.id,
-        accountId: f.accountId,
-        tag: `unc:${f.taskId}:green`,
+        web_push: 8030,
+        notification: { title: "Current progress", tag: `unc:${f.taskId}:green` },
+        unc: { notificationId: first.id, accountId: f.accountId },
       });
       expect((await row(db, first.id)).pushStatus).toBe("sent");
       expect((await row(db, first.id)).pushedAt).toBeInstanceOf(Date);
@@ -171,11 +171,10 @@ describe("notification push queue", () => {
       expect((await row(db, n.id)).state).toBe("acked");
     }));
 
-  it.each(["0", "1"])("routes each device's URL when declarative push is %s", async (declarative) =>
+  it("routes each device's notification to its task URL", async () =>
     fixture(async (db, f) => {
       vi.stubEnv("UNC_PUBLIC_URL", "https://unc.test");
       vi.stubEnv("UNC_ACCOUNT_SUBDOMAINS", "true");
-      vi.stubEnv("UNC_PUSH_DECLARATIVE", declarative);
       resetServerEnvCache();
       await db.update(accounts).set({ slug: "acme" }).where(eq(accounts.id, f.accountId));
       await db.update(projects).set({ slug: "web" }).where(eq(projects.id, f.projectId));
@@ -190,7 +189,7 @@ describe("notification push queue", () => {
       const sent = new Map(
         send.mock.calls.map(([sub, payload]) => [
           sub.endpoint,
-          JSON.parse(payload) as { url?: string; notification?: { navigate: string } },
+          JSON.parse(payload) as { notification: { navigate: string } },
         ]),
       );
       const suffix = `/web/${String(f.taskNumber)}?view=result&unc_ack=${n.id}`;
@@ -200,10 +199,9 @@ describe("notification push queue", () => {
         ["device-beta", `https://acme.unc.test${suffix}`],
       ] as const) {
         const payload = sent.get(`https://push.example.test/${device}`);
-        expect(declarative === "1" ? payload?.notification?.navigate : payload?.url).toBe(expected);
+        expect(payload?.notification.navigate).toBe(expected);
       }
-    }),
-  );
+    }));
 
   it("rechecks before each device and cannot settle an in-flight ack", async () =>
     fixture(async (db, f) => {
@@ -236,7 +234,7 @@ describe("notification push queue", () => {
       });
       await runNotificationPushSender(db, { getTransport: () => send });
       expect(JSON.parse(must(payloads[1], "second payload"))).toMatchObject({
-        title: "Revised progress",
+        notification: { title: "Revised progress" },
       });
       expect((await row(db, n.id)).pushStatus).toBe("sent");
     }));
@@ -429,7 +427,8 @@ describe("notification push queue", () => {
     }));
 });
 
-it("builds imperative and declarative payloads with the same absolute ack URL", () => {
+it("builds an absolute ack URL and identifies native notifications for dismissal", async () => {
+  vi.stubEnv("UNC_PUBLIC_URL", "https://unc.test");
   const input = {
     id: "notice",
     taskId: "task",
@@ -439,22 +438,29 @@ it("builds imperative and declarative payloads with the same absolute ack URL", 
     body: "Fix auth",
     url: "/tasks/405?view=result",
   };
-  const imperative = buildPushPayload(input, false);
-  const declarative = buildPushPayload(input, true);
-  expect(imperative).toMatchObject({
-    notificationId: "notice",
-    accountId: "account",
-    tag: "unc:task:red",
-  });
-  expect(declarative).toMatchObject({
+  const payload = buildPushPayload(input);
+  const identity = { notificationId: "notice", accountId: "account" };
+  expect(payload).toEqual({
     web_push: 8030,
-    unc: { notificationId: "notice", accountId: "account" },
-    notification: { tag: "unc:task:red" },
+    unc: identity,
+    notification: {
+      title: input.title,
+      body: input.body,
+      tag: "unc:task:red",
+      navigate: "https://unc.test/tasks/405?view=result&unc_ack=notice",
+      data: identity,
+    },
   });
-  const url = new URL(must(imperative.url, "imperative URL"));
-  expect(url.searchParams.get("unc_ack")).toBe("notice");
-  expect(url.searchParams.get("view")).toBe("result");
-  expect(declarative.notification?.navigate).toBe(url.href);
+  const close = vi.fn();
+  const registration = {
+    getNotifications: () => Promise.resolve([{ ...payload.notification, close }]),
+  };
+  const store = new NotificationCardsStore();
+  await closeEndedOsNotifications(registration, store.getSnapshot);
+  expect(close).not.toHaveBeenCalled();
+  store.apply({ accountId: input.accountId, issuedAt: new Date(1), cards: [] });
+  await closeEndedOsNotifications(registration, store.getSnapshot);
+  expect(close).toHaveBeenCalledOnce();
 });
 
 it("chooses the subscriber's origin, including cross-account and colliding projects", () => {

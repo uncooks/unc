@@ -66,6 +66,7 @@ import type {
   LoopTriggerSnapshot,
   PayloadSchema,
   IntegrationActor,
+  IntegrationInputPresentationJson,
   IntegrationActivationGate,
   IntegrationDecisionActivation,
   IntegrationPreparedOccurrence,
@@ -138,6 +139,7 @@ import type {
 import type { ProjectHarnessSettings } from "@/lib/harness-settings";
 import { PENDING_AGENT_INPUT_MAX_PAYLOAD_BYTES } from "@/lib/pending-agent-input";
 import { chatTextVec } from "@/server/db/text-search";
+import { RUNTIME_NAME_MAX_LENGTH } from "@/lib/runtime-limits";
 import { DEFAULT_POLL_GUARDRAIL_SETTINGS } from "@/lib/guardrails";
 import {
   PRE_PUSH_HOOK_TIMEOUT_DEFAULT_SECONDS,
@@ -655,6 +657,8 @@ export const projects = pgTable(
      */
     repoUrl: text("repo_url"),
     defaultBranch: text("default_branch"),
+    /** Null selects the default task branch naming scheme. */
+    branchNameTemplate: text("branch_name_template"),
     gitProvider: text("git_provider").$type<GitProvider>(),
     /**
      * Forge-side repository id from the selected coverage candidate or the
@@ -3250,6 +3254,10 @@ export const runtimes = pgTable(
   (t) => [
     check("runtimes_type_check", sql`${t.type} IN ('self', 'unc_cloud')`),
     check(
+      "runtimes_name_length_check",
+      sql`char_length(${t.name}) BETWEEN 1 AND ${sqlIntegerLiteral(RUNTIME_NAME_MAX_LENGTH)}`,
+    ),
+    check(
       "runtimes_toolchains_error_size",
       sql`octet_length(${t.toolchainsError}) <= 256 AND octet_length(${t.toolchainsErrorTail}) <= 2048`,
     ),
@@ -3581,8 +3589,8 @@ export const agents = pgTable(
     worktreePath: text("worktree_path").notNull(),
     /**
      * The git branch the agent works on, `""` when it has none. Still computed
-     * and stored for an agent of a repo-less project (the deterministic
-     * `unc/<slug>-<n>/<wire>` formula runs before the git config is built), but
+     * and stored for an agent of a repo-less project (names come from the
+     * project branch name template, defaulting to `unc/<slug>-<number>/<wire>`), but
      * INERT there: every reader — push, code-review validation, PR creation —
      * is behind a repo check that a repo-less project fails first.
      */
@@ -12339,6 +12347,10 @@ export const taskInputMailbox = pgTable(
     sender: jsonb("sender")
       .$type<import("@/server/engine/system-input-payload").SystemInputSender>()
       .notNull(),
+    presentation: jsonb("presentation").$type<{
+      body: string;
+      integration: IntegrationInputPresentationJson;
+    }>(),
     createdAt: routingTimestamp("created_at").notNull().default(MILLISECOND_NOW),
     drainedAt: routingTimestamp("drained_at"),
     ...integrationDueWorkColumns(),

@@ -11,6 +11,25 @@ import {
 const EMPTY: readonly CommandOverlayEntry[] = [];
 const serverSnapshot = () => EMPTY;
 
+/**
+ * The task's start commands whose outcome is unknown: an attempt went out and
+ * no answer settled it, so the outbox retries it and holds every later command
+ * in the task's queue behind it. A first attempt still in flight is not one.
+ */
+export function unknownStartCommandIds(
+  entries: readonly CommandOverlayEntry[],
+  taskId: string,
+): string[] {
+  return entries
+    .filter(
+      (entry) =>
+        entry.ownerRef === `start:${taskId}` &&
+        entry.hadUnknownAttempt === true &&
+        entry.state !== "accepted",
+    )
+    .map((entry) => entry.commandId);
+}
+
 export function useCommandOverlay(
   surface: CommandSurface,
   ownerRef: string,

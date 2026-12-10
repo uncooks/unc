@@ -1,10 +1,9 @@
+import { mcpRefreshSuppressedSql } from "./mcp-refresh-predicates";
 import { gateMcpRefresh } from "./mcp-refresh-failure";
 import {
   externalFailureReport,
   recordExternalFailure,
   clearExternalFailureCause,
-  externalCauseBlockedSql,
-  externalBlockedWorkSql,
   ExternalAdmissionSupersededError,
   type ExternalAdmission,
 } from "@/server/external-failure";
@@ -145,13 +144,7 @@ export async function refreshMcpOAuth(db: AppDb, target: McpRefreshTarget): Prom
   const [prior] = await db
     .select({
       ...getColumns(integrationOauthTokens),
-      externalSuppressed: sql<boolean>`${externalCauseBlockedSql({
-        accountId: sql`${integrationOauthTokens.accountId}`,
-        system: "mcp",
-        scopeKey: sql`'integration:' || ${integrationOauthTokens.accountIntegrationId}`,
-        credentialKey: sql`'mcp:' || ${integrationOauthTokens.accountIntegrationId}`,
-        workKind: "mcp_oauth_refresh:McpOAuthRefresh",
-      })} OR ${externalBlockedWorkSql("integration_oauth_tokens", sql`${integrationOauthTokens.id}`)}`,
+      externalSuppressed: mcpRefreshSuppressedSql(),
     })
     .from(integrationOauthTokens)
     .where(

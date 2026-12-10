@@ -24,6 +24,7 @@ vi.mock("next/navigation", async (original) => ({
 }));
 import {
   goalPlanRowPolicy,
+  agentSlotWaitText,
   agentTooltipHasBody,
   ArtifactRow,
   ChildTaskRow,
@@ -353,6 +354,26 @@ describe("TokenUsageTooltip", () => {
   it("says nothing about compactions at zero", () => {
     expect(render({ ...base, compactions: 0 })).not.toContain("compactions");
     expect(render(base)).not.toContain("compactions");
+  });
+});
+
+describe("agentSlotWaitText", () => {
+  const waiting = { runtimeId: "runtime", runtimeName: "Old name" } as const;
+
+  it("names the runtime from the live slot read over the agent projection", () => {
+    const usage = { inUse: 3, limit: 3, name: "Renamed" };
+    expect(agentSlotWaitText({ ...waiting, reason: "capacity" }, usage)).toBe(
+      "Waiting for a free agent slot on Renamed (3/3 in use)",
+    );
+    expect(agentSlotWaitText({ ...waiting, reason: "limit_too_small" }, usage)).toBe(
+      "Fork needs 2 agent slots on Renamed (limit 1)",
+    );
+  });
+
+  it("uses the projected name until the slot read lands", () => {
+    expect(agentSlotWaitText({ ...waiting, reason: "capacity" }, undefined)).toBe(
+      "Waiting for a free agent slot on Old name",
+    );
   });
 });
 

@@ -1607,6 +1607,19 @@ test.describe("Uncover bug reports and task activity", () => {
   }) => {
     const { identity } = await seedUncoverReporter(page, request, "bug-similar");
 
+    // Shared fake-cloud state can contain many unrelated topics. Duplicate
+    // admission must give the reporter a bounded set of candidates to review.
+    await Promise.all(
+      Array.from({ length: 21 }, (_, index) =>
+        seedCloudUncoverTopic(page.request, {
+          subject: "issue-author",
+          hub_ref: "/unc",
+          board: "issues",
+          title: `Unrelated fixture ${String(index + 1)}`,
+          post: "Unrelated report",
+        }),
+      ),
+    );
     const report = `Sidebar jumps ${crypto.randomUUID().slice(0, 8)}`;
     const sameBoardTitle = `${report} when collapsed`;
     const otherBoardTitle = `${report} discussions`;
@@ -1651,6 +1664,7 @@ test.describe("Uncover bug reports and task activity", () => {
         ),
       );
     expect(candidateRefs).toEqual(expect.arrayContaining([sameBoard.ref, otherBoard.ref]));
+    expect(candidateRefs).toHaveLength(5);
     await create.click();
     await expect(dialog).toBeHidden();
     await expect(
@@ -2434,5 +2448,101 @@ test.describe("Sidebar profile menu", () => {
     await trigger.click();
     await signOut.click();
     await page.waitForURL(/\/login(?:\?|$)/);
+  });
+
+  test("footer opens Discussions and Docs in new tabs and browses help tips", async ({
+    page,
+    request,
+  }) => {
+    await seedMenuUser(page, request, "menu-help");
+    await page.goto("/home");
+
+    const discussions = page.getByTestId("sidebar-discussions-link");
+    const help = page.getByTestId("sidebar-help-trigger");
+    await expect(discussions).toHaveAttribute("href", "https://github.com/uncooks/unc/discussions");
+    await expect(discussions).toHaveAttribute("target", "_blank");
+    await expect(discussions).toHaveAttribute("rel", "noopener noreferrer");
+
+    // Bug → Discussions → Help → dark mode, left to right.
+    const order = [
+      "uncover-report-bug",
+      "sidebar-discussions-link",
+      "sidebar-help-trigger",
+      "sidebar-dark-mode-toggle",
+    ];
+    const xs = await Promise.all(
+      order.map(async (id) => (await page.getByTestId(id).boundingBox())?.x ?? Number.NaN),
+    );
+    expect(xs).toEqual([...xs].sort((a, b) => a - b));
+    expect(new Set(xs).size).toBe(order.length);
+
+    const popover = page.getByTestId("sidebar-help-popover");
+    const counter = page.getByTestId("sidebar-help-tip-count");
+    await expect(page.getByTestId("sidebar-help-tip")).toHaveCount(0);
+    const readCounter = async () => {
+      const match = /^(\d+)\/(\d+)$/.exec((await counter.textContent()) ?? "");
+      if (!match) throw new Error("help tip counter missing");
+      return { at: Number(match[1]), total: Number(match[2]) };
+    };
+
+    await help.click();
+    await expectAnchoredPopup(popover, help);
+    await expect(page.getByTestId("sidebar-help-tip")).not.toBeEmpty();
+    const { total } = await readCounter();
+    expect(total).toBe(47);
+    // The popover spans the footer from the account trigger to the Help button.
+    const span = async () => {
+      const [pop, account, trigger] = await Promise.all([
+        popover.boundingBox(),
+        page.getByTestId("sidebar-account-menu-trigger").boundingBox(),
+        help.boundingBox(),
+      ]);
+      if (!pop || !account || !trigger) throw new Error("help popover geometry missing");
+      return {
+        left: Math.round(pop.x - account.x),
+        right: Math.round(pop.x + pop.width - (trigger.x + trigger.width)),
+        height: pop.height,
+      };
+    };
+    const opened = await span();
+    expect(Math.abs(opened.left)).toBeLessThanOrEqual(1);
+    expect(Math.abs(opened.right)).toBeLessThanOrEqual(1);
+
+    // One full cycle visits every tip: they all share one height, so stepping
+    // never moves the controls.
+    const next = page.getByTestId("sidebar-help-next");
+    let at = (await readCounter()).at;
+    for (let visited = 0; visited < total; visited += 1) {
+      expect((await span()).height).toBe(opened.height);
+      await next.click();
+      at = (at % total) + 1;
+      await expect(counter).toHaveText(`${String(at)}/${String(total)}`);
+    }
+    // Step to the last tip, then wrap both ways across the boundary.
+    for (; at < total; at += 1) await next.click();
+    await expect(counter).toHaveText(`${String(total)}/${String(total)}`);
+    await next.click();
+    await expect(counter).toHaveText(`1/${String(total)}`);
+    await page.getByTestId("sidebar-help-prev").click();
+    await expect(counter).toHaveText(`${String(total)}/${String(total)}`);
+
+    // Arrow keys step from anywhere in the popover, the docs row included.
+    const docs = page.getByTestId("sidebar-help-docs");
+    await docs.focus();
+    await page.keyboard.press("ArrowRight");
+    await expect(counter).toHaveText(`1/${String(total)}`);
+    await expect(docs).toHaveAttribute("href", "https://unc.sh/docs");
+    await expect(docs).toHaveAttribute("target", "_blank");
+    await expect(docs).toHaveAttribute("rel", "noopener noreferrer");
+
+    // Shuffle and reopening each land on a different tip.
+    await page.getByTestId("sidebar-help-shuffle").click();
+    await expect(counter).not.toHaveText(`1/${String(total)}`);
+    const shuffled = await counter.textContent();
+    await page.keyboard.press("Escape");
+    await expect(popover).toHaveCount(0);
+    await help.click();
+    await expect(popover).toBeVisible();
+    await expect(counter).not.toHaveText(shuffled ?? "");
   });
 });

@@ -1103,7 +1103,9 @@ test.describe("Loops settings", () => {
         expect(next).toEqual({
           decision: "followup",
           taskId: first.taskId,
-          messages: ["Prepare the next report"],
+          messages: [
+            "Event schedule.tick, outside this task's channels.\n\nPrepare the next report",
+          ],
         });
       });
       await test.step("DORM-06-Events-Labels", async () => {

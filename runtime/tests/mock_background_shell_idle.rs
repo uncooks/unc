@@ -28,7 +28,7 @@ use unc_runtime::engine::agent_supervisor::StallPolicy;
 use unc_runtime::engine::process_tree::{children_with_cmdline, has_child_with_cmdline};
 use unc_runtime::types::{
     AgentError, AgentErrorKind, AgentRecord, AgentState, McpConfig, Result as RuntimeResult,
-    Signal, SpawnConfig,
+    Signal, SpawnConfig, WorkingActivity,
 };
 
 #[path = "support/startup_dialog_harness.rs"]
@@ -186,8 +186,9 @@ impl Adapter for MarkedAdapter {
 }
 
 /// Idle prompt and a long-lived marked child, then a quiet PTY with no
-/// footer. Any input line that carries the nudge text is answered with
-/// `count: 1`, which surfaces as a response delta.
+/// footer. The nudge's opening line is answered with `count: 1`, which
+/// surfaces as a `Responding` preview. The nudge spans several lines and
+/// names background tasks more than once, so only its opening line counts.
 fn nudge_script(gate: &ReleaseGate) -> String {
     format!(
         r#"#!/usr/bin/env bash
@@ -197,7 +198,7 @@ printf 'ready> \r\n'
 bash -c 'read -r _ < "$1"; :' {MARKER_WORD} '{}' &
 while IFS= read -r line; do
   case "$line" in
-    *"background tasks"*) printf 'count: 1\r\n' ;;
+    "You have background tasks"*) printf 'count: 1\r\n' ;;
   esac
 done
 "#,
@@ -270,9 +271,9 @@ fn quota_adapter(script: String) -> Arc<dyn Adapter> {
 }
 
 /// The background-tasks footer over an idle prompt, optionally under a quota
-/// banner already on screen. Each nudge is answered with `count: <n>` and,
-/// with `answer_with_quota`, a fresh quota banner: the nudge's turn re-hit
-/// the cap.
+/// banner already on screen. Each nudge's opening line is answered with
+/// `count: <n>` and, with `answer_with_quota`, a fresh quota banner: the
+/// nudge's turn re-hit the cap.
 fn quota_nudge_script(banner_first: bool, answer_with_quota: bool) -> String {
     let banner = if banner_first {
         r"printf 'QUOTA weekly limit reached\r\n'"
@@ -293,7 +294,7 @@ printf '1 shell · ↓ to manage\r\nready> \r\n'
 n=0
 while IFS= read -r line; do
   case "$line" in
-    *"background tasks"*)
+    "You have background tasks"*)
       n=$((n + 1))
       printf 'count: %s\r\n' "$n"
       {answer}
@@ -328,7 +329,7 @@ fn nudge_stall() -> StallPolicy {
     }
 }
 
-/// Whether a `count:` response delta (the script's nudge receipt) arrives
+/// Whether a `count:` preview (the script's nudge receipt) arrives
 /// before `deadline`.
 async fn nudge_received(signals: &mut broadcast::Receiver<Signal>, deadline: Instant) -> bool {
     loop {
@@ -336,16 +337,17 @@ async fn nudge_received(signals: &mut broadcast::Receiver<Signal>, deadline: Ins
             return false;
         };
         match tokio::time::timeout(left, signals.recv()).await {
-            Ok(Ok(Signal::AgentResponseDelta { delta, .. })) if delta.starts_with("count:") => {
-                return true
-            }
+            Ok(Ok(Signal::AgentStateChanged {
+                new_state: AgentState::Working(Some(WorkingActivity::Responding(preview))),
+                ..
+            })) if preview.starts_with("count:") => return true,
             Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
             Ok(Err(_)) | Err(_) => return false,
         }
     }
 }
 
-/// The next response delta echoing a nudge's PID line before `deadline`,
+/// The next preview echoing a nudge's PID line before `deadline`,
 /// with the instant it arrived.
 async fn next_pids_receipt(
     signals: &mut broadcast::Receiver<Signal>,
@@ -354,10 +356,11 @@ async fn next_pids_receipt(
     loop {
         let left = deadline.checked_duration_since(Instant::now())?;
         match tokio::time::timeout(left, signals.recv()).await {
-            Ok(Ok(Signal::AgentResponseDelta { delta, .. }))
-                if delta.starts_with("count:") && delta.contains("PIDs still running") =>
-            {
-                return Some((Instant::now(), delta))
+            Ok(Ok(Signal::AgentStateChanged {
+                new_state: AgentState::Working(Some(WorkingActivity::Responding(preview))),
+                ..
+            })) if preview.starts_with("count:") && preview.contains("PIDs still running") => {
+                return Some((Instant::now(), preview))
             }
             Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
             Ok(Err(_)) | Err(_) => return None,
@@ -587,10 +590,15 @@ async fn footerless_shell_without_marker_gets_no_nudge() {
     .await;
     let result = std::panic::AssertUnwindSafe(async {
         wait_for_marked_child(&status).await;
-        observe(&fixture.tx, |s| s.nudge_decision == Some(false)).await;
+        let observation = observe(&fixture.tx, |s| s.nudge_decision == Some(false)).await;
+        assert!(
+            !observation.screen.contains("count:"),
+            "the script answered a nudge:\n{}",
+            observation.screen
+        );
         loop {
             match signals.try_recv() {
-                Ok(signal) => assert!(!matches!(signal, Signal::AgentResponseDelta { delta, .. } if delta.starts_with("count:"))),
+                Ok(signal) => assert!(!matches!(signal, Signal::AgentStateChanged { new_state: AgentState::Working(Some(WorkingActivity::Responding(preview))), .. } if preview.starts_with("count:"))),
                 Err(broadcast::error::TryRecvError::Empty) => break,
                 Err(error) => panic!("signal proof lost: {error}"),
             }
@@ -700,7 +708,13 @@ async fn quota_parked_agent_gets_no_background_nudge() {
     )
     .await;
     let result = std::panic::AssertUnwindSafe(async {
-        observe(&fixture.tx, |s| s.nudge_decision == Some(false)).await;
+        let observation = observe(&fixture.tx, |s| s.nudge_decision == Some(false)).await;
+        // The cap outranks a preview, so the screen is the receipt that holds.
+        assert!(
+            !observation.screen.contains("count:"),
+            "a quota-parked agent was nudged:\n{}",
+            observation.screen
+        );
         assert!(
             matches!(
                 &status.borrow().state,
@@ -713,7 +727,7 @@ async fn quota_parked_agent_gets_no_background_nudge() {
         loop {
             match signals.try_recv() {
                 Ok(signal) => assert!(
-                    !matches!(signal, Signal::AgentResponseDelta { delta, .. } if delta.starts_with("count:")),
+                    !matches!(signal, Signal::AgentStateChanged { new_state: AgentState::Working(Some(WorkingActivity::Responding(preview))), .. } if preview.starts_with("count:")),
                     "a quota-parked agent was nudged"
                 ),
                 Err(broadcast::error::TryRecvError::Empty) => break,
@@ -745,10 +759,9 @@ async fn a_nudge_answered_with_the_cap_is_not_repeated() {
     )
     .await;
     let result = std::panic::AssertUnwindSafe(async {
-        assert!(
-            nudge_received(&mut signals, Instant::now() + Duration::from_secs(20)).await,
-            "the first nudge goes out before any cap"
-        );
+        // The nudge's turn re-hits the cap in the same read that answers it,
+        // and the cap outranks the `count:` preview: the screen is the receipt.
+        observe(&fixture.tx, |s| s.screen.contains("count: 1")).await;
         let first = Instant::now();
         // The backoff is due again, and the gate refuses.
         let observation = observe(&fixture.tx, |s| {
@@ -759,10 +772,18 @@ async fn a_nudge_answered_with_the_cap_is_not_repeated() {
             observation.screen.contains("to manage"),
             "the footer still admits the nudge but for the cap"
         );
+        assert!(
+            !observation.screen.contains("count: 2"),
+            "a second nudge reached the capped CLI:\n{}",
+            observation.screen
+        );
         loop {
             match signals.try_recv() {
-                Ok(Signal::AgentResponseDelta { delta, .. }) if delta.starts_with("count:") => {
-                    panic!("a second nudge reached the capped CLI: {delta}")
+                Ok(Signal::AgentStateChanged {
+                    new_state: AgentState::Working(Some(WorkingActivity::Responding(preview))),
+                    ..
+                }) if preview.starts_with("count:") => {
+                    panic!("a second nudge reached the capped CLI: {preview}")
                 }
                 Ok(_) => {}
                 Err(broadcast::error::TryRecvError::Empty) => break,

@@ -861,7 +861,11 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       add(utils.runtime.listForAccount.invalidate());
       add(utils.runtime.listDedicatedToMe.invalidate());
       add(utils.runtime.listAgents.invalidate());
+      add(utils.runtime.slotUsage.invalidate());
       add(utils.task.runtimeSlice.invalidate());
+      // Slack routing projections join the runtime name.
+      add(utils.directory.listProjectIntegrations.invalidate());
+      add(utils.directory.getAccountIntegration.invalidate());
       add(utils.project.forgeAutomation.invalidate());
       add(utils.loop.list.invalidate());
       add(utils.loop.get.invalidate());

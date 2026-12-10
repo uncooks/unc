@@ -352,13 +352,7 @@ export const coreRenderers: ToolRenderers = {
         .join("\n") || "none"
     );
   },
-  post_to_channel: (data) => {
-    const ids =
-      isJsonObject(data) && Array.isArray(data.opIds)
-        ? data.opIds.filter((id): id is string => typeof id === "string")
-        : [];
-    return `queued ${String(ids.length)} ${ids.length === 1 ? "post" : "posts"}: ${ids.join(", ")}`;
-  },
+  post_to_channel: () => "posted",
   set_progress: () => "progress status set",
   read_channel: (data) => {
     if (!isJsonObject(data)) return renderGeneric(data);

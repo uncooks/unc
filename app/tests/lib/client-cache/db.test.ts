@@ -240,6 +240,7 @@ describe("client cache IndexedDB transactions", () => {
       lastOpenedAt: 123,
       verbosity: "concise",
       incarnation: "incarnation-1",
+      filterVersion: dbApi.TRANSCRIPT_FILTER_VERSION,
       resumeAfter: "01KZZZZZZZZZZZZZZZZZZZZZZZ",
     };
     await installed.table("kv").put({ key: "rq-shell", value: "shell" });
@@ -308,6 +309,7 @@ describe("client cache IndexedDB transactions", () => {
       lastOpenedAt: 0,
       verbosity: "verbose",
       incarnation: expect.any(String) as string,
+      filterVersion: dbApi.TRANSCRIPT_FILTER_VERSION,
     });
 
     await dbApi.readWarmupCursor("seen", "concise", generation);
@@ -317,6 +319,7 @@ describe("client cache IndexedDB transactions", () => {
       lastOpenedAt: seenAt.lastOpenedAt,
       verbosity: "concise",
       incarnation: expect.any(String) as string,
+      filterVersion: dbApi.TRANSCRIPT_FILTER_VERSION,
     });
     expect(restamped.incarnation).not.toBe(seenScope.incarnation);
     expect(await dbApi.readTaskEvents("seen")).toEqual([]);
@@ -346,6 +349,41 @@ describe("client cache IndexedDB transactions", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it.each([undefined, 0])(
+    "re-stamps a concise journal with old filter version %s",
+    async (filterVersion) => {
+      const old = await openJournal("task");
+      expect(
+        await dbApi.commitTaskReplay("task", [{ eventId: "e1", value: "e1" }], {
+          ...old,
+          previous: null,
+          next: "e1",
+        }),
+      ).toBe(true);
+      const db = await inspectDb();
+      await db.table("taskMeta").put({
+        taskId: "task",
+        verbosity: "concise",
+        incarnation: old.incarnation,
+        lastOpenedAt: 123,
+        resumeAfter: "e1",
+        ...(filterVersion === undefined ? {} : { filterVersion }),
+      });
+      const fresh = must(
+        await dbApi.readWarmupCursor("task", "concise", old.generation),
+        "fresh cursor",
+      );
+      expect(fresh.cursor).toBeNull();
+      expect(fresh.incarnation).not.toBe(old.incarnation);
+      expect(await dbApi.readTaskEvents("task")).toEqual([]);
+      expect(await db.table("taskMeta").get("task")).toMatchObject({
+        filterVersion: dbApi.TRANSCRIPT_FILTER_VERSION,
+        lastOpenedAt: 123,
+        verbosity: "concise",
+      });
+    },
+  );
 
   it("re-stamps an unstamped row and returns rows and cursor from one transaction", async () => {
     const generation = generationApi.clientCacheGeneration();

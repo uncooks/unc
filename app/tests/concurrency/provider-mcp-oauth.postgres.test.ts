@@ -1,3 +1,4 @@
+import { hasRuntimeDueWork, isRuntimeQuiet } from "@/server/runtime/idle";
 import { gateMcpRefresh } from "@/server/engine/mcp-refresh-failure";
 import {
   externalCauseGate,
@@ -358,6 +359,8 @@ describePostgres("runtime MCP OAuth refresh concurrency", () => {
   it("waits for the recorded replay runtime instead of moving a rotating grant to another host", async () => {
     vi.mocked(sendRuntimeCommand).mockRejectedValueOnce(new Error("ACK timeout"));
     expect(await refreshMcpOAuth(actor.db, target)).toBe(false);
+    expect(await hasRuntimeDueWork(mutator.db, runtimeId)).toBe(false);
+    expect(await isRuntimeQuiet(mutator.db, runtimeId)).toBe(false);
     await mutator.db
       .update(integrationOauthTokens)
       .set({ refreshLeaseUntil: new Date(Date.now() - 1000) })
@@ -370,6 +373,9 @@ describePostgres("runtime MCP OAuth refresh concurrency", () => {
       accountId: "mcp-race-account",
     });
     await connectTestRuntime(mutator.db, replacement.runtimeId);
+    await mutator.db.update(runtimes).set({ status: "idle" }).where(eq(runtimes.id, runtimeId));
+    expect(await hasRuntimeDueWork(mutator.db, runtimeId)).toBe(true);
+    expect(await hasRuntimeDueWork(mutator.db, replacement.runtimeId)).toBe(false);
     expect(await refreshMcpOAuth(mutator.db, target)).toBe(false);
     expect(sendRuntimeCommand).toHaveBeenCalledTimes(1);
     await expectOriginalCredentials();
@@ -469,6 +475,7 @@ describePostgres("runtime MCP OAuth refresh concurrency", () => {
         .where(eq(integrationOauthTokens.accountIntegrationId, target.integrationId));
       if (abandoned === "runtime_deleted")
         await mutator.db.delete(runtimes).where(eq(runtimes.id, runtimeId));
+      expect(await hasRuntimeDueWork(mutator.db, runtimeId)).toBe(false);
       const job = createMcpOAuthRefreshRetryJob(actor.db);
       const [item] = await job.claim(actor.db, { limit: 1 });
       if (!item) throw new Error("expired refresh replay missing");

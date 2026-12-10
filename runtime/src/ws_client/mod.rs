@@ -89,7 +89,7 @@ use delivery::{
 pub(crate) use outbox::MAX_SUPERSEDED_KEYS;
 pub(crate) use outbox::{
     DurableLiveSessionFacts, DurableRelativePath, DurableSignalStore, ExitedAgentDisposition,
-    ExitedAgentKey, ExitedAgentPhase, ExitedAgentRecord, ExitedAgentTerminalKind,
+    ExitedAgentKey, ExitedAgentPhase, ExitedAgentRecord, ExitedAgentTerminalKind, RetainedItem,
     SpawnCleanupRecord, WorktreeCleanupPhase, WorktreeCleanupRecord,
 };
 
@@ -1016,7 +1016,12 @@ impl WsClient {
             admission: credential,
             version: self.config.version.clone(),
             available_adapters: self.config.adapter_catalog.entries(),
-            capabilities: std::iter::empty()
+            capabilities: self
+                .config
+                .repos_dir
+                .as_ref()
+                .map(|_| "retained_metadata_v1".to_owned())
+                .into_iter()
                 .chain(
                     self.config
                         .supports_opencode_auth

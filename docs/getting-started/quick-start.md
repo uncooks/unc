@@ -46,7 +46,7 @@ The task opens in status Created, with no agents yet.
 
 Click **Go**.
 
-The task moves to Planning. The coordinator starts on its own branch, `unc/<task-slug>-<number>/coordinator`. It reads the task, searches memory, explores the code, and writes a plan.
+The task moves to Planning. The coordinator starts on its own branch, `unc/<task-slug>-<number>/coordinator` by default. Projects can set a branch name template in Settings → General → Repository. It names the pushed coordinator branch, with workers on `<name>-<wire>`. It reads the task, searches memory, explores the code, and writes a plan.
 
 Plan approval is on by default. When the task shows Awaiting approval, read the plan and click **Approve**. The task moves to Running, and the coordinator implements the change.
 

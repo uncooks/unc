@@ -75,6 +75,9 @@ export function isEventVisibleForAgentFilter(
  * comment act). Correlation extends the per-event rule: a marker the rule drops
  * is still kept when a row it names is kept, so a worker's unrelated drop never
  * surfaces in another agent's view.
+ *
+ * A channel delivery failure is the task's (`agentId: null`) but belongs to
+ * the post whose outbox op failed, so it is kept exactly when that post is.
  */
 export function filterEventsForAgentView(
   events: readonly UiEventWire[],
@@ -82,13 +85,19 @@ export function filterEventsForAgentView(
   opts: { taskScope: boolean },
 ): UiEventWire[] {
   const kept = new Set<string>();
-  for (const ev of events)
-    if (isEventVisibleForAgentFilter(ev, filterAgentId, opts)) kept.add(ev.id);
+  const keptPostOpIds = new Set<string>();
+  for (const ev of events) {
+    if (!isEventVisibleForAgentFilter(ev, filterAgentId, opts)) continue;
+    kept.add(ev.id);
+    if (ev.payload.type === "McpToolCall")
+      for (const opId of ev.payload.channelPost?.opIds ?? []) keptPostOpIds.add(opId);
+  }
   return events.filter(
     (ev) =>
       kept.has(ev.id) ||
       (ev.payload.type === "SystemInputSuppressed" &&
-        ev.payload.systemInputEventIds.some((id) => kept.has(id))),
+        ev.payload.systemInputEventIds.some((id) => kept.has(id))) ||
+      (ev.payload.type === "TaskChannelDeliveryFailed" && keptPostOpIds.has(ev.payload.outboxId)),
   );
 }
 

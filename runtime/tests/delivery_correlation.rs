@@ -31,7 +31,7 @@ use unc_runtime::engine::RuntimeEngine;
 use unc_runtime::pty::PtySession;
 use unc_runtime::types::{
     AgentId, AgentRecord, AgentState, DeliveryDisposition, McpConfig, Result as RuntimeResult,
-    Signal, SpawnConfig,
+    Signal, SpawnConfig, WorkingActivity,
 };
 
 /// Bash mock CLI: prints an idle prompt, then for every stdin line echoes it
@@ -3117,7 +3117,7 @@ struct WarmUpSignals {
     started_ids: Vec<(String, Option<String>)>,
     messages: Vec<String>,
     input_sent: Vec<String>,
-    deltas: usize,
+    previews: usize,
     idle: bool,
 }
 
@@ -3131,12 +3131,15 @@ fn collect_warm_up_signals(sig: &mut broadcast::Receiver<Signal>) -> WarmUpSigna
                 ..
             }) => {
                 out.idle |= matches!(new_state, AgentState::Idle);
+                out.previews += usize::from(matches!(
+                    new_state,
+                    AgentState::Working(Some(WorkingActivity::Responding(_)))
+                ));
                 out.started_ids
                     .push((format!("{new_state:?}"), started_delivery_id));
             }
             Ok(Signal::AgentMessage { text, .. }) => out.messages.push(text),
             Ok(Signal::InputSent { text, .. }) => out.input_sent.push(text),
-            Ok(Signal::AgentResponseDelta { .. }) => out.deltas += 1,
             Ok(_) => continue,
             Err(broadcast::error::TryRecvError::Empty) => return out,
             Err(error) => panic!("signal proof lost: {error}"),
@@ -3198,7 +3201,10 @@ async fn a_delivery_started_during_resume_warm_up_is_acknowledged() {
             vec!["[assignment finished] ts_8".to_string()],
             "reported when its turn takes it in"
         );
-        assert_eq!(seen.deltas, 0, "repainted screen content stays suppressed");
+        assert_eq!(
+            seen.previews, 0,
+            "repainted screen content stays suppressed"
+        );
         let rec = status.borrow();
         assert!(rec.pending_delivery_ids.is_empty());
         assert!(rec

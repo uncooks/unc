@@ -183,13 +183,21 @@ function isPassiveActivityItem(item: AtomicDisplayItem): boolean {
           return false;
         // Explicit, not left to the default: a rail row lives on the opposite
         // side of the transcript, and swallowing it into a left-rail cluster
-        // would move it across the page.
+        // would move it across the page. A check run is a rail row too,
+        // passing or failed.
         case "rail":
+        case "check":
+          return false;
+        // Traffic with the task's channels: a person writing in, an event that
+        // fired, a reply that left unc. Each is why the agents did what follows
+        // (or what they produced), so none of it hides behind `Activity`; what
+        // came from outside sits on the right rail besides.
+        case "channel-message":
+        case "channel-event":
+        case "channel-post":
           return false;
         case "external-mcp-call":
           return ev.status === "ok";
-        case "check":
-          return ev.failed.length === 0;
         case "artifact":
           if (ev.artifactType === "task") return true;
           return ev.url == null && ev.artifactId == null && ev.memorySeq == null;

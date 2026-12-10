@@ -487,7 +487,7 @@ describe("workspace-prompt", () => {
         expect(prompt).toContain(`## Git
 
 - **You work in a git worktree, NOT the main repo. You DO NOT have git credentials to fetch or push.** Your working directory IS your worktree. Use relative paths or your cwd for all file operations. NEVER use the canonical project root path.
-- Branch: \`unc/<task_slug>-<task_number>/<wire_name>\`.
+- Branch: your own task branch, the one checked out in your worktree.
 - Commit per-todo. You cannot \`git push\` — the @coordinator integrates your work.`);
         expect(prompt).toContain("- Push your branch.");
         expect(prompt).toContain("- Commit all work, go idle. The @coordinator is notified.");

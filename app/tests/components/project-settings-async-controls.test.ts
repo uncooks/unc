@@ -1,4 +1,4 @@
-import type { ReactElement, ReactNode } from "react";
+import { isValidElement, type ReactElement, type ReactNode } from "react";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { renderToStaticMarkup } from "react-dom/server";
 import { TRPCClientError } from "@trpc/client";
@@ -12,6 +12,10 @@ import { ProjectSettingsTaskLabels } from "@/components/project-settings-task-la
 import type { ProjectHarnessSettings } from "@/lib/harness-settings";
 import { ProjectSettingsProject } from "@/components/project-settings-project";
 import { PROJECT_DESCRIPTION_MAX } from "@/lib/project-description";
+import {
+  TemplateFieldEditor,
+  type TemplateFieldEditorProps,
+} from "@/components/template-field-editor";
 import { ProjectSettingsRepository } from "@/components/project-settings-repository";
 import { ProjectSettingsLinks } from "@/components/project-settings-links";
 import { ProjectSettingsRuleSections } from "@/components/project-settings-rules";
@@ -34,6 +38,7 @@ import type { AppRouter } from "@/server/trpc/router";
 import { callChild, jsxNodes } from "../helpers/shallow-component";
 import { deferred } from "../helpers/client-commands";
 import { must } from "../helpers/assert";
+import { SelectItem, SelectValue } from "@/components/ui/select";
 
 type WorkflowUpdate = inferRouterInputs<AppRouter>["workflow"]["update"];
 type PollUpdate = inferRouterInputs<AppRouter>["rules"]["updatePollSettings"];
@@ -62,6 +67,7 @@ interface ProjectFixture {
   harnessSettings: ProjectHarnessSettings | null;
   accountId: string;
   repoUrl: string | null;
+  branchNameTemplate: string | null;
   id: string;
   gitToken: null;
   connection: null;
@@ -74,6 +80,7 @@ const fake = vi.hoisted(() => ({
   description: "Initial description",
   slug: "project-1",
   repoUrl: null as string | null,
+  branchNameTemplate: null as string | null,
   harnessSettings: null as ProjectHarnessSettings | null,
   getProject: vi.fn<() => Promise<ProjectFixture>>(),
   updateHarness:
@@ -94,6 +101,8 @@ const fake = vi.hoisted(() => ({
   updateModel: vi.fn<(input: EditorWrite) => Promise<Created>>(),
   updateDescription: vi.fn<(input: { id: string; description: string }) => Promise<void>>(),
   updateSlug: vi.fn<(input: { id: string; slug: string }) => Promise<void>>(),
+  updateBranchName:
+    vi.fn<(input: { id: string; branchNameTemplate: string | null }) => Promise<void>>(),
   updateRepo: vi.fn<(input: { id: string; repoUrl: string }) => Promise<void>>(),
   pollSettings: null as PollGuardrailSettings | null,
   updatePoll: vi.fn<(input: PollUpdate) => Promise<PollGuardrailSettings>>(),
@@ -210,11 +219,13 @@ vi.mock("@/components/providers", () => {
                 | { description: string }
                 | { slug: string }
                 | { repoUrl: string }
+                | { branchNameTemplate: string | null }
                 | { harnessSettings: ProjectHarnessSettings }
               ),
             ) => {
               if ("description" in input) return fake.updateDescription(input);
               if ("slug" in input) return fake.updateSlug(input);
+              if ("branchNameTemplate" in input) return fake.updateBranchName(input);
               if ("repoUrl" in input) return fake.updateRepo(input);
               return fake.updateHarness(input);
             },
@@ -331,6 +342,7 @@ function serverProject(): ProjectFixture {
     accountId: "account-1",
     id: projectId,
     repoUrl: fake.repoUrl,
+    branchNameTemplate: fake.branchNameTemplate,
     slug: fake.slug,
     gitToken: null,
     connection: null,
@@ -365,6 +377,8 @@ interface Node {
   targetProjectId?: string;
   "data-testid"?: string;
   "data-async"?: string;
+  role?: string;
+  "aria-invalid"?: boolean;
   label?: string;
   description?: string;
   value?: string;
@@ -377,6 +391,7 @@ interface Node {
   onCheckedChange?: (value: boolean) => void;
   onValueChange?: (value: string) => void;
   onChangeCapture?: () => void;
+  onFocusCapture?: () => void;
   composerRef?: { current: { getMarkdown(): string } | null };
   onChange?: (event: { target: { value: string } }) => void;
   onSubmit?: (event: { preventDefault: () => void }) => void;
@@ -392,6 +407,7 @@ beforeEach(() => {
   fake.description = "Initial description";
   fake.slug = "project-1";
   fake.repoUrl = null;
+  fake.branchNameTemplate = null;
   fake.harnessSettings = null;
   fake.subview = null;
   fake.pollSettings = { ...DEFAULT_POLL_GUARDRAIL_SETTINGS, revision: 3 };
@@ -498,6 +514,129 @@ it("retains a refused slug as a retryable draft and discards a canceled rename",
   ]);
   slug.assertState("new-slug", "saved", false);
   expect(queryClient.getQueryData(projectKey)).toMatchObject({ slug: "new-slug" });
+});
+
+it("keeps the branch template draft on blur/refetch and rejection, previews live, and saves or resets explicitly", async () => {
+  fake.repoUrl = "https://git.example.test/org/repo";
+  queryClient.setQueryData(projectKey, serverProject());
+  observeProject();
+  fake.updateBranchName
+    .mockRejectedValueOnce(new Error("Branch name rejected"))
+    .mockImplementation((input) => {
+      fake.branchNameTemplate = input.branchNameTemplate;
+      return Promise.resolve();
+    });
+  const root = harness.mount();
+  const rows = harness.mount();
+  const field = harness.mount();
+  function render() {
+    const repository = must(
+      jsxNodes<Node>(root(() => ProjectSettingsRepository({ projectId }))).find(
+        ({ props }) => props.project?.id === projectId,
+      ),
+      "repository rows",
+    );
+    const branch = must(
+      jsxNodes<Node>(rows(() => callChild(repository))).find(
+        ({ type }) => typeof type === "function" && type.name === "BranchNameTemplateField",
+      ),
+      "branch template field",
+    );
+    return field(() => callChild(branch));
+  }
+  const editor = () =>
+    must(
+      jsxNodes<TemplateFieldEditorProps & { children?: ReactNode }>(render()).find(
+        ({ type }) => type === TemplateFieldEditor,
+      ),
+      "template field",
+    ).props;
+  const save = () =>
+    must(
+      jsxNodes<Node>(render()).find(
+        ({ props }) => props["data-testid"] === "project-branch-name-save",
+      ),
+      "save",
+    ).props;
+  const alert = () =>
+    jsxNodes<Node>(render()).find(({ props }) => props.role === "alert")?.props.children;
+  const preview = () =>
+    jsxNodes<Node>(render()).find(({ type }) => type === "code")?.props.children;
+
+  expect(preview()).toBe("unc/add-login-123/coordinator");
+  const box = () =>
+    must(
+      jsxNodes<Node>(render()).find(({ props }) => props.onFocusCapture),
+      "template box",
+    ).props;
+  const composer = must(
+    jsxNodes<Node>(render()).find(({ props }) => props.composerRef)?.props.composerRef,
+    "composer",
+  );
+  box().onFocusCapture?.();
+  editor().onChange("{label}/{");
+  editor().onSuggestionsOpenChange?.(true);
+  expect(alert()).toBeUndefined();
+  expect(box()["aria-invalid"]).toBeUndefined();
+  expect(save().disabled).toBe(true);
+  composer.current = { getMarkdown: () => "{label}/{" };
+  editor().onSuggestionsOpenChange?.(false);
+  expect(alert()).toBe("Use only the tokens {label}, {channel}, {number} and {slug}.");
+  expect(box()["aria-invalid"]).toBe(true);
+
+  composer.current = { getMarkdown: () => "{label}/{slug}" };
+  box().onBlur?.({ relatedTarget: {} });
+  composer.current = null;
+  // Leaving the field and receiving a query update must not replace its draft.
+  queryClient.setQueryData(projectKey, serverProject());
+  expect(editor().value).toBe("{label}/{slug}");
+  expect(alert()).toBe("Include {number} in the branch name template.");
+  expect(save().disabled).toBe(true);
+  expect(fake.updateBranchName).not.toHaveBeenCalled();
+
+  const valid = "{label}/{number}-{slug}";
+  editor().onChange(valid);
+  expect(preview()).toBe("feature/123-add-login");
+  expect(alert()).toBeUndefined();
+  save().onClick?.({ target: null });
+  await tick();
+  expect(editor().value).toBe(valid);
+  expect(alert()).toBe("Branch name rejected");
+  expect(save().disabled).toBe(false);
+  expect(fake.branchNameTemplate).toBeNull();
+
+  save().onClick?.({ target: null });
+  await tick();
+  expect(fake.branchNameTemplate).toBe(valid);
+  expect(save().disabled).toBe(true);
+  expect(alert()).toBeUndefined();
+  editor().onChange("");
+  expect(preview()).toBe("unc/add-login-123/coordinator");
+  composer.current = { getMarkdown: () => "" };
+  editor().onSubmit?.();
+  await tick();
+  expect(fake.updateBranchName).toHaveBeenLastCalledWith({
+    id: projectId,
+    branchNameTemplate: null,
+  });
+  expect(editor().value).toBe("");
+  expect(save().disabled).toBe(true);
+
+  // Acknowledging a save cannot replace edits made during the request, even
+  // if the editor has not emitted its debounced onChange yet.
+  const held = deferred<undefined>();
+  fake.updateBranchName.mockReturnValueOnce(held.promise);
+  composer.current = { getMarkdown: () => valid };
+  editor().onSubmit?.();
+  expect(save().disabled).toBe(true);
+  const newer = "new/{number}-{slug}";
+  composer.current = { getMarkdown: () => newer };
+  fake.branchNameTemplate = valid;
+  held.resolve(undefined);
+  await tick();
+  expect(editor().value).toBe(newer);
+  expect(preview()).toBe("new/123-add-login");
+  expect(save().disabled).toBe(false);
 });
 
 it("keeps a refused same-origin repository URL as a dirty draft while the baseline stays saved", async () => {
@@ -1192,6 +1331,14 @@ const bindingOptions = {
   ],
 } satisfies Awaited<ReturnType<SlackDetailActions["loadProjectOptions"]>>;
 
+/** The same options after the alternative runtime was renamed. */
+const renamedAlternate = {
+  ...bindingOptions,
+  runtimes: bindingOptions.runtimes.map((row) =>
+    row.id === "runtime-2" ? { ...row, name: "Spare" } : row,
+  ),
+};
+
 function slackBinding(projectId: string): SlackProjectBindingView {
   return {
     projectId,
@@ -1353,6 +1500,87 @@ it("transfers newer Slack Add edits to the binding row without granting the proj
     false,
   );
   expect(f.actions.addProject).toHaveBeenCalledOnce();
+});
+
+it("labels the bound Slack runtime from the live binding after a rename", async () => {
+  const f = slackDetailFixture([slackBinding("project-a")]);
+  const row = f.row("project-a");
+  const runtimePicker = () =>
+    must(
+      jsxNodes<Node>(row()).find(({ props }) => props.onOpenChange && props.value === "runtime-1"),
+      "runtime picker",
+    );
+  runtimePicker().props.onOpenChange?.(true);
+  await tick();
+  expect(f.actions.loadProjectOptions).toHaveBeenCalledOnce();
+  const labels = () => {
+    const nodes = jsxNodes<Node>(runtimePicker());
+    const label: ReactNode = nodes.find(({ type }) => type === SelectValue);
+    if (!isValidElement<{ children: (id: string) => string }>(label))
+      throw new Error("Expected a runtime label renderer");
+    return {
+      selected: label.props.children("runtime-1"),
+      options: nodes.filter(({ type }) => type === SelectItem).map(({ props }) => props.children),
+    };
+  };
+  expect(labels()).toEqual({
+    selected: "Build (Shared)",
+    options: ["Build (Shared)", "Alternate (Shared)"],
+  });
+
+  f.integration.bindings = [{ ...slackBinding("project-a"), runtimeName: "Renamed" }];
+  expect(labels()).toEqual({
+    selected: "Renamed (Shared)",
+    options: ["Renamed (Shared)", "Alternate (Shared)"],
+  });
+  expect(f.actions.loadProjectOptions).toHaveBeenCalledOnce();
+
+  // Reopening refreshes the alternatives in the background without disabling the picker.
+  const refreshed = deferred<typeof bindingOptions>();
+  f.actions.loadProjectOptions.mockReturnValueOnce(refreshed.promise);
+  runtimePicker().props.onOpenChange?.(true);
+  expect(runtimePicker().props.disabled).toBe(false);
+  refreshed.resolve(renamedAlternate);
+  await tick();
+  expect(f.actions.loadProjectOptions).toHaveBeenCalledTimes(2);
+  expect(labels()).toEqual({
+    selected: "Renamed (Shared)",
+    options: ["Renamed (Shared)", "Spare (Shared)"],
+  });
+});
+
+it("refreshes Slack Add runtime and workflow options when a picker reopens", async () => {
+  const f = slackDetailFixture();
+  const frame = harness.mount();
+  const form = () =>
+    frame(() =>
+      SlackAddProjectForm({
+        projects: f.projects,
+        loadProjectOptions: f.actions.loadProjectOptions,
+        onCancel: vi.fn(),
+        onSubmit: f.actions.addProject,
+      }),
+    );
+  const runtimeNames = () =>
+    jsxNodes<Node>(form())
+      .filter(({ type, props }) => type === SelectItem && props.value?.startsWith("runtime-"))
+      .map(({ props }) => props.children);
+  slackAddFields(form()).project.onValueChange?.("project-a");
+  await tick();
+  slackAddFields(form()).runtime.onValueChange?.("runtime-2");
+  expect(runtimeNames()).toEqual(["Build (Shared)", "Alternate (Shared)"]);
+
+  f.actions.loadProjectOptions.mockResolvedValueOnce(renamedAlternate);
+  slackAddFields(form()).runtime.onOpenChange?.(true);
+  expect(slackAddFields(form()).runtime.disabled).toBe(false);
+  await tick();
+  expect(f.actions.loadProjectOptions).toHaveBeenLastCalledWith("project-a");
+  expect(runtimeNames()).toEqual(["Build (Shared)", "Spare (Shared)"]);
+  expect(slackAddFields(form()).runtime.value).toBe("runtime-2");
+
+  slackAddFields(form()).workflow.onOpenChange?.(true);
+  await tick();
+  expect(f.actions.loadProjectOptions).toHaveBeenCalledTimes(3);
 });
 
 it("refuses to submit a Slack project that no longer appears in the picker", async () => {

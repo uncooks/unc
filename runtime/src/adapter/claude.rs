@@ -79,8 +79,8 @@ fn trusted_workspace_key(working_dir: &Path) -> String {
 ///   [`ClaudeScreenParser`] then reads one screen row as transcript text plus
 ///   unrelated diff text, which makes the response-block first line change on
 ///   every repaint: the detector sees a new assistant response several times a
-///   second, clears the tool activity, and queues a preview delta each time
-///   (one recording showed 337 deltas, the last ones carrying diff rows). The
+///   second, clears the tool activity, and queues a preview each time
+///   (one recording showed 337 previews, the last ones carrying diff rows). The
 ///   gate is `shouldAutoOpenDiffSidebar`:
 ///
 ///   ```js
@@ -534,8 +534,8 @@ impl Adapter for ClaudeAdapter {
     /// `~/.claude/projects/<hash>/<session>.jsonl`**. Since unc's authoritative
     /// `AgentMessage`/`TokenUsage`/`ContextLength` signals are derived from that
     /// local file by `ClaudeJsonlTailer`, a bridged session goes silent mid-run:
-    /// `response_id` freezes (every PTY-detected assistant line collapses into
-    /// muted `AgentResponseDelta` bubbles under one id) AND `turn_in_progress`
+    /// `response_id` freezes (PTY-detected assistant lines surface only as the
+    /// `Responding` status label under one id) AND `turn_in_progress`
     /// never clears (the tailer never sees the turn's terminal stop_reason), so
     /// the supervisor never emits `Idle` and the agent stays stuck "working"
     /// (e.g. a dream that never completes).
@@ -1769,7 +1769,7 @@ const CLAUDE_SHELL_SNAPSHOT_MARKER: &str = "shell-snapshots/snapshot-";
 /// leaves the transcript 0-159, so a screen row read as one line carries
 /// transcript text plus unrelated diff text. That makes the response-block
 /// first line churn on every repaint, which clears the tool activity and
-/// queues a preview delta each time. [`ensure_global_config`] stops the panel
+/// queues a preview each time. [`ensure_global_config`] stops the panel
 /// from opening in the first place; this is the backstop for a host whose
 /// global config could not be written, and for the window before the first
 /// spawn lands the key.
@@ -2243,7 +2243,7 @@ impl ClaudeScreenParser {
         // Overloaded …", "API Error: Connection closed mid-response. The
         // response above may be incomplete."). `classify_error` surfaces these
         // as an error; they must NOT also be treated as a genuine assistant
-        // message, which would pollute response deltas and flip Errored→Working
+        // message, which would become the `Responding` preview and flip Errored→Working
         // on the next redraw (the banner would count as a genuinely-new response
         // block). `text` here already has the response marker stripped, so match
         // on the body directly.
@@ -2265,8 +2265,8 @@ impl ClaudeScreenParser {
         // doing this session? (optional)` and `● Can Anthropic look at your
         // session transcript…`). They carry a response marker so
         // extract_responses() would otherwise treat them as real assistant
-        // messages — flipping Errored→Working on screen redraw and emitting
-        // the question text as an AgentResponseDelta.
+        // messages — flipping Errored→Working on screen redraw and adopting
+        // the question text as the `Responding` preview.
         // Shares the anchor table with parse_feedback_request(), so a prompt
         // that is surfaced to the user is always suppressed here too.
         if Self::is_survey_anchor(text) {
@@ -2277,7 +2277,7 @@ impl ClaudeScreenParser {
         // `◐ medium · /effort`). The `·`-separated `/effort` segment is unique to
         // that chrome — genuine assistant prose mentioning /effort does not have
         // the `<level> · /effort` middot shape — so this never suppresses a real
-        // message, and a false positive would only drop a preview delta anyway.
+        // message, and a false positive would only drop a preview anyway.
         if text.split('·').any(|seg| seg.trim().starts_with("/effort")) {
             return true;
         }
@@ -2453,7 +2453,7 @@ impl ClaudeScreenParser {
     /// prose like `● Reading the config now to see whether the timeout is set /
     /// there. Let me also check the env overrides…` would match and be
     /// suppressed, and a suppressed line disappears from state detection
-    /// entirely, not just from the preview delta.
+    /// entirely, not just from the preview.
     ///
     /// Real wrapped status lines are *lists*: `Searching for 18 patterns,
     /// reading 6 files, listing 2 directories, calling unc, …, running 6 shell
@@ -2890,7 +2890,7 @@ impl ClaudeScreenParser {
     /// which is what keeps the permissive inline-option parser from firing on
     /// ordinary prose — so each anchor must be a phrase that cannot plausibly
     /// occur in an assistant message. Also consulted by [`Self::is_ui_chrome`],
-    /// so a surfaced prompt is never also emitted as a response delta.
+    /// so a surfaced prompt never also becomes the `Responding` preview.
     const SURVEY_ANCHORS: &'static [&'static str] =
         &["doing this session", "look at your session transcript"];
 
@@ -3210,8 +3210,8 @@ impl ScreenParser for ClaudeScreenParser {
         // Without classifying these the error is invisible: the agent is
         // mis-read as Idle and the control plane fires an idle-nudge instead of
         // recovering it. Detect before the ⎿ gate; `is_ui_chrome` excludes the
-        // same line from message extraction so it neither pollutes response
-        // deltas nor counts as a genuinely-new response block.
+        // same line from message extraction so it neither becomes the
+        // `Responding` preview nor counts as a genuinely-new response block.
         if let Some(body) = bullet_api_error_body(line) {
             return Some(api_error_frame(&body));
         }
@@ -4268,8 +4268,8 @@ mod tests {
         // A marker line with a spinner-terminating ellipsis is Claude's live
         // tool/activity status (replaced when the tool completes), never a
         // finished assistant message — whether or not a `⎿` detail follows.
-        // Regression: these leaked into response extraction and were emitted as
-        // preview `AgentResponseDelta`s (`Calling unc…`, `Reading 1 file…`).
+        // Read as messages, they would reach response extraction and become the
+        // `Responding` preview (`Calling unc…`, `Reading 1 file…`).
         let parser = ClaudeScreenParser;
         for line in [
             "● Calling unc…\n",
@@ -4378,7 +4378,7 @@ mod tests {
         // The gate needs BOTH a `⎿` detail directly beneath AND either the
         // elapsed timer or a `$ ` shell echo. Prose that satisfies only one of
         // those must stay a message — suppressing it would drop it from state
-        // detection, not just from the preview delta.
+        // detection, not just from the preview.
         let parser = ClaudeScreenParser;
         for content in [
             // Timer-shaped prose, but no `⎿` detail beneath.
@@ -4506,10 +4506,10 @@ mod tests {
     fn wrapped_tool_status_line_is_inflight_status_not_message() {
         // A long multi-tool summary wraps at the terminal width, leaving the
         // marker line WITHOUT the terminating `…` (it lands on the row below).
-        // Regression: the ellipsis test ran on the marker line alone, so the
-        // wrapped variant passed as a genuine message and every redraw
-        // (`7 patterns` → `8 patterns` → …) emitted another preview delta under
-        // the same response_id, which the UI folds into one growing blob.
+        // The ellipsis sits on the continuation row, so a marker-line-only test
+        // reads the wrapped variant as a genuine message, and every redraw
+        // (`7 patterns` → `8 patterns` → …) would re-preview it under the same
+        // response_id.
         let parser = ClaudeScreenParser;
         let wrapped = concat!(
             "● Searching for 18 patterns, reading 6 files, listing 2 directories, calling unc, metabase 6 times, running 6 shell\n",
@@ -5985,7 +5985,7 @@ mod tests {
     /// The sidebar's header and message alone, with an assistant response on
     /// the rows beside them. The close button already proves a panel is
     /// mounted, so a sparse one must crop like any other — otherwise that
-    /// response row still carries panel text into an `AgentResponseDelta`.
+    /// response row still carries panel text into the `Responding` preview.
     #[test]
     fn a_sparse_diff_sidebar_is_cropped_too() {
         let parser = painted_screen(&[

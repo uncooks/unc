@@ -1,5 +1,9 @@
 import { maxRecordKeys } from "@/lib/record-key-count";
-import { effectiveRuntimeMaxAgents, MAX_RUNTIME_AGENTS } from "@/lib/runtime-limits";
+import {
+  effectiveRuntimeMaxAgents,
+  MAX_RUNTIME_AGENTS,
+  RUNTIME_NAME_MAX_LENGTH,
+} from "@/lib/runtime-limits";
 import {
   deleteLockedRuntimes,
   lockRuntimeDeletion,
@@ -85,7 +89,7 @@ import { requestIdleParkRescheduleInTx } from "@/server/engine/idle-agent-park";
 
 const runtimeNameSchema = z
   .string()
-  .max(256)
+  .max(RUNTIME_NAME_MAX_LENGTH)
   .transform((s) => s.trim())
   .pipe(z.string().min(1, "Name is required"));
 
@@ -401,26 +405,32 @@ export const runtimeRouter = router({
         .select({ inUse: runtimeSlotUsageSql(input.runtimeId) })
         .from(runtimes)
         .where(eq(runtimes.id, input.runtimeId));
-      return { inUse: usage?.inUse ?? 0, limit: effectiveRuntimeMaxAgents(runtime.maxAgents) };
+      return {
+        inUse: usage?.inUse ?? 0,
+        limit: effectiveRuntimeMaxAgents(runtime.maxAgents),
+        name: runtime.name,
+      };
     }),
   updateSettings: protectedProcedure
     .input(
       z.strictObject({
         runtimeId: z.string().min(1),
+        name: runtimeNameSchema,
         maxAgents: z.number().int().min(1).max(MAX_RUNTIME_AGENTS).nullable(),
         agentIdleTimeoutSeconds: z.number().int().min(30).max(86_400),
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      const { runtimeId, maxAgents, agentIdleTimeoutSeconds } = input;
+      const { runtimeId, name, maxAgents, agentIdleTimeoutSeconds } = input;
       await ctx.db.transaction(async (tx) => {
         const runtime = await assertCanManageRuntime(tx, ctx.session.user.id, runtimeId, true);
+        await tx.update(runtimes).set({ name }).where(eq(runtimes.id, runtimeId));
         await applyRuntimeMaxAgentsInTx(tx, runtimeId, maxAgents, agentIdleTimeoutSeconds);
         if (agentIdleTimeoutSeconds !== runtime.agentIdleTimeoutSeconds)
           await requestIdleParkRescheduleInTx(tx, runtimeId);
       });
       await publishForRuntime(ctx.db, runtimeId);
-      return { maxAgents, agentIdleTimeoutSeconds };
+      return { name, maxAgents, agentIdleTimeoutSeconds };
     }),
   list: protectedProcedure.query(async ({ ctx }) => {
     const accountId = requireActiveOrganizationId(ctx.session);

@@ -25,6 +25,8 @@ export const SYSTEM_INPUT_CLASS = {
   assignment_finished: "comms",
   blocker_resolved: "comms",
   blocker_cascade_ready: "comms",
+  // A message or event from an external integration, rendered in its own transcript rows.
+  integration_delivery: "comms",
 
   // Lifecycle
   worker_errored: "lifecycle",
@@ -32,10 +34,6 @@ export const SYSTEM_INPUT_CLASS = {
   worker_spawn_failed: "lifecycle",
   goal_child_notice: "lifecycle",
   child_status_notice: "lifecycle",
-  // A routed integration input: a forge CI outcome notice or a Slack/forge
-  // message, framed for the coordinator. It carries no sender wire, so it renders
-  // as a quiet system row in verbose and concise mode drops it.
-  integration_delivery: "lifecycle",
 
   result_invalidated_notice: "lifecycle",
   chat_mention_notice: "lifecycle",
@@ -131,6 +129,7 @@ export const COMMS_KIND_PHRASES = {
   blocker_resolved: { withPeer: "unblocked", bare: "resolved the blocker" },
   blocker_cascade_ready: { withPeer: "cleared the way for", bare: "cleared the way" },
   assignment_finished: { withPeer: "finished work for", bare: "finished the assignment" },
+  integration_delivery: { withPeer: "messaged", bare: "sent a message" },
 } as const satisfies Record<CommsSystemInputKind, { withPeer: string; bare: string }>;
 
 /**
@@ -160,4 +159,5 @@ export const COMMS_KIND_INTENT = {
   question_answered: "result",
   assignment_finished: "result",
   blocker_resolved: "result",
+  integration_delivery: "result",
 } as const satisfies Record<CommsSystemInputKind, "request" | "result">;

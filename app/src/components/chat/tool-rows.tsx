@@ -12,6 +12,7 @@ import {
   ListChecks,
   ListTodo,
   Search,
+  Send,
   ShieldCheck,
   Workflow,
 } from "lucide-react";
@@ -36,6 +37,7 @@ import {
 import { trpcVanillaClient } from "@/lib/trpc";
 import { isGoalReturnToWorkEvent, type ChatTranscriptEvent } from "@/lib/chat-transcript-events";
 import { TranscriptMetaRow } from "@/components/chat/transcript-meta-row";
+import { useTaskChannel } from "@/components/channel-identity";
 import { MemoryRow, isMemoryWriteTool } from "@/components/chat/memory-row";
 import { GoalReturnToWorkRow } from "@/components/chat/goal-return-row";
 import { UncoverTranscriptRow } from "@/components/uncover/uncover-transcript-row";
@@ -636,7 +638,27 @@ interface ToolCallRowProps {
 export function ToolCallRow(props: ToolCallRowProps) {
   const { tool } = props;
   if (tool.uncover) return <UncoverToolCallRow {...props} call={tool.uncover} />;
+  if (tool.tool === "post_to_channel") return <ChannelPostAuditRow {...props} />;
   return <GenericToolCallRow {...props} />;
+}
+
+/**
+ * A `post_to_channel` audit journaled before the post itself was recorded on
+ * it: only the channel's id survives, so the row names where the post went and
+ * nothing more. A post with its text renders as a `channel-post` instead.
+ */
+function ChannelPostAuditRow({ tool, taskId }: ToolCallRowProps) {
+  const args = parsedArgs(tool.args);
+  const channelId = typeof args.channel === "string" ? args.channel : undefined;
+  const channel = useTaskChannel(taskId, channelId ? { id: channelId } : null);
+  return (
+    <TranscriptMetaRow
+      icon={<Send className="size-3" />}
+      lead="posted to"
+      label={channel?.label ?? "a channel"}
+      tier="outcome"
+    />
+  );
 }
 
 /** A public uncover event opens its topic or search in the drawer; a private one stays put. */

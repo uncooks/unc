@@ -1,3 +1,10 @@
+import { mcpReplayDemandSql } from "@/server/engine/mcp-refresh-predicates";
+import {
+  routingWaitSql,
+  type RoutingOwner,
+  mailboxHeadSql,
+} from "@/server/integrations/routing/runtime-wait";
+import { inboundDeliveryHasBlockedWorkSql } from "@/server/integrations/routing/external-failure-sql";
 import { runtimeInAccountSql, sharedFirstOrderSql } from "@/server/runtime/ownership";
 import { outboxExternalSuppressedSql } from "@/server/integrations/outbound/external-predicates";
 import {
@@ -81,6 +88,12 @@ export function repositoryRuntimeAsleepOnlySql(account: SQL, now?: Date | SQL): 
   return sql<boolean>`NOT ${repositoryRuntimeNotHeldSql(account, now)}`;
 }
 
+const servingOrder = (alias: string, live: SQL, pin: SQL | null) => {
+  const id = sql`${sql.identifier(alias)}.id`;
+  return sql`${live} DESC, ${pin ? sql`(${id} = ${pin}) IS TRUE DESC,` : sql``}
+    ${sharedFirstOrderSql(alias)}, ${id}`;
+};
+
 /**
  * The runtime that serves the account's repository work: connected first, as
  * provider selection prefers live sockets, then the task pin, Shared, and id.
@@ -88,8 +101,7 @@ export function repositoryRuntimeAsleepOnlySql(account: SQL, now?: Date | SQL): 
 export function repositoryServingRuntimeSql(account: SQL, pin: SQL | null, now?: Date | SQL): SQL {
   return sql`(SELECT reach_rt.id FROM runtimes reach_rt
     WHERE ${servesAccountSql(account)} AND (${connectedSql(now)} OR ${asleepSql()})
-    ORDER BY ${connectedSql(now)} DESC,
-      ${pin ? sql`(reach_rt.id = ${pin}) IS TRUE DESC,` : sql``} ${sharedFirstOrderSql("reach_rt")}, reach_rt.id
+    ORDER BY ${servingOrder("reach_rt", connectedSql(now), pin)}
     LIMIT 1)`;
 }
 
@@ -247,6 +259,24 @@ export const repositoryReachAccounts = {
   integrationOutbox: sql`integration_outbox.account_id`,
 };
 
+const resealActionable = sql`account_keys.status = 'retiring' AND account_keys.retire_requested_at IS NULL
+  AND EXISTS (SELECT 1 FROM secrets s WHERE s.kid = account_keys.id AND s.account_id = account_keys.account_id OFFSET 0)
+  AND EXISTS (SELECT 1 FROM account_keys target WHERE target.account_id = account_keys.account_id AND target.status = 'active' OFFSET 0)`;
+export function resealRuntimeNotHeldSql(now?: Date | SQL) {
+  return sql<boolean>`(NOT (${resealActionable}) OR ${repositoryRuntimeNotHeldSql(sql`account_keys.account_id`, now, true)})`;
+}
+
+const routingAccount = (table: RoutingOwner) =>
+  table === "task_input_mailbox"
+    ? sql`(SELECT d.account_id FROM integration_inbox_deliveries d WHERE d.id = task_input_mailbox.delivery_id)`
+    : sql`integration_inbox_deliveries.account_id`;
+
+export function routingRuntimeNotHeldSql(table: RoutingOwner, now?: Date | SQL): SQL<boolean> {
+  const account = sql`owner.account_id`;
+  return sql<boolean>`(SELECT NOT ${routingWaitSql(table, account, clockSql(now))} OR
+    ${repositoryRuntimeNotHeldSql(account, now, true)} FROM (SELECT ${routingAccount(table)} AS account_id OFFSET 0) owner)`;
+}
+
 /** Outbox rows whose destination is a forge thread. */
 export const forgeOutboxRowSql = (): SQL =>
   sql`(integration_outbox.destination->>'provider') IN ('github', 'gitlab')`;
@@ -362,7 +392,9 @@ function dueRowRanges(
   },
   clock: SQL,
 ): [SQL, SQL] {
-  const col = (name: string) => sql.raw(`${table}.${name}`);
+  // Single-relation range scans need no qualifier. Hook reconciliation joins projects.
+  const col = (name: string) =>
+    sql.raw(table === "project_hook_reconciles" ? `${table}.${name}` : name);
   const due = effectiveDueReadySql(
     {
       due: col(columns.due),
@@ -463,6 +495,9 @@ export function runtimeRepositoryInFlightSql(runtimeId: string | SQL, now?: Date
         sql`, `,
       )})
       AND ${serves(accounts.taskEffect)})
+    OR ${claimed("account_keys", sql`account_keys.account_id`, "reseal_")}
+    OR EXISTS (SELECT 1 FROM integration_oauth_tokens WHERE provider = 'mcp' AND refresh_lease_id IS NOT NULL
+      AND refresh_runtime_id = ${runtimeId} AND refresh_lease_until > ${clock})
     OR ${claimed("pr_reconciles", accounts.prReconcile)}
     OR ${claimed("artifacts", accounts.artifact, "mergeability_")}
     OR ${claimed("provider_event_receipts", accounts.providerEventReceipt, "repair_")}
@@ -471,6 +506,13 @@ export function runtimeRepositoryInFlightSql(runtimeId: string | SQL, now?: Date
     OR ${claimed("forge_tag_confirmations", accounts.forgeTagConfirmation)}
     OR ${claimed("project_hook_cleanups", accounts.projectHookCleanup)}
     OR ${claimed("project_hook_reconciles", accounts.projectHookReconcile)}
+    OR EXISTS (SELECT 1 FROM integration_inbox_deliveries d JOIN integration_inbox i ON i.id = d.inbox_id
+      WHERE d.claim_until >= ${clock} AND d.claim_token IS NOT NULL AND i.provider IN ('github','gitlab')
+        AND ${serves(sql`d.account_id`)})
+    OR EXISTS (SELECT 1 FROM task_input_mailbox m WHERE m.claim_until >= ${clock} AND m.claim_token IS NOT NULL
+      AND EXISTS (SELECT 1 FROM task_input_mailbox origin JOIN integration_inbox_deliveries d ON d.id = origin.delivery_id
+        JOIN integration_inbox i ON i.id = d.inbox_id WHERE origin.task_id = m.task_id AND origin.drained_at IS NULL
+          AND i.provider IN ('github','gitlab') AND ${serves(sql`d.account_id`)}))
     OR EXISTS (SELECT 1 FROM integration_outbox WHERE ${forgeOutboxRowSql()}
       AND ((integration_outbox.claim_expires_at > ${clock}
           AND integration_outbox.claim_token IS NOT NULL)
@@ -487,8 +529,15 @@ export function runtimeRepositoryInFlightSql(runtimeId: string | SQL, now?: Date
  */
 export function runtimeRepositoryDemandSql(runtimeId: string | SQL, now?: Date | SQL): SQL {
   const clock = clockSql(now);
+  // All demand arms choose from the same account and presence snapshot.
+  const servingCandidates = sql`serving AS MATERIALIZED (
+    SELECT r.* FROM (SELECT reach_rt.id, reach_rt.account_id, reach_rt.assignee_user_id,
+      ${connectedSql(now)} AS live, ${asleepSql()} AS asleep FROM runtimes reach_rt
+      WHERE reach_rt.account_id = (SELECT account_id FROM runtimes WHERE id = ${runtimeId})) r
+    WHERE live OR asleep)`;
   const serves = (account: SQL, pin: SQL | null) =>
-    sql`${repositoryServingRuntimeSql(account, pin, now)} = ${runtimeId}`;
+    sql`(SELECT s.id FROM serving s WHERE s.account_id = ${account}
+      ORDER BY ${servingOrder("s", sql`s.live`, pin)} LIMIT 1) = ${runtimeId}`;
   const accounts = repositoryReachAccounts;
   const rowArm = (
     table: string,
@@ -535,7 +584,13 @@ export function runtimeRepositoryDemandSql(runtimeId: string | SQL, now?: Date |
       WHERE NOT ${repositoryWorkSuppressedSql("integration_outbox", outboxFirstFailed, "id", now)}
         AND ${serves(accounts.integrationOutbox, taskPin(sql`integration_outbox.task_id`))})`;
   };
-  return sql`(WITH ${demandProjectCredentialsSql()} SELECT
+  const routingCandidates = (table: RoutingOwner, eligible: SQL) => {
+    const account = routingAccount(table);
+    return sql`SELECT ${account} AS account_id FROM ${readyRowsSql(table, dueRowRanges(table, STANDARD_DUE, clock))}
+      WHERE ${sql.raw(table)}.retry_gave_up_at IS NULL AND ${eligible}
+        AND ${routingWaitSql(table, account, clock)}`;
+  };
+  return sql`(WITH ${servingCandidates}, ${demandProjectCredentialsSql()} SELECT
     EXISTS (SELECT 1 FROM task_effects WHERE task_effects.state = 'pending'
       AND task_effects.effect_kind IN (${sql.join(
         REPOSITORY_REACH_EFFECT_KINDS.map((kind) => sql`'${sql.raw(kind)}'`),
@@ -590,6 +645,28 @@ export function runtimeRepositoryDemandSql(runtimeId: string | SQL, now?: Date |
         AND ${projectHookRestoreSql()}
         AND ${secretExistsSql("project", sql`reach_hp.id`, SECRET_NAMES.gitToken)}
         AND ${serves(accounts.projectHookReconcile, null)})
+    OR EXISTS (SELECT 1 FROM (
+      ${routingCandidates(
+        "integration_inbox_deliveries",
+        sql`integration_inbox_deliveries.status IN ('pending','held','awaiting_decision','awaiting_identity')
+        AND NOT ${inboundDeliveryHasBlockedWorkSql(sql`integration_inbox_deliveries.id`)}`,
+      )}
+      UNION ALL ${routingCandidates("task_input_mailbox", mailboxHeadSql())}
+      UNION ALL SELECT account_id FROM ${readyRowsSql(
+        "account_keys",
+        dueRowRanges(
+          "account_keys",
+          {
+            due: "reseal_due_at",
+            claimToken: "reseal_claim_token",
+            claimUntil: "reseal_claim_until",
+            retryNotBefore: "reseal_retry_not_before",
+          },
+          clock,
+        ),
+      )} WHERE ${resealActionable}
+      ) AS routing WHERE ${serves(sql`routing.account_id`, null)})
+    OR ${mcpReplayDemandSql(runtimeId, sql`(SELECT account_id FROM serving WHERE id = ${runtimeId})`, clock)}
     OR ${outboxArm(
       effectiveDueReadySql(
         {

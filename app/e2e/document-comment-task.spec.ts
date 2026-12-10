@@ -234,6 +234,10 @@ test("a long document title truncates in the create-task dialog instead of widen
   const brief = dialog.locator(".ProseMirror");
   await expect(brief).toContainText("Name the ledger this means.");
   await expect(brief.locator(".md-ref").first()).toBeVisible();
+  // The popup's entry animation scales its visual bounds, but not CSS padding.
+  await dialog.evaluate((element) =>
+    Promise.all(element.getAnimations().map((animation) => animation.finished)),
+  );
   // The title's ref pill truncates; the brief, Type row and actions all stay
   // inside the dialog's content box.
   const fit = await dialog.evaluate((element) => {

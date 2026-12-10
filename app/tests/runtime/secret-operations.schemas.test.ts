@@ -725,7 +725,7 @@ describe("secret-consuming runtime operation schemas", () => {
       expect(RUNTIME_SIGNAL_EXECUTION_IDENTITY[type]).toBe("process");
       expect(RUNTIME_SIGNAL_PROJECTION_STREAM[type]).toBe("signal_id_only");
     }
-    expect(RUNTIME_PROTOCOL_VERSION).toBe(34);
+    expect(RUNTIME_PROTOCOL_VERSION).toBe(35);
   });
 });
 

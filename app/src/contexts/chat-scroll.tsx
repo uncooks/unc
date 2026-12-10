@@ -20,6 +20,12 @@ import {
 export interface ChatScroller {
   /** Not at the top → go to the top (and unstick). At the top → back to the bottom. */
   toggleTopBottom: () => void;
+  /**
+   * Show the transcript from `el` to its end. When that tail fits the viewport
+   * the transcript goes to the bottom and keeps following; otherwise `el` lands
+   * just under the top edge and the transcript stops following.
+   */
+  revealFrom: (el: HTMLElement) => void;
 }
 
 interface ChatScrollValue {

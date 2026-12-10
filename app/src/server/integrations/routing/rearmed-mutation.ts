@@ -200,15 +200,13 @@ export async function routeRearmedIntegrationInput(
       obligation.slot.winningContent?.materializedOriginal === true;
     const state = await readTaskLifecycleState(tx, task.id);
     let attachmentNotices: IntegrationAttachmentNotices | undefined;
-    let payload = formatForAgent(
-      (
-        await completeDeliveryMessage(
-          tx,
-          delivery.id,
-          renderMutationMessage(effective, correction, userId),
-        )
-      ).segments,
+    const mutationMessage = await completeDeliveryMessage(
+      tx,
+      delivery.id,
+      renderMutationMessage(effective, correction, userId),
     );
+    let payload = formatForAgent(mutationMessage.segments);
+    let displayBody = mutationMessage.text;
     if (inbox.eventClass === "fresh") {
       const template = routingMessageTemplate(obligation.revision.config, effective.eventType, {
         followupRow: "replies",
@@ -238,7 +236,8 @@ export async function routeRearmedIntegrationInput(
         authoredText: documents.attachments.authoredText,
         deliveredText: formatForAgent(message.segments),
       };
-      payload = [formatForAgent(message.segments), documents.note].filter(Boolean).join("\n\n");
+      payload = [documents.note, formatForAgent(message.segments)].filter(Boolean).join("\n\n");
+      displayBody = message.text;
     }
     if (!correction)
       payload = [subjectPreviousChannelContext(obligation.slot)?.text, payload]
@@ -250,7 +249,9 @@ export async function routeRearmedIntegrationInput(
       taskId: task.id,
       deliveryId: delivery.id,
       payload,
+      displayBody,
       sender: { userId },
+      origin: { inbox: effective, authorizedMember: authorizedMemberText(effective, userId) },
       attachmentNotices,
       coordinatorId,
       started: reopening || state?.phase !== "setup",

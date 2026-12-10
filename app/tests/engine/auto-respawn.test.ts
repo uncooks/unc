@@ -1078,3 +1078,77 @@ describe("mcpRaiseBlocker — errored coordinator", () => {
     }
   });
 });
+
+it("reserves a precreated worker branch on durable activation and reuses it on retry", async () => {
+  const { db, pglite } = await createTestDatabase();
+  try {
+    const s = await scaffoldTask(db, { workerState: "unknown", taskSlug: "login", taskNumber: 7 });
+    const worker = s.worker;
+    if (!worker) throw new Error("missing precreated worker");
+    const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
+    const connected = await connectTestRuntime(db, runtimeId);
+    const authority = sessionAuthority(
+      runtimeId,
+      connected.connectionId,
+      connected.activeConnectionSeq,
+    );
+    await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, s.taskId));
+    await db.update(agents).set({ runtimeId, pid: null }).where(eq(agents.id, s.coordinator.id));
+    await db
+      .update(agents)
+      .set({ runtimeId, branchName: "", pid: null })
+      .where(eq(agents.id, worker.id));
+    await db
+      .update(projects)
+      .set({ branchNameTemplate: "work/{number}-{slug}" })
+      .where(eq(projects.id, s.projectId));
+    const effectId = await armDurableSpawnLaunch({
+      db,
+      coordinatorRuntimeId: runtimeId,
+      workerAgentId: worker.id,
+      executionGeneration: 0,
+      initialPrompt: "Worker initial assignment",
+      mcpSessionToken: "signed-at-dispatch",
+      adapterType: "claude",
+      model: "opus",
+      autoResumeOnQuota: false,
+      authority,
+    });
+    const [effect] = await db.select().from(taskEffects).where(eq(taskEffects.id, effectId));
+    if (!effect) throw new Error("missing armed worker");
+    const attempt = runtimeSpawnAttemptFromEffect(effect);
+    const expected = "work/7-login-worker";
+    vi.mocked(sendRuntimeCommand).mockRejectedValueOnce(new Error("launch transport interrupted"));
+    await expect(respawnAgent(db, worker.id, { authority, spawnAttempt: attempt })).rejects.toThrow(
+      "launch transport interrupted",
+    );
+    expect((await db.select().from(agents).where(eq(agents.id, worker.id)))[0]?.branchName).toBe(
+      expected,
+    );
+    const first = vi
+      .mocked(sendRuntimeCommand)
+      .mock.calls.find(([, command]) => command.type === "SpawnAgent")?.[1];
+    expect(first).toMatchObject({
+      type: "SpawnAgent",
+      gitConfig: { worktree: { branch: expected } },
+    });
+    await db
+      .update(projects)
+      .set({ branchNameTemplate: "different/{number}" })
+      .where(eq(projects.id, s.projectId));
+    vi.mocked(sendRuntimeCommand).mockClear();
+    await respawnAgent(db, worker.id, { authority, spawnAttempt: attempt });
+    expect((await db.select().from(agents).where(eq(agents.id, worker.id)))[0]?.branchName).toBe(
+      expected,
+    );
+    const spawn = vi
+      .mocked(sendRuntimeCommand)
+      .mock.calls.find(([, command]) => command.type === "SpawnAgent")?.[1];
+    expect(spawn).toMatchObject({
+      type: "SpawnAgent",
+      gitConfig: { worktree: { branch: expected } },
+    });
+  } finally {
+    await destroyTestDatabase(pglite);
+  }
+});

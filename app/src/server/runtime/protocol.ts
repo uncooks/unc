@@ -52,7 +52,7 @@ export const wireSecretSchema = sealedEnvelopeSchema;
 export type WireSecret = z.infer<typeof wireSecretSchema>;
 
 /** Wire protocol version; bump when breaking JSON shape. */
-export const RUNTIME_PROTOCOL_VERSION = 34 as const;
+export const RUNTIME_PROTOCOL_VERSION = 35 as const;
 
 /**
  * WebSocket close code for a Handshake refused because another runtime process
@@ -1443,6 +1443,44 @@ const configureToolchainsCommandSchema = z.strictObject({
     .max(TOOLCHAINS_RETENTION_KEYS_MAX),
 });
 
+export const RETAINED_METADATA_CAPABILITY = "retained_metadata_v1";
+const directoryWitness = z
+  .object({
+    root: z.string().regex(/^\d{1,20}:\d{1,20}$/),
+    target: z
+      .string()
+      .regex(/^\d{1,20}:\d{1,20}$/)
+      .nullable(),
+  })
+  .strict();
+export const retainedEntrySchema = z.discriminatedUnion("kind", [
+  z
+    .object({
+      kind: z.literal("workspace"),
+      agentId: wireAgentIdSchema,
+      revision: z.uuid(),
+      executionGeneration: z.number().int().nonnegative().nullable(),
+      spawnIncarnationId: z.uuid().nullable(),
+      ordinal: z.number().int().nonnegative(),
+      ownerOrdinal: z.number().int().nonnegative(),
+      path: pathStringSchema,
+      workspace: directoryWitness,
+      agentDir: directoryWitness,
+      runtimeDir: directoryWitness,
+    })
+    .strict(),
+  z
+    .object({ kind: z.literal("sessionLocator"), agentId: wireAgentIdSchema, revision: z.uuid() })
+    .strict(),
+]);
+export type RetainedEntry = z.infer<typeof retainedEntrySchema>;
+export const retainedPageSchema = z
+  .object({
+    entries: z.array(retainedEntrySchema).max(128),
+    nextCursor: z.string().min(1).max(512).nullable(),
+  })
+  .strict();
+
 export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
   rewrapAccountSecretsCommandSchema,
   configureToolchainsCommandSchema,
@@ -1684,6 +1722,20 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
       expectedAgentId: wireAgentIdSchema,
       expectedExecutionGeneration: z.number().int().nonnegative(),
       timeoutSecs: z.number().int().positive().max(WORKSPACE_CLEAN_TIMEOUT_SECS),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("ListRetainedMetadata"),
+      pageSize: z.number().int().min(1).max(128),
+      cursor: z.string().min(1).max(512).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("ReconcileRetainedMetadata"),
+      entry: retainedEntrySchema,
+      scope: z.enum(["workspace", "agent", "locator"]),
     })
     .strict(),
   // Read-only enumeration of the worktree directories a runtime holds on disk.
@@ -2863,6 +2915,9 @@ export const wireWorkingActivitySchema = z.discriminatedUnion("type", [
         .strict(),
     })
     .strict(),
+  // First line of the message Claude is writing, scraped from its screen once
+  // it settled: a status label for the turn, not chat content.
+  z.object({ type: z.literal("responding"), detail: z.string().min(1).max(1024) }).strict(),
 ]);
 export type WireWorkingActivity = z.infer<typeof wireWorkingActivitySchema>;
 

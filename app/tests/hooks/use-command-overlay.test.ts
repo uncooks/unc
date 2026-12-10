@@ -26,10 +26,11 @@ import {
   usePlanCommandOverlay,
   useResultCommandOverlay,
   useAgentCommandOverlay,
+  unknownStartCommandIds,
 } from "@/hooks/use-command-overlay";
 import { commandOverlay } from "@/lib/command-overlay";
 import { CommandOutbox, commandFailure } from "@/lib/command-outbox";
-import { command, commandStorage, deferred, outcome } from "../helpers/client-commands";
+import { command, commandStorage, deferred, entry, outcome } from "../helpers/client-commands";
 import { must } from "../helpers/assert";
 
 let box: CommandOutbox;
@@ -94,4 +95,42 @@ describe("command surface hook snapshots", () => {
       hash.resolve("hash-1");
     },
   );
+});
+
+describe("unknownStartCommandIds", () => {
+  const start = (commandId: string, overrides: Partial<CommandOverlayEntry> = {}) =>
+    entry({
+      commandId,
+      kind: "startTask",
+      surface: "agent",
+      ownerRef: "start:task-1",
+      state: "unknown",
+      attempts: 1,
+      hadUnknownAttempt: true,
+      ...overrides,
+    });
+
+  it("selects the task's start whose outcome is unknown, retrying or resending", () => {
+    expect(
+      unknownStartCommandIds(
+        [start("retrying"), start("resending", { state: "sending", attempts: 2 })],
+        "task-1",
+      ),
+    ).toEqual(["retrying", "resending"]);
+  });
+
+  it("leaves other tasks, other owners, first attempts and accepted starts", () => {
+    expect(
+      unknownStartCommandIds(
+        [
+          start("other-task", { taskId: "task-2", ownerRef: "start:task-2" }),
+          start("agent-owner", { kind: "respawnAgent", ownerRef: "agent:7" }),
+          start("first-attempt", { state: "sending", hadUnknownAttempt: undefined }),
+          start("queued", { state: "queued", attempts: 0, hadUnknownAttempt: undefined }),
+          start("accepted", { state: "accepted" }),
+        ],
+        "task-1",
+      ),
+    ).toEqual([]);
+  });
 });

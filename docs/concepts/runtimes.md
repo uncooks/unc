@@ -40,10 +40,12 @@ A [role](/concepts/roles) names the adapter and the model. If the task's runtime
 
 Each agent works in its own git worktree, a separate directory on its own branch. All worktrees of one repository on one runtime share one bare clone.
 
-| Agent       | Branch                                 |
+| Agent       | Default branch                         |
 | ----------- | -------------------------------------- |
 | Coordinator | `unc/<task-slug>-<number>/coordinator` |
 | Worker      | `unc/<task-slug>-<number>/<agent>`     |
+
+Projects can set a branch name template in Settings → General → Repository. The template names the pushed coordinator branch; workers get the rendered name followed by `-<wire>`.
 
 In a project without a repository, each agent gets an empty private directory instead. The agent keeps it across restarts.
 

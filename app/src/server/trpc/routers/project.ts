@@ -1,3 +1,8 @@
+import {
+  BRANCH_NAME_TEMPLATE_MAX_LENGTH,
+  DEFAULT_BRANCH_NAME_TEMPLATE,
+  validateBranchNameTemplate,
+} from "@/lib/branch-name-template";
 import { MAX_INPUT_IDS } from "@/server/trpc/input-bounds";
 import {
   forgeFailureDetail,
@@ -213,6 +218,7 @@ function toBrowserProject(
     accountSlug,
     repoUrl: project.repoUrl,
     defaultBranch: project.defaultBranch,
+    branchNameTemplate: project.branchNameTemplate,
     gitProvider: project.gitProvider,
     gitToken,
     /** Server-decided readiness; null for a repo-less project. */
@@ -1387,6 +1393,20 @@ export const projectRouter = router({
         description: z.string().max(PROJECT_DESCRIPTION_MAX).optional(),
         repoUrl: repoUrlInputSchema.optional(),
         defaultBranch: z.string().min(1).max(256).optional(),
+        branchNameTemplate: z
+          .string()
+          .trim()
+          .max(BRANCH_NAME_TEMPLATE_MAX_LENGTH)
+          .nullable()
+          .transform((value) =>
+            value === "" || value === DEFAULT_BRANCH_NAME_TEMPLATE ? null : value,
+          )
+          .superRefine((value, ctx) => {
+            if (value === null) return;
+            const message = validateBranchNameTemplate(value);
+            if (message) ctx.addIssue({ code: "custom", message });
+          })
+          .optional(),
         // No `gitProvider`: it is derived from `repoUrl` below, exactly as
         // `probeProjectRepository` derives it at creation. Accepting one from
         // the client only allows it to contradict the URL.
@@ -1527,6 +1547,9 @@ export const projectRouter = router({
       }
       if (input.defaultBranch !== undefined) {
         patch.defaultBranch = input.defaultBranch;
+      }
+      if (input.branchNameTemplate !== undefined) {
+        patch.branchNameTemplate = input.branchNameTemplate;
       }
       if (gitTouched) {
         patch.forgeRepoId = forgeRepoId;

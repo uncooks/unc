@@ -250,6 +250,34 @@ describe("ui-event-wire-system-input", () => {
         const result = uiEventWireSchema.safeParse(withFields({ senderWirre: "coordinator" }));
         expect(result.success).toBe(false);
       });
+
+      it("round-trips integration presentation and rejects unknown nested keys", () => {
+        const original = createPayload("integration_delivery", "Framed input");
+        const integration = {
+          provider: "slack",
+          eventType: "slack.thread_reply",
+          channel: { id: "channel-1", provider: "slack", kind: "thread", closed: true },
+          author: { kind: "member", userId: "user-1", providerUserId: "U123" },
+        };
+        const wire = {
+          ...original,
+          payload: { ...original.payload, body: "A reply", integration },
+        };
+        expect(uiEventWireSchema.parse(wire).payload).toEqual(wire.payload);
+        for (const malformed of [
+          { ...integration, extra: true },
+          { ...integration, channel: { ...integration.channel, coordinates: {} } },
+          { ...integration, author: { ...integration.author, extra: true } },
+          { ...integration, url: "https://example.com/message" },
+        ]) {
+          expect(
+            uiEventWireSchema.safeParse({
+              ...wire,
+              payload: { ...wire.payload, integration: malformed },
+            }).success,
+          ).toBe(false);
+        }
+      });
     });
 
     describe("parity between pendingAgentInputKindEnum and systemInputKindEnum", () => {

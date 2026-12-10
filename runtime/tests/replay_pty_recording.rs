@@ -15,6 +15,24 @@ fn fixture_path(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// Adopt whatever preview has settled, as the supervisor's drain does, and
+/// return its `Responding` label.
+fn adopted(detector: &mut StateDetector) -> Option<String> {
+    match detector.adopt_preview(true) {
+        Some(AgentState::Working(Some(WorkingActivity::Responding(line)))) => Some(line),
+        _ => None,
+    }
+}
+
+/// Settle the preview candidate on its own clock, then adopt it. The replays
+/// tick far in the future to drive idle inference, and a preview still
+/// waiting when that tick ends the turn is dropped; settling first keeps the
+/// preview checks about what the parser previews.
+fn adopt_settled(detector: &mut StateDetector, read_at: Instant) -> Option<String> {
+    detector.settle_preview(read_at + DELTA_SETTLE);
+    adopted(detector)
+}
+
 /// Replay all `.bin` files from a directory through the state detector,
 /// returning collected state transitions.
 fn replay_fixture_dir(dir: PathBuf) -> (Vec<AgentState>, StateDetector) {
@@ -50,7 +68,7 @@ fn replay_fixture_dir(dir: PathBuf) -> (Vec<AgentState>, StateDetector) {
 struct ReplayDetails {
     transitions: Vec<AgentState>,
     detector: StateDetector,
-    deltas: Vec<String>,
+    previews: Vec<String>,
 }
 
 fn replay_fixture_details(dir: PathBuf) -> ReplayDetails {
@@ -65,21 +83,21 @@ fn replay_fixture_details(dir: PathBuf) -> ReplayDetails {
     let mut detector = StateDetector::new(ClaudeAdapter.screen_parser(), Duration::from_millis(0));
     let far_future = Instant::now() + Duration::from_secs(60);
     let mut transitions = Vec::new();
-    let mut deltas = Vec::new();
+    let mut previews = Vec::new();
     for entry in &entries {
         let raw = fs::read(entry.path()).unwrap();
         if raw.is_empty() {
             continue;
         }
         transitions.extend(detector.on_bytes(&raw));
-        deltas.extend(detector.drain_deltas());
+        previews.extend(adopt_settled(&mut detector, Instant::now()));
         transitions.extend(detector.on_tick(far_future));
-        deltas.extend(detector.drain_deltas());
+        previews.extend(adopted(&mut detector));
     }
     ReplayDetails {
         transitions,
         detector,
-        deltas,
+        previews,
     }
 }
 
@@ -108,13 +126,13 @@ fn replay_fixture_dir_per_chunk(dir: PathBuf) -> (Vec<Vec<AgentState>>, StateDet
 }
 
 /// Replay all `.bin` files from a directory through the state detector,
-/// returning every preview `AgentResponseDelta` it queued along the way.
+/// returning every `Responding` preview it adopted along the way.
 ///
-/// Deltas are drained after both `on_bytes` and `on_tick` because either can
-/// queue one, and `drain_deltas` clears the queue — draining only once would
-/// silently swallow half of them and make a leak-regression test pass for the
-/// wrong reason.
-fn replay_fixture_deltas(dir: PathBuf) -> Vec<String> {
+/// Previews are adopted after both `on_bytes` and `on_tick` because either can
+/// settle one, and adoption takes it — adopting only once would silently
+/// swallow half of them and make a leak-regression test pass for the wrong
+/// reason.
+fn replay_fixture_previews(dir: PathBuf) -> Vec<String> {
     let mut entries: Vec<_> = fs::read_dir(&dir)
         .unwrap_or_else(|_| panic!("missing fixture dir: {dir:?}"))
         .filter_map(|e| e.ok())
@@ -126,26 +144,26 @@ fn replay_fixture_deltas(dir: PathBuf) -> Vec<String> {
     let adapter = ClaudeAdapter;
     let mut detector = StateDetector::new(adapter.screen_parser(), Duration::from_millis(0));
     let far_future = Instant::now() + Duration::from_secs(60);
-    let mut all_deltas = Vec::new();
+    let mut all_previews = Vec::new();
     for entry in &entries {
         let raw = fs::read(entry.path()).unwrap();
         if raw.is_empty() {
             continue;
         }
         detector.on_bytes(&raw);
-        all_deltas.extend(detector.drain_deltas());
+        all_previews.extend(adopt_settled(&mut detector, Instant::now()));
         detector.on_tick(far_future);
-        all_deltas.extend(detector.drain_deltas());
+        all_previews.extend(adopted(&mut detector));
     }
-    all_deltas
+    all_previews
 }
 
 /// Replay a fixture as ONE burst of PTY reads, the way a repaint larger than
 /// one read reaches the detector: every chunk arrives within microseconds of
 /// the previous one. `before` runs on the fresh detector first (e.g. to ack a
-/// JSONL message that beat the paint). Returns every preview delta queued
-/// during the burst and after it settles.
-fn replay_fixture_burst_deltas(
+/// JSONL message that beat the paint). Returns every preview adopted during
+/// the burst and after it settles.
+fn replay_fixture_burst_previews(
     dir: PathBuf,
     before: impl FnOnce(&mut StateDetector),
 ) -> Vec<String> {
@@ -162,15 +180,14 @@ fn replay_fixture_burst_deltas(
     before(&mut detector);
     let t0 = Instant::now();
     let mut at = t0;
-    let mut all_deltas = Vec::new();
+    let mut all_previews = Vec::new();
     for entry in &entries {
         at += Duration::from_micros(50);
         detector.on_bytes_at(&fs::read(entry.path()).unwrap(), at);
-        all_deltas.extend(detector.drain_deltas());
+        all_previews.extend(adopted(&mut detector));
     }
-    detector.settle_deltas(at + DELTA_SETTLE);
-    all_deltas.extend(detector.drain_deltas());
-    all_deltas
+    all_previews.extend(adopt_settled(&mut detector, at));
+    all_previews
 }
 
 /// Claude Code 2.1.266 auto-opens a git diff sidebar as a second column on
@@ -180,8 +197,8 @@ fn replay_fixture_burst_deltas(
 ///
 /// That made the response-block first line change on every sidebar repaint:
 /// the detector saw a genuinely-new assistant response several times a second,
-/// cleared the running tool activity each time, and queued a preview delta.
-/// The recording yielded 337 `AgentResponseDelta`s, the last of them reading
+/// cleared the running tool activity each time, and queued a preview. The
+/// recording yielded 337 previews, the last of them reading
 /// `Running cd .. && python3 … · 1m 20s` followed by sixty spaces and a diff
 /// row from the sidebar.
 ///
@@ -206,11 +223,11 @@ fn replay_claude_diff_sidebar_fixture() {
         );
     }
 
-    for delta in replay_fixture_deltas(dir) {
+    for preview in replay_fixture_previews(dir) {
         for needle in SIDEBAR_ONLY {
             assert!(
-                !delta.contains(needle),
-                "sidebar text {needle:?} leaked into a response delta: {delta:?}"
+                !preview.contains(needle),
+                "sidebar text {needle:?} leaked into a preview: {preview:?}"
             );
         }
     }
@@ -228,7 +245,7 @@ fn replay_claude_diff_sidebar_fixture() {
         );
     }
     // The last two frames hold the same tool with only its elapsed timer
-    // advancing. A timer repaint alone must not emit a preview delta.
+    // advancing. A timer repaint alone must not emit a preview.
     assert!(
         per_frame.last().is_some_and(|t| t.is_empty()),
         "a pure sidebar-and-timer repaint must publish no state at all, got: {:?}",
@@ -248,7 +265,7 @@ fn replay_claude_diff_sidebar_fixture() {
 /// this session`, painted on the rows beside a fresh assistant response. The
 /// close button already proves a panel is mounted, so this crops like any
 /// other; a content threshold here would leave that response row carrying
-/// sidebar text into an `AgentResponseDelta`.
+/// sidebar text into a preview.
 #[test]
 fn replay_claude_diff_sidebar_sparse_fixture() {
     let dir = fixture_path("claude_diff_sidebar_sparse");
@@ -261,18 +278,18 @@ fn replay_claude_diff_sidebar_sparse_fixture() {
         "sparse sidebar survived into the parsed screen:\n{screen}"
     );
 
-    let deltas = replay_fixture_deltas(dir);
-    for delta in &deltas {
+    let previews = replay_fixture_previews(dir);
+    for preview in &previews {
         assert!(
-            !delta.contains(SIDEBAR_ONLY),
-            "sparse sidebar leaked into a response delta: {delta:?}"
+            !preview.contains(SIDEBAR_ONLY),
+            "sparse sidebar leaked into a preview: {preview:?}"
         );
     }
     assert!(
-        deltas
+        previews
             .iter()
             .any(|d| d.starts_with("Revised plan submitted.")),
-        "the response painted beside the sparse sidebar must still be previewed, got: {deltas:?}"
+        "the response painted beside the sparse sidebar must still be previewed, got: {previews:?}"
     );
 }
 
@@ -903,7 +920,7 @@ fn replay_api_error_500_fixtures() {
 ///       (rather than silently going Idle as it did before), then
 ///   (b) settle to `Idle` once the screen is quiet — and stay there across the
 ///       trailing repaint chunks (no Errored↔Idle flapping), and
-///   (c) never emit the incomplete-response text as an assistant response delta.
+///   (c) never emit the incomplete-response text as a preview.
 #[test]
 fn replay_api_error_connection_closed_fixtures() {
     use unc_runtime::types::AgentError;
@@ -922,16 +939,16 @@ fn replay_api_error_connection_closed_fixtures() {
     let mut detector = StateDetector::new(adapter.screen_parser(), Duration::from_millis(0));
     let far_future = Instant::now() + Duration::from_secs(60);
     let mut transitions = Vec::new();
-    let mut deltas = Vec::new();
+    let mut previews = Vec::new();
     for entry in &entries {
         let raw = fs::read(entry.path()).unwrap();
         if raw.is_empty() {
             continue;
         }
         transitions.extend(detector.on_bytes(&raw));
-        deltas.extend(detector.drain_deltas());
+        previews.extend(adopt_settled(&mut detector, Instant::now()));
         transitions.extend(detector.on_tick(far_future));
-        deltas.extend(detector.drain_deltas());
+        previews.extend(adopted(&mut detector));
     }
 
     // (a) The mid-response connection drop must be reported as api_error.
@@ -952,12 +969,12 @@ fn replay_api_error_connection_closed_fixtures() {
     );
 
     // (c) The error line carries a `●` marker but is UI chrome — it must never
-    // be emitted as an assistant response delta.
+    // be emitted as a preview.
     assert!(
-        !deltas.iter().any(|d| d
+        !previews.iter().any(|d| d
             .to_lowercase()
             .contains("response above may be incomplete")),
-        "connection-closed error must not appear in response deltas, got: {deltas:?}"
+        "connection-closed error must not appear in previews, got: {previews:?}"
     );
 }
 
@@ -1015,7 +1032,7 @@ fn replay_api_error_overloaded_retry_fixtures() {
 ///   (a) stay `Working` (the agent recovered) and never get stuck `Errored` —
 ///       the now-classifiable banner is stale scrollback with live work below
 ///       it, so `error_banner_is_stale` must suppress it; and
-///   (b) never emit the banner text as an assistant response delta (it carries
+///   (b) never emit the banner text as a preview (it carries
 ///       a `●` marker but is UI chrome).
 #[test]
 fn replay_api_error_500_bullet_fixtures() {
@@ -1035,16 +1052,16 @@ fn replay_api_error_500_bullet_fixtures() {
     let mut detector = StateDetector::new(adapter.screen_parser(), Duration::from_millis(0));
     let far_future = Instant::now() + Duration::from_secs(60);
     let mut transitions = Vec::new();
-    let mut deltas = Vec::new();
+    let mut previews = Vec::new();
     for entry in &entries {
         let raw = fs::read(entry.path()).unwrap();
         if raw.is_empty() {
             continue;
         }
         transitions.extend(detector.on_bytes(&raw));
-        deltas.extend(detector.drain_deltas());
+        previews.extend(adopt_settled(&mut detector, Instant::now()));
         transitions.extend(detector.on_tick(far_future));
-        deltas.extend(detector.drain_deltas());
+        previews.extend(adopted(&mut detector));
     }
 
     // (a) The agent recovered — it must stay Working, never Errored, and end
@@ -1070,12 +1087,12 @@ fn replay_api_error_500_bullet_fixtures() {
         "recovered banner must not be classified as api_error, got: {transitions:?}"
     );
 
-    // (b) The banner carries a `●` marker but is UI chrome — never a delta.
+    // (b) The banner carries a `●` marker but is UI chrome — never a preview.
     assert!(
-        !deltas
+        !previews
             .iter()
             .any(|d| d.to_lowercase().contains("internal server error")),
-        "bullet API-error banner must not appear in response deltas, got: {deltas:?}"
+        "bullet API-error banner must not appear in previews, got: {previews:?}"
     );
 }
 
@@ -1087,7 +1104,7 @@ fn replay_feedback_request_fixtures() {
     let ReplayDetails {
         transitions,
         detector,
-        deltas,
+        previews,
     } = replay_fixture_details(dir);
 
     // The agent should be Idle (feedback is non-blocking).
@@ -1118,10 +1135,10 @@ fn replay_feedback_request_fixtures() {
     );
 
     assert!(
-        !deltas
+        !previews
             .iter()
             .any(|d| d.to_lowercase().contains("doing this session")),
-        "claude_feedback_request question must not appear in response deltas, got: {deltas:?}"
+        "claude_feedback_request question must not appear in previews, got: {previews:?}"
     );
 }
 
@@ -1146,7 +1163,7 @@ fn replay_session_share_request_fixtures() {
     let ReplayDetails {
         transitions,
         detector,
-        deltas,
+        previews,
     } = replay_fixture_details(dir);
 
     // The supervisor only emits FeedbackRequested while Idle, so the prompt is
@@ -1187,10 +1204,10 @@ fn replay_session_share_request_fixtures() {
     );
 
     assert!(
-        !deltas
+        !previews
             .iter()
             .any(|d| d.to_lowercase().contains("session transcript")),
-        "claude_session_share_request question must not appear in response deltas, got: {deltas:?}"
+        "claude_session_share_request question must not appear in previews, got: {previews:?}"
     );
 }
 
@@ -1479,25 +1496,25 @@ fn replay_usage_screen_fixture() {
 
 /// Replay `claude_calling_status` and verify the in-flight tool-call status
 /// line (`● Calling unc, running 8 shell commands…` with a `⎿  $ …` detail
-/// beneath it) is NOT emitted as an assistant response delta. Regression: that
-/// line carries the `●` response marker but is transient UI chrome — it used to
-/// leak into the chat transcript as a grey assistant message.
+/// beneath it) is never adopted as a `Responding` preview. The line carries
+/// the `●` response marker, but its spinner-terminating `…` and `⎿` detail
+/// make it transient tool chrome, not message prose.
 #[test]
-fn replay_calling_status_does_not_pollute_response_deltas() {
-    let all_deltas = replay_fixture_deltas(fixture_path("claude_calling_status"));
+fn replay_calling_status_does_not_pollute_previews() {
+    let all_previews = replay_fixture_previews(fixture_path("claude_calling_status"));
 
     assert!(
-        !all_deltas
+        !all_previews
             .iter()
             .any(|d| d.to_lowercase().contains("calling unc")
                 || d.to_lowercase().contains("shell command")),
-        "in-flight tool-call status must not appear in response deltas, got: {all_deltas:?}"
+        "in-flight tool-call status must not appear in previews, got: {all_previews:?}"
     );
 }
 
 /// Replay `claude_wrapped_tool_status` (a user-provided PTY capture at 120
 /// columns) and verify a tool-summary status line that **wraps** across two
-/// terminal rows is not emitted as an assistant response delta.
+/// terminal rows is not emitted as a preview.
 ///
 /// The screen shows:
 ///
@@ -1511,37 +1528,36 @@ fn replay_calling_status_does_not_pollute_response_deltas() {
 ///
 /// The `●` marker on the status row is animated (it toggles with a blank), so
 /// on the frames where it is painted the row looks like a response-marker line
-/// whose text carries no terminating `…` — the ellipsis wrapped onto the next
-/// row. The detector used to treat it as a genuine message block and, because
-/// the counters change on every redraw (`7 patterns` → `8 patterns` → …), emit
-/// a fresh preview delta per redraw under the same `response_id`. The UI folds
-/// same-`responseId` deltas into one bubble, so the chat filled with a single
-/// ever-growing blob of concatenated status lines.
+/// whose text carries no terminating `…`: the ellipsis wrapped onto the next
+/// row. The counters change on every redraw (`7 patterns` → `8 patterns` → …),
+/// so read as a message, each redraw would be a new response block and a new
+/// `Responding` label under the same `response_id`. The wrapped-status gate
+/// folds the continuation row and keeps every such frame out of the previews.
 #[test]
-fn replay_wrapped_tool_status_does_not_pollute_response_deltas() {
-    let all_deltas = replay_fixture_deltas(fixture_path("claude_wrapped_tool_status"));
+fn replay_wrapped_tool_status_does_not_pollute_previews() {
+    let all_previews = replay_fixture_previews(fixture_path("claude_wrapped_tool_status"));
 
     assert!(
-        !all_deltas.iter().any(|d| {
+        !all_previews.iter().any(|d| {
             let d = d.to_lowercase();
             d.contains("searching for") || d.contains("shell") || d.contains("metabase")
         }),
-        "wrapped in-flight tool status must not appear in response deltas, got: {all_deltas:?}"
+        "wrapped in-flight tool status must not appear in previews, got: {all_previews:?}"
     );
 
     // Guard against the test passing because nothing is emitted at all: the
     // genuine assistant prose on the same screen must still be previewed.
     assert!(
-        all_deltas
+        all_previews
             .iter()
             .any(|d| d.contains("I'll start by getting my task assignment.")),
-        "genuine current-turn prose must still be previewed, got: {all_deltas:?}"
+        "genuine current-turn prose must still be previewed, got: {all_previews:?}"
     );
 }
 
 /// Replay `claude_timed_tool_status` (a user-provided PTY capture) and verify
-/// Claude Code's **description-style** running-tool bullet is not emitted as an
-/// assistant response delta. The screen shows:
+/// Claude Code's **description-style** running-tool bullet is not emitted as a
+/// preview. The screen shows:
 ///
 /// ```text
 /// ● Running engine, trpc, mcp suites · 1m 41s
@@ -1555,26 +1571,26 @@ fn replay_wrapped_tool_status_does_not_pollute_response_deltas() {
 /// missed it and the line leaked into the chat transcript as a grey assistant
 /// message (and counted as a new response block for state detection).
 #[test]
-fn replay_timed_tool_status_does_not_pollute_response_deltas() {
+fn replay_timed_tool_status_does_not_pollute_previews() {
     let ReplayDetails {
         detector,
-        deltas: all_deltas,
+        previews: all_previews,
         ..
     } = replay_fixture_details(fixture_path("claude_timed_tool_status"));
 
     assert!(
-        !all_deltas.iter().any(|d| {
+        !all_previews.iter().any(|d| {
             let d = d.to_lowercase();
             d.contains("running engine") || d.contains("trpc, mcp suites")
         }),
-        "description-style running-tool bullet must not appear in response deltas, got: {all_deltas:?}"
+        "description-style running-tool bullet must not appear in previews, got: {all_previews:?}"
     );
 
     // The capture is a single in-flight tool call with no assistant prose on
     // screen, so nothing at all should be previewed.
     assert!(
-        all_deltas.is_empty(),
-        "no deltas expected from this capture, got: {all_deltas:?}"
+        all_previews.is_empty(),
+        "no previews expected from this capture, got: {all_previews:?}"
     );
 
     assert!(
@@ -1591,7 +1607,7 @@ fn replay_timed_tool_status_does_not_pollute_response_deltas() {
 /// Replay `claude_untimed_description_status` (a user-provided PTY capture) and
 /// verify that the earliest frame of a description-style tool call — before
 /// Claude Code paints an elapsed timer or a `$ ` shell echo — is not emitted
-/// as an assistant response delta. The screen
+/// as a preview. The screen
 /// shows, e.g.:
 ///
 /// ```text
@@ -1613,31 +1629,31 @@ fn replay_timed_tool_status_does_not_pollute_response_deltas() {
 /// they leaked into the chat transcript as grey assistant messages, each
 /// displacing the genuine "Let me pull key memories…" preview.
 #[test]
-fn replay_untimed_description_status_does_not_pollute_response_deltas() {
+fn replay_untimed_description_status_does_not_pollute_previews() {
     let ReplayDetails {
         detector,
-        deltas: all_deltas,
+        previews: all_previews,
         ..
     } = replay_fixture_details(fixture_path("claude_untimed_description_status"));
 
     assert!(
-        !all_deltas.iter().any(|d| {
+        !all_previews.iter().any(|d| {
             let d = d.to_lowercase();
             d.contains("finding buildexamplefolder")
                 || d.contains("finding rendersamplebanner")
                 || d.contains("reading src/sample/module/recipes/banner.md")
         }),
-        "untimed description-style tool bullets must not appear in response deltas, got: {all_deltas:?}"
+        "untimed description-style tool bullets must not appear in previews, got: {all_previews:?}"
     );
 
     // Guard against the test passing because nothing is emitted at all: the
     // genuine assistant prose on screen throughout the capture must still be
     // previewed.
     assert!(
-        all_deltas
+        all_previews
             .iter()
             .any(|d| d.contains("Let me pull key memories")),
-        "genuine current-turn prose must still be previewed, got: {all_deltas:?}"
+        "genuine current-turn prose must still be previewed, got: {all_previews:?}"
     );
 
     // Bonus: the fix reuses `classify_timed_tool_status_tool_call`, so the
@@ -1656,24 +1672,24 @@ fn replay_untimed_description_status_does_not_pollute_response_deltas() {
 }
 
 /// Replay `claude_stale_delta_prev_turn` (a user-provided PTY capture) and
-/// verify the preview `AgentResponseDelta` never surfaces a *previous* turn's
+/// verify the `Responding` preview never surfaces a *previous* turn's
 /// answer. At the captured point the screen shows a finished assistant message
 /// (`Demo updated with decorative banner…`, and an earlier `Dropped the
 /// open-in-new-tab…`) sitting ABOVE a newer user message (`❯ check how we
 /// display big drawers…`) that the agent is still working on (it is reading a
 /// file / "still thinking"). The latest `●` block is therefore from a prior
-/// turn and must not be emitted as a delta. Regression: the detector used to
-/// scrape that stale block and emit it as the current turn's preview.
+/// turn: `latest_response_is_current_turn` rejects it, so it is never
+/// adopted as the current turn's preview.
 #[test]
 fn replay_stale_delta_prev_turn_fixture() {
-    let all_deltas = replay_fixture_deltas(fixture_path("claude_stale_delta_prev_turn"));
+    let all_previews = replay_fixture_previews(fixture_path("claude_stale_delta_prev_turn"));
 
     assert!(
-        !all_deltas
+        !all_previews
             .iter()
             .any(|d| d.contains("Demo updated with decorative banner")
                 || d.contains("Painted the blue-on-red-box")),
-        "previous-turn answer must not be emitted as a preview delta, got: {all_deltas:?}"
+        "previous-turn answer must not be emitted as a preview, got: {all_previews:?}"
     );
 }
 
@@ -1682,15 +1698,15 @@ fn replay_stale_delta_prev_turn_fixture() {
 /// the three PTY reads of one repaint as recorded. The second read ends right
 /// after `● Callin`, leaving the row reading `● Callink_user for unrelated
 /// questions…` (the tail of the old row); the third completes it to
-/// `● Calling unc…`. Production previewed the torn row as a delta. The rest
+/// `● Calling unc…`. Production previewed the torn row. The rest
 /// are spinner-only repaints.
 #[test]
 fn replay_torn_tool_row_is_not_previewed() {
-    let all_deltas =
-        replay_fixture_burst_deltas(fixture_path("claude_torn_frame_tool_row"), |_| {});
+    let all_previews =
+        replay_fixture_burst_previews(fixture_path("claude_torn_frame_tool_row"), |_| {});
     assert!(
-        !all_deltas.iter().any(|d| d.contains("Callin")),
-        "a half-repainted row must not be previewed, got: {all_deltas:?}"
+        !all_previews.iter().any(|d| d.contains("Callin")),
+        "a half-repainted row must not be previewed, got: {all_previews:?}"
     );
 }
 
@@ -1702,16 +1718,16 @@ fn replay_torn_tool_row_is_not_previewed() {
 /// that paints the rest of the line and shows the cursor.
 #[test]
 fn replay_torn_prefix_of_finalized_message_is_not_previewed() {
-    let all_deltas =
-        replay_fixture_burst_deltas(fixture_path("claude_torn_frame_after_message"), |d| {
+    let all_previews =
+        replay_fixture_burst_previews(fixture_path("claude_torn_frame_after_message"), |d| {
             d.acknowledge_jsonl_message(
                 "Checking with Al whether plants grown in a test outside the planters are \
                  healthy; I'll reply once we confirm.",
             );
         });
     assert!(
-        all_deltas.is_empty(),
-        "a finalized message must not be previewed from a torn repaint, got: {all_deltas:?}"
+        all_previews.is_empty(),
+        "a finalized message must not be previewed from a torn repaint, got: {all_previews:?}"
     );
 }
 
@@ -2181,7 +2197,7 @@ fn prepare_recording_dir(input_dir: &Path) -> (PathBuf, Option<tempfile::TempDir
 /// alone is a replay candidate: the detector reads AuthFailure, but nothing
 /// proves it is current, so warm-up keeps suppressing it. The live footer the
 /// running CLI paints ten seconds later is that proof. The banner never leaks
-/// into a response delta.
+/// into a preview.
 #[test]
 fn replay_claude_resume_not_logged_in_proves_auth_failure_by_its_footer() {
     use unc_runtime::types::AgentErrorKind;
@@ -2198,7 +2214,7 @@ fn replay_claude_resume_not_logged_in_proves_auth_failure_by_its_footer() {
     let mut detector =
         StateDetector::with_size(50, 250, adapter.screen_parser(), Duration::from_secs(600));
     let t0 = Instant::now();
-    let mut deltas = Vec::new();
+    let mut previews = Vec::new();
     for line in lines {
         let event: serde_json::Value = serde_json::from_str(line).unwrap();
         let at = event[0].as_f64().unwrap();
@@ -2216,7 +2232,7 @@ fn replay_claude_resume_not_logged_in_proves_auth_failure_by_its_footer() {
         }
         detector.on_bytes_at(event[2].as_str().unwrap().as_bytes(), now);
         detector.on_tick(now + DELTA_SETTLE);
-        deltas.extend(detector.drain_deltas());
+        previews.extend(adopted(&mut detector));
     }
     assert!(matches!(
         detector.state(),
@@ -2226,13 +2242,15 @@ fn replay_claude_resume_not_logged_in_proves_auth_failure_by_its_footer() {
     assert!(detector.auth_failure_is_live());
     assert!(detector.error_is_live());
     assert!(
-        deltas.iter().all(|delta| !delta.contains("Not logged in")),
-        "{deltas:?}"
+        previews
+            .iter()
+            .all(|preview| !preview.contains("Not logged in")),
+        "{previews:?}"
     );
 }
 
 /// A login-expiry response holds AuthFailure through the production inactivity
-/// timeout and keeps the provider banner out of assistant response deltas.
+/// timeout and keeps the provider banner out of assistant response previews.
 #[test]
 fn replay_claude_login_expired_holds_auth_failure_and_recovers() {
     use unc_runtime::types::AgentErrorKind;
@@ -2251,16 +2269,16 @@ fn replay_claude_login_expired_holds_auth_failure_and_recovers() {
             StateDetector::with_size(50, 250, adapter.screen_parser(), Duration::from_secs(600));
         let t0 = Instant::now();
         let mut transitions = Vec::new();
-        let mut deltas = Vec::new();
+        let mut previews = Vec::new();
         let mut last = t0;
         for line in lines {
             let event: serde_json::Value = serde_json::from_str(line).unwrap();
             assert_eq!(event[1], "o");
             last = t0 + Duration::from_secs_f64(event[0].as_f64().unwrap());
             transitions.extend(detector.on_bytes_at(event[2].as_str().unwrap().as_bytes(), last));
-            deltas.extend(detector.drain_deltas());
+            previews.extend(adopted(&mut detector));
             transitions.extend(detector.on_tick(last + DELTA_SETTLE));
-            deltas.extend(detector.drain_deltas());
+            previews.extend(adopted(&mut detector));
         }
         assert!(transitions.iter().any(|state| matches!(
             state,
@@ -2268,10 +2286,10 @@ fn replay_claude_login_expired_holds_auth_failure_and_recovers() {
                 && error.message.as_deref() == Some("Login reached its time limit · Please run /login")
         )), "{transitions:?}");
         assert!(
-            deltas
+            previews
                 .iter()
-                .all(|delta| !delta.contains("Login reached its time limit")),
-            "{deltas:?}"
+                .all(|preview| !preview.contains("Login reached its time limit")),
+            "{previews:?}"
         );
         for elapsed in [601, 1200] {
             assert!(detector
@@ -2384,14 +2402,14 @@ fn replay_user_recording() {
 
         let transitions = detector.on_bytes(&raw);
         let composer = detector.composer_state();
-        let deltas = detector.drain_deltas();
+        let previews = adopt_settled(&mut detector, Instant::now());
         let tick_transitions = detector.on_tick(far_future);
-        let tick_deltas = detector.drain_deltas();
+        let tick_previews = adopted(&mut detector);
 
         let has_output = !transitions.is_empty()
             || !tick_transitions.is_empty()
-            || !deltas.is_empty()
-            || !tick_deltas.is_empty();
+            || previews.is_some()
+            || tick_previews.is_some();
 
         if std::env::var("DUMP_ALL").is_ok() {
             eprintln!(
@@ -2447,13 +2465,13 @@ fn replay_user_recording() {
                 eprintln!("  state (tick): {s:?}");
             }
         }
-        for delta in &deltas {
-            let preview: String = delta.chars().take(80).collect();
-            eprintln!("  delta: {preview:?}");
+        if let Some(preview) = &previews {
+            let shown: String = preview.chars().take(80).collect();
+            eprintln!("  responding: {shown:?}");
         }
-        for delta in &tick_deltas {
-            let preview: String = delta.chars().take(80).collect();
-            eprintln!("  delta (tick): {preview:?}");
+        if let Some(preview) = &tick_previews {
+            let shown: String = preview.chars().take(80).collect();
+            eprintln!("  responding (tick): {shown:?}");
         }
     }
 

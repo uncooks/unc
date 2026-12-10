@@ -152,8 +152,10 @@ async function ensureFixture(request: APIRequestContext, page: Page): Promise<vo
   seed = seeded;
 }
 
+type QuestionItem = string | { content: string; choices?: string[] };
+
 /** An executing task whose coordinator has one open ask_user question. */
-async function createQuestion(question: string | string[]) {
+async function createQuestion(question: string | QuestionItem[]) {
   const task = await client.task.create.mutate({
     projectId,
     workflowId,
@@ -179,7 +181,9 @@ async function createQuestion(question: string | string[]) {
   });
   await mcp.callToolText("ask_user", {
     user: user().handle,
-    questions: (Array.isArray(question) ? question : [question]).map((content) => ({ content })),
+    questions: (Array.isArray(question) ? question : [question]).map((item) =>
+      typeof item === "string" ? { content: item } : item,
+    ),
   });
   return task;
 }
@@ -624,6 +628,103 @@ test.describe("ProseInput known gaps", () => {
     expect(page.context().pages()).toHaveLength(pages);
   });
 
+  test("switching question tabs shows the new question from its tab bar", async ({
+    request,
+    page,
+  }) => {
+    await ensureFixture(request, page);
+    const longTitle =
+      "Which rollout should the staged migration follow once the replica catches up?";
+    const task = await createQuestion([
+      { content: "Ship it?", choices: ["Yes", "No"] },
+      { content: longTitle, choices: ["Canary first", "All at once", "Hold"] },
+    ]);
+    await loginViaApi(page, { email: user().email, password: user().password });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await gotoResolved(page, `${baseURL()}/api/go/task/${task.id}`);
+    const viewport = page.locator('.chat-transcript-scroll [data-slot="scroll-area-viewport"]');
+    const tabs = page.getByTestId("question-tabs");
+    const shortTab = tabs.getByRole("button", { name: "Ship it?" });
+    const longTab = tabs.getByRole("button", { name: longTitle });
+    const shortAnswer = page.getByRole("textbox", { name: "Your answer: Ship it?" });
+    const longAnswer = page.getByRole("textbox", { name: `Your answer: ${longTitle}` });
+    const fullTitle = page.locator("p", { hasText: longTitle });
+    await expect(shortAnswer).toBeVisible({ timeout: UI_TIMEOUT });
+
+    /** Tab bar offset in the transcript, its distance from the top edge, and the scroll range. */
+    const geometry = () =>
+      viewport.evaluate((vp) => {
+        const bar = document.querySelector('[data-testid="question-tabs"]');
+        if (!bar) throw new Error("tab bar missing");
+        const fromTop = bar.getBoundingClientRect().top - vp.getBoundingClientRect().top;
+        return {
+          offset: fromTop + vp.scrollTop,
+          fromTop,
+          tail: vp.scrollHeight - fromTop - vp.scrollTop,
+          clientHeight: vp.clientHeight,
+          fromBottom: vp.scrollHeight - vp.clientHeight - vp.scrollTop,
+        };
+      });
+    /** Resizes the window until the transcript viewport is `target` px tall. */
+    const fitViewport = async (target: number) => {
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const { clientHeight } = await geometry();
+        if (clientHeight === target) return;
+        const size = page.viewportSize();
+        if (!size) throw new Error("viewport size missing");
+        await page.setViewportSize({ width: 390, height: size.height + target - clientHeight });
+      }
+      expect((await geometry()).clientHeight).toBe(target);
+    };
+    /** Scrolls up as the reader, so the transcript stops following its end. */
+    const readerScrollsUp = async () => {
+      await viewport.hover();
+      await page.mouse.wheel(0, -5000);
+      await expect.poll(async () => (await geometry()).fromBottom).toBeGreaterThan(16);
+    };
+
+    // Q2 settled: the clipped tab title shows in full below the bar.
+    await longTab.click();
+    await expect(longAnswer).toBeVisible();
+    await expect(fullTitle).toBeVisible();
+    const tailHeight = (await geometry()).tail;
+    const titleHeight = (await fullTitle.boundingBox())?.height ?? 0;
+    expect(titleHeight).toBeGreaterThan(8);
+    await shortTab.click();
+    await expect(shortAnswer).toBeVisible();
+
+    // The question fits with 8px to spare: the chat goes to its end.
+    await fitViewport(tailHeight + 8);
+    await readerScrollsUp();
+    await longTab.click();
+    await expect(longAnswer).toBeVisible();
+    await expect.poll(async () => (await geometry()).fromBottom).toBeLessThanOrEqual(1);
+
+    // 8px too tall, though it would fit without the full title: the tab bar
+    // lands under the top edge and stays there while the answer grows.
+    await shortTab.click();
+    await expect(shortAnswer).toBeVisible();
+    await fitViewport(tailHeight - 8);
+    const before = await geometry();
+    expect(before.offset).toBeGreaterThan(16);
+    await longTab.click();
+    await expect(longAnswer).toBeVisible();
+    await expect.poll(async () => Math.abs((await geometry()).fromTop - 16)).toBeLessThanOrEqual(2);
+    const settled = await geometry();
+    await longAnswer.click();
+    await page.keyboard.type("Canary in one region");
+    await page.keyboard.press("Shift+Enter");
+    await page.keyboard.type("then the rest");
+    await expect(longAnswer).toContainText("then the rest");
+    await expect.poll(async () => (await geometry()).tail).toBeGreaterThan(settled.tail);
+    expect(Math.abs((await geometry()).fromTop - settled.fromTop)).toBeLessThanOrEqual(1);
+
+    // Back to the short question, which fits: the chat goes to its end.
+    await shortTab.click();
+    await expect(shortAnswer).toBeVisible();
+    await expect.poll(async () => (await geometry()).fromBottom).toBeLessThanOrEqual(1);
+  });
+
   test("an upload into an empty field shows its pending pill in place of the prompt", async ({
     request,
     page,
@@ -638,6 +739,19 @@ test.describe("ProseInput known gaps", () => {
     const prompt = () =>
       answer.evaluate((el) => getComputedStyle(el, "::before").getPropertyValue("content"));
     expect(await prompt()).not.toBe("none");
+
+    // The prompt follows the document, not the 200ms change flush: a zero-delay
+    // timer queued right after the edit runs before that flush can.
+    const emptyAfter = (command: "insertText" | "delete") =>
+      answer.evaluate(async (el, cmd) => {
+        el.focus();
+        // oxlint-disable-next-line typescript/no-deprecated -- the only in-page edit ProseMirror reads as typing; keeps the read ahead of the flush timer
+        document.execCommand(cmd, false, cmd === "insertText" ? "x" : undefined);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        return el.hasAttribute("data-empty");
+      }, command);
+    expect(await emptyAfter("insertText")).toBe(false);
+    expect(await emptyAfter("delete")).toBe(true);
 
     // Each held upload waits for one outcome: fail the first, pass the second.
     const outcomes: ((fail: boolean) => void)[] = [];

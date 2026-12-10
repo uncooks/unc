@@ -2,7 +2,7 @@ import { insertFixtureCredential } from "../helpers/fixture-authority";
 import { lockNormalWorkProjects } from "@/server/db/normal-work-authority";
 import { lockAccountNotDeleting } from "@/server/db/account-deletion-authority";
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { logs, type LogRecord } from "@opentelemetry/api-logs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { JsonValue } from "@/lib/json-value";
@@ -35,6 +35,7 @@ import {
 import { fakeForgeClient, FORGE_TIME } from "../helpers/forge-routing";
 import { seedProjectGitToken } from "../helpers/secrets";
 import { createDocumentAsHuman } from "@/server/engine/documents";
+import { uiEventWireFromRow } from "@/server/ui/event-wire";
 import * as tracing from "@/server/tracing";
 import {
   getIntegrationProvider,
@@ -79,7 +80,12 @@ interface McpResponse {
 }
 type ToolArgs = Record<string, JsonValue | undefined>;
 
-async function callTool(token: string, name: string, args: ToolArgs = {}): Promise<McpResponse> {
+async function callTool(
+  token: string,
+  name: string,
+  args: ToolArgs = {},
+  id = 1,
+): Promise<McpResponse> {
   const response = await handleMcpRequest(
     new Request("http://localhost/mcp", {
       method: "POST",
@@ -91,7 +97,7 @@ async function callTool(token: string, name: string, args: ToolArgs = {}): Promi
       },
       body: JSON.stringify({
         jsonrpc: "2.0",
-        id: 1,
+        id,
         method: "tools/call",
         params: { name, arguments: args },
       }),
@@ -432,7 +438,7 @@ describe("generic task channel tools", () => {
       };
       const posted = await callTool(auth, "post_to_channel", input);
       expect(posted.result?.isError).not.toBe(true);
-      expect(posted.result?.content?.[0]?.text).toMatch(/^queued 3 posts: [^,]+, [^,]+, [^,]+$/u);
+      expect(posted.result?.content?.[0]?.text).toBe("posted");
       expect(await callTool(auth, "post_to_channel", input)).toEqual(posted);
       const rows = await db.select().from(integrationOutbox);
       expect(rows).toHaveLength(3);
@@ -443,7 +449,26 @@ describe("generic task channel tools", () => {
       const journal = (await db.select().from(events).where(eq(events.taskId, s.taskId))).filter(
         (event) => event.payload.type === "McpToolCall",
       );
-      expect(JSON.stringify(journal)).not.toContain("Delivery sentinel");
+      const expectedPost = {
+        channelId: channel.id,
+        provider: channel.provider,
+        kind: channel.kind,
+        text: input.text,
+        fileCount: 2,
+      };
+      expect(journal.length).toBeGreaterThan(0);
+      for (const event of journal) {
+        if (event.payload.type !== "McpToolCall") throw new Error("missing tool audit");
+        expect(JSON.parse(event.payload.args)).toEqual({ channel: channel.id, fileCount: 2 });
+        expect(event.payload.args).not.toContain("Delivery sentinel");
+        expect(event.payload.channelPost).toMatchObject(expectedPost);
+        expect(event.payload.channelPost?.opIds.toSorted()).toEqual(
+          rows.map((row) => row.id).sort(),
+        );
+        expect(uiEventWireFromRow(event).payload).toMatchObject({
+          channelPost: event.payload.channelPost,
+        });
+      }
       expect(JSON.stringify(journal)).not.toContain(uploadId);
       const foreign = await scaffoldTask(db, { withWorker: false });
       const foreignUpload = randomUUID();
@@ -482,6 +507,30 @@ describe("generic task channel tools", () => {
       });
       expect(unattached.result?.content?.[0]?.text).toContain("file_not_found");
       expect(await db.select().from(integrationOutbox)).toHaveLength(3);
+
+      const longText = "a".repeat(15_998) + "😀" + "b".repeat(1_000);
+      const longPost = await callTool(
+        auth,
+        "post_to_channel",
+        { channel: channel.id, text: longText },
+        2,
+      );
+      expect(longPost.result?.content?.[0]?.text).toBe("posted");
+      const longAudits = (
+        await db.select().from(events).where(eq(events.taskId, s.taskId))
+      ).flatMap((event) =>
+        event.payload.type === "McpToolCall" && event.payload.channelPost?.fileCount === 0
+          ? [event.payload.channelPost]
+          : [],
+      );
+      expect(longAudits).toHaveLength(1);
+      expect(longAudits[0]?.text).toBe("a".repeat(15_998) + "…");
+      expect(longAudits[0]?.text.isWellFormed()).toBe(true);
+      const [longOutbox] = await db
+        .select()
+        .from(integrationOutbox)
+        .where(eq(integrationOutbox.id, longAudits[0]?.opIds[0] ?? ""));
+      expect(longOutbox?.payload).toMatchObject({ op: "post", text: longText });
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -513,7 +562,7 @@ describe("generic task channel tools", () => {
           if (queued) throw new Error(`database detail: ${sentinel}`);
           return result;
         }, config);
-      vi.spyOn(db, "transaction").mockImplementation(failAfterEnqueue);
+      const transactionSpy = vi.spyOn(db, "transaction").mockImplementation(failAfterEnqueue);
       const failed = await callTool(await token(s, "coordinator"), "post_to_channel", {
         channel: channel.id,
         text: sentinel,
@@ -536,6 +585,34 @@ describe("generic task channel tools", () => {
         ),
       ).not.toContain(sentinel);
       expect(await db.select().from(integrationOutbox)).toHaveLength(0);
+
+      transactionSpy.mockRestore();
+      // A journal failure occurs after the outbox commits and can include
+      // the reply in the SQL parameters. Diagnostics must remain payload-free.
+      await db.execute(sql`
+        ALTER TABLE events ADD CONSTRAINT reject_channel_post_audit
+        CHECK (payload->>'tool' IS DISTINCT FROM 'post_to_channel')
+      `);
+      try {
+        const auditFailure = await callTool(await token(s, "coordinator"), "post_to_channel", {
+          channel: channel.id,
+          text: sentinel,
+        });
+        expect(auditFailure.result?.isError).toBe(true);
+        expect(await db.select().from(integrationOutbox)).toHaveLength(1);
+        expect(JSON.stringify(auditFailure)).not.toContain(sentinel);
+        expect(JSON.stringify(errors)).not.toContain(sentinel);
+        expect(
+          JSON.stringify(
+            spanErrors.mock.calls.map(([, error, message]) => ({
+              error: error instanceof Error ? error.message : error,
+              message,
+            })),
+          ),
+        ).not.toContain(sentinel);
+      } finally {
+        await db.execute(sql`ALTER TABLE events DROP CONSTRAINT reject_channel_post_audit`);
+      }
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -1074,7 +1151,7 @@ describe("forge channel browse and read", () => {
         channel: channelId,
         text: "Manual channel reply",
       });
-      expect(toolText(posted)).toMatch(/^queued 1 post: /);
+      expect(toolText(posted)).toBe("posted");
       expect(await db.select().from(integrationOutbox)).toMatchObject([
         {
           taskId: s.taskId,

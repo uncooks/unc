@@ -131,12 +131,14 @@ See [Telemetry](/reference/telemetry) for what a heartbeat holds and how to opt 
 
 Push stays off unless all three `VAPID_*` variables are set.
 
-| Variable               | Default | Description                                                                                                                                          |
-| ---------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `VAPID_PUBLIC_KEY`     | None    | Public key from `npx web-push generate-vapid-keys`                                                                                                   |
-| `VAPID_PRIVATE_KEY`    | None    | Private key                                                                                                                                          |
-| `VAPID_SUBJECT`        | None    | Sender, starting with `mailto:` or `https://`. Any other value stops startup                                                                         |
-| `UNC_PUSH_DECLARATIVE` | `0`     | `1` sends Declarative Web Push payloads, which the browser shows and opens by itself. `0` sends classic payloads that the app's service worker opens |
+| Variable            | Default | Description                                                                  |
+| ------------------- | ------- | ---------------------------------------------------------------------------- |
+| `VAPID_PUBLIC_KEY`  | None    | Public key from `npx web-push generate-vapid-keys`                           |
+| `VAPID_PRIVATE_KEY` | None    | Private key                                                                  |
+| `VAPID_SUBJECT`     | None    | Sender, starting with `mailto:` or `https://`. Any other value stops startup |
+
+Queued notifications use Declarative Web Push. Browsers that support it can display the
+notification and open the task directly; other browsers use the app’s service worker.
 
 ## Email
 

@@ -1,4 +1,8 @@
-import type { EventPayloadJson, SystemInputKind } from "@/server/db/json-types";
+import type {
+  EventPayloadJson,
+  IntegrationInputPresentationJson,
+  SystemInputKind,
+} from "@/server/db/json-types";
 
 export type SystemInputPayload = Extract<EventPayloadJson, { type: "SystemInput" }>;
 
@@ -30,6 +34,7 @@ export function buildSystemInputPayload(args: {
   sender?: SystemInputSender;
   todoSeq?: number | null;
   body?: string | null;
+  integration?: IntegrationInputPresentationJson;
 }): SystemInputPayload {
   const { sender } = args;
   return {
@@ -44,5 +49,6 @@ export function buildSystemInputPayload(args: {
     ...(sender?.userId != null ? { senderUserId: sender.userId } : {}),
     ...(args.todoSeq != null ? { todoSeq: args.todoSeq } : {}),
     ...(args.body != null ? { body: args.body } : {}),
+    ...(args.integration === undefined ? {} : { integration: args.integration }),
   };
 }

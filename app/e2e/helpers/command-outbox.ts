@@ -107,6 +107,51 @@ export async function gateCommandProcedure(page: Page, procedure: string) {
   };
 }
 
+/**
+ * Fails every `task.commandOutcomes` lookup with a server error, so a command
+ * whose outcome is unknown stays unknown and keeps retrying. The batch still
+ * reaches the server, and the other queries in it keep their answers.
+ */
+export async function failCommandLookups(page: Page) {
+  const procedure = "task.commandOutcomes";
+  let failed = 0;
+  const handler = async (route: Route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const procedures = decodeURIComponent(url.pathname.split("/api/trpc/")[1] ?? "").split(",");
+    if (request.method() !== "GET" || !procedures.includes(procedure)) return route.fallback();
+    const failure = {
+      error: {
+        json: {
+          message: "Command lookup failed by the test gate",
+          code: -32603,
+          data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500, path: procedure },
+        },
+      },
+    };
+    try {
+      const response = await route.fetch();
+      const answered = (await response.json()) as JsonValue;
+      const body = Array.isArray(answered)
+        ? answered.map((item, index) => (procedures[index] === procedure ? failure : item))
+        : failure;
+      failed += procedures.filter((name) => name === procedure).length;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(body),
+      });
+    } catch {
+      // Reload cancels the old document's requests.
+    }
+  };
+  await page.route("**/api/trpc/**", handler);
+  return {
+    failed: () => failed,
+    dispose: () => page.unroute("**/api/trpc/**", handler),
+  };
+}
+
 /** Install before navigation, then hold only after the initial task is ready. */
 export async function gateCommandFrames(page: Page) {
   let held = false;

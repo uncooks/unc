@@ -1,6 +1,7 @@
 import { seedManagerWorkflow } from "@/server/engine/manager-workflow";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { seedMemoryStageFixtures, seedMemoryApplicationFixture } from "./dev-seed/memory-stages";
+import { seedIntegrationDeliveryShowcase } from "./dev-seed/integration-delivery";
 import { raiseMemorySeqCounter } from "@/server/engine/memory/seq";
 import { runtimeAuthorityGates } from "./schema";
 import { gitTokenBinding, computeLast4, sealSecret } from "@/lib/sealed-secret";
@@ -1524,6 +1525,30 @@ export async function seedDevData(db: AppDb): Promise<void> {
       },
       startedMinutesAgo: 25,
     },
+  });
+
+  const integrationShowcaseTaskId = await seedTask(db, {
+    project: webApp,
+    workflowId: wfFeatureWeb,
+    userId,
+    spec: {
+      number: 11,
+      slug: "integration-delivery-showcase",
+      title: "Integration delivery showcase",
+      content:
+        "Fix the mobile sidebar wrapping and keyboard navigation issues reported in Slack and GitHub.",
+      status: "completed",
+      timelineMode: "created",
+      startedMinutesAgo: 60,
+    },
+  });
+  await seedIntegrationDeliveryShowcase(db, {
+    taskId: integrationShowcaseTaskId,
+    accountId,
+    projectId: webApp.id,
+    workflowId: wfFeatureWeb,
+    userId,
+    mappedMember: { userId: alice.userId, handle: "alice" },
   });
 
   await seedTask(db, {

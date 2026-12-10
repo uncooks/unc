@@ -39,7 +39,12 @@ import { listIntegrationProviders } from "@/server/integrations/routing/registry
 import type { Tx } from "@/server/task-state/tx";
 import { mcpToolCommandId } from "./command-id";
 import type { ResolvedMcpSession } from "./session";
-import type { RunMutationTool, RunTool, ToolRegistrar } from "./register-tools";
+import {
+  withMcpMeta,
+  type RunMutationTool,
+  type RunTool,
+  type ToolRegistrar,
+} from "./register-tools";
 
 const listInput = z.strictObject({
   source: z.enum(["attached", "forge"]).optional(),
@@ -68,6 +73,7 @@ const postInput = z.strictObject({
   files: z.array(z.string().min(1).max(512)).max(16).optional(),
 });
 type PostInput = z.infer<typeof postInput>;
+const CHANNEL_POST_TRANSCRIPT_MAX_CHARS = 16_000;
 
 async function assertTaskChannelSession(
   db: AppDb | Tx,
@@ -293,7 +299,7 @@ export function registerChannelTools(
     "post_to_channel",
     {
       description:
-        "Queue a message to a postable channel of this task. Files must be this task's upload/artifact refs or task-owned/attached document refs. Returns durable operation ids, not delivery confirmation.",
+        "Post a message to a postable channel of this task. Files must be this task's upload/artifact refs or task-owned/attached document refs.",
       inputSchema: postInput,
     },
     async (input: PostInput, extra) =>
@@ -409,7 +415,25 @@ export function registerChannelTools(
                 });
                 opIds.push(upload.id);
               }
-              return { opIds };
+              let text = input.text;
+              if (text.length > CHANNEL_POST_TRANSCRIPT_MAX_CHARS) {
+                const prefix = text.slice(0, CHANNEL_POST_TRANSCRIPT_MAX_CHARS - 1);
+                // Input is JSONB-safe, but the cut can split a surrogate pair.
+                text = `${prefix.isWellFormed() ? prefix : prefix.slice(0, -1)}…`;
+              }
+              return withMcpMeta(
+                { opIds },
+                {
+                  channelPost: {
+                    channelId: channel.id,
+                    provider: channel.provider,
+                    kind: channel.kind,
+                    text,
+                    fileCount: files.length,
+                    opIds,
+                  },
+                },
+              );
             });
           }),
       ),

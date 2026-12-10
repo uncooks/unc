@@ -6,6 +6,10 @@ import {
 import { projectTaskStateToCard } from "@/lib/task-state/dto";
 import { type TaskEntity } from "@/lib/task-state/entity";
 import { isVisibleAtVerbosity } from "@/lib/transcript-verbosity";
+import {
+  formatWorkingActivityLabel,
+  latestWorkingActivityFromUiEvents,
+} from "@/lib/working-activity-from-ui-events";
 import { uiEventWireSchema } from "@/lib/ui-event-wire";
 import {
   type EventPayloadJson,
@@ -444,6 +448,54 @@ describe("ui-event-wire-routing", () => {
       expect(uiEventWireFromRowOrNull(historical)).toBeNull();
     });
 
+    it("projects channel presentation without exposing invocation receipts", () => {
+      const payload = {
+        type: "McpToolCall" as const,
+        tool: "post_to_channel",
+        args: '{"channel":"channel-1","fileCount":1}',
+        channelPost: {
+          channelId: "channel-1",
+          provider: "github",
+          kind: "pr_comment",
+          text: "Changes are ready.",
+          fileCount: 1,
+          opIds: ["post-1", "upload-1"],
+        },
+      };
+      const wire = uiEventWireFromRow(
+        row({ ...payload, invocation: { canonicalInput: "private", response: null } }),
+      );
+      expect(wire.payload).toEqual(payload);
+      expect(
+        uiEventWireSchema.safeParse({
+          ...wire,
+          payload: { ...payload, channelPost: { ...payload.channelPost, extra: true } },
+        }).success,
+      ).toBe(false);
+
+      const inbound = {
+        type: "SystemInput" as const,
+        kind: "integration_delivery" as const,
+        text: "Framed input",
+        body: "Checks failed.",
+        integration: {
+          provider: "github",
+          eventType: "github.ci",
+          author: { kind: "machine" as const },
+        },
+      };
+      expect(uiEventWireFromRow(row(inbound)).payload).toEqual(inbound);
+      expect(
+        uiEventWireSchema.safeParse({
+          ...uiEventWireFromRow(row(inbound)),
+          payload: {
+            ...inbound,
+            integration: { ...inbound.integration, url: "https://example.com/message" },
+          },
+        }).success,
+      ).toBe(false);
+    });
+
     it("routes UserChatCancelled through the control-event branch", () => {
       const wire = uiEventWireFromRow(
         row({ type: "UserChatCancelled", userId: "u1", triggeringEventId: "evt-0" }),
@@ -702,6 +754,19 @@ describe("ui-event-wire-routing", () => {
         row({ type: "SessionStarted", agentId: "agent-1", sessionId: "sess-1" }),
       );
       expect(wire.payload.type).toBe("SessionStarted");
+    });
+
+    it("carries a responding preview from the runtime signal to the status label", () => {
+      const preview = "Still exploring: the inbound path";
+      const signal = historicalRuntimeSignalSchema.parse({
+        type: "AgentStateChanged",
+        agentId: "7",
+        state: { newState: "working", activity: { type: "responding", detail: preview } },
+      });
+      const wire = uiEventWireFromRow({ ...row(signal), source: "runtime" });
+      const activity = latestWorkingActivityFromUiEvents([wire])?.activity;
+      expect(activity).toEqual({ type: "responding", detail: preview });
+      expect(activity && formatWorkingActivityLabel(activity)).toBe(preview);
     });
   });
 });

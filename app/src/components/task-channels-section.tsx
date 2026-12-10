@@ -1,32 +1,14 @@
 "use client";
 
-import { Link, MessageSquareText, Webhook, X } from "lucide-react";
+import { X } from "lucide-react";
 import { useState } from "react";
-import { GithubIcon, GitlabIcon } from "@/components/icons/forge";
+import { channelKindLabel, channelProviderIcon } from "@/components/channel-identity";
 import { trpc } from "@/components/providers";
 import { sidebarSectionLabel } from "@/components/sidebar-change-row";
 import { PendingIcon } from "@/components/ui/pending-icon";
 import { errorText } from "@/lib/error-text";
-import { forgeChannelWebUrl, forgeItemKindLabel } from "@/lib/forge-channel-ref";
+import { forgeChannelWebUrl } from "@/lib/forge-channel-ref";
 import { cn } from "@/lib/utils";
-
-function kindLabel(provider: string, kind: string): string {
-  if (kind === "issue_comment") return forgeItemKindLabel(provider, "issue");
-  if (kind === "pr_comment") return forgeItemKindLabel(provider, "pr");
-  if (provider === "slack" && kind === "channel") return "Slack channel";
-  if (provider === "slack" && kind === "thread") return "Slack thread";
-  if (provider === "slack" && kind === "dm") return "Slack DM";
-  if (provider === "outgoing_webhook") return "Webhook";
-  return kind.replaceAll("_", " ");
-}
-
-function providerIcon(provider: string) {
-  if (provider === "github") return GithubIcon;
-  if (provider === "gitlab") return GitlabIcon;
-  if (provider === "slack") return MessageSquareText;
-  if (provider === "outgoing_webhook") return Webhook;
-  return Link;
-}
 
 /**
  * The task's attached issues, PRs and threads. Absent until one is attached:
@@ -64,8 +46,8 @@ export function TaskChannelsSection({ taskId }: { taskId: string }) {
       <h3 className={sidebarSectionLabel}>Channels</h3>
       <ul className="flex flex-col gap-0.5">
         {channels.map((channel) => {
-          const Icon = providerIcon(channel.provider);
-          const kind = kindLabel(channel.provider, channel.kind);
+          const Icon = channelProviderIcon(channel.provider);
+          const kind = channelKindLabel(channel.provider, channel.kind);
           const href = forgeChannelWebUrl(channel.url);
           // Only forge labels end in an item number; a webhook name may end in `#42`.
           const forge = channel.provider === "github" || channel.provider === "gitlab";

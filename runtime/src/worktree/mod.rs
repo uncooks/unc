@@ -1484,7 +1484,7 @@ pub fn reclaim_worktree_beneath_if_identity(
     Ok(())
 }
 
-fn prune_worktrees(repo_root: &Path) {
+pub(crate) fn prune_worktrees(repo_root: &Path) {
     if let Err(error) = try_prune_worktrees(repo_root) {
         tracing::warn!(%error, "worktree metadata prune failed");
     }

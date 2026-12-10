@@ -1,3 +1,4 @@
+import { agentBranchName } from "@/server/engine/branch-names";
 import { rearmCatalogRefusedFirstStart } from "@/server/task-state/effects/first-start-finalization";
 import { AUTO_START_MAX, clearAutoStartCharges } from "@/server/engine/auto-start-budget";
 import { releaseDeadTaskResumeLaunchInTransaction } from "@/server/engine/task-pause-terminal";
@@ -1616,12 +1617,14 @@ function requestOwnerMutation(
     runtimeId: string;
     spawnIncarnationId: string;
     manualReset: boolean;
+    branchName?: string;
   },
 ) {
   return {
     ownerKind: "agent" as const,
     ownerId: agent.id,
     expected: {
+      ...(input.branchName === undefined ? {} : { branchName: agent.branchName }),
       errorType: agent.errorType,
       state: agent.state,
       pid: agent.pid,
@@ -1641,6 +1644,7 @@ function requestOwnerMutation(
       retryReason: agent.retryReason,
     },
     changes: {
+      ...(input.branchName === undefined ? {} : { branchName: input.branchName }),
       state: agent.state,
       pid: agent.pid,
       runtimeId: input.runtimeId,
@@ -1711,7 +1715,12 @@ async function convertLeasedSpawnRequest(
           };
         }
         const [task] = await tx
-          .select()
+          .select({
+            ...getColumns(tasks),
+            branchNameTemplate: sql<
+              string | null
+            >`(SELECT branch_name_template FROM projects WHERE id = ${tasks.projectId})`,
+          })
           .from(tasks)
           .where(eq(tasks.id, effect.taskId))
           .for(TASK_ROW_LOCK)
@@ -1810,6 +1819,19 @@ async function convertLeasedSpawnRequest(
               reason: "spawn request waits for conversion eligibility",
             };
         }
+        // Conversion already holds the exact task and agent and publishes their
+        // changes. Freeze a new writable branch here, before the runtime child
+        // can prepare its first launch, without an independent publication.
+        const branchName =
+          competitor === null &&
+          currentAgent.branchName === "" &&
+          agent.branchName === "" &&
+          currentAgent.executionRepo?.readOnly === false &&
+          (task.workflowId !== null || currentAgent.wireName === "coordinator")
+            ? currentAgent.wireName === "coordinator" && task.codeTarget
+              ? task.codeTarget.branch
+              : await agentBranchName(tx, task, currentAgent.wireName, "", task.branchNameTemplate)
+            : undefined;
         const transition = await mutateTaskPresentationInTransaction(
           tx,
           {
@@ -1826,6 +1848,7 @@ async function convertLeasedSpawnRequest(
           serializeProjectionMutationInput({
             ownerMutations: [
               requestOwnerMutation(agent, {
+                branchName,
                 manualReset: restartBudget === "manual_reset",
                 runtimeId: competitor === null ? runtimeId : (agent.runtimeId ?? runtimeId),
                 spawnIncarnationId:

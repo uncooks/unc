@@ -26,6 +26,30 @@ export type SystemInputKind =
   | "finish_task_nudge"
   | "validation_assignment";
 
+/** Admission-time display facts, independent of the agent's framed input. */
+// eslint-disable-next-line @typescript-eslint/consistent-type-definitions -- JSON payload aliases support implicit index signatures.
+export type IntegrationInputPresentationJson = {
+  provider: string;
+  eventType: string;
+  channel?: { id: string; provider: string; kind: string; closed?: true };
+  author:
+    | { kind: "member"; userId: string; providerUserId?: string; login?: string }
+    | { kind: "external"; providerUserId: string; login?: string }
+    | { kind: "bot"; providerUserId?: string; login?: string }
+    | { kind: "machine" };
+};
+
+/** An agent's accepted post intent, not a delivery receipt. */
+// eslint-disable-next-line @typescript-eslint/consistent-type-definitions -- JSON payload aliases support implicit index signatures.
+export type ChannelPostJson = {
+  channelId: string;
+  provider: string;
+  kind: string;
+  text: string;
+  fileCount: number;
+  opIds: string[];
+};
+
 export type ChatDeliveryFailureCause =
   | "retired"
   | "needs_manual_start"
@@ -520,6 +544,7 @@ export type ControlEvent =
   | Readonly<TaskStateTransitionEvent>
   | Readonly<{
       type: "McpToolCall";
+      channelPost?: ChannelPostJson;
       uncover?: UncoverToolMetadata;
       /** Task/dedupe-key indexed command receipt, inspected only after the point lookup. */
       invocation?: { canonicalInput: string; response: JsonValue };
@@ -818,6 +843,7 @@ export type ControlEvent =
       /** The sender's own content, without the delivery scaffolding wrapped
        *  around it in `text`. */
       body?: string;
+      integration?: IntegrationInputPresentationJson;
     }>
   | Readonly<{
       type: "SystemInputSuppressed";

@@ -2072,46 +2072,64 @@ describe("reopenCompletedTaskForAgent", () => {
     }
   });
 
-  it("followupIdx is 1 on first reopen, 2 on second reopen", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const s = await scaffoldTask(db, { taskStatus: "running", coordinatorState: "unknown" });
-      await setupWithRuntime(db, s.accountId, s.coordinator.id, s.taskId);
-      await closeTaskWithLifecycle(db, s.taskId);
+  it.each([null, "{label}/{number}-{slug}"])(
+    "followup cycles rerender the current slug and template (%s)",
+    async (template) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const s = await scaffoldTask(db, { taskStatus: "running", coordinatorState: "unknown" });
+        await db
+          .update(projects)
+          .set({ branchNameTemplate: template })
+          .where(eq(projects.id, s.projectId));
+        await db.update(tasks).set({ slug: "new-slug" }).where(eq(tasks.id, s.taskId));
+        await db
+          .update(agents)
+          .set({ branchName: "unc/old-slug-1/coordinator" })
+          .where(eq(agents.id, s.coordinator.id));
+        const base = template ? "unc/1-new-slug" : "unc/new-slug-1/coordinator";
+        await setupWithRuntime(db, s.accountId, s.coordinator.id, s.taskId);
+        await closeTaskWithLifecycle(db, s.taskId);
 
-      const coordRows = await db
-        .select()
-        .from(agents)
-        .where(eq(agents.id, s.coordinator.id))
-        .limit(1);
-      const coord = coordRows[0];
-      if (!coord) throw new Error("no coordinator");
+        const coordRows = await db
+          .select()
+          .from(agents)
+          .where(eq(agents.id, s.coordinator.id))
+          .limit(1);
+        const coord = coordRows[0];
+        if (!coord) throw new Error("no coordinator");
 
-      // First reopen
-      const result1 = await reopenCompletedTaskForAgent(db, s.taskId, coord, {
-        userId: "u1",
-        source: "user",
-      });
-      expect(result1.reopened).toBe(true);
-      if (!result1.reopened) throw new Error();
-      expect(result1.newBranch).toContain("-followup-1");
+        // First reopen
+        const result1 = await reopenCompletedTaskForAgent(db, s.taskId, coord, {
+          userId: "u1",
+          source: "user",
+        });
+        expect(result1.reopened).toBe(true);
+        if (!result1.reopened) throw new Error();
+        expect(result1.newBranch).toBe(base + "-followup-1");
 
-      await closeTaskWithLifecycle(db, s.taskId);
-      const coord2 = (
-        await db.select().from(agents).where(eq(agents.id, s.coordinator.id)).limit(1)
-      )[0];
-      if (!coord2) throw new Error();
-      const result2 = await reopenCompletedTaskForAgent(db, s.taskId, coord2, {
-        userId: "u1",
-        source: "user",
-      });
-      expect(result2.reopened).toBe(true);
-      if (!result2.reopened) throw new Error();
-      expect(result2.newBranch).toContain("-followup-2");
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
+        if (template)
+          await db
+            .update(projects)
+            .set({ branchNameTemplate: "new/{number}-{slug}" })
+            .where(eq(projects.id, s.projectId));
+        await closeTaskWithLifecycle(db, s.taskId);
+        const coord2 = (
+          await db.select().from(agents).where(eq(agents.id, s.coordinator.id)).limit(1)
+        )[0];
+        if (!coord2) throw new Error();
+        const result2 = await reopenCompletedTaskForAgent(db, s.taskId, coord2, {
+          userId: "u1",
+          source: "user",
+        });
+        expect(result2.reopened).toBe(true);
+        if (!result2.reopened) throw new Error();
+        expect(result2.newBranch).toBe((template ? "new/1-new-slug" : base) + "-followup-2");
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
 
   it("preserves sessionId when reopening", async () => {
     const { db, pglite } = await createTestDatabase();

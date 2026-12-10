@@ -93,13 +93,25 @@ export function useSlackMentionMarkdown(text: string): string {
   }, [text, names]);
 }
 
+/**
+ * `channelId` scopes the lookup to one attached Slack channel's installation:
+ * a message that arrived on a Slack thread of a task that did not start in
+ * Slack names its people through that thread's workspace, not the task's
+ * origin. `enabled: false` withholds every name, including any the query
+ * cache still holds: the caller turns it off when the channel leaves the
+ * viewer's roster, and an answer authorized by that roster must not outlive it.
+ */
 export function SlackUserNamesProvider({
   projectId,
   taskId,
+  channelId,
+  enabled = true,
   children,
 }: {
   projectId: string;
   taskId?: string;
+  channelId?: string;
+  enabled?: boolean;
   children?: ReactNode;
 }) {
   const queryClient = useQueryClient();
@@ -124,7 +136,7 @@ export function SlackUserNamesProvider({
       const state = queryClient.getQueryState<Record<string, string>>(
         getQueryKey(
           trpc.task.slackMentionNames,
-          { projectId, taskId: taskId ?? "", ids: [...asked] },
+          { projectId, taskId: taskId ?? "", ids: [...asked], ...(channelId ? { channelId } : {}) },
           "query",
         ),
       );
@@ -139,13 +151,13 @@ export function SlackUserNamesProvider({
         setRestarts((n) => n + 1);
       }
     },
-    [queryClient, projectId, taskId, episodes],
+    [queryClient, projectId, taskId, channelId, episodes],
   );
 
   const { data } = trpc.task.slackMentionNames.useQuery(
-    { projectId, taskId: taskId ?? "", ids: requested },
+    { projectId, taskId: taskId ?? "", ids: requested, ...(channelId ? { channelId } : {}) },
     {
-      enabled: Boolean(taskId) && requested.length > 0,
+      enabled: enabled && Boolean(taskId) && requested.length > 0,
       refetchInterval: (query) =>
         slackNameRefetchInterval(
           requested,
@@ -155,7 +167,7 @@ export function SlackUserNamesProvider({
     },
   );
 
-  const names = useMemo(() => new Map(Object.entries(data ?? {})), [data]);
+  const names = useMemo(() => new Map(enabled ? Object.entries(data ?? {}) : []), [data, enabled]);
   const value = useMemo(() => ({ names, register }), [names, register]);
 
   return <SlackUserNamesContext.Provider value={value}>{children}</SlackUserNamesContext.Provider>;

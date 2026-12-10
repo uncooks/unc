@@ -13,7 +13,8 @@ pub use agent::{
 };
 pub use command::{
     AgentFile, Command, ForkSource, GitConfig, LinkedRepo, OpencodeAuthOp, PreviewService,
-    SessionResumePolicy, SpawnFile, TaskRefSource, UploadEntry, WorktreeKind,
+    RetainedDirectory, RetainedEntry, RetainedScope, SessionResumePolicy, SpawnFile, TaskRefSource,
+    UploadEntry, WorktreeKind,
 };
 pub use config::{HarnessSettings, McpConfig, McpServerEntry, ModelEntry, ModelTier, SpawnConfig};
 pub use error::{

@@ -108,26 +108,20 @@ export function resolvePushUrl(
   return new URL(href, origin).href;
 }
 
-/** Both formats carry the same task ack URL and per-account card identity. */
-export function buildPushPayload(
-  input: NotificationPushPayloadInput,
-  declarative = serverEnv().UNC_PUSH_DECLARATIVE === "1",
-) {
+export function buildPushPayload(input: NotificationPushPayloadInput) {
   const url = new URL(input.url, serverEnv().UNC_PUBLIC_URL);
   url.searchParams.set("unc_ack", input.id);
-  const tag = `unc:${input.taskId}:${input.severity}`;
-  return declarative
-    ? {
-        web_push: 8030 as const,
-        notification: { title: input.title, body: input.body, navigate: url.href, tag },
-        unc: { notificationId: input.id, accountId: input.accountId },
-      }
-    : {
-        title: input.title,
-        body: input.body,
-        url: url.href,
-        tag,
-        notificationId: input.id,
-        accountId: input.accountId,
-      };
+  const identity = { notificationId: input.id, accountId: input.accountId };
+  return {
+    web_push: 8030 as const,
+    notification: {
+      title: input.title,
+      body: input.body,
+      navigate: url.href,
+      tag: `unc:${input.taskId}:${input.severity}`,
+      data: identity,
+    },
+    // Installed service workers read card identity from the envelope.
+    unc: identity,
+  };
 }

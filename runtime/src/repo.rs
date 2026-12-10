@@ -1240,9 +1240,16 @@ impl RepoLockMap {
     /// one guard; a closure per step would let a second spawn interleave
     /// between them and lose the `config.lock` race.
     pub async fn acquire(&self, repo_url: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        self.acquire_normalized(&Self::key(repo_url)).await
+    }
+
+    pub(crate) async fn acquire_normalized(
+        &self,
+        bucket: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = {
             let mut map = self.inner.lock().await;
-            map.entry(Self::key(repo_url))
+            map.entry(bucket.to_owned())
                 .or_insert_with(|| Arc::new(Mutex::new(())))
                 .clone()
         };

@@ -29,7 +29,6 @@ import {
   clearExternalFailureCauses,
   clearExternalFailureCause,
 } from "@/server/external-failure";
-import { readPostedIds } from "../helpers/mcp-text";
 import * as taskEventHub from "@/server/ui/hub";
 import { answerQuestionAsUser } from "@/server/engine/todos";
 import { integrationProviderHealth, integrationDeliveryFailures } from "@/server/db/schema";
@@ -1029,13 +1028,18 @@ describe("transactional integration outbox", () => {
       expect(inventory.split("\n")).toHaveLength(1);
       expect(inventory.split("\t")[0]).toBe(channelId);
       expect(inventory).not.toContain("read-only");
-      const opIds = readPostedIds(
-        await mcp("post_to_channel", {
-          channel: channelId,
-          text: "Reply on the newly attached channel",
-        }),
-      );
-      const root = await row(required(opIds[0]));
+      const text = "Reply on the newly attached channel";
+      expect(await mcp("post_to_channel", { channel: channelId, text })).toBe("posted");
+      const postedRoots = (
+        await db
+          .select()
+          .from(integrationOutbox)
+          .where(
+            and(eq(integrationOutbox.taskId, s.taskId), eq(integrationOutbox.channelId, channelId)),
+          )
+      ).filter((row) => "text" in row.payload && row.payload.text === text);
+      expect(postedRoots).toHaveLength(1);
+      const root = required(postedRoots[0]);
       expect(root.op).toBe("create_root");
       expect(fixtureOutboundControls.calls).toHaveLength(0);
       const terminal = origin === "terminal-manual" || origin === "terminal-stop";
@@ -8311,27 +8315,5 @@ describe("provider delivery health and permanent failures", () => {
     await processFailures();
     expect(await failureEvents()).toHaveLength(1);
     expect((await state()).outcome).toBe("error");
-  });
-});
-
-describe("MCP post confirmation IDs", () => {
-  it.each([
-    ["queued 0 posts: ", []],
-    ["queued 1 post: op-1", ["op-1"]],
-    ["queued 2 posts: op-1, op-2", ["op-1", "op-2"]],
-  ] as const)("extracts the visible IDs from %s", (text, expected) => {
-    expect(readPostedIds(text)).toEqual(expected);
-  });
-
-  it.each([
-    "queued 1 post: ",
-    "queued 2 posts: op-1",
-    "queued 1 post: op-1, op-2",
-    "queued 1 post: op 1",
-    "queued 1 post: op-1\ninjected",
-    '{"opIds":["op-1"]}',
-    "error: not allowed",
-  ])("rejects malformed or non-text confirmation %s", (text) => {
-    expect(() => readPostedIds(text)).toThrow(/Invalid post/u);
   });
 });

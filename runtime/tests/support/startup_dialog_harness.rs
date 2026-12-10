@@ -27,7 +27,7 @@ use unc_runtime::types::{
 };
 
 /// Idle at `ready>`; the composer is whatever follows `compose>`; `count: N`
-/// lines surface as response deltas so a test can read them off the signal bus.
+/// lines surface as `Responding` previews so a test can read them off the signal bus.
 pub struct StartupTestScreenParser;
 
 impl ScreenParser for StartupTestScreenParser {

@@ -1505,6 +1505,14 @@
   .chat-directed-more:focus-visible {
     opacity: 1;
   }
+  /* Touch has no hover to reveal it, and a clamped body that gives no sign of
+     the rest reads as the whole message. It sits on the clamped line, so being
+     visible costs no layout. */
+  @media (hover: none) {
+    .chat-directed-more {
+      opacity: 1;
+    }
+  }
 
   /* Collapsed placement: ON the clamped third line behind a short fade, rather
      than claiming a fourth — the 3-line clamp is a rhythm decision and an extra
@@ -1689,6 +1697,28 @@
   }
   .chat-row-anchor:has(.result-card) > .chat-row-time {
     top: calc(12px + 1px);
+  }
+
+  /* ── Channel post card ───────────────────────────────────────────────
+     A reply an agent posted outside unc — a Slack thread, a PR comment —
+     shown as it landed there: the sentence naming where sits above, and the
+     card is the message itself. Paper with a plain hairline rather than a
+     tinted wash, because nothing about a post has a state worth a colour
+     until it fails; a failed delivery takes the error edge.
+
+     Same air and bleed rules as the Result card, for the same reasons. The
+     sentence is OUTSIDE the card, so the gutter keeps its default inset. */
+  .channel-post-card {
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 12px;
+    background: var(--content);
+  }
+  .channel-post-card.is-error {
+    border-color: color-mix(in srgb, var(--tone-error) 55%, var(--line));
+  }
+  .channel-post-card .chat-directed-row {
+    --band-bleed: 0px;
   }
 
   /* The fade behind "Read more" has to paint whatever is actually behind it —

@@ -32,7 +32,7 @@ import { productionTaskEntityMutationBoundary } from "@/server/engine/user-signa
 import { conversationBranchRolloverPayloadSchema } from "./conversation-branch-rollover-contract";
 import type { TaskEffectRow } from "@/server/task-state/effects/claim";
 import type { EffectHandlerResult } from "@/server/task-state/effects/routing";
-import { BRANCH_PREFIX } from "@/server/engine/paths";
+import { allocateAgentBranchNames } from "@/server/engine/branch-names";
 
 // Matches the runtime's bounded SpawnAgent startup window.
 export const CONVERSATION_REPLACEMENT_TIMEOUT_MS = 5 * 60_000;
@@ -95,19 +95,32 @@ export async function armConversationBranchRollover(
   );
   if (writers.some(({ agent }) => agent.runtimeId !== null && agent.turnIncarnationId === null))
     throw new Error("conversation rollover requires exact execution incarnation authority");
-  const participants = writers.map(({ agent }) => ({
-    agentId: agent.id,
-    runtimeId: agent.runtimeId,
-    generation: agent.executionGeneration,
-    incarnation: agent.turnIncarnationId,
-    sessionId: agent.sessionId,
-    branch: `${BRANCH_PREFIX}${task.slug}-${String(task.number)}/${agent.wireName}-checkpoint-${ulid().toLowerCase()}`,
-    nextIncarnation: crypto.randomUUID(),
-    stopEffectId: ulid(),
-    wakeEffectId: ulid(),
-    needsStop: agent.runtimeId !== null && agent.turnIncarnationId !== null,
-  }));
-  if (participants.length === 0) return;
+  if (writers.length === 0) return;
+  const branches = await allocateAgentBranchNames(
+    tx,
+    task,
+    writers.map(({ agent }) => ({
+      wireName: agent.wireName,
+      suffix: `-checkpoint-${ulid().toLowerCase()}`,
+    })),
+    project.branchNameTemplate,
+  );
+  const participants = writers.map(({ agent }, index) => {
+    const branch = branches[index];
+    if (branch === undefined) throw new Error("Expected a rollover branch for each writer");
+    return {
+      agentId: agent.id,
+      runtimeId: agent.runtimeId,
+      generation: agent.executionGeneration,
+      incarnation: agent.turnIncarnationId,
+      sessionId: agent.sessionId,
+      branch,
+      nextIncarnation: crypto.randomUUID(),
+      stopEffectId: ulid(),
+      wakeEffectId: ulid(),
+      needsStop: agent.runtimeId !== null && agent.turnIncarnationId !== null,
+    };
+  });
   const [intent] = preallocateEffectIntents([
     {
       kind: "conversation_branch_rollover",

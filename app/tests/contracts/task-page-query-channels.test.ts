@@ -116,11 +116,17 @@ const QUERY_CHANNELS = {
   "diff.getSnapshotContent": immutable("The input names an immutable snapshot, file and side."),
   "diff.getFileDiff": immutable("The input names exact before and after repository objects."),
   "diff.getScopeDiff": immutable("The input names an exact diff scope and commit."),
-  "directory.getAccountIntegration": resource("Integration settings own this query."),
+  "directory.getAccountIntegration": live(
+    "runtimeChanged (binding runtime names)",
+    "Integration settings mutations invalidate it.",
+  ),
   "directory.integrationCapabilities": resource("Project roster settings own this query."),
   "directory.listAccountIntegrations": resource("Integration settings own this query."),
   "directory.listIdentities": resource("Slack identity settings own this query."),
-  "directory.listProjectIntegrations": resource("Project Slack settings own this query."),
+  "directory.listProjectIntegrations": live(
+    "runtimeChanged (binding runtime names)",
+    "Project Slack and integration settings mutations invalidate it.",
+  ),
   "directory.listProjectMembers": resource("Project roster settings own this query."),
   "directory.lookupExternalUser": resource("Slack identity settings fetch this on demand."),
   "directory.previewIntegrationAccess": resource("Integration settings fetch this on demand."),
@@ -216,8 +222,9 @@ const QUERY_CHANNELS = {
   "runtime.envSealingKey": resource(
     "Codex API-key recovery and the runtime environment editor fetch the key before sealing each submission.",
   ),
-  "runtime.slotUsage": resource(
-    "Agent slot tooltip owns a staleTime:0 snapshot read on each hover/remount; no in-place live refresh.",
+  "runtime.slotUsage": live(
+    "runtimeChanged",
+    "Agent slot tooltip reads with staleTime:0 on each hover/remount.",
   ),
   "runtime.list": live("runtimeChanged"),
   "runtime.listDedicatedToMe": live("runtimeChanged"),

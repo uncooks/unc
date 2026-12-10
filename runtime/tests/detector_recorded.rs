@@ -5,7 +5,17 @@ use std::time::{Duration, Instant};
 use unc_runtime::adapter::mock::SimpleScreenParser;
 use unc_runtime::adapter::Adapter;
 use unc_runtime::adapter::ClaudeAdapter;
-use unc_runtime::detector::StateDetector;
+use unc_runtime::detector::{StateDetector, DELTA_SETTLE};
+use unc_runtime::types::{AgentState, WorkingActivity};
+
+/// Adopt whatever preview has settled, as the supervisor's drain does, and
+/// return its `Responding` label.
+fn adopted(d: &mut StateDetector) -> Option<String> {
+    match d.adopt_preview(true) {
+        Some(AgentState::Working(Some(WorkingActivity::Responding(line)))) => Some(line),
+        _ => None,
+    }
+}
 
 fn fixture_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -42,7 +52,7 @@ fn recorded_output_reaches_idle() {
 }
 
 /// Replay interactive recording snapshots through the Claude detector,
-/// printing every state transition and delta it detects.
+/// printing every state transition and preview it detects.
 ///
 /// Run with:
 ///   cargo test -p unc --test detector_recorded -- --ignored --nocapture replay_interactive
@@ -75,16 +85,19 @@ fn replay_interactive() {
         }
 
         let transitions = d.on_bytes(&raw);
-        let deltas = d.drain_deltas();
+        // Settle the preview on its own clock and adopt it, as the
+        // supervisor's drain does, before the idle tick can end the turn.
+        d.settle_preview(Instant::now() + DELTA_SETTLE);
+        let previews = adopted(&mut d);
 
         // Tick with a synthetic "far future" instant so idle detection fires
         let tick_transitions = d.on_tick(Instant::now() + Duration::from_secs(10));
-        let tick_deltas = d.drain_deltas();
+        let tick_previews = adopted(&mut d);
 
         let has_output = !transitions.is_empty()
             || !tick_transitions.is_empty()
-            || !deltas.is_empty()
-            || !tick_deltas.is_empty();
+            || previews.is_some()
+            || tick_previews.is_some();
 
         // Dump screen for all snapshots when DUMP_ALL is set
         if std::env::var("DUMP_ALL").is_ok() {
@@ -118,13 +131,13 @@ fn replay_interactive() {
         for s in &tick_transitions {
             eprintln!("  state (tick): {s:?}");
         }
-        for delta in &deltas {
-            let preview: String = delta.chars().take(80).collect();
-            eprintln!("  delta: {preview:?}");
+        if let Some(preview) = &previews {
+            let shown: String = preview.chars().take(80).collect();
+            eprintln!("  responding: {shown:?}");
         }
-        for delta in &tick_deltas {
-            let preview: String = delta.chars().take(80).collect();
-            eprintln!("  delta (tick): {preview:?}");
+        if let Some(preview) = &tick_previews {
+            let shown: String = preview.chars().take(80).collect();
+            eprintln!("  responding (tick): {shown:?}");
         }
     }
 

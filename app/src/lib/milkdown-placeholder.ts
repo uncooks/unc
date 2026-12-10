@@ -1,4 +1,14 @@
-import type { MilkdownPlugin } from "@milkdown/kit/ctx";
+import { createTimer, type MilkdownPlugin } from "@milkdown/kit/ctx";
+import {
+  editorStateTimerCtx,
+  editorViewOptionsCtx,
+  inputRulesCtx,
+  parserCtx,
+  ParserReady,
+  schemaCtx,
+  serializerCtx,
+  SerializerReady,
+} from "@milkdown/kit/core";
 import type { NodeSchema } from "@milkdown/kit/transformer";
 import { InputRule } from "@milkdown/kit/prose/inputrules";
 import { Plugin, TextSelection, type EditorState } from "@milkdown/kit/prose/state";
@@ -17,6 +27,7 @@ import {
 } from "@/server/integrations/routing/template-language/schema";
 import { MAX_PATH_DEPTH, parsePath } from "@/server/integrations/routing/template-language/paths";
 import type { Literal } from "mdast";
+import { flushPendingDomSelection } from "@/lib/milkdown-pending-selection";
 import { isNoopViewUpdate } from "@/lib/milkdown-floating";
 
 interface PlaceholderMdNode extends Literal {
@@ -130,53 +141,56 @@ export const remarkPlaceholders = $remark(
     },
 );
 
-export const placeholderSpec: NodeSchema = {
-  group: "inline",
-  inline: true,
-  atom: true,
-  attrs: {
-    path: { default: "", validate: "string" },
-    valid: { default: false, validate: "boolean" },
-  },
-  parseDOM: [
-    {
-      tag: "span[data-template-path]",
-      getAttrs: (dom) => {
-        const path = dom.getAttribute("data-template-path") ?? "";
-        return { path, valid: validPlaceholderPath(path) };
-      },
+function makePlaceholderSpec(validPath: (path: string) => boolean): NodeSchema {
+  return {
+    group: "inline",
+    inline: true,
+    atom: true,
+    attrs: {
+      path: { default: "", validate: "string" },
+      valid: { default: false, validate: "boolean" },
     },
-  ],
-  toDOM: (node) => {
-    const { path, valid } = node.attrs as { path: string; valid: boolean };
-    return [
-      "span",
+    parseDOM: [
       {
-        "data-template-path": path,
-        "data-template-valid": String(valid),
-        class:
-          "rounded px-1 font-mono data-[template-valid=true]:bg-primary/10 data-[template-valid=true]:text-primary data-[template-valid=false]:bg-destructive/10 data-[template-valid=false]:text-destructive",
-        title: valid ? path : `Invalid template path: ${path}`,
-        contenteditable: "false",
+        tag: "span[data-template-path]",
+        getAttrs: (dom) => {
+          const path = dom.getAttribute("data-template-path") ?? "";
+          return { path, valid: validPath(path) };
+        },
       },
-      `{${path}}`,
-    ];
-  },
-  leafText: (node) => `{${String(node.attrs.path)}}`,
-  parseMarkdown: {
-    match: (node) => node.type === "templatePlaceholder",
-    runner: (state, node, type) => {
-      const path = String(node.value).slice(1, -1);
-      state.addNode(type, { path, valid: validPlaceholderPath(path) });
+    ],
+    toDOM: (node) => {
+      const { path, valid } = node.attrs as { path: string; valid: boolean };
+      return [
+        "span",
+        {
+          "data-template-path": path,
+          "data-template-valid": String(valid),
+          class:
+            "rounded px-1 font-mono data-[template-valid=true]:bg-primary/10 data-[template-valid=true]:text-primary data-[template-valid=false]:bg-destructive/10 data-[template-valid=false]:text-destructive",
+          title: valid ? path : `Invalid template path: ${path}`,
+          contenteditable: "false",
+        },
+        `{${path}}`,
+      ];
     },
-  },
-  toMarkdown: {
-    match: (node) => node.type.name === PLACEHOLDER,
-    runner: (state, node) => {
-      state.addNode("templatePlaceholder", undefined, `{${String(node.attrs.path)}}`);
+    leafText: (node) => `{${String(node.attrs.path)}}`,
+    parseMarkdown: {
+      match: (node) => node.type === "templatePlaceholder",
+      runner: (state, node, type) => {
+        const path = String(node.value).slice(1, -1);
+        state.addNode(type, { path, valid: validPath(path) });
+      },
     },
-  },
-};
+    toMarkdown: {
+      match: (node) => node.type.name === PLACEHOLDER,
+      runner: (state, node) => {
+        state.addNode("templatePlaceholder", undefined, `{${String(node.attrs.path)}}`);
+      },
+    },
+  };
+}
+export const placeholderSpec = makePlaceholderSpec(validPlaceholderPath);
 export const placeholderSchema = $nodeSchema(PLACEHOLDER, () => placeholderSpec);
 export const placeholderLiteralSchema = $nodeSchema(PLACEHOLDER_LITERAL, () => ({
   group: "inline",
@@ -214,13 +228,14 @@ export function placeholderInputTransaction(
   match: RegExpMatchArray,
   start: number,
   end: number,
+  validPath = validPlaceholderPath,
 ) {
   const path = match[1];
   const type = state.schema.nodes[PLACEHOLDER];
   if (!path || !type) return null;
   const before = state.doc.textBetween(Math.max(0, start - 1), start);
   if (before.endsWith("\\")) return null;
-  return state.tr.replaceWith(start, end, type.create({ path, valid: validPlaceholderPath(path) }));
+  return state.tr.replaceWith(start, end, type.create({ path, valid: validPath(path) }));
 }
 export const placeholderInputRule = $inputRule(
   () => new InputRule(/\{([^{}\s\\]+)\}$/, placeholderInputTransaction, { inCodeMark: false }),
@@ -231,6 +246,77 @@ export const placeholderPlugins: MilkdownPlugin[] = [
   remarkPlaceholders,
   placeholderInputRule,
 ].flat();
+
+/** Plain templates are not Markdown. Preserve punctuation and malformed drafts verbatim. */
+export const FixedTemplateReady = createTimer("FixedTemplateReady");
+
+export function fixedTemplatePlugins(validPath: (path: string) => boolean): MilkdownPlugin[] {
+  const raw: MilkdownPlugin = (ctx) => {
+    ctx.record(FixedTemplateReady);
+    ctx.update(editorStateTimerCtx, (timers) => [...timers, FixedTemplateReady]);
+    return async () => {
+      await ctx.wait(ParserReady);
+      await ctx.wait(SerializerReady);
+      const schema = ctx.get(schemaCtx);
+      const parse = (source: string) => {
+        const content: ProseMirrorNode[] = [];
+        let offset = 0;
+        for (const match of source.matchAll(/\{([^{}\s\\]+)\}/g)) {
+          const start = match.index;
+          if (start > offset) content.push(schema.text(source.slice(offset, start)));
+          const path = match[1] ?? "";
+          content.push(schema.node(PLACEHOLDER, { path, valid: validPath(path) }));
+          offset = start + match[0].length;
+        }
+        if (source.length > offset) content.push(schema.text(source.slice(offset)));
+        return schema.node("doc", null, [schema.node("paragraph", null, content)]);
+      };
+      ctx.set(parserCtx, parse);
+      ctx.set(serializerCtx, (doc) => doc.textBetween(0, doc.content.size, "\n"));
+      ctx.set(inputRulesCtx, [
+        new InputRule(/\{([^{}\s\\]+)\}$/, (state, match, start, end) =>
+          placeholderInputTransaction(state, match, start, end, validPath),
+        ),
+      ]);
+      ctx.update(editorViewOptionsCtx, (options) => ({
+        ...options,
+        handleDOMEvents: {
+          ...options.handleDOMEvents,
+          paste: (view, event) => {
+            if (!view.editable) return false;
+            flushPendingDomSelection(view);
+            const text = event.clipboardData?.getData("text/plain");
+            if (text === undefined) return false;
+            event.preventDefault();
+            const paragraph = parse(text.replace(/[\r\n]+/g, " ")).firstChild;
+            if (paragraph)
+              view.dispatch(
+                view.state.tr
+                  .replaceWith(
+                    view.state.selection.from,
+                    view.state.selection.to,
+                    paragraph.content,
+                  )
+                  .scrollIntoView(),
+              );
+            return true;
+          },
+        },
+      }));
+      ctx.done(FixedTemplateReady);
+      return () => {
+        ctx.clearTimer(FixedTemplateReady);
+      };
+    };
+  };
+  // The listener plugin can capture the original serializer at SerializerReady.
+  // Its initial-state read must also understand our atoms.
+  return [
+    $nodeSchema(PLACEHOLDER, () => makePlaceholderSpec(validPath)),
+    remarkPlaceholders,
+    raw,
+  ].flat();
+}
 
 export function placeholderQueryRange(state: EditorState) {
   if (!state.selection.empty || !state.selection.$from.parent.isTextblock) return null;
@@ -244,6 +330,7 @@ export function placeholderQueryRange(state: EditorState) {
 export function insertPlaceholder(
   view: Pick<EditorView, "state" | "dispatch" | "focus">,
   path: string,
+  validPath = validPlaceholderPath,
 ): boolean {
   const range = placeholderQueryRange(view.state);
   const type = view.state.schema.nodes[PLACEHOLDER];
@@ -251,7 +338,7 @@ export function insertPlaceholder(
   const tr = view.state.tr.replaceWith(
     range.from,
     range.to,
-    type.create({ path, valid: validPlaceholderPath(path) }),
+    type.create({ path, valid: validPath(path) }),
   );
   tr.setSelection(TextSelection.create(tr.doc, range.from + 1));
   view.dispatch(tr.scrollIntoView());
@@ -264,14 +351,16 @@ export function placeholderPathDecorations(
   schema: PayloadSchema,
   eventSchema: PayloadSchema = EVENT_ENVELOPE_SCHEMA,
   taskSchema?: PayloadSchema,
+  validPath?: (path: string) => boolean,
 ): DecorationSet {
   const decorations: Decoration[] = [];
   doc.descendants((node, position) => {
     if (node.type.name !== PLACEHOLDER) return;
     const path = String(node.attrs.path);
     const valid =
-      validPlaceholderPath(path) &&
-      !!schemaAtPath(path, { payload: schema, event: eventSchema, task: taskSchema });
+      validPath?.(path) ??
+      (validPlaceholderPath(path) &&
+        !!schemaAtPath(path, { payload: schema, event: eventSchema, task: taskSchema }));
     const title = valid ? path : "Unknown path";
     decorations.push(
       Decoration.node(
@@ -298,12 +387,26 @@ export function placeholderPathValidation(bridge: PlaceholderBridge): MilkdownPl
               bridge.payloadSchema,
               bridge.eventSchema,
               bridge.taskSchema,
+              bridge.fixedValidPath,
             ),
         },
       }),
   );
 }
+export interface FixedTemplateToken {
+  path: string;
+  description: string;
+}
+
 export class PlaceholderBridge {
+  readonly fixedValidPath?: (path: string) => boolean;
+  constructor(tokens?: readonly FixedTemplateToken[]) {
+    if (tokens) {
+      const paths = new Set(tokens.map(({ path }) => path));
+      this.fixedValidPath = (path) => paths.has(path);
+    }
+  }
+
   provider: SlashProvider | null = null;
   onViewUpdate: ((view: EditorView) => void) | null = null;
   view: EditorView | null = null;

@@ -204,7 +204,7 @@ export function DirectedMessageRow({
  * read instruction. Verbose only, and collapsed: the sender's words above are
  * what the reader came for.
  */
-function DeliveredText({
+export function DeliveredText({
   id,
   text,
   projectId,

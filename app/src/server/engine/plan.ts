@@ -156,7 +156,6 @@ import {
 } from "@/server/notifications/notifications";
 import { buildTaskPath } from "@/server/routing/task-url";
 import { getCoordinatorAgentForTask } from "@/server/engine/coordinator";
-import { BRANCH_PREFIX } from "@/server/engine/paths";
 import { resetCounterForUserActionInTransaction } from "@/server/engine/system-input-counter";
 import {
   eventToUserSignals,
@@ -1498,7 +1497,6 @@ async function prepareForks(
           // The fork's own assignment todo (kind=assignment, by coordinator,
           // targeting the fork) — identical to a regular `assign` so the fork
           // can `finish_assignment` and the UI shows a proper assignment.
-          const forkBranch = `${BRANCH_PREFIX}${task.slug}-${String(task.number)}/${meta.wireName}`;
           const { seq, todoId, payload, documentManifest } = await createAssignmentTodo(forkDb, {
             taskId: session.taskId,
             assignerAgentId: session.agentId,
@@ -1509,7 +1507,7 @@ async function prepareForks(
               formatForkAssignment({
                 sourceWire: source.wireName,
                 sourceWorktreePath: source.worktreePath,
-                forkBranch,
+                forkBranch: forkClaim.branchName,
                 assignmentLine: formatAssignmentLine(
                   session.agentWire,
                   assignmentText,

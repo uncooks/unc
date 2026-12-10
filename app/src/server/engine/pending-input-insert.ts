@@ -49,7 +49,7 @@ import {
   transactionReopensTask,
   readClosedTaskInputState,
 } from "@/server/engine/closed-task-input-admission";
-import type { SystemInputKind } from "@/server/db/json-types";
+import type { IntegrationInputPresentationJson, SystemInputKind } from "@/server/db/json-types";
 import {
   insertTaskEventRowIfAbsent,
   insertTaskEventRow,
@@ -132,6 +132,7 @@ export interface PendingInputEmission {
   sender?: SystemInputSender;
   todoSeq?: number | null;
   body?: string | null;
+  integration?: IntegrationInputPresentationJson;
 }
 
 export type PendingInputTranscript = { emit: PendingInputEmission } | { coveredByEventId: string };
@@ -458,6 +459,7 @@ export async function recordPendingInputSystemInput(
       ...(emission.sender ? { sender: emission.sender } : {}),
       ...(emission.todoSeq === undefined ? {} : { todoSeq: emission.todoSeq }),
       ...(emission.body === undefined ? {} : { body: emission.body }),
+      ...(emission.integration === undefined ? {} : { integration: emission.integration }),
     }),
   };
   const event = emission.dedupeKey

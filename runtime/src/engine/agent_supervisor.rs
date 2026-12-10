@@ -1684,11 +1684,13 @@ fn close_untranscribed_epochs(
     }
 }
 
-/// Emit detector deltas and completed tailer entries. `force_flush` queues an
-/// unconditional read; shutdown waits for it before the final drain.
+/// Emit completed tailer entries, then adopt the screen's settled message
+/// preview as `Working(Responding)`. Returns whether a preview was adopted
+/// and published. `force_flush` queues an unconditional read; shutdown waits
+/// for it before the final drain.
 ///
-/// `suppress` is set during resume warm-up and withholds only the PTY deltas,
-/// which are the CLI repainting the pre-restart transcript. Tailer entries are
+/// `suppress` is set during resume warm-up and withholds only the screen
+/// preview, which is the CLI repainting the pre-restart transcript. Tailer entries are
 /// always published: a resumed tailer starts at the end of the session log
 /// and of every existing subagent log, so everything it reports was written
 /// by this incarnation. That includes the `startedDeliveryId` frame, the only
@@ -1716,7 +1718,7 @@ async fn drain_and_emit(
     // log says the same thing with the one detail the modal does not carry.
     pending_dialog_error: &mut Option<PendingDialogError>,
     replay: &mut ClaudeReplay,
-) {
+) -> bool {
     // Before anything below can pop an entry.
     note_delivery_writes(detector, delivery_queue);
     // Messages come from the session tailer (JSONL/structured logs).
@@ -2204,22 +2206,24 @@ async fn drain_and_emit(
         }
     }
 
-    // Deltas come from the terminal. All share current_response_id.
-    let rid = detector.current_response_id();
-    for delta in detector.drain_deltas() {
-        if !suppress {
-            let _ = signal_tx
-                .send(Signal::AgentResponseDelta {
-                    agent_id: agent_id.clone(),
-                    execution_generation,
-                    spawn_incarnation_id: crate::engine::signal_identity(status_tx).0,
-                    turn_epoch: Some(crate::engine::signal_identity(status_tx).1),
-                    response_id: rid,
-                    delta,
-                })
-                .await;
-        }
-    }
+    // The screen's settled preview, adopted only now: every message the log
+    // just finalized has discarded its own, and every tool it reported
+    // outranks it.
+    let Some(state) = detector.adopt_preview(!suppress) else {
+        return false;
+    };
+    publish_snapshot_state(status_tx, last_emitted, state.clone());
+    emit_state(
+        signal_tx,
+        agent_id,
+        execution_generation,
+        &state,
+        last_emitted,
+        session_tailer,
+        status_tx,
+    )
+    .await;
+    true
 }
 
 /// `emit_state`, plus an optional tagged `deliveryAttemptId` to ride out on
@@ -2796,12 +2800,15 @@ fn quota_parked(published: &PublishedState, pending: &Option<PendingDialogError>
 /// drain right after made stale. `on_tick` runs before `drain_and_emit`, and
 /// when that drain hands the detector a quota cap from the session log, a
 /// `Working` sampled a moment earlier would publish recovery from a cap the
-/// agent is now sitting out.
+/// agent is now sitting out. A preview the drain adopted is newer than any
+/// `Working` sampled before it, too: publishing one after it would overwrite
+/// the label the detector still holds.
 fn tick_transitions_after_drain(
     transitions: Vec<AgentState>,
     quota_after_drain: bool,
+    preview_adopted: bool,
 ) -> Vec<AgentState> {
-    if !quota_after_drain {
+    if !quota_after_drain && !preview_adopted {
         return transitions;
     }
     transitions
@@ -3286,7 +3293,8 @@ fn should_report_turn_stall(
             None
             | Some(WorkingActivity::ToolCall(_))
             | Some(WorkingActivity::Subagent(_))
-            | Some(WorkingActivity::McpToolCall(_)) => true,
+            | Some(WorkingActivity::McpToolCall(_))
+            | Some(WorkingActivity::Responding(_)) => true,
             Some(WorkingActivity::AskingUser(_))
             | Some(WorkingActivity::Compacting)
             | Some(WorkingActivity::Retrying { .. }) => false,
@@ -5097,10 +5105,11 @@ async fn run_supervisor_with_git(
                     resume_warming = false;
                     tracing::debug!(agent = %agent_id, "resume warm-up complete (tick), suppression lifted");
                 }
-                drain_and_emit(&mut detector, &mut session_tailer, &signal_tx, &agent_id, execution_generation, &status_tx, false, resume_warming, &mut last_emitted, &mut delivery_queue, &mut turn_epochs, &mut turn_state_forced, &mut pending_dialog_error, &mut claude_replay).await;
+                let preview_adopted = drain_and_emit(&mut detector, &mut session_tailer, &signal_tx, &agent_id, execution_generation, &status_tx, false, resume_warming, &mut last_emitted, &mut delivery_queue, &mut turn_epochs, &mut turn_state_forced, &mut pending_dialog_error, &mut claude_replay).await;
                 let tick_transitions = tick_transitions_after_drain(
                     tick_transitions,
                     detector.state().is_quota_exceeded(),
+                    preview_adopted,
                 );
                 // An interrupt here ends the turn like `SupervisorMsg::Interrupt`
                 // does: what it took in unanswered becomes owed again.
@@ -7654,12 +7663,26 @@ mod tests {
             quota_state(100, None),
         ];
         assert_eq!(
-            super::tick_transitions_after_drain(sampled.clone(), true),
+            super::tick_transitions_after_drain(sampled.clone(), true, false),
             vec![AgentState::Idle, quota_state(100, None)]
         );
         assert_eq!(
-            super::tick_transitions_after_drain(sampled.clone(), false),
+            super::tick_transitions_after_drain(sampled.clone(), false, false),
             sampled
+        );
+    }
+
+    #[test]
+    fn an_adopted_preview_makes_buffered_working_samples_stale() {
+        let sampled = vec![
+            AgentState::Working(None),
+            AgentState::Working(Some(WorkingActivity::Compacting)),
+            AgentState::Idle,
+            quota_state(100, None),
+        ];
+        assert_eq!(
+            super::tick_transitions_after_drain(sampled, false, true),
+            vec![AgentState::Idle, quota_state(100, None)]
         );
     }
 
@@ -8562,10 +8585,68 @@ mod tests {
         assert_eq!(h.emitted_states(), vec![AgentState::Working(None)]);
     }
 
+    /// A preview the tick settled is adopted by the drain that follows it,
+    /// after the session log: a message finalized in that drain discards it,
+    /// a tool reported in it outranks it, and an empty drain publishes it.
+    #[tokio::test]
+    async fn the_drain_adopts_a_tick_settled_preview_only_after_the_session_log() {
+        use crate::adapter::TailerEntry;
+        let responding = AgentState::Working(Some(WorkingActivity::Responding(
+            "checking the senders".into(),
+        )));
+        let read = AgentState::Working(Some(WorkingActivity::ToolCall("Read".into())));
+        for (case, published, watched) in [
+            ("tool", vec![read.clone()], read.clone()),
+            ("message", vec![], AgentState::Working(None)),
+            ("nothing", vec![responding.clone()], responding.clone()),
+        ] {
+            let mut h = ToolActivityHarness::new(match case {
+                "tool" => vec![TailerEntry::ToolActivity {
+                    activity: Some(WorkingActivity::ToolCall("Read".into())),
+                }],
+                "message" => vec![TailerEntry::AgentMessage {
+                    text: "checking the senders".into(),
+                }],
+                _ => vec![],
+            });
+            let t0 = std::time::Instant::now();
+            h.detector
+                .on_bytes_at(b"working: checking the senders\n", t0);
+            super::publish_snapshot_state(&h.status_tx, &h.last_emitted, h.detector.state());
+            assert_eq!(
+                h.detector.on_tick(t0 + crate::detector::DELTA_SETTLE),
+                vec![]
+            );
+
+            h.drain(false).await;
+
+            assert_eq!(h.emitted_states(), published, "{case}");
+            assert_eq!(h.watched_state(), watched, "{case}");
+            assert_eq!(h.detector.state(), watched, "{case}");
+        }
+    }
+
+    /// The CLI repaints a resumed transcript during warm-up. Its settled
+    /// preview is consumed by the warm-up drain, so neither that drain nor the
+    /// first one after warm-up publishes it.
+    #[tokio::test]
+    async fn a_warm_up_drain_withholds_the_screen_preview() {
+        let mut h = ToolActivityHarness::new(vec![]);
+        let t0 = std::time::Instant::now();
+        h.detector.on_bytes_at(b"working: repainted history\n", t0);
+        h.detector.on_tick(t0 + crate::detector::DELTA_SETTLE);
+
+        h.drain(true).await;
+        h.drain(false).await;
+
+        assert_eq!(h.emitted_states(), vec![]);
+        assert_eq!(h.detector.state(), AgentState::Working(None));
+    }
+
     /// The ack for an input this incarnation wrote must go out during warm-up:
     /// without it the outbox row stays owed and the next respawn delivers the
-    /// input again. Warm-up still withholds the PTY deltas, which are the CLI
-    /// repainting the pre-restart transcript.
+    /// input again. Warm-up still withholds the screen preview, which is the
+    /// CLI repainting the pre-restart transcript.
     #[tokio::test]
     async fn a_warm_up_turn_start_acknowledges_its_delivery() {
         let mut h = ToolActivityHarness::new(vec![
@@ -8581,7 +8662,6 @@ mod tests {
 
         let mut started = Vec::new();
         let mut messages = Vec::new();
-        let mut deltas = 0;
         while let Ok(signal) = h.signal_rx.try_recv() {
             match signal {
                 crate::types::Signal::AgentStateChanged {
@@ -8590,7 +8670,6 @@ mod tests {
                     ..
                 } => started.push((new_state, started_delivery_id)),
                 crate::types::Signal::AgentMessage { text, .. } => messages.push(text),
-                crate::types::Signal::AgentResponseDelta { .. } => deltas += 1,
                 _ => {}
             }
         }
@@ -8599,7 +8678,6 @@ mod tests {
             vec![(AgentState::Working(None), Some("warm-d1".to_string()))]
         );
         assert_eq!(messages, vec!["on it".to_string()]);
-        assert_eq!(deltas, 0, "replayed screen content stays suppressed");
         assert!(h.queue.is_empty());
         assert!(h.status_tx.borrow().pending_delivery_ids.is_empty());
     }

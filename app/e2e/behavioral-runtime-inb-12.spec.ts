@@ -3,6 +3,7 @@ import { configureNativeForgeAutomation } from "./helpers/behavioral-forge-inbox
 import { writeFile } from "node:fs/promises";
 import { expect, test } from "@playwright/test";
 import type { JsonObject, JsonValue } from "@/lib/json-value";
+import { formatUserWire } from "@/lib/wire-names";
 import {
   awaitsRelease,
   bagRef,
@@ -119,6 +120,9 @@ for (const kind of ["github", "gitlab"] as const) {
             expect(created.status).toBe(201);
           }
         }
+        const writer = (await client.user.list.query()).find((user) => user.id === writerUserId);
+        if (!writer) throw new Error("Mapped comment author missing");
+        const writerWire = formatUserWire(writer.name);
         const inspect = () => client.e2e.inspectForge.query({ projectId });
         const comment = (
           text: string,
@@ -326,10 +330,18 @@ for (const kind of ["github", "gitlab"] as const) {
               expect(current.mailbox.length + current.pending.length).toBe(1);
               for (const row of current.mailbox)
                 expect(row).toMatchObject({ taskId: task.id, drained: false });
+              const sourceChannel = current.view.channels.find(
+                (row) =>
+                  row.taskId === task.id &&
+                  row.provider === kind &&
+                  row.kind === (kind === "github" ? "issue_comment" : "pr_comment") &&
+                  row.targetNumber === (task.id === tasks.code.id ? 1 : 2),
+              );
+              if (!sourceChannel) throw new Error("Attached continuation source channel missing");
               for (const row of current.pending)
                 expect(row).toMatchObject({
                   taskId: task.id,
-                  payload: text,
+                  payload: `Message from ${writerWire} on channel ${sourceChannel.id}.\n\n${text}`,
                   deliveryAttemptId: null,
                 });
               const owners = (await client.e2e.agentRows.query({ projectId, taskId: task.id }))

@@ -29,6 +29,12 @@ describe("isNonPersistedQuery", () => {
     expect(isNonPersistedQuery(key("task.channels.list", { taskId: "t-1" }))).toBe(true);
   });
 
+  it("does not persist viewer-authorized Slack names", () => {
+    expect(
+      isNonPersistedQuery(key("task.slackMentionNames", { taskId: "t-1", channelId: "c-1" })),
+    ).toBe(true);
+  });
+
   it("keeps staged memory bodies out of the persisted cache", () => {
     expect(isNonPersistedQuery(key("memory.getStage", { projectId: "p-1", stageId: "s-1" }))).toBe(
       true,

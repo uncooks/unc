@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { notDetachedTombstone } from "@/server/db/task-channel-identity";
 import { channelIdentityCoordinates } from "./registry";
 import { and, eq, or, sql } from "drizzle-orm";
@@ -9,6 +10,26 @@ export function channelLogicalKey(channel: ChannelSpec): string {
   return JSON.stringify(
     canonicalJson([channel.provider, channel.kind, channelIdentityCoordinates(channel)]),
   );
+}
+
+const issueOriginKeySchema = z.tuple([
+  z.enum(["github", "gitlab"]),
+  z.literal("issue_comment"),
+  z.object({
+    targetKind: z.literal("issue"),
+    number: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  }),
+]);
+
+/** The forge issue number frozen into the task's originating channel identity. */
+export function originChannelBranchKey(logicalKey: string | null): string | null {
+  if (logicalKey === null) return null;
+  try {
+    const parsed = issueOriginKeySchema.safeParse(JSON.parse(logicalKey));
+    return parsed.success ? String(parsed.data[2].number) : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Creation identity stays stable while root confirmation advances the coordinates. */

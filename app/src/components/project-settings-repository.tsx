@@ -1,4 +1,9 @@
 "use client";
+import {
+  DEFAULT_BRANCH_NAME_TEMPLATE,
+  previewBranchName,
+  validateBranchNameTemplate,
+} from "@/lib/branch-name-template";
 import { PendingIcon } from "@/components/ui/pending-icon";
 import {
   useKbsKeyPending,
@@ -17,14 +22,18 @@ import {
   repositorySetupError,
   REPOSITORY_RUNTIME_REQUIRED,
 } from "@/components/repository-runtime-required";
-import { useState, type ReactNode, type SyntheticEvent } from "react";
-import { GitBranch, KeyRound, RefreshCw, Webhook } from "lucide-react";
+import { useRef, useState, type ReactNode, type SyntheticEvent } from "react";
+import { CircleHelp, GitBranch, KeyRound, RefreshCw, Webhook } from "lucide-react";
 import { toast } from "sonner";
 import { trpc } from "@/components/providers";
 import { cn } from "@/lib/utils";
 import { Dialog, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useProjectSettingSource } from "@/hooks/use-project-setting";
+import { useAsyncControl } from "@/hooks/use-async-control";
+import { TemplateFieldEditor } from "@/components/template-field-editor";
+import type { MilkdownComposerHandle } from "@/components/milkdown-editor";
 import { InlineEdit } from "@/components/ui/inline-edit";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   SettingsDialogActions,
   SettingsDialogContent,
@@ -58,6 +67,7 @@ interface ProjectFormData {
   /** Repository metadata is null until a repository is attached. */
   repoUrl: string | null;
   defaultBranch: string | null;
+  branchNameTemplate: string | null;
   gitProvider: "github" | "gitlab" | null;
   accountId: string;
   accountSlug: string;
@@ -191,6 +201,170 @@ export function ProjectConnectionRow({
   );
 }
 
+const BRANCH_NAME_TOKENS = [
+  { path: "label", description: "Task label, or unc" },
+  { path: "channel", description: "Originating issue number" },
+  { path: "number", description: "Task number (required)" },
+  { path: "slug", description: "Task slug" },
+];
+
+function normalizeBranchTemplate(value: string): string {
+  const trimmed = value.trim();
+  return trimmed === DEFAULT_BRANCH_NAME_TEMPLATE ? "" : trimmed;
+}
+
+function BranchNameTemplateField({ project }: { project: ProjectFormData }) {
+  const update = trpc.project.update.useMutation();
+  const remote = useAsyncControl({
+    key: `${project.id}:branchNameTemplate`,
+    value: project.branchNameTemplate ?? "",
+    commit: (value: string) =>
+      update.mutateAsync({ id: project.id, branchNameTemplate: value || null }),
+    ...useProjectSettingSource(project.id, (row) => row.branchNameTemplate ?? ""),
+  });
+  const [draft, setDraft] = useState<string | null>(null);
+  const [suggestionsOpen, setSuggestionsOpen] = useState(false);
+  const [serverError, setServerError] = useState<{ value: string; message: string } | null>(null);
+  const composerRef = useRef<MilkdownComposerHandle | null>(null);
+  const savingRef = useRef(false);
+  const value = draft ?? remote.value;
+  const validation = validateBranchNameTemplate(value);
+  const error = suggestionsOpen
+    ? null
+    : (validation ?? (serverError?.value === value ? serverError.message : null));
+  const dirty = normalizeBranchTemplate(value) !== normalizeBranchTemplate(remote.value);
+  const pending = remote.state === "saving";
+  const preview = validation ? null : previewBranchName(value);
+
+  function change(next: string) {
+    setDraft(next);
+    setServerError((current) => (current?.value === next ? current : null));
+  }
+
+  async function save() {
+    if (savingRef.current) return;
+    const next = composerRef.current?.getMarkdown() ?? value;
+    change(next);
+    const normalized = normalizeBranchTemplate(next);
+    if (validateBranchNameTemplate(next) || normalized === normalizeBranchTemplate(remote.value))
+      return;
+    setServerError(null);
+    savingRef.current = true;
+    try {
+      const result = await remote.set(normalized);
+      // Edits during the request may still be inside the Milkdown debounce.
+      const live = composerRef.current?.getMarkdown();
+      if (live !== undefined && live !== next) {
+        setDraft(live);
+      } else if (result.ok) {
+        setDraft((current) => (current === next ? null : current));
+      }
+      if (!result.ok) {
+        setServerError({
+          value: next,
+          message: errorText(result.error, "Could not save branch name template"),
+        });
+      }
+    } finally {
+      savingRef.current = false;
+    }
+  }
+
+  return (
+    <SettingsRow
+      label={
+        <span className="inline-flex items-center gap-1.5">
+          <span>Branch names</span>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <button
+                  type="button"
+                  className="iconbtn size-5 shrink-0 text-t3"
+                  aria-label="About branch names"
+                />
+              }
+            >
+              <CircleHelp className="size-3.5" aria-hidden="true" />
+            </TooltipTrigger>
+            <TooltipContent side="top" className="max-w-64">
+              unc force-pushes task branches; a name must not match a branch people create (only
+              branches unc recorded are checked).
+            </TooltipContent>
+          </Tooltip>
+        </span>
+      }
+      description="Task branch template. Type { to insert a token."
+      className="flex-col items-stretch gap-1.5"
+    >
+      <div className="flex flex-col gap-1">
+        <div
+          data-async={suggestionsOpen && remote.state === "error" ? "idle" : remote.state}
+          aria-invalid={error ? true : undefined}
+          onFocusCapture={() => {
+            // Protect edits made before Milkdown's debounced change reaches React.
+            setDraft((current) => current ?? remote.value);
+          }}
+          onBlur={() => {
+            const live = composerRef.current?.getMarkdown();
+            if (live !== undefined) change(live);
+          }}
+          className={cn(
+            "async-border min-w-0 rounded-md border px-2 py-1 text-13 [&_.ProseMirror]:min-h-8",
+            error && "border-destructive",
+          )}
+        >
+          <TemplateFieldEditor
+            value={value}
+            onChange={change}
+            onSuggestionsOpenChange={(open) => {
+              setSuggestionsOpen(open);
+              if (!open) {
+                const live = composerRef.current?.getMarkdown();
+                if (live !== undefined) change(live);
+              }
+            }}
+            onSubmit={() => {
+              void save();
+            }}
+            composerRef={composerRef}
+            tokens={BRANCH_NAME_TOKENS}
+            singleLine
+            placeholder={DEFAULT_BRANCH_NAME_TEMPLATE}
+            ariaLabel="Branch names"
+            testId="project-branch-name-template"
+          />
+        </div>
+        {error && (
+          <p role="alert" className="text-xs text-destructive">
+            {error}
+          </p>
+        )}
+        <div className="flex items-center justify-between gap-2">
+          <p className="min-w-0 break-all text-13 text-t3">
+            {preview && (
+              <>
+                Example: <code>{preview}</code>
+              </>
+            )}
+          </p>
+          <button
+            type="button"
+            className="btn btn-success shrink-0"
+            data-testid="project-branch-name-save"
+            disabled={!dirty || !!validation || pending || suggestionsOpen}
+            onClick={() => {
+              void save();
+            }}
+          >
+            Save
+          </button>
+        </div>
+      </div>
+    </SettingsRow>
+  );
+}
+
 function RepositoryRows({ project }: { project: ProjectFormData }) {
   const utils = trpc.useUtils();
   const subview = useSettingsSubview();
@@ -200,7 +374,6 @@ function RepositoryRows({ project }: { project: ProjectFormData }) {
   const updateRepo = trpc.project.update.useMutation();
   const branchSource = useProjectSettingSource(project.id, (row) => row.defaultBranch ?? "");
   const updateBranch = trpc.project.update.useMutation();
-
   const refreshRules = trpc.project.refreshBranchRules.useMutation({
     onSuccess: async () => {
       await utils.project.invalidate();
@@ -341,6 +514,7 @@ function RepositoryRows({ project }: { project: ProjectFormData }) {
           ariaLabel="Default branch"
         />
       </SettingsRow>
+      <BranchNameTemplateField project={project} />
       {project.connection ? (
         <ProjectConnectionRow
           failureStatus={<ExternalFailureStatus projectId={project.id} retry />}

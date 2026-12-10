@@ -189,6 +189,68 @@ test.describe("Project settings (roles, workflows, memories)", () => {
     await attachRepositoryWithToken(page, projectId, fakeGitLab.repoUrl, FAKE_GIT_TOKEN);
     await expect(page.getByTestId("project-repo-less-note")).toBeHidden();
     await expect(page.locator("#project-repo-url")).toHaveValue(fakeGitLab.repoUrl);
+    const branchHelp = page.getByRole("button", { name: "About branch names" });
+    await branchHelp.focus();
+    await expect(branchHelp).toBeFocused();
+    await branchHelp.hover();
+    await expect(page.locator('[data-slot="tooltip-content"][data-open]')).toHaveText(
+      "unc force-pushes task branches; a name must not match a branch people create (only branches unc recorded are checked).",
+    );
+    const template = page.getByRole("textbox", { name: "Branch names" });
+    const branchField = page.getByTestId("project-branch-name-template");
+    const suggestions = branchField.getByTestId("template-placeholder-menu");
+    const save = page.getByTestId("project-branch-name-save");
+    await template.click();
+    await template.pressSequentially("{");
+    await expect(suggestions).toBeVisible();
+    const tokenError = page.getByRole("alert").filter({ hasText: "Use only the tokens" });
+    await expect(tokenError).toBeHidden();
+    await expect(save).toBeDisabled();
+    await template.press("Escape");
+    await expect(suggestions).toBeHidden();
+    await expect(tokenError).toBeVisible();
+    await expect(branchField.locator("..")).toHaveAttribute("aria-invalid", "true");
+    await template.press("Backspace");
+    await template.pressSequentially("{");
+    await expect(suggestions).toBeVisible();
+    await expect(tokenError).toBeHidden();
+    await expect(suggestions.getByRole("option")).toHaveCount(4);
+    for (const token of ["label", "channel", "number", "slug"]) {
+      await expect(suggestions.getByRole("option", { name: token, exact: true })).toBeVisible();
+    }
+    await template.press("Enter");
+    await expect(
+      template.locator('[data-template-path="label"][data-template-valid="true"]'),
+    ).toBeVisible();
+    await template.pressSequentially("/{sl");
+    await expect(suggestions.getByRole("option")).toHaveCount(1);
+    await suggestions.getByRole("option", { name: "slug", exact: true }).click();
+    await expect(
+      template.locator('[data-template-path="slug"][data-template-valid="true"]'),
+    ).toBeVisible();
+    await page.getByText("Branch names", { exact: true }).click();
+    await expect(template).toHaveText("{label}/{slug}");
+    await expect(
+      page.getByRole("alert").filter({ hasText: "Include {number} in the branch name template." }),
+    ).toBeVisible();
+    await expect(save).toBeDisabled();
+
+    await template.click();
+    await template.press("ControlOrMeta+a");
+    await template.press("Backspace");
+    await fillMilkdown(branchField, "{label}/{number}-{channel}-{slug}");
+    await expect(page.getByText("Example: feature/123-45-add-login")).toBeVisible({
+      timeout: UI_TIMEOUT,
+    });
+    await expect(save).toBeEnabled();
+    await save.click();
+    await expect(branchField.locator("..")).toHaveAttribute("data-async", "saved");
+    await page.reload();
+    await openProjectSettings(page, projectId);
+    await expect(template).toHaveText("{label}/{number}-{channel}-{slug}", {
+      timeout: UI_TIMEOUT,
+    });
+
     await page.getByTestId("settings-modal-tab-memories").click();
     await expect(page.getByRole("switch", { name: "Memory system" })).toBeChecked();
   });

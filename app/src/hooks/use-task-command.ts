@@ -1,10 +1,10 @@
 "use client";
 
 import { errorText } from "@/lib/error-text";
-import { useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
 import { useCommandOutbox, useCommandQueueScope } from "@/components/command-outbox-provider";
 import { useTaskCommandReconciliation } from "@/hooks/use-task-command-reconciliation";
-import { useCommandOverlay } from "@/hooks/use-command-overlay";
+import { unknownStartCommandIds, useCommandOverlay } from "@/hooks/use-command-overlay";
 import type { CommandOverlayEntry } from "@/lib/command-contract";
 import { commandOverlay } from "@/lib/command-overlay";
 import { useCommandDraftStore } from "@/components/command-draft-provider";
@@ -118,6 +118,23 @@ export function useTaskCommand(
       outbox.discard(commandId);
     },
   };
+}
+
+/**
+ * Drops the task's start command when its outcome is unknown, so a command
+ * queued next is not held behind the start's retries. Reads the overlay when
+ * called; it neither subscribes nor mounts the start's reconciliation, which
+ * the right sidebar keeps mounted.
+ */
+export function useDiscardUnknownStart(taskId: string): () => void {
+  const outbox = useCommandOutbox();
+  const drafts = useCommandDraftStore();
+  return useCallback(() => {
+    for (const commandId of unknownStartCommandIds(commandOverlay.getSnapshot(), taskId)) {
+      drafts.forget(commandId);
+      outbox.discard(commandId);
+    }
+  }, [outbox, drafts, taskId]);
 }
 
 const EMPTY_COMMANDS: readonly CommandOverlayEntry[] = [];

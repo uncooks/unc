@@ -54,6 +54,9 @@ const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const PRIVATE_DIR: Mode = Mode::from_raw_mode(0o700);
 const PRIVATE_FILE: Mode = Mode::from_raw_mode(0o600);
 
+mod retention;
+pub(crate) use retention::RetainedItem;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct OutboxMeta {
@@ -2262,6 +2265,8 @@ pub(crate) struct FlushWaitSnapshot {
 
 #[derive(Debug, Default)]
 struct ExitedIndex {
+    retained: BTreeMap<String, ExitedAgentKey>,
+    sidecars: retention::Sidecars,
     records: HashMap<ExitedAgentKey, ExitedAgentRecord>,
     by_agent: HashMap<String, BTreeSet<ExitedAgentKey>>,
     /// Ordinals stamped into Owned/Prepared records. No entry at or above the
@@ -2290,6 +2295,10 @@ impl ExitedIndex {
     fn insert(&mut self, record: ExitedAgentRecord) {
         let key = exited_agent_key(&record);
         self.remove(&key);
+        if retention::eligible(&record) {
+            self.retained
+                .insert(format!("w:{}", record.signal_id.unwrap()), key.clone());
+        }
         if let Some(ordinal) = Self::reserved_ordinal(&record) {
             self.reserved.insert(ordinal);
         }
@@ -2305,6 +2314,10 @@ impl ExitedIndex {
 
     fn remove(&mut self, key: &ExitedAgentKey) -> Option<ExitedAgentRecord> {
         let record = self.records.remove(key)?;
+        if retention::eligible(&record) {
+            self.retained
+                .remove(&format!("w:{}", record.signal_id.unwrap()));
+        }
         if let Some(ordinal) = Self::reserved_ordinal(&record) {
             self.reserved.remove(&ordinal);
         }
@@ -3073,6 +3086,7 @@ impl DurableSignalOutbox {
 
     /// Unlink one record and drop it from the index.
     fn delete_exited_agent(&mut self, record: &ExitedAgentRecord) -> io::Result<()> {
+        self.preserve_deleted_session(record)?;
         let name = exited_agent_name(record)?;
         match unlink_name(&self.dir, &name) {
             Ok(()) => sync_dir(&self.dir)?,
@@ -3084,7 +3098,7 @@ impl DurableSignalOutbox {
             self.forget_pending_ordinal(&record.agent_id, ordinal);
         }
         self.mutation_generation = self.mutation_generation.wrapping_add(1);
-        Ok(())
+        self.forget_cleanup(record.signal_id)
     }
 
     #[allow(dead_code)]
@@ -3672,6 +3686,7 @@ impl DurableSignalOutbox {
         // the durable FIFO, even if their envelopes are otherwise valid.
         let mut telemetry_unlinked = false;
         let mut exited_records = Vec::new();
+        let mut sidecars = retention::Sidecars::default();
         let mut agent_tasks = HashMap::new();
 
         visit_directory_names(&dir, |name| {
@@ -3685,6 +3700,9 @@ impl DurableSignalOutbox {
                 )?;
                 return Ok(());
             };
+            if sidecars.load(&dir, name_str)? {
+                return Ok(());
+            }
             if name_str == META_FILE || name_str == QUARANTINE_DIR {
                 return Ok(());
             }
@@ -4014,6 +4032,7 @@ impl DurableSignalOutbox {
         }
 
         let mut exited = Box::<ExitedIndex>::default();
+        exited.sidecars = sidecars;
         for record in exited_records.iter().cloned() {
             exited.insert(record);
         }
@@ -4089,6 +4108,7 @@ impl DurableSignalOutbox {
         }
         outbox.meta.head = outbox.compute_head();
         outbox.repair_exited_agents(exited_records)?;
+        outbox.repair_cleanup_sidecars()?;
         outbox.repair_superseded()?;
         outbox.repair_codex_publications()?;
         // After publication repair, so an entry it installs keeps its task key.
@@ -5319,7 +5339,7 @@ fn read_valid_envelope(dir: &OwnedFd, name: &str, limit: u64) -> io::Result<Read
 
 /// Only the immediately preceding wire protocol and the live protocol are
 /// accepted from disk. A bump must preserve the preceding decoder.
-const PERSISTED_SIGNAL_VERSIONS: &[u8] = &[33, wire::PROTOCOL_VERSION];
+const PERSISTED_SIGNAL_VERSIONS: &[u8] = &[34, wire::PROTOCOL_VERSION];
 
 const _: () = assert!(
     PERSISTED_SIGNAL_VERSIONS.len() == 2
@@ -8152,11 +8172,11 @@ mod tests {
     #[test]
     fn previous_protocol_fixture_lifts_without_changing_signal_or_delivery_metadata() {
         let fixtures: Vec<serde_json::Value> = serde_json::from_str(include_str!(
-            "../../tests/fixtures/persisted_signals_v33.json"
+            "../../tests/fixtures/persisted_signals_v34.json"
         ))
         .unwrap();
         for mut previous in fixtures {
-            assert_eq!(previous["v"], 33);
+            assert_eq!(previous["v"], 34);
             let (lifted, envelope) = decode_persisted_envelope(&previous.to_string()).unwrap();
             assert!(lifted);
             wire::validate_signal_envelope(&envelope).unwrap();

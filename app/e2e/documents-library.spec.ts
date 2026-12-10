@@ -1129,8 +1129,12 @@ test("section strip: no strip for one heading; page, drawer and editor navigate 
   if (!bodyBox) throw new Error("document body has no box");
   await page.mouse.move(bodyBox.x + bodyBox.width / 2, 500);
   await page.mouse.wheel(0, (await headingTop("Beta")) - 60);
-  await expect.poll(() => headingTop("Beta")).toBeLessThan(200);
-  expect(await headingTop("Beta")).toBeGreaterThan(0);
+  await expect
+    .poll(async () => {
+      const top = await headingTop("Beta");
+      return top > 0 && top < 200;
+    })
+    .toBe(true);
   await expect(tick("Beta")).toHaveAttribute("aria-current", "location");
 
   // Dragging the scrollbar's thumb is a hand scroll too.

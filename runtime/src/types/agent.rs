@@ -120,6 +120,11 @@ pub enum WorkingActivity {
         attempt: u32,
         max: Option<u32>,
     },
+    /// The first line of the message Claude is writing, scraped from its
+    /// screen once it settled. Claude paints each text block whole, so this
+    /// is a status label for the turn, never chat content: the message itself
+    /// arrives through the session log.
+    Responding(String),
 }
 
 /// Classified high-level agent state for signals.

@@ -9,6 +9,9 @@ import {
   type ChatTranscriptEvent,
 } from "@/lib/chat-transcript-events";
 import { type UiEventWire, uiEventWireSchema } from "@/lib/ui-event-wire";
+import { isVisibleAtVerbosity } from "@/lib/transcript-verbosity";
+import { formatForAgent } from "@/server/integrations/routing/template-language/render";
+import { withUntrustedNotice } from "@/server/engine/messages/untrusted-input";
 import {
   emptySessionHistory,
   historyForScope,
@@ -20,6 +23,168 @@ import {
   withSessionLoading,
   type LoadPreviousSession,
 } from "@/lib/chat-transcript-history";
+
+describe("integration transcript projection", () => {
+  function wire(id: string, payload: UiEventWire["payload"], agentId: number | null = null) {
+    return uiEventWireSchema.parse({
+      id,
+      eventType: payload.type,
+      payload,
+      source: payload.type === "McpToolCall" ? "agent" : "system",
+      agentId,
+      taskId: "task-1",
+      createdAt: "2026-12-01T10:00:00.000Z",
+    });
+  }
+  const post = (id: string, opIds = ["post-op", "upload-op"]) =>
+    wire(
+      id,
+      {
+        type: "McpToolCall",
+        tool: "post_to_channel",
+        args: "{}",
+        channelPost: {
+          channelId: "c1",
+          provider: "slack",
+          kind: "thread",
+          text: "An update",
+          fileCount: 1,
+          opIds,
+        },
+      },
+      7,
+    );
+  const failure = (id: string, outboxId: string, operation = "post") =>
+    wire(id, {
+      type: "TaskChannelDeliveryFailed",
+      channelId: "c1",
+      outboxId,
+      operation,
+      errorCode: "provider_rejected",
+    });
+  const inbound = wire(
+    "message",
+    {
+      type: "SystemInput",
+      kind: "integration_delivery",
+      text: "Framed reply",
+      body: "Reply",
+      integration: {
+        provider: "slack",
+        eventType: "slack.thread_reply",
+        author: { kind: "external", providerUserId: "U0123456789" },
+      },
+    },
+    7,
+  );
+
+  it("keeps integration rows in concise chat and associates an input suppression", () => {
+    expect(
+      isVisibleAtVerbosity(
+        { eventType: "SystemInput", payloadKind: "integration_delivery" },
+        "concise",
+      ),
+    ).toBe(true);
+    expect(createTranscriptProjector("concise").project([inbound])).toMatchObject([
+      { kind: "channel-message", body: "Reply" },
+    ]);
+    const marker = wire(
+      "suppressed",
+      {
+        type: "SystemInputSuppressed",
+        pendingInputId: "pending-1",
+        systemInputEventIds: [inbound.id],
+        status: "not_delivered",
+        reason: "dropped",
+      },
+      7,
+    );
+    expect(createTranscriptProjector("concise").project([inbound, marker])).toMatchObject([
+      { kind: "channel-message", id: inbound.id, deliveryFailure: "Not delivered (dropped)" },
+    ]);
+  });
+
+  it("folds failures by operation identity, preferring the post over its file", () => {
+    const unrelated = failure("unrelated", "unrelated-op");
+    const upload = failure("upload-failure", "upload-op", "upload");
+    expect(mapUiEventWiresToTranscriptEvents([post("post"), unrelated, upload])).toMatchObject([
+      {
+        kind: "channel-post",
+        id: "post",
+        deliveryFailure: "A file was not delivered. The provider rejected the delivery.",
+      },
+      { kind: "error", id: "unrelated" },
+    ]);
+    expect(
+      mapUiEventWiresToTranscriptEvents([post("post"), upload, failure("post-failure", "post-op")]),
+    ).toMatchObject([
+      {
+        kind: "channel-post",
+        id: "post",
+        deliveryFailure: "Not delivered. The provider rejected the delivery.",
+      },
+    ]);
+  });
+
+  it("deduplicates repeated audits by their op ids independent of ordering", () => {
+    expect(
+      mapUiEventWiresToTranscriptEvents([
+        post("first"),
+        post("replay", ["upload-op", "post-op"]),
+        post("other", ["other-op"]),
+        failure("failure", "post-op"),
+      ]),
+    ).toMatchObject([
+      {
+        kind: "channel-post",
+        id: "first",
+        deliveryFailure: "Not delivered. The provider rejected the delivery.",
+      },
+      { kind: "channel-post", id: "other" },
+    ]);
+  });
+
+  it("updates a cached post when a failure arrives while preserving unrelated row identity", () => {
+    const projector = createTranscriptProjector("concise");
+    const first = post("post");
+    const before = projector.project([first, inbound]);
+    const after = projector.project([first, inbound, failure("late", "post-op")]);
+    expect(after).toHaveLength(2);
+    expect(after[0]).toMatchObject({
+      kind: "channel-post",
+      deliveryFailure: "Not delivered. The provider rejected the delivery.",
+    });
+    expect(after[0]).not.toBe(before[0]);
+    expect(after[1]).toBe(before[1]);
+  });
+
+  it("keeps a failure standalone when its post precedes the session reset", () => {
+    const rows = mapUiEventWiresToTranscriptEvents([
+      post("post"),
+      wire("reset", { type: "ConversationReset" }),
+      failure("failure", "post-op"),
+    ]);
+    expect(rows).toMatchObject([{ kind: "reset" }, { kind: "error", id: "failure" }]);
+  });
+
+  it("recovers the preview line from real legacy agent framing", () => {
+    const text = withUntrustedNotice(
+      [
+        "Event slack.thread_reply, outside this task's channels.",
+        formatForAgent([{ text: "First line\nSecond line", trusted: false }]),
+      ].join("\n\n"),
+    );
+    const legacy = wire("legacy", { type: "SystemInput", kind: "integration_delivery", text }, 7);
+    expect(mapUiEventWiresToTranscriptEvents([legacy], "concise")).toMatchObject([
+      {
+        kind: "channel-message",
+        legacy: true,
+        body: "First line\nSecond line",
+        deliveredText: text,
+      },
+    ]);
+  });
+});
 
 describe("chat-transcript-projection", () => {
   /**

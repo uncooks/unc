@@ -2077,12 +2077,9 @@ function TaskRightSidebar() {
   });
 
   const agentCommandLabels = useTaskAgentCommandLabels(taskId);
-  const startCommand = useTaskCommand(
-    projectId ?? "",
-    taskId ?? "",
-    "agent",
-    `start:${taskId ?? ""}`,
-  );
+  // Mounted for the start command's reconciliation only: the sidebar prints
+  // no pending start, and Stop agent drops a start whose outcome is unknown.
+  useTaskCommand(projectId ?? "", taskId ?? "", "agent", `start:${taskId ?? ""}`);
   const closeCommand = useTaskCommand(
     projectId ?? "",
     taskId ?? "",
@@ -3033,12 +3030,6 @@ function TaskRightSidebar() {
         </>
       )}
 
-      {startCommand.pending ? (
-        <div role="status" className="mb-2 flex items-center gap-2 text-12 text-t3">
-          Starting…
-          <CommandRetryControl entries={startCommand.entries} discard={startCommand.discard} />
-        </div>
-      ) : null}
       {/* Agents — omitted entirely once loaded and empty, like Todos. */}
       {(agentsLoading || agents.length > 0) && (
         <section>
@@ -3134,18 +3125,10 @@ function TaskRightSidebar() {
                                       runtime socket — resolves to the `none`
                                       mark, which still holds its 8px so every
                                       chip's label starts at the same offset. */}
-                            {/* A pending command prints its label beside the
-                                      dot, so the dot stays unlabeled then and
-                                      the row names one state. */}
-                            <StatusMarkDot
-                              mark={agentStateMark(displayState)}
-                              label={commandLabel === undefined ? stateLabel : undefined}
-                            />
-                            {commandLabel === undefined ? null : (
-                              <span role="status" className="text-12">
-                                {commandLabel}
-                              </span>
-                            )}
+                            {/* A pending command names the dot instead of
+                                      its state; the chip prints no text for
+                                      it. */}
+                            <StatusMarkDot mark={agentStateMark(displayState)} label={stateLabel} />
                             <span className="truncate">
                               {(roleAgentCount.get(a.roleId) ?? 0) > 1
                                 ? a.wireName
@@ -5383,21 +5366,28 @@ function MemoryArtifactDrawer({
   );
 }
 
+interface AgentSlotWait {
+  runtimeId: string;
+  runtimeName: string;
+  reason: "capacity" | "limit_too_small";
+}
+
+/** The live slot read names the runtime; the agent projection's name covers the first load. */
+export function agentSlotWaitText(
+  slotWait: AgentSlotWait,
+  usage: { inUse: number; limit: number; name: string } | undefined,
+): string {
+  const runtimeName = usage?.name ?? slotWait.runtimeName;
+  return slotWait.reason === "limit_too_small"
+    ? `Fork needs 2 agent slots on ${runtimeName} (limit 1)`
+    : `Waiting for a free agent slot on ${runtimeName}${usage ? ` (${String(usage.inUse)}/${String(usage.limit)} in use)` : ""}`;
+}
+
 /** Mounted only while the agent tooltip is open. */
-function AgentSlotWaitTooltip({
-  slotWait,
-}: {
-  slotWait: { runtimeId: string; runtimeName: string; reason: "capacity" | "limit_too_small" };
-}) {
+function AgentSlotWaitTooltip({ slotWait }: { slotWait: AgentSlotWait }) {
   const usage = trpc.runtime.slotUsage.useQuery(
     { runtimeId: slotWait.runtimeId },
     { staleTime: 0 },
   );
-  return (
-    <p className="max-w-64 text-12">
-      {slotWait.reason === "limit_too_small"
-        ? `Fork needs 2 agent slots on ${slotWait.runtimeName} (limit 1)`
-        : `Waiting for a free agent slot on ${slotWait.runtimeName}${usage.data ? ` (${String(usage.data.inUse)}/${String(usage.data.limit)} in use)` : ""}`}
-    </p>
-  );
+  return <p className="max-w-64 text-12">{agentSlotWaitText(slotWait, usage.data)}</p>;
 }

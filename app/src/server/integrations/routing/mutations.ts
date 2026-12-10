@@ -86,6 +86,7 @@ import { lockRoutingDelivery, settleRoutingDelivery } from "./settlement";
 import { RoutingRefusal, RoutingRetry } from "./settlement-errors";
 import { lockIntegrationSubject } from "./subject-lock";
 import { deliverIntegrationFollowUp } from "./followup";
+import { composeIntegrationInputPayload } from "./mailbox";
 import { formatForAgent, render } from "./template-language/render";
 import { withUntrustedNotice } from "@/server/engine/messages/untrusted-input";
 
@@ -1020,16 +1021,8 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
           deferNotices: true,
         });
     documentAttachments = documents.attachments;
-    const mutationText = async (correction: boolean) =>
-      formatForAgent(
-        (
-          await completeDeliveryMessage(
-            tx,
-            live.id,
-            renderMutationMessage(inbox, correction, userId),
-          )
-        ).segments,
-      );
+    const mutationMessage = (correction: boolean) =>
+      completeDeliveryMessage(tx, live.id, renderMutationMessage(inbox, correction, userId));
     const payloadForMutation = (correction: boolean, rendered: string) =>
       withUntrustedNotice(
         [!correction ? previousChannelContext?.text : undefined, documents.note, rendered]
@@ -1071,20 +1064,26 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
           .set({ mailboxEntryId: null })
           .where(subjectWhere(inbox));
       } else {
-        const payload = await decorateDeliveryAttachmentInput(
-          tx,
-          live.id,
-          payloadForMutation(correction, await mutationText(correction)),
-        );
+        if (!sourceAuthorization) throw new RoutingRetry("subject_changed");
+        const message = await mutationMessage(correction);
+        const composed = await composeIntegrationInputPayload(tx, {
+          taskId: owner.id,
+          deliveryId: live.id,
+          sourceAuthorization,
+          sender: { userId },
+          origin: { inbox, authorizedMember: authorizedMemberText(inbox, userId) },
+          payload: payloadForMutation(correction, formatForAgent(message.segments)),
+          displayBody: message.text,
+        });
+        const payload = await decorateDeliveryAttachmentInput(tx, live.id, composed.payload);
         await tx
           .update(taskInputMailbox)
           .set({
             deliveryId: live.id,
             payload,
+            presentation: composed.presentation,
             sender: { userId },
-            sourceChannelIds: sourceAuthorization
-              ? routingSourceChannelIds(tx, owner.id, live.id, sourceAuthorization)
-              : [],
+            sourceChannelIds: routingSourceChannelIds(tx, owner.id, live.id, sourceAuthorization),
           })
           .where(eq(taskInputMailbox.id, mailbox.id));
         await linkDeliveryAttachments(tx, live.id, { mailboxEntryId: mailbox.id });
@@ -1143,15 +1142,18 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
       await resetDecisionRuntimeInput(tx, pending);
     let input: Awaited<ReturnType<typeof deliverIntegrationFollowUp>> | undefined;
     if (!sourceAuthorization) throw new RoutingRetry("subject_changed");
-    const rendered =
-      !inbox.isDelete || correctionRequired ? await mutationText(correctionRequired) : undefined;
-    if (rendered !== undefined)
+    const message =
+      !inbox.isDelete || correctionRequired ? await mutationMessage(correctionRequired) : undefined;
+    if (message !== undefined) {
+      const rendered = formatForAgent(message.segments);
       input = await deliverIntegrationFollowUp(tx, {
         task: owner,
         delivery: live,
         sourceAuthorization,
         payload: payloadForMutation(correctionRequired, rendered),
+        displayBody: message.text,
         sender: { userId },
+        origin: { inbox, authorizedMember: authorizedMemberText(inbox, userId) },
         attachmentNotices: {
           triggers: [
             ...documents.attachments.notices,
@@ -1167,6 +1169,7 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
           deliveredText: rendered,
         },
       });
+    }
     if (removed && !correctionRequired && slot.canonicalDeliveryId)
       await tx
         .update(integrationInboxDeliveries)

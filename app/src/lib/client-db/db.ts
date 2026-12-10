@@ -43,6 +43,10 @@ interface TaskMetaRow {
    *  write names the incarnation it read, so a journal dropped and recreated
    *  by another tab in between never takes a stale writer's rows or cursor. */
   incarnation?: string;
+  /** The `TRANSCRIPT_FILTER_VERSION` the journal was recorded under. A concise
+   *  journal holds only the rows the server's filter let through, so its
+   *  cursor certifies nothing about rows a later filter version admits. */
+  filterVersion?: number;
   /** Certified resume cursor R: every server row with an id at or below it is
    *  stored here. Absent means resume with a full replay. Set only from a
    *  replay marker's or warm-up response's horizon, never from received ids:
@@ -76,13 +80,31 @@ function newIncarnation(): string {
   return randomClientId();
 }
 
-type StampedMeta = TaskMetaRow & { incarnation: string; verbosity: JournalVerbosity };
+/**
+ * Bumped whenever the server's transcript filter starts admitting rows it used
+ * to drop. A journal stamped under an older version re-stamps on its next read
+ * and replays from no cursor: rows the old filter skipped sit below its cursor,
+ * and resuming from it would never fetch them.
+ *
+ * 1: routed integration inputs are visible in concise chat.
+ */
+export const TRANSCRIPT_FILTER_VERSION = 1;
+
+type StampedMeta = TaskMetaRow & {
+  incarnation: string;
+  verbosity: JournalVerbosity;
+  filterVersion: number;
+};
 
 function isStamped(
   meta: TaskMetaRow | undefined,
   verbosity: JournalVerbosity,
 ): meta is StampedMeta {
-  return meta?.verbosity === verbosity && typeof meta.incarnation === "string";
+  return (
+    meta?.verbosity === verbosity &&
+    meta.filterVersion === TRANSCRIPT_FILTER_VERSION &&
+    typeof meta.incarnation === "string"
+  );
 }
 
 /** Retention clock for both prunes: the later of a visit and a warm-up. */
@@ -612,6 +634,7 @@ async function restampJournal(
     taskId,
     lastOpenedAt: existing?.lastOpenedAt ?? (visit ? Date.now() : 0),
     verbosity,
+    filterVersion: TRANSCRIPT_FILTER_VERSION,
     incarnation: newIncarnation(),
     ...(existing?.warmedAt !== undefined ? { warmedAt: existing.warmedAt } : {}),
   };

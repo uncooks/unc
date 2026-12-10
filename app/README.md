@@ -83,9 +83,9 @@ That's what powers the whole orchestration. Agents talk to each other using MCP,
 
 Manager works in detached head directory - it sees code but can't commit or push.
 
-Coordinator works in a worktree branch called `unc/<task_slug>`. It pulls changes of workers, merges everything together and pushes to remote.
+Coordinator works in a worktree branch called `unc/<slug>-<number>/coordinator` by default. It pulls changes of workers, merges everything together and pushes to remote.
 
-Workers also have worktrees, this time `unc/<task_slug>/<role>_<agent_id>`. They're intentionally dumb about git - just do the thing and commit.
+Workers also have worktrees, `unc/<slug>-<number>/<wire>` by default. They work on their assignments and commit. Projects can set a branch name template in Settings → General → Repository, which names the pushed coordinator branch, with workers on `<name>-<wire>`.
 
 Creating new project requires PAT token for Github or Gitlab. It's used to pull, push and manage webhooks.
 

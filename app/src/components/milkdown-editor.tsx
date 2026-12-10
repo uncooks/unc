@@ -26,7 +26,7 @@ import { undoDepth as _undoDepth } from "@milkdown/kit/prose/history";
 import type { EditorState } from "@milkdown/kit/prose/state";
 // undoDepth is typed as returning `any`; cast to number for safe usage.
 const undoDepth = _undoDepth as (state: EditorState) => number;
-import { Plugin, PluginKey, Selection, TextSelection } from "@milkdown/kit/prose/state";
+import { Selection, TextSelection } from "@milkdown/kit/prose/state";
 import { useEscapeWithin } from "@/hooks/use-escape-within";
 import { claimDroppedFiles, droppedFilesClaimed } from "@/hooks/use-file-drop";
 import type { EditorView } from "@milkdown/kit/prose/view";
@@ -103,7 +103,7 @@ import {
 import { codeBlockKeymapPlugin } from "@/lib/milkdown-code-block";
 import { submitKeymapPlugin } from "@/lib/milkdown-submit-keymap";
 import { createValueSwapTransaction } from "@/lib/milkdown-value-swap";
-import { EchoGate, markdownChangeEmitter } from "@/lib/milkdown-change-emitter";
+import { EchoGate, liveEmptiness, markdownChangeEmitter } from "@/lib/milkdown-change-emitter";
 import { flushPendingDomSelection } from "@/lib/milkdown-pending-selection";
 import { MentionBridge, MentionPopover } from "@/components/mention-popover";
 import { MENTION_POPOVER_CLASS } from "@/components/mention-rows";
@@ -1202,41 +1202,19 @@ function MilkdownInner({
         }
         ctx.set(refsRemovedCtx.key, (hrefs) => onRefsRemovedRef.current?.(hrefs));
         ctx.set(appUrlRefCtx.key, readAppUrlRefContext);
-        // Emptiness, live. `onChange` stays on its 200ms debounce on
-        // purpose: it feeds React state, and a chat view is a big tree to
-        // re-render on every keystroke — doing that made ProseMirror drop and
-        // reorder characters under load, which is the very complaint this work
-        // started from. Emptiness flips at most twice per message, so a
-        // consumer can gate its send button on it without paying per keystroke.
-        //
-        // The answer must agree with the send path, which sends when the
-        // SERIALISED text is non-blank — otherwise a document of nothing but
-        // spaces offers an enabled Send that does nothing when pressed. Any text
-        // at all settles it without serialising; only a document with no text
-        // has to be serialised to tell "empty" from "an image", and such a
-        // document is small by definition.
-        if (onEmptyChange) {
+        // Emptiness, live, for every editable field: the placeholder leaves
+        // with the first character instead of waiting out the change flush.
+        // `onChange` stays on its 200ms debounce on purpose: it feeds React
+        // state, and a chat view is a big tree to re-render on every keystroke
+        // — doing that made ProseMirror drop and reorder characters under load.
+        if (editable) {
           ctx.update(prosePluginsCtx, (prosePlugins) =>
             prosePlugins.concat(
-              new Plugin({
-                key: new PluginKey("UNC_EMPTINESS"),
-                view: () => ({
-                  update: (view: EditorView, prevState: EditorState) => {
-                    if (prevState.doc.eq(view.state.doc)) return;
-                    const { doc } = view.state;
-                    const isEmpty = doc.textContent.trim()
-                      ? false
-                      : !ctx.get(serializerCtx)(doc).trim();
-                    if (view.dom.hasAttribute("data-empty") !== isEmpty) {
-                      // Update after dispatch so the prompt never covers a freshly inserted pill.
-                      queueMicrotask(() => {
-                        if (!view.isDestroyed && view.state.doc === doc)
-                          view.dom.toggleAttribute("data-empty", isEmpty);
-                      });
-                    }
-                    onEmptyChangeRef.current?.(isEmpty);
-                  },
-                }),
+              liveEmptiness({
+                serialize: (doc) => ctx.get(serializerCtx)(doc),
+                onEmptyChange: (isEmpty) => {
+                  onEmptyChangeRef.current?.(isEmpty);
+                },
               }),
             ),
           );

@@ -217,7 +217,7 @@ fn signal_content(redactor: &Redactor, value: &mut Value) {
                 Some("tool_call" | "mcp_tool_call") => {
                     text_at(redactor, value, "/state/activity/detail", LABEL_TEXT)
                 }
-                Some("subagent") => {
+                Some("subagent" | "responding") => {
                     text_at(redactor, value, "/state/activity/detail", QUESTION_TEXT)
                 }
                 Some("asking_user") => questions(redactor, value, "/state/activity/detail"),
@@ -477,7 +477,9 @@ pub(crate) fn command_ack_policy(command: &crate::wire::WireCommand) -> AckConte
         WireCommand::StopAgent { .. } => AckContentPolicy::Structural,
         WireCommand::RemoveWorktree { .. } => AckContentPolicy::Structural,
         WireCommand::CleanWorktree { .. } => AckContentPolicy::Structural,
-        WireCommand::ListWorktrees { .. } => AckContentPolicy::Structural,
+        WireCommand::ListRetainedMetadata { .. }
+        | WireCommand::ReconcileRetainedMetadata { .. }
+        | WireCommand::ListWorktrees { .. } => AckContentPolicy::Structural,
         WireCommand::WorktreeStatus { .. } => AckContentPolicy::Structural,
         WireCommand::InspectGitMerge { .. } | WireCommand::InspectGitMergeability { .. } => {
             AckContentPolicy::Structural
@@ -543,6 +545,32 @@ mod tests {
         }));
         assert_eq!(result.is_err(), cfg!(debug_assertions));
         assert_eq!(signal["nested"][0]["text"], "[redacted]");
+    }
+
+    #[test]
+    fn responding_activity_detail_is_redacted_without_touching_its_tags() {
+        let redactor = Redactor::default();
+        redactor.register(b"preview-secret").unwrap();
+        let mut signal = json!({
+            "type": "AgentStateChanged",
+            "streamEpoch": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "stateSequence": 3,
+            "agentId": "1",
+            "state": {
+                "newState": "working",
+                "activity": { "type": "responding", "detail": "Using preview-secret now" },
+            },
+            "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+            "turnEpoch": 4,
+        });
+        signal_content(&redactor, &mut signal);
+        assert_eq!(
+            signal["state"],
+            json!({
+                "newState": "working",
+                "activity": { "type": "responding", "detail": "Using [redacted] now" },
+            })
+        );
     }
 
     #[test]

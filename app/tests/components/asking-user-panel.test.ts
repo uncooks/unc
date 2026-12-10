@@ -7,6 +7,7 @@ import type { JsonValue } from "@/lib/json-value";
 import type { WireQuestionAnswer, WireUserQuestion } from "@/server/runtime/protocol";
 import type { ComposerUploadOwnership } from "@/lib/composer-upload-ownership";
 import type { MilkdownComposerHandle } from "@/components/milkdown-editor";
+import type { ChatScroller } from "@/contexts/chat-scroll";
 import {
   UPLOAD_A,
   UPLOAD_B,
@@ -26,6 +27,9 @@ const hooks = vi.hoisted(() => ({
   refIndex: 0,
   ownership: null as ComposerUploadOwnership | null,
   onUploaded: undefined as ((ids: string[]) => void) | undefined,
+  // Reveal tests also run layout effects inline.
+  runLayoutEffects: false,
+  scroller: null as ChatScroller | null,
 }));
 vi.mock("react", async (original) => ({
   ...(await original<typeof import("react")>()),
@@ -56,9 +60,12 @@ vi.mock("react", async (original) => ({
   useEffect: (effect: () => void) => {
     if (hooks.runEffects) effect();
   },
-  useLayoutEffect: vi.fn(),
+  useLayoutEffect: (effect: () => void) => {
+    if (hooks.runLayoutEffects) effect();
+  },
   useId: () => "instance",
 }));
+vi.mock("@/contexts/chat-scroll", () => ({ useChatScroller: () => hooks.scroller }));
 vi.mock("@/hooks/use-composer-upload-ownership", () => ({
   useComposerUploadOwnership: () => hooks.ownership,
 }));
@@ -170,6 +177,7 @@ interface FreeTextInput {
   value: string;
   onChange: (text: string) => void;
   onSubmit: (text: string) => void;
+  onReady: () => void;
   composerRef: React.RefObject<MilkdownComposerHandle | null>;
 }
 /** The free-text row: the `div` around the answer editor, and the editor's props. */
@@ -221,6 +229,8 @@ beforeEach(() => {
   hooks.refs = [];
   hooks.ownership = null;
   hooks.onUploaded = undefined;
+  hooks.runLayoutEffects = false;
+  hooks.scroller = null;
 });
 
 /** Any element with a click handler whose text is `label`, `Button` included. */
@@ -245,34 +255,38 @@ function uploaded(ids: string[]) {
   hooks.onUploaded(ids);
 }
 
+/** Two questions, Approach then Timing, each with choices. */
+function tabProps(kind: "ask_user" | "tui"): Parameters<typeof AskingUserPanel>[0] {
+  return kind === "ask_user"
+    ? {
+        kind,
+        projectId: "project-1",
+        taskId: "task-1",
+        question: {
+          seq: 7,
+          content: "Approach",
+          questions: [
+            { content: "Approach", choices: ["First", "Second"] },
+            { content: "Timing", choices: ["Now", "Later"] },
+          ],
+          targetUser: null,
+        },
+        onAnswer: vi.fn(() => Promise.resolve()),
+        onDismiss: vi.fn(() => Promise.resolve()),
+      }
+    : {
+        kind,
+        projectId: "project-1",
+        taskId: "task-1",
+        questions: [...questions(2), { title: "Timing", options: [{ number: 1, label: "Now" }] }],
+        provideAnswersAck: null,
+        connectionState: "open",
+        onSubmit: vi.fn(() => true),
+      };
+}
+
 describe.each(["ask_user", "tui"] as const)("%s question tab drafts", (kind) => {
-  const makeProps = (): Parameters<typeof AskingUserPanel>[0] =>
-    kind === "ask_user"
-      ? {
-          kind,
-          projectId: "project-1",
-          taskId: "task-1",
-          question: {
-            seq: 7,
-            content: "Approach",
-            questions: [
-              { content: "Approach", choices: ["First", "Second"] },
-              { content: "Timing", choices: ["Now", "Later"] },
-            ],
-            targetUser: null,
-          },
-          onAnswer: vi.fn(() => Promise.resolve()),
-          onDismiss: vi.fn(() => Promise.resolve()),
-        }
-      : {
-          kind,
-          projectId: "project-1",
-          taskId: "task-1",
-          questions: [...questions(2), { title: "Timing", options: [{ number: 1, label: "Now" }] }],
-          provideAnswersAck: null,
-          connectionState: "open",
-          onSubmit: vi.fn(() => true),
-        };
+  const makeProps = () => tabProps(kind);
 
   function liveText(tree: ReactNode, markdown: string) {
     const getMarkdown = vi.fn(() => markdown);
@@ -370,6 +384,79 @@ describe.each(["ask_user", "tui"] as const)("%s question tab drafts", (kind) => 
     expect(freeTextRow(retained).input.value).toBe("");
     expect(button(retained, "Now").className).toContain("bg-primary/10");
   });
+});
+
+describe.each(["ask_user", "tui"] as const)("%s question tab reveal", (kind) => {
+  const revealFrom = vi.fn<(el: HTMLElement) => void>();
+  beforeEach(() => {
+    hooks.runEffects = true;
+    hooks.runLayoutEffects = true;
+    revealFrom.mockReset();
+    hooks.scroller = { toggleTopBottom: vi.fn(), revealFrom };
+    vi.stubGlobal("window", { setTimeout: () => 0, clearTimeout: () => undefined });
+    return () => {
+      vi.unstubAllGlobals();
+    };
+  });
+
+  /** Gives the tab bar a stand-in element and returns it. */
+  function mountTabBar(tree: ReactNode): HTMLElement {
+    const bar = jsxNodes<{
+      children?: ReactNode;
+      "data-testid"?: string;
+      ref?: { current: HTMLElement | null };
+    }>(tree).find((node) => node.props["data-testid"] === "question-tabs");
+    if (!bar?.props.ref) throw new Error("Tab bar missing");
+    const el = { id: "question-tabs" } as HTMLElement;
+    bar.props.ref.current = el;
+    return el;
+  }
+
+  it("reveals a real tab change, then once more when its editor is ready", () => {
+    const props = tabProps(kind);
+    const tabBar = mountTabBar(render(props));
+    button(render(props), "Timing").onClick();
+    const editor = freeTextRow(render(props)).input;
+    expect(revealFrom).toHaveBeenCalledExactlyOnceWith(tabBar);
+    editor.onReady();
+    editor.onReady();
+    expect(revealFrom).toHaveBeenCalledTimes(2);
+    expect(revealFrom).toHaveBeenLastCalledWith(tabBar);
+    button(render(props), "1Now").onClick();
+    render(props);
+    expect(revealFrom).toHaveBeenCalledTimes(3);
+  });
+
+  it("leaves the chat alone when the tab does not change", () => {
+    const props = tabProps(kind);
+    mountTabBar(render(props));
+    // Shortcut submit whose first unanswered question is the current one.
+    freeTextRow(render(props)).input.onSubmit("");
+    button(render(props), "Approach").onClick();
+    freeTextRow(render(props)).input.onReady();
+    expect(revealFrom).not.toHaveBeenCalled();
+    button(render(props), "Timing").onClick();
+    button(render(props), "1Now").onClick();
+    render(props);
+    revealFrom.mockClear();
+    // Every other question is answered: the advance lands on the current tab.
+    button(render(props), "1First").onClick();
+    render(props);
+    expect(revealFrom).not.toHaveBeenCalled();
+  });
+
+  if (kind === "tui")
+    it("does not reveal the first question of a new TUI dialog", () => {
+      const props = tabProps(kind);
+      mountTabBar(render(props));
+      button(render(props), "Timing").onClick();
+      revealFrom.mockClear();
+      const next = { ...props, questions: [{ title: "Scope", options: [] }, ...questions(1)] };
+      const tree = render(next);
+      expect(button(tree, "Scope").className).toContain("border-primary");
+      freeTextRow(tree).input.onReady();
+      expect(revealFrom).not.toHaveBeenCalled();
+    });
 });
 
 describe("question upload ownership", () => {

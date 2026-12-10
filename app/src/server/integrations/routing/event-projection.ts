@@ -1,3 +1,4 @@
+import { publicRoutingRetryReason } from "./runtime-wait";
 import { loopHistoryReason } from "@/server/db/loop-history";
 import { and, eq, inArray, or } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
@@ -97,6 +98,11 @@ export async function projectLoopEvents(
     const prepared = delivery.preparedOccurrence;
     result.push({
       ...delivery,
+      retryLastError: delivery.retryLastError && publicRoutingRetryReason(delivery.retryLastError),
+      routingTrace: delivery.routingTrace.map((entry) => ({
+        ...entry,
+        reason: publicRoutingRetryReason(entry.reason),
+      })),
       renderedIntent: delivery.renderedIntent?.taskMessage ? null : delivery.renderedIntent,
       reason: delivery.reason === null ? null : loopHistoryReason(delivery.reason),
       refusalNoticeDelivery: refusalNoticeDelivery ?? null,

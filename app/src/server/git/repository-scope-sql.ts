@@ -12,7 +12,9 @@ export function repositoryScopeKeySql(input: {
   const path = sql`regexp_replace(regexp_replace(
     regexp_replace(${url}, '^https?://[^/]+', ''), '/+$', ''), '[.]git$', '', 'i')`;
   const urlKey = sql`(${host}) || CASE WHEN (${input.provider}) = 'github' THEN lower(${path}) ELSE ${path} END`;
-  return sql<string>`CASE WHEN nullif(trim(${input.repoId ?? sql`NULL::text`}), '') IS NOT NULL
-    THEN 'repo:' || (${input.provider}) || ':' || (${host}) || ':' || (${input.repoId ?? sql`NULL::text`})
-    ELSE 'repo-url:' || ${urlKey} END`;
+  const urlScope = sql<string>`'repo-url:' || ${urlKey}`;
+  if (!input.repoId) return urlScope;
+  return sql<string>`CASE WHEN nullif(trim(${input.repoId}), '') IS NOT NULL
+    THEN 'repo:' || (${input.provider}) || ':' || (${host}) || ':' || (${input.repoId})
+    ELSE ${urlScope} END`;
 }

@@ -266,6 +266,7 @@ function controlEventShortFromPayload(payload: RenderableControlEvent): ControlE
       ...(payload.targetProjectId !== undefined
         ? { targetProjectId: payload.targetProjectId }
         : {}),
+      ...(payload.channelPost !== undefined ? { channelPost: payload.channelPost } : {}),
     };
   }
   if (payload.type === "UserChat") {

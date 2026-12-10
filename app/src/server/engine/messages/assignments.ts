@@ -56,9 +56,15 @@ export function formatForkAssignment(input: {
   assignmentLine: string;
 }): string {
   return [
-    `You have been forked from @${input.sourceWire} into a new worktree at ${input.forkBranch}.`,
+    input.forkBranch
+      ? `You have been forked from @${input.sourceWire} into a new worktree at ${input.forkBranch}.`
+      : `You have been forked from @${input.sourceWire} into a separate workspace.`,
     `You retain the full prior conversation, but any absolute file paths you read earlier referred to ${input.sourceWorktreePath ?? "the source worktree"} — re-resolve paths against your own cwd.`,
-    `Forks branch from @${input.sourceWire}'s last committed HEAD — any uncommitted working-tree edits in the source were NOT carried over; re-create them if you need them.`,
+    ...(input.forkBranch
+      ? [
+          `Forks branch from @${input.sourceWire}'s last committed HEAD — any uncommitted working-tree edits in the source were NOT carried over; re-create them if you need them.`,
+        ]
+      : []),
     input.assignmentLine,
   ].join(" ");
 }

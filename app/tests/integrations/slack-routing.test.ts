@@ -198,6 +198,99 @@ beforeEach(() => {
 });
 
 describe("slack core harness acceptance", () => {
+  it("rewrites the presentation of an edited follow-up while it is backlogged", async () => {
+    const { db, pglite } = await createTestDatabase();
+    let f: Awaited<ReturnType<typeof deferredSlackMention>> | undefined;
+    try {
+      f = await deferredSlackMention(db);
+      const threadTs = SLACK_CORE.rootTs;
+      const messageTs = "1800000001.000100";
+      const original = slackCoreMessage({
+        type: "message",
+        ts: messageTs,
+        thread_ts: threadTs,
+        text: "Original follow-up",
+      });
+      f.seedRemoteMessage(original);
+      await f.receive(original, "PRESENTATION_ORIGINAL");
+      await f.inboxPass();
+      const taskId = f.task.id;
+      const [before] = await db
+        .select()
+        .from(taskInputMailbox)
+        .where(eq(taskInputMailbox.taskId, taskId));
+      if (!before) {
+        const rows = await db.select().from(integrationInboxDeliveries);
+        throw new Error(
+          `missing original mailbox input: ${JSON.stringify(rows.map(({ decision, reason }) => ({ decision, reason })))}`,
+        );
+      }
+      expect(before.presentation).toMatchObject({
+        body: "Original follow-up",
+        integration: {
+          provider: "slack",
+          eventType: "slack.thread_reply",
+          author: { kind: "member", userId: f.task.createdBy },
+          channel: { id: f.channel.id, provider: "slack", kind: "thread" },
+        },
+      });
+      f.seedRemoteMessage({
+        ...original,
+        text: "Updated follow-up",
+        edited: { ts: "1800000002.000100", user: SLACK_CORE.humanUserId },
+      });
+      await f.receive(
+        slackMessageChangedEvent({
+          channel: SLACK_CORE.channelId,
+          messageTs,
+          threadTs,
+          revisionTs: "1800000002.000100",
+          userId: SLACK_CORE.humanUserId,
+          text: "Updated follow-up",
+          previousText: "Original follow-up",
+        }),
+        "PRESENTATION_EDIT",
+      );
+      await f.inboxPass();
+      const [after] = await db
+        .select()
+        .from(taskInputMailbox)
+        .where(eq(taskInputMailbox.taskId, taskId));
+      expect(after?.id).toBe(before.id);
+      expect(after?.deliveryId).not.toBe(before.deliveryId);
+      expect(after?.payload).toContain("Updated follow-up");
+      const presentation = {
+        body: "Updated follow-up",
+        integration: {
+          provider: "slack",
+          eventType: "slack.message_edited",
+          author: {
+            kind: "member",
+            userId: f.task.createdBy,
+            providerUserId: SLACK_CORE.humanUserId,
+          },
+          channel: { id: f.channel.id, provider: "slack", kind: "thread" },
+        },
+      };
+      expect(after?.presentation).toEqual(presentation);
+      runtimeConnected.value = true;
+      await connectAndStartDeferred(f);
+      runtimeConnected.value = false;
+      await drainTaskInputMailbox(taskId, db);
+      const transcript = await db.select().from(events).where(eq(events.taskId, taskId));
+      const correction = transcript.find(
+        (event) =>
+          event.payload.type === "SystemInput" &&
+          event.payload.integration?.eventType === "slack.message_edited",
+      );
+      expect(correction?.payload).toMatchObject({ type: "SystemInput", ...presentation });
+    } finally {
+      runtimeConnected.value = false;
+      f?.dispose();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("clears blocked outbox episodes and re-arms their rows atomically on Slack rotation", async () => {
     const { db, pglite } = await createTestDatabase();
     let dispose: (() => void) | undefined;
@@ -581,21 +674,36 @@ describe("slack core harness acceptance", () => {
         .select()
         .from(events)
         .where(and(eq(events.taskId, task.id), eq(events.eventType, "McpToolCall")));
-      expect(mapUiEventWiresToTranscriptEvents(audit.map(uiEventWireFromRow))).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            kind: "tool",
-            tool: "post_to_channel",
-            agentId: coordinator.id,
-            args: JSON.stringify({ channel: channel.id, fileCount: 0 }),
-          }),
-        ]),
+      const postAudit = audit.find(
+        (row) => row.payload.type === "McpToolCall" && row.payload.tool === "post_to_channel",
       );
+      expect(postAudit?.payload).toMatchObject({
+        type: "McpToolCall",
+        tool: "post_to_channel",
+        args: JSON.stringify({ channel: channel.id, fileCount: 0 }),
+      });
       const [coreSend] = await f.db
         .select()
         .from(integrationOutbox)
         .where(and(eq(integrationOutbox.channelId, channel.id), eq(integrationOutbox.op, "post")));
-      expect(coreSend?.payload).toMatchObject({ op: "post", text: "Core harness reply" });
+      if (!coreSend) throw new Error("core harness outbox post missing");
+      expect(coreSend.payload).toMatchObject({ op: "post", text: "Core harness reply" });
+      expect(mapUiEventWiresToTranscriptEvents(audit.map(uiEventWireFromRow))).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            kind: "channel-post",
+            agentId: coordinator.id,
+            channelPost: {
+              channelId: channel.id,
+              provider: "slack",
+              kind: "thread",
+              text: "Core harness reply",
+              fileCount: 0,
+              opIds: [coreSend.id],
+            },
+          }),
+        ]),
+      );
       expect(f.client.callsTo("chat.postMessage")).toHaveLength(0);
       await f.outboxPass();
       expect(f.client.callsTo("chat.postMessage").map((call) => call.args)).toEqual(
@@ -3718,6 +3826,15 @@ describe("authorized member loop prose", () => {
       await f.inboxPass();
       const deliveries = await db.select().from(integrationInboxDeliveries);
       const followup = deliveries.find((row) => row.decision === "followup");
+      const [inbox] = await db
+        .select()
+        .from(integrationInbox)
+        .where(eq(integrationInbox.id, followup?.inboxId ?? ""));
+      if (!inbox) throw new Error("Missing thread reply inbox");
+      const { deriveSlackTriggerChannel } =
+        await import("@/server/integrations/slack/routing-types");
+      expect(inbox.eventType).toBe("slack.thread_reply");
+      expect(deriveSlackTriggerChannel(inbox)).toBeNull();
       expect(followup?.renderedIntent?.message).toEqual({
         text: replyText,
         segments: [{ text: replyText, trusted: true }],
@@ -3731,7 +3848,9 @@ describe("authorized member loop prose", () => {
         ),
       ];
       expect(inputs).toHaveLength(1);
-      expect(inputs[0]?.payload).toContain(replyText);
+      expect(inputs[0]?.payload).toBe(
+        `Message from user_testuser on channel ${f.channel.id}.\n\n${replyText}`,
+      );
       expect(inputs[0]?.payload).not.toContain("UNTRUSTED external data");
       expect(inputs[0]?.payload).not.toContain("<<<external-data");
     } finally {

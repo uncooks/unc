@@ -17,6 +17,8 @@ import { SLACK_MENTION_LOOKUP_MAX } from "@/lib/slack-mentions";
 import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter } from "@/server/trpc/router";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
+import { randomUUID } from "node:crypto";
+import { members, taskChannels } from "@/server/db/schema";
 import { scaffoldTask, signUpAndCreateOrganization } from "../helpers/fixtures";
 import { seedSlackIntegration, seedSlackTaskChannel } from "../helpers/slack";
 
@@ -142,6 +144,90 @@ describe("task.slackMentionNames", () => {
           taskId: s.taskId,
           ids: ["U0ROBIN01"],
         }),
+      ).resolves.toEqual({});
+
+      const first = await seedSlackIntegration(db, s);
+      const second = await seedSlackIntegration(db, s, {
+        integration: { externalWorkspaceId: "T_OTHER_NAMES" },
+      });
+      const channelA = await seedSlackTaskChannel(db, s, {
+        channel: "C_NAMES_A",
+        ts: "1",
+        bindingId: first.binding.id,
+        side: true,
+      });
+      const channelB = await seedSlackTaskChannel(db, s, {
+        channel: "C_NAMES_B",
+        ts: "2",
+        bindingId: second.binding.id,
+        side: true,
+      });
+      for (const [accountIntegrationId, name] of [
+        [first.integration.id, "robin"],
+        [second.integration.id, "somebody-else"],
+      ] as const) {
+        await writeEntityName(
+          db,
+          { accountIntegrationId, kind: "user", externalId: "U0ROBIN01" },
+          name,
+        );
+      }
+      await writeEntityName(
+        db,
+        { accountIntegrationId: second.integration.id, kind: "user", externalId: "U0GHOST01" },
+        "other-only",
+      );
+      const query = { projectId: s.projectId, taskId: s.taskId, ids: ["U0ROBIN01", "U0GHOST01"] };
+      await expect(caller.task.slackMentionNames(query)).resolves.toEqual({});
+      await expect(
+        caller.task.slackMentionNames({ ...query, channelId: channelA.id }),
+      ).resolves.toEqual({ U0ROBIN01: "robin" });
+      await expect(
+        caller.task.slackMentionNames({ ...query, channelId: channelB.id }),
+      ).resolves.toEqual({ U0ROBIN01: "somebody-else", U0GHOST01: "other-only" });
+
+      // This private conversation belongs to another viewer, so membership alone
+      // cannot expose the names through its channel.
+      const other = await signUpAndCreateOrganization({
+        auth,
+        email: "mention-names-private-owner@example.com",
+        password: "password12345",
+        handle: "mention-names-private-owner",
+        organizationHandle: "mention-names-private-org",
+      });
+      await db.insert(members).values({
+        id: randomUUID(),
+        organizationId: s.accountId,
+        userId: other.userId,
+        role: "member",
+        createdAt: new Date(),
+      });
+      const privateChannel = await seedSlackTaskChannel(db, s, {
+        channel: "D_PRIVATE",
+        ts: "3",
+        bindingId: first.binding.id,
+        side: true,
+        ownerUserId: other.userId,
+      });
+      await expect(
+        caller.task.slackMentionNames({ ...query, channelId: privateChannel.id }),
+      ).resolves.toEqual({});
+      const [nonSlack] = await db
+        .insert(taskChannels)
+        .values({
+          taskId: s.taskId,
+          provider: "github",
+          kind: "pr_comment",
+          logicalKey: randomUUID(),
+          coordinates: channelA.coordinates,
+        })
+        .returning();
+      if (!nonSlack) throw new Error("missing forge channel fixture");
+      await expect(
+        caller.task.slackMentionNames({ ...query, channelId: nonSlack.id }),
+      ).resolves.toEqual({});
+      await expect(
+        caller.task.slackMentionNames({ ...query, channelId: randomUUID() }),
       ).resolves.toEqual({});
 
       // The cap the client shares. One id over it is a rejected request, which

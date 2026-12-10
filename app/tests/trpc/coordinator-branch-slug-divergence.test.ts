@@ -1,3 +1,7 @@
+import { allocateAgentBranchNames, agentBranchName } from "@/server/engine/branch-names";
+import { projects, gitPushRequests, taskLabels } from "@/server/db/schema";
+import { createTaskWithLifecycle } from "@/server/task-state/create";
+import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { connectTestRuntime } from "../helpers/runtime-fixtures";
 import { describe, expect, it, beforeEach, vi, afterEach } from "vitest";
@@ -227,6 +231,119 @@ describe("spawnCoordinator — branch authority across slug rename / role drift"
       expect(coordRows).toHaveLength(1);
       expect(coordRows[0]?.id).toBe(s.coordinator.id);
       expect(coordRows[0]?.branchName).toBe(originalBranch);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});
+
+describe("fresh branch allocation conflicts", () => {
+  it("checks all project refs, including own and earlier cycles, while allowing siblings", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { taskNumber: 1, taskSlug: "existing", withWorker: false });
+      const taskId = crypto.randomUUID();
+      await createTaskWithLifecycle(db, {
+        ingress: "browser",
+        commandId: "collision-task",
+        task: withTaskExecutionPolicy({
+          id: taskId,
+          projectId: s.projectId,
+          workflowId: s.workflowId,
+          number: 2,
+          slug: "login",
+          title: "Login",
+          content: "",
+          createdBy: s.userId,
+          deliveryCode: "required",
+          resultRequirement: "required",
+        }),
+        receipt: { scope: "project", scopeId: s.projectId },
+      });
+      const [task] = await db.select().from(tasks).where(eq(tasks.id, taskId));
+      if (!task) throw new Error("missing task");
+      const changeTemplate = async (template: string) =>
+        db
+          .update(projects)
+          .set({ branchNameTemplate: template })
+          .where(eq(projects.id, s.projectId));
+      const setExisting = async (branch: string) =>
+        db.update(agents).set({ branchName: branch }).where(eq(agents.id, s.coordinator.id));
+      await changeTemplate("work/1-{number}");
+      await setExisting("work/1-2");
+      expect(await agentBranchName(db, task, "coordinator")).toBe("unc/login-2/coordinator");
+      const [ownTask] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
+      if (!ownTask) throw new Error("missing own task");
+      await changeTemplate("work/{number}/x");
+      await setExisting("work/1");
+      expect(await agentBranchName(db, ownTask, "coordinator", "-followup-2")).toBe(
+        "unc/existing-1/coordinator-followup-2",
+      );
+      expect(await agentBranchName(db, ownTask, "ts")).toBe("unc/existing-1/ts");
+      await changeTemplate("feat/{number}-{slug}");
+      await setExisting("feat/1-existing");
+      expect(await agentBranchName(db, ownTask, "ts")).toBe("feat/1-existing-ts");
+      await changeTemplate("work/{number}/x");
+      await setExisting("work/2");
+      expect(await agentBranchName(db, task, "coordinator", "-followup-2")).toBe(
+        "unc/login-2/coordinator-followup-2",
+      );
+      expect(await agentBranchName(db, task, "ts")).toBe("unc/login-2/ts");
+      await changeTemplate("work/{number}");
+      await setExisting("work/2/x");
+      expect(await agentBranchName(db, task, "coordinator")).toBe("unc/login-2/coordinator");
+      await setExisting("branch-unrelated");
+      await db.insert(gitPushRequests).values({
+        id: crypto.randomUUID(),
+        taskId,
+        projectId: s.projectId,
+        runtimeId: "rt",
+        coordinatorAgentId: s.coordinator.id,
+        repoUrl: "https://github.com/o/r",
+        gitProvider: "github",
+        defaultBranch: "main",
+        branch: "work/2",
+        origin: "manual",
+        timeoutSeconds: 30,
+        deadlineAt: new Date(),
+        state: "succeeded",
+        completedAt: new Date(),
+      });
+      expect(await agentBranchName(db, task, "coordinator")).toBe("unc/login-2/coordinator");
+      expect(await agentBranchName(db, task, "ts")).toBe("work/2-ts");
+      await changeTemplate("feat/{number}-{slug}");
+      await setExisting("feat/2-login");
+      expect(await agentBranchName(db, task, "ts")).toBe("feat/2-login-ts");
+      const query = vi.spyOn(pglite, "query");
+      try {
+        expect(
+          await allocateAgentBranchNames(db, task, [
+            { wireName: "coordinator", suffix: "-checkpoint-id" },
+            { wireName: "ts", suffix: "-checkpoint-id" },
+            { wireName: "ts", suffix: "-checkpoint-id" },
+          ]),
+        ).toEqual([
+          "feat/2-login-checkpoint-id",
+          "feat/2-login-ts-checkpoint-id",
+          "unc/login-2/ts-checkpoint-id",
+        ]);
+        expect(query).toHaveBeenCalledTimes(2);
+      } finally {
+        query.mockRestore();
+      }
+      const labelId = ulid();
+      await db
+        .insert(taskLabels)
+        .values({ id: labelId, projectId: s.projectId, name: "Feature Work", description: "" });
+      await changeTemplate("{label}/{number}-{slug}");
+      await db.update(tasks).set({ labelId }).where(eq(tasks.id, task.id));
+      const labeled = { ...task, labelId };
+      expect(await agentBranchName(db, labeled, "ts")).toBe("feature-work/2-login-ts");
+      await db.update(taskLabels).set({ name: "Next Sprint" }).where(eq(taskLabels.id, labelId));
+      expect(await agentBranchName(db, labeled, "ts")).toBe("next-sprint/2-login-ts");
+      // Render-time guard when the actual task slug produces a reserved name.
+      await changeTemplate("unc/{slug}-{number}");
+      expect(await agentBranchName(db, task, "ts")).toBe("unc/login-2/ts");
     } finally {
       await destroyTestDatabase(pglite);
     }

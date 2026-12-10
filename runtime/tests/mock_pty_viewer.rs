@@ -15,7 +15,7 @@ use unc_runtime::engine::RuntimeEngine;
 use unc_runtime::pty::{PtySession, PTY_COLS, PTY_ROWS};
 use unc_runtime::types::{
     AgentError, AgentId, AgentRecord, AgentState, McpConfig, Result as RuntimeResult, Signal,
-    SpawnConfig,
+    SpawnConfig, WorkingActivity,
 };
 
 /// A request token identifies a fresh measurement, including repeated sizes.
@@ -227,18 +227,20 @@ async fn assert_reported_size(
     commands
         .send(SupervisorMsg::RawInput(format!("{token}\n").into_bytes()))
         .unwrap();
-    let expected = format!("size:{token}@{rows}x{cols}…");
+    let expected = format!("size:{token}@{rows}x{cols}");
     let mut observed = Vec::new();
     let result = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             match sig.recv().await {
-                Ok(Signal::AgentResponseDelta {
-                    agent_id: a, delta, ..
+                Ok(Signal::AgentStateChanged {
+                    agent_id: a,
+                    new_state: AgentState::Working(Some(WorkingActivity::Responding(preview))),
+                    ..
                 }) if a == *agent_id => {
-                    if delta == expected {
+                    if preview == expected {
                         return;
                     }
-                    observed.push(delta);
+                    observed.push(preview);
                 }
                 Ok(exit @ Signal::AgentExited { .. }) => {
                     panic!("waiting for {expected:?}, observed {observed:?}, child exit: {exit:?}");
@@ -366,9 +368,11 @@ async fn observe(
     while tokio::time::Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_millis(100), sig.recv()).await {
             Ok(Ok(Signal::PtyOutput { agent_id: a, .. })) if a == *agent_id => streamed += 1,
-            Ok(Ok(Signal::AgentResponseDelta {
-                agent_id: a, delta, ..
-            })) if a == *agent_id && delta.contains("echo") => answered = true,
+            Ok(Ok(Signal::AgentStateChanged {
+                agent_id: a,
+                new_state: AgentState::Working(Some(WorkingActivity::Responding(preview))),
+                ..
+            })) if a == *agent_id && preview.contains("echo") => answered = true,
             Ok(Ok(_)) => {}
             Ok(Err(_)) => break,
             Err(_) => {}

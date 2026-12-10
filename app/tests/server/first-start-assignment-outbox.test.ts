@@ -1,3 +1,5 @@
+import { createTaskWithLifecycle } from "@/server/task-state/create";
+import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { insertFixtureCredential } from "../helpers/fixture-authority";
 import type { AppDb } from "@/server/db/client";
 import { taskCodeTargetSchema } from "@/server/db/json-types";
@@ -12,6 +14,7 @@ import {
   projects,
   runtimes,
   taskChannels,
+  taskLabels,
   taskEffects,
   taskInputMailbox,
   taskStates,
@@ -617,7 +620,9 @@ it.each([false, true])(
             taskId: s.taskId,
             deliveryId: delivery.id,
             payload,
+            displayBody: payload,
             sender: { userId: s.userId },
+            origin: { inbox, authorizedMember: false },
             coordinatorId: s.coordinator.id,
             started: false,
           });
@@ -670,8 +675,8 @@ it.each([false, true])(
         .orderBy(asc(pendingAgentInputs.createdAt), asc(pendingAgentInputs.id));
       expect(inputs[0]?.refId).toBe("initial-task-assignment");
       expect(inputs.slice(1).map((row) => row.payload)).toEqual([
-        "earlier integration message",
-        "later integration message",
+        "Event fixture.fresh, outside this task's channels.\n\nearlier integration message",
+        "Event fixture.fresh, outside this task's channels.\n\nlater integration message",
       ]);
       expect(inputs.slice(1).map((row) => row.integrationDeliveryId)).toEqual(queuedDeliveryIds);
       expect(
@@ -812,6 +817,9 @@ it.each([
       }
       const held = await db.select().from(taskInputMailbox).orderBy(asc(taskInputMailbox.sequence));
       expect(held).toHaveLength(4);
+      expect(held.map((row) => row.payload)).toEqual(
+        messages.map((text) => `Message from user_testuser on channel ${channelId}.\n\n${text}`),
+      );
       expect(
         held.map((row) => ({
           dueAt: row.dueAt,
@@ -863,7 +871,7 @@ it.each([
         .orderBy(asc(pendingAgentInputs.createdAt), asc(pendingAgentInputs.id));
       expect(inputs).toHaveLength(5);
       expect(inputs[0]?.refId).toBe("initial-task-assignment");
-      expect(inputs.slice(1).map((row) => row.payload)).toEqual(messages);
+      expect(inputs.slice(1).map((row) => row.payload)).toEqual(held.map((row) => row.payload));
       expect(inputs.slice(1).map((row) => row.targetAgentId)).toEqual([
         s.coordinator.id,
         s.worker?.id,
@@ -1027,6 +1035,82 @@ it.each(["supported", "repointed", "read-only"] as const)(
       expect(
         (await db.select().from(tasks).where(eq(tasks.id, s.taskId)))[0]?.codeTargetRemoteHeadSha,
       ).toBeNull();
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  },
+);
+
+it.each([true, false])(
+  "allocates the first coordinator branch and matching prompt (labeled issue=%s)",
+  async (labeled) => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, {
+        taskStatus: "created",
+        coordinatorState: "unknown",
+        withWorker: false,
+      });
+      const taskId = randomUUID();
+      await createTaskWithLifecycle(db, {
+        ingress: "browser",
+        commandId: "create-template-task",
+        task: withTaskExecutionPolicy({
+          id: taskId,
+          projectId: s.projectId,
+          workflowId: s.workflowId,
+          number: 7,
+          slug: "login",
+          title: "Login",
+          content: "Implement login",
+          createdBy: s.userId,
+          deliveryCode: "required",
+          resultRequirement: "required",
+        }),
+        receipt: { scope: "project", scopeId: s.projectId },
+      });
+      await db
+        .update(projects)
+        .set({ branchNameTemplate: "{label}/{number}-{channel}-{slug}" })
+        .where(eq(projects.id, s.projectId));
+      if (labeled) {
+        const labelId = randomUUID();
+        await db
+          .insert(taskLabels)
+          .values({ id: labelId, projectId: s.projectId, name: "Feature Work", description: "" });
+        await db
+          .update(tasks)
+          .set({
+            labelId,
+            integrationOriginChannelKey: JSON.stringify([
+              "github",
+              "issue_comment",
+              { targetKind: "issue", number: 45 },
+            ]),
+          })
+          .where(eq(tasks.id, taskId));
+      }
+      const [coordinator] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
+      if (!coordinator) throw new Error("missing fixture coordinator");
+      const [task] = await db.select().from(tasks).where(eq(tasks.id, taskId));
+      if (!task) throw new Error("missing fixture task");
+      const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
+      await expect(
+        executeCanonicalFirstStart(db, {
+          task,
+          coordinatorRoleId: s.coordinatorRoleId,
+          runtimeId,
+          spawnConfig: coordinator.agentConfig,
+          autoResumeOnQuota: false,
+          action: { commandId: "branch-template-first-start" },
+          ingress: "browser",
+        }),
+      ).resolves.toMatchObject({ spawned: true });
+      await flushBackgroundWork();
+      const expected = labeled ? "feature-work/7-45-login" : "unc/7-login";
+      const started = await db.select().from(agents).where(eq(agents.taskId, taskId));
+      expect(started).toMatchObject([{ wireName: "coordinator", branchName: expected }]);
+      expect(started[0]?.promptSnapshot).toContain("Current branch: " + expected + "\n");
     } finally {
       await destroyTestDatabase(pglite);
     }

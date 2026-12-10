@@ -102,6 +102,8 @@ pub(super) fn command_lane_keys(command: &WireCommand) -> Vec<LaneKey> {
         | WireCommand::PurgeAgentSession { agent_id, .. } => vec![agent(agent_id)],
         WireCommand::RefuseGitPushCredentialRenewal { .. }
         | WireCommand::RenewGitPushCredential { .. }
+        | WireCommand::ListRetainedMetadata { .. }
+        | WireCommand::ReconcileRetainedMetadata { .. }
         | WireCommand::ListWorktrees { .. }
         | WireCommand::AuthenticateCLI { .. }
         | WireCommand::ProvideAuthInput { .. }

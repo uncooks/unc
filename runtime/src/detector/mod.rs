@@ -7,7 +7,7 @@ use crate::types::{AgentError, AgentErrorKind, AgentState, UserQuestion, Working
 const DEFAULT_IDLE: Duration = Duration::from_secs(2);
 
 /// How long a response first line must stay unchanged on screen before it is
-/// previewed as an `AgentResponseDelta`. One Ink repaint can exceed a single
+/// queued as the [`WorkingActivity::Responding`] preview. One Ink repaint can exceed a single
 /// PTY read, so `on_bytes` sometimes sees a half-painted screen: a first line
 /// cut short, or a row overwritten only partway. The reads that finish the
 /// repaint arrive back to back, microseconds to a few milliseconds apart, and
@@ -36,6 +36,18 @@ struct ErrorCandidate {
 /// waits, and that counts as output, so an idle-threshold gate never opens.
 pub const ASK_USER_SETTLE: Duration = Duration::from_millis(300);
 
+/// Longest `Responding` label, in chars. The preview is a status line, not
+/// the message: the message itself arrives through the session log.
+const RESPONDING_PREVIEW_MAX_CHARS: usize = 256;
+
+/// What a first line is compared by when deciding whether the screen shows a
+/// message the session log already finalized: its letters and digits only.
+/// The log carries the markdown source (`` `name` ``, `**bold**`, `- item`)
+/// while the screen shows it rendered, so an exact comparison never matches.
+fn preview_key(line: &str) -> String {
+    line.chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
 /// Default terminal size for the virtual screen.
 /// Must match the PTY size in `pty/mod.rs`.
 const DEFAULT_ROWS: u16 = 50;
@@ -43,7 +55,7 @@ const DEFAULT_COLS: u16 = 250;
 
 /// State detector backed by a virtual terminal (`vt100`) and an
 /// adapter-provided [`ScreenParser`]. The detector owns the state machine
-/// and delta emission. Response IDs are managed externally by the session
+/// and the settled message preview it adopts as `Working(Responding)`. Response IDs are managed externally by the session
 /// tailer via [`acknowledge_jsonl_message`]. All screen interpretation
 /// (content extraction, idle detection, response parsing, noise filtering)
 /// is delegated to the parser.
@@ -61,30 +73,31 @@ pub struct StateDetector {
     /// ID of the response currently being streamed. Only advanced by
     /// `acknowledge_jsonl_message()` when a JSONL entry is consumed.
     current_response_id: u64,
-    /// First-line delta for the current response (set once, then held until drained).
-    first_line_delta: Option<String>,
-    /// Whether a first-line delta has been emitted for `current_response_id`.
-    delta_emitted: bool,
+    /// Settled first line of the current response, held until
+    /// [`Self::adopt_preview`] takes it.
+    pending_preview: Option<String>,
+    /// Whether the current response's preview has been taken.
+    preview_emitted: bool,
     /// First line of the most recent response block seen on screen. Used to
     /// detect a genuinely new response block by identity rather than by a
     /// monotonically-growing count — the count is unreliable because long
     /// tool output can scroll prior response blocks out of the terminal
     /// buffer, causing the count to shrink and re-grow and miss new blocks.
     last_response_first_line: Option<String>,
-    /// First lines for which we've already emitted a delta in this response.
+    /// First lines whose preview has already been taken in this response.
     /// Prevents re-emission when `●` marker painting causes `extract_responses`
     /// to temporarily return a different block as "latest", then flip back.
     emitted_first_lines: std::collections::HashSet<String>,
-    /// First lines of assistant messages already finalized via
-    /// `acknowledge_jsonl_message`. A just-finished message stays on screen
-    /// under the *next* `response_id` and would otherwise be re-emitted as a
-    /// preview delta. Bounded FIFO (only on-screen history can re-surface).
+    /// [`preview_key`]s of the first lines of assistant messages already
+    /// finalized via `acknowledge_jsonl_message`. A just-finished message
+    /// stays on screen under the *next* `response_id` and would otherwise be
+    /// previewed again. Bounded FIFO (only on-screen history can re-surface).
     finalized_first_lines: std::collections::VecDeque<String>,
-    /// First line waiting to become the preview delta, with the instant it
-    /// was first seen as the latest current-turn first line. Promoted by
-    /// [`Self::settle_deltas`] once it has stayed unchanged for
+    /// First line waiting to become the preview, with the instant it was
+    /// first seen as the latest current-turn first line. Promoted by
+    /// [`Self::settle_preview`] once it has stayed unchanged for
     /// [`DELTA_SETTLE`]; replaced whenever a read shows a different line.
-    delta_candidate: Option<(String, Instant)>,
+    preview_candidate: Option<(String, Instant)>,
     /// Latest tool/subagent/MCP activity detected on screen.
     current_activity: Option<WorkingActivity>,
     /// Stable parser-provided identity for the screen line that produced
@@ -168,12 +181,12 @@ impl StateDetector {
             vt: vt100::Parser::new(DEFAULT_ROWS, DEFAULT_COLS, 0),
             prev_content: String::new(),
             current_response_id: 1,
-            first_line_delta: None,
-            delta_emitted: false,
+            pending_preview: None,
+            preview_emitted: false,
             last_response_first_line: None,
             emitted_first_lines: std::collections::HashSet::new(),
             finalized_first_lines: std::collections::VecDeque::new(),
-            delta_candidate: None,
+            preview_candidate: None,
             current_activity: None,
             current_activity_line: None,
             jsonl_activity: None,
@@ -433,8 +446,12 @@ impl StateDetector {
         };
         // Once the session log has spoken it owns this question, and the `●`
         // scan above is only there to keep the fallback path warm.
+        let responding_live = self.responding_live();
         let (new_activity, new_activity_line) = match &self.jsonl_activity {
             _ if hold_ask_user => (self.current_activity.clone(), None),
+            // Nothing running is exactly the phase a live preview describes:
+            // the message is being written. Only a real report replaces it.
+            Some(None) if responding_live => (self.current_activity.clone(), None),
             Some(reported) => {
                 // The log's own answer replaces the screen's proof rather than
                 // discarding it: a `None` here is the provider saying nothing
@@ -509,9 +526,9 @@ impl StateDetector {
         // finalized via JSONL (those linger on screen and would otherwise be
         // re-previewed under the next response_id).
         let genuinely_new_response = new_response_block
-            && latest_first_line.as_ref().is_some_and(|fl| {
-                !self.emitted_first_lines.contains(fl) && !self.finalized_first_lines.contains(fl)
-            });
+            && latest_first_line
+                .as_ref()
+                .is_some_and(|fl| !self.emitted_first_lines.contains(fl) && !self.is_finalized(fl));
         // A genuinely-new response block clears a *per-line* tool/subagent
         // activity (the tool phase is over → Working(Some(ToolCall)) drops to
         // Working(None)). A screen-state activity (Compacting, Retrying) must
@@ -526,11 +543,20 @@ impl StateDetector {
         // `Retrying N/M` after it resumes working past the retry.
         let screen_state_activity =
             compacting_on_screen || retrying_on_screen.is_some() || hold_ask_user;
+        // Two more survive it. A tool the session log reports as running is
+        // over when the log says so, not when the screen paints a row the
+        // parser reads as prose — Claude labels a running Bash call with its
+        // bare `description`. And a live preview is replaced by the next
+        // preview, not cleared to nothing in between.
+        let log_tool_live = self
+            .jsonl_activity
+            .as_ref()
+            .is_some_and(|reported| reported.is_some() && *reported == self.current_activity);
         if new_response_block {
             self.last_response_first_line = latest_first_line.clone();
             if genuinely_new_response {
-                self.delta_emitted = false;
-                if !screen_state_activity {
+                self.preview_emitted = false;
+                if !screen_state_activity && !log_tool_live && !responding_live {
                     self.current_activity = None;
                     self.current_activity_line = None;
                 }
@@ -558,7 +584,7 @@ impl StateDetector {
             && self.parser.error_banner_is_stale(&content)
         {
             self.quota_reset_freeze.clear();
-            self.state = AgentState::Working(self.current_activity.clone());
+            self.state = AgentState::Working(self.resume_activity());
             transitions.push(self.state.clone());
             emitted_working = true;
         }
@@ -605,7 +631,7 @@ impl StateDetector {
             match &self.state {
                 AgentState::Starting if !starting_consumed => {
                     starting_consumed = true;
-                    self.state = AgentState::Working(self.current_activity.clone());
+                    self.state = AgentState::Working(self.resume_activity());
                     transitions.push(self.state.clone());
                     emitted_working = true;
                 }
@@ -627,7 +653,7 @@ impl StateDetector {
                     if !genuinely_new_response && self.parser.is_idle(&screen) {
                         continue;
                     }
-                    self.state = AgentState::Working(self.current_activity.clone());
+                    self.state = AgentState::Working(self.resume_activity());
                     transitions.push(self.state.clone());
                     emitted_working = true;
                 }
@@ -648,7 +674,7 @@ impl StateDetector {
                     if !genuinely_new_response || self.parser.has_live_error_banner(&content) {
                         continue;
                     }
-                    self.state = AgentState::Working(self.current_activity.clone());
+                    self.state = AgentState::Working(self.resume_activity());
                     transitions.push(self.state.clone());
                     emitted_working = true;
                 }
@@ -739,18 +765,18 @@ impl StateDetector {
         // other reading drops or replaces it, so a line torn mid-repaint is
         // superseded by the read that completes it before it can settle.
         let eligible = latest_first_line.as_ref().filter(|first_line| {
-            !self.delta_emitted
+            !self.preview_emitted
                 && !self.emitted_first_lines.contains(*first_line)
-                && !self.finalized_first_lines.contains(*first_line)
+                && !self.is_finalized(first_line)
         });
-        match (eligible, &self.delta_candidate) {
+        match (eligible, &self.preview_candidate) {
             (Some(line), Some((candidate, _))) if line == candidate => {}
             (Some(line), _) if !new_lines.is_empty() => {
-                self.delta_candidate = Some((line.clone(), now));
+                self.preview_candidate = Some((line.clone(), now));
             }
-            _ => self.delta_candidate = None,
+            _ => self.preview_candidate = None,
         }
-        self.settle_deltas(now);
+        self.settle_preview(now);
         // A genuinely-new response block in a later read is the harness
         // resuming on its own: the held line is history, exactly as an
         // `Errored` state exits on one (unless an error banner is still live).
@@ -849,25 +875,55 @@ impl StateDetector {
         Some(self.state.clone())
     }
 
-    /// Queue the preview delta once the candidate first line has stayed
-    /// unchanged for [`DELTA_SETTLE`]. Called from every read and every tick,
-    /// so a settled line is previewed without waiting for more PTY output.
-    pub fn settle_deltas(&mut self, now: Instant) {
-        let Some((line, seen)) = &self.delta_candidate else {
+    /// Queue the preview once the candidate first line has stayed unchanged
+    /// for [`DELTA_SETTLE`]. Called from every read and every tick, so a
+    /// settled line is queued without waiting for more PTY output; it waits
+    /// for [`Self::adopt_preview`], which runs after the session log has been
+    /// read, so a message the log finalizes in the meantime discards it.
+    pub fn settle_preview(&mut self, now: Instant) {
+        let Some((line, seen)) = &self.preview_candidate else {
             return;
         };
         if now.saturating_duration_since(*seen) < DELTA_SETTLE {
             return;
         }
-        if !self.delta_emitted && !self.finalized_first_lines.contains(line) {
-            self.first_line_delta = Some(format!("{line}…"));
+        let line = line.clone();
+        self.preview_candidate = None;
+        if !self.preview_emitted && !self.is_finalized(&line) {
+            self.pending_preview = Some(line);
         }
-        self.delta_candidate = None;
+    }
+
+    /// Whether `line` is the first line of a message the session log already
+    /// finalized. A line with nothing to compare (a rule, a lone bullet) never
+    /// is.
+    fn is_finalized(&self, line: &str) -> bool {
+        let key = preview_key(line);
+        !key.is_empty() && self.finalized_first_lines.contains(&key)
+    }
+
+    /// Whether the state is a live preview.
+    fn responding_live(&self) -> bool {
+        matches!(
+            self.state,
+            AgentState::Working(Some(WorkingActivity::Responding(_)))
+        )
+    }
+
+    /// The activity to resume with when entering `Working` from another
+    /// state. A preview is never one: it described a message that the error,
+    /// idle or restart since has ended.
+    fn resume_activity(&mut self) -> Option<WorkingActivity> {
+        if matches!(self.current_activity, Some(WorkingActivity::Responding(_))) {
+            self.current_activity = None;
+            self.current_activity_line = None;
+        }
+        self.current_activity.clone()
     }
 
     /// Call on timer tick to detect idle + prompt → Idle.
     pub fn on_tick(&mut self, now: Instant) -> Vec<AgentState> {
-        self.settle_deltas(now);
+        self.settle_preview(now);
         let mut out = Vec::new();
         if let Some(state) = self.settle_error_candidate(now) {
             out.push(state);
@@ -1151,6 +1207,10 @@ impl StateDetector {
     /// the cached value applied the next time work resumes.
     pub fn note_tool_activity(&mut self, activity: Option<WorkingActivity>) -> Option<AgentState> {
         self.jsonl_activity = Some(activity.clone());
+        // Nothing running is what a live preview already says.
+        if activity.is_none() && self.responding_live() {
+            return None;
+        }
         // Compacting, Retrying and a live AskUserQuestion dialog are screen
         // states, not tool calls. They outrank whatever the log reports and are
         // re-derived from the live screen, so leave them be — the report stays
@@ -1198,27 +1258,27 @@ impl StateDetector {
     const FINALIZED_HISTORY_CAP: usize = 32;
 
     /// Called when a JSONL-sourced AgentMessage is emitted, with the message
-    /// `text`. Advances response_id for the next response and records the
-    /// message's first line so it is not re-emitted as a preview delta under
-    /// the next response_id (the finished message stays on screen).
-    /// Returns the response_id to use for the AgentMessage.
+    /// `text`. Advances response_id for the next response, discards a preview
+    /// not yet adopted, and records the message's first line so it is not
+    /// previewed again under the next response_id (the finished message stays
+    /// on screen). Returns the response_id to use for the AgentMessage.
     pub fn acknowledge_jsonl_message(&mut self, text: &str) -> u64 {
         let rid = self.current_response_id;
         self.current_response_id += 1;
-        self.first_line_delta = None;
-        self.delta_candidate = None;
-        // Note: delta_emitted is NOT reset here. It is only reset in on_bytes()
-        // when a new response block appears on screen. Resetting here caused
-        // stale screen content to be re-emitted as a delta with the new
+        self.pending_preview = None;
+        self.preview_candidate = None;
+        // Note: preview_emitted is NOT reset here. It is only reset in
+        // on_bytes() when a new response block appears on screen: resetting it
+        // here would let stale screen content be previewed again under the new
         // response_id.
         // Record the finalized message's first line in the (bounded) finalized
         // set so the *next* response does not re-preview it while it is still on
         // screen — this, not `emitted_first_lines`, is what blocks cross-response
-        // stale re-emission.
-        if let Some(first_line) = text.lines().map(str::trim).find(|l| !l.is_empty()) {
-            let first_line = first_line.to_string();
-            if !self.finalized_first_lines.contains(&first_line) {
-                self.finalized_first_lines.push_back(first_line);
+        // stale re-emission. The log's first line is markdown; the screen shows
+        // it rendered, so both sides compare by `preview_key`.
+        if let Some(key) = text.lines().map(preview_key).find(|k| !k.is_empty()) {
+            if !self.finalized_first_lines.contains(&key) {
+                self.finalized_first_lines.push_back(key);
                 while self.finalized_first_lines.len() > Self::FINALIZED_HISTORY_CAP {
                     self.finalized_first_lines.pop_front();
                 }
@@ -1231,22 +1291,37 @@ impl StateDetector {
         rid
     }
 
-    /// Drain the first-line delta (if any). Returns at most one truncated
-    /// preview string per response, and only after its line settled for
-    /// [`DELTA_SETTLE`]; subsequent calls return empty until a genuinely new
-    /// response block appears.
-    pub fn drain_deltas(&mut self) -> Vec<String> {
-        if let Some(d) = self.first_line_delta.take() {
-            self.delta_emitted = true;
-            // Record this first line so it won't be re-emitted if the
-            // response block temporarily cycles out and back as "latest".
-            if let Some(ref fl) = self.last_response_first_line {
-                self.emitted_first_lines.insert(fl.clone());
-            }
-            vec![d]
-        } else {
-            Vec::new()
+    /// Take the settled preview (at most one per response, only after its
+    /// line settled for [`DELTA_SETTLE`]) and, when `adopt` is set, make it
+    /// the state: `Working(Responding(line))`, returned for publication. Call
+    /// it after the session log has been read, so an acknowledged message has
+    /// already discarded its own preview. A preview is only adopted over plain
+    /// `Working` or an older preview; a tool, a dialog, compaction, a retry
+    /// and every non-working state outrank it, and it is dropped. `adopt` is
+    /// cleared while the CLI repaints a resumed transcript: the line is
+    /// consumed so it is not previewed once the repaint is over.
+    pub fn adopt_preview(&mut self, adopt: bool) -> Option<AgentState> {
+        let line = self.pending_preview.take()?;
+        self.preview_emitted = true;
+        // Record this first line so it won't be previewed again if the
+        // response block temporarily cycles out and back as "latest".
+        if let Some(ref fl) = self.last_response_first_line {
+            self.emitted_first_lines.insert(fl.clone());
         }
+        if !adopt {
+            return None;
+        }
+        let preview: String = line.chars().take(RESPONDING_PREVIEW_MAX_CHARS).collect();
+        match &self.state {
+            AgentState::Working(None) => {}
+            AgentState::Working(Some(WorkingActivity::Responding(current)))
+                if *current != preview => {}
+            _ => return None,
+        }
+        self.current_activity = Some(WorkingActivity::Responding(preview));
+        self.current_activity_line = None;
+        self.state = AgentState::Working(self.current_activity.clone());
+        Some(self.state.clone())
     }
 }
 
@@ -1400,11 +1475,20 @@ mod tests {
     use crate::adapter::claude::ClaudeScreenParser;
     use crate::adapter::mock::SimpleScreenParser;
 
-    /// Let the preview candidate settle, then drain: models each read in a
-    /// test arriving well apart from the next, as separate repaints do.
-    fn settled_deltas(d: &mut StateDetector) -> Vec<String> {
-        d.settle_deltas(Instant::now() + DELTA_SETTLE);
-        d.drain_deltas()
+    /// Let the preview candidate settle, then adopt it: models each read in
+    /// a test arriving well apart from the next, as separate repaints do.
+    fn settled_previews(d: &mut StateDetector) -> Vec<String> {
+        d.settle_preview(Instant::now() + DELTA_SETTLE);
+        adopted(d)
+    }
+
+    /// Adopt whatever preview has settled, as the supervisor's drain does,
+    /// and return its label.
+    fn adopted(d: &mut StateDetector) -> Vec<String> {
+        match d.adopt_preview(true) {
+            Some(AgentState::Working(Some(WorkingActivity::Responding(line)))) => vec![line],
+            _ => Vec::new(),
+        }
     }
 
     fn mock_detector() -> StateDetector {
@@ -2496,19 +2580,19 @@ mod tests {
         );
     }
 
-    // --- delta extraction ---
+    // --- preview extraction ---
 
     #[test]
-    fn deltas_emitted_first_line_only() {
+    fn previews_take_the_first_line_only() {
         let mut d = claude_detector();
         d.on_bytes("⏺ Hello\r\n".as_bytes());
-        let d1 = settled_deltas(&mut d);
-        assert_eq!(d1, vec!["Hello…"]);
+        let d1 = settled_previews(&mut d);
+        assert_eq!(d1, vec!["Hello"]);
 
-        // Second delta for same response is suppressed.
+        // A second preview for the same response is suppressed.
         d.on_bytes("world.\r\n".as_bytes());
-        let d2 = settled_deltas(&mut d);
-        assert!(d2.is_empty(), "subsequent deltas should be suppressed");
+        let d2 = settled_previews(&mut d);
+        assert!(d2.is_empty(), "subsequent previews should be suppressed");
     }
 
     /// Size reports with a fresh sequence every 100 ms can replace the preview
@@ -2523,16 +2607,16 @@ mod tests {
             if n % 2 == 0 {
                 d.on_tick(now + Duration::from_millis(50));
             }
-            assert!(d.drain_deltas().is_empty(), "report {n} has not settled");
+            assert!(adopted(&mut d).is_empty(), "report {n} has not settled");
         }
 
         // A request-driven report remains unchanged until the next request.
         let final_report = start + Duration::from_secs(60);
         d.on_bytes_at(b"working: restored@50x250\r\n", final_report);
         d.on_tick(final_report + DELTA_SETTLE - Duration::from_millis(1));
-        assert!(d.drain_deltas().is_empty());
+        assert!(adopted(&mut d).is_empty());
         d.on_tick(final_report + DELTA_SETTLE);
-        assert_eq!(d.drain_deltas(), vec!["restored@50x250…"]);
+        assert_eq!(adopted(&mut d), vec!["restored@50x250"]);
     }
 
     #[test]
@@ -2540,13 +2624,13 @@ mod tests {
         let mut d = claude_detector();
         let t0 = Instant::now();
         d.on_bytes_at("⏺ Hello there.\r\n".as_bytes(), t0);
-        d.settle_deltas(t0 + DELTA_SETTLE - Duration::from_millis(1));
+        d.settle_preview(t0 + DELTA_SETTLE - Duration::from_millis(1));
         assert!(
-            d.drain_deltas().is_empty(),
+            adopted(&mut d).is_empty(),
             "a line seen for less than DELTA_SETTLE must not be previewed"
         );
-        d.settle_deltas(t0 + DELTA_SETTLE);
-        assert_eq!(d.drain_deltas(), vec!["Hello there.…"]);
+        d.settle_preview(t0 + DELTA_SETTLE);
+        assert_eq!(adopted(&mut d), vec!["Hello there."]);
     }
 
     /// One repaint split over three PTY reads: the first leaves the message's
@@ -2563,12 +2647,12 @@ mod tests {
             " to a task are covered.\r\n".as_bytes(),
             t0 + Duration::from_micros(200),
         );
-        d.settle_deltas(t0 + Duration::from_millis(50));
-        assert!(d.drain_deltas().is_empty());
-        d.settle_deltas(t0 + Duration::from_micros(200) + DELTA_SETTLE);
+        d.settle_preview(t0 + Duration::from_millis(50));
+        assert!(adopted(&mut d).is_empty());
+        d.settle_preview(t0 + Duration::from_micros(200) + DELTA_SETTLE);
         assert_eq!(
-            d.drain_deltas(),
-            vec!["Checking with ts whether agents added to a task are covered.…"]
+            adopted(&mut d),
+            vec!["Checking with ts whether agents added to a task are covered."]
         );
     }
 
@@ -2587,24 +2671,24 @@ mod tests {
             " to a task are covered.\r\n".as_bytes(),
             t0 + Duration::from_micros(200),
         );
-        d.settle_deltas(t0 + Duration::from_secs(10));
+        d.settle_preview(t0 + Duration::from_secs(10));
         assert!(
-            d.drain_deltas().is_empty(),
+            adopted(&mut d).is_empty(),
             "a finalized message must not be previewed from a torn repaint"
         );
     }
 
     #[test]
-    fn response_id_stable_across_deltas() {
+    fn response_id_stable_across_previews() {
         let mut d = claude_detector();
         assert_eq!(d.current_response_id(), 1);
 
         d.on_bytes("⏺ Hello\r\n".as_bytes());
-        settled_deltas(&mut d);
+        settled_previews(&mut d);
         assert_eq!(d.current_response_id(), 1);
 
         d.on_bytes("world.\r\n".as_bytes());
-        settled_deltas(&mut d);
+        settled_previews(&mut d);
         assert_eq!(
             d.current_response_id(),
             1,
@@ -2631,24 +2715,192 @@ mod tests {
         let mut d = claude_detector();
 
         // First message appears and is finalized via JSONL before its preview
-        // was ever drained (mirrors a response whose only prior delta was
-        // chrome) — so `delta_emitted` is false entering the next response_id.
+        // was ever adopted (a response whose only prior preview was chrome),
+        // so `preview_emitted` is false entering the next response_id.
         d.on_bytes("⏺ First message line.\r\n".as_bytes());
         d.acknowledge_jsonl_message("First message line.");
-        assert!(settled_deltas(&mut d).is_empty());
+        assert!(settled_previews(&mut d).is_empty());
 
         // The finished message lingers on screen while a tool runs. A redraw
         // must NOT re-preview it under the new response_id even though
-        // delta_emitted is false — the finalized-first-line guard catches it.
+        // preview_emitted is false — the finalized-first-line guard catches it.
         d.on_bytes("⏺ Reading 1 file…\r\n".as_bytes());
         assert!(
-            settled_deltas(&mut d).is_empty(),
+            settled_previews(&mut d).is_empty(),
             "finalized message must not be re-previewed under the next response_id"
         );
 
         // A genuinely-new prose line IS previewed under the new response_id.
         d.on_bytes("⏺ Second message line.\r\n".as_bytes());
-        assert_eq!(settled_deltas(&mut d), vec!["Second message line.…"]);
+        assert_eq!(settled_previews(&mut d), vec!["Second message line."]);
+    }
+
+    fn responding(line: &str) -> AgentState {
+        AgentState::Working(Some(WorkingActivity::Responding(line.into())))
+    }
+
+    /// The session log carries the message as markdown; the screen shows it
+    /// rendered. A marker blink that makes the finished message the latest
+    /// block again must not preview it.
+    #[test]
+    fn markdown_finalized_message_is_not_repreviewed_across_a_marker_blink() {
+        let mut d = claude_detector();
+        d.acknowledge_jsonl_message("Earlier note.");
+        d.acknowledge_jsonl_message(
+            "Still exploring: `post_to_channel` is **hidden**\n\n- more detail",
+        );
+        let marked =
+            "\x1b[2J\x1b[H● Earlier note.\r\n● Still exploring: post_to_channel is hidden\r\n";
+        let blinked =
+            "\x1b[2J\x1b[H● Earlier note.\r\n  Still exploring: post_to_channel is hidden\r\n";
+        for frame in [marked, blinked, marked, blinked, marked] {
+            d.on_bytes(frame.as_bytes());
+            assert!(
+                settled_previews(&mut d).is_empty(),
+                "a finalized message must not be previewed, state: {:?}",
+                d.state()
+            );
+        }
+        assert_eq!(d.state(), AgentState::Working(None));
+    }
+
+    #[test]
+    fn a_live_preview_survives_no_activity_reports_until_a_tool_replaces_it() {
+        let mut d = claude_detector();
+        d.on_bytes("⏺ Looking into the inbound path\r\n".as_bytes());
+        assert_eq!(
+            settled_previews(&mut d),
+            vec!["Looking into the inbound path"]
+        );
+        assert_eq!(d.state(), responding("Looking into the inbound path"));
+
+        assert_eq!(d.note_tool_activity(None), None);
+        assert_eq!(
+            d.on_bytes("  and the hidden channel rows\r\n".as_bytes()),
+            vec![]
+        );
+        assert_eq!(d.state(), responding("Looking into the inbound path"));
+
+        assert_eq!(
+            d.note_tool_activity(Some(WorkingActivity::ToolCall("Read".into()))),
+            Some(AgentState::Working(Some(WorkingActivity::ToolCall(
+                "Read".into()
+            ))))
+        );
+    }
+
+    /// Claude labels a running Bash call with its bare `description`, which
+    /// reads as prose. While the session log says Bash is running, that row
+    /// neither clears the tool nor becomes the preview — whether a later read
+    /// or a tick settles it.
+    #[test]
+    fn a_tool_label_row_does_not_displace_a_running_log_tool() {
+        let bash = AgentState::Working(Some(WorkingActivity::ToolCall("Bash".into())));
+        for settle_by_tick in [false, true] {
+            let mut d = claude_detector();
+            let t0 = Instant::now();
+            d.on_bytes_at("⏺ Checking the senders\r\n".as_bytes(), t0);
+            d.acknowledge_jsonl_message("Checking the senders");
+            assert_eq!(
+                d.note_tool_activity(Some(WorkingActivity::ToolCall("Bash".into()))),
+                Some(bash.clone())
+            );
+
+            let t1 = t0 + Duration::from_millis(10);
+            assert_eq!(
+                d.on_bytes_at("⏺ Finding post_to_channel usages\r\n".as_bytes(), t1),
+                vec![]
+            );
+            assert_eq!(d.state(), bash);
+            let settled_at = t1 + DELTA_SETTLE;
+            if settle_by_tick {
+                d.on_tick(settled_at);
+            } else {
+                d.on_bytes_at(b"\x1b[?25l", settled_at);
+            }
+            assert_eq!(d.adopt_preview(true), None);
+            assert_eq!(d.state(), bash, "settled by tick: {settle_by_tick}");
+        }
+    }
+
+    /// A preview never outlives the turn it described: after an error or an
+    /// idle prompt, work resuming with no new prose resumes without it.
+    #[test]
+    fn a_preview_is_not_restored_when_work_resumes() {
+        // An error, then a spinner below it: the early stale-banner recovery.
+        let mut d = claude_detector();
+        d.on_bytes("⏺ Looking into the inbound path\r\n".as_bytes());
+        assert_eq!(
+            settled_previews(&mut d),
+            vec!["Looking into the inbound path"]
+        );
+        d.acknowledge_jsonl_message("Looking into the inbound path");
+        d.on_bytes("  ⎿  overloaded\r\n".as_bytes());
+        assert!(
+            matches!(d.state(), AgentState::Errored(_)),
+            "{:?}",
+            d.state()
+        );
+        let resumed =
+            d.on_bytes("✽ Reticulating… (12s · ↓ 1.2k tokens · still thinking)\r\n".as_bytes());
+        assert_eq!(resumed, vec![AgentState::Working(None)]);
+        assert_eq!(d.state(), AgentState::Working(None));
+
+        // An idle prompt, then a spinner: the per-line Idle arm.
+        let mut d = StateDetector::new(Box::new(ClaudeScreenParser), Duration::from_millis(0));
+        d.on_bytes("⏺ Looking into the inbound path\r\n".as_bytes());
+        assert_eq!(
+            settled_previews(&mut d),
+            vec!["Looking into the inbound path"]
+        );
+        d.acknowledge_jsonl_message("Looking into the inbound path");
+        d.on_bytes(
+            concat!(
+                "────────────────────────────────────────\r\n",
+                "❯ \r\n",
+                "────────────────────────────────────────\r\n",
+            )
+            .as_bytes(),
+        );
+        d.on_tick(Instant::now() + Duration::from_secs(10));
+        assert_eq!(d.state(), AgentState::Idle);
+        d.on_bytes(
+            concat!(
+                "\x1b[2J\x1b[H⏺ Looking into the inbound path\r\n",
+                "✽ Reticulating… (2s · thinking)\r\n",
+                "────────────────────────────────────────\r\n",
+                "❯ \r\n",
+                "────────────────────────────────────────\r\n",
+            )
+            .as_bytes(),
+        );
+        assert_eq!(d.state(), AgentState::Working(None));
+    }
+
+    #[test]
+    fn an_ack_before_adoption_discards_the_settled_preview() {
+        let mut d = claude_detector();
+        let t0 = Instant::now();
+        d.on_bytes_at("⏺ All done here.\r\n".as_bytes(), t0);
+        d.on_tick(t0 + DELTA_SETTLE);
+        d.acknowledge_jsonl_message("All done here.");
+        assert_eq!(d.adopt_preview(true), None);
+        assert_eq!(d.state(), AgentState::Working(None));
+    }
+
+    /// A resumed session repaints its transcript: the preview is taken
+    /// without being adopted, and is not adopted once the repaint is over.
+    #[test]
+    fn a_withheld_preview_is_consumed() {
+        let mut d = claude_detector();
+        let t0 = Instant::now();
+        d.on_bytes_at("⏺ From before the restart.\r\n".as_bytes(), t0);
+        d.on_tick(t0 + DELTA_SETTLE);
+        assert_eq!(d.adopt_preview(false), None);
+        assert_eq!(d.adopt_preview(true), None);
+        d.on_bytes("  still the same message\r\n".as_bytes());
+        assert!(settled_previews(&mut d).is_empty());
+        assert_eq!(d.state(), AgentState::Working(None));
     }
 
     #[test]
@@ -2664,25 +2916,25 @@ mod tests {
             )
             .as_bytes(),
         );
-        let deltas = settled_deltas(&mut d);
+        let deltas = settled_previews(&mut d);
         // Only first line emitted, subsequent content suppressed.
-        assert_eq!(deltas, vec!["Start of response.…"]);
+        assert_eq!(deltas, vec!["Start of response."]);
     }
 
     #[test]
     fn note_input_sent_does_not_reemit_old_content() {
         let mut d = claude_detector();
         d.on_bytes("⏺ Response text.\r\n".as_bytes());
-        let d1 = settled_deltas(&mut d);
-        assert_eq!(d1, vec!["Response text.…"]);
+        let d1 = settled_previews(&mut d);
+        assert_eq!(d1, vec!["Response text."]);
 
         // After input sent, old content still on screen should not be re-emitted.
         d.note_input_sent();
-        assert!(settled_deltas(&mut d).is_empty());
+        assert!(settled_previews(&mut d).is_empty());
         // Simulate screen update that still shows the old response.
         d.on_bytes(b"\r\n");
         assert!(
-            settled_deltas(&mut d).is_empty(),
+            settled_previews(&mut d).is_empty(),
             "old content should not be re-emitted"
         );
     }
@@ -2700,7 +2952,7 @@ mod tests {
 
         // First assistant message establishes prior state.
         d.on_bytes("⏺ Working on it.\r\n".as_bytes());
-        assert_eq!(settled_deltas(&mut d), vec!["Working on it.…"]);
+        assert_eq!(settled_previews(&mut d), vec!["Working on it."]);
 
         // Tool call — activity must be set.
         d.on_bytes("⏺ Bash(ls -la)\r\n".as_bytes());
@@ -2718,8 +2970,8 @@ mod tests {
             "activity must clear when a regular message appears after a tool call"
         );
         assert_eq!(
-            settled_deltas(&mut d),
-            vec!["Done — see output above.…"],
+            settled_previews(&mut d),
+            vec!["Done — see output above."],
             "new assistant message must produce a delta"
         );
     }
@@ -3099,7 +3351,7 @@ mod tests {
     }
 
     #[test]
-    fn delta_emitted_when_prior_response_scrolled_off() {
+    fn preview_adopted_when_prior_response_scrolled_off() {
         // Regression: block-count-based new-response detection missed the
         // second assistant message when the first one scrolled off the
         // 50-row vt100 buffer during a long tool output. With first-line
@@ -3107,7 +3359,7 @@ mod tests {
         let mut d = claude_detector();
 
         d.on_bytes("⏺ First assistant message.\r\n".as_bytes());
-        assert_eq!(settled_deltas(&mut d), vec!["First assistant message.…"]);
+        assert_eq!(settled_previews(&mut d), vec!["First assistant message."]);
 
         // A ⏺ tool-call line…
         d.on_bytes("⏺ Bash(make build)\r\n".as_bytes());
@@ -3136,14 +3388,16 @@ mod tests {
         d.on_bytes("⏺ Second assistant message.\r\n".as_bytes());
 
         assert_eq!(
-            settled_deltas(&mut d),
-            vec!["Second assistant message.…"],
-            "delta must fire for a new message even when prior ones scrolled off"
+            settled_previews(&mut d),
+            vec!["Second assistant message."],
+            "a new message must be previewed even when prior ones scrolled off"
         );
         assert_eq!(
             d.state(),
-            AgentState::Working(None),
-            "activity must clear as the assistant resumes writing"
+            AgentState::Working(Some(WorkingActivity::Responding(
+                "Second assistant message.".into()
+            ))),
+            "the tool label must give way as the assistant resumes writing"
         );
     }
 
@@ -3164,8 +3418,8 @@ mod tests {
             )
             .as_bytes(),
         );
-        let d1 = settled_deltas(&mut d);
-        assert_eq!(d1, vec!["Let me look at the webhook route:…"]);
+        let d1 = settled_previews(&mut d);
+        assert_eq!(d1, vec!["Let me look at the webhook route:"]);
 
         // Frame 2: only the spinner char changed.
         d.on_bytes(
@@ -3176,7 +3430,7 @@ mod tests {
             )
             .as_bytes(),
         );
-        let d2 = settled_deltas(&mut d);
+        let d2 = settled_previews(&mut d);
         assert!(
             d2.is_empty(),
             "spinner-only change must not re-emit delta, got: {d2:?}"
@@ -3191,7 +3445,7 @@ mod tests {
             )
             .as_bytes(),
         );
-        let d3 = settled_deltas(&mut d);
+        let d3 = settled_previews(&mut d);
         assert!(
             d3.is_empty(),
             "spinner-only change must not re-emit delta, got: {d3:?}"
@@ -3216,8 +3470,8 @@ mod tests {
             "  ⏵⏵ bypass permissions on\r\n",
         );
         d.on_bytes(frame1.as_bytes());
-        let d1 = settled_deltas(&mut d);
-        assert_eq!(d1, vec!["Let me look at the webhook route:…"]);
+        let d1 = settled_previews(&mut d);
+        assert_eq!(d1, vec!["Let me look at the webhook route:"]);
 
         // Tick: must NOT go Idle — spinner is active.
         let tick_t = d.on_tick(Instant::now() + Duration::from_secs(10));
@@ -3225,8 +3479,13 @@ mod tests {
             !tick_t.iter().any(|s| matches!(s, AgentState::Idle)),
             "must not transition to Idle while spinner is active, got: {tick_t:?}"
         );
-        assert_eq!(d.state(), AgentState::Working(None));
-        assert!(settled_deltas(&mut d).is_empty());
+        assert_eq!(
+            d.state(),
+            AgentState::Working(Some(WorkingActivity::Responding(
+                "Let me look at the webhook route:".into()
+            )))
+        );
+        assert!(settled_previews(&mut d).is_empty());
 
         // Frame 2: spinner char changed — should stay Working, no delta.
         let frame2 = concat!(
@@ -3239,7 +3498,7 @@ mod tests {
             "  ⏵⏵ bypass permissions on\r\n",
         );
         d.on_bytes(frame2.as_bytes());
-        let d2 = settled_deltas(&mut d);
+        let d2 = settled_previews(&mut d);
         assert!(
             d2.is_empty(),
             "spinner-only change must not re-emit delta, got: {d2:?}"
@@ -3264,8 +3523,8 @@ mod tests {
             )
             .as_bytes(),
         );
-        let d1 = settled_deltas(&mut d);
-        assert_eq!(d1, vec!["Thinking…"]);
+        let d1 = settled_previews(&mut d);
+        assert_eq!(d1, vec!["Thinking"]);
 
         // Frame 2: ● drops from "Thinking" (async repaint). Now
         // "Now let me look at..." is the last response block.
@@ -3278,12 +3537,12 @@ mod tests {
             )
             .as_bytes(),
         );
-        let d2 = settled_deltas(&mut d);
+        let d2 = settled_previews(&mut d);
         // "Now let me look at..." is newly the latest — first time, emit.
-        assert_eq!(d2, vec!["Now let me look at the DB schema:…"]);
+        assert_eq!(d2, vec!["Now let me look at the DB schema:"]);
 
         // Frame 3: ● re-appears on "Thinking", making it latest again.
-        // Must NOT re-emit "Thinking…" since we already emitted it.
+        // Must NOT re-preview "Thinking" since it was already previewed.
         d.on_bytes(
             concat!(
                 "● Now let me look at the DB schema:\r\n",
@@ -3293,7 +3552,7 @@ mod tests {
             )
             .as_bytes(),
         );
-        let d3 = settled_deltas(&mut d);
+        let d3 = settled_previews(&mut d);
         assert!(
             d3.is_empty(),
             "must not re-emit 'Thinking' after marker flicker, got: {d3:?}"
@@ -3309,7 +3568,7 @@ mod tests {
             )
             .as_bytes(),
         );
-        let d4 = settled_deltas(&mut d);
+        let d4 = settled_previews(&mut d);
         assert!(
             d4.is_empty(),
             "must not re-emit after second flicker cycle, got: {d4:?}"

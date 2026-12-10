@@ -1138,14 +1138,18 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
       /invalid|unrecognized|argument/i,
     );
 
+    const beforePosts = new Set((await collabState()).outboundReservations.map((row) => row.id));
     const postedText = await mcp.callToolText("post_to_channel", {
       text: "I captured the constraints and drafted the product spec.",
       channel: sourceMainRefId,
     });
-    const posted = /^queued 1 post: ([0-9a-f-]{36})$/u.exec(postedText);
-    expect(posted).not.toBeNull();
-    const postId = posted?.[1];
-    if (!postId) throw new Error(`Invalid post receipt: ${postedText}`);
+    expect(postedText).toBe("posted");
+    const posted = (await collabState()).outboundReservations.filter(
+      (row) => !beforePosts.has(row.id) && row.purpose === "agent-message",
+    );
+    expect(posted).toHaveLength(1);
+    const postId = posted[0]?.id;
+    if (!postId) throw new Error("Missing server-owned post reservation");
     await client.e2e.runSlackResultCardPass.mutate({ projectId: sourceProjectId, limit: 32 });
     await expect
       .poll(

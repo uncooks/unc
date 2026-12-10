@@ -2,11 +2,15 @@ import { slackCommandSchema } from "@/server/integrations/slack/routing-types";
 import { eventEnvelopeSchemaForType } from "@/server/integrations/routing/template-language/schema";
 import type { PayloadSchema } from "@/server/db/json-types";
 import { beforeAll, describe, expect, it } from "vitest";
+import { defaultValueCtx, EditorStateReady } from "@milkdown/kit/core";
+import { listener } from "@milkdown/kit/plugin/listener";
 import { EditorState, TextSelection } from "@milkdown/kit/prose/state";
 import { customProtocolLinkSchema } from "@/lib/milkdown-link-schema";
 import { refPillPlugins } from "@/lib/milkdown-ref-pill";
 import {
   placeholderPathDecorations,
+  fixedTemplatePlugins,
+  FixedTemplateReady,
   PLACEHOLDER,
   PLACEHOLDER_LITERAL,
   placeholderPlugins,
@@ -247,4 +251,79 @@ it("validates object, array and indexed paths independently of leaf suggestions"
       .map((d) => (d.spec as { valid: boolean }).valid),
   ).toEqual([true, true, true, true, true, true, false]);
   expect(listTemplateLeafPaths(schema)).not.toContain("payload.inputs");
+});
+
+describe("fixed template tokens", () => {
+  const validPath = (path: string) => ["label", "channel", "number", "slug"].includes(path);
+  let fixed: HeadlessMilkdown;
+  beforeAll(async () => {
+    fixed = await headlessMilkdown(fixedTemplatePlugins(validPath), FixedTemplateReady);
+  });
+  it("initializes a persisted fixed template with the Milkdown listener installed", async () => {
+    const persisted = "{label}/v_1.0-{number}";
+    const withListener = await headlessMilkdown(
+      [
+        listener,
+        ...fixedTemplatePlugins(validPath),
+        (ctx) => {
+          ctx.set(defaultValueCtx, persisted);
+          return () => undefined;
+        },
+      ],
+      EditorStateReady,
+    );
+    expect(withListener.serialize(withListener.parse(persisted))).toBe(persisted);
+  });
+  it.each([
+    "{label}/{number}-v_1.0-{slug}",
+    "_raw_/{channel}-{number}",
+    "prefix__/{number}",
+    "{unknown}/{number}",
+    "draft {",
+    "\\{number}",
+  ])("round trips plain text: %s", (source) => {
+    expect(fixed.serialize(fixed.parse(source))).toBe(source);
+  });
+  it("marks bare known tokens and rejects other paths in atoms and decorations", () => {
+    const doc = fixed.parse("{label}/{number}/{x}/{event.type}");
+    const atoms: { path: string; valid: boolean }[] = [];
+    doc.descendants((node) => {
+      if (node.type.name === PLACEHOLDER) {
+        atoms.push({ path: String(node.attrs.path), valid: Boolean(node.attrs.valid) });
+      }
+    });
+    expect(atoms).toEqual([
+      { path: "label", valid: true },
+      { path: "number", valid: true },
+      { path: "x", valid: false },
+      { path: "event.type", valid: false },
+    ]);
+    const decorations = placeholderPathDecorations(
+      doc,
+      { type: "object" },
+      undefined,
+      undefined,
+      validPath,
+    );
+    expect(decorations.find().map(({ spec }) => (spec as { valid: boolean }).valid)).toEqual([
+      true,
+      true,
+      false,
+      false,
+    ]);
+  });
+  it.each(["number", "x"])("chips typed closing braces using fixed validity: %s", (path) => {
+    const doc = fixed.parse(`{${path}`);
+    const match = /\{([^{}\s\\]+)\}$/.exec(`{${path}}`);
+    if (!match) throw new Error("Expected token match");
+    const tr = placeholderInputTransaction(
+      EditorState.create({ doc }),
+      match,
+      1,
+      doc.content.size - 1,
+      validPath,
+    );
+    expect(tr?.doc.firstChild?.firstChild?.attrs.valid).toBe(validPath(path));
+    expect(tr && fixed.serialize(tr.doc)).toBe(`{${path}}`);
+  });
 });

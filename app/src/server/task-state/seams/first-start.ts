@@ -68,7 +68,8 @@ import {
   taskPromptChannelRowsSql,
   taskPromptChannelsFromRows,
 } from "@/server/engine/messages/channels";
-import { BRANCH_PREFIX } from "@/server/engine/paths";
+import { agentBranchName } from "@/server/engine/branch-names";
+import { COORDINATOR_WIRE_NAME } from "@/lib/task-status-agent";
 import type { EventRow } from "@/server/engine/pending-input-insert";
 import { insertPendingAgentInput } from "@/server/engine/pending-input-insert";
 import { preCreateWorkflowAgents } from "@/server/engine/plan";
@@ -1061,7 +1062,13 @@ async function prepareFirstStart(
       ? ""
       : (recordedLaunchOwner?.agent.branchName ??
         input.existingAgent?.branchName ??
-        `${BRANCH_PREFIX}${input.task.slug}-${String(input.task.number)}/coordinator`));
+        (await agentBranchName(
+          db,
+          input.task,
+          COORDINATOR_WIRE_NAME,
+          "",
+          project.branchNameTemplate,
+        ))));
   const frozenLinkedRepos = recordedPayload?.success
     ? recordedPayload.data.firstStartLinkedRepos
     : undefined;
@@ -1084,6 +1091,7 @@ async function prepareFirstStart(
   const initialPrompt =
     recordedLaunchOwner?.agent.promptSnapshot ??
     (await buildCoordinatorInitialPrompt(db, {
+      branchName,
       promptChannels,
       linkedRepos,
       taskId: input.task.id,

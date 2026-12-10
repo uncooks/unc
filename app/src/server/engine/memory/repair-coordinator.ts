@@ -35,7 +35,8 @@ import {
 import { buildCoordinatorInitialPrompt } from "../lifecycle";
 import { resolveGoalChildCoordinatorConfig } from "../goal-child-workflows";
 import { McpToolError } from "../mcp-tool-error";
-import { BRANCH_PREFIX } from "../paths";
+import { agentBranchName } from "../branch-names";
+import { COORDINATOR_WIRE_NAME } from "@/lib/task-status-agent";
 import { resolveTaskRuntimeCandidates } from "../runtime-pinning";
 import {
   armAgentSpawnRepairInTransaction,
@@ -185,7 +186,11 @@ export async function provisionRepairCoordinator(
   const adapter = runtime.availableAdapters.find((entry) => entry.id === config.type);
   if (!adapter?.models.some((model) => model.id === config.model))
     return { kind: "unavailable", reason: "Runtime lacks the coordinator adapter or model" };
+  const branchName = target.snapshot.readOnly
+    ? ""
+    : (task.codeTarget?.branch ?? (await agentBranchName(tx, task, COORDINATOR_WIRE_NAME)));
   const prompt = await buildCoordinatorInitialPrompt(tx as AppDb & Tx, {
+    branchName,
     taskId: task.id,
     projectId: input.projectId,
     roleId: role.id,
@@ -238,9 +243,7 @@ export async function provisionRepairCoordinator(
             state: "unknown",
             agentConfig: config,
             worktreePath: "",
-            branchName: target.snapshot.readOnly
-              ? ""
-              : `${BRANCH_PREFIX}${task.slug}-${String(task.number)}/coordinator`,
+            branchName,
             wireName: "coordinator",
             instanceIndex: 1,
             sessionId: null,

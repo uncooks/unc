@@ -1,3 +1,13 @@
+import {
+  branchLabelValue,
+  isValidBranchName,
+  isInDefaultNamespace,
+  defaultAgentBranchName,
+  customAgentBranchName,
+  renderBranchName,
+  DEFAULT_BRANCH_NAME_TEMPLATE,
+} from "@/lib/branch-name-template";
+import { originChannelBranchKey } from "@/server/integrations/routing/channel-identity";
 import { afterAll, beforeAll, describe, expect, it, beforeEach } from "vitest";
 import { eq } from "drizzle-orm";
 import { getAuth } from "@/server/auth/auth";
@@ -120,6 +130,52 @@ describe("project-description", () => {
         shortened,
       );
       expect((await caller.project.update({ id, description: "" }))?.description).toBeNull();
+    });
+
+    it("validates, reads, and resets branch name templates atomically", async () => {
+      const created = await caller.project.createForAccount({ accountId, slug: "branch-template" });
+      const id = created?.id ?? "";
+      expect((await caller.project.get({ id })).branchNameTemplate).toBeNull();
+      const valid = [
+        "{label}/{number}-{slug}",
+        "{label}-{number}/{slug}",
+        "{channel}-{number}-{slug}",
+        "{label}/{number}-{channel}-{slug}",
+      ];
+      for (const template of valid) {
+        expect(
+          (await caller.project.update({ id, branchNameTemplate: "  " + template + "  " }))
+            ?.branchNameTemplate,
+        ).toBe(template);
+        expect((await caller.project.get({ id })).branchNameTemplate).toBe(template);
+      }
+      for (const invalid of [
+        "{label}/{slug}",
+        "{number}/{unknown}",
+        "{number",
+        "{number}}",
+        "foo @{number}",
+        "{channel}/{number}",
+        "unc/x-{number}",
+        "unc/{slug}-{number}",
+        "{label}/{slug}-{number}",
+        "x".repeat(93) + "{number}",
+      ]) {
+        await expect(
+          caller.project.update({ id, branchNameTemplate: invalid }),
+        ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+        expect((await caller.project.get({ id })).branchNameTemplate).toBe(valid.at(-1));
+      }
+      await expect(
+        outsider.project.update({ id, branchNameTemplate: "work/{number}" }),
+      ).rejects.toMatchObject({ code: "NOT_FOUND" });
+      for (const reset of [DEFAULT_BRANCH_NAME_TEMPLATE, "", "  ", null]) {
+        await caller.project.update({ id, branchNameTemplate: "work/{number}" });
+        expect(
+          (await caller.project.update({ id, branchNameTemplate: reset }))?.branchNameTemplate,
+        ).toBeNull();
+        expect((await caller.project.get({ id })).branchNameTemplate).toBeNull();
+      }
     });
 
     it("keeps repository columns all-or-none when description is supplied", async () => {
@@ -466,5 +522,78 @@ describe("project-update-validator-max-todos", () => {
         await destroyTestDatabase(pglite);
       }
     });
+  });
+});
+
+describe("branch name rendering", () => {
+  const inputs = { label: "Feature Work", channel: "45", number: 7, slug: "login" };
+  it("normalizes labels and collapses absent origin issue tokens", () => {
+    expect(branchLabelValue(" -- FEATURE *** Work! ")).toBe("feature-work");
+    expect(branchLabelValue("X".repeat(45))).toBe("x".repeat(40));
+    expect(branchLabelValue(null)).toBe("unc");
+    expect(branchLabelValue("///")).toBe("unc");
+    expect(renderBranchName("{label}/{number}-{channel}-{slug}", inputs)).toBe(
+      "feature-work/7-45-login",
+    );
+    const absent = { ...inputs, label: null, channel: null };
+    expect(renderBranchName("{label}/{number}-{channel}-{slug}", absent)).toBe("unc/7-login");
+    expect(renderBranchName("work/{number}_{channel}", absent)).toBe("work/7");
+    expect(renderBranchName("work/{channel}.{number}", absent)).toBe("work/7");
+    expect(renderBranchName("work/{number}_{channel}.{slug}", absent)).toBe("work/7_login");
+    expect(renderBranchName("{channel}/{number}", absent)).toBeNull();
+    expect(renderBranchName("{label}/{slug}-{number}", absent)).toBeNull();
+  });
+  it("uses wire names and suffixes without reinterpreting the base", () => {
+    expect(defaultAgentBranchName(inputs, "coordinator")).toBe("unc/login-7/coordinator");
+    expect(defaultAgentBranchName(inputs, "ts", "-followup-2")).toBe("unc/login-7/ts-followup-2");
+    expect(customAgentBranchName("work/7", "coordinator")).toBe("work/7");
+    expect(customAgentBranchName("work/7", "ts")).toBe("work/7-ts");
+    expect(customAgentBranchName("work/7", "coordinator", "-followup-2")).toBe("work/7-followup-2");
+    expect(customAgentBranchName("work/7", "ts", "-checkpoint-id")).toBe("work/7-ts-checkpoint-id");
+  });
+  it("reserves default directories but not unrelated siblings", () => {
+    for (const name of ["unc/a-1", "unc/add-login-123/ts", "unc/a-1-2/x"])
+      expect(isInDefaultNamespace(name)).toBe(true);
+    for (const name of ["unc/7-login", "unc/add-login-123-ts", "work/add-login-123", "unc/A-1"])
+      expect(isInDefaultNamespace(name)).toBe(false);
+  });
+  it("rejects invalid ref syntax and lengths", () => {
+    for (const name of [
+      "",
+      "/a",
+      "a/",
+      "a//b",
+      "a..b",
+      "-a",
+      "a.",
+      "a/.b",
+      "a.lock/b",
+      "a/b.lock",
+      "a b",
+      "a\\b",
+      "a~b",
+      "a".repeat(201),
+    ])
+      expect(isValidBranchName(name)).toBe(false);
+    for (const name of ["a", "Work/a_b-1.2", "a".repeat(200)])
+      expect(isValidBranchName(name)).toBe(true);
+  });
+  it("extracts only a well-formed forge issue origin", () => {
+    for (const provider of ["github", "gitlab"]) {
+      expect(
+        originChannelBranchKey(
+          JSON.stringify([provider, "issue_comment", { targetKind: "issue", number: 45 }]),
+        ),
+      ).toBe("45");
+    }
+    for (const key of [
+      null,
+      "bad JSON",
+      "{}",
+      JSON.stringify(["github", "issue_comment", { targetKind: "pr", number: 45 }]),
+      JSON.stringify(["slack", "thread", { number: 45 }]),
+      JSON.stringify(["github", "issue_comment", { targetKind: "issue", number: -1 }]),
+    ])
+      expect(originChannelBranchKey(key)).toBeNull();
   });
 });

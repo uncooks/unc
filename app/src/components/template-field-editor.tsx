@@ -12,9 +12,16 @@ import {
   placeholderPathValidation,
   placeholderQueryRange,
   listTemplatePathOptions,
+  fixedTemplatePlugins,
+  type FixedTemplateToken,
 } from "@/lib/milkdown-placeholder";
-import { milkdownPopoverPositioning, repositionMilkdownPopover } from "@/lib/milkdown-floating";
+import {
+  MenuDismissal,
+  milkdownPopoverPositioning,
+  repositionMilkdownPopover,
+} from "@/lib/milkdown-floating";
 import { MilkdownEditor, type MilkdownComposerHandle } from "@/components/milkdown-editor";
+import { useEventCallback } from "@/hooks/use-event-callback";
 import { cn } from "@/lib/utils";
 
 export const TemplateEventSchemaContext = createContext<PayloadSchema>(EVENT_ENVELOPE_SCHEMA);
@@ -22,7 +29,12 @@ export const TemplateEventSchemaContext = createContext<PayloadSchema>(EVENT_ENV
 export interface TemplateFieldEditorProps {
   value: string;
   onChange: (value: string) => void;
-  schema: PayloadSchema;
+  schema?: PayloadSchema;
+  /** Mount-stable tokens for a plain, non-Markdown template. */
+  tokens?: readonly FixedTemplateToken[];
+  onSubmit?: () => void;
+  onSuggestionsOpenChange?: (open: boolean) => void;
+  ariaLabel?: string;
   eventSchema?: PayloadSchema;
   taskSchema?: PayloadSchema;
   disabled?: boolean;
@@ -33,10 +45,16 @@ export interface TemplateFieldEditorProps {
   composerRef?: React.RefObject<MilkdownComposerHandle | null>;
 }
 
+const EMPTY_SCHEMA: PayloadSchema = { type: "object" };
+
 export function TemplateFieldEditor({
   value,
   onChange,
-  schema,
+  schema = EMPTY_SCHEMA,
+  tokens,
+  onSubmit,
+  onSuggestionsOpenChange,
+  ariaLabel,
   eventSchema: suppliedEventSchema,
   taskSchema,
   singleLine,
@@ -47,18 +65,18 @@ export function TemplateFieldEditor({
 }: TemplateFieldEditorProps) {
   const contextEventSchema = useContext(TemplateEventSchemaContext);
   const eventSchema = suppliedEventSchema ?? contextEventSchema;
-  const [bridge] = useState(() => new PlaceholderBridge());
+  const [bridge] = useState(() => new PlaceholderBridge(tokens));
   const plugins = useMemo(
     () => [
-      ...placeholderPlugins,
+      ...(bridge.fixedValidPath ? fixedTemplatePlugins(bridge.fixedValidPath) : placeholderPlugins),
       placeholderPathValidation(bridge),
       ...placeholderAutocomplete(bridge),
     ],
     [bridge],
   );
   const options = useMemo(
-    () => listTemplatePathOptions(schema, eventSchema, { task: taskSchema }),
-    [schema, eventSchema, taskSchema],
+    () => tokens ?? listTemplatePathOptions(schema, eventSchema, { task: taskSchema }),
+    [tokens, schema, eventSchema, taskSchema],
   );
   useEffect(() => {
     bridge.setPayloadSchema(schema);
@@ -70,6 +88,8 @@ export function TemplateFieldEditor({
     bridge.setTaskSchema(taskSchema);
   }, [bridge, taskSchema]);
   const menu = useRef<HTMLDivElement>(null);
+  const [dismissal] = useState(() => new MenuDismissal());
+  const notifySuggestions = useEventCallback((open: boolean) => onSuggestionsOpenChange?.(open));
   const [show, setShow] = useState(false);
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
@@ -83,20 +103,32 @@ export function TemplateFieldEditor({
   useEffect(() => {
     const content = menu.current;
     if (!content) return;
+    let open = false;
     const provider = new SlashProvider({
       content,
       trigger: "{",
       debounce: 50,
       ...milkdownPopoverPositioning(),
       shouldShow: (view) =>
-        view.editable && bridge.armed && placeholderQueryRange(view.state) !== null,
+        view.editable &&
+        bridge.armed &&
+        (!bridge.fixedValidPath || (view.hasFocus() && !dismissal.holds(view.state))) &&
+        placeholderQueryRange(view.state) !== null,
     });
     provider.onShow = () => {
       setShow(true);
       setSelected(0);
+      if (!open) {
+        open = true;
+        notifySuggestions(true);
+      }
     };
     provider.onHide = () => {
       setShow(false);
+      if (open) {
+        open = false;
+        notifySuggestions(false);
+      }
     };
     bridge.setProvider(provider);
     bridge.setViewHandler((view) => {
@@ -107,16 +139,28 @@ export function TemplateFieldEditor({
       bridge.setProvider(null);
       bridge.setViewHandler(null);
     };
-  }, [bridge]);
+  }, [bridge, dismissal, notifySuggestions]);
 
+  const submit = useEventCallback(() => onSubmit?.());
+  const canSubmit = onSubmit !== undefined;
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
       const { show, rows, active } = live.current;
       const view = bridge.view;
-      if (!show || !view?.hasFocus()) return;
+      if (!view?.hasFocus()) return;
+      if (canSubmit && (event.isComposing || view.composing)) return;
+      if (!show) {
+        if (canSubmit && view.editable && event.key === "Enter") {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          submit();
+        }
+        return;
+      }
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopImmediatePropagation();
+        if (bridge.fixedValidPath) dismissal.dismiss(view.state);
         bridge.provider?.hide();
         return;
       }
@@ -131,7 +175,7 @@ export function TemplateFieldEditor({
       } else if (event.key === "Enter" && rows[active]) {
         event.preventDefault();
         event.stopImmediatePropagation();
-        insertPlaceholder(view, rows[active].path);
+        insertPlaceholder(view, rows[active].path, bridge.fixedValidPath);
         bridge.provider?.hide();
       }
     };
@@ -139,7 +183,7 @@ export function TemplateFieldEditor({
     return () => {
       window.removeEventListener("keydown", keydown, true);
     };
-  }, [bridge]);
+  }, [bridge, canSubmit, dismissal, submit]);
   useEffect(() => {
     if (show && bridge.view && menu.current) {
       repositionMilkdownPopover(bridge.view, menu.current);
@@ -155,11 +199,19 @@ export function TemplateFieldEditor({
         value={value}
         composerRef={composerRef}
         onChange={onChange}
+        onBlur={
+          bridge.fixedValidPath
+            ? () => {
+                if (bridge.view) dismissal.dismiss(bridge.view.state);
+                bridge.provider?.hide();
+              }
+            : undefined
+        }
         editable={!disabled}
         singleLine={singleLine}
         extraPlugins={plugins}
         placeholder={placeholder}
-        ariaLabel={placeholder ?? "Template text"}
+        ariaLabel={ariaLabel ?? placeholder ?? "Template text"}
       />
       <div
         ref={menu}
@@ -185,11 +237,11 @@ export function TemplateFieldEditor({
             )}
             onMouseDown={(event) => {
               event.preventDefault();
-              if (bridge.view) insertPlaceholder(bridge.view, path);
+              if (bridge.view) insertPlaceholder(bridge.view, path, bridge.fixedValidPath);
               bridge.provider?.hide();
             }}
           >
-            <span className="block font-mono text-xs">{path}</span>
+            <span className="block font-mono text-xs">{tokens ? `{${path}}` : path}</span>
             {description ? (
               <span className="block text-xs text-muted-foreground">{description}</span>
             ) : null}

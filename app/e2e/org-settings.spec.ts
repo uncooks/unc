@@ -171,6 +171,9 @@ test.describe("Org settings — Runtimes", () => {
       "Environment",
     ]);
     await expect(detail.getByTestId("runtime-settings-dedicated-to")).toHaveText("Shared");
+    const name = detail.getByTestId("runtime-settings-name");
+    await expect(name).toHaveValue("Org-Runtime-E2E");
+    await name.fill("Org-Runtime-Renamed");
     const maxAgents = detail.getByTestId("runtime-settings-max-agents");
     const idleTimeout = detail.getByTestId("runtime-settings-idle-timeout");
     await expect(idleTimeout).toHaveValue("2");
@@ -185,6 +188,7 @@ test.describe("Org settings — Runtimes", () => {
     await expect(detail).toBeHidden();
     await toolchainForm.getByRole("button", { name: "Cancel" }).click();
     await expect(detail).toBeVisible();
+    await expect(name).toHaveValue("Org-Runtime-Renamed");
     await expect(maxAgents).toHaveValue("7");
     await expect(idleTimeout).toHaveValue("2.5");
 
@@ -225,14 +229,21 @@ test.describe("Org settings — Runtimes", () => {
     await toolchainForm.getByTestId("runtime-toolchain-version").fill("1.7.1");
     await toolchainForm.getByTestId("runtime-toolchain-save").click();
     await expect(detail.getByTestId("runtime-toolchain-row-jq@1.7.1")).toBeVisible();
+    await expect(name).toHaveValue("Org-Runtime-Renamed");
     await expect(maxAgents).toHaveValue("7");
     await expect(idleTimeout).toHaveValue("2.5");
 
     const save = detail.getByTestId("runtime-settings-save");
     await save.click();
     await expect(save).toBeDisabled();
+    await expect(name).toHaveValue("Org-Runtime-Renamed");
     await expect(maxAgents).toHaveValue("7");
     await expect(idleTimeout).toHaveValue("2.5");
+    await expect(page.getByTestId("settings-subview-title")).toHaveText("Org-Runtime-Renamed");
+    await page.getByTestId("settings-modal-back").click();
+    await expect(row).toContainText("Org-Runtime-Renamed");
+    await row.getByTestId("runtime-row-name").click();
+    await expect(detail).toBeVisible({ timeout: UI_TIMEOUT });
 
     // ── Delete via the AlertDialog confirm ──
     await page.getByTestId(`org-runtime-delete-${runtimeId}`).click();

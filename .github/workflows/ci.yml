@@ -18,8 +18,13 @@ env:
 jobs:
   test-app:
     runs-on: ubuntu-latest
+    env:
+      # V8 sizes its default heap from the machine's RAM, which is too small for Vitest here.
+      NODE_OPTIONS: --max-old-space-size=4096
     steps:
       - uses: actions/checkout@v4
+      # The type-aware check peaks at ~17 GiB.
+      - run: .github/scripts/runner-headroom.sh 16
       - uses: actions/setup-node@v4
         with:
           node-version: 26
@@ -42,6 +47,41 @@ jobs:
       - run: pnpm test
         working-directory: app
 
+  # One production `next build` for every e2e shard and for test-app-e2e-runtime.
+  # It peaks at ~13 GiB, which a runner holds only with swap, and swap needs the
+  # host, so the build runs in a `docker run` of the shards' image rather than as
+  # a container job: the `.next` it ships was made by the Node the shards serve it
+  # with. ensure-build runs `next build --webpack` and records the content of
+  # every build input in .next/unc-build-inputs.json. Each shard checks that
+  # against its own checkout and skips the build.
+  build-e2e-app:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: .github/scripts/runner-headroom.sh 16
+      - name: Build the app with the e2e harness
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w/app \
+            -e NODE_OPTIONS=--max-old-space-size=8192 \
+            node:26-bookworm sh -ec '
+              git config --global --add safe.directory /w
+              npm install -g pnpm@12.18.0
+              pnpm install --frozen-lockfile
+              pnpm exec tsx e2e/harness/ensure-build.ts
+              test -f .next/BUILD_ID
+              test -f .next/unc-build-inputs.json
+            '
+      # .next/cache is webpack's incremental cache: only a later build reads it.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: e2e-app-next
+          path: |
+            app/.next
+            !app/.next/cache
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
   # Keep the full fake-backed Playwright suite separate from Vitest.
   # It executes fresh-database migrations and catches cross-file regressions and
   # rendered-browser behavior that targeted unit/integration tests cannot cover.
@@ -60,6 +100,7 @@ jobs:
   # committed PNGs. Ubuntu's fonts render different pixels. Inside the
   # container the service answers on its hostname, and the image carries Node.
   test-app-e2e:
+    needs: [build-e2e-app]
     runs-on: ubuntu-latest
     container: node:26-bookworm
     strategy:
@@ -96,6 +137,14 @@ jobs:
           psql "$E2E_POSTGRES_URL" -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET full_page_writes = off"
           psql "$E2E_POSTGRES_URL" -v ON_ERROR_STOP=1 -c "SELECT pg_reload_conf()"
       - uses: actions/checkout@v4
+      # The checkout belongs to the runner user and the container runs as root, so
+      # git refuses the repository as dubiously owned. The e2e harness lists the
+      # build inputs with git to accept the shared build.
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - uses: actions/download-artifact@v4
+        with:
+          name: e2e-app-next
+          path: app/.next
       - run: npm install -g pnpm@12.18.0
       - run: pnpm install --frozen-lockfile
         working-directory: app
@@ -209,8 +258,16 @@ jobs:
 
   test-runtime:
     runs-on: ubuntu-latest
+    env:
+      # Every run builds from an empty target/, so incremental state is never reused.
+      CARGO_INCREMENTAL: "0"
+      # Full debug info for every test binary fills the runner's disk at link time.
+      # Line tables keep file:line in panics and backtraces.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
+      # The cold build and test run peak at ~23 GiB with full debug info.
+      - run: .github/scripts/runner-headroom.sh 16
       # The action installs the minimal profile, which leaves out rustfmt.
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -257,7 +314,7 @@ jobs:
           retention-days: 1
 
   test-app-e2e-runtime:
-    needs: [test-runtime]
+    needs: [test-runtime, build-e2e-app]
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -306,6 +363,10 @@ jobs:
         with:
           name: unc-runtime-debug
           path: target/debug
+      - uses: actions/download-artifact@v4
+        with:
+          name: e2e-app-next
+          path: app/.next
       - name: Prepare runtime harness
         run: |
           chmod +x target/debug/unc

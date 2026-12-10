@@ -1378,6 +1378,48 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
     }
   }, 120_000);
 
+  it("bounds runtime demand and intake claims over retry-delayed inbox history", async () => {
+    if (!observer) throw new Error("missing plan observer");
+    await seedPlanRuntimes();
+    const [probe, claim] =
+      requiredFixtureCases(cases, [
+        "runtime-pass:repository-demand",
+        "integration-inbox-delivery:claim",
+      ]) ?? [];
+    if (!probe || !claim) return;
+    // The catalog and suppression fixtures roll back live rows, not their index pages.
+    await observer.query(
+      "VACUUM (ANALYZE) external_failure_blocked_work, external_failure_causes, secrets, projects, integration_inbox_deliveries, integration_inbox",
+    );
+    await observer.query("BEGIN");
+    try {
+      await seedInboxBacklog(
+        observer,
+        `${PLAN_RUNTIME}-owner-account`,
+        "guard-runtime-intake",
+        20000,
+      );
+      await observer.query(
+        `UPDATE integration_inbox_deliveries SET due_at = decision_due_at,
+        retry_not_before = decision_retry_not_before WHERE account_id = $1`,
+        [`${PLAN_RUNTIME}-owner-account`],
+      );
+      await observer.query("ANALYZE integration_inbox_deliveries; ANALYZE integration_inbox");
+      const queues = ["integration_inbox_deliveries", "integration_inbox"];
+      expectWorkBound(await analyzeCase(probe, true), queues);
+      const full = await analyzeCase(claim, true);
+      expect(full["Actual Rows"]).toBe(4);
+      // Bound the admission and locking reads, independently of heap/index writes.
+      for (const cte of ["CTE eligible", "CTE candidates"]) {
+        const discovery = nodes(full).find((node) => node["Subplan Name"] === cte);
+        if (!discovery) throw new Error(`missing ${cte}`);
+        expectWorkBound(discovery, queues);
+      }
+    } finally {
+      await observer.query("ROLLBACK");
+    }
+  }, 120_000);
+
   it("bounds inbox expiry discovery and decision-cohort lookups over 20,000 unrelated deliveries", async () => {
     if (!observer) throw new Error("missing plan observer");
     const [discover, batch, members] =

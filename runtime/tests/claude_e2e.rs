@@ -1302,9 +1302,9 @@ async fn claude_interrupt_queues_next_message() {
     //    Empirical note: when ESC-only interrupt works correctly, BANANA is
     //    processed as part of the interrupted counting session — the "reply
     //    BANANA\r" was already in Claude's input buffer when ESC arrived, so
-    //    Claude processed it immediately. After an interrupt Claude streams the
-    //    reply as AgentResponseDelta(s) and may not emit a final AgentMessage,
-    //    so accept BANANA in either signal. It may appear before or during the
+    //    Claude processed it immediately. After an interrupt Claude may not
+    //    write a final AgentMessage for the reply, so accept BANANA in either
+    //    the message or the screen's `Responding` preview. It may appear before or during the
     //    Working→Idle transition, so we wait for it directly rather than for a
     //    specific Working→Idle sequence.
     //
@@ -1317,7 +1317,11 @@ async fn claude_interrupt_queues_next_message() {
         |s| {
             matches!(
                 s,
-                Signal::AgentMessage { text: t, .. } | Signal::AgentResponseDelta { delta: t, .. }
+                Signal::AgentMessage { text: t, .. }
+                    | Signal::AgentStateChanged {
+                        new_state: AgentState::Working(Some(WorkingActivity::Responding(t))),
+                        ..
+                    }
                     if t.to_uppercase().contains("BANANA")
             )
         },
@@ -1514,7 +1518,11 @@ async fn claude_input_queued_mid_tool_survives_interrupt() {
         |s| {
             matches!(
                 s,
-                Signal::AgentMessage { text: t, .. } | Signal::AgentResponseDelta { delta: t, .. }
+                Signal::AgentMessage { text: t, .. }
+                    | Signal::AgentStateChanged {
+                        new_state: AgentState::Working(Some(WorkingActivity::Responding(t))),
+                        ..
+                    }
                     if t.to_uppercase().contains("BANANA")
             )
         },
@@ -1706,15 +1714,19 @@ async fn claude_interrupt_resubmits_when_idle() {
 
     // 5. The resubmitted message runs and produces BANANA. Its appearance proves
     //    the idle-interrupt did not swallow it. After an interrupt+resubmit Claude
-    //    streams the reply as AgentResponseDelta(s) and may not emit a final
-    //    AgentMessage, so accept BANANA in either signal.
+    //    may not write a final AgentMessage for the reply, so accept BANANA in
+    //    either the message or the screen's `Responding` preview.
     let banana_msg = wait_for_signal(
         &mut sig,
         Duration::from_secs(60),
         |s| {
             matches!(
                 s,
-                Signal::AgentMessage { text: t, .. } | Signal::AgentResponseDelta { delta: t, .. }
+                Signal::AgentMessage { text: t, .. }
+                    | Signal::AgentStateChanged {
+                        new_state: AgentState::Working(Some(WorkingActivity::Responding(t))),
+                        ..
+                    }
                     if t.to_uppercase().contains("BANANA")
             )
         },

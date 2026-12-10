@@ -1,9 +1,13 @@
 import { expect, test, type Page } from "@playwright/test";
 import {
   COMMAND_UI_TIMEOUT,
+  commandRows,
   exerciseQueuedCommand,
+  failCommandLookups,
   gateCommandFrames,
+  gateCommandProcedure,
 } from "./helpers/command-outbox";
+import { agentMenuAction } from "./helpers/behavioral-errors";
 import { loginViaApi } from "./helpers/login";
 import { gotoResolved } from "./helpers/nav";
 import { readTaskEventRows } from "./helpers/client-db";
@@ -16,13 +20,26 @@ const commandLabel = (kind: "stopAgent" | "respawnAgent") =>
   kind === "stopAgent" ? "Stopping…" : "Starting…";
 
 /**
- * The chat status line and the sidebar row, each with the command label it
- * shows: the status line draws it without the trailing ellipsis.
+ * The chat status line and the sidebar row, each with a finder for the command
+ * label it shows. The status line prints it without the trailing ellipsis; the
+ * sidebar chip prints no command text, and its dot carries the label, which
+ * leads the chip's accessible name.
  */
-const agentSurfaces = (page: Page, agentId: number | string, label: string) => [
-  { locator: page.getByTestId("agent-status-line"), label: label.replace(/…$/, "") },
-  { locator: page.getByTestId(`sidebar-agent-row-${String(agentId)}`), label },
-];
+const agentSurfaces = (page: Page, agentId: number | string, label: string) => {
+  const statusLine = page.getByTestId("agent-status-line");
+  const statusText = label.replace(/…$/, "");
+  const row = page.getByTestId(`sidebar-agent-row-${String(agentId)}`);
+  return [
+    { label: statusText, find: () => statusLine.getByText(statusText, { exact: true }) },
+    // The Stop dialog is modal: the row is outside the accessibility tree while it shows.
+    {
+      label,
+      find: () => row.getByRole("button", { name: new RegExp(`^${label}`), includeHidden: true }),
+      // The chip prints no command text beside the dot.
+      printed: () => row.locator('[role="status"]'),
+    },
+  ];
+};
 
 test.describe("Agent command recovery", () => {
   test.describe.configure({ timeout: 120_000 });
@@ -99,21 +116,18 @@ test.describe("Agent command recovery", () => {
       const [statusLine] = surfaces;
       if (!statusLine) throw new Error("status line surface missing");
       // The status-line command label is the lasting pending state: it survives reload and replay.
-      const statusLabel = () => statusLine.locator.getByText(statusLine.label, { exact: true });
+      const statusLabel = statusLine.find;
       // The command label replaces the state label, once per surface.
       const labels = {
         pending: async () => {
-          for (const { locator, label } of surfaces) {
-            await expect(locator.getByText(label, { exact: true })).toHaveCount(1, {
-              timeout: COMMAND_UI_TIMEOUT,
-            });
+          for (const surface of surfaces) {
+            await expect(surface.find()).toHaveCount(1, { timeout: COMMAND_UI_TIMEOUT });
+            if (surface.printed) await expect(surface.printed()).toHaveCount(0);
           }
         },
         idle: async () => {
-          for (const { locator, label } of surfaces) {
-            await expect(locator.getByText(label, { exact: true })).toHaveCount(0, {
-              timeout: COMMAND_UI_TIMEOUT,
-            });
+          for (const { find } of surfaces) {
+            await expect(find()).toHaveCount(0, { timeout: COMMAND_UI_TIMEOUT });
           }
         },
       };
@@ -181,6 +195,98 @@ test.describe("Agent command recovery", () => {
       });
     });
   }
+});
+
+test.describe("ERR-11 Stopping an agent ends an unconfirmed start", () => {
+  test.describe.configure({ timeout: 120_000 });
+
+  // Covers ERR-11.
+  test("ERR-11 Stopping an agent ends an unconfirmed start", async ({
+    page,
+    browser,
+    request,
+    baseURL,
+  }) => {
+    if (!baseURL) throw new Error("baseURL missing");
+    const fixture = await seedCommandFixture(browser, request, baseURL);
+    const startGate = await gateCommandProcedure(page, "task.startTask");
+    const lookups = await failCommandLookups(page);
+    try {
+      const { task } = await fixture.createTask({ created: true });
+      await fixture.openTask(page, task.id);
+      const startButton = page.getByTestId("task-setup-primary");
+      await expect(startButton).toBeEnabled({ timeout: 20_000 });
+      const startRows = async () =>
+        (await commandRows(page)).filter((row) => row.kind === "startTask");
+      let agentId = "";
+
+      await test.step("ERR-11-Start-Unconfirmed", async () => {
+        // The server starts the task; the browser never sees the answer.
+        startGate.release("commit-abort");
+        const before = fixture.runtime.commands().length;
+        await startButton.click();
+        const spawn = await fixture.runtime.waitForCommand(
+          (command) => command.type === "SpawnAgent",
+          { after: before },
+        );
+        agentId = spawn.agentId;
+        await fixture.runtime.emitAgentSpawned(spawn, { pid: 6161 });
+        await fixture.runtime.sendSignal({
+          type: "AgentStateChanged",
+          agentId,
+          state: { newState: "idle" },
+        });
+        await expect(
+          page.getByTestId(`sidebar-agent-row-${agentId}`).getByRole("button", { name: /^Ready/ }),
+        ).toBeVisible({ timeout: COMMAND_UI_TIMEOUT });
+        // Start stays pending: its outcome is unknown and each lookup fails.
+        await expect
+          .poll(async () =>
+            (await startRows()).map((row) => ({
+              state: row.state,
+              hadUnknownAttempt: row.hadUnknownAttempt,
+            })),
+          )
+          .toEqual([{ state: "unknown", hadUnknownAttempt: true }]);
+        await expect.poll(() => lookups.failed()).toBeGreaterThan(1);
+        expect(await startRows()).toHaveLength(1);
+        // The pending Start prints no row and offers no retry ×.
+        await expect(page.getByRole("status").filter({ hasText: /^Starting…/ })).toHaveCount(0);
+        await expect(page.getByRole("button", { name: "Stop retrying Starting…" })).toHaveCount(0);
+      });
+
+      await test.step("ERR-11-Stop-Ends-Retry", async () => {
+        const before = fixture.runtime.commands().length;
+        await agentMenuAction(page, Number(agentId), "Stop agent");
+        await page
+          .locator('[role="alertdialog"][data-open]')
+          .getByRole("button", { name: "Stop agent", exact: true })
+          .click();
+        const stop = await fixture.runtime.waitForCommand(
+          (command) => command.type === "StopAgent",
+          { after: before },
+        );
+        expect(stop.agentId).toBe(agentId);
+        await fixture.runtime.sendSignal({
+          type: "AgentExited",
+          agentId,
+          exitCode: 0,
+          signal: null,
+          exitReason: "stopped",
+        });
+        await expect(
+          page
+            .getByTestId(`sidebar-agent-row-${agentId}`)
+            .getByRole("button", { name: /^Not running/ }),
+        ).toBeVisible({ timeout: COMMAND_UI_TIMEOUT });
+        await expect.poll(startRows).toEqual([]);
+      });
+    } finally {
+      await startGate.dispose();
+      await lookups.dispose();
+      await fixture.runtime.close();
+    }
+  });
 });
 
 test.describe("Manager status recovery", () => {

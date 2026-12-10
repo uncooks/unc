@@ -38,6 +38,7 @@ import type {
 
 vi.mock("@/server/runtime/connection", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
+  runtimeHasCapability: vi.fn(() => false),
   getConnectedRuntimeIds: vi.fn((): string[] => []),
 }));
 
@@ -51,7 +52,7 @@ vi.mock("@/server/runtime/commands", async (importOriginal) => {
   };
 });
 
-import { getConnectedRuntimeIds } from "@/server/runtime/connection";
+import { getConnectedRuntimeIds, runtimeHasCapability } from "@/server/runtime/connection";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import {
   classifyWorktree,
@@ -100,6 +101,7 @@ function tally(measuredBytes: number, measured: number, unmeasured: number): Byt
 }
 
 beforeEach(() => {
+  vi.mocked(runtimeHasCapability).mockReset().mockReturnValue(false);
   vi.mocked(getConnectedRuntimeIds).mockReset().mockReturnValue([]);
   vi.mocked(sendRuntimeCommand).mockReset();
 });
@@ -1833,6 +1835,218 @@ describe("sweepWorktrees: worktreePath clearing", () => {
         )[0];
         expect(after?.p).toBe("");
       }
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});
+
+describe("retained workspace reconciliation", () => {
+  it("charges retained attempts against the global disk sweep cap and counts overlapping directories once", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const rt = "retention-a";
+      vi.mocked(getConnectedRuntimeIds).mockReturnValue([rt, "retention-b"]);
+      vi.mocked(runtimeHasCapability).mockReturnValue(true);
+      const path = mkWirePath("repo", 800);
+      const witness = { root: "1:2", target: "1:3" };
+      const overlap = {
+        kind: "workspace",
+        revision: TEST_SPAWN_INCARNATION,
+        agentId: "800",
+        executionGeneration: 0,
+        spawnIncarnationId: null,
+        ordinal: 1,
+        ownerOrdinal: 1,
+        path,
+        workspace: witness,
+        agentDir: witness,
+        runtimeDir: witness,
+      };
+      let total = 0,
+        saturated = false;
+      vi.mocked(sendRuntimeCommand).mockImplementation((runtime, cmd) => {
+        if (cmd.type === "ListRetainedMetadata") {
+          const entries =
+            runtime === rt
+              ? [overlap]
+              : saturated
+                ? [{ kind: "sessionLocator", agentId: "900", revision: TEST_SPAWN_INCARNATION }]
+                : [];
+          return Promise.resolve(ack({ entries, nextCursor: null }));
+        }
+        if (cmd.type === "ListWorktrees") {
+          const ids =
+            runtime === rt
+              ? [800]
+              : saturated
+                ? Array.from({ length: WORKTREE_SWEEP_MAX_DELETES }, (_, i) => 2000 + i)
+                : [];
+          return Promise.resolve(
+            listWorktreesAck(
+              ids.map((id) => ({
+                repo: "repo",
+                agentId: id,
+                sizeBytes: null,
+                path: mkWirePath("repo", id),
+                hasGitdir: false,
+              })),
+            ),
+          );
+        }
+        if (cmd.type === "RemoveWorktree" || cmd.type === "ReconcileRetainedMetadata") {
+          total++;
+          if (saturated && cmd.type === "ReconcileRetainedMetadata" && runtime === rt)
+            throw new Error("failed cleanup attempt");
+          return Promise.resolve(ack({}));
+        }
+        throw new Error("unexpected command");
+      });
+      const one = await sweepWorktrees(db);
+      expect(one).toMatchObject({
+        retainedPathsListed: 1,
+        retainedRecordsRetired: 1,
+        retainedRecordsAttempted: 1,
+        truncatedByCap: 0,
+        sweepable: 0,
+        deleted: 0,
+      });
+      expect(total).toBe(1);
+      saturated = true;
+      total = 0;
+      const many = await sweepWorktrees(db);
+      expect(many).toMatchObject({
+        retainedPathsListed: 1,
+        retainedRecordsRetired: 1,
+        retainedRecordsAttempted: 2,
+        truncatedByCap: 2,
+        deleted: WORKTREE_SWEEP_MAX_DELETES - 2,
+      });
+      expect(total).toBe(WORKTREE_SWEEP_MAX_DELETES);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+  it("uses CP ownership, not directory presence or task age, and fences a new reference", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { runtimeId } = await createTestRuntime(db, { accountId: "acct-retained" });
+      const s = await scaffoldTask(db, {
+        withWorker: true,
+        withRuntime: { coordinatorRuntimeId: runtimeId, workerRuntimeId: runtimeId },
+        coordinatorState: "unknown",
+        workerState: "unknown",
+      });
+      if (!s.worker) throw new Error("missing worker");
+      const witness = { root: "1:2", target: null };
+      const make = (id: number) => ({
+        kind: "workspace" as const,
+        agentId: String(id),
+        executionGeneration: 0,
+        spawnIncarnationId: null,
+        revision: TEST_SPAWN_INCARNATION,
+        ordinal: 1,
+        ownerOrdinal: 1,
+        path: mkWirePath("repo", id),
+        workspace: witness,
+        agentDir: witness,
+        runtimeDir: witness,
+      });
+      const keep = make(s.coordinator.id),
+        retire = make(s.worker.id),
+        orphan = make(2147483640);
+      await db
+        .update(agents)
+        .set({ worktreePath: keep.path, pid: null })
+        .where(eq(agents.id, s.coordinator.id));
+      await db
+        .update(agents)
+        .set({ worktreePath: "", pid: null })
+        .where(eq(agents.id, s.worker.id));
+      const locator = {
+        kind: "sessionLocator" as const,
+        agentId: orphan.agentId,
+        revision: TEST_SPAWN_INCARNATION,
+      };
+      const demandId = ulid();
+      await db.insert(taskEffects).values({
+        id: demandId,
+        taskId: s.taskId,
+        effectKind: "runtime_stop",
+        target: retire.agentId,
+        state: "dead",
+        payload: {},
+        originCycle: 1,
+        runtimeId,
+        agentId: retire.agentId,
+        executionGeneration: 0,
+        spawnIncarnationId: TEST_SPAWN_INCARNATION,
+      });
+      let late = false,
+        invalid = false;
+      const sent: string[] = [];
+      vi.mocked(sendRuntimeCommand).mockImplementation(
+        async (_rt, cmd, _timeout, _authority, _id, _before, fence) => {
+          if (cmd.type === "ListWorktrees")
+            return cmd.checkPaths
+              ? ack({
+                  entries: [],
+                  unparsed: [],
+                  nextCursor: null,
+                  missingPaths: [],
+                  artifactFreePaths: [],
+                })
+              : listWorktreesAck([]);
+          if (cmd.type === "ListRetainedMetadata") {
+            if (!cmd.cursor) return ack({ entries: [keep, orphan, locator], nextCursor: "second" });
+            return ack({ entries: [retire], nextCursor: invalid ? "second" : null });
+          }
+          if (cmd.type !== "ReconcileRetainedMetadata" || !fence)
+            throw new Error("unexpected command");
+          if (late && cmd.entry.agentId === retire.agentId)
+            await db
+              .update(agents)
+              .set({ worktreePath: retire.path })
+              .where(eq(agents.id, Number(retire.agentId)));
+          await fence(() => {
+            sent.push(cmd.scope + ":" + cmd.entry.agentId);
+          });
+          return ack({});
+        },
+      );
+      // Older runtimes receive only the ordinary directory sweep.
+      await sweepWorktrees(db, { runtimeId });
+      expect(sent).toEqual([]);
+      vi.mocked(runtimeHasCapability).mockReturnValue(true);
+      invalid = true;
+      await sweepWorktrees(db, { runtimeId });
+      expect(sent).toEqual([]);
+      invalid = false;
+      await sweepWorktrees(db, { runtimeId });
+      expect(sent).toEqual([
+        "agent:" + orphan.agentId,
+        "locator:" + orphan.agentId,
+        "workspace:" + retire.agentId,
+      ]);
+      await db.update(taskEffects).set({ state: "pending" }).where(eq(taskEffects.id, demandId));
+      sent.length = 0;
+      await sweepWorktrees(db, { runtimeId });
+      expect(sent).toEqual(["agent:" + orphan.agentId, "locator:" + orphan.agentId]);
+      await db.update(taskEffects).set({ state: "dead" }).where(eq(taskEffects.id, demandId));
+      for (const outcome of ["error", "success"] as const) {
+        await setClosedTaskState(db, s.taskId, WITHIN_GRACE_FINISHED_AT(), outcome);
+        sent.length = 0;
+        await sweepWorktrees(db, { runtimeId });
+        expect(sent).toEqual([
+          "agent:" + orphan.agentId,
+          "locator:" + orphan.agentId,
+          "workspace:" + retire.agentId,
+        ]);
+      }
+      sent.length = 0;
+      late = true;
+      await sweepWorktrees(db, { runtimeId });
+      expect(sent).toEqual(["agent:" + orphan.agentId, "locator:" + orphan.agentId]);
     } finally {
       await destroyTestDatabase(pglite);
     }

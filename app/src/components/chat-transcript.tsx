@@ -107,6 +107,9 @@ declare global {
 /** Within this many px of the end still reads as "at the bottom". */
 const BOTTOM_SLACK = 80;
 
+/** Gap left above a jump target that lands at the top edge. */
+const JUMP_TOP_GAP = 16;
+
 /** How long a focused message row holds its highlight before fading out. */
 const FOCUS_FLASH_MS = 1800;
 
@@ -629,6 +632,25 @@ export const ChatTranscript = memo(function ChatTranscript({
         if (!vp) return;
         if (vp.scrollTop > 8) scrollToTop();
         else scrollToBottom("smooth");
+      },
+      // Fit is judged on `el`'s own offset; the top gap applies only when the
+      // tail overflows. The press that asked for this opened a gesture window,
+      // and this scroll must not read as the reader's: landing near the end
+      // inside that window would stick the transcript again.
+      revealFrom: (el) => {
+        const vp = viewportOf();
+        if (!vp?.contains(el)) return;
+        const offset =
+          el.getBoundingClientRect().top - vp.getBoundingClientRect().top + vp.scrollTop;
+        const max = vp.scrollHeight - vp.clientHeight;
+        if (offset >= max - 1) {
+          scrollToBottom();
+          return;
+        }
+        windowRef.current?.cancel();
+        stuckRef.current = false;
+        intentAtRef.current = Number.NEGATIVE_INFINITY;
+        vp.scrollTo({ top: Math.max(0, offset - JUMP_TOP_GAP), behavior: "instant" });
       },
     }),
     [viewportOf, scrollToTop, scrollToBottom],

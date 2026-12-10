@@ -407,18 +407,28 @@ describe("groupTranscriptDisplayItems — existing tool/system behaviour", () =>
 
 describe("groupTranscriptDisplayItems — passive activity clusters", () => {
   it("collapses consecutive passive metadata across kinds", () => {
-    const items = groupTranscriptDisplayItems([tool({ tool: "get_task" }), check(), system()]);
+    const items = groupTranscriptDisplayItems([tool({ tool: "get_task" }), mcp(), system()]);
 
     expect(items).toHaveLength(1);
     const activity = items[0];
     if (activity?.type !== "activity-group") throw new Error("expected an activity-group");
     expect(activity.items.map((item) => firstEventOfDisplayItem(item)?.kind)).toEqual([
       "tool",
-      "check",
+      "external-mcp-call",
       "system",
     ]);
     expect(activity.idx).toBe(0);
   });
+
+  it.each([{ failed: [] }, { failed: ["lint"] }])(
+    "keeps checks standalone and splits passive runs (failed=$failed)",
+    ({ failed }) => {
+      const checks = check({ failed });
+      const items = groupTranscriptDisplayItems([tool(), system(), checks, tool(), mcp()]);
+      expect(items.map((item) => item.type)).toEqual(["activity-group", "event", "activity-group"]);
+      expect(items[1]).toMatchObject({ type: "event", ev: checks, idx: 2 });
+    },
+  );
 
   it("clusters tool calls while keeping errors, running work, and other actionable metadata outside", () => {
     const events: ChatTranscriptEvent[] = [
@@ -457,7 +467,7 @@ describe("groupTranscriptDisplayItems — passive activity clusters", () => {
       system({ agentId: 9 }),
       agent({ agentId: 9 }),
       tool({ agentId: 9 }),
-      check({ agentId: 9 }),
+      mcp({ agentId: 9 }),
     ]);
 
     expect(items.map((item) => item.type)).toEqual(["event", "event", "event", "activity-group"]);
@@ -485,7 +495,7 @@ describe("firstEventOfDisplayItem", () => {
   });
 
   it("resolves the first event inside an activity cluster", () => {
-    const items = groupTranscriptDisplayItems([tool(), check()]);
+    const items = groupTranscriptDisplayItems([tool(), system()]);
     const activity = items[0];
     if (activity?.type !== "activity-group") throw new Error("expected an activity-group");
     expect(firstEventOfDisplayItem(activity)?.kind).toBe("tool");

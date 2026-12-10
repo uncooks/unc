@@ -240,7 +240,7 @@ export function TranscriptProseRow({
             second way to do the same thing on every long message. It stays a
             real button rather than becoming decoration, because the row's own
             click handler is a convenience and this is the part a keyboard
-            reaches. */}
+            reaches. On touch, which has no hover, it is always shown. */}
           {togglable ? (
             <button
               type="button"

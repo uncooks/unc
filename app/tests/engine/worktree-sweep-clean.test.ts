@@ -23,7 +23,8 @@ vi.mock("@/server/runtime/connection", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
   getConnectedRuntimeIds: vi.fn((): string[] => []),
   isRuntimeConnected: vi.fn(() => true),
-  runtimeHasCapability: vi.fn(() => true),
+  // These runtimes enumerate worktrees, not retained metadata.
+  runtimeHasCapability: vi.fn(() => false),
 }));
 
 vi.mock("@/server/runtime/commands", async (importOriginal) => {
@@ -340,7 +341,11 @@ describe("sweepWorktrees: the cleanup command on kept trees", () => {
       // A pass-wide `cleaned === 0` test would stay silent here: the healthy
       // runtime's success would cancel the broken one's total failure.
       const lines = warn.mock.calls.map((call) => String(call[0]));
-      expect(lines.some((line) => line.includes(`runtime ${brokenRuntimeId}`))).toBe(true);
+      expect(lines).toContainEqual(
+        expect.stringContaining(
+          `runtime ${brokenRuntimeId}: 1 eligible kept tree(s) and NONE were cleaned`,
+        ),
+      );
       expect(lines.some((line) => line.includes(`runtime ${runtimeId}:`))).toBe(false);
       warn.mockRestore();
     } finally {

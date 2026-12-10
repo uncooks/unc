@@ -29,6 +29,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { cn } from "@/lib/utils";
+import { useChatScroller } from "@/contexts/chat-scroll";
 import { containsCustomLink } from "@/lib/custom-link";
 import { TUI_ANSWER_ACK_TIMEOUT_MS, tuiAnswerAttemptLost } from "@/lib/tui-answer-attempt";
 
@@ -262,6 +263,13 @@ export function AskingUserPanel(props: AskingUserPanelProps) {
   // The TUI answer whose ack is outstanding, and the ids it reserved.
   const tuiReservation = useRef<{ requestId: string; token: number; text: string } | null>(null);
 
+  // A tab switch the chat still has to bring into view, and the one waiting for
+  // its answer editor, which adds a line once ready. Both name the question set
+  // they belong to, so a new set (a TUI reset to tab 0 included) never
+  // inherits them.
+  const pendingRevealRef = useRef<{ tab: number; key: string } | null>(null);
+  const awaitingEditorRef = useRef<{ tab: number; key: string } | null>(null);
+
   // Reset state when the question source identity changes — handles the case
   // of back-to-back TUI dialogs reusing this component instance. Uses the
   // documented setState-during-render pattern keyed on a prior-snapshot
@@ -351,6 +359,35 @@ export function AskingUserPanel(props: AskingUserPanelProps) {
     };
   }, [isMulti, activeTab, questionsKey]);
 
+  // -- Tab switch reveal --------------------------------------------------------
+  // A switched-to question is judged against its settled layout: the full
+  // title below the tab bar lands one commit after the switch, so the reveal
+  // waits until the measured truncation is the rendered one.
+  const chatScroller = useChatScroller();
+  const tabBarRef = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    const pending = pendingRevealRef.current;
+    if (pending?.tab !== activeTab || pending.key !== questionsKey) return;
+    const title = activeTitleRef.current;
+    const truncated = isMulti && !!title && title.scrollWidth > title.clientWidth + 1;
+    if (truncated !== activeTitleTruncated) return;
+    pendingRevealRef.current = null;
+    const tabBar = tabBarRef.current;
+    if (!tabBar || !chatScroller) return;
+    awaitingEditorRef.current = pending;
+    chatScroller.revealFrom(tabBar);
+  }, [activeTab, activeTitleTruncated, questionsKey, isMulti, chatScroller]);
+  const handleEditorReady = useCallback(
+    (qi: number) => {
+      const awaiting = awaitingEditorRef.current;
+      if (awaiting?.tab !== qi || awaiting.key !== questionsKey) return;
+      awaitingEditorRef.current = null;
+      const tabBar = tabBarRef.current;
+      if (tabBar) chatScroller?.revealFrom(tabBar);
+    },
+    [questionsKey, chatScroller],
+  );
+
   // -- File upload wiring ------------------------------------------------------
   // One uploader, drop target and add menu for the panel. Uploaded files land
   // as upload pills in the active question's free text; the answer delivery
@@ -425,6 +462,17 @@ export function AskingUserPanel(props: AskingUserPanelProps) {
   );
   const allAnswered = questions.length > 0 && answeredCount === questions.length;
 
+  /** Moves to question `qi`; a real change also asks the chat to show it. */
+  const switchTab = useCallback(
+    (qi: number) => {
+      if (qi === activeTab) return;
+      pendingRevealRef.current = { tab: qi, key: questionsKey };
+      awaitingEditorRef.current = null;
+      setActiveTab(qi);
+    },
+    [activeTab, questionsKey, setActiveTab],
+  );
+
   const handleTabClick = useCallback(
     (qi: number) => {
       if (qi === activeTab) return;
@@ -433,9 +481,9 @@ export function AskingUserPanel(props: AskingUserPanelProps) {
       if (live !== undefined) {
         setFreeTexts((prev) => new Map(prev).set(activeTab, live));
       }
-      setActiveTab(qi);
+      switchTab(qi);
     },
-    [activeTab, composerRefs, setFreeTexts, setActiveTab],
+    [activeTab, composerRefs, setFreeTexts, switchTab],
   );
 
   const advanceTab = useCallback(
@@ -444,12 +492,12 @@ export function AskingUserPanel(props: AskingUserPanelProps) {
       for (let i = 1; i <= questions.length; i++) {
         const candidate = (qi + i) % questions.length;
         if (!isAnswered(candidate)) {
-          setActiveTab(candidate);
+          switchTab(candidate);
           return;
         }
       }
     },
-    [isMulti, questions.length, isAnswered, setActiveTab],
+    [isMulti, questions.length, isAnswered, switchTab],
   );
 
   // -- Choice click ------------------------------------------------------------
@@ -585,7 +633,7 @@ export function AskingUserPanel(props: AskingUserPanelProps) {
       const firstUnanswered = questions.findIndex((_, qi) => !isAnsweredWith(texts, qi));
       if (firstUnanswered !== -1) {
         setFreeTexts(texts);
-        setActiveTab(firstUnanswered);
+        switchTab(firstUnanswered);
         return;
       }
       if (isAsk) {
@@ -633,7 +681,7 @@ export function AskingUserPanel(props: AskingUserPanelProps) {
       heldText,
       buildAskAnswers,
       setFreeTexts,
-      setActiveTab,
+      switchTab,
       buildTuiAnswers,
       questions,
       isAnsweredWith,
@@ -798,7 +846,11 @@ export function AskingUserPanel(props: AskingUserPanelProps) {
 
       {/* Tab bar for multi-question */}
       {isMulti && (
-        <div className="flex items-center gap-3 mb-2 border-b border-[var(--line)]">
+        <div
+          ref={tabBarRef}
+          data-testid="question-tabs"
+          className="flex items-center gap-3 mb-2 border-b border-[var(--line)]"
+        >
           {questions.map((q, qi) => {
             const answered = isAnswered(qi);
             const active = qi === activeTab;
@@ -951,6 +1003,9 @@ export function AskingUserPanel(props: AskingUserPanelProps) {
                 offerJoinableRoles={offerJoinableRoles}
                 insertRef={insertRefs[qi]}
                 composerRef={composerRefs[qi]}
+                onReady={() => {
+                  handleEditorReady(qi);
+                }}
                 value={freeTexts.get(qi) ?? ""}
                 onChange={(text) => {
                   handleFreeTextChange(qi, text);

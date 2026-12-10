@@ -104,14 +104,14 @@ describe("compiledSql", () => {
     it("bounds the shared repository predicate", () => {
       expect(
         Buffer.byteLength(render(db, runtimeRepositoryDemandSql("rt-idle", at)).sql),
-      ).toBeLessThan(63_000);
+      ).toBeLessThan(57_000);
     });
 
     it.each([undefined, at])(
       "hasRuntimeDueWork runs the direct statement (now %s)",
       async (now) => {
         const statement = await executed(() => hasRuntimeDueWork(db, "rt-idle", now));
-        expect(Buffer.byteLength(statement.sql)).toBeLessThan(84_000);
+        expect(Buffer.byteLength(statement.sql)).toBeLessThan(now ? 77_000 : 78_000);
         expect(statement).toEqual(
           render(
             db,

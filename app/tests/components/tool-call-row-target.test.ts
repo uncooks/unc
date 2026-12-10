@@ -99,6 +99,9 @@ const searches = vi.hoisted(() => ({
 }));
 // Preview reads: which ran (enabled) and with what input.
 const previews = vi.hoisted(() => ({ reads: [] as { path: string; input: object }[] }));
+const channelRoster = vi.hoisted(() => ({
+  channels: [] as { id: string; label: string; url: string | null }[],
+}));
 const readWhenEnabled =
   <T>(path: string, data: T) =>
   (input: object, opts?: { enabled?: boolean }) => {
@@ -142,6 +145,9 @@ vi.mock("@/components/providers", () => ({
       kinds: { useQuery: () => ({ data: [{ id: "k-1", name: "entity" }] }) },
     },
     project: { get: { useQuery: () => ({ data: undefined }) } },
+    task: {
+      channels: { list: { useQuery: () => ({ data: { channels: channelRoster.channels } }) } },
+    },
   },
 }));
 // The drawer portals out of a static render; its body renders in place here.
@@ -190,6 +196,7 @@ beforeEach(() => {
   opened.calls = [];
   drawers.calls = [];
   toasts.errors = [];
+  channelRoster.channels = [];
 });
 
 describe("toolTarget", () => {
@@ -316,8 +323,11 @@ describe("ToolCallRow target", () => {
 });
 
 it("renders the real core post_to_channel audit without provider-ledger rows", () => {
-  const { html } = render(tool("post_to_channel", { channel: "core-channel", fileCount: 0 }));
-  expect(html).toContain("post_to_channel");
+  const audit = tool("post_to_channel", { channel: "core-channel", fileCount: 0 });
+  channelRoster.channels = [{ id: "core-channel", label: "#support", url: null }];
+  expect(render(audit, "task-1").html).toContain("posted to #support");
+  channelRoster.channels = [];
+  expect(render(audit, "task-1").html).toContain("posted to a channel");
 });
 
 describe("ToolCallRow linked-project scope", () => {

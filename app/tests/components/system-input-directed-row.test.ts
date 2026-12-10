@@ -1,8 +1,34 @@
 import { createElement, type ComponentProps } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { TranscriptRowScope } from "@/contexts/transcript-row-state";
+import { TranscriptRowState } from "@/lib/chat-transcript-window";
 import { UncLinkProvider } from "@/contexts/unc-link";
 import type { ChatTranscriptEvent } from "@/lib/chat-transcript-events";
+
+const { rosterQuery, slackNamesQuery, projectQuery, memberQuery } = vi.hoisted(() => ({
+  rosterQuery: vi.fn(),
+  slackNamesQuery: vi.fn(),
+  projectQuery: vi.fn(),
+  memberQuery: vi.fn(),
+}));
+vi.mock("@/components/providers", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/components/providers")>();
+  return {
+    ...actual,
+    trpc: {
+      task: {
+        list: actual.trpc.task.list,
+        channels: { list: { useQuery: rosterQuery } },
+        slackMentionNames: { useQuery: slackNamesQuery },
+      },
+      search: actual.trpc.search,
+      project: { get: { useQuery: projectQuery } },
+      member: { list: { useQuery: memberQuery } },
+    },
+  };
+});
 
 // The prose body renders through `MarkdownView`, whose link interceptor needs
 // providers this test has no reason to mount. This test is about the directed
@@ -13,6 +39,9 @@ vi.mock("@/components/markdown-view", () => ({
 }));
 
 const { DirectedMessageRow } = await import("@/components/chat-transcript");
+const { ChannelMessageRow, ChannelEventRow, ChannelPostRow } =
+  await import("@/components/chat/channel-rows");
+const { CheckTranscriptRow } = await import("@/components/chat/check-row");
 const { ChatVerboseSsrProvider } = await import("@/components/chat-verbose");
 
 const base: Extract<ChatTranscriptEvent, { kind: "directed" }> = {
@@ -204,5 +233,250 @@ describe("DirectedMessageRow", () => {
       expect(html).toContain("Not delivered (dropped)");
       expect(html).not.toContain("delivered-text");
     });
+  });
+});
+
+describe("channel transcript rows", () => {
+  const message: Extract<ChatTranscriptEvent, { kind: "channel-message" }> = {
+    id: "message",
+    kind: "channel-message",
+    agentId: null,
+    recipientAgentId: 7,
+    createdAt: "2026-12-01T10:00:00.000Z",
+    body: "Hello <@U0123456789>\nSecond line",
+    deliveredText: "Framed input",
+    integration: {
+      provider: "slack",
+      eventType: "slack.thread_reply",
+      author: { kind: "external", providerUserId: "U0123456789" },
+      channel: { id: "c1", provider: "slack", kind: "thread" },
+    },
+  };
+  const machine: Extract<ChatTranscriptEvent, { kind: "channel-event" }> = {
+    ...message,
+    id: "event",
+    kind: "channel-event",
+    integration: {
+      provider: "github",
+      eventType: "github.ci",
+      channel: { id: "pr1", provider: "github", kind: "pr_comment" },
+      author: { kind: "machine" },
+    },
+    body: "Build failed\nRun details",
+  };
+  const post: Extract<ChatTranscriptEvent, { kind: "channel-post" }> = {
+    id: "post",
+    createdAt: message.createdAt,
+    kind: "channel-post",
+    agentId: 7,
+    channelPost: {
+      channelId: "pr1",
+      provider: "github",
+      kind: "pr_comment",
+      text: "Fixed the checks",
+      fileCount: 2,
+      opIds: ["op1", "op2"],
+    },
+    deliveryFailure: "Not delivered. The provider rejected the delivery.",
+  };
+  const check: Extract<ChatTranscriptEvent, { kind: "check" }> = {
+    id: "check",
+    kind: "check",
+    agentId: 7,
+    createdAt: message.createdAt,
+    prNumber: 42,
+    succeeded: ["quality / lint"],
+    failed: [],
+  };
+  beforeEach(() => {
+    rosterQuery.mockReset().mockReturnValue({ data: { channels: [] } });
+    slackNamesQuery.mockReset().mockReturnValue({ data: {} });
+    projectQuery.mockReset().mockReturnValue({ data: { accountId: "a1" } });
+    memberQuery.mockReset().mockReturnValue({ data: [{ userId: "alice", name: "Alice Member" }] });
+  });
+  function render(
+    ev: typeof message | typeof machine | typeof post | typeof check,
+    expanded = false,
+    verbose = true,
+  ) {
+    const store = new TranscriptRowState();
+    store.set(ev.id, `${ev.kind === "check" ? "checks" : ev.kind}:${ev.id}`, expanded);
+    const context = { projectId: "p1", taskId: "t1" };
+    const row =
+      ev.kind === "channel-message"
+        ? createElement(ChannelMessageRow, { ev, ...context })
+        : ev.kind === "channel-event"
+          ? createElement(ChannelEventRow, { ev, ...context })
+          : ev.kind === "check"
+            ? createElement(CheckTranscriptRow, { event: ev })
+            : createElement(ChannelPostRow, { ev, actorName: "coordinator", ...context });
+    const queryClient = new QueryClient();
+    const scopeProps: ComponentProps<typeof TranscriptRowScope> = {
+      store,
+      row: ev.id,
+      children: row,
+    };
+    const verboseProps: ComponentProps<typeof ChatVerboseSsrProvider> = {
+      value: verbose,
+      children: createElement(TranscriptRowScope, scopeProps),
+    };
+    try {
+      return renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(ChatVerboseSsrProvider, verboseProps),
+        ),
+      );
+    } finally {
+      queryClient.clear();
+    }
+  }
+
+  it("labels an unmapped Slack user, a forge login, and an unc member", () => {
+    expect(render(message)).toContain("U0123456789");
+    expect(render(message)).toContain("in Slack thread");
+    const integration = {
+      provider: "github",
+      eventType: "github.comment",
+      author: { kind: "external" as const, providerUserId: "123", login: "octocat" },
+    };
+    expect(render({ ...message, integration })).toContain("@octocat");
+    expect(
+      render({
+        ...message,
+        integration: { ...integration, author: { kind: "member", userId: "alice" } },
+      }),
+    ).toContain("Alice Member");
+  });
+
+  it("withholds cached Slack names once the viewer's roster no longer holds the channel", () => {
+    rosterQuery.mockReturnValue({
+      data: { channels: [{ id: "c1", provider: "slack", label: "#support", url: null }] },
+    });
+    // An observer may still hold a cached answer even after its query is disabled.
+    slackNamesQuery.mockReturnValue({ data: { U0123456789: "Pat External" } });
+    const visible = render(message);
+    expect(visible).toContain("Pat External");
+    expect(visible).toContain("U0123456789");
+    expect(visible).toContain("#support");
+    expect(slackNamesQuery).toHaveBeenCalledWith(
+      { projectId: "p1", taskId: "t1", channelId: "c1", ids: [] },
+      expect.objectContaining({ enabled: false }),
+    );
+    rosterQuery.mockReturnValue({ data: { channels: [] } });
+    const revoked = render(message);
+    expect(revoked).not.toContain("Pat External");
+    expect(revoked).not.toContain("#support");
+    expect(revoked).toContain("&lt;@U0123456789&gt;");
+  });
+
+  it("places CI on the rail and renders failed channel posts with their card and reason", () => {
+    const rail = render(machine);
+    expect(rail).toContain('data-testid="channel-event"');
+    expect(rail).toContain("is-rail");
+    expect(rail).toContain("CI");
+    expect(rail).toContain("Build failed");
+    const failed = render(post);
+    expect(failed).toContain('data-testid="channel-post"');
+    expect(failed).toContain("channel-post-card is-error");
+    expect(failed).toContain('data-delivery-failed="true"');
+    expect(failed).toContain('data-testid="chat-delivery-failure-line"');
+    expect(failed).toContain("Fixed the checks");
+    expect(failed).toContain("+2 files");
+    expect(failed).toContain(post.deliveryFailure);
+    expect(failed).toContain("commented on");
+  });
+
+  it.each([false, true])(
+    "keeps inbound messages expandable on the rail in verbose=%s",
+    (verbose) => {
+      const collapsed = render(message, false, verbose);
+      expect(collapsed).toContain("is-rail");
+      expect(collapsed).toContain('aria-expanded="false"');
+      expect(collapsed).not.toContain('data-testid="prose"');
+
+      const expanded = render(message, true, verbose);
+      expect(expanded).toContain("is-rail");
+      expect(expanded).toContain('aria-expanded="true"');
+      expect(expanded).toContain("chat-meta-expanded-content ml-auto");
+      expect(expanded).toContain("Second line");
+    },
+  );
+
+  it.each([false, true])("keeps concise machine events static when disclosure=%s", (expanded) => {
+    const html = render(machine, expanded, false);
+    expect(html).toContain("is-rail");
+    expect(html).toContain("Build failed");
+    expect(html).not.toContain("<button");
+    expect(html).not.toContain("lucide-chevron-right");
+    expect(html).not.toContain("aria-expanded");
+    expect(html).not.toContain("Run details");
+    expect(html).not.toContain('data-testid="prose"');
+  });
+
+  it("expands machine events in verbose mode", () => {
+    const html = render(machine, true, true);
+    expect(html).toContain("is-rail");
+    expect(html).toContain('aria-expanded="true"');
+    expect(html).toContain("lucide-chevron-right");
+    expect(html).toContain("Run details");
+    expect(html).toContain('data-testid="prose"');
+  });
+
+  it.each([false, true])("keeps passing and failed checks on the rail in verbose=%s", (verbose) => {
+    const passing = render(check, false, verbose);
+    expect(passing).toContain("is-rail");
+    expect(passing).toContain('aria-expanded="false"');
+    expect(passing).toContain("lucide-check");
+    const failed = { ...check, failed: ["browser / mobile accessibility"] };
+    const collapsed = render(failed, false, verbose);
+    expect(collapsed).toContain("is-rail");
+    expect(collapsed).toContain("lucide-x");
+    expect(collapsed).not.toContain(failed.failed[0]);
+    const expanded = render(failed, true, verbose);
+    expect(expanded).toContain("is-rail");
+    expect(expanded).toContain('aria-expanded="true"');
+    expect(expanded).toContain("chat-meta-expanded ml-auto");
+    expect(expanded).toContain(failed.failed[0]);
+    expect(expanded).toContain(check.succeeded[0]);
+  });
+
+  it.each([false, true])("frames suppressed inbound rows when expanded=%s", (expanded) => {
+    for (const ev of [message, machine]) {
+      const html = render({ ...ev, deliveryFailure: "Not delivered (dropped)" }, expanded);
+      expect(html).toContain('data-delivery-failed="true"');
+      expect(html).toContain('data-testid="chat-delivery-failure-line"');
+      expect(html).toContain("Not delivered (dropped)");
+      expect(html).toContain('<div class="ml-auto w-fit max-w-full">');
+      expect(html).toContain(`aria-expanded="${String(expanded)}"`);
+      expect(html).not.toContain("Delivered text");
+      if (expanded) expect(html).toContain('data-testid="prose"');
+    }
+  });
+
+  it("keeps a suppressed concise machine event framed without an expansion target", () => {
+    const html = render({ ...machine, deliveryFailure: "Not delivered (dropped)" }, true, false);
+    expect(html).toContain('data-delivery-failed="true"');
+    expect(html).toContain('data-testid="chat-delivery-failure-line"');
+    expect(html).toContain("Not delivered (dropped)");
+    expect(html).toContain("is-rail");
+    expect(html).not.toContain("aria-expanded");
+    expect(html).not.toContain("<button");
+    expect(html).not.toContain('data-testid="prose"');
+  });
+
+  it("links only to a URL from the current viewer roster", () => {
+    expect(render(machine, true)).not.toContain("Open in GitHub");
+    expect(render(post)).not.toContain("href=");
+    rosterQuery.mockReturnValue({
+      data: {
+        channels: [
+          { id: "pr1", label: "org/repo #42", url: "https://github.com/org/repo/pull/42" },
+        ],
+      },
+    });
+    expect(render(machine, true)).toContain("Open in GitHub");
+    expect(render(post)).toContain('href="https://github.com/org/repo/pull/42"');
   });
 });

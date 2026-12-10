@@ -116,7 +116,9 @@ export async function deliverExplicitTarget(
       task,
       delivery: live,
       payload: formatForAgent(message.segments),
+      displayBody: message.text,
       sender: { userId: principal.userId },
+      origin: { inbox, authorizedMember: authorizedMemberText(inbox, principal.userId) },
     });
     await handoffOriginalSubject(tx, inbox, {
       taskId: task.id,

@@ -30,7 +30,7 @@ use unc_runtime::engine::RuntimeEngine;
 use unc_runtime::pty::PtySession;
 use unc_runtime::types::{
     AgentError, AgentErrorKind, AgentId, AgentRecord, AgentState, McpConfig,
-    Result as RuntimeResult, Signal, SpawnConfig,
+    Result as RuntimeResult, Signal, SpawnConfig, WorkingActivity,
 };
 
 // ---------------------------------------------------------------------------
@@ -39,7 +39,7 @@ use unc_runtime::types::{
 
 /// Puts the tty in raw mode, repaints the rate-limit dialog across many frames
 /// (never consuming the `1`), then drains every byte the supervisor wrote and
-/// reports the count via a `count: N` line (surfaced as a response delta).
+/// reports the count via a `count: N` line (surfaced as a `Responding` preview).
 const ONCE_SCRIPT: &str = r#"#!/usr/bin/env bash
 set -euo pipefail
 stty raw -echo 2>/dev/null || true
@@ -92,7 +92,7 @@ sleep 2
 "#;
 
 /// Screen parser: idle at a `ready>` prompt; composer content is the text after
-/// `compose>`; errors never fire; response deltas are `count:`/`CLEARED` lines.
+/// `compose>`; errors never fire; previews are `count:`/`CLEARED` lines.
 struct DialogTestScreenParser;
 
 impl ScreenParser for DialogTestScreenParser {
@@ -480,11 +480,12 @@ async fn runtime_dialog_answer_sent_once() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     while tokio::time::Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_millis(200), sig.recv()).await {
-            Ok(Ok(Signal::AgentResponseDelta {
-                agent_id: a, delta, ..
-            })) if a == agent_id && delta.starts_with("count:") => {
-                // Preview deltas are the block's first line with a trailing `…`.
-                let digits: String = delta.chars().filter(|c| c.is_ascii_digit()).collect();
+            Ok(Ok(Signal::AgentStateChanged {
+                agent_id: a,
+                new_state: AgentState::Working(Some(WorkingActivity::Responding(preview))),
+                ..
+            })) if a == agent_id && preview.starts_with("count:") => {
+                let digits: String = preview.chars().filter(|c| c.is_ascii_digit()).collect();
                 if let Ok(n) = digits.parse::<u32>() {
                     count = Some(n);
                     break;
@@ -515,10 +516,11 @@ async fn leaked_dialog_answer_is_cleared() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     while tokio::time::Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_millis(200), sig.recv()).await {
-            Ok(Ok(Signal::AgentResponseDelta {
-                agent_id: a, delta, ..
-            })) if a == agent_id && delta.starts_with("CLEARED") => {
-                // Preview deltas carry a trailing `…`.
+            Ok(Ok(Signal::AgentStateChanged {
+                agent_id: a,
+                new_state: AgentState::Working(Some(WorkingActivity::Responding(preview))),
+                ..
+            })) if a == agent_id && preview.starts_with("CLEARED") => {
                 saw_cleared = true;
                 break;
             }

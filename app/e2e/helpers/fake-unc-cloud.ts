@@ -801,8 +801,17 @@ function runUncoverEndpoint(
         input.board === "security"
           ? []
           : readableTopics().filter(({ hubRef: candidateHub }) => candidateHub === hubRef);
+      // The hosted service returns at most five ranked candidates. Prefer
+      // title matches in the fake so unrelated fixture topics cannot crowd
+      // out the similar issues a test seeds.
+      const matchesTitle = (title: string) =>
+        Number(title.toLowerCase().includes(input.title.toLowerCase()));
+      const candidates = existing
+        .map(({ topic: { ref, title, rank } }) => ({ ref, title, rank }))
+        .sort((a, b) => matchesTitle(b.title) - matchesTitle(a.title))
+        .slice(0, 5);
       const rejection = uncoverDuplicates(
-        existing.map(({ topic: { ref, title, rank } }) => ({ ref, title, rank })),
+        candidates,
         input.distinct_from?.map((ref) => canonicalUncoverRef(state, ref)),
         existing.find(({ topic }) => topic.title === input.title && topic.head.text === input.post)
           ?.topic.ref,
