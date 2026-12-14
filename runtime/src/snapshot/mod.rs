@@ -15,7 +15,7 @@ use crate::ws_client::DurableSignalStore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs::{self, File, OpenOptions},
     io::{self, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -26,7 +26,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -121,6 +121,108 @@ struct ChangeState {
     final_captured: bool,
     final_failure_reported: bool,
 }
+const BUILD_SLOTS: usize = 2;
+
+#[derive(Default)]
+struct AgentTurn {
+    id: String,
+    gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+struct BuildPool {
+    slots: Arc<Semaphore>,
+    turns: Mutex<VecDeque<AgentTurn>>,
+}
+
+impl Default for BuildPool {
+    fn default() -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(BUILD_SLOTS)),
+            turns: Mutex::default(),
+        }
+    }
+}
+
+struct BuildPermit {
+    _agent: OwnedMutexGuard<()>,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl BuildPool {
+    async fn slot(&self) -> OwnedSemaphorePermit {
+        self.slots.clone().acquire_owned().await.unwrap()
+    }
+
+    async fn acquire(&self, id: &str) -> BuildPermit {
+        let gate = {
+            let mut turns = self.turns.lock().unwrap();
+            match turns.iter().find(|turn| turn.id == id) {
+                Some(turn) => turn.gate.clone(),
+                None => {
+                    let gate = Arc::default();
+                    turns.push_back(AgentTurn {
+                        id: id.into(),
+                        gate: Arc::clone(&gate),
+                    });
+                    gate
+                }
+            }
+        };
+        // A final capture behind its own agent must not reserve another slot.
+        let agent = gate.lock_owned().await;
+        BuildPermit {
+            _agent: agent,
+            _slot: self.slot().await,
+        }
+    }
+
+    fn claim(
+        &self,
+        slot: OwnedSemaphorePermit,
+        ready: impl Iterator<Item = (PathBuf, Entry)>,
+    ) -> Option<(PathBuf, Entry, BuildPermit)> {
+        let mut jobs = HashMap::<String, (PathBuf, Entry)>::new();
+        for (path, entry) in ready {
+            let id = &entry.context.agent_id;
+            if jobs
+                .get(id)
+                .is_none_or(|(_, old)| (entry.created_at, entry.seq) < (old.created_at, old.seq))
+            {
+                jobs.insert(id.clone(), (path, entry));
+            }
+        }
+
+        let mut turns = self.turns.lock().unwrap();
+        // Keep gates referenced by direct waiters or running jobs even when
+        // their sidecar has been superseded. Replacement jobs inherit the turn.
+        turns.retain(|turn| jobs.contains_key(&turn.id) || Arc::strong_count(&turn.gate) > 1);
+        let mut new: std::collections::BTreeSet<_> = jobs.keys().collect();
+        for turn in turns.iter() {
+            new.remove(&turn.id);
+        }
+        turns.extend(new.into_iter().map(|id| AgentTurn {
+            id: id.clone(),
+            ..Default::default()
+        }));
+
+        let (index, agent) = turns.iter().enumerate().find_map(|(i, turn)| {
+            jobs.get(&turn.id)?;
+            Some((i, turn.gate.clone().try_lock_owned().ok()?))
+        })?;
+        let turn = turns.remove(index).unwrap();
+        let (path, entry) = jobs.remove(&turn.id).unwrap();
+        turns.push_back(turn);
+        Some((
+            path,
+            entry,
+            BuildPermit {
+                _agent: agent,
+                _slot: slot,
+            },
+        ))
+    }
+}
+
 #[derive(Default)]
 pub struct SnapshotRuntime {
     config: RwLock<Option<Arc<Config>>>,
@@ -132,11 +234,13 @@ pub struct SnapshotRuntime {
     pending_dispositions: Mutex<HashMap<PathBuf, Entry>>,
     missing_final_contexts: Mutex<std::collections::HashSet<String>>,
     retries: Mutex<HashMap<PathBuf, (u32, Instant)>>,
-    build_gate: Arc<tokio::sync::Mutex<()>>,
+    builds: BuildPool,
     notify: Notify,
     report_notify: Notify,
     started: AtomicBool,
     stopped: AtomicBool,
+    #[cfg(test)]
+    next_build_probe: Mutex<Option<(Arc<crate::blocking::DelayGate>, tracing::Dispatch)>>,
     #[cfg(test)]
     retire_fault: Mutex<Option<(String, RetireStep)>>,
 }
@@ -428,10 +532,9 @@ impl SnapshotRuntime {
         if self.config().is_none() || self.started.swap(true, Ordering::AcqRel) {
             return;
         }
-        let builder = self.clone();
-        tokio::spawn(async move {
-            builder.run_builds().await;
-        });
+        for _ in 0..BUILD_SLOTS {
+            tokio::spawn(self.clone().run_builds());
+        }
         let this = self.clone();
         tokio::spawn(async move {
             this.run().await;
@@ -752,14 +855,66 @@ impl SnapshotRuntime {
         Ok(())
     }
     async fn build_entry(self: &Arc<Self>, path: PathBuf, entry: Entry) -> io::Result<()> {
-        let permit = self.build_gate.clone().lock_owned().await;
+        let permit = self.builds.acquire(&entry.context.agent_id).await;
+        self.build_claimed(path, entry, permit).await
+    }
+
+    async fn build_claimed(
+        self: &Arc<Self>,
+        path: PathBuf,
+        entry: Entry,
+        permit: BuildPermit,
+    ) -> io::Result<()> {
         let this = self.clone();
+        let submitted = Instant::now();
         crate::blocking::run_blocking(move || {
             let _permit = permit;
-            this.build_locked(&path, &entry)
+            #[cfg(test)]
+            let _logs = {
+                let probe = this.next_build_probe.lock().unwrap().take();
+                probe.map(|(gate, dispatch)| {
+                    gate.wait();
+                    tracing::dispatcher::set_default(&dispatch)
+                })
+            };
+            let result = this.build_locked(&path, &entry);
+            if result.is_err() {
+                // Publish retry eligibility before another worker can claim
+                // the agent. A UUID sidecar may already be gone or ready.
+                let _disk = this.disk.lock().unwrap();
+                if pending(&path).is_some()
+                    && !this
+                        .pending_dispositions
+                        .lock()
+                        .unwrap()
+                        .contains_key(&path)
+                {
+                    this.backoff(&path);
+                }
+            }
+            // The final caller may time out while this job is still running.
+            let elapsed = submitted.elapsed();
+            if result.is_err() || elapsed >= crate::timing::SLOW_OP {
+                let error = result.as_ref().err();
+                tracing::warn!(
+                    agent_id = %entry.context.agent_id,
+                    generation = entry.context.execution_generation,
+                    incarnation = %entry.context.spawn_incarnation_id,
+                    scope = %entry.scope,
+                    seq = entry.seq,
+                    elapsed_ms = crate::timing::ms(elapsed),
+                    error = error.map(tracing::field::display),
+                    "{}",
+                    if error.is_some() { "snapshot build deferred" } else { "snapshot build slow" },
+                );
+            }
+            result
         })
         .await
-        .map_err(|_| io::Error::other("snapshot builder panicked"))?
+        .map_err(|error| {
+            tracing::error!(%error, "snapshot builder failed to join");
+            io::Error::other("snapshot builder panicked")
+        })?
     }
     fn build_locked(&self, path: &Path, entry: &Entry) -> io::Result<()> {
         let Some(config) = self.config() else {
@@ -767,7 +922,10 @@ impl SnapshotRuntime {
         };
         // The caller's Entry may predate the build gate: another builder can have
         // published or removed this job meanwhile. The durable job is authoritative.
-        if pending(path).is_none() || self.pending_dispositions.lock().unwrap().contains_key(path) {
+        if !self.ready(path)
+            || pending(path).is_none()
+            || self.pending_dispositions.lock().unwrap().contains_key(path)
+        {
             return Ok(());
         }
         let cap = config.cap.load(Ordering::Acquire);
@@ -1037,9 +1195,7 @@ impl SnapshotRuntime {
                     // Only a capture that did not make it to the durable queue
                     // can be lost when the caller's budget expires.
                     pending_context = (i + 1 < scopes.len()).then(|| ctx.clone());
-                    if let Err(e) = self.build_entry(path, entry).await {
-                        tracing::warn!(%e,"queued final snapshot build deferred");
-                    }
+                    let _ = self.build_entry(path, entry).await;
                 }
                 if success && !retired {
                     if let Some(r) = self.contexts.lock().unwrap().get_mut(&ctx.key()) {
@@ -1119,27 +1275,35 @@ impl SnapshotRuntime {
             }
         }
     }
+    fn claim_build(
+        &self,
+        config: &Config,
+        slot: OwnedSemaphorePermit,
+    ) -> Option<(PathBuf, Entry, BuildPermit)> {
+        let _disk = self.disk.lock().unwrap();
+        let _ = self.prune_locked(config);
+        let list = self.queue_entries_locked(config).unwrap_or_default();
+        self.builds.claim(
+            slot,
+            list.into_iter().filter(|(path, e)| {
+                e.terminal_failure.is_none() && e.archive.is_none() && self.ready(path)
+            }),
+        )
+    }
+
     async fn run_builds(self: Arc<Self>) {
-        loop {
-            if self.stopped.load(Ordering::Acquire) {
-                return;
-            }
+        while !self.stopped.load(Ordering::Acquire) {
             let Some(config) = self.config() else {
                 return;
             };
-            let list = {
-                let _disk = self.disk.lock().unwrap();
-                let _ = self.prune_locked(&config);
-                self.queue_entries_locked(&config).unwrap_or_default()
-            };
-            if let Some((path, entry)) = list.into_iter().find(|(path, e)| {
-                e.terminal_failure.is_none() && e.archive.is_none() && self.ready(path)
-            }) {
-                if let Err(error) = self.build_entry(path.clone(), entry).await {
-                    self.backoff(&path);
-                    tracing::warn!(%error,"snapshot build deferred");
-                }
+            let slot = self.builds.slot().await;
+            if self.stopped.load(Ordering::Acquire) {
+                return;
+            }
+            if let Some((path, entry, permit)) = self.claim_build(&config, slot) {
+                let _ = self.build_claimed(path, entry, permit).await;
                 self.notify.notify_waiters();
+                continue;
             }
             tokio::select! {_=self.notify.notified()=>{},_=tokio::time::sleep(Duration::from_secs(1))=>{}}
         }
@@ -2130,6 +2294,131 @@ mod tests {
         write_marks(&runtime.config().unwrap().root, &ctx);
         ctx
     }
+    fn hold_next_build(runtime: &SnapshotRuntime) -> crate::blocking::ReleaseGateOnDrop {
+        let gate = Arc::new(crate::blocking::DelayGate::default());
+        *runtime.next_build_probe.lock().unwrap() =
+            Some((gate.clone(), tracing::dispatcher::get_default(Clone::clone)));
+        crate::blocking::ReleaseGateOnDrop(gate)
+    }
+
+    #[tokio::test]
+    async fn final_waiter_behind_a_busy_agent_leaves_room_for_another_agent() {
+        let _executor = crate::blocking::isolate_test_executors(2, 1);
+        let (dir, runtime, first) = fixture();
+        let other = second_agent(dir.path(), &runtime, &first);
+        // Keep uploads pending so the published archive stays observable.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Arc::get_mut(runtime.config.write().unwrap().as_mut().unwrap())
+            .unwrap()
+            .url = format!("http://{}/", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let config = runtime.config().unwrap();
+        runtime.enqueue_job(&first, "task", None).unwrap();
+        let held = hold_next_build(&runtime);
+        runtime.start();
+        let limit = Duration::from_secs(30);
+        tokio::time::timeout(limit, held.0.wait_for_entries(1))
+            .await
+            .expect("first worker");
+
+        let capture =
+            runtime.capture_final_snapshot("1", Some(7), Some(first.spawn_incarnation_id), None);
+        tokio::pin!(capture);
+        assert!(futures_util::poll!(capture.as_mut()).is_pending());
+        assert_eq!(entries(&config).unwrap().len(), 2, "enqueue before waiting");
+        fs::write(other.worktree.join("a"), "other agent change\n").unwrap();
+        let second = hold_next_build(&runtime);
+        runtime.enqueue_job(&other, "uncommitted", None).unwrap();
+        runtime.notify.notify_waiters();
+        tokio::time::timeout(limit, second.0.wait_for_entries(1))
+            .await
+            .expect("second worker");
+
+        let third = runtime.builds.acquire("3");
+        tokio::pin!(third);
+        assert!(futures_util::poll!(third.as_mut()).is_pending());
+        drop(second);
+        let _third = tokio::time::timeout(limit, third)
+            .await
+            .expect("second build completion");
+        assert!(entries(&config)
+            .unwrap()
+            .iter()
+            .any(|(_, job)| { job.context.agent_id == other.agent_id && job.archive.is_some() }));
+        assert!(futures_util::poll!(capture.as_mut()).is_pending());
+        runtime.pause_uploads();
+        drop(held);
+        capture.await;
+    }
+
+    #[tokio::test]
+    async fn ready_agents_rotate_across_replacements_and_skewed_sequences() {
+        let (dir, runtime, first) = fixture();
+        let other = second_agent(dir.path(), &runtime, &first);
+        let config = runtime.config().unwrap();
+        runtime.enqueue_job(&first, "uncommitted", None).unwrap();
+        for _ in 0..5 {
+            runtime.enqueue_job(&other, "task", None).unwrap();
+        }
+        // Keep the low-sequence job pending; replace the other each round.
+        for expected in ["1", "2", "1", "2"] {
+            let (_, entry, _permit) = runtime
+                .claim_build(&config, runtime.builds.slot().await)
+                .unwrap();
+            assert_eq!(entry.context.agent_id, expected);
+            runtime.enqueue_job(&other, "task", None).unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_final_keeps_its_claim_and_reports_failure_before_retry() {
+        // Isolated capacity guarantees blocking submission on the first poll.
+        let _executor = crate::blocking::isolate_test_executors(1, 1);
+        let (_dir, runtime, ctx) = fixture();
+        let config = runtime.config().unwrap();
+        git(&ctx.worktree, &["checkout", "-qb", "wrong-branch"]);
+        let (logs, _logs_guard) = crate::test_logs::CapturedLogs::start();
+        let release = hold_next_build(&runtime);
+        let capture =
+            runtime.capture_final_snapshot("1", Some(7), Some(ctx.spawn_incarnation_id), None);
+        tokio::pin!(capture);
+        assert!(futures_util::poll!(capture.as_mut()).is_pending());
+        release.0.wait_for_entries(1).await;
+        tokio::time::advance(Duration::from_secs(61)).await;
+        capture.await;
+        let (failed, entry) = entries(&config).unwrap().remove(0);
+        assert_eq!(runtime.builds.slots.available_permits(), 1);
+        assert!(runtime
+            .claim_build(&config, runtime.builds.slot().await)
+            .is_none());
+        runtime.enqueue_job(&ctx, "task", None).unwrap();
+        drop(release);
+        // The agent lock synchronizes with completion of the blocking build.
+        drop(runtime.builds.acquire(&ctx.agent_id).await);
+        assert!(pending(&failed).is_some());
+        assert!(!runtime.ready(&failed));
+        let (_, next, _permit) = runtime
+            .claim_build(&config, runtime.builds.slot().await)
+            .unwrap();
+        assert_eq!(next.scope, "task");
+
+        let lines = logs.lines("snapshot build deferred");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = &lines[0];
+        for field in [
+            "agent_id=1",
+            "generation=7",
+            "scope=uncommitted",
+            "elapsed_ms=",
+            "snapshot worktree switched branch",
+            &format!("seq={}", entry.seq),
+            &format!("incarnation={}", ctx.spawn_incarnation_id),
+        ] {
+            assert!(line.contains(field), "missing {field}: {line}");
+        }
+    }
+
     /// A worktree replaced by any path (checkout replacement, eviction then
     /// re-add) retires only its own context on the next pass.
     #[test]
@@ -2159,7 +2448,7 @@ mod tests {
         let deleted = second_agent(dir.path(), &runtime, &kept);
         fs::write(kept.worktree.join("a"), "held build\n").unwrap();
         runtime.enqueue_job(&kept, "uncommitted", None).unwrap();
-        let _held_build = runtime.build_gate.clone().lock_owned().await;
+        let _held_build = runtime.builds.acquire(&kept.agent_id).await;
         runtime.start();
         fs::remove_dir_all(&deleted.worktree).unwrap();
         tokio::time::sleep(CONTEXT_RECONCILE_INTERVAL).await;
