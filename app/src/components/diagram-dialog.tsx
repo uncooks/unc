@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Check, Copy, Maximize2, Shrink, Workflow } from "lucide-react";
@@ -114,15 +114,44 @@ function CopySourceButton({ source }: { source: string }) {
   );
 }
 
+type ExpandDiagram = (el: HTMLElement, source: string) => void;
+
 /**
  * A diagram surface's expanded view: `expand` opens the dialog on a block's
  * drawn SVG, and `dialog` renders it. The surface renders `dialog` outside the
  * blocks it re-renders, so the dialog outlives them.
+ *
+ * A `transient` surface is itself replaced: a streaming reply's preview row
+ * gives way to the final message's row. Its diagrams expand into the app's
+ * shared dialog (`DiagramDialogProvider`), which outlives the row.
  */
-export function useExpandedDiagram(): {
-  expand: (el: HTMLElement, source: string) => void;
+export function useExpandedDiagram(transient = false): {
+  expand: ExpandDiagram;
   dialog: ReactNode;
 } {
+  const shared = useContext(SharedDiagramDialog);
+  const own = useDiagramDialogState();
+  return transient && shared ? { expand: shared, dialog: null } : own;
+}
+
+const SharedDiagramDialog = createContext<ExpandDiagram | null>(null);
+
+/**
+ * The app's shared diagram dialog, for surfaces that do not outlive the
+ * dialog (see `useExpandedDiagram`). View-only: no comment host reaches it.
+ * `children` arrives as a stable element, so opening re-renders only this.
+ */
+export function DiagramDialogProvider({ children }: { children: ReactNode }) {
+  const { expand, dialog } = useDiagramDialogState();
+  return (
+    <SharedDiagramDialog.Provider value={expand}>
+      {children}
+      {dialog}
+    </SharedDiagramDialog.Provider>
+  );
+}
+
+function useDiagramDialogState(): { expand: ExpandDiagram; dialog: ReactNode } {
   const [open, setOpen] = useState(false);
   // Kept after close, so the dialog animates out with its content.
   const [target, setTarget] = useState<{ svg: SVGSVGElement; source: string } | null>(null);

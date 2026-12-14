@@ -3195,6 +3195,8 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         /** The authoring agent (`agent`) or the recipient (`user`). */
         agentId: z.number().int().positive().optional(),
         text: z.string().min(1).max(10_000),
+        /** `agent` only: the response it finalizes, superseding that response's deltas. */
+        responseId: z.number().int().nonnegative().optional(),
       }),
     )
     .mutation(async ({ ctx, input }) => {
@@ -3213,7 +3215,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
           payload: {
             type: "AgentMessage",
             agentId: wireAgentId,
-            responseId: Date.now(),
+            responseId: input.responseId ?? Date.now(),
             text: input.text,
           },
         });

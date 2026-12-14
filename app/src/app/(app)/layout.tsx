@@ -49,6 +49,7 @@ import { ProjectSlugProvider } from "@/contexts/project-slugs";
 import { SidebarScopeProvider } from "@/contexts/sidebar-scope";
 import { ArtifactDialogProvider } from "@/contexts/artifact-dialog";
 import { ChatScrollProvider } from "@/contexts/chat-scroll";
+import { DiagramDialogProvider } from "@/components/diagram-dialog";
 import { PushNavigationListener } from "@/components/push-navigation-listener";
 import { NoticesProvider } from "@/contexts/notices";
 import { Toaster } from "@/components/ui/sonner";
@@ -164,41 +165,44 @@ export default async function AppLayout({ children }: { children: React.ReactNod
                                                       <DiffDrawerProvider>
                                                         <DocumentDiffDrawerProvider>
                                                           <ArtifactDialogProvider>
-                                                            <ChatScrollProvider>
-                                                              {/* Wraps the inset AND both
+                                                            <DiagramDialogProvider>
+                                                              <ChatScrollProvider>
+                                                                {/* Wraps the inset AND both
                                                   sidebars: a mounted document
                                                   editor publishes here so the
                                                   right sidebar — a SIBLING of
                                                   the page tree — can render its
                                                   metadata without a second,
                                                   canvas-pulling `document.get`. */}
-                                                              <DocumentViewProvider>
-                                                                <PushNavigationListener />
-                                                                <TaskWarmup
-                                                                  userId={session.user.id}
-                                                                />
-                                                                <NotificationAckListener />
-                                                                <TaskHistoryTraversalBridge />
-                                                                <AppSidebarLeft
-                                                                  userName={
-                                                                    viewer.name ?? session.user.name
-                                                                  }
-                                                                  userId={session.user.id}
-                                                                  userImage={viewer.image}
-                                                                />
-                                                                <AppMainInset>
-                                                                  {children}
-                                                                </AppMainInset>
-                                                                <AppSidebarRight />
-                                                                <MemoryLinkStack />
-                                                                <UncLinkStack />
-                                                                <RoleLinkStack />
-                                                                <WorkflowLinkStack />
-                                                                <DiffDrawerStack />
-                                                                <DocumentDiffDrawerStack />
-                                                                <SettingsModalHost />
-                                                              </DocumentViewProvider>
-                                                            </ChatScrollProvider>
+                                                                <DocumentViewProvider>
+                                                                  <PushNavigationListener />
+                                                                  <TaskWarmup
+                                                                    userId={session.user.id}
+                                                                  />
+                                                                  <NotificationAckListener />
+                                                                  <TaskHistoryTraversalBridge />
+                                                                  <AppSidebarLeft
+                                                                    userName={
+                                                                      viewer.name ??
+                                                                      session.user.name
+                                                                    }
+                                                                    userId={session.user.id}
+                                                                    userImage={viewer.image}
+                                                                  />
+                                                                  <AppMainInset>
+                                                                    {children}
+                                                                  </AppMainInset>
+                                                                  <AppSidebarRight />
+                                                                  <MemoryLinkStack />
+                                                                  <UncLinkStack />
+                                                                  <RoleLinkStack />
+                                                                  <WorkflowLinkStack />
+                                                                  <DiffDrawerStack />
+                                                                  <DocumentDiffDrawerStack />
+                                                                  <SettingsModalHost />
+                                                                </DocumentViewProvider>
+                                                              </ChatScrollProvider>
+                                                            </DiagramDialogProvider>
                                                           </ArtifactDialogProvider>
                                                         </DocumentDiffDrawerProvider>
                                                       </DiffDrawerProvider>

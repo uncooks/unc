@@ -2627,7 +2627,7 @@ test.describe("artifact dialog: header actions, navigation and comments", () => 
     await expect(title).toContainText("Paging flow");
   });
 
-  test("a streamed reply's expanded diagram stays open through the next chunk and pans by touch", async ({
+  test("a streamed reply's expanded diagram stays open through the next chunk and the final message, and pans by touch", async ({
     browser,
   }) => {
     const origin = projectBaseURL();
@@ -2646,6 +2646,9 @@ test.describe("artifact dialog: header actions, navigation and comments", () => 
         cookies.map((c) => `${c.name}=${c.value}`).join("; "),
       );
       const responseId = Date.now() % 1_000_000_000;
+      const prose =
+        "Streamed flow:\n\n```mermaid\nflowchart TD\n  A[Alpha]\n  B[Beta]\n  A --> B\n```\n";
+      const ending = "\nThat is the whole flow.";
       const stream = (delta: string) =>
         client.e2e.injectAgentResponseDelta.mutate({
           projectId,
@@ -2653,9 +2656,7 @@ test.describe("artifact dialog: header actions, navigation and comments", () => 
           responseId,
           delta,
         });
-      await stream(
-        "Streamed flow:\n\n```mermaid\nflowchart TD\n  A[Alpha]\n  B[Beta]\n  A --> B\n```\n",
-      );
+      await stream(prose);
       await gotoResolved(page, `${origin}/api/go/task/${ownerTaskId}`);
       const reply = page.locator(".milkdown-wrap", { hasText: "Streamed flow:" });
       const dialog = await openDiagramDialog(page, reply);
@@ -2663,7 +2664,7 @@ test.describe("artifact dialog: header actions, navigation and comments", () => 
 
       // The next chunk of the same reply re-renders its prose and the block's
       // controls; the dialog is not theirs to close.
-      await stream("\nThat is the whole flow.");
+      await stream(ending);
       await expect(reply).toContainText("That is the whole flow.", { timeout: 10_000 });
       await expect(dialog).toBeVisible();
       await expect(canvas.locator(":scope > svg")).toBeVisible();
@@ -2699,6 +2700,21 @@ test.describe("artifact dialog: header actions, navigation and comments", () => 
       if (!after) throw new Error("diagram canvas has no box");
       expect(after.y - before.y).toBeCloseTo(150, -1);
       expect(after.x - before.x).toBeCloseTo(0, -1);
+
+      // The final message supersedes the streamed preview and replaces its
+      // row; the dialog, its zoom and its pan stay.
+      await client.e2e.injectChatMessage.mutate({
+        projectId,
+        taskId: ownerTaskId,
+        kind: "agent",
+        text: prose + ending,
+        responseId,
+      });
+      await expect(reply).not.toHaveClass(/animate-pulse/, { timeout: 10_000 });
+      await expect(reply).toHaveCount(1);
+      await expect(dialog).toBeVisible();
+      await expect(dialog.getByText("125%", { exact: true })).toBeVisible();
+      expect(await canvas.boundingBox()).toEqual(after);
     } finally {
       await context.close();
     }
