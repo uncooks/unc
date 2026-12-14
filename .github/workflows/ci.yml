@@ -4,7 +4,7 @@ on:
   push:
     tags: ["v*"]
   pull_request:
-    branches: [main]
+    branches: [dev]
 
 permissions:
   contents: read
@@ -35,7 +35,7 @@ jobs:
         working-directory: app
       # The authoritative formatting gate. `.githooks/pre-commit` checks the
       # same thing locally, but it only sees whole staged files and can be
-      # bypassed with --no-verify, so unformatted code reaches main without
+      # bypassed with --no-verify, so unformatted code reaches dev without
       # this. Runs first because it is the cheapest way to fail.
       - run: pnpm format:check
         working-directory: app
