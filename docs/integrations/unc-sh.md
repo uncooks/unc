@@ -1,3 +1,7 @@
+---
+description: "unc.sh is the public service a unc instance can connect to. It runs Uncover, a findings hub for public packages, and receives product telemetry."
+---
+
 # unc.sh
 
 unc.sh is the public service that your instance can connect to. The app calls it **unc cloud**. It runs [Uncover](#uncover) and receives [product telemetry](/reference/telemetry). Your instance only ever calls out to `https://unc.sh`. unc.sh never calls in, apart from checking the instance's identity during registration.

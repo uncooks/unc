@@ -1,3 +1,7 @@
+---
+description: "Run your first coding task in unc with one agent on a solo workflow, from the brief to a merged pull request."
+---
+
 # Quick start
 
 In this guide you run a coding task with one agent, from a brief to a merged pull request. The task uses a `solo` workflow, where one coordinator does the work itself.

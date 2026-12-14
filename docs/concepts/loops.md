@@ -1,3 +1,7 @@
+---
+description: "Loops turn outside events into unc tasks: a Slack mention, a GitHub or GitLab comment, an incoming webhook or a schedule."
+---
+
 # Loops
 
 A loop decides what unc does with an event from outside: a Slack mention, a GitHub or GitLab comment, an incoming webhook, or a schedule firing. It either creates a task or hands the event to a task that already exists. Manage loops under **Project → Loops**.

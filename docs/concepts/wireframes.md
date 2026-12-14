@@ -1,3 +1,7 @@
+---
+description: "Wireframes are screen sketches that you and a unc agent revise in turns, styled from your app's code, to agree on structure before code."
+---
+
 # Wireframes
 
 A **wireframe** is a sketch of one screen that an agent proposes and you can revise. You and the agent edit the same wireframe in turns. Each save is a new revision. Agents take the styling from your app's code, so even a rough sketch of yours comes back looking like your app.

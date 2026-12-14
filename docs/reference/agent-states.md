@@ -1,3 +1,7 @@
+---
+description: "Reference for the agent states unc shows in the sidebar and status line, with the idle timeout and auto-respawn."
+---
+
 # Agent states
 
 ## States

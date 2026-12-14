@@ -1,3 +1,7 @@
+---
+description: "What to set up before unc works on a real project: runtime toolchains, memory, tests, CI, MCP servers, cross-model validation and frontend work."
+---
+
 # Production checklist
 
 Work through this list before you point unc at a real project. The setup is tedious and boring, and it is what separates good results from bad ones.

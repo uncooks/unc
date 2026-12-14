@@ -1,3 +1,7 @@
+---
+description: "Connect unc to any system with webhooks. Incoming webhooks start tasks. Outgoing webhooks send a task's progress and Result."
+---
+
 # Webhooks
 
 Webhooks connect unc to systems that have no integration of their own. An incoming webhook starts a task when another system sends unc a request. An outgoing webhook sends a task's progress and Result to another system.

@@ -1,3 +1,7 @@
+---
+description: "Validators review a unc task's plan and its Result. Each check is a pass run by an agent of a validator role."
+---
+
 # Validation
 
 A validator checks a task's work at two points: the plan, and the Result. Each check is a **pass**, run by an agent of a [validator role](/concepts/roles#validator). Validators come from the task's workflow, and you can add more to a task.

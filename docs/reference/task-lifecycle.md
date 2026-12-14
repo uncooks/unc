@@ -1,3 +1,7 @@
+---
+description: "Reference for the unc task lifecycle: ordinary and conversational tasks, validation, the plan approval gate and Result completion."
+---
+
 # Task lifecycle
 
 Ordinary work reaches review and then a terminal status. Collab and provider-conversation work rests when quiet and wakes on a reply.

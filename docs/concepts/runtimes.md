@@ -1,3 +1,7 @@
+---
+description: "A runtime is the unc process that runs your agents on your own machine or server. It holds their terminals, git worktrees and credentials."
+---
+
 # Runtimes
 
 A **runtime** is the `unc` process that runs your agents. It runs on your own machine or a server and opens a WebSocket to the control plane. Agent processes, their terminals, and their git worktrees live on the runtime. So does every call that needs a stored credential.

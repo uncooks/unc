@@ -1,3 +1,7 @@
+---
+description: "Install the unc web app on your phone as a Progressive Web App and turn on push, to approve plans, answer questions and review tasks on the go."
+---
+
 # Mobile app
 
 The unc web app installs as a **Progressive Web App**. Add it to your phone's Home Screen and it launches standalone, full-screen and without browser chrome, on a layout tuned for a narrow viewport. That is what makes approving a plan, answering a question, or reviewing a task from your phone bearable.

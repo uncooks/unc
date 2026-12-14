@@ -1,3 +1,7 @@
+---
+description: "Every project, runtime, task and memory in unc belongs to an account: a personal space or a shared organization with members and roles."
+---
+
 # Accounts
 
 unc is multi-tenant. Every resource, whether a project, a runtime, a task, or a memory, is owned by an **account**. An account is either one user's personal space or a shared **organization** with several members and roles.

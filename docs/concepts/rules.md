@@ -1,3 +1,7 @@
+---
+description: "Rules are standing constraints on every agent in a unc project: prompt rules, command denials and the polling loop."
+---
+
 # Rules
 
 Rules are standing constraints on every agent in a project. There are three:

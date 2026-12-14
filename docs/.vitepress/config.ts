@@ -1,5 +1,5 @@
 import { fileURLToPath, URL } from "node:url";
-import { defineConfig } from "vitepress";
+import { defineConfig, type HeadConfig } from "vitepress";
 
 /**
  * Where the built site is mounted. Defaults to the root, which is what a
@@ -25,6 +25,33 @@ export default defineConfig({
   base,
 
   sitemap: sitemapHostname ? { hostname: sitemapHostname } : undefined,
+
+  // Share-card tags on every page, plus the canonical URL when the build knows
+  // its origin. Each page answers at both `/x` and `/x.html` (nginx try_files),
+  // so the canonical names the one the sitemap lists. The 404 page gets
+  // neither, since it stands in for whatever URL missed.
+  transformHead({ pageData, title, description }) {
+    if (pageData.isNotFound) return;
+    const tags: HeadConfig[] = [
+      ["meta", { property: "og:type", content: "website" }],
+      ["meta", { property: "og:site_name", content: "unc" }],
+      ["meta", { property: "og:title", content: title }],
+      ["meta", { property: "og:description", content: description }],
+      ["meta", { name: "twitter:card", content: "summary" }],
+    ];
+    if (sitemapHostname) {
+      // Same derivation as VitePress's own sitemap, with cleanUrls off.
+      const path = pageData.relativePath
+        .replace(/(^|\/)index\.md$/, "$1")
+        .replace(/\.md$/, ".html");
+      const url = new URL(path, sitemapHostname).href;
+      tags.push(
+        ["link", { rel: "canonical", href: url }],
+        ["meta", { property: "og:url", content: url }],
+      );
+    }
+    return tags;
+  },
 
   // Replaces the default theme's nav bar with ours (theme/NavBar.vue). The
   // documented way to swap an internal component; the alternative - assembling

@@ -1,3 +1,7 @@
+---
+description: "Build a multi-agent workflow in unc: a coordinator, a TypeScript worker, a test worker and a validator that reviews the plan and the Result."
+---
+
 # First multi-agent workflow
 
 A multi-agent workflow has a coordinator that delegates to specialized workers. This guide builds a `dev+test` workflow with four roles: a coordinator, a TypeScript worker, a test worker, and a validator that reviews the plan and the Result.

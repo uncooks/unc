@@ -1,3 +1,7 @@
+---
+description: "How unc works with GitHub and GitLab: repository access, pushes and pull requests, pre-push hooks and comments."
+---
+
 # Git
 
 unc works with GitHub and GitLab. This page says "pull request" throughout. On GitLab that is a merge request. The behavior is the same.

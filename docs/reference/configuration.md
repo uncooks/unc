@@ -1,3 +1,7 @@
+---
+description: "Reference for the environment variables of the unc control plane: Compose services, integrations, web push, email, storage, Redis and tuning."
+---
+
 # Configuration
 
 The app reads `.env.local` and `.env` from its working directory. A value in `.env.local` wins over `.env`. A variable set in the real environment wins over both.

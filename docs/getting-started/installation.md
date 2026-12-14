@@ -1,3 +1,7 @@
+---
+description: "Install the unc control plane with Docker Compose or from source, then connect a runtime that runs the agent CLIs in git worktrees."
+---
+
 # Installation
 
 unc has a control plane and one or more runtimes. The control plane is the web app, the API, and the MCP server, backed by PostgreSQL. A runtime runs the agent CLIs in git worktrees and connects out to the control plane. See [Architecture](/concepts/architecture).

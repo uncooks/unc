@@ -1,3 +1,7 @@
+---
+description: "Reference for the secrets the unc control plane holds, signing secrets and root keys, and what losing or rotating each one costs."
+---
+
 # Secrets
 
 The control plane holds two kinds of secret. Losing each costs you something different.

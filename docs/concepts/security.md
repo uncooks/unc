@@ -1,3 +1,7 @@
+---
+description: "How unc protects your credentials and code. The control plane, database and backups never hold an account credential they can read."
+---
+
 # Security
 
 unc handles two things worth stealing: the credentials that reach your repositories and services, and your code. The design aims at one rule. The control plane, the database, and its backups never hold a sealed account credential they can read. Only a runtime belonging to the account opens it, for the request it was meant for. What agents print is a separate case. See [Inside the runtime](#inside-the-runtime).

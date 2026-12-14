@@ -1,3 +1,7 @@
+---
+description: "Project memory in unc is a knowledge base that persists across tasks. Agents read, write and consolidate it as they work."
+---
+
 # Memory
 
 **Memory** is a project-scoped knowledge base that persists across tasks. Agents read, write, and update memories while they work. At the end of a task, before it shuts down, an agent is asked to write new memories, update the stale ones, and consolidate what the task contributed.

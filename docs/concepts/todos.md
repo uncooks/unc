@@ -1,3 +1,7 @@
+---
+description: "Todos track work on a unc task. Agents use them for their own work, for requests to each other and for questions they ask you."
+---
+
 # Todos
 
 A **todo** is a tracked unit of work on a task. Agents use todos to track their own work and to make requests of each other. Agents never message each other directly. Every assignment, blocker, and question is a todo, including a question an agent asks you.

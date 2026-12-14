@@ -1,3 +1,7 @@
+---
+description: "Add MCP servers to give unc agents tools for your logs, traces, staging database or issue tracker."
+---
+
 # MCP servers
 
 Add an MCP server to give agents tools beyond unc's own, such as your logs, traces, staging database, or issue tracker. The server belongs to your organization. Every agent in the projects you allow gets it, next to the built-in `unc` server.

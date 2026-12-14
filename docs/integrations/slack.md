@@ -1,3 +1,7 @@
+---
+description: "Start and follow unc tasks from Slack. Mention @unc in a channel or DM it, and the coordinator answers, posts progress and asks for review in the thread."
+---
+
 # Slack
 
 Slack lets people start and follow unc tasks from Slack. Mention `@unc` in a channel or send it a DM, and a [loop](/concepts/loops) creates a task. The coordinator answers in the thread, posts progress, and asks for review there.
