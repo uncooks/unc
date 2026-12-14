@@ -940,14 +940,17 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     }
     // With the App, no credential check ever runs for a URL that names no
     // repository, so the field itself says what is wrong.
-    await repoInput.fill("https://github.com/acme");
+    const ownerOnlyUrl = "https://github.com/acme";
+    const storedRepoUrl = async () =>
+      (await client.bootstrap.status.query()).progress?.draft.repoUrl;
+    await repoInput.fill(ownerOnlyUrl);
     await expectFieldError(repoInput, "GitHub repo URL must include owner and repository");
     await expect(gitContinue).toBeDisabled();
+    // Stored first, so the next poll can only pass on the corrective save.
+    await expect.poll(storedRepoUrl).toBe(ownerOnlyUrl);
     await repoInput.fill(coveredRepo);
     await expectFieldCleared(repoInput);
-    await expect
-      .poll(async () => (await client.bootstrap.status.query()).progress?.draft.repoUrl)
-      .toBe(coveredRepo);
+    await expect.poll(storedRepoUrl).toBe(coveredRepo);
     await expect(githubSource).toBeChecked();
     await expectConfiguredGithubFixture();
     await exerciseCreation("onboarding");
