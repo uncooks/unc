@@ -12,7 +12,7 @@
  *
  * Diagrams render at their natural size (`useMaxWidth: false`); the SVG's
  * natural width goes out as `--md-diagram-w` and the stylesheet scales it by
- * `--md-diagram-scale`, fit to the column unless the block is `data-natural`.
+ * `--md-diagram-scale`, fit to the column.
  */
 
 type Mermaid = (typeof import("mermaid"))["default"];

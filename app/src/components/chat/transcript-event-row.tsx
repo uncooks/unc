@@ -2,7 +2,6 @@
 
 import { memo, type ReactNode } from "react";
 import { Bot, FileText, Plug } from "lucide-react";
-import { cn } from "@/lib/utils";
 import { MarkdownView } from "@/components/markdown-view";
 import { ChatBubble } from "@/components/chat-message-bubbles";
 import { UserChatRow } from "@/components/chat/user-chat-row";
@@ -80,6 +79,58 @@ function TranscriptErrorRow({
       {expanded ? (
         <pre className="chat-meta-expanded-content mt-1 max-h-64 min-w-0 overflow-auto whitespace-pre-wrap break-words pl-[18px] font-mono text-xs text-muted-foreground">
           {detail}
+        </pre>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * A failed call is one red header: server, tool and status share the label,
+ * so the row's error tone paints all of it. Its error text, often a long
+ * server response, waits behind the header's disclosure.
+ */
+function ExternalMcpCallRow({
+  ev,
+}: {
+  ev: Extract<ChatTranscriptEvent, { kind: "external-mcp-call" }>;
+}) {
+  const [expanded, setExpanded] = useTranscriptDisclosure("mcp-error");
+  const label = ev.tool ?? ev.method;
+  if (ev.status !== "error")
+    return (
+      <TranscriptMetaRow
+        icon={<Plug className="size-3" />}
+        label={ev.server}
+        detail={
+          <span className="flex min-w-0 items-center gap-1.5">
+            <span className="shrink-0">· {label}</span>
+            <span className="shrink-0">· {formatLatency(ev.latencyMs)}</span>
+          </span>
+        }
+      />
+    );
+  // A tool failure arrives over a successful transport (2xx). Anything else
+  // that failed, including legacy rows without `httpStatus`, is transport.
+  const toolFailed = ev.httpStatus !== undefined && ev.httpStatus >= 200 && ev.httpStatus < 300;
+  const header = `${ev.server} · ${label} · ${toolFailed ? "tool error" : "transport error"}`;
+  if (!ev.error)
+    return <TranscriptMetaRow icon={<Plug className="size-3" />} label={header} tone="error" />;
+  return (
+    <div className="chat-meta-stack">
+      <TranscriptMetaRow
+        icon={<Plug className="size-3" />}
+        label={header}
+        tone="error"
+        expandable
+        expanded={expanded}
+        onClick={() => {
+          setExpanded((value) => !value);
+        }}
+      />
+      {expanded ? (
+        <pre className="chat-meta-expanded-content mt-1 max-h-64 min-w-0 overflow-auto whitespace-pre-wrap break-words pl-[18px] font-mono text-xs text-muted-foreground">
+          {ev.error}
         </pre>
       ) : null}
     </div>
@@ -640,43 +691,8 @@ export const ChatTranscriptEventRow = memo(function ChatTranscriptEventRow({
         />
       );
     }
-    case "external-mcp-call": {
-      // A tool failure arrives over a successful transport (2xx). Anything else
-      // that failed, including legacy rows without `httpStatus`, is transport.
-      const label = ev.tool ?? ev.method;
-      const failed = ev.status === "error";
-      const toolFailed =
-        failed && ev.httpStatus !== undefined && ev.httpStatus >= 200 && ev.httpStatus < 300;
-      const row = (
-        <TranscriptMetaRow
-          icon={<Plug className="size-3" />}
-          label={ev.server}
-          detail={
-            <span className="flex min-w-0 items-center gap-1.5">
-              <span className="shrink-0">· {label}</span>
-              <span className={cn("shrink-0", failed && "text-destructive")}>
-                ·{" "}
-                {toolFailed
-                  ? "tool error"
-                  : failed
-                    ? "transport error"
-                    : formatLatency(ev.latencyMs)}
-              </span>
-            </span>
-          }
-          tone={failed ? "error" : "default"}
-        />
-      );
-      if (!failed || !ev.error) return row;
-      return (
-        <div className="min-w-0">
-          {row}
-          <pre className="mt-1 max-h-64 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-muted-foreground">
-            {ev.error}
-          </pre>
-        </div>
-      );
-    }
+    case "external-mcp-call":
+      return <ExternalMcpCallRow ev={ev} />;
     case "validation":
       return (
         <ValidationRow

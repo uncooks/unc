@@ -4,12 +4,12 @@ import { useState } from "react";
 import { Check, Copy } from "lucide-react";
 import { toast } from "sonner";
 import { DiagramErrorBadge } from "@/components/diagram-error-badge";
-import { DiagramZoomControl } from "@/components/diagram-zoom-control";
+import { DiagramExpandControl } from "@/components/diagram-expand-control";
 
 /**
  * The corner controls of a diagram block: copy (the mermaid source) on every
- * one, then zoom on a drawn one that is shrunk to fit, or the error badge in
- * the corner of a failed one. Copy and zoom sit over the drawing, so they show on hover,
+ * one, then expand on a drawn one, or the error badge in the corner of a
+ * failed one. Copy and expand sit over the drawing, so they show on hover,
  * always on touch; the error badge always shows.
  */
 export function DiagramControls({
@@ -26,7 +26,11 @@ export function DiagramControls({
     // appear to its left rather than leaving a gap where they hide.
     <div className="md-diagram-controls">
       <DiagramCopyButton source={source} />
-      {error === null ? <DiagramZoomControl el={el} /> : <DiagramErrorBadge message={error} />}
+      {error === null ? (
+        <DiagramExpandControl el={el} source={source} />
+      ) : (
+        <DiagramErrorBadge message={error} />
+      )}
     </div>
   );
 }

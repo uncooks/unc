@@ -79,6 +79,8 @@ export interface TextCommentAnchors {
   anchors: ReadonlyMap<string, TextAnchorMeasurement>;
   register: (id: string, range: Range) => void;
   remove: (id: string) => void;
+  /** The live Range registered for `id`, or null. */
+  rangeOf: (id: string) => Range | null;
   clear: () => void;
   invalidate: () => void;
   /** Point is in scroll-root content coordinates. */

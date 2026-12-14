@@ -197,9 +197,8 @@
 
    The SVG renders at its natural width (`--md-diagram-w`, set by the
    renderer) times `--md-diagram-scale`, shrunk to fit the column and never
-   upscaled. `data-natural` (`DiagramZoomControl`, desktop) lifts the fit and
-   the SVG scrolls sideways inside `.md-diagram-scroll`, so the block's corner
-   controls stay put.
+   upscaled. Expand (`DiagramExpandControl`) opens it in a zoom-and-pan
+   dialog for a closer look.
 
    Paint comes from live tokens here, not from mermaid's theme, so a theme
    switch repaints without a re-render. Mermaid scopes its own rules under the
@@ -220,12 +219,6 @@
   @apply mx-auto block h-auto max-w-full;
   width: calc(var(--md-diagram-w, 100%) * var(--md-diagram-scale));
 }
-/* `drawDiagram` marks the element it draws into: the block itself, or the
-   `.md-diagram-canvas` inside a block React owns (`DiagramDiffBlock`). */
-.md-prose :is(.md-diagram, .md-diagram-canvas)[data-natural] .md-diagram-scroll > svg {
-  @apply max-w-none;
-}
-
 /* A changed diagram in the plan diff: a bar naming the change, with the
    After / Before / Source toggle, above the block. */
 .md-prose .md-diagram-diff {
@@ -241,13 +234,23 @@
   @apply mb-2 flex items-center justify-between gap-2;
 }
 
-/* Full-screen viewer (`DiagramZoomControl`, phone): the SVG fits the
-   `ZoomPan` surface by its viewBox. */
+/* The expanded view (`DiagramDialog`): the SVG fits the `ZoomPan` surface by
+   its viewBox, never wider than its natural width, centred. Label text is
+   selectable for comments; over a highlight the pointer opens it. */
 .md-diagram-zoomed {
   @apply size-full;
 }
 .md-diagram-zoomed > svg {
   @apply block size-full;
+  max-width: var(--md-diagram-w, none);
+  margin-inline: auto;
+}
+.md-diagram-zoomed :is(text, foreignObject) {
+  cursor: text;
+}
+.md-diagram-zoomed[data-comment-hover],
+.md-diagram-zoomed[data-comment-hover] :is(text, foreignObject) {
+  cursor: pointer;
 }
 
 /* A block that failed keeps its source as a code block, tinted as an error. */
@@ -255,9 +258,9 @@
   background: var(--tone-error-soft);
 }
 
-/* Corner controls (`DiagramControls`): copy, then zoom on a shrunk diagram or
-   the error badge on a failed one. Copy and zoom show on hover, always on
-   touch. */
+/* Corner controls (`DiagramControls`): copy, then expand on a drawn diagram
+   or the error badge on a failed one. Copy and expand show on hover, always
+   on touch. */
 .md-diagram-controls {
   @apply absolute top-1.5 right-1.5 flex items-center gap-1;
 }
