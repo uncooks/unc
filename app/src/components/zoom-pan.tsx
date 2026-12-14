@@ -179,8 +179,11 @@ export function ZoomPan({
         ref={surfaceRef}
         className={cn(
           "size-full",
+          // Zoomed, a finger pans the content, not the page: a surface that
+          // left touch to the browser would scroll it and cancel the drag on
+          // its first move. A long press on text still selects.
           zoom > 1
-            ? "cursor-grab active:cursor-grabbing"
+            ? "cursor-grab touch-none active:cursor-grabbing"
             : onTap
               ? "cursor-crosshair"
               : selectable

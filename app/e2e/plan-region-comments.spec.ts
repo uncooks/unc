@@ -1256,8 +1256,7 @@ test.describe("Plan region comments — select to comment", () => {
     // One comment per press: the chip's pointerdown and its click commit once.
     await page.getByRole("button", { name: "3 comments", exact: true }).click();
     const list = page.getByRole("dialog", { name: "Comments" });
-    // The list sorts by source line: Beta landed on its own line, between
-    // Alpha's and Outro's.
+    // The list sorts by source line.
     await expect(list.locator("[data-comment-id]")).toHaveText([/On Alpha/, /On Beta/, /On Outro/]);
     await page.keyboard.press("Escape");
     await expect(list).toHaveCount(0);
@@ -1270,6 +1269,28 @@ test.describe("Plan region comments — select to comment", () => {
     const card = reopened.getByTestId("anchored-comment-popover");
     await expect(card).toHaveAttribute("data-mode", "read");
     await expect(card.getByText("On Beta")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(card).toHaveCount(0);
+    await reopened.getByRole("button", { name: "Close", exact: true }).click();
+    await expect(reopened).toHaveCount(0);
+
+    // Each comment carries its own source line: the dialog's Beta is line 8,
+    // the line the inline label sits on.
+    await suppressToastPointerEvents(page);
+    const gate = await gateCommandProcedure(page, "task.commentOnPlan");
+    try {
+      gate.release();
+      await page.getByRole("button", { name: "Comment", exact: true }).click();
+      await expect.poll(() => gate.calls.length).toBe(1);
+      const sent = gate.calls[0]?.input.comments as { body: string; line?: number }[];
+      expect(Object.fromEntries(sent.map(({ body, line }) => [body, line]))).toEqual({
+        "On Outro": 12,
+        "On Alpha": 7,
+        "On Beta": 8,
+      });
+    } finally {
+      await gate.dispose();
+    }
   });
 
   test("a narrow expanded diagram commits from a keyboard-pressed chip into a sheet", async ({

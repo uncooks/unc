@@ -10,6 +10,7 @@ import { openProjectSettings } from "./helpers/sidebar";
 import { captureBackgroundErrors } from "./helpers/background-errors";
 import { todoIdFromText, createE2eMcpClient } from "./helpers/mcp";
 import { openDiagramDialog, selectDiagramLabel } from "./helpers/plan-region-comment";
+import { touch } from "./helpers/touch";
 
 function projectBaseURL(): string {
   const base = test.info().project.use.baseURL;
@@ -2624,5 +2625,76 @@ test.describe("artifact dialog: header actions, navigation and comments", () => 
     await expect(expanded).toHaveCount(0);
     await expect(view.getByRole("button", { name: "1 comment", exact: true })).toBeVisible();
     await expect(title).toContainText("Paging flow");
+  });
+
+  test("a streamed reply's expanded diagram stays open through the next chunk and pans by touch", async ({
+    browser,
+  }) => {
+    const origin = projectBaseURL();
+    const context = await browser.newContext({
+      baseURL: origin,
+      hasTouch: true,
+      viewport: { width: 390, height: 844 },
+    });
+    const page = await context.newPage();
+    try {
+      await loginViaApi(page, seed);
+      const cookies = await context.cookies();
+      const client = createTrpcClient(
+        origin,
+        cookies.map((c) => `${c.name}=${c.value}`).join("; "),
+      );
+      const responseId = Date.now() % 1_000_000_000;
+      const stream = (delta: string) =>
+        client.e2e.injectAgentResponseDelta.mutate({
+          projectId,
+          taskId: ownerTaskId,
+          responseId,
+          delta,
+        });
+      await stream(
+        "Streamed flow:\n\n```mermaid\nflowchart TD\n  A[Alpha]\n  B[Beta]\n  A --> B\n```\n",
+      );
+      await gotoResolved(page, `${origin}/api/go/task/${ownerTaskId}`);
+      const reply = page.locator(".milkdown-wrap", { hasText: "Streamed flow:" });
+      const dialog = await openDiagramDialog(page, reply);
+      const canvas = dialog.getByTestId("diagram-dialog-canvas");
+
+      // The next chunk of the same reply re-renders its prose and the block's
+      // controls; the dialog is not theirs to close.
+      await stream("\nThat is the whole flow.");
+      await expect(reply).toContainText("That is the whole flow.", { timeout: 10_000 });
+      await expect(dialog).toBeVisible();
+      await expect(canvas.locator(":scope > svg")).toBeVisible();
+
+      // Zoomed, a vertical finger drag from blank canvas pans the whole way.
+      await dialog.getByRole("button", { name: "Zoom in", exact: true }).click();
+      await expect(dialog.getByText("125%", { exact: true })).toBeVisible();
+      const settled = () =>
+        expect
+          .poll(() => dialog.evaluate((element) => element.getAnimations({ subtree: true }).length))
+          .toBe(0);
+      await settled();
+      const surface = canvas.locator("xpath=../..");
+      const frame = await surface.boundingBox();
+      const before = await canvas.boundingBox();
+      if (!frame || !before) throw new Error("diagram surface has no box");
+      const finger = await touch(page);
+      try {
+        const start = { x: frame.x + 12, y: frame.y + 12 };
+        await finger.start(start);
+        await finger.moveTo({ x: start.x, y: start.y + 150 }, 10);
+        await finger.end();
+      } finally {
+        await finger.dispose();
+      }
+      await settled();
+      const after = await canvas.boundingBox();
+      if (!after) throw new Error("diagram canvas has no box");
+      expect(after.y - before.y).toBeCloseTo(150, -1);
+      expect(after.x - before.x).toBeCloseTo(0, -1);
+    } finally {
+      await context.close();
+    }
   });
 });

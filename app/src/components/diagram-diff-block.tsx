@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { DiagramControls } from "@/components/diagram-controls";
+import { useExpandedDiagram } from "@/components/diagram-dialog";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { markDiagramDiff } from "@/lib/diagram-diff";
 import { drawDiagram, renderDiagramDetached } from "@/lib/markdown-diagram";
@@ -113,6 +114,7 @@ function DiagramCanvas({
 }) {
   const canvasRef = useRef<HTMLDivElement>(null);
   const [drawn, setDrawn] = useState<{ el: HTMLElement; error: string | null } | null>(null);
+  const expanded = useExpandedDiagram();
 
   useEffect(() => {
     const el = canvasRef.current;
@@ -139,7 +141,16 @@ function DiagramCanvas({
   return (
     <div className="md-diagram">
       <div ref={canvasRef} className="md-diagram-canvas" />
-      {drawn && <DiagramControls el={drawn.el} source={source} error={drawn.error} />}
+      {drawn && (
+        <DiagramControls
+          source={source}
+          error={drawn.error}
+          onExpand={() => {
+            expanded.expand(drawn.el, source);
+          }}
+        />
+      )}
+      {expanded.dialog}
     </div>
   );
 }

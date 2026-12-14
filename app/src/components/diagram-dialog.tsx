@@ -1,10 +1,12 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Check, Copy, Maximize2, Shrink, Workflow } from "lucide-react";
-import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { drawnDiagramSvg, useCopyDiagramSource } from "@/components/diagram-controls";
+import { useRetainTranscriptRow } from "@/contexts/transcript-row-state";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { ZoomPan } from "@/components/zoom-pan";
 import { viewerDialogClass } from "@/components/viewer-dialog-size";
@@ -32,6 +34,11 @@ import { cn } from "@/lib/utils";
  * SVG and added through the host, so the comment lands in the host's list
  * with its source line and inline highlight. The host's comments on this
  * diagram are mapped back the other way and highlighted here.
+ *
+ * The SVG is the one drawn when the dialog opened. A re-render of the block
+ * (a streamed reply replaces the prose under it) detaches that SVG but does
+ * not reach the dialog, which keeps showing it. A transcript row keeps itself
+ * mounted while the dialog is open, so scrolling cannot unmount it either.
  */
 export function DiagramDialog({
   open,
@@ -47,6 +54,7 @@ export function DiagramDialog({
 }) {
   const host = useDiagramCommentHost();
   const [maximized, setMaximized] = useState(false);
+  useRetainTranscriptRow(open);
   const changeOpen = (next: boolean) => {
     // An upload in a comment card has not saved its draft yet.
     if (!next && host?.holdSwitch()) return;
@@ -91,7 +99,7 @@ export function DiagramDialog({
 }
 
 function CopySourceButton({ source }: { source: string }) {
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopyDiagramSource(source);
   return (
     <Button
       type="button"
@@ -99,23 +107,36 @@ function CopySourceButton({ source }: { source: string }) {
       size="icon-sm"
       title="Copy diagram source"
       aria-label="Copy diagram source"
-      onClick={() => {
-        void navigator.clipboard.writeText(source).then(
-          () => {
-            setCopied(true);
-            window.setTimeout(() => {
-              setCopied(false);
-            }, 1500);
-          },
-          () => {
-            toast.error("Could not copy the diagram source");
-          },
-        );
-      }}
+      onClick={copy}
     >
       {copied ? <Check /> : <Copy />}
     </Button>
   );
+}
+
+/**
+ * A diagram surface's expanded view: `expand` opens the dialog on a block's
+ * drawn SVG, and `dialog` renders it. The surface renders `dialog` outside the
+ * blocks it re-renders, so the dialog outlives them.
+ */
+export function useExpandedDiagram(): {
+  expand: (el: HTMLElement, source: string) => void;
+  dialog: ReactNode;
+} {
+  const [open, setOpen] = useState(false);
+  // Kept after close, so the dialog animates out with its content.
+  const [target, setTarget] = useState<{ svg: SVGSVGElement; source: string } | null>(null);
+  const expand = useCallback((el: HTMLElement, source: string) => {
+    const svg = drawnDiagramSvg(el);
+    if (!svg) return;
+    setTarget({ svg, source });
+    setOpen(true);
+  }, []);
+  // Nothing until the first expand: a transcript holds many diagram surfaces.
+  const dialog = target ? (
+    <DiagramDialog open={open} onOpenChange={setOpen} svg={target.svg} source={target.source} />
+  ) : null;
+  return { expand, dialog };
 }
 
 /** The chip's box, with room for its "Comment" label at button size sm. */

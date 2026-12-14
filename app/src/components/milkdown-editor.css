@@ -197,7 +197,7 @@
 
    The SVG renders at its natural width (`--md-diagram-w`, set by the
    renderer) times `--md-diagram-scale`, shrunk to fit the column and never
-   upscaled. Expand (`DiagramExpandControl`) opens it in a zoom-and-pan
+   upscaled. Expand opens it in a zoom-and-pan (`DiagramDialog`)
    dialog for a closer look.
 
    Paint comes from live tokens here, not from mermaid's theme, so a theme

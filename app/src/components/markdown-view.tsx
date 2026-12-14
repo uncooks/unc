@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { DiagramControls } from "@/components/diagram-controls";
+import { useExpandedDiagram } from "@/components/diagram-dialog";
 import { type DiagramOutcome, renderDiagrams } from "@/lib/markdown-diagram";
 import { useSlackMentionMarkdown } from "@/components/chat/slack-user-names";
 import { cn } from "@/lib/utils";
@@ -78,10 +79,13 @@ export function MarkdownView({
 
   // Diagrams render after mount, into the DOM the memoized HTML produced; the
   // `{__html}` object is unchanged, so React never resets them.
-  // Each block gets its corner controls through a portal into the block.
+  // Each block gets its corner controls through a portal into the block. A
+  // new value replaces the blocks and their portals; the expanded diagram's
+  // dialog is this view's, so it stays open through that.
   const proseRef = useRef<HTMLDivElement>(null);
   const hasDiagrams = dangerousHtml.__html.includes('class="md-diagram"');
   const [diagrams, setDiagrams] = useState<DiagramOutcome[]>([]);
+  const expanded = useExpandedDiagram();
   useEffect(() => {
     const root = proseRef.current;
     if (!root || !hasDiagrams) return;
@@ -111,12 +115,19 @@ export function MarkdownView({
       {diagrams.map((diagram, i) =>
         diagram.el.isConnected
           ? createPortal(
-              <DiagramControls el={diagram.el} source={diagram.source} error={diagram.error} />,
+              <DiagramControls
+                source={diagram.source}
+                error={diagram.error}
+                onExpand={() => {
+                  expanded.expand(diagram.el, diagram.source);
+                }}
+              />,
               diagram.el,
               String(i),
             )
           : null,
       )}
+      {expanded.dialog}
     </div>
   );
 }
