@@ -9,6 +9,7 @@ import { gotoResolved } from "./helpers/nav";
 import { openProjectSettings } from "./helpers/sidebar";
 import { captureBackgroundErrors } from "./helpers/background-errors";
 import { todoIdFromText, createE2eMcpClient } from "./helpers/mcp";
+import { openDiagramDialog, selectDiagramLabel } from "./helpers/plan-region-comment";
 
 function projectBaseURL(): string {
   const base = test.info().project.use.baseURL;
@@ -1907,6 +1908,7 @@ test.describe("artifact dialog: header actions, navigation and comments", () => 
 
   let seed: Awaited<ReturnType<typeof seedAuthUserAndOrg>>;
   let slug = "";
+  let projectId = "";
   let hostTaskId = "";
   let ownerTaskId = "";
   const ids = { markdown: "", image: "", tall: "", file: "" };
@@ -1998,6 +2000,7 @@ test.describe("artifact dialog: header actions, navigation and comments", () => 
     });
     if (!project) throw new Error("Failed to create project");
     slug = project.slug;
+    projectId = project.id;
     const role = await client.role.create.mutate({
       projectId: project.id,
       name: "Artifact-Coordinator",
@@ -2578,5 +2581,48 @@ test.describe("artifact dialog: header actions, navigation and comments", () => 
         );
       })
       .toBe(true);
+  });
+
+  // Runs last: it adds the owner's newest artifact.
+  test("a Markdown artifact's expanded diagram keeps its arrows and comments through the artifact", async ({
+    page,
+  }) => {
+    const origin = projectBaseURL();
+    await loginViaApi(page, { email: seed.email, password: seed.password });
+    const cookies = await page.context().cookies();
+    const client = createTrpcClient(origin, cookies.map((c) => `${c.name}=${c.value}`).join("; "));
+    const flow = await client.e2e.injectSeqArtifact.mutate({
+      projectId,
+      taskId: ownerTaskId,
+      title: "Paging flow",
+      transcript: true,
+      markdown: "# Flow\n\n```mermaid\nflowchart LR\n  A[Alpha]\n  B[Beta]\n  A --> B\n```",
+    });
+    await gotoResolved(page, `${origin}/api/go/task/${ownerTaskId}`);
+    await suppressToastPointerEvents(page);
+    await page.getByTestId(`transcript-artifact-${flow.artifactId}`).click();
+    const view = page.locator('[data-slot="dialog-content"]:not([data-testid="diagram-dialog"])');
+    const title = view.locator('[data-slot="dialog-title"]');
+    await expect(title).toContainText("Paging flow", { timeout: 10_000 });
+
+    // Arrows inside the diagram dialog stay there: the artifact does not step
+    // to the older one under it.
+    const expanded = await openDiagramDialog(page, view);
+    await expanded.getByRole("button", { name: "Zoom in", exact: true }).focus();
+    await page.keyboard.press("ArrowLeft");
+    await expect(expanded).toBeVisible();
+    await expect(title).toContainText("Paging flow");
+
+    await selectDiagramLabel(expanded.getByTestId("diagram-dialog-canvas"), "Beta");
+    await expanded.getByTestId("diagram-selection-comment").click({ timeout: 10_000 });
+    const editor = expanded.getByRole("textbox", { name: "What should change?" });
+    await expect(editor).toBeFocused({ timeout: 10_000 });
+    await editor.fill("Name the second step.");
+    await editor.press("Escape");
+    await expect(expanded.getByTestId("anchored-comment-popover")).toHaveCount(0);
+    await expanded.getByRole("button", { name: "Close", exact: true }).click();
+    await expect(expanded).toHaveCount(0);
+    await expect(view.getByRole("button", { name: "1 comment", exact: true })).toBeVisible();
+    await expect(title).toContainText("Paging flow");
   });
 });
