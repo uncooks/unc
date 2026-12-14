@@ -12,8 +12,19 @@ import { defineConfig } from "vitepress";
  */
 const base = process.env.DOCS_BASE ?? "/";
 
+/**
+ * Absolute URL of the site root, e.g. `https://unc.sh/docs/`. When set, the
+ * build writes `sitemap.xml` at the root of the output. VitePress emits each
+ * page URL relative to this, so it must include `base` and end with a slash.
+ * Unset (the default), no sitemap is written, since a self-hosted build has no
+ * canonical origin to put in it.
+ */
+const sitemapHostname = process.env.DOCS_SITEMAP_HOSTNAME;
+
 export default defineConfig({
   base,
+
+  sitemap: sitemapHostname ? { hostname: sitemapHostname } : undefined,
 
   // Replaces the default theme's nav bar with ours (theme/NavBar.vue). The
   // documented way to swap an internal component; the alternative - assembling
