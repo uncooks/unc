@@ -1,3 +1,7 @@
+---
+description: "Give unc access to GitLab repositories through a bot user on gitlab.com or self-hosted GitLab. The bot also registers webhooks for repository events."
+---
+
 # GitLab bot
 
 A GitLab bot gives unc access to GitLab repositories without a personal access token per project. It is a GitLab bot user whose token unc uses for every repository the bot is a member of. It also registers the webhooks that deliver repository events.

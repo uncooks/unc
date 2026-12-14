@@ -1,3 +1,7 @@
+---
+description: "unc is a self-hosted orchestrator for coding agents. It runs Claude Code, Codex and OpenCode in containers or VMs, and you steer each task from your phone."
+---
+
 # Overview
 
 unc is a self-hosted orchestrator for coding agents. It runs Claude Code, Codex and OpenCode in Docker containers or Kata VMs. A task runs as one agent or a team of agents, and you steer it from a web app on your laptop or phone.

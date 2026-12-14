@@ -1,3 +1,7 @@
+---
+description: "Watch an agent's work live in unc: your web app on the agent's dev server and the browser it tests in, relayed even when the runtime is behind NAT."
+---
+
 # Previews
 
 If your project is a web app, you can watch an agent's work live: your app running on the agent's dev server, and the browser the agent tests it in. Both run on the agent's runtime. unc relays them to your browser, so they work even when the runtime sits behind NAT.

@@ -1,3 +1,7 @@
+---
+description: "A workflow is the team a unc task runs with: one coordinator role plus any number of worker and validator roles."
+---
+
 # Workflows
 
 A **workflow** is the team a task runs with: one coordinator role, plus any number of worker and [validator](/concepts/validation) roles. You pick a workflow when you create a task.

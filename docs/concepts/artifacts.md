@@ -1,3 +1,7 @@
+---
+description: "Artifacts are what a unc task produced: commits, branches, pull requests, child tasks, memory changes and files an agent showed you."
+---
+
 # Artifacts
 
 An **artifact** is something a task produced: a commit, a pushed branch, a pull request, a child task, a memory change, or a file an agent showed you. Each one belongs to its task and is deleted with it. Every artifact has a project-wide number and a ref, `unc://<project>/artifact/<number>`, that agents and people can paste anywhere a ref works.

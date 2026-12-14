@@ -1,3 +1,7 @@
+---
+description: "How unc is built: a control plane that keeps the records in PostgreSQL, and runtimes that run coding agents in their own git worktrees."
+---
+
 # Architecture
 
 unc has two parts: the control plane and the runtimes. The control plane keeps the records. A runtime runs the agents.

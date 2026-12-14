@@ -1,3 +1,7 @@
+---
+description: "Run unc tasks on a schedule, such as a dependency check every Monday morning, with a loop on the Schedule trigger."
+---
+
 # Schedules
 
 A schedule is a [loop](/concepts/loops) that creates a task at set times, such as a dependency check every Monday morning. Each run is an ordinary task, set up from the loop.

@@ -1,3 +1,7 @@
+---
+description: "A unc project holds the roles, workflows, tasks, memory, documents, loops and rules for one body of work, with at most one repository."
+---
+
 # Projects
 
 A project holds everything unc keeps for one body of work: roles, workflows, tasks, memory, documents, loops, and rules. It has at most one repository. Each project belongs to one [account](/concepts/accounts). Every member of that account can create, open, and remove its projects.

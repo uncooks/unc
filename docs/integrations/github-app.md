@@ -1,3 +1,7 @@
+---
+description: "Connect unc to GitHub with a GitHub App: repository access without a personal access token, repository events and Continue with GitHub sign-in."
+---
+
 # GitHub App
 
 The GitHub App gives unc access to GitHub repositories without a personal access token. It also delivers repository events and powers **Continue with GitHub** sign-in.

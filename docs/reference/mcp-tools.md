@@ -1,3 +1,7 @@
+---
+description: "Reference for the MCP tools unc agents use, which tools each kind of agent gets and how to call them from your own MCP client."
+---
+
 # MCP tools
 
 Agents talk to unc through MCP tools. Each agent sees only the tools its role can call. Runtime agents authenticate automatically. To call the manager tools from your own MCP client, use a [client MCP token](/concepts/accounts#client-mcp-tokens).

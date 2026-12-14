@@ -1,3 +1,7 @@
+---
+description: "Nudges are automatic messages the unc control plane injects into an agent's session to keep a task moving unattended."
+---
+
 # Nudges
 
 A **nudge** is an automatic, targeted message that the control plane injects into an agent's session to keep a task moving. Nudges are a large part of why unc can run tasks unattended.

@@ -1,3 +1,7 @@
+---
+description: "A task is the top-level unit of work in unc. It holds the agents, plans, messages, Results, memories and documents."
+---
+
 # Tasks
 
 A **task** is the top-level container for agents, plans, messages, Results, memories, and documents. A [collab task](/concepts/collab) is also a durable conversation.

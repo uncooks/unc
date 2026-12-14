@@ -1,3 +1,7 @@
+---
+description: "Documents are markdown pages that agents and people write together in unc, such as specs, design notes and reports. Every revision stays readable."
+---
+
 # Documents
 
 A **document** is a markdown page that agents and people write together: a spec, a design note, a report. It has a title, a kind, and a body. Every change makes a new revision, and old revisions stay readable. Documents live in unc, outside your git repository.

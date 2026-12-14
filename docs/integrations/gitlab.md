@@ -1,3 +1,7 @@
+---
+description: "Let members sign in to unc with their GitLab account, on gitlab.com or a self-hosted GitLab."
+---
+
 # GitLab sign-in
 
 Members can sign in to unc with their GitLab account, on gitlab.com or on a self-hosted GitLab. Sign-in finds an existing unc user and never creates one. Invite the user first.

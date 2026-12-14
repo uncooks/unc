@@ -17,6 +17,10 @@ export const dynamic = "force-dynamic";
 export const metadata: Metadata = {
   title: "unc",
   description: "unc — agent orchestration system",
+  // No app page belongs in search results: most sit behind sign-in, and the
+  // rest (claim, invitations, password reset) carry single-use tokens. The
+  // public pages, landing and docs, are static files served apart from the app.
+  robots: { index: false, follow: false },
   appleWebApp: {
     capable: true,
     statusBarStyle: "default",

@@ -1,3 +1,7 @@
+---
+description: "Reference for the project and profile settings that change how unc behaves."
+---
+
 # Settings
 
 This page lists the settings that change how unc behaves. Open project settings from the cog next to a project name. Open Profile settings from the menu under your name at the bottom left. Settings that manage records, such as members, memories, workflows, loops, and integrations, are covered on their concept pages.

@@ -1,3 +1,7 @@
+---
+description: "A role is a template for a unc agent: its harness, its model and a project-specific system prompt that bounds what the agent does."
+---
+
 # Roles
 
 A **role** is a behavioral template for an agent. It picks the agent harness and model to use by default, and carries a project-specific system prompt layered on top of the default prompts built into unc. Think of roles as skills that work inside a workflow: a `fullstack` workflow for this project would have `ts`, `rust`, `ts-test`, and `validator` roles, each one bounding what its agent does.

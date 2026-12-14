@@ -1,3 +1,7 @@
+---
+description: "A collab is a unc task built around a conversation. People and agents settle decisions, record them as documents and start child tasks for the code."
+---
+
 # Collab
 
 A **collab** is a task built around a conversation. People and agents discuss a problem, settle decisions, and record the outcome as answers and [documents](/concepts/documents). When the work needs code, the collab's coordinator creates child tasks to write it.

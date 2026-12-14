@@ -1,3 +1,7 @@
+---
+description: "A goal is a unc task that splits a larger objective into child coding tasks and merges each finished child into one goal branch."
+---
+
 # Goals
 
 A **goal** is a task that runs other coding tasks. A regular task ends at one branch and one pull request. A goal splits a larger objective into child tasks and merges each finished child into its own goal branch. It keeps going until the objective is met and you sign it off.
