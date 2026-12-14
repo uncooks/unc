@@ -188,7 +188,7 @@ impl Git {
             .stderr(stderr.try_clone()?)
             .stdout(Stdio::piped())
             .spawn()?;
-        let (tx, watcher) = watch_deadline(child.id(), self.deadline);
+        let (tx, watcher) = watch_deadline(&mut child, self.deadline)?;
         let result = (|| {
             let mut input = child
                 .stdout
@@ -362,24 +362,31 @@ fn redact_member(
 /// Keep the child unreaped until the watcher joins so its pid cannot be reused.
 /// A deadline kill takes precedence over errors from the interrupted pipes.
 fn watch_deadline(
-    pid: u32,
+    child: &mut std::process::Child,
     deadline: Instant,
-) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<bool>) {
+) -> io::Result<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<bool>)> {
+    let pid = nix::unistd::Pid::from_raw(child.id() as i32);
+    let kill_group = move || nix::sys::signal::killpg(pid, nix::sys::signal::Signal::SIGKILL);
     let (done, cancel) = std::sync::mpsc::channel();
-    let watcher = std::thread::spawn(move || {
-        if cancel
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .is_ok()
-        {
-            return false;
-        }
-        let _ = nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(pid as i32),
-            nix::sys::signal::Signal::SIGKILL,
-        );
-        true
-    });
-    (done, watcher)
+    let watcher = std::thread::Builder::new()
+        .spawn(move || {
+            if cancel
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .is_ok()
+            {
+                return false;
+            }
+            let _ = kill_group();
+            true
+        })
+        .inspect_err(|_| {
+            // Thread exhaustion must leave no unsupervised Git process.
+            if kill_group().is_err() {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+        })?;
+    Ok((done, watcher))
 }
 
 /// One object reader per build, so file count does not multiply process launch cost.
@@ -404,7 +411,7 @@ impl BlobBatch {
             .spawn()?;
         let input = child.stdin.take().unwrap();
         let output = io::BufReader::new(child.stdout.take().unwrap());
-        let (done, watcher) = watch_deadline(child.id(), git.deadline);
+        let (done, watcher) = watch_deadline(&mut child, git.deadline)?;
         Ok(Self {
             redactor: git.redactor.clone(),
             child,
@@ -1464,7 +1471,7 @@ mod tests {
 
         let mut batch = BlobBatch::open(&git).unwrap();
         assert!(!batch.stop_watcher());
-        let (done, watcher) = watch_deadline(batch.child.id(), Instant::now());
+        let (done, watcher) = watch_deadline(&mut batch.child, Instant::now()).unwrap();
         batch.done = done;
         batch.watcher = Some(watcher);
         // Wait for EOF without reaping the child or racing the watchdog.

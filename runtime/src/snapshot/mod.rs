@@ -2294,15 +2294,33 @@ mod tests {
         write_marks(&runtime.config().unwrap().root, &ctx);
         ctx
     }
+    fn hold_next_build(runtime: &SnapshotRuntime) -> crate::blocking::ReleaseGateOnDrop {
+        let gate = Arc::new(crate::blocking::DelayGate::default());
+        *runtime.next_build_probe.lock().unwrap() =
+            Some((gate.clone(), tracing::dispatcher::get_default(Clone::clone)));
+        crate::blocking::ReleaseGateOnDrop(gate)
+    }
+
     #[tokio::test]
     async fn final_waiter_behind_a_busy_agent_leaves_room_for_another_agent() {
+        let _executor = crate::blocking::isolate_test_executors(2, 1);
         let (dir, runtime, first) = fixture();
         let other = second_agent(dir.path(), &runtime, &first);
+        // Keep uploads pending so the published archive stays observable.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Arc::get_mut(runtime.config.write().unwrap().as_mut().unwrap())
+            .unwrap()
+            .url = format!("http://{}/", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
         let config = runtime.config().unwrap();
         runtime.enqueue_job(&first, "task", None).unwrap();
-        let (_, _, held) = runtime
-            .claim_build(&config, runtime.builds.slot().await)
-            .unwrap();
+        let held = hold_next_build(&runtime);
+        runtime.start();
+        let limit = Duration::from_secs(30);
+        tokio::time::timeout(limit, held.0.wait_for_entries(1))
+            .await
+            .expect("first worker");
 
         let capture =
             runtime.capture_final_snapshot("1", Some(7), Some(first.spawn_incarnation_id), None);
@@ -2310,24 +2328,26 @@ mod tests {
         assert!(futures_util::poll!(capture.as_mut()).is_pending());
         assert_eq!(entries(&config).unwrap().len(), 2, "enqueue before waiting");
         fs::write(other.worktree.join("a"), "other agent change\n").unwrap();
+        let second = hold_next_build(&runtime);
         runtime.enqueue_job(&other, "uncommitted", None).unwrap();
+        runtime.notify.notify_waiters();
+        tokio::time::timeout(limit, second.0.wait_for_entries(1))
+            .await
+            .expect("second worker");
 
-        let slot = runtime.builds.slots.clone().try_acquire_owned().unwrap();
-        let (path, job, permit) = runtime.claim_build(&config, slot).unwrap();
-        assert_eq!(job.context.agent_id, other.agent_id);
         let third = runtime.builds.acquire("3");
         tokio::pin!(third);
         assert!(futures_util::poll!(third.as_mut()).is_pending());
-        runtime
-            .build_claimed(path.clone(), job, permit)
+        drop(second);
+        let _third = tokio::time::timeout(limit, third)
             .await
-            .unwrap();
+            .expect("second build completion");
         assert!(entries(&config)
             .unwrap()
             .iter()
-            .any(|(p, job)| p == &path && job.archive.is_some()));
-        assert!(futures_util::poll!(third.as_mut()).is_ready());
+            .any(|(_, job)| { job.context.agent_id == other.agent_id && job.archive.is_some() }));
         assert!(futures_util::poll!(capture.as_mut()).is_pending());
+        runtime.pause_uploads();
         drop(held);
         capture.await;
     }
@@ -2353,22 +2373,18 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn timed_out_final_keeps_its_claim_and_reports_failure_before_retry() {
-        // The first poll must submit to a blocking thread, not queue behind
-        // another test sharing the process-wide executor.
+        // Isolated capacity guarantees blocking submission on the first poll.
         let _executor = crate::blocking::isolate_test_executors(1, 1);
         let (_dir, runtime, ctx) = fixture();
         let config = runtime.config().unwrap();
         git(&ctx.worktree, &["checkout", "-qb", "wrong-branch"]);
-        let gate = Arc::new(crate::blocking::DelayGate::default());
-        let release = crate::blocking::ReleaseGateOnDrop(gate.clone());
         let (logs, _logs_guard) = crate::test_logs::CapturedLogs::start();
-        *runtime.next_build_probe.lock().unwrap() =
-            Some((gate.clone(), tracing::dispatcher::get_default(Clone::clone)));
+        let release = hold_next_build(&runtime);
         let capture =
             runtime.capture_final_snapshot("1", Some(7), Some(ctx.spawn_incarnation_id), None);
         tokio::pin!(capture);
         assert!(futures_util::poll!(capture.as_mut()).is_pending());
-        gate.wait_for_entries(1).await;
+        release.0.wait_for_entries(1).await;
         tokio::time::advance(Duration::from_secs(61)).await;
         capture.await;
         let (failed, entry) = entries(&config).unwrap().remove(0);
@@ -2378,7 +2394,7 @@ mod tests {
             .is_none());
         runtime.enqueue_job(&ctx, "task", None).unwrap();
         drop(release);
-        // Wait on the agent lock itself, not on the cancelled caller.
+        // The agent lock synchronizes with completion of the blocking build.
         drop(runtime.builds.acquire(&ctx.agent_id).await);
         assert!(pending(&failed).is_some());
         assert!(!runtime.ready(&failed));
