@@ -2719,4 +2719,28 @@ test.describe("artifact dialog: header actions, navigation and comments", () => 
       await context.close();
     }
   });
+
+  test("a streamed reply's expanded diagram belongs to the page it opened on", async ({ page }) => {
+    const origin = projectBaseURL();
+    await loginViaApi(page, seed);
+    const cookies = await page.context().cookies();
+    const client = createTrpcClient(origin, cookies.map((c) => `${c.name}=${c.value}`).join("; "));
+    await client.e2e.injectAgentResponseDelta.mutate({
+      projectId,
+      taskId: ownerTaskId,
+      responseId: Date.now() % 1_000_000_000,
+      delta: "Paged flow:\n\n```mermaid\nflowchart TD\n  A[Alpha]\n  B[Beta]\n  A --> B\n```\n",
+    });
+    await gotoResolved(page, `${origin}/api/go/task/${hostTaskId}`);
+    const hostUrl = page.url();
+    await page.getByTestId(`sidebar-task-link-${ownerTaskId}`).click();
+    const reply = page.locator(".milkdown-wrap", { hasText: "Paged flow:" });
+    const dialog = await openDiagramDialog(page, reply);
+
+    // Back is a new page: the viewer closes with the page it opened on.
+    await page.goBack();
+    await expect(page).toHaveURL(hostUrl);
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByTestId(`sidebar-task-link-${ownerTaskId}`)).toBeVisible();
+  });
 });

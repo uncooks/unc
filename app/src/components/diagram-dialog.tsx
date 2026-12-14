@@ -7,6 +7,7 @@ import { Check, Copy, Maximize2, Shrink, Workflow } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { drawnDiagramSvg, useCopyDiagramSource } from "@/components/diagram-controls";
 import { useRetainTranscriptRow } from "@/contexts/transcript-row-state";
+import { usePageScopedStack } from "@/hooks/use-page-scoped-stack";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { ZoomPan } from "@/components/zoom-pan";
 import { viewerDialogClass } from "@/components/viewer-dialog-size";
@@ -130,8 +131,8 @@ export function useExpandedDiagram(transient = false): {
   dialog: ReactNode;
 } {
   const shared = useContext(SharedDiagramDialog);
-  const own = useDiagramDialogState();
-  return transient && shared ? { expand: shared, dialog: null } : own;
+  const { expand, dialog } = useDiagramDialogState();
+  return transient && shared ? { expand: shared, dialog: null } : { expand, dialog };
 }
 
 const SharedDiagramDialog = createContext<ExpandDiagram | null>(null);
@@ -140,9 +141,13 @@ const SharedDiagramDialog = createContext<ExpandDiagram | null>(null);
  * The app's shared diagram dialog, for surfaces that do not outlive the
  * dialog (see `useExpandedDiagram`). View-only: no comment host reaches it.
  * `children` arrives as a stable element, so opening re-renders only this.
+ *
+ * It belongs to the page it opened on, like the layout's other overlays: a
+ * navigation closes it, a row replaced on the same page does not.
  */
 export function DiagramDialogProvider({ children }: { children: ReactNode }) {
-  const { expand, dialog } = useDiagramDialogState();
+  const { expand, close, dialog } = useDiagramDialogState();
+  usePageScopedStack(close);
   return (
     <SharedDiagramDialog.Provider value={expand}>
       {children}
@@ -151,7 +156,11 @@ export function DiagramDialogProvider({ children }: { children: ReactNode }) {
   );
 }
 
-function useDiagramDialogState(): { expand: ExpandDiagram; dialog: ReactNode } {
+function useDiagramDialogState(): {
+  expand: ExpandDiagram;
+  close: () => void;
+  dialog: ReactNode;
+} {
   const [open, setOpen] = useState(false);
   // Kept after close, so the dialog animates out with its content.
   const [target, setTarget] = useState<{ svg: SVGSVGElement; source: string } | null>(null);
@@ -161,11 +170,14 @@ function useDiagramDialogState(): { expand: ExpandDiagram; dialog: ReactNode } {
     setTarget({ svg, source });
     setOpen(true);
   }, []);
+  const close = useCallback(() => {
+    setOpen(false);
+  }, []);
   // Nothing until the first expand: a transcript holds many diagram surfaces.
   const dialog = target ? (
     <DiagramDialog open={open} onOpenChange={setOpen} svg={target.svg} source={target.source} />
   ) : null;
-  return { expand, dialog };
+  return { expand, close, dialog };
 }
 
 /** The chip's box, with room for its "Comment" label at button size sm. */
