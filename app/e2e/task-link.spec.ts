@@ -2736,11 +2736,18 @@ test.describe("artifact dialog: header actions, navigation and comments", () => 
     await page.getByTestId(`sidebar-task-link-${ownerTaskId}`).click();
     const reply = page.locator(".milkdown-wrap", { hasText: "Paged flow:" });
     const dialog = await openDiagramDialog(page, reply);
+    await dialog.getByRole("button", { name: "Maximize", exact: true }).click();
+    await expect(dialog.getByRole("button", { name: "Restore", exact: true })).toBeVisible();
 
     // Back is a new page: the viewer closes with the page it opened on.
     await page.goBack();
     await expect(page).toHaveURL(hostUrl);
     await expect(dialog).toHaveCount(0);
     await expect(page.getByTestId(`sidebar-task-link-${ownerTaskId}`)).toBeVisible();
+
+    // And forgets it: expanded again, it starts at its default size.
+    await page.goForward();
+    const reopened = await openDiagramDialog(page, reply);
+    await expect(reopened.getByRole("button", { name: "Maximize", exact: true })).toBeVisible();
   });
 });

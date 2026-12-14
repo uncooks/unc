@@ -146,8 +146,8 @@ const SharedDiagramDialog = createContext<ExpandDiagram | null>(null);
  * navigation closes it, a row replaced on the same page does not.
  */
 export function DiagramDialogProvider({ children }: { children: ReactNode }) {
-  const { expand, close, dialog } = useDiagramDialogState();
-  usePageScopedStack(close);
+  const { expand, reset, dialog } = useDiagramDialogState();
+  usePageScopedStack(reset);
   return (
     <SharedDiagramDialog.Provider value={expand}>
       {children}
@@ -158,7 +158,8 @@ export function DiagramDialogProvider({ children }: { children: ReactNode }) {
 
 function useDiagramDialogState(): {
   expand: ExpandDiagram;
-  close: () => void;
+  /** Unmounts the dialog: the next expand starts at default size and zoom. */
+  reset: () => void;
   dialog: ReactNode;
 } {
   const [open, setOpen] = useState(false);
@@ -170,14 +171,15 @@ function useDiagramDialogState(): {
     setTarget({ svg, source });
     setOpen(true);
   }, []);
-  const close = useCallback(() => {
+  const reset = useCallback(() => {
     setOpen(false);
+    setTarget(null);
   }, []);
   // Nothing until the first expand: a transcript holds many diagram surfaces.
   const dialog = target ? (
     <DiagramDialog open={open} onOpenChange={setOpen} svg={target.svg} source={target.source} />
   ) : null;
-  return { expand, close, dialog };
+  return { expand, reset, dialog };
 }
 
 /** The chip's box, with room for its "Comment" label at button size sm. */
