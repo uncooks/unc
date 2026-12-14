@@ -8,6 +8,7 @@ import { HideTransportErrors } from "@/hooks/use-request-error-message";
 import { browserServerReachability } from "@/lib/server-reachability";
 import { PlaybookPicker } from "@/components/playbook-picker";
 import { TRPCClientError } from "@trpc/client";
+import { GITLAB_BOT_NOT_A_BOT_MESSAGE } from "@/lib/gitlab-bot";
 import { onlineManager, QueryClient } from "@tanstack/react-query";
 import { RuntimeCreateForm } from "@/components/runtime-create-form";
 import { ProjectCreateForm } from "@/components/project-create-form";
@@ -94,6 +95,7 @@ const mocks = vi.hoisted(() => ({
   stateValues: null as Map<number, object | string | number | boolean | null | undefined> | null,
   stateCursor: 0,
   probeBot: vi.fn(),
+  createBot: vi.fn(),
   probeRepository: vi.fn(),
   runtimeConnected: true,
   runtimeUnknown: false,
@@ -354,7 +356,7 @@ vi.mock("@/components/providers", () => ({
     },
     accountGitlabBot: {
       probe: { useMutation: () => ({ mutateAsync: mocks.probeBot }) },
-      create: { useMutation: () => ({ mutateAsync: vi.fn() }) },
+      create: { useMutation: () => ({ mutateAsync: mocks.createBot }) },
     },
     accountGithubApp: {
       listAvailableInstallations: {
@@ -440,6 +442,7 @@ beforeEach(() => {
   mocks.stateValues = null;
   mocks.stateCursor = 0;
   mocks.probeBot.mockReset();
+  mocks.createBot.mockReset();
   mocks.probeRepository
     .mockReset()
     .mockResolvedValue({ defaultBranch: "main", gitProvider: "github" });
@@ -2680,6 +2683,141 @@ it.each([true, false])(
     }
   },
 );
+
+describe("GitLab bot add form field errors", () => {
+  interface Control {
+    children?: ReactNode;
+    id?: string;
+    error?: string | null;
+    onChange?: (value: string) => void;
+    onBlur?: () => void;
+    onSubmit?: (event: { preventDefault: () => void }) => void;
+  }
+  function refusal(message: string) {
+    return new TRPCClientError(message, {
+      result: {
+        error: { code: -32600, message, data: { code: "BAD_REQUEST", httpStatus: 400 } },
+      },
+    });
+  }
+  const probed = (accessLevel: number) => ({
+    host: "gitlab.com",
+    botLogin: "unc-bot",
+    tokenKind: "group_access_token" as const,
+    tokenExpiresAt: null,
+    namespaces: [{ kind: "group" as const, path: "acme", accessLevel }],
+  });
+  function mountBotForm(props: { requirePush?: boolean } = {}) {
+    mocks.stateValues = new Map();
+    let tree: ReactNode = null;
+    function Capture() {
+      mocks.stateCursor = 0;
+      tree = GitlabBotAddSubview({ accountId: "a", projects: [], onDone: vi.fn(), ...props });
+      return tree;
+    }
+    const html = () => renderToStaticMarkup(createElement(Capture));
+    const control = (predicate: (props: Control) => boolean) => {
+      html();
+      const node = jsxNodes<Control>(tree).find((entry) => predicate(entry.props));
+      if (!node) throw new Error("Missing control");
+      return node.props;
+    };
+    const input = (id: string) => control((props) => props.id === id);
+    const enter = async (id: string, value: string) => {
+      input(id).onChange?.(value);
+      input(id).onBlur?.();
+      await vi.waitFor(() => {
+        expect(html()).not.toContain("Checking the token with GitLab");
+      });
+    };
+    const submit = () => {
+      control((props) => props.onSubmit !== undefined).onSubmit?.({ preventDefault: vi.fn() });
+    };
+    return { html, input, enter, submit };
+  }
+  afterEach(() => {
+    mocks.stateValues = null;
+  });
+
+  it.each([
+    ["token_invalid", "gitlab-bot-token", "GitLab rejected this token."],
+    [GITLAB_BOT_NOT_A_BOT_MESSAGE, "gitlab-bot-token", GITLAB_BOT_NOT_A_BOT_MESSAGE],
+    ["gitlab_unreachable", null, "GitLab could not be reached."],
+  ])("places the probe refusal %s", async (code, id, message) => {
+    mocks.probeBot.mockRejectedValue(refusal(code));
+    const form = mountBotForm();
+    await form.enter("gitlab-bot-token", "test-token");
+    expect(mocks.probeBot).toHaveBeenCalledOnce();
+    for (const field of ["gitlab-bot-url", "gitlab-bot-token"])
+      if (field === id) expect(form.input(field).error).toContain(message);
+      else expect(form.input(field).error).toBeNull();
+    expect(form.html().includes('data-testid="settings-gitlab-bot-error"')).toBe(id === null);
+    if (id) {
+      form.input(id).onChange?.("edited");
+      expect(form.input(id).error).toBeNull();
+    }
+  });
+
+  it("shows a non-HTTPS host under GitLab URL without probing", async () => {
+    const form = mountBotForm();
+    form.input("gitlab-bot-url").onChange?.("http://gitlab.example.test");
+    await form.enter("gitlab-bot-token", "test-token");
+    expect(mocks.probeBot).not.toHaveBeenCalled();
+    expect(form.input("gitlab-bot-url").error).toContain("Enter an HTTPS GitLab URL");
+    expect(form.html()).not.toContain('data-testid="settings-gitlab-bot-error"');
+  });
+
+  it("shows a bot that cannot push under Bot token when push is required", async () => {
+    mocks.probeBot.mockResolvedValue(probed(20));
+    const form = mountBotForm({ requirePush: true });
+    await form.enter("gitlab-bot-token", "test-token");
+    expect(form.html()).toContain("unc-bot");
+    expect(form.input("gitlab-bot-token").error).toContain("This bot cannot push anywhere.");
+    expect(form.html()).not.toContain("settings-gitlab-bot-no-push");
+  });
+
+  it.each([
+    ["gitlab-bot-token", "token_invalid", null],
+    ["gitlab-bot-url", "token_invalid", null],
+    ["gitlab-bot-token", "gitlab_unreachable", "GitLab could not be reached."],
+  ])(
+    "after an edit to %s, a create refusal %s shows only when it is form-level",
+    async (edited, code, alert) => {
+      mocks.probeBot.mockResolvedValue(probed(30));
+      let refuse: (failure: Error) => void = () => undefined;
+      const created = new Promise<never>((_, reject) => {
+        refuse = reject;
+      });
+      mocks.createBot.mockReturnValue(created);
+      const form = mountBotForm();
+      await form.enter("gitlab-bot-token", "test-token");
+      form.submit();
+      await vi.waitFor(() => {
+        expect(mocks.createBot).toHaveBeenCalledOnce();
+      });
+      form.input(edited).onChange?.(edited === "gitlab-bot-url" ? "https://gitlab.com/" : "next");
+      refuse(refusal(code));
+      // The form awaited the same promise first, so its catch has run once this settles.
+      await created.catch(() => undefined);
+      if (alert) expect(form.html()).toContain(alert);
+      expect(form.html().includes('data-testid="settings-gitlab-bot-error"')).toBe(alert !== null);
+      expect(form.input("gitlab-bot-token").error).toBeNull();
+      expect(form.input("gitlab-bot-url").error).toBeNull();
+    },
+  );
+
+  it("shows an unedited create refusal under Bot token", async () => {
+    mocks.probeBot.mockResolvedValue(probed(30));
+    mocks.createBot.mockRejectedValue(refusal("token_invalid"));
+    const form = mountBotForm();
+    await form.enter("gitlab-bot-token", "test-token");
+    form.submit();
+    await vi.waitFor(() => {
+      expect(form.input("gitlab-bot-token").error).toContain("GitLab rejected this token.");
+    });
+    expect(form.html()).not.toContain('data-testid="settings-gitlab-bot-error"');
+  });
+});
 
 it.each([
   [new Response("proxy unavailable", { status: 503 }), true],

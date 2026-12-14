@@ -37,6 +37,7 @@ import {
 import { isTransientProviderError } from "@/server/external-failure/classify";
 import { describeProviderMergeRefusal } from "@/server/git/merge-rejection";
 import {
+  inferGitProvider,
   parseGitHubRepoUrl,
   parseGitLabRepoUrl,
   repositoryIdentityKey,
@@ -626,6 +627,22 @@ describe("repo-url", () => {
         apiBase: "https://gl.example.org/api/v4",
         projectPath: "a/b",
       });
+    });
+  });
+
+  describe("inferGitProvider", () => {
+    it("parses github.com URLs only as GitHub and other hosts as GitLab", () => {
+      expect(inferGitProvider("https://www.github.com/acme/widget")).toBe("github");
+      expect(() => inferGitProvider("https://github.com/acme")).toThrow(
+        "GitHub repo URL must include owner and repository",
+      );
+      expect(() => inferGitProvider("https://github.com/")).toThrow(
+        "GitHub repo URL must include owner and repository",
+      );
+      expect(inferGitProvider("https://gitlab.example.test/acme")).toBe("gitlab");
+      expect(() => inferGitProvider("https://gitlab.example.test/")).toThrow(
+        "GitLab repo URL must include a project path",
+      );
     });
   });
 

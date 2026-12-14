@@ -49,8 +49,11 @@ export function accountSlugFieldSchema() {
     .refine((slug) => !isReservedAccountSlug(slug), { message: "This name is reserved" });
 }
 
+/** Longest project slug: the create input and the onboarding draft both cap it here. */
+export const PROJECT_SLUG_MAX = 128;
+
 export function projectSlugFieldSchema() {
-  return slugFieldSchema(128).refine((slug) => !GLOBAL_ROUTE_SEGMENTS.has(slug), {
+  return slugFieldSchema(PROJECT_SLUG_MAX).refine((slug) => !GLOBAL_ROUTE_SEGMENTS.has(slug), {
     message: "This name is reserved",
   });
 }

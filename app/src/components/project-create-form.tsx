@@ -7,7 +7,7 @@ import { useSealGitToken } from "@/hooks/use-seal-git-token";
 import { useRequestErrorMessage } from "@/hooks/use-request-error-message";
 import { errorText } from "@/lib/error-text";
 import type { OnboardingDraft, OnboardingDraftPatch } from "@/lib/onboarding";
-import type { SealedSecretInput } from "@/lib/sealed-secret";
+import { gitTokenBinding, type SealedSecretInput } from "@/lib/sealed-secret";
 import type { ConnectionInput } from "@/server/git/select-validation-credential";
 
 import {
@@ -32,10 +32,14 @@ import { Switch } from "@/components/ui/switch";
 import { projectDefaultKinds } from "@/lib/project-default-kinds";
 import { PROJECT_DESCRIPTION_MAX } from "@/lib/project-description";
 import { slugFromRepositoryUrl } from "@/lib/slugify-handle";
+import { PROJECT_SLUG_MAX } from "@/lib/slug-regex";
+import { UNCOVERED_REPOSITORY_MESSAGE } from "@/lib/connection-label";
+import { inputErrors } from "@/lib/trpc-input-errors";
 import {
   GitTokenRow,
   RepoUrlRow,
   gitProviderFromUrl,
+  repositoryUrlError,
   gitTokenRequiredError,
   useRepositoryCoverage,
 } from "@/components/repository-fields";
@@ -79,6 +83,7 @@ function CreateInput({
   placeholder,
   ariaLabel,
   testId,
+  error,
 }: {
   id: string;
   value: string;
@@ -87,6 +92,7 @@ function CreateInput({
   placeholder: string;
   ariaLabel: string;
   testId: string;
+  error: string | null;
 }) {
   return (
     <InlineEdit
@@ -96,10 +102,16 @@ function CreateInput({
       disabled={disabled}
       placeholder={placeholder}
       ariaLabel={ariaLabel}
+      error={error}
       data-testid={testId}
     />
   );
 }
+
+/** Project form inputs that can carry their own error. */
+type ProjectField = "slug" | "repoUrl" | "gitToken";
+
+const SLUG_TOO_LONG_MESSAGE = `Slug must be at most ${String(PROJECT_SLUG_MAX)} characters`;
 
 export function ProjectCreateForm({
   accountId,
@@ -212,8 +224,11 @@ export function ProjectCreateForm({
   useEffect(() => {
     draftSave.current = onboarding?.saveDraft;
   }, [onboarding?.saveDraft]);
+  // The draft refuses an over-long slug, so no save is sent until it fits;
+  // the Slug field shows why.
+  const slugTooLong = slug.length > PROJECT_SLUG_MAX;
   useEffect(() => {
-    if (!draftSave.current) return;
+    if (!draftSave.current || slugTooLong) return;
     const t = setTimeout(() => {
       draftTimer.current = null;
       if (queuedDraft.current === draftKey) return;
@@ -226,7 +241,7 @@ export function ProjectCreateForm({
     return () => {
       clearTimeout(t);
     };
-  }, [draftKey]);
+  }, [draftKey, slugTooLong]);
   async function persistDraft() {
     if (draftTimer.current) {
       clearTimeout(draftTimer.current);
@@ -240,19 +255,55 @@ export function ProjectCreateForm({
   const intent = () => (onboarding ? { revision: onboarding.revision() } : undefined);
   function changeRepository(url: string) {
     setRepoUrl(url);
+    // The token refusal judged the previous repository's coverage.
+    clearFieldErrors("repoUrl", "gitToken", ...(slugTouched ? [] : (["slug"] as const)));
     if (!slugTouched) setSlug(slugFromRepositoryUrl(url));
   }
   const submitting = useRef(false);
   const [pending, setPending] = useState(false);
+  // Refusals of one input, shown under it and cleared when it changes. Inputs
+  // are disabled while a request is pending, so a refusal always names the
+  // value still in the field.
+  const [fieldErrors, setFieldErrors] = useState<Partial<Record<ProjectField, string>>>({});
+  const clearFieldErrors = (...fields: ProjectField[]) => {
+    setFieldErrors((current) =>
+      fields.some((field) => current[field])
+        ? Object.fromEntries(
+            Object.entries(current).filter(([field]) => !fields.includes(field as ProjectField)),
+          )
+        : current,
+    );
+  };
+  const slugError = slugTooLong ? SLUG_TOO_LONG_MESSAGE : (fieldErrors.slug ?? null);
+  /** Show a failure under the input it refuses, or as a toast. */
+  // eslint-disable-next-line @typescript-eslint/no-restricted-types -- caught values are formatted by requestErrorMessage.
+  const fail = (error: unknown, format?: (error: unknown) => string) => {
+    const refused = inputErrors(error);
+    const next: Partial<Record<ProjectField, string>> = {};
+    const slugRefusal = refused.slug ?? refused["draft.slug"];
+    if (slugRefusal) next.slug = slugRefusal;
+    // The repository fields exist only in the settings host.
+    if (!onboarding && refused.repoUrl) next.repoUrl = refused.repoUrl;
+    if (!onboarding && error instanceof Error && error.message === UNCOVERED_REPOSITORY_MESSAGE)
+      next.gitToken = UNCOVERED_REPOSITORY_MESSAGE;
+    if (Object.keys(next).length) setFieldErrors(next);
+    else showError(error, format);
+  };
 
   const sealGitToken = useSealGitToken(accountId);
 
   async function handleCreate(): Promise<void> {
-    if (created || repositoryAttention || description.length > PROJECT_DESCRIPTION_MAX) return;
+    if (
+      created ||
+      repositoryAttention ||
+      description.length > PROJECT_DESCRIPTION_MAX ||
+      slugTooLong
+    )
+      return;
     await persistDraft();
     if (!hasRepository) {
       if (!slug.trim()) {
-        toast.error("Fill the project slug");
+        setFieldErrors({ slug: "Slug is required" });
         return;
       }
       try {
@@ -267,7 +318,7 @@ export function ProjectCreateForm({
         });
       } catch (error) {
         if (onboarding) void onboarding.refresh();
-        showError(error, (failure) => errorText(failure, "Could not create project"));
+        fail(error, (failure) => errorText(failure, "Could not create project"));
       }
       return;
     }
@@ -276,13 +327,33 @@ export function ProjectCreateForm({
       return;
     }
     if (!slug.trim() || !safeRepoUrl) {
-      toast.error("Fill slug and repository URL");
+      setFieldErrors({
+        ...(!slug.trim() && { slug: "Slug is required" }),
+        ...(!safeRepoUrl && { repoUrl: "Repository URL is required" }),
+      });
+      return;
+    }
+    // The URL is judged before its credential, as the server does: a URL that names
+    // no repository has no coverage, which is not a reason to ask for a token.
+    const urlError = onboarding ? null : repositoryUrlError(safeRepoUrl);
+    if (urlError) {
+      setFieldErrors({ repoUrl: urlError });
       return;
     }
     const tokenError = onboarding ? null : gitTokenRequiredError(gitToken.trim(), coverage);
     if (tokenError) {
-      toast.error(tokenError);
+      setFieldErrors({ gitToken: tokenError });
       return;
+    }
+    if (!onboarding && gitToken.trim()) {
+      // Sealing binds the token to the repository's origin; a URL it cannot bind
+      // (another scheme, embedded credentials, a fragment) is the URL's error.
+      try {
+        gitTokenBinding(safeRepoUrl);
+      } catch (error) {
+        setFieldErrors({ repoUrl: errorText(error, "Invalid repository URL") });
+        return;
+      }
     }
     try {
       // The project starts on the remote's default branch; Settings can change it.
@@ -316,7 +387,7 @@ export function ProjectCreateForm({
       setGitToken("");
     } catch (error) {
       if (onboarding) void onboarding.refresh();
-      showError(error, (failure) =>
+      fail(error, (failure) =>
         failure instanceof Error
           ? repositorySetupError(failure, "Could not seal git token")
           : errorText(failure, "Could not seal git token"),
@@ -331,7 +402,7 @@ export function ProjectCreateForm({
     setPending(true);
     void handleCreate()
       .catch((error: Error) => {
-        showError(error);
+        fail(error);
       })
       .finally(() => {
         submitting.current = false;
@@ -453,10 +524,12 @@ export function ProjectCreateForm({
           onChange={(next) => {
             setSlugTouched(true);
             setSlug(next);
+            clearFieldErrors("slug");
           }}
           placeholder="my-application"
           ariaLabel="Slug"
           disabled={pending}
+          error={slugError}
         />
       </CreateField>
       {descriptionField}
@@ -471,15 +544,20 @@ export function ProjectCreateForm({
                 value={repoUrl}
                 onChange={changeRepository}
                 disabled={pending}
+                error={fieldErrors.repoUrl ?? null}
               />
               <GitTokenRow
                 id="proj-token"
                 testId="new-project-token"
                 value={gitToken}
-                onChange={setGitToken}
+                onChange={(next) => {
+                  setGitToken(next);
+                  clearFieldErrors("gitToken");
+                }}
                 provider={gitProviderFromUrl(repoUrl)}
                 coveredBy={coverage.coveredBy}
                 disabled={pending}
+                error={fieldErrors.gitToken ?? null}
               />
             </>
           ) : null}
@@ -512,10 +590,19 @@ export function ProjectCreateForm({
             type="button"
             className="btn btn-ghost"
             onClick={() => {
+              if (submitting.current || slugTooLong) return;
+              // The flush holds the form like Create does, so a refusal names the
+              // slug still in the field.
+              submitting.current = true;
+              setPending(true);
               void persistDraft()
                 .then(onboarding.onBack)
                 .catch((error: Error) => {
-                  showError(error);
+                  fail(error);
+                })
+                .finally(() => {
+                  submitting.current = false;
+                  setPending(false);
                 });
             }}
             disabled={pending}
