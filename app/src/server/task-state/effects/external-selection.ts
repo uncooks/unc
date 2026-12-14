@@ -1,0 +1,279 @@
+import { sql, type SQL } from "drizzle-orm";
+import { selectedCredentialRelation } from "@/server/git/connection-candidates";
+import { repositoryScopeKeySql } from "@/server/git/repository-scope-sql";
+import {
+  externalCauseKeyPredicate,
+  externalCauseBlockedSql,
+  externalBlockedWorkSql,
+} from "@/server/external-failure/predicates";
+import type { TaskEffectKind } from "@/lib/task-state/effects";
+
+export const externalEffectKinds: Partial<Record<TaskEffectKind, string>> = {
+  result_member_merge: "forge_merge",
+  base_branch_provision: "forge_branch_write",
+  result_publish: "forge_publish",
+  pr_close: "forge_publish",
+  repository_mergeability_probe: "repository_mergeability_probe",
+  repository_lineage_probe: "repository_lineage_probe",
+  provider_merge_reconcile: "provider_merge_reconcile",
+  commit_artifact_reconcile: "commit_artifact_reconcile",
+};
+const operations = [
+  ["result_member_merge", "forge_merge", "getPullRequest", false],
+  ["result_member_merge", "forge_merge", "mergePullRequest", false],
+  ["base_branch_provision", "forge_branch_write", "checkBranch", false],
+  ["base_branch_provision", "forge_branch_write", "pushBranch", false],
+  ...["push", "findPullRequests", "createPullRequest", "updatePullRequest", "getPullRequest"].map(
+    (op) => ["result_publish", "forge_publish", op, false] as const,
+  ),
+  ...["findPullRequests", "getPullRequest", "updatePullRequest"].map(
+    (op) => ["pr_close", "forge_publish", op, false] as const,
+  ),
+  ["repository_mergeability_probe", "repository_mergeability_probe", "VerifyMergeability", true],
+  ["repository_lineage_probe", "repository_lineage_probe", "VerifyRepositoryLineage", true],
+  ["provider_merge_reconcile", "provider_merge_reconcile", "getPullRequest", false],
+  ["commit_artifact_reconcile", "commit_artifact_reconcile", "ListBranchCommits", true],
+] as const;
+const iso = (column: SQL) =>
+  sql`to_char(${column} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
+const json = (column: SQL) => sql`coalesce(to_json(${column})::text, 'null')`;
+const userVersion = sql`encode(sha256(convert_to('[' || ${sql.join(
+  [
+    sql`linked.user_id`,
+    sql`linked.provider_id`,
+    sql`linked.account_id`,
+    sql`linked.forge_login`,
+    sql`linked.access_token_ciphertext`,
+    sql`linked.refresh_token_ciphertext`,
+    sql`linked.scope`,
+    iso(sql`linked.access_token_expires_at`),
+    iso(sql`linked.refresh_token_expires_at`),
+  ].map(json),
+  sql` || ',' || `,
+)} || ']', 'UTF8')), 'hex')`;
+
+/**
+ * One DB-only selection, also usable as a correlated owner predicate. No credential issuance.
+ * A `pat:` key forces PAT selection unless `forcePat` is false (verify against live selection).
+ */
+export function externalEffectKeysSql(
+  effectId: SQL,
+  operation?: string,
+  credentialKey?: string,
+  keysOnly = false,
+  forcePat = credentialKey?.startsWith("pat:") ?? false,
+): SQL {
+  return externalEffectKeysFromOwnerSql(
+    sql`SELECT ee.task_id, ee.effect_kind FROM task_effects ee WHERE ee.id = ${effectId} LIMIT 1`,
+    operation,
+    credentialKey,
+    keysOnly,
+    forcePat,
+  );
+}
+
+function externalEffectKeysFromOwnerSql(
+  owner: SQL,
+  operation?: string,
+  credentialKey?: string,
+  keysOnly = false,
+  forcePat = credentialKey?.startsWith("pat:") ?? false,
+): SQL {
+  const userRequested = credentialKey?.startsWith("user:");
+  const target = {
+    projectId: sql`ep.id`,
+    accountId: sql`ep.account_id`,
+    provider: sql`ep.git_provider`,
+    repoUrl: sql`ep.repo_url`,
+    forgeRepoId: sql`ep.forge_repo_id`,
+  };
+  const host = sql`lower(split_part(split_part(ep.repo_url, '://', 2), '/', 1))`;
+  const scopeKey = repositoryScopeKeySql({
+    provider: target.provider,
+    repoUrl: target.repoUrl,
+    repoId: target.forgeRepoId,
+  });
+  return sql`SELECT ep.account_id, CASE WHEN ops.raw_git THEN 'git' ELSE ep.git_provider END AS system,
+    ${scopeKey} AS scope_key, ops.audit || ':' || ops.operation AS work_kind,
+    CASE WHEN identities.use_user THEN 'user:' || linked.id ELSE selected.credential_key END AS credential_key,
+    ${
+      keysOnly
+        ? sql`NULL::text AS project_id`
+        : sql`ep.id AS project_id,
+      CASE WHEN identities.use_user THEN NULL::text ELSE selected.integration_id END AS integration_id,
+      CASE WHEN identities.use_user THEN jsonb_build_array('user', linked.id, ${userVersion},
+        encode(sha256(convert_to(to_json(linked.access_token_ciphertext)::text, 'UTF8')), 'hex'))
+        ELSE selected.credential_fingerprint END AS credential_fingerprint`
+    }
+    FROM (SELECT owner_project.*, ee.effect_kind FROM (${owner}) ee
+      CROSS JOIN LATERAL (
+        SELECT et.created_by, project.* FROM tasks et
+        CROSS JOIN LATERAL (
+          SELECT id, account_id, git_provider, repo_url, forge_repo_id
+          FROM projects WHERE id = et.project_id LIMIT 1
+        ) project
+        WHERE et.id = ee.task_id LIMIT 1
+      ) owner_project LIMIT 1) ep
+    JOIN (VALUES ${sql.join(
+      operations.map(
+        ([kind, audit, op, raw]) => sql`(${kind}::text,${audit}::text,${op}::text,${raw}::boolean)`,
+      ),
+      sql`, `,
+    )}) ops(effect_kind,audit,operation,raw_git) ON ops.effect_kind = ep.effect_kind
+    CROSS JOIN LATERAL (${selectedCredentialRelation(target, { forcePat, identityOnly: keysOnly })}) selected
+    LEFT JOIN LATERAL (SELECT ${keysOnly ? sql`ca.id` : sql`ca.*`} FROM credential_accounts ca WHERE ca.user_id = ep.created_by
+      AND ca.provider_id = CASE WHEN ep.git_provider = 'github' AND ${host} IN ('github.com','www.github.com') THEN 'github'
+        WHEN ep.git_provider = 'gitlab' AND ${host} = 'gitlab.com' THEN 'gitlab'
+        WHEN ep.git_provider = 'gitlab' THEN (SELECT 'gitlab:' || ai.id FROM account_integrations ai
+          WHERE ai.account_id = ep.account_id AND ai.provider = 'gitlab_instance' AND ai.external_id = ${host} LIMIT 1) END
+      AND (${userRequested ?? false} OR ca.forge_login <> '') AND ca.account_id ~ '^[1-9][0-9]*$' LIMIT 1) linked ON ops.operation IN ('push','pushBranch')
+    CROSS JOIN LATERAL (SELECT false AS use_user UNION ALL SELECT true WHERE linked.id IS NOT NULL) identities
+    WHERE ep.repo_url IS NOT NULL AND ep.git_provider IS NOT NULL
+    ${
+      operation
+        ? sql`AND ops.operation = ${operation}`
+        : // Owner-wide admission omits Result push keys; scoped push admission owns them.
+          sql`AND NOT (ops.effect_kind = 'result_publish' AND ops.operation = 'push')`
+    }
+    ${credentialKey ? sql`AND (CASE WHEN identities.use_user THEN 'user:' || linked.id ELSE selected.credential_key END) = ${credentialKey}` : sql``}
+    ${operation && !credentialKey ? sql`AND identities.use_user = (linked.id IS NOT NULL)` : sql``}
+    ${userRequested ? sql`AND identities.use_user` : sql``} OFFSET 0`;
+}
+const selectedKey = {
+  accountId: sql`ek.account_id`,
+  system: sql`ek.system`,
+  scopeKey: sql`ek.scope_key`,
+  workKind: sql`ek.work_kind`,
+  credentialKey: sql`ek.credential_key`,
+};
+const externalKind = sql`task_effects.effect_kind IN (${sql.join(
+  Object.keys(externalEffectKinds).map((kind) => sql`${kind}`),
+  sql`, `,
+)})`;
+/** Claims and demand exclude retained links; fresh causes are authoritative only at pre-I/O admission. */
+export function externalEffectSuppressedSql(): SQL<boolean> {
+  return sql<boolean>`CASE WHEN ${externalKind} THEN ${externalBlockedWorkSql("task_effects", sql`task_effects.id`)} ELSE false END`;
+}
+/** Only a declared exact-operation marker attributes the row clock to external work. */
+function attributableEffectRetrySql(): SQL<boolean> {
+  return sql<boolean>`(task_effects.retry_first_failed_at IS NOT NULL AND (${sql.join(
+    operations.map(
+      ([kind, audit, operation]) =>
+        sql`(task_effects.effect_kind = ${kind} AND task_effects.retry_last_error = ${`external_operation:${audit}:${operation}`})`,
+    ),
+    sql` OR `,
+  )}))`;
+}
+const activeFailureCause = (alias: SQL) =>
+  sql`(${alias}.first_failed_at IS NOT NULL OR ${alias}.blocked_at IS NOT NULL OR ${alias}.failure_count > 0)`;
+
+/** Select the unique cause by its index key before testing whether its episode is active. */
+function observedExactCauseSql(): SQL {
+  const effectKeys = externalEffectKeysFromOwnerSql(
+    sql`SELECT task_effects.task_id, task_effects.effect_kind`,
+    undefined,
+    undefined,
+    true,
+  );
+  return sql`EXISTS (
+    SELECT 1 FROM (${effectKeys}) ek
+    CROSS JOIN LATERAL (
+      SELECT first_failed_at, blocked_at, failure_count FROM external_failure_causes
+      WHERE coalesce(external_failure_causes.account_id::text, '') = coalesce(ek.account_id::text, '')
+        AND ${externalCauseKeyPredicate(selectedKey)}
+      LIMIT 1
+    ) observed
+    WHERE ${activeFailureCause(sql`observed`)}
+  )`;
+}
+
+/** Fold failure-only work detection into the existing claim probe. */
+export function externalEffectObservationSql(): SQL<boolean> {
+  return sql<boolean>`CASE WHEN ${externalKind} THEN (${attributableEffectRetrySql()}
+    OR ${externalBlockedWorkSql("task_effects", sql`task_effects.id`)} OR ${observedExactCauseSql()}) ELSE false END`;
+}
+
+/** Cheap superset for the claim probe; exact matching belongs to the bounded candidate read. */
+export function externalEffectCoarseObservationSql(): SQL<boolean> {
+  const audit = sql`CASE task_effects.effect_kind ${sql.join(
+    Object.entries(externalEffectKinds).map(
+      ([kind, audit]) => sql`WHEN ${kind} THEN ${`${audit}:`}`,
+    ),
+    sql` `,
+  )} END`;
+  const accountId = sql`(
+    SELECT (SELECT owner_project.account_id FROM projects owner_project
+      WHERE owner_project.id = owner_task.project_id LIMIT 1)
+    FROM tasks owner_task WHERE owner_task.id = task_effects.task_id LIMIT 1
+  )`;
+  // Match the owner account and complete audit prefix without preparing an exact credential.
+  return sql<boolean>`CASE WHEN ${externalKind} THEN (${attributableEffectRetrySql()}
+    OR ${externalBlockedWorkSql("task_effects", sql`task_effects.id`)} OR coalesce((
+      SELECT true FROM external_failure_causes
+      WHERE external_failure_causes.account_id = ${accountId}
+        AND left(external_failure_causes.work_kind, strpos(external_failure_causes.work_kind, ':')) = (${audit})
+        AND strpos(external_failure_causes.work_kind, ':') > 0
+        AND ${activeFailureCause(sql`external_failure_causes`)}
+      LIMIT 1
+    ), false)) ELSE false END`;
+}
+
+/** Read-only recovery projection; retained links alone do not mean their cause is still blocked. */
+export function externalEffectRecoveryBlockedSql(effectId: SQL): SQL<boolean> {
+  return sql<boolean>`EXISTS (
+    SELECT 1 FROM external_failure_blocked_work linked
+    JOIN external_failure_causes linked_cause ON linked_cause.id = linked.cause_id
+    WHERE linked.work_kind = 'task_effects' AND linked.work_id = (${effectId})::text
+      AND (linked_cause.blocked_at IS NOT NULL
+        OR linked_cause.first_failed_at + interval '24 hours' <= statement_timestamp())
+  ) OR EXISTS (
+    SELECT 1 FROM (${externalEffectKeysSql(effectId, undefined, undefined, true)}) ek
+    WHERE ${externalCauseBlockedSql(selectedKey)}
+      OR (NOT EXISTS (SELECT 1 FROM external_failure_causes WHERE ${externalCauseKeyPredicate(selectedKey)})
+        AND EXISTS (SELECT 1 FROM task_effects recovery_owner WHERE recovery_owner.id = ${effectId}
+          AND recovery_owner.retry_last_error = 'external_operation:' || ek.work_kind
+          AND recovery_owner.retry_first_failed_at + interval '24 hours' <= statement_timestamp()))
+  )`;
+}
+
+/**
+ * The exact cause key of a recorded credential, independent of live selection: a command
+ * sealed for that credential is gated by its own cause even after selection moved on.
+ */
+export function externalEffectRecordedKeySql(
+  effectId: SQL,
+  operation: string,
+  credentialKey: string,
+): SQL {
+  const scopeKey = repositoryScopeKeySql({
+    provider: sql`ep.git_provider`,
+    repoUrl: sql`ep.repo_url`,
+    repoId: sql`ep.forge_repo_id`,
+  });
+  return sql`SELECT ep.account_id, CASE WHEN ops.raw_git THEN 'git' ELSE ep.git_provider END AS system,
+    ${scopeKey} AS scope_key, ops.audit || ':' || ops.operation AS work_kind,
+    ${credentialKey}::text AS credential_key, ep.id AS project_id,
+    CASE WHEN ${credentialKey}::text ~ '^(app|gitlab_bot):' THEN split_part(${credentialKey}::text, ':', 2) END
+      AS integration_id, NULL::jsonb AS credential_fingerprint
+    FROM (SELECT p.id, p.account_id, p.git_provider, p.repo_url, p.forge_repo_id, ee.effect_kind
+      FROM task_effects ee JOIN tasks et ON et.id = ee.task_id JOIN projects p ON p.id = et.project_id
+      WHERE ee.id = ${effectId} LIMIT 1) ep
+    JOIN (VALUES ${sql.join(
+      operations.map(
+        ([kind, audit, op, raw]) => sql`(${kind}::text,${audit}::text,${op}::text,${raw}::boolean)`,
+      ),
+      sql`, `,
+    )}) ops(effect_kind,audit,operation,raw_git) ON ops.effect_kind = ep.effect_kind
+    WHERE ops.operation = ${operation} AND ep.repo_url IS NOT NULL AND ep.git_provider IS NOT NULL OFFSET 0`;
+}
+
+/** Whether the recorded credential's own cause blocks sending a command sealed for it. */
+export function externalEffectRecordedBlockedSql(
+  effectId: SQL,
+  operation: string,
+  credentialKey: string,
+): SQL<boolean> {
+  return sql<boolean>`EXISTS (
+    SELECT 1 FROM (${externalEffectRecordedKeySql(effectId, operation, credentialKey)}) ek
+    WHERE ${externalCauseBlockedSql(selectedKey)})`;
+}

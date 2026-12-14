@@ -1,0 +1,384 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`wire contract and deployment inputs > ships a zod-only schema and snapshots each shipped version > heartbeat v1 1`] = `
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "accounts": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "account_tid": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string",
+          },
+          "active_users_7d": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer",
+          },
+          "documents_created_7d": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer",
+          },
+          "integrations_connected_by_provider": {
+            "additionalProperties": false,
+            "properties": {
+              "github_app": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer",
+              },
+              "gitlab_bot": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer",
+              },
+              "gitlab_instance": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer",
+              },
+              "mcp": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer",
+              },
+              "other": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer",
+              },
+              "slack": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer",
+              },
+            },
+            "required": [
+              "slack",
+              "mcp",
+              "gitlab_instance",
+              "github_app",
+              "gitlab_bot",
+              "other",
+            ],
+            "type": "object",
+          },
+          "launched_agents_7d_by_adapter": {
+            "additionalProperties": false,
+            "properties": {
+              "claude": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer",
+              },
+              "codex": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer",
+              },
+              "opencode": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer",
+              },
+              "other": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer",
+              },
+            },
+            "required": [
+              "claude",
+              "codex",
+              "opencode",
+              "other",
+            ],
+            "type": "object",
+          },
+          "loops_enabled": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer",
+          },
+          "projects_memory_off": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer",
+          },
+          "projects_memory_on": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer",
+          },
+          "projects_retention_off": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer",
+          },
+          "projects_retention_on": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer",
+          },
+          "projects_with_repo": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer",
+          },
+          "projects_without_repo": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer",
+          },
+          "schedules_enabled": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer",
+          },
+          "tasks_by_kind_7d": {
+            "additionalProperties": false,
+            "properties": {
+              "collab": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer",
+              },
+              "goal": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer",
+              },
+              "manager": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer",
+              },
+              "other": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer",
+              },
+              "regular": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer",
+              },
+            },
+            "required": [
+              "regular",
+              "manager",
+              "goal",
+              "collab",
+              "other",
+            ],
+            "type": "object",
+          },
+          "tasks_by_source_7d": {
+            "additionalProperties": false,
+            "properties": {
+              "api": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer",
+              },
+              "github": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer",
+              },
+              "gitlab": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer",
+              },
+              "other": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer",
+              },
+              "schedule": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer",
+              },
+              "slack": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer",
+              },
+              "user": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer",
+              },
+              "webhook": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer",
+              },
+            },
+            "required": [
+              "user",
+              "slack",
+              "github",
+              "gitlab",
+              "api",
+              "webhook",
+              "schedule",
+              "other",
+            ],
+            "type": "object",
+          },
+          "tasks_created_7d": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer",
+          },
+          "tasks_validated_7d": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer",
+          },
+          "tasks_with_worker_7d": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer",
+          },
+          "tasks_without_worker_7d": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer",
+          },
+          "users_with_push_subscription": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer",
+          },
+        },
+        "required": [
+          "account_tid",
+          "active_users_7d",
+          "tasks_created_7d",
+          "launched_agents_7d_by_adapter",
+          "integrations_connected_by_provider",
+          "tasks_with_worker_7d",
+          "tasks_without_worker_7d",
+          "tasks_validated_7d",
+          "tasks_by_kind_7d",
+          "tasks_by_source_7d",
+          "projects_memory_on",
+          "projects_memory_off",
+          "projects_with_repo",
+          "projects_without_repo",
+          "projects_retention_on",
+          "projects_retention_off",
+          "users_with_push_subscription",
+          "loops_enabled",
+          "schedules_enabled",
+          "documents_created_7d",
+        ],
+        "type": "object",
+      },
+      "maxItems": 100,
+      "type": "array",
+    },
+    "accounts_count": {
+      "maximum": 9007199254740991,
+      "minimum": 0,
+      "type": "integer",
+    },
+    "accounts_truncated": {
+      "type": "boolean",
+    },
+    "app_version": {
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-((?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\\+([0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*))?$",
+      "type": "string",
+    },
+    "auth_github": {
+      "type": "boolean",
+    },
+    "auth_gitlab_com": {
+      "type": "boolean",
+    },
+    "auth_gitlab_self_hosted": {
+      "type": "boolean",
+    },
+    "auth_password": {
+      "type": "boolean",
+    },
+    "deploy_mode": {
+      "enum": [
+        "compose",
+        "k8s",
+        "unknown",
+      ],
+      "type": "string",
+    },
+    "github_app_configured": {
+      "type": "boolean",
+    },
+    "instance_id": {
+      "format": "uuid",
+      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+      "type": "string",
+    },
+    "runtimes_connected_7d": {
+      "maximum": 9007199254740991,
+      "minimum": 0,
+      "type": "integer",
+    },
+    "runtimes_connected_7d_by_owner_type": {
+      "additionalProperties": false,
+      "properties": {
+        "account": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer",
+        },
+        "other": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer",
+        },
+        "user": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer",
+        },
+      },
+      "required": [
+        "account",
+        "user",
+        "other",
+      ],
+      "type": "object",
+    },
+    "schema_version": {
+      "const": 1,
+      "type": "number",
+    },
+  },
+  "required": [
+    "schema_version",
+    "instance_id",
+    "app_version",
+    "deploy_mode",
+    "accounts_count",
+    "accounts_truncated",
+    "runtimes_connected_7d",
+    "runtimes_connected_7d_by_owner_type",
+    "auth_password",
+    "auth_github",
+    "auth_gitlab_com",
+    "auth_gitlab_self_hosted",
+    "github_app_configured",
+    "accounts",
+  ],
+  "type": "object",
+}
+`;

@@ -1,0 +1,1186 @@
+import { reclaimStoredFiles, storeTestBlob, storedBlobExists } from "../helpers/upload-storage";
+import { resetServerEnvCache } from "@/env/server";
+import os from "node:os";
+import { seedProjectGitToken } from "../helpers/secrets";
+import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
+import fs from "fs";
+import path from "path";
+import { and, eq, sql } from "drizzle-orm";
+import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
+import { scaffoldTask } from "../helpers/fixtures";
+import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { agents, projects, runtimes, taskEffects, taskStates, uploads } from "@/server/db/schema";
+import { ulid } from "ulid";
+import { registerStubRuntimeSocket } from "@/server/runtime/connection";
+
+// ——— Mocks ———
+// Keep the real (pure) command builders; only stub the network-sending call so
+// we can assert exactly which RuntimeCommandBody values reach the wire.
+
+vi.mock("@/server/runtime/connection", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
+  isRuntimeConnected: vi.fn(() => true),
+  runtimeHasCapability: vi.fn(() => true),
+}));
+
+vi.mock("@/server/runtime/commands", async (importOriginal) => {
+  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
+    await import("../helpers/runtime-command-mocks");
+  const actual = await importOriginal<typeof import("@/server/runtime/commands")>();
+  return {
+    ...actual,
+    sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand),
+  };
+});
+
+import { CommandAckRejectedError, sendRuntimeCommand } from "@/server/runtime/commands";
+import { cleanupTaskWorktreeEffect, cleanupTaskWorktrees } from "@/server/engine/worktree-cleanup";
+import { sweepWorktrees } from "@/server/engine/worktree-sweep";
+import { claimTaskCloseTransition } from "@/server/engine/close-transition";
+import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
+import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
+import { repairRecycleWedgedCleanups } from "@/server/engine/recycle-wedged-cleanup-repair";
+
+/** Ack every StopAgent the way a runtime does when a later execution of the
+ * agent holds the stopped execution's worktree. */
+function ackStopAsReplacementOwned(): void {
+  vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+    const ack = await acceptRuntimeCommand(...args);
+    return args[1].type === "StopAgent"
+      ? { ...ack, result: { worktree: "replacementOwned" } }
+      : ack;
+  });
+}
+
+beforeEach(() => {
+  process.env.VITEST = "true";
+  vi.clearAllMocks();
+  vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
+});
+
+describe("cleanupTaskWorktrees: blanks worktreePath so the /usage probe can't get a dead cwd", () => {
+  it("clears worktreePath for every agent — both the live-stop and dead-remove branches", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { runtimeId } = await createTestRuntime(db, {
+        accountId: "acct-1",
+      });
+      // Coordinator is live (working) → StopAgent(keepWorktree:false); worker is
+      // already down (unknown) with a worktree → RemoveWorktree. Both branches
+      // must end with worktreePath === "".
+      const s = await scaffoldTask(db, {
+        withWorker: true,
+        withRuntime: { coordinatorRuntimeId: runtimeId, workerRuntimeId: runtimeId },
+        coordinatorState: "working",
+        workerState: "unknown",
+      });
+      await db
+        .update(agents)
+        .set({ turnIncarnationId: crypto.randomUUID() })
+        .where(eq(agents.taskId, s.taskId));
+
+      await cleanupTaskWorktrees(db, s.taskId, "https://github.com/o/r");
+
+      const rows = await db
+        .select({ id: agents.id, worktreePath: agents.worktreePath, state: agents.state })
+        .from(agents)
+        .where(eq(agents.taskId, s.taskId));
+      expect(rows.length).toBe(2);
+      for (const r of rows) {
+        expect(r.worktreePath).toBe("");
+        expect(r.state).toBe("unknown");
+      }
+
+      // The RemoveWorktree for the dead worker must still carry its ORIGINAL path
+      // (read from the in-memory row before the DB was blanked).
+      const sendMock = vi.mocked(sendRuntimeCommand);
+      const stop = sendMock.mock.calls.find(([, c]) => c.type === "StopAgent");
+      expect(stop?.[1]).toMatchObject({
+        type: "StopAgent",
+        keepWorktree: false,
+        expectedExecutionGeneration: 0,
+      });
+      const remove = sendMock.mock.calls.find(([, c]) => c.type === "RemoveWorktree");
+      expect(remove?.[1]).toMatchObject({
+        type: "RemoveWorktree",
+        worktreePath: "/w2",
+        expectedAgentId: String(s.worker?.id),
+        expectedExecutionGeneration: 0,
+      });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});
+
+describe("cleanupTaskWorktrees: a replacement execution keeps its tree", () => {
+  async function liveCoordinator() {
+    const { db, pglite } = await createTestDatabase();
+    const { runtimeId } = await createTestRuntime(db, {
+      accountId: "acct-replacement",
+    });
+    const s = await scaffoldTask(db, {
+      withWorker: false,
+      withRuntime: { coordinatorRuntimeId: runtimeId },
+      coordinatorState: "working",
+    });
+    await db
+      .update(agents)
+      .set({ turnIncarnationId: crypto.randomUUID(), worktreePath: "/w1" })
+      .where(eq(agents.id, s.coordinator.id));
+    return { db, pglite, s };
+  }
+
+  it("keeps the row and skips the session purge when the stop reports replacementOwned", async () => {
+    const { db, pglite, s } = await liveCoordinator();
+    try {
+      ackStopAsReplacementOwned();
+      await cleanupTaskWorktrees(db, s.taskId, "https://github.com/o/r", { purgeSessions: true });
+
+      const [row] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id)).limit(1);
+      expect(row?.worktreePath).toBe("/w1");
+      expect(row?.state).toBe("working");
+      const types = vi.mocked(sendRuntimeCommand).mock.calls.map(([, c]) => c.type);
+      expect(types).toContain("StopAgent");
+      expect(types).not.toContain("PurgeAgentSession");
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("does not blank a row whose spawn incarnation changed during the stop", async () => {
+    const { db, pglite, s } = await liveCoordinator();
+    try {
+      const respawned = crypto.randomUUID();
+      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        if (args[1].type === "StopAgent") {
+          // An ordinary respawn lands while the stop is in flight: same
+          // generation, new incarnation.
+          await db
+            .update(agents)
+            .set({ turnIncarnationId: respawned })
+            .where(eq(agents.id, s.coordinator.id));
+        }
+        return acceptRuntimeCommand(...args);
+      });
+      await cleanupTaskWorktrees(db, s.taskId, "https://github.com/o/r");
+
+      const [row] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id)).limit(1);
+      expect(row?.turnIncarnationId).toBe(respawned);
+      expect(row?.worktreePath).toBe("/w1");
+      expect(row?.state).toBe("working");
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});
+
+describe("cleanupTaskWorktrees: per-agent immutable execution repository", () => {
+  it("removes worktrees and purges transcripts against each agent snapshot, not the host task repo", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { runtimeId } = await createTestRuntime(db, {
+        accountId: "acct-snapshot",
+      });
+      const s = await scaffoldTask(db, {
+        withWorker: true,
+        withRuntime: { coordinatorRuntimeId: runtimeId, workerRuntimeId: runtimeId },
+        coordinatorState: "unknown",
+        workerState: "unknown",
+      });
+      if (!s.worker) throw new Error("worker missing");
+      const workerId = s.worker.id;
+      const targetId = ulid();
+      await db.insert(projects).values({
+        id: targetId,
+        accountId: s.accountId,
+        slug: "cleanup-target",
+        repoUrl: "https://github.com/target/cleanup",
+        defaultBranch: "target-main",
+        gitProvider: "github",
+      });
+      await seedProjectGitToken(db, {
+        accountId: s.accountId,
+        projectId: targetId,
+        plaintext: "target-token",
+      });
+      // The test commit must compile/run before the production migration exists.
+      // IF NOT EXISTS makes the same setup harmless once the real columns land.
+      await db.execute(sql`alter table agents add column if not exists execution_repo jsonb`);
+      await db.execute(sql`alter table agents add column if not exists execution_project_id text`);
+      await db.execute(sql`
+        update agents
+        set execution_repo = ${JSON.stringify({
+          kind: "git",
+          projectId: targetId,
+          repoUrl: "https://github.com/target/cleanup",
+          defaultBranch: "target-main",
+          gitProvider: "github",
+          readOnly: true,
+        })}::jsonb,
+        execution_project_id = ${targetId}
+        where id = ${s.worker.id}
+      `);
+      await db
+        .update(agents)
+        .set({ turnIncarnationId: crypto.randomUUID() })
+        .where(eq(agents.taskId, s.taskId));
+
+      await cleanupTaskWorktrees(db, s.taskId, "https://github.com/o/r", { purgeSessions: true });
+
+      const commands = vi.mocked(sendRuntimeCommand).mock.calls.map(([, command]) => command);
+      const hostRemove = commands.find(
+        (command) => command.type === "RemoveWorktree" && command.worktreePath === "/w1",
+      );
+      const targetRemove = commands.find(
+        (command) => command.type === "RemoveWorktree" && command.worktreePath === "/w2",
+      );
+      expect(hostRemove).toMatchObject({ repoUrl: "https://github.com/o/r" });
+      expect(targetRemove).toMatchObject({ repoUrl: "https://github.com/target/cleanup" });
+
+      const hostPurge = commands.find(
+        (command) =>
+          command.type === "PurgeAgentSession" && command.agentId === String(s.coordinator.id),
+      );
+      const targetPurge = commands.find(
+        (command) => command.type === "PurgeAgentSession" && command.agentId === String(workerId),
+      );
+      expect(hostPurge).toMatchObject({ repoUrl: "https://github.com/o/r" });
+      expect(targetPurge).toMatchObject({ repoUrl: "https://github.com/target/cleanup" });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});
+
+describe("cleanupTaskWorktrees: upload retention", () => {
+  let testDir: string;
+
+  beforeEach(() => {
+    testDir = fs.mkdtempSync(path.join(os.tmpdir(), "unc-worktree-cleanup-"));
+    process.env.UPLOADS_DIR = testDir;
+    resetServerEnvCache();
+  });
+
+  afterEach(() => {
+    if (testDir && fs.existsSync(testDir)) {
+      fs.rmSync(testDir, { recursive: true });
+    }
+    delete process.env.UPLOADS_DIR;
+    resetServerEnvCache();
+  });
+
+  async function seedUpload(
+    db: Awaited<ReturnType<typeof createTestDatabase>>["db"],
+    s: { projectId: string; taskId: string; userId: string },
+  ) {
+    const uploadId = crypto.randomUUID();
+    const blobId = await storeTestBlob(db, "PDF");
+    await db.insert(uploads).values({
+      id: uploadId,
+      projectId: s.projectId,
+      taskId: s.taskId,
+      uploadedBy: s.userId,
+      filename: "spec.pdf",
+      blobId,
+      sizeBytes: 3,
+      mimeType: "application/pdf",
+    });
+    return { uploadId, blobId };
+  }
+
+  it("preserves the task's upload rows and files on terminal cleanup", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { runtimeId } = await createTestRuntime(db, {
+        accountId: "acct-1",
+      });
+      const s = await scaffoldTask(db, {
+        withWorker: false,
+        withRuntime: { coordinatorRuntimeId: runtimeId },
+        taskSlug: "task-1",
+        taskNumber: 1,
+      });
+      const { uploadId, blobId } = await seedUpload(db, s);
+
+      await cleanupTaskWorktrees(db, s.taskId, "https://github.com/o/r");
+
+      // Row + file survive.
+      const rows = await db.select().from(uploads).where(eq(uploads.taskId, s.taskId));
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.id).toBe(uploadId);
+      expect(await storedBlobExists(db, blobId)).toBe(true);
+
+      expect(
+        vi
+          .mocked(sendRuntimeCommand)
+          .mock.calls.some(([, command]) =>
+            Object.prototype.hasOwnProperty.call(command, "taskTmpDir"),
+          ),
+      ).toBe(false);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("deletes the task's upload rows + files when deleteAllUploads is set (hard delete)", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { runtimeId } = await createTestRuntime(db, {
+        accountId: "acct-1",
+      });
+      const s = await scaffoldTask(db, {
+        withWorker: false,
+        withRuntime: { coordinatorRuntimeId: runtimeId },
+        taskSlug: "task-1",
+        taskNumber: 1,
+      });
+      const { blobId } = await seedUpload(db, s);
+
+      await cleanupTaskWorktrees(db, s.taskId, "https://github.com/o/r", {
+        deleteAllUploads: true,
+      });
+
+      const rows = await db.select().from(uploads).where(eq(uploads.taskId, s.taskId));
+      expect(rows).toHaveLength(0);
+      expect(await storedBlobExists(db, blobId)).toBe(true);
+      await reclaimStoredFiles(db);
+      expect(await storedBlobExists(db, blobId)).toBe(false);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});
+
+/**
+ * The effect never cleans a tree in place any more.
+ *
+ * It is armed only by a closure that means to reclaim the directory, so the
+ * project cleanup command has nothing to shrink here — a failed close arms
+ * `runtime_stop` instead and leaves the tree, the uploads and the task tmp dir
+ * exactly as the agent left them. The cleanup command on a retired
+ * agent's workspace lives on in the retention sweep.
+ */
+describe("cleanupTaskWorktreeEffect: reclaims, never cleans in place", () => {
+  const OWNER = {
+    effectId: "01JEFFECT0000000000000000A",
+    worktreePath: "/w1",
+  };
+
+  async function reclaimFixture(opts: { agentLive: boolean }) {
+    const { db, pglite } = await createTestDatabase();
+    const { runtimeId } = await createTestRuntime(db, {
+      accountId: "acct-clean",
+    });
+    const s = await scaffoldTask(db, {
+      withWorker: false,
+      withRuntime: { coordinatorRuntimeId: runtimeId },
+    });
+    // Configured on purpose: a project WITH a cleanup command must still see no
+    // CleanWorktree from this path.
+    await db
+      .update(projects)
+      .set({ cleanupCommand: "cargo clean" })
+      .where(eq(projects.id, s.projectId));
+    const incarnation = crypto.randomUUID();
+    // The live-agent branch dispatches its StopAgent under a session authority,
+    // which only holds while the runtime row names the same connection.
+    if (opts.agentLive) {
+      const authority = registerStubRuntimeSocket(runtimeId);
+      await db
+        .update(runtimes)
+        .set({
+          status: "connected",
+          activeConnectionId: authority.connectionId,
+          activeConnectionSeq: authority.activeConnectionSeq,
+        })
+        .where(eq(runtimes.id, runtimeId));
+    }
+    await db
+      .update(agents)
+      .set({
+        turnIncarnationId: incarnation,
+        worktreePath: "/w1",
+        state: opts.agentLive ? "working" : "unknown",
+        pid: opts.agentLive ? 4242 : null,
+      })
+      .where(eq(agents.id, s.coordinator.id));
+    return { db, pglite, s, runtimeId, incarnation };
+  }
+
+  const sentTypes = () => vi.mocked(sendRuntimeCommand).mock.calls.map(([, c]) => c.type);
+
+  it("preserves the future cleanup token when a workspace disappears before closure", async () => {
+    const { db, pglite, s, runtimeId } = await reclaimFixture({ agentLive: false });
+    try {
+      const worktreePath = `/repos/worktrees/repo/${String(s.coordinator.id)}`;
+      await db.update(agents).set({ worktreePath }).where(eq(agents.id, s.coordinator.id));
+      let artifactsPresent = true;
+      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        const command = args[1];
+        if (command.type === "ListWorktrees") {
+          return {
+            ...(await acceptRuntimeCommand(...args)),
+            result: {
+              entries: [],
+              unparsed: [],
+              nextCursor: null,
+              ...(command.checkPaths
+                ? { missingPaths: [worktreePath], artifactFreePaths: [] }
+                : {}),
+            },
+          };
+        }
+        if (command.type === "RemoveWorktree") artifactsPresent = false;
+        return acceptRuntimeCommand(...args);
+      });
+      expect((await sweepWorktrees(db, { runtimeId })).staleRefsCleared).toBe(0);
+      expect(artifactsPresent).toBe(true);
+      const [retained] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
+      expect(retained?.worktreePath).toBe(worktreePath);
+      const preClose = await db
+        .select()
+        .from(taskEffects)
+        .where(
+          and(eq(taskEffects.taskId, s.taskId), eq(taskEffects.effectKind, "worktree_cleanup")),
+        );
+      expect(preClose).toEqual([]);
+
+      await claimTaskCloseTransition(db, s.taskId, {
+        status: "cancelled",
+        cause: "user",
+        commandId: ulid(),
+        ingress: "browser",
+        actionOwner: { ownerKind: "task", ownerId: null },
+        eagerDevNotification: false,
+      });
+      const [effect] = await db
+        .select()
+        .from(taskEffects)
+        .where(
+          and(eq(taskEffects.taskId, s.taskId), eq(taskEffects.effectKind, "worktree_cleanup")),
+        );
+      if (!effect) throw new Error("Missing terminal cleanup effect");
+      const payload = EFFECT_INTENT_SPECS.worktree_cleanup.payloadSchema.parse(effect.payload);
+      expect(payload.worktreePath).toBe(worktreePath);
+      vi.mocked(sendRuntimeCommand).mockClear();
+      await expect(
+        cleanupTaskWorktreeEffect(db, {
+          ...payload,
+          effectId: effect.id,
+          taskId: s.taskId,
+          agentId: s.coordinator.id,
+          repoUrl: "https://github.com/o/r",
+          originCycle: effect.originCycle,
+        }),
+      ).resolves.toEqual({ outcome: "removed" });
+      expect(sentTypes()).toEqual(["RemoveWorktree"]);
+      expect(artifactsPresent).toBe(false);
+      const [cleared] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
+      expect(cleared?.worktreePath).toBe("");
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("preserves a partial cleanup retry when the worktree directory disappears", async () => {
+    const { db, pglite, s, runtimeId, incarnation } = await reclaimFixture({ agentLive: false });
+    try {
+      const worktreePath = `/repos/worktrees/repo/${String(s.coordinator.id)}`;
+      const input = {
+        effectId: ulid(),
+        taskId: s.taskId,
+        agentId: s.coordinator.id,
+        worktreePath,
+        runtimeId,
+        executionGeneration: 0,
+        spawnIncarnationId: incarnation,
+        repoUrl: "https://github.com/o/r",
+        purgeSessions: true,
+      };
+      await db.update(agents).set({ worktreePath }).where(eq(agents.id, s.coordinator.id));
+      await db
+        .update(taskStates)
+        .set({
+          phase: "closed",
+          outcome: "success",
+          closureCause: "user",
+          finishedAt: new Date(),
+        })
+        .where(eq(taskStates.taskId, s.taskId));
+      const [state] = await db
+        .select({ cycle: taskStates.cycle })
+        .from(taskStates)
+        .where(eq(taskStates.taskId, s.taskId));
+      if (!state) throw new Error("Missing task state");
+      await db.insert(taskEffects).values({
+        id: input.effectId,
+        taskId: s.taskId,
+        effectKind: "worktree_cleanup",
+        target: String(input.agentId),
+        originCycle: state.cycle,
+        payload: {
+          worktreePath,
+          runtimeId,
+          executionGeneration: input.executionGeneration,
+          spawnIncarnationId: incarnation,
+          purgeSessions: true,
+        },
+      });
+      let directoryPresent = true;
+      let artifactsPresent = true;
+      const send = vi.mocked(sendRuntimeCommand);
+      send.mockImplementation(async (...args) => {
+        const command = args[1];
+        if (command.type === "RemoveWorktree") {
+          directoryPresent = false;
+          throw new CommandAckRejectedError("remove", "artifact removal failed");
+        }
+        return acceptRuntimeCommand(...args);
+      });
+      await expect(cleanupTaskWorktreeEffect(db, input)).rejects.toThrow("artifact removal failed");
+      expect(directoryPresent).toBe(false);
+      expect(artifactsPresent).toBe(true);
+      await db
+        .update(taskEffects)
+        .set({
+          state: "pending",
+          attempts: 1,
+          retryNotBefore: new Date(Date.now() + 60_000),
+        })
+        .where(eq(taskEffects.id, input.effectId));
+
+      send.mockImplementation(async (...args) => {
+        const command = args[1];
+        if (command.type === "ListWorktrees") {
+          const result = {
+            entries: [],
+            unparsed: [],
+            nextCursor: null,
+            ...(command.checkPaths
+              ? { missingPaths: directoryPresent ? [] : [worktreePath], artifactFreePaths: [] }
+              : {}),
+          };
+          return { ...(await acceptRuntimeCommand(...args)), result };
+        }
+        if (command.type === "RemoveWorktree") artifactsPresent = false;
+        return acceptRuntimeCommand(...args);
+      });
+      expect((await sweepWorktrees(db, { runtimeId })).staleRefsCleared).toBe(0);
+      const [retained] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
+      expect(retained?.worktreePath).toBe(worktreePath);
+
+      send.mockClear();
+      await expect(cleanupTaskWorktreeEffect(db, input)).resolves.toEqual({ outcome: "removed" });
+      expect(sentTypes()).toEqual(["RemoveWorktree", "PurgeAgentSession"]);
+      expect(artifactsPresent).toBe(false);
+      const [cleared] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
+      expect(cleared?.worktreePath).toBe("");
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("stops a live owner with keepWorktree false and cleans nothing in place", async () => {
+    const { db, pglite, s, runtimeId, incarnation } = await reclaimFixture({ agentLive: true });
+    try {
+      await cleanupTaskWorktreeEffect(db, {
+        ...OWNER,
+        taskId: s.taskId,
+        agentId: s.coordinator.id,
+        runtimeId,
+        executionGeneration: 0,
+        spawnIncarnationId: incarnation,
+        repoUrl: "https://github.com/o/r",
+      });
+
+      const stop = vi
+        .mocked(sendRuntimeCommand)
+        .mock.calls.map(([, c]) => c)
+        .find((c) => c.type === "StopAgent");
+      expect(stop).toMatchObject({ keepWorktree: false });
+      expect(sentTypes()).not.toContain("CleanWorktree");
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("keeps the replacement's path, state and session when the stop reports replacementOwned", async () => {
+    const { db, pglite, s, runtimeId, incarnation } = await reclaimFixture({ agentLive: true });
+    try {
+      ackStopAsReplacementOwned();
+      await expect(
+        cleanupTaskWorktreeEffect(db, {
+          ...OWNER,
+          taskId: s.taskId,
+          agentId: s.coordinator.id,
+          runtimeId,
+          executionGeneration: 0,
+          spawnIncarnationId: incarnation,
+          repoUrl: "https://github.com/o/r",
+          purgeSessions: true,
+        }),
+      ).resolves.toEqual({ outcome: "unrecoverable", code: "source_cleanup_owner_changed" });
+
+      const [row] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id)).limit(1);
+      expect(row?.worktreePath).toBe("/w1");
+      expect(row?.state).toBe("working");
+      expect(row?.pid).toBe(4242);
+      expect(sentTypes()).toEqual(["StopAgent"]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("removes an exited owner's tree and blanks the path", async () => {
+    const { db, pglite, s, runtimeId, incarnation } = await reclaimFixture({ agentLive: false });
+    try {
+      const input = {
+        ...OWNER,
+        taskId: s.taskId,
+        agentId: s.coordinator.id,
+        runtimeId,
+        executionGeneration: 0,
+        spawnIncarnationId: incarnation,
+        repoUrl: "https://github.com/o/r",
+      };
+      await expect(cleanupTaskWorktreeEffect(db, input)).resolves.toEqual({ outcome: "removed" });
+
+      const types = sentTypes();
+      expect(types).toContain("RemoveWorktree");
+      expect(types).not.toContain("CleanWorktree");
+      const [row] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id)).limit(1);
+      expect(row?.worktreePath).toBe("");
+      expect(row?.workspaceCleanedAt).toBeNull();
+
+      const commandCount = vi.mocked(sendRuntimeCommand).mock.calls.length;
+      await expect(cleanupTaskWorktreeEffect(db, input)).resolves.toEqual({
+        outcome: "already_removed",
+      });
+      expect(vi.mocked(sendRuntimeCommand).mock.calls).toHaveLength(commandCount);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("recognizes equivalent eager cleanup during its stop acknowledgement", async () => {
+    const { db, pglite, s, runtimeId, incarnation } = await reclaimFixture({ agentLive: true });
+    try {
+      let eagerCleanupRan = false;
+      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        const ack = await acceptRuntimeCommand(...args);
+        if (!eagerCleanupRan && args[1].type === "StopAgent") {
+          eagerCleanupRan = true;
+          await cleanupTaskWorktrees(db, s.taskId, "https://github.com/o/r");
+        }
+        return ack;
+      });
+
+      await expect(
+        cleanupTaskWorktreeEffect(db, {
+          ...OWNER,
+          taskId: s.taskId,
+          agentId: s.coordinator.id,
+          runtimeId,
+          executionGeneration: 0,
+          spawnIncarnationId: incarnation,
+          repoUrl: "https://github.com/o/r",
+        }),
+      ).resolves.toEqual({ outcome: "already_removed" });
+      expect(eagerCleanupRan).toBe(true);
+      const [row] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
+      expect(row).toMatchObject({ worktreePath: "", state: "unknown", pid: null });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it.each(["path", "generation", "incarnation"])(
+    "refuses a changed %s owner during its stop acknowledgement",
+    async (changed) => {
+      const { db, pglite, s, runtimeId, incarnation } = await reclaimFixture({ agentLive: true });
+      try {
+        vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+          const ack = await acceptRuntimeCommand(...args);
+          await db
+            .update(agents)
+            .set({
+              worktreePath: changed === "path" ? "/replacement" : "",
+              ...(changed === "generation" ? { executionGeneration: 1 } : {}),
+              ...(changed === "incarnation" ? { turnIncarnationId: crypto.randomUUID() } : {}),
+            })
+            .where(eq(agents.id, s.coordinator.id));
+          return ack;
+        });
+        await expect(
+          cleanupTaskWorktreeEffect(db, {
+            ...OWNER,
+            taskId: s.taskId,
+            agentId: s.coordinator.id,
+            runtimeId,
+            executionGeneration: 0,
+            spawnIncarnationId: incarnation,
+            repoUrl: "https://github.com/o/r",
+          }),
+        ).resolves.toEqual({ outcome: "unrecoverable", code: "source_cleanup_owner_changed" });
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it("treats an already-empty frozen path as removed without a RemoveWorktree command", async () => {
+    const { db, pglite, s, runtimeId, incarnation } = await reclaimFixture({ agentLive: false });
+    try {
+      await db.update(agents).set({ worktreePath: "" }).where(eq(agents.id, s.coordinator.id));
+      const input = {
+        ...OWNER,
+        worktreePath: "",
+        taskId: s.taskId,
+        agentId: s.coordinator.id,
+        runtimeId,
+        executionGeneration: 0,
+        spawnIncarnationId: incarnation,
+        repoUrl: "https://github.com/o/r",
+      };
+
+      await expect(cleanupTaskWorktreeEffect(db, input)).resolves.toEqual({ outcome: "removed" });
+      expect(sentTypes()).not.toContain("RemoveWorktree");
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  /** An errored row whose process the runtime lost: the stop is still sent. */
+  async function erroredOwnerFixture(stopRejection: (agentId: number) => string) {
+    const fixture = await reclaimFixture({ agentLive: true });
+    await fixture.db
+      .update(agents)
+      .set({ state: "errored", pid: null })
+      .where(eq(agents.id, fixture.s.coordinator.id));
+    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      if (args[1].type === "StopAgent") {
+        throw new CommandAckRejectedError("stop", stopRejection(fixture.s.coordinator.id));
+      }
+      return acceptRuntimeCommand(...args);
+    });
+    return fixture;
+  }
+
+  it.each([
+    { label: "a populated", worktreePath: "/w1", commands: ["StopAgent", "RemoveWorktree"] },
+    { label: "an empty", worktreePath: "", commands: ["StopAgent"] },
+  ])(
+    "reclaims $label path after the runtime disclaims the stopped agent as unknown",
+    async ({ worktreePath, commands }) => {
+      const { db, pglite, s, runtimeId, incarnation } = await erroredOwnerFixture(
+        (agentId) => `unknown agent: ${String(agentId)}`,
+      );
+      try {
+        await db.update(agents).set({ worktreePath }).where(eq(agents.id, s.coordinator.id));
+        await expect(
+          cleanupTaskWorktreeEffect(db, {
+            ...OWNER,
+            worktreePath,
+            taskId: s.taskId,
+            agentId: s.coordinator.id,
+            runtimeId,
+            executionGeneration: 0,
+            spawnIncarnationId: incarnation,
+            repoUrl: "https://github.com/o/r",
+          }),
+        ).resolves.toEqual({ outcome: "removed" });
+
+        expect(sentTypes()).toEqual(commands);
+        const remove = vi
+          .mocked(sendRuntimeCommand)
+          .mock.calls.map(([, c]) => c)
+          .find((c) => c.type === "RemoveWorktree");
+        if (worktreePath) {
+          expect(remove).toMatchObject({
+            worktreePath,
+            expectedAgentId: String(s.coordinator.id),
+            expectedExecutionGeneration: 0,
+            expectedSpawnIncarnationId: incarnation,
+          });
+        }
+        const [row] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
+        expect(row).toMatchObject({ worktreePath: "", state: "unknown", pid: null });
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it.each([
+    (agentId: number) =>
+      `spawn incarnation mismatch for agent ${String(agentId)}: expected Some(..), found Some(..)`,
+    () => "unknown agent: 999999",
+  ])("keeps the exact owner when the stop is rejected otherwise (%#)", async (rejection) => {
+    const { db, pglite, s, runtimeId, incarnation } = await erroredOwnerFixture(rejection);
+    try {
+      await expect(
+        cleanupTaskWorktreeEffect(db, {
+          ...OWNER,
+          taskId: s.taskId,
+          agentId: s.coordinator.id,
+          runtimeId,
+          executionGeneration: 0,
+          spawnIncarnationId: incarnation,
+          repoUrl: "https://github.com/o/r",
+        }),
+      ).rejects.toBeInstanceOf(CommandAckRejectedError);
+
+      expect(sentTypes()).toEqual(["StopAgent"]);
+      const [row] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
+      expect(row).toMatchObject({ worktreePath: "/w1", state: "errored" });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  const DENIAL =
+    'unlink ".s.PGSQL.5432.lock" denied: containing directory is uid 999 gid 1000 mode 1775';
+
+  it.each([
+    { label: "RemoveWorktree", agentLive: false, commands: ["RemoveWorktree"] },
+    { label: "StopAgent", agentLive: true, commands: ["StopAgent"] },
+  ])(
+    "ends permanently when $label is rejected as cleanup_permission_denied",
+    async ({ label, agentLive, commands }) => {
+      const { db, pglite, s, runtimeId, incarnation } = await reclaimFixture({ agentLive });
+      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        if (args[1].type === label) {
+          throw new CommandAckRejectedError("cmd", DENIAL, "cleanup_permission_denied");
+        }
+        return acceptRuntimeCommand(...args);
+      });
+      try {
+        await expect(
+          cleanupTaskWorktreeEffect(db, {
+            ...OWNER,
+            taskId: s.taskId,
+            agentId: s.coordinator.id,
+            runtimeId,
+            executionGeneration: 0,
+            spawnIncarnationId: incarnation,
+            repoUrl: "https://github.com/o/r",
+          }),
+        ).resolves.toEqual({
+          outcome: "unrecoverable",
+          code: "cleanup_permission_denied",
+          detail: DENIAL,
+        });
+        expect(sentTypes()).toEqual(commands);
+        const [row] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
+        expect(row?.worktreePath).toBe("/w1");
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it("keeps an uncoded RemoveWorktree rejection retryable", async () => {
+    const { db, pglite, s, runtimeId, incarnation } = await reclaimFixture({ agentLive: false });
+    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      if (args[1].type === "RemoveWorktree") throw new CommandAckRejectedError("cmd", DENIAL);
+      return acceptRuntimeCommand(...args);
+    });
+    try {
+      await expect(
+        cleanupTaskWorktreeEffect(db, {
+          ...OWNER,
+          taskId: s.taskId,
+          agentId: s.coordinator.id,
+          runtimeId,
+          executionGeneration: 0,
+          spawnIncarnationId: incarnation,
+          repoUrl: "https://github.com/o/r",
+        }),
+      ).rejects.toBeInstanceOf(CommandAckRejectedError);
+      const [row] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
+      expect(row?.worktreePath).toBe("/w1");
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});
+
+describe("closed-owner validator recycle successor", () => {
+  /**
+   * A closed task whose agent a validator recycle, confirmed after the close,
+   * advanced from generation 0 to 1 under the same runtime and incarnation.
+   */
+  async function recycledClosedOwner(opts: { path?: string } = {}) {
+    const { db, pglite } = await createTestDatabase();
+    const { runtimeId } = await createTestRuntime(db, { accountId: "acct-recycle" });
+    const s = await scaffoldTask(db, {
+      withWorker: false,
+      withRuntime: { coordinatorRuntimeId: runtimeId },
+    });
+    const incarnation = crypto.randomUUID();
+    const agentId = s.coordinator.id;
+    await db
+      .update(agents)
+      .set({
+        turnIncarnationId: incarnation,
+        worktreePath: opts.path ?? "/w1",
+        state: "unknown",
+        pid: null,
+        executionGeneration: 1,
+        validatorRecycleToken: `validator:${String(agentId)}:recycle:0`,
+        validatorRecycleStopConfirmedAt: new Date(),
+      })
+      .where(eq(agents.id, agentId));
+    await db
+      .update(taskStates)
+      .set({ phase: "closed", outcome: "success", closureCause: "user", finishedAt: new Date() })
+      .where(eq(taskStates.taskId, s.taskId));
+    const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
+    const cycle = state?.cycle ?? 1;
+    const input = {
+      effectId: ulid(),
+      taskId: s.taskId,
+      agentId,
+      worktreePath: "/w1",
+      runtimeId,
+      executionGeneration: 0,
+      spawnIncarnationId: incarnation,
+      repoUrl: "https://github.com/o/r",
+      originCycle: cycle,
+    };
+    const armDeadCleanup = async (overrides: { lastError?: string } = {}) => {
+      const id = ulid();
+      await db.insert(taskEffects).values({
+        id,
+        taskId: s.taskId,
+        effectKind: "worktree_cleanup",
+        target: String(agentId),
+        state: "dead",
+        originCycle: cycle,
+        lastError: overrides.lastError ?? "source_cleanup_owner_changed",
+        attempts: 1,
+        payload: {
+          worktreePath: "/w1",
+          runtimeId,
+          executionGeneration: 0,
+          spawnIncarnationId: incarnation,
+        },
+      });
+      return id;
+    };
+    return { db, pglite, s, runtimeId, incarnation, input, cycle, armDeadCleanup };
+  }
+
+  const sentTypes = () => vi.mocked(sendRuntimeCommand).mock.calls.map(([, c]) => c.type);
+
+  it("removes the frozen tree as the recycle-confirmed owner", async () => {
+    const { db, pglite, s, input } = await recycledClosedOwner();
+    try {
+      await expect(cleanupTaskWorktreeEffect(db, input)).resolves.toEqual({ outcome: "removed" });
+      const remove = vi
+        .mocked(sendRuntimeCommand)
+        .mock.calls.map(([, c]) => c)
+        .find((c) => c.type === "RemoveWorktree");
+      expect(remove).toMatchObject({ expectedExecutionGeneration: 1 });
+      const [row] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
+      expect(row).toMatchObject({ worktreePath: "", executionGeneration: 1 });
+      // A replay after the path CAS is the same receipt.
+      await expect(cleanupTaskWorktreeEffect(db, input)).resolves.toEqual({
+        outcome: "already_removed",
+      });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("treats a sweeper-cleared path as already removed", async () => {
+    const { db, pglite, input } = await recycledClosedOwner({ path: "" });
+    try {
+      await expect(cleanupTaskWorktreeEffect(db, input)).resolves.toEqual({
+        outcome: "already_removed",
+      });
+      expect(sentTypes()).toEqual([]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it.each([
+    ["the task is open", "open"],
+    ["the cycle differs", "cycle"],
+    ["the recycle is unconfirmed", "unconfirmed"],
+    ["the incarnation changed", "incarnation"],
+    ["the generation moved twice", "generation"],
+  ] as const)("keeps owner_changed when %s", async (_label, variant) => {
+    const { db, pglite, s, input } = await recycledClosedOwner();
+    try {
+      if (variant === "open")
+        await db
+          .update(taskStates)
+          .set({ phase: "execute", outcome: null, closureCause: null, finishedAt: null })
+          .where(eq(taskStates.taskId, s.taskId));
+      if (variant === "unconfirmed")
+        await db
+          .update(agents)
+          .set({ validatorRecycleStopConfirmedAt: null })
+          .where(eq(agents.id, s.coordinator.id));
+      if (variant === "incarnation")
+        await db
+          .update(agents)
+          .set({ turnIncarnationId: crypto.randomUUID() })
+          .where(eq(agents.id, s.coordinator.id));
+      if (variant === "generation")
+        await db
+          .update(agents)
+          .set({ executionGeneration: 2 })
+          .where(eq(agents.id, s.coordinator.id));
+      await expect(
+        cleanupTaskWorktreeEffect(db, {
+          ...input,
+          originCycle: variant === "cycle" ? input.originCycle + 1 : input.originCycle,
+        }),
+      ).resolves.toEqual({ outcome: "unrecoverable", code: "source_cleanup_owner_changed" });
+      expect(sentTypes()).toEqual([]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("re-arms only wedged closure cleanups, once", async () => {
+    const { db, pglite, armDeadCleanup } = await recycledClosedOwner();
+    try {
+      const wedged = await armDeadCleanup();
+      const other = await armDeadCleanup({ lastError: "source_runtime_deleted" });
+      await expect(repairRecycleWedgedCleanups(db)).resolves.toBe(1);
+      const rows = await db.select().from(taskEffects);
+      expect(rows.find((row) => row.id === wedged)).toMatchObject({
+        state: "pending",
+        lastError: null,
+        attempts: 0,
+      });
+      expect(rows.find((row) => row.id === other)).toMatchObject({ state: "dead" });
+      await expect(repairRecycleWedgedCleanups(db)).resolves.toBe(0);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("re-arms a cleanup whose tree a sweeper already cleared", async () => {
+    const { db, pglite, armDeadCleanup } = await recycledClosedOwner({ path: "" });
+    try {
+      const wedged = await armDeadCleanup();
+      await expect(repairRecycleWedgedCleanups(db)).resolves.toBe(1);
+      const [row] = await db.select().from(taskEffects).where(eq(taskEffects.id, wedged));
+      expect(row?.state).toBe("pending");
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("writes nothing when the scanned row changed before the re-arm", async () => {
+    const { db, pglite, armDeadCleanup } = await recycledClosedOwner();
+    try {
+      const wedged = await armDeadCleanup();
+      // A contender re-armed and a worker settled the row again between this
+      // scan and its lock: the CAS token no longer matches.
+      const original = db.transaction.bind(db);
+      let raced = false;
+      vi.spyOn(db, "transaction").mockImplementation(async (fn, config) => {
+        if (!raced) {
+          raced = true;
+          await db
+            .update(taskEffects)
+            .set({ updatedAt: new Date(Date.now() + 1000) })
+            .where(eq(taskEffects.id, wedged));
+        }
+        return original(fn, config);
+      });
+      await expect(repairRecycleWedgedCleanups(db)).resolves.toBe(0);
+      const [row] = await db.select().from(taskEffects).where(eq(taskEffects.id, wedged));
+      expect(row?.state).toBe("dead");
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});
+
+describe("terminal cleanup keeps the coordinator's stop record", () => {
+  const at = new Date("2026-10-16T02:55:00.000Z");
+  const cases = [
+    {
+      label: "a completed shutdown",
+      markers: { shutdownRequestedAt: at },
+      shutdownRequestedAt: at,
+    },
+    {
+      label: "a shutdown interrupted mid-dream",
+      markers: { shutdownRequestedAt: at, dreamingRequestedAt: new Date(at.getTime() + 1_000) },
+      shutdownRequestedAt: at,
+    },
+    {
+      label: "a stop still waiting in the dream queue",
+      markers: { dreamingQueuedAt: at },
+      shutdownRequestedAt: at,
+    },
+    {
+      label: "a dormancy dreamer that was never stopped",
+      markers: { dreamingRequestedAt: at },
+      shutdownRequestedAt: null,
+    },
+  ] as const;
+
+  it.each(
+    cases.flatMap((c) => [
+      { ...c, path: "effect" as const },
+      { ...c, path: "eager" as const },
+    ]),
+  )("$path path, $label", async ({ markers, shutdownRequestedAt, path }) => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { runtimeId } = await createTestRuntime(db, {
+        accountId: "acct-stop-record",
+      });
+      const s = await scaffoldTask(db, {
+        withWorker: true,
+        withRuntime: { coordinatorRuntimeId: runtimeId, workerRuntimeId: runtimeId },
+        coordinatorState: "unknown",
+        workerState: "unknown",
+      });
+      if (!s.worker) throw new Error("missing worker");
+      const incarnation = crypto.randomUUID();
+      await db
+        .update(agents)
+        .set({ turnIncarnationId: incarnation, pid: null, ...markers })
+        .where(eq(agents.id, s.worker.id));
+
+      if (path === "effect") {
+        await expect(
+          cleanupTaskWorktreeEffect(db, {
+            effectId: ulid(),
+            taskId: s.taskId,
+            agentId: s.worker.id,
+            worktreePath: "/w2",
+            runtimeId,
+            executionGeneration: 0,
+            spawnIncarnationId: incarnation,
+            repoUrl: "https://github.com/o/r",
+          }),
+        ).resolves.toEqual({ outcome: "removed" });
+      } else {
+        await cleanupTaskWorktrees(db, s.taskId, "https://github.com/o/r");
+      }
+
+      const [row] = await db.select().from(agents).where(eq(agents.id, s.worker.id));
+      expect(row).toMatchObject({
+        state: "unknown",
+        worktreePath: "",
+        shutdownRequestedAt,
+        dreamingRequestedAt: null,
+        dreamingQueuedAt: null,
+      });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});

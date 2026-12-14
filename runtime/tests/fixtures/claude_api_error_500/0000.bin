@@ -1,0 +1,24 @@
+c[?25l[m[H[J[2C├─────────┼────────────────────────────────────────────────────────┼──────────────────────────────────────────────┤ [2;3H│[9C│[CNotebook-workbook[Cexampleplaceho[Csampledata.[CDefault[3C│[CSImple[Cx2x[Cnote[Cmodel,[CiTEM[Coutput[Cbook[CMap,[C│
+  │ default │ "map my X testvalue X mockvalue demo?". Map map        │  Example alpha demoproject, green picture,   │   
+  │[9C│[Cexampleplace,[Cpaper,[Cso[Csimple[Csample.[17C│[Cplanet[Ctemplate[30C│
+  └─────────┴────────────────────────────────────────────────────────┴──────────────────────────────────────────────┘   [6;3H  [C      [C           [C  [C          [C  [C      [C [C   [C  [C         [7;3H---[35C [C           [C      [C [C   [C      [C      [C  [C   [C [C  [C                         [8;3HClipboard[Cmap[Ctest[Cdraft:[Cread[Cgo[Citem[Crandom[Cred[Cstorybook/template[Cdraft[C—[Cred[CMocKvalue[Cstorybook[Cmy[Cread,[Cred
+  clipboard alphabet my item. simple notebook red read draft abstract test output new (7 demo notebook, 6 green simple, 
+  3[Cgeneric[Cabstract,[Cred.).[Cdefault[Cdefault[Cexampleplaceho[Cdemoproject[Ctest[Coutput[Cbox[Csample[Cblue[Cmap[Cnew'i[Cinput[Cnote
+   display red test.                                                                                                    [12;3H  [C      [C           [C  [C          [C  [C      [C [C   [C  [C         [13;3HClipboard[Coutput[CX[Cdisplay:[11C [C           [C      [C [C   [C      [C      [C  [C   [C [C  [C                         [14;3H1.[CMy[Cdefault[Cred[Cpaper[Cpaper,[Cso[Cgreen[Cnew[Corange[Cdo[Cdraft[Cdo[Ctest[Cx.a.[Cnote[C+[Csampledata?
+  2. Run output draft new model run generic (x.a., purple toy abstract testvalue sky candy toy read)?                   
+  
+✻ Brewed for 1m 40s                                                                                                     
+                                               [C                    [C        [C       [C    
+❯ 1. template note + sampledata my planet                                                                               
+  2. draft fiction/samplevalue paper/default/red run alpha do my?                                                       
+  ⎿  API Error: 500 {"type":"error","error":{"type":"api_error","message":"Internal server                              
+     error"},"request_id":"req_AAAAAAAAAAAAAAAAAAAAAAAA"}                                                               [23;3H                     [C                                                                                              
+❯ 1. template note + sampledata my planet                                                                               
+  2. draft fiction/samplevalue paper/default/red run alpha do my?                                                       
+  ⎿  API Error: 500 {"type":"error","error":{"type":"api_error","message":"Internal server                              
+     error"},"request_id":"req_AAAAAAAAAAAAAAAAAAAAAAAA"}                                                               [28;3H                                                                                                                    
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯                                                                                                                       
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)                                                                         [33;3H  [C      [C           [C  [C          [C  ✗ Auto-update[Cfailed · Try[Cclaude[Cdoctor[Cor[Cnpm[Ci[C-g[C@anthropic-ai/claude-code
+                                                                                                                        [30;3H>[?1l[?2004h[?25l[30;3H

@@ -1,0 +1,35 @@
+[
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-426614174008",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "AgentExited",
+      "streamEpoch": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "stateSequence": 4,
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "exitCode": 0,
+      "signal": null,
+      "exitReason": "clean"
+    }
+  },
+  {
+    "v": 34,
+    "kind": "signal",
+    "signalId": "123e4567-e89b-12d3-a456-426614174014",
+    "emittedAt": 1798905600000,
+    "ordinal": 42,
+    "signal": {
+      "type": "SessionStarted",
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "sessionId": "session-123",
+      "resumable": true
+    }
+  }
+]

@@ -1,0 +1,23 @@
+⏺
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────Read file                                                                                                 Read(~/projects/dem_/demo/docs/sample-notes.md)                                                                                                      
+Doyouwanttoproceed?
+❯1.Yes
+2.Yes,allowreadingfromdocs/duringthissession
+3.No
+
+Esctocancel·Tabtoamend

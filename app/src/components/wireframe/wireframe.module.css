@@ -1,0 +1,671 @@
+@import "../../lib/wireframe/font.css";
+
+.editor {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  color: var(--t1);
+}
+.toolbar {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  min-height: 48px;
+  flex-shrink: 0;
+  padding: 8px 48px 8px 16px;
+  border-bottom: 1px solid var(--line);
+}
+.toolbar > div {
+  display: flex;
+  gap: 4px;
+}
+.title {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.toolbarStatus {
+  min-width: 0;
+  flex: 1;
+  color: var(--t3);
+  font-size: 12px;
+}
+.toolbarActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.body {
+  display: grid;
+  grid-template-columns: var(--wireframe-sidebar-width) minmax(0, 1fr) 200px;
+  flex: 1;
+  min-height: 0;
+}
+/* Holds the resize handle outside the sidebar's scroller, so it spans the full height. */
+.sidebarCell {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+}
+.sidebarCell > .sidebar {
+  flex: 1;
+  min-width: 0;
+}
+.sidebar,
+.inspector {
+  overflow: auto;
+  padding: 16px 12px;
+}
+.sidebar {
+  border-right: 1px solid var(--line);
+}
+.sidebarTabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2px;
+  margin-bottom: 16px;
+  padding: 2px;
+  border-radius: var(--radius-8);
+  background: var(--bubble);
+}
+.sidebarTabs button {
+  min-width: 0;
+  border-radius: var(--radius-6);
+  padding: 5px 4px;
+  color: var(--t3);
+  font-size: 11px;
+  cursor: pointer;
+}
+.sidebarTabs button[aria-selected="true"] {
+  background: var(--content);
+  color: var(--t1);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.inspector {
+  border-left: 1px solid var(--line);
+}
+.palette {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  margin: 8px 0 16px;
+}
+.paletteGroups {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+/* Section titles start where the tiles' icons and labels do. */
+.paletteGroups h3 {
+  padding-left: 8px;
+}
+.palette button {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: 56px;
+  border-radius: var(--radius-8);
+  padding: 8px;
+  font-size: 13px;
+  text-align: left;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+.palette button:active {
+  cursor: grabbing;
+}
+.palette button:hover,
+.layerRow:hover,
+.layerRow:focus-within,
+.layerRow[data-selected="true"] {
+  background: var(--bubble);
+}
+.elementIcon {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  color: var(--t2);
+}
+.layerSelect {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 8px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  text-align: left;
+  cursor: pointer;
+  border-radius: 4px;
+}
+.layerSelect[aria-pressed="true"] {
+  color: var(--t1);
+}
+.layerRow {
+  position: relative;
+  display: flex;
+  align-items: center;
+  border-radius: 4px;
+}
+.layerSelect {
+  min-width: 0;
+  flex: 1;
+}
+/* Over the label's end rather than beside it, so a resting row keeps its full width.
+   `--bubble` is translucent, so it is laid over `--content` to match the row's
+   hover fill while hiding the text underneath. */
+.layerDelete {
+  position: absolute;
+  right: 4px;
+  opacity: 0;
+  cursor: pointer;
+  background: linear-gradient(var(--bubble), var(--bubble)), var(--content);
+}
+.layerDelete:hover {
+  background:
+    linear-gradient(var(--bubble), var(--bubble)), linear-gradient(var(--bubble), var(--bubble)),
+    var(--content);
+}
+.layerRow:hover .layerDelete,
+.layerRow:focus-within .layerDelete {
+  opacity: 1;
+}
+@media (hover: none) {
+  .layerDelete {
+    opacity: 1;
+  }
+}
+.layerLabel {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.field {
+  display: block;
+  margin: 16px 0;
+  color: var(--t3);
+  font-size: 12px;
+}
+/* The controls wear the app's `.field` box and `Textarea`; this only places them. */
+.field input,
+.field textarea,
+.field select {
+  display: block;
+  margin-top: 6px;
+  width: 100%;
+}
+.checkbox {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 16px 0;
+  font-size: 12px;
+}
+.alignmentControls {
+  display: flex;
+  gap: 4px;
+  margin-top: 6px;
+}
+.alignmentControls button[aria-pressed="true"] {
+  background: var(--bubble);
+  color: var(--t1);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin: 16px 0;
+}
+.pair .field {
+  margin: 0;
+}
+.workspace {
+  overflow: auto;
+  padding: 24px 32px 60px;
+  background: var(--bg);
+  background-image: radial-gradient(var(--line) 0.7px, transparent 0.7px);
+  background-size: 16px 16px;
+}
+.canvas {
+  position: relative;
+  margin: auto;
+  outline: none;
+  touch-action: none;
+}
+.inlineEditor {
+  position: absolute;
+  z-index: 30;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  resize: none;
+  border: 0;
+  outline: var(--focus-ring);
+  border-radius: 0;
+  background: white;
+  color: #262626;
+  font:
+    13px -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    sans-serif;
+  line-height: 1.6;
+  cursor: text;
+}
+.inlineEditor[data-kind="h"] {
+  font-size: 25px;
+  font-weight: 600;
+  letter-spacing: -0.6px;
+  line-height: 1.3;
+}
+.inlineEditor[data-kind="p"] {
+  color: #737373;
+}
+.inlineEditor[data-kind="button"] {
+  background: #404040;
+  color: white;
+  text-align: center;
+  padding: 9px 4px;
+  border-radius: 5px;
+}
+.inlineEditor[data-kind="input"] {
+  padding: 10px 12px;
+  border-radius: 5px;
+  color: #737373;
+}
+
+.node {
+  position: absolute;
+  touch-action: none;
+  cursor: move;
+  outline: 1px solid transparent;
+  box-sizing: border-box;
+}
+.canvas[data-wireframe-mode="editor"] .node:hover {
+  outline-color: #a3a3a3;
+}
+.node[data-selected="true"] {
+  outline: 2px solid #525252;
+  z-index: 2;
+}
+.container {
+  border: 1px solid #dedede;
+  border-radius: 7px;
+  background: #fafafa;
+}
+.node[data-root="true"] {
+  background: white;
+  border-radius: 0;
+  box-shadow: 0 8px 32px #00000010;
+  cursor: default;
+}
+/* The root fills the canvas; its resize handle and the inspector already mark it. */
+.node[data-root="true"][data-selected="true"] {
+  outline: 1px solid #a3a3a3;
+}
+.canvas[data-wireframe-mode="viewer"] .node,
+.canvas[data-wireframe-mode="viewer"] .node[data-root="true"] {
+  cursor: default;
+}
+.node[data-matched="true"] {
+  outline: 2px dashed #737373;
+}
+.visual {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+  color: #262626;
+  font:
+    13px -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    sans-serif;
+}
+.visual h1,
+.visual h2,
+.visual h3 {
+  font-size: 25px;
+  font-weight: 600;
+  letter-spacing: -0.6px;
+  margin: 0;
+  line-height: 1.3;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.visual h2 {
+  font-size: 20px;
+}
+.visual h3 {
+  font-size: 16px;
+}
+.visual p {
+  margin: 0;
+  color: #262626;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.visual p[data-tone="secondary"] {
+  color: #737373;
+}
+.visual button[data-variant="secondary"] {
+  background: white;
+  color: #404040;
+  border: 1px solid #a3a3a3;
+}
+.visual button[data-variant="text"] {
+  background: transparent;
+  color: #404040;
+}
+.visual :disabled {
+  opacity: 0.45;
+}
+.visual button {
+  width: 100%;
+  height: 100%;
+  background: #404040;
+  color: white;
+  border: 0;
+  border-radius: 5px;
+  font: inherit;
+}
+.visual input,
+.visual select {
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  border: 1px solid #d4d4d4;
+  border-radius: 5px;
+  background: white;
+  padding: 0 12px;
+  color: #737373;
+  font: inherit;
+}
+.choiceControl,
+.toggleControl,
+.linkControl,
+.badgeControl,
+.dividerControl {
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+.choiceControl,
+.toggleControl {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+/* A left-hand label pulls the pair to the right edge, mark last. */
+.choiceControl[data-label-position="left"],
+.toggleControl[data-label-position="left"] {
+  flex-direction: row-reverse;
+}
+/* The inline editor sits over the label; the label itself steps aside. */
+.node[data-editing="true"] .controlLabel {
+  visibility: hidden;
+}
+.choiceMark {
+  display: inline-flex;
+  box-sizing: border-box;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid;
+  font-family: Arial, sans-serif;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+}
+.choiceMark i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.controlLabel,
+.linkControl,
+.badgeControl {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.toggleTrack {
+  display: inline-flex;
+  box-sizing: border-box;
+  flex: 0 0 auto;
+  align-items: center;
+  border-radius: 9999px;
+}
+.toggleTrack i {
+  display: block;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  transform: translateX(0);
+}
+.toggleTrack[data-checked="true"] i {
+  transform: translateX(16px);
+}
+.dividerControl {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.dividerControl[data-orientation="horizontal"] > span {
+  width: 100%;
+  height: 1px;
+}
+.dividerControl[data-orientation="vertical"] > span {
+  width: 1px;
+  height: 100%;
+}
+.linkControl {
+  display: block;
+  line-height: inherit;
+}
+.badgeControl {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 9px;
+}
+.resize {
+  position: absolute;
+  right: -5px;
+  bottom: -5px;
+  width: 10px;
+  height: 10px;
+  background: white;
+  border: 2px solid #525252;
+  cursor: nwse-resize;
+  z-index: 10;
+}
+.gutters {
+  position: absolute;
+  pointer-events: none;
+  z-index: 20;
+}
+.gutter {
+  position: absolute;
+  background: #52525218;
+}
+.gutter[data-edge="left"],
+.gutter[data-edge="right"] {
+  top: 0;
+  bottom: 0;
+  width: 24px;
+}
+.gutter[data-edge="left"] {
+  left: 0;
+  border-right: 1px dashed #8a8a8a;
+}
+.gutter[data-edge="right"] {
+  right: 0;
+  border-left: 1px dashed #8a8a8a;
+}
+.gutter[data-edge="top"],
+.gutter[data-edge="bottom"] {
+  left: 0;
+  right: 0;
+  height: 24px;
+}
+.gutter[data-edge="top"] {
+  top: 0;
+  border-bottom: 1px dashed #8a8a8a;
+}
+.gutter[data-edge="bottom"] {
+  bottom: 0;
+  border-top: 1px dashed #8a8a8a;
+}
+.gutter[data-active="true"] {
+  background: #52525255;
+  border-color: #404040;
+  border-style: solid;
+}
+.alignment {
+  position: absolute;
+  background: #737373;
+  pointer-events: none;
+  z-index: 25;
+}
+@media (max-width: 700px) {
+  .body {
+    grid-template-columns: 120px minmax(0, 1fr);
+    grid-template-rows: minmax(220px, 1fr) auto;
+  }
+  .sidebar {
+    padding: 12px 8px;
+  }
+  .palette {
+    grid-template-columns: 1fr;
+  }
+  .workspace {
+    padding: 20px;
+  }
+  .inspector {
+    grid-column: 1/-1;
+    border-left: 0;
+    border-top: 1px solid var(--line);
+    max-height: 190px;
+  }
+  .inspector .pair {
+    max-width: 240px;
+  }
+}
+
+.imagePlaceholder {
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px;
+  overflow: hidden;
+}
+.imagePlaceholder svg {
+  width: 40px;
+  height: 40px;
+  flex-shrink: 1;
+  min-height: 0;
+  stroke-width: 1;
+}
+.imagePlaceholder span {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+.tableFrame {
+  pointer-events: auto;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+.tableFrame table {
+  width: 100%;
+  height: 100%;
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 0;
+  font: inherit;
+  color: inherit;
+  text-align: inherit;
+}
+.tableFrame th,
+.tableFrame td {
+  padding: 6px 10px;
+  border-bottom: 1px solid;
+  border-right: 1px solid;
+  border-color: inherit;
+  overflow-wrap: anywhere;
+  text-align: inherit;
+  font-weight: inherit;
+}
+.tableFrame table,
+.tableFrame tr,
+.tableFrame tbody {
+  border-color: inherit;
+}
+.tableFrame th:last-child,
+.tableFrame td:last-child {
+  border-right: 0;
+}
+.tableFrame tr:last-child td {
+  border-bottom: 0;
+}
+.tableInspector {
+  margin: 16px 0;
+  font-size: 12px;
+  color: var(--t3);
+}
+.tableInspector input {
+  width: 100%;
+}
+.tableEditorRow {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  margin-top: 6px;
+}
+.tableEditorRecord {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 16px;
+}
+.tableEditorRecord legend {
+  width: 100%;
+  margin-bottom: 6px;
+}
+.tableRowHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.tableAdd {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 8px 0;
+  color: var(--t2);
+  cursor: pointer;
+}
+.tableAdd:disabled {
+  opacity: 0.4;
+  cursor: default;
+}

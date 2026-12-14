@@ -1,0 +1,980 @@
+{
+  "status": "failed environmental calibration; excluded from eligible strata",
+  "exclusionDecision": "Failed stability guard",
+  "reason": "Persistent SYN_SENT/retransmissions on shared host loopback cause unstable batching/inspection cadence. All six observations and failed guards retained; no outlier is silently discarded. Qualified calibration uses a new container-local network path.",
+  "attribution": "transaction-origin",
+  "runs": [
+    {
+      "id": "ci-coloaded-normal-1",
+      "mode": "normal",
+      "environment": "ci-coloaded",
+      "metrics": {
+        "operation.signal:AgentStateChanged.mean": 22.873333333333335,
+        "operation.chat.mean": 45.166666666666664,
+        "operation.pass.mean": 186.0,
+        "operation.signal:InputSent.mean": 9.02,
+        "operation.signal:ExternalMcpCall.mean": 9.0,
+        "operation.signal:WorktreeChanged.mean": 17.21,
+        "scheduler.mean": 186.0,
+        "scheduler.p95": 635,
+        "scheduler.transactions": 11.466666666666667,
+        "scheduler.transactionP95": 34,
+        "scheduler.checkouts": 51.53333333333333,
+        "scheduler.checkoutP95": 99,
+        "bucket.signal:WorktreeChanged": 1721
+      },
+      "queryPositionMetrics": {
+        "operation.signal:AgentStateChanged.mean": 22.85,
+        "operation.chat.mean": 45.166666666666664,
+        "operation.pass.mean": 186.0,
+        "operation.signal:InputSent.mean": 9.02,
+        "operation.signal:ExternalMcpCall.mean": 9.0,
+        "operation.signal:WorktreeChanged.mean": 17.21,
+        "scheduler.mean": 186.0,
+        "scheduler.p95": 635,
+        "scheduler.transactions": 11.466666666666667,
+        "scheduler.transactionP95": 34,
+        "scheduler.checkouts": 51.53333333333333,
+        "scheduler.checkoutP95": 99,
+        "bucket.signal:WorktreeChanged": 1721
+      },
+      "attribution": "transaction-origin",
+      "statements": 15766,
+      "checkouts": 2584,
+      "rawSHA256": "7545aa8d662652ab82a6d60b4976ee161a28926e1066ace550d19572665ee63c",
+      "buckets": {
+        "runtime/other": {
+          "statements": 1236,
+          "transactions": 200,
+          "checkouts": 436
+        },
+        "signal:AgentStateChanged": {
+          "statements": 6862,
+          "transactions": 386,
+          "checkouts": 791
+        },
+        "chat": {
+          "statements": 1355,
+          "transactions": 120,
+          "checkouts": 240
+        },
+        "pass": {
+          "statements": 2790,
+          "transactions": 172,
+          "checkouts": 773
+        },
+        "signal:InputSent": {
+          "statements": 902,
+          "transactions": 100,
+          "checkouts": 100
+        },
+        "signal:ExternalMcpCall": {
+          "statements": 900,
+          "transactions": 100,
+          "checkouts": 100
+        },
+        "signal:WorktreeChanged": {
+          "statements": 1721,
+          "transactions": 144,
+          "checkouts": 144
+        }
+      },
+      "queryPositionBuckets": {
+        "runtime/other": {
+          "statements": 1232,
+          "transactions": 200,
+          "checkouts": 436
+        },
+        "signal:AgentStateChanged": {
+          "statements": 6855,
+          "transactions": 386,
+          "checkouts": 791
+        },
+        "chat": {
+          "statements": 1355,
+          "transactions": 120,
+          "checkouts": 240
+        },
+        "pass": {
+          "statements": 2790,
+          "transactions": 172,
+          "checkouts": 773
+        },
+        "signal:InputSent": {
+          "statements": 902,
+          "transactions": 100,
+          "checkouts": 100
+        },
+        "signal:ExternalMcpCall": {
+          "statements": 900,
+          "transactions": 100,
+          "checkouts": 100
+        },
+        "signal:WorktreeChanged": {
+          "statements": 1721,
+          "transactions": 144,
+          "checkouts": 144
+        },
+        "trailing": {
+          "statements": 11,
+          "transactions": 0,
+          "checkouts": 0
+        }
+      },
+      "purpose": "Full CI lane prefix: all168 specs queued, four workers, postgres-shared, CI=1; interrupted after complete runtime receipt spec, not a verification pass. No other PG test invocation overlaps; separate PGlite behavioral tests share host CPU. A one-connection global observer monitors backend capacity during diagnostics.",
+      "environmentalAnomaly": "67.89s successful new-backend connection acquisition with idle pool capacity, no queued waiters; retained and flagged."
+    },
+    {
+      "id": "ci-coloaded-normal-2",
+      "mode": "normal",
+      "environment": "ci-coloaded",
+      "metrics": {
+        "operation.signal:AgentStateChanged.mean": 22.823333333333334,
+        "operation.chat.mean": 45.166666666666664,
+        "operation.pass.mean": 180.8,
+        "operation.signal:InputSent.mean": 9.02,
+        "operation.signal:ExternalMcpCall.mean": 9.0,
+        "operation.signal:WorktreeChanged.mean": 17.16,
+        "scheduler.mean": 180.8,
+        "scheduler.p95": 634,
+        "scheduler.transactions": 11.2,
+        "scheduler.transactionP95": 34,
+        "scheduler.checkouts": 50.666666666666664,
+        "scheduler.checkoutP95": 99,
+        "bucket.signal:WorktreeChanged": 1716
+      },
+      "queryPositionMetrics": {
+        "operation.signal:AgentStateChanged.mean": 22.823333333333334,
+        "operation.chat.mean": 45.166666666666664,
+        "operation.pass.mean": 180.8,
+        "operation.signal:InputSent.mean": 9.02,
+        "operation.signal:ExternalMcpCall.mean": 9.0,
+        "operation.signal:WorktreeChanged.mean": 17.16,
+        "scheduler.mean": 180.8,
+        "scheduler.p95": 634,
+        "scheduler.transactions": 11.2,
+        "scheduler.transactionP95": 34,
+        "scheduler.checkouts": 50.666666666666664,
+        "scheduler.checkoutP95": 99,
+        "bucket.signal:WorktreeChanged": 1716
+      },
+      "attribution": "transaction-origin",
+      "statements": 15646,
+      "checkouts": 2545,
+      "rawSHA256": "c7eaf8338212acd695ebded5dc9fe81e6ce2033122051979e583c8b89a0d69d5",
+      "buckets": {
+        "runtime/other": {
+          "statements": 1214,
+          "transactions": 200,
+          "checkouts": 414
+        },
+        "signal:AgentStateChanged": {
+          "statements": 6847,
+          "transactions": 383,
+          "checkouts": 788
+        },
+        "chat": {
+          "statements": 1355,
+          "transactions": 120,
+          "checkouts": 240
+        },
+        "pass": {
+          "statements": 2712,
+          "transactions": 168,
+          "checkouts": 760
+        },
+        "signal:InputSent": {
+          "statements": 902,
+          "transactions": 100,
+          "checkouts": 100
+        },
+        "signal:ExternalMcpCall": {
+          "statements": 900,
+          "transactions": 100,
+          "checkouts": 100
+        },
+        "signal:WorktreeChanged": {
+          "statements": 1716,
+          "transactions": 143,
+          "checkouts": 143
+        }
+      },
+      "queryPositionBuckets": {
+        "runtime/other": {
+          "statements": 1214,
+          "transactions": 200,
+          "checkouts": 414
+        },
+        "signal:AgentStateChanged": {
+          "statements": 6847,
+          "transactions": 383,
+          "checkouts": 788
+        },
+        "chat": {
+          "statements": 1355,
+          "transactions": 120,
+          "checkouts": 240
+        },
+        "pass": {
+          "statements": 2712,
+          "transactions": 168,
+          "checkouts": 760
+        },
+        "signal:InputSent": {
+          "statements": 902,
+          "transactions": 100,
+          "checkouts": 100
+        },
+        "signal:ExternalMcpCall": {
+          "statements": 900,
+          "transactions": 100,
+          "checkouts": 100
+        },
+        "signal:WorktreeChanged": {
+          "statements": 1716,
+          "transactions": 143,
+          "checkouts": 143
+        }
+      },
+      "purpose": "Full CI lane prefix: all168 specs queued, four workers, postgres-shared, CI=1; interrupted after complete runtime receipt spec, not a verification pass. No other PG test invocation overlaps; separate PGlite behavioral tests share host CPU. A one-connection global observer monitors backend capacity during diagnostics.",
+      "environmentalAnomaly": null
+    },
+    {
+      "id": "ci-coloaded-normal-3",
+      "mode": "normal",
+      "environment": "ci-coloaded",
+      "metrics": {
+        "operation.signal:AgentStateChanged.mean": 23.223333333333333,
+        "operation.chat.mean": 45.166666666666664,
+        "operation.pass.mean": 180.0,
+        "operation.signal:InputSent.mean": 9.02,
+        "operation.signal:ExternalMcpCall.mean": 9.0,
+        "operation.signal:WorktreeChanged.mean": 17.16,
+        "scheduler.mean": 180.0,
+        "scheduler.p95": 634,
+        "scheduler.transactions": 11.133333333333333,
+        "scheduler.transactionP95": 34,
+        "scheduler.checkouts": 50.53333333333333,
+        "scheduler.checkoutP95": 97,
+        "bucket.signal:WorktreeChanged": 1716
+      },
+      "queryPositionMetrics": {
+        "operation.signal:AgentStateChanged.mean": 23.223333333333333,
+        "operation.chat.mean": 45.166666666666664,
+        "operation.pass.mean": 180.0,
+        "operation.signal:InputSent.mean": 9.02,
+        "operation.signal:ExternalMcpCall.mean": 9.0,
+        "operation.signal:WorktreeChanged.mean": 17.16,
+        "scheduler.mean": 180.0,
+        "scheduler.p95": 634,
+        "scheduler.transactions": 11.133333333333333,
+        "scheduler.transactionP95": 34,
+        "scheduler.checkouts": 50.53333333333333,
+        "scheduler.checkoutP95": 97,
+        "bucket.signal:WorktreeChanged": 1716
+      },
+      "attribution": "transaction-origin",
+      "statements": 15758,
+      "checkouts": 2571,
+      "rawSHA256": "d87edf5a720d83d115755797398352ee2202305833f6cd97be5eb6de2a6e0d19",
+      "buckets": {
+        "runtime/other": {
+          "statements": 1218,
+          "transactions": 200,
+          "checkouts": 418
+        },
+        "signal:AgentStateChanged": {
+          "statements": 6967,
+          "transactions": 407,
+          "checkouts": 812
+        },
+        "chat": {
+          "statements": 1355,
+          "transactions": 120,
+          "checkouts": 240
+        },
+        "pass": {
+          "statements": 2700,
+          "transactions": 167,
+          "checkouts": 758
+        },
+        "signal:InputSent": {
+          "statements": 902,
+          "transactions": 100,
+          "checkouts": 100
+        },
+        "signal:ExternalMcpCall": {
+          "statements": 900,
+          "transactions": 100,
+          "checkouts": 100
+        },
+        "signal:WorktreeChanged": {
+          "statements": 1716,
+          "transactions": 143,
+          "checkouts": 143
+        }
+      },
+      "queryPositionBuckets": {
+        "runtime/other": {
+          "statements": 1218,
+          "transactions": 200,
+          "checkouts": 418
+        },
+        "signal:AgentStateChanged": {
+          "statements": 6967,
+          "transactions": 407,
+          "checkouts": 812
+        },
+        "chat": {
+          "statements": 1355,
+          "transactions": 120,
+          "checkouts": 240
+        },
+        "pass": {
+          "statements": 2700,
+          "transactions": 167,
+          "checkouts": 758
+        },
+        "signal:InputSent": {
+          "statements": 902,
+          "transactions": 100,
+          "checkouts": 100
+        },
+        "signal:ExternalMcpCall": {
+          "statements": 900,
+          "transactions": 100,
+          "checkouts": 100
+        },
+        "signal:WorktreeChanged": {
+          "statements": 1716,
+          "transactions": 143,
+          "checkouts": 143
+        }
+      },
+      "purpose": "Full CI lane prefix: all168 specs queued, four workers, postgres-shared, CI=1; interrupted after complete runtime receipt spec, not a verification pass. No other PG test invocation overlaps; separate PGlite behavioral tests share host CPU. A one-connection global observer monitors backend capacity during diagnostics.",
+      "environmentalAnomaly": null
+    },
+    {
+      "id": "ci-coloaded-diag-1",
+      "mode": "diag",
+      "environment": "ci-coloaded",
+      "metrics": {
+        "operation.signal:AgentStateChanged.mean": 23.223333333333333,
+        "operation.chat.mean": 45.166666666666664,
+        "operation.pass.mean": 180.8,
+        "operation.signal:InputSent.mean": 9.02,
+        "operation.signal:ExternalMcpCall.mean": 9.0,
+        "operation.signal:WorktreeChanged.mean": 17.21,
+        "scheduler.mean": 180.8,
+        "scheduler.p95": 634,
+        "scheduler.transactions": 11.2,
+        "scheduler.transactionP95": 34,
+        "scheduler.checkouts": 50.666666666666664,
+        "scheduler.checkoutP95": 99,
+        "bucket.signal:WorktreeChanged": 1721
+      },
+      "queryPositionMetrics": {
+        "operation.signal:AgentStateChanged.mean": 23.2,
+        "operation.chat.mean": 45.166666666666664,
+        "operation.pass.mean": 180.8,
+        "operation.signal:InputSent.mean": 9.02,
+        "operation.signal:ExternalMcpCall.mean": 9.0,
+        "operation.signal:WorktreeChanged.mean": 17.21,
+        "scheduler.mean": 180.8,
+        "scheduler.p95": 634,
+        "scheduler.transactions": 11.2,
+        "scheduler.transactionP95": 34,
+        "scheduler.checkouts": 50.666666666666664,
+        "scheduler.checkoutP95": 99,
+        "bucket.signal:WorktreeChanged": 1721
+      },
+      "attribution": "transaction-origin",
+      "statements": 15775,
+      "checkouts": 2574,
+      "rawSHA256": "bc49c28eebbe297953b7d00e9fecdd8c098b4d24c56cd737cf174d46965ff5a3",
+      "buckets": {
+        "runtime/other": {
+          "statements": 1218,
+          "transactions": 200,
+          "checkouts": 418
+        },
+        "signal:AgentStateChanged": {
+          "statements": 6967,
+          "transactions": 407,
+          "checkouts": 812
+        },
+        "chat": {
+          "statements": 1355,
+          "transactions": 120,
+          "checkouts": 240
+        },
+        "pass": {
+          "statements": 2712,
+          "transactions": 168,
+          "checkouts": 760
+        },
+        "signal:InputSent": {
+          "statements": 902,
+          "transactions": 100,
+          "checkouts": 100
+        },
+        "signal:ExternalMcpCall": {
+          "statements": 900,
+          "transactions": 100,
+          "checkouts": 100
+        },
+        "signal:WorktreeChanged": {
+          "statements": 1721,
+          "transactions": 144,
+          "checkouts": 144
+        }
+      },
+      "queryPositionBuckets": {
+        "runtime/other": {
+          "statements": 1214,
+          "transactions": 200,
+          "checkouts": 418
+        },
+        "signal:AgentStateChanged": {
+          "statements": 6960,
+          "transactions": 407,
+          "checkouts": 812
+        },
+        "chat": {
+          "statements": 1355,
+          "transactions": 120,
+          "checkouts": 240
+        },
+        "pass": {
+          "statements": 2712,
+          "transactions": 168,
+          "checkouts": 760
+        },
+        "signal:InputSent": {
+          "statements": 902,
+          "transactions": 100,
+          "checkouts": 100
+        },
+        "signal:ExternalMcpCall": {
+          "statements": 900,
+          "transactions": 100,
+          "checkouts": 100
+        },
+        "signal:WorktreeChanged": {
+          "statements": 1721,
+          "transactions": 144,
+          "checkouts": 144
+        },
+        "trailing": {
+          "statements": 11,
+          "transactions": 0,
+          "checkouts": 0
+        }
+      },
+      "purpose": "Full CI lane prefix: all168 specs queued, four workers, postgres-shared, CI=1; interrupted after complete runtime receipt spec, not a verification pass. No other PG test invocation overlaps; separate PGlite behavioral tests share host CPU. A one-connection global observer monitors backend capacity during diagnostics.",
+      "environmentalAnomaly": null
+    },
+    {
+      "id": "ci-coloaded-diag-2",
+      "mode": "diag",
+      "environment": "ci-coloaded",
+      "metrics": {
+        "operation.signal:AgentStateChanged.mean": 22.666666666666668,
+        "operation.chat.mean": 45.5,
+        "operation.pass.mean": 144.13333333333333,
+        "operation.signal:InputSent.mean": 9.03,
+        "operation.signal:ExternalMcpCall.mean": 9.0,
+        "operation.signal:WorktreeChanged.mean": 17.21,
+        "scheduler.mean": 144.13333333333333,
+        "scheduler.p95": 637,
+        "scheduler.transactions": 8.866666666666667,
+        "scheduler.transactionP95": 34,
+        "scheduler.checkouts": 44.46666666666667,
+        "scheduler.checkoutP95": 98,
+        "bucket.signal:WorktreeChanged": 1721
+      },
+      "queryPositionMetrics": {
+        "operation.signal:AgentStateChanged.mean": 22.666666666666668,
+        "operation.chat.mean": 45.5,
+        "operation.pass.mean": 144.13333333333333,
+        "operation.signal:InputSent.mean": 9.03,
+        "operation.signal:ExternalMcpCall.mean": 9.0,
+        "operation.signal:WorktreeChanged.mean": 17.21,
+        "scheduler.mean": 144.13333333333333,
+        "scheduler.p95": 637,
+        "scheduler.transactions": 8.866666666666667,
+        "scheduler.transactionP95": 34,
+        "scheduler.checkouts": 44.46666666666667,
+        "scheduler.checkoutP95": 98,
+        "bucket.signal:WorktreeChanged": 1721
+      },
+      "attribution": "transaction-origin",
+      "statements": 15064,
+      "checkouts": 2452,
+      "rawSHA256": "c906a9b550242ce2ce6de0a70decbbd2ee461058a8dc0dac06807707f6eb9853",
+      "buckets": {
+        "runtime/other": {
+          "statements": 1213,
+          "transactions": 200,
+          "checkouts": 412
+        },
+        "signal:AgentStateChanged": {
+          "statements": 6800,
+          "transactions": 374,
+          "checkouts": 786
+        },
+        "chat": {
+          "statements": 1365,
+          "transactions": 120,
+          "checkouts": 243
+        },
+        "pass": {
+          "statements": 2162,
+          "transactions": 133,
+          "checkouts": 667
+        },
+        "signal:InputSent": {
+          "statements": 903,
+          "transactions": 100,
+          "checkouts": 100
+        },
+        "signal:ExternalMcpCall": {
+          "statements": 900,
+          "transactions": 100,
+          "checkouts": 100
+        },
+        "signal:WorktreeChanged": {
+          "statements": 1721,
+          "transactions": 144,
+          "checkouts": 144
+        }
+      },
+      "queryPositionBuckets": {
+        "runtime/other": {
+          "statements": 1213,
+          "transactions": 200,
+          "checkouts": 412
+        },
+        "signal:AgentStateChanged": {
+          "statements": 6800,
+          "transactions": 374,
+          "checkouts": 786
+        },
+        "chat": {
+          "statements": 1365,
+          "transactions": 120,
+          "checkouts": 243
+        },
+        "pass": {
+          "statements": 2162,
+          "transactions": 133,
+          "checkouts": 667
+        },
+        "signal:InputSent": {
+          "statements": 903,
+          "transactions": 100,
+          "checkouts": 100
+        },
+        "signal:ExternalMcpCall": {
+          "statements": 900,
+          "transactions": 100,
+          "checkouts": 100
+        },
+        "signal:WorktreeChanged": {
+          "statements": 1721,
+          "transactions": 144,
+          "checkouts": 144
+        }
+      },
+      "purpose": "Full CI lane prefix: all168 specs queued, four workers, postgres-shared, CI=1; interrupted after complete runtime receipt spec, not a verification pass. No other PG test invocation overlaps; separate PGlite behavioral tests share host CPU. A one-connection global observer monitors backend capacity during diagnostics.",
+      "environmentalAnomaly": null
+    },
+    {
+      "id": "ci-coloaded-diag-3",
+      "mode": "diag",
+      "environment": "ci-coloaded",
+      "metrics": {
+        "operation.signal:AgentStateChanged.mean": 22.933333333333334,
+        "operation.chat.mean": 45.233333333333334,
+        "operation.pass.mean": 184.13333333333333,
+        "operation.signal:InputSent.mean": 9.04,
+        "operation.signal:ExternalMcpCall.mean": 9.0,
+        "operation.signal:WorktreeChanged.mean": 15.21,
+        "scheduler.mean": 184.13333333333333,
+        "scheduler.p95": 612,
+        "scheduler.transactions": 11.0,
+        "scheduler.transactionP95": 33,
+        "scheduler.checkouts": 50.266666666666666,
+        "scheduler.checkoutP95": 99,
+        "bucket.signal:WorktreeChanged": 1521
+      },
+      "queryPositionMetrics": {
+        "operation.signal:AgentStateChanged.mean": 22.91,
+        "operation.chat.mean": 45.233333333333334,
+        "operation.pass.mean": 184.13333333333333,
+        "operation.signal:InputSent.mean": 9.04,
+        "operation.signal:ExternalMcpCall.mean": 9.0,
+        "operation.signal:WorktreeChanged.mean": 15.21,
+        "scheduler.mean": 184.13333333333333,
+        "scheduler.p95": 612,
+        "scheduler.transactions": 11.0,
+        "scheduler.transactionP95": 33,
+        "scheduler.checkouts": 50.266666666666666,
+        "scheduler.checkoutP95": 99,
+        "bucket.signal:WorktreeChanged": 1521
+      },
+      "attribution": "transaction-origin",
+      "statements": 15542,
+      "checkouts": 2513,
+      "rawSHA256": "c37e3f69791eedc89411b4d7ca8dc81cc7f98ff42387c44af8fc83210663d5c1",
+      "buckets": {
+        "runtime/other": {
+          "statements": 1218,
+          "transactions": 200,
+          "checkouts": 418
+        },
+        "signal:AgentStateChanged": {
+          "statements": 6880,
+          "transactions": 390,
+          "checkouts": 796
+        },
+        "chat": {
+          "statements": 1357,
+          "transactions": 120,
+          "checkouts": 241
+        },
+        "pass": {
+          "statements": 2762,
+          "transactions": 165,
+          "checkouts": 754
+        },
+        "signal:InputSent": {
+          "statements": 904,
+          "transactions": 100,
+          "checkouts": 100
+        },
+        "signal:ExternalMcpCall": {
+          "statements": 900,
+          "transactions": 100,
+          "checkouts": 100
+        },
+        "signal:WorktreeChanged": {
+          "statements": 1521,
+          "transactions": 104,
+          "checkouts": 104
+        }
+      },
+      "queryPositionBuckets": {
+        "runtime/other": {
+          "statements": 1214,
+          "transactions": 200,
+          "checkouts": 418
+        },
+        "signal:AgentStateChanged": {
+          "statements": 6873,
+          "transactions": 390,
+          "checkouts": 796
+        },
+        "chat": {
+          "statements": 1357,
+          "transactions": 120,
+          "checkouts": 241
+        },
+        "pass": {
+          "statements": 2762,
+          "transactions": 165,
+          "checkouts": 754
+        },
+        "signal:InputSent": {
+          "statements": 904,
+          "transactions": 100,
+          "checkouts": 100
+        },
+        "signal:ExternalMcpCall": {
+          "statements": 900,
+          "transactions": 100,
+          "checkouts": 100
+        },
+        "signal:WorktreeChanged": {
+          "statements": 1521,
+          "transactions": 104,
+          "checkouts": 104
+        },
+        "trailing": {
+          "statements": 11,
+          "transactions": 0,
+          "checkouts": 0
+        }
+      },
+      "purpose": "Full CI lane prefix: all168 specs queued, four workers, postgres-shared, CI=1; interrupted after complete runtime receipt spec, not a verification pass. No other PG test invocation overlaps; separate PGlite behavioral tests share host CPU. A one-connection global observer monitors backend capacity during diagnostics.",
+      "environmentalAnomaly": null
+    }
+  ],
+  "strata": {
+    "ci-coloaded-normal": {
+      "operation.signal:AgentStateChanged.mean": {
+        "samples": [22.873333333333335, 22.823333333333334, 23.223333333333333],
+        "n": 3,
+        "mean": 22.973333333333333,
+        "max": 23.223333333333333,
+        "sd": 0.2179449471770327,
+        "tolerance": 2.2973333333333334,
+        "stable": true,
+        "ceiling": 23.8772
+      },
+      "operation.chat.mean": {
+        "samples": [45.166666666666664, 45.166666666666664, 45.166666666666664],
+        "n": 3,
+        "mean": 45.166666666666664,
+        "max": 45.166666666666664,
+        "sd": 0,
+        "tolerance": 4.516666666666667,
+        "stable": true,
+        "ceiling": 45.1667
+      },
+      "operation.pass.mean": {
+        "samples": [186, 180.8, 180],
+        "n": 3,
+        "mean": 182.26666666666668,
+        "max": 186,
+        "sd": 3.2578111260988285,
+        "tolerance": 18.22666666666667,
+        "stable": true,
+        "ceiling": 195.7735
+      },
+      "operation.signal:InputSent.mean": {
+        "samples": [9.02, 9.02, 9.02],
+        "n": 3,
+        "mean": 9.02,
+        "max": 9.02,
+        "sd": 0,
+        "tolerance": 1,
+        "stable": true,
+        "ceiling": 9.02
+      },
+      "operation.signal:ExternalMcpCall.mean": {
+        "samples": [9, 9, 9],
+        "n": 3,
+        "mean": 9,
+        "max": 9,
+        "sd": 0,
+        "tolerance": 1,
+        "stable": true,
+        "ceiling": 9
+      },
+      "operation.signal:WorktreeChanged.mean": {
+        "samples": [17.21, 17.16, 17.16],
+        "n": 3,
+        "mean": 17.176666666666666,
+        "max": 17.21,
+        "sd": 0.0288675134594817,
+        "tolerance": 1.7176666666666667,
+        "stable": true,
+        "ceiling": 17.2967
+      },
+      "scheduler.mean": {
+        "samples": [186, 180.8, 180],
+        "n": 3,
+        "mean": 182.26666666666668,
+        "max": 186,
+        "sd": 3.2578111260988285,
+        "tolerance": 18.22666666666667,
+        "stable": true,
+        "ceiling": 195.7735
+      },
+      "scheduler.p95": {
+        "samples": [635, 634, 634],
+        "n": 3,
+        "mean": 634.3333333333334,
+        "max": 635,
+        "sd": 0.5773502691896257,
+        "tolerance": 63.43333333333334,
+        "stable": true,
+        "ceiling": 637
+      },
+      "scheduler.transactions": {
+        "samples": [11.466666666666667, 11.2, 11.133333333333333],
+        "n": 3,
+        "mean": 11.266666666666666,
+        "max": 11.466666666666667,
+        "sd": 0.17638342073763974,
+        "tolerance": 1.1266666666666667,
+        "stable": true,
+        "ceiling": 11.9959
+      },
+      "scheduler.transactionP95": {
+        "samples": [34, 34, 34],
+        "n": 3,
+        "mean": 34,
+        "max": 34,
+        "sd": 0,
+        "tolerance": 3.4000000000000004,
+        "stable": true,
+        "ceiling": 34
+      },
+      "scheduler.checkouts": {
+        "samples": [51.53333333333333, 50.666666666666664, 50.53333333333333],
+        "n": 3,
+        "mean": 50.91111111111111,
+        "max": 51.53333333333333,
+        "sd": 0.542968521016472,
+        "tolerance": 5.091111111111111,
+        "stable": true,
+        "ceiling": 53.1623
+      },
+      "scheduler.checkoutP95": {
+        "samples": [99, 99, 97],
+        "n": 3,
+        "mean": 98.33333333333333,
+        "max": 99,
+        "sd": 1.1547005383792517,
+        "tolerance": 9.833333333333334,
+        "stable": true,
+        "ceiling": 103
+      },
+      "bucket.signal:WorktreeChanged": {
+        "samples": [1721, 1716, 1716],
+        "n": 3,
+        "mean": 1717.6666666666667,
+        "max": 1721,
+        "sd": 2.886751345948129,
+        "tolerance": 171.76666666666668,
+        "stable": true,
+        "ceiling": 1730
+      }
+    },
+    "ci-coloaded-diag": {
+      "operation.signal:AgentStateChanged.mean": {
+        "samples": [23.223333333333333, 22.666666666666668, 22.933333333333334],
+        "n": 3,
+        "mean": 22.941111111111113,
+        "max": 23.223333333333333,
+        "sd": 0.27841482506291637,
+        "tolerance": 2.2941111111111114,
+        "stable": true,
+        "ceiling": 24.0586
+      },
+      "operation.chat.mean": {
+        "samples": [45.166666666666664, 45.5, 45.233333333333334],
+        "n": 3,
+        "mean": 45.3,
+        "max": 45.5,
+        "sd": 0.1763834207376401,
+        "tolerance": 4.53,
+        "stable": true,
+        "ceiling": 46.0292
+      },
+      "operation.pass.mean": {
+        "samples": [180.8, 144.13333333333333, 184.13333333333333],
+        "n": 3,
+        "mean": 169.6888888888889,
+        "max": 184.13333333333333,
+        "sd": 22.19442706159798,
+        "tolerance": 16.96888888888889,
+        "stable": false,
+        "ceiling": null
+      },
+      "operation.signal:InputSent.mean": {
+        "samples": [9.02, 9.03, 9.04],
+        "n": 3,
+        "mean": 9.03,
+        "max": 9.04,
+        "sd": 0.009999999999999787,
+        "tolerance": 1,
+        "stable": true,
+        "ceiling": 9.07
+      },
+      "operation.signal:ExternalMcpCall.mean": {
+        "samples": [9, 9, 9],
+        "n": 3,
+        "mean": 9,
+        "max": 9,
+        "sd": 0,
+        "tolerance": 1,
+        "stable": true,
+        "ceiling": 9
+      },
+      "operation.signal:WorktreeChanged.mean": {
+        "samples": [17.21, 17.21, 15.21],
+        "n": 3,
+        "mean": 16.543333333333333,
+        "max": 17.21,
+        "sd": 1.1547005383792515,
+        "tolerance": 1.6543333333333334,
+        "stable": false,
+        "ceiling": null
+      },
+      "scheduler.mean": {
+        "samples": [180.8, 144.13333333333333, 184.13333333333333],
+        "n": 3,
+        "mean": 169.6888888888889,
+        "max": 184.13333333333333,
+        "sd": 22.19442706159798,
+        "tolerance": 16.96888888888889,
+        "stable": false,
+        "ceiling": null
+      },
+      "scheduler.p95": {
+        "samples": [634, 637, 612],
+        "n": 3,
+        "mean": 627.6666666666666,
+        "max": 637,
+        "sd": 13.650396819628847,
+        "tolerance": 62.766666666666666,
+        "stable": true,
+        "ceiling": 678
+      },
+      "scheduler.transactions": {
+        "samples": [11.2, 8.866666666666667, 11],
+        "n": 3,
+        "mean": 10.355555555555556,
+        "max": 11.2,
+        "sd": 1.293287513506796,
+        "tolerance": 1.0355555555555556,
+        "stable": false,
+        "ceiling": null
+      },
+      "scheduler.transactionP95": {
+        "samples": [34, 34, 33],
+        "n": 3,
+        "mean": 33.666666666666664,
+        "max": 34,
+        "sd": 0.5773502691896258,
+        "tolerance": 3.3666666666666667,
+        "stable": true,
+        "ceiling": 36
+      },
+      "scheduler.checkouts": {
+        "samples": [50.666666666666664, 44.46666666666667, 50.266666666666666],
+        "n": 3,
+        "mean": 48.46666666666667,
+        "max": 50.666666666666664,
+        "sd": 3.4698703145794925,
+        "tolerance": 4.846666666666668,
+        "stable": false,
+        "ceiling": null
+      },
+      "scheduler.checkoutP95": {
+        "samples": [99, 98, 99],
+        "n": 3,
+        "mean": 98.66666666666667,
+        "max": 99,
+        "sd": 0.5773502691896257,
+        "tolerance": 9.866666666666667,
+        "stable": true,
+        "ceiling": 101
+      },
+      "bucket.signal:WorktreeChanged": {
+        "samples": [1721, 1721, 1521],
+        "n": 3,
+        "mean": 1654.3333333333333,
+        "max": 1721,
+        "sd": 115.47005383792515,
+        "tolerance": 165.43333333333334,
+        "stable": false,
+        "ceiling": null
+      }
+    }
+  },
+  "pins": null
+}

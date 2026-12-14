@@ -1,0 +1,1002 @@
+import fixture from "../../../runtime/tests/fixtures/commands/configure-toolchains.json";
+import { readFileSync } from "node:fs";
+import { eq } from "drizzle-orm";
+import { agents, projects, runtimes, runtimeToolchains } from "@/server/db/schema";
+import * as toolchainsSync from "@/server/runtime/toolchains-sync";
+import { newWireCommandId } from "@/server/runtime/command-id";
+import { seedAccount } from "../helpers/secrets";
+import { type RawData as WsRawData } from "ws";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import WebSocket from "../helpers/runtime-test-websocket";
+import {
+  cleanWorktreeCommand,
+  sendRuntimeCommand,
+  spawnAgentCommand,
+  opencodeAuthCommand,
+} from "@/server/runtime/commands";
+import {
+  resetRuntimeConnectionsForTests,
+  authorityForRuntime,
+  markRuntimeDraining,
+  markRuntimeReady,
+} from "@/server/runtime/connection";
+import {
+  MCP_STDIO_CAPABILITY,
+  SPAWN_CONTINUE_INPUT_CAPABILITY,
+  RUNTIME_PROTOCOL_VERSION,
+  WORKSPACE_CLEAN_TIMEOUT_SECS,
+  controlPlaneToRuntimeMessageSchema,
+  type ControlPlaneToRuntimeMessage,
+  HOST_RUNTIME_CAPABILITIES,
+  TOOLCHAINS_CAPABILITY,
+  configureToolchainsAckResultSchema,
+  OPENCODE_AUTH_CAPABILITY,
+  opencodeAuthListResultSchema,
+} from "@/server/runtime/protocol";
+import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
+import {
+  activeAgentsSignal,
+  signalEnvelope,
+  TEST_RUNTIME_INSTANCE_ID,
+} from "../helpers/runtime-signal";
+import { scaffoldTask } from "../helpers/fixtures";
+import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
+
+describe("runtime command dispatch", () => {
+  beforeEach(() => {
+    resetRuntimeConnectionsForTests();
+  });
+
+  function wsRawToUtf8(raw: WsRawData): string {
+    if (typeof raw === "string") return raw;
+    if (Buffer.isBuffer(raw)) return raw.toString("utf8");
+    if (raw instanceof ArrayBuffer) return Buffer.from(raw).toString("utf8");
+    return Buffer.concat(raw).toString("utf8");
+  }
+
+  async function connect(
+    port: number,
+    runtimeId: string,
+    apiKey: string,
+    capabilities: string[],
+    instanceId = TEST_RUNTIME_INSTANCE_ID,
+  ): Promise<WebSocket> {
+    const ws = new WebSocket(`ws://127.0.0.1:${String(port)}/ws/runtime`);
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => {
+        resolve();
+      });
+      ws.once("error", reject);
+    });
+    ws.send(
+      JSON.stringify(
+        signalEnvelope({
+          type: "Handshake",
+          store: { encrypted: false, tokenKid: null },
+          instanceId,
+          connectionId: crypto.randomUUID(),
+          runtimeId,
+          apiKey,
+          version: "test",
+          availableAdapters: [],
+          capabilities,
+        }),
+      ),
+    );
+    await ws.waitForAdmission();
+    return ws;
+  }
+
+  describe("ConfigureToolchains synchronization", () => {
+    const outcomes = fixture.ackResults.map((result) =>
+      configureToolchainsAckResultSchema.parse(result),
+    );
+    function ackOutcome(outcome: "applied" | "alreadyApplied" | "ignored" | "late") {
+      const result = outcomes.find((entry) => entry.outcome === outcome);
+      if (!result) throw new Error(`Missing fixture outcome ${outcome}`);
+      return result;
+    }
+    function authority(runtimeId: string) {
+      const current = authorityForRuntime(runtimeId);
+      if (!current) throw new Error("missing socket authority");
+      return current;
+    }
+    function ackCommand(
+      ws: WebSocket,
+      commandId: string,
+      result: ReturnType<typeof ackOutcome> | null,
+    ) {
+      ws.send(
+        JSON.stringify({
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck",
+          commandId,
+          accepted: result !== null,
+          ...(result === null ? { error: "configure failed" } : { result }),
+        }),
+      );
+    }
+    function collectCommands(ws: WebSocket, chooseAck: () => ReturnType<typeof ackOutcome> | null) {
+      const sent: ControlPlaneToRuntimeMessage[] = [];
+      ws.on("message", (raw) => {
+        const parsed = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(wsRawToUtf8(raw)));
+        if (!parsed.success || parsed.data.command.type !== "ConfigureToolchains") return;
+        sent.push(parsed.data);
+        ackCommand(ws, parsed.data.commandId, chooseAck());
+      });
+      return sent;
+    }
+
+    function awaitConfigureCommand(ws: WebSocket) {
+      const observed = Promise.withResolvers<ControlPlaneToRuntimeMessage>();
+      function observe(raw: WsRawData) {
+        const parsed = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(wsRawToUtf8(raw)));
+        if (!parsed.success || parsed.data.command.type !== "ConfigureToolchains") return;
+        ws.off("message", observe);
+        observed.resolve(parsed.data);
+      }
+      ws.on("message", observe);
+      return observed.promise;
+    }
+
+    it.each(["applied", "terminal-first", "lost-ack"] as const)(
+      "projects the %s path and clears status only after a new runtime boot",
+      async (mode) => {
+        const { db, pglite } = await createTestDatabase();
+        const server = await startRuntimeWsTestServer();
+        const sync = vi.spyOn(toolchainsSync, "sendConfigureToolchains");
+        try {
+          const { runtimeId, apiKey } = await createTestRuntime(db, {
+            accountId: crypto.randomUUID(),
+          });
+          const capabilities = [TOOLCHAINS_CAPABILITY];
+          const read = async () =>
+            (await db.select().from(runtimes).where(eq(runtimes.id, runtimeId)))[0];
+          const applied = ackOutcome("applied");
+          if (applied.outcome !== "applied") throw new Error("fixture missing applied result");
+          const { installRunId } = applied;
+          const instanceId = TEST_RUNTIME_INSTANCE_ID;
+          const ws = await connect(server.port, runtimeId, apiKey, capabilities, instanceId);
+          const pending = awaitConfigureCommand(ws);
+          ws.send(
+            JSON.stringify(
+              signalEnvelope(activeAgentsSignal([], authority(runtimeId).connectionId)),
+            ),
+          );
+          const { commandId } = await pending;
+          if (mode === "terminal-first") {
+            ws.send(
+              JSON.stringify(
+                signalEnvelope({
+                  type: "ToolchainsInstallFinished",
+                  installRunId,
+                  instanceId,
+                  outcome: "ok",
+                  waitedAgents: [],
+                }),
+              ),
+            );
+            await server.settle();
+            expect((await read())?.toolchainsStatus).toBe("ready");
+          } else if (mode === "lost-ack") {
+            ws.send(
+              JSON.stringify(
+                signalEnvelope({
+                  type: "ToolchainsInstallStarted",
+                  installRunId,
+                  instanceId,
+                }),
+              ),
+            );
+            await server.settle();
+            expect((await read())?.toolchainsStatus).toBe("preparing");
+          }
+          if (mode !== "lost-ack") {
+            ackCommand(ws, commandId, applied);
+            await sync.mock.results[0]?.value;
+          }
+          const expectedStatus = mode === "terminal-first" ? "ready" : "preparing";
+          const original = await read();
+          expect(original).toMatchObject({
+            toolchainsStatus: expectedStatus,
+            toolchainsInstallRunId: installRunId,
+            toolchainsInstanceId: instanceId,
+          });
+          if (expectedStatus === "preparing")
+            expect(original?.toolchainsStartedAt).toBeInstanceOf(Date);
+          else expect(original?.toolchainsFinishedAt).toBeInstanceOf(Date);
+
+          const replacement = await connect(
+            server.port,
+            runtimeId,
+            apiKey,
+            capabilities,
+            instanceId,
+          );
+          const next = awaitConfigureCommand(replacement);
+          replacement.send(
+            JSON.stringify(
+              signalEnvelope(activeAgentsSignal([], authority(runtimeId).connectionId)),
+            ),
+          );
+          const replacementCommand = await next;
+          ackCommand(replacement, replacementCommand.commandId, ackOutcome("alreadyApplied"));
+          for (const { value } of sync.mock.results) await value;
+          expect(await read()).toMatchObject({
+            toolchainsStatus: expectedStatus,
+            toolchainsStartedAt: original?.toolchainsStartedAt,
+            toolchainsFinishedAt: original?.toolchainsFinishedAt,
+          });
+
+          // A different boot may claim the runtime once the existing lease expires.
+          await db
+            .update(runtimes)
+            .set({ connectionLeaseAt: new Date(0) })
+            .where(eq(runtimes.id, runtimeId));
+          const newInstanceId = crypto.randomUUID();
+          await connect(server.port, runtimeId, apiKey, capabilities, newInstanceId);
+          expect(await read()).toMatchObject({
+            activeInstanceId: newInstanceId,
+            toolchainsStatus: null,
+            toolchainsStartedAt: null,
+            toolchainsFinishedAt: null,
+          });
+        } finally {
+          sync.mockRestore();
+          await server.close();
+          await destroyTestDatabase(pglite);
+        }
+      },
+    );
+
+    it.each([
+      { kind: "shared", result: "late" },
+      { kind: "dedicated", result: "alreadyApplied" },
+    ] as const)(
+      "sends on $kind readiness and reconnect, not on duplicate ActiveAgents",
+      async ({ kind, result }) => {
+        const { db, pglite } = await createTestDatabase();
+        const server = await startRuntimeWsTestServer();
+        const sync = vi.spyOn(toolchainsSync, "sendConfigureToolchains");
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+        try {
+          const task = await scaffoldTask(db, { withWorker: false, taskStatus: "created" });
+          const { runtimeId, apiKey } = await createTestRuntime(db, {
+            accountId: task.accountId,
+            assigneeUserId: kind === "dedicated" ? task.userId : undefined,
+          });
+          await db
+            .update(projects)
+            .set({
+              repoUrl: "https://example.test/org/retained.git",
+              taskDataRetentionDays: 7,
+            })
+            .where(eq(projects.id, task.projectId));
+          await db
+            .update(agents)
+            .set({
+              runtimeId,
+              executionRepo: null,
+            })
+            .where(eq(agents.id, task.coordinator.id));
+          await db
+            .insert(runtimeToolchains)
+            .values({ runtimeId, tool: "removed-from-registry", version: "1.2.3" });
+          const commandIds: string[] = [];
+          for (let attempt = 0; attempt < 2; attempt++) {
+            const ws = await connect(server.port, runtimeId, apiKey, [TOOLCHAINS_CAPABILITY]);
+            const sent = collectCommands(ws, () => ackOutcome(result));
+            const current = authority(runtimeId);
+            await db
+              .update(runtimes)
+              .set({ connectedAt: new Date(Date.now() - 60_000) })
+              .where(eq(runtimes.id, runtimeId));
+            expect(sent).toEqual([]);
+            const snapshot = activeAgentsSignal([], current.connectionId);
+            ws.send(JSON.stringify(signalEnvelope(snapshot)));
+            await server.settle();
+            expect(sync).toHaveBeenCalledTimes(attempt + 1);
+            await sync.mock.results[attempt]?.value;
+            expect(sent.map(({ command }) => command)).toEqual([
+              {
+                type: "ConfigureToolchains",
+                toolchains: [{ tool: "removed-from-registry", version: "1.2.3" }],
+                repoRetentionDays: [{ repo: "example.test-org-retained", days: 7 }],
+              },
+            ]);
+            const command = sent[0];
+            if (!command) throw new Error("ConfigureToolchains was not sent");
+            commandIds.push(command.commandId);
+            ws.send(JSON.stringify(signalEnvelope(snapshot)));
+            await server.settle();
+            expect(sync).toHaveBeenCalledTimes(attempt + 1);
+            expect(sent).toHaveLength(1);
+          }
+          expect(new Set(commandIds).size).toBe(2);
+          if (result === "late") {
+            expect(warn).toHaveBeenCalledWith(
+              expect.stringContaining("ConfigureToolchains returned late"),
+            );
+          }
+        } finally {
+          sync.mockRestore();
+          warn.mockRestore();
+          await server.close();
+          await destroyTestDatabase(pglite);
+        }
+      },
+    );
+
+    it("skips an unsupported socket and disallows an explicit send", async () => {
+      const { db, pglite } = await createTestDatabase();
+      const server = await startRuntimeWsTestServer();
+      try {
+        const { runtimeId, apiKey } = await createTestRuntime(db, {
+          accountId: crypto.randomUUID(),
+        });
+        const ws = await connect(server.port, runtimeId, apiKey, []);
+        const sent = collectCommands(ws, () => ackOutcome("alreadyApplied"));
+        const current = authority(runtimeId);
+        const transaction = vi.spyOn(db, "transaction");
+        try {
+          markRuntimeReady(runtimeId, current.connectionId, current.activeConnectionSeq);
+          await toolchainsSync.sendConfigureToolchains(runtimeId, current, { db });
+          expect(transaction).not.toHaveBeenCalled();
+          await expect(
+            sendRuntimeCommand(
+              runtimeId,
+              {
+                type: "ConfigureToolchains",
+                toolchains: [],
+                repoRetentionDays: [],
+              },
+              8_000,
+              current,
+            ),
+          ).rejects.toThrow(/does not support required capability/i);
+          await server.settle();
+          expect(sent).toEqual([]);
+        } finally {
+          transaction.mockRestore();
+        }
+      } finally {
+        await server.close();
+        await destroyTestDatabase(pglite);
+      }
+    });
+
+    it("retries a query error then rejected acks with capped backoff, fresh IDs, and a frozen list", async () => {
+      const { db, pglite } = await createTestDatabase();
+      const server = await startRuntimeWsTestServer();
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      try {
+        const { runtimeId, apiKey } = await createTestRuntime(db, {
+          accountId: crypto.randomUUID(),
+        });
+        const ws = await connect(server.port, runtimeId, apiKey, [TOOLCHAINS_CAPABILITY]);
+        const current = authority(runtimeId);
+        await db.insert(runtimeToolchains).values({ runtimeId, tool: "jq", version: "1.7.1" });
+        markRuntimeReady(runtimeId, current.connectionId, current.activeConnectionSeq);
+        let attempts = 0;
+        const sent = collectCommands(ws, () => (++attempts === 7 ? ackOutcome("ignored") : null));
+        const transaction = vi
+          .spyOn(db, "transaction")
+          .mockRejectedValueOnce(new Error("query failed"));
+        let time = 60_000;
+        const sleep = vi.fn(async (delay: number) => {
+          time += delay;
+          if (sent.length === 1) {
+            await db
+              .update(runtimeToolchains)
+              .set({ version: "1.8.0" })
+              .where(eq(runtimeToolchains.runtimeId, runtimeId));
+          }
+          if (time > 200_000) throw new Error("sync did not stop on accepted ack");
+        });
+        try {
+          await toolchainsSync.sendConfigureToolchains(runtimeId, current, {
+            db,
+            sleep,
+            now: () => time,
+          });
+          expect(sleep.mock.calls.flat()).toEqual([
+            1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000,
+          ]);
+          expect(
+            transaction.mock.calls.filter(([, config]) => config?.accessMode === "read only"),
+          ).toHaveLength(2);
+          expect(sent).toHaveLength(7);
+          expect(new Set(sent.map(({ commandId }) => commandId)).size).toBe(7);
+          for (const { command } of sent) {
+            expect(command).toEqual({
+              type: "ConfigureToolchains",
+              toolchains: [{ tool: "jq", version: "1.7.1" }],
+              repoRetentionDays: [],
+            });
+          }
+          expect(warn).toHaveBeenCalledWith(
+            expect.stringContaining("ConfigureToolchains returned ignored"),
+          );
+        } finally {
+          transaction.mockRestore();
+        }
+      } finally {
+        warn.mockRestore();
+        await server.close();
+        await destroyTestDatabase(pglite);
+      }
+    });
+
+    it.each(["superseded", "draining"] as const)(
+      "stops retrying on a %s session",
+      async (reason) => {
+        const { db, pglite } = await createTestDatabase();
+        const server = await startRuntimeWsTestServer();
+        try {
+          const { runtimeId, apiKey } = await createTestRuntime(db, {
+            accountId: crypto.randomUUID(),
+          });
+          const ws = await connect(server.port, runtimeId, apiKey, [TOOLCHAINS_CAPABILITY]);
+          const current = authority(runtimeId);
+          const sent = collectCommands(ws, () => null);
+          markRuntimeReady(runtimeId, current.connectionId, current.activeConnectionSeq);
+          const sleep = vi.fn(async () => {
+            if (reason === "superseded")
+              await connect(server.port, runtimeId, apiKey, [TOOLCHAINS_CAPABILITY]);
+            else markRuntimeDraining(runtimeId, current.connectionId);
+          });
+          await toolchainsSync.sendConfigureToolchains(runtimeId, current, { db, sleep });
+          expect(sleep).toHaveBeenCalledExactlyOnceWith(1_000);
+          expect(sent).toHaveLength(1);
+          await toolchainsSync.sendConfigureToolchains(runtimeId, current, { db, sleep });
+          expect(sleep).toHaveBeenCalledTimes(1);
+          expect(sent).toHaveLength(1);
+        } finally {
+          await server.close();
+          await destroyTestDatabase(pglite);
+        }
+      },
+    );
+  });
+
+  it("gates stdio-bearing updates on the exact replacement socket before sending bytes", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const { port, close } = await startRuntimeWsTestServer();
+    let capable: WebSocket | undefined;
+    let replacement: WebSocket | undefined;
+    try {
+      const accountId = crypto.randomUUID();
+      await seedAccount(db, { id: accountId, slug: accountId });
+      const { runtimeId, apiKey } = await createTestRuntime(db, {
+        accountId: accountId,
+      });
+      capable = await connect(port, runtimeId, apiKey, [MCP_STDIO_CAPABILITY]);
+      replacement = await connect(port, runtimeId, apiKey, []);
+      const received: ControlPlaneToRuntimeMessage["command"][] = [];
+      replacement.on("message", (raw) => {
+        const envelope = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(wsRawToUtf8(raw)));
+        if (envelope.success) received.push(envelope.data.command);
+      });
+      await expect(
+        sendRuntimeCommand(runtimeId, {
+          type: "UpdateMcpServers",
+          agentId: "42",
+          executionGeneration: 0,
+          spawnIncarnationId: crypto.randomUUID(),
+          mcpConfigRevision: 1,
+          servers: {
+            fetch: {
+              transport: "stdio",
+              integrationId: "fetch",
+              command: "uvx",
+              package: "mcp-server-fetch",
+              args: [],
+              env: {},
+            },
+          },
+        }),
+      ).rejects.toMatchObject({
+        name: "CommandNotDispatchedError",
+        missingCapabilities: [MCP_STDIO_CAPABILITY],
+      });
+      expect(received).toEqual([]);
+    } finally {
+      capable?.close();
+      replacement?.close();
+      await close();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("retains the socket-owned bounded fetch beyond ACK budgets and releases on terminal ACK", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const { port, close } = await startRuntimeWsTestServer();
+    let ws: WebSocket | undefined;
+    try {
+      const accountId = crypto.randomUUID();
+      await seedAccount(db, { id: accountId, slug: accountId });
+      const { runtimeId, apiKey } = await createTestRuntime(db, {
+        accountId: accountId,
+      });
+      ws = await connect(port, runtimeId, apiKey, []);
+      const pending: string[] = [];
+      ws.on("message", (raw) => {
+        const parsed = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(wsRawToUtf8(raw)));
+        if (parsed.success && parsed.data.command.type === "FetchRepo")
+          pending.push(parsed.data.commandId);
+      });
+      const command = {
+        type: "FetchRepo" as const,
+        agentId: "42",
+        repoUrl: "https://example.com/repo",
+        gitToken: null,
+        authScheme: null,
+        branch: "main",
+        deadlineMs: Date.now() + 15_000,
+      };
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const firstId = newWireCommandId(),
+        joinedId = newWireCommandId();
+      const first = sendRuntimeCommand(runtimeId, command, 1_000, undefined, firstId);
+      void first.catch(() => undefined);
+      await vi.waitFor(() => {
+        expect(pending).toHaveLength(1);
+      });
+      await vi.advanceTimersByTimeAsync(65_000);
+      let settled = false;
+      void first
+        .finally(() => {
+          settled = true;
+        })
+        .catch(() => undefined);
+      // A distinct caller bypasses diff's in-process throttle and joins at the socket owner.
+      const joined = sendRuntimeCommand(
+        runtimeId,
+        { ...command, agentId: "43" },
+        1_000,
+        undefined,
+        joinedId,
+      );
+      void joined.catch(() => undefined);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(settled).toBe(false);
+      expect(pending).toHaveLength(1);
+      const ack = (index: number) => {
+        const commandId = pending[index];
+        if (commandId === undefined) throw new Error("FetchRepo was not dispatched");
+        ws?.send(
+          JSON.stringify({
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "commandAck",
+            commandId,
+            accepted: true,
+          }),
+        );
+      };
+      ack(0);
+      const [physicalAck, joinedAck] = await Promise.all([first, joined]);
+      expect(physicalAck.commandId).toBe(firstId);
+      expect(joinedAck.commandId).toBe(joinedId);
+      const next = sendRuntimeCommand(runtimeId, command, 1_000);
+      void next.catch(() => undefined);
+      await vi.waitFor(() => {
+        expect(pending).toHaveLength(2);
+      });
+      ack(1);
+      await next;
+      // A post-send fence failure is uncertain, not cancellation of the runtime work.
+      await expect(
+        sendRuntimeCommand(
+          runtimeId,
+          command,
+          1_000,
+          undefined,
+          undefined,
+          undefined,
+          (dispatch) => {
+            dispatch();
+            return Promise.reject(new Error("dispatch transaction failed"));
+          },
+        ),
+      ).rejects.toThrow("Runtime command sent before its dispatch transaction failed");
+      await vi.waitFor(() => {
+        expect(pending).toHaveLength(3);
+      });
+      const afterFenceFailure = sendRuntimeCommand(runtimeId, command, 1_000);
+      void afterFenceFailure.catch(() => undefined);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(pending).toHaveLength(3);
+      ack(2);
+      await afterFenceFailure;
+      const afterCompletion = sendRuntimeCommand(runtimeId, command, 1_000);
+      void afterCompletion.catch(() => undefined);
+      await vi.waitFor(() => {
+        expect(pending).toHaveLength(4);
+      });
+      ack(3);
+      await afterCompletion;
+    } finally {
+      vi.useRealTimers();
+      ws?.close();
+      await close();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  const CLEAN = cleanWorktreeCommand({
+    worktreePath: "/repos/worktrees/repo/7",
+    command: "cargo clean",
+    expectedOwner: { agentId: "7", executionGeneration: 2 },
+    timeoutSecs: WORKSPACE_CLEAN_TIMEOUT_SECS,
+  });
+
+  describe("worktree cleanup", () => {
+    it("dispatches CleanWorktree", async () => {
+      const { db, pglite } = await createTestDatabase();
+      const { port, close } = await startRuntimeWsTestServer();
+      try {
+        const { runtimeId, apiKey } = await createTestRuntime(db, {
+          accountId: crypto.randomUUID(),
+        });
+        const ws = await connect(port, runtimeId, apiKey, []);
+        const received: ControlPlaneToRuntimeMessage["command"][] = [];
+        ws.on("message", (raw) => {
+          const envelope = controlPlaneToRuntimeMessageSchema.safeParse(
+            JSON.parse(wsRawToUtf8(raw)),
+          );
+          if (!envelope.success) return;
+          received.push(envelope.data.command);
+          ws.send(
+            JSON.stringify({
+              v: RUNTIME_PROTOCOL_VERSION,
+              kind: "commandAck",
+              commandId: envelope.data.commandId,
+              accepted: true,
+            }),
+          );
+        });
+
+        await sendRuntimeCommand(runtimeId, CLEAN, 5_000);
+
+        expect(received.map((c) => c.type)).toEqual(["CleanWorktree"]);
+        expect(received[0]).toMatchObject({
+          worktreePath: "/repos/worktrees/repo/7",
+          command: "cargo clean",
+          expectedAgentId: "7",
+          expectedExecutionGeneration: 2,
+        });
+        ws.close();
+      } finally {
+        await close();
+        await destroyTestDatabase(pglite);
+      }
+    });
+  });
+});
+
+describe("guardrail-denial-labels-capability", () => {
+  beforeEach(() => {
+    resetRuntimeConnectionsForTests();
+  });
+
+  function wsRawToUtf8(raw: WsRawData): string {
+    if (typeof raw === "string") return raw;
+    if (Buffer.isBuffer(raw)) return raw.toString("utf8");
+    if (raw instanceof ArrayBuffer) return Buffer.from(raw).toString("utf8");
+    return Buffer.concat(raw).toString("utf8");
+  }
+
+  interface TestSocket {
+    ws: WebSocket;
+    received: ControlPlaneToRuntimeMessage["command"][];
+    rawFrames: string[];
+  }
+
+  async function connect(
+    port: number,
+    runtimeId: string,
+    apiKey: string,
+    capabilities: string[],
+  ): Promise<TestSocket> {
+    const ws = new WebSocket(`ws://127.0.0.1:${String(port)}/ws/runtime`);
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => {
+        resolve();
+      });
+      ws.once("error", reject);
+    });
+    const socket: TestSocket = { ws, received: [], rawFrames: [] };
+    ws.on("message", (raw) => {
+      const text = wsRawToUtf8(raw);
+      const envelope = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(text));
+      if (!envelope.success) return;
+      socket.rawFrames.push(text);
+      socket.received.push(envelope.data.command);
+      ws.send(
+        JSON.stringify({
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck",
+          commandId: envelope.data.commandId,
+          accepted: true,
+        }),
+      );
+    });
+    ws.send(
+      JSON.stringify(
+        signalEnvelope({
+          type: "Handshake",
+          store: { encrypted: false, tokenKid: null },
+          instanceId: TEST_RUNTIME_INSTANCE_ID,
+          connectionId: crypto.randomUUID(),
+          runtimeId,
+          apiKey,
+          version: "test",
+          availableAdapters: [],
+          capabilities,
+        }),
+      ),
+    );
+    await ws.waitForAdmission();
+    return socket;
+  }
+
+  function spawn(commandLabels?: { name: string; reason: string }[]) {
+    return spawnAgentCommand({
+      agentId: "42",
+      taskId: "1",
+      adapterType: "claude",
+      config: {
+        model: "test-model",
+        extraArgs: [],
+        env: {},
+        sealedEnv: {},
+        inactivityIdleSecs: 30,
+        autoCompactTokens: 300_000,
+        guardrailPolicy: { commandPrefixes: [["sleep"]], commandLabels },
+      },
+      mcpConfig: { mcpConfigRevision: 1, servers: {} },
+      projectSlug: "project",
+      files: [],
+    });
+  }
+
+  const LABELLED = spawn([{ name: "no sleep", reason: "Poll readiness instead." }]);
+  const UNLABELLED = spawn();
+
+  async function withRuntime(
+    run: (ctx: { port: number; runtimeId: string; apiKey: string }) => Promise<void>,
+  ): Promise<void> {
+    const { db, pglite } = await createTestDatabase();
+    const { port, close } = await startRuntimeWsTestServer();
+    try {
+      const { runtimeId, apiKey } = await createTestRuntime(db, {
+        accountId: crypto.randomUUID(),
+      });
+      await run({ port, runtimeId, apiKey });
+    } finally {
+      await close();
+      await destroyTestDatabase(pglite);
+    }
+  }
+
+  describe("guardrail labels", () => {
+    it("delivers labels to the selected socket", async () => {
+      await withRuntime(async ({ port, runtimeId, apiKey }) => {
+        const socket = await connect(port, runtimeId, apiKey, []);
+        await sendRuntimeCommand(runtimeId, LABELLED, 5_000);
+        expect(socket.received).toHaveLength(1);
+        expect(socket.received[0]).toMatchObject({
+          type: "SpawnAgent",
+          config: {
+            guardrailPolicy: {
+              commandPrefixes: [["sleep"]],
+              commandLabels: [{ name: "no sleep", reason: "Poll readiness instead." }],
+            },
+          },
+        });
+        socket.ws.close();
+      });
+    });
+
+    it("omits empty labels", async () => {
+      await withRuntime(async ({ port, runtimeId, apiKey }) => {
+        const socket = await connect(port, runtimeId, apiKey, []);
+        await sendRuntimeCommand(runtimeId, UNLABELLED, 5_000);
+        expect(socket.received).toHaveLength(1);
+        expect(socket.rawFrames[0]).not.toContain("commandLabels");
+        socket.ws.close();
+      });
+    });
+  });
+
+  it("refuses a continue-bearing spawn on an incapable replacement socket, which receives only the plain spawn", async () => {
+    await withRuntime(async ({ port, runtimeId, apiKey }) => {
+      const capable = await connect(port, runtimeId, apiKey, [SPAWN_CONTINUE_INPUT_CAPABILITY]);
+      const replacement = await connect(port, runtimeId, apiKey, []);
+      const continued = {
+        ...UNLABELLED,
+        continueInput: { text: "continue", triggeringEventId: "continue-event" },
+      };
+      await expect(sendRuntimeCommand(runtimeId, continued, 5_000)).rejects.toMatchObject({
+        name: "CommandNotDispatchedError",
+        missingCapabilities: [SPAWN_CONTINUE_INPUT_CAPABILITY],
+      });
+      expect(replacement.received).toEqual([]);
+      await sendRuntimeCommand(runtimeId, UNLABELLED, 5_000);
+      expect(replacement.received).toHaveLength(1);
+      expect(replacement.rawFrames[0]).not.toContain("continueInput");
+      expect(capable.received).toEqual([]);
+      capable.ws.close();
+      replacement.ws.close();
+    });
+  });
+});
+
+describe("opencode-auth-capability", () => {
+  /**
+   * `OpencodeAuth` is gated on the `opencode-auth-v1` handshake capability.
+   *
+   * Two reasons, and both matter. The runtime's `WireCommand` is
+   * `#[serde(tag = "type")]` with no `#[serde(other)]`, so an unknown variant
+   * fails the whole `ControlPlaneMessage` deserialize and the runtime acks
+   * NOTHING — a blind send would block for the full command timeout. And the
+   * runtime advertises this only when the opencode binary is installed, a repos
+   * dir exists for the auth helper's private store, and the target is Linux, so
+   * its absence also means "this host cannot serve the flow".
+   */
+
+  beforeEach(() => {
+    resetRuntimeConnectionsForTests();
+  });
+
+  function wsRawToUtf8(raw: WsRawData): string {
+    if (typeof raw === "string") return raw;
+    if (Buffer.isBuffer(raw)) return raw.toString("utf8");
+    if (raw instanceof ArrayBuffer) return Buffer.from(raw).toString("utf8");
+    return Buffer.concat(raw).toString("utf8");
+  }
+
+  async function connect(
+    port: number,
+    runtimeId: string,
+    apiKey: string,
+    capabilities: string[],
+  ): Promise<WebSocket> {
+    const ws = new WebSocket(`ws://127.0.0.1:${String(port)}/ws/runtime`);
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => {
+        resolve();
+      });
+      ws.once("error", reject);
+    });
+    ws.send(
+      JSON.stringify(
+        signalEnvelope({
+          type: "Handshake",
+          store: { encrypted: false, tokenKid: null },
+          connectionId: crypto.randomUUID(),
+          runtimeId,
+          apiKey,
+          version: "test",
+          availableAdapters: [],
+          capabilities,
+        }),
+      ),
+    );
+    await ws.waitForAdmission();
+    return ws;
+  }
+
+  const LIST = opencodeAuthCommand({ op: "List" }, {});
+
+  describe("opencode-auth-v1 capability gate", () => {
+    it("refuses OpencodeAuth on a runtime that does not advertise it, sending nothing", async () => {
+      const { db, pglite } = await createTestDatabase();
+      const { port, close } = await startRuntimeWsTestServer();
+      try {
+        const { runtimeId, apiKey } = await createTestRuntime(db, {
+          accountId: crypto.randomUUID(),
+        });
+        const ws = await connect(port, runtimeId, apiKey, []);
+        const received: ControlPlaneToRuntimeMessage["command"][] = [];
+        ws.on("message", (raw) => {
+          const envelope = controlPlaneToRuntimeMessageSchema.safeParse(
+            JSON.parse(wsRawToUtf8(raw)),
+          );
+          if (envelope.success) received.push(envelope.data.command);
+        });
+
+        // A generous timeout on purpose: the point is that it rejects at once
+        // rather than eventually timing out.
+        await expect(sendRuntimeCommand(runtimeId, LIST, 30_000)).rejects.toThrow(
+          /does not support required capability/i,
+        );
+        expect(received).toHaveLength(0);
+        ws.close();
+      } finally {
+        await close();
+        await destroyTestDatabase(pglite);
+      }
+    });
+
+    it("dispatches to a runtime that advertises it and parses the provider list", async () => {
+      const { db, pglite } = await createTestDatabase();
+      const { port, close } = await startRuntimeWsTestServer();
+      try {
+        const { runtimeId, apiKey } = await createTestRuntime(db, {
+          accountId: crypto.randomUUID(),
+        });
+        const ws = await connect(port, runtimeId, apiKey, [OPENCODE_AUTH_CAPABILITY]);
+        const received: ControlPlaneToRuntimeMessage["command"][] = [];
+        ws.on("message", (raw) => {
+          const envelope = controlPlaneToRuntimeMessageSchema.safeParse(
+            JSON.parse(wsRawToUtf8(raw)),
+          );
+          if (!envelope.success) return;
+          received.push(envelope.data.command);
+          ws.send(
+            JSON.stringify({
+              v: RUNTIME_PROTOCOL_VERSION,
+              kind: "commandAck",
+              commandId: envelope.data.commandId,
+              accepted: true,
+              result: {
+                status: "ok",
+                providers: [
+                  {
+                    id: "zai-coding-plan",
+                    name: "Z.AI Coding Plan",
+                    connected: true,
+                    credentialType: "api",
+                    source: "file",
+                    envVars: [],
+                    methods: [],
+                  },
+                  {
+                    id: "openrouter",
+                    name: "OpenRouter",
+                    connected: true,
+                    credentialType: null,
+                    // Connected through an inherited process variable, with no
+                    // auth.json entry at all. Removing an entry it never had
+                    // would change nothing, so the view offers no logout.
+                    source: "env",
+                    envVars: ["OPENROUTER_API_KEY"],
+                    methods: [],
+                  },
+                ],
+                authContent: null,
+                login: null,
+              },
+            }),
+          );
+        });
+
+        const ack = await sendRuntimeCommand(runtimeId, LIST, 5_000);
+        expect(received.map((c) => c.type)).toEqual(["OpencodeAuth"]);
+        const parsed = opencodeAuthListResultSchema.safeParse(ack.result);
+        expect(parsed.success).toBe(true);
+        if (!parsed.success) return;
+        expect(parsed.data.providers.map((p) => p.source)).toEqual(["file", "env"]);
+        expect(parsed.data.providers[1]?.envVars).toEqual(["OPENROUTER_API_KEY"]);
+        ws.close();
+      } finally {
+        await close();
+        await destroyTestDatabase(pglite);
+      }
+    });
+  });
+});
+
+it("gates toolchains on the same capability literal as the runtime", () => {
+  const rust = readFileSync(
+    new URL("../../../runtime/src/ws_client/mod.rs", import.meta.url),
+    "utf8",
+  );
+  expect(/const TOOLCHAINS_CAPABILITY:\s*&str\s*=\s*"([^"]+)";/.exec(rust)?.[1]).toBe(
+    TOOLCHAINS_CAPABILITY,
+  );
+  expect(TOOLCHAINS_CAPABILITY).toBe("toolchains-v1");
+  expect(HOST_RUNTIME_CAPABILITIES).toContain(TOOLCHAINS_CAPABILITY);
+});

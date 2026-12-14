@@ -1,0 +1,34 @@
+
+ ▐▛███▛█   Claude Code v2.1.252
+▝▜██████▀  Opus 5 · Claude Team
+  ▝▝ ▝▝    ~/repos/worktrees/github.com-SampleCo-ExampleTeam-samplebook-service/1111
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ We recommend Opus 5 at medium effort
+
+   Opus 5 at medium effort is faster and uses fewer tokens so that you can get more tasks done. Opus 5 at medium
+   effort solves the large majority of coding tasks as well as high. Run /effort to toggle.
+
+   ❯ 1. Keep high
+     2. Switch Opus 5 to medium effort

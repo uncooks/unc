@@ -1,0 +1,35 @@
+# =============================================================================
+# unc — release authority (unc-release-authority)
+# =============================================================================
+# The operator-run proxy in front of one Trustee KBS. It runs beside the KBS and reads the KBS admin token and the AS
+# token key from the Trustee state volume.
+#
+# Build context: repo root
+# =============================================================================
+
+FROM rust:1-bookworm AS builder
+
+WORKDIR /build
+
+COPY Cargo.toml Cargo.lock ./
+COPY runtime/ ./runtime/
+
+# target/ is a cache mount that is unmounted after the RUN, so the binary is copied out
+# within the same RUN.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/build/target \
+    cargo build --release --bin unc-release-authority && \
+    mkdir -p /build/bin && \
+    cp target/release/unc-release-authority /build/bin/
+
+FROM debian:bookworm-slim
+
+# libssl3: the binary links OpenSSL dynamically to parse the Trustee token key.
+RUN apt-get update && apt-get install -y --no-install-recommends libssl3 ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /build/bin/unc-release-authority /usr/local/bin/unc-release-authority
+
+EXPOSE 8081
+ENTRYPOINT ["/usr/local/bin/unc-release-authority"]

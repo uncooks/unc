@@ -1,0 +1,22 @@
+diff --git a/dist/chunks/mermaid.core/blockDiagram-I7D4REHJ.mjs b/dist/chunks/mermaid.core/blockDiagram-I7D4REHJ.mjs
+index 6217863b9635a7b20536c75c072b303053c96f31..42c246a7b37062c881c5dc868146489afa8cc973 100644
+--- a/dist/chunks/mermaid.core/blockDiagram-I7D4REHJ.mjs
++++ b/dist/chunks/mermaid.core/blockDiagram-I7D4REHJ.mjs
+@@ -1587,9 +1587,6 @@ function setBlockSizes(block, db2, siblingWidth = 0, siblingHeight = 0, padding
+     log.debug("setBlockSizes abc95 maxWidth of", block.id, ":s children is ", maxWidth, maxHeight);
+     for (const child of block.children) {
+       if (child.size) {
+-        log.debug(
+-          `abc95 Setting size of children of ${block.id} id=${child.id} ${maxWidth} ${maxHeight} ${JSON.stringify(child.size)}`
+-        );
+         child.size.width = maxWidth * (child.widthInColumns ?? 1) + padding * ((child.widthInColumns ?? 1) - 1);
+         child.size.height = maxHeight;
+         child.size.x = 0;
+@@ -1787,7 +1784,6 @@ function layout(db2) {
+   const padding = getConfig2()?.block?.padding ?? 8;
+   setBlockSizes(root, db2, 0, 0, padding);
+   layoutBlocks(root, db2, padding);
+-  log.debug("getBlocks", JSON.stringify(root, null, 2));
+   const { minX, minY, maxX, maxY } = findBounds(root);
+   const height = maxY - minY;
+   const width = maxX - minX;

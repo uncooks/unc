@@ -1,0 +1,1430 @@
+@reference "../app/globals.css";
+
+/* ── Milkdown ProseMirror styles ── */
+
+/* Everything below is keyed on `.md-prose`, which BOTH renderers carry: the
+   editable Milkdown editors add it to their ProseMirror element
+   (`editorViewOptionsCtx.attributes`, `milkdown-editor.tsx` and
+   `plan-diff-view.tsx`), and the static read-only renderer puts it on its own
+   div (`markdown-view.tsx`). One stylesheet, so the two cannot drift.
+
+   The exceptions are the two rules right here, plus the `.milkdown-editable` /
+   `.milkdown-cmd-held` rules further down, which are about typing rather than
+   about prose. */
+
+.milkdown-wrap .ProseMirror,
+.md-prose {
+  @apply outline-none;
+  /* Markdown here runs dense in identifiers, paths and URLs, and wrapping
+     alone never breaks a run without spaces in it: one `MemoryChangelogSection`
+     stretched a transcript line box to 754px inside a 390px viewport, so the
+     whole page became a horizontal panner and a vertical drag kept turning
+     sideways. `anywhere` rather than `break-word` because it also lowers the
+     min-content width, which is what lets the flex/grid ancestors of a chat
+     bubble shrink to the column instead of being stretched by it.
+
+     Declared twice on purpose: Turbopack's Lightning CSS DROPS the `anywhere`
+     keyword in the dev build (the same parser that eats `::highlight()`, see
+     `plan-review.tsx`), so dev would render the unwrapped, sideways-panning
+     transcript that production does not. `break-word` survives that pass and
+     does the wrapping; `anywhere` wins wherever it makes it through and adds
+     the min-content behaviour. */
+  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
+}
+
+/* WHITE-SPACE IS THE ONE PROPERTY THE TWO RENDERERS CANNOT SHARE.
+
+   ProseMirror needs `pre-wrap`, and its DOM has no text between block
+   elements for it to act on. Static HTML is the other way around: the parser
+   pretty-prints a newline BETWEEN every pair of tags, and under `pre-wrap`
+   each of those becomes a real, empty line box — measured at 188px vs 64px
+   for the same content. So the static side takes `normal` here.
+
+   A soft break (one newline inside a paragraph) is a `<br>` on both sides:
+   markdown-it's `breaks` (see `markdown-render.ts`) and Milkdown's
+   `softBreakSchema` (`lib/milkdown-hardbreak-schema.ts`).
+
+   `:not(.ProseMirror)` because an editor element carries BOTH classes, and a
+   `white-space: normal` that reached it would break ProseMirror's own layout
+   assumptions (prosemirror-view warns about exactly this).
+
+   KNOWN DIVERGENCE this buys: a run of spaces in ordinary prose collapses to
+   one here, where `pre-wrap` kept them. That is standard HTML behaviour and
+   invisible in prose; where a run of spaces is CONTENT — a code span — the
+   exemption is restated on `code` below. (`white-space-collapse:
+   preserve-spaces` would cover both, but Chromium does not honour the value.) */
+.milkdown-wrap .ProseMirror {
+  white-space: pre-wrap;
+}
+.md-prose:not(.ProseMirror) {
+  white-space: normal;
+}
+
+/* ProseMirror's caret buffers must stay inline beside non-editable atoms.
+   Tailwind's image reset also applies to these invisible separator images. */
+.milkdown-wrap .ProseMirror img.ProseMirror-separator {
+  display: inline !important;
+  border: none !important;
+  margin: 0 !important;
+}
+
+/* Placeholder for empty editable editors.
+   ProseMirror renders empty doc as <p><br></p>.
+   Use ::before on the .ProseMirror div + :has to detect empty state.
+
+   `leading-relaxed` is load-bearing: the pseudo-element hangs off `.ProseMirror`
+   while the real text lives in a `<p>` that carries that leading, so without it
+   the placeholder inherits the wrapper's default line box and sits a couple of
+   pixels off the line the caret drops onto. */
+/* A pending upload pill is a widget, so the document stays empty while it
+   shows; `data-upload-pending` keeps the prompt from drawing over it. */
+.milkdown-editable .ProseMirror[data-placeholder][data-empty]:not([data-upload-pending])::before {
+  content: attr(data-placeholder);
+  @apply pointer-events-none absolute leading-relaxed text-t3/60;
+}
+
+/* ── Block elements ── */
+
+/* Prose runs the full column width, so leading has to carry the return sweep:
+   the longer the line, the more space the eye needs to find the next one. The
+   paragraph gap must stay ahead of that leading — around half a line — or
+   paragraphs read as tighter than the lines inside them. */
+.md-prose p {
+  @apply mb-3 leading-relaxed;
+}
+.md-prose p:last-child {
+  @apply mb-0;
+}
+/* A paragraph introducing a list is not a paragraph break — the list completes
+   the sentence. Keep it under the gap between the items themselves, or the list
+   reads as detached from its own lead-in. */
+.md-prose p:has(+ ul),
+.md-prose p:has(+ ol) {
+  @apply mb-1.5;
+}
+
+/* A list closes like a paragraph does, so it carries the paragraph gap. */
+.md-prose ul {
+  @apply mb-3 list-disc pl-4;
+}
+.md-prose ul:last-child {
+  @apply mb-0;
+}
+
+.md-prose ol {
+  @apply mb-3 list-decimal pl-4;
+}
+.md-prose ol:last-child {
+  @apply mb-0;
+}
+
+/* Items carry the paragraph leading, so the space between them has to clear it
+   — otherwise a multi-line list reads as one block. */
+.md-prose li {
+  @apply mb-2 leading-relaxed;
+}
+.md-prose li:last-child {
+  @apply mb-0;
+}
+
+/* ── Inline marks ── */
+
+/* Weight only. Bold takes the ink of the text around it, so a bold word in a
+   blockquote or in a host that sets muted prose (a finding's note) does not
+   jump to `--t1` and read as a heading dropped mid-sentence. */
+.md-prose strong {
+  @apply font-semibold;
+}
+
+.md-prose em {
+  @apply italic;
+}
+
+/* The theme's ink, marked by the underline alone. There is no accent hue in the
+   palette to spend on links, and inventing one for them puts a colour on screen
+   that nothing else in the app uses. */
+.md-prose a {
+  @apply text-primary underline underline-offset-2;
+}
+
+/* Inline code is marked by the monospace face alone — no fill, no box. Prose
+   here runs dense in identifiers (paths, constants, flags), and one filled chip
+   per identifier stripes every line. SF Mono is wider and heavier than SF at a
+   matched size, so it takes a size step plus tightened tracking to sit inside a
+   sentence; `em` keeps that step relative to whatever context it appears in. */
+.md-prose :not(pre) > code {
+  @apply font-mono text-[0.9em];
+  letter-spacing: -0.01em;
+  /* Whitespace inside a code span is CONTENT: `git log    --graph`, an aligned
+     column, a snippet of indentation. The editor keeps it because its whole
+     surface is `pre-wrap`; the static surface collapses by default (see the
+     white-space note above), so the exemption is restated here for the one
+     inline element where a run of spaces means something. Block code is
+     already covered — `pre` carries its own `whitespace-pre`. */
+  white-space: pre-wrap;
+}
+
+/* ── Code blocks ── */
+
+/* A code block keeps its lines intact, so it is the ONE thing here that
+   legitimately scrolls sideways — `overscroll-behavior-x: contain` stops that
+   scroll from chaining to the page once the block hits its end, which on touch
+   is what turned "pan this snippet" into "pan the whole transcript". */
+.md-prose pre {
+  @apply bg-bubble/60 mb-2 max-h-60 overflow-x-auto overflow-y-auto rounded-md p-2;
+  overscroll-behavior-x: contain;
+}
+.md-prose pre:last-child {
+  @apply mb-0;
+}
+
+/* A text-file artifact is one fenced block that IS the page: the dialog
+   scrolls, so the transcript-bubble height cap comes off. */
+.md-prose-file .md-prose pre {
+  @apply max-h-none overflow-y-visible;
+}
+
+.md-prose pre code {
+  @apply block p-0 font-mono text-xs whitespace-pre bg-transparent;
+}
+
+/* ── Diagrams ──
+
+   A ```mermaid fence (`markdown-render.ts`), drawn to SVG after mount
+   (`markdown-diagram.ts`). It has no height cap: a diagram cut off at 15rem
+   says nothing.
+
+   The SVG renders at its natural width (`--md-diagram-w`, set by the
+   renderer) times `--md-diagram-scale`, shrunk to fit the column and never
+   upscaled. `data-natural` (`DiagramZoomControl`, desktop) lifts the fit and
+   the SVG scrolls sideways inside `.md-diagram-scroll`, so the block's corner
+   controls stay put.
+
+   Paint comes from live tokens here, not from mermaid's theme, so a theme
+   switch repaints without a re-render. Mermaid scopes its own rules under the
+   SVG's id (`#md-diagram-3 .node rect`), which no class selector outranks;
+   hence `!important` on paint properties, and only on those. */
+.md-prose .md-diagram {
+  --md-diagram-scale: 1;
+  @apply relative mb-3;
+}
+.md-prose .md-diagram:last-child {
+  @apply mb-0;
+}
+.md-prose .md-diagram-scroll {
+  @apply overflow-x-auto;
+  overscroll-behavior-x: contain;
+}
+.md-prose .md-diagram-scroll > svg {
+  @apply mx-auto block h-auto max-w-full;
+  width: calc(var(--md-diagram-w, 100%) * var(--md-diagram-scale));
+}
+/* `drawDiagram` marks the element it draws into: the block itself, or the
+   `.md-diagram-canvas` inside a block React owns (`DiagramDiffBlock`). */
+.md-prose :is(.md-diagram, .md-diagram-canvas)[data-natural] .md-diagram-scroll > svg {
+  @apply max-w-none;
+}
+
+/* A changed diagram in the plan diff: a bar naming the change, with the
+   After / Before / Source toggle, above the block. */
+.md-prose .md-diagram-diff {
+  @apply mb-3;
+}
+.md-prose .md-diagram-diff:last-child {
+  @apply mb-0;
+}
+.md-prose .md-diagram-diff > .md-diagram {
+  @apply mb-0;
+}
+.md-diagram-diff-bar {
+  @apply mb-2 flex items-center justify-between gap-2;
+}
+
+/* Full-screen viewer (`DiagramZoomControl`, phone): the SVG fits the
+   `ZoomPan` surface by its viewBox. */
+.md-diagram-zoomed {
+  @apply size-full;
+}
+.md-diagram-zoomed > svg {
+  @apply block size-full;
+}
+
+/* A block that failed keeps its source as a code block, tinted as an error. */
+.md-prose :is(.md-diagram, .md-diagram-canvas)[data-error] pre {
+  background: var(--tone-error-soft);
+}
+
+/* Corner controls (`DiagramControls`): copy, then zoom on a shrunk diagram or
+   the error badge on a failed one. Copy and zoom show on hover, always on
+   touch. */
+.md-diagram-controls {
+  @apply absolute top-1.5 right-1.5 flex items-center gap-1;
+}
+.md-diagram-control {
+  @apply inline-flex size-6 cursor-pointer items-center justify-center rounded-6;
+  transition:
+    background-color var(--dur),
+    opacity var(--dur);
+}
+.md-diagram-control:focus-visible {
+  outline: var(--focus-ring);
+}
+.md-diagram-error-badge {
+  @apply text-tone-error-text;
+}
+.md-diagram-error-badge:hover {
+  background: var(--tone-error-soft);
+}
+/* Transparent, as the chat's copy button (`.bubble-act`): the icon alone,
+   with a wash of its own colour on hover. */
+.md-diagram-hover-control {
+  @apply text-t3 opacity-0;
+}
+.md-diagram-hover-control:hover {
+  @apply text-t1;
+  background: color-mix(in srgb, currentColor 14%, transparent);
+}
+.md-diagram:hover .md-diagram-hover-control,
+.md-diagram-hover-control:focus-visible {
+  @apply opacity-100;
+}
+@media (hover: none) {
+  .md-diagram-hover-control {
+    @apply opacity-100;
+  }
+}
+
+/* Text */
+.md-diagram svg text,
+.md-diagram svg tspan {
+  fill: var(--t1) !important;
+}
+.md-diagram svg :is(.nodeLabel, .label, .label span, .label p) {
+  color: var(--t1) !important;
+  fill: var(--t1) !important;
+}
+
+/* Nodes: white cards outlined in t3, the app's row radius. A diagram is
+   structure drawn in ink, so its lines take the ink tiers (t3 outlines and
+   lifelines, t2 edges, t1 markers), not the hairlines that separate UI
+   surfaces — those read as a faded drawing. */
+.md-diagram svg .node :is(rect, polygon, circle, ellipse, path):not(.state-start, .state-end),
+.md-diagram svg :is(rect.actor, rect.basic) {
+  fill: var(--content) !important;
+  stroke: var(--t3) !important;
+  stroke-width: 1px !important;
+}
+.md-diagram svg .node rect,
+.md-diagram svg rect.actor {
+  rx: 8px;
+  ry: 8px;
+}
+
+/* Groups: a tint panel, label in t2 */
+.md-diagram svg .cluster rect {
+  fill: var(--tint) !important;
+  stroke: var(--line-strong) !important;
+  stroke-width: 1px !important;
+  rx: 12px;
+  ry: 12px;
+}
+.md-diagram svg .cluster-label :is(span, p, .nodeLabel),
+.md-diagram svg .cluster text {
+  color: var(--t2) !important;
+  fill: var(--t2) !important;
+}
+
+/* Edges and arrowheads */
+.md-diagram
+  svg
+  :is(.flowchart-link, .edgePath .path, .transition, .relation, .messageLine0, .messageLine1) {
+  stroke: var(--t2) !important;
+  stroke-width: 1px !important;
+}
+.md-diagram svg marker :is(path, circle, polygon) {
+  fill: var(--t2) !important;
+  stroke: var(--t2) !important;
+}
+.md-diagram svg :is(.edgeLabel, .edgeLabel p, .edgeLabel span, .labelBkg) {
+  color: var(--t2) !important;
+  background-color: var(--content) !important;
+}
+.md-diagram svg .edgeLabel rect {
+  fill: var(--content) !important;
+}
+.md-diagram svg :is(.edgeLabel text, .messageText, .transition + text) {
+  fill: var(--t2) !important;
+}
+
+/* Sequence diagrams */
+.md-diagram svg .actor-line {
+  stroke: var(--t3) !important;
+}
+.md-diagram svg .actor-man :is(circle, line) {
+  fill: var(--content) !important;
+  stroke: var(--t2) !important;
+}
+.md-diagram svg #sequencenumber circle,
+.md-diagram svg marker[id$="sequencenumber"] circle {
+  fill: var(--t1) !important;
+  stroke: none !important;
+}
+.md-diagram svg text.sequenceNumber {
+  fill: var(--content) !important;
+}
+.md-diagram svg :is(.note, .labelBox, .activation0, .activation1, .activation2) {
+  fill: var(--tint) !important;
+  stroke: var(--t3) !important;
+}
+.md-diagram svg :is(.noteText, .loopText, .labelText) {
+  fill: var(--t2) !important;
+}
+.md-diagram svg .loopLine {
+  stroke: var(--t3) !important;
+}
+
+/* State diagrams: start/end dots in ink */
+.md-diagram svg :is(.state-start, circle.state-start, .end-state-inner) {
+  fill: var(--t1) !important;
+  stroke: var(--t1) !important;
+}
+.md-diagram svg .end-state-outer {
+  fill: var(--content) !important;
+  stroke: var(--t1) !important;
+}
+
+/* Series: the types that tell parallel things apart by colour (pie slices,
+   branches, sections, curves) take the series hues the analytics charts
+   use, ordered so neighbours alternate cool and warm: blue, amber, teal,
+   violet. `--md-c*` draws lines and dots,
+   `--md-w*` washes areas that carry t1 text. An index class sets
+   `--md-s-line`/`--md-s-wash` and the type rules below paint with them; the
+   palette repeats every four. */
+.md-diagram svg {
+  --md-c1: var(--series-blue);
+  --md-c2: var(--series-amber);
+  --md-c3: var(--series-teal);
+  --md-c4: var(--series-violet);
+  --md-w1: color-mix(in oklab, var(--md-c1) 40%, var(--content));
+  --md-w2: color-mix(in oklab, var(--md-c2) 40%, var(--content));
+  --md-w3: color-mix(in oklab, var(--md-c3) 40%, var(--content));
+  --md-w4: color-mix(in oklab, var(--md-c4) 40%, var(--content));
+  --md-s-line: var(--md-c1);
+  --md-s-wash: var(--md-w1);
+}
+.md-diagram
+  svg
+  :is(
+    .section-0,
+    .section-4,
+    .section-8,
+    .section-type-0,
+    .section-type-4,
+    .task-type-0,
+    .task-type-4,
+    .section-edge-0,
+    .section-edge-4,
+    .section-edge-8,
+    .node-line-0,
+    .node-line-4,
+    .commit0,
+    .commit4,
+    .arrow0,
+    .arrow4,
+    .label0,
+    .label4,
+    .actor-0,
+    .actor-4,
+    .radarCurve-0,
+    .radarCurve-4,
+    .radarLegendBox-0,
+    .radarLegendBox-4,
+    .bar-plot-0,
+    .line-plot-0
+  ) {
+  --md-s-line: var(--md-c1);
+  --md-s-wash: var(--md-w1);
+}
+.md-diagram
+  svg
+  :is(
+    .section-1,
+    .section-5,
+    .section-9,
+    .section-type-1,
+    .section-type-5,
+    .task-type-1,
+    .task-type-5,
+    .section-edge-1,
+    .section-edge-5,
+    .section-edge-9,
+    .node-line-1,
+    .node-line-5,
+    .commit1,
+    .commit5,
+    .arrow1,
+    .arrow5,
+    .label1,
+    .label5,
+    .actor-1,
+    .actor-5,
+    .radarCurve-1,
+    .radarCurve-5,
+    .radarLegendBox-1,
+    .radarLegendBox-5,
+    .bar-plot-1,
+    .line-plot-1
+  ) {
+  --md-s-line: var(--md-c2);
+  --md-s-wash: var(--md-w2);
+}
+.md-diagram
+  svg
+  :is(
+    .section-2,
+    .section-6,
+    .section-10,
+    .section-type-2,
+    .section-type-6,
+    .task-type-2,
+    .task-type-6,
+    .section-edge-2,
+    .section-edge-6,
+    .section-edge-10,
+    .node-line-2,
+    .node-line-6,
+    .commit2,
+    .commit6,
+    .arrow2,
+    .arrow6,
+    .label2,
+    .label6,
+    .actor-2,
+    .actor-6,
+    .radarCurve-2,
+    .radarCurve-6,
+    .radarLegendBox-2,
+    .radarLegendBox-6,
+    .bar-plot-2,
+    .line-plot-2
+  ) {
+  --md-s-line: var(--md-c3);
+  --md-s-wash: var(--md-w3);
+}
+.md-diagram
+  svg
+  :is(
+    .section--1,
+    .section-3,
+    .section-7,
+    .section-11,
+    .section-type-3,
+    .section-type-7,
+    .task-type-3,
+    .task-type-7,
+    .section-edge-3,
+    .section-edge-7,
+    .node-line--1,
+    .node-line-3,
+    .node-line-7,
+    .commit3,
+    .commit7,
+    .arrow3,
+    .arrow7,
+    .label3,
+    .label7,
+    .actor-3,
+    .actor-7,
+    .radarCurve-3,
+    .radarCurve-7,
+    .radarLegendBox-3,
+    .radarLegendBox-7,
+    .bar-plot-3,
+    .line-plot-3
+  ) {
+  --md-s-line: var(--md-c4);
+  --md-s-wash: var(--md-w4);
+}
+
+/* Entity and requirement lines join the edges; ER rows alternate. */
+.md-diagram svg .relationshipLine {
+  stroke: var(--t2) !important;
+  stroke-width: 1px !important;
+}
+.md-diagram svg[aria-roledescription="er"] .row-rect-even path {
+  fill: var(--tint) !important;
+}
+
+/* Pie: slices in the series washes, split by the page colour. The slice group is
+   the first `g`, so legend entry k is the (k+1)th. */
+.md-diagram svg[aria-roledescription="pie"] .pieCircle {
+  stroke: var(--content) !important;
+  stroke-width: 2px !important;
+}
+.md-diagram svg[aria-roledescription="pie"] .pieCircle:nth-of-type(4n + 1),
+.md-diagram svg[aria-roledescription="pie"] .legend:nth-of-type(4n + 2) rect {
+  fill: var(--md-w1) !important;
+}
+.md-diagram svg[aria-roledescription="pie"] .pieCircle:nth-of-type(4n + 2),
+.md-diagram svg[aria-roledescription="pie"] .legend:nth-of-type(4n + 3) rect {
+  fill: var(--md-w2) !important;
+}
+.md-diagram svg[aria-roledescription="pie"] .pieCircle:nth-of-type(4n + 3),
+.md-diagram svg[aria-roledescription="pie"] .legend:nth-of-type(4n + 4) rect {
+  fill: var(--md-w3) !important;
+}
+.md-diagram svg[aria-roledescription="pie"] .pieCircle:nth-of-type(4n + 4),
+.md-diagram svg[aria-roledescription="pie"] .legend:nth-of-type(4n + 5) rect {
+  fill: var(--md-w4) !important;
+}
+.md-diagram svg[aria-roledescription="pie"] .legend rect {
+  stroke: none !important;
+}
+.md-diagram svg[aria-roledescription="pie"] .pieOuterCircle {
+  stroke: var(--line-strong) !important;
+  stroke-width: 1px !important;
+}
+
+/* Gantt: banded rows, tasks washed, gantt's own done/active/crit flags as
+   the status tones. */
+.md-diagram svg[aria-roledescription="gantt"] .grid .tick line {
+  stroke: var(--line) !important;
+}
+.md-diagram svg[aria-roledescription="gantt"] .grid .tick text {
+  fill: var(--t3) !important;
+}
+.md-diagram svg[aria-roledescription="gantt"] .grid path.domain {
+  stroke: none !important;
+}
+.md-diagram svg[aria-roledescription="gantt"] :is(rect.section0, rect.section2) {
+  fill: var(--tint) !important;
+}
+.md-diagram svg[aria-roledescription="gantt"] :is(rect.section1, rect.section3) {
+  fill: transparent !important;
+}
+.md-diagram svg[aria-roledescription="gantt"] rect.task {
+  fill: var(--md-w2) !important;
+  stroke: var(--md-c2) !important;
+  rx: 4px;
+  ry: 4px;
+}
+.md-diagram svg[aria-roledescription="gantt"] rect.task[class*="done"] {
+  fill: var(--tone-active-soft) !important;
+  stroke: var(--tone-done) !important;
+}
+.md-diagram svg[aria-roledescription="gantt"] rect.task[class*="active"] {
+  fill: var(--tone-active-soft) !important;
+  stroke: var(--tone-active) !important;
+}
+.md-diagram svg[aria-roledescription="gantt"] rect.task[class*="crit"] {
+  fill: var(--tone-error-soft) !important;
+  stroke: var(--tone-error) !important;
+}
+.md-diagram svg[aria-roledescription="gantt"] .sectionTitle {
+  fill: var(--t2) !important;
+}
+.md-diagram svg[aria-roledescription="gantt"] .today {
+  stroke: var(--tone-error) !important;
+}
+
+/* Journey: sections and their tasks washed per section, actors as dots,
+   faces in ink. */
+.md-diagram svg[aria-roledescription="journey"] :is(rect.journey-section, rect.task) {
+  fill: var(--md-s-wash) !important;
+  stroke: var(--t3) !important;
+  rx: 8px;
+  ry: 8px;
+}
+.md-diagram svg[aria-roledescription="journey"] :is(div.journey-section, div.task) {
+  color: var(--t1) !important;
+}
+.md-diagram svg[aria-roledescription="journey"] circle[class^="actor-"] {
+  fill: var(--md-s-line) !important;
+  stroke: var(--content) !important;
+}
+.md-diagram svg[aria-roledescription="journey"] circle.face {
+  fill: var(--content) !important;
+  stroke: var(--t2) !important;
+}
+.md-diagram svg[aria-roledescription="journey"] circle.face ~ circle {
+  fill: var(--t2) !important;
+  stroke: var(--t2) !important;
+}
+.md-diagram svg[aria-roledescription="journey"] .mouth {
+  fill: none !important;
+  stroke: var(--t2) !important;
+}
+.md-diagram svg[aria-roledescription="journey"] line.task-line {
+  stroke: var(--t3) !important;
+}
+.md-diagram svg[aria-roledescription="journey"] line:not(.task-line) {
+  stroke: var(--t2) !important;
+}
+
+/* Quadrant: tint panels on ink borders, points in the series ink. */
+.md-diagram svg[aria-roledescription="quadrantChart"] .quadrant rect {
+  fill: var(--tint) !important;
+}
+.md-diagram svg[aria-roledescription="quadrantChart"] .border line {
+  stroke: var(--t3) !important;
+}
+.md-diagram svg[aria-roledescription="quadrantChart"] .data-point circle {
+  fill: var(--md-c1) !important;
+  stroke: none !important;
+}
+
+/* Git graph: a branch's line, commits, merges and label share its series. */
+.md-diagram svg[aria-roledescription="gitGraph"] line.branch {
+  stroke: var(--t3) !important;
+}
+.md-diagram svg[aria-roledescription="gitGraph"] circle.commit {
+  fill: var(--md-s-line) !important;
+  stroke: var(--md-s-line) !important;
+}
+.md-diagram svg[aria-roledescription="gitGraph"] circle.commit-merge {
+  fill: var(--content) !important;
+  stroke-width: 3px !important;
+}
+.md-diagram svg[aria-roledescription="gitGraph"] path.arrow {
+  stroke: var(--md-s-line) !important;
+}
+.md-diagram svg[aria-roledescription="gitGraph"] rect.branchLabelBkg {
+  fill: var(--md-s-wash) !important;
+}
+.md-diagram svg[aria-roledescription="gitGraph"] rect.commit-label-bkg {
+  fill: var(--content) !important;
+}
+.md-diagram svg[aria-roledescription="gitGraph"] text.commit-label {
+  fill: var(--t2) !important;
+}
+
+/* C4: boxes as nodes, an external system as a dashed tint box. A person is
+   a head circle over a body box drawn as one silhouette, so it takes a wash
+   and no outline that would cut across the join. */
+.md-diagram svg[aria-roledescription="c4"] .c4-shape :is(rect, circle) {
+  fill: var(--content) !important;
+  stroke: var(--t3) !important;
+  stroke-width: 1px !important;
+}
+.md-diagram svg[aria-roledescription="c4"] .c4-person .basic :is(rect, circle) {
+  fill: var(--md-w1) !important;
+  stroke: none !important;
+}
+.md-diagram svg[aria-roledescription="c4"] .c4-external rect.basic {
+  fill: var(--tint) !important;
+  stroke-dasharray: 4 3;
+}
+.md-diagram svg[aria-roledescription="c4"] .c4-shape .c4-type text {
+  fill: var(--t3) !important;
+}
+.md-diagram svg[aria-roledescription="c4"] :is(line, path) {
+  stroke: var(--t2) !important;
+}
+
+/* Mindmap: each branch washed in its series, its edges in the series ink;
+   the root in the first. */
+.md-diagram svg[aria-roledescription="mindmap"] .mindmap-node :is(path, rect, circle, polygon) {
+  fill: var(--md-s-wash) !important;
+  stroke: var(--md-s-line) !important;
+}
+.md-diagram svg[aria-roledescription="mindmap"] .section-root :is(path, rect, circle, polygon) {
+  fill: var(--md-w1) !important;
+  stroke: var(--md-c1) !important;
+}
+.md-diagram svg[aria-roledescription="mindmap"] :is(path.edge, line[class^="node-line"]) {
+  stroke: var(--md-s-line) !important;
+}
+
+/* Timeline: a period washed in its series, its events as cards. */
+.md-diagram svg[aria-roledescription="timeline"] .taskWrapper path.node-bkg {
+  fill: var(--md-s-wash) !important;
+}
+.md-diagram svg[aria-roledescription="timeline"] .eventWrapper path.node-bkg {
+  fill: var(--content) !important;
+  stroke: var(--t3) !important;
+}
+.md-diagram svg[aria-roledescription="timeline"] line[class^="node-line"] {
+  stroke: var(--md-s-line) !important;
+}
+.md-diagram svg[aria-roledescription="timeline"] .lineWrapper line {
+  stroke: var(--t2) !important;
+}
+.md-diagram svg[aria-roledescription="timeline"] line:not([class]) {
+  stroke: var(--t3) !important;
+}
+
+/* Sankey: nodes in the series hues, flows a translucent neutral. */
+.md-diagram svg[aria-roledescription="sankey"] .node rect {
+  stroke: none !important;
+}
+.md-diagram svg[aria-roledescription="sankey"] .node:nth-of-type(4n + 1) rect {
+  fill: var(--md-c1) !important;
+}
+.md-diagram svg[aria-roledescription="sankey"] .node:nth-of-type(4n + 2) rect {
+  fill: var(--md-c2) !important;
+}
+.md-diagram svg[aria-roledescription="sankey"] .node:nth-of-type(4n + 3) rect {
+  fill: var(--md-c3) !important;
+}
+.md-diagram svg[aria-roledescription="sankey"] .node:nth-of-type(4n + 4) rect {
+  fill: var(--md-c4) !important;
+}
+.md-diagram svg[aria-roledescription="sankey"] .link {
+  mix-blend-mode: normal !important;
+}
+.md-diagram svg[aria-roledescription="sankey"] .link path {
+  stroke: color-mix(in oklab, var(--t3) 30%, transparent) !important;
+  stroke-opacity: 1 !important;
+}
+
+/* XY chart: no panel, axes in t3, bars washed and lines inked per series. */
+.md-diagram svg[aria-roledescription="xychart"] rect.background {
+  fill: transparent !important;
+}
+.md-diagram svg[aria-roledescription="xychart"] :is(.axis-line, .axisl-line, .ticks) path {
+  stroke: var(--t3) !important;
+}
+.md-diagram svg[aria-roledescription="xychart"] [class^="bar-plot"] rect {
+  fill: var(--md-s-wash) !important;
+  stroke: var(--md-s-line) !important;
+  stroke-width: 1px !important;
+}
+.md-diagram svg[aria-roledescription="xychart"] [class^="line-plot"] path {
+  stroke: var(--md-s-line) !important;
+  stroke-width: 2px !important;
+}
+
+/* Packet: fields as cells. */
+.md-diagram svg[aria-roledescription="packet"] rect.packetBlock {
+  fill: var(--content) !important;
+  stroke: var(--t3) !important;
+  stroke-width: 1px !important;
+}
+
+/* Architecture: service icons inked, glyphs in the page colour, groups
+   dashed. */
+.md-diagram
+  svg[aria-roledescription="architecture"]
+  :is(.architecture-services, .architecture-groups)
+  svg
+  rect {
+  fill: var(--md-c1) !important;
+}
+.md-diagram
+  svg[aria-roledescription="architecture"]
+  :is(.architecture-services, .architecture-groups)
+  svg
+  :is(path, line, circle, ellipse) {
+  stroke: var(--content) !important;
+}
+.md-diagram
+  svg[aria-roledescription="architecture"]
+  :is(.architecture-services, .architecture-groups)
+  svg
+  :is(path, circle):not([fill="none"]) {
+  fill: var(--content) !important;
+}
+.md-diagram svg[aria-roledescription="architecture"] path.edge {
+  stroke: var(--t2) !important;
+}
+.md-diagram svg[aria-roledescription="architecture"] polygon.arrow {
+  fill: var(--t2) !important;
+}
+.md-diagram svg[aria-roledescription="architecture"] rect.node-bkg {
+  fill: none !important;
+  stroke: var(--t3) !important;
+  stroke-dasharray: 4 3;
+}
+
+/* Radar: a faint graticule, each curve a translucent fill in its series. */
+.md-diagram svg[aria-roledescription="radar"] .radarGraticule {
+  fill: color-mix(in oklab, var(--t1) 3%, transparent) !important;
+  stroke: var(--line) !important;
+}
+.md-diagram svg[aria-roledescription="radar"] .radarAxisLine {
+  stroke: var(--t3) !important;
+}
+.md-diagram svg[aria-roledescription="radar"] [class^="radarCurve"] {
+  fill: var(--md-s-line) !important;
+  fill-opacity: 0.14 !important;
+  stroke: var(--md-s-line) !important;
+  stroke-width: 2px !important;
+}
+.md-diagram svg[aria-roledescription="radar"] [class^="radarLegendBox"] {
+  fill: var(--md-s-line) !important;
+  stroke: none !important;
+}
+
+/* Treemap: sections as tint panels, leaves washed and split by the page
+   colour. */
+.md-diagram svg[aria-roledescription="treemap"] rect.treemapSection:not(.section0) {
+  fill: var(--tint) !important;
+  stroke: var(--line-strong) !important;
+}
+.md-diagram svg[aria-roledescription="treemap"] rect.treemapLeaf {
+  fill: var(--md-w2) !important;
+  stroke: var(--content) !important;
+  stroke-width: 2px !important;
+}
+.md-diagram svg[aria-roledescription="treemap"] :is(.treemapValue, .treemapSectionValue) {
+  fill: var(--t2) !important;
+}
+
+/* Status tones: `A:::error`, `state X:::done`. A tone means what the same
+   tone means elsewhere in the app; series colour above never borrows one. */
+.md-diagram svg .node.active :is(rect, polygon, circle, ellipse, path) {
+  fill: var(--tone-active-soft) !important;
+  stroke: var(--tone-active) !important;
+}
+.md-diagram svg .node.done :is(rect, polygon, circle, ellipse, path) {
+  fill: var(--tone-active-soft) !important;
+  stroke: var(--tone-done) !important;
+}
+.md-diagram svg .node.attention :is(rect, polygon, circle, ellipse, path) {
+  fill: var(--tone-attention-soft) !important;
+  stroke: var(--tone-attention) !important;
+}
+.md-diagram svg .node.error :is(rect, polygon, circle, ellipse, path) {
+  fill: var(--tone-error-soft) !important;
+  stroke: var(--tone-error) !important;
+}
+.md-diagram svg .node.error :is(.nodeLabel, text, span, p) {
+  color: var(--tone-error-text) !important;
+  fill: var(--tone-error-text) !important;
+}
+.md-diagram svg .node.inactive :is(rect, polygon, circle, ellipse, path) {
+  stroke: var(--tone-inactive) !important;
+  stroke-dasharray: 4 3;
+}
+.md-diagram svg .node.inactive :is(.nodeLabel, text, span, p) {
+  color: var(--t3) !important;
+  fill: var(--t3) !important;
+}
+
+/* Diff marks (`lib/diagram-diff.ts`), on a changed diagram in the plan diff.
+   Tones paint fills and a hairline; a diff mark paints neither, so the two
+   never read alike and a marked node keeps its tone. A marked node gets an
+   ink halo: a wide stroke on a clone behind each shape, painted under its
+   own `--content` fill (`paint-order`) so only the outer half shows and a
+   translucent tone fill composites exactly as unmarked. A marked edge or
+   message is drawn heavier in t1, with its own arrowhead and label. */
+.md-diagram svg .md-diff-mark :is(rect, polygon, circle, ellipse, path).md-diff-ring {
+  fill: var(--content) !important;
+  stroke: color-mix(in srgb, var(--t1) 24%, transparent) !important;
+  stroke-width: 10px !important;
+  stroke-dasharray: none !important;
+  paint-order: stroke;
+}
+.md-diagram svg :is(path, line).md-diff-mark {
+  stroke: var(--t1) !important;
+  stroke-width: 2px !important;
+}
+.md-diagram svg marker.md-diff-marker :is(path, circle, polygon) {
+  fill: var(--t1) !important;
+  stroke: var(--t1) !important;
+}
+.md-diagram svg .md-diff-mark :is(.edgeLabel, p, span, text, tspan),
+.md-diagram svg text.md-diff-mark {
+  color: var(--t1) !important;
+  fill: var(--t1) !important;
+}
+
+/* ── Gap cursor and drop indicator (@milkdown/kit/plugin/cursor) ── */
+
+/* prosemirror-gapcursor ships this rule set with a black bar; restated here in
+   the surface's own ink so it reads in both themes. The cursor is a widget at
+   a position no text selection can hold — between two code blocks, say — and
+   shows only while the editor has focus. */
+.ProseMirror-gapcursor {
+  display: none;
+  pointer-events: none;
+  position: absolute;
+}
+.ProseMirror-gapcursor:after {
+  content: "";
+  display: block;
+  position: absolute;
+  top: -2px;
+  width: 20px;
+  border-top: 1px solid currentColor;
+  animation: ProseMirror-cursor-blink 1.1s steps(2, start) infinite;
+}
+@keyframes ProseMirror-cursor-blink {
+  to {
+    visibility: hidden;
+  }
+}
+.ProseMirror-focused .ProseMirror-gapcursor {
+  display: block;
+}
+
+/* The plugin positions the indicator and leaves its colour to the theme. */
+.milkdown-drop-indicator {
+  @apply bg-t1 rounded-full;
+}
+
+/* ── Headings ── */
+
+/* Headings take the display treatment — full bold at tight tracking — so a
+   plan's title reads as a page heading rather than as emphasised body copy. */
+.md-prose h1 {
+  @apply mt-5 mb-2 text-2xl font-bold text-t1;
+  letter-spacing: -0.03em;
+}
+.md-prose h1:first-child {
+  @apply mt-0;
+}
+.md-prose h1:last-child {
+  @apply mb-0;
+}
+
+.md-prose h2 {
+  @apply mt-4 mb-1.5 text-xl font-bold text-t1;
+  letter-spacing: -0.03em;
+}
+.md-prose h2:first-child {
+  @apply mt-0;
+}
+.md-prose h2:last-child {
+  @apply mb-0;
+}
+
+.md-prose h3 {
+  @apply mt-3.5 mb-1 text-lg font-semibold tracking-tight text-t1;
+}
+.md-prose h3:first-child {
+  @apply mt-0;
+}
+.md-prose h3:last-child {
+  @apply mb-0;
+}
+
+.md-prose h4 {
+  @apply mt-3 mb-0.5 text-base font-semibold uppercase tracking-wide text-t1/80;
+}
+.md-prose h4:first-child {
+  @apply mt-0;
+}
+.md-prose h4:last-child {
+  @apply mb-0;
+}
+
+.md-prose h5,
+.md-prose h6 {
+  @apply mt-2 mb-0.5 text-sm font-semibold text-t1/70;
+}
+.md-prose h5:first-child,
+.md-prose h6:first-child {
+  @apply mt-0;
+}
+
+/* ── Blockquote ── */
+
+.md-prose blockquote {
+  @apply border-line text-t3 mb-2 border-l-2 pl-3;
+}
+.md-prose blockquote:last-child {
+  @apply mb-0;
+}
+
+/* ── Horizontal rule ── */
+
+.md-prose hr {
+  @apply border-line/40 my-2;
+}
+
+/* ── Tables ── */
+
+/* Milkdown's gfm preset doesn't enable columnResizingPlugin, so there's no
+   .tableWrapper div around <table>. Make the table itself a block-level
+   horizontal scroll container so it respects the parent width (GitHub-style). */
+.md-prose table {
+  @apply mb-2 block w-max max-w-full overflow-x-auto border-collapse border border-line text-left text-sm;
+  /* Same reason as `pre`: a table that scrolls internally must not hand the
+     rest of the gesture to the page behind it. */
+  overscroll-behavior-x: contain;
+}
+.md-prose table:last-child {
+  @apply mb-0;
+}
+
+.md-prose thead {
+  @apply bg-bubble/50;
+}
+
+.md-prose tbody tr:last-child td,
+.md-prose tbody tr:last-child th {
+  @apply border-b-0;
+}
+
+/* Cells opt OUT of the `overflow-wrap: anywhere` the editor sets globally.
+   That rule exists to lower min-content width so a long identifier cannot
+   stretch a chat bubble past the viewport — correct for prose, and exactly
+   wrong here. A table is already allowed to be wider than its container: it is
+   `w-max max-w-full overflow-x-auto`, so the intended behaviour when it does
+   not fit is to SCROLL. With `anywhere` in force, min-content is one character,
+   so `max-w-full` crushes it instead and a narrow viewport renders a header of
+   "t / i / m / e" down the column, one letter per line, with nothing to scroll.
+   Whole words restore a real min-content width and hand the overflow back to
+   the scroller that was always there to take it. */
+.md-prose th,
+.md-prose td {
+  overflow-wrap: normal;
+  word-break: normal;
+}
+
+.md-prose th {
+  @apply border-line border-r border-b px-2 py-1.5 font-medium text-t1;
+}
+.md-prose th:last-child {
+  @apply border-r-0;
+}
+
+.md-prose td {
+  @apply border-line border-r border-b px-2 py-1.5 align-top;
+}
+.md-prose td:last-child {
+  @apply border-r-0;
+}
+
+/* ── Clamped preview context overrides ── */
+/* Inside a collapsed transcript row the body is a PREVIEW, not a document, and
+   document typography works against it. An `##` at 20px/bold with its own
+   margins costs a three-line clamp one line for the heading and most of another
+   for its whitespace, so the preview shows the shape of a reply rather than any
+   of it — and makes the largest type on the page the thing inside the most
+   truncated block on it. `.chat-directed-collapsed` is present only while
+   collapsed, so expanding restores every rule below untouched. An ancestor
+   override beside the rules it overrides, the way the user-bubble block is. */
+
+/* Headings keep their WEIGHT and lose everything else: the structure still
+   reads, but a section title cannot outrank the prose it introduces. */
+.chat-directed-collapsed .md-prose h1,
+.chat-directed-collapsed .md-prose h2,
+.chat-directed-collapsed .md-prose h3,
+.chat-directed-collapsed .md-prose h4,
+.chat-directed-collapsed .md-prose h5,
+.chat-directed-collapsed .md-prose h6 {
+  @apply text-15 leading-relaxed font-semibold tracking-normal normal-case;
+  /* `h4`–`h6` fade themselves against a full document; against two neighbouring
+     lines of the same preview that just reads as a rendering fault. */
+  color: inherit;
+  margin: 0;
+}
+
+/* Vertical margin inside a `-webkit-box` is clamp budget spent on nothing: the
+   gap still occupies the line box the clamp is counting. */
+.chat-directed-collapsed .md-prose p,
+.chat-directed-collapsed .md-prose ul,
+.chat-directed-collapsed .md-prose ol,
+.chat-directed-collapsed .md-prose li,
+.chat-directed-collapsed .md-prose blockquote,
+.chat-directed-collapsed .md-prose pre,
+.chat-directed-collapsed .md-prose hr {
+  margin-top: 0;
+  margin-bottom: 0;
+}
+
+/* A code block is the one child that ignores the clamp outright — it scrolls
+   internally, so `line-clamp` cannot reach inside it and a `max-h-60` snippet
+   renders 240px tall inside a "three-line" preview. Capped to one line of its
+   own 12px face; the fill still says "code". */
+.chat-directed-collapsed .md-prose pre {
+  max-height: 1.25rem;
+  overflow: hidden;
+  @apply px-1 py-0;
+}
+
+/* WebKit's legacy `-webkit-line-clamp` moves a block's TRAILING LINK onto the
+   clamped line, right after the ellipsis (a Mail "… more info" behaviour, see
+   `addLegacyLineClampTrailingLinkBoxIfApplicable`). With a padded chip it lands
+   on top of the truncated text: a trailing validation target link can overlap
+   the `Review task:` chip on iOS. WebKit only does
+   it when the link is the last inline box of the block, so a zero-width
+   generated character after every inline-content block switches it off. A
+   list item holding blocks is excluded: an inline `::after` after a nested
+   list would open an anonymous line of its own. */
+.chat-directed-collapsed .md-prose :is(p, h1, h2, h3, h4, h5, h6, td, th)::after,
+.chat-directed-collapsed .md-prose li:not(:has(> :is(p, ul, ol, blockquote, pre, table)))::after {
+  content: "\200b";
+}
+
+/* ── Bounded editor (composers) ── */
+
+/* A composer grows with its draft, and nothing above it caps that: on a phone
+   the button row sits BELOW the editor, so a 25-line message pushed Send 18px
+   past the bottom of a 720px viewport, where the page's `overflow-hidden` cut
+   it off — a long message could be typed and never sent.
+
+   The scrollport is the ProseMirror element itself, NOT `.milkdown-wrap`. The
+   slash menu, the mention popover and the selection toolbar are rendered as
+   siblings of the editor inside that wrapper, and a scrollport there would clip
+   them against the caret they are trying to point at. */
+.milkdown-scroll .ProseMirror {
+  max-height: 40vh;
+  overflow-y: auto;
+}
+
+/* ── Selection toolbar ── */
+
+.milkdown-selection-toolbar {
+  @apply fixed z-50 w-fit items-center gap-0.5 rounded-lg border border-line bg-content p-1 shadow-md;
+}
+
+.milkdown-selection-toolbar button {
+  @apply flex items-center justify-center rounded-md p-1.5 text-t1 outline-none hover:bg-bubble focus-visible:[outline:var(--focus-ring)] focus-visible:outline-offset-1;
+}
+
+.milkdown-selection-toolbar-link-input {
+  @apply flex items-center gap-1;
+}
+
+.milkdown-selection-toolbar-link-input input {
+  @apply h-7 w-48 rounded-md border border-line bg-content px-2 text-base md:text-sm text-t1 outline-none placeholder:text-t3 focus-visible:[outline:var(--focus-ring)] focus-visible:[outline-offset:-1px];
+}
+
+/* Code refs: `a.md-code-ref > code`, an inline code span holding exactly one
+   custom ref (`codeRefLinks` in `markdown-render.ts`). It stays code — the ink
+   of the code around it, no pill — and the dotted underline alone says it opens. */
+.md-prose a.md-code-ref {
+  color: inherit;
+  text-decoration: underline dotted;
+  cursor: pointer;
+}
+
+/* Ref pills: `a.md-ref`, rendered by the editor's `ref_pill` node and by
+   `markdown-render.ts` for every `memory|agent|upload|file|unc` link. A
+   bordered chip with the kind's icon from `RefIconSprite`. Agents keep the
+   accent fill; file paths read in the monospace face. The label is
+   baseline-aligned, so the pill's baseline is the label's text baseline and
+   the label sits on the surrounding line. */
+.md-prose .md-ref {
+  @apply inline-flex max-w-full items-center gap-1 rounded-md border border-line/60 bg-bubble/40 px-1.5 py-0.5 align-baseline text-xs font-medium text-t1/90 no-underline;
+  line-height: 1.25;
+  cursor: pointer;
+}
+
+/* A reference is activated as one control. Surrounding prose stays selectable. */
+.md-prose a.md-ref,
+.md-prose a.md-ref * {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+/* Native caret hit-testing must be able to cross the noneditable atom.
+   Activation clears selection in the shared interceptor; touch callouts stay off. */
+.milkdown-wrap .ProseMirror a.md-ref,
+.milkdown-wrap .ProseMirror a.md-ref * {
+  -webkit-user-select: auto;
+  user-select: auto;
+}
+
+/* Keep a typing target beside even a full-length attachment, including uploads. */
+.milkdown-wrap .ProseMirror .md-ref {
+  max-width: calc(100% - 1.5rem);
+}
+
+/* The icon joins baseline alignment, which puts its bottom edge on the label
+   baseline. `-mt-3.5` takes its height back out of the line, so the label
+   alone sets the pill height. The translate then centers it on the cap
+   height, whatever the font's ascent and descent. */
+.md-prose .md-ref .md-ref-icon {
+  @apply size-3.5 shrink-0 -mt-3.5 self-baseline;
+  translate: 0 calc(50% - 0.5cap);
+  fill: none;
+  stroke: currentColor;
+}
+
+.md-prose .md-ref .md-ref-label {
+  @apply min-w-0 self-baseline truncate;
+}
+
+/* A file still uploading (`milkdown-upload-placeholder.ts`). Pending pills
+   are span elements with a spinning Loader2 icon. */
+.md-prose .md-ref-pending {
+  @apply cursor-default text-t3;
+}
+
+.md-prose .md-ref-pending .md-ref-icon {
+  @apply animate-spin;
+}
+
+.md-prose a.md-ref[data-ref-kind="agent"] {
+  @apply rounded-full border-transparent bg-primary text-primary-foreground;
+}
+
+.md-prose a.md-ref[data-ref-kind="file"] .md-ref-label {
+  @apply font-mono;
+}
+
+/* The editor marks a selected atom with `ProseMirror-selectednode`. */
+.md-prose a.md-ref.ProseMirror-selectednode {
+  @apply ring-2 ring-ring;
+}
+
+/* Pointer cursor on links when cmd/ctrl is held */
+.milkdown-cmd-held .ProseMirror a {
+  cursor: pointer;
+}
+
+/* Read-only: links are always clickable */
+.md-prose:not([contenteditable="true"]) a {
+  cursor: pointer;
+}
+
+/* ── Editable mode ── */
+
+.milkdown-editable .ProseMirror {
+  @apply relative;
+  /* Set 16px on small screens: below 16px iOS Safari auto-zooms focused
+     fields and keeps that zoom across reloads. At md+ inherit from the
+     consumer, so an editable surface can use the same 15px chat step as
+     the read-only transcript. A direct size on `.ProseMirror` overrides
+     the consumer's size on `.milkdown-wrap`. */
+  @apply text-base md:[font-size:inherit];
+}
+
+/* Desktop WebKit caret (`milkdown-webkit-caret.ts`). WebKit paints the caret on
+   every wrapped line from the bottom of the line ABOVE, so under the prose
+   leading it runs through the whole line gap; no property here changes that
+   geometry. The plugin hides the native caret only while its own font-height
+   bar is showing, and the bar is positioned against `div.milkdown`, beside the
+   ProseMirror root — the floating UI moved into the editor sits inside
+   `.ProseMirror`, which is its own containing block, so this one moves
+   nothing else. 2px is WebKit's own macOS `caretWidth()`. */
+.milkdown-editable .milkdown {
+  @apply relative;
+}
+.pm-webkit-caret-on > .ProseMirror {
+  caret-color: transparent;
+}
+.pm-webkit-caret {
+  @apply pointer-events-none absolute top-0 left-0 w-[2px] bg-current;
+  animation: pm-webkit-caret-blink 1s steps(1) infinite;
+}
+@keyframes pm-webkit-caret-blink {
+  50% {
+    opacity: 0;
+  }
+}
+
+/* Task list checkboxes (GFM) */
+.md-prose li[data-checked] {
+  @apply list-none;
+}
+
+.md-prose li[data-checked]::before {
+  @apply mr-1.5 inline-block;
+}
+
+.md-prose li[data-checked="true"]::before {
+  content: "\2611";
+}
+
+.md-prose li[data-checked="false"]::before {
+  content: "\2610";
+}
+
+/* Strikethrough */
+.md-prose del,
+.md-prose s {
+  @apply line-through;
+}
+
+/* Selected table cells */
+.md-prose .selectedCell {
+  @apply bg-primary/20;
+}
+
+/* ── Plan diff marks (PlanDiffView) ── */
+/* Inserted text: green highlight + underline. Deleted text: red highlight +
+   strike-through. `box-decoration-break: clone` keeps the highlight intact when
+   a run wraps across lines. `.plan-diff-*` spans nest inside real markdown
+   (headings, list items, bold, code), so styling is scoped to the mark only. */
+/* Keep the normal foreground text colour (readable in both light and dark
+   themes) — the change is signalled by the background tint + a coloured
+   underline/strike, not by recolouring the text (which was unreadable on a
+   light background). */
+.md-prose .plan-diff-inserted {
+  @apply rounded-sm bg-emerald-500/25 underline decoration-2 decoration-emerald-500/70;
+  text-underline-offset: 2px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+.md-prose .plan-diff-deleted {
+  @apply rounded-sm bg-red-500/25 line-through decoration-2 decoration-red-500/70;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+/* `changedOnly` diffs: the gap between changed ranges, and a changed block
+   with no inline content to mark (a horizontal rule). */
+.md-prose .md-diff-gap {
+  @apply my-2 text-center text-13 text-t3 select-none;
+}
+.md-prose .md-diff-block-note {
+  @apply my-2 rounded-sm px-2 py-1 text-12 italic;
+}
+.md-prose .md-diff-block-note[data-kind="inserted"] {
+  @apply bg-emerald-500/15 text-t2;
+}
+.md-prose .md-diff-block-note[data-kind="deleted"] {
+  @apply bg-red-500/15 text-t2 line-through;
+}
+
+/* Title word diff in `DocumentScalarChanges`, outside any prose body. */
+.doc-scalar-inserted {
+  @apply rounded-sm bg-emerald-500/25 no-underline;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+.doc-scalar-deleted {
+  @apply rounded-sm bg-red-500/25 line-through decoration-2 decoration-red-500/70;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+/* ── User bubble context overrides ── */
+/* The user turn is a quiet tint of `--content` (per-theme
+   `--bubble-user`) with `--t1` ink. Strong text, headings, code, table cells
+   and agent pills can keep the base `.md-prose` colors. Override only what
+   needs to differ against the tinted surface. */
+
+/* Fills that have to read as their own plane ON the bubble. Base mixes them
+   from `--bubble`, a ~4% ink wash sized to sit on `--content`; over a fill that
+   is already tinted it composites to nothing. */
+[data-user-bubble] .md-prose pre,
+[data-user-bubble] .md-prose thead,
+[data-user-bubble] .md-prose a.md-ref:not([data-ref-kind="agent"]) {
+  background: color-mix(in srgb, var(--t1) 8%, transparent);
+}
+
+/* Link ink steps toward the body ink: `--primary`-coloured text on a fill mixed
+   FROM `--primary` is the one contrast the tint actually costs (gradient light
+   is #2f6fed on ~#c1d4fb). The pills are excluded — their ink is set against
+   their own fill, not against the bubble. */
+[data-user-bubble] .md-prose a:not(.md-ref, .md-code-ref) {
+  color: color-mix(in srgb, var(--primary) 65%, var(--t1));
+}
+
+/* `--t3` is already the quietest ink in the palette; the tint takes the little
+   separation it had left, so the quoted block, which wears it, lifts one tier. */
+[data-user-bubble] .md-prose blockquote {
+  color: var(--t2);
+}
+
+/* ── Plan comment highlight (CSS Custom Highlight API) ──
+   The `::highlight(plan-comment)` rule is injected at runtime by plan-review.tsx
+   (`ensureHighlightStyle`), NOT declared here: Turbopack's CSS parser (Lightning
+   CSS) doesn't recognize the Custom Highlight API pseudo-element and would drop
+   the rule at build time. */
+
+/* A labeled task pill into another project names it after the label
+   (`data-ref-foreign`: `markdown-render.ts`, `refPillContextPlugin`). */
+.md-prose a.md-ref[data-ref-foreign]::after {
+  @apply min-w-[4ch] self-baseline truncate text-t3;
+  content: " · " attr(data-ref-project);
+  white-space: pre;
+}

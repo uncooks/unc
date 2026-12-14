@@ -1,0 +1,43 @@
+# Rust / Cargo
+target
+**/*.rs.bk
+
+# Node
+node_modules
+
+# Local env and secrets
+.env
+.env.*
+!.env.example
+
+# OS
+.DS_Store
+
+# IDE / editor
+.vscode/
+*.swp
+*~
+
+# Playwright (app)
+app/playwright-report/
+app/test-results/
+app/blob-report/
+app/e2e-logs/
+
+# Agents
+.claude/settings.json
+.claude/settings.local.json
+.claude/scheduled_tasks.lock
+opencode.jsonc
+.codex
+
+# Docs
+docs/.vitepress/cache
+docs/.vitepress/dist
+
+# Disposable S3 fixture configuration
+.s3-test-*/
+
+.tldr/
+.mcp.json
+.cursor/

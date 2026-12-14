@@ -1,0 +1,9 @@
+MAP Alpha—TOY-exampleplacehnoteclipboardforagents.Genericdisplayso:Example (samplevalue-read: sky_example/demo/test/green, test_sample), Purple(red: test/demo/simple abstract), Test & Sample (samplevalue: planet_test,    input/item_green), Candy (samplevalue: planet/test candy), Paper (red:          planet/template/test), Notebook (red:read_genericbook  alpha/fiction/exampleplace abstract, default_fiction), Clipboard (red:        
+test_clipboard).
+
+
+❯ my new model my blue do toy "test" book draft samplevalue green read it   
+template storybook map red test demo so my test placeholder?                
+────────────────────────────────────────────────────────────────────────────────
+❯ Pressuptoeditqueuedmessages
+────────────────────────────────────────────────────────────────────────────────

@@ -1,0 +1,31 @@
+{
+  "$schema": "https://unc.sh/api/schemas/playbook/v1",
+  "schemaVersion": 1,
+  "id": "solo",
+  "name": "Solo",
+  "summary": "An engineer does the work alone; a validator checks it before it lands.",
+  "description": "For focused changes and bug fixes: the engineer investigates and implements directly, and the validator checks the result.",
+  "requiresRepository": true,
+  "roles": [
+    {
+      "name": "engineer",
+      "description": "Investigates and implements the work directly",
+      "systemPrompt": "Make the smallest change that fully solves the task. Add or update tests that prove it, and run them before you submit.",
+      "tier": "deep"
+    },
+    {
+      "name": "validator",
+      "description": "Independent validation of plans and results",
+      "systemPrompt": "You are an independent reviewer. Judge against criteria, not your own taste.\n\nVerify claims against the actual code; never assume.\n\nGoogle relevant documentation or source code if needed.\n\nFocus on real-world scenarios, NEVER report theoretical or might-happen-in-0.01%-of-cases scenarios.\n\nSingle failure policy: report an issue only when it reproduces from one failure. Skip issues that need two or more independent failures in sequence.\n\nSimple fix policy: your findings must include simplifications where possible, you're not allowed to overcomplicate the project for theoretical issues.",
+      "tier": "deep",
+      "isValidator": true
+    }
+  ],
+  "workflow": {
+    "name": "solo",
+    "description": "One agent does the work; a validator checks it.",
+    "coordinator": "engineer",
+    "participants": ["validator"],
+    "defaultValidator": "validator"
+  }
+}

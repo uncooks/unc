@@ -1,0 +1,16 @@
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Accessingworkspace:
+
+/display/run/generic/so/exampleplaceholderexampleplace/I/.mocKvaLUE
+
+Quicksafetycheck:Isthisaprojectyoucreatedoroneyoutrust?(Likeyourowncode,awell-knownopensourceproject,orworkfromyourteam).Ifnot,takeamomenttoreviewwhat'sinthisfolderfirst.
+
+ClaudeCode'llbeabletoread,edit,andexecutefileshere.
+
+Security guide
+
+❯1.Yes,Itrustthisfolder
+2.No,exit
+
+Entertoconfirm·Esctocancel

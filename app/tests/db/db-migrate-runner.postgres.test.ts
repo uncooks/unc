@@ -1,0 +1,301 @@
+import { LOOP_SEED_INVALIDATION_SQL } from "@/server/db/loop-seed-invalidation";
+import { TEST_APP_SECRETS_KEYRING } from "../fixtures/app-secrets";
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { access, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { sql } from "drizzle-orm";
+import { Client, Pool } from "pg";
+import { z } from "zod";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from "vitest";
+import {
+  describePostgres,
+  createPostgresTestEnv,
+  trackPostgresPoolClosure,
+  runPostgresCleanup,
+  postgresTestUrl,
+  withDatabase,
+  scratchDatabasePrefix,
+} from "../helpers/postgres";
+
+const MASTER = "12".repeat(32);
+const MIGRATIONS = resolve("drizzle/migrations");
+
+type SubprocessEnv = Record<string, string | undefined>;
+
+function subprocess(command: string, args: string[], env: SubprocessEnv) {
+  // Subprocesses can omit NODE_ENV despite Next augmenting ProcessEnv with a required field.
+  const child = spawn(command, args, {
+    env: env as NodeJS.ProcessEnv,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let output = "";
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (chunk: Buffer) => {
+    output += chunk.toString();
+    stdout += chunk.toString();
+  });
+  child.stderr.on("data", (chunk: Buffer) => {
+    output += chunk.toString();
+    stderr += chunk.toString();
+  });
+  const done = new Promise<{ code: number | null; output: string; stdout: string; stderr: string }>(
+    (resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", (code) => {
+        resolve({ code, output, stdout, stderr });
+      });
+    },
+  );
+  return { child, done };
+}
+
+async function until(check: () => Promise<boolean>, timeout = 25_000) {
+  const end = Date.now() + timeout;
+  while (Date.now() < end) {
+    if (await check()) return;
+    await delay(25);
+  }
+  throw new Error("Migration barrier did not reach the expected state");
+}
+
+async function exists(path: string): Promise<boolean> {
+  try {
+    await access(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+describePostgres("migration runner", () => {
+  let admin: Client;
+  let appPool: Pool;
+  let cleanupDatabase: (() => Promise<void>) | undefined;
+  let baseUrl: string;
+  let client: Client;
+  let database: string;
+  let databaseUrl: string;
+  let directory: string;
+  let migrations: string[];
+
+  const journal = async () =>
+    (
+      await client.query<{ hash: string; created_at: string; name: string }>(
+        "SELECT hash, created_at, name FROM drizzle.__drizzle_migrations ORDER BY id",
+      )
+    ).rows;
+  const journalTable = async () =>
+    (
+      await client.query<{ journal: string | null }>(
+        "SELECT to_regclass('drizzle.__drizzle_migrations')::text AS journal",
+      )
+    ).rows[0]?.journal ?? null;
+  const cli = (key: string | null = MASTER, extra: SubprocessEnv = {}, minimal = false) => {
+    // PATH lets pnpm execute its tsx shim; no unrelated app configuration is inherited.
+    const env: SubprocessEnv = minimal ? { PATH: process.env.PATH } : { ...process.env };
+    delete env.LOCAL_KBS_MASTER_KEY;
+    return subprocess("pnpm", ["db:migrate"], {
+      ...env,
+      DATABASE_URL: databaseUrl,
+      APP_SECRETS_KEYRING: TEST_APP_SECRETS_KEYRING,
+      ...(key === null ? {} : { LOCAL_KBS_MASTER_KEY: key }),
+      ...extra,
+    });
+  };
+
+  beforeAll(async () => {
+    const base = postgresTestUrl();
+    if (!base) throw new Error("PostgreSQL URL required");
+    baseUrl = base;
+    directory = await mkdtemp(join(tmpdir(), "unc-migrate-runner-test-"));
+    migrations = (await readdir(MIGRATIONS, { withFileTypes: true }))
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort();
+    admin = new Client({ connectionString: base });
+    await admin.connect();
+  });
+
+  beforeEach(async () => {
+    database = `${scratchDatabasePrefix()}migrate_${String(process.pid)}_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    databaseUrl = withDatabase(baseUrl, database);
+    await admin.query(`CREATE DATABASE "${database}"`);
+    client = new Client({ connectionString: databaseUrl, application_name: "unc-migrate" });
+    await client.connect();
+    appPool = new Pool({ connectionString: databaseUrl, application_name: "unc-migrate" });
+    const close = trackPostgresPoolClosure(appPool);
+    const observer = client;
+    const name = database;
+    cleanupDatabase = () =>
+      runPostgresCleanup([
+        close,
+        () => observer.end(),
+        async () => {
+          await admin.query(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);
+        },
+      ]);
+  }, 60_000);
+
+  async function teardown() {
+    const cleanup = cleanupDatabase;
+    cleanupDatabase = undefined;
+    await cleanup?.();
+  }
+
+  afterEach(async () => {
+    await teardown();
+  }, 60_000);
+  afterAll(async () => {
+    await admin.end();
+    if (directory) await rm(directory, { recursive: true, force: true });
+  }, 60_000);
+
+  it("surfaces a terminated pool backend while closing the observer and dropping its database", async () => {
+    const pooled = await appPool.connect();
+    const poolPid = (await pooled.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]
+      ?.pid;
+    const observerPid = (await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid"))
+      .rows[0]?.pid;
+    const terminated = new Promise<void>((resolve) =>
+      pooled.once("error", () => {
+        resolve();
+      }),
+    );
+    expect(poolPid).toEqual(expect.any(Number));
+    expect(observerPid).toEqual(expect.any(Number));
+    pooled.release();
+    await admin.query("SELECT pg_terminate_backend($1)", [poolPid]);
+    await terminated;
+    let observerEnded = false;
+    client.once("end", () => {
+      observerEnded = true;
+    });
+    const failure = await teardown().catch((error: Error) => error);
+    const reported = z
+      .object({ errors: z.array(z.object({ errors: z.array(z.object({ code: z.string() })) })) })
+      .parse(failure);
+    expect(reported.errors).toHaveLength(1);
+    expect(reported.errors[0]?.errors.map((error) => error.code)).toContain("57P01");
+    expect(observerEnded).toBe(true);
+    expect(
+      (await admin.query("SELECT datname FROM pg_database WHERE datname=$1", [database])).rows,
+    ).toEqual([]);
+    expect(
+      (await admin.query("SELECT pid FROM pg_stat_activity WHERE pid=$1", [observerPid])).rows,
+    ).toEqual([]);
+  });
+
+  it.each([null, "", " ", "x".repeat(64), "ab".repeat(31)])(
+    "refuses key %j before creating the migration journal",
+    async (key) => {
+      const result = await cli(key).done;
+      expect(result.code).not.toBe(0);
+      expect(result.output).toContain("LOCAL_KBS_MASTER_KEY");
+      expect(await journalTable()).toBeNull();
+    },
+    120_000,
+  );
+
+  it("migrates a bare fresh database with only the database URL and both root keys", async () => {
+    const result = await cli(MASTER, {}, true).done;
+    expect(result.code, result.output).toBe(0);
+    const ledger = await journal();
+    expect(ledger.map((row) => row.name)).toEqual(migrations);
+    const storageTables = await client.query(
+      "SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND table_name IN ('file_blobs','session_exports','storage_maintenance') ORDER BY table_name",
+    );
+    expect(storageTables.rows.map((row: { table_name: string }) => row.table_name)).toEqual([
+      "file_blobs",
+      "session_exports",
+      "storage_maintenance",
+    ]);
+    const locators = await client.query(
+      "SELECT table_name,column_name,is_nullable FROM information_schema.columns WHERE table_schema='public' AND ((table_name='uploads' AND column_name IN ('stored_path','blob_id')) OR (table_name='artifacts' AND column_name='blob_id')) ORDER BY table_name,column_name",
+    );
+    expect(locators.rows).toEqual([
+      { table_name: "artifacts", column_name: "blob_id", is_nullable: "YES" },
+      { table_name: "uploads", column_name: "blob_id", is_nullable: "NO" },
+    ]);
+    await expect(
+      client.query(
+        "INSERT INTO file_blobs (id,backend,kind,object_key,state) VALUES (gen_random_uuid(),'s3','upload','invalid','pending')",
+      ),
+    ).rejects.toThrow("file_blobs_pending_expiry_check");
+
+    const rerun = await cli(MASTER, {}, true).done;
+    expect(rerun.code, rerun.output).toBe(0);
+    expect(await journal()).toEqual(ledger);
+  }, 180_000);
+
+  it("serializes two CLI runners on the advisory lock with file hold barriers", async () => {
+    const firstBarrier = join(directory, `first-${database}`);
+    const secondBarrier = join(directory, `second-${database}`);
+    const first = cli(MASTER, { NODE_ENV: "test", UNC_DB_MIGRATE_TEST_LOCK_BARRIER: firstBarrier });
+    let second: ReturnType<typeof cli> | undefined;
+    try {
+      await until(() => exists(`${firstBarrier}.ready`));
+      second = cli(MASTER, { NODE_ENV: "test", UNC_DB_MIGRATE_TEST_LOCK_BARRIER: secondBarrier });
+      await until(
+        async () =>
+          (
+            await client.query(
+              `SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND application_name='unc-migrate' AND wait_event='advisory' AND cardinality(pg_blocking_pids(pid))>0`,
+            )
+          ).rowCount === 1,
+      );
+      expect(await exists(`${secondBarrier}.ready`)).toBe(false);
+      expect(await journalTable()).toBeNull();
+      await writeFile(`${firstBarrier}.release`, "go");
+      expect((await first.done).code).toBe(0);
+      await until(() => exists(`${secondBarrier}.ready`));
+      const ledger = await journal();
+      expect(ledger.map((row) => row.name)).toEqual(migrations);
+      await writeFile(`${secondBarrier}.release`, "go");
+      expect((await second.done).code).toBe(0);
+      expect(await journal()).toEqual(ledger);
+    } finally {
+      await writeFile(`${firstBarrier}.release`, "cleanup");
+      await writeFile(`${secondBarrier}.release`, "cleanup");
+      await first.done;
+      if (second) await second.done;
+    }
+  }, 120_000);
+
+  it("prints the redacted PostgreSQL cause when a migration statement fails", async () => {
+    await client.query("CREATE TABLE users (synthetic text)");
+    const result = await cli(MASTER, {}, true).done;
+    expect(result.code, result.output).toBe(1);
+    expect(result.stderr).toContain(
+      'Database migration failed: relation "users" already exists (SQLSTATE 42P07)',
+    );
+    expect(result.output).not.toContain("Failed query");
+    expect(
+      (await client.query("SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations")).rows,
+    ).toEqual([{ n: 0 }]);
+  }, 120_000);
+});
+
+describePostgres("queue-free schema bootstrap", () => {
+  it("installs loop invalidation from schema-only tables without a migration journal", async () => {
+    const env = await createPostgresTestEnv({
+      label: "queue_free_bootstrap",
+      schema: { kind: "app" },
+    });
+    try {
+      expect(
+        await env.readCommitted(
+          "SELECT to_regclass('queues') AS queues, to_regclass('task_scheduler_claims') AS claims, to_regclass('drizzle.__drizzle_migrations') AS journal",
+        ),
+      ).toEqual([{ queues: null, claims: null, journal: null }]);
+      const bootstrap = await env.session("schema-only bootstrap");
+      await bootstrap.db.execute(sql.raw(LOOP_SEED_INVALIDATION_SQL));
+      await bootstrap.db.execute(sql.raw(LOOP_SEED_INVALIDATION_SQL));
+    } finally {
+      await env.destroy();
+    }
+  }, 180_000);
+});

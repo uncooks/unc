@@ -1,0 +1,2362 @@
+import { isMemberValidationCancellation } from "@/lib/lifecycle-events";
+import { documentRefsInputSchema } from "@/server/trpc/input-bounds";
+import {
+  forgeFailureDetail,
+  forgeFailureReason,
+  providerErrorCause,
+} from "@/server/engine/chat-failure-copy";
+import { detachTaskChannel } from "@/server/integrations/routing/manual-attachment";
+import { listHumanTaskChannels } from "@/server/integrations/routing/channel-roster";
+import { LOCK_TIMEOUT_CONTENTION_RETRY, withDbRetry } from "@/server/db/retry";
+import { slugFromBrief } from "@/lib/quick-create-brief";
+import { assertTrpcMarkdownDiagrams } from "@/server/trpc/markdown-diagrams";
+import { isChildConfigKey } from "@/lib/child-workflow-keys";
+import { managerKindSql } from "@/lib/manager-task";
+import { not } from "drizzle-orm";
+import { taskVisibleToUserSql } from "@/server/db/task-visibility";
+import { recordHumanTaskAction } from "@/server/engine/task-participants";
+import { taskParticipantUserIdsSql } from "@/server/task-state/entity-recompute";
+import * as invalidationModule from "@/server/engine/results/invalidation";
+import {
+  loadSlackTaskContext,
+  loadSlackOriginBindingContext,
+  readSlackChannelMentionNames,
+} from "@/server/integrations/slack/participants";
+import type { Tx } from "@/server/task-state/tx";
+import { buildTaskPath } from "@/server/routing/task-url";
+import { projectHandoffEvents } from "@/server/engine/handoff-authority";
+import { projectHandoffArtifact } from "@/server/engine/handoff-authority";
+import { withTaskExecutionPolicy } from "@/lib/task-policy";
+import { GitProviderError } from "@/server/git/errors";
+import { deleteUploads } from "@/server/storage/uploads";
+import { assertBranchRules } from "@/server/git/branch-rules";
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import { NormalWorkPreparationChangedError } from "@/server/db/normal-work-authority";
+import { TRPCError } from "@trpc/server";
+import type { AppDb } from "@/server/db/client";
+import {
+  aliasedTable,
+  and,
+  asc,
+  count,
+  desc,
+  eq,
+  gte,
+  inArray,
+  notInArray,
+  isNull,
+  isNotNull,
+  lt,
+  or,
+  sql,
+} from "drizzle-orm";
+import { z } from "zod";
+import { TASK_SOURCES, taskSourceSchema } from "@/lib/task-source";
+import { ulid } from "ulid";
+import {
+  artifacts,
+  events,
+  plans,
+  projectTaskCardCounters,
+  projectLoops,
+  projectSubscriptions,
+  projects,
+  resultAttempts,
+  taskPlanCycleClaims,
+  taskResults,
+  taskStates,
+  tasks,
+  uploads,
+  validations,
+  workflows,
+} from "@/server/db/schema";
+import { excludeInternalTaskEventsWhere, uiEventWireFromRowOrNull } from "@/server/ui/event-wire";
+import { verbosityWhere } from "@/server/ui/verbosity-sql";
+import { loadCollapsedReplayFilter } from "@/server/ui/event-collapse";
+import { loadGoalBacklog } from "@/server/engine/goal-blockers";
+import { normalizeMarkdown } from "@/lib/normalize-markdown";
+import { slugFieldSchema } from "@/lib/slug-regex";
+import { taskCreationPolicy, taskPolicyForKindChange } from "@/lib/task-policy";
+import { canEditTaskIdentity } from "@/lib/task-identity-options";
+import { preferredValidationEffort } from "@/server/engine/preferred-validation-effort";
+import { requestArmedChildStart } from "@/server/engine/routed-task-start-request";
+import { allocateProjectOwnedSerial, lockProjectInsertFence } from "@/server/engine/serials";
+import { readEntityNamesForIds } from "@/server/integrations/entity-names";
+import { SLACK_MENTION_LOOKUP_MAX } from "@/lib/slack-mentions";
+import { SlackApiError } from "@/server/integrations/slack/client";
+import {
+  taskContentSchema,
+  taskNumberSchema,
+  taskTitleSchema,
+  taskUpdateContentSchema,
+} from "@/lib/task-schemas";
+import {
+  getProjectForDeliverable,
+  getProjectForUser,
+  withProjectReadSnapshot,
+} from "@/server/trpc/access";
+import {
+  codeDeliverableNotReady,
+  supportsTaskDeliverable,
+  taskDeliverableEnum,
+} from "@/server/engine/repo";
+import {
+  lockWorkflowForKind,
+  resolveGeneralTaskKindForWorkflow,
+} from "@/server/engine/workflow-kind";
+import { router } from "@/server/trpc/init";
+import { taskProtectedProcedure as protectedProcedure } from "@/server/trpc/task-procedure";
+import { executeInteractiveTaskClone, TaskCloneRejectedError } from "@/server/engine/task-clone";
+import {
+  collabNestedElsewhereIds,
+  resolveAgents,
+  resolveArtifacts,
+  resolvePendingPlan,
+  resolvePendingUserQuestion,
+  resolvePreviousPlan,
+  resolveSidebarContext,
+  resolveTaskSnapshot,
+  resolveTodos,
+  projectClientTask,
+  taskDetailSelect,
+  taskAcceptsFindingOwnerActions,
+} from "@/server/engine/task-views";
+import { requestGitRebase, taskOrchestrationRouter } from "./task-orchestration";
+import { taskHeavySlicesRouter } from "./task-heavy-slices";
+import { taskLabelingRouter } from "./task-labeling";
+import { markTaskSeen } from "./task-seen";
+import {
+  createTaskWithLifecycle,
+  deriveCreateReplayIdentity,
+  DuplicateCreateClaim,
+  type CreateTaskWithLifecycleInput,
+} from "@/server/task-state/create";
+import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
+import { commitTaskCardMutation } from "@/server/task-state/card-publication";
+import {
+  armCommitArtifactReconcileForBaseChange,
+  reconcileBaseBranch,
+} from "@/server/task-state/effects/commit-artifact-reconcile";
+import {
+  compositeTaskEntitySelect,
+  materializeSelectedTaskEntity,
+} from "@/server/task-state/card-projection";
+import { resolveTaskState } from "@/server/task-state/resolve";
+import {
+  materializeStoredTaskPresentation,
+  storedTaskPresentationSelect,
+} from "@/server/task-state/presentation-read";
+import {
+  taskActionsEnvelopeSchema,
+  toTaskAvailableAction,
+} from "@/lib/task-state/presentation-dto";
+import { formatPlanRef, formatResultRef } from "@/lib/unc-ref";
+import {
+  attachDirectHumanDocumentRefsInTransaction,
+  prepareNormalDirectHumanDocumentRefsInTransaction,
+  type PreparedDirectHumanDocumentRefs,
+  reconcileDirectHumanDocumentRefsInTransaction,
+} from "@/server/engine/document-ref-ingress";
+import {
+  associateWireframeReferencesInTransaction,
+  detachRemovedWireframeReferencesInTransaction,
+} from "@/server/engine/wireframe-ref-ingress";
+import { reconcileSetupTaskUploadsInTransaction } from "@/server/engine/upload-detach";
+import { extractUploadIds } from "@/lib/upload-refs";
+import { EmittedSystemInputs } from "@/server/engine/pending-input-insert";
+import {
+  dispatchDocumentAttachmentNotices,
+  type DocumentAttachmentNoticeTrigger,
+} from "@/server/engine/document-attachments";
+import { getExternalDocumentUrlPolicy } from "@/server/routing/document-url-policy";
+import { findingViews, type FindingView } from "@/server/engine/findings";
+import { InvalidTaskStateProjectionError } from "@/server/task-state/query";
+import {
+  commitSetupTaskEdit,
+  SetupTaskMutationRejectedError,
+} from "@/server/task-state/setup-owner-mutation";
+
+const taskDeliverableSchema = z.enum(taskDeliverableEnum);
+const taskSlugSchema = slugFieldSchema(31);
+
+async function taskRowWithCompositeState(
+  db: AppDb,
+  row: Omit<Parameters<typeof projectClientTask>[0], "participantUserIds">,
+) {
+  const [projection] = await db
+    .select({ ...storedTaskPresentationSelect, participantUserIds: taskParticipantUserIdsSql })
+    .from(tasks)
+    .leftJoin(taskStates, eq(taskStates.taskId, tasks.id))
+    .where(eq(tasks.id, row.id))
+    .limit(1);
+  if (!projection) throw new Error("task disappeared while projecting state");
+  return {
+    ...projectClientTask({ ...row, participantUserIds: projection.participantUserIds }),
+    state: materializeStoredTaskPresentation(row, projection),
+  };
+}
+
+/**
+ * A task is addressable two ways, and `get` accepts either: by its internal
+ * ULID (what every in-app surface holding a row already has), or by its
+ * human-facing per-project `number` from the canonical task ref. Mirrors
+ * `document.get`'s `documentId | seq` input rather than inventing a third
+ * identity shape. Exactly one selector, always under a `projectId`: `number` is
+ * unique per project only.
+ */
+const taskGetInputSchema = z
+  .object({
+    projectId: z.string().min(1),
+    id: z.string().min(1).optional(),
+    number: taskNumberSchema.optional(),
+  })
+  .refine((input) => (input.id === undefined) !== (input.number === undefined), {
+    message: "Provide exactly one of id or number",
+    path: ["id"],
+  });
+
+/** Listable workflow kinds. Sidebar sources explicitly request every kind;
+ * manager rows additionally require viewer ownership and a workflow. The default is mirrored by
+ * DEFAULT_TASK_LIST_KINDS in lib/task-card-patch.ts. */
+const listableTaskKindSchema = z.enum(["regular", "goal", "collab", "manager"]);
+const taskKindsInput = z
+  .array(listableTaskKindSchema)
+  .min(1)
+  .max(listableTaskKindSchema.options.length)
+  .optional()
+  .default(["regular", "goal", "collab"]);
+
+/** User-source archive rows, excluding children owned by a goal. */
+const tasksPaneOnlyInput = z.boolean().optional().default(false);
+
+function tasksPaneOnlyFilter(tasksPaneOnly: boolean) {
+  return tasksPaneOnly ? and(isNull(tasks.goalTaskId), eq(tasks.source, "user")) : undefined;
+}
+
+async function withDonePaneRead<T>(
+  db: AppDb,
+  viewerUserId: string,
+  input: { projectId: string; tasksPaneOnly: boolean },
+  read: (db: AppDb | Tx, excluded: string[]) => Promise<T>,
+): Promise<T> {
+  if (!input.tasksPaneOnly) {
+    await getProjectForUser(db, viewerUserId, input.projectId);
+    return read(db, []);
+  }
+  return withDbRetry(
+    () =>
+      withProjectReadSnapshot(db, viewerUserId, input.projectId, async (tx) => {
+        const excluded = await collabNestedElsewhereIds(tx, input.projectId, viewerUserId);
+        return read(tx, excluded);
+      }),
+    LOCK_TIMEOUT_CONTENTION_RETRY,
+  );
+}
+
+const taskCrudRouter = router({
+  actions: protectedProcedure
+    .input(
+      z
+        .object({
+          projectId: z.string().min(1),
+          taskId: z.string().min(1),
+        })
+        .strict(),
+    )
+    .query(async ({ ctx, input }) => {
+      await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      return ctx.db.transaction(
+        async (tx) => {
+          const [task] = await tx
+            .select({ id: tasks.id, viewVersion: tasks.cardChangeSeq })
+            .from(tasks)
+            .where(
+              and(
+                taskVisibleToUserSql(ctx.session.user.id),
+                eq(tasks.id, input.taskId),
+                eq(tasks.projectId, input.projectId),
+              ),
+            )
+            .limit(1);
+          if (task === undefined) return null;
+          if (task.viewVersion === null) {
+            throw new InvalidTaskStateProjectionError(task.id);
+          }
+          const state = await resolveTaskState(tx, task.id, { lockRows: false });
+          if (state === null) return null;
+          return taskActionsEnvelopeSchema.parse({
+            viewVersion: task.viewVersion,
+            availableActions: state.availableActions.map(toTaskAvailableAction),
+          });
+        },
+        { isolationLevel: "repeatable read" },
+      );
+    }),
+
+  /**
+   * Bounded durable reconnect feed. The first page captures a project-local
+   * high-water mark; every later page carries that same `throughCursor`, so
+   * concurrent mutations belong to the next reconciliation instead of moving
+   * the end of this one. Candidate keys are selected before the expensive card
+   * projection, which limits composite-state materialization to at most 128 rows.
+   * A cursor below the journal floor may have missed a pruned delete marker:
+   * `resyncCapable` callers get `resync`, older callers a PRECONDITION_FAILED
+   * that stops them advancing their cursor past the pruned delete.
+   */
+  listCardChanges: protectedProcedure
+    .input(
+      z.object({
+        projectId: z.string().min(1),
+        afterCursor: z.number().int().nonnegative(),
+        throughCursor: z.number().int().nonnegative().optional(),
+        limit: z.number().int().positive().max(128).optional().default(128),
+        resyncCapable: z.boolean().optional(),
+      }),
+    )
+    .query(async ({ ctx, input }) => {
+      await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      return ctx.db.transaction(async (tx) => {
+        await tx.execute(sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`);
+
+        // The floor and the markers come from this one snapshot, and a prune
+        // commits both together, so a page sees each pruned marker or its floor.
+        const [counter] = await tx
+          .select({
+            seq: projectTaskCardCounters.seq,
+            floor: projectTaskCardCounters.journalFloorSeq,
+          })
+          .from(projectTaskCardCounters)
+          .where(eq(projectTaskCardCounters.projectId, input.projectId))
+          .limit(1);
+        const resync = input.afterCursor < (counter?.floor ?? 0);
+        if (resync && input.resyncCapable !== true) {
+          throw new TRPCError({
+            code: "PRECONDITION_FAILED",
+            message: "card cursor below journal floor",
+          });
+        }
+        const throughCursor = input.throughCursor ?? counter?.seq ?? 0;
+        // A caller cannot use a later page to expand the captured range.
+        if (throughCursor < input.afterCursor) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "throughCursor precedes afterCursor",
+          });
+        }
+
+        const keyResult = await tx.execute(sql`
+          SELECT task_id, card_change_seq, kind
+          FROM (
+            SELECT c.task_id, c.card_change_seq, c.kind
+              FROM task_card_changes c
+             WHERE c.project_id = ${input.projectId}
+               AND c.kind = 'delete'
+               AND c.card_change_seq > ${input.afterCursor}
+               AND c.card_change_seq <= ${throughCursor}
+            UNION ALL
+            SELECT t.id AS task_id, t.card_change_seq, 'upsert' AS kind
+              FROM tasks t
+             WHERE t.project_id = ${input.projectId}
+               AND ${taskVisibleToUserSql(ctx.session.user.id, { kind: sql`t.kind`, workflowId: sql`t.workflow_id`, createdBy: sql`t.created_by` })}
+               AND t.card_change_seq > ${input.afterCursor}
+               AND t.card_change_seq <= ${throughCursor}
+          ) changes
+          ORDER BY card_change_seq ASC
+          LIMIT ${input.limit + 1}
+        `);
+        const keys = keyResult.rows.map((row) => ({
+          id: String(row.task_id),
+          cardChangeSeq: Number(row.card_change_seq),
+          kind: row.kind === "delete" ? ("delete" as const) : ("upsert" as const),
+        }));
+        const pageKeys = keys.slice(0, input.limit);
+        const hasMore = keys.length > input.limit;
+        const pageIds = pageKeys.filter((row) => row.kind === "upsert").map((row) => row.id);
+        const cardRows =
+          pageIds.length === 0
+            ? []
+            : await tx
+                .select(compositeTaskEntitySelect)
+                .from(tasks)
+                .leftJoin(taskStates, eq(taskStates.taskId, tasks.id))
+                .where(inArray(tasks.id, pageIds));
+        const cards = cardRows.map(materializeSelectedTaskEntity);
+        const cardsById = new Map(cards.map((card) => [card.id, card]));
+        const items = pageKeys.flatMap((key) => {
+          if (key.kind === "delete") return [];
+          const card = cardsById.get(key.id);
+          return card ? [card] : [];
+        });
+        const deletedItems = pageKeys
+          .filter((key) => key.kind === "delete")
+          .map((key) => ({ taskId: key.id, cardChangeSeq: key.cardChangeSeq }));
+        const lastKey = pageKeys.at(-1)?.cardChangeSeq;
+        const nextCursor = hasMore && lastKey !== undefined ? lastKey : throughCursor;
+        return { items, deletedItems, nextCursor, throughCursor, hasMore, resync };
+      });
+    }),
+
+  /** Lightweight provenance groups; task cards keep their shared normalized load. */
+  sidebarSources: protectedProcedure
+    .input(z.object({ projectId: z.string().min(1) }))
+    .query(async ({ ctx, input }) => {
+      await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const [sources, loops] = await Promise.all([
+        ctx.db
+          .selectDistinct({ source: tasks.source })
+          .from(tasks)
+          .where(
+            and(eq(tasks.projectId, input.projectId), taskVisibleToUserSql(ctx.session.user.id)),
+          ),
+        ctx.db
+          .select({
+            id: projectLoops.id,
+            name: projectLoops.name,
+            nextFireAt: projectSubscriptions.nextFireAt,
+          })
+          .from(projectLoops)
+          .leftJoin(projectSubscriptions, eq(projectSubscriptions.loopId, projectLoops.id))
+          .where(eq(projectLoops.projectId, input.projectId))
+          .orderBy(asc(projectLoops.name), asc(projectLoops.id)),
+      ]);
+      return {
+        sources: TASK_SOURCES.filter((source) => sources.some((row) => row.source === source)),
+        loops,
+      };
+    }),
+
+  list: protectedProcedure
+    .input(
+      z
+        .object({
+          projectId: z.string().min(1),
+          relatedTaskId: z.string().min(1).nullable().optional(),
+          // When false (default), terminal/archived tasks are excluded. The
+          // sidebar only renders archived rows behind a toggle, so fetching them
+          // by default bloats this response (it returns every task in a project).
+          includeArchived: z.boolean().optional().default(false),
+          // Task kinds to return — see `taskKindsInput`. Goal tasks are in the
+          // default set: excluding them left a childless goal invisible, and made
+          // an open goal absent from the load, which wrongly tripped the sidebar's
+          // "absent ⇒ archived" reveal.
+          kinds: taskKindsInput,
+        })
+        .strict(),
+    )
+    .query(async ({ ctx, input }) => {
+      await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const visibleKinds = input.kinds;
+      const conditions = [
+        eq(tasks.projectId, input.projectId),
+        inArray(tasks.kind, visibleKinds),
+        taskVisibleToUserSql(ctx.session.user.id),
+      ];
+      if (!input.includeArchived) {
+        // Hide archived tasks (completed/cancelled), but keep any archived task
+        // that a visible (non-archived) task still references via relatedTaskId
+        // — so the sidebar's "→#N" related-task chip doesn't vanish for an
+        // archived parent. A `failed` task stays visible until the user presses
+        // Archive on it, which stamps `errorArchivedAt`; from then on it is
+        // archived like any other closed task.
+        const relSrc = aliasedTable(tasks, "rel_src");
+        const relState = aliasedTable(taskStates, "rel_state");
+        const referencedRelatedIds = ctx.db
+          .select({ id: relSrc.relatedTaskId })
+          .from(relSrc)
+          .innerJoin(relState, eq(relState.taskId, relSrc.id))
+          .where(
+            and(
+              eq(relSrc.projectId, input.projectId),
+              inArray(relSrc.kind, visibleKinds),
+              taskVisibleToUserSql(ctx.session.user.id, relSrc),
+              isNotNull(relSrc.relatedTaskId),
+              or(
+                isNull(relState.outcome),
+                and(eq(relState.outcome, "error"), isNull(relSrc.errorArchivedAt)),
+              ),
+            ),
+          );
+        const archivedFilter = or(
+          isNull(taskStates.taskId),
+          isNull(taskStates.outcome),
+          and(eq(taskStates.outcome, "error"), isNull(tasks.errorArchivedAt)),
+          inArray(tasks.id, referencedRelatedIds),
+        );
+        if (archivedFilter) conditions.push(archivedFilter);
+      }
+      if (input.relatedTaskId === null) {
+        conditions.push(isNull(tasks.relatedTaskId));
+      } else if (input.relatedTaskId !== undefined) {
+        conditions.push(eq(tasks.relatedTaskId, input.relatedTaskId));
+      }
+      const rows = await ctx.db
+        .select(compositeTaskEntitySelect)
+        .from(tasks)
+        .leftJoin(taskStates, eq(taskStates.taskId, tasks.id))
+        .where(and(...conditions))
+        .orderBy(desc(tasks.number));
+      return rows.map(materializeSelectedTaskEntity);
+    }),
+
+  /**
+   * The project's untriaged goal and collab backlog (`loadGoalBacklog`):
+   * which active `setup` drafts belong to a goal or collab without being its
+   * children. The Tasks pane leaves them out of its roots, the sidebar tree
+   * nests them under their creator and the goal page under their parent.
+   * Every membership change publishes `taskListChanged`, which refetches this.
+   */
+  goalBacklog: protectedProcedure
+    .input(z.object({ projectId: z.string().min(1) }))
+    .query(async ({ ctx, input }) => {
+      await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      return { items: await loadGoalBacklog(ctx.db, input.projectId) };
+    }),
+
+  /**
+   * Cheap count of a project's "done" (archived: completed/cancelled) tasks,
+   * backing the left sidebar's project archive toggle (`AppSidebarLeft`) —
+   * the toggle needs a count on every mount but the done tasks themselves only
+   * once the archive is on, and fetching every archived task's full card
+   * just to `.length` it would defeat the point of gating `task.list`'s
+   * `includeArchived` behind opt-in (see the note on `list` above). Pass the
+   * same `kinds` its archive view will list, so the number matches the rows.
+   *
+   * `kinds` and `source` match the archive view's rows. Participation scope
+   * returns total/scoped counts together; the shared listDone pool retains
+   * every task so related chains remain reconstructible client-side.
+   */
+  countDone: protectedProcedure
+    .input(
+      z.object({
+        projectId: z.string().min(1),
+        kinds: taskKindsInput,
+        // The sidebar's person scope (`null`/absent = everyone).
+        participantUserId: z.string().min(1).optional(),
+        source: taskSourceSchema.optional(),
+        // Restrict to the Tasks pane's own rows — see `tasksPaneOnlyInput`.
+        tasksPaneOnly: tasksPaneOnlyInput,
+      }),
+    )
+    .query(({ ctx, input }) => {
+      const read = async (db: AppDb | Tx, excluded: string[]) => {
+        const visibleKinds = input.kinds;
+        const scopedFilter = input.participantUserId
+          ? sql`FILTER (WHERE EXISTS (SELECT 1 FROM task_participants participation WHERE participation.task_id = ${tasks.id} AND participation.user_id = ${input.participantUserId}))`
+          : sql``;
+        const [row] = await db
+          .select({
+            total: count(),
+            scoped: sql<number>`count(*) ${scopedFilter}`.mapWith(Number),
+            missingTaskId: sql<
+              string | null
+            >`min(case when ${taskStates.taskId} is null then ${tasks.id}::text end)`,
+          })
+          .from(tasks)
+          .leftJoin(taskStates, eq(taskStates.taskId, tasks.id))
+          .where(
+            and(
+              eq(tasks.projectId, input.projectId),
+              inArray(tasks.kind, visibleKinds),
+              taskVisibleToUserSql(ctx.session.user.id),
+              input.source ? eq(tasks.source, input.source) : undefined,
+              tasksPaneOnlyFilter(input.tasksPaneOnly),
+              excluded.length ? notInArray(tasks.id, excluded) : undefined,
+              or(
+                isNull(taskStates.taskId),
+                and(
+                  eq(taskStates.phase, "closed"),
+                  or(
+                    inArray(taskStates.outcome, ["success", "abandoned"]),
+                    // A failure joins the done group only once the user archives it.
+                    and(eq(taskStates.outcome, "error"), isNotNull(tasks.errorArchivedAt)),
+                  ),
+                ),
+              ),
+            ),
+          );
+        if (row?.missingTaskId !== null && row?.missingTaskId !== undefined) {
+          throw new InvalidTaskStateProjectionError(row.missingTaskId);
+        }
+        return { total: row?.total ?? 0, scoped: row?.scoped ?? 0 };
+      };
+      return withDonePaneRead(ctx.db, ctx.session.user.id, input, read);
+    }),
+
+  /**
+   * The project's "done" (archived: completed/cancelled) tasks, backing the
+   * left sidebar's project archive view (`AppSidebarLeft`) once the user
+   * actually turns it on. A dedicated query (rather than reusing `list` with
+   * `includeArchived: true`, which would return the non-archived rows again
+   * too) so turning the archive on doesn't re-fetch what's already loaded — see
+   * `countDone` above for the cheap count shown before that and for `taskCardSelect` shape parity.
+   *
+   * `kinds`: see `countDone`; every pane passes the same kinds to both.
+   *
+   * Deliberately NOT creator-scoped, unlike `countDone`: row tooltips walk the
+   * `relatedTaskId` chain through these rows, and a hidden middle node would
+   * cut the chain short (same reason the live `list` load is unscoped). Every
+   * pane applies the person scope client-side over this load instead; the
+   * scope only ever decides which rows are SHOWN, never which are reachable.
+   */
+  listDone: protectedProcedure
+    .input(
+      z.object({
+        projectId: z.string().min(1),
+        kinds: taskKindsInput,
+        source: taskSourceSchema.optional(),
+        // Restrict to the Tasks pane's own rows — see `tasksPaneOnlyInput`.
+        tasksPaneOnly: tasksPaneOnlyInput,
+      }),
+    )
+    .query(({ ctx, input }) => {
+      const read = async (db: AppDb | Tx, excluded: string[]) => {
+        const visibleKinds = input.kinds;
+        const rows = await db
+          .select(compositeTaskEntitySelect)
+          .from(tasks)
+          .leftJoin(taskStates, eq(taskStates.taskId, tasks.id))
+          .where(
+            and(
+              eq(tasks.projectId, input.projectId),
+              inArray(tasks.kind, visibleKinds),
+              taskVisibleToUserSql(ctx.session.user.id),
+              input.source ? eq(tasks.source, input.source) : undefined,
+              tasksPaneOnlyFilter(input.tasksPaneOnly),
+              excluded.length ? notInArray(tasks.id, excluded) : undefined,
+              or(
+                isNull(taskStates.taskId),
+                and(
+                  eq(taskStates.phase, "closed"),
+                  or(
+                    inArray(taskStates.outcome, ["success", "abandoned"]),
+                    // A failure joins the done group only once the user archives it.
+                    and(eq(taskStates.outcome, "error"), isNotNull(tasks.errorArchivedAt)),
+                  ),
+                ),
+              ),
+            ),
+          )
+          // Newest finish first, the order every done list renders in
+          // (`compareDoneTasks` on the client keeps it after live updates).
+          .orderBy(desc(taskStates.finishedAt), desc(tasks.number));
+        return rows.map(materializeSelectedTaskEntity);
+      };
+      return withDonePaneRead(ctx.db, ctx.session.user.id, input, read);
+    }),
+
+  entity: protectedProcedure.input(taskGetInputSchema).query(async ({ ctx, input }) => {
+    await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+    const selector =
+      input.id !== undefined
+        ? eq(tasks.id, input.id)
+        : input.number !== undefined
+          ? eq(tasks.number, input.number)
+          : null;
+    if (selector === null) {
+      throw new TRPCError({ code: "BAD_REQUEST", message: "Task identifier required" });
+    }
+    const [row] = await ctx.db
+      .select(compositeTaskEntitySelect)
+      .from(tasks)
+      .leftJoin(taskStates, eq(taskStates.taskId, tasks.id))
+      .where(
+        and(
+          selector,
+          eq(tasks.projectId, input.projectId),
+          taskVisibleToUserSql(ctx.session.user.id),
+        ),
+      )
+      .limit(1);
+    return row === undefined ? null : materializeSelectedTaskEntity(row);
+  }),
+
+  get: protectedProcedure.input(taskGetInputSchema).query(async ({ ctx, input }) => {
+    await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+
+    let selector;
+    if (input.id !== undefined) {
+      selector = eq(tasks.id, input.id);
+    } else if (input.number !== undefined) {
+      selector = eq(tasks.number, input.number);
+    } else {
+      // `taskGetInputSchema` rejects this before the resolver runs; retain a
+      // fail-closed branch so TypeScript does not require a non-null assertion.
+      throw new TRPCError({ code: "BAD_REQUEST", message: "Task identifier required" });
+    }
+    const rows = await ctx.db
+      .select(taskDetailSelect)
+      .from(tasks)
+      .leftJoin(taskStates, eq(taskStates.taskId, tasks.id))
+      // The project conjunct is NOT optional for either selector. `tasks.number`
+      // is unique per project only, so an unscoped number lookup would return a
+      // *different real task* from a sibling project rather than nothing — a
+      // wrong-task link is far worse than a dead one.
+      .where(
+        and(
+          selector,
+          eq(tasks.projectId, input.projectId),
+          taskVisibleToUserSql(ctx.session.user.id),
+        ),
+      )
+      .limit(1);
+    const row = rows[0];
+    if (row === undefined) return null;
+    return {
+      ...projectClientTask(row),
+      // The text revision this read's title/brief/content belong to: a
+      // cross-project move witnesses it when abandoning the source.
+      textSeq: row.textSeq,
+      state: materializeStoredTaskPresentation(row, row),
+    };
+  }),
+
+  /** Best-effort external conversation permalink; deliberately separate from snapshots. */
+  externalConversationLink: protectedProcedure
+    .input(z.object({ projectId: z.string().min(1), taskId: z.string().min(1) }))
+    .query(async ({ ctx, input }) => {
+      await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const [task] = await ctx.db
+        .select({ id: tasks.id })
+        .from(tasks)
+        .where(
+          and(
+            taskVisibleToUserSql(ctx.session.user.id),
+            eq(tasks.id, input.taskId),
+            eq(tasks.projectId, input.projectId),
+          ),
+        )
+        .limit(1);
+      if (!task) return null;
+      const target = await loadSlackTaskContext(ctx.db, task.id, undefined, ctx.session.user.id);
+      if (!target) return null;
+      try {
+        const { permalink } = await target.client.chatGetPermalink({
+          channel: target.channel,
+          message_ts: target.threadTs,
+          maxRetries: 1,
+        });
+        const url = new URL(permalink);
+        if (url.protocol !== "https:")
+          return {
+            provider: "slack" as const,
+            url: null,
+            reason: `Slack returned a ${url.protocol} permalink, not https:`,
+          };
+        return { provider: "slack" as const, url: url.href };
+      } catch (error) {
+        // Only Slack's own error code is public; other failures stay in the log.
+        if (!(error instanceof SlackApiError))
+          console.warn("[externalConversationLink] permalink lookup failed:", error);
+        return {
+          provider: "slack" as const,
+          url: null,
+          reason:
+            error instanceof SlackApiError
+              ? `Slack refused the permalink lookup (${error.code})`
+              : "Slack permalink lookup failed",
+        };
+      }
+    }),
+
+  create: protectedProcedure
+    .input(
+      z
+        .object({
+          projectId: z.string().min(1),
+          workflowId: z.string().min(1).nullable().optional(),
+          relatedTaskId: z.string().min(1).nullable().optional(),
+          slug: taskSlugSchema,
+          title: taskTitleSchema,
+          content: taskContentSchema,
+          requirePlanApproval: z.boolean().default(true),
+          deliverable: taskDeliverableSchema.optional(),
+          // Empty/omitted means "use project.defaultBranch".
+          baseBranch: z.string().max(256).optional(),
+          documentRefs: documentRefsInputSchema.optional(),
+        })
+        .strict(),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const project = await getProjectForDeliverable(ctx.db, ctx.session.user.id, input.projectId);
+      await assertTrpcMarkdownDiagrams([{ field: "content", markdown: input.content }]);
+      const id = crypto.randomUUID();
+      const commandId = ulid();
+      const urlPolicy = getExternalDocumentUrlPolicy();
+      let attachmentNotices: DocumentAttachmentNoticeTrigger[] = [];
+      const emitted = new EmittedSystemInputs();
+      const resultInvalidationPostcommit: import("@/server/engine/results/invalidation").FrozenResultInvalidationPostcommitCollector =
+        [];
+      await ctx.db.transaction(async (tx) => {
+        const preparedRefs = await prepareNormalDirectHumanDocumentRefsInTransaction(tx, {
+          kind: "direct_human_message",
+          taskId: id,
+          projectId: input.projectId,
+          userId: ctx.session.user.id,
+          normalizedText: normalizeMarkdown(input.content),
+          selectedDocumentRefs: input.documentRefs,
+          urlPolicy,
+          unresolvable: "throw",
+        });
+        await lockProjectInsertFence(tx, input.projectId);
+        if (input.relatedTaskId !== undefined && input.relatedTaskId !== null) {
+          const [related] = await tx
+            .select({ id: tasks.id })
+            .from(tasks)
+            .where(
+              and(
+                eq(tasks.id, input.relatedTaskId),
+                eq(tasks.projectId, input.projectId),
+                not(managerKindSql(tasks.kind)),
+              ),
+            )
+            .limit(1);
+          if (related === undefined) {
+            throw new TRPCError({ code: "BAD_REQUEST", message: "Related task not in project" });
+          }
+        }
+        let kind: "regular" | "collab" = "regular";
+        if (input.workflowId != null && input.workflowId.length > 0) {
+          const wf = await lockWorkflowForKind(tx, input.workflowId, "share");
+          if (wf?.projectId !== input.projectId) {
+            throw new TRPCError({ code: "BAD_REQUEST", message: "Workflow not in project" });
+          }
+          if (wf.deletedAt != null) {
+            throw new TRPCError({ code: "BAD_REQUEST", message: "Workflow is archived" });
+          }
+          const workflowKind = resolveGeneralTaskKindForWorkflow(wf);
+          if (workflowKind === "goal") {
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: "Goal workflows can only be used for goal tasks",
+            });
+          }
+          kind = workflowKind;
+        }
+        const deliverable = input.deliverable ?? (kind === "collab" ? "answer" : "code");
+        if (kind === "collab" && deliverable === "code") {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Collab workflows require an answer deliverable",
+          });
+        }
+        const notReady = await codeDeliverableNotReady(tx, project, deliverable);
+        if (notReady)
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: notReady.message });
+        if (!supportsTaskDeliverable(project, deliverable)) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Code tasks require a project with a repository",
+          });
+        }
+        const number = await allocateProjectOwnedSerial(tx, input.projectId, "task");
+        const policy = taskCreationPolicy({ product: deliverable === "code" ? "code" : "other" });
+        const preferredEffort = await preferredValidationEffort(tx, {
+          userId: ctx.session.user.id,
+          taskId: id,
+          kind,
+          deliveryCode: policy.deliveryCode,
+          currentEffort: "off",
+          workflowId: input.workflowId ?? null,
+        });
+        await createTaskWithLifecycle(tx, {
+          task: withTaskExecutionPolicy({
+            id,
+            projectId: input.projectId,
+            number,
+            kind,
+            workflowId: input.workflowId ?? null,
+            relatedTaskId: input.relatedTaskId ?? null,
+            slug: input.slug,
+            title: input.title,
+            content: input.content,
+            requirePlanApproval: kind === "collab" ? false : input.requirePlanApproval,
+            ...policy,
+            ...(preferredEffort !== null ? { validationEffort: preferredEffort } : {}),
+            origin: "ui",
+            // Answer work has no branch even when a stale/hand-written client
+            // submits one. This is part of the insert, not a repair mutation.
+            baseBranch:
+              deliverable === "code"
+                ? input.baseBranch?.trim()
+                  ? input.baseBranch.trim()
+                  : null
+                : null,
+            createdBy: ctx.session.user.id,
+          }),
+          commandId,
+          ingress: "browser",
+          receipt: { scope: "project", scopeId: input.projectId },
+          beforeLifecycleEvent: async (ownerTx) => {
+            await associateWireframeReferencesInTransaction(ownerTx, {
+              kind: "author_controlled_wireframe_text",
+              markdown: normalizeMarkdown(input.content),
+              taskId: id,
+              actor: { kind: "human", userId: ctx.session.user.id },
+            });
+          },
+          resultInvalidationPostcommit,
+        });
+        attachmentNotices = await attachDirectHumanDocumentRefsInTransaction(tx, {
+          prepared: preparedRefs,
+          emitted,
+          kind: "direct_human_message",
+          normalizedText: normalizeMarkdown(input.content),
+          selectedDocumentRefs: input.documentRefs,
+          urlPolicy,
+          userId: ctx.session.user.id,
+          taskId: id,
+        });
+      });
+      await emitted.publish(ctx.db);
+      await dispatchDocumentAttachmentNotices(ctx.db, attachmentNotices);
+      await invalidationModule.flushFrozenResultInvalidationPostcommit(
+        ctx.db,
+        resultInvalidationPostcommit,
+      );
+      const rows = await ctx.db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+      const row = rows[0];
+      if (!row) {
+        throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Task insert failed" });
+      }
+      const seenSeq = await markCreatorSeen(ctx.db, ctx.session.user.id, row);
+      return { ...(await taskRowWithCompositeState(ctx.db, row)), seenSeq };
+    }),
+
+  createQuick: protectedProcedure
+    .input(
+      z.object({
+        projectId: z.string().min(1),
+        brief: z.string().min(1).max(65535),
+        workflowId: z.string().min(1),
+        relatedTaskId: z.string().min(1).nullable().optional(),
+        // Omitted: on, except a collab, which starts without a plan unless asked.
+        requirePlanApproval: z.boolean().optional(),
+        deliverable: taskDeliverableSchema.optional(),
+        draftId: z.uuid().optional(),
+        // Empty/omitted means "use project.defaultBranch".
+        baseBranch: z.string().max(256).optional(),
+        // 'goal' inserts a kind='goal' task: brief is the goal seed text,
+        // title/content stay empty until the goalie fills content itself —
+        // there is no goal-specific fill_task_details variant (brief-as-seed
+        // is the ONE path, same as a regular quick task). Never enqueued
+        // here either way. A given kind must match the locked workflow's;
+        // omitted, any non-goal workflow decides it.
+        kind: z.enum(["regular", "goal", "collab"]).optional(),
+        documentRefs: documentRefsInputSchema.optional(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const project = await getProjectForDeliverable(ctx.db, ctx.session.user.id, input.projectId);
+      const brief = normalizeMarkdown(input.brief);
+      await assertTrpcMarkdownDiagrams([{ field: "brief", markdown: brief }]);
+      const slug = slugFromBrief(brief);
+      const id = crypto.randomUUID();
+      const userId = ctx.session.user.id;
+      const commandId = input.draftId ?? ulid();
+      const urlPolicy = getExternalDocumentUrlPolicy();
+      let attachmentNotices: DocumentAttachmentNoticeTrigger[] = [];
+      const emitted = new EmittedSystemInputs();
+      let createRequest: CreateTaskWithLifecycleInput | undefined;
+      let createdTaskId = id;
+      const resultInvalidationPostcommit: import("@/server/engine/results/invalidation").FrozenResultInvalidationPostcommitCollector =
+        [];
+      try {
+        await ctx.db.transaction(async (tx) => {
+          const preparedRefs = await prepareNormalDirectHumanDocumentRefsInTransaction(tx, {
+            kind: "direct_human_message",
+            taskId: id,
+            projectId: input.projectId,
+            userId,
+            normalizedText: brief,
+            selectedDocumentRefs: input.documentRefs,
+            urlPolicy,
+            unresolvable: "throw",
+          });
+          await lockProjectInsertFence(tx, input.projectId);
+          if (input.relatedTaskId !== undefined && input.relatedTaskId !== null) {
+            const [related] = await tx
+              .select({ id: tasks.id })
+              .from(tasks)
+              .where(
+                and(
+                  eq(tasks.id, input.relatedTaskId),
+                  eq(tasks.projectId, input.projectId),
+                  not(managerKindSql(tasks.kind)),
+                ),
+              )
+              .limit(1);
+            if (related === undefined) {
+              throw new TRPCError({ code: "BAD_REQUEST", message: "Related task not in project" });
+            }
+          }
+          const wf = await lockWorkflowForKind(tx, input.workflowId, "share");
+          if (wf?.projectId !== input.projectId) {
+            throw new TRPCError({ code: "BAD_REQUEST", message: "Workflow not in project" });
+          }
+          if (wf.deletedAt != null) {
+            throw new TRPCError({ code: "BAD_REQUEST", message: "Workflow is archived" });
+          }
+          const kind = resolveGeneralTaskKindForWorkflow(wf);
+          if ((input.kind === "goal") !== (kind === "goal")) {
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message:
+                input.kind === "goal"
+                  ? "Workflow is not a goal workflow"
+                  : "Goal workflows can only be used for goal tasks",
+            });
+          }
+          if (input.kind !== undefined && input.kind !== kind) {
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: `Workflow ${wf.name} is a ${kind} workflow, not a ${input.kind} workflow`,
+            });
+          }
+          const deliverable = input.deliverable ?? (kind === "collab" ? "answer" : "code");
+          if (kind === "collab" && deliverable === "code") {
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: "Collab workflows require an answer deliverable",
+            });
+          }
+          const notReady = await codeDeliverableNotReady(tx, project, deliverable);
+          if (notReady)
+            throw new TRPCError({ code: "PRECONDITION_FAILED", message: notReady.message });
+          if (!supportsTaskDeliverable(project, deliverable)) {
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: "Code tasks require a project with a repository",
+            });
+          }
+          if (kind === "goal" && deliverable === "answer") {
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: "Goal tasks require a code deliverable",
+            });
+          }
+          const number = await allocateProjectOwnedSerial(tx, input.projectId, "task");
+          const policy = taskCreationPolicy({ product: deliverable === "code" ? "code" : "other" });
+          const preferredEffort = await preferredValidationEffort(tx, {
+            userId,
+            taskId: id,
+            kind,
+            deliveryCode: policy.deliveryCode,
+            currentEffort: "off",
+            workflowId: input.workflowId,
+          });
+          createRequest = {
+            task: withTaskExecutionPolicy({
+              id,
+              projectId: input.projectId,
+              number,
+              kind,
+              workflowId: input.workflowId,
+              relatedTaskId: input.relatedTaskId ?? null,
+              slug,
+              title: "",
+              content: "",
+              brief,
+              requirePlanApproval: input.requirePlanApproval ?? kind !== "collab",
+              ...policy,
+              ...(preferredEffort !== null ? { validationEffort: preferredEffort } : {}),
+              origin: "ui",
+              // Answer work has no branch even when a stale/hand-written client
+              // submits one. This is part of the insert, not a repair mutation.
+              baseBranch:
+                deliverable === "code"
+                  ? input.baseBranch?.trim()
+                    ? input.baseBranch.trim()
+                    : null
+                  : null,
+              createdBy: userId,
+            }),
+            commandId,
+            ingress: "browser",
+            receipt: { scope: "project", scopeId: input.projectId },
+            resultInvalidationPostcommit,
+          };
+          if ((input.documentRefs?.length ?? 0) > 0) {
+            createRequest.receiptPayloadHash = hashTaskStatePayload({
+              kind: "browser_quick_create_with_documents",
+              taskPayloadHash: deriveCreateReplayIdentity(createRequest),
+              documentRefs: input.documentRefs,
+            });
+          }
+          await createTaskWithLifecycle(tx, createRequest);
+          attachmentNotices = await attachDirectHumanDocumentRefsInTransaction(tx, {
+            prepared: preparedRefs,
+            emitted,
+            kind: "direct_human_message",
+            normalizedText: brief,
+            selectedDocumentRefs: input.documentRefs,
+            urlPolicy,
+            userId,
+            taskId: id,
+          });
+          // Promote the draft uploads the brief references. The rest lost
+          // their pill before create; the draft persists across reopen, so
+          // only this point sees every removal.
+          if (input.draftId) {
+            const draftScope = and(
+              eq(uploads.projectId, input.projectId),
+              eq(uploads.draftId, input.draftId),
+              eq(uploads.uploadedBy, userId),
+            );
+            const referenced = extractUploadIds(brief);
+            if (referenced.length > 0) {
+              await tx
+                .update(uploads)
+                .set({ taskId: id, draftId: null })
+                .where(and(draftScope, inArray(uploads.id, referenced)));
+            }
+            await deleteUploads(tx, draftScope);
+          }
+        });
+      } catch (error) {
+        const duplicateClaim =
+          error instanceof DuplicateCreateClaim ||
+          (error instanceof Error && error.name === "DuplicateCreateClaim");
+        if (!duplicateClaim || createRequest === undefined) throw error;
+        createdTaskId = await createTaskWithLifecycle(ctx.db, createRequest);
+      }
+      await emitted.publish(ctx.db);
+      await dispatchDocumentAttachmentNotices(ctx.db, attachmentNotices);
+      await invalidationModule.flushFrozenResultInvalidationPostcommit(
+        ctx.db,
+        resultInvalidationPostcommit,
+      );
+      // Keep the existing 24-hour draft retention boundary.
+      const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000);
+      await ctx.db.transaction((tx) =>
+        deleteUploads(
+          tx,
+          and(
+            eq(uploads.uploadedBy, userId),
+            isNotNull(uploads.draftId),
+            lt(uploads.createdAt, cutoff),
+          ),
+        ),
+      );
+      const rows = await ctx.db.select().from(tasks).where(eq(tasks.id, createdTaskId)).limit(1);
+      const row = rows[0];
+      if (!row) {
+        throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Task insert failed" });
+      }
+      const seenSeq = await markCreatorSeen(ctx.db, userId, row);
+      return { ...(await taskRowWithCompositeState(ctx.db, row)), seenSeq };
+    }),
+
+  /** Duplicate through the canonical clone executor. The source is never mutated. */
+  duplicate: protectedProcedure
+    .input(
+      z.object({
+        projectId: z.string().min(1),
+        sourceTaskId: z.string().min(1),
+        commandId: z.string().min(1).optional(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const [source] = await ctx.db
+        .select({ projectId: tasks.projectId })
+        .from(tasks)
+        .where(and(eq(tasks.id, input.sourceTaskId), taskVisibleToUserSql(ctx.session.user.id)))
+        .limit(1);
+      if (source?.projectId !== input.projectId) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
+      }
+      try {
+        const row = await executeInteractiveTaskClone(ctx.db, {
+          sourceTaskId: input.sourceTaskId,
+          actorUserId: ctx.session.user.id,
+          commandId: input.commandId ?? ulid(),
+        });
+        const seenSeq = await markCreatorSeen(ctx.db, ctx.session.user.id, row);
+        return { ...(await taskRowWithCompositeState(ctx.db, row)), seenSeq };
+      } catch (error) {
+        if (
+          error instanceof TaskCloneRejectedError ||
+          (error instanceof Error && error.name === "TaskCloneRejectedError")
+        ) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: error.message });
+        }
+        throw error;
+      }
+    }),
+
+  update: protectedProcedure
+    .input(
+      z.object({
+        projectId: z.string().min(1),
+        taskId: z.string().min(1),
+        title: taskTitleSchema.optional(),
+        brief: z.string().max(65535).optional(),
+        // Empty content is a real edit: deleting a field's only pill saves "".
+        content: taskUpdateContentSchema.optional(),
+        deliverable: taskDeliverableSchema.optional(),
+        // Empty string clears the override (falls back to project.defaultBranch).
+        baseBranch: z.string().max(256).optional(),
+        documentRefs: documentRefsInputSchema.optional(),
+        /** Uploads the setup editors created; reconciled against the saved text. */
+        uploadIds: z.array(z.uuid()).max(100).optional(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const project = await getProjectForDeliverable(ctx.db, ctx.session.user.id, input.projectId);
+      await assertTrpcMarkdownDiagrams([
+        {
+          field: "brief",
+          markdown: input.brief === undefined ? undefined : normalizeMarkdown(input.brief),
+        },
+        {
+          field: "content",
+          markdown: input.content === undefined ? undefined : normalizeMarkdown(input.content),
+        },
+      ]);
+      if (input.deliverable !== undefined) {
+        const notReady = await codeDeliverableNotReady(ctx.db, project, input.deliverable);
+        if (notReady)
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: notReady.message });
+      }
+      const urlPolicy = getExternalDocumentUrlPolicy();
+      const preparedRefs = new WeakMap<Tx, PreparedDirectHumanDocumentRefs>();
+      let attachmentNotices: DocumentAttachmentNoticeTrigger[] = [];
+      const emitted = new EmittedSystemInputs();
+      // The editor has seen their own text: marked in the edit's transaction,
+      // so the frame that publishes the new `textSeq` never reads as unseen
+      // to them once the response is in.
+      const marked: { seenSeq: number | null } = { seenSeq: null };
+      try {
+        const updated = await commitSetupTaskEdit(
+          ctx.db,
+          {
+            ...input,
+            requireSetup: input.documentRefs !== undefined ? true : undefined,
+            projectSupportsDeliverable: (deliverable) =>
+              supportsTaskDeliverable(project, deliverable),
+          },
+          {
+            rootPrelock: async (tx) => {
+              // Read-only: the task lock follows, and a text changed since
+              // fails the revoke guard instead of locking late.
+              const [current] =
+                input.brief !== undefined || input.content !== undefined
+                  ? await tx
+                      .select({ brief: tasks.brief, content: tasks.content })
+                      .from(tasks)
+                      .where(and(eq(tasks.id, input.taskId), eq(tasks.projectId, input.projectId)))
+                      .limit(1)
+                  : [];
+              preparedRefs.set(
+                tx,
+                await prepareNormalDirectHumanDocumentRefsInTransaction(tx, {
+                  kind: "direct_human_message",
+                  taskId: input.taskId,
+                  userId: ctx.session.user.id,
+                  normalizedText: normalizeMarkdown(
+                    [input.brief, input.content].filter((value) => value !== undefined).join("\n"),
+                  ),
+                  selectedDocumentRefs: input.documentRefs,
+                  urlPolicy,
+                  unresolvable: "throw",
+                  ...(current ? { revocableText: setupAuthorText(current) } : {}),
+                }),
+              );
+            },
+            beforeCommit: async (tx, finalTask, previousTask) => {
+              await recordHumanTaskAction(tx, {
+                taskId: input.taskId,
+                userId: ctx.session.user.id,
+              });
+
+              if (input.baseBranch !== undefined && previousTask.codeTarget !== null)
+                throw new TRPCError({
+                  code: "PRECONDITION_FAILED",
+                  message: `Task ${String(previousTask.number)} follows PR branch ${previousTask.codeTarget.branch}, so its base branch stays ${previousTask.codeTarget.baseBranch}`,
+                });
+              if (finalTask.textSeq > previousTask.textSeq) {
+                await markTaskSeen(tx, {
+                  userId: ctx.session.user.id,
+                  taskId: finalTask.id,
+                  seq: finalTask.textSeq,
+                  textSeq: finalTask.textSeq,
+                });
+                marked.seenSeq = finalTask.textSeq;
+              }
+              const nextText = setupAuthorText(finalTask);
+              await associateWireframeReferencesInTransaction(tx, {
+                kind: "author_controlled_wireframe_text",
+                markdown: nextText,
+                taskId: input.taskId,
+                actor: { kind: "human", userId: ctx.session.user.id },
+              });
+              const normalizedText = normalizeMarkdown(
+                [input.brief, input.content].filter((value) => value !== undefined).join("\n"),
+              );
+              const editsText = input.brief !== undefined || input.content !== undefined;
+              if (!editsText) {
+                attachmentNotices = await attachDirectHumanDocumentRefsInTransaction(tx, {
+                  prepared: preparedRefs.get(tx),
+                  emitted,
+                  kind: "direct_human_message",
+                  normalizedText,
+                  selectedDocumentRefs: input.documentRefs,
+                  urlPolicy,
+                  userId: ctx.session.user.id,
+                  taskId: input.taskId,
+                });
+                return;
+              }
+              // Removing a pill from brief/content detaches what it referenced.
+              const previousText = setupAuthorText(previousTask);
+              attachmentNotices = await reconcileDirectHumanDocumentRefsInTransaction(tx, {
+                prepared: preparedRefs.get(tx),
+                emitted,
+                kind: "direct_human_message",
+                normalizedText,
+                selectedDocumentRefs: input.documentRefs,
+                urlPolicy,
+                userId: ctx.session.user.id,
+                taskId: input.taskId,
+                previousText,
+                nextText,
+              });
+              await detachRemovedWireframeReferencesInTransaction(tx, {
+                taskId: input.taskId,
+                previousMarkdown: previousText,
+                nextMarkdown: nextText,
+              });
+              await reconcileSetupTaskUploadsInTransaction(tx, {
+                projectId: finalTask.projectId,
+                taskId: input.taskId,
+                previousMarkdown: previousText,
+                nextMarkdown: nextText,
+                ownedUploadIds: input.uploadIds,
+              });
+            },
+          },
+        );
+        await emitted.publish(ctx.db);
+        await dispatchDocumentAttachmentNotices(ctx.db, attachmentNotices);
+        await requestArmedChildStart(ctx.db, updated);
+        return { ...updated, seenSeq: marked.seenSeq };
+      } catch (error) {
+        if (error instanceof NormalWorkPreparationChangedError)
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: "Task setup changed while the edit was applied",
+            cause: error,
+          });
+        if (
+          error instanceof SetupTaskMutationRejectedError ||
+          (error instanceof Error && error.name === "SetupTaskMutationRejectedError")
+        ) {
+          const reason =
+            error instanceof SetupTaskMutationRejectedError ? error.reason : "invalid_edit";
+          throw new TRPCError({
+            code:
+              reason === "not_found"
+                ? "NOT_FOUND"
+                : reason === "conflict"
+                  ? "CONFLICT"
+                  : reason === "immutable_code_target"
+                    ? "PRECONDITION_FAILED"
+                    : "BAD_REQUEST",
+            message: error.message,
+            cause: error,
+          });
+        }
+        throw error;
+      }
+    }),
+
+  /**
+   * Set a not-yet-started task's identity: kind (regular, goal or collab), its
+   * workflow and its product, in one write (the setup view's Type and Workflow
+   * controls). Gated to setup; Manager tasks, structural children (goal or
+   * collab children), provider conversations and PR-following tasks keep
+   * their identity. A goal needs Code and a collab is Other; a regular task
+   * keeps its product unless `deliverable` says otherwise. Execution policy,
+   * plan approval, base branch, dev server and validation effort follow the
+   * new identity. Without `workflowId`, regular and goal take the first
+   * workflow of that kind (null when the project has none); collab requires
+   * one. Never re-creates the task; a refusal leaves the row untouched.
+   */
+  setTaskKind: protectedProcedure
+    .input(
+      z
+        .object({
+          projectId: z.string().min(1),
+          taskId: z.string().min(1),
+          kind: z.enum(["regular", "goal", "collab"]),
+          // The workflow the picker chose. Must resolve to `kind`; absent, the
+          // project's first workflow of that kind is used (regular/goal only).
+          workflowId: z.string().min(1).optional(),
+          deliverable: taskDeliverableSchema.optional(),
+        })
+        .refine((input) => input.kind !== "collab" || input.workflowId !== undefined, {
+          message: "A collab task needs a collab workflow",
+          path: ["workflowId"],
+        }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const project = await getProjectForDeliverable(ctx.db, ctx.session.user.id, input.projectId);
+      const existing = await ctx.db
+        .select({ id: tasks.id })
+        .from(tasks)
+        .where(
+          and(
+            taskVisibleToUserSql(ctx.session.user.id),
+            eq(tasks.id, input.taskId),
+            eq(tasks.projectId, input.projectId),
+          ),
+        )
+        .limit(1);
+      if (!existing[0]) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
+      }
+      const updated = await commitTaskCardMutation(
+        ctx.db,
+        {
+          taskId: input.taskId,
+          projectId: input.projectId,
+          writerKind: "task",
+          signals: [{ tag: "taskChanged" }, { tag: "taskListChanged" }],
+        },
+        async (tx) => {
+          const rows = await tx
+            .select()
+            .from(tasks)
+            .where(
+              and(
+                taskVisibleToUserSql(ctx.session.user.id),
+                eq(tasks.id, input.taskId),
+                eq(tasks.projectId, input.projectId),
+              ),
+            )
+            .limit(1)
+            .for(TASK_ROW_LOCK);
+          const task = rows[0];
+          if (!task) {
+            throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
+          }
+          const state = await resolveTaskState(tx, task.id);
+          if (state?.phase !== "setup") {
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: `Task is in ${state?.phase ?? "an unknown phase"}; its kind can only change during setup`,
+            });
+          }
+          if (
+            !canEditTaskIdentity({
+              kind: task.kind,
+              phase: state.phase,
+              goalTaskId: task.goalTaskId,
+              parentTaskId: task.parentTaskId,
+              integrationOriginChannelKey: task.integrationOriginChannelKey,
+            })
+          ) {
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: `Cannot change the kind of this ${task.kind} task`,
+            });
+          }
+          if (task.codeTarget !== null) {
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: `Task ${String(task.number)} follows PR branch ${task.codeTarget.branch}, so it stays a Code task`,
+            });
+          }
+          const currentDeliverable = task.deliveryCode === "required" ? "code" : "answer";
+          if (
+            input.kind === "goal" &&
+            input.deliverable === undefined &&
+            currentDeliverable === "answer"
+          ) {
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: "Answer tasks cannot be changed to goals",
+            });
+          }
+          if (input.kind === "goal" && input.deliverable === "answer") {
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: "Goal tasks require a code deliverable",
+            });
+          }
+          if (input.kind === "collab" && input.deliverable === "code") {
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: "Collab workflows require an answer deliverable",
+            });
+          }
+          const deliverable =
+            input.kind === "goal"
+              ? "code"
+              : input.kind === "collab"
+                ? "answer"
+                : (input.deliverable ?? currentDeliverable);
+          // Readiness gates only an Other → Code change; an existing Code
+          // draft may change workflow on a disconnected repository.
+          if (deliverable === "code" && currentDeliverable !== "code") {
+            const notReady = await codeDeliverableNotReady(tx, project, deliverable);
+            if (notReady)
+              throw new TRPCError({ code: "PRECONDITION_FAILED", message: notReady.message });
+            if (!supportsTaskDeliverable(project, deliverable)) {
+              throw new TRPCError({
+                code: "BAD_REQUEST",
+                message: "Code tasks require a project with a repository",
+              });
+            }
+          }
+
+          // Resolve candidates by stored identity, not "non-goal": collab is a
+          // distinct workflow kind and must never become a regular task's default.
+          // Lock and revalidate each candidate before writing so an identity flip
+          // cannot race this kind/workflow pairing update.
+          let nextWorkflowId: string | null = null;
+          if (input.workflowId !== undefined) {
+            const workflow = await lockWorkflowForKind(tx, input.workflowId, "share");
+            if (!workflow || workflow.projectId !== input.projectId) {
+              throw new TRPCError({
+                code: "BAD_REQUEST",
+                message: `Workflow ${input.workflowId} is not in this project`,
+              });
+            }
+            if (workflow.deletedAt !== null) {
+              throw new TRPCError({
+                code: "BAD_REQUEST",
+                message: `Workflow ${workflow.name} is archived`,
+              });
+            }
+            const workflowKind = resolveGeneralTaskKindForWorkflow(workflow);
+            if (workflowKind !== input.kind) {
+              throw new TRPCError({
+                code: "BAD_REQUEST",
+                message: `Workflow ${workflow.name} is a ${workflowKind} workflow, not a ${input.kind} workflow`,
+              });
+            }
+            nextWorkflowId = workflow.id;
+          } else {
+            const candidateRows = await tx
+              .select({ id: workflows.id })
+              .from(workflows)
+              .where(
+                and(
+                  eq(workflows.projectId, input.projectId),
+                  isNull(workflows.deletedAt),
+                  eq(workflows.isGoalWorkflow, input.kind === "goal"),
+                  eq(workflows.isManagerWorkflow, false),
+                  eq(workflows.isCollabWorkflow, false),
+                ),
+              )
+              .orderBy(asc(workflows.position), asc(workflows.createdAt));
+            for (const candidate of candidateRows) {
+              const workflow = await lockWorkflowForKind(tx, candidate.id, "share");
+              if (
+                workflow?.projectId === input.projectId &&
+                workflow.deletedAt === null &&
+                resolveGeneralTaskKindForWorkflow(workflow) === input.kind
+              ) {
+                nextWorkflowId = workflow.id;
+                break;
+              }
+            }
+          }
+          const policy = taskPolicyForKindChange(task, {
+            kind: input.kind,
+            product: deliverable === "code" ? "code" : "other",
+          });
+          // Other lands as a regular or collab task, both of which validate,
+          // so only the code-only options are cleared.
+          const answerFields =
+            deliverable === "answer" ? { baseBranch: null, runDevServer: false } : {};
+          // The preference applies to a new kind or workflow; a product
+          // toggle on the same workflow keeps the task's chosen effort.
+          const preferredEffort =
+            input.kind === task.kind && nextWorkflowId === task.workflowId
+              ? null
+              : await preferredValidationEffort(tx, {
+                  userId: ctx.session.user.id,
+                  taskId: task.id,
+                  kind: input.kind,
+                  deliveryCode: policy.deliveryCode,
+                  currentEffort: task.validationEffort,
+                  workflowId: nextWorkflowId,
+                });
+          // A collab's child-workflow keys (standard + goal, own + linked
+          // projects) and a goal's (own standard only) are different policies:
+          // entering or leaving collab starts from a clean policy. goal↔regular
+          // keeps them.
+          const resetsChildPolicy =
+            input.kind !== task.kind && (input.kind === "collab" || task.kind === "collab");
+          const childPolicyReset = resetsChildPolicy
+            ? {
+                workerAgentOverrides: (() => {
+                  const kept = Object.fromEntries(
+                    Object.entries(task.workerAgentOverrides ?? {}).filter(
+                      ([key]) => !isChildConfigKey(key),
+                    ),
+                  );
+                  return Object.keys(kept).length > 0 ? kept : null;
+                })(),
+                goalChildValidationEffort: null,
+              }
+            : {};
+          await tx
+            .update(tasks)
+            .set({
+              kind: input.kind,
+              workflowId: nextWorkflowId,
+              ...childPolicyReset,
+              ...policy,
+              ...answerFields,
+              ...(preferredEffort !== null
+                ? {
+                    validationEffort: preferredEffort,
+                    automaticReverificationCutoffValidationNumber: null,
+                  }
+                : {}),
+            })
+            .where(and(eq(tasks.id, input.taskId), taskVisibleToUserSql(ctx.session.user.id)));
+          await recordHumanTaskAction(tx, { taskId: input.taskId, userId: ctx.session.user.id });
+          const updatedRows = await tx
+            .select()
+            .from(tasks)
+            .where(and(eq(tasks.id, input.taskId), taskVisibleToUserSql(ctx.session.user.id)))
+            .limit(1);
+          return updatedRows[0] ?? task;
+        },
+      );
+      return updated;
+    }),
+
+  /**
+   * Rebase a running goal branch onto a proposed base, then persist that base
+   * after the runtime accepts the request. Unlike `update`'s `baseBranch` edit
+   * (regular tasks, `created`-only), this is a post-start operation on a `goal`
+   * task. Goal-only; ownership-checked. Runtime/repository/delivery failures
+   * leave the persisted base untouched.
+   */
+  amendGoalBase: protectedProcedure
+    .input(
+      z.object({
+        projectId: z.string().min(1),
+        taskId: z.string().min(1),
+        requestId: z.uuid().optional(),
+        // Empty string clears the override (falls back to project.defaultBranch).
+        baseBranch: z.string().max(256),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const rows = await ctx.db
+        .select()
+        .from(tasks)
+        .where(
+          and(
+            taskVisibleToUserSql(ctx.session.user.id),
+            eq(tasks.id, input.taskId),
+            eq(tasks.projectId, input.projectId),
+          ),
+        )
+        .limit(1);
+      const task = rows[0];
+      if (!task) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
+      }
+      if (task.codeTarget !== null)
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message: `Task ${String(task.number)} follows PR branch ${task.codeTarget.branch}, so its base branch stays ${task.codeTarget.baseBranch}`,
+        });
+      if (task.kind !== "goal") {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: `This is a ${task.kind} task; only goal tasks can amend their base branch`,
+        });
+      }
+      // Blank input clears the override (falls back to project.defaultBranch).
+      const trimmedBase = input.baseBranch.trim();
+      const nextBase = trimmedBase.length > 0 ? trimmedBase : null;
+      const effectiveBase = nextBase ?? project.defaultBranch;
+      if (effectiveBase) {
+        try {
+          await assertBranchRules(ctx.db, project.id, effectiveBase, {
+            userId: ctx.session.user.id,
+          });
+        } catch (error) {
+          if (!(error instanceof GitProviderError)) throw error;
+          throw new TRPCError({
+            code: "PRECONDITION_FAILED",
+            message: error.wireDetail
+              ? forgeFailureReason({
+                  ...forgeFailureDetail(error),
+                  cause: providerErrorCause(error),
+                  operation: "check branch rules",
+                })
+              : error.message,
+            cause: error,
+          });
+        }
+      }
+      // Runtime I/O intentionally happens outside a transaction and before the
+      // mutation. The proposed target requires a successful fetch and a
+      // durably sent or queued coordinator input.
+      const { baseBranch } = await requestGitRebase(ctx.db, {
+        project,
+        task,
+        userId: ctx.session.user.id,
+        proposedBaseBranch: nextBase,
+        requestId: input.requestId,
+      });
+      // Do not let an older, slower runtime request overwrite a base accepted
+      // and persisted by a newer request. Runtime I/O stays outside a DB
+      // transaction; the originally-read base is the optimistic revision.
+      const originalBaseCondition =
+        task.baseBranch === null ? isNull(tasks.baseBranch) : eq(tasks.baseBranch, task.baseBranch);
+      const updatedTask = await commitTaskCardMutation(
+        ctx.db,
+        {
+          taskId: input.taskId,
+          projectId: input.projectId,
+          writerKind: "task",
+          entitySources: ["tasks", "task_effects"],
+          signals: [{ tag: "taskChanged" }],
+        },
+        async (tx) => {
+          const updatedRows = await tx
+            .update(tasks)
+            .set({ baseBranch: nextBase })
+            .where(
+              and(
+                eq(tasks.id, input.taskId),
+                eq(tasks.projectId, input.projectId),
+                originalBaseCondition,
+              ),
+            )
+            .returning();
+          const persisted = updatedRows[0];
+          if (!persisted) {
+            const currentRows = await tx
+              .select({ baseBranch: tasks.baseBranch })
+              .from(tasks)
+              .where(
+                and(
+                  taskVisibleToUserSql(ctx.session.user.id),
+                  eq(tasks.id, input.taskId),
+                  eq(tasks.projectId, input.projectId),
+                ),
+              )
+              .limit(1);
+            const describe = (branch: string | null | undefined) =>
+              branch ?? `the project default (${project.defaultBranch ?? "none"})`;
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: `Goal base branch changed while the rebase was requested: it is now ${describe(currentRows[0]?.baseBranch)}, not ${describe(task.baseBranch)}; reload and retry`,
+            });
+          }
+          // The rebase can leave the head where it was, and then nothing
+          // re-walks the commit artifacts against the new base.
+          await armCommitArtifactReconcileForBaseChange(tx, {
+            taskId: input.taskId,
+            baseBranch: reconcileBaseBranch({
+              baseBranch: nextBase,
+              defaultBranch: project.defaultBranch,
+            }),
+          });
+          await recordHumanTaskAction(tx, { taskId: input.taskId, userId: ctx.session.user.id });
+          return persisted;
+        },
+      );
+      return { ...updatedTask, rebaseRequested: true as const, baseBranch };
+    }),
+
+  getPendingPlan: protectedProcedure
+    .input(z.object({ projectId: z.string().min(1), taskId: z.string().min(1) }))
+    .query(async ({ ctx, input }) => {
+      await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const trows = await ctx.db
+        .select()
+        .from(tasks)
+        .where(and(eq(tasks.id, input.taskId), taskVisibleToUserSql(ctx.session.user.id)))
+        .limit(1);
+      const task = trows[0];
+      if (task?.projectId !== input.projectId) {
+        return null;
+      }
+      return resolvePendingPlan(ctx.db, input.taskId);
+    }),
+
+  getPreviousPlan: protectedProcedure
+    .input(z.object({ projectId: z.string().min(1), taskId: z.string().min(1) }))
+    .query(async ({ ctx, input }) => {
+      await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const trows = await ctx.db
+        .select()
+        .from(tasks)
+        .where(and(eq(tasks.id, input.taskId), taskVisibleToUserSql(ctx.session.user.id)))
+        .limit(1);
+      const task = trows[0];
+      if (task?.projectId !== input.projectId) {
+        return null;
+      }
+      return resolvePreviousPlan(ctx.db, input.taskId);
+    }),
+
+  getPendingUserQuestion: protectedProcedure
+    .input(z.object({ projectId: z.string().min(1), taskId: z.string().min(1) }))
+    .query(async ({ ctx, input }) => {
+      await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const trows = await ctx.db
+        .select()
+        .from(tasks)
+        .where(and(eq(tasks.id, input.taskId), taskVisibleToUserSql(ctx.session.user.id)))
+        .limit(1);
+      const task = trows[0];
+      if (task?.projectId !== input.projectId) return null;
+      // Visibility is project-wide: any user with project access sees the
+      // open ask_user question. The targetUser is returned so the panel can
+      // display "asking @user_<target>" — answer attribution still follows
+      // whoever actually clicks Submit (see answerUserQuestion mutation).
+      return resolvePendingUserQuestion(ctx.db, input.taskId);
+    }),
+
+  resolveHandoffArtifact: protectedProcedure
+    .input(
+      z.object({
+        projectId: z.string().min(1),
+        taskId: z.string().min(1),
+        handoffId: z.string().min(1),
+      }),
+    )
+    .query(async ({ ctx, input }) => {
+      await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const [viewingTask] = await ctx.db
+        .select({ id: tasks.id })
+        .from(tasks)
+        .where(
+          and(
+            taskVisibleToUserSql(ctx.session.user.id),
+            eq(tasks.id, input.taskId),
+            eq(tasks.projectId, input.projectId),
+          ),
+        )
+        .limit(1);
+      if (!viewingTask) return null;
+      const projected = (await resolveArtifacts(ctx.db, input.taskId, ctx.session.user.id)).find(
+        (row) => row.refData.handoff_id === input.handoffId,
+      );
+      if (!projected) return null;
+      const taskId = projected.refData.target_task_id;
+      const projectId = projected.refData.target_project_id;
+      return typeof taskId === "string" && typeof projectId === "string"
+        ? { taskId, projectId, title: projected.title, href: await buildTaskPath(ctx.db, taskId) }
+        : null;
+    }),
+
+  listArtifacts: protectedProcedure
+    .input(z.object({ projectId: z.string().min(1), taskId: z.string().min(1) }))
+    .query(async ({ ctx, input }) => {
+      await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const trows = await ctx.db
+        .select()
+        .from(tasks)
+        .where(and(eq(tasks.id, input.taskId), taskVisibleToUserSql(ctx.session.user.id)))
+        .limit(1);
+      const task = trows[0];
+      if (task?.projectId !== input.projectId) {
+        return [];
+      }
+      const rows = await ctx.db
+        .select()
+        .from(artifacts)
+        .where(eq(artifacts.taskId, input.taskId))
+        .orderBy(desc(artifacts.createdAt));
+      const projected: typeof rows = [];
+      for (const row of rows)
+        projected.push(await projectHandoffArtifact(ctx.db, row, ctx.session.user.id));
+      return projected;
+    }),
+
+  /**
+   * Fetch a single artifact by id, scoped to the project + task for access
+   * control. Used by `DiffDrawerStack` to lazily load commit refData when
+   * the user clicks a commit artifact in the chat transcript.
+   */
+  getArtifact: protectedProcedure
+    .input(
+      z.object({
+        projectId: z.string().min(1),
+        taskId: z.string().min(1),
+        artifactId: z.string().min(1),
+      }),
+    )
+    .query(async ({ ctx, input }) => {
+      await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const trows = await ctx.db
+        .select()
+        .from(tasks)
+        .where(and(eq(tasks.id, input.taskId), taskVisibleToUserSql(ctx.session.user.id)))
+        .limit(1);
+      const task = trows[0];
+      if (task?.projectId !== input.projectId) return null;
+      const rows = await ctx.db
+        .select()
+        .from(artifacts)
+        .where(and(eq(artifacts.id, input.artifactId), eq(artifacts.taskId, input.taskId)))
+        .limit(1);
+      return rows[0] ? projectHandoffArtifact(ctx.db, rows[0], ctx.session.user.id) : null;
+    }),
+
+  /** Resolve an artifact sequence across the authorized project. */
+  /**
+   * One validation target — a Plan revision or a Result attempt — with every
+   * pass that reviewed it and their findings, for the findings drawer's tabs.
+   * Selected by a pass (the drawer opened from a chat row or a chip lands on
+   * that pass's tab) or by the target itself (the sidebar summary lands on
+   * `All`). `all` is the target's findings collapsed by lineage: a successor
+   * reported by a re-verification hides the original it supersedes, so the
+   * list reads as the target's current findings rather than every pass's.
+   */
+  getValidationTarget: protectedProcedure
+    .input(
+      z.object({
+        projectId: z.string().min(1),
+        taskId: z.string().min(1),
+        selector: z.union([
+          z.object({ validationId: z.string().min(1) }).strict(),
+          z.object({ kind: z.literal("plan"), planId: z.string().min(1) }).strict(),
+          z.object({ kind: z.literal("result"), attemptId: z.string().min(1).nullable() }).strict(),
+        ]),
+      }),
+    )
+    .query(({ ctx, input }) =>
+      ctx.db.transaction(
+        async (tx) => {
+          const readDb = tx as typeof ctx.db & typeof tx;
+          await getProjectForUser(readDb, ctx.session.user.id, input.projectId);
+          const [task] = await readDb
+            .select({
+              projectId: tasks.projectId,
+              projectSlug: projects.slug,
+              viewVersion: tasks.cardChangeSeq,
+            })
+            .from(tasks)
+            .innerJoin(projects, eq(projects.id, tasks.projectId))
+            .where(and(eq(tasks.id, input.taskId), taskVisibleToUserSql(ctx.session.user.id)))
+            .limit(1);
+          if (task?.projectId !== input.projectId || task.viewVersion === null) return null;
+
+          let target:
+            | { kind: "plan"; planId: string | null }
+            | { kind: "result"; attemptId: string | null };
+          let selectedValidationId: string | null = null;
+          if ("validationId" in input.selector) {
+            const [pass] = await readDb
+              .select({
+                id: validations.id,
+                kind: validations.kind,
+                planId: validations.planId,
+                attemptId: validations.attemptId,
+              })
+              .from(validations)
+              .where(
+                and(
+                  eq(validations.id, input.selector.validationId),
+                  eq(validations.taskId, input.taskId),
+                ),
+              )
+              .limit(1);
+            if (!pass) return null;
+            selectedValidationId = pass.id;
+            target =
+              pass.kind === "plan"
+                ? { kind: "plan", planId: pass.planId }
+                : { kind: "result", attemptId: pass.attemptId };
+          } else {
+            target = input.selector;
+          }
+          // A selector names one revision or attempt but scopes the whole PLAN
+          // CYCLE or RESULT: a later revision's or attempt's pass resolves findings
+          // an earlier one's pass reported, so the report of one alone would show
+          // a resolution with nothing resolved.
+          const planCycle =
+            target.kind === "plan" && target.planId !== null
+              ? await readDb
+                  .select({ cycle: plans.cycle, number: taskPlanCycleClaims.number })
+                  .from(plans)
+                  .innerJoin(
+                    taskPlanCycleClaims,
+                    and(
+                      eq(taskPlanCycleClaims.taskId, plans.taskId),
+                      eq(taskPlanCycleClaims.cycle, plans.cycle),
+                    ),
+                  )
+                  .where(and(eq(plans.id, target.planId), eq(plans.taskId, input.taskId)))
+                  .limit(1)
+                  .then((rows) => rows[0] ?? null)
+              : null;
+          const result =
+            target.kind === "result" && target.attemptId !== null
+              ? await readDb
+                  .select({ id: taskResults.id, number: taskResults.number })
+                  .from(resultAttempts)
+                  .innerJoin(taskResults, eq(taskResults.id, resultAttempts.resultId))
+                  .where(
+                    and(
+                      eq(resultAttempts.id, target.attemptId),
+                      eq(resultAttempts.taskId, input.taskId),
+                      eq(resultAttempts.projectId, input.projectId),
+                    ),
+                  )
+                  .limit(1)
+                  .then((rows) => rows[0] ?? null)
+              : null;
+          if (target.kind === "result" && target.attemptId !== null && result === null) return null;
+
+          const targetPredicate =
+            target.kind === "plan"
+              ? planCycle === null
+                ? isNull(validations.planId)
+                : inArray(
+                    validations.planId,
+                    readDb
+                      .select({ id: plans.id })
+                      .from(plans)
+                      .where(and(eq(plans.taskId, input.taskId), eq(plans.cycle, planCycle.cycle))),
+                  )
+              : result === null
+                ? isNull(validations.attemptId)
+                : inArray(
+                    validations.attemptId,
+                    readDb
+                      .select({ id: resultAttempts.id })
+                      .from(resultAttempts)
+                      .where(eq(resultAttempts.resultId, result.id)),
+                  );
+          const passRows = await readDb
+            .select({
+              id: validations.id,
+              number: validations.number,
+              attempt: validations.attempt,
+              purpose: validations.purpose,
+              status: validations.status,
+              completedAt: validations.completedAt,
+              summary: validations.result,
+            })
+            .from(validations)
+            .where(
+              and(
+                eq(validations.taskId, input.taskId),
+                eq(validations.kind, target.kind),
+                targetPredicate,
+              ),
+            )
+            .orderBy(asc(validations.number));
+          const findings = await findingViews(readDb, {
+            validationIds: passRows.map((pass) => pass.id),
+          });
+          // Latest finding per lineage: the views arrive in pass order, so the
+          // last row seen for a root is the newest successor.
+          const latestByRoot = new Map<string, FindingView>();
+          for (const finding of findings) {
+            latestByRoot.set(finding.lineageRootFindingId, finding);
+          }
+          const severityOrder = { BLOCKER: 0, MAJOR: 1, MINOR: 2 } as const;
+          const all = [...latestByRoot.values()].sort(
+            (a, b) =>
+              Number(a.status !== "open") - Number(b.status !== "open") ||
+              severityOrder[a.severity] - severityOrder[b.severity] ||
+              a.ref.localeCompare(b.ref),
+          );
+
+          const label =
+            target.kind === "plan"
+              ? planCycle
+                ? formatPlanRef(task.projectSlug, planCycle.number)
+                : "Plan"
+              : result
+                ? formatResultRef(task.projectSlug, result.number)
+                : "Result";
+          const canActOnFindings = await taskAcceptsFindingOwnerActions(readDb, input.taskId);
+          return {
+            viewVersion: task.viewVersion,
+            target: {
+              kind: target.kind,
+              label,
+              canActOnFindings,
+              // A Result's review lives in its Result drawer; these are what the
+              // findings body hands over when it gets a Result target.
+              resultId: result?.id ?? null,
+              attemptId: target.kind === "result" ? target.attemptId : null,
+            },
+            passes: passRows.map((pass) => ({
+              id: pass.id,
+              attempt: pass.attempt,
+              purpose: pass.purpose,
+              status: pass.status,
+              completedAt: pass.completedAt,
+              // A member's cancel stores its reason as the pass result; it is
+              // no validator report, and nothing failed to explain.
+              summary:
+                pass.status === "cancelled" &&
+                pass.summary !== null &&
+                isMemberValidationCancellation({ reason: pass.summary })
+                  ? null
+                  : pass.summary,
+              findings: findings.filter((finding) => finding.validationId === pass.id),
+            })),
+            all,
+            selectedValidationId,
+          };
+        },
+        { isolationLevel: "repeatable read" },
+      ),
+    ),
+
+  listAgents: protectedProcedure
+    .input(z.object({ projectId: z.string().min(1), taskId: z.string().min(1) }))
+    .query(async ({ ctx, input }) => {
+      await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const trows = await ctx.db
+        .select()
+        .from(tasks)
+        .where(and(eq(tasks.id, input.taskId), taskVisibleToUserSql(ctx.session.user.id)))
+        .limit(1);
+      const task = trows[0];
+      if (task?.projectId !== input.projectId) {
+        return [];
+      }
+      return resolveAgents(ctx.db, input.taskId);
+    }),
+
+  /**
+   * Slack display names for the `<@U…>` mentions a transcript is showing.
+   *
+   * Read at RENDER time, never written into an event: a name baked into a
+   * persisted event payload would sit in every reader's IndexedDB
+   * journal and go on naming somebody by a handle they dropped months ago. Same
+   * discipline `slackChannelName` follows, and the same degradation — an id with
+   * no cached name is simply absent from the answer and renders encoded.
+   *
+   * Scoped through the viewer's accessible task channel, or the task's frozen
+   * origin when no channel is specified. A project may hold bindings to two
+   * Slack installations, and a name cached for `U04ABC` in one workspace is a
+   * different person in the other.
+   *
+   * The ids come from the client, which is what makes the query lazy — a
+   * transcript with no Slack mentions costs nothing. They are ids of people
+   * already speaking or being spoken about in a conversation this member can
+   * read, and the answer is a display name and nothing else.
+   */
+  slackMentionNames: protectedProcedure
+    .input(
+      z.object({
+        projectId: z.string().min(1),
+        taskId: z.string().min(1),
+        channelId: z.string().optional(),
+        ids: z
+          .array(z.string().regex(/^[UW][A-Z0-9]{1,20}$/))
+          .max(SLACK_MENTION_LOOKUP_MAX)
+          .default([]),
+      }),
+    )
+    .query(async ({ ctx, input }): Promise<Record<string, string>> => {
+      if (input.ids.length === 0) return {};
+      await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      if (input.channelId !== undefined) {
+        if (!z.uuid().safeParse(input.channelId).success) return {};
+        return readSlackChannelMentionNames(ctx.db, {
+          ...input,
+          channelId: input.channelId,
+          viewerUserId: ctx.session.user.id,
+        });
+      }
+      const context = await loadSlackOriginBindingContext(
+        ctx.db,
+        input.taskId,
+        ctx.session.user.id,
+      );
+      if (context?.project.id !== input.projectId) return {};
+      const names = await readEntityNamesForIds(ctx.db, {
+        accountIntegrationId: context.integration.id,
+        kind: "user",
+        externalIds: input.ids,
+      });
+      return Object.fromEntries(names);
+    }),
+
+  sidebarContext: protectedProcedure
+    .input(z.object({ projectId: z.string().min(1), taskId: z.string().min(1) }))
+    .query(async ({ ctx, input }) => {
+      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const trow = (
+        await ctx.db
+          .select()
+          .from(tasks)
+          .where(and(eq(tasks.id, input.taskId), taskVisibleToUserSql(ctx.session.user.id)))
+          .limit(1)
+      )[0];
+      if (trow?.projectId !== input.projectId) return null;
+      return resolveSidebarContext(ctx.db, project, trow, ctx.session.user.id);
+    }),
+
+  snapshot: protectedProcedure
+    .input(z.object({ projectId: z.string().min(1), taskId: z.string().min(1) }))
+    .query(async ({ ctx, input }) => {
+      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const trow = (
+        await ctx.db
+          .select({ id: tasks.id, projectId: tasks.projectId })
+          .from(tasks)
+          .where(and(eq(tasks.id, input.taskId), taskVisibleToUserSql(ctx.session.user.id)))
+          .limit(1)
+      )[0];
+      if (trow?.projectId !== input.projectId) return null;
+      return resolveTaskSnapshot(ctx.db, project, trow, ctx.session.user.id);
+    }),
+
+  listTodos: protectedProcedure
+    .input(z.object({ projectId: z.string().min(1), taskId: z.string().min(1) }))
+    .query(async ({ ctx, input }) => {
+      await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const trow = (
+        await ctx.db
+          .select({ id: tasks.id, projectId: tasks.projectId })
+          .from(tasks)
+          .where(and(eq(tasks.id, input.taskId), taskVisibleToUserSql(ctx.session.user.id)))
+          .limit(1)
+      )[0];
+
+      if (trow?.projectId !== input.projectId) return [];
+
+      return resolveTodos(ctx.db, input.taskId);
+    }),
+
+  loadPreviousSession: protectedProcedure
+    .input(
+      z.object({
+        projectId: z.string().min(1),
+        taskId: z.string().min(1),
+        beforeEventId: z.string().min(1),
+        /** The caller's task-chat verbosity. An explicit input, not a server-side
+         *  re-read, for the same reason the socket takes it from the query string:
+         *  the two must agree exactly. Safe as an input here where it would not be
+         *  on `task.snapshot` — this is an imperative `.fetch` with no shared
+         *  react-query cache entry to fragment. */
+        verbose: z.boolean(),
+      }),
+    )
+    .query(async ({ ctx, input }) => {
+      await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const trows = await ctx.db
+        .select()
+        .from(tasks)
+        .where(and(eq(tasks.id, input.taskId), taskVisibleToUserSql(ctx.session.user.id)))
+        .limit(1);
+      const task = trows[0];
+      if (task?.projectId !== input.projectId) {
+        return [];
+      }
+
+      // Find the previous ConversationReset event to scope to one session
+      const prevResetRows = await ctx.db
+        .select({ id: events.id })
+        .from(events)
+        .where(
+          and(
+            eq(events.taskId, input.taskId),
+            eq(events.eventType, "ConversationReset"),
+            lt(events.id, input.beforeEventId),
+          ),
+        )
+        .orderBy(desc(events.id))
+        .limit(1);
+      const floorId = prevResetRows[0]?.id ?? null;
+
+      // Internal document rows are excluded here, before LIMIT, so they never
+      // spend the page cap.
+      const conditions = [
+        eq(events.taskId, input.taskId),
+        lt(events.id, input.beforeEventId),
+        excludeInternalTaskEventsWhere(),
+      ];
+      if (floorId) {
+        conditions.push(gte(events.id, floorId));
+      }
+      const visible = verbosityWhere(input.verbose ? "verbose" : "concise");
+      if (visible) {
+        conditions.push(visible);
+      }
+
+      // The same collapse `/ws/ui` applies, scoped to the SAME window. Without
+      // it the 2000-row cap below is spent on machine churn — the runtime emits
+      // one `working` AgentStateChanged per tool call, and they are the large
+      // majority of a working session's rows — and the conversation this page
+      // exists to show falls off the end of the limit.
+      //
+      // The window, not the whole task: `max(id)` over a wider range can name a
+      // row above `beforeEventId`, which would suppress every row inside the
+      // page and return nothing for that agent.
+      //
+      // Latest-only working retention: a finished session never feeds the live
+      // status fold, so the rows catch-up keeps for it would only spend the cap.
+      const collapsed = await loadCollapsedReplayFilter(ctx.db, input.taskId, and(...conditions), {
+        workingRetention: "latest",
+      });
+      if (collapsed.where) {
+        conditions.push(collapsed.where);
+      }
+
+      const rows = await ctx.db
+        .select()
+        .from(events)
+        .where(and(...conditions))
+        .orderBy(asc(events.id))
+        .limit(2000);
+
+      return (await projectHandoffEvents(ctx.db, rows, ctx.session.user.id)).flatMap(
+        (r) => uiEventWireFromRowOrNull(r) ?? [],
+      );
+    }),
+});
+
+/**
+ * A draft its creator just wrote starts out seen by them. Returns the seen seq,
+ * which the create mutations hand back so the creator's open sidebar can patch
+ * its `taskSeen.list` cache.
+ */
+async function markCreatorSeen(
+  db: AppDb,
+  userId: string,
+  task: { id: string; textSeq: number },
+): Promise<number> {
+  await markTaskSeen(db, { userId, taskId: task.id, seq: task.textSeq, textSeq: task.textSeq });
+  return task.textSeq;
+}
+
+/** The author-controlled setup text: brief and content as saved. */
+function setupAuthorText(task: { brief: string | null; content: string }): string {
+  return [task.brief, task.content].filter(Boolean).join("\n");
+}
+
+export const taskRouter = router({
+  channels: router({
+    list: protectedProcedure
+      .input(z.strictObject({ taskId: z.string().min(1) }))
+      .query(({ ctx, input }) => listHumanTaskChannels(ctx.db, ctx.session.user.id, input.taskId)),
+  }),
+  detachChannel: protectedProcedure
+    .input(z.strictObject({ taskId: z.string().min(1), channelId: z.uuid() }))
+    .mutation(({ ctx, input }) =>
+      detachTaskChannel(ctx.db, {
+        ...input,
+        actorUserId: ctx.session.user.id,
+      }),
+    ),
+  ...taskCrudRouter._def.procedures,
+  ...taskOrchestrationRouter._def.procedures,
+  ...taskHeavySlicesRouter._def.procedures,
+  ...taskLabelingRouter._def.procedures,
+});

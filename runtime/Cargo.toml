@@ -1,0 +1,160 @@
+[package]
+name = "unc"
+version = "0.1.0"
+edition = "2021"
+description = "PTY-based agent CLI runtime with Claude adapter"
+license = "AGPL-3.0-or-later"
+
+[features]
+default = []
+test-support = []
+live-command-policy-e2e = []
+
+[lib]
+name = "unc_runtime"
+path = "src/lib.rs"
+
+[[bin]]
+name = "unc"
+path = "src/main.rs"
+
+[[bin]]
+name = "unc-init"
+path = "src/bin/unc_init.rs"
+
+[[bin]]
+name = "http_test_server"
+path = "src/bin/http_test_server.rs"
+
+[[bin]]
+name = "mem"
+path = "src/bin/mem.rs"
+
+[[bin]]
+name = "doc"
+path = "src/bin/doc.rs"
+
+[[bin]]
+name = "generate_protocol_fixtures"
+path = "src/bin/generate_protocol_fixtures.rs"
+
+[[bin]]
+name = "outbox_bench"
+path = "src/bin/outbox_bench.rs"
+
+[[test]]
+name = "command_policy_claude_e2e"
+path = "tests/command_policy_claude_e2e.rs"
+required-features = ["live-command-policy-e2e"]
+
+[[test]]
+name = "command_policy_codex_e2e"
+path = "tests/command_policy_codex_e2e.rs"
+required-features = ["live-command-policy-e2e"]
+
+[[test]]
+name = "command_policy_opencode_e2e"
+path = "tests/command_policy_opencode_e2e.rs"
+required-features = ["live-command-policy-e2e"]
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+async-trait = "0.1"
+thiserror = "2"
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+pty-process = { version = "0.5", features = ["async"] }
+# `https` + `ssh`: credentialed clone/fetch/push run in-process (src/git_transport.rs)
+# so no git child process ever holds a forge credential.
+git2 = { version = "0.21", features = ["https", "ssh"] }
+# Raw `git_libgit2_opts` for options git2 has no wrapper for (gitdir fsync).
+libgit2-sys = "0.18"
+notify = "8"
+notify-debouncer-mini = "0.7"
+nix = { version = "0.31", features = ["signal", "process", "user"] }
+libc = "0.2"
+uuid = { version = "1", features = ["v4", "serde"] }
+fastrand = "2"
+sha2 = "0.11"
+png = "0.18"
+strip-ansi-escapes = "0.2"
+vt100 = "0.16"
+tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
+axum = "0.8"
+reqwest = { version = "0.13", features = ["json", "stream"] }
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+url = { version = "2", features = ["serde"] }
+percent-encoding = "2"
+tempfile = "3"
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = "0.3"
+fs2 = "0.4"
+# `ReaderStream`: the session-export upload streams a zip off disk rather than
+# buffering it (transcripts reach 17 MB).
+tokio-util = { version = "0.7", features = ["io"] }
+base64 = "0.23"
+# Session export: the zip is assembled on the runtime's own disk and streamed
+# to the control plane — transcripts routinely exceed the WS payload cap.
+zip = { version = "8", default-features = false, features = ["deflate"] }
+regex = "1"
+rustix = { version = "1", features = ["fs", "process"] }
+# Docker attribution proxy + reaper (src/docker): a unix-socket HTTP proxy in
+# front of the daemon. hyper is used directly rather than axum/reqwest because
+# this is the one place that needs BOTH ends of an HTTP/1.1 connection under our
+# control — request bodies rewritten mid-flight, responses streamed unbuffered,
+# and 101 upgrades (`docker run -it`, `exec`) spliced through. All three already
+# ship in the tree via axum; only the direct dependency edge is new.
+hyper = { version = "1", features = ["server", "client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+# Telemetry: optional OTLP export of runtime spans+logs to the same collector
+# as the control plane. Activated only when OTEL_EXPORTER_OTLP_ENDPOINT is set;
+# otherwise the runtime logs to stdout via tracing-subscriber fmt only.
+opentelemetry = "0.33"
+# The SDK's default batch span/log processors export from their own OS threads,
+# so the OTLP exporter needs a blocking HTTP client (reqwest-blocking-client).
+opentelemetry_sdk = "0.33"
+# `reqwest-rustls` gives the exporter's HTTP client TLS (rustls, verified
+# against the system CA store). Without it only a plain-HTTP collector is
+# reachable; the k8s guests export over HTTPS to the public ingest host.
+opentelemetry-otlp = { version = "0.33", default-features = false, features = [
+  "http-proto",
+  "reqwest-blocking-client",
+  "reqwest-rustls",
+  "trace",
+  "logs",
+] }
+opentelemetry-appender-tracing = "0.33"
+tracing-opentelemetry = "0.34"
+hpke = { version = "0.13", default-features = false, features = ["alloc", "x25519"] }
+rand = "0.9"
+zeroize = "1.9"
+
+kbs_protocol = { git = "https://github.com/confidential-containers/guest-components.git", rev = "da8d93f2797088a5f0636c8c1eeb31da73784fe8", default-features = false, features = [
+  "background_check",
+  "passport",
+  "rust-crypto",
+] }
+
+kbs-types = "0.15"
+flate2 = "1"
+toml = "1"
+base64_022 = { package = "base64", version = "0.22" }
+p256 = { version = "0.13", features = ["ecdsa", "pem", "pkcs8"] }
+openssl = "0.10"
+ipnet = "2"
+
+
+[dev-dependencies]
+# Git transport tests: loopback HTTPS forge (rcgen CA + native-tls) and SSH forge.
+rcgen = "0.14"
+native-tls = "0.2"
+tokio-native-tls = "0.3"
+russh = "0.64"
+tokio-test = "0.4"
+assert_matches = "1"

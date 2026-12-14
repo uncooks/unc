@@ -1,0 +1,38 @@
+e 
+
+
+
+
+
+
+
+exit      Exitthe REPL                                                   effortSet effort level for modelusge                                                export Export the current conversation to a file or clipboardexploreet-skill for internl codebase exploration at varying depths (quick/deep/architecture) (user)extra-usageonfigure extrausage to kep working when limis are hiqlty-checkCode quality chcks, formatting, and metrics via qlty CLI (user)    
+x 
+
+
+
+
+
+
+
+xpExport thecurrent conversation to a file or clipboardloreMeta-skillfo iernal codebase exploratinat varying depths (quick/deep/architecture) (user)tra-usageConfigure exta usage to kep working when limits are hit                                      build      Wrkflow orchestratorhat chains existingskillforfeature development (user)research-externalExtrnal research workflow for docs,wb, APIs -NOT codebase exploration (user)
+i 
+
+
+
+
+
+
+
+build Workflow orhestrator that chains existing skils fo feature devalopment (user)perplexity-searchAI-poweredwebsearch, research,and resoning vi Perplexiy (user)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         /exit 
+
+
+
+
+demofolder-orangeWE-example new ornge, abstract, toy mockvalue toy Demofolder(red)            extra-usage      Configu extra usage to kep working when limits ar hit           
+/contextVisualizecurrentcontextusageasacoloredgrid
+/abstract-notebookNotebookabstracttemplatemapdemo,new,NOTe-MAPnotebookdemoproject(read)
+/draftTemplateexampleplacetestpurplenotebookorangemapexampleplaceholder(read)
+
+Resume this session with:
+claude --resume 11111111-2222-4333-8444-555555555555

@@ -1,0 +1,534 @@
+//! Structured secret-consuming operations admitted by the runtime.
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::kbs::SecretString;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GitProviderKind {
+    Github,
+    Gitlab,
+}
+
+/// Authentication selected by the control plane for one forge credential.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GitAuthScheme {
+    GithubToken,
+    GitlabPrivateToken,
+    GitlabOauth,
+}
+
+impl GitAuthScheme {
+    pub fn matches_provider(self, provider: GitProviderKind) -> bool {
+        matches!(
+            (self, provider),
+            (Self::GithubToken, GitProviderKind::Github)
+                | (
+                    Self::GitlabPrivateToken | Self::GitlabOauth,
+                    GitProviderKind::Gitlab
+                )
+        )
+    }
+
+    pub fn git_username(self) -> &'static str {
+        match self {
+            Self::GitlabOauth => "oauth2",
+            Self::GithubToken | Self::GitlabPrivateToken => "x-access-token",
+        }
+    }
+}
+
+/// Repository-scoped conversation; `pr` denotes a GitLab merge request IID.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ForgeCommentTarget {
+    pub kind: ForgeCommentKind,
+    pub number: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ForgeCommentKind {
+    Issue,
+    Pr,
+}
+
+/// Shared list-state filter: closed includes merged change requests.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ForgeItemListState {
+    Open,
+    Closed,
+    All,
+}
+
+/// Portable reaction vocabulary, serialized using GitHub's content names.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ForgeReaction {
+    #[serde(rename = "+1")]
+    PlusOne,
+    #[serde(rename = "-1")]
+    MinusOne,
+    #[serde(rename = "laugh")]
+    Laugh,
+    #[serde(rename = "confused")]
+    Confused,
+    #[serde(rename = "heart")]
+    Heart,
+    #[serde(rename = "hooray")]
+    Hooray,
+    #[serde(rename = "rocket")]
+    Rocket,
+    #[serde(rename = "eyes")]
+    Eyes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderResultFeature {
+    MissingCommit,
+    ComponentDetail,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PullRequestUpdateState {
+    Closed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum ProviderOperation {
+    /// Host-scoped lookup of an arbitrary provider user login.
+    ResolveUser {
+        login: String,
+    },
+    GetPostingIdentity {
+        expected_repository_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app_slug: Option<String>,
+    },
+    ListForgeItems {
+        expected_repository_id: String,
+        target_kind: ForgeCommentKind,
+        state: ForgeItemListState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<u32>,
+    },
+    ReadForgeItem {
+        expected_repository_id: String,
+        target_kind: ForgeCommentKind,
+        number: u64,
+        include_conversation: bool,
+        allow_confidential: bool,
+    },
+    ReadConversation {
+        expected_repository_id: String,
+        target: ForgeCommentTarget,
+    },
+    GetCommentTarget {
+        expected_repository_id: String,
+        target: ForgeCommentTarget,
+    },
+    PostComment {
+        expected_repository_id: String,
+        target: ForgeCommentTarget,
+        body: String,
+    },
+    UpdateComment {
+        expected_repository_id: String,
+        target: ForgeCommentTarget,
+        comment_id: String,
+        body: String,
+    },
+    DeleteComment {
+        expected_repository_id: String,
+        target: ForgeCommentTarget,
+        comment_id: String,
+    },
+    AddReaction {
+        expected_repository_id: String,
+        target: ForgeCommentTarget,
+        comment_id: String,
+        reaction: ForgeReaction,
+        author_id: String,
+    },
+    RemoveReaction {
+        expected_repository_id: String,
+        target: ForgeCommentTarget,
+        comment_id: String,
+        reaction_id: String,
+    },
+    FindCommentByMarker {
+        expected_repository_id: String,
+        target: ForgeCommentTarget,
+        marker: String,
+        author_id: String,
+    },
+    ResolveTagCommit {
+        expected_repository_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        object_sha: Option<String>,
+    },
+    ListOpenPullRequestsByHead {
+        expected_repository_id: String,
+        head_branch: String,
+    },
+    GetPullRequestTarget {
+        expected_repository_id: String,
+        number: u64,
+    },
+    #[serde(rename = "request_reviewers")]
+    RequestReviewers {
+        expected_repository_id: String,
+        number: u64,
+        user_id: String,
+        login: String,
+    },
+    CheckUserPushAccess {
+        user_id: String,
+        login: String,
+    },
+    #[serde(rename = "branch_rules")]
+    BranchRules {
+        branch: String,
+    },
+    Probe,
+    ValidateCredentials {
+        default_branch: String,
+    },
+    CheckBranch {
+        branch: String,
+    },
+    PushBranch {
+        branch_name: String,
+        base_sha_or_ref: String,
+    },
+    RegisterWebhook {
+        webhook_url: String,
+        secret: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signing_secret: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        defer_activation: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        registration_id: Option<String>,
+    },
+    FindWebhookRegistration {
+        registration_id: String,
+        webhook_url: String,
+    },
+    UpdateWebhookEvents {
+        webhook_id: String,
+        webhook_url: String,
+        secret: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disabled: Option<bool>,
+    },
+    DeleteWebhook {
+        webhook_id: String,
+    },
+    ListRepoFiles {
+        r#ref: String,
+    },
+    FindPullRequests {
+        expected_repository_id: String,
+        head_branch: String,
+        base_branch: String,
+    },
+    CreatePullRequest {
+        expected_repository_id: String,
+        head_branch: String,
+        base_branch: String,
+        title: String,
+        body: Option<String>,
+    },
+    UpdatePullRequest {
+        expected_repository_id: String,
+        number: u64,
+        title: Option<String>,
+        body: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<PullRequestUpdateState>,
+    },
+    GetPullRequest {
+        expected_repository_id: String,
+        number: u64,
+    },
+    MergePullRequest {
+        number: u64,
+        expected_head_sha: String,
+        /// The branch the merge was authorized into. The adapter refuses to
+        /// send the merge when the pull request targets another branch.
+        expected_base_branch: String,
+        trace_id: Option<String>,
+    },
+    ListOpenMergeRequests {
+        target_branch: String,
+    },
+    GetCollaboratorPermission {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_repository_id: Option<String>,
+        login: String,
+        user_id: String,
+    },
+    GetMemberAccessLevel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_repository_id: Option<String>,
+        user_id: String,
+    },
+    ReadCommitChecks {
+        expected_repository_id: String,
+        sha: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pull_request_number: Option<u64>,
+    },
+    ReadFailedJobDetails {
+        expected_repository_id: String,
+        id: String,
+    },
+    /// Lists the provider artifacts of one failed job: the workflow run's
+    /// artifacts on GitHub, the job archive on GitLab.
+    ListCiJobArtifacts {
+        expected_repository_id: String,
+        id: String,
+    },
+    /// Downloads the listed artifacts of one scope, redacts and repacks them
+    /// into one zip, and streams it to the control plane's capability URL.
+    UploadCiArtifacts {
+        expected_repository_id: String,
+        id: String,
+        scope: String,
+        artifact_ids: Vec<String>,
+        upload_url: String,
+        filename: String,
+        max_bytes: u64,
+    },
+    /// Host-scoped: `GET /user` and the token's own expiry.
+    GitlabBotIdentity,
+    /// Host-scoped: the bot's direct group and project memberships.
+    GitlabBotCoverage {
+        user_id: String,
+    },
+    /// Host-scoped: Developer+ projects inside `coverage`, filtered before paginating.
+    GitlabBotProjects {
+        coverage: Vec<GitlabCoverageEntry>,
+        cursor: Option<GitlabProjectsCursor>,
+        page_size: Option<u32>,
+    },
+    /// Host-scoped: one project's numeric id by full path.
+    GitlabProjectLookup {
+        path: String,
+    },
+}
+
+impl ProviderOperation {
+    /// Host operations run against a bare origin and root API paths only.
+    pub fn is_host_op(&self) -> bool {
+        matches!(
+            self,
+            Self::ResolveUser { .. }
+                | Self::GitlabBotIdentity
+                | Self::GitlabBotCoverage { .. }
+                | Self::GitlabBotProjects { .. }
+                | Self::GitlabProjectLookup { .. }
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GitlabNamespaceKind {
+    Group,
+    Project,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GitlabCoverageEntry {
+    pub kind: GitlabNamespaceKind,
+    pub path: String,
+}
+
+/// Resumes a filtered listing right after the last returned row.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GitlabProjectsCursor {
+    pub gitlab_page: u32,
+    pub skip: u32,
+}
+
+/// These headers remain inside the runtime proxy.
+#[derive(Debug, Clone, Default)]
+pub struct McpUpstreamAuth {
+    pub bearer: Option<SecretString>,
+    pub headers: HashMap<String, SecretString>,
+    pub oauth_access: Option<SecretString>,
+    pub oauth_expires_at: Option<String>,
+    pub credential_revision: Option<u64>,
+}
+#[derive(Debug, Clone)]
+pub enum McpUpstreamServer {
+    Http(McpHttpUpstreamServer),
+    Stdio(McpStdioUpstreamServer),
+}
+impl McpUpstreamServer {
+    pub fn integration_id(&self) -> &str {
+        match self {
+            Self::Http(server) => &server.integration_id,
+            Self::Stdio(server) => &server.integration_id,
+        }
+    }
+    pub fn http(&self) -> Option<&McpHttpUpstreamServer> {
+        match self {
+            Self::Http(server) => Some(server),
+            Self::Stdio(_) => None,
+        }
+    }
+}
+#[derive(Debug, Clone)]
+pub struct McpHttpUpstreamServer {
+    pub url: String,
+    pub integration_id: String,
+    pub auth: McpUpstreamAuth,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum McpStdioCommand {
+    Npx,
+    Uvx,
+}
+impl McpStdioCommand {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Npx => "npx",
+            Self::Uvx => "uvx",
+        }
+    }
+}
+/// Fixed diagnostics only: process errors cannot carry package output or secrets.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum McpStdioError {
+    #[serde(rename = "launcher not found")]
+    LauncherNotFound,
+    #[serde(rename = "spawn failed")]
+    SpawnFailed,
+    #[serde(rename = "initialize timed out")]
+    InitializeTimedOut,
+    #[serde(rename = "stdout message exceeded limit")]
+    StdoutMessageExceededLimit,
+    #[serde(rename = "malformed stdout")]
+    MalformedStdout,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpStdioUpstreamServer {
+    pub integration_id: String,
+    pub command: McpStdioCommand,
+    pub package: String,
+    pub args: Vec<String>,
+    pub env: HashMap<String, SecretString>,
+}
+
+impl McpStdioUpstreamServer {
+    pub fn validate(&self) -> Result<(), String> {
+        validate_stdio_config(
+            &self.integration_id,
+            &self.package,
+            &self.args,
+            self.env.keys().map(String::as_str),
+        )?;
+        for value in self.env.values() {
+            validate_stdio_env_value(value.as_str())?;
+        }
+        Ok(())
+    }
+}
+pub(crate) fn validate_stdio_config<'a>(
+    integration_id: &str,
+    package: &str,
+    args: &[String],
+    mut names: impl ExactSizeIterator<Item = &'a str>,
+) -> Result<(), String> {
+    if integration_id.is_empty()
+        || integration_id.len() > 256
+        || !integration_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        || package.is_empty()
+        || package.len() > 256
+        || package.starts_with('-')
+        || package.chars().any(|c| c.is_whitespace() || c.is_control())
+        || args.len() > 64
+        || args
+            .iter()
+            .any(|arg| arg.len() > 1024 || arg.chars().any(char::is_control))
+        || names.len() > 32
+        || names.any(|name| !valid_stdio_env_name(name))
+    {
+        return Err("invalid stdio MCP configuration".into());
+    }
+    Ok(())
+}
+fn valid_stdio_env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    if name.len() > 128
+        || !bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return false;
+    }
+    let upper = name.to_ascii_uppercase();
+    !matches!(upper.as_str(), "PATH" | "HOME" | "NODE_OPTIONS")
+        && !["XDG_", "UNC_", "LD_", "DYLD_"]
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
+}
+pub(crate) fn validate_stdio_env_value(value: &str) -> Result<(), String> {
+    if value.len() > 8192 || value.contains('\0') {
+        return Err("invalid stdio MCP environment value".into());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum McpCallStatus {
+    Ok,
+    Error,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum McpCredentialsStaleReason {
+    Expiring,
+    Unauthorized,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProviderOperation;
+    use serde_json::json;
+
+    #[test]
+    fn removed_review_read_operations_are_rejected() {
+        for operation in [
+            json!({"type":"getBlob","ref":"main","path":"src/lib.rs"}),
+            json!({"type":"compareCommits","base":"main","head":"feature"}),
+        ] {
+            assert!(serde_json::from_value::<ProviderOperation>(operation).is_err());
+        }
+    }
+}

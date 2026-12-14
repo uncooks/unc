@@ -1,0 +1,12 @@
+{
+  "NATIVE_WAIT_CORRECTION": {
+    "value": "Stop polling, end your turn."
+  },
+  "RECOVERY_CONTINUE_NUDGE": {
+    "value": "continue"
+  },
+  "background_tasks_nudge": {
+    "no_pids": "You have background tasks running and no progress has been made for 5 minutes.\n\nNo child processes were visible to the runtime — try `/bashes` or Ctrl+B to list and kill background shells.\n\nPlease stop all background tasks now unless you're waiting for their results.",
+    "pids": "You have background tasks running and no progress has been made for 5 minutes.\n\nBackground shell PIDs still running: 2130537, 2130602.\n\nPlease stop all background tasks now unless you're waiting for their results."
+  }
+}

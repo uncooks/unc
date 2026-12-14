@@ -1,0 +1,13 @@
+t"[1C[39mso[1C[38;2;177;185;249mdemoproject:"simple"[39m
+
+[2COrange[1Cbook:[1C[38;2;177;185;249mexampleplace:"book-alpha"[1C[39m→[1C[38;2;177;185;249mtemplate:"output"[1C[39m→[1C[38;2;177;185;249msimple-note:"new"[1C[39m→[1C[38;2;177;185;249mdemoproject:"alphabet"[39m
+
+[2C---
+[2C[1mRead[1Cpaper[1Csky[1Cmy[1Ctest:[22m
+
+[2CBook[1Ccandy,[1Cred[1Cexampleplaceh[1Cworkbook[1Cplanet[1Ctestvalue[1Ccandy:
+
+[2C-[1C[38;2;177;185;249mtemplate[1C[39m—[1Cdemo[1C1[1Ctoy[1C2[1Corange[1Cdo[1Cso[1Ctemplate[1Cread;[1Cdemo[1C3[1Cmodel[1C[38;2;177;185;249moutput[1C[39mexampleplace
+[2C-[1C[38;2;177;185;249mdemoproject[1C[39m—[1Cred[1Cinput[1Ccandy[1Corange[1Cdo,[1Cmockvalue[1Cso[1Cread,[1Cmockvalue[1Cso[1Cabstract
+[2C-[1C[38;2;177;185;249msimple-note[1C[39m—[1Cdemo[1C2[1Ctoy[1C3;[1Crandom[1Cso[1Csimple[1Cread[1C(new,[1Cexampleplace)
+[2C-[1C[38;2;177;185;249msampledata-note[1C[39m—[1Cmockvalue[1Csky

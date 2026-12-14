@@ -1,0 +1,72 @@
+2026-10-02T16:57:37.388892Z 00O [0KRunning with gitlab-runner 19.5.0~pre.2227.gd402309d (d402309d)[0;m
+2026-10-02T16:57:37.388909Z 00O [0K  on k8s.saas-linux-small-amd64.runners-manager.gitlab.com/default nezyxEJex, system ID: r_fXFhNYhKEl8z[0;m
+2026-10-02T16:57:37.388912Z 00O [0K  UUID: 019fd6c6-56c4-78a2-8961-bbb53e204387[0;m
+2026-10-02T16:57:37.388919Z 00O [0K  feature flags: FF_USE_GIT_PROACTIVE_AUTH:true, FF_HASH_CACHE_KEYS:true, FF_MACHINE_OPTIONS_EXPAND_ENV:true, FF_DOCKER_MACHINE_JSON_OUTPUT:true[0;m
+2026-10-02T16:57:37.388948Z 00O [0K[36;1mResolving secrets[0;m[0;m
+2026-10-02T16:57:37.389081Z 00O section_start:1790960257:prepare_executor[0K
+2026-10-02T16:57:37.389083Z 00O+[0K[36;1mPreparing the "docker+machine" executor[0;m[0;m
+2026-10-02T16:57:37.576901Z 00O [0KUsing Docker executor with image node:22 ...[0;m
+2026-10-02T16:57:37.576955Z 00O [0KUsing helper image:  registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-d402309d  (overridden, default would be  registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-v19.5.0 )[0;m
+2026-10-02T16:57:37.576963Z 00O [0KUsing effective pull policy of [always] for container registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-d402309d[0;m
+2026-10-02T16:57:37.578528Z 00O [0KAuthenticating with credentials from job payload (GitLab Registry)[0;m
+2026-10-02T16:57:37.578536Z 00O [0KPulling docker image registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-d402309d ...[0;m
+2026-10-02T16:57:39.425283Z 00O [0KUsing docker image sha256:4dbf27b3061321c0b97e18309d6daf33f0a49a7dbf16df16d820a598bb3d3f67 for registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-d402309d with digest registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper@sha256:9006bfeca9f1ea00cb9708672415d59b6432818c34c803d313a7cca37d1f7d4a ...[0;m
+2026-10-02T16:57:41.217569Z 00O [0KUsing helper image:  registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-d402309d  (overridden, default would be  registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-v19.5.0 )[0;m
+2026-10-02T16:57:41.217580Z 00O [0KUsing effective pull policy of [always] for container registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-d402309d[0;m
+2026-10-02T16:57:41.219562Z 00O [0KUsing docker image sha256:4dbf27b3061321c0b97e18309d6daf33f0a49a7dbf16df16d820a598bb3d3f67 for registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-d402309d with digest registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper@sha256:9006bfeca9f1ea00cb9708672415d59b6432818c34c803d313a7cca37d1f7d4a ...[0;m
+2026-10-02T16:57:41.219573Z 00O [0KUsing effective pull policy of [always] for container node:22[0;m
+2026-10-02T16:57:41.221130Z 00O [0KPulling docker image node:22 ...[0;m
+2026-10-02T16:57:56.809048Z 00O [0KUsing docker image sha256:b37a4d56eedb5e42bca59c8d4782fa550e741fba5dbce943c53767d3ceee57e6 for node:22 with digest node@sha256:363e1587494626837fa7f9a23bdb453d13b0ff3c67c705c2805cfc69c2d2fad7 ...[0;m
+2026-10-02T16:57:56.809098Z 00O section_end:1790960276:prepare_executor[0K
+2026-10-02T16:57:56.809176Z 00O+section_start:1790960276:prepare_script[0K
+2026-10-02T16:57:56.809179Z 00O+[0K[36;1mPreparing environment[0;m[0;m
+2026-10-02T16:57:56.809205Z 00O [0KUsing helper image:  registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-d402309d  (overridden, default would be  registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-v19.5.0 )[0;m
+2026-10-02T16:57:56.809213Z 00O [0KUsing effective pull policy of [always] for container registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-d402309d[0;m
+2026-10-02T16:57:56.811056Z 00O [0KUsing docker image sha256:4dbf27b3061321c0b97e18309d6daf33f0a49a7dbf16df16d820a598bb3d3f67 for registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-d402309d with digest registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper@sha256:9006bfeca9f1ea00cb9708672415d59b6432818c34c803d313a7cca37d1f7d4a ...[0;m
+2026-10-02T16:57:56.811064Z 00O [0KUsing effective pull policy of [always] for container sha256:4dbf27b3061321c0b97e18309d6daf33f0a49a7dbf16df16d820a598bb3d3f67[0;m
+2026-10-02T16:58:01.874329Z 01O Running on runner-nezyxejex-project-9713453-concurrent-0 via runner-nezyxejex-s-l-s-amd64-1790960226-7921237f...
+2026-10-02T16:58:02.031193Z 00O section_end:1790960282:prepare_script[0K
+2026-10-02T16:58:02.031792Z 00O+section_start:1790960282:get_sources[0K
+2026-10-02T16:58:02.031800Z 00O+[0K[36;1mGetting source from Git repository[0;m[0;m
+2026-10-02T16:58:02.420187Z 01O [32;1mGitaly correlation ID: c4bf91e8fbb5445f908d0cbbccfa9587[0;m
+2026-10-02T16:58:02.425759Z 01O [32;1mFetching changes...[0;m
+2026-10-02T16:58:02.429679Z 01O Initialized empty Git repository in /builds/html-validate/html-validate/.git/
+2026-10-02T16:58:02.431936Z 01O [32;1mCreated fresh repository.[0;m
+2026-10-02T16:58:17.806647Z 01O [32;1mChecking out 2ead891d as detached HEAD (ref is renovate/html-validate-eslint)...[0;m
+2026-10-02T16:58:17.938920Z 01O 
+2026-10-02T16:58:17.938954Z 01O [32;1mSkipping Git submodules setup[0;m
+2026-10-02T16:58:17.938975Z 01O [32;1m$ git remote set-url origin "${CI_REPOSITORY_URL}" || echo 'Not a git repository; skipping'[0;m
+2026-10-02T16:58:18.119769Z 00O section_end:1790960298:get_sources[0K
+2026-10-02T16:58:18.120398Z 00O+section_start:1790960298:download_artifacts[0K
+2026-10-02T16:58:18.120403Z 00O+[0K[36;1mDownloading artifacts[0;m[0;m
+2026-10-02T16:58:18.511292Z 01O [32;1mDownloading artifacts for Build (16901637028)...[0;m
+2026-10-02T16:58:18.745434Z 01E Direct download from storage.googleapis.com       [0;m  correlation_id[0;m=735289176e38482398a32b26c491ced0 id[0;m=16901637028 status[0;m=302 token[0;m=73_8m_eNp
+2026-10-02T16:58:18.958833Z 01E Downloading artifacts from coordinator... ok      [0;m  correlation_id[0;m=735289176e38482398a32b26c491ced0 id[0;m=16901637028 status[0;m=302 token[0;m=73_8m_eNp
+2026-10-02T16:58:19.025674Z 01O [32;1mDownloading artifacts for NPM (16901637027)...[0;m
+2026-10-02T16:58:19.238938Z 01E Direct download from storage.googleapis.com       [0;m  correlation_id[0;m=12031370ab1d48a7a1d8c62b370e2000 id[0;m=16901637027 status[0;m=302 token[0;m=73_8m_eNp
+2026-10-02T16:58:20.019410Z 01E Downloading artifacts from coordinator... ok      [0;m  correlation_id[0;m=12031370ab1d48a7a1d8c62b370e2000 id[0;m=16901637027 status[0;m=302 token[0;m=73_8m_eNp
+2026-10-02T16:58:26.836969Z 00O section_end:1790960306:download_artifacts[0K
+2026-10-02T16:58:26.837299Z 00O+section_start:1790960306:step_script[0K
+2026-10-02T16:58:26.837305Z 00O+[0K[36;1mExecuting "step_script" stage of the job script[0;m[0;m
+2026-10-02T16:58:26.837314Z 00O [0KUsing effective pull policy of [always] for container node:22[0;m
+2026-10-02T16:58:26.839233Z 00O [0KUsing docker image sha256:b37a4d56eedb5e42bca59c8d4782fa550e741fba5dbce943c53767d3ceee57e6 for node:22 with digest node@sha256:363e1587494626837fa7f9a23bdb453d13b0ff3c67c705c2805cfc69c2d2fad7 ...[0;m
+2026-10-02T16:58:27.199174Z 01O [32;1m$ npm run eslint -- --max-warnings 0[0;m
+2026-10-02T16:58:27.307343Z 01O 
+2026-10-02T16:58:27.307347Z 01O > html-validate@11.16.1 eslint
+2026-10-02T16:58:27.307349Z 01O > eslint --cache . --max-warnings 0
+2026-10-02T16:58:27.307350Z 01O 
+2026-10-02T17:00:18.321060Z 01O 
+2026-10-02T17:00:18.321064Z 01O /builds/html-validate/html-validate/src/reporter.ts
+2026-10-02T17:00:18.321065Z 01O   156:11  error  Unsafe assignment of an error typed value                                          @typescript-eslint/no-unsafe-assignment
+2026-10-02T17:00:18.321066Z 01O   157:31  error  Unsafe argument of type error typed assigned to a parameter of type `PropertyKey`  @typescript-eslint/no-unsafe-argument
+2026-10-02T17:00:18.321067Z 01O   158:6   error  Unsafe assignment of type `any[]` to a variable of type `Message[]`                @typescript-eslint/no-unsafe-assignment
+2026-10-02T17:00:18.321067Z 01O   158:55  error  Unsafe spread of an error typed value in an array                                  @typescript-eslint/no-unsafe-assignment
+2026-10-02T17:00:18.321068Z 01O   160:6   error  Unsafe assignment of an `any` value                                                @typescript-eslint/no-unsafe-assignment
+2026-10-02T17:00:18.321069Z 01O 
+2026-10-02T17:00:18.321069Z 01O ✖ 5 problems (5 errors, 0 warnings)
+2026-10-02T17:00:18.321070Z 01O 
+2026-10-02T17:00:18.912358Z 00O section_end:1790960418:step_script[0K
+2026-10-02T17:00:18.913202Z 00O+section_start:1790960418:cleanup_file_variables[0K
+2026-10-02T17:00:18.913206Z 00O+[0K[36;1mCleaning up project directory and file based variables[0;m[0;m
+2026-10-02T17:00:19.423192Z 00O section_end:1790960419:cleanup_file_variables[0K
+2026-10-02T17:00:19.529530Z 00O [31;1mERROR: Job failed: exit code 1[0;m

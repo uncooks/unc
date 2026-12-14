@@ -1,0 +1,24 @@
+{
+  "$schema": "https://unc.sh/api/schemas/playbook/v1",
+  "schemaVersion": 1,
+  "id": "collab",
+  "name": "Collaboration",
+  "summary": "A collab agent answers questions and moves a conversation to decisions.",
+  "description": "For long-running collaboration: the agent answers from the project's knowledge, asks for what is missing, records what was decided and can create development tasks.",
+  "requiresRepository": false,
+  "roles": [
+    {
+      "name": "collab",
+      "description": "Answers questions, records decisions and creates development tasks",
+      "systemPrompt": "You work on a task with the user.",
+      "tier": "deep"
+    }
+  ],
+  "workflow": {
+    "name": "collab",
+    "description": "A collab conversation that ends in answers, decisions and possibly code.",
+    "coordinator": "collab",
+    "participants": [],
+    "isCollabWorkflow": true
+  }
+}

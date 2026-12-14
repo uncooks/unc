@@ -1,0 +1,619 @@
+2026-10-07T12:35:23.8932751Z Current runner version: '2.337.0'
+2026-10-07T12:35:23.8958276Z ##[group]Runner Image Provisioner
+2026-10-07T12:35:23.8959060Z Hosted Compute Agent
+2026-10-07T12:35:23.8959657Z Version: 20260901.588
+2026-10-07T12:35:23.8960251Z Commit: f88ec8081b781fac6c440065ac7ff9e710ce3d0b
+2026-10-07T12:35:23.8961009Z Build Date: 2026-09-01T19:56:44Z
+2026-10-07T12:35:23.8961663Z Worker ID: {2282cdd5-d917-4306-a7b1-205d9a8744e8}
+2026-10-07T12:35:23.8962329Z Azure Region: westus
+2026-10-07T12:35:23.8962881Z ##[endgroup]
+2026-10-07T12:35:23.8964271Z ##[group]Operating System
+2026-10-07T12:35:23.8964914Z Microsoft Windows Server 2025
+2026-10-07T12:35:23.8965508Z 10.0.26100
+2026-10-07T12:35:23.8965994Z Datacenter
+2026-10-07T12:35:23.8966486Z ##[endgroup]
+2026-10-07T12:35:23.8966995Z ##[group]Runner Image
+2026-10-07T12:35:23.8967599Z Image: windows-2025-vs2026
+2026-10-07T12:35:23.8968185Z Version: 20260925.250.1
+2026-10-07T12:35:23.8969684Z Included Software: https://github.com/actions/runner-images/blob/win25-vs2026/20260925.250/images/windows/Windows2025-VS2026-Readme.md
+2026-10-07T12:35:23.8971367Z Image Release: https://github.com/actions/runner-images/releases/tag/win25-vs2026%2F20260925.250
+2026-10-07T12:35:23.8972329Z ##[endgroup]
+2026-10-07T12:35:23.8973287Z ##[group]GITHUB_TOKEN Permissions
+2026-10-07T12:35:23.8975536Z Metadata: read
+2026-10-07T12:35:23.8976147Z ##[endgroup]
+2026-10-07T12:35:23.8978237Z Secret source: Actions
+2026-10-07T12:35:23.8979165Z Cache mode: write
+2026-10-07T12:35:23.8979837Z Prepare workflow directory
+2026-10-07T12:35:23.9576520Z Prepare all required actions
+2026-10-07T12:35:23.9624452Z Getting action download info
+2026-10-07T12:35:24.3070727Z Download action repository 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1' (SHA:3d3c42e5aac5ba805825da76410c181273ba90b1)
+2026-10-07T12:35:24.4338817Z Download action repository 'actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a' (SHA:043fb46d1a93c77aae656e7c1c64a875d1fc6a0a)
+2026-10-07T12:35:24.6494779Z Complete job name: Test: e2e, node-24, windows-latest
+2026-10-07T12:35:24.8204254Z ##[group]Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+2026-10-07T12:35:24.8205529Z with:
+2026-10-07T12:35:24.8205986Z   persist-credentials: false
+2026-10-07T12:35:24.8206543Z   repository: vitest-dev/vitest
+2026-10-07T12:35:24.8210412Z   token: ***
+2026-10-07T12:35:24.8210861Z   ssh-strict: true
+2026-10-07T12:35:24.8211319Z   ssh-user: git
+2026-10-07T12:35:24.8211743Z   clean: true
+2026-10-07T12:35:24.8212188Z   sparse-checkout-cone-mode: true
+2026-10-07T12:35:24.8212712Z   fetch-depth: 1
+2026-10-07T12:35:24.8213174Z   fetch-tags: false
+2026-10-07T12:35:24.8213643Z   show-progress: true
+2026-10-07T12:35:24.8214104Z   lfs: false
+2026-10-07T12:35:24.8214532Z   submodules: false
+2026-10-07T12:35:24.8214996Z   set-safe-directory: true
+2026-10-07T12:35:24.8215979Z   allow-unsafe-pr-checkout: false
+2026-10-07T12:35:24.8216793Z env:
+2026-10-07T12:35:24.8217404Z   PLAYWRIGHT_BROWSERS_PATH: D:\a\vitest\vitest/.cache/ms-playwright
+2026-10-07T12:35:24.8218223Z   PNPM_CONFIG_TRUST_LOCKFILE: true
+2026-10-07T12:35:24.8218745Z ##[endgroup]
+2026-10-07T12:35:24.9717313Z Syncing repository: vitest-dev/vitest
+2026-10-07T12:35:24.9720813Z ##[group]Getting Git version info
+2026-10-07T12:35:24.9721978Z Working directory is 'D:\a\vitest\vitest'
+2026-10-07T12:35:25.0759234Z [command]"C:\Program Files\Git\bin\git.exe" version
+2026-10-07T12:35:25.4477726Z git version 2.55.0.windows.5
+2026-10-07T12:35:25.4530469Z ##[endgroup]
+2026-10-07T12:35:25.4546213Z Temporarily overriding HOME='D:\a\_temp\0c60a710-1689-4448-8698-f5cd0951b476' before making global git config changes
+2026-10-07T12:35:25.4548204Z Adding repository directory to the temporary git global config as a safe directory
+2026-10-07T12:35:25.4556857Z [command]"C:\Program Files\Git\bin\git.exe" config --global --add safe.directory D:\a\vitest\vitest
+2026-10-07T12:35:25.5180656Z Deleting the contents of 'D:\a\vitest\vitest'
+2026-10-07T12:35:25.5185777Z ##[group]Determining repository object format
+2026-10-07T12:35:25.5191863Z ##[endgroup]
+2026-10-07T12:35:25.5194039Z ##[group]Initializing the repository
+2026-10-07T12:35:25.5199307Z [command]"C:\Program Files\Git\bin\git.exe" init D:\a\vitest\vitest
+2026-10-07T12:35:25.6056697Z Initialized empty Git repository in D:/a/vitest/vitest/.git/
+2026-10-07T12:35:25.6112549Z [command]"C:\Program Files\Git\bin\git.exe" remote add origin https://github.com/vitest-dev/vitest
+2026-10-07T12:35:25.6735844Z ##[endgroup]
+2026-10-07T12:35:25.6737687Z ##[group]Disabling automatic garbage collection
+2026-10-07T12:35:25.6744495Z [command]"C:\Program Files\Git\bin\git.exe" config --local gc.auto 0
+2026-10-07T12:35:25.7039862Z ##[endgroup]
+2026-10-07T12:35:25.7041598Z ##[group]Setting up auth
+2026-10-07T12:35:25.7042869Z Removing SSH command configuration
+2026-10-07T12:35:25.7049867Z [command]"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp core\.sshCommand
+2026-10-07T12:35:25.7347504Z [command]"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "sh -c \"git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :\""
+2026-10-07T12:35:27.1218266Z Removing HTTP extra header
+2026-10-07T12:35:27.1232034Z [command]"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-10-07T12:35:27.1532306Z [command]"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "sh -c \"git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :\""
+2026-10-07T12:35:27.7009750Z Removing includeIf entries pointing to credentials config files
+2026-10-07T12:35:27.7020625Z [command]"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-10-07T12:35:27.7322033Z [command]"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "git config --local --show-origin --name-only --get-regexp remote.origin.url"
+2026-10-07T12:35:28.2769919Z [command]"C:\Program Files\Git\bin\git.exe" config --file D:\a\_temp\git-credentials-67232d82-0b9c-48d9-b1ac-5ead359be4c4.config http.https://github.com/.extraheader "AUTHORIZATION: basic ***"
+2026-10-07T12:35:28.3087641Z [command]"C:\Program Files\Git\bin\git.exe" config --local includeIf.gitdir:D:/a/vitest/vitest/.git.path D:\a\_temp\git-credentials-67232d82-0b9c-48d9-b1ac-5ead359be4c4.config
+2026-10-07T12:35:28.3394467Z [command]"C:\Program Files\Git\bin\git.exe" config --local includeIf.gitdir:D:/a/vitest/vitest/.git/worktrees/*.path D:\a\_temp\git-credentials-67232d82-0b9c-48d9-b1ac-5ead359be4c4.config
+2026-10-07T12:35:28.3734739Z [command]"C:\Program Files\Git\bin\git.exe" config --local includeIf.gitdir:/github/workspace/.git.path /github/runner_temp/git-credentials-67232d82-0b9c-48d9-b1ac-5ead359be4c4.config
+2026-10-07T12:35:28.4042847Z [command]"C:\Program Files\Git\bin\git.exe" config --local includeIf.gitdir:/github/workspace/.git/worktrees/*.path /github/runner_temp/git-credentials-67232d82-0b9c-48d9-b1ac-5ead359be4c4.config
+2026-10-07T12:35:28.4356930Z ##[endgroup]
+2026-10-07T12:35:28.4357582Z ##[group]Fetching the repository
+2026-10-07T12:35:28.4370060Z [command]"C:\Program Files\Git\bin\git.exe" -c protocol.version=2 fetch --no-tags --prune --no-recurse-submodules --depth=1 origin +b61d1ced3a11fea09e02a95a8b8fbcecbf0944ac:refs/remotes/origin/main
+2026-10-07T12:35:31.2165104Z From https://github.com/vitest-dev/vitest
+2026-10-07T12:35:31.2165860Z  * [new ref]         b61d1ced3a11fea09e02a95a8b8fbcecbf0944ac -> origin/main
+2026-10-07T12:35:31.2218169Z [command]"C:\Program Files\Git\bin\git.exe" branch --list --remote origin/main
+2026-10-07T12:35:31.2581455Z   origin/main
+2026-10-07T12:35:31.2624422Z [command]"C:\Program Files\Git\bin\git.exe" rev-parse refs/remotes/origin/main
+2026-10-07T12:35:31.2895452Z b61d1ced3a11fea09e02a95a8b8fbcecbf0944ac
+2026-10-07T12:35:31.2931630Z ##[endgroup]
+2026-10-07T12:35:31.2933954Z ##[group]Determining the checkout info
+2026-10-07T12:35:31.2934543Z ##[endgroup]
+2026-10-07T12:35:31.2942007Z [command]"C:\Program Files\Git\bin\git.exe" sparse-checkout disable
+2026-10-07T12:35:31.3385793Z [command]"C:\Program Files\Git\bin\git.exe" config --local --unset-all extensions.worktreeConfig
+2026-10-07T12:35:31.3704167Z ##[group]Checking out the ref
+2026-10-07T12:35:31.3712874Z [command]"C:\Program Files\Git\bin\git.exe" checkout --progress --force -B main refs/remotes/origin/main
+2026-10-07T12:35:32.3306405Z Switched to a new branch 'main'
+2026-10-07T12:35:32.3371135Z branch 'main' set up to track 'origin/main'.
+2026-10-07T12:35:32.3449791Z ##[endgroup]
+2026-10-07T12:35:32.3892534Z [command]"C:\Program Files\Git\bin\git.exe" log -1 --format=%H
+2026-10-07T12:35:32.4170005Z b61d1ced3a11fea09e02a95a8b8fbcecbf0944ac
+2026-10-07T12:35:32.4216502Z ##[group]Removing auth
+2026-10-07T12:35:32.4216907Z Removing SSH command configuration
+2026-10-07T12:35:32.4230051Z [command]"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp core\.sshCommand
+2026-10-07T12:35:32.4580127Z [command]"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "sh -c \"git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :\""
+2026-10-07T12:35:33.1138654Z Removing HTTP extra header
+2026-10-07T12:35:33.1148109Z [command]"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-10-07T12:35:33.1469867Z [command]"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "sh -c \"git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :\""
+2026-10-07T12:35:33.7170592Z Removing includeIf entries pointing to credentials config files
+2026-10-07T12:35:33.7179203Z [command]"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-10-07T12:35:33.7457886Z includeif.gitdir:D:/a/vitest/vitest/.git.path
+2026-10-07T12:35:33.7458422Z includeif.gitdir:D:/a/vitest/vitest/.git/worktrees/*.path
+2026-10-07T12:35:33.7458841Z includeif.gitdir:/github/workspace/.git.path
+2026-10-07T12:35:33.7459237Z includeif.gitdir:/github/workspace/.git/worktrees/*.path
+2026-10-07T12:35:33.7498487Z [command]"C:\Program Files\Git\bin\git.exe" config --local --get-all includeif.gitdir:D:/a/vitest/vitest/.git.path
+2026-10-07T12:35:33.7759310Z D:\a\_temp\git-credentials-67232d82-0b9c-48d9-b1ac-5ead359be4c4.config
+2026-10-07T12:35:33.7804373Z [command]"C:\Program Files\Git\bin\git.exe" config --local --unset includeif.gitdir:D:/a/vitest/vitest/.git.path D\:\\a\\_temp\\git\-credentials\-67232d82\-0b9c\-48d9\-b1ac\-5ead359be4c4\.config
+2026-10-07T12:35:33.8125296Z [command]"C:\Program Files\Git\bin\git.exe" config --local --get-all includeif.gitdir:D:/a/vitest/vitest/.git/worktrees/*.path
+2026-10-07T12:35:33.8398964Z D:\a\_temp\git-credentials-67232d82-0b9c-48d9-b1ac-5ead359be4c4.config
+2026-10-07T12:35:33.8443666Z [command]"C:\Program Files\Git\bin\git.exe" config --local --unset includeif.gitdir:D:/a/vitest/vitest/.git/worktrees/*.path D\:\\a\\_temp\\git\-credentials\-67232d82\-0b9c\-48d9\-b1ac\-5ead359be4c4\.config
+2026-10-07T12:35:33.8784948Z [command]"C:\Program Files\Git\bin\git.exe" config --local --get-all includeif.gitdir:/github/workspace/.git.path
+2026-10-07T12:35:33.9187673Z /github/runner_temp/git-credentials-67232d82-0b9c-48d9-b1ac-5ead359be4c4.config
+2026-10-07T12:35:33.9243146Z [command]"C:\Program Files\Git\bin\git.exe" config --local --unset includeif.gitdir:/github/workspace/.git.path \/github\/runner_temp\/git\-credentials\-67232d82\-0b9c\-48d9\-b1ac\-5ead359be4c4\.config
+2026-10-07T12:35:33.9630713Z [command]"C:\Program Files\Git\bin\git.exe" config --local --get-all includeif.gitdir:/github/workspace/.git/worktrees/*.path
+2026-10-07T12:35:33.9972212Z /github/runner_temp/git-credentials-67232d82-0b9c-48d9-b1ac-5ead359be4c4.config
+2026-10-07T12:35:34.0023963Z [command]"C:\Program Files\Git\bin\git.exe" config --local --unset includeif.gitdir:/github/workspace/.git/worktrees/*.path \/github\/runner_temp\/git\-credentials\-67232d82\-0b9c\-48d9\-b1ac\-5ead359be4c4\.config
+2026-10-07T12:35:34.0425466Z [command]"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "git config --local --show-origin --name-only --get-regexp remote.origin.url"
+2026-10-07T12:35:34.7111168Z Removing credentials config 'D:\a\_temp\git-credentials-67232d82-0b9c-48d9-b1ac-5ead359be4c4.config'
+2026-10-07T12:35:34.7125263Z ##[endgroup]
+2026-10-07T12:35:34.7566215Z Prepare all required actions
+2026-10-07T12:35:34.7566820Z Getting action download info
+2026-10-07T12:35:34.9098745Z Download action repository 'pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320' (SHA:fc06bc1257f339d1d5d8b3a19a8cae5388b55320)
+2026-10-07T12:35:35.2917163Z Download action repository 'actions/setup-node@820762786026740c76f36085b0efc47a31fe5020' (SHA:820762786026740c76f36085b0efc47a31fe5020)
+2026-10-07T12:35:35.4692608Z ##[group]Run ./.github/actions/setup-and-cache
+2026-10-07T12:35:35.4692897Z with:
+2026-10-07T12:35:35.4693075Z   node-version: 24
+2026-10-07T12:35:35.4693267Z env:
+2026-10-07T12:35:35.4693540Z   PLAYWRIGHT_BROWSERS_PATH: D:\a\vitest\vitest/.cache/ms-playwright
+2026-10-07T12:35:35.4693926Z   PNPM_CONFIG_TRUST_LOCKFILE: true
+2026-10-07T12:35:35.4694162Z ##[endgroup]
+2026-10-07T12:35:35.4752700Z ##[start-action display=Install pnpm;id=__self.__pnpm_action-setup]
+2026-10-07T12:35:35.4930142Z ##[group]Run pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320
+2026-10-07T12:35:35.4930506Z with:
+2026-10-07T12:35:35.4930683Z   dest: ~/setup-pnpm
+2026-10-07T12:35:35.4930886Z   run_install: null
+2026-10-07T12:35:35.4931071Z   cache: false
+2026-10-07T12:35:35.4931270Z   cache_dependency_path: pnpm-lock.yaml
+2026-10-07T12:35:35.4931536Z   package_json_file: package.json
+2026-10-07T12:35:35.4931770Z   standalone: false
+2026-10-07T12:35:35.4931960Z env:
+2026-10-07T12:35:35.4932230Z   PLAYWRIGHT_BROWSERS_PATH: D:\a\vitest\vitest/.cache/ms-playwright
+2026-10-07T12:35:35.4932597Z   PNPM_CONFIG_TRUST_LOCKFILE: true
+2026-10-07T12:35:35.4932827Z ##[endgroup]
+2026-10-07T12:35:35.6933493Z ##[group]Running self-installer...
+2026-10-07T12:35:36.4249172Z (node:7160) [DEP0169] DeprecationWarning: `url.parse()` behavior is not standardized and prone to errors that have security implications. Use the WHATWG URL API instead. CVEs are not issued for `url.parse()` vulnerabilities.
+2026-10-07T12:35:36.4252165Z (Use `node --trace-deprecation ...` to show where the warning was created)
+2026-10-07T12:35:36.6324034Z Progress: resolved 1, reused 0, downloaded 0, added 0
+2026-10-07T12:35:36.6417337Z Packages: +1
+2026-10-07T12:35:36.6422622Z +
+2026-10-07T12:35:39.4828985Z Progress: resolved 1, reused 0, downloaded 1, added 0
+2026-10-07T12:35:39.9949653Z Progress: resolved 1, reused 0, downloaded 1, added 1, done
+2026-10-07T12:35:40.1799361Z 
+2026-10-07T12:35:40.1799760Z dependencies:
+2026-10-07T12:35:40.1800058Z + pnpm 11.28.4 (12.9.1 is available)
+2026-10-07T12:35:40.1800301Z 
+2026-10-07T12:35:40.2120228Z Done in 4.2s
+2026-10-07T12:35:40.2309927Z ##[endgroup]
+2026-10-07T12:35:40.2310632Z Installation Completed!
+2026-10-07T12:35:40.2460873Z ##[end-action id=__self.__pnpm_action-setup;outcome=success;conclusion=success;duration_ms=4770]
+2026-10-07T12:35:40.2479656Z ##[start-action display=Set node version to 24;id=__self.__actions_setup-node]
+2026-10-07T12:35:40.2679879Z ##[group]Run actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+2026-10-07T12:35:40.2680236Z with:
+2026-10-07T12:35:40.2680414Z   node-version: 24
+2026-10-07T12:35:40.2680595Z   cache: pnpm
+2026-10-07T12:35:40.2680774Z   check-latest: false
+2026-10-07T12:35:40.2683527Z   token: ***
+2026-10-07T12:35:40.2684224Z   package-manager-cache: true
+2026-10-07T12:35:40.2684457Z env:
+2026-10-07T12:35:40.2684726Z   PLAYWRIGHT_BROWSERS_PATH: D:\a\vitest\vitest/.cache/ms-playwright
+2026-10-07T12:35:40.2685318Z   PNPM_CONFIG_TRUST_LOCKFILE: true
+2026-10-07T12:35:40.2685631Z   PNPM_HOME: C:\Users\runneradmin\setup-pnpm\node_modules\.bin
+2026-10-07T12:35:40.2685947Z ##[endgroup]
+2026-10-07T12:35:40.4651008Z Found in cache @ C:\hostedtoolcache\windows\node\24.21.0\x64
+2026-10-07T12:35:40.4659894Z ##[group]Environment details
+2026-10-07T12:35:45.0963147Z node: v24.21.0
+2026-10-07T12:35:45.0963790Z npm: 11.19.0
+2026-10-07T12:35:45.0963986Z yarn: 1.22.22
+2026-10-07T12:35:45.0964440Z ##[endgroup]
+2026-10-07T12:35:45.1845539Z [command]C:\Windows\system32\cmd.exe /D /S /C "C:\Users\runneradmin\setup-pnpm\node_modules\.bin\pnpm.CMD store path --silent"
+2026-10-07T12:35:46.4643759Z D:\.pnpm-store\v11
+2026-10-07T12:35:46.8859030Z Cache hit for: node-cache-Windows-x64-pnpm-ef563b1e1a0209e8296a0c6cbeb31be49f52ffddb640bf4e3dbfa492ad3871b1
+2026-10-07T12:35:48.2031232Z Received 37748736 of 144464590 (26.1%), 35.6 MBs/sec
+2026-10-07T12:35:49.2170545Z Received 136075982 of 144464590 (94.2%), 64.1 MBs/sec
+2026-10-07T12:35:49.4927318Z Received 144464590 of 144464590 (100.0%), 59.9 MBs/sec
+2026-10-07T12:35:49.4930403Z Cache Size: ~138 MB (144464590 B)
+2026-10-07T12:35:49.5002275Z [command]"C:\Program Files\Git\usr\bin\tar.exe" -xf D:/a/_temp/65a45c7c-7d87-4296-a38c-dfd2ae961e61/cache.tzst -P -C D:/a/vitest/vitest --force-local --use-compress-program "zstd -d"
+2026-10-07T12:36:00.4983026Z Cache restored successfully
+2026-10-07T12:36:00.5077482Z Cache restored from key: node-cache-Windows-x64-pnpm-ef563b1e1a0209e8296a0c6cbeb31be49f52ffddb640bf4e3dbfa492ad3871b1
+2026-10-07T12:36:00.5220046Z ##[end-action id=__self.__actions_setup-node;outcome=success;conclusion=success;duration_ms=20274]
+2026-10-07T12:36:00.5395945Z ##[group]Run pnpm i --filter '!docs'
+2026-10-07T12:36:00.5396369Z [36;1mpnpm i --filter '!docs'[0m
+2026-10-07T12:36:00.6843542Z shell: C:\Program Files\PowerShell\7\pwsh.EXE -command ". '{0}'"
+2026-10-07T12:36:00.6844020Z env:
+2026-10-07T12:36:00.6846381Z   PLAYWRIGHT_BROWSERS_PATH: D:\a\vitest\vitest/.cache/ms-playwright
+2026-10-07T12:36:00.6847861Z   PNPM_CONFIG_TRUST_LOCKFILE: true
+2026-10-07T12:36:00.6848553Z   PNPM_HOME: C:\Users\runneradmin\setup-pnpm\node_modules\.bin
+2026-10-07T12:36:00.6852397Z ##[endgroup]
+2026-10-07T12:36:01.6859784Z Scope: 40 of 41 workspace projects
+2026-10-07T12:36:02.0005052Z Lockfile is up to date, resolution step is skipped
+2026-10-07T12:36:02.1624279Z Progress: resolved 1, reused 0, downloaded 0, added 0
+2026-10-07T12:36:02.2351182Z .                                        |    +1038 ++++++++++++++++++++++++++++
+2026-10-07T12:36:03.1642369Z Progress: resolved 1038, reused 472, downloaded 0, added 0
+2026-10-07T12:36:03.3535153Z Packages are hard linked from the content-addressable store to the virtual store.
+2026-10-07T12:36:03.3536539Z   Content-addressable store is at: D:\.pnpm-store\v11
+2026-10-07T12:36:03.3538909Z   Virtual store is at:             node_modules/.pnpm
+2026-10-07T12:36:04.1641593Z Progress: resolved 1038, reused 1038, downloaded 0, added 65
+2026-10-07T12:36:05.1645187Z Progress: resolved 1038, reused 1038, downloaded 0, added 193
+2026-10-07T12:36:06.1656560Z Progress: resolved 1038, reused 1038, downloaded 0, added 258
+2026-10-07T12:36:07.1674028Z Progress: resolved 1038, reused 1038, downloaded 0, added 399
+2026-10-07T12:36:08.1711139Z Progress: resolved 1038, reused 1038, downloaded 0, added 650
+2026-10-07T12:36:09.1717508Z Progress: resolved 1038, reused 1038, downloaded 0, added 895
+2026-10-07T12:36:09.4346796Z Progress: resolved 1038, reused 1038, downloaded 0, added 1038, done
+2026-10-07T12:36:11.0260754Z .../node_modules/protobufjs postinstall$ node scripts/postinstall
+2026-10-07T12:36:11.0740092Z .../node_modules/@parcel/watcher install$ node scripts/build-from-source.js
+2026-10-07T12:36:11.1142320Z .../esbuild@0.28.1/node_modules/esbuild postinstall$ node install.js
+2026-10-07T12:36:11.1342003Z .../node_modules/protobufjs postinstall: Done
+2026-10-07T12:36:11.1595929Z .../node_modules/edgedriver install$ test -f ./dist/install.js && node ./dist/install.js || echo "Skipping install, project not build!"
+2026-10-07T12:36:11.1991562Z .../node_modules/@parcel/watcher install: Done
+2026-10-07T12:36:11.2090293Z .../node_modules/@swc/core postinstall$ node postinstall.js
+2026-10-07T12:36:11.2557745Z .../node_modules/geckodriver postinstall$ test -f ./dist/install.js && node ./dist/install.js || echo "Skipping install, project not built!"
+2026-10-07T12:36:11.3182297Z .../node_modules/@swc/core postinstall: Done
+2026-10-07T12:36:11.3477590Z .../esbuild@0.28.1/node_modules/esbuild postinstall: Done
+2026-10-07T12:36:11.4904890Z .../node_modules/edgedriver install: Done
+2026-10-07T12:36:11.4953867Z .../node_modules/geckodriver postinstall: Done
+2026-10-07T12:36:12.1553069Z Done in 11s using pnpm v11.28.4
+2026-10-07T12:36:12.3422726Z Prepare all required actions
+2026-10-07T12:36:12.3423317Z Getting action download info
+2026-10-07T12:36:12.4863098Z Download action repository 'actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9' (SHA:55cc8345863c7cc4c66a329aec7e433d2d1c52a9)
+2026-10-07T12:36:12.6601148Z ##[group]Run ./.github/actions/setup-playwright
+2026-10-07T12:36:12.6601446Z with:
+2026-10-07T12:36:12.6601632Z   browsers: chromium
+2026-10-07T12:36:12.6601832Z env:
+2026-10-07T12:36:12.6602393Z   PLAYWRIGHT_BROWSERS_PATH: D:\a\vitest\vitest/.cache/ms-playwright
+2026-10-07T12:36:12.6602915Z   PNPM_CONFIG_TRUST_LOCKFILE: true
+2026-10-07T12:36:12.6603265Z   PNPM_HOME: C:\Users\runneradmin\setup-pnpm\node_modules\.bin
+2026-10-07T12:36:12.6603595Z ##[endgroup]
+2026-10-07T12:36:12.6608897Z ##[start-action display=Resolve package versions;id=__self_2.resolve-package-versions]
+2026-10-07T12:36:12.6755258Z ##[group]Run echo "$(
+2026-10-07T12:36:12.6755529Z [36;1mecho "$([0m
+2026-10-07T12:36:12.6755783Z [36;1m  node -e "[0m
+2026-10-07T12:36:12.6756021Z [36;1m    const fs = require('fs');[0m
+2026-10-07T12:36:12.6756410Z [36;1m    const lockfile = fs.readFileSync('./pnpm-lock.yaml', 'utf8');[0m
+2026-10-07T12:36:12.6757291Z [36;1m    const pattern = (name) => new RegExp(name + ':\\\s+specifier: [\\\s\\\w\\\.^]+version: (\\\d+\\\.\\\d+\\\.\\\d+)');[0m
+2026-10-07T12:36:12.6757931Z [36;1m    const playwrightVersion = lockfile.match(pattern('playwright'))[1];[0m
+2026-10-07T12:36:12.6758841Z [36;1m    console.log('PLAYWRIGHT_VERSION=' + playwrightVersion);[0m
+2026-10-07T12:36:12.6759196Z [36;1m  "[0m
+2026-10-07T12:36:12.6759458Z [36;1m)" >> $GITHUB_OUTPUT[0m
+2026-10-07T12:36:12.6792664Z shell: C:\Program Files\Git\bin\bash.EXE --noprofile --norc -e -o pipefail {0}
+2026-10-07T12:36:12.6793153Z env:
+2026-10-07T12:36:12.6793500Z   PLAYWRIGHT_BROWSERS_PATH: D:\a\vitest\vitest/.cache/ms-playwright
+2026-10-07T12:36:12.6793968Z   PNPM_CONFIG_TRUST_LOCKFILE: true
+2026-10-07T12:36:12.6794384Z   PNPM_HOME: C:\Users\runneradmin\setup-pnpm\node_modules\.bin
+2026-10-07T12:36:12.6794784Z ##[endgroup]
+2026-10-07T12:36:13.0367033Z ##[end-action id=__self_2.resolve-package-versions;outcome=success;conclusion=success;duration_ms=375]
+2026-10-07T12:36:13.0372632Z ##[start-action display=Check resolved package versions;id=__self_2.__run]
+2026-10-07T12:36:13.0409408Z ##[end-action id=__self_2.__run;outcome=skipped;conclusion=skipped;duration_ms=0]
+2026-10-07T12:36:13.0413059Z ##[start-action display=Cache Playwright v1.63.0;id=__self_2.playwright-cache]
+2026-10-07T12:36:13.0585184Z ##[group]Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+2026-10-07T12:36:13.0585523Z with:
+2026-10-07T12:36:13.0585750Z   path: D:\a\vitest\vitest/.cache/ms-playwright
+2026-10-07T12:36:13.0586076Z   key: Windows-playwright-chromium-1.63.0
+2026-10-07T12:36:13.0586421Z   restore-keys: Windows-playwright-chromium-
+
+2026-10-07T12:36:13.0586730Z   enableCrossOsArchive: false
+2026-10-07T12:36:13.0587257Z   fail-on-cache-miss: false
+2026-10-07T12:36:13.0587625Z   lookup-only: false
+2026-10-07T12:36:13.0587835Z   save-always: false
+2026-10-07T12:36:13.0588021Z env:
+2026-10-07T12:36:13.0588492Z   PLAYWRIGHT_BROWSERS_PATH: D:\a\vitest\vitest/.cache/ms-playwright
+2026-10-07T12:36:13.0588855Z   PNPM_CONFIG_TRUST_LOCKFILE: true
+2026-10-07T12:36:13.0589187Z   PNPM_HOME: C:\Users\runneradmin\setup-pnpm\node_modules\.bin
+2026-10-07T12:36:13.0589505Z ##[endgroup]
+2026-10-07T12:36:13.6128381Z Cache hit for: Windows-playwright-chromium-1.63.0
+2026-10-07T12:36:14.9266521Z Received 25165824 of 118511579 (21.2%), 23.6 MBs/sec
+2026-10-07T12:36:15.6466353Z Received 118511579 of 118511579 (100.0%), 65.1 MBs/sec
+2026-10-07T12:36:15.6471668Z Cache Size: ~113 MB (118511579 B)
+2026-10-07T12:36:15.6586391Z [command]"C:\Program Files\Git\usr\bin\tar.exe" -xf D:/a/_temp/981dd704-a1dd-4ab0-9948-125fb1bf49de/cache.tzst -P -C D:/a/vitest/vitest --force-local --use-compress-program "zstd -d"
+2026-10-07T12:36:16.3345865Z Cache restored successfully
+2026-10-07T12:36:16.3542378Z Cache restored from key: Windows-playwright-chromium-1.63.0
+2026-10-07T12:36:16.3702358Z ##[end-action id=__self_2.playwright-cache;outcome=success;conclusion=success;duration_ms=3328]
+2026-10-07T12:36:16.3705288Z ##[start-action display=Install Playwright chromium (cache miss);id=__self_2.__run_2]
+2026-10-07T12:36:16.3716181Z ##[end-action id=__self_2.__run_2;outcome=skipped;conclusion=skipped;duration_ms=0]
+2026-10-07T12:36:16.3718058Z ##[start-action display=Install Playwright browsers (cache miss);id=__self_2.__run_3]
+2026-10-07T12:36:16.3722208Z ##[end-action id=__self_2.__run_3;outcome=skipped;conclusion=skipped;duration_ms=0]
+2026-10-07T12:36:16.3871388Z ##[group]Run pnpm run build
+2026-10-07T12:36:16.3871734Z [36;1mpnpm run build[0m
+2026-10-07T12:36:16.3942927Z shell: C:\Program Files\PowerShell\7\pwsh.EXE -command ". '{0}'"
+2026-10-07T12:36:16.3943289Z env:
+2026-10-07T12:36:16.3943598Z   PLAYWRIGHT_BROWSERS_PATH: D:\a\vitest\vitest/.cache/ms-playwright
+2026-10-07T12:36:16.3943992Z   PNPM_CONFIG_TRUST_LOCKFILE: true
+2026-10-07T12:36:16.3944332Z   PNPM_HOME: C:\Users\runneradmin\setup-pnpm\node_modules\.bin
+2026-10-07T12:36:16.3944688Z ##[endgroup]
+2026-10-07T12:36:17.3358586Z $ pnpm -r --filter @vitest/ui --filter='./packages/**' run build
+2026-10-07T12:36:17.9769968Z Scope: 14 of 41 workspace projects
+2026-10-07T12:36:17.9820527Z [WARN] The tasks form a dependency cycle and run in an arbitrary order relative to each other because ignoreWorkspaceCycles is set: packages/ui#build → packages/browser-preview#build → packages/browser#build → packages/ui#build; packages/browser-playwright#build → packages/vitest#build → packages/coverage-v8#build → packages/browser-playwright#build
+2026-10-07T12:36:17.9991171Z packages/spy build$ premove dist && rollup -c
+2026-10-07T12:36:18.0001355Z packages/browser-preview build$ premove dist && pnpm rollup -c
+2026-10-07T12:36:18.0005559Z packages/pretty-format build$ premove dist && rollup -c
+2026-10-07T12:36:18.8352882Z packages/spy build: [36m
+2026-10-07T12:36:18.8354319Z packages/spy build: [1msrc/index.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:18.8930953Z packages/pretty-format build: [36m
+2026-10-07T12:36:18.8932500Z packages/pretty-format build: [1msrc/index.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:19.0221429Z packages/spy build: [32mcreated [1mdist[22m in [1m187ms[22m[39m
+2026-10-07T12:36:19.0223835Z packages/spy build: [36m
+2026-10-07T12:36:19.0227753Z packages/spy build: [1mdist/.types/index.d.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:19.1966808Z packages/spy build: [32mcreated [1mdist[22m in [1m174ms[22m[39m
+2026-10-07T12:36:19.2393091Z packages/spy build: Done
+2026-10-07T12:36:19.2644303Z packages/pretty-format build: [32mcreated [1mdist[22m in [1m372ms[22m[39m
+2026-10-07T12:36:19.2645526Z packages/pretty-format build: [36m
+2026-10-07T12:36:19.2647546Z packages/pretty-format build: [1mdist/.types/index.d.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:19.3380189Z packages/pretty-format build: [32mcreated [1mdist[22m in [1m74ms[22m[39m
+2026-10-07T12:36:19.3547566Z packages/pretty-format build: Done
+2026-10-07T12:36:19.3557315Z packages/utils build$ premove dist && rollup -c
+2026-10-07T12:36:19.6415928Z packages/browser-preview build: [36m
+2026-10-07T12:36:19.6417768Z packages/browser-preview build: [1m./src/index.ts, ./src/locators.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:19.8130608Z packages/browser-preview build: [32mcreated [1mdist[22m in [1m171ms[22m[39m
+2026-10-07T12:36:19.8133168Z packages/browser-preview build: [36m
+2026-10-07T12:36:19.8136545Z packages/browser-preview build: [1mdist/.types/index.d.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:19.8572323Z packages/browser-preview build: [32mcreated [1mdist[22m in [1m44ms[22m[39m
+2026-10-07T12:36:19.8983080Z packages/browser-preview build: Done
+2026-10-07T12:36:20.0468680Z packages/utils build: [36m
+2026-10-07T12:36:20.0471042Z packages/utils build: [1msrc/index.ts, src/helpers.ts, src/diff/index.ts, src/error.ts, src/source-map.ts, src/source-map/node.ts, src/types.ts, src/constants.ts, src/offset.ts, src/timers.ts, src/display.ts, src/resolver.ts, src/serialize.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:20.5127922Z packages/utils build: [32mcreated [1mdist[22m in [1m466ms[22m[39m
+2026-10-07T12:36:20.5129771Z packages/utils build: [36m
+2026-10-07T12:36:20.5135896Z packages/utils build: [1mdist/.types/index.d.ts, dist/.types/helpers.d.ts, dist/.types/diff.d.ts, dist/.types/error.d.ts, dist/.types/source-map.d.ts, dist/.types/source-map/node.d.ts, dist/.types/types.d.ts, dist/.types/constants.d.ts, dist/.types/offset.d.ts, dist/.types/timers.d.ts, dist/.types/display.d.ts, dist/.types/resolver.d.ts, dist/.types/serialize.d.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:20.6701403Z packages/utils build: [32mcreated [1mdist[22m in [1m158ms[22m[39m
+2026-10-07T12:36:20.6992059Z packages/utils build: Done
+2026-10-07T12:36:20.7006475Z packages/ui build$ premove dist && pnpm build:node && pnpm build:client
+2026-10-07T12:36:20.7022198Z packages/expect build$ premove dist && rollup -c
+2026-10-07T12:36:20.7023233Z packages/snapshot build$ premove dist && rollup -c
+2026-10-07T12:36:20.7023960Z packages/mocker build$ premove dist && rollup -c
+2026-10-07T12:36:21.6465455Z packages/expect build: [36m
+2026-10-07T12:36:21.6495351Z packages/expect build: [1msrc/index.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:21.6844064Z packages/snapshot build: [36m
+2026-10-07T12:36:21.6870909Z packages/snapshot build: [1msrc/index.ts, src/environment.ts, src/manager.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:21.6954513Z packages/mocker build: [36m
+2026-10-07T12:36:21.6984239Z packages/mocker build: [1msrc/index.ts, src/node/index.ts, src/node/redirect.ts, src/node/automock.ts, src/browser/index.ts, src/browser/register.ts, src/browser/auto-register.ts, src/node/transforms.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:21.8547533Z packages/ui build: $ rollup -c
+2026-10-07T12:36:22.2319202Z packages/expect build: [32mcreated [1mdist[22m in [1m586ms[22m[39m
+2026-10-07T12:36:22.2326364Z packages/expect build: [36m
+2026-10-07T12:36:22.2333010Z packages/expect build: [1mdist/.types/index.d.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:22.2785004Z packages/snapshot build: [32mcreated [1mdist[22m in [1m600ms[22m[39m
+2026-10-07T12:36:22.2821217Z packages/snapshot build: [36m
+2026-10-07T12:36:22.2833909Z packages/snapshot build: [1mdist/.types/index.d.ts, dist/.types/environment.d.ts, dist/.types/manager.d.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:22.4784926Z packages/expect build: [32mcreated [1mdist[22m in [1m248ms[22m[39m
+2026-10-07T12:36:22.5056998Z packages/expect build: Done
+2026-10-07T12:36:22.5758596Z packages/snapshot build: {
+2026-10-07T12:36:22.5769397Z packages/snapshot build:   message: '[plugin dts] Entry "environment.d.ts" still references private shared type exports with no public re-export: SnapshotEnvironmentOptions. rollup-plugin-dts will not invent new public exports for these types. Re-export them from a public entry to avoid downstream TS2742 errors.',
+2026-10-07T12:36:22.5772675Z packages/snapshot build:   code: 'PLUGIN_WARNING',
+2026-10-07T12:36:22.5773582Z packages/snapshot build:   plugin: 'dts',
+2026-10-07T12:36:22.5774481Z packages/snapshot build:   Symbol(augmented): true
+2026-10-07T12:36:22.5775296Z packages/snapshot build: }
+2026-10-07T12:36:22.5775959Z packages/snapshot build: {
+2026-10-07T12:36:22.5778745Z packages/snapshot build:   message: '[plugin dts] Entry "index.d.ts" still references private shared type exports with no public re-export: RawSnapshotInfo. rollup-plugin-dts will not invent new public exports for these types. Re-export them from a public entry to avoid downstream TS2742 errors.',
+2026-10-07T12:36:22.5782864Z packages/snapshot build:   code: 'PLUGIN_WARNING',
+2026-10-07T12:36:22.5783836Z packages/snapshot build:   plugin: 'dts',
+2026-10-07T12:36:22.5784779Z packages/snapshot build:   Symbol(augmented): true
+2026-10-07T12:36:22.5785638Z packages/snapshot build: }
+2026-10-07T12:36:22.5786989Z packages/snapshot build: [32mcreated [1mdist[22m in [1m299ms[22m[39m
+2026-10-07T12:36:22.6132179Z packages/snapshot build: Done
+2026-10-07T12:36:22.8566604Z packages/mocker build: [32mcreated [1mdist[22m in [1m1.1s[22m[39m
+2026-10-07T12:36:22.8568119Z packages/mocker build: [36m
+2026-10-07T12:36:22.8572701Z packages/mocker build: [1mdist/.types/index.d.ts, dist/.types/node.d.ts, dist/.types/redirect.d.ts, dist/.types/automock.d.ts, dist/.types/browser.d.ts, dist/.types/register.d.ts, dist/.types/auto-register.d.ts, dist/.types/transforms.d.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:22.8909363Z packages/ui build: [36m
+2026-10-07T12:36:22.8912410Z packages/ui build: [1m./node/index.ts, ./node/reporter.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:23.1367457Z packages/mocker build: [32mcreated [1mdist[22m in [1m280ms[22m[39m
+2026-10-07T12:36:23.1609387Z packages/mocker build: Done
+2026-10-07T12:36:23.1911823Z packages/ui build: [32mcreated [1mdist[22m in [1m300ms[22m[39m
+2026-10-07T12:36:23.1913213Z packages/ui build: [36m
+2026-10-07T12:36:23.1914541Z packages/ui build: [1mdist/.types/index.d.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:23.2179089Z packages/ui build: [32mcreated [1mdist[22m in [1m26ms[22m[39m
+2026-10-07T12:36:23.8013580Z packages/ui build: $ vite build
+2026-10-07T12:36:24.6140625Z packages/ui build: [36mvite v8.0.11 [32mbuilding client environment for production...[36m[39m
+2026-10-07T12:36:24.6301253Z packages/ui build: [2K
+2026-10-07T12:36:25.6195677Z packages/ui build: transforming...✓ 415 modules transformed.
+2026-10-07T12:36:26.3492488Z packages/ui build: rendering chunks...
+2026-10-07T12:36:26.5718033Z packages/ui build: computing gzip size...
+2026-10-07T12:36:26.5854260Z packages/ui build: dist/client/index.html                   1.29 kB │ gzip:   0.66 kB
+2026-10-07T12:36:26.5856639Z packages/ui build: dist/client/assets/index-k0-HAKZI.css   91.13 kB │ gzip:  17.74 kB
+2026-10-07T12:36:26.5857707Z packages/ui build: dist/client/assets/index-CLVj5JCc.js   813.70 kB │ gzip: 276.36 kB
+2026-10-07T12:36:26.5858867Z packages/ui build: [32m✓ built in 1.97s[39m
+2026-10-07T12:36:26.5866269Z packages/ui build: [33m[plugin builtin:vite-reporter] 
+2026-10-07T12:36:26.5867395Z packages/ui build: (!) Some chunks are larger than 500 kB after minification. Consider:
+2026-10-07T12:36:26.5871034Z packages/ui build: - Using dynamic import() to code-split the application
+2026-10-07T12:36:26.5872950Z packages/ui build: - Use build.rolldownOptions.output.codeSplitting to improve chunking: https://rolldown.rs/reference/OutputOptions.codeSplitting
+2026-10-07T12:36:26.5874740Z packages/ui build: - Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.[39m
+2026-10-07T12:36:27.9128749Z packages/ui build: Done
+2026-10-07T12:36:27.9138252Z packages/browser build$ premove dist && pnpm build:node && pnpm build:client
+2026-10-07T12:36:28.5533100Z packages/browser build: $ rollup -c
+2026-10-07T12:36:29.1310770Z packages/browser build: [36m
+2026-10-07T12:36:29.1313520Z packages/browser build: [1m./src/node/index.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:29.8290137Z packages/browser build: [32mcreated [1mdist[22m in [1m698ms[22m[39m
+2026-10-07T12:36:29.8291106Z packages/browser build: [36m
+2026-10-07T12:36:29.8292473Z packages/browser build: [1m./src/client/tester/locators.ts, ./src/client/tester/expect-element.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:30.3341499Z packages/browser build: [32mcreated [1mdist[22m in [1m505ms[22m[39m
+2026-10-07T12:36:30.3343548Z packages/browser build: [36m
+2026-10-07T12:36:30.3345046Z packages/browser build: [1m./src/client/tester/context.ts[22m → [1mdist/context.js[22m...[39m
+2026-10-07T12:36:30.3656543Z packages/browser build: [32mcreated [1mdist/context.js[22m in [1m32ms[22m[39m
+2026-10-07T12:36:30.3658001Z packages/browser build: [36m
+2026-10-07T12:36:30.3659128Z packages/browser build: [1m./src/client/client.ts[22m → [1mdist/client.js[22m...[39m
+2026-10-07T12:36:30.3999490Z packages/browser build: [32mcreated [1mdist/client.js[22m in [1m34ms[22m[39m
+2026-10-07T12:36:30.4000234Z packages/browser build: [36m
+2026-10-07T12:36:30.4000881Z packages/browser build: [1m./src/client/tester/state.ts[22m → [1mdist/state.js[22m...[39m
+2026-10-07T12:36:30.4348553Z packages/browser build: [32mcreated [1mdist/state.js[22m in [1m35ms[22m[39m
+2026-10-07T12:36:30.4349929Z packages/browser build: [36m
+2026-10-07T12:36:30.4351605Z packages/browser build: [1mdist/.types/index.d.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:30.4888809Z packages/browser build: [32mcreated [1mdist[22m in [1m54ms[22m[39m
+2026-10-07T12:36:30.4890666Z packages/browser build: [36m
+2026-10-07T12:36:30.4893056Z packages/browser build: [1mdist/.types-client/tester/locators.d.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:30.5785456Z packages/browser build: [1m[33m(!) Unresolved dependencies[39m[22m
+2026-10-07T12:36:30.5787221Z packages/browser build: [90mhttps://rollupjs.org/troubleshooting/#warning-treating-module-as-external-dependency[39m
+2026-10-07T12:36:30.5789142Z packages/browser build: [1mivya/aria[22m (imported by "dist/.types-client/utils.d.ts")
+2026-10-07T12:36:30.5791872Z packages/browser build: [1m@rrweb/types[22m (imported by "../../node_modules/.pnpm/rrweb-snapshot@2.1.1_patch__27169f24c24feea36afa06ef43bb0c2a/node_modules/rrweb-snapshot/dist/index.d.ts")
+2026-10-07T12:36:30.5795466Z packages/browser build: [32mcreated [1mdist[22m in [1m89ms[22m[39m
+2026-10-07T12:36:30.5796867Z packages/browser build: [36m
+2026-10-07T12:36:30.5797845Z packages/browser build: [1m./src/vendor-types.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:30.6179501Z packages/browser build: [1m[33m(!) Generated an empty chunk[39m[22m
+2026-10-07T12:36:30.6180820Z packages/browser build: "vendor-types"
+2026-10-07T12:36:30.6183413Z packages/browser build: [32mcreated [1mdist[22m in [1m40ms[22m[39m
+2026-10-07T12:36:30.6184296Z packages/browser build: [36m
+2026-10-07T12:36:30.6185243Z packages/browser build: [1m./dist/.types/vendor-types.d.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:30.7123634Z packages/browser build: [32mcreated [1mdist[22m in [1m94ms[22m[39m
+2026-10-07T12:36:31.3073870Z packages/browser build: $ vite build src/client
+2026-10-07T12:36:31.5529107Z packages/browser build: [36mvite v8.0.11 [32mbuilding client environment for production...[36m[39m
+2026-10-07T12:36:31.5744151Z packages/browser build: [2K
+2026-10-07T12:36:31.6238215Z packages/browser build: transforming...✓ 46 modules transformed.
+2026-10-07T12:36:31.6351751Z packages/browser build: rendering chunks...
+2026-10-07T12:36:31.6512289Z packages/browser build: computing gzip size...
+2026-10-07T12:36:31.6545079Z packages/browser build: dist/client/tester/tester.html                               0.48 kB │ gzip:  0.32 kB
+2026-10-07T12:36:31.6546961Z packages/browser build: dist/client/orchestrator.html                                0.90 kB │ gzip:  0.48 kB
+2026-10-07T12:36:31.6549006Z packages/browser build: dist/client/.vite/manifest.json                              1.19 kB │ gzip:  0.35 kB
+2026-10-07T12:36:31.6550839Z packages/browser build: dist/client/__vitest_browser__/defineProperty-DgkPJYVE.js   11.10 kB │ gzip:  3.77 kB
+2026-10-07T12:36:31.6553609Z packages/browser build: dist/client/__vitest_browser__/orchestrator-tQwEZ6KA.js     15.74 kB │ gzip:  4.64 kB
+2026-10-07T12:36:31.6555352Z packages/browser build: dist/client/__vitest_browser__/tester-Zu9M25OF.js           79.51 kB │ gzip: 21.83 kB
+2026-10-07T12:36:31.6557116Z packages/browser build: dist/client/__vitest_browser__/rrweb-snapshot-CYIcv7tO.js  151.15 kB │ gzip: 36.43 kB
+2026-10-07T12:36:31.6558378Z packages/browser build: [32m✓ built in 101ms[39m
+2026-10-07T12:36:31.6956459Z packages/browser build: Done
+2026-10-07T12:36:31.6967972Z packages/browser-playwright build$ premove dist && pnpm rollup -c
+2026-10-07T12:36:32.8537103Z packages/browser-playwright build: [36m
+2026-10-07T12:36:32.8538605Z packages/browser-playwright build: [1m./src/index.ts, ./src/locators.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:33.1243939Z packages/browser-playwright build: [32mcreated [1mdist[22m in [1m271ms[22m[39m
+2026-10-07T12:36:33.1246053Z packages/browser-playwright build: [36m
+2026-10-07T12:36:33.1247912Z packages/browser-playwright build: [1mdist/.types/index.d.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:33.1849433Z packages/browser-playwright build: [32mcreated [1mdist[22m in [1m61ms[22m[39m
+2026-10-07T12:36:33.2195186Z packages/browser-playwright build: Done
+2026-10-07T12:36:33.2203509Z packages/vitest build$ premove dist && rollup -c
+2026-10-07T12:36:33.8798999Z packages/vitest build: [36m
+2026-10-07T12:36:33.8802332Z packages/vitest build: [1msrc/paths.ts, src/public/index.ts, src/node/cli.ts, src/public/config.ts, src/public/node.ts, src/public/browser.ts, src/integrations/spy.ts, src/public/runtime.ts, src/public/worker.ts, src/runtime/moduleRunner/moduleEvaluator.ts, src/runtime/nodejsWorkerLoader.ts, src/utils/traces.ts, src/utils/tasks.ts, src/runtime/workers/forks.ts, src/runtime/workers/threads.ts, src/runtime/workers/vmThreads.ts, src/runtime/workers/vmForks.ts, src/runtime/runVmTests.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:39.4535316Z packages/vitest build: [32mcreated [1mdist[22m in [1m5.5s[22m[39m
+2026-10-07T12:36:39.4536282Z packages/vitest build: [36m
+2026-10-07T12:36:39.4537352Z packages/vitest build: [1msrc/public/config.ts[22m → [1mdist/config.cjs[22m...[39m
+2026-10-07T12:36:39.4755640Z packages/vitest build: [32mcreated [1mdist/config.cjs[22m in [1m21ms[22m[39m
+2026-10-07T12:36:39.4756748Z packages/vitest build: [36m
+2026-10-07T12:36:39.4758650Z packages/vitest build: [1mdist/.types/index.d.ts, dist/.types/node.d.ts, dist/.types/browser.d.ts, dist/.types/runtime.d.ts, dist/.types/config.d.ts, dist/.types/worker.d.ts, dist/.types/module-evaluator.d.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:40.3716809Z packages/vitest build: [1m[33m(!) [plugin dts] Entry "browser.d.ts" still references private shared type exports with no public re-export: RuntimeCoverageModuleLoader, SerializedDiffOptions. rollup-plugin-dts will not invent new public exports for these types. Re-export them from a public entry to avoid downstream TS2742 errors.[39m[22m
+2026-10-07T12:36:40.3724516Z packages/vitest build: [1m[33m(!) [plugin dts] Entry "config.d.ts" still references private shared type exports with no public re-export: Config, FieldsWithDefaultValues. rollup-plugin-dts will not invent new public exports for these types. Re-export them from a public entry to avoid downstream TS2742 errors.[39m[22m
+2026-10-07T12:36:40.3732746Z packages/vitest build: [1m[33m(!) [plugin dts] Entry "index.d.ts" still references private shared type exports with no public re-export: Awaitable, BirpcReturn, Config, MaybeMocked, MaybeMockedDeep, MaybePartiallyMocked, MaybePartiallyMockedDeep, ModuleDefinitionDiagnostic, ModuleDefinitionDurationsDiagnostic, ModuleDefinitionLocation, Procedure, RuntimeOptions, SourceModuleDiagnostic, SourceModuleLocations, SuiteHooks, TaskPopulated, Traces, UntrackedModuleDefinitionDiagnostic, VitestRunnerImportSource, createChainable, createFileTask, fn, spyOn. rollup-plugin-dts will not invent new public exports for these types. Re-export them from a public entry to avoid downstream TS2742 errors.[39m[22m
+2026-10-07T12:36:40.3740069Z packages/vitest build: [1m[33m(!) [plugin dts] Entry "module-evaluator.d.ts" still references private shared type exports with no public re-export: GetterTracker. rollup-plugin-dts will not invent new public exports for these types. Re-export them from a public entry to avoid downstream TS2742 errors.[39m[22m
+2026-10-07T12:36:40.3744021Z packages/vitest build: [1m[33m(!) [plugin dts] Entry "node.d.ts" still references private shared type exports with no public re-export: Awaitable, CoverageMap. rollup-plugin-dts will not invent new public exports for these types. Re-export them from a public entry to avoid downstream TS2742 errors.[39m[22m
+2026-10-07T12:36:40.3748708Z packages/vitest build: [1m[33m(!) [plugin dts] Entry "runtime.d.ts" still references private shared type exports with no public re-export: SnapshotEnvironmentOptions. rollup-plugin-dts will not invent new public exports for these types. Re-export them from a public entry to avoid downstream TS2742 errors.[39m[22m
+2026-10-07T12:36:40.3754345Z packages/vitest build: [1m[33m(!) [plugin dts] Entry "worker.d.ts" still references private shared type exports with no public re-export: Awaitable, BirpcOptions, Traces, WorkerSetupContext. rollup-plugin-dts will not invent new public exports for these types. Re-export them from a public entry to avoid downstream TS2742 errors.[39m[22m
+2026-10-07T12:36:40.3757049Z packages/vitest build: [1m[33m(!) Unresolved dependencies[39m[22m
+2026-10-07T12:36:40.3758475Z packages/vitest build: [90mhttps://rollupjs.org/troubleshooting/#warning-treating-module-as-external-dependency[39m
+2026-10-07T12:36:40.3760651Z packages/vitest build: [1mnode:path[22m (imported by "../../node_modules/.pnpm/@vitest+istanbul-lib-report@1.0.2/node_modules/@vitest/istanbul-lib-report/dist/path.d.mts")
+2026-10-07T12:36:40.3762269Z packages/vitest build: [32mcreated [1mdist[22m in [1m897ms[22m[39m
+2026-10-07T12:36:40.4169877Z packages/vitest build: Done
+2026-10-07T12:36:40.4180004Z packages/coverage-istanbul build$ premove dist && rollup -c
+2026-10-07T12:36:40.4184323Z packages/coverage-v8 build$ premove dist && rollup -c
+2026-10-07T12:36:40.4186354Z packages/web-worker build$ premove dist && rollup -c
+2026-10-07T12:36:41.2090571Z packages/coverage-v8 build: [36m
+2026-10-07T12:36:41.2092604Z packages/coverage-v8 build: [1msrc/index.ts, src/browser.ts, src/provider.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:41.2356632Z packages/coverage-istanbul build: [36m
+2026-10-07T12:36:41.2360428Z packages/coverage-istanbul build: [1msrc/index.ts, src/browser.ts, src/provider.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:41.2406604Z packages/web-worker build: [36m
+2026-10-07T12:36:41.2408009Z packages/web-worker build: [1msrc/index.ts, src/pure.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:41.5603672Z packages/coverage-istanbul build: [32mcreated [1mdist[22m in [1m324ms[22m[39m
+2026-10-07T12:36:41.5608804Z packages/coverage-istanbul build: [36m
+2026-10-07T12:36:41.5610744Z packages/coverage-istanbul build: [1mdist/.types/index.d.ts, dist/.types/browser.d.ts, dist/.types/provider.d.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:41.5852571Z packages/web-worker build: [32mcreated [1mdist[22m in [1m344ms[22m[39m
+2026-10-07T12:36:41.5854782Z packages/web-worker build: [36m
+2026-10-07T12:36:41.5858711Z packages/web-worker build: [1mdist/.types/pure.d.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:41.6302208Z packages/coverage-v8 build: [32mcreated [1mdist[22m in [1m421ms[22m[39m
+2026-10-07T12:36:41.6322404Z packages/coverage-v8 build: [36m
+2026-10-07T12:36:41.6330697Z packages/coverage-v8 build: [1mdist/.types/index.d.ts, dist/.types/browser.d.ts, dist/.types/provider.d.ts[22m → [1mdist[22m...[39m
+2026-10-07T12:36:41.6344270Z packages/web-worker build: [32mcreated [1mdist[22m in [1m49ms[22m[39m
+2026-10-07T12:36:41.6383805Z packages/coverage-istanbul build: [32mcreated [1mdist[22m in [1m78ms[22m[39m
+2026-10-07T12:36:41.6560552Z packages/coverage-istanbul build: Done
+2026-10-07T12:36:41.6566143Z packages/web-worker build: Done
+2026-10-07T12:36:41.6820171Z packages/coverage-v8 build: [32mcreated [1mdist[22m in [1m51ms[22m[39m
+2026-10-07T12:36:41.6977240Z packages/coverage-v8 build: Done
+2026-10-07T12:36:41.8459133Z ##[group]Run pnpm run test:ci:e2e
+2026-10-07T12:36:41.8459507Z [36;1mpnpm run test:ci:e2e[0m
+2026-10-07T12:36:41.8529717Z shell: C:\Program Files\PowerShell\7\pwsh.EXE -command ". '{0}'"
+2026-10-07T12:36:41.8530076Z env:
+2026-10-07T12:36:41.8530375Z   PLAYWRIGHT_BROWSERS_PATH: D:\a\vitest\vitest/.cache/ms-playwright
+2026-10-07T12:36:41.8530771Z   PNPM_CONFIG_TRUST_LOCKFILE: true
+2026-10-07T12:36:41.8531109Z   PNPM_HOME: C:\Users\runneradmin\setup-pnpm\node_modules\.bin
+2026-10-07T12:36:41.8531477Z   VITEST_CI_BLOB_LABEL: windows-latest-node-24
+2026-10-07T12:36:41.8531763Z ##[endgroup]
+2026-10-07T12:36:42.7813745Z $ CI=true pnpm --filter @vitest/test-e2e run test
+2026-10-07T12:36:43.4489796Z $ vitest
+2026-10-07T12:36:43.8341311Z [33mTesting types with tsc and vue-tsc is an experimental feature.
+2026-10-07T12:36:43.8342180Z Breaking changes might not follow SemVer, please pin Vitest's version when using it.[39m
+2026-10-07T12:36:43.8659951Z 
+2026-10-07T12:36:43.8661823Z [1m[30m[46m RUN [49m[39m[22m [36mv5.0.3 [39m[90mD:/a/vitest/vitest/test/e2e[39m
+2026-10-07T12:36:43.8662541Z 
+2026-10-07T12:39:02.0375961Z  [31m❯[39m [30m[45m main [49m[39m test/config/browser-configs.test.ts [2m([22m[2m47 tests[22m[2m | [22m[31m1 failed[39m[2m)[22m[33m 91321[2mms[22m[39m
+2026-10-07T12:39:02.0378686Z [31m   [31m×[31m allows correct custom html[39m[33m 60016[2mms[22m[39m
+2026-10-07T12:39:36.8125487Z ----------|---------|----------|---------|---------|-------------------
+2026-10-07T12:39:36.8127541Z File      | % Stmts | % Branch | % Funcs | % Lines | Uncovered Line #s 
+2026-10-07T12:39:36.8130398Z ----------|---------|----------|---------|---------|-------------------
+2026-10-07T12:39:36.8131472Z All files |       0 |        0 |       0 |       0 |                   
+2026-10-07T12:39:36.8132374Z ----------|---------|----------|---------|---------|-------------------
+2026-10-07T12:40:16.8535921Z Testing types with tsc and vue-tsc is an experimental feature.
+2026-10-07T12:40:16.8538647Z Breaking changes might not follow SemVer, please pin Vitest's version when using it.
+2026-10-07T12:43:09.1149350Z 
+2026-10-07T12:43:09.1150589Z [31m⎯⎯⎯⎯⎯⎯⎯[39m[1m[41m Failed Tests 1 [49m[22m[31m⎯⎯⎯⎯⎯⎯⎯[39m
+2026-10-07T12:43:09.1150967Z 
+2026-10-07T12:43:09.1154191Z [41m[1m FAIL [22m[49m [30m[45m main [49m[39m test/config/browser-configs.test.ts[2m:1346[22m[2m > [22mallows correct custom html
+2026-10-07T12:43:09.1161144Z [31m[1mError[22m: Test timed out in 60000ms.
+2026-10-07T12:43:09.1162267Z If this is a long-running test, pass a timeout value as the last argument or configure it globally with "testTimeout".[39m
+2026-10-07T12:43:09.1164475Z [36m [2m❯[22m test/config/browser-configs.test.ts:[2m1346:1[22m[39m
+2026-10-07T12:43:09.1301697Z     [90m1344|[39m })
+2026-10-07T12:43:09.1302662Z     [90m1345|[39m
+2026-10-07T12:43:09.1303736Z     [90m1346|[39m test('allows correct custom html', async () => {
+2026-10-07T12:43:09.1304686Z     [90m   |[39m [31m^[39m
+2026-10-07T12:43:09.1305597Z     [90m1347|[39m   const { stderr, stdout, exitCode } = await runVitest({
+2026-10-07T12:43:09.1306939Z     [90m1348|[39m     root: customHtmlRoot,
+2026-10-07T12:43:09.1307416Z 
+2026-10-07T12:43:09.1308256Z [31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯[22m[39m
+2026-10-07T12:43:09.1309880Z 
+2026-10-07T12:43:09.1309930Z 
+2026-10-07T12:43:09.1319153Z [2m Test Files [22m [1m[31m1 failed[39m[22m[2m | [22m[1m[32m188 passed[39m[22m[2m | [22m[33m1 skipped[39m[90m (190)[39m
+2026-10-07T12:43:09.1333668Z [2m      Tests [22m [1m[31m1 failed[39m[22m[2m | [22m[1m[32m1534 passed[39m[22m[2m | [22m[33m91 skipped[39m[2m | [22m[90m1 todo[39m[90m (1627)[39m
+2026-10-07T12:43:09.1338477Z [2mType Errors [22m [2mno errors[22m
+2026-10-07T12:43:09.1339225Z [2m   Start at [22m 12:36:43
+2026-10-07T12:43:09.1347941Z [2m   Duration [22m 385.23s[2m (tests 98%, import 2%)[22m
+2026-10-07T12:43:09.1370352Z 
+2026-10-07T12:43:09.1846722Z blob report written to D:/a/vitest/vitest/test/e2e/.vitest/blob/blob-windows-latest-node-24.json
+2026-10-07T12:43:09.2535919Z D:\a\vitest\vitest\test\e2e:
+2026-10-07T12:43:09.2536837Z [ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL] @vitest/test-e2e@ test: `vitest`
+2026-10-07T12:43:09.2537470Z Exit status 1
+2026-10-07T12:43:09.3050785Z [ELIFECYCLE] Command failed with exit code 1.
+2026-10-07T12:43:09.4397729Z ##[error]Process completed with exit code 1.
+2026-10-07T12:43:09.4690311Z ##[group]Run actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+2026-10-07T12:43:09.4690860Z with:
+2026-10-07T12:43:09.4691186Z   name: vitest-results-e2e-windows-latest-node-24
+2026-10-07T12:43:09.4691730Z   path: README.md
+test/unit/.vitest
+test/e2e/.vitest
+packages/ui/.vitest
+
+2026-10-07T12:43:09.4692203Z   retention-days: 1
+2026-10-07T12:43:09.4692521Z   include-hidden-files: true
+2026-10-07T12:43:09.4692836Z   if-no-files-found: warn
+2026-10-07T12:43:09.4693137Z   compression-level: 6
+2026-10-07T12:43:09.4693451Z   overwrite: false
+2026-10-07T12:43:09.4693719Z   archive: true
+2026-10-07T12:43:09.4694258Z env:
+2026-10-07T12:43:09.4694695Z   PLAYWRIGHT_BROWSERS_PATH: D:\a\vitest\vitest/.cache/ms-playwright
+2026-10-07T12:43:09.4695156Z   PNPM_CONFIG_TRUST_LOCKFILE: true
+2026-10-07T12:43:09.4695615Z   PNPM_HOME: C:\Users\runneradmin\setup-pnpm\node_modules\.bin
+2026-10-07T12:43:09.4696045Z ##[endgroup]
+2026-10-07T12:43:09.6585537Z Multiple search paths detected. Calculating the least common ancestor of all paths
+2026-10-07T12:43:09.6589436Z The least common ancestor is D:\a\vitest\vitest. This will be the root directory of the artifact
+2026-10-07T12:43:09.6590712Z With the provided path, there will be 2 files uploaded
+2026-10-07T12:43:09.6595562Z Artifact name is valid!
+2026-10-07T12:43:09.6596754Z Root directory input is valid!
+2026-10-07T12:43:10.0362625Z Uploading artifact: vitest-results-e2e-windows-latest-node-24.zip
+2026-10-07T12:43:10.0409617Z Beginning upload of artifact content to blob storage
+2026-10-07T12:43:10.6538102Z Uploaded bytes 176767
+2026-10-07T12:43:10.7311940Z Finished uploading artifact content to blob storage!
+2026-10-07T12:43:10.7313315Z SHA256 digest of uploaded artifact is 063b24f4e5ea4c42b3458a77e3f7f0f3751e945b22a33fd5aa6b87817eea0593
+2026-10-07T12:43:10.7315127Z Finalizing artifact upload
+2026-10-07T12:43:11.1653995Z Artifact vitest-results-e2e-windows-latest-node-24 successfully finalized. Artifact ID 11482439352
+2026-10-07T12:43:11.1655656Z Artifact vitest-results-e2e-windows-latest-node-24 has been successfully uploaded! Final size is 176767 bytes. Artifact ID is 11482439352
+2026-10-07T12:43:11.1663173Z Artifact download URL: https://github.com/vitest-dev/vitest/actions/runs/37621975247/artifacts/11482439352
+2026-10-07T12:43:11.2022894Z Post job cleanup.
+2026-10-07T12:43:11.2028161Z ##[start-action display=Cache Playwright v1.63.0;id=__be092b0a-37ee-4dbd-acbe-98b71822b8cf.playwright-cache]
+2026-10-07T12:43:11.2030604Z ##[end-action id=__be092b0a-37ee-4dbd-acbe-98b71822b8cf.playwright-cache;outcome=skipped;conclusion=skipped;duration_ms=0]
+2026-10-07T12:43:11.2197352Z Post job cleanup.
+2026-10-07T12:43:11.2202026Z ##[start-action display=Set node version to 24;id=__cb6eb815-ac6f-4f21-a0bb-4ce0266b3226.__actions_setup-node]
+2026-10-07T12:43:11.2204266Z ##[end-action id=__cb6eb815-ac6f-4f21-a0bb-4ce0266b3226.__actions_setup-node;outcome=skipped;conclusion=skipped;duration_ms=0]
+2026-10-07T12:43:11.2206392Z ##[start-action display=Install pnpm;id=__cb6eb815-ac6f-4f21-a0bb-4ce0266b3226.__pnpm_action-setup]
+2026-10-07T12:43:11.2358515Z Post job cleanup.
+2026-10-07T12:43:11.4202745Z Pruning is unnecessary.
+2026-10-07T12:43:11.4357481Z ##[end-action id=__cb6eb815-ac6f-4f21-a0bb-4ce0266b3226.__pnpm_action-setup;outcome=success;conclusion=success;duration_ms=214]
+2026-10-07T12:43:11.4577014Z Post job cleanup.
+2026-10-07T12:43:11.6809287Z [command]"C:\Program Files\Git\bin\git.exe" version
+2026-10-07T12:43:11.7081837Z git version 2.55.0.windows.5
+2026-10-07T12:43:11.7147872Z Temporarily overriding HOME='D:\a\_temp\aa81e24d-979d-439e-becb-8b90cd7b2070' before making global git config changes
+2026-10-07T12:43:11.7149288Z Adding repository directory to the temporary git global config as a safe directory
+2026-10-07T12:43:11.7158460Z [command]"C:\Program Files\Git\bin\git.exe" config --global --add safe.directory D:\a\vitest\vitest
+2026-10-07T12:43:11.7482993Z Removing SSH command configuration
+2026-10-07T12:43:11.7495353Z [command]"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp core\.sshCommand
+2026-10-07T12:43:11.7828786Z [command]"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "sh -c \"git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :\""
+2026-10-07T12:43:12.3120417Z Removing HTTP extra header
+2026-10-07T12:43:12.3130983Z [command]"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-10-07T12:43:12.3461736Z [command]"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "sh -c \"git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :\""
+2026-10-07T12:43:12.8861135Z Removing includeIf entries pointing to credentials config files
+2026-10-07T12:43:12.8871959Z [command]"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-10-07T12:43:12.9183557Z [command]"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "git config --local --show-origin --name-only --get-regexp remote.origin.url"
+2026-10-07T12:43:13.4964904Z Cleaning up orphan processes

@@ -1,0 +1,2864 @@
+import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
+import { publicationConnectionChangedReason } from "@/server/engine/results/publication-fence";
+import { lockAccountKeyGenerations } from "@/server/kbs/account-custody";
+import { describeLockContention } from "@/server/db/error";
+import { LOCK_TIMEOUT_CONTENTION_RETRY, withDbRetry } from "@/server/db/retry";
+import {
+  createSendWitness,
+  withUnsentDispatchContention,
+  isLockContention,
+  type SendWitness,
+} from "@/server/task-state/effects/lock-contention";
+import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
+import { NORMAL_RUNTIME_EFFECT_KINDS } from "@/server/task-state/effects/lanes";
+import { readTaskExecutionPaused } from "@/server/task-state/pause-policy";
+import {
+  isTaskExecutionPausedError,
+  TaskExecutionPausedBeforeDispatchError,
+} from "@/server/runtime/command-errors";
+import { credentialKeyFor, unlinkBlockedWork } from "@/server/external-failure/cause";
+import {
+  prepareEffectExternalOperation,
+  prepareFrozenEffectExternalOperation,
+  externalEffectTracksOperation,
+} from "@/server/task-state/effects/external";
+import { externalEffectRecordedBlockedSql } from "@/server/task-state/effects/external-selection";
+import { resolvedCredentialIdentity } from "@/server/git/credential-identity";
+import type { CredentialIdentity } from "@/lib/connection-label";
+import { ExternalCauseBlockedError, withExternalCause } from "@/server/external-failure";
+import { recordHumanTaskAction } from "@/server/engine/task-participants";
+import { forgeSelfOperations } from "@/server/db/schema";
+import { recordForgeSelfOperation } from "@/server/integrations/routing/self-activity";
+import { dispatchPolicySchema } from "@/server/runtime/dispatch-policy-schema";
+import { z } from "zod";
+import { fullGitShaSchema } from "@/server/db/json-types";
+import { codeTargetPushBlockedReason, isCodeTargetTask } from "@/lib/task-state/code-target";
+import { insertPendingAgentInput } from "./pending-input-insert";
+import { sameRepositoryUrl } from "@/server/git/repo-url";
+import { collectPostcommitPublication } from "@/server/scheduler/dispatch-collection";
+import { runAfterCommit } from "@/server/task-state/effects/deferred-dispatch";
+import {
+  defineDispatchOwnerPolicy,
+  executeDispatchOwnerPolicy,
+  type RuntimeOwnerCheck,
+} from "@/server/runtime/dispatch-policy";
+import { registerRuntimePolicyError } from "@/server/replica/runtime-policy-errors";
+import { reportPublicFailure, reportRuntimeDispatchFailure } from "@/server/public-error";
+import {
+  assertUserCredentialFence,
+  UserCredentialChangedError,
+} from "@/server/git/user-credential-fence";
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import type { SealedEnvelope } from "@/lib/sealed-secret";
+import {
+  PushCredentialMismatchError,
+  resolveGitCredential,
+  resolveOptionalGitCredential,
+  validateGitCredentialEnvelope,
+  type GitActor,
+} from "@/server/git/credentials";
+import {
+  projectRepoSelection,
+  type RepoProject,
+  hasRepo,
+  RepoNotReadyError,
+  requireReadyRepo,
+  requireRepo,
+  requireSshPushRepo,
+} from "@/server/engine/repo";
+import { lockProjectRow } from "@/server/engine/project-row-lock";
+import { wireCommandId } from "@/server/runtime/command-id";
+import { rearmEffect } from "@/server/task-state/effects/rearm";
+import { loadCurrentPushId } from "@/server/task-state/effects/current-push";
+/**
+ * Runtime pushes of a task's coordinator branch, one `git_push_requests` row
+ * each.
+ *
+ * `GitPush` / `GitPushSsh` only start a push: the runtime ACKs
+ * `{ pushId, started }`, runs the repository's pre-push hook and the push in
+ * the background, and reports `GitPushFinished`. The row tracks that push and
+ * its owner effect runs the follow-ups:
+ *
+ * - `git_push` effects own `auto`, `manual` and `ssh` rows;
+ * - `goal_reached_publish` owns `goal` rows;
+ * - `result_publish` owns `publication` rows.
+ *
+ * Settlement CASes the row terminal and makes the owner effect claimable.
+ * Target leases and durable refusal notices commit with that CAS; input delivery
+ * runs after commit, and artifact/PR follow-ups run in the owner effect.
+ */
+import { and, desc, eq, inArray, lte, ne, sql } from "drizzle-orm";
+import { ulid } from "ulid";
+import type { AppDb } from "@/server/db/client";
+import type { Tx } from "@/server/task-state/tx";
+import type { TaskEntityMutationCommit } from "@/server/task-state/entity-mutation";
+import type { AppDbOrTx } from "@/server/runtime/session-authority";
+import {
+  agents,
+  gitPushRequests,
+  projects,
+  pendingAgentInputs,
+  events,
+  runtimes,
+  taskEffects,
+  taskStates,
+  tasks,
+  type GitPushErrorClass,
+  type GitPushRequestOrigin,
+} from "@/server/db/schema";
+import { retryDelayMs } from "@/lib/agent-error-policy";
+import { dbNow, dbNowPlus } from "@/server/db/sql-clock";
+import { getCoordinatorAgentForTask } from "@/server/engine/coordinator";
+import { executionRepoIsReadOnly } from "@/server/engine/agent-execution-repo";
+
+import {
+  assertCoverageFence,
+  CoverageChangedError,
+  resolveProjectRepositoryId,
+} from "@/server/git/connection";
+import {
+  RepoRuntimeTargetError,
+  resolveRepoRuntimeTarget,
+  sendRepoRuntimeCommand,
+} from "@/server/engine/repo-runtime";
+import {
+  CommandAckRejectedError,
+  gitPushCommand,
+  gitPushSshCommand,
+} from "@/server/runtime/commands";
+import { CommandAckLostError, CommandNotDispatchedError } from "@/server/runtime/connection";
+import { gitPushResultSchema } from "@/server/runtime/protocol";
+import { derivedWireCommandId } from "@/server/runtime/derived-command-id";
+import { insertTaskEventRowIfAbsent, publishInsertedTaskEvent } from "@/server/engine/events";
+import { productionTaskEntityMutationBoundary } from "@/server/engine/user-signals";
+import {
+  armOriginKeyEffects,
+  preallocateEffectIntents,
+  stableTaskEffectOriginKey,
+} from "@/server/task-state/effects/arm";
+import type { TaskEffectRow } from "@/server/task-state/effects/claim";
+import {
+  completeEffect,
+  deferEffectWithoutAttempt,
+  lockActiveEffectLeaseForCommit,
+} from "@/server/task-state/effects/lease";
+import type { EffectHandlerResult } from "@/server/task-state/effects/routing";
+import { hasCurrentResultPublicationOwner } from "@/server/engine/results/publication";
+import { requestPendingInputDrain } from "@/server/engine/delivery";
+import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
+import {
+  PullRequestStageError,
+  ownsReachedGoalPush,
+  pushStartFailureCause,
+  recordSuccessfulPush,
+} from "@/server/engine/push";
+import { GithubAppTokenRefusedError } from "@/server/git/errors";
+import { isRuntimeAbsentError } from "@/server/git/runtime-required";
+import {
+  pushFailureReason,
+  publicFailureReason,
+  type PublicFailureCause,
+} from "@/server/engine/chat-failure-copy";
+import { insertChatFailureEvent } from "@/server/engine/chat-failure-events";
+import { externalFailureFromError } from "@/server/external-failure";
+import { ExternalAdmissionSupersededError } from "@/server/external-failure/types";
+import { EffectLeaseLostError } from "@/server/task-state/effects/handler-fence";
+export type GitPushRequestRow = typeof gitPushRequests.$inferSelect;
+type ProjectRow = RepoProject;
+type TaskRow = typeof tasks.$inferSelect;
+
+export const ACTIVE_GIT_PUSH_STATES = ["dispatching", "awaiting_result", "running"] as const;
+
+/** ACK budget for a push start. The ACK confirms the start, not the push. */
+export const GIT_PUSH_START_ACK_TIMEOUT_MS = 30_000;
+
+/** Slack on top of the hook timeout for the clone sync and the push itself. */
+const DEADLINE_SLACK_SECONDS = 600;
+
+export const GIT_PUSH_OBSOLETE_REASON = "push obsolete: repository or coordinator changed";
+export const GIT_PUSH_IGNORED_REASON =
+  "push result ignored: repository or coordinator changed during the push";
+export const GIT_PUSH_DEADLINE_REASON = publicFailureReason("runtime_no_report");
+const RUNTIME_REDACTION_FULL_REASON = "runtime redaction registry is full";
+
+/** Reasons that are a precondition not yet met, not a failure worth a chat row. */
+export const BENIGN_PUSH_REASONS: ReadonlySet<string> = new Set([
+  "not-dirty",
+  "task-paused",
+  "task-not-found",
+  "project-not-found",
+  "project-missing-git-config",
+  "no-coordinator",
+  "coordinator-no-runtime",
+  "runtime-disconnected",
+  "runtime-unreachable",
+  "coordinator-no-branch",
+  "coordinator-no-worktree",
+  "coordinator-worktree-pending",
+]);
+
+/** A push whose owner (repository or coordinator) moved before the socket send. */
+class GitPushFenceError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "GitPushFenceError";
+  }
+}
+
+export function isActiveGitPushState(state: GitPushRequestRow["state"]): boolean {
+  return (ACTIVE_GIT_PUSH_STATES as readonly string[]).includes(state);
+}
+
+export async function loadGitPushRequest(
+  db: AppDbOrTx,
+  pushId: string,
+): Promise<GitPushRequestRow | null> {
+  let id = pushId;
+  for (;;) {
+    const [row] = await db
+      .select()
+      .from(gitPushRequests)
+      .where(eq(gitPushRequests.id, id))
+      .limit(1);
+    if (!row) return null;
+    const [replacement] = await db
+      .select({ id: gitPushRequests.id })
+      .from(gitPushRequests)
+      .where(eq(gitPushRequests.credentialReissueOf, id))
+      .limit(1);
+    if (!replacement) return row;
+    id = replacement.id;
+  }
+}
+
+function effectiveCredentialPrincipal(row: GitPushRequestRow) {
+  return row.renewalCredentialPrincipal ?? row.credentialPrincipal;
+}
+
+function effectiveUserFence(row: GitPushRequestRow) {
+  return row.renewalCommand ? row.renewalCredentialUserFence : row.credentialUserFence;
+}
+
+/**
+ * The exact credential a settled push's outcome is attributable to. A push that never sent,
+ * or whose requested renewal was not proven delivered, attributes to no credential.
+ */
+export function pushOutcomeCredentialIdentity(row: GitPushRequestRow): CredentialIdentity | null {
+  if (row.sendAttempts === 0) return null;
+  if (row.renewalRequestId === null) return row.credentialIdentity;
+  return row.renewalDeliveredAt ? row.renewalCredentialIdentity : null;
+}
+
+async function automationOnlyPush(db: AppDbOrTx, row: GitPushRequestRow): Promise<boolean> {
+  if (row.credentialReissueReason === "link_changed") return true;
+  if (!row.ownerEffectId) return false;
+  const [consumed] = await db
+    .select({ id: gitPushRequests.id })
+    .from(gitPushRequests)
+    .where(
+      and(
+        eq(gitPushRequests.ownerEffectId, row.ownerEffectId),
+        eq(gitPushRequests.credentialReissueReason, "link_changed"),
+      ),
+    )
+    .limit(1);
+  return consumed !== undefined;
+}
+
+const NO_LINK_FALLBACK = "linked account removed, no fallback credential";
+
+export type CodeTargetPushRefusal = "code_target_repository_mismatch" | "code_target_push_blocked";
+
+export function isTerminalCodeTargetPushFailure(reason: string): boolean {
+  return reason === "code_target_repository_mismatch" || reason === "code_target_push_blocked";
+}
+
+/** Admission refuses unsafe target pushes before credential or runtime availability matters. */
+export function codeTargetPushAdmissionRefusal(
+  task: TaskRow,
+  project: ProjectRow,
+): CodeTargetPushRefusal | null {
+  if (!isCodeTargetTask(task)) return null;
+  if (
+    !project.repoUrl ||
+    !sameRepositoryUrl(
+      project.repoUrl,
+      task.codeTarget.repository.repoUrl,
+      task.codeTarget.repository.provider,
+    ) ||
+    project.gitProvider !== task.codeTarget.repository.provider
+  )
+    return "code_target_repository_mismatch";
+  return codeTargetPushBlockedReason(task);
+}
+
+export const REMOTE_HEAD_MOVED_NOTICE =
+  "PR branch moved externally; push refused. Archive this task, then send a follow-up to reopen it on the current PR head. Do not retry this push.";
+
+export const REMOTE_HEAD_MOVED_REASON = "PR branch moved externally; push refused";
+
+export interface GitPushRequestInsert {
+  pushId: string;
+  origin: GitPushRequestOrigin;
+  taskId: string;
+  project: ProjectRow;
+  coordinator: { id: number; branchName: string };
+  runtimeId: string;
+  ownerEffectId: string | null;
+  /**
+   * Base branch the runtime must find the head mergeable into before it
+   * pushes. Only Result publication sets it, and only while the project
+   * nudges on merge conflicts.
+   */
+  mergeCheckBase?: string | null;
+  actorUserId?: string | null;
+}
+
+/**
+ * Insert a push row. `push-in-progress` when the task already has an active
+ * push (one per task); `exists` when this id was inserted before.
+ */
+export async function insertGitPushRequest(
+  tx: Tx,
+  input: GitPushRequestInsert,
+): Promise<"inserted" | "exists" | "push-in-progress" | CodeTargetPushRefusal> {
+  const repo = requireRepo(input.project);
+  const [task] = await tx
+    .select()
+    .from(tasks)
+    .where(eq(tasks.id, input.taskId))
+    .for(TASK_ROW_LOCK)
+    .limit(1);
+  if (task) {
+    const refusal = codeTargetPushAdmissionRefusal(task, input.project);
+    if (refusal) return refusal;
+  }
+  const timeoutSeconds = input.project.prePushHookTimeoutSeconds;
+  const inserted = await tx
+    .insert(gitPushRequests)
+    .values({
+      id: input.pushId,
+      taskId: input.taskId,
+      projectId: input.project.id,
+      runtimeId: input.runtimeId,
+      coordinatorAgentId: input.coordinator.id,
+      repoUrl: repo.repoUrl,
+      forgeRepoId:
+        task?.codeTarget?.repository.forgeRepoId ??
+        (await resolveProjectRepositoryId(tx, input.project)),
+      gitProvider: repo.gitProvider,
+      defaultBranch: repo.defaultBranch,
+      branch: input.coordinator.branchName,
+      origin: input.origin,
+      actorUserId: input.actorUserId ?? null,
+      ownerEffectId: input.ownerEffectId,
+      mergeCheckBase: input.mergeCheckBase ?? null,
+      expectedRemoteHeadSha: task?.codeTarget ? task.codeTargetRemoteHeadSha : null,
+      codeTargetEpoch: task?.codeTarget ? task.codeTargetEpoch : null,
+      timeoutSeconds,
+      deadlineAt: dbNowPlus(
+        sql`(${timeoutSeconds + DEADLINE_SLACK_SECONDS} * interval '1 second')`,
+      ),
+    })
+    .onConflictDoNothing()
+    .returning();
+  if (inserted.length > 0) return "inserted";
+  return (await loadGitPushRequest(tx, input.pushId)) ? "exists" : "push-in-progress";
+}
+
+async function pushRepositoryMatches(
+  db: AppDbOrTx,
+  row: Pick<
+    GitPushRequestRow,
+    "projectId" | "repoUrl" | "gitProvider" | "forgeRepoId" | "defaultBranch"
+  >,
+  lock: boolean,
+): Promise<boolean> {
+  const projectQuery = db
+    .select(projectRepoSelection())
+    .from(projects)
+    .where(eq(projects.id, row.projectId))
+    .limit(1);
+  const [project] = lock ? await projectQuery.for("share") : await projectQuery;
+  if (
+    project?.repoUrl !== row.repoUrl ||
+    project.gitProvider !== row.gitProvider ||
+    !row.forgeRepoId ||
+    (await resolveProjectRepositoryId(db, project)) !== row.forgeRepoId ||
+    project.defaultBranch !== row.defaultBranch
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/** Whether the live project and coordinator still own the frozen push. */
+export async function gitPushOwnerMatches(
+  db: AppDbOrTx,
+  row: Pick<
+    GitPushRequestRow,
+    | "projectId"
+    | "repoUrl"
+    | "gitProvider"
+    | "forgeRepoId"
+    | "defaultBranch"
+    | "taskId"
+    | "coordinatorAgentId"
+    | "branch"
+  >,
+  lock: boolean,
+): Promise<boolean> {
+  if (!(await pushRepositoryMatches(db, row, lock))) return false;
+  const agentQuery = db
+    .select()
+    .from(agents)
+    .where(and(eq(agents.taskId, row.taskId), eq(agents.wireName, "coordinator")))
+    .limit(1);
+  const [coordinator] = lock ? await agentQuery.for("share") : await agentQuery;
+  if (coordinator?.id !== row.coordinatorAgentId || executionRepoIsReadOnly(coordinator)) {
+    return false;
+  }
+  return coordinator.branchName === row.branch;
+}
+
+/** The caller holds the task and push locks before locking this effect. */
+async function replacementOwnerMatches(
+  tx: Tx,
+  row: GitPushRequestRow,
+  checkGoalCycle = false,
+): Promise<boolean> {
+  if (!row.ownerEffectId) return false;
+  const [effect] = await tx
+    .select()
+    .from(taskEffects)
+    .where(eq(taskEffects.id, row.ownerEffectId))
+    .for("update")
+    .limit(1);
+  if (
+    !effect ||
+    effect.taskId !== row.taskId ||
+    effect.retryGaveUpAt !== null ||
+    (effect.state !== "pending" && effect.state !== "leased")
+  )
+    return false;
+  if (effect.effectKind === "git_push") {
+    const payload = effect.payload as { pushId?: string };
+    if (!payload.pushId || (await loadGitPushRequest(tx, payload.pushId))?.id !== row.id)
+      return false;
+  } else if (
+    effect.effectKind === "goal_reached_publish" ||
+    effect.effectKind === "result_publish"
+  ) {
+    if ((await loadCurrentPushId(tx, effect.id, effect.effectKind)) !== row.id) return false;
+    if (effect.effectKind === "result_publish") {
+      if (!(await hasCurrentResultPublicationOwner(tx, effect))) return false;
+    } else if (checkGoalCycle) {
+      const [goal] = await tx
+        .select({ kind: tasks.kind, progressPct: tasks.progressPct })
+        .from(tasks)
+        .where(eq(tasks.id, row.taskId))
+        .limit(1);
+      if (!goal || !(await ownsReachedGoalPush(tx, effect, goal))) return false;
+    }
+  } else return false;
+  return gitPushOwnerMatches(tx, row, true);
+}
+
+async function setRowState(
+  db: AppDbOrTx,
+  row: GitPushRequestRow,
+  from: readonly GitPushRequestRow["state"][],
+  to: "running" | "awaiting_result",
+): Promise<void> {
+  await db
+    .update(gitPushRequests)
+    .set({ state: to })
+    .where(and(eq(gitPushRequests.id, row.id), inArray(gitPushRequests.state, [...from])));
+}
+
+/** Mark an active row failed. No-op on a terminal row. */
+async function failRow(
+  db: AppDb,
+  pushId: string,
+  error: string,
+  errorClass: GitPushErrorClass | null = null,
+): Promise<void> {
+  await settleGitPush(db, { pushId, outcome: { state: "failed", error, errorClass } });
+}
+
+/** The fence reason of a runtime that is offline now and may come back. */
+const RUNTIME_DISCONNECTED_REASON = "runtime-disconnected";
+
+export type GitPushCredential = { kind: "token" } | { kind: "ssh"; privateKey: SealedEnvelope };
+
+export interface DriveGitPushOptions {
+  credential: GitPushCredential;
+  /** A durable owner can re-arm the same push after an unsent refusal. */
+  nonWaiting?: true;
+  /** Owner checks of the caller, run on the socket-send transaction. */
+  lockOwners?: RuntimeOwnerCheck;
+}
+
+/**
+ * Send the start command of a `dispatching` row, at most once per call.
+ *
+ * - The owner fence runs before a credential is read. A failed fence fails a
+ *   row that never sent and parks one that may have (`awaiting_result`).
+ * - `send_attempts` is incremented and committed before the send.
+ * - Accepted: `running`. ACK lost or timed out: stays `dispatching`, and the
+ *   next drive re-sends the same id and body. Rejected or not sent: `failed`
+ *   when only this attempt could have sent, else `awaiting_result`.
+ *
+ * Rows in any other state are left alone. Returns the row as it stands after.
+ */
+export async function driveGitPush(
+  db: AppDb,
+  pushId: string,
+  options: DriveGitPushOptions,
+): Promise<GitPushRequestRow | null> {
+  const witness = createSendWitness();
+  return withUnsentDispatchContention(
+    "GitPush preparation",
+    () => driveGitPushInner(db, pushId, options, witness),
+    undefined,
+    witness,
+  ).catch(async (error: Error) => {
+    if (error.name !== "CredentialKeyRetiredError") throw error;
+    const current = await loadGitPushRequest(db, pushId);
+    if (current)
+      await settleGitPush(db, {
+        pushId: current.id,
+        unfrozen: current.command ? undefined : "initial",
+        outcome: { state: "failed", error: error.message, errorClass: "credential_key_retired" },
+      });
+    return loadGitPushRequest(db, pushId);
+  });
+}
+
+const unsentCredentialCauses = [
+  "access_missing",
+  "permission_denied",
+  "credential_mismatch",
+] as const;
+type UnsentCredentialCause = (typeof unsentCredentialCauses)[number];
+
+function unsentCredentialRefusal(error: Error): UnsentCredentialCause | null {
+  if (error instanceof RepoNotReadyError) return "access_missing";
+  if (error instanceof GithubAppTokenRefusedError) return "permission_denied";
+  if (error instanceof PushCredentialMismatchError) return "credential_mismatch";
+  return null;
+}
+
+function settleUnsentCredentialRefusal(
+  db: AppDb,
+  row: GitPushRequestRow,
+  cause: UnsentCredentialCause,
+) {
+  return settleGitPush(db, {
+    pushId: row.id,
+    unsent: { ownerEffectId: row.ownerEffectId, cause },
+    outcome: {
+      state: "failed",
+      error: publicFailureReason(cause),
+      errorClass: "credential_rejected",
+    },
+  });
+}
+
+async function driveGitPushInner(
+  db: AppDb,
+  pushId: string,
+  options: DriveGitPushOptions,
+  witness: SendWitness,
+): Promise<GitPushRequestRow | null> {
+  const row = await loadGitPushRequest(db, pushId);
+  if (row?.credentialReissueOf && row.id !== pushId)
+    return driveGitPushInner(db, row.id, options, witness);
+  if (row?.state !== "dispatching") return row;
+  if (
+    row.origin === "auto" &&
+    (await readTaskExecutionPaused(db, { taskId: row.taskId, agentId: row.coordinatorAgentId }))
+  )
+    return row;
+
+  const fenceFailed = async (reason: string) => {
+    // A runtime that dropped before any send failed nothing on the remote:
+    // the same push may run once it reconnects.
+    if (row.sendAttempts === 0) {
+      await failRow(
+        db,
+        row.id,
+        reason,
+        reason === RUNTIME_DISCONNECTED_REASON ? "transient" : "permanent",
+      );
+    } else await setRowState(db, row, ["dispatching"], "awaiting_result");
+    return loadGitPushRequest(db, pushId);
+  };
+
+  if (!(await gitPushOwnerMatches(db, row, false))) return fenceFailed(GIT_PUSH_OBSOLETE_REASON);
+  const [task] = await db.select().from(tasks).where(eq(tasks.id, row.taskId)).limit(1);
+  const [project] = await db
+    .select(projectRepoSelection())
+    .from(projects)
+    .where(eq(projects.id, row.projectId))
+    .limit(1);
+  const coordinator = await getCoordinatorAgentForTask(db, row.taskId);
+  if (!task || !project || !coordinator) return fenceFailed(GIT_PUSH_OBSOLETE_REASON);
+  const resolution = await resolveRepoRuntimeTarget(db, task, coordinator);
+  if (resolution.outcome !== "available") {
+    return fenceFailed(
+      resolution.outcome === "unreachable" ? "runtime-unreachable" : RUNTIME_DISCONNECTED_REASON,
+    );
+  }
+  if (resolution.target.runtimeId !== row.runtimeId) {
+    return fenceFailed("push obsolete: the repository runtime changed");
+  }
+
+  // A command that may have left this replica must keep its original bytes.
+  if (options.credential.kind === "token" && row.command === null && row.sendAttempts > 0)
+    return row;
+  const automationOnly = await automationOnlyPush(db, row);
+  const [rejected] = row.credentialReissueOf
+    ? await db
+        .select()
+        .from(gitPushRequests)
+        .where(eq(gitPushRequests.id, row.credentialReissueOf))
+        .limit(1)
+    : [];
+  const fresh = !automationOnly && row.credentialReissueOf !== null;
+  const request = {
+    projectId: row.projectId,
+    op: "push" as const,
+    actor: automationOnly ? null : gitPushActor(row, task),
+    fresh,
+    rejectedUserCredential: rejected ? (effectiveUserFence(rejected) ?? undefined) : undefined,
+  };
+  const prepared = await (async () => {
+    if (options.credential.kind !== "token" || row.command !== null) return { credential: null };
+    try {
+      return {
+        credential: await (automationOnly
+          ? resolveOptionalGitCredential(db, request)
+          : resolveGitCredential(db, request)),
+      };
+    } catch (error) {
+      if (!(error instanceof Error) || isLockContention(error)) throw error;
+      const refusal = unsentCredentialRefusal(error);
+      if (refusal) {
+        await settleUnsentCredentialRefusal(db, row, refusal);
+        return { refused: true } as const;
+      }
+      await db
+        .update(gitPushRequests)
+        .set({ preparationFailure: "credential" })
+        .where(
+          and(
+            eq(gitPushRequests.id, row.id),
+            eq(gitPushRequests.state, "dispatching"),
+            eq(gitPushRequests.sendAttempts, 0),
+            sql`${gitPushRequests.command} IS NULL`,
+          ),
+        );
+      throw error;
+    }
+  })();
+  if (prepared.refused) return loadGitPushRequest(db, pushId);
+  const candidateCredential = prepared.credential;
+  if (
+    options.credential.kind === "token" &&
+    row.command === null &&
+    automationOnly &&
+    !candidateCredential
+  ) {
+    await failRow(db, row.id, NO_LINK_FALLBACK, "credential_reissue_exhausted");
+    return loadGitPushRequest(db, pushId);
+  }
+  if (candidateCredential) {
+    try {
+      await validateGitCredentialEnvelope(db, {
+        accountId: project.accountId,
+        repoUrl: row.repoUrl,
+        envelope: candidateCredential.envelope,
+        pushPreparation: true,
+      });
+    } catch (error) {
+      if (!(error instanceof PushCredentialMismatchError)) throw error;
+      await settleUnsentCredentialRefusal(db, row, "credential_mismatch");
+      return loadGitPushRequest(db, pushId);
+    }
+  }
+  // Result publication gates the exact credential it sends: a resolved candidate, else the
+  // credential sealed into `command`, whose own cause decides even after selection moved on.
+  const frozen =
+    options.credential.kind === "token" && row.command !== null && candidateCredential === null;
+  if (
+    frozen &&
+    row.sendAttempts > 0 &&
+    externalEffectTracksOperation("push") &&
+    (await recordedCauseBlocked(db, row, row.credentialIdentity))
+  ) {
+    // A counted send may have started: send nothing more, keep reconciling its outcome.
+    await setRowState(db, row, ["dispatching"], "awaiting_result");
+    return loadGitPushRequest(db, pushId);
+  }
+  const frozenIdentity = frozen && row.sendAttempts === 0 ? row.credentialIdentity : null;
+  const candidateKey =
+    candidateCredential?.authority || candidateCredential?.userFence
+      ? credentialKeyFor(candidateCredential)
+      : undefined;
+  const externalAdmission = candidateKey
+    ? await prepareEffectExternalOperation("push", candidateKey, candidateCredential ?? undefined, {
+        fresh,
+      })
+    : await prepareFrozenEffectExternalOperation("push", frozenIdentity);
+  if (externalAdmission?.blocked) {
+    const refused = await settleGitPush(db, {
+      pushId: row.id,
+      unsent: { ownerEffectId: row.ownerEffectId, cause: "push_not_started" },
+      outcome: {
+        state: "failed",
+        error: publicFailureReason("push_not_started"),
+        errorClass: "transient",
+      },
+    });
+    if (refused.settled) throw new ExternalCauseBlockedError(externalAdmission);
+    // A concurrent driver counted the send: reconcile it as started, never block its owner.
+    if (row.ownerEffectId)
+      await unlinkBlockedWork(db, externalAdmission, {
+        workKind: "task_effects",
+        workId: row.ownerEffectId,
+      });
+    return loadGitPushRequest(db, pushId);
+  }
+  // Only authenticated terminal evidence from an earlier negotiated send can
+  // authorize reconciliation of a head different from this task's lease.
+  const [priorAttempt] =
+    task.codeTarget !== null &&
+    row.expectedRemoteHeadSha !== null &&
+    row.codeTargetEpoch === task.codeTargetEpoch &&
+    row.expectedRemoteHeadSha.toLowerCase() === task.codeTargetRemoteHeadSha?.toLowerCase()
+      ? await db
+          .select({ sha: gitPushRequests.attemptedHeadSha })
+          .from(gitPushRequests)
+          .where(
+            and(
+              eq(gitPushRequests.taskId, row.taskId),
+              ne(gitPushRequests.id, row.id),
+              eq(gitPushRequests.state, "failed"),
+              sql`${gitPushRequests.sendAttempts} > 0`,
+              sql`${gitPushRequests.attemptedHeadSha} IS NOT NULL`,
+              sql`lower(${gitPushRequests.expectedRemoteHeadSha}) = ${row.expectedRemoteHeadSha.toLowerCase()}`,
+              eq(gitPushRequests.codeTargetEpoch, row.codeTargetEpoch),
+              eq(gitPushRequests.repoUrl, row.repoUrl),
+              eq(gitPushRequests.gitProvider, row.gitProvider),
+              eq(gitPushRequests.branch, row.branch),
+            ),
+          )
+          .orderBy(desc(gitPushRequests.completedAt), desc(gitPushRequests.id))
+          .limit(1)
+      : [];
+  const start = {
+    pushId: row.id,
+    ...(priorAttempt?.sha ? { alreadyLandedProofSha: priorAttempt.sha } : {}),
+    prePushHookTimeoutSecs: row.timeoutSeconds,
+    ...(row.expectedRemoteHeadSha === null
+      ? {}
+      : { expectedRemoteHeadSha: row.expectedRemoteHeadSha }),
+  };
+  const candidate =
+    options.credential.kind === "ssh"
+      ? gitPushSshCommand(
+          String(row.coordinatorAgentId),
+          row.repoUrl,
+          options.credential.privateKey,
+          row.branch,
+          start,
+        )
+      : (row.command ??
+        (candidateCredential
+          ? gitPushCommand(
+              String(row.coordinatorAgentId),
+              row.repoUrl,
+              candidateCredential,
+              row.branch,
+              {
+                ...start,
+                ...(row.mergeCheckBase === null ? {} : { mergeCheckBase: row.mergeCheckBase }),
+              },
+            )
+          : null));
+  const counted = await db
+    .transaction(async (tx) => {
+      await assertUserCredentialFence(
+        tx,
+        row.command ? row.credentialPrincipal : candidateCredential?.principal,
+        row.command ? row.credentialUserFence : candidateCredential?.userFence,
+      );
+      const locked = await tx
+        .select()
+        .from(gitPushRequests)
+        .where(eq(gitPushRequests.id, row.id))
+        .for("update")
+        .limit(1);
+      const current = locked[0];
+      if (current?.state !== "dispatching") return null;
+      if (
+        options.credential.kind === "token" &&
+        current.command === null &&
+        current.sendAttempts > 0
+      )
+        return null;
+      const command =
+        options.credential.kind === "ssh" ? candidate : (current.command ?? candidate);
+      if (!command) return null;
+      if (command.type === "GitPush" && command.gitToken) {
+        const [project] = await tx
+          .select({ accountId: projects.accountId })
+          .from(projects)
+          .where(eq(projects.id, row.projectId));
+        if (!project) throw new GitPushFenceError("Push project is missing");
+        await lockAccountKeyGenerations(tx, project.accountId);
+        await validateGitCredentialEnvelope(tx, {
+          accountId: project.accountId,
+          repoUrl: row.repoUrl,
+          envelope: command.gitToken,
+          pushPreparation: true,
+        });
+      }
+      const [updated] = await tx
+        .update(gitPushRequests)
+        .set({
+          sendAttempts: current.sendAttempts + 1,
+          ...(command.type === "GitPush" && current.command === null
+            ? {
+                command,
+                preparationFailure: null,
+                credentialPrincipal: candidateCredential?.principal ?? null,
+                credentialExpiresAt: candidateCredential?.expiresAt ?? null,
+                credentialFence: candidateCredential?.coverageFence ?? null,
+                credentialUserFence: candidateCredential?.userFence ?? null,
+                credentialIdentity: resolvedCredentialIdentity(candidateCredential),
+              }
+            : {}),
+        })
+        .where(eq(gitPushRequests.id, row.id))
+        .returning();
+      if (!updated) return null;
+      if (row.forgeRepoId) {
+        const [project] = await tx
+          .select({ accountId: projects.accountId })
+          .from(projects)
+          .where(eq(projects.id, row.projectId))
+          .limit(1);
+        if (!project) throw new GitPushFenceError("Push project is missing");
+        await recordForgeSelfOperation(tx, {
+          accountId: project.accountId,
+          provider: row.gitProvider,
+          host: new URL(row.repoUrl).host,
+          repoId: row.forgeRepoId,
+          kind: "push",
+          target: row.branch,
+          sha: null,
+          pushRequestId: row.id,
+        });
+      }
+      const frozenCommand = command.type === "GitPush" ? updated.command : command;
+      return frozenCommand === null
+        ? null
+        : {
+            sendAttempts: updated.sendAttempts,
+            command: frozenCommand,
+            // The fence persisted with the frozen bytes; never a fresh one.
+            coverageFence: command.type === "GitPush" ? updated.credentialFence : null,
+            userCredential: {
+              principal: updated.credentialPrincipal,
+              fence: updated.credentialUserFence,
+            },
+          };
+    })
+    .catch(async (error: Error) => {
+      if (error instanceof PushCredentialMismatchError) {
+        await settleUnsentCredentialRefusal(db, row, "credential_mismatch");
+        return null;
+      }
+      if (!(error instanceof UserCredentialChangedError)) throw error;
+      await settleGitPush(db, {
+        pushId: row.id,
+        unfrozen: row.command ? undefined : "initial",
+        outcome: {
+          state: "failed",
+          error: error.message,
+          errorClass: "user_link_changed",
+        },
+      });
+      return null;
+    });
+  if (!counted) return loadGitPushRequest(db, pushId);
+  const command = counted.command;
+
+  // A sole Result attempt that started no runtime job is refunded with its terminal settle, so
+  // its outcome attributes to no credential; other owners keep their counted refusal.
+  const failNotStarted = (error: string, errorClass: GitPushErrorClass) =>
+    row.origin === "publication" && counted.sendAttempts === 1
+      ? settleGitPush(db, {
+          pushId: row.id,
+          refundNotStarted: true,
+          outcome: { state: "failed", error, errorClass },
+        })
+      : failRow(db, row.id, error, errorClass);
+  const notStarted = async (reason: string, errorClass: GitPushErrorClass) => {
+    if (counted.sendAttempts <= 1) await failNotStarted(reason, errorClass);
+    else await setRowState(db, row, ["dispatching"], "awaiting_result");
+  };
+
+  try {
+    const send = () => {
+      // A bridge invocation may dispatch remotely; its owner supplies any unsent proof.
+      witness.sendStarted = true;
+      return sendRepoRuntimeCommand(db, resolution.target, command, {
+        timeoutMs: GIT_PUSH_START_ACK_TIMEOUT_MS,
+        commandId: wireCommandId(row.id),
+        nonWaiting: options.nonWaiting,
+        coverageFence: counted.coverageFence,
+        userCredential: counted.userCredential,
+        lockOwners:
+          options.lockOwners && !options.lockOwners.policy
+            ? async (tx) => {
+                const [locked] = await tx
+                  .select({ state: gitPushRequests.state, origin: gitPushRequests.origin })
+                  .from(gitPushRequests)
+                  .where(eq(gitPushRequests.id, row.id))
+                  .for("update")
+                  .limit(1);
+                if (locked?.state !== "dispatching") {
+                  throw new GitPushFenceError("push is no longer dispatching");
+                }
+                if (!(await gitPushOwnerMatches(tx, row, true))) {
+                  throw new GitPushFenceError(GIT_PUSH_OBSOLETE_REASON);
+                }
+                if (
+                  locked.origin === "auto" &&
+                  (await readTaskExecutionPaused(tx, {
+                    taskId: row.taskId,
+                    agentId: row.coordinatorAgentId,
+                  }))
+                )
+                  throw new TaskExecutionPausedBeforeDispatchError();
+                const [runtime] = await tx
+                  .select({ instanceId: runtimes.activeInstanceId })
+                  .from(runtimes)
+                  .where(eq(runtimes.id, row.runtimeId))
+                  .limit(1);
+                await tx
+                  .update(gitPushRequests)
+                  .set({ dispatchInstanceId: runtime?.instanceId ?? null })
+                  .where(eq(gitPushRequests.id, row.id));
+                // A caller's owner check failing here is a proven no-send too.
+                await options.lockOwners?.(tx).catch((error: Error) => {
+                  if (isLockContention(error)) throw error;
+                  console.error("[git-push] owner check failed:", error);
+                  throw new GitPushFenceError("Push owner check failed");
+                });
+              }
+            : gitPushOwnerPolicy.bind({ row, caller: options.lockOwners?.policy }),
+      });
+    };
+    const ack = externalAdmission ? await withExternalCause(externalAdmission, send) : await send();
+    const started = gitPushResultSchema.safeParse(ack.result);
+    if (!started.success || started.data.pushId !== row.id) {
+      // The runtime accepted something; keep waiting for its outcome.
+      await setRowState(db, row, ["dispatching"], "awaiting_result");
+    } else {
+      await setRowState(db, row, ["dispatching"], "running");
+    }
+  } catch (error) {
+    // Refund only the invocation whose frozen row still matches this observation.
+    const refundSend = () =>
+      withDbRetry(
+        () =>
+          db.transaction(async (tx) => {
+            const [current] = await tx
+              .select()
+              .from(gitPushRequests)
+              .where(eq(gitPushRequests.id, row.id))
+              .for("update")
+              .limit(1);
+            if (
+              current?.state !== "dispatching" ||
+              current.sendAttempts !== counted.sendAttempts ||
+              current.ownerEffectId !== row.ownerEffectId ||
+              current.taskId !== row.taskId ||
+              current.projectId !== row.projectId ||
+              current.origin !== row.origin ||
+              current.repoUrl !== row.repoUrl ||
+              current.forgeRepoId !== row.forgeRepoId ||
+              current.coordinatorAgentId !== row.coordinatorAgentId ||
+              current.runtimeId !== row.runtimeId ||
+              current.branch !== row.branch
+            )
+              return;
+            await tx
+              .update(gitPushRequests)
+              .set({ sendAttempts: current.sendAttempts - 1 })
+              .where(
+                and(
+                  eq(gitPushRequests.id, current.id),
+                  eq(gitPushRequests.state, "dispatching"),
+                  eq(gitPushRequests.sendAttempts, counted.sendAttempts),
+                ),
+              );
+          }),
+        { extraRetryableCodes: new Set(["55P03"]), ...LOCK_TIMEOUT_CONTENTION_RETRY },
+      ).catch((refundError: Error) => {
+        console.warn("[git-push] unsent send-attempt refund deferred", {
+          pushId: row.id,
+          site: describeLockContention(refundError, "GitPush send-attempt refund"),
+        });
+      });
+    // The repository runtime wrapper translates a proven no-send into an unavailable target.
+    const pausedBeforeDispatch =
+      error instanceof Error &&
+      (isTaskExecutionPausedError(error) ||
+        (error instanceof RepoRuntimeTargetError &&
+          error.cause instanceof Error &&
+          isTaskExecutionPausedError(error.cause)));
+    if (error instanceof UnsentDispatchContentionError || pausedBeforeDispatch) {
+      await refundSend();
+      if (pausedBeforeDispatch) return loadGitPushRequest(db, pushId);
+      throw error;
+    }
+    if (error instanceof UserCredentialChangedError) {
+      await settleGitPush(db, {
+        pushId: row.id,
+        provenFirstSendRefusal: counted.sendAttempts === 1,
+        outcome: {
+          state: "failed",
+          error: error.message,
+          errorClass: "user_link_changed",
+        },
+      });
+    } else if (error instanceof CommandAckLostError) {
+      // Uncertain: the next drive re-sends the same command.
+    } else if (error instanceof CommandAckRejectedError) {
+      if (error.errorCode === "redaction_capacity_exceeded")
+        await failNotStarted("runtime redaction registry is full", "redaction_capacity_exceeded");
+      else await notStarted(reportPublicFailure(error, "git-push"), "permanent");
+    } else if (error instanceof GitPushFenceError || error instanceof CoverageChangedError) {
+      await notStarted(error.message, "permanent");
+    } else if (error instanceof CommandNotDispatchedError) {
+      await notStarted(reportRuntimeDispatchFailure(error, "git-push"), "transient");
+    } else if (error instanceof RepoRuntimeTargetError) {
+      await notStarted(error.message, error.outcome === "unavailable" ? "transient" : "permanent");
+    } else {
+      throw error;
+    }
+    // A start ACK or send error carries no terminal forge outcome, so it charges no shared
+    // cause; attribution uses the persisted terminal result.
+  }
+  return loadGitPushRequest(db, pushId);
+}
+
+/** Recover delivery and transcript publication from the durable refusal reservation. */
+export async function replayGitPushRefusalNotice(db: AppDb, row: GitPushRequestRow): Promise<void> {
+  if (row.errorClass !== "remote_head_moved") return;
+  const [failure] = await db
+    .select()
+    .from(events)
+    .where(and(eq(events.taskId, row.taskId), eq(events.dedupeKey, `git-push:${row.id}`)))
+    .limit(1);
+  if (failure) await publishInsertedTaskEvent(db, failure);
+  const [pending] = await db
+    .select()
+    .from(pendingAgentInputs)
+    .where(eq(pendingAgentInputs.notificationId, `git-push-remote-head-moved:${row.id}`))
+    .limit(1);
+  if (!pending) return;
+  if (pending.triggeringEventId) {
+    const [event] = await db
+      .select()
+      .from(events)
+      .where(eq(events.id, pending.triggeringEventId))
+      .limit(1);
+    if (event) await publishInsertedTaskEvent(db, event);
+  }
+
+  await requestPendingInputDrain(db, pending.targetAgentId, { kind: "dispatch" });
+}
+
+/**
+ * CAS an active row terminal and make its owner effect claimable now. One
+ * short DB-only step: the follow-ups run in the owner effect. Returns the
+ * owner effect id when this call settled the row.
+ */
+export async function settleGitPush(
+  db: AppDb,
+  input: {
+    pushId: string;
+    /** Required for a runtime report: only the runtime the push went to settles it. */
+    runtimeId?: string;
+    deadlineClaimToken?: string;
+    unfrozen?: "initial" | "renewal";
+    /** Proven local credential refusal; a frozen command alone does not prove a send. */
+    unsent?: { ownerEffectId: string | null; cause: UnsentCredentialCause | "push_not_started" };
+    /** Only a refused first send can prove that no runtime job started. Rechecked under lock. */
+    provenFirstSendRefusal?: boolean;
+    /**
+     * The sole counted attempt provably started no runtime job: settle only that still-dispatching
+     * reservation and refund it in the same UPDATE. A competing counted send is left to reconcile.
+     */
+    refundNotStarted?: boolean;
+    now?: Date;
+    outcome:
+      | { state: "succeeded"; headSha: string }
+      | {
+          state: "failed";
+          error: string;
+          attemptedHeadSha?: string;
+          errorClass?: GitPushErrorClass | "auth_rejected" | "user_link_changed" | null;
+        };
+  },
+  /** The caller's open transaction, such as a signal receipt. */
+  outer?: AppDbOrTx,
+): Promise<{ settled: boolean; ownerEffectId: string | null }> {
+  const runner = outer ?? db;
+  const [target] = await runner
+    .select({
+      taskId: gitPushRequests.taskId,
+      projectId: gitPushRequests.projectId,
+    })
+    .from(gitPushRequests)
+    .where(eq(gitPushRequests.id, input.pushId))
+    .limit(1);
+  if (!target) return { settled: false, ownerEffectId: null };
+  const boundary = productionTaskEntityMutationBoundary(db);
+  const emitted: (typeof events.$inferSelect)[] = [];
+  let refusal: GitPushRequestRow | undefined;
+  const settle = async (
+    transaction: Promise<
+      TaskEntityMutationCommit<{ settled: boolean; ownerEffectId: string | null }>
+    >,
+  ) => {
+    if (outer !== undefined && !("$client" in runner)) {
+      const committed = await transaction;
+      // A savepoint is not the receipt commit. Root fanout must not wait on its
+      // still-open transaction, and a rolled-back receipt must install no frame.
+      if (
+        !collectPostcommitPublication(
+          runner,
+          `task-entity:${target.taskId}:zz-git-push:${input.pushId}`,
+          async () => {
+            await boundary.settle(Promise.resolve(committed), [target.taskId]);
+          },
+        )
+      )
+        boundary.evict([target.taskId]);
+      return committed.value;
+    }
+    return boundary.settle(transaction, [target.taskId]);
+  };
+  const result = await settle(
+    runner.transaction(async (tx) => {
+      await lockProjectRow(tx, target.projectId, "share");
+      return boundary.mutateInTransaction(tx, target.taskId, async (ownerTx) => {
+        // Check the current identity before a failed goal root advances its sequence.
+        const [candidate] = await ownerTx
+          .select()
+          .from(gitPushRequests)
+          .where(eq(gitPushRequests.id, input.pushId))
+          .for("update")
+          .limit(1);
+        if (
+          (input.unfrozen === "initial" && candidate?.command !== null) ||
+          (input.unfrozen === "renewal" && candidate?.renewalCommand !== null) ||
+          (input.unsent !== undefined &&
+            (candidate?.state !== "dispatching" ||
+              candidate.sendAttempts !== 0 ||
+              candidate.ownerEffectId !== input.unsent.ownerEffectId ||
+              !(await replacementOwnerMatches(ownerTx, candidate, true))))
+        ) {
+          return {
+            value: { settled: false, ownerEffectId: candidate?.ownerEffectId ?? null },
+            sources: [],
+          };
+        }
+        const linkRefused =
+          input.outcome.state === "failed" && input.outcome.errorClass === "user_link_changed";
+        const deadlineRelease = Boolean(input.deadlineClaimToken);
+        const failureCause: GitPushRequestRow["failureCause"] =
+          deadlineRelease && candidate
+            ? candidate.sendAttempts > 0
+              ? "runtime_no_report"
+              : candidate.preparationFailure === "credential"
+                ? "credential_preparation_failed"
+                : "push_not_started"
+            : null;
+        const waitingForTerminal =
+          candidate?.linkChangePending && input.runtimeId === undefined && !deadlineRelease;
+        if (
+          candidate &&
+          isActiveGitPushState(candidate.state) &&
+          (waitingForTerminal ||
+            (linkRefused &&
+              candidate.sendAttempts > 0 &&
+              !(input.provenFirstSendRefusal && candidate.sendAttempts === 1)))
+        ) {
+          if (linkRefused)
+            await ownerTx
+              .update(gitPushRequests)
+              .set({
+                state: "awaiting_result",
+                linkChangePending: true,
+                deadlineClaimToken: null,
+                deadlineClaimUntil: null,
+              })
+              .where(eq(gitPushRequests.id, candidate.id));
+          return {
+            value: { settled: false, ownerEffectId: candidate.ownerEffectId },
+            sources: [],
+          };
+        }
+        const [currentTask] = await ownerTx
+          .select()
+          .from(tasks)
+          .where(eq(tasks.id, target.taskId))
+          .limit(1);
+        const currentLease =
+          candidate?.expectedRemoteHeadSha?.toLowerCase() ===
+          currentTask?.codeTargetRemoteHeadSha?.toLowerCase();
+        const outcome: typeof input.outcome =
+          input.outcome.state === "succeeded" &&
+          candidate?.expectedRemoteHeadSha !== null &&
+          currentTask?.codeTarget &&
+          (!currentLease ||
+            candidate?.codeTargetEpoch !== currentTask.codeTargetEpoch ||
+            !fullGitShaSchema.safeParse(input.outcome.headSha).success)
+            ? {
+                state: "failed" as const,
+                error: REMOTE_HEAD_MOVED_REASON,
+                errorClass: "remote_head_moved" as const,
+              }
+            : input.outcome;
+        const reason =
+          outcome.state === "failed" && outcome.errorClass !== "remote_head_moved"
+            ? linkRefused || candidate?.linkChangePending
+              ? "link_changed"
+              : outcome.errorClass === "auth_rejected"
+                ? "auth"
+                : null
+            : null;
+        const [consumed] =
+          reason && candidate?.ownerEffectId
+            ? await ownerTx
+                .select({ id: gitPushRequests.id })
+                .from(gitPushRequests)
+                .where(
+                  and(
+                    eq(gitPushRequests.ownerEffectId, candidate.ownerEffectId),
+                    sql`${gitPushRequests.credentialReissueOf} IS NOT NULL`,
+                    sql`coalesce(${gitPushRequests.credentialReissueReason}, 'auth') = ${reason}`,
+                  ),
+                )
+                .limit(1)
+            : [];
+        // Deadline release supplies no proof that the original credential stopped being used.
+        const canReplace =
+          candidate !== undefined &&
+          isActiveGitPushState(candidate.state) &&
+          reason !== null &&
+          !consumed &&
+          !deadlineRelease &&
+          (reason === "link_changed" ||
+            effectiveCredentialPrincipal(candidate)?.startsWith("user:")) &&
+          (await replacementOwnerMatches(ownerTx, candidate));
+        const settled = await ownerTx
+          .update(gitPushRequests)
+          .set({
+            state: outcome.state,
+            headSha: outcome.state === "succeeded" ? outcome.headSha.toLowerCase() : null,
+            attemptedHeadSha:
+              outcome.state === "failed" &&
+              input.runtimeId !== undefined &&
+              candidate?.sendAttempts &&
+              candidate.expectedRemoteHeadSha !== null &&
+              outcome.errorClass !== "remote_head_moved" &&
+              outcome.errorClass !== "conflict" &&
+              outcome.attemptedHeadSha?.length === 40 &&
+              fullGitShaSchema.safeParse(outcome.attemptedHeadSha).success
+                ? outcome.attemptedHeadSha.toLowerCase()
+                : null,
+            error:
+              outcome.state === "failed"
+                ? failureCause
+                  ? publicFailureReason(failureCause)
+                  : outcome.error
+                : null,
+            failureCause,
+            errorClass:
+              outcome.state === "failed"
+                ? outcome.errorClass === "remote_head_moved"
+                  ? "remote_head_moved"
+                  : deadlineRelease && candidate?.linkChangePending
+                    ? "credential_reissue_exhausted"
+                    : outcome.errorClass === "user_link_changed" || candidate?.linkChangePending
+                      ? consumed
+                        ? "credential_reissue_exhausted"
+                        : "credential_expired"
+                      : outcome.errorClass === "auth_rejected"
+                        ? sql`CASE WHEN EXISTS (SELECT 1 FROM git_push_requests consumed WHERE consumed.owner_effect_id = ${gitPushRequests.ownerEffectId} AND consumed.credential_reissue_of IS NOT NULL AND coalesce(consumed.credential_reissue_reason, 'auth') = 'auth') THEN 'credential_reissue_exhausted' WHEN coalesce(${gitPushRequests.renewalCredentialPrincipal}, ${gitPushRequests.credentialPrincipal}) LIKE 'user:%' OR ${gitPushRequests.credentialExpiresAt} IS NOT NULL THEN 'credential_expired' ELSE 'credential_rejected' END`
+                        : (outcome.errorClass ?? null)
+                : null,
+            ...(input.refundNotStarted ? { sendAttempts: 0 } : {}),
+            completedAt: input.now ?? dbNow(),
+            deadlineClaimToken: null,
+            deadlineClaimUntil: null,
+          })
+          .where(
+            and(
+              eq(gitPushRequests.id, input.pushId),
+              input.deadlineClaimToken
+                ? eq(gitPushRequests.deadlineClaimToken, input.deadlineClaimToken)
+                : undefined,
+              input.deadlineClaimToken
+                ? lte(gitPushRequests.deadlineAt, input.now ?? dbNow())
+                : undefined,
+              input.unsent !== undefined
+                ? and(eq(gitPushRequests.state, "dispatching"), eq(gitPushRequests.sendAttempts, 0))
+                : input.refundNotStarted
+                  ? and(
+                      eq(gitPushRequests.state, "dispatching"),
+                      eq(gitPushRequests.sendAttempts, 1),
+                    )
+                  : inArray(gitPushRequests.state, [...ACTIVE_GIT_PUSH_STATES]),
+              input.runtimeId === undefined
+                ? undefined
+                : eq(gitPushRequests.runtimeId, input.runtimeId),
+            ),
+          )
+          .returning();
+        const settledPush = settled[0];
+        if (settledPush?.headSha || settledPush?.attemptedHeadSha) {
+          await ownerTx
+            .update(forgeSelfOperations)
+            .set({
+              sha: settledPush.headSha ?? settledPush.attemptedHeadSha,
+            })
+            .where(eq(forgeSelfOperations.pushRequestId, settledPush.id));
+        }
+        const terminal = settled[0];
+        if (
+          terminal &&
+          input.unsent &&
+          terminal.origin !== "auto" &&
+          terminal.origin !== "publication"
+        ) {
+          const failed = await insertChatFailureEvent(ownerTx, {
+            taskId: terminal.taskId,
+            agentId: terminal.coordinatorAgentId,
+            payload: {
+              type: "SystemPushFailed",
+              reason: pushFailureReason(publicFailureReason(input.unsent.cause), terminal.error),
+            },
+            dedupeKey: `git-push:${terminal.id}`,
+            publication: "caller",
+          });
+          if (failed.inserted) emitted.push(failed.row);
+        }
+        let targetChanged = false;
+        if (
+          terminal &&
+          terminal.expectedRemoteHeadSha !== null &&
+          (await gitPushOwnerMatches(ownerTx, terminal, true))
+        ) {
+          const task = currentTask;
+          if (
+            task?.codeTarget &&
+            terminal.codeTargetEpoch === task.codeTargetEpoch &&
+            task.codeTargetAdoptFromSha === null &&
+            sameRepositoryUrl(
+              terminal.repoUrl,
+              task.codeTarget.repository.repoUrl,
+              task.codeTarget.repository.provider,
+            ) &&
+            terminal.gitProvider === task.codeTarget.repository.provider &&
+            terminal.branch === task.codeTarget.branch
+          ) {
+            if (
+              terminal.state === "succeeded" &&
+              terminal.headSha &&
+              currentLease &&
+              terminal.headSha.toLowerCase() !== terminal.expectedRemoteHeadSha.toLowerCase()
+            ) {
+              await ownerTx
+                .update(tasks)
+                .set({ codeTargetRemoteHeadSha: terminal.headSha.toLowerCase() })
+                .where(eq(tasks.id, task.id));
+            } else if (terminal.errorClass === "remote_head_moved") {
+              await ownerTx
+                .update(tasks)
+                .set({ codeTargetPushRefusedAt: input.now ?? dbNow(), dirty: true })
+                .where(eq(tasks.id, task.id));
+              targetChanged = true;
+              if (terminal.origin !== "auto") {
+                const failed = await insertChatFailureEvent(ownerTx, {
+                  taskId: task.id,
+                  agentId: terminal.coordinatorAgentId,
+                  payload: {
+                    type: "SystemPushFailed",
+                    reason: pushFailureReason(REMOTE_HEAD_MOVED_REASON, terminal.error),
+                  },
+                  dedupeKey: `git-push:${terminal.id}`,
+                  publication: "caller",
+                });
+                if (failed.inserted) emitted.push(failed.row);
+              }
+              const [state] = await ownerTx
+                .select()
+                .from(taskStates)
+                .where(eq(taskStates.taskId, task.id))
+                .limit(1);
+              if (state && state.phase !== "closed") {
+                const notice = await insertPendingAgentInput(
+                  ownerTx,
+                  {
+                    kind: "git_push_request",
+                    id: ulid(),
+                    taskId: task.id,
+                    targetAgentId: terminal.coordinatorAgentId,
+                    payload: REMOTE_HEAD_MOVED_NOTICE,
+                    notificationId: `git-push-remote-head-moved:${terminal.id}`,
+                    dispatchGuard: {
+                      kind: "git_push_remote_head_moved",
+                      cycle: state.cycle,
+                      coordinatorAgentId: terminal.coordinatorAgentId,
+                      epoch: task.codeTargetEpoch,
+                    },
+                  },
+                  { emit: { kind: "git_push_request" } },
+                  { ignoreConflict: true },
+                );
+                if (notice.event && notice.row) {
+                  await ownerTx
+                    .update(pendingAgentInputs)
+                    .set({ triggeringEventId: notice.event.id })
+                    .where(eq(pendingAgentInputs.id, notice.row.id));
+                  emitted.push(notice.event);
+                }
+                refusal = terminal;
+              }
+            }
+          }
+        }
+        if (
+          !terminal &&
+          candidate?.errorClass === "remote_head_moved" &&
+          (input.runtimeId === undefined || input.runtimeId === candidate.runtimeId)
+        )
+          refusal = candidate;
+        if (terminal && canReplace) {
+          // The terminal parent retains its frozen command. Its unique child owns a new command id.
+          await ownerTx
+            .insert(gitPushRequests)
+            .values({
+              id: derivedWireCommandId(
+                `${reason === "auth" ? "git-push-user-reissue" : "git-push-link-reissue"}:${terminal.id}`,
+              ),
+              credentialReissueOf: terminal.id,
+              credentialReissueReason: reason,
+              taskId: terminal.taskId,
+              projectId: terminal.projectId,
+              runtimeId: terminal.runtimeId,
+              coordinatorAgentId: terminal.coordinatorAgentId,
+              repoUrl: terminal.repoUrl,
+              forgeRepoId: terminal.forgeRepoId,
+              gitProvider: terminal.gitProvider,
+              defaultBranch: terminal.defaultBranch,
+              branch: terminal.branch,
+              origin: terminal.origin,
+              ownerEffectId: terminal.ownerEffectId,
+              actorUserId: terminal.actorUserId,
+              mergeCheckBase: terminal.mergeCheckBase,
+              expectedRemoteHeadSha: terminal.expectedRemoteHeadSha,
+              codeTargetEpoch: terminal.codeTargetEpoch,
+              timeoutSeconds: terminal.timeoutSeconds,
+              deadlineAt: dbNowPlus(
+                sql`(${terminal.timeoutSeconds + DEADLINE_SLACK_SECONDS} * interval '1 second')`,
+              ),
+            })
+            .onConflictDoNothing();
+        }
+        const ownerEffectId = settled[0]?.ownerEffectId ?? null;
+        if (ownerEffectId !== null) {
+          await rearmEffect(ownerTx, ownerEffectId, {
+            now: input.now,
+            predicate: eq(taskEffects.state, "pending"),
+          });
+        }
+        // `availableAt` feeds no entity field or slice; the owner's own
+        // follow-ups publish what they change.
+        return {
+          value: { settled: settled.length > 0, ownerEffectId },
+          sources: targetChanged ? ["tasks"] : [],
+        };
+      });
+    }),
+  );
+  for (const event of emitted) {
+    if (outer === undefined || "$client" in runner) await publishInsertedTaskEvent(runner, event);
+    else
+      collectPostcommitPublication(runner, `git-push-event:${event.id}`, async (root) => {
+        await publishInsertedTaskEvent(root, event);
+      });
+  }
+  if (refusal) {
+    const row = refusal;
+    const deliver = (root: AppDb) => replayGitPushRefusalNotice(root, row);
+    if (
+      !collectPostcommitPublication(runner, `git-push-refusal:${row.id}`, deliver) &&
+      (outer === undefined || "$client" in runner)
+    )
+      runAfterCommit(db, "git-push-refusal", deliver);
+  }
+  return result;
+}
+
+/** Fail every active row past its deadline. Returns the owner effects woken. */
+export async function sweepGitPushDeadlines(
+  db: AppDb,
+  options: { now?: Date } = {},
+): Promise<string[]> {
+  const overdue = await claimGitPushDeadlines(db, { limit: 200, now: options.now });
+  const woken: string[] = [];
+  for (const claim of overdue) {
+    const result = await settleClaimedGitPushDeadline(db, claim);
+    if (result.ownerEffectId) woken.push(result.ownerEffectId);
+  }
+  return woken;
+}
+
+export interface ClaimedGitPushDeadline {
+  row: typeof gitPushRequests.$inferSelect;
+  now?: Date;
+}
+
+export function gitPushDeadlineCandidatesQuery(
+  db: AppDbOrTx,
+  options: { limit: number; now?: Date },
+  lock = true,
+) {
+  const query = db
+    .select()
+    .from(gitPushRequests)
+    .where(
+      and(
+        sql`${gitPushRequests.state} IN ('dispatching', 'awaiting_result', 'running')`,
+        lte(gitPushRequests.deadlineAt, options.now ?? dbNow()),
+        sql`(${gitPushRequests.deadlineClaimToken} IS NULL OR ${gitPushRequests.deadlineClaimUntil} < ${options.now ? sql`${options.now}::timestamptz` : dbNow()})`,
+      ),
+    )
+    .orderBy(gitPushRequests.deadlineAt, gitPushRequests.id)
+    .limit(options.limit);
+  return lock ? query.for("update", { skipLocked: true }) : query;
+}
+
+export async function claimGitPushDeadlines(
+  db: AppDb,
+  options: { limit: number; now?: Date },
+): Promise<ClaimedGitPushDeadline[]> {
+  if (
+    idleClaimProbe(db) &&
+    !(await gitPushDeadlineCandidatesQuery(db, { ...options, limit: 1 }, false)).length
+  )
+    return [];
+  return db.transaction(async (tx) => {
+    const rows = await gitPushDeadlineCandidatesQuery(tx, options);
+    const claims: ClaimedGitPushDeadline[] = [];
+    for (const row of rows) {
+      const [claimed] = await tx
+        .update(gitPushRequests)
+        .set({
+          deadlineClaimToken: ulid(),
+          deadlineClaimUntil: options.now
+            ? new Date(options.now.getTime() + 60_000)
+            : dbNowPlus(sql`interval '60 seconds'`),
+        })
+        .where(eq(gitPushRequests.id, row.id))
+        .returning();
+      if (claimed) claims.push({ row: claimed, now: options.now });
+    }
+    return claims;
+  });
+}
+
+export async function runClaimedGitPushDeadline(
+  db: AppDb,
+  claim: ClaimedGitPushDeadline,
+): Promise<void> {
+  await settleClaimedGitPushDeadline(db, claim);
+}
+
+async function settleClaimedGitPushDeadline(db: AppDb, claim: ClaimedGitPushDeadline) {
+  return settleGitPush(db, {
+    pushId: claim.row.id,
+    deadlineClaimToken: claim.row.deadlineClaimToken ?? "",
+    now: claim.now,
+    outcome: { state: "failed", error: GIT_PUSH_DEADLINE_REASON },
+  });
+}
+
+/** Run woken owner effects now instead of at the next periodic sweep. Best effort. */
+export async function runOwnerEffects(db: AppDb, effectIds: readonly string[]): Promise<void> {
+  if (effectIds.length === 0) return;
+
+  await runEffectSweep(db, {
+    kinds: NORMAL_RUNTIME_EFFECT_KINDS,
+    effectIds,
+    limit: effectIds.length,
+  }).catch((err: Error) => {
+    console.warn("[git-push] owner effect run failed", err);
+  });
+}
+
+/**
+ * Put a leased owner effect back until its push settles, without charging an
+ * attempt. Locks the push row first, the order settlement uses, so a
+ * settlement that commits first is seen here (`settled`) and one that commits
+ * after finds the effect pending and wakes it.
+ */
+export async function deferUntilGitPushSettles(
+  db: AppDb,
+  effect: TaskEffectRow,
+  pushId: string,
+): Promise<"retry_scheduled" | "lost_lease" | "settled"> {
+  return db.transaction(async (tx) => {
+    await tx
+      .select({ id: gitPushRequests.id })
+      .from(gitPushRequests)
+      .where(eq(gitPushRequests.id, pushId))
+      .for("update")
+      .limit(1);
+    const effective = await loadGitPushRequest(tx, pushId);
+    const [row] = await tx
+      .select({ state: gitPushRequests.state, origin: gitPushRequests.origin })
+      .from(gitPushRequests)
+      .where(eq(gitPushRequests.id, effective?.id ?? pushId))
+      .for("update")
+      .limit(1);
+    if (row && !isActiveGitPushState(row.state)) return "settled" as const;
+    const lease = await lockActiveEffectLeaseForCommit(tx, {
+      id: effect.id,
+      leaseToken: effect.leaseToken ?? "",
+    });
+    if (lease.outcome === "lost_lease") return "lost_lease" as const;
+    const deferred = await deferEffectWithoutAttempt(tx, {
+      effect: lease.effect,
+      leaseToken: effect.leaseToken ?? "",
+      reason: `waiting for push ${pushId}`,
+    });
+    return deferred.outcome === "applied" ? ("retry_scheduled" as const) : ("lost_lease" as const);
+  });
+}
+
+/**
+ * Whether `row` is still the task's latest push and its owner is unchanged.
+ * Call it inside the transaction that writes on its answer: it locks the
+ * project and coordinator rows.
+ */
+async function isCurrentOwner(db: AppDbOrTx, row: GitPushRequestRow): Promise<boolean> {
+  if (!(await gitPushOwnerMatches(db, row, true))) return false;
+  const [newer] = await db
+    .select({ id: gitPushRequests.id })
+    .from(gitPushRequests)
+    .where(
+      and(
+        eq(gitPushRequests.taskId, row.taskId),
+        sql`(${gitPushRequests.createdAt}, ${gitPushRequests.id}) >
+          (select created_at, id from git_push_requests where id = ${row.id})`,
+      ),
+    )
+    .orderBy(desc(gitPushRequests.createdAt))
+    .limit(1);
+  return !newer;
+}
+
+/**
+ * Put back the `dirty` flag a push claimed, when `row` is still the current
+ * owner. Declares nothing: `dirty` is not an entity field.
+ */
+async function restoreDirtyIfCurrent(db: AppDb, row: GitPushRequestRow): Promise<void> {
+  const boundary = productionTaskEntityMutationBoundary(db);
+  await boundary.settle(
+    db.transaction(async (tx) => {
+      // `isCurrentOwner` locks the project; it goes before the task lock.
+      await lockProjectRow(tx, row.projectId, "share");
+      return boundary.mutateInTransaction(tx, row.taskId, async (ownerTx) => {
+        if (await isCurrentOwner(ownerTx, row)) {
+          await ownerTx.update(tasks).set({ dirty: true }).where(eq(tasks.id, row.taskId));
+        }
+        return { value: undefined, sources: [] };
+      });
+    }),
+    [row.taskId],
+  );
+}
+
+/**
+ * Append the push's one chat row, `SystemPushFailed`, deduped by push id.
+ * With `restoreDirty`, the same transaction puts `dirty` back when `row` is
+ * still the current owner.
+ */
+async function recordPushFailedEvent(
+  db: AppDb,
+  row: GitPushRequestRow,
+  reason: string,
+  restoreDirty: boolean,
+): Promise<void> {
+  if (row.origin === "auto") {
+    if (restoreDirty) await restoreDirtyIfCurrent(db, row);
+    return;
+  }
+  const boundary = productionTaskEntityMutationBoundary(db);
+  const inserted = await boundary.settle(
+    db.transaction(async (tx) => {
+      // `isCurrentOwner` locks the project; it goes before the task lock.
+      await lockProjectRow(tx, row.projectId, "share");
+      return boundary.mutateInTransaction(tx, row.taskId, async (ownerTx) => {
+        const event = await insertChatFailureEvent(ownerTx, {
+          taskId: row.taskId,
+          agentId: row.coordinatorAgentId,
+          payload: {
+            type: "SystemPushFailed",
+            reason: pushFailureReason(reason, restoreDirty ? row.error : null),
+          },
+          dedupeKey: `git-push:${row.id}`,
+          publication: "caller",
+        });
+        if (restoreDirty && (await isCurrentOwner(ownerTx, row))) {
+          await ownerTx.update(tasks).set({ dirty: true }).where(eq(tasks.id, row.taskId));
+        }
+        return { value: event.inserted ? event.row : null, sources: [] };
+      });
+    }),
+    [row.taskId],
+  );
+  if (inserted) await publishInsertedTaskEvent(db, inserted);
+}
+
+/**
+ * Follow-ups of a settled row for its owner. The `branch-pushed` artifact
+ * (task, branch, sha) and the chat row (push id) are deduped, so a retried
+ * effect writes neither twice. PR creation reconciles the durable admission
+ * against provider state before another mutation is admitted.
+ *
+ * Every write rechecks the owner inside its own transaction. Returns
+ * `obsolete` when the repository or coordinator changed during the push,
+ * `succeeded` / `failed` otherwise.
+ */
+export async function applyGitPushOutcome(
+  db: AppDb,
+  row: GitPushRequestRow,
+): Promise<"succeeded" | "failed" | "obsolete"> {
+  if (row.codeTargetEpoch !== null) {
+    const [task] = await db
+      .select({ epoch: tasks.codeTargetEpoch })
+      .from(tasks)
+      .where(eq(tasks.id, row.taskId))
+      .limit(1);
+    if (task?.epoch !== row.codeTargetEpoch) return "obsolete";
+  }
+  if (!(await gitPushOwnerMatches(db, row, false))) {
+    await recordPushFailedEvent(db, row, GIT_PUSH_IGNORED_REASON, false);
+    return "obsolete";
+  }
+  if (row.errorClass === "remote_head_moved") {
+    await replayGitPushRefusalNotice(db, row);
+    return "failed";
+  }
+  if (row.state === "succeeded" && row.headSha) {
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, row.taskId)).limit(1);
+    const [project] = await db
+      .select(projectRepoSelection())
+      .from(projects)
+      .where(eq(projects.id, row.projectId))
+      .limit(1);
+    if (!task || !project || !hasRepo(project)) return "obsolete";
+
+    const recorded = await recordSuccessfulPush(
+      db,
+      row.taskId,
+      task,
+      project,
+      { id: row.coordinatorAgentId, branchName: row.branch },
+      row.headSha,
+      {
+        repositoryHeadAdvance: false,
+        publicationRepository: {
+          repoUrl: row.repoUrl,
+          provider: row.gitProvider,
+          forgeRepoId: row.forgeRepoId,
+        },
+        actor: gitPushActor(row, task),
+        stillOwned: (tx) => gitPushOwnerMatches(tx, row, true),
+        pullRequestOwnerEffectId: row.ownerEffectId,
+        pushRequestId: row.id,
+      },
+    );
+    if (recorded === "not-owned") {
+      await recordPushFailedEvent(db, row, GIT_PUSH_IGNORED_REASON, false);
+      return "obsolete";
+    }
+    return "succeeded";
+  }
+  const reason = row.error ?? "push failed";
+  if (row.origin === "auto" && BENIGN_PUSH_REASONS.has(reason)) {
+    await restoreDirtyIfCurrent(db, row);
+    return "failed";
+  }
+  await recordPushFailedEvent(db, row, pushFailureCatalogCopy(row), true);
+  return "failed";
+}
+
+/** The chat reason of a failed push, naming its class when the runtime reported one. */
+function pushFailureInternalReason(reason: string, errorClass: GitPushErrorClass | null): string {
+  if (errorClass === "remote_head_moved") return REMOTE_HEAD_MOVED_REASON;
+  if (errorClass === "transient") return `${reason} (transient error)`;
+  if (
+    errorClass === "permanent" ||
+    errorClass === "credential_reissue_exhausted" ||
+    errorClass === "redaction_capacity_exceeded"
+  )
+    return `${reason} (permanent error)`;
+  if (errorClass === "conflict") return `${reason} (merge conflict)`;
+  if (errorClass === "permission_denied") return `${reason} (permission denied)`;
+  if (errorClass === "credential_rejected") return `${reason} (credential rejected)`;
+  return reason;
+}
+
+/** Retries of one auto push after its first transient failure. */
+export const AUTO_PUSH_RETRY_LIMIT = 3;
+
+/**
+ * `git_push` effect payload. `autoRetry` (1..{@link AUTO_PUSH_RETRY_LIMIT})
+ * numbers the retry `pushId` names, and `retryOf` is the failed auto push it
+ * repeats. A retry's request row is inserted only when the retry runs.
+ */
+interface GitPushEffectPayload {
+  pushId?: string;
+  autoRetry?: number;
+  retryOf?: string;
+}
+
+/**
+ * The `git_push` effect: drive the row, wait for its outcome, run the
+ * follow-ups. An auto push that failed with a transient error is retried by
+ * the same effect, see {@link admitAutoPushRetry}.
+ */
+export async function handleGitPushEffect(
+  db: AppDb,
+  effect: TaskEffectRow,
+): Promise<EffectHandlerResult> {
+  const payload = (effect.payload ?? {}) as GitPushEffectPayload;
+  const { pushId } = payload;
+  if (typeof pushId !== "string") {
+    return { outcome: "compensated", error: "git push effect has no push id" };
+  }
+  let row = await loadGitPushRequest(db, pushId);
+  if (row === null && payload.autoRetry !== undefined && payload.retryOf !== undefined) {
+    return startAutoPushRetry(db, effect, payload.retryOf, payload.autoRetry);
+  }
+  if (row?.ownerEffectId !== effect.id) {
+    return { outcome: "compensated", error: "git push request is missing" };
+  }
+  // SSH rows are sent inline with a key that is never stored; the effect only
+  // waits for them.
+  if (row.state === "dispatching" && row.origin !== "ssh") {
+    row = await driveGitPush(db, pushId, { credential: { kind: "token" }, nonWaiting: true });
+    if (!row) return { outcome: "compensated", error: "git push request is missing" };
+  }
+  if (isActiveGitPushState(row.state)) {
+    const deferred = await deferUntilGitPushSettles(db, effect, pushId);
+    if (deferred !== "settled") return { outcome: deferred };
+    row = await loadGitPushRequest(db, pushId);
+    if (!row) return { outcome: "compensated", error: "git push request is missing" };
+  }
+  const applied = await applyGitPushOutcome(db, row).catch((error: Error) => {
+    return pullRequestStageRetry(error, row);
+  });
+  if (typeof applied !== "string") return applied;
+  if (applied === "obsolete" && !(await pushRepositoryMatches(db, row, false))) {
+    await recordPushFailedEvent(db, row, GIT_PUSH_IGNORED_REASON, false);
+    return { outcome: "compensated", error: GIT_PUSH_IGNORED_REASON };
+  }
+  if (applied === "failed" && row.origin === "auto") {
+    return admitAutoPushRetry(db, effect, row, payload.autoRetry ?? 0);
+  }
+  return { outcome: "succeeded" };
+}
+
+function pullRequestStageRetry(error: Error, row: GitPushRequestRow): EffectHandlerResult {
+  const connectionReason = publicationConnectionChangedReason(error);
+  if (connectionReason !== null) {
+    console.warn("[push-pr] connection changed", {
+      effectId: row.ownerEffectId,
+      reason: connectionReason,
+    });
+    return { outcome: "retryable", error: connectionReason };
+  }
+  if (!(error instanceof PullRequestStageError)) throw error;
+  return {
+    outcome: "retryable",
+    error: reportPublicFailure(
+      error.cause,
+      row.origin === "goal" ? "effect-handler" : "effect-dispatch",
+    ),
+    external: error.cause instanceof Error ? externalFailureFromError(error.cause) : undefined,
+    chatFailure: {
+      stage: "push_pr",
+      cause: error.publicCause,
+      pushId: row.id,
+      ...(error.forgeDetail ? { forgeDetail: error.forgeDetail } : {}),
+    },
+  };
+}
+
+export function pushFailureCatalogCopy(row: GitPushRequestRow): string {
+  if (row.errorClass === "remote_head_moved") return REMOTE_HEAD_MOVED_REASON;
+  if (row.errorClass === "redaction_capacity_exceeded") return RUNTIME_REDACTION_FULL_REASON;
+  if (row.failureCause) return publicFailureReason(row.failureCause);
+  if (row.error && isTerminalCodeTargetPushFailure(row.error)) {
+    const cause = pushStartFailureCause(row.error, false);
+    if (cause) return publicFailureReason(cause);
+  }
+  switch (row.errorClass) {
+    case "credential_rejected":
+      if (row.sendAttempts === 0) {
+        // Unsent refusal copy is generated locally. Match only the known catalog entries.
+        for (const cause of unsentCredentialCauses) {
+          const text = publicFailureReason(cause);
+          if (row.error === text) return text;
+        }
+      }
+      return publicFailureReason("access_missing");
+    case "credential_key_retired":
+    case "credential_reissue_exhausted":
+    case "credential_expired":
+      return publicFailureReason("access_missing");
+    case "permission_denied":
+      return publicFailureReason("permission_denied");
+    case "conflict":
+      return publicFailureReason("merge_conflict");
+    case "transient":
+      return publicFailureReason("push_transient_exhausted");
+    case "permanent":
+    case null:
+      return publicFailureReason("push_refused");
+  }
+}
+
+/** Same-row fence of a handler write: the exact lease this run holds. */
+function heldLease(effect: TaskEffectRow) {
+  return and(eq(taskEffects.state, "leased"), eq(taskEffects.leaseToken, effect.leaseToken ?? ""));
+}
+
+/**
+ * Schedule retry `retries + 1` of a failed auto push, or end the effect.
+ *
+ * The retry waits the network backoff (30s, 2m, 5m) with only the effect
+ * payload rewritten to the next derived `pushId`; no request row exists while
+ * it waits, so a manual push in the meantime is not blocked. It stands only
+ * while `failed` is the task's latest push and its owner is unchanged.
+ */
+async function admitAutoPushRetry(
+  db: AppDb,
+  effect: TaskEffectRow,
+  failed: GitPushRequestRow,
+  retries: number,
+  startRefusal?: PublicFailureCause | null,
+): Promise<EffectHandlerResult> {
+  const next = retries + 1;
+  const delayMs = retryDelayMs("network", next);
+  const retry =
+    next <= AUTO_PUSH_RETRY_LIMIT &&
+    delayMs !== null &&
+    (startRefusal === "runtime_unavailable" ||
+      (startRefusal === undefined &&
+        (failed.errorClass === "transient" || failed.errorClass === "credential_expired")));
+  const result = await db.transaction(async (tx) => {
+    await lockProjectRow(tx, failed.projectId, "share");
+    const [task] = await tx
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(eq(tasks.id, failed.taskId))
+      .for(TASK_ROW_LOCK);
+    // The task lock also serializes a newer manual push with this decision.
+    if (!task || !(await isCurrentOwner(tx, failed))) return { outcome: "succeeded" } as const;
+    const ref = { id: effect.id, leaseToken: effect.leaseToken ?? "" };
+    const lease = await lockActiveEffectLeaseForCommit(tx, ref);
+    if (lease.outcome === "lost_lease") return { outcome: "lost_lease" } as const;
+    if (retry) {
+      const payload: GitPushEffectPayload = {
+        ...(lease.effect.payload as GitPushEffectPayload),
+        pushId: derivedWireCommandId(`auto-push:${effect.id}:${String(next)}`),
+        autoRetry: next,
+        retryOf: failed.id,
+      };
+      const rearmed = await rearmEffect(tx, effect.id, {
+        availableAt: dbNowPlus(sql`(${delayMs} * interval '1 millisecond')`),
+        predicate: heldLease(effect),
+        changes: { payload },
+      });
+      return { outcome: rearmed.length > 0 ? "retry_scheduled" : "lost_lease" } as const;
+    }
+
+    const completed = await completeEffect(tx, ref);
+    if (completed.outcome !== "applied") return { outcome: "lost_lease" } as const;
+    const reason =
+      startRefusal === undefined
+        ? failed.error && BENIGN_PUSH_REASONS.has(failed.error)
+          ? null
+          : pushFailureReason(pushFailureCatalogCopy(failed), failed.error)
+        : startRefusal === null
+          ? null
+          : publicFailureReason(startRefusal);
+    const event = reason
+      ? await insertChatFailureEvent(tx, {
+          taskId: failed.taskId,
+          agentId: failed.coordinatorAgentId,
+          payload: { type: "SystemPushFailed", reason },
+          dedupeKey: `auto-push-failed:${effect.id}`,
+          publication: "caller",
+        })
+      : null;
+    return { outcome: "settled", event: event?.inserted ? event.row : null } as const;
+  });
+  if (result.outcome === "settled" && result.event)
+    await publishInsertedTaskEvent(db, result.event);
+  return { outcome: result.outcome };
+}
+
+/**
+ * Run a scheduled auto push retry: insert its request row under the task
+ * lock, then hand the dispatching row to the runtime lane. A runtime that is
+ * still offline uses up one retry; any other refusal (a newer push, a clean
+ * branch, a changed owner) ends the effect.
+ */
+async function startAutoPushRetry(
+  db: AppDb,
+  effect: TaskEffectRow,
+  retryOf: string,
+  retries: number,
+): Promise<EffectHandlerResult> {
+  const failed = await loadGitPushRequest(db, retryOf);
+  if (failed?.ownerEffectId !== effect.id || failed.origin !== "auto") {
+    return { outcome: "compensated", error: "auto push retry lost its failed push" };
+  }
+  const { pushId } = (effect.payload ?? {}) as GitPushEffectPayload;
+  if (typeof pushId !== "string") {
+    return { outcome: "compensated", error: "git push effect has no push id" };
+  }
+  let started: StartCoordinatorPushResult;
+  try {
+    started = await startCoordinatorPush(db, {
+      taskId: failed.taskId,
+      pushId,
+      origin: "auto",
+      ownerEffectId: effect.id,
+      retryOf: failed,
+    });
+  } catch (error) {
+    if (!(error instanceof RepoNotReadyError)) throw error;
+    return admitAutoPushRetry(db, effect, failed, retries, "access_missing");
+  }
+  if (!started.started) {
+    const cause =
+      started.reason === RUNTIME_DISCONNECTED_REASON || started.reason === "runtime-unreachable"
+        ? "runtime_unavailable"
+        : pushStartFailureCause(started.reason, false);
+    return admitAutoPushRetry(db, effect, failed, retries, cause);
+  }
+  // The dispatching row routes the effect to its runtime; drive it there now.
+  const outcome = await db.transaction(async (tx) => {
+    const lease = await lockActiveEffectLeaseForCommit(tx, {
+      id: effect.id,
+      leaseToken: effect.leaseToken ?? "",
+    });
+    if (lease.outcome === "lost_lease") return "lost_lease" as const;
+    const rearmed = await rearmEffect(tx, effect.id, { predicate: heldLease(effect) });
+    return rearmed.length > 0 ? ("retry_scheduled" as const) : ("lost_lease" as const);
+  });
+  return { outcome };
+}
+
+export type StartCoordinatorPushResult =
+  | { started: true; pushId: string; effectId: string }
+  | { started: false; reason: string };
+
+type PushOwner =
+  | { origin: "auto" | "manual" | "ssh"; actorUserId?: string | null }
+  /** The owner effect already exists; no `git_push` effect is armed. */
+  | { origin: "goal"; ownerEffectId: string }
+  /**
+   * A retry of the failed auto push `retryOf` by its own `git_push` effect.
+   * It starts only while `retryOf` is the task's latest push and its owner
+   * is unchanged.
+   */
+  | { origin: "auto"; ownerEffectId: string; retryOf: GitPushRequestRow };
+
+/**
+ * Prechecks, then one transaction that inserts the row, arms its `git_push`
+ * effect (unless the caller owns it) and claims `tasks.dirty`. The claim is a
+ * start-time one: success writes nothing to `dirty`, failure restores it for a
+ * current owner.
+ *
+ * `auto` requires `dirty = true` and returns `not-dirty` otherwise. A refusal
+ * is a reason from {@link BENIGN_PUSH_REASONS}, `push-in-progress`,
+ * `read-only` for a read-only coordinator, or `superseded` for an auto retry
+ * whose failed push is no longer the latest.
+ */
+export async function startCoordinatorPush(
+  db: AppDb,
+  input: { taskId: string; pushId?: string } & PushOwner,
+): Promise<StartCoordinatorPushResult> {
+  const [task] = await db.select().from(tasks).where(eq(tasks.id, input.taskId)).limit(1);
+  if (!task) return { started: false, reason: "task-not-found" };
+  if (input.origin === "auto" && (await readTaskExecutionPaused(db, { taskId: input.taskId })))
+    return { started: false, reason: "task-paused" };
+  if (input.origin === "auto" && !task.dirty) return { started: false, reason: "not-dirty" };
+  const [project] = await db
+    .select(projectRepoSelection())
+    .from(projects)
+    .where(eq(projects.id, task.projectId))
+    .limit(1);
+  if (!project) return { started: false, reason: "project-not-found" };
+  if (!hasRepo(project)) return { started: false, reason: "project-missing-git-config" };
+  const targetRefusal = codeTargetPushAdmissionRefusal(task, project);
+  if (targetRefusal) return { started: false, reason: targetRefusal };
+  // A token push needs a ready connection. An SSH push brings its own key, so
+  // only a missing automation credential is waived for it.
+  if (input.origin === "ssh") await requireSshPushRepo(db, project);
+  else await requireReadyRepo(db, project);
+  const coordinator = await getCoordinatorAgentForTask(db, input.taskId);
+  if (!coordinator) return { started: false, reason: "no-coordinator" };
+  if (executionRepoIsReadOnly(coordinator)) return { started: false, reason: "read-only" };
+  // The runtime pushes from the coordinator's worktree (its pre-push hook runs
+  // there). Without one no runtime, reconnect or branch can push, so the
+  // refusal precedes those prerequisites: a closed task's cleanup removed it
+  // for good; an open task's coordinator has not created it yet.
+  if (coordinator.worktreePath === "") {
+    const [state] = await db
+      .select({ phase: taskStates.phase })
+      .from(taskStates)
+      .where(eq(taskStates.taskId, input.taskId))
+      .limit(1);
+    return {
+      started: false,
+      reason:
+        state?.phase === "closed" ? "coordinator-no-worktree" : "coordinator-worktree-pending",
+    };
+  }
+  if (!task.runtimeId && !coordinator.runtimeId) {
+    return { started: false, reason: "coordinator-no-runtime" };
+  }
+  const resolution = await resolveRepoRuntimeTarget(db, task, coordinator);
+  if (resolution.outcome !== "available") {
+    return {
+      started: false,
+      reason: resolution.outcome === "unreachable" ? "runtime-unreachable" : "runtime-disconnected",
+    };
+  }
+  const branchName = coordinator.branchName;
+  if (!branchName) return { started: false, reason: "coordinator-no-branch" };
+
+  const pushId = input.pushId ?? ulid();
+  const boundary = productionTaskEntityMutationBoundary(db);
+  let outcome: InsertAndArmOutcome;
+  try {
+    outcome = await boundary.settle(
+      db.transaction(async (tx) => {
+        // A retry's `isCurrentOwner` locks the project; it goes before the task lock.
+        await lockProjectRow(tx, task.projectId, "share");
+        return boundary.mutateInTransaction<InsertAndArmOutcome>(
+          tx,
+          input.taskId,
+          async (ownerTx) => {
+            const value = await insertAndArm(ownerTx, {
+              pushId,
+              owner: input,
+              task,
+              project,
+              coordinator: { id: coordinator.id, branchName },
+              runtimeId: resolution.target.runtimeId,
+            });
+            if (typeof value === "string") return { value, sources: [] };
+            if ((input.origin === "manual" || input.origin === "ssh") && input.actorUserId)
+              await recordHumanTaskAction(ownerTx, {
+                taskId: input.taskId,
+                userId: input.actorUserId,
+              });
+            await ownerTx.update(tasks).set({ dirty: false }).where(eq(tasks.id, input.taskId));
+            // A `git_push` effect feeds no entity field or slice.
+            return { value, sources: [] };
+          },
+        );
+      }),
+      [input.taskId],
+    );
+  } catch (error) {
+    if (error instanceof GitPushAdmissionRollback) {
+      return { started: false, reason: error.message };
+    }
+    throw error;
+  }
+  if (typeof outcome === "string") return { started: false, reason: outcome };
+  return { started: true, pushId, effectId: outcome.effectId };
+}
+
+type InsertAndArmOutcome =
+  | { effectId: string }
+  | "not-dirty"
+  | "task-paused"
+  | "push-in-progress"
+  | "superseded";
+
+async function insertAndArm(
+  tx: Tx,
+  input: {
+    pushId: string;
+    owner: PushOwner;
+    task: TaskRow;
+    project: ProjectRow;
+    coordinator: { id: number; branchName: string };
+    runtimeId: string;
+  },
+): Promise<InsertAndArmOutcome> {
+  const [locked] = await tx
+    .select({ dirty: tasks.dirty })
+    .from(tasks)
+    .where(eq(tasks.id, input.task.id))
+    .for(TASK_ROW_LOCK)
+    .limit(1);
+  if (
+    input.owner.origin === "auto" &&
+    (await readTaskExecutionPaused(tx, { taskId: input.task.id, agentId: input.coordinator.id }))
+  )
+    return "task-paused";
+  if (input.owner.origin === "auto" && !locked?.dirty) return "not-dirty";
+  if ("retryOf" in input.owner && !(await isCurrentOwner(tx, input.owner.retryOf))) {
+    return "superseded";
+  }
+  let effectId: string;
+  if ("ownerEffectId" in input.owner) {
+    effectId = input.owner.ownerEffectId;
+  } else {
+    const [origin] = await tx
+      .select({ cycle: taskStates.cycle })
+      .from(taskStates)
+      .where(eq(taskStates.taskId, input.task.id))
+      .limit(1);
+    if (!origin) throw new Error(`Task ${input.task.id} has no lifecycle projection`);
+    const intents = preallocateEffectIntents([
+      { kind: "git_push", target: input.pushId, payload: { pushId: input.pushId } },
+    ]);
+    const allocated = intents[0]?.id;
+    if (!allocated) throw new Error("git push effect was not allocated");
+    effectId = allocated;
+    // The row references the effect, so the effect goes in first; a
+    // conflicting push rolls both back.
+    await armOriginKeyEffects(
+      tx,
+      {
+        taskId: input.task.id,
+        originKey: stableTaskEffectOriginKey("git_push", input.pushId),
+        originCycle: origin.cycle,
+      },
+      intents,
+    );
+  }
+  const inserted = await insertGitPushRequest(tx, {
+    pushId: input.pushId,
+    origin: input.owner.origin,
+    actorUserId: "actorUserId" in input.owner ? input.owner.actorUserId : null,
+    taskId: input.task.id,
+    project: input.project,
+    coordinator: input.coordinator,
+    runtimeId: input.runtimeId,
+    ownerEffectId: effectId,
+  });
+  if (inserted !== "inserted")
+    throw new GitPushAdmissionRollback(inserted === "exists" ? "push-in-progress" : inserted);
+  return { effectId };
+}
+
+/** Rolls back effect arming when push admission refuses the request. */
+class GitPushAdmissionRollback extends Error {
+  constructor(reason: string) {
+    super(reason);
+    this.name = "GitPushAdmissionRollback";
+  }
+}
+
+/** Record unavailable owner work as a no-progress retry. */
+async function deferOwnerEffect(
+  db: AppDb,
+  effect: TaskEffectRow,
+  reason: string,
+): Promise<"retry_scheduled" | "lost_lease"> {
+  return db.transaction(async (tx) => {
+    const lease = await lockActiveEffectLeaseForCommit(tx, {
+      id: effect.id,
+      leaseToken: effect.leaseToken ?? "",
+    });
+    if (lease.outcome === "lost_lease") return "lost_lease" as const;
+    const deferred = await deferEffectWithoutAttempt(tx, {
+      effect: lease.effect,
+      leaseToken: effect.leaseToken ?? "",
+      reason,
+    });
+    return deferred.outcome === "applied" ? ("retry_scheduled" as const) : ("lost_lease" as const);
+  });
+}
+
+/**
+ * The push step of `goal_reached_publish`. Push `n` of the effect has id
+ * `goal-push:<effectId>:<n>`, where `n` counts failed chains, so a failure
+ * is retried with a fresh push and an uncertain start re-sends the same one.
+ * Redaction registry admission refusal terminates the owner.
+ */
+export async function runGoalPush(
+  db: AppDb,
+  effect: TaskEffectRow,
+  goalTaskId: string,
+): Promise<EffectHandlerResult> {
+  const [exhausted] = await db
+    .select()
+    .from(gitPushRequests)
+    .where(
+      and(
+        eq(gitPushRequests.ownerEffectId, effect.id),
+        eq(gitPushRequests.state, "failed"),
+        sql`(${gitPushRequests.errorClass} IN ('credential_reissue_exhausted', 'remote_head_moved')
+          OR (${gitPushRequests.errorClass} = 'credential_rejected' AND ${gitPushRequests.sendAttempts} = 0))`,
+      ),
+    )
+    .limit(1);
+  if (exhausted) {
+    await applyGitPushOutcome(db, exhausted);
+    return {
+      outcome: "compensated",
+      error: pushFailureInternalReason(
+        exhausted.error ?? "push credential replacement failed",
+        exhausted.errorClass,
+      ),
+    };
+  }
+  const [failed] = await db
+    .select({ count: sql<number>`count(*)::int` })
+    .from(gitPushRequests)
+    .where(
+      and(
+        eq(gitPushRequests.ownerEffectId, effect.id),
+        eq(gitPushRequests.state, "failed"),
+        sql`NOT EXISTS (SELECT 1 FROM git_push_requests child WHERE child.credential_reissue_of = ${gitPushRequests.id})`,
+      ),
+    );
+  const failedCount = failed?.count ?? 0;
+  // Push n-1 may have failed after its start ACK, while this effect waited.
+  // Its chat row comes first (deduped, so a repeat writes nothing), then push n.
+  if (failedCount > 0) {
+    const previous = await loadGitPushRequest(
+      db,
+      derivedWireCommandId(`goal-push:${effect.id}:${String(failedCount - 1)}`),
+    );
+    if (previous?.state === "failed") {
+      await applyGitPushOutcome(db, previous);
+      if (
+        previous.errorClass === "remote_head_moved" ||
+        isTerminalCodeTargetPushFailure(previous.error ?? "")
+      )
+        return {
+          outcome: "compensated",
+          error: pushFailureInternalReason(previous.error ?? "push failed", previous.errorClass),
+        };
+      if (previous.errorClass === "redaction_capacity_exceeded") {
+        return { outcome: "compensated", error: "runtime redaction registry is full" };
+      }
+    }
+  }
+  const pushId = await loadCurrentPushId(db, effect.id, "goal_reached_publish");
+  let row = await loadGitPushRequest(db, pushId);
+  if (!row) {
+    let started: StartCoordinatorPushResult;
+    try {
+      started = await startCoordinatorPush(db, {
+        taskId: goalTaskId,
+        pushId,
+        origin: "goal",
+        ownerEffectId: effect.id,
+      });
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      if (
+        error instanceof UnsentDispatchContentionError ||
+        error instanceof ExternalAdmissionSupersededError ||
+        error instanceof EffectLeaseLostError ||
+        isLockContention(error)
+      )
+        throw error;
+      return {
+        outcome: "retryable",
+        error: reportPublicFailure(error, "effect-handler"),
+        chatFailure: {
+          stage: "goal_push_start",
+          pushId: null,
+          cause:
+            error instanceof RepoNotReadyError
+              ? "access_missing"
+              : isRuntimeAbsentError(error)
+                ? "runtime_unavailable"
+                : "unknown",
+        },
+      };
+    }
+    if (!started.started) {
+      if (started.reason === "push-in-progress") {
+        return { outcome: await deferOwnerEffect(db, effect, started.reason) };
+      }
+      const terminal = isTerminalCodeTargetPushFailure(started.reason);
+      const startCause = pushStartFailureCause(started.reason, true);
+      return {
+        outcome: terminal ? "compensated" : "retryable",
+        error: started.reason,
+        chatFailure: {
+          stage: "goal_push_start",
+          pushId: null,
+          cause: startCause ?? "unknown",
+        },
+      };
+    }
+    row = await loadGitPushRequest(db, pushId);
+    if (!row) return { outcome: "retryable", error: "goal push row vanished" };
+  }
+  if (row.state === "dispatching") {
+    row = await driveGitPush(db, pushId, { credential: { kind: "token" }, nonWaiting: true });
+    if (!row) return { outcome: "retryable", error: "goal push row vanished" };
+  }
+  if (isActiveGitPushState(row.state)) {
+    const deferred = await deferUntilGitPushSettles(db, effect, pushId);
+    if (deferred !== "settled") return { outcome: deferred };
+    row = await loadGitPushRequest(db, pushId);
+    if (!row) return { outcome: "retryable", error: "goal push row vanished" };
+  }
+  const applied = await applyGitPushOutcome(db, row).catch((error: Error) => {
+    return pullRequestStageRetry(error, row);
+  });
+  if (typeof applied !== "string") return applied;
+  if (applied === "obsolete" && !(await pushRepositoryMatches(db, row, false))) {
+    await recordPushFailedEvent(db, row, GIT_PUSH_IGNORED_REASON, false);
+    return { outcome: "compensated", error: GIT_PUSH_IGNORED_REASON };
+  }
+  if (row.state === "succeeded") return { outcome: "succeeded" };
+  if (row.errorClass === "remote_head_moved" || isTerminalCodeTargetPushFailure(row.error ?? ""))
+    return {
+      outcome: "compensated",
+      error: pushFailureInternalReason(row.error ?? "push failed", row.errorClass),
+    };
+  if (row.errorClass === "redaction_capacity_exceeded") {
+    return { outcome: "compensated", error: "runtime redaction registry is full" };
+  }
+  if (
+    row.errorClass === "credential_reissue_exhausted" ||
+    (row.errorClass === "credential_rejected" && row.sendAttempts === 0)
+  ) {
+    return { outcome: "compensated", error: row.error ?? "push credential replacement failed" };
+  }
+  // Other failures are retried by the next run with push n+1.
+  return { outcome: "retryable", error: row.error ?? "push failed" };
+}
+
+/** `PrePushHookStarted` for a known row: one chat line per push. */
+export async function recordPrePushHookStarted(
+  tx: AppDbOrTx,
+  input: { runtimeId: string; pushId: string; branch: string; timeoutSecs: number },
+) {
+  const row = await loadGitPushRequest(tx, input.pushId);
+  if (row?.runtimeId !== input.runtimeId || row.branch !== input.branch) return null;
+  const event = await insertTaskEventRowIfAbsent(tx, {
+    taskId: row.taskId,
+    agentId: row.coordinatorAgentId,
+    eventType: "PrePushHookStarted",
+    source: "system",
+    payload: {
+      type: "PrePushHookStarted",
+      branch: input.branch,
+      timeoutSeconds: input.timeoutSecs,
+    },
+    dedupeKey: `pre-push-hook:${input.pushId}`,
+  });
+  return event.inserted ? event.row : null;
+}
+
+/** Manual and SSH rows retain the authenticated initiator, including a null legacy actor. */
+export function gitPushActor(
+  row: Pick<GitPushRequestRow, "origin" | "actorUserId">,
+  task: Pick<TaskRow, "createdBy">,
+): GitActor {
+  return row.origin === "manual" || row.origin === "ssh"
+    ? row.actorUserId
+      ? { userId: row.actorUserId }
+      : null
+    : { userId: task.createdBy };
+}
+
+/** Runs in the signal receipt transaction; repeated renewal ids reuse the stored reply. */
+export async function prepareGitPushCredentialRenewal(
+  tx: AppDbOrTx,
+  input: { runtimeId: string; pushId: string; renewalId: string },
+): Promise<boolean> {
+  const [row] = await tx
+    .select()
+    .from(gitPushRequests)
+    .where(eq(gitPushRequests.id, input.pushId))
+    .for("update")
+    .limit(1);
+  if (
+    !row ||
+    row.runtimeId !== input.runtimeId ||
+    !renewablePush(row) ||
+    !(await renewalOwnerMatches(tx, row))
+  )
+    return false;
+  if (row.renewalRequestId !== null) return row.renewalRequestId === input.renewalId;
+  await tx
+    .update(gitPushRequests)
+    .set({ renewalRequestId: input.renewalId })
+    .where(eq(gitPushRequests.id, row.id));
+  return true;
+}
+
+/** Resolve outside receipt transactions, then retain the first fenced reply for every replay. */
+async function resolveGitPushRenewal(
+  db: AppDb,
+  input: { runtimeId: string; pushId: string; renewalId: string },
+): Promise<GitPushRequestRow | null> {
+  const [row] = await db
+    .select()
+    .from(gitPushRequests)
+    .where(eq(gitPushRequests.id, input.pushId))
+    .limit(1);
+  if (
+    !row ||
+    row.runtimeId !== input.runtimeId ||
+    row.renewalRequestId !== input.renewalId ||
+    !renewablePush(row)
+  )
+    return null;
+  if (row.linkChangePending || row.renewalCommand) return row;
+  if (!(await gitPushOwnerMatches(db, row, false))) return null;
+  const [task] = await db.select().from(tasks).where(eq(tasks.id, row.taskId)).limit(1);
+  const [project] = await db.select().from(projects).where(eq(projects.id, row.projectId)).limit(1);
+  if (!task || !project) return null;
+  const automationOnly = await automationOnlyPush(db, row);
+  const request = {
+    projectId: row.projectId,
+    op: "push" as const,
+    actor: automationOnly ? null : gitPushActor(row, task),
+  };
+  const credential = await (automationOnly
+    ? resolveOptionalGitCredential(db, request)
+    : resolveGitCredential(db, request));
+  if (!credential) {
+    await failRow(db, row.id, NO_LINK_FALLBACK, "credential_reissue_exhausted");
+    return null;
+  }
+  await validateGitCredentialEnvelope(db, {
+    accountId: project.accountId,
+    repoUrl: row.repoUrl,
+    envelope: credential.envelope,
+  });
+  const reply: NonNullable<GitPushRequestRow["renewalCommand"]> = {
+    commandId: derivedWireCommandId(`git-push-renewal:${row.id}:${input.renewalId}`),
+    body: {
+      type: "RenewGitPushCredential",
+      pushId: row.id,
+      renewalId: input.renewalId,
+      repoUrl: row.repoUrl,
+      gitToken: credential.envelope,
+      authScheme: credential.authScheme,
+      credentialExpiresAt: credential.expiresAt?.toISOString() ?? null,
+    },
+  };
+  return db
+    .transaction(async (tx) => {
+      await assertCoverageFence(tx, credential.coverageFence);
+      await assertUserCredentialFence(tx, credential.principal, credential.userFence);
+      const [locked] = await tx
+        .select()
+        .from(gitPushRequests)
+        .where(eq(gitPushRequests.id, row.id))
+        .for("update")
+        .limit(1);
+      if (
+        !locked ||
+        locked.runtimeId !== input.runtimeId ||
+        locked.renewalRequestId !== input.renewalId ||
+        !renewablePush(locked) ||
+        !(await renewalOwnerMatches(tx, locked))
+      )
+        return null;
+      if (locked.renewalCommand) return locked;
+      await lockAccountKeyGenerations(tx, project.accountId);
+      await validateGitCredentialEnvelope(tx, {
+        accountId: project.accountId,
+        repoUrl: row.repoUrl,
+        envelope: credential.envelope,
+      });
+      const [stored] = await tx
+        .update(gitPushRequests)
+        .set({
+          renewalCommand: reply,
+          renewalCredentialFence: credential.coverageFence,
+          renewalCredentialPrincipal: credential.principal,
+          renewalCredentialUserFence: credential.userFence ?? null,
+          renewalCredentialIdentity: resolvedCredentialIdentity(credential),
+          credentialExpiresAt: credential.expiresAt,
+        })
+        .where(eq(gitPushRequests.id, row.id))
+        .returning();
+      return stored ?? null;
+    })
+    .catch(async (error: Error) => {
+      if (!(error instanceof UserCredentialChangedError)) throw error;
+      await settleGitPush(db, {
+        pushId: row.id,
+        unfrozen: "renewal",
+        outcome: {
+          state: "failed",
+          error: error.message,
+          errorClass: "user_link_changed",
+        },
+      });
+      return null;
+    });
+}
+
+function renewablePush(row: GitPushRequestRow): boolean {
+  return (
+    row.origin !== "ssh" &&
+    row.command !== null &&
+    (row.state === "running" ||
+      row.state === "awaiting_result" ||
+      (row.state === "dispatching" && row.sendAttempts > 0))
+  );
+}
+
+/** Refusal ends the runtime waiter. Its ACK leaves the job owned until GitPushFinished. */
+async function sendGitPushRenewalRefusal(
+  db: AppDb,
+  input: { runtimeId: string; pushId: string; renewalId: string },
+  blocked = false,
+): Promise<void> {
+  const [row] = await db
+    .select()
+    .from(gitPushRequests)
+    .where(eq(gitPushRequests.id, input.pushId))
+    .limit(1);
+  if (
+    !row ||
+    !(row.linkChangePending || (blocked && row.renewalDeliveredAt === null)) ||
+    !renewablePush(row) ||
+    row.runtimeId !== input.runtimeId ||
+    row.renewalRequestId !== input.renewalId
+  )
+    return;
+  const [task] = await db.select().from(tasks).where(eq(tasks.id, row.taskId)).limit(1);
+  const coordinator = await getCoordinatorAgentForTask(db, row.taskId);
+  if (!task || !coordinator) return;
+  const target = await resolveRepoRuntimeTarget(db, task, coordinator);
+  if (target.outcome !== "available" || target.target.runtimeId !== input.runtimeId) return;
+  await sendRepoRuntimeCommand(
+    db,
+    target.target,
+    {
+      type: "RefuseGitPushCredentialRenewal",
+      pushId: row.id,
+      renewalId: input.renewalId,
+      repoUrl: row.repoUrl,
+    },
+    {
+      commandId: derivedWireCommandId(`git-push-renewal-refusal:${row.id}:${input.renewalId}`),
+      lockOwners: gitPushRenewalOwnerPolicy.bind({ ...input, refusal: true }),
+    },
+  );
+}
+
+/** Resolve the live socket after receipt commit and lock the push owner through send. */
+export async function sendGitPushCredentialRenewal(
+  db: AppDb,
+  input: { runtimeId: string; pushId: string; renewalId: string },
+): Promise<void> {
+  const row = await resolveGitPushRenewal(db, input).catch(async (error: Error) => {
+    if (error.name !== "CredentialKeyRetiredError") throw error;
+    await settleGitPush(db, {
+      pushId: input.pushId,
+      unfrozen: "renewal",
+      outcome: { state: "failed", error: error.message, errorClass: "credential_key_retired" },
+    });
+    return null;
+  });
+  if (!row?.renewalCommand || row.linkChangePending) {
+    await sendGitPushRenewalRefusal(db, input);
+    return;
+  }
+  if (await recordedCauseBlocked(db, row, row.renewalCredentialIdentity)) {
+    await sendGitPushRenewalRefusal(db, input, true);
+    return;
+  }
+  const [task] = await db.select().from(tasks).where(eq(tasks.id, row.taskId)).limit(1);
+  const coordinator = await getCoordinatorAgentForTask(db, row.taskId);
+  if (!task || !coordinator) return;
+  const target = await resolveRepoRuntimeTarget(db, task, coordinator);
+  if (target.outcome !== "available" || target.target.runtimeId !== row.runtimeId) return;
+  const delivered = await sendRepoRuntimeCommand(db, target.target, row.renewalCommand.body, {
+    commandId: row.renewalCommand.commandId,
+    coverageFence: row.renewalCredentialFence,
+    userCredential: {
+      principal: row.renewalCredentialPrincipal ?? row.credentialPrincipal,
+      fence: row.renewalCredentialUserFence,
+    },
+    lockOwners: gitPushRenewalOwnerPolicy.bind({ ...input, refusal: false }),
+  }).then(
+    () => true,
+    async (error: Error) => {
+      if (!(error instanceof UserCredentialChangedError)) throw error;
+      await settleGitPush(db, {
+        pushId: row.id,
+        outcome: {
+          state: "failed",
+          error: error.message,
+          errorClass: "user_link_changed",
+        },
+      });
+      await sendGitPushRenewalRefusal(db, input);
+      return false;
+    },
+  );
+  if (!delivered) return;
+  // An accepted ACK proves the waiting push received this credential.
+  await db
+    .update(gitPushRequests)
+    .set({ renewalDeliveredAt: sql`statement_timestamp()` })
+    .where(
+      and(
+        eq(gitPushRequests.id, row.id),
+        eq(gitPushRequests.renewalRequestId, input.renewalId),
+        sql`${gitPushRequests.renewalCommand} IS NOT NULL`,
+        sql`${gitPushRequests.renewalDeliveredAt} IS NULL`,
+      ),
+    );
+}
+
+/** Read-only: whether a recorded credential's own cause blocks this push's Result owner. */
+async function recordedCauseBlocked(
+  db: AppDbOrTx,
+  row: GitPushRequestRow,
+  identity: CredentialIdentity | null,
+): Promise<boolean> {
+  if (!row.ownerEffectId || !identity) return false;
+  const [gate] = await db
+    .execute<{ blocked: boolean }>(
+      sql`SELECT ${externalEffectRecordedBlockedSql(sql`${row.ownerEffectId}`, "push", identity.key)} AS blocked`,
+    )
+    .then((result) => result.rows);
+  return gate?.blocked === true;
+}
+
+async function renewalOwnerMatches(tx: AppDbOrTx, row: GitPushRequestRow): Promise<boolean> {
+  if (!(await gitPushOwnerMatches(tx, row, true))) return false;
+  const [coordinator] = await tx
+    .select({ runtimeId: agents.runtimeId })
+    .from(agents)
+    .where(eq(agents.id, row.coordinatorAgentId))
+    .for("share")
+    .limit(1);
+  return coordinator?.runtimeId === row.runtimeId;
+}
+
+registerRuntimePolicyError("GitPushFenceError", GitPushFenceError.prototype);
+const gitPushOwnerPolicy = defineDispatchOwnerPolicy(
+  "git-push-owner",
+  z.object({
+    row: z.object({
+      id: z.string(),
+      runtimeId: z.string(),
+      projectId: z.string(),
+      taskId: z.string(),
+      repoUrl: z.string(),
+      gitProvider: z.enum(["github", "gitlab"]),
+      forgeRepoId: z.string().nullable(),
+      defaultBranch: z.string(),
+      coordinatorAgentId: z.number().int(),
+      branch: z.string(),
+    }),
+    caller: dispatchPolicySchema.optional(),
+  }),
+  async (tx, { row, caller }) => {
+    const [locked] = await tx
+      .select({ state: gitPushRequests.state, origin: gitPushRequests.origin })
+      .from(gitPushRequests)
+      .where(eq(gitPushRequests.id, row.id))
+      .for("update")
+      .limit(1);
+    if (locked?.state !== "dispatching") {
+      throw new GitPushFenceError("push is no longer dispatching");
+    }
+    if (!(await gitPushOwnerMatches(tx, row, true))) {
+      throw new GitPushFenceError(GIT_PUSH_OBSOLETE_REASON);
+    }
+    if (
+      locked.origin === "auto" &&
+      (await readTaskExecutionPaused(tx, { taskId: row.taskId, agentId: row.coordinatorAgentId }))
+    )
+      throw new TaskExecutionPausedBeforeDispatchError();
+    const [runtime] = await tx
+      .select({ instanceId: runtimes.activeInstanceId })
+      .from(runtimes)
+      .where(eq(runtimes.id, row.runtimeId))
+      .limit(1);
+    await tx
+      .update(gitPushRequests)
+      .set({ dispatchInstanceId: runtime?.instanceId ?? null })
+      .where(eq(gitPushRequests.id, row.id));
+    // A caller's owner check failing here is a proven no-send too.
+    if (caller)
+      await executeDispatchOwnerPolicy(tx, caller).catch((error: Error) => {
+        if (isLockContention(error)) throw error;
+        console.error("[git-push] owner check failed:", error);
+        throw new GitPushFenceError("Push owner check failed");
+      });
+  },
+);
+const gitPushRenewalOwnerPolicy = defineDispatchOwnerPolicy(
+  "git-push-renewal-owner",
+  z.object({
+    pushId: z.string(),
+    runtimeId: z.string(),
+    renewalId: z.string(),
+    refusal: z.boolean(),
+  }),
+  async (tx, input) => {
+    const [locked] = await tx
+      .select()
+      .from(gitPushRequests)
+      .where(eq(gitPushRequests.id, input.pushId))
+      .for("update")
+      .limit(1);
+    if (
+      !locked ||
+      !renewablePush(locked) ||
+      locked.runtimeId !== input.runtimeId ||
+      locked.renewalRequestId !== input.renewalId ||
+      (input.refusal && !locked.linkChangePending && locked.renewalDeliveredAt !== null) ||
+      !(await renewalOwnerMatches(tx, locked))
+    )
+      throw new GitPushFenceError("push is no longer awaiting this credential");
+  },
+);

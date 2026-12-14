@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -20 960 558" width="960" height="558" role="img" aria-labelledby="title desc">
+  <title id="title">How unc connects to your machines</title>
+  <desc id="desc">The web app stores shared project state. Runtimes on a laptop and a cloud VM connect out to it. Each coding agent has its own git worktree. Only runtimes perform Git operations against forges and call remote MCP servers.</desc>
+  <style>
+    svg { color: #f2f1ec }
+    text { font: 16px -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: currentColor }
+    .heading { font-size: 18px; font-weight: 600 }
+    .secondary { font-size: 15px; fill: #bdbab1 }
+    .accent { fill: #f48798; font-size: 15px; font-weight: 500 }
+    .icon, .line, .link { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round }
+    .line { stroke-width: 1.5; stroke: #646771 }
+    .link { stroke: #f48798; stroke-width: 1.5 }
+    .host { stroke: #646771; stroke-width: 1.2; stroke-dasharray: 6 5; fill: #191815 }
+    .card { stroke: #484952; stroke-width: 1; fill: #131210 }
+  </style>
+  <defs>
+    <linearGradient id="sunset">
+      <stop stop-color="#f89550"/>
+      <stop offset="1" stop-color="#e86591"/>
+    </linearGradient>
+    <g id="tree" transform="scale(.8)" class="icon">
+      <circle cx="6" cy="5" r="3"/><circle cx="6" cy="19" r="3"/><circle cx="18" cy="6" r="3"/>
+      <path d="M6 8v8m12-7q0 7-10 7"/>
+    </g>
+    <path id="arrow" class="link" d="M-5 5 0 0 5 5"/>
+  </defs>
+  <!-- Clients and integrations -->
+  <g transform="translate(64 16)">
+    <g class="icon" transform="translate(16 1) scale(.8)">
+      <path d="M22 24H3a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h27a2 2 0 0 1 2 2v3M1 9h20M6 5.5h1"/>
+      <rect x="25" y="10" width="12" height="17" rx="2"/>
+    </g>
+    <text x="55" y="17">Phone &amp; browser</text>
+    <path transform="translate(263 2) scale(.83)" stroke="currentColor" stroke-width="5.2" stroke-linecap="round" d="M9 3v6M3 9h.1M21 9h-6m0-6v.1M15 21v-6m6 0h-.1M3 15h6m0 6v-.1"/>
+    <text x="292" y="17">Slack</text>
+    <path transform="translate(400 1) scale(.9)" fill="currentColor" d="M12 .75a11.25 11.25 0 0 0-3.56 21.92c.56.1.77-.24.77-.54v-2.1c-3.13.68-3.79-1.33-3.79-1.33-.51-1.3-1.25-1.65-1.25-1.65-1.02-.7.08-.69.08-.69 1.13.08 1.72 1.16 1.72 1.16 1 1.72 2.63 1.23 3.27.94.1-.73.39-1.23.71-1.51-2.5-.29-5.12-1.25-5.12-5.56 0-1.23.44-2.23 1.16-3.02-.12-.28-.5-1.43.11-2.98 0 0 .95-.3 3.09 1.15a10.77 10.77 0 0 1 5.62 0c2.15-1.45 3.1-1.15 3.1-1.15.61 1.55.23 2.7.11 2.98.72.79 1.16 1.79 1.16 3.02 0 4.32-2.62 5.27-5.13 5.55.4.35.76 1.03.76 2.08v3.11c0 .3.2.65.77.54A11.25 11.25 0 0 0 12 .75Z"/>
+    <text x="428" y="17">GitHub</text>
+    <circle cx="497" cy="11" r="1.5" fill="currentColor"/>
+    <path transform="translate(510 1) scale(.9)" fill="currentColor" d="M1.5 16 6.1 2a.5.5 0 0 1 .95 0L9.2 8.5h5.6L16.95 2a.5.5 0 0 1 .95 0L22.5 16 12 22Z"/>
+    <text x="538" y="17">GitLab</text>
+    <path class="icon" transform="translate(663 2) scale(.8)" d="M8 5 1 12l7 7M22 5l7 7-7 7M18 1l-6 22"/>
+    <text x="695" y="17">API &amp; webhooks</text>
+  </g>
+  <path class="line" d="M163 46v7q0 8 8 8h630q8 0 8-8v-7M363 46v15m198-15v15M480 61v21m-5-5 5 5 5-5"/>
+  <!-- Shared state -->
+  <rect x="98" y="87" width="764" height="92" rx="12" fill="#251b1c" stroke="url(#sunset)" stroke-width="1.3"/>
+  <g transform="translate(137 107) scale(.082)">
+  <path d="M25 39.0042V129.004C25 178.71 65.2944 219.004 115 219.004C164.706 219.004 205 178.71 205 129.004V111.004" fill="none" stroke="currentColor" stroke-width="50" stroke-linecap="round"/>
+  <path d="M295 205.004V115.004C295 65.2985 254.706 25.0042 205 25.0042C155.294 25.0042 115 65.2985 115 115.004V133.004" fill="none" stroke="currentColor" stroke-width="50" stroke-linecap="round"/>
+  <path d="M517.531 180.889L501.942 189.889C458.896 214.741 403.853 199.993 379 156.946C354.147 113.9 368.896 58.8569 411.942 34.0041L427.531 25.0041" fill="none" stroke="currentColor" stroke-width="50" stroke-linecap="round"/>
+  </g>
+  <text class="heading" x="193" y="124">Web app</text>
+  <text x="137" y="155">Tasks · Workflows · Project memory</text>
+  <path d="M547 103v60" stroke="#484952" stroke-width="1.3"/>
+  <g class="icon" transform="translate(606 108) scale(.83)">
+    <ellipse cx="12" cy="4" rx="11" ry="4"/><path d="M1 4v15c0 6 22 6 22 0V4M1 11c0 6 22 6 22 0"/>
+    <path d="M1 57V41h9l3 4h11v14H1Z"/>
+  </g>
+  <text x="637" y="124">PostgreSQL</text>
+  <text x="637" y="155">File storage</text>
+  <!-- Both runtimes initiate their connections -->
+  <path class="link" d="M253 253v-69m454 69v-69"/>
+  <use href="#arrow" x="253" y="184"/><use href="#arrow" x="707" y="184"/>
+  <g text-anchor="middle">
+    <text class="accent" x="480" y="211">WebSocket + MCP</text>
+    <text class="secondary" x="480" y="233">No inbound ports required</text>
+  </g>
+  <!-- Example hosts -->
+  <rect class="host" x="38" y="253" width="430" height="157" rx="13"/>
+  <rect class="host" x="492" y="253" width="430" height="157" rx="13"/>
+  <g class="icon" transform="translate(61 271) scale(.75)">
+    <rect x="3" width="26" height="18" rx="2"/><path d="M3 18l-3 5h32l-3-5"/>
+    <path d="M613.33 23a8 8 0 0 1-1-16 10 10 0 0 1 19 3 6.5 6.5 0 0 1 0 13Z"/>
+  </g>
+  <text class="heading" x="96" y="286">Laptop</text>
+  <text class="heading" x="550" y="286">Cloud VM</text>
+  <g class="secondary" text-anchor="end">
+    <text class="secondary" x="443" y="285">unc runtime</text>
+    <text class="secondary" x="897" y="285">unc runtime</text>
+  </g>
+  <rect class="card" x="57" y="305" width="392" height="88" rx="10"/>
+  <rect class="card" x="511" y="305" width="190" height="88" rx="10"/>
+  <rect class="card" x="713" y="305" width="190" height="88" rx="10"/>
+  <g transform="translate(192 333) scale(.75)" stroke="currentColor" stroke-width="3.6">
+    <path d="M-14 0h28M0-14v28M-12-7l24 14M-7-12 7 12M-12 7 12-7M-7 12 7-12"/>
+  </g>
+  <text x="212" y="339">Claude Code</text>
+  <path class="icon" transform="translate(577 333) scale(.72) translate(-568 -397)" d="M561 408q-13-2-9-15 1-7 8-7 10-9 17 2 11 2 7 14-1 6-8 6Zm1-16 5 5-5 5m8-1h5"/>
+  <text x="597" y="339">Codex</text>
+  <path transform="translate(764 333) scale(.75) translate(-754 -396)" fill="currentColor" fill-rule="evenodd" d="M742 382h25v28h-25zm5 5v18h15v-18z"/>
+  <path transform="translate(764 333) scale(.75) translate(-754 -396)" fill="currentColor" opacity=".4" d="M747 392h15v13h-15z"/>
+  <text x="782" y="339">OpenCode</text>
+  <use href="#tree" x="198" y="355" color="#f48798"/><text class="secondary" x="224" y="370">git worktree</text>
+  <use href="#tree" x="551" y="355" color="#f48798"/><text class="secondary" x="577" y="370">git worktree</text>
+  <use href="#tree" x="753" y="355" color="#f48798"/><text class="secondary" x="779" y="370">git worktree</text>
+  <!-- Both runtimes can reach either destination -->
+  <path class="link" d="M253 410v18q0 9 9 9h436q9 0 9-9v-18M338 437v19m284-19v19"/>
+  <use href="#arrow" transform="translate(338 456) rotate(180)"/>
+  <use href="#arrow" transform="translate(622 456) rotate(180)"/>
+  <rect class="card" x="202" y="461" width="272" height="43" rx="10"/>
+  <rect class="card" x="486" y="461" width="272" height="43" rx="10"/>
+  <use href="#tree" x="242" y="473"/>
+  <text x="269" y="488">Git forges (fetch/push)</text>
+  <g class="icon" transform="translate(527 473) scale(.8)">
+    <rect x="0" y="1" width="24" height="9" rx="2"/>
+    <rect x="0" y="14" width="24" height="9" rx="2"/>
+    <path d="M5 5.5h2M5 18.5h2"/>
+  </g>
+  <text x="555" y="488">Remote MCP servers</text>
+</svg>

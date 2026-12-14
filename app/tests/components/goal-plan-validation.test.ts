@@ -1,0 +1,1000 @@
+import type { ValidationDotInput } from "@/lib/validation-dot";
+import { QueryClient } from "@tanstack/react-query";
+import {
+  Children,
+  createElement,
+  isValidElement,
+  type EffectCallback,
+  type ReactElement,
+  type ReactNode,
+  type SetStateAction,
+} from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { renderToStaticMarkup } from "react-dom/server";
+import { CommandOutboxProvider } from "@/components/command-outbox-provider";
+import { CommandOutbox, commandFailure, type CommandTransport } from "@/lib/command-outbox";
+import { commandOverlay } from "@/lib/command-overlay";
+import { CommandDraftStore } from "@/lib/command-drafts";
+import { planDecisionStatus } from "@/lib/plan-decision-status";
+import type { ClientCommandOutcome, CommandRow } from "@/lib/command-contract";
+import type { CommentAction, CommentNavigationItem } from "@/components/comments/comment-navigator";
+import type { TaskAvailableAction } from "@/lib/task-state/presentation-dto";
+import { commandStorage, deferred, entry, outcome } from "../helpers/client-commands";
+import { must } from "../helpers/assert";
+
+// eslint-disable-next-line typescript/no-restricted-types -- The different hook call sites carry different types.
+type HookSlot = unknown;
+interface PostCancellationGate {
+  roundId: string;
+  open: boolean;
+  availableActions: TaskAvailableAction[];
+}
+let drafts: CommandDraftStore;
+
+const state = vi.hoisted(() => ({
+  ready: true,
+  role: "reviewer" as string | null,
+  unavailable: false,
+  gateOpen: true,
+  postCancellation: null as PostCancellationGate | null,
+  mutate: vi.fn(),
+  error: vi.fn(),
+  success: vi.fn(),
+  cursor: 0,
+  scope: "",
+  slots: new Map<string, HookSlot>(),
+  effects: [] as EffectCallback[],
+  outbox: null as CommandOutbox | null,
+  mutationOptions: new Map<string, { onSuccess?: () => Promise<void> }>(),
+  invalidations: new Map<string, Promise<void>>(),
+  invalidated: [] as string[],
+  client: null as QueryClient | null,
+  /** The held `task.requestValidation` response; pending unless a test settles it. */
+  validationResponse: new Promise<{ status: string }>(() => undefined),
+}));
+vi.mock("react", async (original) => ({
+  ...(await original<typeof import("react")>()),
+  useMemo: <T>(read: () => T) => read(),
+  useCallback: <T>(fn: T) => fn,
+  useRef: <T>(current: T) => stateSlot({ current })[0],
+  useState: stateSlot,
+  useEffect: (effect: EffectCallback) => {
+    state.effects.push(effect);
+  },
+  useLayoutEffect: (effect: EffectCallback) => {
+    state.effects.push(effect);
+  },
+  useInsertionEffect: (effect: EffectCallback) => {
+    effect();
+  },
+  // The view's only direct context read is the comment layer scope, unset here.
+  useContext: () => null,
+  useSyncExternalStore: <T>(_subscribe: (listener: () => void) => () => void, read: () => T) =>
+    read(),
+  useId: () => "id",
+}));
+vi.mock("@/hooks/use-task-detail-readiness", () => ({
+  useTaskDetailReadiness: () => ({
+    canDecidePlan: state.ready,
+    unconfirmed: () => (state.ready ? null : "waiting for task state to load"),
+  }),
+}));
+vi.mock("@/hooks/use-task-entity-cache", () => ({
+  useNormalizedTaskSnapshot: () => ({ data: {} }),
+}));
+vi.mock("@/hooks/use-task-heavy-slices", () => ({
+  useTaskHeavySlices: () => ({
+    data: {
+      taskState: {
+        availableActions: [
+          { kind: "approve_plan", ownerKind: "plan", ownerId: "plan" },
+          { kind: "reject_plan", ownerKind: "plan", ownerId: "plan" },
+        ],
+      },
+      workflow: { coordinatorRoleId: "goalie" },
+      agents: [
+        { id: 17, roleId: "former-goalie", wireName: "coordinator", executionGeneration: 4 },
+      ],
+      goalPlanValidatorRoleId: state.role,
+      defaultValidatorRoleId: null,
+      planValidationUnavailable: state.unavailable ? { planId: "plan" } : null,
+    },
+    slices: {
+      validation: {
+        browserValidationGates: {
+          plan: {
+            planId: "plan",
+            gate: { open: state.gateOpen, postCancellation: state.postCancellation },
+          },
+        },
+      },
+    },
+  }),
+}));
+// TanStack is externalized, so its hooks bind to the unmocked React; the
+// mutation-count hook reads the test's client through the same filter path.
+vi.mock("@tanstack/react-query", async (original) => {
+  const actual = await original<typeof import("@tanstack/react-query")>();
+  return {
+    ...actual,
+    useIsMutating: (filters: Parameters<QueryClient["isMutating"]>[0]) =>
+      must(state.client, "query client").isMutating(filters),
+  };
+});
+vi.mock("@/components/providers", () => ({
+  trpc: {
+    useUtils: () => ({
+      task: new Proxy(
+        {},
+        {
+          get: (_target, procedure: string) => ({
+            invalidate: () => {
+              state.invalidated.push(procedure);
+              return state.invalidations.get(procedure) ?? Promise.resolve();
+            },
+            // The post-admission read (`confirmValidationSlice`); its retry
+            // path is covered in validation-status-buttons.test.ts.
+            fetch: () => {
+              state.invalidated.push(`fetch:${procedure}`);
+              return Promise.resolve({});
+            },
+          }),
+        },
+      ),
+    }),
+    task: new Proxy(
+      {},
+      {
+        get: (_target, procedure: string) => ({
+          _def: () => ({ path: ["task", procedure] }),
+          useMutation: (options: { onSuccess?: () => Promise<void> }) => {
+            state.mutationOptions.set(procedure, options);
+            return {
+              // A validation request runs as a real mutation in the test's
+              // QueryClient: pending until its held response and its awaited
+              // `onSuccess` settle, as TanStack keeps it in the app.
+              mutate: (variables: Parameters<typeof state.mutate>[0]) => {
+                state.mutate(variables);
+                if (procedure !== "requestValidation") return;
+                const client = must(state.client, "query client");
+                void client
+                  .getMutationCache()
+                  .build(client, {
+                    mutationKey: [["task", procedure]],
+                    mutationFn: () => state.validationResponse,
+                    onSuccess: options.onSuccess,
+                  })
+                  .execute(variables)
+                  .catch(() => undefined);
+              },
+              isPending: false,
+            };
+          },
+        }),
+      },
+    ),
+  },
+}));
+vi.mock("@/components/command-draft-provider", () => ({
+  useCommandDraftStore: () => drafts,
+  commandDraftOwner: (surface: string, ownerRef: string) => `${surface}:${ownerRef}`,
+  // Backed by the test's draft store, so a field set by one render reads back
+  // in the next, and every mount of the same plan shares it.
+  useCommandDraftState: <T>(owner: string, field: string, initial: T) => {
+    const read = () => (drafts.get(owner)[field] as T | undefined) ?? initial;
+    return [
+      read(),
+      (next: SetStateAction<T>) => {
+        drafts.set(
+          owner,
+          field,
+          (typeof next === "function" ? (next as (value: T) => T)(read()) : next) as never,
+        );
+      },
+    ];
+  },
+}));
+vi.mock("@/components/command-outbox-provider", async (original) => ({
+  ...(await original<typeof import("@/components/command-outbox-provider")>()),
+  useCommandOutbox: () => state.outbox,
+  useCommandQueueScope: () => undefined,
+}));
+vi.mock("@/lib/browser-command", async (original) => ({
+  ...(await original<typeof import("@/lib/browser-command")>()),
+  browserCommandRequestHash: () => Promise.resolve("plan-request-hash"),
+}));
+vi.mock("sonner", () => ({ toast: { error: state.error, success: state.success } }));
+vi.mock("@/hooks/use-task-command-reconciliation", () => ({
+  useTaskCommandReconciliation: () => undefined,
+}));
+vi.mock("@/hooks/use-composer-upload-ownership", () => ({
+  useComposerUploadOwnership: () => null,
+}));
+
+vi.mock("@/components/plan-review", () => ({ PlanReview: () => null }));
+vi.mock("@/components/plan-diff-view", () => ({ PlanDiffView: () => null }));
+vi.mock("@/components/markdown-view", () => ({ MarkdownView: () => null }));
+vi.mock("@/components/inline-comment", () => ({
+  useCommentUploadGate: () => ({ uploading: false, report: vi.fn(), holdSwitch: () => false }),
+}));
+vi.mock("@/components/prose-input", () => ({ ProseInput: () => null }));
+
+import { PlanApprovalView } from "@/components/plan-approval-view";
+
+function stateSlot<T>(initial?: T | (() => T)): [T, (next: SetStateAction<T>) => void] {
+  const index = state.scope + ":" + state.cursor++;
+  // A function seeds lazily, as React's `useState` does.
+  if (!state.slots.has(index))
+    state.slots.set(index, typeof initial === "function" ? (initial as () => T)() : initial);
+  return [
+    state.slots.get(index) as T,
+    (next) => {
+      state.slots.set(
+        index,
+        typeof next === "function" ? (next as (value: T) => T)(state.slots.get(index) as T) : next,
+      );
+    },
+  ];
+}
+
+const cleanups: (() => void)[] = [];
+function commitEffects() {
+  for (const effect of state.effects.splice(0)) {
+    const cleanup = effect();
+    if (typeof cleanup === "function") cleanups.push(cleanup);
+  }
+}
+
+function planView(options: Parameters<typeof PlanApprovalView>[0]) {
+  state.cursor = 0;
+  state.scope = options.approveTestIdPrefix ?? "plan-approve-full";
+  const tree = PlanApprovalView(options);
+  commitEffects();
+  return tree;
+}
+
+function controls(
+  approvalStatus: "pending" | "approved" | "rejected" = "pending",
+  mode: "approve" | "readonly" = "approve",
+  validations: ValidationDotInput[] = [],
+  options: { isGoal?: boolean; hasValidator?: boolean } = {},
+) {
+  const tree = planView({
+    projectId: "project",
+    taskId: "goal",
+    isGoal: options.isGoal ?? true,
+    plan: { id: "plan", content: "Goal Plan", approvalStatus },
+    compareWith: null,
+    mode,
+    validations,
+    hasValidator: options.hasValidator ?? false,
+    planAttempts: 0,
+    validationEffort: "off",
+    onOpenValidation: vi.fn(),
+  });
+  const found: Record<string, { onClick: () => void; disabled: boolean; children?: ReactNode }> =
+    {};
+  function visit(node: ReactNode): void {
+    if (Array.isArray(node)) {
+      node.forEach(visit);
+      return;
+    }
+    if (!node || typeof node !== "object" || !("props" in node)) return;
+    const props = (
+      node as ReactElement<{
+        "data-testid"?: string;
+        children?: ReactNode;
+        render?: ReactNode;
+        onClick: () => void;
+        disabled: boolean;
+      }>
+    ).props;
+    if (typeof props["data-testid"] === "string") found[props["data-testid"]] = props;
+    visit(props.children);
+    visit((props as { leading?: ReactNode }).leading);
+    visit(props.render);
+  }
+  visit(tree);
+  return found;
+}
+beforeEach(() => {
+  state.slots.clear();
+  state.effects = [];
+  commandOverlay.reset();
+  drafts = new CommandDraftStore();
+  state.ready = true;
+  state.role = "reviewer";
+  state.unavailable = false;
+  state.gateOpen = true;
+  state.postCancellation = null;
+  state.mutationOptions.clear();
+  state.invalidations.clear();
+  state.invalidated = [];
+  state.client = new QueryClient();
+  state.validationResponse = new Promise(() => undefined);
+  vi.clearAllMocks();
+});
+afterEach(() => {
+  for (const cleanup of cleanups.splice(0)) cleanup();
+  state.outbox = null;
+  commandOverlay.reset();
+  vi.useRealTimers();
+});
+
+/** The props the plan body tests read off the element tree. */
+interface NodeProps {
+  children?: ReactNode;
+  render?: ReactNode;
+  leading?: ReactNode;
+  value?: string;
+  "data-testid"?: string;
+  "aria-label"?: string;
+  action?: { label?: string; count?: number; disabled?: boolean; onClick: () => void };
+  items?: readonly CommentNavigationItem[];
+}
+type PlanNode = ReactElement<NodeProps>;
+
+function elements(node: ReactNode, out: PlanNode[] = []) {
+  if (Array.isArray(node)) {
+    for (const child of node as ReactNode[]) elements(child, out);
+    return out;
+  }
+  if (!isValidElement(node)) return out;
+  const element = node as PlanNode;
+  out.push(element);
+  elements(element.props.children, out);
+  elements(element.props.render, out);
+  elements(element.props.leading, out);
+  return out;
+}
+
+describe("plan body modes", () => {
+  const plan = { id: "plan", content: "New plan", approvalStatus: "pending" as const };
+  function body(options: Partial<Parameters<typeof PlanApprovalView>[0]>) {
+    return elements(
+      planView({
+        projectId: "project",
+        taskId: "goal",
+        plan,
+        compareWith: "Old plan",
+        mode: "approve",
+        validations: [],
+        hasValidator: false,
+        planAttempts: 0,
+        validationEffort: "off",
+        onOpenValidation: vi.fn(),
+        ...options,
+      }),
+    );
+  }
+  const named = (tree: PlanNode[], name: string) =>
+    tree.filter((node) => typeof node.type === "function" && node.type.name === name);
+
+  it("renders New, Old or Changes as the one body, with the header in every mode", () => {
+    const header = createElement("span", { "data-testid": "chat-header" });
+    const fresh = body({ header });
+    expect(named(fresh, "PlanReview")).toHaveLength(1);
+    expect(named(fresh, "PlanDiffView")).toHaveLength(0);
+
+    const old = body({ header, bodyMode: "old" });
+    expect(named(old, "PlanReview")).toHaveLength(0);
+    expect(named(old, "MarkdownView")[0]?.props.value).toBe("Old plan");
+    expect(old.some((node) => node.props["data-testid"] === "chat-header")).toBe(true);
+
+    const changes = body({ header, bodyMode: "changes" });
+    expect(named(changes, "PlanReview")).toHaveLength(0);
+    expect(named(changes, "PlanDiffView")[0]?.props).toMatchObject({
+      oldContent: "Old plan",
+      newContent: "New plan",
+      scrollable: false,
+    });
+    expect(changes.some((node) => node.props["data-testid"] === "chat-header")).toBe(true);
+
+    // Nothing to compare: the mode is ignored and the plan itself renders.
+    expect(named(body({ bodyMode: "old", compareWith: "New plan" }), "PlanReview")).toHaveLength(1);
+    expect(named(body({ bodyMode: "changes", compareWith: null }), "PlanReview")).toHaveLength(1);
+  });
+
+  it("drops the Diff button and offers Comment in New only", () => {
+    const draft = {
+      comments: [{ id: "c1", quote: "New", body: "Why?" }],
+      setComments: vi.fn(),
+      editingCommentId: null,
+      setEditingCommentId: vi.fn(),
+    };
+    const bar = (tree: PlanNode[]) => named(tree, "CommentBar")[0]?.props;
+    const fresh = body({ draft });
+    expect(bar(fresh)?.action?.label).toBe("Comment");
+    expect(
+      fresh.some((node) => node.props.children === "Diff" || node.props["aria-label"] === "Diff"),
+    ).toBe(false);
+    expect(bar(body({ draft, bodyMode: "old" }))?.action).toBeUndefined();
+    expect(bar(body({ draft, bodyMode: "changes" }))?.action).toBeUndefined();
+  });
+
+  it("returns to New without sending, then rejects directly with filled comments", async () => {
+    const { storage, rows } = commandStorage([]);
+    state.outbox = new CommandOutbox({
+      userId: "user-1",
+      storage,
+      lock: async (_name, work) => work(),
+      transport: {
+        send: () => new Promise(() => undefined),
+        lookup: () => Promise.resolve(null),
+        failure: commandFailure,
+      },
+    });
+    const draft = {
+      comments: [
+        { id: "c1", quote: "New", body: "Why?" },
+        { id: "c2", quote: "", body: "Recovered" },
+        { id: "c3", quote: "plan", body: " " },
+      ],
+      setComments: vi.fn(),
+      editingCommentId: null,
+      setEditingCommentId: vi.fn(),
+    };
+    const onBodyModeChange = vi.fn();
+    const reject = (bodyMode: "new" | "old" | "changes") => {
+      const navigator = named(body({ draft, bodyMode, onBodyModeChange }), "CommentNavigator");
+      must(
+        navigator.find((node) => node.props.action?.label === "Reject")?.props.action,
+        "Reject action",
+      ).onClick();
+    };
+
+    reject("changes");
+    expect(onBodyModeChange).toHaveBeenCalledExactlyOnceWith("new");
+    expect(rows.size).toBe(0);
+    onBodyModeChange.mockClear();
+    reject("old");
+    expect(onBodyModeChange).toHaveBeenCalledExactlyOnceWith("new");
+    expect(rows.size).toBe(0);
+    onBodyModeChange.mockClear();
+    reject("new");
+    expect(onBodyModeChange).not.toHaveBeenCalled();
+    await vi.waitFor(() => {
+      expect(rows.size).toBe(1);
+    });
+    const row = [...rows.values()][0];
+    expect(row).toMatchObject({
+      kind: "rejectPlan",
+      payload: {
+        comments: [
+          { quote: "New", body: "Why?" },
+          { quote: "", body: "Recovered" },
+        ],
+      },
+    });
+    expect(row?.payload).not.toHaveProperty("feedback");
+  });
+
+  /** An outbox whose sends never settle: rows show what Reject enqueued. */
+  function holdingOutbox() {
+    const { storage, rows } = commandStorage([]);
+    state.outbox = new CommandOutbox({
+      userId: "user-1",
+      storage,
+      lock: async (_name, work) => work(),
+      transport: {
+        send: () => new Promise(() => undefined),
+        lookup: () => Promise.resolve(null),
+        failure: commandFailure,
+      },
+    });
+    return rows;
+  }
+  const rejectAction = (tree: PlanNode[]) =>
+    must(
+      named(tree, "CommentNavigator").find((node) => node.props.action?.label === "Reject")?.props
+        .action,
+      "Reject action",
+    );
+  interface DialogProps {
+    open?: boolean;
+    onOpenChange?: (open: boolean) => void;
+    onSubmit?: (markdown: string) => void;
+    onUploadPendingChange?: (pending: boolean) => void;
+    disabled?: boolean;
+    variant?: string;
+  }
+  const dialogPart = (tree: PlanNode[], name: string) =>
+    must(named(tree, name)[0], name).props as DialogProps;
+  const rejectPlanButton = (tree: PlanNode[]) =>
+    must(
+      tree.find((node) => (node.props as DialogProps).variant === "destructive"),
+      "Reject plan button",
+    ).props as DialogProps;
+  const drawerHost = { draftReopen: true, approveTestIdPrefix: "plan-approve-drawer" };
+
+  it("opens the feedback dialog from Reject without comments, in any mode, without sending", async () => {
+    const rows = holdingOutbox();
+    for (const bodyMode of ["new", "old", "changes"] as const) {
+      drafts.set("plan:plan", "rejectDialog", "");
+      const onBodyModeChange = vi.fn();
+      const tree = body({ bodyMode, onBodyModeChange });
+      expect(dialogPart(tree, "AlertDialog").open).toBe(false);
+      const reject = rejectAction(tree);
+      expect(reject.disabled).toBe(false);
+      expect(reject.count).toBe(0);
+      reject.onClick();
+      expect(onBodyModeChange).not.toHaveBeenCalled();
+      expect(drafts.get("plan:plan").rejectDialog).toBe("inline");
+      expect(dialogPart(body({ bodyMode }), "AlertDialog").open).toBe(true);
+    }
+    await Promise.resolve();
+    expect(rows.size).toBe(0);
+  });
+
+  it("opens the dialog only in the host whose Reject was pressed", () => {
+    rejectAction(body(drawerHost)).onClick();
+    expect(drafts.get("plan:plan").rejectDialog).toBe("drawer");
+    expect(dialogPart(body(drawerHost), "AlertDialog").open).toBe(true);
+    expect(dialogPart(body({}), "AlertDialog").open).toBe(false);
+
+    dialogPart(body(drawerHost), "AlertDialog").onOpenChange?.(false);
+    rejectAction(body({})).onClick();
+    expect(dialogPart(body({}), "AlertDialog").open).toBe(true);
+    expect(dialogPart(body(drawerHost), "AlertDialog").open).toBe(false);
+  });
+
+  it("rejects with the dialog's feedback alone, and never with blank feedback", async () => {
+    const rows = holdingOutbox();
+    drafts.set("plan:plan", "rejectDialog", "inline");
+    for (const blank of ["", "   ", "&#x20;", "&#xA0;&#x20;"]) {
+      drafts.set("plan:plan", "rejectFeedback", blank);
+      const tree = body({});
+      expect(rejectPlanButton(tree).disabled).toBe(true);
+      dialogPart(tree, "ProseInput").onSubmit?.(blank);
+    }
+    await Promise.resolve();
+    expect(rows.size).toBe(0);
+
+    drafts.set("plan:plan", "rejectFeedback", "Split the rollout");
+    const tree = body({});
+    expect(rejectPlanButton(tree).disabled).toBe(false);
+    dialogPart(tree, "ProseInput").onSubmit?.("  Split the rollout  ");
+    await vi.waitFor(() => {
+      expect(rows.size).toBe(1);
+    });
+    const row = [...rows.values()][0];
+    expect(row).toMatchObject({ kind: "rejectPlan", payload: { feedback: "Split the rollout" } });
+    expect(row?.payload).not.toHaveProperty("comments");
+  });
+
+  it("sends an excerpt-less filled comment directly, without the dialog", async () => {
+    const rows = holdingOutbox();
+    const draft = {
+      comments: [
+        { id: "c1", quote: "", body: "Recovered" },
+        { id: "c2", quote: "New", body: "" },
+      ],
+      setComments: vi.fn(),
+      editingCommentId: null,
+      setEditingCommentId: vi.fn(),
+    };
+    const tree = body({ draft });
+    expect(named(tree, "CommentBar")[0]?.props.action?.label).toBe("Comment");
+    const reject = rejectAction(tree);
+    expect(reject.disabled).toBe(false);
+    expect(reject.count).toBe(1);
+    reject.onClick();
+    expect(drafts.get("plan:plan").rejectDialog).toBeUndefined();
+    await vi.waitFor(() => {
+      expect(rows.size).toBe(1);
+    });
+    const row = [...rows.values()][0];
+    expect(row).toMatchObject({
+      kind: "rejectPlan",
+      payload: { comments: [{ quote: "", body: "Recovered" }] },
+    });
+    expect(row?.payload).not.toHaveProperty("feedback");
+  });
+
+  it("keeps the dialog open while its feedback upload is pending", () => {
+    drafts.set("plan:plan", "rejectDialog", "inline");
+    dialogPart(body({}), "ProseInput").onUploadPendingChange?.(true);
+    const uploading = body({});
+    expect(dialogPart(uploading, "AlertDialogCancel").disabled).toBe(true);
+    expect(rejectPlanButton(uploading).disabled).toBe(true);
+    dialogPart(uploading, "AlertDialog").onOpenChange?.(false);
+    expect(dialogPart(body({}), "AlertDialog").open).toBe(true);
+
+    dialogPart(body({}), "ProseInput").onUploadPendingChange?.(false);
+    const settled = body({});
+    expect(dialogPart(settled, "AlertDialogCancel").disabled).toBe(false);
+    dialogPart(settled, "AlertDialog").onOpenChange?.(false);
+    expect(drafts.get("plan:plan").rejectDialog).toBe("");
+    expect(dialogPart(body({}), "AlertDialog").open).toBe(false);
+  });
+
+  it("puts the decision buttons in the leading slot and Comment in the actions slot", () => {
+    const draft = {
+      comments: [{ id: "c1", quote: "New", body: "Why?" }],
+      setComments: vi.fn(),
+      editingCommentId: null,
+      setEditingCommentId: vi.fn(),
+    };
+    const bar = must(named(body({ draft, onDiscuss: vi.fn() }), "CommentBar")[0], "comment bar");
+    const leading = elements(bar.props.leading);
+    const order = leading.flatMap((node) => {
+      if (node.props["data-testid"] === "plan-approve-full-primary") return ["Approve"];
+      if (node.props.action?.label === "Reject") return ["Reject"];
+      if (node.props.children === "Discuss") return ["Discuss"];
+      return [];
+    });
+    expect(order).toEqual(["Approve", "Reject", "Discuss"]);
+    expect(bar.props.action?.label).toBe("Comment");
+  });
+
+  it("lists the drafts, with their Clear, on Reject in New only", () => {
+    const draft = {
+      comments: [{ id: "c1", quote: "New", body: "Why?" }],
+      setComments: vi.fn(),
+      editingCommentId: null,
+      setEditingCommentId: vi.fn(),
+    };
+    const rejectNavigator = (bodyMode: "new" | "old" | "changes") =>
+      must(
+        named(body({ draft, bodyMode }), "CommentNavigator").find(
+          (node) => node.props.action?.label === "Reject",
+        ),
+        "Reject navigator",
+      ).props;
+    expect(rejectNavigator("new").items).toHaveLength(1);
+    for (const mode of ["old", "changes"] as const) {
+      expect(rejectNavigator(mode).items).toEqual([]);
+      expect(rejectNavigator(mode).action?.count).toBe(1);
+    }
+  });
+
+  it("publishes its upload gate to the host's switch guard", () => {
+    const switchGuardRef: { current: (() => boolean) | null } = { current: null };
+    body({ switchGuardRef });
+    expect(switchGuardRef.current?.()).toBe(false);
+  });
+});
+
+it("clicks Validate with the goal role witness without a pre-existing validator agent", () => {
+  const button = controls()["plan-validate"];
+  expect(button).toBeDefined();
+  button?.onClick();
+  expect(state.mutate).toHaveBeenCalledExactlyOnceWith({
+    projectId: "project",
+    taskId: "goal",
+    kind: "plan",
+    commandId: expect.any(String) as string,
+    request: {
+      kind: "goal_plan",
+      target: { kind: "plan", planId: "plan" },
+      coordinator: { id: 17, executionGeneration: 4 },
+      validatorRoleId: "reviewer",
+    },
+  });
+});
+it("spins and disables Validate from the click until the validation slice is refetched", async () => {
+  const response = deferred<{ status: string }>();
+  state.validationResponse = response.promise;
+  const slice = deferred<undefined>();
+  state.invalidations.set("validationSlice", slice.promise);
+  const flush = async () => {
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+  };
+  const validate = () => must(controls()["plan-validate"], "Validate button");
+  const spinning = () =>
+    Children.toArray(validate().children).some(
+      (child) => isValidElement<{ pending?: boolean }>(child) && child.props.pending === true,
+    );
+  expect(validate().disabled).toBe(false);
+  expect(spinning()).toBe(false);
+
+  validate().onClick();
+  await flush();
+  expect(validate().disabled).toBe(true);
+  expect(spinning()).toBe(true);
+
+  // Success while the validation slice read is out: still spinning.
+  response.resolve({ status: "started" });
+  await flush();
+  expect(state.invalidated).toContain("validationSlice");
+  expect(validate().disabled).toBe(true);
+  expect(spinning()).toBe(true);
+  expect(state.success).toHaveBeenCalledWith("Validation requested");
+
+  slice.resolve(undefined);
+  await flush();
+  expect(state.invalidated).toContain("fetch:validationSlice");
+  expect(validate().disabled).toBe(false);
+  expect(spinning()).toBe(false);
+});
+it.each(["approved", "rejected"] as const)("hides Validate for a %s goal Plan", (status) => {
+  expect(controls(status)["plan-validate"]).toBeUndefined();
+});
+it("hides Validate for readonly Plan or missing goal validator role", () => {
+  expect(controls("pending", "readonly")["plan-validate"]).toBeUndefined();
+  state.role = null;
+  expect(controls()["plan-validate"]).toBeUndefined();
+});
+it("blocks a click while actions are unconfirmed", () => {
+  state.ready = false;
+  const button = controls()["plan-validate"];
+  expect(button?.disabled).toBe(true);
+  button?.onClick();
+  expect(state.mutate).not.toHaveBeenCalled();
+});
+
+it("enables Approve only when the effective cancellation gate and its witness allow it", () => {
+  const approve = () => must(controls()["plan-approve-full-primary"], "Approve button");
+  state.gateOpen = false;
+  expect(approve().disabled).toBe(true);
+
+  state.postCancellation = {
+    roundId: "round",
+    open: false,
+    availableActions: [{ kind: "approve_plan", ownerKind: "plan", ownerId: "plan" }],
+  };
+  expect(approve().disabled).toBe(true);
+  state.postCancellation = { ...state.postCancellation, open: true };
+  expect(approve().disabled).toBe(false);
+  state.postCancellation = { ...state.postCancellation, availableActions: [] };
+  expect(approve().disabled).toBe(true);
+});
+
+const completedReview: ValidationDotInput = {
+  id: "validation",
+  planId: "plan",
+  kind: "plan",
+  status: "completed",
+  roundStatus: "settled",
+  roundCancelledByMember: false,
+  openFindingCount: 0,
+  highestOpenSeverity: null,
+  attempt: 1,
+};
+it("offers Revalidate for a pending goal Plan using the same role witness", () => {
+  const button = controls("pending", "approve", [completedReview])["plan-validate-again"];
+  expect(button).toBeDefined();
+  button?.onClick();
+  expect(state.mutate).toHaveBeenCalledOnce();
+});
+it.each(["approved", "rejected"] as const)("hides Revalidate for a %s goal Plan", (status) => {
+  expect(controls(status, "approve", [completedReview])["plan-validate-again"]).toBeUndefined();
+});
+
+it.each(["approved", "rejected"] as const)("hides Retry for a %s goal Plan", (status) => {
+  state.unavailable = true;
+  expect(controls(status)["plan-validation-retry"]).toBeUndefined();
+});
+it("requires the goal role for every validation entry point even with a regular validator", () => {
+  state.role = null;
+  const options = { hasValidator: true };
+  expect(controls("pending", "approve", [], options)["plan-validate"]).toBeUndefined();
+  expect(
+    controls("pending", "approve", [completedReview], options)["plan-validate-again"],
+  ).toBeUndefined();
+  state.unavailable = true;
+  expect(controls("pending", "approve", [], options)["plan-validation-retry"]).toBeUndefined();
+});
+it("offers Retry for a pending goal with its role witness", () => {
+  state.unavailable = true;
+  const button = controls()["plan-validation-retry"];
+  expect(button).toBeDefined();
+  button?.onClick();
+  expect(state.mutate).toHaveBeenCalledOnce();
+});
+it.each(["approved", "rejected"] as const)(
+  "preserves regular-task validation controls for %s plans",
+  (status) => {
+    state.role = null;
+    const options = { isGoal: false, hasValidator: true };
+    expect(controls(status, "approve", [], options)["plan-validate"]).toBeDefined();
+    expect(
+      controls(status, "approve", [completedReview], options)["plan-validate-again"],
+    ).toBeDefined();
+    state.unavailable = true;
+    expect(
+      controls(status, "approve", [], { isGoal: false })["plan-validation-retry"],
+    ).toBeDefined();
+  },
+);
+
+describe("plan drawer decision feedback", () => {
+  interface ElementProps {
+    "data-decision-pending"?: string;
+    "data-plan-owner-id"?: string;
+    "data-testid"?: string;
+    action?: CommentAction;
+    disabled?: boolean;
+    onClick?: () => void;
+    children?: ReactNode;
+    leading?: ReactNode;
+  }
+
+  function elements(node: ReactNode): ReactElement<ElementProps>[] {
+    if (!isValidElement<ElementProps>(node)) return [];
+    return [
+      node,
+      ...Children.toArray(node.props.leading).flatMap(elements),
+      ...Children.toArray(node.props.children).flatMap(elements),
+    ];
+  }
+
+  function restoredDecision() {
+    return entry({
+      commandId: "restored-rejection",
+      kind: "rejectPlan",
+      ownerRef: "plan",
+      taskId: "goal",
+      projectId: "project",
+      draft: { values: { planRevision: 3 } },
+    });
+  }
+
+  function drawer(initial: CommandRow[] = []) {
+    vi.useFakeTimers();
+    const { storage, rows } = commandStorage(initial);
+    const sent = deferred<ClientCommandOutcome>();
+    const send = vi.fn<CommandTransport["send"]>(() => sent.promise);
+    const box = new CommandOutbox({
+      userId: "user-1",
+      storage,
+      lock: async (_name, work) => work(),
+      transport: { send, lookup: () => Promise.resolve(null), failure: commandFailure },
+      notifyError: state.error,
+    });
+    state.outbox = box;
+    CommandOutboxProvider({ outbox: box, children: null });
+    commitEffects();
+    const closeDrawer = vi.fn();
+    const closeInline = vi.fn();
+    const view = (prefix = "plan-approve-drawer") => {
+      const tree = planView({
+        projectId: "project",
+        taskId: "goal",
+        isGoal: true,
+        plan: { id: "plan", content: "Goal Plan", revision: 3, approvalStatus: "pending" },
+        compareWith: null,
+        mode: "approve",
+        validations: [],
+        hasValidator: false,
+        planAttempts: 0,
+        validationEffort: "off",
+        onOpenValidation: vi.fn(),
+        onDecide: prefix === "plan-approve-drawer" ? closeDrawer : closeInline,
+        approveTestIdPrefix: prefix,
+      });
+      const nodes = elements(tree);
+      const approve = must(
+        nodes.find(({ props }) => props["data-testid"] === prefix + "-primary"),
+        "approve button",
+      ).props;
+      const reject = must(
+        nodes.find(({ props }) => props.action?.["data-testid"] === prefix + "-reject")?.props
+          .action,
+        "reject action",
+      );
+      return {
+        approve,
+        approveSpins: renderToStaticMarkup(approve.children).includes('aria-label="Loading"'),
+        reject,
+        rejectSpins: renderToStaticMarkup(reject.icon).includes('aria-label="Loading"'),
+        pending: nodes.find(({ props }) => props["data-plan-owner-id"] !== undefined)?.props[
+          "data-decision-pending"
+        ],
+      };
+    };
+    return { view, closeDrawer, closeInline, send, sent, rows };
+  }
+
+  function event(commandId: string) {
+    commandOverlay.observeChat({
+      taskId: "goal",
+      eventIds: [`event-${commandId}`],
+      commandIds: [commandId],
+    });
+  }
+
+  const flush = () => vi.advanceTimersByTimeAsync(0);
+
+  it("holds the drawer spinner for the exact commandId through RPC acceptance and closes on its event", async () => {
+    const action = {
+      kind: "approve_plan",
+      ownerKind: "plan",
+      ownerId: "plan",
+      expectedRevision: 17,
+    } as const;
+    state.postCancellation = { roundId: "live-round", open: true, availableActions: [action] };
+    const f = drawer();
+    expect(f.view().approve.disabled).toBe(false);
+    f.view().approve.onClick?.();
+    await flush();
+    const [row] = must(f.send.mock.calls[0], "sent approve");
+    expect(row.payload).toMatchObject({ validationRoundId: "live-round", action });
+    expect(f.rows.get(row.commandId)?.draft).toMatchObject({ values: { planRevision: 3 } });
+    expect(f.view()).toMatchObject({
+      pending: "approvePlan",
+      approve: { disabled: true },
+      reject: { disabled: true },
+      approveSpins: true,
+      rejectSpins: false,
+    });
+    expect(f.view("plan-approve-full").approveSpins).toBe(true);
+    expect(f.closeDrawer).not.toHaveBeenCalled();
+
+    // The drawer completes only for its originating command id.
+    const other = entry({ ...row, commandId: "other-command" });
+    commandOverlay.put(other);
+    event(other.commandId);
+    await flush();
+    expect(planDecisionStatus.getSnapshot().get(other.commandId)?.outcome).toBe("accepted");
+    expect(f.view().approveSpins).toBe(true);
+    expect(f.closeDrawer).not.toHaveBeenCalled();
+
+    f.sent.resolve(outcome({ commandId: row.commandId, settleBy: "event" }));
+    await flush();
+    expect(commandOverlay.get(row.commandId)?.state).toBe("accepted");
+    expect(f.view().approveSpins).toBe(true);
+    expect(f.closeDrawer).not.toHaveBeenCalled();
+
+    // finish publishes removal before onSettled. Neither a false refusal
+    // nor an early close is allowed during that publication.
+    event(row.commandId);
+    expect(commandOverlay.get(row.commandId)).toBeUndefined();
+    expect(planDecisionStatus.getSnapshot().get(row.commandId)).toBeUndefined();
+    await flush();
+    expect(f.view().approveSpins).toBe(false);
+    expect(f.view("plan-approve-full").approveSpins).toBe(false);
+    f.view();
+    expect(f.closeDrawer).toHaveBeenCalledOnce();
+    expect(f.closeInline).toHaveBeenCalledOnce();
+    expect(state.error).not.toHaveBeenCalled();
+    expect(state.success).not.toHaveBeenCalled();
+  });
+
+  it("restores a persisted queued rejection with a spinner in the drawer", async () => {
+    const restored = restoredDecision();
+    const f = drawer([restored]);
+    await flush();
+    expect(f.send).toHaveBeenCalledOnce();
+    expect(f.view()).toMatchObject({
+      pending: "rejectPlan",
+      approve: { disabled: true },
+      reject: { disabled: true },
+      approveSpins: false,
+      rejectSpins: true,
+    });
+    expect(f.closeDrawer).not.toHaveBeenCalled();
+    expect(f.closeInline).not.toHaveBeenCalled();
+
+    event(restored.commandId);
+    await flush();
+    f.view();
+    expect(f.closeDrawer).toHaveBeenCalledOnce();
+    expect(state.success).not.toHaveBeenCalled();
+    expect(state.error).not.toHaveBeenCalled();
+  });
+
+  it("restores both plan surfaces after refusal with exactly one error and no success toast", async () => {
+    const restored = restoredDecision();
+    const f = drawer([restored]);
+    await flush();
+    expect(f.view().rejectSpins).toBe(true);
+    expect(f.view("plan-approve-full").rejectSpins).toBe(true);
+    f.sent.reject(
+      Object.assign(new Error("Plan revision changed"), { data: { commandOutcome: "refused" } }),
+    );
+    await flush();
+    expect(f.rows.has(restored.commandId)).toBe(false);
+    for (const prefix of ["plan-approve-drawer", "plan-approve-full"])
+      expect(f.view(prefix)).toMatchObject({
+        pending: undefined,
+        approve: { disabled: false },
+        reject: { disabled: false },
+        approveSpins: false,
+        rejectSpins: false,
+      });
+    expect(f.closeDrawer).not.toHaveBeenCalled();
+    expect(state.error).toHaveBeenCalledExactlyOnceWith("Plan revision changed");
+    expect(state.success).not.toHaveBeenCalled();
+  });
+});

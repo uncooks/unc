@@ -1,0 +1,31 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "entry": [
+    "scripts/*.{ts,mjs}",
+    "scripts/chunk-eval/gen-chunks.ts",
+    "scripts/search-eval/embed-queries.ts",
+    "e2e/harness/*.{ts,mjs}",
+    "public/sw.js",
+    "e2e/fake-agent/*.mjs",
+    "tests/helpers/replica-process.ts",
+    "tests/helpers/auth-rate-limit-replica.ts",
+    "drizzle.config.ts",
+    "src/server/db/schema.ts",
+    "src/server/task-state/seams/{index,api-webhooks,goals-collab,validation-completion-gate}.ts",
+    "tests/sql-profile*-setup.ts",
+    "tests/fixtures/sql-profile/*.fixture.ts"
+  ],
+  "project": ["**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs,css}", "!drizzle/migrations/**"],
+  "next": true,
+  "vitest": {
+    "config": ["vitest.config.mts", "vitest.postgres.config.mts"]
+  },
+  "playwright": {
+    "config": ["playwright.config.ts"]
+  },
+  "drizzle": {
+    "config": []
+  },
+  "ignoreBinaries": ["magick", "setpriv", "openssl", "gdb"],
+  "ignoreExportsUsedInFile": true
+}

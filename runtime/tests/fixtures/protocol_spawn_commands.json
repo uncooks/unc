@@ -1,0 +1,2251 @@
+[
+  {
+    "expected": {
+      "accepted": true,
+      "continueInput": {
+        "text": "continue",
+        "triggeringEventId": "01ARZ3NDEKTSV4RRFFQ69G5FAW"
+      },
+      "sessionId": "session-continued",
+      "sessionResumePolicy": "required"
+    },
+    "message": {
+      "command": {
+        "adapterType": "codex",
+        "agentId": "1",
+        "config": {
+          "autoCompactTokens": 300000,
+          "env": {},
+          "extraArgs": [],
+          "guardrailPolicy": {
+            "commandPrefixes": []
+          },
+          "inactivityIdleSecs": 120,
+          "model": "gpt-5.4",
+          "sealedEnv": {
+            "API_KEY_雪": {
+              "bind": {
+                "label": "API_KEY_雪",
+                "purpose": "runtime-env",
+                "target": ""
+              },
+              "ct": "pcP1KxsN2Z9mNieZsFBJdOaybyRiYoglieu6pbHAhe1XF_HFRFEMzA",
+              "enc": "qw3-7F1oSt6wOSUDvG3cySQsiZjSxg6o-VVtxy3exjs",
+              "kid": "vector-active",
+              "v": 2
+            }
+          }
+        },
+        "continueInput": {
+          "text": "continue",
+          "triggeringEventId": "01ARZ3NDEKTSV4RRFFQ69G5FAW"
+        },
+        "executionGeneration": 7,
+        "files": [
+          {
+            "content": "{}",
+            "path": "unc/wireframe/schema.json"
+          }
+        ],
+        "gitConfig": {
+          "authScheme": "github_token",
+          "gitToken": {
+            "bind": {
+              "label": "",
+              "purpose": "git-token",
+              "target": "https://github.com"
+            },
+            "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
+            "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+            "kid": "vector-active",
+            "v": 2
+          },
+          "repoUrl": "https://github.com/owner/repo",
+          "worktree": {
+            "parentBranch": "main",
+            "type": "Detached"
+          }
+        },
+        "linkedRepos": [
+          {
+            "authScheme": "github_token",
+            "defaultBranch": "main",
+            "dirName": "linked",
+            "gitToken": {
+              "bind": {
+                "label": "",
+                "purpose": "git-token",
+                "target": "https://github.com"
+              },
+              "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
+              "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+              "kid": "vector-active",
+              "v": 2
+            },
+            "repoUrl": "https://github.com/owner/linked"
+          }
+        ],
+        "mcpConfig": {
+          "mcpConfigRevision": 8,
+          "servers": {
+            "bearer": {
+              "auth": {
+                "bearer": {
+                  "bind": {
+                    "label": "",
+                    "purpose": "mcp-bearer",
+                    "target": "https://mcp.example.test/api?x=1"
+                  },
+                  "ct": "vv2TanK0rOsi8CrQAwchkyboM4uW8Q-sb3mah6-LsMNE1DCf0c3dVQ",
+                  "enc": "99QOCqX-Ut0vSAH0aHmLr6GU2RiM3v8A1N4f5endwHQ",
+                  "kid": "vector-active",
+                  "v": 2
+                }
+              },
+              "integrationId": "integration-bearer",
+              "url": "https://mcp.example.test/api?x=1"
+            },
+            "oauth": {
+              "auth": {
+                "credentialRevision": 3,
+                "oauthAccess": {
+                  "bind": {
+                    "label": "",
+                    "purpose": "mcp-oauth-access",
+                    "target": "https://mcp.example.test/api/"
+                  },
+                  "ct": "CO3uoUoXSDi03rTP--UC7DTkovSkkJ16pr91XRiMmYyVUoCMYo8cag",
+                  "enc": "7JtXBtolfA6B5ldDOHQWPyHxyVSsA04NKu92Y0JO5m4",
+                  "kid": "vector-active",
+                  "v": 2
+                },
+                "oauthExpiresAt": "2026-10-18T12:00:00Z"
+              },
+              "integrationId": "integration-oauth",
+              "url": "https://mcp.example.test/api/"
+            },
+            "static": {
+              "auth": {
+                "headers": {
+                  "X-Api-Key": {
+                    "bind": {
+                      "label": "x-api-key",
+                      "purpose": "mcp-header",
+                      "target": "https://mcp.example.test/api"
+                    },
+                    "ct": "JQoSKH6rvmoYk-6EGS10ZHBNk43qoZjYubxp0pkuyjPC6U1Vpp6G-w",
+                    "enc": "XUXXIzt4Blx49i4XquzuW5hP0VhDGBPCGyp-wY54SBc",
+                    "kid": "vector-active",
+                    "v": 2
+                  }
+                }
+              },
+              "integrationId": "integration-static",
+              "url": "https://mcp.example.test/api"
+            }
+          }
+        },
+        "projectSlug": "unc",
+        "sessionId": "session-continued",
+        "spawnIncarnationId": "11111111-1111-4111-8111-111111111111",
+        "taskId": "9",
+        "type": "SpawnAgent"
+      },
+      "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV:continue-input",
+      "kind": "command",
+      "v": 35
+    },
+    "name": "continue-input"
+  },
+  {
+    "expected": {
+      "accepted": false
+    },
+    "message": {
+      "command": {
+        "adapterType": "codex",
+        "agentId": "1",
+        "config": {
+          "autoCompactTokens": 300000,
+          "env": {},
+          "extraArgs": [],
+          "guardrailPolicy": {
+            "commandPrefixes": []
+          },
+          "inactivityIdleSecs": 120,
+          "model": "gpt-5.4",
+          "sealedEnv": {
+            "API_KEY_雪": {
+              "bind": {
+                "label": "API_KEY_雪",
+                "purpose": "runtime-env",
+                "target": ""
+              },
+              "ct": "pcP1KxsN2Z9mNieZsFBJdOaybyRiYoglieu6pbHAhe1XF_HFRFEMzA",
+              "enc": "qw3-7F1oSt6wOSUDvG3cySQsiZjSxg6o-VVtxy3exjs",
+              "kid": "vector-active",
+              "v": 2
+            }
+          }
+        },
+        "continueInput": {
+          "text": "",
+          "triggeringEventId": "01ARZ3NDEKTSV4RRFFQ69G5FAW"
+        },
+        "executionGeneration": 7,
+        "files": [
+          {
+            "content": "{}",
+            "path": "unc/wireframe/schema.json"
+          }
+        ],
+        "gitConfig": {
+          "authScheme": "github_token",
+          "gitToken": {
+            "bind": {
+              "label": "",
+              "purpose": "git-token",
+              "target": "https://github.com"
+            },
+            "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
+            "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+            "kid": "vector-active",
+            "v": 2
+          },
+          "repoUrl": "https://github.com/owner/repo",
+          "worktree": {
+            "parentBranch": "main",
+            "type": "Detached"
+          }
+        },
+        "linkedRepos": [
+          {
+            "authScheme": "github_token",
+            "defaultBranch": "main",
+            "dirName": "linked",
+            "gitToken": {
+              "bind": {
+                "label": "",
+                "purpose": "git-token",
+                "target": "https://github.com"
+              },
+              "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
+              "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+              "kid": "vector-active",
+              "v": 2
+            },
+            "repoUrl": "https://github.com/owner/linked"
+          }
+        ],
+        "mcpConfig": {
+          "mcpConfigRevision": 8,
+          "servers": {
+            "bearer": {
+              "auth": {
+                "bearer": {
+                  "bind": {
+                    "label": "",
+                    "purpose": "mcp-bearer",
+                    "target": "https://mcp.example.test/api?x=1"
+                  },
+                  "ct": "vv2TanK0rOsi8CrQAwchkyboM4uW8Q-sb3mah6-LsMNE1DCf0c3dVQ",
+                  "enc": "99QOCqX-Ut0vSAH0aHmLr6GU2RiM3v8A1N4f5endwHQ",
+                  "kid": "vector-active",
+                  "v": 2
+                }
+              },
+              "integrationId": "integration-bearer",
+              "url": "https://mcp.example.test/api?x=1"
+            },
+            "oauth": {
+              "auth": {
+                "credentialRevision": 3,
+                "oauthAccess": {
+                  "bind": {
+                    "label": "",
+                    "purpose": "mcp-oauth-access",
+                    "target": "https://mcp.example.test/api/"
+                  },
+                  "ct": "CO3uoUoXSDi03rTP--UC7DTkovSkkJ16pr91XRiMmYyVUoCMYo8cag",
+                  "enc": "7JtXBtolfA6B5ldDOHQWPyHxyVSsA04NKu92Y0JO5m4",
+                  "kid": "vector-active",
+                  "v": 2
+                },
+                "oauthExpiresAt": "2026-10-18T12:00:00Z"
+              },
+              "integrationId": "integration-oauth",
+              "url": "https://mcp.example.test/api/"
+            },
+            "static": {
+              "auth": {
+                "headers": {
+                  "X-Api-Key": {
+                    "bind": {
+                      "label": "x-api-key",
+                      "purpose": "mcp-header",
+                      "target": "https://mcp.example.test/api"
+                    },
+                    "ct": "JQoSKH6rvmoYk-6EGS10ZHBNk43qoZjYubxp0pkuyjPC6U1Vpp6G-w",
+                    "enc": "XUXXIzt4Blx49i4XquzuW5hP0VhDGBPCGyp-wY54SBc",
+                    "kid": "vector-active",
+                    "v": 2
+                  }
+                }
+              },
+              "integrationId": "integration-static",
+              "url": "https://mcp.example.test/api"
+            }
+          }
+        },
+        "projectSlug": "unc",
+        "sessionId": "session-continued",
+        "spawnIncarnationId": "11111111-1111-4111-8111-111111111111",
+        "taskId": "9",
+        "type": "SpawnAgent"
+      },
+      "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV:continue-input-empty",
+      "kind": "command",
+      "v": 35
+    },
+    "name": "continue-input-empty-text"
+  },
+  {
+    "expected": {
+      "accepted": true,
+      "sessionId": null,
+      "sessionResumePolicy": "required"
+    },
+    "message": {
+      "command": {
+        "adapterType": "codex",
+        "agentId": "1",
+        "config": {
+          "autoCompactTokens": 300000,
+          "env": {},
+          "extraArgs": [],
+          "guardrailPolicy": {
+            "commandPrefixes": []
+          },
+          "inactivityIdleSecs": 120,
+          "model": "gpt-5.4",
+          "sealedEnv": {
+            "API_KEY_雪": {
+              "bind": {
+                "label": "API_KEY_雪",
+                "purpose": "runtime-env",
+                "target": ""
+              },
+              "ct": "pcP1KxsN2Z9mNieZsFBJdOaybyRiYoglieu6pbHAhe1XF_HFRFEMzA",
+              "enc": "qw3-7F1oSt6wOSUDvG3cySQsiZjSxg6o-VVtxy3exjs",
+              "kid": "vector-active",
+              "v": 2
+            }
+          }
+        },
+        "executionGeneration": 7,
+        "files": [
+          {
+            "content": "{}",
+            "path": "unc/wireframe/schema.json"
+          }
+        ],
+        "gitConfig": {
+          "authScheme": "github_token",
+          "gitToken": {
+            "bind": {
+              "label": "",
+              "purpose": "git-token",
+              "target": "https://github.com"
+            },
+            "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
+            "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+            "kid": "vector-active",
+            "v": 2
+          },
+          "repoUrl": "https://github.com/owner/repo",
+          "worktree": {
+            "parentBranch": "main",
+            "type": "Detached"
+          }
+        },
+        "linkedRepos": [
+          {
+            "authScheme": "github_token",
+            "defaultBranch": "main",
+            "dirName": "linked",
+            "gitToken": {
+              "bind": {
+                "label": "",
+                "purpose": "git-token",
+                "target": "https://github.com"
+              },
+              "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
+              "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+              "kid": "vector-active",
+              "v": 2
+            },
+            "repoUrl": "https://github.com/owner/linked"
+          }
+        ],
+        "mcpConfig": {
+          "mcpConfigRevision": 8,
+          "servers": {
+            "bearer": {
+              "auth": {
+                "bearer": {
+                  "bind": {
+                    "label": "",
+                    "purpose": "mcp-bearer",
+                    "target": "https://mcp.example.test/api?x=1"
+                  },
+                  "ct": "vv2TanK0rOsi8CrQAwchkyboM4uW8Q-sb3mah6-LsMNE1DCf0c3dVQ",
+                  "enc": "99QOCqX-Ut0vSAH0aHmLr6GU2RiM3v8A1N4f5endwHQ",
+                  "kid": "vector-active",
+                  "v": 2
+                }
+              },
+              "integrationId": "integration-bearer",
+              "url": "https://mcp.example.test/api?x=1"
+            },
+            "oauth": {
+              "auth": {
+                "credentialRevision": 3,
+                "oauthAccess": {
+                  "bind": {
+                    "label": "",
+                    "purpose": "mcp-oauth-access",
+                    "target": "https://mcp.example.test/api/"
+                  },
+                  "ct": "CO3uoUoXSDi03rTP--UC7DTkovSkkJ16pr91XRiMmYyVUoCMYo8cag",
+                  "enc": "7JtXBtolfA6B5ldDOHQWPyHxyVSsA04NKu92Y0JO5m4",
+                  "kid": "vector-active",
+                  "v": 2
+                },
+                "oauthExpiresAt": "2026-10-18T12:00:00Z"
+              },
+              "integrationId": "integration-oauth",
+              "url": "https://mcp.example.test/api/"
+            },
+            "static": {
+              "args": ["--ignore-robots-txt"],
+              "command": "uvx",
+              "env": {},
+              "integrationId": "integration-stdio",
+              "package": "mcp-server-fetch",
+              "transport": "stdio"
+            }
+          }
+        },
+        "projectSlug": "unc",
+        "spawnIncarnationId": "11111111-1111-4111-8111-111111111111",
+        "taskId": "9",
+        "type": "SpawnAgent"
+      },
+      "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV:stdio",
+      "kind": "command",
+      "v": 35
+    },
+    "name": "stdio"
+  },
+  {
+    "expected": {
+      "accepted": true,
+      "sessionId": null,
+      "sessionResumePolicy": "required"
+    },
+    "message": {
+      "command": {
+        "adapterType": "codex",
+        "agentId": "1",
+        "config": {
+          "autoCompactTokens": 300000,
+          "env": {},
+          "extraArgs": [],
+          "guardrailPolicy": {
+            "commandPrefixes": []
+          },
+          "inactivityIdleSecs": 120,
+          "model": "gpt-5.4",
+          "sealedEnv": {
+            "API_KEY_雪": {
+              "bind": {
+                "label": "API_KEY_雪",
+                "purpose": "runtime-env",
+                "target": ""
+              },
+              "ct": "pcP1KxsN2Z9mNieZsFBJdOaybyRiYoglieu6pbHAhe1XF_HFRFEMzA",
+              "enc": "qw3-7F1oSt6wOSUDvG3cySQsiZjSxg6o-VVtxy3exjs",
+              "kid": "vector-active",
+              "v": 2
+            }
+          }
+        },
+        "executionGeneration": 7,
+        "files": [
+          {
+            "content": "{}",
+            "path": "unc/wireframe/schema.json"
+          }
+        ],
+        "gitConfig": {
+          "authScheme": "github_token",
+          "gitToken": {
+            "bind": {
+              "label": "",
+              "purpose": "git-token",
+              "target": "https://github.com"
+            },
+            "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
+            "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+            "kid": "vector-active",
+            "v": 2
+          },
+          "repoUrl": "https://github.com/owner/repo",
+          "worktree": {
+            "branch": "feature/x",
+            "expectedRemoteHeadSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "parentBranch": "main",
+            "refuseEviction": true,
+            "type": "Branch"
+          }
+        },
+        "linkedRepos": [
+          {
+            "authScheme": "github_token",
+            "defaultBranch": "main",
+            "dirName": "linked",
+            "gitToken": {
+              "bind": {
+                "label": "",
+                "purpose": "git-token",
+                "target": "https://github.com"
+              },
+              "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
+              "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+              "kid": "vector-active",
+              "v": 2
+            },
+            "repoUrl": "https://github.com/owner/linked"
+          }
+        ],
+        "mcpConfig": {
+          "mcpConfigRevision": 8,
+          "servers": {
+            "bearer": {
+              "auth": {
+                "bearer": {
+                  "bind": {
+                    "label": "",
+                    "purpose": "mcp-bearer",
+                    "target": "https://mcp.example.test/api?x=1"
+                  },
+                  "ct": "vv2TanK0rOsi8CrQAwchkyboM4uW8Q-sb3mah6-LsMNE1DCf0c3dVQ",
+                  "enc": "99QOCqX-Ut0vSAH0aHmLr6GU2RiM3v8A1N4f5endwHQ",
+                  "kid": "vector-active",
+                  "v": 2
+                }
+              },
+              "integrationId": "integration-bearer",
+              "url": "https://mcp.example.test/api?x=1"
+            },
+            "oauth": {
+              "auth": {
+                "credentialRevision": 3,
+                "oauthAccess": {
+                  "bind": {
+                    "label": "",
+                    "purpose": "mcp-oauth-access",
+                    "target": "https://mcp.example.test/api/"
+                  },
+                  "ct": "CO3uoUoXSDi03rTP--UC7DTkovSkkJ16pr91XRiMmYyVUoCMYo8cag",
+                  "enc": "7JtXBtolfA6B5ldDOHQWPyHxyVSsA04NKu92Y0JO5m4",
+                  "kid": "vector-active",
+                  "v": 2
+                },
+                "oauthExpiresAt": "2026-10-18T12:00:00Z"
+              },
+              "integrationId": "integration-oauth",
+              "url": "https://mcp.example.test/api/"
+            },
+            "static": {
+              "auth": {
+                "headers": {
+                  "X-Api-Key": {
+                    "bind": {
+                      "label": "x-api-key",
+                      "purpose": "mcp-header",
+                      "target": "https://mcp.example.test/api"
+                    },
+                    "ct": "JQoSKH6rvmoYk-6EGS10ZHBNk43qoZjYubxp0pkuyjPC6U1Vpp6G-w",
+                    "enc": "XUXXIzt4Blx49i4XquzuW5hP0VhDGBPCGyp-wY54SBc",
+                    "kid": "vector-active",
+                    "v": 2
+                  }
+                }
+              },
+              "integrationId": "integration-static",
+              "url": "https://mcp.example.test/api"
+            }
+          }
+        },
+        "projectSlug": "unc",
+        "spawnIncarnationId": "11111111-1111-4111-8111-111111111111",
+        "taskId": "9",
+        "type": "SpawnAgent"
+      },
+      "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV:initial-remote-head",
+      "kind": "command",
+      "v": 35
+    },
+    "name": "initial-remote-head"
+  },
+  {
+    "expected": {
+      "accepted": true,
+      "sessionId": null,
+      "sessionResumePolicy": "required"
+    },
+    "message": {
+      "command": {
+        "adapterType": "codex",
+        "agentId": "1",
+        "config": {
+          "autoCompactTokens": 300000,
+          "env": {},
+          "extraArgs": [],
+          "guardrailPolicy": {
+            "commandPrefixes": []
+          },
+          "inactivityIdleSecs": 120,
+          "model": "gpt-5.4",
+          "sealedEnv": {
+            "API_KEY_雪": {
+              "bind": {
+                "label": "API_KEY_雪",
+                "purpose": "runtime-env",
+                "target": ""
+              },
+              "ct": "pcP1KxsN2Z9mNieZsFBJdOaybyRiYoglieu6pbHAhe1XF_HFRFEMzA",
+              "enc": "qw3-7F1oSt6wOSUDvG3cySQsiZjSxg6o-VVtxy3exjs",
+              "kid": "vector-active",
+              "v": 2
+            }
+          }
+        },
+        "executionGeneration": 7,
+        "files": [
+          {
+            "content": "{}",
+            "path": "unc/wireframe/schema.json"
+          }
+        ],
+        "gitConfig": {
+          "authScheme": "github_token",
+          "gitToken": {
+            "bind": {
+              "label": "",
+              "purpose": "git-token",
+              "target": "https://github.com"
+            },
+            "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
+            "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+            "kid": "vector-active",
+            "v": 2
+          },
+          "repoUrl": "https://github.com/owner/repo",
+          "worktree": {
+            "adoptLocalExpectedSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "adoptRemoteHead": true,
+            "branch": "feature/x",
+            "parentBranch": "main",
+            "refuseEviction": true,
+            "type": "Branch"
+          }
+        },
+        "linkedRepos": [
+          {
+            "authScheme": "github_token",
+            "defaultBranch": "main",
+            "dirName": "linked",
+            "gitToken": {
+              "bind": {
+                "label": "",
+                "purpose": "git-token",
+                "target": "https://github.com"
+              },
+              "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
+              "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+              "kid": "vector-active",
+              "v": 2
+            },
+            "repoUrl": "https://github.com/owner/linked"
+          }
+        ],
+        "mcpConfig": {
+          "mcpConfigRevision": 8,
+          "servers": {
+            "bearer": {
+              "auth": {
+                "bearer": {
+                  "bind": {
+                    "label": "",
+                    "purpose": "mcp-bearer",
+                    "target": "https://mcp.example.test/api?x=1"
+                  },
+                  "ct": "vv2TanK0rOsi8CrQAwchkyboM4uW8Q-sb3mah6-LsMNE1DCf0c3dVQ",
+                  "enc": "99QOCqX-Ut0vSAH0aHmLr6GU2RiM3v8A1N4f5endwHQ",
+                  "kid": "vector-active",
+                  "v": 2
+                }
+              },
+              "integrationId": "integration-bearer",
+              "url": "https://mcp.example.test/api?x=1"
+            },
+            "oauth": {
+              "auth": {
+                "credentialRevision": 3,
+                "oauthAccess": {
+                  "bind": {
+                    "label": "",
+                    "purpose": "mcp-oauth-access",
+                    "target": "https://mcp.example.test/api/"
+                  },
+                  "ct": "CO3uoUoXSDi03rTP--UC7DTkovSkkJ16pr91XRiMmYyVUoCMYo8cag",
+                  "enc": "7JtXBtolfA6B5ldDOHQWPyHxyVSsA04NKu92Y0JO5m4",
+                  "kid": "vector-active",
+                  "v": 2
+                },
+                "oauthExpiresAt": "2026-10-18T12:00:00Z"
+              },
+              "integrationId": "integration-oauth",
+              "url": "https://mcp.example.test/api/"
+            },
+            "static": {
+              "auth": {
+                "headers": {
+                  "X-Api-Key": {
+                    "bind": {
+                      "label": "x-api-key",
+                      "purpose": "mcp-header",
+                      "target": "https://mcp.example.test/api"
+                    },
+                    "ct": "JQoSKH6rvmoYk-6EGS10ZHBNk43qoZjYubxp0pkuyjPC6U1Vpp6G-w",
+                    "enc": "XUXXIzt4Blx49i4XquzuW5hP0VhDGBPCGyp-wY54SBc",
+                    "kid": "vector-active",
+                    "v": 2
+                  }
+                }
+              },
+              "integrationId": "integration-static",
+              "url": "https://mcp.example.test/api"
+            }
+          }
+        },
+        "projectSlug": "unc",
+        "spawnIncarnationId": "11111111-1111-4111-8111-111111111111",
+        "taskId": "9",
+        "type": "SpawnAgent"
+      },
+      "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV:adopt-remote-head",
+      "kind": "command",
+      "v": 35
+    },
+    "name": "adopt-remote-head"
+  },
+  {
+    "expected": {
+      "accepted": true,
+      "sessionId": null,
+      "sessionResumePolicy": "required"
+    },
+    "message": {
+      "command": {
+        "adapterType": "codex",
+        "agentId": "1",
+        "config": {
+          "autoCompactTokens": 300000,
+          "env": {},
+          "extraArgs": [],
+          "guardrailPolicy": {
+            "commandPrefixes": []
+          },
+          "inactivityIdleSecs": 120,
+          "model": "gpt-5.4",
+          "sealedEnv": {
+            "API_KEY_雪": {
+              "bind": {
+                "label": "API_KEY_雪",
+                "purpose": "runtime-env",
+                "target": ""
+              },
+              "ct": "pcP1KxsN2Z9mNieZsFBJdOaybyRiYoglieu6pbHAhe1XF_HFRFEMzA",
+              "enc": "qw3-7F1oSt6wOSUDvG3cySQsiZjSxg6o-VVtxy3exjs",
+              "kid": "vector-active",
+              "v": 2
+            }
+          }
+        },
+        "executionGeneration": 7,
+        "files": [
+          {
+            "content": "{}",
+            "path": "unc/wireframe/schema.json"
+          }
+        ],
+        "gitConfig": {
+          "authScheme": "github_token",
+          "gitToken": {
+            "bind": {
+              "label": "",
+              "purpose": "git-token",
+              "target": "https://github.com"
+            },
+            "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
+            "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+            "kid": "vector-active",
+            "v": 2
+          },
+          "repoUrl": "https://github.com/owner/repo",
+          "worktree": {
+            "branch": "feature/x",
+            "parentBranch": "main",
+            "preserveExistingBranch": true,
+            "refuseEviction": true,
+            "type": "Branch"
+          }
+        },
+        "linkedRepos": [
+          {
+            "authScheme": "github_token",
+            "defaultBranch": "main",
+            "dirName": "linked",
+            "gitToken": {
+              "bind": {
+                "label": "",
+                "purpose": "git-token",
+                "target": "https://github.com"
+              },
+              "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
+              "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+              "kid": "vector-active",
+              "v": 2
+            },
+            "repoUrl": "https://github.com/owner/linked"
+          }
+        ],
+        "mcpConfig": {
+          "mcpConfigRevision": 8,
+          "servers": {
+            "bearer": {
+              "auth": {
+                "bearer": {
+                  "bind": {
+                    "label": "",
+                    "purpose": "mcp-bearer",
+                    "target": "https://mcp.example.test/api?x=1"
+                  },
+                  "ct": "vv2TanK0rOsi8CrQAwchkyboM4uW8Q-sb3mah6-LsMNE1DCf0c3dVQ",
+                  "enc": "99QOCqX-Ut0vSAH0aHmLr6GU2RiM3v8A1N4f5endwHQ",
+                  "kid": "vector-active",
+                  "v": 2
+                }
+              },
+              "integrationId": "integration-bearer",
+              "url": "https://mcp.example.test/api?x=1"
+            },
+            "oauth": {
+              "auth": {
+                "credentialRevision": 3,
+                "oauthAccess": {
+                  "bind": {
+                    "label": "",
+                    "purpose": "mcp-oauth-access",
+                    "target": "https://mcp.example.test/api/"
+                  },
+                  "ct": "CO3uoUoXSDi03rTP--UC7DTkovSkkJ16pr91XRiMmYyVUoCMYo8cag",
+                  "enc": "7JtXBtolfA6B5ldDOHQWPyHxyVSsA04NKu92Y0JO5m4",
+                  "kid": "vector-active",
+                  "v": 2
+                },
+                "oauthExpiresAt": "2026-10-18T12:00:00Z"
+              },
+              "integrationId": "integration-oauth",
+              "url": "https://mcp.example.test/api/"
+            },
+            "static": {
+              "auth": {
+                "headers": {
+                  "X-Api-Key": {
+                    "bind": {
+                      "label": "x-api-key",
+                      "purpose": "mcp-header",
+                      "target": "https://mcp.example.test/api"
+                    },
+                    "ct": "JQoSKH6rvmoYk-6EGS10ZHBNk43qoZjYubxp0pkuyjPC6U1Vpp6G-w",
+                    "enc": "XUXXIzt4Blx49i4XquzuW5hP0VhDGBPCGyp-wY54SBc",
+                    "kid": "vector-active",
+                    "v": 2
+                  }
+                }
+              },
+              "integrationId": "integration-static",
+              "url": "https://mcp.example.test/api"
+            }
+          }
+        },
+        "projectSlug": "unc",
+        "spawnIncarnationId": "11111111-1111-4111-8111-111111111111",
+        "taskId": "9",
+        "type": "SpawnAgent"
+      },
+      "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV:preserve-remote-head",
+      "kind": "command",
+      "v": 35
+    },
+    "name": "preserve-remote-head"
+  },
+  {
+    "expected": {
+      "accepted": true,
+      "sessionId": null,
+      "sessionResumePolicy": "required"
+    },
+    "message": {
+      "command": {
+        "adapterType": "codex",
+        "agentId": "1",
+        "config": {
+          "autoCompactTokens": 300000,
+          "env": {},
+          "extraArgs": [],
+          "guardrailPolicy": {
+            "commandPrefixes": []
+          },
+          "inactivityIdleSecs": 120,
+          "model": "gpt-5.4",
+          "sealedEnv": {
+            "API_KEY_雪": {
+              "bind": {
+                "label": "API_KEY_雪",
+                "purpose": "runtime-env",
+                "target": ""
+              },
+              "ct": "pcP1KxsN2Z9mNieZsFBJdOaybyRiYoglieu6pbHAhe1XF_HFRFEMzA",
+              "enc": "qw3-7F1oSt6wOSUDvG3cySQsiZjSxg6o-VVtxy3exjs",
+              "kid": "vector-active",
+              "v": 2
+            }
+          }
+        },
+        "executionGeneration": 7,
+        "files": [
+          {
+            "content": "{}",
+            "path": "unc/wireframe/schema.json"
+          }
+        ],
+        "gitConfig": {
+          "authScheme": null,
+          "gitToken": null,
+          "repoUrl": "https://github.com/owner/repo",
+          "worktree": {
+            "parentBranch": "main",
+            "type": "Detached"
+          }
+        },
+        "linkedRepos": [
+          {
+            "authScheme": null,
+            "defaultBranch": "main",
+            "dirName": "linked",
+            "gitToken": null,
+            "repoUrl": "https://github.com/owner/linked"
+          }
+        ],
+        "mcpConfig": {
+          "mcpConfigRevision": 8,
+          "servers": {
+            "bearer": {
+              "auth": {
+                "bearer": {
+                  "bind": {
+                    "label": "",
+                    "purpose": "mcp-bearer",
+                    "target": "https://mcp.example.test/api?x=1"
+                  },
+                  "ct": "vv2TanK0rOsi8CrQAwchkyboM4uW8Q-sb3mah6-LsMNE1DCf0c3dVQ",
+                  "enc": "99QOCqX-Ut0vSAH0aHmLr6GU2RiM3v8A1N4f5endwHQ",
+                  "kid": "vector-active",
+                  "v": 2
+                }
+              },
+              "integrationId": "integration-bearer",
+              "url": "https://mcp.example.test/api?x=1"
+            },
+            "oauth": {
+              "auth": {
+                "credentialRevision": 3,
+                "oauthAccess": {
+                  "bind": {
+                    "label": "",
+                    "purpose": "mcp-oauth-access",
+                    "target": "https://mcp.example.test/api/"
+                  },
+                  "ct": "CO3uoUoXSDi03rTP--UC7DTkovSkkJ16pr91XRiMmYyVUoCMYo8cag",
+                  "enc": "7JtXBtolfA6B5ldDOHQWPyHxyVSsA04NKu92Y0JO5m4",
+                  "kid": "vector-active",
+                  "v": 2
+                },
+                "oauthExpiresAt": "2026-10-18T12:00:00Z"
+              },
+              "integrationId": "integration-oauth",
+              "url": "https://mcp.example.test/api/"
+            },
+            "static": {
+              "auth": {
+                "headers": {
+                  "X-Api-Key": {
+                    "bind": {
+                      "label": "x-api-key",
+                      "purpose": "mcp-header",
+                      "target": "https://mcp.example.test/api"
+                    },
+                    "ct": "JQoSKH6rvmoYk-6EGS10ZHBNk43qoZjYubxp0pkuyjPC6U1Vpp6G-w",
+                    "enc": "XUXXIzt4Blx49i4XquzuW5hP0VhDGBPCGyp-wY54SBc",
+                    "kid": "vector-active",
+                    "v": 2
+                  }
+                }
+              },
+              "integrationId": "integration-static",
+              "url": "https://mcp.example.test/api"
+            }
+          }
+        },
+        "projectSlug": "unc",
+        "spawnIncarnationId": "99999999-9999-4999-8999-999999999999",
+        "taskId": "9",
+        "type": "SpawnAgent"
+      },
+      "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV:public",
+      "kind": "command",
+      "v": 35
+    },
+    "name": "public-repositories"
+  },
+  {
+    "expected": {
+      "accepted": true,
+      "sessionId": null,
+      "sessionResumePolicy": "required"
+    },
+    "message": {
+      "command": {
+        "adapterType": "codex",
+        "agentId": "1",
+        "config": {
+          "autoCompactTokens": 300000,
+          "env": {},
+          "extraArgs": [],
+          "guardrailPolicy": {
+            "commandPrefixes": []
+          },
+          "inactivityIdleSecs": 120,
+          "model": "gpt-5.4",
+          "sealedEnv": {
+            "API_KEY_雪": {
+              "bind": {
+                "label": "API_KEY_雪",
+                "purpose": "runtime-env",
+                "target": ""
+              },
+              "ct": "pcP1KxsN2Z9mNieZsFBJdOaybyRiYoglieu6pbHAhe1XF_HFRFEMzA",
+              "enc": "qw3-7F1oSt6wOSUDvG3cySQsiZjSxg6o-VVtxy3exjs",
+              "kid": "vector-active",
+              "v": 2
+            }
+          }
+        },
+        "executionGeneration": 7,
+        "files": [
+          {
+            "content": "{}",
+            "path": "unc/wireframe/schema.json"
+          }
+        ],
+        "gitConfig": {
+          "authScheme": "github_token",
+          "gitToken": {
+            "bind": {
+              "label": "",
+              "purpose": "git-token",
+              "target": "https://github.com"
+            },
+            "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
+            "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+            "kid": "vector-active",
+            "v": 2
+          },
+          "repoUrl": "https://github.com/owner/repo",
+          "worktree": {
+            "parentBranch": "main",
+            "type": "Detached"
+          }
+        },
+        "linkedRepos": [
+          {
+            "authScheme": "github_token",
+            "defaultBranch": "main",
+            "dirName": "linked",
+            "gitToken": {
+              "bind": {
+                "label": "",
+                "purpose": "git-token",
+                "target": "https://github.com"
+              },
+              "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
+              "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+              "kid": "vector-active",
+              "v": 2
+            },
+            "repoUrl": "https://github.com/owner/linked"
+          }
+        ],
+        "mcpConfig": {
+          "mcpConfigRevision": 8,
+          "servers": {
+            "bearer": {
+              "auth": {
+                "bearer": {
+                  "bind": {
+                    "label": "",
+                    "purpose": "mcp-bearer",
+                    "target": "https://mcp.example.test/api?x=1"
+                  },
+                  "ct": "vv2TanK0rOsi8CrQAwchkyboM4uW8Q-sb3mah6-LsMNE1DCf0c3dVQ",
+                  "enc": "99QOCqX-Ut0vSAH0aHmLr6GU2RiM3v8A1N4f5endwHQ",
+                  "kid": "vector-active",
+                  "v": 2
+                }
+              },
+              "integrationId": "integration-bearer",
+              "url": "https://mcp.example.test/api?x=1"
+            },
+            "oauth": {
+              "auth": {
+                "credentialRevision": 3,
+                "oauthAccess": {
+                  "bind": {
+                    "label": "",
+                    "purpose": "mcp-oauth-access",
+                    "target": "https://mcp.example.test/api/"
+                  },
+                  "ct": "CO3uoUoXSDi03rTP--UC7DTkovSkkJ16pr91XRiMmYyVUoCMYo8cag",
+                  "enc": "7JtXBtolfA6B5ldDOHQWPyHxyVSsA04NKu92Y0JO5m4",
+                  "kid": "vector-active",
+                  "v": 2
+                },
+                "oauthExpiresAt": "2026-10-18T12:00:00Z"
+              },
+              "integrationId": "integration-oauth",
+              "url": "https://mcp.example.test/api/"
+            },
+            "static": {
+              "auth": {
+                "headers": {
+                  "X-Api-Key": {
+                    "bind": {
+                      "label": "x-api-key",
+                      "purpose": "mcp-header",
+                      "target": "https://mcp.example.test/api"
+                    },
+                    "ct": "JQoSKH6rvmoYk-6EGS10ZHBNk43qoZjYubxp0pkuyjPC6U1Vpp6G-w",
+                    "enc": "XUXXIzt4Blx49i4XquzuW5hP0VhDGBPCGyp-wY54SBc",
+                    "kid": "vector-active",
+                    "v": 2
+                  }
+                }
+              },
+              "integrationId": "integration-static",
+              "url": "https://mcp.example.test/api"
+            }
+          }
+        },
+        "projectSlug": "unc",
+        "spawnIncarnationId": "11111111-1111-4111-8111-111111111111",
+        "taskId": "9",
+        "type": "SpawnAgent"
+      },
+      "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV:no-session",
+      "kind": "command",
+      "v": 35
+    },
+    "name": "no-session"
+  },
+  {
+    "expected": {
+      "accepted": true,
+      "sessionId": "session-required",
+      "sessionResumePolicy": "required"
+    },
+    "message": {
+      "command": {
+        "adapterType": "codex",
+        "agentId": "1",
+        "config": {
+          "autoCompactTokens": 300000,
+          "env": {},
+          "extraArgs": [],
+          "guardrailPolicy": {
+            "commandPrefixes": []
+          },
+          "inactivityIdleSecs": 120,
+          "model": "gpt-5.4",
+          "sealedEnv": {
+            "API_KEY_雪": {
+              "bind": {
+                "label": "API_KEY_雪",
+                "purpose": "runtime-env",
+                "target": ""
+              },
+              "ct": "pcP1KxsN2Z9mNieZsFBJdOaybyRiYoglieu6pbHAhe1XF_HFRFEMzA",
+              "enc": "qw3-7F1oSt6wOSUDvG3cySQsiZjSxg6o-VVtxy3exjs",
+              "kid": "vector-active",
+              "v": 2
+            }
+          }
+        },
+        "executionGeneration": 7,
+        "files": [
+          {
+            "content": "{}",
+            "path": "unc/wireframe/schema.json"
+          }
+        ],
+        "gitConfig": {
+          "authScheme": "github_token",
+          "gitToken": {
+            "bind": {
+              "label": "",
+              "purpose": "git-token",
+              "target": "https://github.com"
+            },
+            "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
+            "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+            "kid": "vector-active",
+            "v": 2
+          },
+          "repoUrl": "https://github.com/owner/repo",
+          "worktree": {
+            "parentBranch": "main",
+            "type": "Detached"
+          }
+        },
+        "linkedRepos": [
+          {
+            "authScheme": "github_token",
+            "defaultBranch": "main",
+            "dirName": "linked",
+            "gitToken": {
+              "bind": {
+                "label": "",
+                "purpose": "git-token",
+                "target": "https://github.com"
+              },
+              "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
+              "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+              "kid": "vector-active",
+              "v": 2
+            },
+            "repoUrl": "https://github.com/owner/linked"
+          }
+        ],
+        "mcpConfig": {
+          "mcpConfigRevision": 8,
+          "servers": {
+            "bearer": {
+              "auth": {
+                "bearer": {
+                  "bind": {
+                    "label": "",
+                    "purpose": "mcp-bearer",
+                    "target": "https://mcp.example.test/api?x=1"
+                  },
+                  "ct": "vv2TanK0rOsi8CrQAwchkyboM4uW8Q-sb3mah6-LsMNE1DCf0c3dVQ",
+                  "enc": "99QOCqX-Ut0vSAH0aHmLr6GU2RiM3v8A1N4f5endwHQ",
+                  "kid": "vector-active",
+                  "v": 2
+                }
+              },
+              "integrationId": "integration-bearer",
+              "url": "https://mcp.example.test/api?x=1"
+            },
+            "oauth": {
+              "auth": {
+                "credentialRevision": 3,
+                "oauthAccess": {
+                  "bind": {
+                    "label": "",
+                    "purpose": "mcp-oauth-access",
+                    "target": "https://mcp.example.test/api/"
+                  },
+                  "ct": "CO3uoUoXSDi03rTP--UC7DTkovSkkJ16pr91XRiMmYyVUoCMYo8cag",
+                  "enc": "7JtXBtolfA6B5ldDOHQWPyHxyVSsA04NKu92Y0JO5m4",
+                  "kid": "vector-active",
+                  "v": 2
+                },
+                "oauthExpiresAt": "2026-10-18T12:00:00Z"
+              },
+              "integrationId": "integration-oauth",
+              "url": "https://mcp.example.test/api/"
+            },
+            "static": {
+              "auth": {
+                "headers": {
+                  "X-Api-Key": {
+                    "bind": {
+                      "label": "x-api-key",
+                      "purpose": "mcp-header",
+                      "target": "https://mcp.example.test/api"
+                    },
+                    "ct": "JQoSKH6rvmoYk-6EGS10ZHBNk43qoZjYubxp0pkuyjPC6U1Vpp6G-w",
+                    "enc": "XUXXIzt4Blx49i4XquzuW5hP0VhDGBPCGyp-wY54SBc",
+                    "kid": "vector-active",
+                    "v": 2
+                  }
+                }
+              },
+              "integrationId": "integration-static",
+              "url": "https://mcp.example.test/api"
+            }
+          }
+        },
+        "projectSlug": "unc",
+        "sessionId": "session-required",
+        "sessionResumePolicy": "required",
+        "spawnIncarnationId": "22222222-2222-4222-8222-222222222222",
+        "taskId": "9",
+        "type": "SpawnAgent"
+      },
+      "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV:required",
+      "kind": "command",
+      "v": 35
+    },
+    "name": "required"
+  },
+  {
+    "expected": {
+      "accepted": true,
+      "sessionId": "session-provisional",
+      "sessionResumePolicy": "provisional"
+    },
+    "message": {
+      "command": {
+        "adapterType": "codex",
+        "agentId": "1",
+        "config": {
+          "autoCompactTokens": 300000,
+          "env": {},
+          "extraArgs": [],
+          "guardrailPolicy": {
+            "commandPrefixes": []
+          },
+          "inactivityIdleSecs": 120,
+          "model": "gpt-5.4",
+          "sealedEnv": {
+            "API_KEY_雪": {
+              "bind": {
+                "label": "API_KEY_雪",
+                "purpose": "runtime-env",
+                "target": ""
+              },
+              "ct": "pcP1KxsN2Z9mNieZsFBJdOaybyRiYoglieu6pbHAhe1XF_HFRFEMzA",
+              "enc": "qw3-7F1oSt6wOSUDvG3cySQsiZjSxg6o-VVtxy3exjs",
+              "kid": "vector-active",
+              "v": 2
+            }
+          }
+        },
+        "executionGeneration": 7,
+        "files": [
+          {
+            "content": "{}",
+            "path": "unc/wireframe/schema.json"
+          }
+        ],
+        "gitConfig": {
+          "authScheme": "github_token",
+          "gitToken": {
+            "bind": {
+              "label": "",
+              "purpose": "git-token",
+              "target": "https://github.com"
+            },
+            "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
+            "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+            "kid": "vector-active",
+            "v": 2
+          },
+          "repoUrl": "https://github.com/owner/repo",
+          "worktree": {
+            "parentBranch": "main",
+            "type": "Detached"
+          }
+        },
+        "linkedRepos": [
+          {
+            "authScheme": "github_token",
+            "defaultBranch": "main",
+            "dirName": "linked",
+            "gitToken": {
+              "bind": {
+                "label": "",
+                "purpose": "git-token",
+                "target": "https://github.com"
+              },
+              "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
+              "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+              "kid": "vector-active",
+              "v": 2
+            },
+            "repoUrl": "https://github.com/owner/linked"
+          }
+        ],
+        "mcpConfig": {
+          "mcpConfigRevision": 8,
+          "servers": {
+            "bearer": {
+              "auth": {
+                "bearer": {
+                  "bind": {
+                    "label": "",
+                    "purpose": "mcp-bearer",
+                    "target": "https://mcp.example.test/api?x=1"
+                  },
+                  "ct": "vv2TanK0rOsi8CrQAwchkyboM4uW8Q-sb3mah6-LsMNE1DCf0c3dVQ",
+                  "enc": "99QOCqX-Ut0vSAH0aHmLr6GU2RiM3v8A1N4f5endwHQ",
+                  "kid": "vector-active",
+                  "v": 2
+                }
+              },
+              "integrationId": "integration-bearer",
+              "url": "https://mcp.example.test/api?x=1"
+            },
+            "oauth": {
+              "auth": {
+                "credentialRevision": 3,
+                "oauthAccess": {
+                  "bind": {
+                    "label": "",
+                    "purpose": "mcp-oauth-access",
+                    "target": "https://mcp.example.test/api/"
+                  },
+                  "ct": "CO3uoUoXSDi03rTP--UC7DTkovSkkJ16pr91XRiMmYyVUoCMYo8cag",
+                  "enc": "7JtXBtolfA6B5ldDOHQWPyHxyVSsA04NKu92Y0JO5m4",
+                  "kid": "vector-active",
+                  "v": 2
+                },
+                "oauthExpiresAt": "2026-10-18T12:00:00Z"
+              },
+              "integrationId": "integration-oauth",
+              "url": "https://mcp.example.test/api/"
+            },
+            "static": {
+              "auth": {
+                "headers": {
+                  "X-Api-Key": {
+                    "bind": {
+                      "label": "x-api-key",
+                      "purpose": "mcp-header",
+                      "target": "https://mcp.example.test/api"
+                    },
+                    "ct": "JQoSKH6rvmoYk-6EGS10ZHBNk43qoZjYubxp0pkuyjPC6U1Vpp6G-w",
+                    "enc": "XUXXIzt4Blx49i4XquzuW5hP0VhDGBPCGyp-wY54SBc",
+                    "kid": "vector-active",
+                    "v": 2
+                  }
+                }
+              },
+              "integrationId": "integration-static",
+              "url": "https://mcp.example.test/api"
+            }
+          }
+        },
+        "projectSlug": "unc",
+        "sessionId": "session-provisional",
+        "sessionResumePolicy": "provisional",
+        "spawnIncarnationId": "33333333-3333-4333-8333-333333333333",
+        "taskId": "9",
+        "type": "SpawnAgent"
+      },
+      "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV:provisional",
+      "kind": "command",
+      "v": 35
+    },
+    "name": "provisional"
+  },
+  {
+    "expected": {
+      "accepted": true,
+      "sessionId": "session-replaced-by-fallback",
+      "sessionResumePolicy": "provisional"
+    },
+    "message": {
+      "command": {
+        "adapterType": "codex",
+        "agentId": "1",
+        "config": {
+          "autoCompactTokens": 300000,
+          "env": {},
+          "extraArgs": [],
+          "guardrailPolicy": {
+            "commandPrefixes": []
+          },
+          "inactivityIdleSecs": 120,
+          "model": "gpt-5.4",
+          "sealedEnv": {
+            "API_KEY_雪": {
+              "bind": {
+                "label": "API_KEY_雪",
+                "purpose": "runtime-env",
+                "target": ""
+              },
+              "ct": "pcP1KxsN2Z9mNieZsFBJdOaybyRiYoglieu6pbHAhe1XF_HFRFEMzA",
+              "enc": "qw3-7F1oSt6wOSUDvG3cySQsiZjSxg6o-VVtxy3exjs",
+              "kid": "vector-active",
+              "v": 2
+            }
+          }
+        },
+        "executionGeneration": 7,
+        "files": [
+          {
+            "content": "{}",
+            "path": "unc/wireframe/schema.json"
+          }
+        ],
+        "gitConfig": {
+          "authScheme": "github_token",
+          "gitToken": {
+            "bind": {
+              "label": "",
+              "purpose": "git-token",
+              "target": "https://github.com"
+            },
+            "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
+            "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+            "kid": "vector-active",
+            "v": 2
+          },
+          "repoUrl": "https://github.com/owner/repo",
+          "worktree": {
+            "parentBranch": "main",
+            "type": "Detached"
+          }
+        },
+        "linkedRepos": [
+          {
+            "authScheme": "github_token",
+            "defaultBranch": "main",
+            "dirName": "linked",
+            "gitToken": {
+              "bind": {
+                "label": "",
+                "purpose": "git-token",
+                "target": "https://github.com"
+              },
+              "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
+              "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+              "kid": "vector-active",
+              "v": 2
+            },
+            "repoUrl": "https://github.com/owner/linked"
+          }
+        ],
+        "mcpConfig": {
+          "mcpConfigRevision": 8,
+          "servers": {
+            "bearer": {
+              "auth": {
+                "bearer": {
+                  "bind": {
+                    "label": "",
+                    "purpose": "mcp-bearer",
+                    "target": "https://mcp.example.test/api?x=1"
+                  },
+                  "ct": "vv2TanK0rOsi8CrQAwchkyboM4uW8Q-sb3mah6-LsMNE1DCf0c3dVQ",
+                  "enc": "99QOCqX-Ut0vSAH0aHmLr6GU2RiM3v8A1N4f5endwHQ",
+                  "kid": "vector-active",
+                  "v": 2
+                }
+              },
+              "integrationId": "integration-bearer",
+              "url": "https://mcp.example.test/api?x=1"
+            },
+            "oauth": {
+              "auth": {
+                "credentialRevision": 3,
+                "oauthAccess": {
+                  "bind": {
+                    "label": "",
+                    "purpose": "mcp-oauth-access",
+                    "target": "https://mcp.example.test/api/"
+                  },
+                  "ct": "CO3uoUoXSDi03rTP--UC7DTkovSkkJ16pr91XRiMmYyVUoCMYo8cag",
+                  "enc": "7JtXBtolfA6B5ldDOHQWPyHxyVSsA04NKu92Y0JO5m4",
+                  "kid": "vector-active",
+                  "v": 2
+                },
+                "oauthExpiresAt": "2026-10-18T12:00:00Z"
+              },
+              "integrationId": "integration-oauth",
+              "url": "https://mcp.example.test/api/"
+            },
+            "static": {
+              "auth": {
+                "headers": {
+                  "X-Api-Key": {
+                    "bind": {
+                      "label": "x-api-key",
+                      "purpose": "mcp-header",
+                      "target": "https://mcp.example.test/api"
+                    },
+                    "ct": "JQoSKH6rvmoYk-6EGS10ZHBNk43qoZjYubxp0pkuyjPC6U1Vpp6G-w",
+                    "enc": "XUXXIzt4Blx49i4XquzuW5hP0VhDGBPCGyp-wY54SBc",
+                    "kid": "vector-active",
+                    "v": 2
+                  }
+                }
+              },
+              "integrationId": "integration-static",
+              "url": "https://mcp.example.test/api"
+            }
+          }
+        },
+        "projectSlug": "unc",
+        "sessionId": "session-replaced-by-fallback",
+        "sessionResumePolicy": "provisional",
+        "spawnIncarnationId": "44444444-4444-4444-8444-444444444444",
+        "taskId": "9",
+        "type": "SpawnAgent"
+      },
+      "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV:replacement",
+      "kind": "command",
+      "v": 35
+    },
+    "name": "replacement-session"
+  },
+  {
+    "expected": {
+      "accepted": false
+    },
+    "message": {
+      "command": {
+        "adapterType": "codex",
+        "agentId": "1",
+        "config": {
+          "autoCompactTokens": 300000,
+          "env": {},
+          "extraArgs": [],
+          "guardrailPolicy": {
+            "commandPrefixes": []
+          },
+          "inactivityIdleSecs": 120,
+          "model": "gpt-5.4",
+          "sealedEnv": {
+            "API_KEY_雪": {
+              "bind": {
+                "label": "API_KEY_雪",
+                "purpose": "runtime-env",
+                "target": ""
+              },
+              "ct": "pcP1KxsN2Z9mNieZsFBJdOaybyRiYoglieu6pbHAhe1XF_HFRFEMzA",
+              "enc": "qw3-7F1oSt6wOSUDvG3cySQsiZjSxg6o-VVtxy3exjs",
+              "kid": "vector-active",
+              "v": 2
+            }
+          }
+        },
+        "executionGeneration": 7,
+        "files": [
+          {
+            "content": "{}",
+            "path": "unc/wireframe/schema.json"
+          }
+        ],
+        "gitConfig": {
+          "authScheme": "github_token",
+          "gitToken": {
+            "bind": {
+              "label": "",
+              "purpose": "git-token",
+              "target": "https://github.com"
+            },
+            "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
+            "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+            "kid": "vector-active",
+            "v": 2
+          },
+          "repoUrl": "https://github.com/owner/repo",
+          "worktree": {
+            "parentBranch": "main",
+            "type": "Detached"
+          }
+        },
+        "linkedRepos": [
+          {
+            "authScheme": "github_token",
+            "defaultBranch": "main",
+            "dirName": "linked",
+            "gitToken": {
+              "bind": {
+                "label": "",
+                "purpose": "git-token",
+                "target": "https://github.com"
+              },
+              "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
+              "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+              "kid": "vector-active",
+              "v": 2
+            },
+            "repoUrl": "https://github.com/owner/linked"
+          }
+        ],
+        "mcpConfig": {
+          "mcpConfigRevision": 8,
+          "servers": {
+            "bearer": {
+              "auth": {
+                "bearer": {
+                  "bind": {
+                    "label": "",
+                    "purpose": "mcp-bearer",
+                    "target": "https://mcp.example.test/api?x=1"
+                  },
+                  "ct": "vv2TanK0rOsi8CrQAwchkyboM4uW8Q-sb3mah6-LsMNE1DCf0c3dVQ",
+                  "enc": "99QOCqX-Ut0vSAH0aHmLr6GU2RiM3v8A1N4f5endwHQ",
+                  "kid": "vector-active",
+                  "v": 2
+                }
+              },
+              "integrationId": "integration-bearer",
+              "url": "https://mcp.example.test/api?x=1"
+            },
+            "oauth": {
+              "auth": {
+                "credentialRevision": 3,
+                "oauthAccess": {
+                  "bind": {
+                    "label": "",
+                    "purpose": "mcp-oauth-access",
+                    "target": "https://mcp.example.test/api/"
+                  },
+                  "ct": "CO3uoUoXSDi03rTP--UC7DTkovSkkJ16pr91XRiMmYyVUoCMYo8cag",
+                  "enc": "7JtXBtolfA6B5ldDOHQWPyHxyVSsA04NKu92Y0JO5m4",
+                  "kid": "vector-active",
+                  "v": 2
+                },
+                "oauthExpiresAt": "2026-10-18T12:00:00Z"
+              },
+              "integrationId": "integration-oauth",
+              "url": "https://mcp.example.test/api/"
+            },
+            "static": {
+              "auth": {
+                "headers": {
+                  "X-Api-Key": {
+                    "bind": {
+                      "label": "x-api-key",
+                      "purpose": "mcp-header",
+                      "target": "https://mcp.example.test/api"
+                    },
+                    "ct": "JQoSKH6rvmoYk-6EGS10ZHBNk43qoZjYubxp0pkuyjPC6U1Vpp6G-w",
+                    "enc": "XUXXIzt4Blx49i4XquzuW5hP0VhDGBPCGyp-wY54SBc",
+                    "kid": "vector-active",
+                    "v": 2
+                  }
+                }
+              },
+              "integrationId": "integration-static",
+              "url": "https://mcp.example.test/api"
+            }
+          }
+        },
+        "projectSlug": "unc",
+        "sessionId": "session-bad",
+        "sessionResumePolicy": "best-effort",
+        "spawnIncarnationId": "55555555-5555-4555-8555-555555555555",
+        "taskId": "9",
+        "type": "SpawnAgent"
+      },
+      "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV:malformed",
+      "kind": "command",
+      "v": 35
+    },
+    "name": "malformed-policy"
+  },
+  {
+    "expected": {
+      "accepted": true,
+      "guardrailLabelCount": 2,
+      "sessionId": null,
+      "sessionResumePolicy": "required"
+    },
+    "message": {
+      "command": {
+        "adapterType": "codex",
+        "agentId": "1",
+        "config": {
+          "autoCompactTokens": 300000,
+          "env": {},
+          "extraArgs": [],
+          "guardrailPolicy": {
+            "commandLabels": [
+              {
+                "name": "no sleep",
+                "reason": "it hangs your turn"
+              },
+              {
+                "name": "no push",
+                "reason": "the control plane pushes"
+              }
+            ],
+            "commandPrefixes": [["sleep"], ["git", "push"]]
+          },
+          "inactivityIdleSecs": 120,
+          "model": "gpt-5.4",
+          "sealedEnv": {
+            "API_KEY_雪": {
+              "bind": {
+                "label": "API_KEY_雪",
+                "purpose": "runtime-env",
+                "target": ""
+              },
+              "ct": "pcP1KxsN2Z9mNieZsFBJdOaybyRiYoglieu6pbHAhe1XF_HFRFEMzA",
+              "enc": "qw3-7F1oSt6wOSUDvG3cySQsiZjSxg6o-VVtxy3exjs",
+              "kid": "vector-active",
+              "v": 2
+            }
+          }
+        },
+        "executionGeneration": 7,
+        "files": [
+          {
+            "content": "{}",
+            "path": "unc/wireframe/schema.json"
+          }
+        ],
+        "gitConfig": {
+          "authScheme": "github_token",
+          "gitToken": {
+            "bind": {
+              "label": "",
+              "purpose": "git-token",
+              "target": "https://github.com"
+            },
+            "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
+            "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+            "kid": "vector-active",
+            "v": 2
+          },
+          "repoUrl": "https://github.com/owner/repo",
+          "worktree": {
+            "parentBranch": "main",
+            "type": "Detached"
+          }
+        },
+        "linkedRepos": [
+          {
+            "authScheme": "github_token",
+            "defaultBranch": "main",
+            "dirName": "linked",
+            "gitToken": {
+              "bind": {
+                "label": "",
+                "purpose": "git-token",
+                "target": "https://github.com"
+              },
+              "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
+              "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+              "kid": "vector-active",
+              "v": 2
+            },
+            "repoUrl": "https://github.com/owner/linked"
+          }
+        ],
+        "mcpConfig": {
+          "mcpConfigRevision": 8,
+          "servers": {
+            "bearer": {
+              "auth": {
+                "bearer": {
+                  "bind": {
+                    "label": "",
+                    "purpose": "mcp-bearer",
+                    "target": "https://mcp.example.test/api?x=1"
+                  },
+                  "ct": "vv2TanK0rOsi8CrQAwchkyboM4uW8Q-sb3mah6-LsMNE1DCf0c3dVQ",
+                  "enc": "99QOCqX-Ut0vSAH0aHmLr6GU2RiM3v8A1N4f5endwHQ",
+                  "kid": "vector-active",
+                  "v": 2
+                }
+              },
+              "integrationId": "integration-bearer",
+              "url": "https://mcp.example.test/api?x=1"
+            },
+            "oauth": {
+              "auth": {
+                "credentialRevision": 3,
+                "oauthAccess": {
+                  "bind": {
+                    "label": "",
+                    "purpose": "mcp-oauth-access",
+                    "target": "https://mcp.example.test/api/"
+                  },
+                  "ct": "CO3uoUoXSDi03rTP--UC7DTkovSkkJ16pr91XRiMmYyVUoCMYo8cag",
+                  "enc": "7JtXBtolfA6B5ldDOHQWPyHxyVSsA04NKu92Y0JO5m4",
+                  "kid": "vector-active",
+                  "v": 2
+                },
+                "oauthExpiresAt": "2026-10-18T12:00:00Z"
+              },
+              "integrationId": "integration-oauth",
+              "url": "https://mcp.example.test/api/"
+            },
+            "static": {
+              "auth": {
+                "headers": {
+                  "X-Api-Key": {
+                    "bind": {
+                      "label": "x-api-key",
+                      "purpose": "mcp-header",
+                      "target": "https://mcp.example.test/api"
+                    },
+                    "ct": "JQoSKH6rvmoYk-6EGS10ZHBNk43qoZjYubxp0pkuyjPC6U1Vpp6G-w",
+                    "enc": "XUXXIzt4Blx49i4XquzuW5hP0VhDGBPCGyp-wY54SBc",
+                    "kid": "vector-active",
+                    "v": 2
+                  }
+                }
+              },
+              "integrationId": "integration-static",
+              "url": "https://mcp.example.test/api"
+            }
+          }
+        },
+        "projectSlug": "unc",
+        "spawnIncarnationId": "66666666-6666-4666-8666-666666666666",
+        "taskId": "9",
+        "type": "SpawnAgent"
+      },
+      "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV:labelled",
+      "kind": "command",
+      "v": 35
+    },
+    "name": "guardrail-labels"
+  },
+  {
+    "expected": {
+      "accepted": true,
+      "guardrailLabelCount": 0,
+      "sessionId": null,
+      "sessionResumePolicy": "required"
+    },
+    "message": {
+      "command": {
+        "adapterType": "codex",
+        "agentId": "1",
+        "config": {
+          "autoCompactTokens": 300000,
+          "env": {},
+          "extraArgs": [],
+          "guardrailPolicy": {
+            "commandLabels": [],
+            "commandPrefixes": [["sleep"], ["git", "push"]]
+          },
+          "inactivityIdleSecs": 120,
+          "model": "gpt-5.4",
+          "sealedEnv": {
+            "API_KEY_雪": {
+              "bind": {
+                "label": "API_KEY_雪",
+                "purpose": "runtime-env",
+                "target": ""
+              },
+              "ct": "pcP1KxsN2Z9mNieZsFBJdOaybyRiYoglieu6pbHAhe1XF_HFRFEMzA",
+              "enc": "qw3-7F1oSt6wOSUDvG3cySQsiZjSxg6o-VVtxy3exjs",
+              "kid": "vector-active",
+              "v": 2
+            }
+          }
+        },
+        "executionGeneration": 7,
+        "files": [
+          {
+            "content": "{}",
+            "path": "unc/wireframe/schema.json"
+          }
+        ],
+        "gitConfig": {
+          "authScheme": "github_token",
+          "gitToken": {
+            "bind": {
+              "label": "",
+              "purpose": "git-token",
+              "target": "https://github.com"
+            },
+            "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
+            "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+            "kid": "vector-active",
+            "v": 2
+          },
+          "repoUrl": "https://github.com/owner/repo",
+          "worktree": {
+            "parentBranch": "main",
+            "type": "Detached"
+          }
+        },
+        "linkedRepos": [
+          {
+            "authScheme": "github_token",
+            "defaultBranch": "main",
+            "dirName": "linked",
+            "gitToken": {
+              "bind": {
+                "label": "",
+                "purpose": "git-token",
+                "target": "https://github.com"
+              },
+              "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
+              "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+              "kid": "vector-active",
+              "v": 2
+            },
+            "repoUrl": "https://github.com/owner/linked"
+          }
+        ],
+        "mcpConfig": {
+          "mcpConfigRevision": 8,
+          "servers": {
+            "bearer": {
+              "auth": {
+                "bearer": {
+                  "bind": {
+                    "label": "",
+                    "purpose": "mcp-bearer",
+                    "target": "https://mcp.example.test/api?x=1"
+                  },
+                  "ct": "vv2TanK0rOsi8CrQAwchkyboM4uW8Q-sb3mah6-LsMNE1DCf0c3dVQ",
+                  "enc": "99QOCqX-Ut0vSAH0aHmLr6GU2RiM3v8A1N4f5endwHQ",
+                  "kid": "vector-active",
+                  "v": 2
+                }
+              },
+              "integrationId": "integration-bearer",
+              "url": "https://mcp.example.test/api?x=1"
+            },
+            "oauth": {
+              "auth": {
+                "credentialRevision": 3,
+                "oauthAccess": {
+                  "bind": {
+                    "label": "",
+                    "purpose": "mcp-oauth-access",
+                    "target": "https://mcp.example.test/api/"
+                  },
+                  "ct": "CO3uoUoXSDi03rTP--UC7DTkovSkkJ16pr91XRiMmYyVUoCMYo8cag",
+                  "enc": "7JtXBtolfA6B5ldDOHQWPyHxyVSsA04NKu92Y0JO5m4",
+                  "kid": "vector-active",
+                  "v": 2
+                },
+                "oauthExpiresAt": "2026-10-18T12:00:00Z"
+              },
+              "integrationId": "integration-oauth",
+              "url": "https://mcp.example.test/api/"
+            },
+            "static": {
+              "auth": {
+                "headers": {
+                  "X-Api-Key": {
+                    "bind": {
+                      "label": "x-api-key",
+                      "purpose": "mcp-header",
+                      "target": "https://mcp.example.test/api"
+                    },
+                    "ct": "JQoSKH6rvmoYk-6EGS10ZHBNk43qoZjYubxp0pkuyjPC6U1Vpp6G-w",
+                    "enc": "XUXXIzt4Blx49i4XquzuW5hP0VhDGBPCGyp-wY54SBc",
+                    "kid": "vector-active",
+                    "v": 2
+                  }
+                }
+              },
+              "integrationId": "integration-static",
+              "url": "https://mcp.example.test/api"
+            }
+          }
+        },
+        "projectSlug": "unc",
+        "spawnIncarnationId": "77777777-7777-4777-8777-777777777777",
+        "taskId": "9",
+        "type": "SpawnAgent"
+      },
+      "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV:empty-labels",
+      "kind": "command",
+      "v": 35
+    },
+    "name": "guardrail-empty-labels"
+  },
+  {
+    "expected": {
+      "accepted": false
+    },
+    "message": {
+      "command": {
+        "adapterType": "codex",
+        "agentId": "1",
+        "config": {
+          "autoCompactTokens": 300000,
+          "env": {},
+          "extraArgs": [],
+          "guardrailPolicy": {
+            "commandLabels": [
+              {
+                "name": "no sleep",
+                "reason": "it hangs your turn"
+              }
+            ],
+            "commandPrefixes": [["sleep"], ["git", "push"]]
+          },
+          "inactivityIdleSecs": 120,
+          "model": "gpt-5.4",
+          "sealedEnv": {
+            "API_KEY_雪": {
+              "bind": {
+                "label": "API_KEY_雪",
+                "purpose": "runtime-env",
+                "target": ""
+              },
+              "ct": "pcP1KxsN2Z9mNieZsFBJdOaybyRiYoglieu6pbHAhe1XF_HFRFEMzA",
+              "enc": "qw3-7F1oSt6wOSUDvG3cySQsiZjSxg6o-VVtxy3exjs",
+              "kid": "vector-active",
+              "v": 2
+            }
+          }
+        },
+        "executionGeneration": 7,
+        "files": [
+          {
+            "content": "{}",
+            "path": "unc/wireframe/schema.json"
+          }
+        ],
+        "gitConfig": {
+          "authScheme": "github_token",
+          "gitToken": {
+            "bind": {
+              "label": "",
+              "purpose": "git-token",
+              "target": "https://github.com"
+            },
+            "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
+            "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+            "kid": "vector-active",
+            "v": 2
+          },
+          "repoUrl": "https://github.com/owner/repo",
+          "worktree": {
+            "parentBranch": "main",
+            "type": "Detached"
+          }
+        },
+        "linkedRepos": [
+          {
+            "authScheme": "github_token",
+            "defaultBranch": "main",
+            "dirName": "linked",
+            "gitToken": {
+              "bind": {
+                "label": "",
+                "purpose": "git-token",
+                "target": "https://github.com"
+              },
+              "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
+              "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+              "kid": "vector-active",
+              "v": 2
+            },
+            "repoUrl": "https://github.com/owner/linked"
+          }
+        ],
+        "mcpConfig": {
+          "mcpConfigRevision": 8,
+          "servers": {
+            "bearer": {
+              "auth": {
+                "bearer": {
+                  "bind": {
+                    "label": "",
+                    "purpose": "mcp-bearer",
+                    "target": "https://mcp.example.test/api?x=1"
+                  },
+                  "ct": "vv2TanK0rOsi8CrQAwchkyboM4uW8Q-sb3mah6-LsMNE1DCf0c3dVQ",
+                  "enc": "99QOCqX-Ut0vSAH0aHmLr6GU2RiM3v8A1N4f5endwHQ",
+                  "kid": "vector-active",
+                  "v": 2
+                }
+              },
+              "integrationId": "integration-bearer",
+              "url": "https://mcp.example.test/api?x=1"
+            },
+            "oauth": {
+              "auth": {
+                "credentialRevision": 3,
+                "oauthAccess": {
+                  "bind": {
+                    "label": "",
+                    "purpose": "mcp-oauth-access",
+                    "target": "https://mcp.example.test/api/"
+                  },
+                  "ct": "CO3uoUoXSDi03rTP--UC7DTkovSkkJ16pr91XRiMmYyVUoCMYo8cag",
+                  "enc": "7JtXBtolfA6B5ldDOHQWPyHxyVSsA04NKu92Y0JO5m4",
+                  "kid": "vector-active",
+                  "v": 2
+                },
+                "oauthExpiresAt": "2026-10-18T12:00:00Z"
+              },
+              "integrationId": "integration-oauth",
+              "url": "https://mcp.example.test/api/"
+            },
+            "static": {
+              "auth": {
+                "headers": {
+                  "X-Api-Key": {
+                    "bind": {
+                      "label": "x-api-key",
+                      "purpose": "mcp-header",
+                      "target": "https://mcp.example.test/api"
+                    },
+                    "ct": "JQoSKH6rvmoYk-6EGS10ZHBNk43qoZjYubxp0pkuyjPC6U1Vpp6G-w",
+                    "enc": "XUXXIzt4Blx49i4XquzuW5hP0VhDGBPCGyp-wY54SBc",
+                    "kid": "vector-active",
+                    "v": 2
+                  }
+                }
+              },
+              "integrationId": "integration-static",
+              "url": "https://mcp.example.test/api"
+            }
+          }
+        },
+        "projectSlug": "unc",
+        "spawnIncarnationId": "88888888-8888-4888-8888-888888888888",
+        "taskId": "9",
+        "type": "SpawnAgent"
+      },
+      "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV:mismatched",
+      "kind": "command",
+      "v": 35
+    },
+    "name": "guardrail-label-count-mismatch"
+  }
+]

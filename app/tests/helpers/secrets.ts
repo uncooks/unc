@@ -1,0 +1,327 @@
+import { sqlProfileFixture } from "./sql-profile/context";
+import { randomUUID } from "node:crypto";
+import {
+  ACCOUNT_KEY_RELEASE_INFO,
+  createHpkeSuite,
+  decodeBase64Url,
+  SEALED_SECRET_INFO,
+  sealedEnvelopeSchema,
+  secretAad,
+  utf8,
+  type SealedEnvelope,
+  computeLast4,
+  sealSecret,
+  gitTokenBinding,
+  runtimeEnvBinding,
+  mcpSecretBinding,
+  type SecretBinding,
+  type SealedSecretInput,
+} from "@/lib/sealed-secret";
+import { generateAccountKeyPair } from "@/server/kbs/hpke-node";
+import { eq } from "drizzle-orm";
+import { accounts, projects, accountIntegrations } from "@/server/db/schema";
+import { LocalKbsBroker, type PublicAccountKey } from "@/server/kbs/key-broker";
+import {
+  getEnvelope,
+  putSealedSecret,
+  SECRET_NAMES,
+  type SecretIdentity,
+} from "@/server/kbs/secrets-store";
+import type { AppDbOrTx } from "@/server/runtime/session-authority";
+
+/** Provision explicitly; a missing account or master key remains an error. */
+export const provisionTestAccountKeys = sqlProfileFixture(
+  "provisionTestAccountKeys",
+  provisionTestAccountKeysImpl,
+);
+
+function provisionTestAccountKeysImpl(db: AppDbOrTx, accountId: string): Promise<PublicAccountKey> {
+  return new LocalKbsBroker(db).provisionAccount(db, accountId);
+}
+
+/** Raw-SQL seeders keep the transaction boundary on their dedicated session. */
+export const provisionTestAccountKeysForPostgres = sqlProfileFixture(
+  "provisionTestAccountKeysForPostgres",
+  provisionTestAccountKeysForPostgresImpl,
+);
+
+function provisionTestAccountKeysForPostgresImpl(
+  session: { db: AppDbOrTx },
+  accountId: string,
+): Promise<PublicAccountKey> {
+  return provisionTestAccountKeys(session.db, accountId);
+}
+
+export const seedAccount = sqlProfileFixture("seedAccount", seedAccountImpl);
+
+async function seedAccountImpl(
+  db: AppDbOrTx,
+  input: Omit<typeof accounts.$inferInsert, "id" | "createdAt"> & { id?: string; createdAt?: Date },
+): Promise<typeof accounts.$inferSelect> {
+  return db.transaction(async (tx) => {
+    const [account] = await tx
+      .insert(accounts)
+      .values({ ...input, id: input.id ?? randomUUID(), createdAt: input.createdAt ?? new Date() })
+      .returning();
+    if (!account) throw new Error("Account fixture insert returned no row");
+    await provisionTestAccountKeys(tx, account.id);
+    return account;
+  });
+}
+
+/** Seal router input without writing a row or silently provisioning an account. */
+export const sealTestSecret = sqlProfileFixture("sealTestSecret", sealTestSecretImpl);
+
+async function sealTestSecretImpl(
+  db: AppDbOrTx,
+  accountId: string,
+  plaintext: string,
+  bind: SecretBinding = gitTokenBinding("https://github.com"),
+): Promise<SealedSecretInput> {
+  const key = await new LocalKbsBroker(db).publicKey(accountId);
+  return {
+    envelope: await sealSecret(key.publicKey, key.kid, plaintext, bind),
+    last4: computeLast4(plaintext),
+  };
+}
+
+export const seedSecret = sqlProfileFixture("seedSecret", seedSecretImpl);
+
+async function seedSecretImpl(
+  db: AppDbOrTx,
+  input: SecretIdentity & { accountId: string; plaintext: string },
+): Promise<SealedSecretInput> {
+  let bind: SecretBinding;
+  if (input.scope === "runtime") bind = runtimeEnvBinding(input.name);
+  else if (input.scope === "project") {
+    const [project] = await db
+      .select({ repoUrl: projects.repoUrl })
+      .from(projects)
+      .where(eq(projects.id, input.scopeId));
+    bind = gitTokenBinding(project?.repoUrl ?? "https://github.com");
+  } else if (input.name === SECRET_NAMES.gitlabBotToken) {
+    const [integration] = await db
+      .select({ config: accountIntegrations.config })
+      .from(accountIntegrations)
+      .where(eq(accountIntegrations.id, input.scopeId));
+    const host =
+      integration?.config && "host" in integration.config ? integration.config.host : "gitlab.com";
+    bind = gitTokenBinding(`https://${host}`);
+  } else {
+    const [integration] = await db
+      .select({ url: accountIntegrations.url })
+      .from(accountIntegrations)
+      .where(eq(accountIntegrations.id, input.scopeId));
+    const purpose =
+      input.name === SECRET_NAMES.mcpBearerToken
+        ? "mcp-bearer"
+        : input.name === SECRET_NAMES.mcpOauthAccessToken
+          ? "mcp-oauth-access"
+          : input.name === SECRET_NAMES.mcpOauthRefreshToken
+            ? "mcp-oauth-refresh"
+            : "mcp-header";
+    bind = mcpSecretBinding(
+      purpose,
+      integration?.url ?? "https://mcp.example.test",
+      input.name.slice(SECRET_NAMES.mcpHeaderPrefix.length),
+    );
+  }
+  const sealed = await sealTestSecret(db, input.accountId, input.plaintext, bind);
+  await putSealedSecret(db, { ...input, ...sealed });
+  return sealed;
+}
+
+export const seedProjectGitToken = sqlProfileFixture(
+  "seedProjectGitToken",
+  seedProjectGitTokenImpl,
+);
+
+function seedProjectGitTokenImpl(
+  db: AppDbOrTx,
+  input: { accountId: string; projectId: string; plaintext?: string },
+): Promise<SealedSecretInput> {
+  return seedSecret(db, {
+    accountId: input.accountId,
+    scope: "project",
+    scopeId: input.projectId,
+    name: SECRET_NAMES.gitToken,
+    plaintext: input.plaintext ?? "synthetic-project-git-token",
+  });
+}
+
+export interface McpSecretFixture {
+  accountId: string;
+  integrationId: string;
+  bearerToken?: string | null;
+  staticHeaders?: Record<string, string> | null;
+  accessToken?: string | null;
+  refreshToken?: string | null;
+}
+
+export const seedMcpSecrets = sqlProfileFixture("seedMcpSecrets", seedMcpSecretsImpl);
+
+async function seedMcpSecretsImpl(
+  db: AppDbOrTx,
+  input: McpSecretFixture,
+): Promise<Record<string, SealedSecretInput>> {
+  const values: Record<string, string> = {};
+  if (typeof input.bearerToken === "string")
+    values[SECRET_NAMES.mcpBearerToken] = input.bearerToken;
+  if (typeof input.accessToken === "string")
+    values[SECRET_NAMES.mcpOauthAccessToken] = input.accessToken;
+  if (typeof input.refreshToken === "string")
+    values[SECRET_NAMES.mcpOauthRefreshToken] = input.refreshToken;
+  for (const [name, value] of Object.entries(input.staticHeaders ?? {})) {
+    values[`${SECRET_NAMES.mcpHeaderPrefix}${name}`] = value;
+  }
+  return seedNamedSecrets(db, input.accountId, "account", input.integrationId, values);
+}
+
+export const seedRuntimeEnv = sqlProfileFixture("seedRuntimeEnv", seedRuntimeEnvImpl);
+
+function seedRuntimeEnvImpl(
+  db: AppDbOrTx,
+  input: { accountId: string; runtimeId: string; env: Record<string, string> },
+): Promise<Record<string, SealedSecretInput>> {
+  return seedNamedSecrets(db, input.accountId, "runtime", input.runtimeId, input.env);
+}
+
+async function seedNamedSecrets(
+  db: AppDbOrTx,
+  accountId: string,
+  scope: SecretIdentity["scope"],
+  scopeId: string,
+  values: Record<string, string>,
+): Promise<Record<string, SealedSecretInput>> {
+  const sealed: Record<string, SealedSecretInput> = {};
+  for (const [name, plaintext] of Object.entries(values)) {
+    sealed[name] = await seedSecret(db, { accountId, scope, scopeId, name, plaintext });
+  }
+  return sealed;
+}
+
+export const openSealedSecret = sqlProfileFixture("openSealedSecret", openSealedSecretImpl);
+
+async function openSealedSecretImpl(
+  privateKey: Uint8Array<ArrayBuffer>,
+  input: SealedEnvelope,
+): Promise<string> {
+  const envelope = sealedEnvelopeSchema.parse(input);
+  const suite = createHpkeSuite();
+  const recipientKey = await suite.kem.deserializePrivateKey(privateKey);
+  const receiver = await suite.createRecipientContext({
+    recipientKey,
+    enc: decodeBase64Url(envelope.enc),
+    info: utf8.encode(SEALED_SECRET_INFO),
+  });
+  const plaintext = new Uint8Array(
+    await receiver.open(decodeBase64Url(envelope.ct), secretAad(envelope.kid, envelope.bind)),
+  );
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(plaintext);
+  } finally {
+    plaintext.fill(0);
+  }
+}
+
+/** Test-only decoding of account keys released to a synthetic runtime recipient. */
+export const releaseTestAccountKeys = sqlProfileFixture(
+  "releaseTestAccountKeys",
+  releaseTestAccountKeysImpl,
+);
+
+async function releaseTestAccountKeysImpl(db: AppDbOrTx, accountId: string) {
+  const recipient = await generateAccountKeyPair();
+  const opened: { kid: string; privateKey: Uint8Array<ArrayBuffer> }[] = [];
+  try {
+    const released = await new LocalKbsBroker(db).release(accountId, {
+      kind: "runtime",
+      runtimePublicKey: recipient.publicKey,
+    });
+    const suite = createHpkeSuite();
+    for (const key of released) {
+      const receiver = await suite.createRecipientContext({
+        recipientKey: await suite.kem.deserializePrivateKey(recipient.privateKey),
+        enc: decodeBase64Url(key.enc),
+        info: utf8.encode(ACCOUNT_KEY_RELEASE_INFO),
+      });
+      opened.push({
+        kid: key.kid,
+        privateKey: new Uint8Array(
+          await receiver.open(decodeBase64Url(key.ct), utf8.encode(key.kid)),
+        ),
+      });
+    }
+    return opened;
+  } catch (error) {
+    for (const key of opened) key.privateKey.fill(0);
+    throw error;
+  } finally {
+    recipient.privateKey.fill(0);
+  }
+}
+
+export const openTestSecret = sqlProfileFixture("openTestSecret", openTestSecretImpl);
+
+async function openTestSecretImpl(
+  db: AppDbOrTx,
+  accountId: string,
+  envelope: SealedEnvelope,
+): Promise<string> {
+  const keys = await releaseTestAccountKeys(db, accountId);
+  try {
+    const key = keys.find((candidate) => candidate.kid === envelope.kid);
+    if (!key) throw new Error("Secret key does not belong to the account");
+    return await openSealedSecret(key.privateKey, envelope);
+  } finally {
+    for (const key of keys) key.privateKey.fill(0);
+  }
+}
+
+/** Read the sealed project token seeded by a fixture. */
+export const projectGitEnvelope = sqlProfileFixture("projectGitEnvelope", projectGitEnvelopeImpl);
+
+function projectGitEnvelopeImpl(db: AppDbOrTx, projectId: string) {
+  return getEnvelope(db, { scope: "project", scopeId: projectId, name: SECRET_NAMES.gitToken });
+}
+
+/** The OAuth client recorded on links from `seedTestUserCredentialFence`. */
+export const TEST_USER_CREDENTIAL_CLIENT_ID = "test-user-credential-client";
+
+/** Seed a persisted link for dispatch-fence tests that override token selection. */
+export const seedTestUserCredentialFence = sqlProfileFixture(
+  "seedTestUserCredentialFence",
+  seedTestUserCredentialFenceImpl,
+);
+
+async function seedTestUserCredentialFenceImpl(
+  db: AppDbOrTx,
+  userId: string,
+  linkId = "link",
+  forgeUserId = "42",
+) {
+  const { credentialAccounts } = await import("@/server/db/schema");
+  const { encryptAppSecret } = await import("@/server/app-secrets");
+  const { credentialAccountTokenRef } = await import("@/server/app-secrets/credential-accounts");
+  const { userCredentialFence } = await import("@/server/git/user-credential-fence");
+  const [link] = await db
+    .insert(credentialAccounts)
+    .values({
+      id: linkId,
+      userId,
+      providerId: "github",
+      accountId: forgeUserId,
+      oauthClientId: TEST_USER_CREDENTIAL_CLIENT_ID,
+      accessToken: encryptAppSecret(
+        credentialAccountTokenRef("access_token_ciphertext", {
+          userId,
+          providerId: "github",
+          accountId: forgeUserId,
+        }),
+        "synthetic-linked-token",
+      ),
+    })
+    .returning();
+  if (!link) throw new Error("Missing fixture link");
+  return userCredentialFence(link);
+}

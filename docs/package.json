@@ -1,0 +1,21 @@
+{
+  "name": "unc-docs",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "devEngines": {
+    "packageManager": {
+      "name": "pnpm",
+      "version": "12.28.0"
+    }
+  },
+  "scripts": {
+    "dev": "vitepress dev",
+    "build": "vitepress build",
+    "clean": "rm -rf .vitepress/cache .vitepress/dist",
+    "preview": "vitepress preview"
+  },
+  "devDependencies": {
+    "vitepress": "^1.6.3"
+  }
+}

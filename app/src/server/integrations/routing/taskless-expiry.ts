@@ -1,0 +1,367 @@
+import { and, asc, eq, inArray, isNotNull, or, sql, type SQL } from "drizzle-orm";
+import {
+  forgeCiHeadStates,
+  forgeTagConfirmations,
+  integrationInbox,
+  integrationInboxDeliveries,
+  integrationOutbox,
+  integrationReceipts,
+  integrationSubjects,
+  providerEventReceipts,
+  tasks,
+  taskSubscriptions,
+} from "@/server/db/schema";
+import type { AppDb } from "@/server/db/client";
+import type { Tx } from "@/server/task-state/tx";
+import { expireOutboxOps } from "../outbound/expiry";
+import { lockTaskBatch } from "@/server/task-state/task-batch-locks";
+import type {
+  TasklessExpiryCandidate,
+  TasklessExpiryEntry,
+  TasklessExpiryGuards,
+} from "@/server/scheduler/taskless-expiry";
+import {
+  destinationFenceSortKey,
+  lockDestinationAccess,
+  lockRoutingAccountPrefix,
+  withRoutingAuthorityPrefix,
+} from "./access-fence";
+import {
+  decisionMembersWhere,
+  expireDecisionCohort,
+  expireDecisionMember,
+  lockDecisionMembers,
+  releasableDecisionSubscriptions,
+  transferDecisionSubscriptions,
+} from "./decision-group-state";
+import { lockDecisionGroup } from "./decision-lock";
+import { setDeliveryTask } from "./delivery-owner";
+import { lockIdentityHoldKey } from "./identity-holds";
+import type { InboxDelivery } from "./registry";
+import { expireRoutingDelivery, RoutingRetry } from "./settlement";
+
+// Keep dependent checks as point probes; pulling them into anti-joins can scan
+// the full delivery/outbox tables before the bounded time-range walk.
+const receiptUnreferenced = sql`NOT EXISTS (
+  SELECT 1 FROM integration_inbox_deliveries d WHERE d.receipt_id = integration_receipts.id
+  OFFSET 0
+)`;
+
+function inboxUnleased(now: SQL) {
+  return sql`NOT EXISTS (
+    SELECT 1 FROM integration_inbox_deliveries d
+    WHERE d.inbox_id = integration_inbox.id
+      AND (d.claim_until >= ${now} OR d.decision_claim_until >= ${now} OR EXISTS (
+        SELECT 1 FROM integration_outbox o
+        WHERE (o.delivery_id = d.id OR o.identity_hold_id = d.id)
+          AND (o.claim_expires_at >= ${now} OR o.reconcile_claim_expires_at >= ${now}
+            OR o.provider_dispatch_lease_until >= ${now})
+        OFFSET 0
+      ))
+    OFFSET 0
+  )`;
+}
+
+export function decisionExpiryMembers(db: AppDb | Tx, rootId: string) {
+  return db
+    .select()
+    .from(integrationInboxDeliveries)
+    .where(decisionMembersWhere(rootId))
+    .orderBy(asc(integrationInboxDeliveries.id));
+}
+
+function identityCohortWhere(rootId: string, generation: number) {
+  return and(
+    eq(integrationInboxDeliveries.identityGeneration, generation),
+    sql`(${integrationInboxDeliveries.id} = ${rootId} OR ${integrationInboxDeliveries.identityGroupId} = ${rootId})`,
+  );
+}
+
+export function orderingSubscriptions(db: AppDb | Tx, rootId: string) {
+  return db
+    .select({ id: taskSubscriptions.id, taskId: taskSubscriptions.taskId })
+    .from(taskSubscriptions)
+    .where(eq(taskSubscriptions.orderingGroupId, rootId));
+}
+
+function deliveryByInbox(tx: Tx, id: string) {
+  return tx
+    .select()
+    .from(integrationInboxDeliveries)
+    .where(eq(integrationInboxDeliveries.inboxId, id));
+}
+
+function linkedCiHeads(db: AppDb | Tx, deliveryId: string) {
+  return db
+    .select({ id: forgeCiHeadStates.id })
+    .from(forgeCiHeadStates)
+    .where(
+      and(
+        isNotNull(forgeCiHeadStates.outcomeDeliveryId),
+        eq(forgeCiHeadStates.outcomeDeliveryId, deliveryId),
+      ),
+    )
+    .orderBy(asc(forgeCiHeadStates.id));
+}
+
+function lockLinkedCiHeads(db: AppDb | Tx, deliveryId: string) {
+  return linkedCiHeads(db, deliveryId).for("update", { skipLocked: true });
+}
+
+function cohortRootId(row: InboxDelivery) {
+  return row.decisionGroupId ?? row.identityGroupId ?? row.id;
+}
+
+async function expireInbox(
+  tx: Tx,
+  candidate: TasklessExpiryCandidate,
+  guards: TasklessExpiryGuards,
+): Promise<boolean> {
+  const id = candidate.keys[0];
+  if (!id) return false;
+  const [snapshot] = await tx.select().from(integrationInbox).where(eq(integrationInbox.id, id));
+  if (!snapshot) return false;
+  const [observed] = await deliveryByInbox(tx, id);
+  const rootId = observed ? cohortRootId(observed) : null;
+  const decisionKey = observed?.decisionKey;
+  const identityKey = observed?.identityKey;
+  const cohortWhere =
+    rootId && decisionKey
+      ? decisionMembersWhere(rootId)
+      : rootId && observed && identityKey
+        ? identityCohortWhere(rootId, observed.identityGeneration)
+        : eq(integrationInboxDeliveries.inboxId, id);
+  const cohort = () =>
+    tx
+      .select()
+      .from(integrationInboxDeliveries)
+      .where(cohortWhere)
+      .orderBy(...(decisionKey || identityKey ? [asc(integrationInboxDeliveries.id)] : []));
+
+  await lockRoutingAccountPrefix(tx, [snapshot.accountId]);
+  if (!observed) {
+    if (!(await guards.lock()) || (await deliveryByInbox(tx, id)).length) return false;
+    return guards.delete();
+  }
+
+  const prelockMembers = await cohort();
+  const prelockInboxes = await tx
+    .select()
+    .from(integrationInbox)
+    .where(
+      inArray(integrationInbox.id, [...new Set([id, ...prelockMembers.map((row) => row.inboxId)])]),
+    );
+  const byId = new Map(prelockInboxes.map((row) => [row.id, row]));
+  const fences = prelockMembers
+    .flatMap((row) => {
+      const inbox = byId.get(row.inboxId);
+      const projectId = row.destinationProjectId ?? row.createProjectId;
+      return inbox && projectId ? [{ inbox, projectId, stage: "inbox_expiry" }] : [];
+    })
+    .sort((a, b) => destinationFenceSortKey(a).localeCompare(destinationFenceSortKey(b)));
+  await withRoutingAuthorityPrefix(tx, async () => {
+    for (const fence of fences) await lockDestinationAccess(tx, fence);
+  });
+  if (decisionKey) await lockDecisionGroup(tx, decisionKey);
+  else if (identityKey) await lockIdentityHoldKey(tx, identityKey);
+
+  const discovered = await cohort();
+  const lockScope = (row: InboxDelivery) =>
+    JSON.stringify([
+      row.id,
+      row.inboxId,
+      row.createProjectId,
+      row.destinationProjectId,
+      row.decisionKey,
+      row.decisionGroupId,
+      row.decisionGeneration,
+      row.identityKey,
+      row.identityGroupId,
+      row.identityGeneration,
+    ]);
+  const prepared = new Set(prelockMembers.map(lockScope));
+  if (discovered.some((row) => !prepared.has(lockScope(row)))) return false;
+  const holders = decisionKey && rootId ? await orderingSubscriptions(tx, rootId) : [];
+  const taskIds = new Set(holders.map((row) => row.taskId));
+  for (const row of discovered) if (row.taskId) taskIds.add(row.taskId);
+  const lockedTasks = await lockTaskBatch(tx, taskIds, { skipLocked: true });
+  const lockedTaskIds = new Set(lockedTasks.map((task) => task.id));
+  const skippedTaskIds = [...taskIds].filter((taskId) => !lockedTaskIds.has(taskId));
+  // Defer on a busy owner before taking any head or delivery locks. A task
+  // that has been deleted no longer participates in the owner prefix.
+  if (
+    skippedTaskIds.length &&
+    (
+      await tx
+        .select({ id: tasks.id })
+        .from(tasks)
+        .where(inArray(tasks.id, skippedTaskIds))
+        .limit(1)
+    ).length
+  )
+    return false;
+
+  // CI settlement can rearm the delivery while holding the head. Acquire the
+  // dependent head in the same order rather than waiting in the SET NULL FK.
+  const lockedCiHeads = await lockLinkedCiHeads(tx, observed.id);
+  const discoveredRoot = discovered.find((row) => row.id === rootId);
+  const members =
+    decisionKey && discoveredRoot
+      ? await lockDecisionMembers(tx, discoveredRoot, { skipLocked: true })
+      : await cohort().for("update", { skipLocked: true });
+  // A partial cohort cannot authorize lease checks, promotion, or unlinking.
+  const lockedMemberIds = new Set(members.map((row) => row.id));
+  const currentMembers = await tx
+    .select({ id: integrationInboxDeliveries.id })
+    .from(integrationInboxDeliveries)
+    .where(cohortWhere);
+  if (currentMembers.some((row) => !lockedMemberIds.has(row.id))) return false;
+  if (
+    members.some(
+      (row) => !prepared.has(lockScope(row)) || (row.taskId && !lockedTaskIds.has(row.taskId)),
+    )
+  )
+    return false;
+  const live = members.find((row) => row.id === observed.id);
+  if (!live || live.inboxId !== id || cohortRootId(live) !== rootId) return false;
+  // A linked head may be busy or a new link may have committed before the
+  // delivery lock. Defer rather than acquiring a head after the delivery;
+  // the delivery lock now fences new links.
+  const lockedCiHeadIds = new Set(lockedCiHeads.map((head) => head.id));
+  if ((await linkedCiHeads(tx, live.id)).some((head) => !lockedCiHeadIds.has(head.id)))
+    return false;
+  if (live.taskId) {
+    // Verify the actual owner before aging out a row written without the mirror.
+    await setDeliveryTask(tx, live.id, live.taskId);
+    return false;
+  }
+  if (!(await guards.lock())) return false;
+  const root = members.find((row) => row.id === rootId);
+  // Decision leases are rooted and protect every member; expiry must not invalidate a live drain.
+  const [leased] = await tx
+    .select({ id: integrationInboxDeliveries.id })
+    .from(integrationInboxDeliveries)
+    .where(
+      and(
+        inArray(
+          integrationInboxDeliveries.id,
+          members.map((row) => row.id),
+        ),
+        sql`(${integrationInboxDeliveries.decisionClaimUntil} >= ${guards.now}
+        OR (${integrationInboxDeliveries.taskId} IS NULL AND ${integrationInboxDeliveries.claimUntil} >= ${guards.now}))`,
+      ),
+    )
+    .limit(1);
+  if (leased) return false;
+  const outbox = await tx
+    .select({ id: integrationOutbox.id })
+    .from(integrationOutbox)
+    .where(
+      or(eq(integrationOutbox.deliveryId, live.id), eq(integrationOutbox.identityHoldId, live.id)),
+    );
+  if (
+    outbox.length &&
+    !(await expireOutboxOps(
+      tx,
+      outbox.map((op) => op.id),
+      guards.now,
+    ))
+  )
+    return false;
+  if (root?.id === live.id && (root.decisionState || root.identityKey))
+    await expireDecisionCohort(tx, root, members, guards.now);
+  else if (root?.decisionState && live.decisionSequence !== null) {
+    if (!(await expireDecisionMember(tx, root, live, guards.now))) return false;
+  } else if (!(await expireRoutingDelivery(tx, live, guards.now))) return false;
+
+  if (!(await guards.delete())) throw new RoutingRetry("expiry_owner_changed");
+  return true;
+}
+
+async function expireReceipt(
+  _tx: Tx,
+  candidate: TasklessExpiryCandidate,
+  guards: TasklessExpiryGuards,
+): Promise<boolean> {
+  const id = candidate.keys[0];
+  if (!id) return false;
+  if (!(await guards.lock())) return false;
+  // A delivery protects its receipt even before an old writer's owner is mirrored.
+  return guards.delete();
+}
+
+const planRootId = "00000000-0000-4000-8000-000000000001";
+
+export const routingTasklessExpiryEntries = [
+  {
+    table: integrationInbox,
+    keyColumns: [integrationInbox.id],
+    createdColumn: integrationInbox.createdAt,
+    ownerFree: sql`task_id IS NULL`,
+    discoveryPredicate: inboxUnleased,
+    handler: expireInbox,
+    planCases: () => [
+      {
+        key: "taskless-expiry:integration_inbox:decision-members",
+        build: (db: AppDb) => sql`${decisionExpiryMembers(db, planRootId)}`,
+        selectiveOn: [
+          "integration_inbox_deliveries.id",
+          "integration_inbox_deliveries.decision_group_id",
+        ],
+      },
+      {
+        key: "taskless-expiry:integration_inbox:lock-ci-heads",
+        build: (db: AppDb) => sql`${lockLinkedCiHeads(db, planRootId)}`,
+        selectiveOn: ["forge_ci_head_states.outcome_delivery_id"],
+      },
+      {
+        key: "taskless-expiry:integration_inbox:ordering-subscriptions",
+        build: (db: AppDb) => sql`${orderingSubscriptions(db, planRootId)}`,
+        selectiveOn: ["task_subscriptions.ordering_group_id"],
+      },
+      {
+        key: "taskless-expiry:integration_inbox:ordering-transfer",
+        build: (db: AppDb) => transferDecisionSubscriptions(db, planRootId, null).getSQL(),
+        selectiveOn: ["task_subscriptions.ordering_group_id"],
+      },
+      {
+        key: "taskless-expiry:integration_inbox:ordering-release",
+        build: (db: AppDb) => sql`${releasableDecisionSubscriptions(db, planRootId)}`,
+        selectiveOn: ["task_subscriptions.ordering_group_id"],
+      },
+    ],
+  },
+  {
+    table: integrationReceipts,
+    keyColumns: [integrationReceipts.id],
+    createdColumn: integrationReceipts.createdAt,
+    ownerFree: sql`owner_task_id IS NULL`,
+    afterPagePredicate: () => receiptUnreferenced,
+    handler: expireReceipt,
+  },
+  {
+    table: integrationSubjects,
+    keyColumns: [
+      integrationSubjects.accountId,
+      integrationSubjects.provider,
+      integrationSubjects.connectionKey,
+      integrationSubjects.subjectKey,
+    ],
+    createdColumn: integrationSubjects.createdAt,
+    ownerFree: sql`task_id IS NULL`,
+  },
+  {
+    table: providerEventReceipts,
+    keyColumns: [providerEventReceipts.id],
+    createdColumn: providerEventReceipts.receivedAt,
+    ownerFree: sql`task_id IS NULL`,
+    leaseColumns: [providerEventReceipts.repairClaimUntil],
+  },
+  {
+    table: forgeTagConfirmations,
+    keyColumns: [forgeTagConfirmations.id],
+    createdColumn: forgeTagConfirmations.createdAt,
+    ownerFree: sql`task_id IS NULL`,
+    leaseColumns: [forgeTagConfirmations.claimUntil],
+  },
+] satisfies readonly TasklessExpiryEntry[];

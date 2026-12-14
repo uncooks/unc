@@ -1,0 +1,3356 @@
+/*
+ * Component vocabulary primitives built on the app's design tokens.
+ * Primitives only — reference vars defined in globals.css (`:root`/`.dark`),
+ * no dark-specific rules here. All focus outlines use `var(--focus-ring)`,
+ * never `var(--ring)` (shadcn color alias, kept for `outline-ring/50`).
+ */
+
+@layer components {
+  /* ── Section label ─────────────────────────────────────────────────────── */
+  .sect {
+    font-size: 11px;
+    /* Mono caps with wide tracking — an eyebrow, and the one place the app
+       sets a label in the identifier face on purpose. Mono is
+       what makes 11px caps read as a rule rather than as small prose; the
+       tracking is what keeps the caps from clotting at that size. */
+    font-family: var(--font-mono);
+    letter-spacing: 0.11em;
+    text-transform: uppercase;
+    /* `--t2`, not `--t3`. At 11px with caps and 0.11em tracking there is very
+       little ink per glyph, so the muted tier that reads fine on a 13px
+       description disappears entirely here — and these labels (WORKFLOW, TASK,
+       AGENTS, GIT, the sidebar org names) are the only structure marking the
+       panels. The type scale governs prose, where size is
+       constant; a caps micro-label has to step up to hold the same rank. */
+    color: var(--t2);
+  }
+
+  /* ── Fold lid ──────────────────────────────────────────────────────────
+     The control that opens or extends a folded list — the left sidebar's
+     "Load more" rows and the right sidebar's tail disclosures. It carries
+     `.sect`'s type but not its tier: a lid at t2 reads
+     at the rank of the section label above it (the sidebar org name), and the
+     pane goes flat. t3 at rest, t2 while hovered or open — never t1, which is
+     content's tier and would put the handle above what it opens. Declared after
+     `.sect` so the tier lands; consumers must not add a `hover:text-*` utility,
+     which would win from `@layer utilities`. */
+  .lid {
+    color: var(--t3);
+  }
+  .lid:hover,
+  .lid[aria-expanded="true"] {
+    color: var(--t2);
+  }
+
+  /* ── Settings section header ─────────────────────────────────────────────
+     Reference mock's `.shead`. Settings surfaces (account, project settings,
+     calibration drawer) head their sections with a dark 16px h3 instead of the
+     `.sect` caps label, with an optional muted description under
+     it. Weight 600 distinguishes a section heading from a row title, where
+     color, not font weight, establishes hierarchy. Section headers
+     carry weight so they read as structure. */
+  .shead {
+    font-size: var(--text-18);
+    font-weight: 600;
+    /* Stated, not inherited. At the body's 1.5 the 18px text sits in a 27px
+       line box, so a section opening a panel showed ~4px of half-leading on
+       top of the container's padding and read as more space above the title
+       than beside it. 1.25 trims the box to the text. */
+    line-height: 1.25;
+    color: var(--t1);
+  }
+  /* Sub-header inside a settings section (analytics dimensions, "Add server") —
+     one step down from `.shead` so it stays subordinate. */
+  .shead-sub {
+    font-size: 14px;
+    font-weight: 600;
+    line-height: 1.25;
+    color: var(--t1);
+  }
+  .shead-desc {
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--t3);
+    /* Descriptions quote namespace paths and bot logins with no break points. */
+    overflow-wrap: anywhere;
+  }
+
+  /* ── Interactive item (neutral tints only — never accent) ────────────────
+     Selection must stay theme/preset-independent, so `.itm.sel` never uses
+     primary. Used by task rows, project rows, mode-pane rows, menu items. */
+  .itm {
+    border-radius: 8px;
+    cursor: pointer;
+  }
+  .itm:hover {
+    background: var(--bubble);
+  }
+  .itm.sel {
+    background: var(--sel);
+  }
+
+  /* ── Buttons: 3 tiers + danger ─────────────────────────────────────────── */
+  /* 28px tall, stated explicitly. `all: unset` leaves `line-height: normal`,
+     so the height came out of the font's own metrics — taller than the 28px
+     `.iconbtn` next to it, and liable to shift with a font change. 28px is the
+     same box the shadcn `Button` `size="sm"` uses (`h-7`), which is what the
+     analytics section-header actions render, so the two systems line up.
+     Flex, not text-align: nearly every consumer pairs a 14px icon with a
+     label, and they were each re-declaring `flex items-center gap-1.5`. */
+  .btn {
+    all: unset;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 28px;
+    font-size: 13px;
+    font-weight: 500;
+    padding: 0 10px;
+    border-radius: 8px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .btn:focus-visible {
+    outline: var(--focus-ring);
+    outline-offset: 1px;
+  }
+  /* `all: unset` drops the UA disabled treatment, so `.btn:disabled` carries
+     its own: the shadcn `Button` rule of fading the whole control to 50%. */
+  .btn:disabled {
+    pointer-events: none;
+    opacity: 0.5;
+  }
+  .btn-primary {
+    background: var(--primary);
+    color: var(--primary-fg);
+  }
+  /* Same mix the shadcn `default` variant uses, so the class tier and the
+     component tier stay identical. NOT `brightness()`: primary is near-black
+     in light and near-white in dark, and a 1.08 multiplier is imperceptible at
+     both ends of the range — which is where the "primary has no hover" reading
+     came from even once the variant's own hover was fixed. */
+  .btn-primary:hover {
+    background: color-mix(in oklab, var(--primary) 80%, transparent);
+  }
+  /* Ghost and danger are QUIET TINT FILLS, not outlines.
+     These are overwhelmingly row actions inside settings tables, and a table
+     already draws its own lines — an outlined button repeats that weight, so
+     two of them per row turn the row into boxes inside a box. A tint carries
+     the same affordance with one less line. Danger leans on a red WASH rather
+     than red text on a neutral border, which barely registers as a warning.
+     This is also what the shadcn `Button` variants already do (`secondary`,
+     `destructive: bg-destructive/10`), so the class-based tier and the
+     component-based one now render the same button — they had drifted, and a
+     memory drawer's Delete looked nothing like a table row's.
+     Tints, not opaque fills: translucent means the button reads correctly on
+     the card, the shell gradient and inside a dialog without a variant each. */
+  .btn-ghost {
+    background: var(--tint);
+    color: var(--t2);
+  }
+  .btn-ghost:hover {
+    color: var(--t1);
+    background: var(--sel);
+  }
+  .btn-danger {
+    background: color-mix(in srgb, var(--tone-error) 10%, transparent);
+    color: var(--tone-error);
+  }
+  .btn-danger:hover {
+    background: color-mix(in srgb, var(--tone-error) 18%, transparent);
+  }
+  /* Same wash as `.btn-danger`, on `--tone-active` — for the action that
+     BRINGS A THING INTO EXISTENCE (register the webhook, set the first token),
+     where danger marks the one that destroys it and `.btn-attention` the one
+     that overwrites it. The label mixes toward `--t1` rather than using the
+     raw token: `--tone-active` is a mid green tuned to read as a status dot on
+     any surface, and at text size on white it falls short of the contrast the
+     red and amber labels hold. */
+  .btn-success {
+    background: color-mix(in srgb, var(--tone-active) 12%, transparent);
+    color: color-mix(in srgb, var(--tone-active) 85%, var(--t1));
+  }
+  .btn-success:hover {
+    background: color-mix(in srgb, var(--tone-active) 20%, transparent);
+  }
+  /* Filled-red final-confirm — dialog only, not a standalone row action. */
+  .btn-danger.solid {
+    background: var(--tone-error);
+    color: #fff;
+  }
+  .btn-danger.solid:hover {
+    filter: brightness(1.06);
+  }
+  /* NOTE: `.btn-flat` (bordered, transparent-background button tier) lived here
+     for the right-sidebar footer only. That footer now uses `.sb-action` — the
+     borderless quiet row — so the tier had no consumers left and was removed.
+     It existed because `.btn-ghost` used to fill with opaque `var(--content)`,
+     which read as a white pill on the shell gradient; now that ghost is a
+     translucent tint it sits correctly on any surface, so the tier has no
+     reason to come back. */
+
+  /* Quiet icon-button — bubble hover, `.on` = primary-soft bg + primary icon.
+     Size comes from consumers (e.g. 28px row actions, 36px mode rail). */
+  .iconbtn {
+    all: unset;
+    display: grid;
+    place-items: center;
+    border-radius: 8px;
+    color: var(--t2);
+    cursor: pointer;
+    position: relative;
+  }
+  .iconbtn:hover {
+    background: var(--bubble);
+    color: var(--t1);
+  }
+  .iconbtn:focus-visible {
+    outline: var(--focus-ring);
+    outline-offset: 1px;
+  }
+  .iconbtn.on {
+    background: var(--primary-soft);
+    color: var(--primary);
+  }
+  /* An open menu keeps its trigger lit. Hover alone isn't enough: the pointer
+     moves off the button and onto the popup, so the control the surface
+     belongs to goes inert while its own menu is on screen. `--sel`, not
+     `--bubble` — this outlives the hover it replaces. Base UI stamps
+     `data-popup-open` on Menu/Select/Popover triggers. */
+  .iconbtn[data-popup-open],
+  .btn[data-popup-open],
+  .itm[data-popup-open] {
+    background: var(--sel);
+    color: var(--t1);
+  }
+  /* Same rule, one rung lower, because `.sb-row` hovers one rung lower. Its
+     hover is `--hover-soft` (65% of `--bubble`), so `--sel` — the step above
+     `--bubble` — lands nearly 3× its own hover and reads as a different, much
+     heavier state. The ladder is per family: whatever a row hovers with, its
+     open state takes the next token up, not the same absolute value every
+     other family happens to use. */
+  .sb-row[data-popup-open] {
+    background: var(--bubble);
+    color: var(--t1);
+  }
+
+  /* ── Dot (the five tones a StatusMark can paint — status-tone.ts) ─────── */
+  /* Each tone sets `--dot` and the base rule paints from it, so `.dot.hollow`
+     below can swap fill for ring without naming a single tone. Adding a tone
+     costs one custom-property line and hollow keeps working. */
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex: none;
+    --dot: var(--tone-inactive);
+    background: var(--dot);
+  }
+  .dot.active {
+    --dot: var(--tone-active);
+  }
+  .dot.done {
+    --dot: var(--tone-done);
+  }
+  .dot.attention {
+    --dot: var(--tone-attention);
+  }
+  .dot.error {
+    --dot: var(--tone-error);
+  }
+  /* Hollow is the second axis (`taskStateHollow`): the mark says what is
+     happening, the ring says it is happening to a PLAN rather than to code.
+     Orthogonal to tone on purpose — every tone has a hollow form.
+
+     `inset` rather than `border`, so the ring is drawn inside the 8px box and
+     the dot keeps the footprint every row aligns to. 2px leaves a 4px
+     aperture, which is the thinnest stroke that still reads as a ring. */
+  .dot.hollow {
+    background: transparent;
+    box-shadow: inset 0 0 0 2px var(--dot);
+  }
+  /* A softened error for configuration that needs attention without a pending
+     human reply. Not a `StatusMark`: task marks derive from composite task state. */
+  .dot.error-pale {
+    --dot: color-mix(in srgb, var(--tone-error) 55%, transparent);
+  }
+  .dot.inactive {
+    --dot: var(--tone-inactive);
+  }
+  /* The expanding halo behind a pinging dot. `amber-ping` is the only mark that
+     pings — attention is the one thing worth interrupting for — so the colour
+     is fixed to the attention tone rather than parameterised per tone. */
+  .dot-halo {
+    position: absolute;
+    inset: -4px;
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--tone-attention) 50%, transparent);
+  }
+  /* The "running" pulse for dots and status-line bars. It never reaches full
+     strength: a pulsing mark must not read as its solid neighbour (working
+     green, parked amber), and its floor sits below `--tone-done` (40%) so a
+     busy dot never parks on the completed shade. Gray gets a higher floor
+     because the inactive tone is already faint enough to vanish at 20%. */
+  .pulse-soft {
+    --pulse-floor: 0.2;
+    --pulse-peak: 0.65;
+    animation: pulse-soft 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+  }
+  .pulse-soft.inactive {
+    --pulse-floor: 0.35;
+  }
+
+  /* ── Chip (the five StatusTone hues from status-tone.ts) ──────────────── */
+  .chip {
+    font-size: 11px;
+    /* Explicit, so the chip's height is deterministic rather than inherited:
+       12 line + 2·2 padding + 2·1 border = 18px, exactly `.sb-row`'s line box.
+       Without this it resolves to `normal` (~13px) and any row carrying a chip
+       — Task, Plan — ends up a pixel or two taller than its neighbours. */
+    line-height: 12px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    /* Outlined, never filled: fill is what marks a CONTROL (`.btn-ghost` is a
+       quiet tint), so a filled chip reads as a button sitting next to one.
+       Transparent rather than an explicit white — chips also sit on chrome and
+       on the shell gradient, where an opaque `--content` is a white blob. Tone
+       variants below set their own background. */
+    background: transparent;
+    color: var(--primary);
+    border: 1px solid color-mix(in srgb, currentColor 30%, transparent);
+    flex: none;
+  }
+  .chip.solid {
+    background: var(--primary);
+    color: var(--primary-fg);
+    border-color: transparent;
+  }
+  .chip.min {
+    width: 16px;
+    height: 16px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 10px;
+    font-weight: 500;
+  }
+  .chip.pill {
+    border-radius: 999px;
+  }
+  .chip.active {
+    background: var(--tone-active-soft);
+    color: var(--tone-active);
+  }
+  /* These two sit on the right sidebar — transparent chrome over the shell
+     gradient, so wash and ink both have less to contrast against than on a
+     card. Note `--tone-done` is `rgba(…, 0.4)`: fine as a dot FILL, unreadable
+     as 11px text, hence the explicit mix here. Mixing toward `--t1` rather than
+     hard-coding a darker green keeps the hue and inverts in dark mode. */
+  .chip.done {
+    background: color-mix(in srgb, var(--tone-active) 18%, transparent);
+    color: color-mix(in srgb, var(--tone-active) 85%, var(--t1));
+  }
+  .chip.attention {
+    background: color-mix(in srgb, var(--tone-attention) 20%, transparent);
+    color: color-mix(in srgb, var(--tone-attention) 85%, var(--t1));
+  }
+  .chip.error {
+    background: color-mix(in srgb, var(--tone-error) 15%, transparent);
+    color: var(--tone-error);
+  }
+  /* The one NEUTRAL tone, so it follows the base chip and stays outlined — a
+     grey fill is the button tiers' territory. The coloured tones above keep
+     their wash: it carries the status at 11px and is never read as a control. */
+  .chip.inactive {
+    background: transparent;
+    color: var(--t2);
+  }
+
+  /* ══ Carve-out tab ══════════════════════════════════════════════════════
+     A selected sidebar row rendered as a TAB cut out of the sidebar and merged
+     into the adjacent content surface, rather than a tinted pill floating on
+     top of it. Two mirrored consumers:
+
+       `.task-sel`        left sidebar  → content lies RIGHT → bleeds right
+       `.agent-chip.sel`  right sidebar → content lies LEFT  → bleeds left
+
+     Each bleeds by its sidebar's own horizontal padding (`--carve-pad`, published
+     by `.lside-body` / `.rside-body`) so the fill lands exactly on the junction,
+     compensating so selecting never shifts the row. Both are
+     deliberately BORDERLESS: a hairline would have to run the sidebar/content
+     junction and be interrupted by the tab, but that line belongs to
+     `.surface-page` — outside the sidebar's scroll container — so the tab can
+     never break it. `.surface-page` correspondingly leaves BOTH vertical edges
+     bare (see globals.css). White-into-white needs no line; the tone step
+     against the transparent sidebar is what draws the shape. */
+  .task-sel,
+  .agent-chip.sel {
+    background: var(--content);
+    color: var(--t1);
+  }
+  .task-sel:hover,
+  .agent-chip.sel:hover {
+    background: var(--content);
+  }
+  /* Fillets: a radius-square just outside the tab, filled with content colour
+     everywhere EXCEPT a quarter-disc centred on the corner furthest from the
+     content edge — so the concave side faces the sidebar and the white reads as
+     flaring OUT of the content surface rather than being bitten into. */
+  .task-sel::before,
+  .task-sel::after,
+  .agent-chip.sel::before,
+  .agent-chip.sel::after {
+    content: "";
+    position: absolute;
+    width: var(--radius-8);
+    height: var(--radius-8);
+    pointer-events: none;
+  }
+  .task-sel::before,
+  .agent-chip.sel::before {
+    top: calc(-1 * var(--radius-8));
+  }
+  .task-sel::after,
+  .agent-chip.sel::after {
+    bottom: calc(-1 * var(--radius-8));
+  }
+
+  /* ── Left sidebar: bleeds RIGHT ── */
+  .lside-body {
+    --carve-pad: 14px;
+    padding-inline: var(--carve-pad);
+  }
+  .task-sel {
+    /* The bleed is a transparent right border the background paints under
+       (border-box clip), cancelled by the negative margin. The row's own
+       padding utility (`pr-2`, `pr-14`) is left alone, so the content box,
+       and everything laid over the row's right end (the draft ×, a doc row's
+       source link), keeps its position. Padding would not do: this layer
+       loses to the utility, and only the margin would apply. */
+    margin-right: calc(-1 * var(--carve-pad));
+    border-right: var(--carve-pad) solid transparent;
+    border-radius: var(--radius-8) 0 0 var(--radius-8);
+  }
+  /* Absolute boxes resolve against the padding box, which ends at the inner
+     edge of the bleed border. */
+  .task-sel::before,
+  .task-sel::after {
+    right: calc(-1 * var(--carve-pad));
+  }
+  .task-sel::before {
+    background: radial-gradient(
+      circle var(--radius-8) at 0 0,
+      transparent 0 var(--radius-8),
+      var(--content) var(--radius-8)
+    );
+  }
+  .task-sel::after {
+    background: radial-gradient(
+      circle var(--radius-8) at 0 100%,
+      transparent 0 var(--radius-8),
+      var(--content) var(--radius-8)
+    );
+  }
+
+  /* Mobile: the sidebar is a drawer whose own background IS `--content`, so the
+     tab would be invisible and has no adjacent surface to merge into. Both
+     consumers fall back to the neutral `--sel` used everywhere else. */
+  .sidebar-drawer .task-sel,
+  .rside-drawer .agent-chip.sel {
+    background: var(--sel);
+    border-radius: var(--radius-6);
+  }
+  .sidebar-drawer .task-sel:hover,
+  .rside-drawer .agent-chip.sel:hover {
+    background: var(--sel);
+  }
+  .sidebar-drawer .task-sel::before,
+  .sidebar-drawer .task-sel::after,
+  .rside-drawer .agent-chip.sel::before,
+  .rside-drawer .agent-chip.sel::after {
+    content: none;
+  }
+  .sidebar-drawer .task-sel {
+    margin-right: 0;
+    border-right-width: 0;
+  }
+
+  /* ── Row drag (pointer, not HTML5) ─────────────────────────────────────
+     Set on <body> for the length of a drag. Selection and the grabbing cursor
+     are the desktop half; `-webkit-touch-callout` is the touch half — iOS
+     answers a long press on a link with its own callout menu, which is the
+     same gesture that lifts a row. */
+  body.dnd-dragging {
+    user-select: none;
+    -webkit-touch-callout: none;
+    cursor: grabbing;
+  }
+  /* On the sources themselves, because iOS decides about the callout when the
+     press begins, not when the drag activates 400ms later. */
+  .dnd-src {
+    -webkit-touch-callout: none;
+  }
+  /* The row in the air: a clone of the pressed element, carried under the
+     pointer for the length of the drag (`usePointerDrag`). It reads as the row
+     picked UP off the list — its own ground so the list does not show through,
+     and a lift shadow. `pointer-events: none` is load-bearing: the gesture hit-tests
+     with `elementsFromPoint`, and a copy sitting under the cursor would answer
+     every one of those instead of the list underneath. `--carve-pad` is the
+     sidebar's, published by `.lside-body`; on `<body>` the clone is outside it,
+     so a carved-out selected row would otherwise fall back to an invalid
+     margin. */
+  .dnd-ghost {
+    --carve-pad: 0px;
+    position: fixed;
+    top: 0;
+    left: 0;
+    z-index: 60;
+    pointer-events: none;
+    overflow: hidden;
+    border-radius: var(--radius-8);
+    background: var(--content);
+    box-shadow: var(--shadow-md);
+    opacity: 0.95;
+    will-change: transform;
+  }
+  .dnd-ghost > * {
+    width: 100%;
+    height: 100%;
+  }
+  /* Controls laid over a row (the related-task chip) sit
+     between the finger and the row underneath. Hit-testing walks UP from
+     whatever is under the pointer, so while they are hit-testable a drag over
+     that corner of a row reads as the group around it instead of the row —
+     which turns an insert into an append. They have nothing to do during a
+     drag anyway. */
+  body.dnd-dragging .row-overlay {
+    pointer-events: none;
+  }
+  /* The hover fill belongs to the whole row, not to the link inside it. A
+     control laid over a row (the quick-archive ×, the related-task chip, a doc
+     row's source-task link) sits between the pointer and that link, so the host
+     is what holds the fill while the pointer is on one of them. Selected rows
+     are exempt: `.task-sel` is a carve-out in the content colour, and a tint
+     over it would undo the shape. */
+  .row-host:hover .itm:not(.task-sel) {
+    background: var(--bubble);
+  }
+
+  /* ── Left sidebar: "up next" ───────────────────────────────────────────
+     The drop area a drag reveals while the group is empty. Dashed because it
+     is a place for something rather than a thing: a solid box at this size
+     reads as a row you could click. It only ever stands empty — the moment a
+     row previews into the group the box collapses and the row takes its
+     place. */
+  .upnext-drop {
+    border: 1px dashed var(--line-strong);
+    border-radius: var(--radius-8);
+  }
+  /* The label sits ON the top border and covers it, which is what makes the
+     dashes read as one bordered area rather than as a box with a caption
+     above it. `--content` is the pane's own ground, so the cover is exact. */
+  .upnext-drop-label {
+    position: absolute;
+    top: 0;
+    left: 50%;
+    translate: -50% -50%;
+    padding-inline: 6px;
+    background: var(--content);
+  }
+  /* The split between the two groups. A full-width rule would read as a
+     section break; fading both ends leaves a mark that separates without
+     announcing. No label — which group is which is obvious from what is in
+     them. */
+  .upnext-div {
+    height: 1px;
+    margin: 6px 0;
+    background: linear-gradient(to right, transparent, var(--line-strong), transparent);
+  }
+  /* A backlog label's divider: `.sect` caps between two hairlines that fade
+     out toward the pane's edges, the `.upnext-div` gradient split in two. Each
+     hairline keeps 12px so a long name never swallows the rule; the name is
+     cut in the middle in JS (`LabelDivider`). t2 open, t3 folded, in `.lid`'s
+     tiers. */
+  .label-div {
+    margin: 8px 0 2px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--radius-8);
+    background: none;
+    color: var(--t2);
+    cursor: pointer;
+  }
+  .label-div.label-div-closed {
+    color: var(--t3);
+  }
+  .label-div:hover {
+    color: var(--t2);
+  }
+  .label-hair {
+    flex: 1;
+    min-width: 12px;
+    height: 1px;
+  }
+  .label-hair-l {
+    background: linear-gradient(to right, transparent, var(--line-strong));
+  }
+  .label-hair-r {
+    background: linear-gradient(to left, transparent, var(--line-strong));
+  }
+  /* A Tasks pane group with a carried row over it: letting go files the row
+     there. Dashed in `.upnext-drop`'s vocabulary — a place for something — as
+     an outline so no row moves by a pixel. The project header's archive button
+     wears it too while a carried row is over it. */
+  .dnd-group-drop {
+    outline: 1px dashed var(--line-strong);
+    outline-offset: -1px;
+    border-radius: var(--radius-8);
+    background: var(--bubble);
+  }
+  .dnd-group-drop .label-div {
+    color: var(--t1);
+  }
+  /* A folded label is only its divider, a single 11px line. The outline sits
+     4px out with a matching fill ring so the target reads at row height
+     without the divider growing. */
+  .label-div.label-div-drop {
+    outline: 1px dashed var(--line-strong);
+    outline-offset: 4px;
+    background: var(--bubble);
+    box-shadow: 0 0 0 4px var(--bubble);
+    color: var(--t1);
+  }
+  /* ── Right sidebar: bleeds LEFT ── */
+  .rside-body {
+    --carve-pad: 16px;
+    padding: var(--carve-pad);
+  }
+
+  /* ── Agent row (right sidebar) ─────────────────────────────────────────
+     Same quiet-row treatment as `.sb-row` (todos, changed files): no resting
+     fill, bubble on hover, neutral `--sel` when selected. The mock drew these
+     as filled `fit-content` pills, but it only ever showed ONE agent — with
+     several stacked, ragged-width slabs read as noise, and a primary-filled
+     selected pill dominates the whole sidebar. Selection is deliberately
+     neutral, never primary, so selection stays theme-independent.
+
+     It CARRIES its own state dot rather than sitting beside one, so an agent
+     with no state (`unknown`) can omit the dot and keep only its 8px slot. */
+  .agent-chip {
+    display: inline-flex;
+    position: relative;
+    align-items: center;
+    gap: 8px;
+    /* Sized to its label, NOT flex:1 — this element toggles the agent filter,
+       and a full-width target means any stray click in the section silently
+       filters todos + artifacts down to one agent. */
+    width: fit-content;
+    max-width: 100%;
+    min-width: 0;
+    /* Identical box to `.sb-row` so agents hover the same as every other row;
+       only the width differs (fit-content, because this element toggles the
+       agent filter). The transparent border is always present so `.sel` only
+       ever recolours it — adding a real border on select would shift the label
+       and grow the row. Padding is 1px lighter than `.sb-row`'s to pay for it,
+       keeping the 26px row height identical. */
+    border: 1px solid transparent;
+    padding: 3px 10px;
+    margin-left: -11px;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--t1);
+    /* 12px: this row is entirely mono, and mono runs one step below its sans
+       context so the two sit optically level — 12px mono reads
+       the same size as the 13px sans in `.sb-row` beside it. */
+    font-size: 12px;
+    line-height: 18px;
+    cursor: pointer;
+  }
+  .agent-chip:hover {
+    background: var(--hover-soft);
+  }
+  .agent-chip:focus-visible {
+    outline: var(--focus-ring);
+    outline-offset: -1px;
+  }
+
+  .agent-chip.sel {
+    /* Left border drops to zero width rather than staying transparent: the box
+       must land exactly on the sidebar's left edge, since the scroll container
+       clips anything further left. Padding absorbs the difference. */
+    border-left-width: 0;
+    margin-left: calc(-1 * var(--carve-pad));
+    padding-left: var(--carve-pad);
+    border-radius: 0 var(--radius-8) var(--radius-8) 0;
+  }
+  .agent-chip.sel::before,
+  .agent-chip.sel::after {
+    left: 0;
+  }
+  .agent-chip.sel::before {
+    background: radial-gradient(
+      circle var(--radius-8) at 100% 0,
+      transparent 0 var(--radius-8),
+      var(--content) var(--radius-8)
+    );
+  }
+  .agent-chip.sel::after {
+    background: radial-gradient(
+      circle var(--radius-8) at 100% 100%,
+      transparent 0 var(--radius-8),
+      var(--content) var(--radius-8)
+    );
+  }
+
+  /* The drawer's expand/collapse button is `absolute top-2 right-2 size-6`, so
+     it occupies the first 32px of the panel's top-right corner — exactly where
+     the right-aligned RUNTIME label sits. Push the body clear of it. */
+  .rside-drawer .rside-body {
+    padding-top: 40px;
+  }
+  .rside-drawer .agent-chip.sel {
+    border-left-width: 1px;
+    margin-left: -11px;
+    padding-left: 10px;
+  }
+
+  /* ── Settings content column ───────────────────────────────────────────
+     The mock's `.col { max-width: 860px }`. Settings rows put the label left
+     and the control right, so an uncapped column strands the
+     control at the far edge of a wide monitor — the label and the switch it
+     belongs to end up a screen apart. Max-width only, so it composes with each
+     tab's own flex/height classes instead of fighting them. Panels that genuinely
+     need full width (analytics charts, the memory graph) simply don't apply it. */
+  .settings-col {
+    max-width: 860px;
+    min-width: 0;
+  }
+
+  /* ── Field surfaces ────────────────────────────────────────────────────
+     `.field` on a card → border + content bg. `.field.tint` on chrome/gradient
+     → tint fill, no border (e.g. search). */
+  /* Set the height explicitly: `all: unset` makes line height depend on the
+     font, but this control and the adjacent shadcn `SelectTrigger` both need
+     to occupy a 32px box in a settings row. */
+  .field {
+    all: unset;
+    box-sizing: border-box;
+    /* Centred by line-height, not `display: flex` — flex containers on a
+       replaced-ish `<input>` are honoured inconsistently across engines, and
+       this class has 16 consumers outside the settings modal. 30px = 32 less
+       the two 1px borders. */
+    height: 32px;
+    line-height: 30px;
+    border: 1px solid var(--line);
+    background: var(--content);
+    border-radius: 8px;
+    padding: 0 12px;
+    font-size: 14px;
+    color: var(--t1);
+    min-width: 0;
+  }
+  /* 16px on small screens is NOT a type choice: below 16px iOS Safari zooms the
+     page in when the field takes focus, and it never zooms back out — every
+     edit left the user pinching to restore the scale. Same rule the `Input`
+     component (`text-base md:text-sm`) and the Milkdown editors
+     (`text-base md:[font-size:inherit]`) already state; `.field` and the
+     surfaces built on it had missed it. `md`, matching those two. */
+  @media (width < 48rem) {
+    .field {
+      font-size: 16px;
+    }
+  }
+  .field::placeholder {
+    color: var(--t3);
+  }
+  .field:focus-visible {
+    outline: var(--focus-ring);
+    outline-offset: -1px;
+  }
+  /* A native `<select>` in `.field` dress. `all: unset` strips the platform
+     chevron along with everything else, and a closed box holding a value
+     reads as a text field. This is the same 14px lucide `chevron-down` the
+     `Select` component's trigger draws, painted from a per-theme token
+     (`--field-chevron`, globals.css) because a background image cannot read
+     `currentColor`. 30px right padding: 8px edge, 14px glyph, 8px gap. */
+  select.field {
+    /* Re-stacked on top of the save edge's background layers (see Save feedback). */
+    --async-top: var(--field-chevron);
+    --async-top-pos: right 8px center;
+    --async-top-size: 14px 14px;
+    appearance: none;
+    padding-right: 30px;
+    background-image: var(--field-chevron);
+    background-repeat: no-repeat;
+    background-position: right 8px center;
+    background-size: 14px 14px;
+  }
+  .field.tint {
+    border: none;
+    background: var(--tint);
+    color: var(--t2);
+  }
+
+  /* ── Floating surface (dropdown/dialog) ───────────────────────────────── */
+  .floating {
+    background: var(--float-bg);
+    border: 1px solid var(--float-line);
+    border-radius: 10px;
+    padding: 4px;
+    box-shadow: var(--shadow-float);
+  }
+  /* Control density, not page density: 13px rows at 32px, so a menu reads as
+     a picker rather than another sheet of the page under it. */
+  .floating .itm {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    /* Positioning context for trailing indicators (checkbox/radio checks). */
+    position: relative;
+    min-height: 32px;
+    padding: 0 8px;
+    border-radius: 6px;
+    font-size: 13px;
+    color: var(--t1);
+  }
+  .floating .itm svg {
+    width: 16px;
+    height: 16px;
+    color: var(--t2);
+    flex: none;
+  }
+  /* Compact list: the @-mention popover stacks up to five sections, so its
+     rows are 32px where a menu's are 36px, on the sidebar's 13px scale (mono
+     identifiers at 12px) rather than a menu's 14px. */
+  .floating.dense .itm {
+    min-height: 32px;
+    font-size: 13px;
+  }
+  /* Cover popup rows (menus, selects, comboboxes; `components/ui/popup-cover.tsx`):
+     the trigger's height clamped to 26-32px, and the tone's ink, icon and
+     highlight. Here in components, so an item's own utilities still win.
+     Base UI highlights the row under the pointer, so hover adds no fill of
+     its own. */
+  .cover-popup[data-ground="trigger"] .itm {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    position: relative;
+    min-height: var(--cover-row, 32px);
+    padding: 0 8px;
+    border-radius: 6px;
+    font-size: 13px;
+    color: var(--menu-ink);
+  }
+  .cover-popup[data-ground="trigger"] .itm svg {
+    width: 16px;
+    height: 16px;
+    flex: none;
+    color: var(--menu-icon);
+  }
+  .cover-popup[data-ground="trigger"] .itm:hover:not([data-highlighted]) {
+    background: transparent;
+  }
+  .cover-popup[data-ground="trigger"] .itm[data-highlighted],
+  .cover-popup[data-ground="trigger"] .itm[data-popup-open] {
+    background: var(--menu-hl);
+    color: var(--menu-ink);
+  }
+  .cover-popup[data-ground="trigger"] .itm[data-variant="destructive"],
+  .cover-popup[data-ground="trigger"] .itm[data-variant="destructive"] svg {
+    color: var(--tone-error-text);
+  }
+  .cover-popup[data-ground="trigger"] .itm[data-variant="destructive"][data-highlighted] {
+    background: color-mix(in srgb, var(--tone-error) 12%, transparent);
+  }
+
+  /* ── No-layout-shift hover reveal ──────────────────────────────────────
+     Reveal-on-hover actions stay in layout (`visibility`, not `display`),
+     overlapping row padding with negative margins. */
+  .reveal {
+    visibility: hidden;
+  }
+  .itm:hover .reveal,
+  .itm:focus-within .reveal,
+  .row-host:hover .reveal,
+  .row-host:focus-within .reveal {
+    visibility: visible;
+  }
+  /* The left sidebar's project header row: a label, so no hover fill. Its
+     reveals follow hover and KEYBOARD focus only. A mouse click leaves focus
+     on the clicked control, and `:focus-within` would then keep a control the
+     click just put away (the archive toggle turned off) on screen until focus
+     left the page. */
+  .proj-row:hover .reveal,
+  .proj-row:has(:focus-visible) .reveal {
+    visibility: visible;
+  }
+  /* A draft row's quick-archive × lies over the end of its title, which
+     reserves no room for it. Its fill is translucent like every row fill, so
+     the title end is masked out under it while it shows, on any ground under
+     the row. Trailing marks it would sit on hide with it. Same selectors as
+     `.reveal`, so the resting row is untouched. */
+  .row-host:hover .row-title-cover,
+  .row-host:focus-within .row-title-cover {
+    mask-image: linear-gradient(
+      to right,
+      #000 calc(100% - 2.5rem),
+      transparent calc(100% - 1.25rem)
+    );
+  }
+  /* A backlog draft's title recedes to t2 so the live rows above it lead the
+     pane, and steps up to t1 while its row is hovered or focused. A component
+     class rather than a `text-t2` utility: the utility would outrank the hover
+     step from `@layer utilities`. Unseen and selected drafts take `text-t1`
+     instead of this class. */
+  .draft-title {
+    color: var(--t2);
+  }
+  .row-host:hover .draft-title,
+  .row-host:focus-within .draft-title {
+    color: var(--t1);
+  }
+  /* A nested follow-up row lays two buttons (fold in, ×) over its title end. */
+  .row-host:hover .row-title-cover-wide,
+  .row-host:focus-within .row-title-cover-wide {
+    mask-image: linear-gradient(
+      to right,
+      #000 calc(100% - 4.125rem),
+      transparent calc(100% - 2.875rem)
+    );
+  }
+  .row-host:hover .row-cover-hide,
+  .row-host:focus-within .row-cover-hide {
+    visibility: hidden;
+  }
+  /* A pending row's spinner trails its title, where a draft or nested row's
+     hover overlay lies. `display: none`, not `visibility: hidden`: the `.reveal`
+     buttons inside set `visibility: visible` on hover, focus and coarse
+     pointers, which would override a hidden ancestor. `!important` because the
+     nested row's overlay carries the `flex` utility, and the utilities layer
+     outranks this one for normal declarations. */
+  .row-host:has([data-link-pending]) .row-overlay {
+    display: none !important;
+  }
+  .row-actions {
+    margin: -4px 0 -4px auto;
+    display: flex;
+    gap: 2px;
+  }
+  /* Opacity twin of `.reveal`, for controls laid OVER content — image toolbars,
+     preview traffic lights, unsent-bubble actions — where a hard visibility
+     flip reads as a glitch. Keyed on Tailwind's unnamed `group` marker, which
+     every consumer already carries, so the whole treatment is one class instead
+     of the same four utilities copied into eight call sites. */
+  .reveal-fade {
+    opacity: 0;
+    transition: opacity var(--dur);
+  }
+  .group:hover .reveal-fade,
+  .group:focus-within .reveal-fade {
+    opacity: 1;
+  }
+
+  /* Touch has no hover state, so a hover-revealed action is simply
+     unreachable there. Show them permanently on coarse pointers — the layout
+     already reserves their space, so nothing shifts. */
+  @media (hover: none) {
+    .reveal {
+      visibility: visible;
+    }
+    .row-title-cover {
+      mask-image: linear-gradient(
+        to right,
+        #000 calc(100% - 2.5rem),
+        transparent calc(100% - 1.25rem)
+      );
+    }
+    .row-title-cover-wide {
+      mask-image: linear-gradient(
+        to right,
+        #000 calc(100% - 4.125rem),
+        transparent calc(100% - 2.875rem)
+      );
+    }
+    .row-cover-hide {
+      visibility: hidden;
+    }
+    .reveal-fade {
+      opacity: 1;
+    }
+  }
+
+  /* ── Inline edit ───────────────────────────────────────────────────────
+     A settings value is just a `.field`, with the save button laid OVER the
+     input's right end rather than sitting beside it — a button in the row
+     would push the field off the panel's right edge and make every editable
+     row a different width from the ones whose control is a plain button.
+     The input's right padding is what keeps text from running under it.
+     Replaces the pencil-reveal widget; see the component for why. */
+  .iedit {
+    position: relative;
+    display: flex;
+    width: 20rem;
+    max-width: 100%;
+    align-items: center;
+  }
+  /* Collapsed at rest: no surface at all, text right-aligned, so the row reads
+     as a label and a value — a settings panel is a column of values, not a
+     stack of boxes. Nothing marks the value as editable until you hover or
+     focus it; an underline was tried and read as more clutter than it was
+     worth for a rule people learn once. */
+  .iedit-input {
+    width: 100%;
+    text-align: right;
+    border-color: transparent;
+    /* Flush right, so the value lands on the same edge as the buttons in the
+       rows around it. `.field`'s 12px is inner padding for a box, and there is
+       no box here yet — it just pushed the value out of the column. */
+    padding-right: 0;
+    background: transparent;
+    /* Twice `--dur`. The token is tuned for a state flip (a hover tint, a
+       pressed fill); this transition also moves the text, and at 120ms that
+       reads as a jump rather than the field opening.
+       Surfaces only — `padding` is deliberately absent. The save button's
+       gutter has to open in ONE frame, in the same frame as the keystroke that
+       opens it, so the browser's caret re-scroll lands on the final box width;
+       animated, every intermediate width strands the scroll a little further. */
+    transition:
+      background-color calc(var(--dur) * 2),
+      border-color calc(var(--dur) * 2);
+  }
+  /* A disabled field is not editable, so it gets no hover tint — the tint is
+     the only thing marking a collapsed value as typeable, and on a read-only
+     value it promises an edit that never opens. */
+  /* An EMPTY field wears its box. The collapsed borderless state presents a
+     VALUE — with nothing in it there is no value to present, just a patch of
+     grey placeholder floating at the row's right edge with no sign that
+     anything there is typeable. Left-aligned and padded for the same reason
+     the focused state is: that is how a field being filled reads. */
+  .iedit-input:placeholder-shown {
+    text-align: left;
+    border-color: var(--line);
+    background: var(--content);
+    padding-right: 12px;
+  }
+  .iedit-input:hover:not(:focus):not(:disabled) {
+    background: var(--bubble);
+  }
+  /* Left-aligned once focused: right alignment is how a VALUE is presented,
+     left is how a field is edited — a caret walking backwards from a fixed
+     right edge reads wrong. */
+  .iedit-input:focus {
+    text-align: left;
+    border-color: var(--line);
+    background: var(--content);
+    /* `.field`'s own inner padding, back. The collapsed state zeroes it because
+       there is no box to pad — once focus draws one, text flush against its
+       right border is the box missing a side. This is BOX padding, not the save
+       button's gutter (below), which is why it is 12px and not 38px. */
+    padding-right: 12px;
+  }
+  .iedit-input[aria-invalid="true"] {
+    border-color: var(--destructive);
+  }
+  /* 4px inset + a 28px-wide button + 6px gutter — reserved only while the save
+     button is actually in the field.
+     Never on focus alone. A browser re-scrolls an input to keep the caret in
+     view when the CARET moves, not when the box narrows, so a gutter opened on
+     focus strands the scroll position it was computed against: on a value wider
+     than the field, the tail it had just scrolled to (`onFocus` puts the caret
+     at the end) ends up underneath the gutter and stays there until the next
+     keystroke or arrow key re-scrolls it. Tied to `.dirty`, the gutter can only
+     open on a keystroke — which moves the caret, so the re-scroll happens in
+     the same frame and the text never strands. */
+  .iedit.dirty .iedit-input {
+    padding-right: 38px;
+  }
+  /* `.btn .btn-attention` supplies the look — the same two classes Replace and
+     Re-register use, since it is the same act: overwriting a value that already
+     exists. Placement, plus tighter horizontal padding than a standalone `.btn`
+     so it sits inside the field with room around it. */
+  .iedit-save {
+    position: absolute;
+    top: 50%;
+    right: 4px;
+    /* 24px inside the field's 32px, centred — a full-height `.btn` (28px) left
+       2px of field above and below it and read as overflowing. */
+    height: 24px;
+    padding: 0 6px;
+    /* Concentric with the field it sits in: the field's 8px less this button's
+       4px inset. Matching `.field`'s 8px outright makes the inner curve tighter
+       than the one wrapping it, which is what reads as a mismatch. */
+    border-radius: 4px;
+    transform: translateY(-50%);
+  }
+  /* On a phone the row that holds this field stacks (`SETTINGS_ROW_STACK_NARROW`
+     in `ui/settings.tsx`), so the field stops being a 20rem VALUE COLUMN beside
+     a label and becomes the row itself. 20rem would leave a dead strip at the
+     right edge of a 358px row, and right-aligned text under a left-aligned
+     label reads as belonging to neither. Same 40rem as Tailwind's `sm`, which
+     is what the row's `max-sm:` variants key on. */
+  @media (width < 40rem) {
+    .iedit {
+      width: 100%;
+    }
+    .iedit-input {
+      text-align: left;
+    }
+  }
+
+  /* === right-sidebar === */
+
+  /* Shared 26px compact row geometry — right-sidebar rows and transcript
+     metadata. One sizing rule keeps both secondary surfaces on the same
+     vertical rhythm: 4 + 18 + 4 = 26px. */
+  .sb-row,
+  .chat-meta-row {
+    display: flex;
+    align-items: center;
+    padding-top: 4px;
+    padding-bottom: 4px;
+    border-radius: 6px;
+    line-height: 18px;
+    min-width: 0;
+  }
+  .sb-row {
+    /* Shared hover/selection box for every sidebar content row (see also
+       `.agent-chip`). The negative margin keeps content on the section's left
+       edge while the fill bleeds past it.
+
+       NEVER add `w-full` to a consumer. The row must take its width from the
+       flex column's `align-items: stretch`, which sizes it to the container and
+       lets the negative margins push both edges 10px OUT. `width: 100%` instead
+       pins the box to exactly the container width, so the margins only SHIFT it
+       10px left — the content box then ends 20px short of the container's right
+       edge, stranding anything pinned there with `ml-auto` (the Task and Plan
+       status chips) in a wide dead band. */
+    padding-left: 10px;
+    padding-right: 10px;
+    margin: 0 -10px;
+    gap: 8px;
+    font-size: 13px;
+    cursor: pointer;
+  }
+  .sb-row:hover {
+    background: var(--hover-soft);
+  }
+
+  /* Footer action (right sidebar) — Archive / Duplicate / Complete / Replan.
+     Deliberately BORDERLESS and divider-less: the sidebar is
+     transparent chrome and every row above it is borderless, so bordered
+     `.btn-flat` pills under a `border-t` stacked three hairlines into ~40px and
+     made the footer the only outlined element in the panel. Weight now comes
+     from the hover fill alone, exactly like the rows it sits beneath. The
+     consumer splits them into two clusters: the actions that put the task aside
+     or copy it pin left as `.icon-only`, the action that moves the task forward
+     pins right with its label. */
+  .sb-action {
+    display: flex;
+    /* Hugs its label rather than claiming an equal share: a `flex: 1` fill
+       spanned half the panel for a two-word action and read as a slab. Taller
+       than a `.sb-row` (9 + 18 + 9 = 36px, matching the left sidebar's mode-rail
+       icon buttons) because this is a click target, not a list entry, and the
+       extra height is what a borderless control has instead of a border. */
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-width: 0;
+    padding: 9px 14px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--t2);
+    /* 14px, a step above the 13px secondary UI around it: this is the panel's
+       only real commit action, so it reads as a control rather than metadata.
+       `line-height` stays 18px, keeping the box at 9 + 18 + 9 = 36px. */
+    font-size: 14px;
+    line-height: 18px;
+    cursor: pointer;
+    transition:
+      background-color var(--dur),
+      color var(--dur);
+  }
+  .sb-action:hover:not(:disabled) {
+    background: var(--hover-soft);
+    color: var(--t1);
+  }
+  .sb-action:focus-visible {
+    outline: var(--focus-ring);
+    outline-offset: 1px;
+  }
+  .sb-action:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+  /* Label-less variant for the footer's set-aside actions. Square at the same
+     36px so it shares a baseline with the labelled action beside it; the name
+     rides a tooltip, which is why every consumer must also carry an
+     `aria-label`. */
+  .sb-action.icon-only {
+    width: 36px;
+    padding: 9px 0;
+    gap: 0;
+  }
+
+  .chat-meta-row {
+    width: fit-content;
+    /* The reading column's width, not a measure of its own. 48rem here left a
+       long row ending short of the column (`max-w-4xl` less its 24px + 48px
+       gutters = 51.5rem), a dead band on exactly the rows with the most to say,
+       and it stranded anything pinned to the row's trailing edge. */
+    max-width: 100%;
+    overflow: hidden;
+    gap: 4px;
+    /* Room for the fill past the row's last element. Unpaired on the left,
+       where the icon sits on the column edge and wants none. */
+    padding-right: 10px;
+    font-size: 13px;
+    color: var(--t3);
+    border: 0;
+    background: transparent;
+    text-align: left;
+    text-decoration: none;
+    transition:
+      background-color var(--dur),
+      color var(--dur);
+  }
+  .chat-meta-row.is-nested > :first-child {
+    margin-left: 8px;
+  }
+  .chat-meta-row.is-expanded {
+    color: var(--t3);
+  }
+  /* An artifact is an OUTCOME, not activity — a commit, a pushed branch, a PR,
+     a new memory. The row's default t3 is right for "N events" or "Session
+     cleared" and wrong here: it put the commit subject in the same ink as the
+     branch ref beside it, so the two read as one run-on string.
+
+     t2, not t1: t1 is prose, and a metadata row at t1 competes with the message
+     it belongs to. The detail keeps t3, which is what gives the row a WHAT and
+     a WHERE again. Hover still takes the whole row to t1, so this changes the
+     resting state only. */
+  .chat-meta-row.is-outcome .chat-meta-label {
+    color: var(--t2);
+  }
+  /* The act stays quiet even on an outcome row. `saved a memory` varies barely
+     at all between rows; the description after it is the whole reason the row
+     is there, so the two must not carry the same weight. Stated rather than
+     inherited, so `.is-outcome` lifting the label never lifts this with it. */
+  .chat-meta-row .chat-meta-lead {
+    color: var(--t3);
+  }
+  .chat-meta-detail {
+    color: var(--t3);
+  }
+  .chat-meta-row.is-expanded .chat-meta-detail {
+    color: inherit;
+  }
+  .chat-meta-expanded,
+  .chat-meta-expanded-content {
+    font-size: 13px;
+    line-height: 18px;
+    color: var(--t3);
+  }
+  .chat-meta-expanded .chat-meta-row {
+    color: var(--t3);
+  }
+  .chat-meta-expanded .chat-meta-detail {
+    color: inherit;
+  }
+  /* Errors wrap (see the label's `break-words` in chat-transcript.tsx), so the
+     row top-aligns. `overflow-wrap: anywhere` is for the paths and git output
+     these messages carry, which have no break opportunities and would otherwise
+     push past the column. The row carries no icon — the red is the signal. */
+  .chat-meta-row.is-error {
+    color: var(--tone-error);
+    align-items: flex-start;
+    overflow-wrap: anywhere;
+    /* A failed push carries the pre-push hook's output, one result per line. */
+    white-space: pre-line;
+  }
+  .chat-meta-expanded .chat-meta-row.is-error {
+    color: var(--tone-error);
+  }
+  /* A failure that is already being retried: the error row's layout in amber. */
+  .chat-meta-row.is-warning {
+    color: var(--tone-attention);
+    align-items: flex-start;
+    overflow-wrap: anywhere;
+    white-space: pre-line;
+  }
+  .chat-meta-expanded .chat-meta-row.is-warning {
+    color: var(--tone-attention);
+  }
+  .chat-meta-row.is-interactive {
+    cursor: pointer;
+  }
+  .chat-meta-row.is-interactive:hover {
+    background: var(--hover-soft);
+    color: var(--t1);
+  }
+  /* Label and detail are one header, so the detail follows the row on hover
+     instead of holding its resting `--t3` and splitting it into two colours. */
+  .chat-meta-row.is-interactive:hover .chat-meta-detail {
+    color: inherit;
+  }
+  .chat-meta-row.is-interactive:focus-visible {
+    outline: var(--focus-ring);
+    outline-offset: -1px;
+  }
+  .chat-meta-row:disabled {
+    cursor: default;
+    opacity: 0.6;
+  }
+  .chat-meta-row.is-error.is-interactive:hover {
+    color: var(--tone-error);
+  }
+  .chat-meta-row.is-warning.is-interactive:hover {
+    color: var(--tone-attention);
+  }
+  /* The row's control gutter: the column just outside the row's free edge, in
+     the padding the transcript column already carries. Anything that acts ON a
+     row rather than being part of it lives here — when it happened, and copying
+     it — stacked, 24px to a slot.
+
+     `.chat-row-anchor` is whatever box the gutter hangs off: the message column
+     of a transcript row, or one item of an expanded activity cluster. It is the
+     hover scope too, which is why the reveal below is a CHILD selector — an
+     outer anchor must not light up every chip nested inside it, only its own. */
+  .chat-row-anchor {
+    position: relative;
+    /* How far outside the column the gutter sits. A token because both slots
+       have to move together. The right gutter is 48px (`pr-12` on the
+       transcript column), which holds the widest chip at this gap on every
+       viewport: see `.chat-row-time`. */
+    --gutter-gap: 8px;
+  }
+
+  /* The transcript never scrolls sideways, and its gutter is allowed to run
+     past the column into the viewport's own edge. Clipping HERE rather than on
+     the content div is what keeps that from becoming a horizontal scrollbar on
+     a phone while leaving the chip its full width wherever there is room: the
+     content div's padding box is the same at every viewport, but this box is
+     the actual screen, so anything that ever runs past the edge is cropped
+     there and never pans.
+
+     Not on the content div for a second reason: an unsent message hangs its
+     Cancel/Interrupt actions outside its bubble (`right-full mr-2`), and
+     clipping to that div's content box would take them out of hit-testing. */
+  .chat-transcript-scroll [data-slot="scroll-area-viewport"] {
+    /* `hidden` and not `clip`: the box scrolls on the other axis, and CSS
+       computes `clip` back to `hidden` whenever its partner is `scroll`. The
+       overhang therefore stays in `scrollWidth`, but no pointer, touch or
+       wheel gesture can reach it, which is what this is for.
+
+       `!important` covers the Base UI manager-chat viewport, whose inline
+       `overflow: scroll` declaration otherwise wins. The task-chat viewport
+       uses the same selector with native scrolling and no scrollbar subtree. */
+    overflow-x: hidden !important;
+  }
+
+  /* When a row happened, stated as the gap since the row above it.
+
+     Absolute for every row shape, which is the entire point. A stamp in flow is
+     invisible at rest and still takes its width, so a row pinned to the
+     transcript's right edge stops meeting that edge; and a row with no line of
+     its own needs the gap above it tuned per shape, which is four rules where
+     there should be one. Out of flow there is one placement.
+
+     `--gutter-gap` off the edge, 8px where there is room. Not less on a wide
+     screen: a row whose content is a FILLED block — a code fence, a bubble, a
+     directed row's band — runs its background out past the column's edge, and a
+     chip parked closer reads as sitting on it rather than beside it.
+
+     The column is flush to its scroller at any width the app is actually used
+     at, so the transcript's right padding IS the gutter. It is 48px (24px on
+     the left, where only the composer's prompt chevron hangs): the widest label
+     is `+NNm`, 38px in Linux Chromium's fallback system font, and 38 + 8 = 46.
+     The scroller still clips sideways, so nothing past the edge can become a
+     pan. */
+  .chat-row-time {
+    position: absolute;
+    top: 0;
+    left: 100%;
+    margin-left: var(--gutter-gap);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 24px;
+    min-width: 22px;
+    padding: 0 2px;
+    border: 0;
+    border-radius: var(--radius-6);
+    background: transparent;
+    color: var(--t3);
+    /* Pinned, not inherited: the chip hangs off rows that set their own family
+       and tracking, and a stamp whose width depends on which row it stamps
+       cannot be fitted to a fixed gutter. */
+    font-family: var(--font-sans);
+    font-size: var(--text-11);
+    line-height: 1;
+    letter-spacing: normal;
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+    transition:
+      background-color var(--dur),
+      color var(--dur),
+      opacity var(--dur);
+  }
+  /* `.iconbtn`'s hover, which is what the copy button below it uses. The two
+     sit in one column a few pixels apart; a different fill on each would read
+     as two unrelated controls. */
+  .chat-row-time:hover {
+    background: var(--bubble);
+    color: var(--t1);
+  }
+  .chat-row-time:focus-visible {
+    outline: var(--focus-ring);
+    outline-offset: 1px;
+  }
+  /* A person's own bubble keeps the same gutter as every other row — the chip
+     just drops below the avatar that occupies the top of that column. Only when
+     the transcript is actually showing faces; without them the column is free
+     and the chip sits level with the bubble like everything else. 36px is the
+     avatar's own centring box (`h-9`), plus 4px of air. */
+  .chat-row-time.is-below-avatar {
+    top: 40px;
+  }
+
+  /* Hidden until the row is hovered. A column of times down a long transcript
+     is something the eye has to skip on every line, and it competes with the
+     identifiers that carry the meaning here; revealed, it answers the one thing
+     the reading cannot — how long the agents took.
+
+     ONE scope for the whole gutter, which is why the copy button opts in here
+     (`.chat-row-act`) rather than using the bubble's own `.reveal-fade`: the
+     two controls stack a few pixels apart, and scoped separately, moving the
+     pointer from one to the other makes the one you just left disappear.
+
+     The chip's reveal is a CHILD selector so an outer anchor lights up its own
+     chip only, never every chip nested inside it (an expanded activity
+     cluster). The button's is not: it sits inside the bubble, and only the
+     gutter's own row has one.
+
+     Touch has no hover state, so a hover-revealed control is simply unreachable
+     there — the same fallback `.reveal` takes. */
+  .chat-row-time,
+  .chat-row-act {
+    opacity: 0;
+    transition: opacity var(--dur);
+  }
+  .chat-row-anchor:hover > .chat-row-time,
+  .chat-row-anchor:hover .chat-row-act {
+    opacity: 1;
+  }
+  /* Touch has no hover, so the gutter is revealed by TAPPING the row it belongs
+     to — `data-acts`, moved between anchors by the delegated listener in
+     `chat-transcript.tsx`.
+
+     NOT shown permanently, which is what `.reveal` does on coarse pointers and
+     is right for it: its consumers reserve their space in layout. These two
+     hang in the column's padding instead, so permanently visible they put a
+     control against the screen edge of every row at once — a second column of
+     chrome down a surface that is meant to read. */
+  @media (hover: none) {
+    .chat-row-anchor[data-acts] > .chat-row-time,
+    .chat-row-anchor[data-acts] .chat-row-act {
+      opacity: 1;
+    }
+  }
+
+  /* A collapsed directed message. 3 lines at the chat body's 15/24 = 72px,
+     six times the transcript's 12px rhythm unit. `line-clamp` rather than a
+     fixed height so a body shorter than 3 lines grows no whitespace and the
+     row needs no measurement to decide whether to clamp. The clamp is applied
+     to the rendered paragraph, not the wrapper, because Milkdown emits block
+     children and clamping a block container would cut at the element boundary
+     instead of the line. */
+  .chat-directed-collapsed > * {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    overflow: hidden;
+  }
+
+  /* A brief — an instruction addressed to the agent named in the sentence,
+     which the reader is only overhearing. Two lines at 15/24 = 48px, four times
+     the 12px rhythm unit, so it stays on the same grid as the three-line
+     preview beside it.
+
+     A brief runs four lines of task framing and constraints, so at the full
+     three-line preview it outweighs the reply it exists to produce.
+
+     LENGTH is the whole lever — the body keeps the t1 every other prose row
+     has. Demoting the ink too would put the sentence header and the prose under
+     it at the same tone, and the row stops reading as a header over a body. */
+  .chat-directed-briefing .chat-directed-collapsed > * {
+    -webkit-line-clamp: 2;
+  }
+
+  /* "Read more", sitting ON the clamped third line rather than claiming a
+     fourth — the 3-line clamp is a rhythm decision and an extra line would
+     undo it. The gradient is what makes that legal: the text runs under the
+     control, so it has to fade out beneath it. Painted in `--content`, the
+     transcript's own surface, so the fade is invisible as a fade. */
+  /* Hidden at rest, revealed by hovering the row it belongs to — the row is the
+     trigger, so a control that is always on screen advertises a second way to do
+     the same thing on every long message. `:focus-visible` reveals it too, or a
+     keyboard would tab to something it cannot see. */
+  .chat-directed-more {
+    opacity: 0;
+    transition: opacity var(--dur);
+  }
+  .chat-directed-row:hover .chat-directed-more,
+  .chat-directed-more:focus-visible {
+    opacity: 1;
+  }
+  /* Touch has no hover to reveal it, and a clamped body that gives no sign of
+     the rest reads as the whole message. It sits on the clamped line, so being
+     visible costs no layout. */
+  @media (hover: none) {
+    .chat-directed-more {
+      opacity: 1;
+    }
+  }
+
+  /* Collapsed placement: ON the clamped third line behind a short fade, rather
+     than claiming a fourth — the 3-line clamp is a rhythm decision and an extra
+     line would undo it. */
+  .chat-directed-more.is-inline {
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    padding-left: 2rem;
+    background: linear-gradient(to right, transparent, var(--row-ground) 1.75rem);
+  }
+
+  /* Every directed row carries a fill — `--hover-soft` under the cursor, and on
+     a reply the sender's own wash underneath that. The geometry below is what
+     makes a fill legal on a prose row.
+
+     VERTICAL: 6px, half the 12px gap between prose blocks,
+     and bled back with an equal negative margin so the row's outer box stays
+     exactly the prose it wraps. Half is the only value that balances: the band
+     ends up with as much air inside it as it leaves outside, because whatever
+     it takes from the gap it takes from its own margins. A smaller value
+     crowds the text inside the band; a larger one crowds the adjacent block.
+
+     In contrast, `.chat-meta-row` includes the 4px insets in its 26px height.
+     A prose band cancels its inset to keep the 12px gap against the agent
+     message and the header aligned with the sender name.
+
+     HORIZONTAL: `--band-bleed`, so the fill has room without moving the text off
+     the column's own left edge. It is a token because EVERY directed band has
+     to be the same width — an inbound reply under an outbound brief is two
+     bands stacked, and one of them cancelling the bleed read as two different
+     objects.
+
+     6px and not `.sb-row`'s 10px: the message column has 8px of channel on
+     either side of it — `gap-x-2` to the avatar track on the left, and the
+     8px before `.chat-row-time` on the right — and a band is only allowed to
+     bleed into space that is actually free. At 10 it ran under the face and
+     under the timestamp chip; 6 leaves 2px of paper against both.
+
+     Square, deliberately: this fill sits directly against the inbound rule, and
+     a radius would round away from it and read as a detached chip beside the
+     marker rather than the row lighting up under the cursor. */
+  .chat-directed-row {
+    /* What is painted behind this row's text: the paper by default, a wash of
+       the sender's own colour on a reply. A variable rather than a literal
+       because "Read more" fades the text out beneath itself and has to paint
+       exactly this — a hardcoded `--content` there shows as a pale rectangle
+       over any tinted row. */
+    --row-ground: var(--content);
+    --band-bleed: 6px;
+    padding: 6px var(--band-bleed);
+    margin: -6px calc(-1 * var(--band-bleed));
+  }
+  /* Only a row that HAS something to reveal reads as pressable. A reply short
+     enough to render whole gets no pointer and no hover state, because clicking
+     it would do nothing. */
+  .chat-directed-row.is-expandable {
+    cursor: pointer;
+  }
+  /* Layered as an IMAGE, not a `background` shorthand: the shorthand resets
+     `background-color` too, and a reply's wash lives there — hover has to
+     composite over it, not replace it. */
+  .chat-directed-row.is-expandable:hover {
+    background-image: linear-gradient(var(--hover-soft), var(--hover-soft));
+  }
+
+  /* Arrived at the agent the transcript is filtered to: a hairline rule and a
+     line-wide indent — the quote convention, which is exactly what a received
+     message is here.
+
+     Direction is a MARKER, not a ground. That is the point of using a rule: the
+     hover fill can then be identical on both row types without a hovered
+     outbound row ever reading as a resting inbound one, which a fill-based cue
+     could not avoid.
+
+     The rule sits on the band's own left edge and the prose is indented past
+     it, which is what makes the quote read as one; what that indent is
+     measured in is the geometry note below. */
+  /* The colour is the SENDER'S OWN — the same avatar background painted on the
+     face in the header a line above (`--peer-hue`, set per row from the same
+     seed). So it is not a new thing to learn: the rule and the wash say "this
+     block is theirs" using the hue already visible in the sender's avatar.
+
+     Only a reply is coloured. Outbound is prose and prose carries no colour —
+     otherwise the transcript stripes, and the emphasis would land back on the
+     brief the reader is only overhearing.
+
+     Both mixes use neutral colors when no hue is set, such as a directed
+     message from a person with no agent avatar.
+
+     GEOMETRY: one 12px rhythm unit on every side, and — unlike every other
+     directed row — NOT bled back VERTICALLY. Horizontally it keeps
+     `--band-bleed` along with every other directed row, so that all of them are
+     one width; the indent below is measured from the COLUMN, which is where the
+     prose it is quoted beside starts, not from the band's edge.
+
+     The bleed keeps an unfilled row's outer box exactly the prose it wraps,
+     which is right while the padding is invisible: dead space that pushes the
+     reading apart for nothing. On a filled row that padding is the object's
+     air, and the 12px gap between blocks is measured from the
+     object's EDGE — the same way it is measured from a bubble's edge, not from
+     the text inside one. A bled band can never hold more than half the gap no
+     matter what its padding says, because it returns every pixel to its own
+     margins; it reads shrink-wrapped around its text at any value.
+
+     The reply's measure is therefore one unit narrower on each side than the
+     brief above it — which is what a quoted block should look like.
+
+     The unit is OPTICAL, which is why the four numbers are not all 12. What the
+     eye measures the top and left gaps against is the sender's 14px avatar, and
+     two things sit between it and the band's edge that the padding box does not
+     know about: the 1px rule on the left, and 2px of half-leading above, since
+     that avatar is centred in an 18px line box. Both are subtracted; at a flat
+     12 the top reads visibly wider than the left.
+
+     The left then takes 2px BACK on top of that. A circle tangent to a straight
+     edge reads closer to it than a flat edge at the same distance does, and the
+     rule beside it pulls the eye further still, so a left gutter that measures
+     equal looks tight. Every banded row opens with that avatar (an inbound
+     message always names its sender), so both corrections are always the right
+     ones to make. */
+  .chat-directed-inbound {
+    --row-ground: color-mix(in srgb, var(--peer-hue, var(--content)) 6%, var(--content));
+    border-left: 1px solid color-mix(in srgb, var(--peer-hue, var(--line)) 55%, var(--line));
+    background-color: var(--row-ground);
+    /* The BLOCK bleed is cancelled (see above); the inline one is not — every
+       directed band is the same width, and this one keeps its indent by adding
+       to its padding rather than by being narrower than its neighbours. */
+    margin-block: 0;
+    margin-inline: calc(-1 * var(--band-bleed));
+    padding: 10px calc(12px + var(--band-bleed)) 12px calc(13px + var(--band-bleed));
+  }
+
+  /* ── Result submission card ──────────────────────────────────────────
+     The transcript's milestone treatment. A submitted Result is the task's
+     closing document, so every attempt is one bounded card, whatever became
+     of it, tinted in the tone of the chip at the end of its header: amber
+     while it waits (on the reader or on a pass), green once accepted, red
+     when a pass could not run, grey once it was set aside.
+
+     A closed object holds its own air: 12px on every side. Unlike a band it
+     takes that air from ITSELF and bleeds nowhere — the prose moves 12px in
+     and the card stays exactly on the message column. A band may borrow the
+     8px channel beside the column because it has no edge to see; a bordered
+     card put there runs its own line up against the sender's avatar, and a
+     circle beside a straight edge already reads closer than it measures.
+
+     The row inside gives up its own bleed (`--band-bleed: 0`): the card is
+     the band, and a second one nested inside it would pull the text back out
+     to the fill's edge. It keeps painting its ground from the same mix so a
+     fade over it can never flash a pale rectangle. */
+  .result-card {
+    --result-card-tone: var(--tone-inactive);
+    --result-card-wash: color-mix(in srgb, var(--result-card-tone) 10%, var(--content));
+    /* The edge is drawn in the tone rather than in `--line`; the mix is the
+       one the inbound rule already uses for a coloured hairline. */
+    border: 1px solid color-mix(in srgb, var(--result-card-tone) 55%, var(--line));
+    padding: 12px;
+    border-radius: 8px;
+    background: var(--result-card-wash);
+  }
+  .result-card.is-attention {
+    --result-card-tone: var(--tone-attention);
+  }
+  .result-card.is-accepted {
+    --result-card-tone: var(--tone-active);
+  }
+  .result-card.is-error {
+    --result-card-tone: var(--tone-error);
+  }
+  .result-card .chat-directed-row {
+    --band-bleed: 0px;
+    --row-ground: var(--result-card-wash);
+  }
+  /* Both gutter items point at the row's first LINE, not at its box: the
+     sender's face names whoever wrote that line, and the stamp says when it
+     arrived. A bordered card insets that line by its own edge and padding, so
+     both take the same inset — otherwise the face sits beside the card's top
+     border with the name it belongs to a line and a half below it. */
+  .chat-row:has(.result-card) > .chat-row-sender {
+    padding-top: calc(12px + 1px);
+  }
+  .chat-row-anchor:has(.result-card) > .chat-row-time {
+    top: calc(12px + 1px);
+  }
+
+  /* ── Channel post card ───────────────────────────────────────────────
+     A reply an agent posted outside unc — a Slack thread, a PR comment —
+     shown as it landed there: the sentence naming where sits above, and the
+     card is the message itself. Paper with a plain hairline rather than a
+     tinted wash, because nothing about a post has a state worth a colour
+     until it fails; a failed delivery takes the error edge.
+
+     Same air and bleed rules as the Result card, for the same reasons. The
+     sentence is OUTSIDE the card, so the gutter keeps its default inset. */
+  .channel-post-card {
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 12px;
+    background: var(--content);
+  }
+  .channel-post-card.is-error {
+    border-color: color-mix(in srgb, var(--tone-error) 55%, var(--line));
+  }
+  .channel-post-card .chat-directed-row {
+    --band-bleed: 0px;
+  }
+
+  /* The fade behind "Read more" has to paint whatever is actually behind it —
+     the row's own ground at rest, the hover fill over it on hover. */
+  .chat-directed-row.is-expandable:hover .chat-directed-more.is-inline {
+    background:
+      linear-gradient(to right, transparent, var(--hover-soft) 1.75rem),
+      linear-gradient(to right, transparent, var(--row-ground) 1.75rem);
+  }
+
+  /* Right rail: outcomes that came from outside the agents (a person approving
+     a plan, the forge merging a PR). `margin-left: auto` inside the message
+     column rather than the 1.75rem avatar track — that track is only present
+     when `showUserAvatar` is, so a rail row placed there would jump columns on
+     a single-author task. `.chat-meta-stack` needs it too, or an expandable
+     rail row would stay left while its row moved. */
+  .chat-meta-row.is-rail,
+  .chat-meta-stack:has(> .chat-meta-row.is-rail) {
+    margin-left: auto;
+  }
+  .chat-meta-row.is-rail {
+    text-align: right;
+  }
+  .chat-meta-stack {
+    display: flex;
+    width: fit-content;
+    /* Tracks `.chat-meta-row`: a stack that capped shorter than the rows it
+       wraps would put the cap back. */
+    max-width: 100%;
+    min-width: 0;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+  }
+
+  /* Fixed leading-glyph slot: text glyphs such as ✻ and 12px Lucide icons
+     have different intrinsic widths. Centering both in the same 14px box keeps
+     their visual axes—and the tool names that follow—perfectly aligned. */
+  .chat-meta-icon {
+    display: inline-flex;
+    width: 14px;
+    height: 14px;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* Goal-mode reported-progress bar — no shared progress primitive exists
+     yet in the vocabulary. */
+  .sb-progress {
+    height: 8px;
+    width: 100%;
+    overflow: hidden;
+    border-radius: 999px;
+    background: var(--sel);
+  }
+  .sb-progress > span {
+    display: block;
+    height: 100%;
+    border-radius: 999px;
+    background: var(--primary);
+    transition: width var(--dur);
+  }
+
+  /* === chat === */
+
+  /* Bubble shell for user turns. Agent prose is plain text; every structured
+     transcript event uses `.chat-meta-row` above. Radius 12; vertical padding
+     + min-height make a single 14px/20px line exactly 36px. */
+  /* 15/24 — the SAME type as agent prose (`leading-relaxed` on 15px). Both
+     voices sit in one reading column; the fill is the only thing that should
+     tell them apart. Stated explicitly rather than inherited so a change to the
+     transcript's default can't silently resize the bubble. */
+  .chat-bubble {
+    border-radius: var(--radius-12);
+    min-height: 40px;
+    padding: 8px 16px;
+    font-size: var(--text-15);
+    line-height: 24px;
+  }
+
+  /* Unsent (queued, not yet delivered) user turn. The FILL breathes between its
+     settled value and `--bubble-user-strong` — a user turn has a surface, so it
+     can carry the not-settled-yet signal that an agent delta gives with opacity
+     alone. This is the ONLY channel: the prose used to `animate-pulse` in phase
+     with it, but two fades stacked on a short message read as disabled rather
+     than queued. Owns `background` outright, which is why the consumer drops
+     its `bg-[var(--bubble-user)]` utility when unsent — a utility would
+     otherwise win the cascade against this component layer. */
+  .chat-bubble.unsent {
+    animation: unsent-bubble 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+  }
+
+  /* Composer send: the screen's one filled primary button. `.iconbtn` uses
+     `all: unset`, so the combined selector sets both background and text
+     color with enough specificity to hold regardless of source order. */
+  .iconbtn.btn-primary {
+    background: var(--primary);
+    color: var(--primary-fg);
+  }
+  .iconbtn.btn-primary:hover {
+    background: color-mix(in oklab, var(--primary) 80%, transparent);
+  }
+
+  /* Action group on an unsent user bubble. It sits OUTSIDE the bubble, in the
+     empty column to its left, so it needs no fill and no gradient: nothing runs
+     underneath it to occlude. The opaque-pill-plus-gradient version existed
+     only because it used to overlay the prose. */
+  .bubble-acts {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  /* The two action tiers — send-now and discard. They sit ON the bubble's own
+     fill, so `.iconbtn` is unusable here: its hover is `--bubble`, which IS that
+     fill. One shape and one hover mechanic for both; only the ink differs, and
+     the hover tint is mixed from `currentColor` so each tier tints with its own
+     colour instead of jumping to an unrelated one. The danger tier carries its
+     red AT REST — a control that only turns red under the pointer gives its
+     warning after the aim is already taken. */
+  .bubble-act {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    border: 0;
+    border-radius: var(--radius-6);
+    background: transparent;
+    color: var(--t2);
+    cursor: pointer;
+    transition:
+      background-color var(--dur),
+      color var(--dur);
+  }
+  .bubble-act:hover {
+    color: var(--t1);
+    background: color-mix(in srgb, currentColor 14%, transparent);
+  }
+  .bubble-act:focus-visible {
+    outline: var(--focus-ring);
+    outline-offset: 1px;
+  }
+  .bubble-act.danger,
+  .bubble-act.danger:hover {
+    color: var(--tone-error);
+  }
+}
+
+/* The attention tone on a CONTROL rather than a status pill, so the chat's
+   "Review plan" button carries the same amber as the Review chip for the state
+   it acts on. The one place a tone wash lands on a button: the wash is what
+   ties the two together. Values mirror `.chip.attention`.
+
+   MUST be a utility, not a component: it is applied over a shadcn Button whose
+   `variant="outline"` background/border/text are themselves utilities. From
+   `components` this loses the cascade at any specificity and the button stays
+   grey. `:hover` restates `color` for the same reason — the variant's
+   `hover:text-accent-foreground` would otherwise take it. */
+@layer utilities {
+  .btn-attention {
+    background: color-mix(in srgb, var(--tone-attention) 20%, transparent);
+    color: color-mix(in srgb, var(--tone-attention) 85%, var(--t1));
+    border-color: color-mix(in srgb, currentColor 30%, transparent);
+  }
+  .btn-attention:hover {
+    background: color-mix(in srgb, var(--tone-attention) 30%, transparent);
+    color: color-mix(in srgb, var(--tone-attention) 85%, var(--t1));
+  }
+  /* A split button's segments share one fill: the open chevron keeps the idle
+     amber over the variant's `aria-expanded:` utilities, and hovering either
+     half fills both. Hover comes last so it wins at the same specificity. */
+  [data-split-button] > .btn-attention[aria-expanded="true"] {
+    background: color-mix(in srgb, var(--tone-attention) 20%, transparent);
+    color: color-mix(in srgb, var(--tone-attention) 85%, var(--t1));
+  }
+  [data-split-button]:hover > .btn-attention {
+    background: color-mix(in srgb, var(--tone-attention) 30%, transparent);
+    color: color-mix(in srgb, var(--tone-attention) 85%, var(--t1));
+  }
+  /* ── Cover popups (`components/ui/popup-cover.tsx`) ─────────────────────
+     The Positioner holds the measured paint, shield, sized popup and inert
+     trigger clone. The tab and panel share a clipped surface and outline.
+     A joined control (split button, segmented track) is the tab as a whole. */
+  [data-slot="popup-cover-positioner"] {
+    pointer-events: none;
+  }
+  [data-slot="popup-cover-shield"] {
+    position: absolute;
+    z-index: 0;
+    pointer-events: none;
+  }
+  [data-slot="popup-cover-shield"] > span {
+    position: absolute;
+    inset: 0;
+    pointer-events: auto;
+    border-radius: inherit;
+  }
+  .cover-popup {
+    /* Neutral tone. `.menu-attention` and `.menu-primary` restate these. */
+    --menu-edge: var(--line-strong);
+    --menu-sep: var(--cover-edge, var(--menu-edge));
+    --menu-line: var(--line);
+    --menu-hl: var(--sel);
+    --menu-ink: var(--t1);
+    --menu-icon: var(--t2);
+    --cover-radius: 10px;
+    /* Size bounds: the caller's `minWidth`/`maxWidth`/`maxHeight` props, all
+       inside the room Base UI measured. min-width is clamped to the same
+       maximum as max-width, so a caller's maximum always holds. */
+    --cover-aw: var(--available-width, 100vw);
+    --cover-mw: min(var(--cover-max, 100vw), var(--cover-aw));
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    max-width: var(--cover-mw);
+    min-width: min(var(--cover-min, 0px), var(--cover-mw));
+    max-height: min(var(--cover-max-h, 100dvh), var(--available-height, 100dvh));
+    /* The frame holds the body edge to edge; spacing belongs to the body. */
+    padding: 0;
+    border: 1px solid var(--cover-edge, var(--menu-edge));
+    border-radius: var(--cover-radius);
+    box-shadow: var(--shadow-float);
+  }
+  /* A floor of the anchor's width plus its tab edges, capped by available room. */
+  .cover-popup[data-cover-twin] {
+    position: relative;
+    z-index: 1;
+    pointer-events: none;
+    min-width: min(
+      max(var(--cover-min, 0px), calc(var(--anchor-width, 0px) + 2 * var(--cover-e, 0px))),
+      var(--cover-mw)
+    );
+  }
+  .cover-popup[data-cover-twin] > * {
+    pointer-events: auto;
+  }
+  /* Closing, the cover lets presses through to the page, as Base UI's own
+     `pointer-events: none` on the positioner would if nothing restated it. */
+  [data-slot="popup-cover-positioner"]:not([data-open]) > [data-slot="popup-cover-shield"] > span,
+  [data-slot="popup-cover-positioner"]:not([data-open]) > .cover-popup * {
+    pointer-events: none;
+  }
+  /* Menus, selects and comboboxes wear the trigger's resting fill over the
+     surface the trigger sits on. Publish the paint recipe on the logical
+     Popup too, so nested triggers can resolve it even when the cut surface
+     is a sibling. Scroll arrows share the same recipe. */
+  .cover-popup[data-ground="trigger"],
+  [data-slot="popup-cover-paint"][data-ground="trigger"] {
+    --cover-painted-ground:
+      linear-gradient(var(--cover-rest, transparent), var(--cover-rest, transparent)),
+      var(--cover-surface, var(--float-bg));
+  }
+  .cover-popup[data-ground="content"],
+  [data-slot="popup-cover-paint"][data-ground="content"] {
+    --cover-painted-ground: var(--content);
+  }
+  .cover-popup[data-ground="trigger"],
+  .cover-popup[data-ground="trigger"] [data-slot^="select-scroll"] {
+    background: var(--cover-painted-ground);
+  }
+  /* The page ground is `--grad` fixed to the viewport. The positioner's
+     transform makes `fixed` behave as `scroll`, so the copy is sized to the
+     viewport and shifted back by the popup's own offset (set by the hook). */
+  .cover-popup[data-surface="page"],
+  .cover-popup[data-surface="page"] [data-slot^="select-scroll"] {
+    background-origin: border-box;
+    background-size: var(--cover-vw, 100vw) var(--cover-vh, 100vh);
+    background-position: var(--cover-bx, 0px) var(--cover-by, 0px);
+  }
+  /* Panels with a twin keep a transparent layout border and clipped scroll
+     body. Their background, outline and shadow belong solely to the ornament. */
+  .cover-popup[data-cover-twin] {
+    --cover-e: 1px;
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+  }
+  [data-slot="popup-cover-paint"] {
+    position: absolute;
+    z-index: 0;
+    visibility: hidden;
+    pointer-events: none;
+    filter: var(--shadow-cover);
+  }
+  [data-slot="popup-cover-paint"][data-ready] {
+    visibility: visible;
+  }
+  [data-slot="popup-cover-paint"] > span,
+  [data-slot="popup-cover-paint"] > svg {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+  }
+  [data-slot="popup-cover-paint"] > svg {
+    overflow: visible;
+  }
+  [data-slot="popup-cover-paint"] > span {
+    background: var(--cover-painted-ground);
+  }
+  [data-slot="popup-cover-paint"][data-surface="page"] > span {
+    background-size: var(--cover-vw, 100vw) var(--cover-vh, 100vh);
+    background-position: var(--cover-bx, 0px) var(--cover-by, 0px);
+  }
+  [data-slot="popup-cover-outline"],
+  [data-slot="popup-cover-async-stroke"],
+  [data-slot="popup-cover-comet"] {
+    fill: none;
+    stroke-width: 1px;
+  }
+  [data-slot="popup-cover-outline"] {
+    stroke: var(--cover-edge, var(--float-line));
+  }
+  [data-slot="popup-cover-async-stroke"],
+  [data-slot="popup-cover-comet"] {
+    stroke: none;
+  }
+  [data-cover-async="saving"] [data-slot="popup-cover-async-stroke"] {
+    stroke: color-mix(in srgb, var(--tone-attention) 45%, transparent);
+  }
+  [data-cover-async="saving"] [data-slot="popup-cover-comet"] {
+    stroke: var(--tone-attention);
+    stroke-dasharray: 12 88;
+    stroke-linecap: round;
+    animation: cover-comet 2.8s linear infinite;
+  }
+  [data-cover-async="saved"] [data-slot="popup-cover-async-stroke"] {
+    stroke: var(--tone-done);
+    animation: cover-saved-fade 0.6s ease-out 0.1s both;
+  }
+  [data-cover-async="error"] [data-slot="popup-cover-async-stroke"] {
+    stroke: var(--tone-error);
+    animation: cover-error-fade 0.9s ease-out 0.3s both;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    [data-cover-async] [data-slot="popup-cover-async-stroke"] {
+      animation: none;
+    }
+    [data-cover-async="saving"] [data-slot="popup-cover-async-stroke"] {
+      stroke: var(--tone-attention);
+    }
+    [data-slot="popup-cover-comet"] {
+      display: none;
+    }
+  }
+
+  /* The clone is laid out even during its resting-paint measurement.
+     Detached and unmeasured clones stay invisible and inert. */
+  [data-slot="popup-cover-twin"] {
+    position: absolute;
+    z-index: 3;
+    display: flex;
+    opacity: 0;
+    pointer-events: none;
+  }
+  .cover-popup[data-twin="attached"] ~ [data-slot="popup-cover-twin"] {
+    opacity: 1;
+  }
+  [data-slot="popup-cover-positioner"][data-open] > [data-slot="popup-cover-paint"],
+  [data-slot="popup-cover-positioner"][data-open]
+    > .cover-popup[data-twin="attached"]
+    ~ [data-slot="popup-cover-twin"] {
+    animation: cover-layer-in 100ms both;
+  }
+  [data-slot="popup-cover-positioner"]:not([data-open]) > [data-slot="popup-cover-paint"],
+  [data-slot="popup-cover-positioner"]:not([data-open])
+    > .cover-popup[data-twin="attached"]
+    ~ [data-slot="popup-cover-twin"] {
+    animation: cover-layer-out 100ms both;
+  }
+
+  /* Tones. A split button's menu wears its segments' colour
+     (`splitButtonMenuClass`). Attention: the amber of the button over its
+     surface; the text stays `--t1` (the amber label measures ~2.3:1 on this
+     fill, too faint for 13px rows) and the icons take the amber ink. */
+  .menu-attention {
+    --menu-edge: color-mix(
+      in srgb,
+      color-mix(in srgb, var(--tone-attention) 85%, var(--t1)) 30%,
+      transparent
+    );
+    --menu-sep: color-mix(in srgb, var(--tone-attention) 30%, transparent);
+    --menu-line: color-mix(in srgb, var(--tone-attention) 30%, transparent);
+    --menu-hl: color-mix(in srgb, var(--tone-attention) 16%, transparent);
+    --menu-icon: color-mix(in srgb, var(--tone-attention) 85%, var(--t1));
+  }
+  .menu-primary {
+    --menu-edge: transparent;
+    --menu-sep: color-mix(in srgb, var(--primary-foreground) 20%, transparent);
+    --menu-line: color-mix(in srgb, var(--primary-foreground) 20%, transparent);
+    --menu-hl: color-mix(in srgb, var(--primary-foreground) 15%, transparent);
+    --menu-ink: var(--primary-foreground);
+    --menu-icon: var(--primary-foreground);
+  }
+}
+
+/* Attention-toned text and the Syncing status-line bar, mixed like
+   `.chip.attention`. */
+@layer utilities {
+  .text-attention {
+    color: color-mix(in srgb, var(--tone-attention) 85%, var(--t1));
+  }
+  .sync-bar {
+    background: color-mix(in srgb, var(--tone-attention) 70%, transparent);
+  }
+}
+
+/* Declared outside the layer: `@keyframes` is not layered, and keeping it here
+   avoids any question of which `@layer components` block owns it. */
+@keyframes unsent-bubble {
+  0%,
+  100% {
+    background-color: var(--bubble-user);
+  }
+  50% {
+    background-color: var(--bubble-user-strong);
+  }
+}
+
+/* Declared outside the layer, like `unsent-bubble` above. */
+@keyframes pulse-soft {
+  0%,
+  100% {
+    opacity: var(--pulse-peak);
+  }
+  50% {
+    opacity: var(--pulse-floor);
+  }
+}
+
+/* === left-sidebar === */
+@layer components {
+  /* ── Mode rail (sidebar top strip) ───────────────────────────────────────
+     Buttons can carry a label, but only ONE is expanded at a time: the hovered
+     mode, or the selected one when nothing is hovered. Every label at once does
+     not fit, and expanding a second on hover would reflow the rail under the
+     pointer — so the single label moves and the rail's width never changes. */
+  .lsb-rail {
+    container-type: inline-size;
+    container-name: lsb-rail;
+  }
+
+  /* Follows the settings pages' `chrome` tab vocabulary (`ui/tabs.tsx`) so the
+     two chrome rows read as one system: 32px, radius 8, t2 label over a t3
+     icon, `--bubble` on hover, `--t1` + `--primary` icon when active.
+
+     Keeps `.iconbtn.on`'s `--primary-soft` fill, which chrome tabs omit: those
+     always show a label, whereas this rail collapses to icons, where the fill
+     is the only thing marking the active mode.
+
+     Overrides `.iconbtn`'s `display: grid`; a label beside the icon needs flex.
+     Padding is symmetric so a label-less button is exactly square. */
+  .lsb-mode {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    /* Required after `.iconbtn`'s `all: unset` — see `.seg-item`. Without it
+       `min-width: 32px` + `padding: 0 8px` measures 48 and every width the
+       container query below is tuned against is wrong. */
+    box-sizing: border-box;
+    height: 32px;
+    min-width: 32px;
+    padding: 0 8px;
+    color: var(--t2);
+  }
+  .lsb-mode svg {
+    color: var(--t3);
+  }
+  .lsb-mode:hover {
+    background: var(--bubble);
+    color: var(--t1);
+  }
+  .lsb-mode:hover svg {
+    color: var(--t1);
+  }
+  .lsb-mode.on,
+  .lsb-mode.on:hover {
+    background: var(--primary-soft);
+    color: var(--t1);
+  }
+  .lsb-mode.on svg {
+    color: var(--primary);
+  }
+  /* A scroller whose edge has content hidden past it fades there instead of
+     clipping hard under the chrome above or above the footer below. A mask,
+     not a drawn line: anything drawn along the junction would cut under the
+     left rail's tabs. The overflow attributes come from Base UI's ScrollArea
+     root, or from `useScrollOverflowEdges` on a plain scroller. */
+  .scroll-fade {
+    --fade-top: 0px;
+    --fade-bottom: 0px;
+    mask-image: linear-gradient(
+      to bottom,
+      transparent 0,
+      #000 var(--fade-top),
+      #000 calc(100% - var(--fade-bottom)),
+      transparent 100%
+    );
+  }
+  .scroll-fade[data-overflow-y-start] {
+    --fade-top: 16px;
+  }
+  .scroll-fade[data-overflow-y-end] {
+    --fade-bottom: 16px;
+  }
+  /* Animates `grid-template-columns` 0fr → 1fr, not a `max-width`: `1fr`
+     resolves to the label's exact intrinsic width, so the motion is
+     proportional throughout, where a guessed max-width finishes revealing the
+     text early and then animates nothing. Needs the inner element — the
+     clipping belongs on the grid ITEM, not the track.
+
+     One duration and one easing across all three properties; staggered end
+     times read as separate steps. Not `--dur` (0.12s), which is tuned for
+     recolour, not geometry. */
+  .lsb-mode-label {
+    display: grid;
+    grid-template-columns: 0fr;
+    margin-left: 0;
+    opacity: 0;
+    font-size: 13px;
+    transition:
+      grid-template-columns 0.22s ease-out,
+      margin-left 0.22s ease-out,
+      opacity 0.22s ease-out;
+  }
+  .lsb-mode-label > span {
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+  .lsb-mode-label.shown {
+    grid-template-columns: 1fr;
+    margin-left: 6px;
+    opacity: 1;
+  }
+  /* Icons-only below the width where the rail's WIDEST label ("Schedule")
+     still fits. Fixed furniture, against the container's CONTENT box (the nav's
+     own 14px side padding is already excluded):
+       6 mode buttons  6 × 32 = 192
+       gaps            7 × 4  =  28   (8 children: 6 modes, spacer, search)
+       search button            32
+                              = 252
+     One expanded label adds ~68 (≈62px of 13px text + its 6px margin; the
+     button's 16px padding is already inside the 32), so ~320 is the break-even
+     and 322 is the first width with headroom. "Docs" is shorter than
+     "Schedule", so the sixth mode only changes the fixed term.
+     The 296px sidebar floor puts this container at 268 — icons-only by default;
+     labels start appearing once the sidebar is dragged past ~350. */
+  @container lsb-rail (max-width: 321px) {
+    /* Below the break-even the label can never be seen, so `.shown` has to hold
+       the collapsed geometry outright — clamping width alone leaves the 1fr
+       track and the armed transition, and hovering a mode still runs a 0.22s
+       animation on nothing. */
+    .lsb-mode-label,
+    .lsb-mode-label.shown {
+      grid-template-columns: 0fr;
+      max-width: 0;
+      margin-left: 0;
+      opacity: 0;
+      transition: none;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .lsb-mode-label {
+      transition: none;
+    }
+  }
+
+  /* A source tab carries its pane's most urgent row mark (`sourceTabMarks`)
+     in the icon-button's top-right corner; More-menu items carry it inline.
+     The dot is the shared `StatusMarkDot`, scaled so a ping halo stays
+     inside the 28px button. */
+  .lsb-mode-mark {
+    position: absolute;
+    top: 3px;
+    right: 3px;
+    display: flex;
+    transform: scale(0.75);
+    pointer-events: none;
+  }
+  .lsb-mode-mark.inline {
+    position: static;
+    transform: none;
+  }
+
+  /* Account-avatar trigger. The visual avatar itself is shared with the chat
+     transcript; this shell only owns button interaction and focus behavior. */
+  .lsb-avatar {
+    all: unset;
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    cursor: pointer;
+  }
+  .lsb-avatar:hover {
+    filter: brightness(1.08);
+  }
+  .lsb-avatar:focus-visible {
+    outline: var(--focus-ring);
+    outline-offset: 2px;
+  }
+
+  /* Avatar floating menu, anchored above its trigger (mode rail sits at the
+     sidebar's bottom edge, so the menu must open upward). */
+  .lsb-avatar-menu {
+    position: absolute;
+    right: 0;
+    bottom: calc(100% + 8px);
+    min-width: 150px;
+    z-index: 10;
+  }
+}
+
+/* === settings surfaces (account, org, project) === */
+@layer components {
+  /* ── Segmented control (theme picker, git provider, runtime provider) ─── */
+  /* 32px overall: 26px items inside the track's 3px padding. `align-items:
+     center` is required — items carry an explicit height, so they opt out of
+     the default `stretch` and would otherwise sit at the top of the track. */
+  .seg {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    border-radius: var(--radius-8);
+    background: var(--tint);
+  }
+  .seg-item {
+    all: unset;
+    /* Required after `all: unset`: `box-sizing` is not inherited, so `unset`
+       resolves to `content-box` and outranks Tailwind's preflight `*` rule.
+       Without it the 1px border sits outside the 26px and the item is 28. */
+    box-sizing: border-box;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 26px;
+    font-size: 13px;
+    font-weight: 500;
+    padding: 0 12px;
+    border-radius: var(--radius-6);
+    color: var(--t2);
+    cursor: pointer;
+    text-align: center;
+    border: 1px solid transparent;
+  }
+  .seg-item:hover {
+    color: var(--t1);
+  }
+  .seg-item:focus-visible {
+    outline: var(--focus-ring);
+    outline-offset: 1px;
+  }
+  .seg-item.active {
+    background: var(--content);
+    color: var(--t1);
+    border-color: var(--line);
+  }
+
+  /* ── Settings collection table ──────────────────────────────────────────
+     13px cells; bold `--t1` headers sit above the table's existing hairline
+     `--line` row border (shadcn Table already re-points `border` → `--line`).
+     `.mono` marks identifier cells (slugs, aliases, token fragments). Emitted
+     by `<SettingsTable>`; consumers never spell the class themselves. */
+  .settings-table {
+    font-size: 13px;
+  }
+  .settings-table th {
+    font-weight: 700;
+    color: var(--t1);
+  }
+  .settings-table .mono {
+    font-family: var(--font-mono);
+    /* One step below the table's 13px: SF Mono is wider and heavier than SF,
+       so a matched px reads a size LARGER and an identifier cell ends up
+       shouting over the sans columns beside it. */
+    font-size: 12px;
+    color: var(--t3);
+  }
+  /* The name column carries weight. A deliberate departure from the tokens'
+     "hierarchy is colour, not weight" rule — that rule governs
+     36px nav ROWS, where a title stands alone. In a dense table the name sits
+     inline with four attribute columns at the same size, and t1-vs-t3 alone
+     did not separate the row's identity from its metadata. 500, not 600: the
+     header rule above is already 700 and a name should not rival it.
+     Declared AFTER `.mono` on purpose: a name that happens to be an identifier
+     (the MCP alias) keeps the mono face and its 12px step, but takes the name
+     column's ink rather than `.mono`'s muted tier. */
+  .settings-table .name {
+    font-weight: 500;
+    color: var(--t1);
+  }
+  /* Mono needs a bigger step. The sans face has a real 500, but the monospace
+     stack ships 400 and 700 only, so 500 rounds straight back down to regular
+     and a mono name column looked untouched. */
+  .settings-table .mono.name {
+    font-weight: 600;
+  }
+}
+
+/* === brand mark === */
+
+/* Declared outside the layer, like `unsent-bubble` above: `@keyframes` is not
+   layered. The mark never changes shape; each stroke fades between 35% and full
+   ink with a slight scale, so a wait reads as the mark at rest. */
+@keyframes brand-breathe {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.97);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@layer components {
+  /* Scaled about the viewBox centre, so both strokes shrink toward the same
+     point and the interlock keeps its join. */
+  .brand-breathe path {
+    transform-box: view-box;
+    transform-origin: center;
+    animation: brand-breathe 2s ease-in-out infinite;
+  }
+  /* A quarter beat behind, so the two strokes swell one after the other
+     rather than pulsing as one shape. */
+  .brand-breathe path:nth-child(2) {
+    animation-delay: 0.25s;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .brand-breathe path {
+    animation: none;
+  }
+}
+
+/* Anchored feedback: one surface and editor language across all review hosts. */
+@layer components {
+  .comment-card {
+    width: 360px;
+    max-width: 100%;
+    padding: 12px 16px;
+    border-radius: var(--radius-12);
+    background: var(--content);
+    color: var(--t1);
+    font-size: var(--text-14);
+    line-height: 22px;
+  }
+  .comment-editor-input,
+  .comment-editor-input .ProseMirror {
+    min-height: 22px;
+    max-height: 40vh;
+    overflow-y: auto;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    padding: 0;
+    box-shadow: none;
+    outline: none;
+    line-height: 22px;
+  }
+  .comment-editor-input:focus-visible {
+    border: 0;
+    box-shadow: none;
+    outline: none;
+  }
+  .comment-editor-input .ProseMirror p {
+    margin-block: 0;
+  }
+  .comment-card-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 8px;
+  }
+  .comment-card-save,
+  .comment-card-trash,
+  .comment-navigator-clear {
+    min-height: 24px;
+    border: 0;
+    border-radius: var(--radius-8);
+    padding: 2px 8px;
+    background: var(--tint);
+    color: var(--t2);
+    font-size: var(--text-12);
+    cursor: pointer;
+  }
+  .comment-card-trash {
+    display: grid;
+    place-items: center;
+    width: 24px;
+    padding: 4px;
+    background: transparent;
+  }
+  .comment-card-trash:hover {
+    color: var(--tone-error);
+    background: var(--tone-error-soft);
+  }
+  .comment-card-save:hover,
+  .comment-navigator-clear:hover {
+    color: var(--t1);
+    background: var(--sel);
+  }
+  .comment-card button:focus-visible,
+  .comment-navigator button:focus-visible {
+    outline: var(--focus-ring);
+    outline-offset: 2px;
+  }
+  /* The shared disabled rule: the control fades to 50%. */
+  .comment-card button:disabled,
+  .comment-navigator button:disabled {
+    cursor: default;
+    opacity: 0.5;
+  }
+  /* Count carried by an action button; decorative, the label names the action. */
+  .btn-count {
+    display: inline-grid;
+    min-width: 18px;
+    height: 18px;
+    place-items: center;
+    padding: 0 4px;
+    border-radius: var(--radius-6);
+    background: color-mix(in oklab, currentColor 16%, transparent);
+    font-size: var(--text-11);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+  }
+  /* The popover body; its frame (ground, edge, radius, shadow) is the cover
+     skin's. */
+  .comment-navigator {
+    width: 360px;
+    max-width: calc(100vw - 24px);
+    padding: 8px;
+    gap: 0;
+    color: var(--t1);
+  }
+  .comment-navigator-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 8px 8px;
+    font-size: var(--text-14);
+  }
+  .comment-navigator-list {
+    max-height: min(320px, 50vh);
+    list-style: none;
+    overflow-y: auto;
+    margin: 0;
+    padding: 0;
+  }
+  .comment-navigator-item {
+    display: flex;
+    width: 100%;
+    min-height: 36px;
+    align-items: center;
+    gap: 10px;
+    border: 0;
+    border-radius: var(--radius-8);
+    background: transparent;
+    color: var(--t1);
+    padding: 8px;
+    text-align: left;
+    cursor: pointer;
+  }
+  .comment-navigator-item:hover {
+    background: var(--bubble);
+  }
+  .comment-navigator-number {
+    display: grid;
+    min-width: 20px;
+    height: 20px;
+    place-items: center;
+    flex-shrink: 0;
+    border-radius: 50%;
+    padding: 0 4px;
+    background: var(--tone-attention);
+    color: #23221e;
+    font-size: var(--text-11);
+    font-weight: 600;
+  }
+  .comment-navigator-label,
+  .comment-navigator-detail {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: var(--text-14);
+  }
+  .comment-navigator-detail,
+  .comment-navigator-empty {
+    color: var(--t2);
+    font-size: var(--text-12);
+  }
+  .comment-navigator-empty {
+    padding: 8px;
+    margin: 0;
+  }
+  .comment-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 8px;
+    flex-shrink: 0;
+    padding: 12px 16px;
+    border-top: 1px solid var(--line);
+    background: var(--content);
+  }
+  .comment-bar-note {
+    min-width: 160px;
+    flex: 1;
+  }
+  .comment-bar-spacer {
+    flex: 1;
+  }
+  .comment-bar-actions {
+    margin-left: auto;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .comment-surface-note-input,
+  .comment-surface-note-input .ProseMirror {
+    min-height: 22px;
+    max-height: 176px;
+    line-height: 22px;
+    overflow-y: auto;
+  }
+  /* 1 + 4 + 22 + 4 + 1 = 32px on one line: the height of the default
+     Button beside it, so the note and the bar's actions read as one row. */
+  .comment-surface-note-field {
+    border: 1px solid var(--line);
+    border-radius: var(--radius-8);
+    background: var(--content);
+    padding: 4px 10px;
+  }
+  .comment-surface-note-input .ProseMirror p {
+    margin-block: 0;
+  }
+}
+
+@layer components {
+  /* Containing block for comment layers that scroll natively with the content. */
+  .comment-positioned-root {
+    position: relative;
+  }
+  .comment-anchor-content {
+    position: relative;
+    isolation: isolate;
+  }
+  .comment-union-layer {
+    position: absolute;
+    top: 0;
+    left: 0;
+    z-index: -1;
+    overflow: visible;
+    pointer-events: none;
+    filter: drop-shadow(0 4px 14px rgb(0 0 0 / 0.14));
+  }
+  .comment-union-shape {
+    fill: var(--content);
+    animation: comment-surface-expand 140ms ease-out both;
+    transform-box: fill-box;
+    transform-origin: top left;
+  }
+  /* The editor is the popover's only scroller. A wide card sits in the scroll
+     content; the narrow sheet is fixed and forwards unconsumed wheel to it. */
+  .comment-anchored-popover {
+    position: absolute;
+    z-index: 50;
+    display: flex;
+    flex-direction: column;
+    width: 360px;
+    overflow: hidden;
+    pointer-events: auto;
+    outline: none;
+    border-radius: var(--radius-12);
+  }
+  .comment-anchored-popover[data-narrow="true"] {
+    width: 448px;
+    box-shadow: var(--shadow-md);
+  }
+  .comment-anchored-popover .comment-card {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    width: 100%;
+    /* `backwards` fill keeps no transform after the animation, so the
+       editor's fixed mention/slash menus resolve against the viewport and
+       their hidden boxes stay out of the card's overflow. */
+    animation: comment-surface-expand 140ms ease-out backwards;
+    transform-origin: top left;
+  }
+  .comment-anchored-popover .comment-editor {
+    min-height: 0;
+    overflow-y: auto;
+  }
+  .comment-anchored-popover .comment-card-footer {
+    flex-shrink: 0;
+  }
+  .comment-anchored-popover[data-narrow="true"] .comment-card {
+    transform-origin: bottom center;
+  }
+}
+
+@keyframes comment-surface-expand {
+  from {
+    opacity: 0;
+    transform: scaleY(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: scaleY(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comment-union-shape,
+  .comment-anchored-popover .comment-card {
+    animation: none;
+  }
+}
+
+@layer components {
+  .comment-anchored-popover[data-anchor-kind="point"] {
+    box-shadow: var(--shadow-md);
+  }
+  .wireframe-comment-dot {
+    position: absolute;
+    z-index: 20;
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border: 0;
+    border-radius: 50%;
+    padding: 0;
+    background: transparent;
+    cursor: pointer;
+  }
+  .wireframe-comment-dot:focus-visible {
+    outline: var(--focus-ring);
+    outline-offset: 2px;
+  }
+  .wireframe-comment-dot-face {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--tone-attention);
+    box-shadow: 0 0 0 2px var(--content);
+    transition:
+      background-color 120ms,
+      box-shadow 120ms;
+  }
+  .wireframe-comment-dot:hover .wireframe-comment-dot-face,
+  .wireframe-comment-dot[aria-expanded="true"] .wireframe-comment-dot-face {
+    background: color-mix(in srgb, var(--tone-attention), var(--t1) 18%);
+    box-shadow: 0 0 0 4px var(--tone-attention-soft);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .wireframe-comment-dot-face {
+    transition: none;
+  }
+}
+
+@layer components {
+  /* Rounded so the line reads as the window's own edge on devices and
+     browsers that round their corners. While the edge shows, everything
+     outside the 12px curve is cut: the ::before's outward spread paints the
+     four corner regions in the shell colour (the rest of it is off-viewport). */
+  .connection-edge {
+    position: fixed;
+    inset: 0;
+    border-radius: 12px;
+    /* One below `.ios-top-edge` (globals.css), which has to be the topmost
+       fixed box at the top-centre point iOS probes. On top of the strip, this
+       transparent box hands iOS no edge colour and the Liquid Glass blur returns. */
+    z-index: 2147483646;
+    pointer-events: none;
+  }
+
+  .connection-edge[data-state="disconnected"] {
+    --connection-edge-color: var(--tone-error);
+  }
+
+  .connection-edge[data-state="updating"] {
+    --connection-edge-color: var(--tone-attention);
+  }
+
+  .connection-edge:not([data-state="live"]) {
+    box-shadow: inset 0 0 0 1.5px var(--connection-edge-color);
+    animation: connection-edge-pulse 1.6s ease-in-out infinite;
+  }
+
+  .connection-edge:not([data-state="live"])::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: 12px;
+    box-shadow: 0 0 0 12px var(--shell);
+    pointer-events: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .connection-edge:not([data-state="live"]) {
+      animation: none;
+    }
+  }
+
+  @keyframes connection-edge-pulse {
+    50% {
+      box-shadow: inset 0 0 0 1.5px
+        color-mix(in srgb, var(--connection-edge-color) 45%, transparent);
+    }
+  }
+}
+
+/* Save feedback — the "steady comet". While saving, a faint
+   amber edge stays on and a wide, soft light circles it (2.8s a lap); saved
+   flashes green and fades quickly, error flashes red and fades slower.
+
+   `--async-tone` is the state colour. `--async-mix` (saved/error fade) and
+   `--async-angle` (the light's position) are the only animated values; they
+   inherit, so a delegate wrapper's animation drives its target. Every paint
+   is `!important`: a ring/shadow/background utility on the same element would
+   otherwise mask it, and under reduced motion no animation lifts it back.
+
+   - Outer edge (default): the element carrying `data-async` gets a 1px
+     box-shadow following its own radius — steady amber while saving (a
+     box-shadow cannot carry the travelling light), then the green/red fade.
+   - `.async-border` and every non-tint `.field`: a visibly bordered box
+     paints the edge UNDER its own border, in the border-box background behind
+     opaque `--content` plus the box's own translucent `--async-fill`, under an
+     optional `--async-top` glyph (the `select.field` chevron). The
+     translucent hairline (`--line`) lets the edge through and
+     stays in place as the edge fades, so the idle handoff needs no rest
+     colour. A checked checkbox (opaque primary border and fill) clears its
+     border and draws the edge over a primary under-layer.
+   - `.async-outer`: a bordered primitive a caller made visually borderless
+     falls back to the complete outer-edge behaviour.
+   - `.async-delegate` → `.async-target`: a wrapper that owns the state hands
+     the paint to one designated bordered descendant (editor drop zones).
+
+   A focused control under save steps its ring out to 2px so the ring never
+   covers the edge; the ring keeps `--focus-ring`'s colour. */
+@property --async-mix {
+  syntax: "<percentage>";
+  inherits: true;
+  initial-value: 100%;
+}
+
+@property --async-angle {
+  syntax: "<angle>";
+  inherits: true;
+  initial-value: 0deg;
+}
+
+@layer components {
+  [data-async="saving"] {
+    --async-tone: var(--tone-attention);
+    animation: async-comet 2.8s linear infinite;
+  }
+
+  [data-async="saving"]:not([data-cover-async-attached]) {
+    box-shadow: 0 0 0 1px var(--async-tone) !important;
+  }
+
+  [data-async="saved"] {
+    --async-tone: var(--tone-done);
+    animation: async-fade 0.6s ease-out 0.1s both;
+  }
+
+  [data-async="error"] {
+    --async-tone: var(--tone-error);
+    animation: async-fade 0.9s ease-out 0.3s both;
+  }
+
+  :is([data-async="saved"], [data-async="error"]):not([data-cover-async-attached]) {
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--async-tone) var(--async-mix), transparent) !important;
+  }
+
+  :is([data-async="saving"], [data-async="saved"], [data-async="error"]):not(
+      [data-cover-async-attached]
+    ):is(:is(.async-border, .field:not(.tint)):not(.async-outer), .async-delegate) {
+    box-shadow: none !important;
+  }
+
+  [data-async="saving"]:is(.async-border, .field:not(.tint)):not(
+      .async-outer,
+      [data-cover-async-attached]
+    ),
+  [data-async="saving"].async-delegate:not([data-cover-async-attached]) .async-target {
+    background:
+      var(--async-top, none) var(--async-top-pos, 0 0) / var(--async-top-size, auto) no-repeat
+        padding-box,
+      linear-gradient(var(--async-fill, transparent), var(--async-fill, transparent)) padding-box,
+      linear-gradient(var(--content), var(--content)) padding-box,
+      conic-gradient(
+          from var(--async-angle),
+          color-mix(in srgb, var(--async-tone) 40%, transparent) 0deg 160deg,
+          var(--async-tone) 280deg,
+          color-mix(in srgb, var(--async-tone) 40%, transparent) 360deg
+        )
+        border-box,
+      linear-gradient(var(--async-under, transparent), var(--async-under, transparent)) border-box !important;
+  }
+
+  :is([data-async="saved"], [data-async="error"]):is(.async-border, .field:not(.tint)):not(
+      .async-outer,
+      [data-cover-async-attached]
+    ),
+  :is([data-async="saved"], [data-async="error"]).async-delegate:not([data-cover-async-attached])
+    .async-target {
+    background:
+      var(--async-top, none) var(--async-top-pos, 0 0) / var(--async-top-size, auto) no-repeat
+        padding-box,
+      linear-gradient(var(--async-fill, transparent), var(--async-fill, transparent)) padding-box,
+      linear-gradient(var(--content), var(--content)) padding-box,
+      linear-gradient(
+          color-mix(in srgb, var(--async-tone) var(--async-mix), transparent),
+          color-mix(in srgb, var(--async-tone) var(--async-mix), transparent)
+        )
+        border-box,
+      linear-gradient(var(--async-under, transparent), var(--async-under, transparent)) border-box !important;
+  }
+
+  :is(
+      [data-async="saving"],
+      [data-async="saved"],
+      [data-async="error"]
+    ).async-border[data-checked]:not(.async-outer, [data-cover-async-attached]) {
+    /* `!important` beats the primitive's dark translucent `--async-fill` utility. */
+    --async-fill: var(--primary) !important;
+    --async-under: var(--primary);
+    border-color: transparent !important;
+  }
+
+  :is([data-async="saving"], [data-async="saved"], [data-async="error"]):focus-visible,
+  :is([data-async="saving"], [data-async="saved"], [data-async="error"]) :focus-visible {
+    outline-offset: 2px !important;
+  }
+
+  /* Static fallback: a solid edge for the state's whole duration. */
+  @media (prefers-reduced-motion: reduce) {
+    [data-async="saving"],
+    [data-async="saved"],
+    [data-async="error"] {
+      animation: none !important;
+    }
+
+    [data-async="saving"]:is(.async-border, .field:not(.tint)):not(
+        .async-outer,
+        [data-cover-async-attached]
+      ),
+    [data-async="saving"].async-delegate:not([data-cover-async-attached]) .async-target {
+      background:
+        var(--async-top, none) var(--async-top-pos, 0 0) / var(--async-top-size, auto) no-repeat
+          padding-box,
+        linear-gradient(var(--async-fill, transparent), var(--async-fill, transparent)) padding-box,
+        linear-gradient(var(--content), var(--content)) padding-box,
+        linear-gradient(var(--async-tone), var(--async-tone)) border-box !important;
+    }
+  }
+}
+
+@keyframes cover-layer-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes cover-layer-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes cover-comet {
+  to {
+    stroke-dashoffset: -100;
+  }
+}
+
+/* Distinct names restart the full flash on a live saved ↔ error transition
+   without restarting it on geometry measurements. */
+@keyframes cover-saved-fade {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes cover-error-fade {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes async-comet {
+  to {
+    --async-angle: 360deg;
+  }
+}
+
+@keyframes async-fade {
+  from {
+    --async-mix: 100%;
+  }
+  to {
+    --async-mix: 0%;
+  }
+}
+
+.chat-child-transition {
+  display: block;
+  border-left: 2px solid color-mix(in srgb, var(--child-transition-tone) 55%, var(--line));
+  padding: 1px 0 1px 12px;
+  font-size: 14px;
+  color: var(--t2);
+}
+
+.chat-child-transition strong {
+  color: var(--t1);
+  font-weight: 500;
+}
+
+a.chat-child-transition:hover strong {
+  text-decoration: underline;
+}
+
+/* ── Uncover topic drawer ────────────────────────────────────────────────
+   The unc.sh topic page (internal `uncover/web/styles.css`, `renderTopic`)
+   scaled to a drawer, so a topic reads the same here as on unc.sh. Colours
+   come from the app tokens so every theme applies; the rank tiers and the
+   focus accent are unc.sh's own. `u-` prefixed: `.head`/`.item` already mean
+   other things in this app. */
+@layer components {
+  .uncover-page {
+    --u-rank-low: #d9705f;
+    --u-rank-mid: #efa776;
+    --u-rank-high: #6d9f86;
+    --u-accent: #7669ad;
+    --u-accent-tint: #f1effb;
+    padding: 0 28px 32px;
+    color: var(--t1);
+  }
+  .dark .uncover-page {
+    --u-accent: #b6a7ea;
+    --u-accent-tint: rgba(166, 146, 223, 0.17);
+  }
+  .uncover-page .u-title {
+    margin: 26px 0 18px;
+  }
+  .uncover-page .u-eyebrow {
+    margin: 0 0 6px;
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--t2);
+    overflow-wrap: anywhere;
+  }
+  /* Size and weight ride on the title's utilities, which replace `DrawerTitle`'s own. */
+  .uncover-page .u-heading {
+    margin: 0;
+    letter-spacing: -0.025em;
+    text-wrap: balance;
+    overflow-wrap: anywhere;
+  }
+  .uncover-page .u-head {
+    background: var(--content);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    box-shadow: var(--shadow-panel);
+    padding: 20px 22px;
+  }
+  .uncover-page .u-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin: 0 0 12px;
+  }
+  /* Wraps a long continuous value (a full commit hash) instead of widening the drawer. */
+  .uncover-page .u-chip {
+    display: inline-block;
+    max-width: 100%;
+    min-height: 22px;
+    padding: 3px 8px;
+    border-radius: 11px;
+    background: var(--tint);
+    border: 1px solid var(--line);
+    font: 500 12px/14px var(--font-mono);
+    color: var(--t2);
+    overflow-wrap: anywhere;
+  }
+  .uncover-page .u-text {
+    margin: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font-size: 15px;
+    line-height: 1.6;
+  }
+  .uncover-page .u-head .u-text {
+    font-size: 16px;
+  }
+  .uncover-page .u-block {
+    margin-top: 30px;
+  }
+  .uncover-page .u-block > h3 {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    margin: 0 0 4px;
+    font-family: var(--font-heading);
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+  }
+  .uncover-page .u-block > h3 .u-n {
+    font-family: var(--font-sans);
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--t3);
+  }
+  .uncover-page .u-hint {
+    margin: 0 0 12px;
+    font-size: 13px;
+    color: var(--t2);
+  }
+  .uncover-page .u-items {
+    display: grid;
+    gap: 10px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .uncover-page .u-pinned,
+  .uncover-page .u-block > .u-notice {
+    margin-bottom: 10px;
+  }
+  .uncover-page .u-item {
+    display: grid;
+    grid-template-columns: 44px minmax(0, 1fr);
+    gap: 14px;
+    background: var(--content);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 14px 18px;
+  }
+  .uncover-page .u-focus {
+    border-color: var(--u-accent);
+    box-shadow: 0 0 0 3px var(--u-accent-tint);
+  }
+  .uncover-page .u-side {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+    padding-top: 4px;
+  }
+  .uncover-page .u-ref {
+    font: 12px var(--font-mono);
+    color: var(--t3);
+  }
+  .uncover-page a.u-ref:hover {
+    color: var(--t1);
+  }
+  .uncover-page .u-foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 14px;
+    margin-top: 8px;
+    font-size: 12px;
+    color: var(--t3);
+  }
+  .uncover-page .u-head .u-foot {
+    margin-top: 12px;
+  }
+  .uncover-page .u-diff {
+    display: grid;
+    gap: 6px;
+  }
+  .uncover-page .u-diff > div {
+    border-left: 2px solid var(--line-strong);
+    padding-left: 10px;
+    font-size: 14px;
+    color: var(--t2);
+    overflow-wrap: anywhere;
+  }
+  .uncover-page .u-diff b {
+    margin-right: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--t1);
+  }
+  .uncover-page .u-rank {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 20px;
+  }
+  .uncover-page .u-rank i {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--line-strong);
+  }
+  .uncover-page .u-rank-low i.on {
+    background: var(--u-rank-low);
+  }
+  .uncover-page .u-rank-mid i.on {
+    background: var(--u-rank-mid);
+  }
+  .uncover-page .u-rank-high i.on {
+    background: var(--u-rank-high);
+  }
+  .uncover-page .u-button {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 36px;
+    padding: 0 14px;
+    border-radius: 8px;
+    border: 1px solid var(--line-strong);
+    background: var(--tint);
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--t1);
+    cursor: pointer;
+    transition:
+      background 0.34s cubic-bezier(0.22, 1, 0.36, 1),
+      transform 0.34s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .uncover-page .u-button:hover:not(:disabled) {
+    background: var(--hover-soft);
+    transform: translateY(-1px);
+  }
+  .uncover-page .u-button:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+  .uncover-page .u-button:focus-visible {
+    outline: var(--focus-ring);
+    outline-offset: 1px;
+  }
+  .uncover-page .u-button-sm {
+    min-height: 30px;
+    padding: 0 10px;
+    font-size: 13px;
+  }
+  .uncover-page .u-pager {
+    display: flex;
+    justify-content: space-between;
+    margin-top: 18px;
+  }
+  .uncover-page .u-notice {
+    background: var(--tint);
+    border: 1px dashed var(--line-strong);
+    border-radius: 10px;
+    padding: 14px 18px;
+    font-size: 14px;
+    line-height: 1.5;
+    color: var(--t2);
+  }
+  .uncover-page .u-empty {
+    margin: 0;
+    font-size: 14px;
+    color: var(--t2);
+  }
+  /* A search hit: the reply/proposal card, clickable as a whole into its topic. */
+  .uncover-page .u-result {
+    width: 100%;
+    text-align: left;
+    font: inherit;
+    color: inherit;
+    cursor: pointer;
+    transition:
+      background-color var(--dur),
+      border-color var(--dur);
+  }
+  .uncover-page .u-result:hover:not(:disabled) {
+    background: var(--hover-soft);
+    border-color: var(--line-strong);
+  }
+  .uncover-page .u-result:disabled {
+    cursor: default;
+  }
+  .uncover-page .u-result:focus-visible {
+    outline: var(--focus-ring);
+    outline-offset: 1px;
+  }
+  .uncover-page .u-result .u-text {
+    margin-top: 4px;
+    font-size: 14px;
+    color: var(--t2);
+  }
+  .uncover-page .u-result-kind {
+    display: block;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--t3);
+  }
+  .uncover-page .u-result-title {
+    display: block;
+    font-size: 15px;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+}

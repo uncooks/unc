@@ -1,0 +1,867 @@
+[
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "signal": {
+      "admission": {
+        "admissionToken": "fixture-admission-token",
+        "kind": "local",
+        "runtimePublicKey": "vujAQfEjR5vq2yRM237AVbQODyiqhAcdvRMb6DLZxx0"
+      },
+      "availableAdapters": [
+        {
+          "id": "claude",
+          "models": [
+            {
+              "contextLength": 200000,
+              "efforts": ["low", "high"],
+              "id": "sonnet",
+              "outputLimit": 8192
+            }
+          ],
+          "name": "Claude"
+        }
+      ],
+      "capabilities": ["opencode-auth-v1", "mcp-stdio-v1", "toolchains-v1"],
+      "capacity": {
+        "cpuCores": 8,
+        "totalRamBytes": 17179869184
+      },
+      "connectionId": "550e8400-e29b-41d4-a716-446655440000",
+      "instanceId": "00000000-0000-4000-8000-00000000beef",
+      "runtimeId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      "store": {
+        "encrypted": false,
+        "tokenKid": null
+      },
+      "type": "Handshake",
+      "version": "0.1.0"
+    },
+    "signalId": "123e4567-e89b-12d3-a456-426614174000",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "signal": {
+      "agents": [
+        {
+          "agentId": "1",
+          "executionGeneration": 7,
+          "pid": 4242,
+          "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+          "state": "working",
+          "turnEpoch": 3,
+          "worktreePath": "/tmp/unc/worktrees/example/1"
+        }
+      ],
+      "connectionId": "550e8400-e29b-41d4-a716-446655440000",
+      "snapshotDigest": "7ebadde6148305167b06b7c3c82bc885302b1979132c865ec4efa1881bca5bfd",
+      "stateSequenceHighWater": 0,
+      "streamEpoch": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "type": "ActiveAgents"
+    },
+    "signalId": "123e4567-e89b-12d3-a456-426614174001",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "agentId": "1",
+      "checkedOutHeadSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "executionGeneration": 7,
+      "pid": 4242,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "stateSequence": 1,
+      "streamEpoch": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "turnEpoch": 3,
+      "type": "AgentSpawned",
+      "worktreePath": "/tmp/unc/worktrees/example/1"
+    },
+    "signalId": "123e4567-e89b-12d3-a456-426614174002",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "agentId": "2",
+      "error": "[redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted]",
+      "errorClass": "auth_rejected",
+      "executionGeneration": 8,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "stateSequence": 2,
+      "streamEpoch": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "type": "SpawnFailed"
+    },
+    "signalId": "123e4567-e89b-12d3-a456-426614174003",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "agentId": "1",
+      "attemptId": "6ba7b811-9dad-41d1-80b4-00c04fd430c8",
+      "type": "ForkContextCaptured"
+    },
+    "signalId": "123e4567-e89b-12d3-a456-426614174004",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "agentId": "1",
+      "attemptId": "6ba7b812-9dad-41d1-80b4-00c04fd430c8",
+      "error": "[redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted]",
+      "type": "ForkContextFailed"
+    },
+    "signalId": "123e4567-e89b-12d3-a456-426614174005",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "state": {
+        "newState": "working"
+      },
+      "stateSequence": 3,
+      "streamEpoch": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "turnEpoch": 4,
+      "type": "AgentStateChanged"
+    },
+    "signalId": "123e4567-e89b-12d3-a456-426614174006",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "text": "[redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted]",
+      "timestamp": "2026-08-15T12:34:56.000Z",
+      "triggeringEventId": "event-01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      "turnEpoch": 4,
+      "type": "InputSent"
+    },
+    "signalId": "123e4567-e89b-12d3-a456-426614174007",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "agentId": "1",
+      "executionGeneration": 7,
+      "exitCode": 0,
+      "exitReason": "clean",
+      "signal": null,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "stateSequence": 4,
+      "streamEpoch": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "type": "AgentExited"
+    },
+    "signalId": "123e4567-e89b-12d3-a456-426614174008",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "agentId": "1",
+      "agentState": "working",
+      "executionGeneration": 7,
+      "lastActivity": "2026-08-15T12:34:56.000Z",
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "type": "AgentInactivityObserved"
+    },
+    "signalId": "123e4567-e89b-12d3-a456-426614174009",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "signal": {
+      "agentId": "1",
+      "compactions": 3,
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "tokensMax": 200000,
+      "tokensUsed": 12345,
+      "turnEpoch": 4,
+      "type": "ContextLength"
+    },
+    "signalId": "123e4567-e89b-12d3-a456-42661417400a",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "agentId": "1",
+      "executionGeneration": 7,
+      "responseId": 42,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "text": "[redacted][redacted][redacted][redacted][redacted]",
+      "turnEpoch": 4,
+      "type": "AgentMessage",
+      "usage": {
+        "cacheCreationInputTokens": 5,
+        "cacheReadInputTokens": 11,
+        "inputTokens": 101,
+        "outputTokens": 37
+      }
+    },
+    "signalId": "123e4567-e89b-12d3-a456-42661417400b",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "agentId": "1",
+      "agentType": "explorer",
+      "description": "[redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted]",
+      "executionGeneration": 7,
+      "prompt": "[redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted]",
+      "response": "[redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted]",
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "subagentId": "researcher",
+      "tokenUsage": {
+        "cacheCreationInputTokens": 5,
+        "cacheReadInputTokens": 11,
+        "inputTokens": 101,
+        "outputTokens": 37
+      },
+      "turnEpoch": 4,
+      "type": "SubagentMessage",
+      "usage": {
+        "cacheCreationInputTokens": 5,
+        "cacheReadInputTokens": 11,
+        "inputTokens": 101,
+        "outputTokens": 37
+      }
+    },
+    "signalId": "123e4567-e89b-12d3-a456-42661417400c",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "signal": {
+      "agentId": "1",
+      "delta": "[redacted][redacted][redacted]",
+      "executionGeneration": 7,
+      "responseId": 42,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "turnEpoch": 4,
+      "type": "AgentResponseDelta"
+    },
+    "signalId": "123e4567-e89b-12d3-a456-42661417400d",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "agentId": "1",
+      "assignedBranch": "unc/t-1/coordinator",
+      "assignedBranchHead": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "changedFiles": [
+        {
+          "additions": 1,
+          "deletions": 1,
+          "diff": "@@ -1 +1 @@\n-old\n+new\n",
+          "kind": "modified",
+          "path": "src/example.rs"
+        }
+      ],
+      "dirty": true,
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "stateSequence": 5,
+      "streamEpoch": "00000000-0000-4000-8000-00000000feed",
+      "type": "WorktreeChanged",
+      "uncommittedOnly": true
+    },
+    "signalId": "123e4567-e89b-12d3-a456-42661417400e",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "agentId": "1",
+      "branch": "feature/protocol",
+      "changedFiles": [
+        {
+          "additions": 1,
+          "binary": false,
+          "deletions": 1,
+          "kind": "modified",
+          "path": "src/example.rs"
+        }
+      ],
+      "executionGeneration": 7,
+      "message": "[redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted]",
+      "sha": "0123456789abcdef0123456789abcdef01234567",
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "stateSequence": 6,
+      "streamEpoch": "00000000-0000-4000-8000-00000000feed",
+      "type": "CommitDetected"
+    },
+    "signalId": "123e4567-e89b-12d3-a456-42661417400f",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "agentId": "1",
+      "ahead": 2,
+      "baseBranch": "main",
+      "behind": 1,
+      "branch": "feature/protocol",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "type": "BranchStatus"
+    },
+    "signalId": "123e4567-e89b-12d3-a456-426614174010",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "adapterType": "claude",
+      "code": "[redacted][redacted][redacted][redacted][redacted][truncated]",
+      "needsCode": true,
+      "type": "AuthRequired",
+      "url": "https://example.com/auth"
+    },
+    "signalId": "123e4567-e89b-12d3-a456-426614174011",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "adapterType": "codex",
+      "type": "AuthComplete"
+    },
+    "signalId": "123e4567-e89b-12d3-a456-426614174012",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "adapterType": "opencode",
+      "error": "[redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted]",
+      "type": "AuthFailed"
+    },
+    "signalId": "123e4567-e89b-12d3-a456-426614174013",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "agentId": "1",
+      "executionGeneration": 7,
+      "resumable": true,
+      "sessionId": "session-123",
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "type": "SessionStarted"
+    },
+    "signalId": "123e4567-e89b-12d3-a456-426614174014",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "agentId": "1",
+      "executionGeneration": 7,
+      "sessionId": "session-123",
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "type": "SessionResumable"
+    },
+    "signalId": "123e4567-e89b-42d3-a456-426614174099",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "signal": {
+      "agentId": "1",
+      "data": "ready\r\n",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "type": "PtyOutput"
+    },
+    "signalId": "123e4567-e89b-12d3-a456-426614174015",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "agentId": "1",
+      "executionGeneration": 7,
+      "request": {
+        "options": [
+          {
+            "key": "1",
+            "label": "[redacted][redacted][redacted]"
+          }
+        ],
+        "question": "[redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted]"
+      },
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "turnEpoch": 4,
+      "type": "FeedbackRequested"
+    },
+    "signalId": "123e4567-e89b-12d3-a456-426614174016",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "signal": {
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "type": "TokenUsage",
+      "usage": {
+        "cacheCreationInputTokens": 5,
+        "cacheReadInputTokens": 11,
+        "inputTokens": 101,
+        "outputTokens": 37
+      }
+    },
+    "signalId": "123e4567-e89b-12d3-a456-426614174017",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "capturedAt": "2026-08-15T12:34:56.000Z",
+      "fiveHour": {
+        "resetsAt": "2026-08-15T17:00:00.000Z",
+        "utilizationPct": 42,
+        "windowDurationMins": 300
+      },
+      "type": "ClaudeUsageReport"
+    },
+    "signalId": "123e4567-e89b-12d3-a456-426614174018",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "capturedAt": "2026-08-15T12:34:56.000Z",
+      "primary": {
+        "resetsAt": "2026-08-15T17:00:00.000Z",
+        "utilizationPct": 21,
+        "windowDurationMins": 300
+      },
+      "type": "CodexUsageReport"
+    },
+    "signalId": "123e4567-e89b-12d3-a456-426614174019",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "agentId": "1",
+      "devServerId": "dev-1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "type": "DevServerStarted",
+      "url": "http://127.0.0.1:3000"
+    },
+    "signalId": "123e4567-e89b-12d3-a456-42661417401a",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "agentId": "1",
+      "devServerId": "dev-1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "type": "DevServerStopped"
+    },
+    "signalId": "123e4567-e89b-12d3-a456-42661417401b",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "agentId": "1",
+      "devServerId": "dev-2",
+      "error": "[redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted]",
+      "executionGeneration": 7,
+      "phase": "boot",
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "type": "DevServerFailed"
+    },
+    "signalId": "123e4567-e89b-12d3-a456-42661417401c",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "agentId": "1",
+      "contents": "W3JlZGFjdGVkXVtyZWRhY3RlZF1bcmVkYWN0ZWRdW3JlZGFjdGVkXVtyZWRhY3RlZF1bcmVkYWN0ZWRdW3JlZGFjdGVkXVtyZWRhY3RlZF0=",
+      "executionGeneration": 7,
+      "filename": "report.txt",
+      "mimeType": "text/plain",
+      "presentId": "present-123",
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "title": "[redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted]",
+      "type": "AgentArtifact"
+    },
+    "signalId": "123e4567-e89b-12d3-a456-42661417401d",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "agentId": "1",
+      "executionGeneration": 7,
+      "sessions": [
+        {
+          "browser": "chromium",
+          "name": "default",
+          "startedAt": 1723722896
+        }
+      ],
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "type": "PlaywrightSessionsChanged"
+    },
+    "signalId": "123e4567-e89b-12d3-a456-42661417401e",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "agentId": "1",
+      "contents": "[redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted]",
+      "executionGeneration": 7,
+      "presentId": "wireframe-present-123",
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "type": "WireframePresented"
+    },
+    "signalId": "123e4567-e89b-12d3-a456-42661417401f",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "agentId": "1",
+      "deliveryAttemptIds": ["6ba7b813-9dad-41d1-80b4-00c04fd430c8"],
+      "executionGeneration": 7,
+      "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+      "type": "InputDeliveryDropped"
+    },
+    "signalId": "123e4567-e89b-12d3-a456-426614174000",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "branch": "unc/t-1/coordinator",
+      "pushId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      "timeoutSecs": 600,
+      "type": "PrePushHookStarted"
+    },
+    "signalId": "123e4567-e89b-12d3-a456-426614174020",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "signal": {
+      "adapters": [
+        {
+          "id": "claude",
+          "models": [
+            {
+              "contextLength": 1000000,
+              "efforts": ["high"],
+              "family": "opus",
+              "id": "opus",
+              "label": "[redacted][redacted][redacted][redacted]",
+              "outputLimit": 128000,
+              "resolvesTo": "claude-opus-4-8",
+              "tier": "deep",
+              "version": "4.8"
+            },
+            {
+              "contextLength": 1000000,
+              "efforts": ["high"],
+              "family": "opus",
+              "id": "claude-opus-4-8",
+              "label": "[redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted]",
+              "outputLimit": 128000,
+              "tier": "deep",
+              "version": "4.8"
+            }
+          ],
+          "name": "[redacted][redacted][redacted][redacted][redacted][redacted]"
+        }
+      ],
+      "type": "AdapterCatalogUpdated"
+    },
+    "signalId": "00000000-0000-4000-8000-00000000ca7a",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "signal": {
+      "agentId": "1",
+      "executionGeneration": 7,
+      "spawnIncarnationId": "11111111-1111-4111-8111-111111111111",
+      "type": "RepoFetchDue"
+    },
+    "signalId": "00000000-0000-4000-8000-00000000f37c",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "agentId": "1",
+      "error": "[redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted]",
+      "executionGeneration": 7,
+      "presentId": "present-failed",
+      "spawnIncarnationId": "11111111-1111-4111-8111-111111111111",
+      "type": "AgentArtifactFailed"
+    },
+    "signalId": "00000000-0000-4000-8000-00000000fa11",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "signal": {
+      "agentId": "1",
+      "executionGeneration": 7,
+      "percent": 42,
+      "phase": "cloning",
+      "spawnIncarnationId": "11111111-1111-4111-8111-111111111111",
+      "type": "SpawnProgress"
+    },
+    "signalId": "00000000-0000-4000-8000-00000000f38c",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "signal": {
+      "type": "RuntimeDraining"
+    },
+    "signalId": "00000000-0000-4000-8000-00000000d7a1",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "cause": "runtime_auth_rejected",
+      "error": "[redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted]",
+      "failureId": "snapshot:00000000-0000-4000-8000-00000000fa13:upload",
+      "operation": "snapshot_upload",
+      "scope": {
+        "agentId": "1",
+        "executionGeneration": 7,
+        "kind": "execution",
+        "spawnIncarnationId": "11111111-1111-4111-8111-111111111111"
+      },
+      "type": "RuntimeOperationFailed"
+    },
+    "signalId": "00000000-0000-4000-8000-00000000fa12",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "cause": "timeout",
+      "error": "[redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted]",
+      "failureId": "00000000-0000-4000-8000-00000000fa15",
+      "operation": "worktree_status",
+      "scope": {
+        "agentId": "1",
+        "executionGeneration": 7,
+        "kind": "execution",
+        "spawnIncarnationId": "11111111-1111-4111-8111-111111111111"
+      },
+      "type": "RuntimeOperationFailed"
+    },
+    "signalId": "00000000-0000-4000-8000-00000000fa14",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "signal": {
+      "installRunId": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+      "instanceId": "898e0dae-a920-4836-9929-11bc2460b9e7",
+      "type": "ToolchainsInstallStarted"
+    },
+    "signalId": "e15b845f-9477-4b3c-9e5c-0b382cdd9441",
+    "v": 35
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "signal": {
+      "error": "[redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][truncated]",
+      "errorTail": "[redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted]",
+      "installRunId": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+      "instanceId": "898e0dae-a920-4836-9929-11bc2460b9e7",
+      "outcome": "timedOut",
+      "type": "ToolchainsInstallFinished",
+      "waitedAgents": [
+        {
+          "agentId": "42",
+          "executionGeneration": 3,
+          "spawnIncarnationId": "2bf144ba-45a8-4356-b2bd-0925547aa930"
+        }
+      ]
+    },
+    "signalId": "a0c74bd2-3242-466a-b479-c52d708225ca",
+    "v": 35
+  },
+  {
+    "kind": "signal",
+    "signal": {
+      "branch": "feature/x",
+      "error": "[redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted]",
+      "errorClass": "remote_head_moved",
+      "pushId": "push-remote-head-moved",
+      "type": "GitPushFinished"
+    },
+    "signalId": "00000000-0000-4000-8000-00000000c005",
+    "v": 35
+  },
+  {
+    "kind": "signal",
+    "signal": {
+      "pushId": "push-credential-renewal",
+      "renewalId": "00000000-0000-4000-8000-00000000c004",
+      "type": "GitPushCredentialRenewalRequested"
+    },
+    "signalId": "00000000-0000-4000-8000-00000000c003",
+    "v": 35
+  },
+  {
+    "kind": "signal",
+    "signal": {
+      "agentId": "1",
+      "alias": "[redacted][redacted][redacted][redacted][redacted]",
+      "error": "[redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted]",
+      "executionGeneration": 7,
+      "httpStatus": 401,
+      "integrationId": "integration-oauth",
+      "invocationId": "00000000-0000-4000-8000-00000000ca11",
+      "latencyMs": 125,
+      "method": "tools/call",
+      "spawnIncarnationId": "11111111-1111-4111-8111-111111111111",
+      "status": "error",
+      "tool": "[redacted][redacted][redacted][redacted][redacted][redacted]",
+      "type": "ExternalMcpCall"
+    },
+    "signalId": "00000000-0000-4000-8000-00000000c001",
+    "v": 35
+  },
+  {
+    "kind": "signal",
+    "signal": {
+      "agentId": "1",
+      "alias": "[redacted][redacted][redacted][redacted][redacted]",
+      "credentialRevision": 3,
+      "executionGeneration": 7,
+      "integrationId": "integration-oauth",
+      "reason": "unauthorized",
+      "spawnIncarnationId": "11111111-1111-4111-8111-111111111111",
+      "type": "McpCredentialsStale"
+    },
+    "signalId": "00000000-0000-4000-8000-00000000c002",
+    "v": 35
+  },
+  {
+    "kind": "signal",
+    "signal": {
+      "agentId": "1",
+      "alias": "[redacted][redacted][redacted][redacted][redacted]",
+      "command": "uvx",
+      "error": null,
+      "executionGeneration": 7,
+      "exitCode": 1,
+      "integrationId": "integration-stdio",
+      "launchId": "00000000-0000-4000-8000-00000000c007",
+      "package": "[redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted]",
+      "signal": null,
+      "spawnIncarnationId": "11111111-1111-4111-8111-111111111111",
+      "stderrTail": "[redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted][redacted]",
+      "type": "McpStdioExited"
+    },
+    "signalId": "00000000-0000-4000-8000-00000000c006",
+    "v": 35
+  }
+]

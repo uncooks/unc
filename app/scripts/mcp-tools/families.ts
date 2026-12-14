@@ -1,0 +1,33 @@
+// Section titles of the MCP tool catalogue, one per registering module, in
+// document order. A tool registered by several modules is catalogued under
+// the first of them in this order. The generator refuses a registering module
+// without a title and a title naming a module that registers nothing.
+
+export const FAMILY_TITLES: readonly (readonly [module: string, title: string])[] = [
+  ["tools/coordinator.ts", "Task coordination"],
+  ["tools/goalie.ts", "Goal and collab children"],
+  ["tools/todos.ts", "Todos, questions and blockers"],
+  ["tools/ask-user.ts", "User questions"],
+  ["channel-tools.ts", "Task channels"],
+  ["composer-tools.ts", "Channel progress"],
+  ["tools/document-access.ts", "Document access requests"],
+  ["tools/channel-attachment.ts", "Channel attachment requests"],
+  ["tools/read.ts", "Canonical reads"],
+  ["tools/validator.ts", "Validation"],
+  ["tools/dev-server.ts", "Dev servers and files"],
+  ["tools/wireframes.ts", "Wireframes"],
+  ["tools/uncover.ts", "Uncover"],
+  ["tools/memory.ts", "Memory"],
+  ["tools/documents.ts", "Documents"],
+  ["tools/manager.ts", "Project and task management"],
+  ["tools/loops.ts", "Loops"],
+  ["tools/project-config.ts", "Project configuration"],
+  ["tools/models.ts", "Model policy"],
+];
+
+/**
+ * Registered tools no agent connection lists, with the reason. The catalogue
+ * covers agent connections only; these are reached through a shell CLI whose
+ * schemas never enter an agent's context.
+ */
+export const CLI_ONLY_TOOLS: Readonly<Record<string, string>> = {};

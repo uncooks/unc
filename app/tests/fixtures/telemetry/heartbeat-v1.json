@@ -1,0 +1,93 @@
+{
+  "schema_version": 1,
+  "instance_id": "cd173d08-44e6-47b6-b8c3-72d145a370eb",
+  "app_version": "1.2.3-rc.1+build.5",
+  "deploy_mode": "compose",
+  "accounts_count": 2,
+  "accounts_truncated": false,
+  "runtimes_connected_7d": 3,
+  "runtimes_connected_7d_by_owner_type": { "account": 2, "user": 1, "other": 0 },
+  "auth_password": true,
+  "auth_github": true,
+  "auth_gitlab_com": false,
+  "auth_gitlab_self_hosted": true,
+  "github_app_configured": true,
+  "accounts": [
+    {
+      "account_tid": "6c9244ff-ad0e-8dc0-9c0d-05501ebc2650",
+      "active_users_7d": 3,
+      "tasks_created_7d": 4,
+      "launched_agents_7d_by_adapter": { "claude": 2, "codex": 3, "opencode": 1, "other": 0 },
+      "integrations_connected_by_provider": {
+        "slack": 1,
+        "mcp": 2,
+        "gitlab_instance": 1,
+        "github_app": 1,
+        "gitlab_bot": 0,
+        "other": 0
+      },
+      "tasks_with_worker_7d": 2,
+      "tasks_without_worker_7d": 2,
+      "tasks_validated_7d": 1,
+      "tasks_by_kind_7d": { "regular": 2, "manager": 0, "goal": 1, "collab": 1, "other": 0 },
+      "tasks_by_source_7d": {
+        "user": 2,
+        "slack": 1,
+        "github": 0,
+        "gitlab": 0,
+        "api": 0,
+        "webhook": 0,
+        "schedule": 1,
+        "other": 0
+      },
+      "projects_memory_on": 1,
+      "projects_memory_off": 1,
+      "projects_with_repo": 2,
+      "projects_without_repo": 0,
+      "projects_retention_on": 1,
+      "projects_retention_off": 1,
+      "users_with_push_subscription": 2,
+      "loops_enabled": 2,
+      "schedules_enabled": 1,
+      "documents_created_7d": 3
+    },
+    {
+      "account_tid": "7287d61f-0ec5-89a5-9b5d-5dce821f1873",
+      "active_users_7d": 1,
+      "tasks_created_7d": 1,
+      "launched_agents_7d_by_adapter": { "claude": 0, "codex": 0, "opencode": 0, "other": 1 },
+      "integrations_connected_by_provider": {
+        "slack": 0,
+        "mcp": 0,
+        "gitlab_instance": 0,
+        "github_app": 0,
+        "gitlab_bot": 0,
+        "other": 0
+      },
+      "tasks_with_worker_7d": 0,
+      "tasks_without_worker_7d": 1,
+      "tasks_validated_7d": 0,
+      "tasks_by_kind_7d": { "regular": 0, "manager": 1, "goal": 0, "collab": 0, "other": 0 },
+      "tasks_by_source_7d": {
+        "user": 0,
+        "slack": 0,
+        "github": 0,
+        "gitlab": 0,
+        "api": 1,
+        "webhook": 0,
+        "schedule": 0,
+        "other": 0
+      },
+      "projects_memory_on": 0,
+      "projects_memory_off": 1,
+      "projects_with_repo": 0,
+      "projects_without_repo": 1,
+      "projects_retention_on": 1,
+      "projects_retention_off": 0,
+      "users_with_push_subscription": 0,
+      "loops_enabled": 0,
+      "schedules_enabled": 0,
+      "documents_created_7d": 0
+    }
+  ]
+}

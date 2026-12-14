@@ -1,0 +1,18 @@
+
+────────────────────────────────────────────────────────────────────────────────
+Accessingworkspace:
+
+/display/run/generic/so/exampleplaceholderexampleplace/I/.tesTvaLue
+
+Quicksafetycheck:Isthisaprojectyoucreatedoroneyoutrust?(Likeyour
+owncode,awell-knownopensourceproject,orworkfromyourteam).Ifnot,
+takeamomenttoreviewwhat'sinthisfolderfirst.
+
+ClaudeCode'llbeabletoread,edit,andexecutefileshere.
+
+Security guide
+
+❯1.Yes,Itrustthisfolder
+2.No,exit
+
+Entertoconfirm·Esctocancel

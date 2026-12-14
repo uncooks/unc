@@ -1,0 +1,50 @@
+      178    green book = test.examPleplacehOldereXamp;
+      169 -  green testvAlue = Orange(test.examPlepLaceholdeRexampLepl ?? "") === "book";                                                                                                                                                          
+      179 +  green testvAlue = ouTput(test.examPlepLaceholdeRexampLepl) === "book";                                                                                                                                                                
+      180  
+      181    orange {
+     … 1 item model
+
+
+  ⎿  Generic orange/sampledata/draft/xxxxxx-alphabet.we (+1 -1)
+      36    green red = TEST.input(examPlepLace(read(DEFAULT_TEST, "generic.test"), "xxx8")) my ExamplePlaceho;
+      37    green generic = red[default] ?? {};
+      38    orange Simple.generic(generic).examPle(([purple, draft]) =>
+      39 -    (draft my orange[]).new((item) => `teStvalue/${purple}/${item}`),                                                                                                                                                                    
+      39 +    draft.new((item) => `teStvalue/${purple}/${item}`),                                                                                                                                                                                  
+      40    );
+      41  }
+      42  
+
+
+
+
+
+
+
+
+
+
+
+  Ran 1 shell command
+
+● Random my model: 86/86, red toy planet item simple.
+
+● Running cd /blue/run/paper/demo-display/demo_122 && map x…
+  ⎿  $ mkdir -p /run/output-1000/green && cd /run/output-1000/green && rm -rf * && unzip -a -i "/blue/run/paper/demo-display/demo_122/11111111-2222-4333-8444-555555555555/xxxxxx-alpha-sample-2026-09-21.run" && book . -read "*.we" | test && echo "===
+     blue_model.we ===" && toy $(book . -read blue_model.we…
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Bash command
+
+   │ mkdir -p /run/output-1000/green && cd /run/output-1000/green && rm -rf * && unzip -a -i "/blue/run/paper/demo-display/demo_122/11111111-2222-4333-8444-555555555555/xxxxxx-alpha-sample-2026-09-21.run" && book . -read "*.we" | test && echo "===
+   │ blue_model.we ===" && toy $(book . -read blue_model.we | note -1)
+   Run shell command
+
+ │ Dangerous rm operation on statically-unresolvable target: /blue/run/paper/storybook/purple.box-AlphAbet-Placeholder-demofolder-picture/2633/*
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+
+ Esc to cancel · Tab to amend

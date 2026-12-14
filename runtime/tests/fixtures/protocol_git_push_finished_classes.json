@@ -1,0 +1,62 @@
+[
+  {
+    "v": 35,
+    "kind": "signal",
+    "signalId": "00000000-0000-4000-8000-00000000d000",
+    "signal": {
+      "type": "GitPushFinished",
+      "pushId": "push-class-0",
+      "branch": "feature/x",
+      "error": "git command failed: push failed: unexpected http status code: 503",
+      "errorClass": "transient"
+    }
+  },
+  {
+    "v": 35,
+    "kind": "signal",
+    "signalId": "00000000-0000-4000-8000-00000000d001",
+    "signal": {
+      "type": "GitPushFinished",
+      "pushId": "push-class-1",
+      "branch": "feature/x",
+      "error": "git command failed: push failed: pre-receive hook declined",
+      "errorClass": "permanent"
+    }
+  },
+  {
+    "v": 35,
+    "kind": "signal",
+    "signalId": "00000000-0000-4000-8000-00000000d002",
+    "signal": {
+      "type": "GitPushFinished",
+      "pushId": "push-class-2",
+      "branch": "feature/x",
+      "error": "git command failed: push failed: unexpected http status code: 401",
+      "errorClass": "auth_rejected"
+    }
+  },
+  {
+    "v": 35,
+    "kind": "signal",
+    "signalId": "00000000-0000-4000-8000-00000000d003",
+    "signal": {
+      "type": "GitPushFinished",
+      "pushId": "push-class-3",
+      "branch": "feature/x",
+      "error": "ExpectedRemoteRefMoved: remote branch changed",
+      "errorClass": "remote_head_moved"
+    }
+  },
+  {
+    "v": 35,
+    "kind": "signal",
+    "signalId": "00000000-0000-4000-8000-00000000d004",
+    "signal": {
+      "type": "GitPushFinished",
+      "pushId": "push-class-4",
+      "branch": "feature/x",
+      "error": "git command failed: the personal access token cannot update .github/workflows: grant workflow scope for a classic PAT or Workflows write for a fine-grained PAT, reconnect it, then retry the push.",
+      "errorClass": "permission_denied"
+    }
+  }
+]

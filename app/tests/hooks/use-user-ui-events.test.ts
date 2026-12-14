@@ -1,0 +1,1000 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import superjson from "superjson";
+import type { EffectCallback } from "react";
+import type { WsChannelOptions } from "@/lib/ws-channel";
+import type { UserSignal } from "@/lib/user-event-wire";
+import { onlineManager, QueryClient, QueryObserver, type QueryKey } from "@tanstack/react-query";
+import { createTRPCQueryUtils, getQueryKey } from "@trpc/react-query";
+import { createTRPCClient, TRPCClientError } from "@trpc/client";
+import { observable } from "@trpc/server/observable";
+import type { AppRouter } from "@/server/trpc/router";
+import { trpc } from "@/components/providers";
+import { UserUiEventsProvider } from "@/contexts/user-ui-events";
+import { TaskEntityCache } from "@/lib/task-entity-cache";
+import { getSyncStatus, registerSyncSource } from "@/lib/sync-status";
+import { ConnectionEdge } from "@/components/connection-edge";
+import { renderToStaticMarkup } from "react-dom/server";
+import { taskEntityFixture } from "../helpers/task-entity";
+import {
+  getTaskSliceInvalidationCoalescer,
+  SLICE_INVALIDATION_DEBOUNCE_MS,
+} from "@/lib/task-slice-invalidation-coalescer";
+import {
+  REPLAY_COMPLETE_FALLBACK_MS,
+  rememberTaskEvents,
+  resetTaskEventCache,
+  useTaskUiEvents,
+  type TaskVisitReplay,
+} from "@/hooks/use-task-ui-events";
+import { UI_REPLAY_COMPLETE, uiWsMessageSchema } from "@/lib/ui-event-wire";
+
+interface JournalRow {
+  eventId: string;
+  value: string;
+}
+/** What a mocked `useState` slot can hold. */
+type StateValue = object | string | number | boolean | null | undefined;
+const mocks = vi.hoisted(() => ({
+  effects: [] as EffectCallback[],
+  options: null as WsChannelOptions<WebSocket> | null,
+  send: vi.fn<(frame: string) => void>(),
+  reconnect: vi.fn(),
+  dispose: vi.fn(),
+  lastFrame: vi.fn(() => Date.now()),
+  policyClose: vi.fn(),
+  queryClient: vi.fn<() => QueryClient>(),
+  taskEntities: vi.fn<() => TaskEntityCache>(),
+  utils: vi.fn(),
+  appendTaskEvents: vi.fn(
+    (_taskId: string, rows: JournalRow[], scope: { incarnation: string }): Promise<void> => {
+      if (scope.incarnation !== mocks.journal.incarnation)
+        return Promise.reject(new Error("journal replaced"));
+      mocks.journal.rows.push(...rows);
+      return Promise.resolve();
+    },
+  ),
+  /** In-memory stand-in for one task's IndexedDB journal. */
+  journal: {
+    persists: true,
+    incarnation: "inc-0",
+    resumeAfter: null as string | null,
+    rows: [] as JournalRow[],
+  },
+  openJournalSnapshot: vi.fn(() =>
+    Promise.resolve({
+      incarnation: mocks.journal.incarnation,
+      resumeAfter: mocks.journal.resumeAfter,
+      rows: [...mocks.journal.rows].sort((a, b) => (a.eventId < b.eventId ? -1 : 1)),
+    }),
+  ),
+  commitTaskReplay: vi.fn(
+    (
+      _taskId: string,
+      rows: JournalRow[],
+      scope: { incarnation: string; previous: string | null; next: string },
+    ): Promise<boolean> => {
+      const journal = mocks.journal;
+      if (scope.incarnation !== journal.incarnation || journal.resumeAfter !== scope.previous)
+        return Promise.resolve(false);
+      journal.rows.push(...rows);
+      journal.resumeAfter =
+        scope.previous !== null && scope.previous > scope.next ? scope.previous : scope.next;
+      return Promise.resolve(true);
+    },
+  ),
+  resetJournalIncarnation: vi.fn((_taskId: string, expected: string): Promise<string | null> => {
+    if (expected !== mocks.journal.incarnation) return Promise.resolve(null);
+    mocks.journal.incarnation = `${expected}+`;
+    mocks.journal.rows = [];
+    mocks.journal.resumeAfter = null;
+    return Promise.resolve(mocks.journal.incarnation);
+  }),
+  /** `useState` slots in call order; a re-render resets `stateIndex` and reuses them. */
+  states: [] as { value: StateValue }[],
+  stateIndex: 0,
+}));
+vi.mock("react", async (original) => ({
+  ...(await original<typeof import("react")>()),
+  useEffect: (effect: EffectCallback) => {
+    mocks.effects.push(effect);
+  },
+  useRef: <T>(current: T) => ({ current }),
+  useState: <T extends StateValue>(initial: T | (() => T)) => {
+    const index = mocks.stateIndex++;
+    const slot = (mocks.states[index] ??= {
+      value: typeof initial === "function" ? (initial as () => T)() : initial,
+    });
+    const set = (next: T | ((current: T) => T)) => {
+      slot.value = typeof next === "function" ? (next as (current: T) => T)(slot.value as T) : next;
+    };
+    return [slot.value as T, set];
+  },
+  useMemo: <T>(make: () => T) => make(),
+  useSyncExternalStore: <T>(_subscribe: () => void, snapshot: () => T) => snapshot(),
+  useCallback: <T>(callback: T) => callback,
+}));
+vi.mock("@/lib/ws-channel", () => ({
+  createWsChannel: (options: WsChannelOptions<WebSocket>) => {
+    mocks.options = options;
+    return {
+      start: vi.fn(),
+      forceReconnect: mocks.reconnect,
+      dispose: mocks.dispose,
+      lastFrameAt: mocks.lastFrame,
+      socket: () => ({ readyState: 1, send: mocks.send }),
+    };
+  },
+}));
+vi.mock("@tanstack/react-query", async (original) => ({
+  ...(await original<typeof import("@tanstack/react-query")>()),
+  useQueryClient: mocks.queryClient,
+}));
+vi.mock("@/components/providers", async () => {
+  const { createTRPCReact } = await import("@trpc/react-query");
+  return {
+    trpc: new Proxy(createTRPCReact<AppRouter>(), {
+      get(target, key) {
+        return key === "useUtils" ? mocks.utils : target[key as keyof typeof target];
+      },
+    }),
+  };
+});
+vi.mock("@/contexts/task-entity-cache", () => ({ useTaskEntityCache: mocks.taskEntities }));
+vi.mock("@/contexts/notices", () => ({ useNoticesSink: () => vi.fn() }));
+vi.mock("@/contexts/notification-cards", () => ({ useNotificationCardsSink: () => vi.fn() }));
+vi.mock("@/lib/client-db/db", async (original) => ({
+  ...(await original<typeof import("@/lib/client-db/db")>()),
+  appendTaskEvents: mocks.appendTaskEvents,
+  commitTaskReplay: mocks.commitTaskReplay,
+  openJournalSnapshot: mocks.openJournalSnapshot,
+  resetJournalIncarnation: mocks.resetJournalIncarnation,
+  journalPersistenceAvailable: () => mocks.journal.persists,
+}));
+vi.mock("@/lib/auth-redirect", () => ({ handlePolicyClose: mocks.policyClose }));
+
+import { resetClientCacheGeneration } from "@/lib/client-cache/generation";
+import { useUserUiEvents } from "@/hooks/use-user-ui-events";
+import { must } from "../helpers/assert";
+
+let cleanups: ReturnType<EffectCallback>[];
+class VisibilityDocument extends EventTarget {
+  visibilityState: DocumentVisibilityState = "hidden";
+}
+let document: VisibilityDocument;
+beforeEach(() => {
+  vi.useFakeTimers();
+  onlineManager.setOnline(true);
+  vi.clearAllMocks();
+  mocks.effects = [];
+  mocks.states = [];
+  mocks.stateIndex = 0;
+  mocks.journal = { persists: true, incarnation: "inc-0", resumeAfter: null, rows: [] };
+  mocks.lastFrame.mockImplementation(() => Date.now());
+  document = new VisibilityDocument();
+  vi.stubGlobal("document", document);
+  vi.stubGlobal(
+    "window",
+    Object.assign(new EventTarget(), { location: { protocol: "https:", host: "unc.test" } }),
+  );
+  vi.stubGlobal("WebSocket", { OPEN: 1 });
+  cleanups = [];
+});
+afterEach(() => {
+  for (const cleanup of cleanups) if (typeof cleanup === "function") cleanup();
+  vi.unstubAllGlobals();
+  resetTaskEventCache();
+  onlineManager.setOnline(true);
+  vi.useRealTimers();
+});
+function SocketHarness() {
+  const dispatch = vi.fn();
+  const resync = vi.fn();
+  const recover = vi.fn(() => Promise.resolve());
+  useUserUiEvents(dispatch, true, resync, recover);
+  cleanups = mocks.effects.map((effect) => effect());
+  const options = must(mocks.options, "socket options");
+  const send = (signal: UserSignal) => {
+    options.onMessage(JSON.stringify(signal));
+  };
+  const visible = () => {
+    document.visibilityState = "visible";
+    document.dispatchEvent(new Event("visibilitychange"));
+  };
+  return { dispatch, resync, recover, options, send, visible };
+}
+
+/** Recovery passes start after their `whenOnline` wait settles. */
+const settle = () => vi.advanceTimersByTimeAsync(0);
+
+describe("user socket visibility catch-up", () => {
+  it("coalesces compatibility cards and list signals, then recovers on a healthy socket", async () => {
+    const f = SocketHarness();
+    for (let i = 0; i < 1000; i++) {
+      f.send({ type: "taskCardChanged", projectId: "p", taskId: "t", card: null });
+      f.send({ type: "taskListChanged", projectId: "p" });
+    }
+    expect(f.dispatch).not.toHaveBeenCalled();
+    expect(f.recover).not.toHaveBeenCalled();
+    expect(f.resync).not.toHaveBeenCalled();
+    f.visible();
+    await settle();
+    expect(f.recover).toHaveBeenCalledExactlyOnceWith({ projectId: "p", taskId: "t" });
+    expect(f.resync).toHaveBeenCalledOnce();
+    expect(mocks.reconnect).not.toHaveBeenCalled();
+    f.visible();
+    await settle();
+    expect(f.recover).toHaveBeenCalledOnce();
+    expect(f.resync).toHaveBeenCalledOnce();
+  });
+
+  it("routes entity frames to the shared coalescer even while hidden", () => {
+    const f = SocketHarness();
+    const frame: UserSignal = {
+      type: "TaskEntityChanged",
+      taskId: "t",
+      projectId: "p",
+      fromVersion: 1,
+      toVersion: 2,
+      entity: { title: "new" },
+      lazySlices: ["plans"],
+      actions: [],
+    };
+    f.send(frame);
+    expect(f.dispatch).toHaveBeenCalledExactlyOnceWith(frame);
+  });
+
+  it("defers hidden reconnect resync and scopes malformed-frame recovery", async () => {
+    const f = SocketHarness();
+    f.options.onOpen?.(false);
+    f.options.onOpen?.(false);
+    f.options.onMessage(
+      JSON.stringify({ type: "TaskEntityChanged", projectId: "p", taskId: "t", entity: "bad" }),
+    );
+    expect(f.resync).not.toHaveBeenCalled();
+    expect(f.recover).not.toHaveBeenCalled();
+    f.visible();
+    await settle();
+    expect(f.resync).toHaveBeenCalledOnce();
+    expect(f.recover).toHaveBeenCalledExactlyOnceWith({ projectId: "p", taskId: "t" });
+  });
+
+  it("uses reconnect-open resync when the socket is silent and retains policy-close handling", () => {
+    const f = SocketHarness();
+    f.send({ type: "taskListChanged", projectId: "p" });
+    mocks.lastFrame.mockReturnValue(0);
+    f.visible();
+    expect(mocks.reconnect).toHaveBeenCalledOnce();
+    expect(f.resync).not.toHaveBeenCalled();
+    f.options.onOpen?.(false);
+    expect(f.resync).toHaveBeenCalledOnce();
+    expect(f.options.onDisconnect(1008)).toBe(30_000);
+    expect(mocks.policyClose).toHaveBeenCalledOnce();
+  });
+
+  it("clears deferred work and ignores stale ingress after auth reset", () => {
+    const f = SocketHarness();
+    f.send({ type: "taskCardChanged", projectId: "p", taskId: "t", card: null });
+    f.send({ type: "taskListChanged", projectId: "p" });
+    resetClientCacheGeneration();
+    f.visible();
+    f.send({ type: "taskListChanged", projectId: "p" });
+    expect(f.recover).not.toHaveBeenCalled();
+    expect(f.resync).not.toHaveBeenCalled();
+    expect(f.dispatch).not.toHaveBeenCalled();
+  });
+
+  it("drops deferred recoveries and visibility listeners on unmount", () => {
+    const f = SocketHarness();
+    f.send({ type: "taskCardChanged", projectId: "p", taskId: "t", card: null });
+    for (const cleanup of cleanups.splice(0)) if (typeof cleanup === "function") cleanup();
+    f.visible();
+    expect(f.recover).not.toHaveBeenCalled();
+    expect(mocks.dispose).toHaveBeenCalledOnce();
+  });
+});
+
+describe("connection edge during visibility catch-up", () => {
+  const scope = { projectId: "p-1", taskId: "t" };
+  function providerHarness() {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, refetchOnMount: false } },
+    });
+    const entity = taskEntityFixture(scope.taskId, { version: 3 });
+    const cache = new TaskEntityCache();
+    cache.hydrateEntity(scope.taskId, entity);
+    const fetchedEntity = vi.fn(() => ({ ...entity, version: 4 }));
+    const client = createTRPCClient<AppRouter>({
+      links: [
+        () =>
+          ({ op }) =>
+            observable((observer) => {
+              if (op.path !== "task.entity") {
+                observer.error(new TRPCClientError<AppRouter>(`Unexpected RPC: ${op.path}`));
+                return;
+              }
+              observer.next({ result: { data: fetchedEntity() } });
+              observer.complete();
+            }),
+      ],
+    });
+    const utils = createTRPCQueryUtils({ queryClient, client });
+    // The unbound helpers provide real tRPC invalidation; the direct query
+    // client is part of the provider's bound utils.
+    mocks.utils.mockReturnValue({
+      ...utils,
+      task: utils.task,
+      project: utils.project,
+      playbook: utils.playbook,
+      loop: utils.loop,
+      memory: utils.memory,
+      workflow: utils.workflow,
+      runtime: utils.runtime,
+      directory: utils.directory,
+      client,
+    });
+    mocks.queryClient.mockReturnValue(queryClient);
+    mocks.taskEntities.mockReturnValue(cache);
+    UserUiEventsProvider({ children: null });
+    cleanups = mocks.effects.map((effect) => effect());
+    cleanups.push(() => {
+      getTaskSliceInvalidationCoalescer(queryClient).stop();
+      queryClient.clear();
+    });
+    const socket = must(mocks.options, "user socket");
+    socket.onOpen?.(true);
+
+    function holdRead(queryKey: QueryKey) {
+      const response = Promise.withResolvers<{ viewVersion: number }>();
+      const read = vi.fn(() => response.promise);
+      const observer = new QueryObserver(queryClient, {
+        queryKey,
+        initialData: { viewVersion: 3 },
+        queryFn: read,
+      });
+      cleanups.push(observer.subscribe(() => undefined));
+      return {
+        read,
+        release: () => {
+          response.resolve({ viewVersion: 4 });
+        },
+      };
+    }
+    return {
+      holdRead,
+      fetchedEntity,
+      version: () => cache.effectiveVersion(scope.taskId),
+      send: (frame: UserSignal) => {
+        socket.onMessage(JSON.stringify(frame));
+      },
+      visible: () => {
+        document.visibilityState = "visible";
+        document.dispatchEvent(new Event("visibilitychange"));
+      },
+    };
+  }
+
+  const expectEdge = (status: "live" | "updating" | "disconnected") => {
+    expect(renderToStaticMarkup(ConnectionEdge())).toContain(`data-state="${status}"`);
+  };
+
+  it("keeps amber on tab return until a hidden validation-effort frame's taskMetaSlice lands", async () => {
+    const f = providerHarness();
+    const { read, release } = f.holdRead(getQueryKey(trpc.task.taskMetaSlice, scope, "query"));
+    f.send({
+      type: "TaskEntityChanged",
+      ...scope,
+      fromVersion: 3,
+      toVersion: 4,
+      entity: {},
+      lazySlices: ["taskMeta"],
+      actions: [],
+    });
+    expect(f.version()).toBe(3);
+    expectEdge("live");
+    f.visible();
+    expectEdge("updating");
+    await vi.advanceTimersByTimeAsync(SLICE_INVALIDATION_DEBOUNCE_MS);
+    expect(f.version()).toBe(4);
+    expect(read).toHaveBeenCalledOnce();
+    expectEdge("updating");
+    release();
+    await settle();
+    expectEdge("live");
+
+    const liveRead = Promise.withResolvers<{ viewVersion: number }>();
+    read.mockImplementation(() => liveRead.promise);
+    f.send({
+      type: "TaskEntityChanged",
+      ...scope,
+      fromVersion: 4,
+      toVersion: 5,
+      entity: {},
+      lazySlices: ["taskMeta"],
+      actions: [],
+    });
+    await vi.advanceTimersByTimeAsync(SLICE_INVALIDATION_DEBOUNCE_MS);
+    expect(read.mock.calls.length).toBeGreaterThan(1);
+    expectEdge("live");
+    liveRead.resolve({ viewVersion: 5 });
+    await settle();
+  });
+
+  it("keeps amber across deferred taskCardChanged recovery and the downstream actions read", async () => {
+    const f = providerHarness();
+    const { read, release } = f.holdRead(getQueryKey(trpc.task.actions, scope, "query"));
+    f.send({ type: "taskCardChanged", ...scope, card: null });
+    expect(f.fetchedEntity).not.toHaveBeenCalled();
+    expectEdge("live");
+    f.visible();
+    expectEdge("updating");
+    await vi.advanceTimersByTimeAsync(SLICE_INVALIDATION_DEBOUNCE_MS);
+    expect(f.fetchedEntity).toHaveBeenCalledOnce();
+    expect(f.version()).toBe(4);
+    expect(read).toHaveBeenCalledOnce();
+    expectEdge("updating");
+    release();
+    await settle();
+    expectEdge("live");
+  });
+
+  it.each(["queued", "in flight"] as const)(
+    "tracks a %s projectChanged batch on tab return until project.get lands",
+    async (state) => {
+      const f = providerHarness();
+      const { read, release } = f.holdRead(
+        getQueryKey(trpc.project.get, { id: scope.projectId }, "query"),
+      );
+      f.send({ type: "projectChanged", projectId: scope.projectId, slug: "renamed" });
+      if (state === "in flight") await vi.advanceTimersByTimeAsync(200);
+      expect(read).toHaveBeenCalledTimes(state === "queued" ? 0 : 1);
+      expectEdge("live");
+      f.visible();
+      expect(read).toHaveBeenCalledOnce();
+      expectEdge("updating");
+      release();
+      await vi.advanceTimersByTimeAsync(200);
+      expectEdge("live");
+      expect(read).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("refreshes the open workflow library only for the changed project", async () => {
+    const f = providerHarness();
+    const library = f.holdRead(
+      getQueryKey(trpc.playbook.listForProject, { projectId: scope.projectId }, "query"),
+    );
+    const otherLibrary = f.holdRead(
+      getQueryKey(trpc.playbook.listForProject, { projectId: "other-project" }, "query"),
+    );
+    f.visible();
+    f.send({ type: "projectChanged", projectId: scope.projectId, slug: "project" });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(library.read).toHaveBeenCalledOnce();
+    expect(otherLibrary.read).not.toHaveBeenCalled();
+    library.release();
+    await settle();
+  });
+
+  it("refreshes open runtime-name readers on runtimeChanged", async () => {
+    const f = providerHarness();
+    const readers = [
+      f.holdRead(
+        getQueryKey(
+          trpc.directory.listProjectIntegrations,
+          { projectId: scope.projectId },
+          "query",
+        ),
+      ),
+      f.holdRead(getQueryKey(trpc.directory.getAccountIntegration, { id: "integration" }, "query")),
+      f.holdRead(getQueryKey(trpc.runtime.slotUsage, { runtimeId: "runtime" }, "query")),
+    ];
+    f.visible();
+    f.send({ type: "runtimeChanged" });
+    await vi.advanceTimersByTimeAsync(200);
+    for (const reader of readers) {
+      expect(reader.read).toHaveBeenCalledOnce();
+      reader.release();
+    }
+    await settle();
+  });
+
+  it("renders the disconnect data-state and status announcement", () => {
+    const task = registerSyncSource("task");
+    try {
+      task.report("reconnecting");
+      const html = renderToStaticMarkup(ConnectionEdge());
+      expect(html).toContain('data-state="disconnected"');
+      expect(html).toContain('role="status">Disconnected — retrying…</span>');
+    } finally {
+      task.dispose();
+    }
+  });
+});
+
+describe("task socket replay catch-up", () => {
+  /** Render `useTaskUiEvents` again with the slots of the last render, as a task switch does. */
+  /** Render `useTaskUiEvents` for `taskId` once, as a task switch does. */
+  function TaskSwitchRender(taskId: string) {
+    for (const cleanup of cleanups) if (typeof cleanup === "function") cleanup();
+    mocks.effects = [];
+    mocks.stateIndex = 0;
+    mocks.options = null;
+    rememberTaskEvents(taskId, {
+      events: [],
+      resumeAfter: "01LZZZZZZZZZZZZZZZZZZZZZZZ",
+      verbosity: "concise",
+    });
+    const view = useTaskUiEvents(taskId, "concise", () => Promise.resolve());
+    cleanups = mocks.effects.map((effect) => effect());
+    view.setOnResync(vi.fn(() => Promise.resolve()));
+  }
+  async function TaskSwitchHarness(taskId: string) {
+    TaskSwitchRender(taskId);
+    // Every visit opens its journal snapshot before it connects.
+    await settle();
+    return currentSocket();
+  }
+  const currentSocket = () => must(mocks.options, "task socket");
+  /** The latest written visit replay state, whatever render it was read in. */
+  const visitReplay = () =>
+    must(
+      mocks.states.find(
+        (slot): slot is { value: TaskVisitReplay } =>
+          typeof slot.value === "object" && slot.value !== null && "visit" in slot.value,
+      ),
+      "visit replay state",
+    ).value;
+  const replayMarker = async (socket: WsChannelOptions<WebSocket>) => {
+    socket.onMessage(JSON.stringify(UI_REPLAY_COMPLETE));
+    await vi.advanceTimersByTimeAsync(16);
+  };
+
+  it("completes the visit on the initial socket's marker after an empty flush", async () => {
+    const f = await TaskSocketHarness();
+    await settle();
+    expect(visitReplay()).toMatchObject({ taskId: "t", done: false });
+    f.socket.onOpen?.(true);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(visitReplay().done).toBe(false);
+    await replayMarker(f.socket);
+    expect(visitReplay()).toMatchObject({ taskId: "t", done: true });
+  });
+
+  it("completes the visit on a stalled first socket's marker without waiting on its heal", async () => {
+    const f = await TaskSocketHarness();
+    const heal = Promise.withResolvers<undefined>();
+    f.resync.mockReturnValueOnce(heal.promise);
+    await settle();
+    f.socket.onOpen?.(false);
+    expect(f.resync).toHaveBeenCalledOnce();
+    await replayMarker(f.socket);
+    expect(visitReplay()).toMatchObject({ taskId: "t", done: true });
+  });
+
+  it("keeps the visit pending across a recoverable disconnect, with no timeout, until a later marker", async () => {
+    const f = await TaskSocketHarness();
+    await settle();
+    f.socket.onOpen?.(true);
+    f.socket.onDisconnect(1006);
+    await vi.advanceTimersByTimeAsync(REPLAY_COMPLETE_FALLBACK_MS + 1);
+    expect(visitReplay().done).toBe(false);
+    f.socket.onOpen?.(false);
+    await vi.advanceTimersByTimeAsync(REPLAY_COMPLETE_FALLBACK_MS + 1);
+    expect(visitReplay().done).toBe(false);
+    await replayMarker(f.socket);
+    expect(visitReplay()).toMatchObject({ taskId: "t", done: true });
+  });
+
+  it("completes the visit on a policy close", async () => {
+    const f = await TaskSocketHarness();
+    await settle();
+    f.socket.onOpen?.(true);
+    f.socket.onDisconnect(1008);
+    expect(visitReplay()).toMatchObject({ taskId: "t", done: true });
+  });
+
+  it("starts each visit pending, and only the revisit's own marker settles a return before B replayed", async () => {
+    const a = await TaskSwitchHarness("a");
+    await settle();
+    a.onOpen?.(true);
+    await replayMarker(a);
+    expect(visitReplay()).toMatchObject({ taskId: "a", done: true });
+    const first = visitReplay().visit;
+    const b = await TaskSwitchHarness("b");
+    await settle();
+    expect(visitReplay()).toMatchObject({ taskId: "b", done: false });
+    b.onOpen?.(true);
+    // Back to A while B's replay is still outstanding.
+    const revisit = await TaskSwitchHarness("a");
+    await settle();
+    expect(visitReplay()).toMatchObject({ taskId: "a", done: false });
+    expect(visitReplay().visit).toBeGreaterThan(first);
+    // B's late marker belongs to the abandoned visit and settles nothing.
+    await replayMarker(b);
+    expect(visitReplay()).toMatchObject({ taskId: "a", done: false });
+    revisit.onOpen?.(true);
+    await replayMarker(revisit);
+    expect(visitReplay()).toMatchObject({ taskId: "a", done: true });
+    expect(visitReplay().visit).toBeGreaterThan(first);
+  });
+
+  function TaskSocketRender() {
+    const waitForSlices = Promise.withResolvers<undefined>();
+    const whenIdle = vi.fn(() => waitForSlices.promise);
+    rememberTaskEvents("t", {
+      events: [],
+      resumeAfter: "01LZZZZZZZZZZZZZZZZZZZZZZZ",
+      verbosity: "concise",
+    });
+    const view = useTaskUiEvents("t", "concise", whenIdle);
+    cleanups = mocks.effects.map((effect) => effect());
+    const resync = vi.fn(() => Promise.resolve());
+    view.setOnResync(resync);
+    return { resync, whenIdle, waitForSlices, provideFeedback: view.provideFeedback };
+  }
+  async function TaskSocketHarness() {
+    const rendered = TaskSocketRender();
+    await vi.advanceTimersByTimeAsync(0);
+    return { ...rendered, socket: must(mocks.options, "task socket") };
+  }
+
+  it("sends and acknowledges feedback on plain HTTP without randomUUID", async () => {
+    const { socket, provideFeedback } = await TaskSocketHarness();
+    socket.onOpen?.(true);
+    const input = {
+      agentId: "7",
+      option: "3",
+      executionGeneration: 0,
+      spawnIncarnationId: crypto.randomUUID(),
+    };
+    vi.stubGlobal("crypto", { getRandomValues: crypto.getRandomValues.bind(crypto) });
+    mocks.send.mockClear();
+    const outcome = provideFeedback(input);
+    expect(mocks.send).toHaveBeenCalledOnce();
+    const [frame] = must(mocks.send.mock.calls[0], "feedback frame");
+    const message = uiWsMessageSchema.parse(JSON.parse(frame));
+    if (message.type !== "provideFeedback") throw new Error("Missing feedback");
+    expect(message).toMatchObject(input);
+    socket.onMessage(
+      JSON.stringify({
+        type: "ProvideFeedbackAck",
+        requestId: message.requestId,
+        outcome: "submitted",
+      }),
+    );
+    await expect(outcome).resolves.toBe("submitted");
+  });
+
+  it("matches parallel feedback replies and releases failed sends and disconnected attempts", async () => {
+    const { socket, provideFeedback } = await TaskSocketHarness();
+    socket.onOpen?.(true);
+    const submit = (agentId: string) =>
+      provideFeedback({
+        agentId,
+        option: "3",
+        executionGeneration: 0,
+        spawnIncarnationId: crypto.randomUUID(),
+      });
+    mocks.send.mockImplementationOnce(() => {
+      throw new Error("closed");
+    });
+    await expect(submit("1")).resolves.toBe("retry");
+    mocks.send.mockClear();
+    const first = submit("1");
+    const second = submit("2");
+    const [one, two] = mocks.send.mock.calls.map(
+      ([raw]) => (JSON.parse(raw) as { requestId: string }).requestId,
+    );
+    socket.onMessage(
+      JSON.stringify({ type: "ProvideFeedbackAck", requestId: two, outcome: "submitted" }),
+    );
+    socket.onMessage(
+      JSON.stringify({ type: "ProvideFeedbackAck", requestId: one, outcome: "cancelled" }),
+    );
+    expect(await Promise.all([first, second])).toEqual(["cancelled", "submitted"]);
+    const lost = submit("1");
+    socket.onDisconnect(1006);
+    await expect(lost).resolves.toBe("retry");
+  });
+
+  it("waits for delivery of the buffered replay marker and downstream slices, without a malformed resync", async () => {
+    const f = await TaskSocketHarness();
+    f.whenIdle.mockResolvedValueOnce(undefined);
+    // Feedback binding is negotiated for the whole replay and live stream.
+    expect([...new URL(f.socket.url()).searchParams.keys()].sort()).toEqual([
+      "boundFeedback",
+      "taskId",
+      "verbose",
+    ]);
+    f.socket.onOpen?.(true);
+    f.socket.onMessage(JSON.stringify(UI_REPLAY_COMPLETE));
+    await vi.advanceTimersByTimeAsync(16);
+    expect(f.resync).not.toHaveBeenCalled();
+    expect(f.whenIdle).not.toHaveBeenCalled();
+    expect(getSyncStatus().status).toBe("live");
+
+    f.socket.onDisconnect(1006);
+    expect(getSyncStatus()).toEqual({ status: "disconnected", reason: "reconnecting" });
+    f.socket.onOpen?.(false);
+    expect(getSyncStatus().status).toBe("updating");
+    f.socket.onMessage(
+      JSON.stringify({
+        id: "01M00000000000000000000000",
+        taskId: "t",
+        agentId: null,
+        source: "system",
+        createdAt: "2026-11-19T12:00:00.000Z",
+        eventType: "ConversationReset",
+        payload: { type: "ConversationReset" },
+      }),
+    );
+    f.socket.onMessage(JSON.stringify(UI_REPLAY_COMPLETE));
+
+    // The reconnect heal already finished; only the replay delivery is held.
+    await vi.advanceTimersByTimeAsync(15);
+    expect(f.resync).toHaveBeenCalledOnce();
+    expect(f.whenIdle).toHaveBeenCalledOnce();
+    expect(mocks.appendTaskEvents).not.toHaveBeenCalled();
+    expect(getSyncStatus().status).toBe("updating");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mocks.appendTaskEvents).toHaveBeenCalledOnce();
+    expect(f.whenIdle).toHaveBeenCalledTimes(2);
+    expect(f.resync).toHaveBeenCalledOnce();
+    expect(getSyncStatus().status).toBe("updating");
+    f.waitForSlices.resolve(undefined);
+    await settle();
+    expect(getSyncStatus().status).toBe("live");
+  });
+
+  describe("certified resume cursor", () => {
+    const ID = (n: number) => `01M${String(n).padStart(23, "0")}`;
+    const chat = (n: number) => ({
+      id: ID(n),
+      taskId: "t",
+      agentId: null,
+      source: "user",
+      createdAt: "2026-11-19T12:00:00.000Z",
+      eventType: "UserChat",
+      payload: { type: "UserChat", userId: "user-1", text: `m${String(n)}` },
+    });
+    const reset = (n: number) => ({
+      id: ID(n),
+      taskId: "t",
+      agentId: null,
+      source: "system",
+      createdAt: "2026-11-19T12:00:00.000Z",
+      eventType: "ConversationReset",
+      payload: { type: "ConversationReset" },
+    });
+    const batchFrame = (...events: object[]) => JSON.stringify({ type: "EventBatch", events });
+    const markerFrame = (horizon: string | null, head: string | null, resync = false) =>
+      JSON.stringify({ ...UI_REPLAY_COMPLETE, horizon, head, ...(resync ? { resync } : {}) });
+    const flush = () => vi.advanceTimersByTimeAsync(16);
+    /** Mounts a fresh visit of task `t` and waits for its journal snapshot. */
+    function VisitRender() {
+      for (const cleanup of cleanups) if (typeof cleanup === "function") cleanup();
+      mocks.effects = [];
+      mocks.stateIndex = 0;
+      mocks.options = null;
+      const view = useTaskUiEvents("t", "concise", () => Promise.resolve());
+      cleanups = mocks.effects.map((effect) => effect());
+      const resync = vi.fn(() => Promise.resolve());
+      view.setOnResync(resync);
+      return { resync };
+    }
+    async function visit() {
+      const rendered = VisitRender();
+      await settle();
+      return rendered;
+    }
+    /** A new socket of the visit: the `after` it resumes from. */
+    const connect = () => new URL(currentSocket().url()).searchParams.get("after");
+    const send = (frame: string) => {
+      currentSocket().onMessage(frame);
+    };
+    const slot = <T extends StateValue>(match: (value: StateValue) => value is T) =>
+      mocks.states.map((entry) => entry.value).find(match);
+    const receivedHead = () =>
+      slot(
+        (value: StateValue): value is { taskId: string; id: string } =>
+          typeof value === "object" &&
+          value !== null &&
+          Object.keys(value).sort().join() === "id,taskId",
+      )?.id ?? null;
+    const renderedIds = () =>
+      (
+        slot(
+          (value: StateValue): value is { id: string }[] =>
+            Array.isArray(value) &&
+            value.length > 0 &&
+            value.every(
+              (event: StateValue) =>
+                typeof event === "object" &&
+                event !== null &&
+                "id" in event &&
+                typeof event.id === "string",
+            ),
+        ) ?? []
+      ).map((event) => event.id);
+
+    it("resumes only from a marker-certified cursor", async () => {
+      await visit();
+      expect(connect()).toBeNull();
+      send(batchFrame(chat(1), chat(2)));
+      await flush();
+      // A batch without its marker certifies nothing, even within the visit.
+      expect(connect()).toBeNull();
+      send(batchFrame(chat(3)));
+      send(markerFrame(ID(3), ID(3)));
+      await flush();
+      expect(mocks.journal.resumeAfter).toBe(ID(3));
+      expect(connect()).toBe(ID(3));
+      send(JSON.stringify(chat(4)));
+      await flush();
+      expect(connect()).toBe(ID(3));
+      // A reload resumes from the stored cursor, not the newest stored row.
+      resetTaskEventCache();
+      await visit();
+      expect(connect()).toBe(ID(3));
+    });
+
+    it("keeps R when an earlier append of a multi-chunk replay rejects", async () => {
+      mocks.journal.resumeAfter = ID(1);
+      await visit();
+      expect(connect()).toBe(ID(1));
+      mocks.appendTaskEvents.mockRejectedValueOnce(new Error("quota"));
+      send(batchFrame(chat(2)));
+      await flush();
+      send(batchFrame(chat(3)));
+      send(markerFrame(ID(3), ID(3)));
+      await flush();
+      expect(mocks.commitTaskReplay).not.toHaveBeenCalled();
+      expect(mocks.journal.resumeAfter).toBe(ID(1));
+      expect(connect()).toBe(ID(1));
+    });
+
+    it("persists R from an empty replay", async () => {
+      await visit();
+      connect();
+      send(markerFrame(ID(5), ID(5)));
+      await flush();
+      expect(mocks.commitTaskReplay).toHaveBeenCalledWith(
+        "t",
+        [],
+        expect.objectContaining({ previous: null, next: ID(5) }),
+      );
+      expect(connect()).toBe(ID(5));
+    });
+
+    it("counts the marker head as received and never lowers it or R for an older live frame", async () => {
+      await visit();
+      connect();
+      send(markerFrame(ID(5), ID(9)));
+      await flush();
+      expect(receivedHead()).toBe(ID(9));
+      send(JSON.stringify(chat(2)));
+      await flush();
+      expect(receivedHead()).toBe(ID(9));
+      expect(mocks.journal.resumeAfter).toBe(ID(5));
+      expect(connect()).toBe(ID(5));
+    });
+
+    it("refuses the marker when another tab cleared and recreated the journal mid-replay", async () => {
+      await visit();
+      connect();
+      send(batchFrame(chat(1)));
+      await flush();
+      mocks.journal = { persists: true, incarnation: "inc-other", resumeAfter: null, rows: [] };
+      send(batchFrame(chat(2)));
+      send(markerFrame(ID(2), ID(2)));
+      await flush();
+      expect(mocks.journal.resumeAfter).toBeNull();
+      expect(mocks.journal.rows).toEqual([]);
+      expect(connect()).toBeNull();
+    });
+
+    it("keeps a live chat flushed before a replayed batch holding an older ConversationReset", async () => {
+      await visit();
+      connect();
+      send(JSON.stringify(chat(10)));
+      await flush();
+      send(batchFrame(chat(4), reset(5), chat(6)));
+      await flush();
+      expect(renderedIds()).toEqual([ID(5), ID(6), ID(10)]);
+    });
+
+    it("connects a memo hit with no after when the stored journal was replaced", async () => {
+      rememberTaskEvents("t", { events: [], resumeAfter: ID(3), verbosity: "concise" });
+      mocks.journal = { persists: true, incarnation: "inc-fresh", resumeAfter: null, rows: [] };
+      await visit();
+      expect(connect()).toBeNull();
+      send(batchFrame(chat(4)));
+      send(markerFrame(ID(4), ID(4)));
+      await flush();
+      expect(mocks.journal.resumeAfter).toBe(ID(4));
+      resetTaskEventCache();
+      await visit();
+      expect(connect()).toBe(ID(4));
+    });
+
+    it("uses the memo's cursor when nothing persists", async () => {
+      mocks.journal.persists = false;
+      rememberTaskEvents("t", { events: [], resumeAfter: ID(3), verbosity: "concise" });
+      await visit();
+      expect(mocks.openJournalSnapshot).not.toHaveBeenCalled();
+      expect(connect()).toBe(ID(3));
+      send(markerFrame(ID(6), ID(6)));
+      await flush();
+      expect(connect()).toBe(ID(6));
+    });
+
+    it("keeps R when a replay batch fails the strict schema before a valid marker", async () => {
+      mocks.journal.resumeAfter = ID(1);
+      await visit();
+      expect(connect()).toBe(ID(1));
+      send(JSON.stringify({ type: "EventBatch", events: [{ id: ID(2), unknown: true }] }));
+      send(batchFrame(chat(3)));
+      send(markerFrame(ID(3), ID(3)));
+      await flush();
+      expect(mocks.journal.resumeAfter).toBe(ID(1));
+      expect(connect()).toBe(ID(1));
+    });
+
+    it.each([
+      ["unparseable", "{corrupt"],
+      [
+        "structurally malformed",
+        superjson.stringify({
+          ...chat(2),
+          eventType: "AgentResponseDelta",
+          source: "runtime",
+          payload: null,
+        }),
+      ],
+    ])("re-stamps a journal with an %s row and replays it in full", async (_kind, value) => {
+      mocks.journal.resumeAfter = ID(3);
+      mocks.journal.rows = [
+        { eventId: ID(1), value: superjson.stringify(chat(1)) },
+        { eventId: ID(2), value },
+      ];
+      await visit();
+      expect(mocks.resetJournalIncarnation).toHaveBeenCalledWith(
+        "t",
+        "inc-0",
+        expect.objectContaining({ verbosity: "concise" }),
+      );
+      expect(connect()).toBeNull();
+      send(batchFrame(chat(1), chat(3)));
+      send(markerFrame(ID(3), ID(3)));
+      await flush();
+      expect(mocks.journal).toMatchObject({ incarnation: "inc-0+", resumeAfter: ID(3) });
+      resetTaskEventCache();
+      await visit();
+      expect(mocks.resetJournalIncarnation).toHaveBeenCalledOnce();
+      expect(connect()).toBe(ID(3));
+    });
+
+    it("resyncs entity state once when the marker reports dropped frames, initial connect included", async () => {
+      const { resync } = await visit();
+      connect();
+      currentSocket().onOpen?.(true);
+      expect(resync).not.toHaveBeenCalled();
+      send(markerFrame(ID(1), ID(1), true));
+      await flush();
+      expect(resync).toHaveBeenCalledOnce();
+    });
+  });
+
+  it("uses the bounded replay fallback for a peer that sends no marker", async () => {
+    const f = await TaskSocketHarness();
+    f.socket.onOpen?.(false);
+    f.waitForSlices.resolve(undefined);
+    await vi.advanceTimersByTimeAsync(REPLAY_COMPLETE_FALLBACK_MS - 1);
+    expect(getSyncStatus().status).toBe("updating");
+    expect(f.whenIdle).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(getSyncStatus().status).toBe("live");
+    expect(f.resync).toHaveBeenCalledOnce();
+    expect(f.whenIdle).toHaveBeenCalledTimes(2);
+  });
+});

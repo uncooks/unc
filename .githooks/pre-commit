@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+#
+# Refuse a commit that would add unformatted code.
+#
+# Armed by `pnpm install` in app/, whose `prepare` script points
+# `core.hooksPath` here. That config lives in the shared .git, so every linked
+# worktree of the repo picks it up. If you installed with --ignore-scripts, or
+# want it back after unsetting it:
+#
+#     git config core.hooksPath .githooks
+#
+# A missing formatter fails the commit rather than passing it. This hook cannot
+# tell "formatted" from "cannot check", and a check that quietly passes when it
+# cannot run is worse than no check. Install the formatter, or commit with
+# --no-verify and answer to CI.
+#
+# It checks rather than rewrites. A hook that reformats and re-stages will
+# quietly widen a partial `git add -p` into the whole file, committing changes
+# you deliberately held back — so this one reports and stops, and `pnpm format`
+# / `cargo fmt` are the fix.
+#
+# Two formatters, split by what each owns:
+#   - oxfmt   — everything it understands, repo-wide (config: .oxfmtrc.json).
+#               It is handed every staged file and skips what it cannot
+#               parse, `.vue` and `.rs` included.
+#   - rustfmt — the Rust crate under runtime/.
+#
+# Written for bash 3.2, which is what macOS ships — no `mapfile`, no `readarray`.
+set -uo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root" || exit 1
+
+# Added / Copied / Modified / Renamed — never Deleted, whose path is gone.
+staged="$(git diff --cached --name-only --diff-filter=ACMR)"
+[ -z "$staged" ] && exit 0
+
+rs_files="$(printf '%s\n' "$staged" | grep -E '\.rs$' || true)"
+
+failed=0
+
+# ── oxfmt ──────────────────────────────────────────────────────────────────
+#
+# Checks the working tree, not the staged blob. For an ordinary
+# stage-the-whole-file commit those are the same; a partially staged file could
+# still slip through, which `pnpm format:check` in CI catches.
+#
+# Every staged file goes in, and oxfmt picks what it formats, so the hook
+# checks exactly what CI checks. It passes over the rest silently; when none of
+# the files is its kind it exits 2 with a note on stderr and lists nothing.
+oxfmt="$repo_root/app/node_modules/.bin/oxfmt"
+if [ ! -x "$oxfmt" ]; then
+  echo "pre-commit: oxfmt is not installed — run 'cd app && pnpm install'" >&2
+  exit 1
+fi
+# NUL-separated so a path containing a space cannot be split.
+unformatted="$(printf '%s\n' "$staged" | tr '\n' '\0' \
+  | xargs -0 "$oxfmt" --list-different 2>/dev/null)"
+if [ -n "$unformatted" ]; then
+  echo "pre-commit: not formatted (oxfmt):" >&2
+  printf '%s\n' "$unformatted" | sed 's|^|  |' >&2
+  echo "  fix: cd app && pnpm format" >&2
+  failed=1
+fi
+
+# ── rustfmt ────────────────────────────────────────────────────────────────
+#
+# Per file rather than one batched call: rustfmt --check prints a diff but does
+# not name the files it rejected, and knowing which file to fix is the point.
+if [ -n "$rs_files" ]; then
+  if ! command -v rustfmt >/dev/null 2>&1; then
+    echo "pre-commit: rustfmt is not installed — run 'rustup component add rustfmt'" >&2
+    exit 1
+  fi
+  # Edition comes from runtime/Cargo.toml; rustfmt parses per file with no
+  # manifest to read it from, and the wrong edition misparses valid code.
+  edition="$(sed -n 's/^edition[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' \
+    "$repo_root/runtime/Cargo.toml" 2>/dev/null | head -1)"
+  edition="${edition:-2021}"
+  bad=""
+  while IFS= read -r f; do
+    [ -z "$f" ] && continue
+    if ! rustfmt --edition "$edition" --check "$f" >/dev/null 2>&1; then
+      bad="$bad  $f"$'\n'
+    fi
+  done <<< "$rs_files"
+  if [ -n "$bad" ]; then
+    echo "pre-commit: not formatted (rustfmt):" >&2
+    printf '%s' "$bad" >&2
+    echo "  fix: cargo fmt" >&2
+    failed=1
+  fi
+fi
+
+exit "$failed"

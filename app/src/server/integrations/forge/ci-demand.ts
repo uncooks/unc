@@ -1,0 +1,377 @@
+import { forgeDueObservationSql } from "@/server/git/forge-due-sql";
+import { gateForgeDueDemand } from "@/server/git/forge-retry";
+import { isRepositoryRuntimeWaitable } from "@/server/runtime/repository-reach";
+import { and, asc, eq, inArray, ne, sql } from "drizzle-orm";
+import {
+  artifacts,
+  forgeCiHeadStates,
+  gitPushRequests,
+  integrationInbox,
+  projects,
+  tasks,
+  taskStates,
+} from "@/server/db/schema";
+import { dbNow } from "@/server/db/sql-clock";
+import type { Tx } from "@/server/task-state/tx";
+import { freezeForgeProjectConnection } from "./authority";
+import { projectRepoSelection } from "@/server/engine/repo";
+import { forgeCiPayloadSchema, type ForgeFrozenAuthority } from "./contracts";
+import { filterLiveCiAttempts, submittedHeadAttempts } from "./ci-attempt-liveness";
+import { ciOutcomeOccurrenceSql } from "./ci-outcome-occurrence";
+import { artifactHeadShaSql } from "@/server/scheduler/due-owner-liveness";
+import { wakeDueWorkColumns } from "@/server/scheduler/due-work-poke";
+import {
+  frozenForgeSource,
+  sameForgeSource,
+  type ForgeSource,
+} from "@/server/git/source-authority";
+
+export const CI_PENDING_ATTEMPTS_MAX = 128;
+export interface ForgeCiObservation {
+  accountId: string;
+  provider: "github" | "gitlab";
+  host: string;
+  forgeRepoId: string;
+  sha: string;
+  prNumber?: number;
+}
+export interface ForgeCiDemand {
+  authority: ForgeFrozenAuthority;
+  sha: string;
+  projectIds: string[];
+  prNumber?: number;
+  pipelineSha?: string;
+  pendingAttempt?: { attemptId: string; taskId: string; projectId: string };
+  observation?: boolean;
+  terminal?: boolean;
+  /** Pipeline-level terminal hook: the read is due now instead of after the debounce. */
+  settled?: boolean;
+  branch?: string;
+}
+
+/** Trailing-edge demand keeps live leases and retry floors; a gave-up episode starts fresh. */
+export function trailingEdgeCiDemandSql(delay = sql`interval '30 seconds'`) {
+  return sql`greatest(clock_timestamp() + ${delay},
+    CASE WHEN ${forgeCiHeadStates.retryGaveUpAt} IS NULL THEN ${forgeCiHeadStates.retryNotBefore} END)`;
+}
+
+type CiHeadIdentity = Pick<
+  typeof forgeCiHeadStates.$inferSelect,
+  "accountId" | "provider" | "host" | "forgeRepoId" | "headSha"
+>;
+
+/** Demand and expiry serialize on the identity even when there is no head row. */
+export async function lockCiHeadIdentity(tx: Tx, identity: CiHeadIdentity): Promise<void> {
+  const key = JSON.stringify([
+    "forge-ci-head",
+    identity.accountId,
+    identity.provider,
+    identity.host,
+    identity.forgeRepoId,
+    identity.headSha.toLowerCase(),
+  ]);
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
+}
+
+/** Caller holds its source/project/task fences before the aggregate row. No provider I/O. */
+export async function mergeCiHeadDemand(tx: Tx, input: ForgeCiDemand): Promise<void> {
+  if (!/^[a-f0-9]{40}$/i.test(input.sha) || !input.projectIds.length) return;
+  const sha = input.sha.toLowerCase();
+  const incoming = input.pendingAttempt;
+  if (incoming && !(await filterLiveCiAttempts(tx, [incoming], sha)).length) return;
+  const authority = input.authority;
+  await lockCiHeadIdentity(tx, {
+    accountId: authority.accountId,
+    provider: authority.provider,
+    host: authority.repository.host,
+    forgeRepoId: authority.repository.id,
+    headSha: input.sha,
+  });
+  const identity = and(
+    eq(forgeCiHeadStates.accountId, authority.accountId),
+    eq(forgeCiHeadStates.provider, authority.provider),
+    eq(forgeCiHeadStates.host, authority.repository.host),
+    eq(forgeCiHeadStates.forgeRepoId, authority.repository.id),
+    eq(forgeCiHeadStates.headSha, sha),
+  );
+  // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Repository/head demand spans task owners; the calling producer owns its task publication.
+  await tx
+    .insert(forgeCiHeadStates)
+    .values({
+      accountId: authority.accountId,
+      provider: authority.provider,
+      host: authority.repository.host,
+      forgeRepoId: authority.repository.id,
+      headSha: sha,
+      authority,
+      candidateAuthorities: [authority],
+      projectIds: [...new Set(input.projectIds)].sort(),
+      dueAt: sql`clock_timestamp() + interval '30 seconds'`,
+    })
+    .onConflictDoNothing();
+  const [current] = await tx.select().from(forgeCiHeadStates).where(identity).for("update");
+  if (!current) throw new Error("CI aggregate demand missing");
+  const pending = await filterLiveCiAttempts(tx, current.pendingAttempts, sha);
+  if (
+    incoming &&
+    !pending.some((attempt) => attempt.attemptId === incoming.attemptId) &&
+    !(await hasSettledAttempt(tx, current, incoming))
+  ) {
+    // Never evict an undecided submitted attempt: refusal rolls back the submitting transaction.
+    if (pending.length >= CI_PENDING_ATTEMPTS_MAX)
+      throw new Error("Too many pending CI result attempts");
+    pending.push(incoming);
+  }
+  const settledDemand = current.settledDemand || Boolean(input.settled);
+  // No run can read a parked head while its account has nothing placeable: the demand is
+  // merged and the placeability wake sweep re-arms the head.
+  const keepParked =
+    current.runtimeUnplaceableSince !== null &&
+    !(await isRepositoryRuntimeWaitable(tx, authority.accountId));
+  const witnesses = current.prWitnesses.filter((witness) => witness.prNumber !== input.prNumber);
+  if (input.prNumber)
+    witnesses.push({ prNumber: input.prNumber, pipelineSha: input.pipelineSha ?? null });
+  // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Repository/head demand spans task owners; the calling producer owns its task publication.
+  const [armed] = await tx
+    .update(forgeCiHeadStates)
+    .set({
+      authority,
+      candidateAuthorities: [
+        ...current.candidateAuthorities.filter(
+          (candidate) => JSON.stringify(candidate.config) !== JSON.stringify(authority.config),
+        ),
+        authority,
+      ].slice(-128),
+      projectIds: [...new Set([...current.projectIds, ...input.projectIds])].sort(),
+      prWitnesses: witnesses.slice(-128),
+      pendingAttempts: pending,
+      // Two distinct authenticated branches suffice to retain a conflicting-head witness.
+      observedBranches: [
+        ...new Set([...current.observedBranches, ...(input.branch ? [input.branch] : [])]),
+      ]
+        .sort()
+        .slice(0, 2),
+      demandRevision: current.demandRevision + 1,
+      // New demand or authority is re-checked app-side before it may hold a runtime.
+      eligibleCheckedAt: null,
+      observationRevision: current.observationRevision + (input.observation ? 1 : 0),
+      terminalDemand: current.terminalDemand || Boolean(input.terminal),
+      // Settled demand survives a superseded in-flight read, so later hooks cannot debounce it.
+      settledDemand,
+      // Otherwise producer demand sets the deadline and ends the head's placeability wake eligibility.
+      ...(keepParked
+        ? {}
+        : {
+            runtimeUnplaceableSince: null,
+            dueAt: settledDemand
+              ? trailingEdgeCiDemandSql(sql`interval '0 seconds'`)
+              : trailingEdgeCiDemandSql(),
+          }),
+      updatedAt: dbNow(),
+      ...(current.retryGaveUpAt
+        ? {
+            retryAttempts: 0,
+            retryNotBefore: null,
+            retryLastError: null,
+            retryFirstFailedAt: null,
+            retryGaveUpAt: null,
+          }
+        : {}),
+    })
+    .where(eq(forgeCiHeadStates.id, current.id))
+    .returning({
+      observed: forgeDueObservationSql("forge_ci_head_states", forgeCiHeadStates.id, true),
+    });
+  if (armed?.observed)
+    await gateForgeDueDemand(tx, "forge_ci_head_states", current.id, undefined, true);
+  if (armed && !keepParked) wakeDueWorkColumns([forgeCiHeadStates.dueAt]);
+}
+
+async function hasSettledAttempt(
+  tx: Tx,
+  current: typeof forgeCiHeadStates.$inferSelect,
+  incoming: NonNullable<ForgeCiDemand["pendingAttempt"]>,
+): Promise<boolean> {
+  if (current.generation === 0) return false;
+  const rows = await tx
+    .select({ payload: integrationInbox.payload })
+    .from(integrationInbox)
+    .where(
+      and(
+        eq(integrationInbox.accountId, current.accountId),
+        eq(integrationInbox.provider, current.provider),
+        ciOutcomeOccurrenceSql(current, current.generation),
+      ),
+    );
+  return rows.some(({ payload }) => {
+    const result = forgeCiPayloadSchema.safeParse(payload);
+    return (
+      result.success &&
+      Boolean(
+        result.data.settlement?.attempts.some(
+          ({ taskId, attemptId }) => taskId === incoming.taskId && attemptId === incoming.attemptId,
+        ),
+      )
+    );
+  });
+}
+
+function reviewSource(authority: ForgeFrozenAuthority) {
+  return {
+    provider: authority.provider,
+    host: authority.repository.host,
+    forgeRepoId: authority.repository.id,
+    repoUrl: authority.repository.url,
+  };
+}
+
+/** Recovery producers can share the aggregate without depending on ingress connection selection. */
+export async function onCiObserved(tx: Tx, observation: ForgeCiObservation): Promise<void> {
+  const rows = await tx
+    .select(projectRepoSelection())
+    .from(projects)
+    .where(
+      and(
+        eq(projects.accountId, observation.accountId),
+        eq(projects.gitProvider, observation.provider),
+      ),
+    );
+  const candidates = [];
+  for (const project of rows) {
+    if (!project.repoUrl || new URL(project.repoUrl).host !== observation.host) continue;
+    const authority = await freezeForgeProjectConnection(tx, project);
+    if (authority?.repository.id === observation.forgeRepoId)
+      candidates.push({ project, authority });
+  }
+  for (const { authority } of candidates) {
+    await mergeCiHeadDemand(tx, {
+      authority,
+      sha: observation.sha,
+      projectIds: candidates.map(({ project }) => project.id),
+      prNumber: observation.prNumber,
+      observation: true,
+    });
+  }
+}
+
+/** A result can be submitted again on the same head; this demand is attempt-scoped. */
+export async function demandResultCi(
+  tx: Tx,
+  input: { projectId: string; taskId: string; attemptId: string; sha: string; prNumber?: number },
+) {
+  const [project] = await tx
+    .select(projectRepoSelection())
+    .from(projects)
+    .where(eq(projects.id, input.projectId));
+  if (!project) return;
+  const authority = await freezeForgeProjectConnection(tx, project);
+  if (!authority) return;
+  const sha = input.sha.toLowerCase();
+  const source = reviewSource(authority);
+  const { authorizesPrArtifactRepository } = await import("@/server/engine/pr-artifact-repository");
+  const evidence = (
+    await tx
+      .select()
+      .from(artifacts)
+      .where(
+        and(
+          eq(artifacts.taskId, input.taskId),
+          inArray(artifacts.type, ["pr", "branch-pushed"]),
+          sql`${artifactHeadShaSql(sql`artifacts`)} = ${sha}`,
+        ),
+      )
+  ).filter((artifact) => authorizesPrArtifactRepository(artifact, source));
+  if (!evidence.length) {
+    const pushes = await tx
+      .select({
+        repoUrl: gitPushRequests.repoUrl,
+        provider: gitPushRequests.gitProvider,
+        forgeRepoId: gitPushRequests.forgeRepoId,
+      })
+      .from(gitPushRequests)
+      .where(
+        and(
+          eq(gitPushRequests.taskId, input.taskId),
+          eq(gitPushRequests.projectId, input.projectId),
+          eq(gitPushRequests.state, "succeeded"),
+          sql`lower(${gitPushRequests.headSha}) = ${sha}`,
+        ),
+      );
+    if (!pushes.some((push) => sameForgeSource(source, frozenForgeSource(push)))) return;
+  }
+  await mergeCiHeadDemand(tx, {
+    authority,
+    sha,
+    projectIds: [project.id],
+    prNumber:
+      evidence.find((artifact) => artifact.type === "pr" && artifact.prNumber === input.prNumber)
+        ?.prNumber ?? undefined,
+    pendingAttempt: {
+      attemptId: input.attemptId,
+      taskId: input.taskId,
+      projectId: input.projectId,
+    },
+  });
+}
+
+/** The common branch-push writer holds the project and task fences and proved this SHA. */
+export async function demandPushedResultCi(
+  tx: Tx,
+  project: Parameters<typeof freezeForgeProjectConnection>[1],
+  taskId: string,
+  sha: string,
+  source: ForgeSource,
+): Promise<void> {
+  const attempts = await submittedHeadAttempts(tx, sha, [project.id], taskId);
+  if (!attempts.length) return;
+  const authority = await freezeForgeProjectConnection(tx, project);
+  if (!authority || !sameForgeSource(source, reviewSource(authority))) return;
+  for (const pendingAttempt of attempts)
+    await mergeCiHeadDemand(tx, { authority, sha, projectIds: [project.id], pendingAttempt });
+}
+
+/** Artifact-only authority permits externally advanced heads without a task-owned push. */
+export async function demandArtifactCi(tx: Tx, artifactId: string): Promise<boolean> {
+  const [row] = await tx
+    .select({ artifact: artifacts, project: projectRepoSelection() })
+    .from(artifacts)
+    .innerJoin(tasks, eq(tasks.id, artifacts.taskId))
+    .innerJoin(taskStates, eq(taskStates.taskId, tasks.id))
+    .innerJoin(projects, eq(projects.id, tasks.projectId))
+    .where(
+      and(eq(artifacts.id, artifactId), eq(artifacts.type, "pr"), ne(taskStates.phase, "closed")),
+    );
+  if (!row?.artifact.prNumber || typeof row.artifact.refData.headSha !== "string") return false;
+  if (!/^[a-f0-9]{40}$/i.test(row.artifact.refData.headSha)) return false;
+  const authority = await freezeForgeProjectConnection(tx, row.project);
+  if (!authority) return false;
+  const { authorizesPrArtifactRepository } = await import("@/server/engine/pr-artifact-repository");
+  if (
+    !authorizesPrArtifactRepository(row.artifact, {
+      provider: authority.provider,
+      host: authority.repository.host,
+      forgeRepoId: authority.repository.id,
+      repoUrl: authority.repository.url,
+    })
+  )
+    return false;
+  await mergeCiHeadDemand(tx, {
+    authority,
+    sha: row.artifact.refData.headSha,
+    projectIds: [row.project.id],
+    prNumber: row.artifact.prNumber,
+    observation: true,
+  });
+  return true;
+}
+
+/** Reopen refreshes existing heads as well as heads absent from the aggregate. */
+export async function demandTaskArtifactCi(tx: Tx, taskId: string): Promise<void> {
+  const rows = await tx
+    .select({ id: artifacts.id })
+    .from(artifacts)
+    .where(and(eq(artifacts.taskId, taskId), eq(artifacts.type, "pr")))
+    .orderBy(asc(artifacts.id))
+    .for("update");
+  for (const row of rows) await demandArtifactCi(tx, row.id);
+}

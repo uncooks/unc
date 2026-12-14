@@ -1,0 +1,91 @@
+# =============================================================================
+# unc — Runtime + docker-in-docker (plain containers)
+# =============================================================================
+# A runtime that carries its OWN docker daemon, for anywhere that is not Kata:
+# a compose host, a plain k8s pod, a laptop. Agents get a real engine without
+# the host's socket being mounted into the container, so nothing an agent
+# starts can touch the host's containers, images or volumes.
+#
+# Pick this over Dockerfile.runtime+docker (which bind-mounts the host
+# socket) unless you specifically want agents sharing the host daemon. The
+# host-socket variant cannot serve the fallback proxy — /var/run/docker.sock is
+# already the host's — and never prunes, because the images and volumes there
+# are the operator's, not ours.
+#
+# Its Kata sibling is Dockerfile.kata-base: same engine, same socket layout, but
+# an entrypoint that also formats a hot-plugged block device and repairs the
+# guest's /proc. Under Kata use that one.
+#
+# Published as ghcr.io/uncooks/unc/runtime-dind, built on the runtime image of
+# the same release (docker-bake.hcl, target runtime-dind).
+#
+# Build (context = repo root):
+#   docker build -f Dockerfile.runtime+dind \
+#     --build-arg BASE_IMAGE=ghcr.io/uncooks/unc/runtime:<version> \
+#     -t my-runtime-dind .
+#
+# Run — BOTH of these matter:
+#   docker run --privileged \                  # dockerd mounts, cgroups, modules
+#     -v unc-docker-data:/var/lib/docker \     # or overlay2 degrades to vfs
+#     -v unc-repos:/home/unc/repos \
+#     ghcr.io/uncooks/unc/runtime-dind:<version> \
+#     unc connect --url wss://… --runtime-id … --repos-dir /home/unc/repos
+#
+# Without the /var/lib/docker volume the data-root sits on the container's own
+# overlayfs, overlay2 refuses to stack, and docker silently falls back to `vfs`,
+# which copies every layer in full. The entrypoint logs a warning when it sees
+# this; believe it.
+# =============================================================================
+
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+
+USER root
+
+# Build-time downloads: connect timeout, abort a transfer stalled below 1 B/s
+# for the stall window, and retry any failure (resets included).
+ARG CURL_CONNECT_TIMEOUT_SECONDS=10
+ARG CURL_STALL_TIMEOUT_SECONDS=60
+ARG CURL_RETRIES=5
+
+# Docker CE engine (daemon + CLI + containerd + buildx) plus what the entrypoint
+# needs. unc-init drops privileges while retaining CAP_SETGID for the
+# docker group fence; the daemon readiness probe runs during prepare. PID 1 is
+# unc-init from BASE_IMAGE, which reaps the backgrounded dockerd/containerd-shim tree.
+RUN install -m 0755 -d /etc/apt/keyrings && \
+    curl -fsSL --connect-timeout "$CURL_CONNECT_TIMEOUT_SECONDS" --speed-limit 1 --speed-time "$CURL_STALL_TIMEOUT_SECONDS" \
+      --retry "$CURL_RETRIES" --retry-all-errors \
+      https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc && \
+    chmod a+r /etc/apt/keyrings/docker.asc && \
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian bookworm stable" \
+      > /etc/apt/sources.list.d/docker.list && \
+    apt-get update && apt-get install -y --no-install-recommends \
+      docker-ce docker-ce-cli containerd.io docker-buildx-plugin \
+      util-linux gosu && \
+    rm -rf /var/lib/apt/lists/*
+
+# The workload user (uid 1000, created by the runtime base) needs the docker
+# group so the runtime reaches the daemon socket; the fence keeps it on the
+# runtime and drops it from agent children.
+RUN if id unc >/dev/null 2>&1; then usermod -aG docker unc; fi
+
+# Shared with the Kata image: overlay2 + data-root + cgroupfs + log rotation,
+# and the relocated socket that frees /var/run/docker.sock for the runtime's
+# labeling proxy (see runtime/src/docker and docs/concepts/runtimes.md).
+COPY docker/daemon.json /etc/docker/daemon.json
+COPY docker/entrypoint-dind-plain.sh /usr/local/bin/entrypoint-dind-plain.sh
+COPY docker/runtime-home.sh /usr/local/bin/runtime-home
+RUN chmod 0755 /usr/local/bin/entrypoint-dind-plain.sh /usr/local/bin/runtime-home
+
+# Where dockerd listens, and the runtime's licence to prune. `UNC_DOCKER_OWNED`
+# says this daemon serves nobody but this runtime's agents, so reclaiming unused
+# images and build cache at startup and at agent exit cannot hurt anyone else.
+# It is deliberately absent from the host-socket image.
+ENV UNC_DOCKER_SOCKET=unix:///run/unc-docker/dockerd.sock \
+    UNC_DOCKER_OWNED=1
+
+# unc-init as PID 1 runs the dockerd prepare step, then starts the command
+# as RUN_AS_USER (default unc). Pass e.g. `[unc, connect, …]`. unc-init forwards
+# signals with real handlers (see Dockerfile.kata-base) and reaps the dockerd tree.
+ENTRYPOINT ["/usr/local/bin/unc-init", "--mode", "plain", "--prepare", "/usr/local/bin/entrypoint-dind-plain.sh", "--"]
+CMD ["unc"]

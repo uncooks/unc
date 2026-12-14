@@ -1,0 +1,1245 @@
+import { seedTaskOwners } from "../helpers/fixtures";
+import { withTaskExecutionPolicy } from "@/lib/task-policy";
+import { makeGate } from "../helpers/db-gate";
+import { flushBackgroundWork } from "@/server/engine/background";
+import { RUNTIME_PROTOCOL_VERSION, serializeControlPlaneMessage } from "@/server/runtime/protocol";
+import { describe, it, expect, beforeEach, vi } from "vitest";
+import { eq } from "drizzle-orm";
+import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
+import { createTestRuntime, seedWorkflowWithTwoAgents } from "../helpers/runtime-fixtures";
+import { ulid } from "ulid";
+import {
+  accounts,
+  agents,
+  projects,
+  roles,
+  runtimes,
+  schedulerWakeups,
+  tasks,
+  users,
+  workflows,
+} from "@/server/db/schema";
+import { resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
+import { sendRuntimeCommand } from "@/server/runtime/commands";
+import type { RuntimeSignal } from "@/server/runtime/protocol";
+
+// Mock the runtime command dispatch
+vi.mock("@/server/runtime/commands", async (importOriginal) => {
+  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
+    await import("../helpers/runtime-command-mocks");
+  return {
+    ...(await importOriginal<typeof import("@/server/runtime/commands")>()),
+    sendRuntimeCommand: checkedRuntimeCommandMock(
+      async (...args: Parameters<typeof sendRuntimeCommand>) => {
+        serializeControlPlaneMessage({
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "command",
+          commandId: args[4] ?? ulid(),
+          command: args[1],
+        });
+        const ack = await acceptRuntimeCommand(...args);
+        return args[1].type === "ListWorktrees"
+          ? { ...ack, result: { entries: [], unparsed: [], nextCursor: null } }
+          : ack;
+      },
+    ),
+    stopAgentCommand: vi.fn(),
+    sendInputCommand: vi.fn(),
+    interruptAgentCommand: vi.fn(),
+    queryClaudeUsageCommand: vi.fn((cwd: string) => ({ type: "QueryClaudeUsage", cwd })),
+  };
+});
+
+// Mock the connection check to always return true
+vi.mock("@/server/runtime/connection", async () => {
+  const actual = await vi.importActual("@/server/runtime/connection");
+  return {
+    ...actual,
+    isRuntimeConnected: vi.fn(() => true),
+  };
+});
+
+// Helper to setup manager worktree resolution
+async function setupManagerWorktree(
+  db: TestDb,
+  taskId: string,
+  coordinatorAgentId: number,
+): Promise<void> {
+  // Get projectId from task
+  const taskRow = (
+    await db.select({ projectId: tasks.projectId }).from(tasks).where(eq(tasks.id, taskId)).limit(1)
+  )[0];
+  if (!taskRow) throw new Error("task not found");
+  const projectId = taskRow.projectId;
+
+  // Get coordinatorRoleId from agent
+  const coordAgentRow = (
+    await db
+      .select({ roleId: agents.roleId })
+      .from(agents)
+      .where(eq(agents.id, coordinatorAgentId))
+      .limit(1)
+  )[0];
+  if (!coordAgentRow) throw new Error("coordinator agent not found");
+
+  // Set project.managerRoleId to the coordinator's role
+  await db
+    .update(projects)
+    .set({ managerRoleId: coordAgentRow.roleId })
+    .where(eq(projects.id, projectId));
+
+  // Verify it was set
+  const verifyRow = (
+    await db
+      .select({ managerRoleId: projects.managerRoleId })
+      .from(projects)
+      .where(eq(projects.id, projectId))
+      .limit(1)
+  )[0];
+  if (!verifyRow?.managerRoleId || verifyRow.managerRoleId !== coordAgentRow.roleId) {
+    throw new Error(
+      `Failed to set managerRoleId: expected ${coordAgentRow.roleId}, got ${verifyRow?.managerRoleId ?? "undefined"}`,
+    );
+  }
+}
+
+describe("maybeProbeClaudeUsage scheduler", () => {
+  beforeEach(() => {
+    resetRuntimeConnectionsForTests();
+    vi.clearAllMocks();
+  });
+
+  it("retries a failed joined probe read without losing the batch baseline", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const gate = makeGate();
+    const failure = new Error("probe-state statement timeout");
+    const query = pglite.query.bind(pglite);
+    let restoreQuery: (() => void) | undefined;
+    try {
+      const { runtimeId } = await createTestRuntime(db, {
+        accountId: crypto.randomUUID(),
+      });
+      const { workerAgentId, coordinatorAgentId, taskId } = await seedWorkflowWithTwoAgents(db, {
+        workerRuntimeId: runtimeId,
+        coordinatorRuntimeId: runtimeId,
+      });
+      await setupManagerWorktree(db, taskId, coordinatorAgentId);
+      await flushBackgroundWork();
+      const lastProbeAt = new Date(Date.now() - 16 * 60 * 1000);
+      await db
+        .update(runtimes)
+        .set({ lastUsageProbeAt: lastProbeAt, eventsSinceLastUsageProbe: 48 })
+        .where(eq(runtimes.id, runtimeId));
+      let reads = 0;
+      const spy = vi.spyOn(pglite, "query").mockImplementation((...args) => {
+        if (
+          args[0].includes('left join "runtimes"') &&
+          args[0].startsWith('select "agents"."agent_config"')
+        ) {
+          reads++;
+          if (reads === 1) {
+            gate.arrive();
+            return gate.released.then(() => {
+              throw failure;
+            });
+          }
+        }
+        return query(...args);
+      });
+      restoreQuery = () => {
+        spy.mockRestore();
+      };
+      const { maybeProbeClaudeUsage } = await import("@/server/runtime/signals");
+      const signal: RuntimeSignal = {
+        type: "AgentMessage",
+        agentId: String(workerAgentId),
+        responseId: 1,
+        text: "volume",
+      };
+      const probe = () => maybeProbeClaudeUsage(db, runtimeId, workerAgentId, signal);
+      // An independent successful read initializes the volume while the first fails.
+      const first = Promise.allSettled([probe(), probe()]);
+      await gate.reached;
+      // Drain the independent read before releasing the failed call.
+      await db.select({ id: agents.id }).from(agents).where(eq(agents.id, workerAgentId));
+      gate.release();
+      expect(await first).toMatchObject([
+        { status: "rejected", reason: { cause: failure } },
+        { status: "fulfilled" },
+      ]);
+      expect(reads).toBe(2);
+
+      await probe();
+      expect(reads).toBe(3);
+      let [row] = await db.select().from(runtimes).where(eq(runtimes.id, runtimeId));
+      // 48 durable events plus exactly two successful calls reach the threshold.
+      expect(row?.usageProbeSeq).toBe(1);
+      expect(row?.eventsSinceLastUsageProbe).toBe(48);
+      for (let index = 0; index < 8; index++) await probe();
+      [row] = await db.select().from(runtimes).where(eq(runtimes.id, runtimeId));
+      expect(row?.eventsSinceLastUsageProbe).toBe(58);
+      expect(row?.usageProbeSeq).toBe(1);
+      expect(row?.lastUsageProbeAt).toEqual(lastProbeAt);
+      expect(reads).toBe(11);
+      restoreQuery();
+      restoreQuery = undefined;
+      await driveUsageProbe(db, runtimeId);
+      expect(sendRuntimeCommand).toHaveBeenCalledTimes(1);
+    } finally {
+      gate.release();
+      restoreQuery?.();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("first-ever-probe: fires on AgentStateChanged→working with null lastUsageProbeAt", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const accountId = crypto.randomUUID();
+      const { runtimeId } = await createTestRuntime(db, {
+        accountId: accountId,
+      });
+      const { workerAgentId, coordinatorAgentId, taskId } = await seedWorkflowWithTwoAgents(db, {
+        workerRuntimeId: runtimeId,
+        coordinatorRuntimeId: runtimeId,
+      });
+
+      // Setup manager worktree so triggerClaudeUsageProbe can resolve the cwd
+      await setupManagerWorktree(db, taskId, coordinatorAgentId);
+      // Join registered follow-up work before the probe.
+      await flushBackgroundWork();
+
+      // Verify lastUsageProbeAt is null initially
+      const rows = await db.select().from(runtimes).where(eq(runtimes.id, runtimeId));
+      expect(rows[0]).toBeDefined();
+      let runtimeRow = rows[0];
+      if (!runtimeRow) throw new Error("runtime row missing");
+      expect(runtimeRow.lastUsageProbeAt).toBeNull();
+
+      // Import and call maybeProbeClaudeUsage
+      const { maybeProbeClaudeUsage } = await import("@/server/runtime/signals");
+      const signal: RuntimeSignal = {
+        type: "AgentStateChanged",
+        agentId: String(workerAgentId),
+        state: { newState: "working" },
+      };
+
+      await maybeProbeClaudeUsage(db, runtimeId, workerAgentId, signal);
+      await driveUsageProbe(db, runtimeId);
+
+      // Wait for the fire-and-forget IIFE in triggerClaudeUsageProbe to dispatch
+      const sendMock = vi.mocked(sendRuntimeCommand);
+      await vi.waitFor(
+        () => {
+          expect(sendMock).toHaveBeenCalled();
+        },
+        { timeout: 2000, interval: 25 },
+      );
+
+      // Verify the dispatch call
+      const call = sendMock.mock.calls[0];
+      expect(call).toBeDefined();
+      if (!call) throw new Error("mock call missing");
+      const [calledRuntimeId, calledBody] = call;
+      expect(calledRuntimeId).toBe(runtimeId);
+      expect(calledBody).toMatchObject({ type: "QueryClaudeUsage" });
+
+      // Verify lastUsageProbeAt is now set and counter is reset
+      const rows2 = await db.select().from(runtimes).where(eq(runtimes.id, runtimeId));
+      expect(rows2[0]).toBeDefined();
+      runtimeRow = rows2[0];
+      if (!runtimeRow) throw new Error("runtime row missing");
+      expect(runtimeRow.lastUsageProbeAt).not.toBeNull();
+      expect(runtimeRow.eventsSinceLastUsageProbe).toBe(0);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("resumed-activity-fires: fires when cooldown elapsed on working transition", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const accountId = crypto.randomUUID();
+      const { runtimeId } = await createTestRuntime(db, {
+        accountId: accountId,
+      });
+      const { workerAgentId, coordinatorAgentId, taskId } = await seedWorkflowWithTwoAgents(db, {
+        workerRuntimeId: runtimeId,
+        coordinatorRuntimeId: runtimeId,
+      });
+
+      // Setup manager worktree so triggerClaudeUsageProbe can resolve the cwd
+      await setupManagerWorktree(db, taskId, coordinatorAgentId);
+
+      // Set lastUsageProbeAt to 16 minutes ago
+      const pastTime = new Date(Date.now() - 16 * 60 * 1000);
+      await db
+        .update(runtimes)
+        .set({ lastUsageProbeAt: pastTime, eventsSinceLastUsageProbe: 10 })
+        .where(eq(runtimes.id, runtimeId));
+
+      const { maybeProbeClaudeUsage } = await import("@/server/runtime/signals");
+      const signal: RuntimeSignal = {
+        type: "AgentStateChanged",
+        agentId: String(workerAgentId),
+        state: { newState: "working" },
+      };
+
+      await maybeProbeClaudeUsage(db, runtimeId, workerAgentId, signal);
+      await driveUsageProbe(db, runtimeId);
+
+      // Wait for dispatch
+      const sendMock = vi.mocked(sendRuntimeCommand);
+      await vi.waitFor(
+        () => {
+          expect(sendMock).toHaveBeenCalled();
+        },
+        { timeout: 2000, interval: 25 },
+      );
+
+      // Verify the dispatch call
+      const call = sendMock.mock.calls[0];
+      expect(call).toBeDefined();
+      if (!call) throw new Error("mock call missing");
+      const [calledRuntimeId, calledBody] = call;
+      expect(calledRuntimeId).toBe(runtimeId);
+      expect(calledBody).toMatchObject({ type: "QueryClaudeUsage" });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("resumed-activity-skips-in-cooldown: ignores working transition within cooldown window", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const accountId = crypto.randomUUID();
+      const { runtimeId } = await createTestRuntime(db, {
+        accountId: accountId,
+      });
+      const { workerAgentId, coordinatorAgentId, taskId } = await seedWorkflowWithTwoAgents(db, {
+        workerRuntimeId: runtimeId,
+        coordinatorRuntimeId: runtimeId,
+      });
+
+      // Setup manager worktree for consistency (harmless for skipping tests)
+      await setupManagerWorktree(db, taskId, coordinatorAgentId);
+
+      // Set lastUsageProbeAt to 5 minutes ago (within cooldown)
+      const pastTime = new Date(Date.now() - 5 * 60 * 1000);
+      await db
+        .update(runtimes)
+        .set({ lastUsageProbeAt: pastTime, eventsSinceLastUsageProbe: 25 })
+        .where(eq(runtimes.id, runtimeId));
+
+      const { maybeProbeClaudeUsage } = await import("@/server/runtime/signals");
+      const signal: RuntimeSignal = {
+        type: "AgentStateChanged",
+        agentId: String(workerAgentId),
+        state: { newState: "working" },
+      };
+
+      await maybeProbeClaudeUsage(db, runtimeId, workerAgentId, signal);
+      await driveUsageProbe(db, runtimeId);
+
+      // The probe stage and its registered follow-up work have completed.
+      const sendMock = vi.mocked(sendRuntimeCommand);
+      await flushBackgroundWork();
+
+      // Should NOT have been called
+      expect(sendMock).not.toHaveBeenCalled();
+
+      // Counter should not be bumped (cooldown bails before bumping)
+      const rows = await db.select().from(runtimes).where(eq(runtimes.id, runtimeId));
+      expect(rows[0]).toBeDefined();
+      const runtimeRow = rows[0];
+      if (!runtimeRow) throw new Error("runtime row missing");
+      expect(runtimeRow.eventsSinceLastUsageProbe).toBe(25);
+      if (!runtimeRow.lastUsageProbeAt) throw new Error("lastUsageProbeAt missing");
+      expect(runtimeRow.lastUsageProbeAt.getTime()).toBe(pastTime.getTime());
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("volume-fires-at-50: fires when counter reaches 50 on AgentMessage", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const accountId = crypto.randomUUID();
+      const { runtimeId } = await createTestRuntime(db, {
+        accountId: accountId,
+      });
+      const { workerAgentId, coordinatorAgentId, taskId } = await seedWorkflowWithTwoAgents(db, {
+        workerRuntimeId: runtimeId,
+        coordinatorRuntimeId: runtimeId,
+      });
+
+      // Setup manager worktree so triggerClaudeUsageProbe can resolve the cwd
+      await setupManagerWorktree(db, taskId, coordinatorAgentId);
+
+      // Set lastUsageProbeAt to 16 minutes ago to clear cooldown
+      const pastTime = new Date(Date.now() - 16 * 60 * 1000);
+      await db
+        .update(runtimes)
+        .set({ lastUsageProbeAt: pastTime, eventsSinceLastUsageProbe: 49 })
+        .where(eq(runtimes.id, runtimeId));
+
+      const { maybeProbeClaudeUsage } = await import("@/server/runtime/signals");
+      const signal: RuntimeSignal = {
+        type: "AgentMessage",
+        agentId: String(workerAgentId),
+        responseId: 1,
+        text: "test",
+      };
+
+      await maybeProbeClaudeUsage(db, runtimeId, workerAgentId, signal);
+      await driveUsageProbe(db, runtimeId);
+
+      // Wait for dispatch
+      const sendMock = vi.mocked(sendRuntimeCommand);
+      await vi.waitFor(
+        () => {
+          expect(sendMock).toHaveBeenCalled();
+        },
+        { timeout: 2000, interval: 25 },
+      );
+
+      // Verify dispatch call
+      const call = sendMock.mock.calls[0];
+      expect(call).toBeDefined();
+      if (!call) throw new Error("mock call missing");
+      const [calledRuntimeId, calledBody] = call;
+      expect(calledRuntimeId).toBe(runtimeId);
+      expect(calledBody).toMatchObject({ type: "QueryClaudeUsage" });
+
+      // Counter should be reset to 0 (fired at 50)
+      const rows = await db.select().from(runtimes).where(eq(runtimes.id, runtimeId));
+      expect(rows[0]).toBeDefined();
+      const runtimeRow = rows[0];
+      if (!runtimeRow) throw new Error("runtime row missing");
+      expect(runtimeRow.eventsSinceLastUsageProbe).toBe(0);
+      if (!runtimeRow.lastUsageProbeAt) throw new Error("lastUsageProbeAt missing");
+      expect(runtimeRow.lastUsageProbeAt.getTime()).toBeGreaterThan(pastTime.getTime());
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("volume-skips-at-49: batches ten pending events and fires only at threshold", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const accountId = crypto.randomUUID();
+      const { runtimeId } = await createTestRuntime(db, {
+        accountId: accountId,
+      });
+      const { workerAgentId, coordinatorAgentId, taskId } = await seedWorkflowWithTwoAgents(db, {
+        workerRuntimeId: runtimeId,
+        coordinatorRuntimeId: runtimeId,
+      });
+
+      // Setup manager worktree for consistency (harmless for skipping tests)
+      await setupManagerWorktree(db, taskId, coordinatorAgentId);
+
+      // Set lastUsageProbeAt to 16 minutes ago to clear cooldown
+      const pastTime = new Date(Date.now() - 16 * 60 * 1000);
+      await db
+        .update(runtimes)
+        .set({ lastUsageProbeAt: pastTime, eventsSinceLastUsageProbe: 48 })
+        .where(eq(runtimes.id, runtimeId));
+
+      const { maybeProbeClaudeUsage } = await import("@/server/runtime/signals");
+      const signal: RuntimeSignal = {
+        type: "AgentMessage",
+        agentId: String(workerAgentId),
+        responseId: 1,
+        text: "test",
+      };
+
+      await maybeProbeClaudeUsage(db, runtimeId, workerAgentId, signal);
+      await driveUsageProbe(db, runtimeId);
+
+      // The probe stage and its registered follow-up work have completed.
+      const sendMock = vi.mocked(sendRuntimeCommand);
+      await flushBackgroundWork();
+
+      // Should NOT have been called
+      expect(sendMock).not.toHaveBeenCalled();
+
+      // Counter should be incremented, lastUsageProbeAt unchanged
+      const rows = await db.select().from(runtimes).where(eq(runtimes.id, runtimeId));
+      expect(rows[0]).toBeDefined();
+      const runtimeRow = rows[0];
+      if (!runtimeRow) throw new Error("runtime row missing");
+      // One event remains in memory until the ten-event flush.
+      expect(runtimeRow.eventsSinceLastUsageProbe).toBe(48);
+      for (let index = 0; index < 9; index += 1) {
+        await maybeProbeClaudeUsage(db, runtimeId, workerAgentId, signal);
+      }
+      const [flushed] = await db.select().from(runtimes).where(eq(runtimes.id, runtimeId));
+      expect(flushed?.eventsSinceLastUsageProbe).toBe(58);
+      expect(flushed?.usageProbeSeq).toBe(1);
+      if (!runtimeRow.lastUsageProbeAt) throw new Error("lastUsageProbeAt missing");
+      expect(runtimeRow.lastUsageProbeAt.getTime()).toBe(pastTime.getTime());
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("cooldown-blocks-everything: ignores all probe actions within cooldown, counter unchanged", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const accountId = crypto.randomUUID();
+      const { runtimeId } = await createTestRuntime(db, {
+        accountId: accountId,
+      });
+      const { workerAgentId, coordinatorAgentId, taskId } = await seedWorkflowWithTwoAgents(db, {
+        workerRuntimeId: runtimeId,
+        coordinatorRuntimeId: runtimeId,
+      });
+
+      // Setup manager worktree for consistency (harmless for skipping tests)
+      await setupManagerWorktree(db, taskId, coordinatorAgentId);
+
+      // Set lastUsageProbeAt to 1 minute ago (within cooldown)
+      const pastTime = new Date(Date.now() - 1 * 60 * 1000);
+      await db
+        .update(runtimes)
+        .set({ lastUsageProbeAt: pastTime, eventsSinceLastUsageProbe: 49 })
+        .where(eq(runtimes.id, runtimeId));
+
+      const { maybeProbeClaudeUsage } = await import("@/server/runtime/signals");
+
+      // Dispatch multiple events of various types
+      const signals: RuntimeSignal[] = [
+        { type: "AgentMessage", agentId: String(workerAgentId), responseId: 1, text: "msg" },
+        {
+          type: "SubagentMessage",
+          agentId: String(workerAgentId),
+          subagentId: "sub1",
+          agentType: "claude",
+          description: "desc",
+        },
+        {
+          type: "AgentStateChanged",
+          agentId: String(workerAgentId),
+          state: { newState: "working" },
+        },
+      ];
+
+      for (const signal of signals) {
+        await maybeProbeClaudeUsage(db, runtimeId, workerAgentId, signal);
+        await driveUsageProbe(db, runtimeId);
+      }
+
+      // The probe stage and its registered follow-up work have completed.
+      const sendMock = vi.mocked(sendRuntimeCommand);
+      await flushBackgroundWork();
+
+      // Should NOT have been called
+      expect(sendMock).not.toHaveBeenCalled();
+
+      // Counter should be unchanged (cooldown bails before bumping)
+      const rows = await db.select().from(runtimes).where(eq(runtimes.id, runtimeId));
+      expect(rows[0]).toBeDefined();
+      const runtimeRow = rows[0];
+      if (!runtimeRow) throw new Error("runtime row missing");
+      expect(runtimeRow.eventsSinceLastUsageProbe).toBe(49);
+      if (!runtimeRow.lastUsageProbeAt) throw new Error("lastUsageProbeAt missing");
+      expect(runtimeRow.lastUsageProbeAt.getTime()).toBe(pastTime.getTime());
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("non-claude-adapter: never fires probe for non-claude agents", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const accountId = crypto.randomUUID();
+      const { runtimeId } = await createTestRuntime(db, {
+        accountId: accountId,
+      });
+      const { workerAgentId, coordinatorAgentId, taskId } = await seedWorkflowWithTwoAgents(db, {
+        workerRuntimeId: runtimeId,
+        coordinatorRuntimeId: runtimeId,
+      });
+
+      // Setup manager worktree (won't fire anyway, but good for consistency)
+      await setupManagerWorktree(db, taskId, coordinatorAgentId);
+
+      // Change agent config to non-claude type BEFORE any probe attempts
+      await db
+        .update(agents)
+        .set({ agentConfig: { type: "codex", model: "default" } })
+        .where(eq(agents.id, workerAgentId));
+
+      // Verify initial state - non-claude agents should not trigger any DB changes
+      const initialRows = await db.select().from(runtimes).where(eq(runtimes.id, runtimeId));
+      expect(initialRows[0]).toBeDefined();
+      const initialRow = initialRows[0];
+      if (!initialRow) throw new Error("initial row missing");
+      expect(initialRow.lastUsageProbeAt).toBeNull();
+      expect(initialRow.eventsSinceLastUsageProbe).toBe(0);
+
+      const { maybeProbeClaudeUsage } = await import("@/server/runtime/signals");
+
+      // Try various signals
+      const signals: RuntimeSignal[] = [
+        {
+          type: "AgentStateChanged",
+          agentId: String(workerAgentId),
+          state: { newState: "working" },
+        },
+        { type: "AgentMessage", agentId: String(workerAgentId), responseId: 1, text: "msg" },
+        {
+          type: "SubagentMessage",
+          agentId: String(workerAgentId),
+          subagentId: "sub1",
+          agentType: "claude",
+          description: "desc",
+        },
+      ];
+
+      for (const signal of signals) {
+        await maybeProbeClaudeUsage(db, runtimeId, workerAgentId, signal);
+        await driveUsageProbe(db, runtimeId);
+      }
+
+      // The probe stage and its registered follow-up work have completed.
+      const sendMock = vi.mocked(sendRuntimeCommand);
+      await flushBackgroundWork();
+
+      // Should NOT have been called (non-claude agent)
+      expect(sendMock).not.toHaveBeenCalled();
+
+      // Verify DB state did not change for non-claude agent
+      const finalRows = await db.select().from(runtimes).where(eq(runtimes.id, runtimeId));
+      expect(finalRows[0]).toBeDefined();
+      const finalRow = finalRows[0];
+      if (!finalRow) throw new Error("final row missing");
+      expect(finalRow.eventsSinceLastUsageProbe).toBe(0);
+      expect(finalRow.lastUsageProbeAt).toBeNull(); // Should stay null for non-claude
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("ignored-signals-dont-bump: non-hooked signal types don't increment counter", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const accountId = crypto.randomUUID();
+      const { runtimeId } = await createTestRuntime(db, {
+        accountId: accountId,
+      });
+      const { workerAgentId, coordinatorAgentId, taskId } = await seedWorkflowWithTwoAgents(db, {
+        workerRuntimeId: runtimeId,
+        coordinatorRuntimeId: runtimeId,
+      });
+
+      // Setup manager worktree for consistency (harmless for skipping tests)
+      await setupManagerWorktree(db, taskId, coordinatorAgentId);
+
+      // Clear cooldown and set counter to 48 (so adding 1 more doesn't reach threshold of 50)
+      const pastTime = new Date(Date.now() - 16 * 60 * 1000);
+      await db
+        .update(runtimes)
+        .set({ lastUsageProbeAt: pastTime, eventsSinceLastUsageProbe: 48 })
+        .where(eq(runtimes.id, runtimeId));
+
+      const { maybeProbeClaudeUsage } = await import("@/server/runtime/signals");
+
+      // Test with "idle" transition (not a "working" transition that fires)
+      const signal: RuntimeSignal = {
+        type: "AgentStateChanged",
+        agentId: String(workerAgentId),
+        state: { newState: "idle" },
+      };
+
+      await maybeProbeClaudeUsage(db, runtimeId, workerAgentId, signal);
+      await driveUsageProbe(db, runtimeId);
+
+      // The probe stage and its registered follow-up work have completed.
+      const sendMock = vi.mocked(sendRuntimeCommand);
+      await flushBackgroundWork();
+
+      // Should NOT have been called (idle transition doesn't match fire conditions)
+      expect(sendMock).not.toHaveBeenCalled();
+
+      // Counter should be incremented to 49 (non-working transitions increment but don't fire)
+      const rows = await db.select().from(runtimes).where(eq(runtimes.id, runtimeId));
+      expect(rows[0]).toBeDefined();
+      const runtimeRow = rows[0];
+      if (!runtimeRow) throw new Error("runtime row missing");
+      expect(runtimeRow.eventsSinceLastUsageProbe).toBe(48);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("atomic-update race protection: concurrent calls only fire once", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const accountId = crypto.randomUUID();
+      const { runtimeId } = await createTestRuntime(db, {
+        accountId: accountId,
+      });
+      const { workerAgentId, coordinatorAgentId, taskId } = await seedWorkflowWithTwoAgents(db, {
+        workerRuntimeId: runtimeId,
+        coordinatorRuntimeId: runtimeId,
+      });
+
+      // Setup manager worktree so triggerClaudeUsageProbe can resolve the cwd
+      await setupManagerWorktree(db, taskId, coordinatorAgentId);
+
+      // Clear cooldown and set counter to 49
+      const pastTime = new Date(Date.now() - 16 * 60 * 1000);
+      await db
+        .update(runtimes)
+        .set({ lastUsageProbeAt: pastTime, eventsSinceLastUsageProbe: 49 })
+        .where(eq(runtimes.id, runtimeId));
+
+      const { maybeProbeClaudeUsage } = await import("@/server/runtime/signals");
+      const signal: RuntimeSignal = {
+        type: "AgentMessage",
+        agentId: String(workerAgentId),
+        responseId: 1,
+        text: "msg",
+      };
+
+      // Call maybeProbeClaudeUsage twice concurrently
+      // The atomic conditional UPDATE should ensure only one succeeds
+      await Promise.all([
+        maybeProbeClaudeUsage(db, runtimeId, workerAgentId, signal),
+        maybeProbeClaudeUsage(db, runtimeId, workerAgentId, signal),
+      ]);
+
+      await driveUsageProbe(db, runtimeId);
+
+      // Wait for dispatch - should happen exactly once
+      const sendMock = vi.mocked(sendRuntimeCommand);
+      await vi.waitFor(
+        () => {
+          expect(sendMock).toHaveBeenCalledTimes(1);
+        },
+        { timeout: 2000, interval: 25 },
+      );
+
+      // Verify the single dispatch call
+      const call = sendMock.mock.calls[0];
+      expect(call).toBeDefined();
+      if (!call) throw new Error("mock call missing");
+      const [calledRuntimeId, calledBody] = call;
+      expect(calledRuntimeId).toBe(runtimeId);
+      expect(calledBody).toMatchObject({ type: "QueryClaudeUsage" });
+
+      // Counter should be reset to 0 (only one succeeded the atomic update)
+      const rows = await db.select().from(runtimes).where(eq(runtimes.id, runtimeId));
+      expect(rows[0]).toBeDefined();
+      const runtimeRow = rows[0];
+      if (!runtimeRow) throw new Error("runtime row missing");
+      expect(runtimeRow.eventsSinceLastUsageProbe).toBe(0);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("prefers live worktrees, manager role within a tier, and newest agent id for ties", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { runtimeId } = await createTestRuntime(db, { accountId: crypto.randomUUID() });
+      const { workerAgentId, coordinatorAgentId, taskId } = await seedWorkflowWithTwoAgents(db, {
+        workerRuntimeId: runtimeId,
+        coordinatorRuntimeId: runtimeId,
+      });
+      await setupManagerWorktree(db, taskId, coordinatorAgentId);
+      await db
+        .update(agents)
+        .set({ state: "unknown", worktreePath: "/stale-manager" })
+        .where(eq(agents.id, coordinatorAgentId));
+      const [worker] = await db.select().from(agents).where(eq(agents.id, workerAgentId));
+      if (!worker) throw new Error("Worker missing");
+      const [newest] = await db
+        .insert(agents)
+        .values({
+          taskId,
+          roleId: worker.roleId,
+          runtimeId,
+          state: "dreaming",
+          agentConfig: worker.agentConfig,
+          worktreePath: "/newest-worker",
+          branchName: "new",
+          wireName: "newest-worker",
+          instanceIndex: 2,
+        })
+        .returning({ id: agents.id });
+      if (!newest) throw new Error("Newest worker missing");
+
+      const { triggerClaudeUsageProbe } = await import("@/server/runtime/signals");
+      let missingPaths: string[] = [];
+      let checkSupported = false;
+      const { acceptRuntimeCommand } = await import("../helpers/runtime-command-mocks");
+      const send = vi.mocked(sendRuntimeCommand);
+      const originalSend = send.getMockImplementation();
+      send.mockImplementation(async (...args) => {
+        const ack = await acceptRuntimeCommand(...args);
+        if (args[1].type === "ListWorktrees") {
+          return {
+            ...ack,
+            result: {
+              entries: [],
+              unparsed: [],
+              nextCursor: null,
+              ...(checkSupported
+                ? {
+                    missingPaths:
+                      args[1].checkPaths?.filter((path) => missingPaths.includes(path)) ?? [],
+                    artifactFreePaths: [],
+                  }
+                : {}),
+            },
+          };
+        }
+        return ack;
+      });
+      const probe = async (cwd: string | null, checks: number) => {
+        send.mockClear();
+        await db.update(runtimes).set({ lastUsageProbeAt: null }).where(eq(runtimes.id, runtimeId));
+        await triggerClaudeUsageProbe(db, worker, taskId);
+        await driveUsageProbe(db, runtimeId);
+        const commands = send.mock.calls.map(([, c]) => c);
+        expect(commands.filter((c) => c.type === "ListWorktrees")).toHaveLength(checks);
+        expect(commands.filter((c) => c.type === "QueryClaudeUsage")).toEqual(
+          cwd === null ? [] : [{ type: "QueryClaudeUsage", cwd }],
+        );
+      };
+
+      try {
+        // Two live workers outrank the unknown manager; the newest id wins.
+        await probe("/newest-worker", 0);
+        await db
+          .update(agents)
+          .set({ state: "idle", worktreePath: "/live-manager" })
+          .where(eq(agents.id, coordinatorAgentId));
+        await probe("/live-manager", 0);
+        // A legacy runtime retains the deterministic nonlive fallback.
+        await db.update(agents).set({ state: "unknown" }).where(eq(agents.taskId, taskId));
+        await probe("/live-manager", 1);
+        checkSupported = true;
+        missingPaths = ["/live-manager"];
+        // Keep the missing manager path for cleanup, but never probe in it.
+        await probe("/newest-worker", 1);
+        const [retained] = await db
+          .select({ path: agents.worktreePath })
+          .from(agents)
+          .where(eq(agents.id, coordinatorAgentId));
+        expect(retained?.path).toBe("/live-manager");
+        const [manager] = await db
+          .select({ roleId: agents.roleId })
+          .from(agents)
+          .where(eq(agents.id, coordinatorAgentId));
+        if (!manager) throw new Error("Manager missing");
+        const extraPaths = Array.from(
+          { length: 128 },
+          (_, index) => `/missing-manager-${String(index)}`,
+        );
+        await db.insert(agents).values(
+          extraPaths.map((path, index) => ({
+            taskId,
+            roleId: manager.roleId,
+            runtimeId,
+            state: "unknown" as const,
+            agentConfig: worker.agentConfig,
+            worktreePath: path,
+            branchName: "old",
+            wireName: `missing-manager-${String(index)}`,
+            instanceIndex: index + 2,
+          })),
+        );
+        missingPaths = ["/live-manager", ...extraPaths];
+        // Missing manager refs occupy the entire first page; continuation
+        // reaches the live-priority fallback tier instead of starving it.
+        await probe("/newest-worker", 2);
+        missingPaths = [...missingPaths, "/newest-worker", worker.worktreePath];
+        await probe(null, 2);
+        const [pending] = await db
+          .select({ due: runtimes.usageProbeDueAt })
+          .from(runtimes)
+          .where(eq(runtimes.id, runtimeId));
+        expect(pending?.due).not.toBeNull();
+      } finally {
+        if (originalSend) send.mockImplementation(originalSend);
+      }
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("multi-runtime scoping: never dispatches a manager worktree path from a different runtime", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const accountId = crypto.randomUUID();
+      const { runtimeId: runtimeA } = await createTestRuntime(db, {
+        accountId: accountId,
+        name: "rt-A",
+      });
+      const { runtimeId: runtimeB } = await createTestRuntime(db, {
+        accountId: accountId,
+        name: "rt-B",
+      });
+      // Probe target lives on runtime B (worker); manager-role coordinator lives on runtime A.
+      const { workerAgentId, coordinatorAgentId, taskId } = await seedWorkflowWithTwoAgents(db, {
+        workerRuntimeId: runtimeB,
+        coordinatorRuntimeId: runtimeA,
+      });
+      // Mark the coordinator's role as the project's managerRole so the preferred
+      // query has something to match — but only on runtime A.
+      await setupManagerWorktree(db, taskId, coordinatorAgentId);
+      // Distinguish worktree paths so the assertion is unambiguous.
+      await db
+        .update(agents)
+        .set({ worktreePath: "/runtime-A-manager" })
+        .where(eq(agents.id, coordinatorAgentId));
+      await db
+        .update(agents)
+        .set({ worktreePath: "/runtime-B-worker" })
+        .where(eq(agents.id, workerAgentId));
+
+      const { maybeProbeClaudeUsage } = await import("@/server/runtime/signals");
+      const signal: RuntimeSignal = {
+        type: "AgentStateChanged",
+        agentId: String(workerAgentId),
+        state: { newState: "working" },
+      };
+
+      // First-ever probe path on runtime B — must NOT pick the manager path from A.
+      await maybeProbeClaudeUsage(db, runtimeB, workerAgentId, signal);
+      await driveUsageProbe(db, runtimeB);
+      const sendMock = vi.mocked(sendRuntimeCommand);
+      await vi.waitFor(
+        () => {
+          expect(sendMock).toHaveBeenCalled();
+        },
+        { timeout: 2000, interval: 25 },
+      );
+
+      const call = sendMock.mock.calls[0];
+      if (!call) throw new Error("mock call missing");
+      const [calledRuntimeId, calledBody] = call;
+      expect(calledRuntimeId).toBe(runtimeB);
+      // Fallback for the same project on runtime B picks the worker worktree —
+      // never the runtime-A manager path.
+      expect(calledBody).toMatchObject({ type: "QueryClaudeUsage", cwd: "/runtime-B-worker" });
+      expect(calledBody).not.toMatchObject({ cwd: "/runtime-A-manager" });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("multi-project scoping: fallback never returns a worktree from a different project", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const accountId = crypto.randomUUID();
+      const { runtimeId } = await createTestRuntime(db, {
+        accountId: accountId,
+      });
+
+      // Project A: probe target. No manager role configured; clear all
+      // worktrees so the scoped + fallback queries both come up empty for A.
+      const projectA = await seedWorkflowWithTwoAgents(db, {
+        workerRuntimeId: runtimeId,
+        coordinatorRuntimeId: runtimeId,
+      });
+      await db
+        .update(agents)
+        .set({ worktreePath: "" })
+        .where(eq(agents.id, projectA.coordinatorAgentId));
+      await db
+        .update(agents)
+        .set({ worktreePath: "" })
+        .where(eq(agents.id, projectA.workerAgentId));
+
+      // Project B: a separate tenant on the same runtime, with a manager
+      // worktree present. Built inline (not via the seed helper) so the
+      // distinct project + slug are deterministic.
+      const accountB = ulid();
+      await db
+        .insert(accounts)
+        .values({ id: accountB, slug: `acct-B-${accountB}`, createdAt: new Date() });
+      const userB = ulid();
+      await db.insert(users).values({ id: userB, name: "uB", email: `uB-${userB}@t.local` });
+      const projectBid = ulid();
+      await db.insert(projects).values({
+        id: projectBid,
+        slug: `proj-B-${projectBid}`,
+        accountId: accountB,
+        repoUrl: "https://github.com/o/r-b",
+        defaultBranch: "main",
+        gitProvider: "github",
+      });
+      const roleBid = ulid();
+      await db.insert(roles).values({
+        id: roleBid,
+        projectId: projectBid,
+        name: "ManagerB",
+        description: "m",
+        systemPrompt: "m",
+        agent: { type: "claude", model: "sonnet" },
+      });
+      const workflowBid = ulid();
+      await db.insert(workflows).values({
+        id: workflowBid,
+        projectId: projectBid,
+        name: "DefaultB",
+        coordinatorRoleId: roleBid,
+      });
+      await db.update(projects).set({ managerRoleId: roleBid }).where(eq(projects.id, projectBid));
+      const taskBid = ulid();
+      await db.insert(tasks).values(
+        withTaskExecutionPolicy({
+          id: taskBid,
+          projectId: projectBid,
+          number: 1,
+          workflowId: workflowBid,
+          slug: "task-b",
+          title: "Task B",
+          content: "Task B",
+          createdBy: userB,
+        }),
+      );
+      await seedTaskOwners(db);
+      await db.insert(agents).values({
+        taskId: taskBid,
+        runtimeId,
+        roleId: roleBid,
+        state: "idle",
+        agentConfig: { type: "claude", model: "opus" },
+        worktreePath: "/project-B-manager",
+        branchName: "main",
+        wireName: "managerB",
+        instanceIndex: 1,
+      });
+
+      const { maybeProbeClaudeUsage } = await import("@/server/runtime/signals");
+      const signal: RuntimeSignal = {
+        type: "AgentStateChanged",
+        agentId: String(projectA.workerAgentId),
+        state: { newState: "working" },
+      };
+
+      await maybeProbeClaudeUsage(db, runtimeId, projectA.workerAgentId, signal);
+      await driveUsageProbe(db, runtimeId);
+
+      // Join the failed worktree resolution before asserting rollback.
+      await flushBackgroundWork();
+      const sendMock = vi.mocked(sendRuntimeCommand);
+      // Project B's "/project-B-manager" must NOT leak across the tenant boundary.
+      expect(sendMock).not.toHaveBeenCalled();
+      // Confirm rollback landed: timer + counter back to pre-call values.
+      const rows = await db.select().from(runtimes).where(eq(runtimes.id, runtimeId));
+      const runtimeRow = rows[0];
+      if (!runtimeRow) throw new Error("runtime row missing");
+      expect(runtimeRow.lastUsageProbeAt).toBeNull();
+      expect(runtimeRow.eventsSinceLastUsageProbe).toBe(0);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("failed probe preserves newer intent", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const accountId = crypto.randomUUID();
+      const { runtimeId } = await createTestRuntime(db, {
+        accountId: accountId,
+      });
+      const { workerAgentId, coordinatorAgentId, taskId } = await seedWorkflowWithTwoAgents(db, {
+        workerRuntimeId: runtimeId,
+        coordinatorRuntimeId: runtimeId,
+      });
+      await setupManagerWorktree(db, taskId, coordinatorAgentId);
+
+      // Start from a known prior state so we can spot a buggy unconditional
+      // rollback (which would restore to this priorTime).
+      const priorTime = new Date(Date.now() - 16 * 60 * 1000);
+      const priorCounter = 7;
+      await db
+        .update(runtimes)
+        .set({ lastUsageProbeAt: priorTime, eventsSinceLastUsageProbe: priorCounter })
+        .where(eq(runtimes.id, runtimeId));
+
+      // Caller A: simulate a send that hangs long enough for caller B to
+      // claim + complete, then throws. This forces A into the rollback path
+      // AFTER B has already replaced A's claim timestamp.
+      const sendMock = vi.mocked(sendRuntimeCommand);
+      let aSendResolved!: () => void;
+      const aSendGate = new Promise<void>((resolve) => {
+        aSendResolved = resolve;
+      });
+      sendMock.mockImplementationOnce(async () => {
+        await aSendGate;
+        throw new Error("ws closed");
+      });
+      // Caller B: succeeds immediately. Pass a minimal valid CommandAckMessage.
+      sendMock.mockResolvedValueOnce({
+        v: RUNTIME_PROTOCOL_VERSION,
+        kind: "commandAck",
+        commandId: "test-ack",
+        accepted: true,
+      });
+
+      const { triggerClaudeUsageProbe } = await import("@/server/runtime/signals");
+      const agentRow = (
+        await db.select().from(agents).where(eq(agents.id, workerAgentId)).limit(1)
+      )[0];
+      if (!agentRow) throw new Error("agent row missing");
+
+      await triggerClaudeUsageProbe(db, agentRow, taskId);
+      const running = driveUsageProbe(db, agentRow.runtimeId);
+      try {
+        await vi.waitFor(() => {
+          expect(sendMock).toHaveBeenCalledTimes(1);
+        });
+        await triggerClaudeUsageProbe(db, agentRow, taskId);
+        const [newer] = await db.select().from(runtimes).where(eq(runtimes.id, runtimeId));
+        if (!newer) throw new Error("runtime row missing");
+        expect(newer.usageProbeDueAt).not.toBeNull();
+        aSendResolved();
+        await running;
+        const [failed] = await db.select().from(runtimes).where(eq(runtimes.id, runtimeId));
+        expect(failed?.lastUsageProbeAt?.getTime()).toBe(priorTime.getTime());
+        expect(failed?.usageProbeSeq).toBe(newer.usageProbeSeq);
+        expect(failed?.usageProbeDueAt).not.toBeNull();
+        await driveUsageProbe(db, runtimeId, await usageProbeRetryClock(db, runtimeId));
+        const [completed] = await db.select().from(runtimes).where(eq(runtimes.id, runtimeId));
+        expect(completed?.lastUsageProbeAt?.getTime()).toBeGreaterThan(priorTime.getTime());
+        expect(completed?.eventsSinceLastUsageProbe).toBe(0);
+        expect(completed?.usageProbeDueAt).toBeNull();
+      } finally {
+        aSendResolved();
+        await running;
+      }
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("send-failure rollback: restores lastUsageProbeAt + counter when sendRuntimeCommand throws", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const accountId = crypto.randomUUID();
+      const { runtimeId } = await createTestRuntime(db, {
+        accountId: accountId,
+      });
+      const { workerAgentId, coordinatorAgentId, taskId } = await seedWorkflowWithTwoAgents(db, {
+        workerRuntimeId: runtimeId,
+        coordinatorRuntimeId: runtimeId,
+      });
+      await setupManagerWorktree(db, taskId, coordinatorAgentId);
+
+      // Pre-existing probe state — confirm rollback restores these exact values.
+      const priorTime = new Date(Date.now() - 16 * 60 * 1000);
+      const priorCounter = 37;
+      await db
+        .update(runtimes)
+        .set({ lastUsageProbeAt: priorTime, eventsSinceLastUsageProbe: priorCounter })
+        .where(eq(runtimes.id, runtimeId));
+
+      // Simulate WS dropped between claim and send.
+      const sendMock = vi.mocked(sendRuntimeCommand);
+      sendMock.mockRejectedValueOnce(new Error("ws closed"));
+
+      const { maybeProbeClaudeUsage } = await import("@/server/runtime/signals");
+      const signal: RuntimeSignal = {
+        type: "AgentStateChanged",
+        agentId: String(workerAgentId),
+        state: { newState: "working" },
+      };
+      await maybeProbeClaudeUsage(db, runtimeId, workerAgentId, signal);
+      await driveUsageProbe(db, runtimeId);
+
+      // Wait for the fire-and-forget IIFE to attempt the send and rollback.
+      await vi.waitFor(
+        () => {
+          expect(sendMock).toHaveBeenCalled();
+        },
+        { timeout: 2000, interval: 25 },
+      );
+      // Give rollback a tick to land.
+      await vi.waitFor(
+        async () => {
+          const rows = await db.select().from(runtimes).where(eq(runtimes.id, runtimeId));
+          const r = rows[0];
+          if (!r) throw new Error("runtime row missing");
+          expect(r.lastUsageProbeAt?.getTime()).toBe(priorTime.getTime());
+          expect(r.eventsSinceLastUsageProbe).toBe(priorCounter);
+        },
+        { timeout: 2000, interval: 25 },
+      );
+      const failedCommandId = sendMock.mock.calls[0]?.[4];
+      expect(failedCommandId).toEqual(expect.any(String));
+      await driveUsageProbe(db, runtimeId, await usageProbeRetryClock(db, runtimeId));
+      expect(sendMock).toHaveBeenCalledTimes(2);
+      expect(sendMock.mock.calls[1]?.[4]).toBe(failedCommandId);
+      const [retried] = await db.select().from(runtimes).where(eq(runtimes.id, runtimeId));
+      expect(retried?.lastUsageProbeAt).not.toBeNull();
+      expect(retried?.usageProbeDueAt).toBeNull();
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});
+
+async function usageProbeRetryClock(db: TestDb, runtimeId: string): Promise<Date> {
+  const [wakeup] = await db
+    .select()
+    .from(schedulerWakeups)
+    .where(eq(schedulerWakeups.runtimeId, runtimeId));
+  if (!wakeup?.retryNotBefore) throw new Error("probe retry gate missing");
+  expect(wakeup.attempts).toBe(1);
+  return new Date(Math.max(Date.now(), wakeup.retryNotBefore.getTime()));
+}
+
+async function driveUsageProbe(
+  db: TestDb,
+  runtimeId: string | null,
+  now = new Date(),
+): Promise<void> {
+  if (!runtimeId) return;
+  const connectionId = "probe-" + runtimeId;
+  await db
+    .update(runtimes)
+    .set({
+      status: "connected",
+      activeConnectionId: connectionId,
+      activeConnectionSeq: 0,
+      connectionLeaseAt: now,
+    })
+    .where(eq(runtimes.id, runtimeId));
+  const { requestDispatch, claimDueWakeups, completeWakeup } =
+    await import("@/server/scheduler/wakeups");
+  const { sessionAuthority } = await import("@/server/runtime/session-authority");
+  const { runUsageProbeStage } = await import("@/server/scheduler/usage-probe");
+  await db.transaction((tx) => requestDispatch(tx, runtimeId, { now }));
+  const [wakeup] = await claimDueWakeups(db, {
+    now,
+    limit: 1,
+    localSessions: [{ runtimeId, connectionId, activeConnectionSeq: 0 }],
+  });
+  if (!wakeup) throw new Error("probe wakeup missing");
+  try {
+    const result = await runUsageProbeStage({
+      db,
+      runtimeId,
+      now,
+      leaseNow: () => now,
+      leaseToken: wakeup.leaseToken,
+      passStartedAt: wakeup.claimedAt,
+      authority: sessionAuthority(runtimeId, connectionId, 0),
+    });
+    await completeWakeup(db, runtimeId, wakeup.leaseToken, {
+      now,
+      nextDueAt: result.nextDueAt,
+      failed: false,
+    });
+  } catch {
+    await completeWakeup(db, runtimeId, wakeup.leaseToken, { now, nextDueAt: null, failed: true });
+  }
+}

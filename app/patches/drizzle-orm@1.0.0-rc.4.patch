@@ -1,0 +1,52 @@
+diff --git a/pg-core/dialect.cjs b/pg-core/dialect.cjs
+index 9d152796966847470b7f0c60aea7f0d120e1e804..14cfed39aa9957a6a706e0a55712c88880186a75 100644
+--- a/pg-core/dialect.cjs
++++ b/pg-core/dialect.cjs
+@@ -45,7 +45,7 @@ var PgDialect = class {
+ 		if (!queries?.length) return void 0;
+ 		const withSqlChunks = [__sql_sql_ts.sql`with `];
+ 		for (const [i, w] of queries.entries()) {
+-			withSqlChunks.push(__sql_sql_ts.sql`${__sql_sql_ts.sql.identifier(w._.alias)} as (${w._.sql})`);
++			withSqlChunks.push(__sql_sql_ts.sql`${__sql_sql_ts.sql.identifier(w._.alias)} as ${__sql_sql_ts.sql.raw(w._.materialized === undefined ? "" : w._.materialized ? "materialized " : "not materialized ")}(${w._.sql})`);
+ 			if (i < queries.length - 1) withSqlChunks.push(__sql_sql_ts.sql`, `);
+ 		}
+ 		withSqlChunks.push(__sql_sql_ts.sql` `);
+diff --git a/pg-core/dialect.js b/pg-core/dialect.js
+index ee816c66e0bc55ccdd777d45520090f0d000b96a..890b18e45c825b0c3e10998856c635c1a8583fc9 100644
+--- a/pg-core/dialect.js
++++ b/pg-core/dialect.js
+@@ -43,7 +43,7 @@ var PgDialect = class {
+ 		if (!queries?.length) return void 0;
+ 		const withSqlChunks = [sql`with `];
+ 		for (const [i, w] of queries.entries()) {
+-			withSqlChunks.push(sql`${sql.identifier(w._.alias)} as (${w._.sql})`);
++			withSqlChunks.push(sql`${sql.identifier(w._.alias)} as ${sql.raw(w._.materialized === undefined ? "" : w._.materialized ? "materialized " : "not materialized ")}(${w._.sql})`);
+ 			if (i < queries.length - 1) withSqlChunks.push(sql`, `);
+ 		}
+ 		withSqlChunks.push(sql` `);
+diff --git a/subquery.d.cts b/subquery.d.cts
+index b83e0cb52c57782bbffeddd539bed8277a212be2..24c2342d89dde77587dad3ef83386debd967a7ec 100644
+--- a/subquery.d.cts
++++ b/subquery.d.cts
+@@ -12,6 +12,8 @@ declare class Subquery<TAlias extends string = string, TSelectedFields extends R
+     alias: TAlias;
+     isWith: boolean;
+     usedTables?: string[];
++    /** PostgreSQL CTE materialization: true/false emit [NOT] MATERIALIZED; undefined leaves the planner default. */
++    materialized?: boolean;
+   };
+   constructor(sql: SQL, fields: TSelectedFields, alias: string, isWith?: boolean, usedTables?: string[]);
+ }
+diff --git a/subquery.d.ts b/subquery.d.ts
+index ffcf89181cdc731c02c952f38329478f8d02ee4c..c35e0ba9c23af21b473ffa9776e71e088cc944c1 100644
+--- a/subquery.d.ts
++++ b/subquery.d.ts
+@@ -12,6 +12,8 @@ declare class Subquery<TAlias extends string = string, TSelectedFields extends R
+     alias: TAlias;
+     isWith: boolean;
+     usedTables?: string[];
++    /** PostgreSQL CTE materialization: true/false emit [NOT] MATERIALIZED; undefined leaves the planner default. */
++    materialized?: boolean;
+   };
+   constructor(sql: SQL, fields: TSelectedFields, alias: string, isWith?: boolean, usedTables?: string[]);
+ }

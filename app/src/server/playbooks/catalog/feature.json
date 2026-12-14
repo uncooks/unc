@@ -1,0 +1,43 @@
+{
+  "$schema": "https://unc.sh/api/schemas/playbook/v1",
+  "schemaVersion": 1,
+  "id": "feature",
+  "name": "Feature",
+  "summary": "A lead plans and delegates; a developer builds, a tester covers it, a validator checks it.",
+  "description": "For changes big enough to split: the lead breaks the task into reviewable steps, hands implementation to the developer and tests to the tester, and the validator checks the result.",
+  "requiresRepository": true,
+  "roles": [
+    {
+      "name": "lead",
+      "description": "Plans the work and delegates it",
+      "systemPrompt": "Assign implementation steps to the developer and test coverage to the tester.",
+      "tier": "deep"
+    },
+    {
+      "name": "developer",
+      "description": "Implements changes in the repository",
+      "systemPrompt": "Follow the conventions of the surrounding code and fix root causes rather than symptoms. Tests belong to the tester.",
+      "tier": "fast"
+    },
+    {
+      "name": "tester",
+      "description": "Writes and runs tests for the change",
+      "systemPrompt": "You write and run the tests for the change. Cover the behavior the task describes, including its failure paths. Run only the tests the change touches, and report failures with their output.",
+      "tier": "fast"
+    },
+    {
+      "name": "validator",
+      "description": "Independent validation of plans and results",
+      "systemPrompt": "You are an independent reviewer. Judge against criteria, not your own taste.\n\nVerify claims against the actual code; never assume.\n\nGoogle relevant documentation or source code if needed.\n\nFocus on real-world scenarios, NEVER report theoretical or might-happen-in-0.01%-of-cases scenarios.\n\nSingle failure policy: report an issue only when it reproduces from one failure. Skip issues that need two or more independent failures in sequence.\n\nSimple fix policy: your findings must include simplifications where possible, you're not allowed to overcomplicate the project for theoretical issues.",
+      "tier": "deep",
+      "isValidator": true
+    }
+  ],
+  "workflow": {
+    "name": "feature",
+    "description": "Plan, build, test and validate a change.",
+    "coordinator": "lead",
+    "participants": ["developer", "tester", "validator"],
+    "defaultValidator": "validator"
+  }
+}

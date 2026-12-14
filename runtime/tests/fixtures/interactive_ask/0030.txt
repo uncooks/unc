@@ -1,0 +1,6 @@
+ ☐ Downtime  ☐ Naming If youhad to mass-rename everyvariable i a legacy codebase, what naming convention would you enforce?snake_cs Underscores verywhere, Python style                 camelCase he classic Java/JS approach                      SCREAMING_CASEAssertdomnanc over the codebase            kebab-cae  Chao. Watch thcmpiler burn.                 
+
+
+
+
+

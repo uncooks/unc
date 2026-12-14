@@ -1,0 +1,144 @@
+[
+  {
+    "name": "empty",
+    "agents": [],
+    "canonicalEncoding": "+36:00000000-0000-4000-8000-000000000001+1:0",
+    "digest": "f9cba51c9f1019d10445d12812d593cc76127d6958c5a33548e90a6299f56fcd",
+    "streamEpoch": "00000000-0000-4000-8000-000000000001",
+    "stateSequenceHighWater": 0
+  },
+  {
+    "name": "single_all_optionals_present",
+    "agents": [
+      {
+        "agentId": "1",
+        "executionGeneration": 7,
+        "pid": 4242,
+        "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+        "state": "working",
+        "turnEpoch": 3,
+        "worktreePath": "/tmp/unc/worktrees/example/1"
+      }
+    ],
+    "canonicalEncoding": "+36:00000000-0000-4000-8000-000000000002+1:7+1:1+1:7+36:6ba7b810-9dad-41d1-80b4-00c04fd430c8+1:3+7:working+4:4242+28:/tmp/unc/worktrees/example/1+1:0+1:0",
+    "digest": "d4bc9e9ffb1961e311eda45394cc5668398e23547afd2933baa883ccb5dbd5bd",
+    "streamEpoch": "00000000-0000-4000-8000-000000000002",
+    "stateSequenceHighWater": 7
+  },
+  {
+    "name": "two_agents_unsorted_one_all_optionals_absent",
+    "agents": [
+      {
+        "agentId": "20",
+        "executionGeneration": 12,
+        "pid": 9876,
+        "spawnIncarnationId": "550e8400-e29b-41d4-a716-446655440000",
+        "state": "working",
+        "turnEpoch": 9,
+        "worktreePath": "/tmp/unc/worktrees/20"
+      },
+      {
+        "agentId": "10",
+        "executionGeneration": 4,
+        "state": "idle"
+      }
+    ],
+    "canonicalEncoding": "+36:00000000-0000-4000-8000-000000000003+2:12+2:10+1:4--+4:idle--+1:0+1:0+2:20+2:12+36:550e8400-e29b-41d4-a716-446655440000+1:9+7:working+4:9876+21:/tmp/unc/worktrees/20+1:0+1:0",
+    "digest": "830078184e77a35abec6a9edbc12decacec6bc0811c0b2331aa65d8ac66a6743",
+    "streamEpoch": "00000000-0000-4000-8000-000000000003",
+    "stateSequenceHighWater": 12
+  },
+  {
+    "name": "non_ascii_worktree_path",
+    "agents": [
+      {
+        "agentId": "2",
+        "executionGeneration": 11,
+        "pid": 99,
+        "state": "idle",
+        "turnEpoch": 1,
+        "worktreePath": "/tmp/unc/w\u00f6rktrees/\u65e5\u672c/1"
+      }
+    ],
+    "canonicalEncoding": "+36:00000000-0000-4000-8000-000000000004+1:3+1:2+2:11-+1:1+4:idle+2:99+28:/tmp/unc/w\u00f6rktrees/\u65e5\u672c/1+1:0+1:0",
+    "digest": "aebcde1919e7ca529cafacf973bd35ed00be824a94e44296ac509acc6d8a2757",
+    "streamEpoch": "00000000-0000-4000-8000-000000000004",
+    "stateSequenceHighWater": 3
+  },
+  {
+    "name": "execution_generation_absent",
+    "agents": [
+      {
+        "agentId": "3",
+        "state": "idle"
+      }
+    ],
+    "canonicalEncoding": "+36:00000000-0000-4000-8000-000000000005+1:1+1:3+1:0--+4:idle--+1:0+1:0",
+    "digest": "4813233d1dd7fe769eb622fb5eb1d9d284cdaa99808b4dc7bad5739c6b5f3795",
+    "streamEpoch": "00000000-0000-4000-8000-000000000005",
+    "stateSequenceHighWater": 1
+  },
+  {
+    "name": "pending_delivery_ids_and_dispositions_present",
+    "agents": [
+      {
+        "agentId": "1",
+        "deliveryDispositions": [
+          {
+            "disposition": "started",
+            "id": "6ba7b822-9dad-41d1-80b4-00c04fd430c8"
+          },
+          {
+            "disposition": "dropped",
+            "id": "6ba7b823-9dad-41d1-80b4-00c04fd430c8"
+          }
+        ],
+        "executionGeneration": 7,
+        "pendingDeliveryIds": [
+          "6ba7b820-9dad-41d1-80b4-00c04fd430c8",
+          "6ba7b821-9dad-41d1-80b4-00c04fd430c8"
+        ],
+        "pid": 4242,
+        "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+        "state": "working",
+        "turnEpoch": 3,
+        "worktreePath": "/tmp/unc/worktrees/example/1"
+      }
+    ],
+    "canonicalEncoding": "+36:00000000-0000-4000-8000-000000000006+1:4+1:1+1:7+36:6ba7b810-9dad-41d1-80b4-00c04fd430c8+1:3+7:working+4:4242+28:/tmp/unc/worktrees/example/1+1:2+36:6ba7b820-9dad-41d1-80b4-00c04fd430c8+36:6ba7b821-9dad-41d1-80b4-00c04fd430c8+1:2+36:6ba7b822-9dad-41d1-80b4-00c04fd430c8+7:started+36:6ba7b823-9dad-41d1-80b4-00c04fd430c8+7:dropped",
+    "digest": "534e607f73b9afd95ddb67e93847f11bc663df47ebd02cda22fe9c99454a11ec",
+    "streamEpoch": "00000000-0000-4000-8000-000000000006",
+    "stateSequenceHighWater": 4
+  },
+  {
+    "name": "errored_detail_present",
+    "agents": [
+      {
+        "agentId": "3",
+        "executionGeneration": 2,
+        "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c9",
+        "state": "errored",
+        "pid": 77,
+        "errorType": "quota_exceeded",
+        "quotaResetTime": "2026-11-26T12:00:00Z",
+        "providerCode": "quota_live",
+        "errorMessage": "You\u2019ve hit your limit \u00b7 resets 12pm"
+      },
+      {
+        "agentId": "4",
+        "executionGeneration": 0,
+        "state": "errored",
+        "errorType": "unknown"
+      },
+      {
+        "agentId": "5",
+        "executionGeneration": 0,
+        "state": "idle"
+      }
+    ],
+    "canonicalEncoding": "+36:00000000-0000-4000-8000-000000000007+1:5+1:3+1:2+36:6ba7b810-9dad-41d1-80b4-00c04fd430c9-+7:errored+2:77-+1:0+1:0+14:quota_exceeded+20:2026-11-26T12:00:00Z+10:quota_live+38:You\u2019ve hit your limit \u00b7 resets 12pm+1:4+1:0--+7:errored--+1:0+1:0+7:unknown---+1:5+1:0--+4:idle--+1:0+1:0",
+    "digest": "e743de2b6e4f513e21892a9b7e4afbc31ee7871b2a97537ca8ea47f6edfd23cb",
+    "streamEpoch": "00000000-0000-4000-8000-000000000007",
+    "stateSequenceHighWater": 5
+  }
+]

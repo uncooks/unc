@@ -1,0 +1,290 @@
+import { randomUUID } from "node:crypto";
+import { and, eq, sql } from "drizzle-orm";
+import { ulid } from "ulid";
+import type { AppDb } from "@/server/db/client";
+import type { WebhookDeliveryScope } from "@/server/db/json-types";
+import { MILLISECOND_NOW, webhookDeliveries } from "@/server/db/schema";
+import { retryAfterFailure } from "@/server/retry-policy";
+
+type Tx = Parameters<Parameters<AppDb["transaction"]>[0]>[0];
+
+/** Project delivery identities bind one event and body across retries. */
+export class WebhookDeliveryConflictError extends Error {
+  constructor() {
+    super("Webhook delivery id conflicts with a different event or body");
+    this.name = "WebhookDeliveryConflictError";
+  }
+}
+
+/** A webhook claim older than this is treated as abandoned. */
+export const WEBHOOK_CLAIM_LEASE_MS = 3 * 60_000;
+
+export interface WebhookDeliveryKey {
+  scope: WebhookDeliveryScope;
+  installationId: string | null;
+  projectId: string | null;
+  deliveryId: string;
+}
+
+export interface IncomingWebhookDelivery extends WebhookDeliveryKey {
+  bodySha256: string;
+  /** From the forge's unsigned event header. */
+  event: string;
+  action: string | null;
+}
+
+export type WebhookClaim =
+  | {
+      kind: "claimed";
+      receiptId: string;
+      claimToken: string;
+      /** `new`: first sight. `retry`: a failed or expired claim. */
+      reason: "new" | "retry";
+    }
+  /** Already done. Project event/body conflicts throw before this outcome. */
+  | { kind: "duplicate" }
+  | { kind: "in_progress" };
+
+export interface ClaimWebhookOptions {
+  /** Runs last in the claim transaction for every outcome. */
+  inClaim?: (tx: Tx, claim: WebhookClaim) => Promise<void>;
+}
+
+function keyFilter(key: WebhookDeliveryKey) {
+  const scoped =
+    key.scope === "installation"
+      ? sql`${webhookDeliveries.installationId} = ${key.installationId}`
+      : key.scope === "project"
+        ? sql`${webhookDeliveries.projectId} = ${key.projectId}`
+        : sql`TRUE`;
+  return and(
+    eq(webhookDeliveries.scope, key.scope),
+    eq(webhookDeliveries.deliveryId, key.deliveryId),
+    scoped,
+  );
+}
+
+function logMismatch(
+  incoming: IncomingWebhookDelivery,
+  stored: { event: string; bodySha256: string },
+): void {
+  console.warn("[webhook] webhook_receipt_mismatch", {
+    deliveryId: incoming.deliveryId,
+    scope: incoming.scope,
+    scopeKey: incoming.installationId ?? incoming.projectId ?? "app",
+    storedEvent: stored.event,
+    incomingEvent: incoming.event,
+    bodyDiffers: stored.bodySha256 !== incoming.bodySha256,
+  });
+}
+
+/**
+ * Phase 1. Deduplicates by scope key + delivery id only: a done receipt
+ * suppresses matching later requests with that id, and a live claim answers
+ * `in_progress`. Project receipts reject event or body conflicts. Installation
+ * receipts log conflicts and retain their lifecycle reconciliation behavior.
+ * A failed or expired claim can be taken over. Correctness independent of the
+ * unsigned event header belongs in `inClaim`, which sees every outcome.
+ */
+export async function claimWebhookDelivery(
+  db: AppDb,
+  incoming: IncomingWebhookDelivery,
+  options: ClaimWebhookOptions = {},
+): Promise<WebhookClaim> {
+  return db.transaction(async (tx) => {
+    const claim = await claimInTransaction(tx, incoming);
+    await options.inClaim?.(tx, claim);
+    return claim;
+  });
+}
+
+export async function claimInTransaction(
+  tx: Tx,
+  incoming: IncomingWebhookDelivery,
+): Promise<WebhookClaim> {
+  const claimToken = randomUUID();
+  const lease = sql`${MILLISECOND_NOW} + ${`${String(WEBHOOK_CLAIM_LEASE_MS)} milliseconds`}::interval`;
+  const id = ulid();
+  const inserted = await tx
+    .insert(webhookDeliveries)
+    .values({
+      id,
+      scope: incoming.scope,
+      installationId: incoming.installationId,
+      projectId: incoming.projectId,
+      deliveryId: incoming.deliveryId,
+      bodySha256: incoming.bodySha256,
+      event: incoming.event,
+      action: incoming.action,
+      status: "claimed",
+      claimToken,
+      leaseUntil: lease,
+    })
+    .onConflictDoNothing()
+    .returning();
+  if (inserted.length > 0) return { kind: "claimed", receiptId: id, claimToken, reason: "new" };
+  const [row] = await tx
+    .select({
+      id: webhookDeliveries.id,
+      status: webhookDeliveries.status,
+      event: webhookDeliveries.event,
+      bodySha256: webhookDeliveries.bodySha256,
+      leaseLive: sql<boolean>`${webhookDeliveries.leaseUntil} > now()`,
+    })
+    .from(webhookDeliveries)
+    .where(keyFilter(incoming))
+    .limit(1)
+    .for("update");
+  if (!row) return { kind: "in_progress" };
+  if (row.event !== incoming.event || row.bodySha256 !== incoming.bodySha256) {
+    logMismatch(incoming, row);
+    if (incoming.scope === "project") throw new WebhookDeliveryConflictError();
+  }
+  if (row.status === "claimed" && row.leaseLive) return { kind: "in_progress" };
+  if (row.status === "done") return { kind: "duplicate" };
+  await tx
+    .update(webhookDeliveries)
+    .set({
+      status: "claimed",
+      claimToken,
+      leaseUntil: lease,
+      bodySha256: incoming.bodySha256,
+      event: incoming.event,
+      action: incoming.action,
+      completedAt: null,
+      // The webhook wins over a recovery claim; the job's later write matches nothing.
+      recoveryClaimToken: null,
+      recoveryClaimUntil: null,
+      updatedAt: MILLISECOND_NOW,
+    })
+    .where(eq(webhookDeliveries.id, row.id));
+  return { kind: "claimed", receiptId: row.id, claimToken, reason: "retry" };
+}
+
+/** Locks the receipt when this token still holds the claim. */
+export async function lockWebhookClaim(
+  tx: Tx,
+  receiptId: string,
+  claimToken: string,
+): Promise<boolean> {
+  const [row] = await tx
+    .select({ id: webhookDeliveries.id })
+    .from(webhookDeliveries)
+    .where(
+      and(
+        eq(webhookDeliveries.id, receiptId),
+        eq(webhookDeliveries.claimToken, claimToken),
+        eq(webhookDeliveries.status, "claimed"),
+      ),
+    )
+    .limit(1)
+    .for("update");
+  return row !== undefined;
+}
+
+/** Phase 2, inside the effect's transaction. */
+export async function finishWebhookDelivery(
+  tx: Tx,
+  receiptId: string,
+  claimToken: string,
+): Promise<boolean> {
+  const updated = await tx
+    .update(webhookDeliveries)
+    .set({
+      status: "done",
+      retryPayload: null,
+      retryEvent: null,
+      retryRoute: null,
+      retryProvider: null,
+      retryRepoSnapshot: null,
+      retryFence: null,
+      completedAt: MILLISECOND_NOW,
+      claimToken: null,
+      leaseUntil: null,
+      lastError: null,
+      retryAttempts: 0,
+      retryFirstFailedAt: null,
+      nextAttemptAt: null,
+      retryGaveUpAt: null,
+      recoveryClaimToken: null,
+      recoveryClaimUntil: null,
+      updatedAt: MILLISECOND_NOW,
+    })
+    .where(
+      and(
+        eq(webhookDeliveries.id, receiptId),
+        eq(webhookDeliveries.claimToken, claimToken),
+        eq(webhookDeliveries.status, "claimed"),
+      ),
+    )
+    .returning({ id: webhookDeliveries.id });
+  return updated.length > 0;
+}
+
+/** Marks the claimed receipt failed and schedules recovery with the shared retry policy. */
+export async function failWebhookDelivery(
+  tx: Tx,
+  receiptId: string,
+  claimToken: string,
+  options: { code: string; now?: Date },
+): Promise<boolean> {
+  const [row] = await tx
+    .select({
+      retryAttempts: webhookDeliveries.retryAttempts,
+      retryFirstFailedAt: webhookDeliveries.retryFirstFailedAt,
+      deliveryId: webhookDeliveries.deliveryId,
+    })
+    .from(webhookDeliveries)
+    .where(
+      and(
+        eq(webhookDeliveries.id, receiptId),
+        eq(webhookDeliveries.claimToken, claimToken),
+        eq(webhookDeliveries.status, "claimed"),
+      ),
+    )
+    .limit(1)
+    .for("update");
+  if (!row) return false;
+  await tx
+    .update(webhookDeliveries)
+    .set({
+      status: "failed",
+      lastError: options.code,
+      claimToken: null,
+      leaseUntil: null,
+      ...retryColumns(row, options.code, options.now ?? new Date()),
+      updatedAt: MILLISECOND_NOW,
+    })
+    .where(eq(webhookDeliveries.id, receiptId));
+  return true;
+}
+
+/** The next retry columns after one more failure; logs the 24 h give-up. */
+export function retryColumns(
+  row: { retryAttempts: number; retryFirstFailedAt: Date | null; deliveryId: string },
+  code: string,
+  now: Date,
+) {
+  const decision = retryAfterFailure(
+    { attempts: row.retryAttempts, firstFailedAt: row.retryFirstFailedAt },
+    now,
+  );
+  if (decision.gaveUpAt) {
+    console.warn("[webhook] retry_exhausted_24h", { deliveryId: row.deliveryId, code });
+  }
+  return {
+    retryAttempts: decision.attempts,
+    retryFirstFailedAt: decision.firstFailedAt,
+    nextAttemptAt: decision.notBefore,
+    retryGaveUpAt: decision.gaveUpAt,
+  };
+}
+
+export async function failWebhookDeliveryStandalone(
+  db: AppDb,
+  receiptId: string,
+  claimToken: string,
+  code: string,
+): Promise<boolean> {
+  return db.transaction((tx) => failWebhookDelivery(tx, receiptId, claimToken, { code }));
+}

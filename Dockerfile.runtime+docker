@@ -1,0 +1,40 @@
+# =============================================================================
+# unc — Runtime + Docker CLI
+# Extends Dockerfile.runtime with Docker CLI so agents can use testcontainers.
+# The host Docker socket is bind-mounted at runtime (see docker-compose).
+# =============================================================================
+
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+
+USER root
+
+# The runtime labels every container an agent creates (runtime/src/docker) so it
+# can reclaim them when that agent exits. Agents reach docker through a
+# per-agent socket handed to them as DOCKER_HOST; one that hardcodes
+# /var/run/docker.sock bypasses that. Here the default path IS the bind-mounted
+# host socket, so the runtime cannot serve a fallback proxy on it — mount the
+# host socket at /var/run/docker-host.sock instead and the runtime will take
+# over the default path (it reads UNC_DOCKER_SOCKET, or DOCKER_HOST, to find
+# the real daemon). This image never prunes: `UNC_DOCKER_OWNED` is unset, so
+# only resources this runtime's own agents created are ever deleted, and the
+# operator's containers, volumes and images are left alone.
+
+# Build-time downloads: connect timeout, abort a transfer stalled below 1 B/s
+# for the stall window, and retry any failure (resets included).
+ARG CURL_CONNECT_TIMEOUT_SECONDS=10
+ARG CURL_STALL_TIMEOUT_SECONDS=60
+ARG CURL_RETRIES=5
+
+# Docker CE CLI (no daemon — talks to the bind-mounted host socket)
+RUN install -m 0755 -d /etc/apt/keyrings && \
+    curl -fsSL --connect-timeout "$CURL_CONNECT_TIMEOUT_SECONDS" --speed-limit 1 --speed-time "$CURL_STALL_TIMEOUT_SECONDS" \
+      --retry "$CURL_RETRIES" --retry-all-errors \
+      https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc && \
+    chmod a+r /etc/apt/keyrings/docker.asc && \
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian bookworm stable" \
+      > /etc/apt/sources.list.d/docker.list && \
+    apt-get update && apt-get install -y --no-install-recommends docker-ce-cli && \
+    rm -rf /var/lib/apt/lists/*
+
+USER unc

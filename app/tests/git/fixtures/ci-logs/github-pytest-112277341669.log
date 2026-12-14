@@ -1,0 +1,865 @@
+2026-10-06T12:49:34.7035141Z Current runner version: '2.337.0'
+2026-10-06T12:49:34.7059243Z ##[group]Runner Image Provisioner
+2026-10-06T12:49:34.7060533Z Hosted Compute Agent
+2026-10-06T12:49:34.7061213Z Version: 20260901.588
+2026-10-06T12:49:34.7061865Z Commit: f88ec8081b781fac6c440065ac7ff9e710ce3d0b
+2026-10-06T12:49:34.7062715Z Build Date: 2026-09-01T19:56:44Z
+2026-10-06T12:49:34.7063407Z Worker ID: {2c6e5d72-01bd-4c83-9447-b85f16302e7b}
+2026-10-06T12:49:34.7064379Z Azure Region: westcentralus
+2026-10-06T12:49:34.7065058Z ##[endgroup]
+2026-10-06T12:49:34.7066547Z ##[group]Operating System
+2026-10-06T12:49:34.7067267Z Ubuntu
+2026-10-06T12:49:34.7067817Z 24.04.5
+2026-10-06T12:49:34.7068331Z LTS
+2026-10-06T12:49:34.7068983Z ##[endgroup]
+2026-10-06T12:49:34.7069566Z ##[group]Runner Image
+2026-10-06T12:49:34.7070279Z Image: ubuntu-24.04
+2026-10-06T12:49:34.7070886Z Version: 20260927.320.1
+2026-10-06T12:49:34.7072252Z Included Software: https://github.com/actions/runner-images/blob/ubuntu24/20260927.320/images/ubuntu/Ubuntu2404-Readme.md
+2026-10-06T12:49:34.7074111Z Image Release: https://github.com/actions/runner-images/releases/tag/ubuntu24%2F20260927.320
+2026-10-06T12:49:34.7075244Z ##[endgroup]
+2026-10-06T12:49:34.7076360Z ##[group]GITHUB_TOKEN Permissions
+2026-10-06T12:49:34.7078420Z Contents: read
+2026-10-06T12:49:34.7079035Z Metadata: read
+2026-10-06T12:49:34.7079598Z ##[endgroup]
+2026-10-06T12:49:34.7081658Z Secret source: Actions
+2026-10-06T12:49:34.7082682Z Cache mode: write
+2026-10-06T12:49:34.7083662Z Prepare workflow directory
+2026-10-06T12:49:34.7475936Z Prepare all required actions
+2026-10-06T12:49:34.7524682Z Getting action download info
+2026-10-06T12:49:35.0918456Z Download action repository 'actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0' (SHA:9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0)
+2026-10-06T12:49:35.1680193Z Download action repository 'actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c' (SHA:3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c)
+2026-10-06T12:49:35.7281841Z Download action repository 'actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97' (SHA:5fda3b95a4ea91299a34e894583c3862153e4b97)
+2026-10-06T12:49:35.8045730Z Download action repository 'pytest-dev/pytest@2950bc2392f521fc0fd5e889a6a9857bc9d3ffe8' (SHA:2950bc2392f521fc0fd5e889a6a9857bc9d3ffe8)
+2026-10-06T12:49:36.6422613Z Download action repository 'codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5' (SHA:303a32d7a59b442fa8d48b6a1cc6825c09c847a5)
+2026-10-06T12:49:37.0023468Z Getting action download info
+2026-10-06T12:49:37.1338963Z Download action repository 'astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990' (SHA:11f9893b081a58869d3b5fccaea48c9e9e46f990)
+2026-10-06T12:49:37.8894033Z Getting action download info
+2026-10-06T12:49:38.0158350Z Download action repository 'actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd' (SHA:ed597411d8f924073f98dfc5c65a23a2325f34cd)
+2026-10-06T12:49:38.6519758Z Getting action download info
+2026-10-06T12:49:38.8307501Z Complete job name: build (ubuntu-py310-xdist)
+2026-10-06T12:49:38.8934276Z ##[group]Run actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+2026-10-06T12:49:38.8935053Z with:
+2026-10-06T12:49:38.8935293Z   fetch-depth: 0
+2026-10-06T12:49:38.8935541Z   persist-credentials: false
+2026-10-06T12:49:38.8935820Z   repository: pytest-dev/pytest
+2026-10-06T12:49:38.8938286Z   token: ***
+2026-10-06T12:49:38.8938529Z   ssh-strict: true
+2026-10-06T12:49:38.8938759Z   ssh-user: git
+2026-10-06T12:49:38.8938986Z   clean: true
+2026-10-06T12:49:38.8939218Z   sparse-checkout-cone-mode: true
+2026-10-06T12:49:38.8939489Z   fetch-tags: false
+2026-10-06T12:49:38.8939721Z   show-progress: true
+2026-10-06T12:49:38.8939943Z   lfs: false
+2026-10-06T12:49:38.8940145Z   submodules: false
+2026-10-06T12:49:38.8940367Z   set-safe-directory: true
+2026-10-06T12:49:38.8940645Z   allow-unsafe-pr-checkout: false
+2026-10-06T12:49:38.8941087Z env:
+2026-10-06T12:49:38.8941304Z   PYTEST_ADDOPTS: --color=yes
+2026-10-06T12:49:38.8941557Z ##[endgroup]
+2026-10-06T12:49:38.9926663Z Syncing repository: pytest-dev/pytest
+2026-10-06T12:49:38.9928481Z ##[group]Getting Git version info
+2026-10-06T12:49:38.9928905Z Working directory is '/home/runner/work/pytest/pytest'
+2026-10-06T12:49:38.9929615Z [command]/usr/bin/git version
+2026-10-06T12:49:38.9957622Z git version 2.55.0
+2026-10-06T12:49:38.9976970Z ##[endgroup]
+2026-10-06T12:49:38.9987366Z Temporarily overriding HOME='/home/runner/work/_temp/d81997b2-d735-43b0-aca2-c8cca657cc74' before making global git config changes
+2026-10-06T12:49:38.9988643Z Adding repository directory to the temporary git global config as a safe directory
+2026-10-06T12:49:38.9992319Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/pytest/pytest
+2026-10-06T12:49:39.0030935Z Deleting the contents of '/home/runner/work/pytest/pytest'
+2026-10-06T12:49:39.0034889Z ##[group]Determining repository object format
+2026-10-06T12:49:39.0036146Z ##[endgroup]
+2026-10-06T12:49:39.0040983Z ##[group]Initializing the repository
+2026-10-06T12:49:39.0041642Z [command]/usr/bin/git init /home/runner/work/pytest/pytest
+2026-10-06T12:49:39.0115589Z hint: Using 'master' as the name for the initial branch. This default branch name
+2026-10-06T12:49:39.0116536Z hint: will change to "main" in Git 3.0. To configure the initial branch name
+2026-10-06T12:49:39.0117382Z hint: to use in all of your new repositories, which will suppress this warning,
+2026-10-06T12:49:39.0118020Z hint: call:
+2026-10-06T12:49:39.0118338Z hint:
+2026-10-06T12:49:39.0118763Z hint: 	git config --global init.defaultBranch <name>
+2026-10-06T12:49:39.0119256Z hint:
+2026-10-06T12:49:39.0119738Z hint: Names commonly chosen instead of 'master' are 'main', 'trunk' and
+2026-10-06T12:49:39.0120559Z hint: 'development'. The just-created branch can be renamed via this command:
+2026-10-06T12:49:39.0121187Z hint:
+2026-10-06T12:49:39.0121520Z hint: 	git branch -m <name>
+2026-10-06T12:49:39.0121910Z hint:
+2026-10-06T12:49:39.0122420Z hint: Disable this message with "git config set advice.defaultBranchName false"
+2026-10-06T12:49:39.0123307Z Initialized empty Git repository in /home/runner/work/pytest/pytest/.git/
+2026-10-06T12:49:39.0125132Z [command]/usr/bin/git remote add origin https://github.com/pytest-dev/pytest
+2026-10-06T12:49:39.0164132Z ##[endgroup]
+2026-10-06T12:49:39.0164784Z ##[group]Disabling automatic garbage collection
+2026-10-06T12:49:39.0168493Z [command]/usr/bin/git config --local gc.auto 0
+2026-10-06T12:49:39.0197850Z ##[endgroup]
+2026-10-06T12:49:39.0198467Z ##[group]Setting up auth
+2026-10-06T12:49:39.0198922Z Removing SSH command configuration
+2026-10-06T12:49:39.0204227Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-10-06T12:49:39.0235404Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-10-06T12:49:39.0528844Z Removing HTTP extra header
+2026-10-06T12:49:39.0534236Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-10-06T12:49:39.0565073Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-10-06T12:49:39.0785819Z Removing includeIf entries pointing to credentials config files
+2026-10-06T12:49:39.0790592Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-10-06T12:49:39.0828108Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-10-06T12:49:39.1068810Z [command]/usr/bin/git config --file /home/runner/work/_temp/git-credentials-181853d5-e9a4-4840-971f-b41e1dcd81b0.config http.https://github.com/.extraheader AUTHORIZATION: basic ***
+2026-10-06T12:49:39.1103857Z [command]/usr/bin/git config --local includeIf.gitdir:/home/runner/work/pytest/pytest/.git.path /home/runner/work/_temp/git-credentials-181853d5-e9a4-4840-971f-b41e1dcd81b0.config
+2026-10-06T12:49:39.1134552Z [command]/usr/bin/git config --local includeIf.gitdir:/home/runner/work/pytest/pytest/.git/worktrees/*.path /home/runner/work/_temp/git-credentials-181853d5-e9a4-4840-971f-b41e1dcd81b0.config
+2026-10-06T12:49:39.1166650Z [command]/usr/bin/git config --local includeIf.gitdir:/github/workspace/.git.path /github/runner_temp/git-credentials-181853d5-e9a4-4840-971f-b41e1dcd81b0.config
+2026-10-06T12:49:39.1198134Z [command]/usr/bin/git config --local includeIf.gitdir:/github/workspace/.git/worktrees/*.path /github/runner_temp/git-credentials-181853d5-e9a4-4840-971f-b41e1dcd81b0.config
+2026-10-06T12:49:39.1225831Z ##[endgroup]
+2026-10-06T12:49:39.1226423Z ##[group]Fetching the repository
+2026-10-06T12:49:39.1232872Z [command]/usr/bin/git -c protocol.version=2 fetch --no-tags --prune --no-recurse-submodules origin +refs/heads/*:refs/remotes/origin/* +refs/tags/*:refs/tags/*
+2026-10-06T12:49:43.4047917Z From https://github.com/pytest-dev/pytest
+2026-10-06T12:49:43.4048666Z  * [new branch]          4.6.x             -> origin/4.6.x
+2026-10-06T12:49:43.4049252Z  * [new branch]          5.3.x             -> origin/5.3.x
+2026-10-06T12:49:43.4049726Z  * [new branch]          5.4.x             -> origin/5.4.x
+2026-10-06T12:49:43.4050623Z  * [new branch]          6.0.x             -> origin/6.0.x
+2026-10-06T12:49:43.4051077Z  * [new branch]          6.1.x             -> origin/6.1.x
+2026-10-06T12:49:43.4051526Z  * [new branch]          6.2.x             -> origin/6.2.x
+2026-10-06T12:49:43.4051961Z  * [new branch]          7.0.x             -> origin/7.0.x
+2026-10-06T12:49:43.4052400Z  * [new branch]          7.1.x             -> origin/7.1.x
+2026-10-06T12:49:43.4052874Z  * [new branch]          7.2.x             -> origin/7.2.x
+2026-10-06T12:49:43.4053398Z  * [new branch]          7.3.x             -> origin/7.3.x
+2026-10-06T12:49:43.4054124Z  * [new branch]          7.4.x             -> origin/7.4.x
+2026-10-06T12:49:43.4054617Z  * [new branch]          8.0.x             -> origin/8.0.x
+2026-10-06T12:49:43.4055747Z  * [new branch]          8.1.x             -> origin/8.1.x
+2026-10-06T12:49:43.4056364Z  * [new branch]          8.2.x             -> origin/8.2.x
+2026-10-06T12:49:43.4056949Z  * [new branch]          8.3.x             -> origin/8.3.x
+2026-10-06T12:49:43.4057630Z  * [new branch]          8.4.x             -> origin/8.4.x
+2026-10-06T12:49:43.4058117Z  * [new branch]          9.0.x             -> origin/9.0.x
+2026-10-06T12:49:43.4058614Z  * [new branch]          9.1.x             -> origin/9.1.x
+2026-10-06T12:49:43.4059287Z  * [new branch]          claude/project-thread-pe7mtw -> origin/claude/project-thread-pe7mtw
+2026-10-06T12:49:43.4060163Z  * [new branch]          claude/project-thread-rxvgna -> origin/claude/project-thread-rxvgna
+2026-10-06T12:49:43.4061042Z  * [new branch]          claude/project-thread-zeq5mi -> origin/claude/project-thread-zeq5mi
+2026-10-06T12:49:43.4062598Z  * [new branch]          copilot/fix-pytest-with-python-lazy-imports -> origin/copilot/fix-pytest-with-python-lazy-imports
+2026-10-06T12:49:43.4063866Z  * [new branch]          expose-fixturedef -> origin/expose-fixturedef
+2026-10-06T12:49:43.4064641Z  * [new branch]          feat/13617-deselected-reason -> origin/feat/13617-deselected-reason
+2026-10-06T12:49:43.4065402Z  * [new branch]          fix/ellipsis      -> origin/fix/ellipsis
+2026-10-06T12:49:43.4065982Z  * [new branch]          fix/runners       -> origin/fix/runners
+2026-10-06T12:49:43.4066709Z  * [new branch]          graingert-patch-1 -> origin/graingert-patch-1
+2026-10-06T12:49:43.4067356Z  * [new branch]          main              -> origin/main
+2026-10-06T12:49:43.4067948Z  * [new branch]          module-pytest     -> origin/module-pytest
+2026-10-06T12:49:43.4068884Z  * [new branch]          patchback/backports/9.1.x/c7f9e75c5d3b04bf96e8389a9eac6d98da2be8f4/pr-14284 -> origin/patchback/backports/9.1.x/c7f9e75c5d3b04bf96e8389a9eac6d98da2be8f4/pr-14284
+2026-10-06T12:49:43.4069747Z  * [new branch]          report_xfails     -> origin/report_xfails
+2026-10-06T12:49:43.4070409Z  * [new branch]          stop-iteration    -> origin/stop-iteration
+2026-10-06T12:49:43.4070960Z  * [new branch]          update-plugin-list/patch-df87db7b0 -> origin/update-plugin-list/patch-df87db7b0
+2026-10-06T12:49:43.4071645Z  * [new branch]          update-plugin-list/patch-efc013416 -> origin/update-plugin-list/patch-efc013416
+2026-10-06T12:49:43.4072177Z  * [new branch]          wip_fix_capfd     -> origin/wip_fix_capfd
+2026-10-06T12:49:43.4072535Z  * [new tag]             1.0.0             -> 1.0.0
+2026-10-06T12:49:43.4072861Z  * [new tag]             1.0.0b3           -> 1.0.0b3
+2026-10-06T12:49:43.4073168Z  * [new tag]             1.0.0b6           -> 1.0.0b6
+2026-10-06T12:49:43.4073463Z  * [new tag]             1.0.0b8           -> 1.0.0b8
+2026-10-06T12:49:43.4074016Z  * [new tag]             1.0.0b9           -> 1.0.0b9
+2026-10-06T12:49:43.4074315Z  * [new tag]             1.0.1             -> 1.0.1
+2026-10-06T12:49:43.4074619Z  * [new tag]             1.0.2             -> 1.0.2
+2026-10-06T12:49:43.4074920Z  * [new tag]             1.1.0             -> 1.1.0
+2026-10-06T12:49:43.4075213Z  * [new tag]             1.1.1             -> 1.1.1
+2026-10-06T12:49:43.4075504Z  * [new tag]             1.2.0             -> 1.2.0
+2026-10-06T12:49:43.4075801Z  * [new tag]             1.2.1             -> 1.2.1
+2026-10-06T12:49:43.4076109Z  * [new tag]             1.3.0             -> 1.3.0
+2026-10-06T12:49:43.4076404Z  * [new tag]             1.3.1             -> 1.3.1
+2026-10-06T12:49:43.4076702Z  * [new tag]             1.3.2             -> 1.3.2
+2026-10-06T12:49:43.4076993Z  * [new tag]             1.3.3             -> 1.3.3
+2026-10-06T12:49:43.4077287Z  * [new tag]             1.3.4             -> 1.3.4
+2026-10-06T12:49:43.4077578Z  * [new tag]             2.0.0             -> 2.0.0
+2026-10-06T12:49:43.4077876Z  * [new tag]             2.0.1             -> 2.0.1
+2026-10-06T12:49:43.4078188Z  * [new tag]             2.0.2             -> 2.0.2
+2026-10-06T12:49:43.4078488Z  * [new tag]             2.0.3             -> 2.0.3
+2026-10-06T12:49:43.4078779Z  * [new tag]             2.1.0             -> 2.1.0
+2026-10-06T12:49:43.4079094Z  * [new tag]             2.1.2             -> 2.1.2
+2026-10-06T12:49:43.4079391Z  * [new tag]             2.1.3             -> 2.1.3
+2026-10-06T12:49:43.4079682Z  * [new tag]             2.2.0             -> 2.2.0
+2026-10-06T12:49:43.4079973Z  * [new tag]             2.2.1             -> 2.2.1
+2026-10-06T12:49:43.4080262Z  * [new tag]             2.2.2             -> 2.2.2
+2026-10-06T12:49:43.4080560Z  * [new tag]             2.2.3             -> 2.2.3
+2026-10-06T12:49:43.4080865Z  * [new tag]             2.2.4             -> 2.2.4
+2026-10-06T12:49:43.4081158Z  * [new tag]             2.3.0             -> 2.3.0
+2026-10-06T12:49:43.4081472Z  * [new tag]             2.3.1             -> 2.3.1
+2026-10-06T12:49:43.4081830Z  * [new tag]             2.3.2             -> 2.3.2
+2026-10-06T12:49:43.4082260Z  * [new tag]             2.3.3             -> 2.3.3
+2026-10-06T12:49:43.4082565Z  * [new tag]             2.3.4             -> 2.3.4
+2026-10-06T12:49:43.4082864Z  * [new tag]             2.3.5             -> 2.3.5
+2026-10-06T12:49:43.4083149Z  * [new tag]             2.4.0             -> 2.4.0
+2026-10-06T12:49:43.4083439Z  * [new tag]             2.4.1             -> 2.4.1
+2026-10-06T12:49:43.4084101Z  * [new tag]             2.4.2             -> 2.4.2
+2026-10-06T12:49:43.4084397Z  * [new tag]             2.5.0             -> 2.5.0
+2026-10-06T12:49:43.4084697Z  * [new tag]             2.5.1             -> 2.5.1
+2026-10-06T12:49:43.4084986Z  * [new tag]             2.5.2             -> 2.5.2
+2026-10-06T12:49:43.4085274Z  * [new tag]             2.6.0             -> 2.6.0
+2026-10-06T12:49:43.4085563Z  * [new tag]             2.6.1             -> 2.6.1
+2026-10-06T12:49:43.4085854Z  * [new tag]             2.6.2             -> 2.6.2
+2026-10-06T12:49:43.4086144Z  * [new tag]             2.6.3             -> 2.6.3
+2026-10-06T12:49:43.4086593Z  * [new tag]             2.6.4             -> 2.6.4
+2026-10-06T12:49:43.4086887Z  * [new tag]             2.7.0             -> 2.7.0
+2026-10-06T12:49:43.4087185Z  * [new tag]             2.7.1             -> 2.7.1
+2026-10-06T12:49:43.4087485Z  * [new tag]             2.7.2             -> 2.7.2
+2026-10-06T12:49:43.4087777Z  * [new tag]             2.7.3             -> 2.7.3
+2026-10-06T12:49:43.4088066Z  * [new tag]             2.8.0             -> 2.8.0
+2026-10-06T12:49:43.4088353Z  * [new tag]             2.8.1             -> 2.8.1
+2026-10-06T12:49:43.4088645Z  * [new tag]             2.8.2             -> 2.8.2
+2026-10-06T12:49:43.4088940Z  * [new tag]             2.8.3             -> 2.8.3
+2026-10-06T12:49:43.4089228Z  * [new tag]             2.8.4             -> 2.8.4
+2026-10-06T12:49:43.4089518Z  * [new tag]             2.8.5             -> 2.8.5
+2026-10-06T12:49:43.4089869Z  * [new tag]             2.8.6             -> 2.8.6
+2026-10-06T12:49:43.4090282Z  * [new tag]             2.8.7             -> 2.8.7
+2026-10-06T12:49:43.4090662Z  * [new tag]             2.9.0             -> 2.9.0
+2026-10-06T12:49:43.4090953Z  * [new tag]             2.9.1             -> 2.9.1
+2026-10-06T12:49:43.4091246Z  * [new tag]             2.9.2             -> 2.9.2
+2026-10-06T12:49:43.4091537Z  * [new tag]             3.0.0             -> 3.0.0
+2026-10-06T12:49:43.4091829Z  * [new tag]             3.0.1             -> 3.0.1
+2026-10-06T12:49:43.4092125Z  * [new tag]             3.0.2             -> 3.0.2
+2026-10-06T12:49:43.4092414Z  * [new tag]             3.0.3             -> 3.0.3
+2026-10-06T12:49:43.4092704Z  * [new tag]             3.0.4             -> 3.0.4
+2026-10-06T12:49:43.4093013Z  * [new tag]             3.0.5             -> 3.0.5
+2026-10-06T12:49:43.4093318Z  * [new tag]             3.0.6             -> 3.0.6
+2026-10-06T12:49:43.4093877Z  * [new tag]             3.0.7             -> 3.0.7
+2026-10-06T12:49:43.4094179Z  * [new tag]             3.1.0             -> 3.1.0
+2026-10-06T12:49:43.4094482Z  * [new tag]             3.1.1             -> 3.1.1
+2026-10-06T12:49:43.4094777Z  * [new tag]             3.1.2             -> 3.1.2
+2026-10-06T12:49:43.4095072Z  * [new tag]             3.1.3             -> 3.1.3
+2026-10-06T12:49:43.4095376Z  * [new tag]             3.10.0            -> 3.10.0
+2026-10-06T12:49:43.4095689Z  * [new tag]             3.10.1            -> 3.10.1
+2026-10-06T12:49:43.4095996Z  * [new tag]             3.2.0             -> 3.2.0
+2026-10-06T12:49:43.4096299Z  * [new tag]             3.2.1             -> 3.2.1
+2026-10-06T12:49:43.4096592Z  * [new tag]             3.2.2             -> 3.2.2
+2026-10-06T12:49:43.4096883Z  * [new tag]             3.2.3             -> 3.2.3
+2026-10-06T12:49:43.4097176Z  * [new tag]             3.2.4             -> 3.2.4
+2026-10-06T12:49:43.4097466Z  * [new tag]             3.2.5             -> 3.2.5
+2026-10-06T12:49:43.4097759Z  * [new tag]             3.3.0             -> 3.3.0
+2026-10-06T12:49:43.4098046Z  * [new tag]             3.3.1             -> 3.3.1
+2026-10-06T12:49:43.4098500Z  * [new tag]             3.3.2             -> 3.3.2
+2026-10-06T12:49:43.4098806Z  * [new tag]             3.4.0             -> 3.4.0
+2026-10-06T12:49:43.4099100Z  * [new tag]             3.4.1             -> 3.4.1
+2026-10-06T12:49:43.4099392Z  * [new tag]             3.4.2             -> 3.4.2
+2026-10-06T12:49:43.4099682Z  * [new tag]             3.5.0             -> 3.5.0
+2026-10-06T12:49:43.4099978Z  * [new tag]             3.5.1             -> 3.5.1
+2026-10-06T12:49:43.4100265Z  * [new tag]             3.6.0             -> 3.6.0
+2026-10-06T12:49:43.4100556Z  * [new tag]             3.6.1             -> 3.6.1
+2026-10-06T12:49:43.4100849Z  * [new tag]             3.6.2             -> 3.6.2
+2026-10-06T12:49:43.4101142Z  * [new tag]             3.6.3             -> 3.6.3
+2026-10-06T12:49:43.4101439Z  * [new tag]             3.6.4             -> 3.6.4
+2026-10-06T12:49:43.4101734Z  * [new tag]             3.7.0             -> 3.7.0
+2026-10-06T12:49:43.4102035Z  * [new tag]             3.7.1             -> 3.7.1
+2026-10-06T12:49:43.4102498Z  * [new tag]             3.7.2             -> 3.7.2
+2026-10-06T12:49:43.4102798Z  * [new tag]             3.7.3             -> 3.7.3
+2026-10-06T12:49:43.4103094Z  * [new tag]             3.7.4             -> 3.7.4
+2026-10-06T12:49:43.4103384Z  * [new tag]             3.8.0             -> 3.8.0
+2026-10-06T12:49:43.4103980Z  * [new tag]             3.8.1             -> 3.8.1
+2026-10-06T12:49:43.4104273Z  * [new tag]             3.8.2             -> 3.8.2
+2026-10-06T12:49:43.4104575Z  * [new tag]             3.9.0             -> 3.9.0
+2026-10-06T12:49:43.4104868Z  * [new tag]             3.9.1             -> 3.9.1
+2026-10-06T12:49:43.4105158Z  * [new tag]             3.9.2             -> 3.9.2
+2026-10-06T12:49:43.4105448Z  * [new tag]             3.9.3             -> 3.9.3
+2026-10-06T12:49:43.4105737Z  * [new tag]             4.0.0             -> 4.0.0
+2026-10-06T12:49:43.4106027Z  * [new tag]             4.0.1             -> 4.0.1
+2026-10-06T12:49:43.4106325Z  * [new tag]             4.0.2             -> 4.0.2
+2026-10-06T12:49:43.4106622Z  * [new tag]             4.1.0             -> 4.1.0
+2026-10-06T12:49:43.4106915Z  * [new tag]             4.1.1             -> 4.1.1
+2026-10-06T12:49:43.4107221Z  * [new tag]             4.2.0             -> 4.2.0
+2026-10-06T12:49:43.4107525Z  * [new tag]             4.2.1             -> 4.2.1
+2026-10-06T12:49:43.4107826Z  * [new tag]             4.3.0             -> 4.3.0
+2026-10-06T12:49:43.4108119Z  * [new tag]             4.3.1             -> 4.3.1
+2026-10-06T12:49:43.4108408Z  * [new tag]             4.4.0             -> 4.4.0
+2026-10-06T12:49:43.4108698Z  * [new tag]             4.4.1             -> 4.4.1
+2026-10-06T12:49:43.4108994Z  * [new tag]             4.4.2             -> 4.4.2
+2026-10-06T12:49:43.4109281Z  * [new tag]             4.5.0             -> 4.5.0
+2026-10-06T12:49:43.4109572Z  * [new tag]             4.6.0             -> 4.6.0
+2026-10-06T12:49:43.4109876Z  * [new tag]             4.6.1             -> 4.6.1
+2026-10-06T12:49:43.4110190Z  * [new tag]             4.6.10            -> 4.6.10
+2026-10-06T12:49:43.4110493Z  * [new tag]             4.6.11            -> 4.6.11
+2026-10-06T12:49:43.4110793Z  * [new tag]             4.6.2             -> 4.6.2
+2026-10-06T12:49:43.4111086Z  * [new tag]             4.6.3             -> 4.6.3
+2026-10-06T12:49:43.4111376Z  * [new tag]             4.6.4             -> 4.6.4
+2026-10-06T12:49:43.4111668Z  * [new tag]             4.6.5             -> 4.6.5
+2026-10-06T12:49:43.4111958Z  * [new tag]             4.6.6             -> 4.6.6
+2026-10-06T12:49:43.4112251Z  * [new tag]             4.6.7             -> 4.6.7
+2026-10-06T12:49:43.4112686Z  * [new tag]             4.6.8             -> 4.6.8
+2026-10-06T12:49:43.4113003Z  * [new tag]             4.6.9             -> 4.6.9
+2026-10-06T12:49:43.4113316Z  * [new tag]             5.0.0             -> 5.0.0
+2026-10-06T12:49:43.4113800Z  * [new tag]             5.0.1             -> 5.0.1
+2026-10-06T12:49:43.4114238Z  * [new tag]             5.1.0             -> 5.1.0
+2026-10-06T12:49:43.4114541Z  * [new tag]             5.1.1             -> 5.1.1
+2026-10-06T12:49:43.4114834Z  * [new tag]             5.1.2             -> 5.1.2
+2026-10-06T12:49:43.4115127Z  * [new tag]             5.1.3             -> 5.1.3
+2026-10-06T12:49:43.4115441Z  * [new tag]             5.2.0             -> 5.2.0
+2026-10-06T12:49:43.4115738Z  * [new tag]             5.2.1             -> 5.2.1
+2026-10-06T12:49:43.4116037Z  * [new tag]             5.2.2             -> 5.2.2
+2026-10-06T12:49:43.4116335Z  * [new tag]             5.2.3             -> 5.2.3
+2026-10-06T12:49:43.4116624Z  * [new tag]             5.2.4             -> 5.2.4
+2026-10-06T12:49:43.4116916Z  * [new tag]             5.3.0             -> 5.3.0
+2026-10-06T12:49:43.4117206Z  * [new tag]             5.3.1             -> 5.3.1
+2026-10-06T12:49:43.4117501Z  * [new tag]             5.3.2             -> 5.3.2
+2026-10-06T12:49:43.4117790Z  * [new tag]             5.3.3             -> 5.3.3
+2026-10-06T12:49:43.4118086Z  * [new tag]             5.3.4             -> 5.3.4
+2026-10-06T12:49:43.4118508Z  * [new tag]             5.3.5             -> 5.3.5
+2026-10-06T12:49:43.4118810Z  * [new tag]             5.4.0             -> 5.4.0
+2026-10-06T12:49:43.4119101Z  * [new tag]             5.4.1             -> 5.4.1
+2026-10-06T12:49:43.4119395Z  * [new tag]             5.4.2             -> 5.4.2
+2026-10-06T12:49:43.4119688Z  * [new tag]             5.4.3             -> 5.4.3
+2026-10-06T12:49:43.4119983Z  * [new tag]             6.0.0             -> 6.0.0
+2026-10-06T12:49:43.4120293Z  * [new tag]             6.0.0rc1          -> 6.0.0rc1
+2026-10-06T12:49:43.4120606Z  * [new tag]             6.0.1             -> 6.0.1
+2026-10-06T12:49:43.4120902Z  * [new tag]             6.0.2             -> 6.0.2
+2026-10-06T12:49:43.4121195Z  * [new tag]             6.1.0             -> 6.1.0
+2026-10-06T12:49:43.4121497Z  * [new tag]             6.1.1             -> 6.1.1
+2026-10-06T12:49:43.4121810Z  * [new tag]             6.1.2             -> 6.1.2
+2026-10-06T12:49:43.4122105Z  * [new tag]             6.2.0             -> 6.2.0
+2026-10-06T12:49:43.4122422Z  * [new tag]             6.2.0.dev0        -> 6.2.0.dev0
+2026-10-06T12:49:43.4122745Z  * [new tag]             6.2.1             -> 6.2.1
+2026-10-06T12:49:43.4123041Z  * [new tag]             6.2.2             -> 6.2.2
+2026-10-06T12:49:43.4123335Z  * [new tag]             6.2.3             -> 6.2.3
+2026-10-06T12:49:43.4123801Z  * [new tag]             6.2.4             -> 6.2.4
+2026-10-06T12:49:43.4124099Z  * [new tag]             6.2.5             -> 6.2.5
+2026-10-06T12:49:43.4124404Z  * [new tag]             6.3.0.dev0        -> 6.3.0.dev0
+2026-10-06T12:49:43.4124710Z  * [new tag]             7.0.0             -> 7.0.0
+2026-10-06T12:49:43.4125008Z  * [new tag]             7.0.0.dev0        -> 7.0.0.dev0
+2026-10-06T12:49:43.4125334Z  * [new tag]             7.0.0.post1       -> 7.0.0.post1
+2026-10-06T12:49:43.4125671Z  * [new tag]             7.0.0rc1          -> 7.0.0rc1
+2026-10-06T12:49:43.4125987Z  * [new tag]             7.0.1             -> 7.0.1
+2026-10-06T12:49:43.4126288Z  * [new tag]             7.1.0             -> 7.1.0
+2026-10-06T12:49:43.4126593Z  * [new tag]             7.1.0.dev0        -> 7.1.0.dev0
+2026-10-06T12:49:43.4126901Z  * [new tag]             7.1.1             -> 7.1.1
+2026-10-06T12:49:43.4127195Z  * [new tag]             7.1.2             -> 7.1.2
+2026-10-06T12:49:43.4127493Z  * [new tag]             7.1.3             -> 7.1.3
+2026-10-06T12:49:43.4127782Z  * [new tag]             7.2.0             -> 7.2.0
+2026-10-06T12:49:43.4128090Z  * [new tag]             7.2.0.dev0        -> 7.2.0.dev0
+2026-10-06T12:49:43.4128396Z  * [new tag]             7.2.1             -> 7.2.1
+2026-10-06T12:49:43.4128686Z  * [new tag]             7.2.2             -> 7.2.2
+2026-10-06T12:49:43.4128979Z  * [new tag]             7.3.0             -> 7.3.0
+2026-10-06T12:49:43.4129267Z  * [new tag]             7.3.1             -> 7.3.1
+2026-10-06T12:49:43.4129699Z  * [new tag]             7.3.2             -> 7.3.2
+2026-10-06T12:49:43.4130003Z  * [new tag]             7.4.0             -> 7.4.0
+2026-10-06T12:49:43.4130307Z  * [new tag]             7.4.0.dev0        -> 7.4.0.dev0
+2026-10-06T12:49:43.4130614Z  * [new tag]             7.4.1             -> 7.4.1
+2026-10-06T12:49:43.4130907Z  * [new tag]             7.4.2             -> 7.4.2
+2026-10-06T12:49:43.4131204Z  * [new tag]             7.4.3             -> 7.4.3
+2026-10-06T12:49:43.4131498Z  * [new tag]             7.4.4             -> 7.4.4
+2026-10-06T12:49:43.4131790Z  * [new tag]             8.0.0             -> 8.0.0
+2026-10-06T12:49:43.4132088Z  * [new tag]             8.0.0.dev0        -> 8.0.0.dev0
+2026-10-06T12:49:43.4132405Z  * [new tag]             8.0.0rc1          -> 8.0.0rc1
+2026-10-06T12:49:43.4132711Z  * [new tag]             8.0.0rc2          -> 8.0.0rc2
+2026-10-06T12:49:43.4133010Z  * [new tag]             8.0.1             -> 8.0.1
+2026-10-06T12:49:43.4133321Z  * [new tag]             8.0.2             -> 8.0.2
+2026-10-06T12:49:43.4133921Z  * [new tag]             8.1.0             -> 8.1.0
+2026-10-06T12:49:43.4134256Z  * [new tag]             8.1.0.dev0        -> 8.1.0.dev0
+2026-10-06T12:49:43.4134573Z  * [new tag]             8.1.1             -> 8.1.1
+2026-10-06T12:49:43.4134870Z  * [new tag]             8.1.2             -> 8.1.2
+2026-10-06T12:49:43.4135163Z  * [new tag]             8.2.0             -> 8.2.0
+2026-10-06T12:49:43.4135467Z  * [new tag]             8.2.0.dev0        -> 8.2.0.dev0
+2026-10-06T12:49:43.4135806Z  * [new tag]             8.2.1             -> 8.2.1
+2026-10-06T12:49:43.4136259Z  * [new tag]             8.2.2             -> 8.2.2
+2026-10-06T12:49:43.4136718Z  * [new tag]             8.3.0             -> 8.3.0
+2026-10-06T12:49:43.4137193Z  * [new tag]             8.3.0.dev0        -> 8.3.0.dev0
+2026-10-06T12:49:43.4137694Z  * [new tag]             8.3.1             -> 8.3.1
+2026-10-06T12:49:43.4138162Z  * [new tag]             8.3.2             -> 8.3.2
+2026-10-06T12:49:43.4138628Z  * [new tag]             8.3.3             -> 8.3.3
+2026-10-06T12:49:43.4139091Z  * [new tag]             8.3.4             -> 8.3.4
+2026-10-06T12:49:43.4139620Z  * [new tag]             8.3.5             -> 8.3.5
+2026-10-06T12:49:43.4140087Z  * [new tag]             8.4.0             -> 8.4.0
+2026-10-06T12:49:43.4140578Z  * [new tag]             8.4.0.dev0        -> 8.4.0.dev0
+2026-10-06T12:49:43.4141068Z  * [new tag]             8.4.1             -> 8.4.1
+2026-10-06T12:49:43.4141533Z  * [new tag]             8.4.2             -> 8.4.2
+2026-10-06T12:49:43.4142023Z  * [new tag]             8.5.0.dev0        -> 8.5.0.dev0
+2026-10-06T12:49:43.4142502Z  * [new tag]             9.0.0             -> 9.0.0
+2026-10-06T12:49:43.4142967Z  * [new tag]             9.0.1             -> 9.0.1
+2026-10-06T12:49:43.4143288Z  * [new tag]             9.0.2             -> 9.0.2
+2026-10-06T12:49:43.4144184Z  * [new tag]             9.0.3             -> 9.0.3
+2026-10-06T12:49:43.4144653Z  * [new tag]             9.1.0             -> 9.1.0
+2026-10-06T12:49:43.4145086Z  * [new tag]             9.1.0.dev0        -> 9.1.0.dev0
+2026-10-06T12:49:43.4145411Z  * [new tag]             9.1.1             -> 9.1.1
+2026-10-06T12:49:43.4145731Z  * [new tag]             9.2.0.dev0        -> 9.2.0.dev0
+2026-10-06T12:49:43.4146059Z  * [new tag]             v7.4.3            -> v7.4.3
+2026-10-06T12:49:43.4146972Z [command]/usr/bin/git branch --list --remote origin/main
+2026-10-06T12:49:43.4147300Z   origin/main
+2026-10-06T12:49:43.4147886Z [command]/usr/bin/git rev-parse refs/remotes/origin/main
+2026-10-06T12:49:43.4166718Z 2950bc2392f521fc0fd5e889a6a9857bc9d3ffe8
+2026-10-06T12:49:43.4171132Z ##[endgroup]
+2026-10-06T12:49:43.4171778Z ##[group]Determining the checkout info
+2026-10-06T12:49:43.4172484Z ##[endgroup]
+2026-10-06T12:49:43.4176502Z [command]/usr/bin/git sparse-checkout disable
+2026-10-06T12:49:43.4222870Z [command]/usr/bin/git config --local --unset-all extensions.worktreeConfig
+2026-10-06T12:49:43.4252210Z ##[group]Checking out the ref
+2026-10-06T12:49:43.4256496Z [command]/usr/bin/git checkout --progress --force -B main refs/remotes/origin/main
+2026-10-06T12:49:43.4911139Z Switched to a new branch 'main'
+2026-10-06T12:49:43.4915938Z branch 'main' set up to track 'origin/main'.
+2026-10-06T12:49:43.4927572Z ##[endgroup]
+2026-10-06T12:49:43.4970200Z [command]/usr/bin/git log -1 --format=%H
+2026-10-06T12:49:43.4995528Z 2950bc2392f521fc0fd5e889a6a9857bc9d3ffe8
+2026-10-06T12:49:43.5004917Z ##[group]Removing auth
+2026-10-06T12:49:43.5005538Z Removing SSH command configuration
+2026-10-06T12:49:43.5008769Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-10-06T12:49:43.5042289Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-10-06T12:49:43.5288632Z Removing HTTP extra header
+2026-10-06T12:49:43.5292432Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-10-06T12:49:43.5326443Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-10-06T12:49:43.5570714Z Removing includeIf entries pointing to credentials config files
+2026-10-06T12:49:43.5573399Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-10-06T12:49:43.5601215Z includeif.gitdir:/home/runner/work/pytest/pytest/.git.path
+2026-10-06T12:49:43.5602215Z includeif.gitdir:/home/runner/work/pytest/pytest/.git/worktrees/*.path
+2026-10-06T12:49:43.5603155Z includeif.gitdir:/github/workspace/.git.path
+2026-10-06T12:49:43.5604232Z includeif.gitdir:/github/workspace/.git/worktrees/*.path
+2026-10-06T12:49:43.5615081Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/home/runner/work/pytest/pytest/.git.path
+2026-10-06T12:49:43.5634931Z /home/runner/work/_temp/git-credentials-181853d5-e9a4-4840-971f-b41e1dcd81b0.config
+2026-10-06T12:49:43.5645595Z [command]/usr/bin/git config --local --unset includeif.gitdir:/home/runner/work/pytest/pytest/.git.path /home/runner/work/_temp/git-credentials-181853d5-e9a4-4840-971f-b41e1dcd81b0.config
+2026-10-06T12:49:43.5683262Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/home/runner/work/pytest/pytest/.git/worktrees/*.path
+2026-10-06T12:49:43.5709562Z /home/runner/work/_temp/git-credentials-181853d5-e9a4-4840-971f-b41e1dcd81b0.config
+2026-10-06T12:49:43.5717679Z [command]/usr/bin/git config --local --unset includeif.gitdir:/home/runner/work/pytest/pytest/.git/worktrees/*.path /home/runner/work/_temp/git-credentials-181853d5-e9a4-4840-971f-b41e1dcd81b0.config
+2026-10-06T12:49:43.5750032Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/github/workspace/.git.path
+2026-10-06T12:49:43.5784676Z /github/runner_temp/git-credentials-181853d5-e9a4-4840-971f-b41e1dcd81b0.config
+2026-10-06T12:49:43.5788415Z [command]/usr/bin/git config --local --unset includeif.gitdir:/github/workspace/.git.path /github/runner_temp/git-credentials-181853d5-e9a4-4840-971f-b41e1dcd81b0.config
+2026-10-06T12:49:43.5838945Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/github/workspace/.git/worktrees/*.path
+2026-10-06T12:49:43.5850351Z /github/runner_temp/git-credentials-181853d5-e9a4-4840-971f-b41e1dcd81b0.config
+2026-10-06T12:49:43.5852328Z [command]/usr/bin/git config --local --unset includeif.gitdir:/github/workspace/.git/worktrees/*.path /github/runner_temp/git-credentials-181853d5-e9a4-4840-971f-b41e1dcd81b0.config
+2026-10-06T12:49:43.5885433Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-10-06T12:49:43.6109720Z Removing credentials config '/home/runner/work/_temp/git-credentials-181853d5-e9a4-4840-971f-b41e1dcd81b0.config'
+2026-10-06T12:49:43.6117870Z ##[endgroup]
+2026-10-06T12:49:43.6312990Z ##[group]Run actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+2026-10-06T12:49:43.6313429Z with:
+2026-10-06T12:49:43.6313919Z   name: Packages
+2026-10-06T12:49:43.6314136Z   path: dist
+2026-10-06T12:49:43.6314346Z   merge-multiple: false
+2026-10-06T12:49:43.6314600Z   repository: pytest-dev/pytest
+2026-10-06T12:49:43.6314858Z   run-id: 37465844384
+2026-10-06T12:49:43.6315093Z   skip-decompress: false
+2026-10-06T12:49:43.6315331Z   digest-mismatch: error
+2026-10-06T12:49:43.6315550Z env:
+2026-10-06T12:49:43.6315768Z   PYTEST_ADDOPTS: --color=yes
+2026-10-06T12:49:43.6316018Z ##[endgroup]
+2026-10-06T12:49:43.7600628Z Downloading single artifact
+2026-10-06T12:49:43.9922619Z Preparing to download the following artifacts:
+2026-10-06T12:49:43.9923350Z - Packages (ID: 11414449672, Size: 2188340, Expected Digest: sha256:44a200d0faa83275f6f311b3e52e90b26163e537e5e986995fcf38420ff74c12)
+2026-10-06T12:49:44.4037375Z Redirecting to blob download url: https://productionresultssa4.blob.core.windows.net/actions-results/6b36f847-735d-8f11-a7e9-373c113efa68/workflow-job-run-b143f8ef-ba51-5767-a7fe-30ba0c9a5a61/artifacts/40a2085371b8effbae526101c0fd639a2ed6604c16513802a0e05bd3d9b8e1b0.zip
+2026-10-06T12:49:44.4038885Z Starting download of artifact to: /home/runner/work/pytest/pytest/dist
+2026-10-06T12:49:44.7290542Z (node:2463) [DEP0005] DeprecationWarning: Buffer() is deprecated due to security and usability issues. Please use the Buffer.alloc(), Buffer.allocUnsafe(), or Buffer.from() methods instead.
+2026-10-06T12:49:44.7291928Z (Use `node --trace-deprecation ...` to show where the warning was created)
+2026-10-06T12:49:45.1646442Z SHA256 digest of downloaded artifact is 44a200d0faa83275f6f311b3e52e90b26163e537e5e986995fcf38420ff74c12
+2026-10-06T12:49:45.1647358Z Artifact download completed successfully.
+2026-10-06T12:49:45.1647846Z Total of 1 artifact(s) downloaded
+2026-10-06T12:49:45.1650716Z Download artifact has finished successfully
+2026-10-06T12:49:45.1825145Z ##[group]Run actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+2026-10-06T12:49:45.1825548Z with:
+2026-10-06T12:49:45.1825785Z   python-version: 3.10
+2026-10-06T12:49:45.1826033Z   check-latest: true
+2026-10-06T12:49:45.1826266Z   allow-prereleases: true
+2026-10-06T12:49:45.1828676Z   token: ***
+2026-10-06T12:49:45.1828909Z   update-environment: true
+2026-10-06T12:49:45.1829160Z   freethreaded: false
+2026-10-06T12:49:45.1829385Z env:
+2026-10-06T12:49:45.1829602Z   PYTEST_ADDOPTS: --color=yes
+2026-10-06T12:49:45.1829871Z ##[endgroup]
+2026-10-06T12:49:45.2962897Z ##[group]Installed versions
+2026-10-06T12:49:46.3809437Z Resolved as '3.10.22'
+2026-10-06T12:49:46.3819446Z Version 3.10.22 was not found in the local cache
+2026-10-06T12:49:46.3852175Z Version 3.10.22 is available for downloading
+2026-10-06T12:49:46.3853220Z Download from "https://github.com/actions/python-versions/releases/download/3.10.22-36876129702/python-3.10.22-linux-24.04-x64.tar.gz"
+2026-10-06T12:49:47.0714448Z Extract downloaded archive
+2026-10-06T12:49:47.0822316Z [command]/usr/bin/tar xz --warning=no-unknown-keyword --overwrite -C /home/runner/work/_temp/66a2442c-3efa-4d51-bf5c-5b82e761648d -f /home/runner/work/_temp/7c812b43-aba9-439a-a71f-a82b836f5772
+2026-10-06T12:49:48.5097518Z Execute installation script
+2026-10-06T12:49:48.5186755Z Check if Python hostedtoolcache folder exist...
+2026-10-06T12:49:48.5187574Z Create Python 3.10.22 folder
+2026-10-06T12:49:48.5204458Z Copy Python binaries to hostedtoolcache folder
+2026-10-06T12:49:48.9665655Z Create additional symlinks (Required for the UsePythonVersion Azure Pipelines task and the setup-python GitHub Action)
+2026-10-06T12:49:48.9707126Z Upgrading pip...
+2026-10-06T12:49:50.8170860Z Collecting pip
+2026-10-06T12:49:50.8979279Z Downloading pip-26.2.1-py3-none-any.whl (1.8 MB)
+2026-10-06T12:49:51.0348477Z ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 1.8/1.8 MB 13.5 MB/s eta 0:00:00
+2026-10-06T12:49:51.0348960Z 
+2026-10-06T12:49:51.0899170Z Installing collected packages: pip
+2026-10-06T12:49:51.0899687Z Attempting uninstall: pip
+2026-10-06T12:49:51.0906619Z Found existing installation: pip 23.0.1
+2026-10-06T12:49:51.2617287Z Uninstalling pip-23.0.1:
+2026-10-06T12:49:51.2689260Z Successfully uninstalled pip-23.0.1
+2026-10-06T12:49:52.1149499Z Successfully installed pip-26.2.1
+2026-10-06T12:49:52.1704801Z Create complete file
+2026-10-06T12:49:52.1742099Z Successfully set up CPython (3.10.22)
+2026-10-06T12:49:52.1742845Z ##[endgroup]
+2026-10-06T12:49:52.1901368Z ##[group]Run pytest-dev/pytest/.github/actions/setup-tox@2950bc2392f521fc0fd5e889a6a9857bc9d3ffe8
+2026-10-06T12:49:52.1901880Z with:
+2026-10-06T12:49:52.1902110Z   python-version: 3.10
+2026-10-06T12:49:52.1902359Z   enable-cache: true
+2026-10-06T12:49:52.1902584Z env:
+2026-10-06T12:49:52.1902797Z   PYTEST_ADDOPTS: --color=yes
+2026-10-06T12:49:52.1903126Z   pythonLocation: /opt/hostedtoolcache/Python/3.10.22/x64
+2026-10-06T12:49:52.1903921Z   PKG_CONFIG_PATH: /opt/hostedtoolcache/Python/3.10.22/x64/lib/pkgconfig
+2026-10-06T12:49:52.1904403Z   Python_ROOT_DIR: /opt/hostedtoolcache/Python/3.10.22/x64
+2026-10-06T12:49:52.1904812Z   Python2_ROOT_DIR: /opt/hostedtoolcache/Python/3.10.22/x64
+2026-10-06T12:49:52.1905409Z   Python3_ROOT_DIR: /opt/hostedtoolcache/Python/3.10.22/x64
+2026-10-06T12:49:52.1905797Z   LD_LIBRARY_PATH: /opt/hostedtoolcache/Python/3.10.22/x64/lib
+2026-10-06T12:49:52.1906132Z ##[endgroup]
+2026-10-06T12:49:52.1962446Z ##[start-action display=Install uv;id=__self.__astral-sh_setup-uv]
+2026-10-06T12:49:52.2047362Z ##[group]Run astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990
+2026-10-06T12:49:52.2047750Z with:
+2026-10-06T12:49:52.2047964Z   enable-cache: true
+2026-10-06T12:49:52.2048215Z   activate-environment: false
+2026-10-06T12:49:52.2048475Z   no-project: false
+2026-10-06T12:49:52.2048753Z   working-directory: /home/runner/work/pytest/pytest
+2026-10-06T12:49:52.2051268Z   github-token: ***
+2026-10-06T12:49:52.2051855Z   cache-dependency-glob: **/*requirements*.txt
+**/*requirements*.in
+**/*constraints*.txt
+**/*constraints*.in
+**/pyproject.toml
+**/uv.lock
+**/*.py.lock
+
+2026-10-06T12:49:52.2052481Z   restore-cache: true
+2026-10-06T12:49:52.2052731Z   save-cache: true
+2026-10-06T12:49:52.2052956Z   prune-cache: true
+2026-10-06T12:49:52.2053189Z   cache-python: false
+2026-10-06T12:49:52.2053440Z   ignore-nothing-to-cache: false
+2026-10-06T12:49:52.2053906Z   ignore-empty-workdir: false
+2026-10-06T12:49:52.2054189Z   download-from-astral-mirror: true
+2026-10-06T12:49:52.2054487Z   add-problem-matchers: true
+2026-10-06T12:49:52.2054733Z   quiet: false
+2026-10-06T12:49:52.2054961Z   resolution-strategy: highest
+2026-10-06T12:49:52.2055226Z env:
+2026-10-06T12:49:52.2055443Z   PYTEST_ADDOPTS: --color=yes
+2026-10-06T12:49:52.2055765Z   pythonLocation: /opt/hostedtoolcache/Python/3.10.22/x64
+2026-10-06T12:49:52.2056209Z   PKG_CONFIG_PATH: /opt/hostedtoolcache/Python/3.10.22/x64/lib/pkgconfig
+2026-10-06T12:49:52.2056651Z   Python_ROOT_DIR: /opt/hostedtoolcache/Python/3.10.22/x64
+2026-10-06T12:49:52.2057041Z   Python2_ROOT_DIR: /opt/hostedtoolcache/Python/3.10.22/x64
+2026-10-06T12:49:52.2057427Z   Python3_ROOT_DIR: /opt/hostedtoolcache/Python/3.10.22/x64
+2026-10-06T12:49:52.2057814Z   LD_LIBRARY_PATH: /opt/hostedtoolcache/Python/3.10.22/x64/lib
+2026-10-06T12:49:52.2058158Z ##[endgroup]
+2026-10-06T12:49:52.3959339Z Trying to find version for uv in: /home/runner/work/pytest/pytest/uv.toml
+2026-10-06T12:49:52.3960182Z Could not find file: /home/runner/work/pytest/pytest/uv.toml
+2026-10-06T12:49:52.3961027Z Trying to find version for uv in: /home/runner/work/pytest/pytest/pyproject.toml
+2026-10-06T12:49:52.3976081Z Could not determine uv version from uv.toml or pyproject.toml. Falling back to latest.
+2026-10-06T12:49:52.3980797Z Fetching manifest data from https://raw.githubusercontent.com/astral-sh/versions/main/v1/uv.ndjson ...
+2026-10-06T12:49:52.5420304Z Downloading uv from "https://releases.astral.sh/github/uv/releases/download/0.12.23/uv-x86_64-unknown-linux-gnu.tar.gz" ...
+2026-10-06T12:49:52.9089096Z [command]/usr/bin/tar xz --warning=no-unknown-keyword --overwrite -C /home/runner/work/_temp/b20cbcbc-4747-4f1f-b2ac-3b374cb69a2c -f /home/runner/work/_temp/f5742a08-d5f1-4574-ac80-ba16d09dec19
+2026-10-06T12:49:53.4222549Z Added /home/runner/.local/bin to the path
+2026-10-06T12:49:53.4225877Z Added /opt/hostedtoolcache/uv/0.12.23/x86_64 to the path
+2026-10-06T12:49:53.4227169Z Set UV_PYTHON_INSTALL_DIR to /home/runner/work/_temp/uv-python-dir
+2026-10-06T12:49:53.4228345Z Added /home/runner/work/_temp/uv-python-dir to the path
+2026-10-06T12:49:53.4237793Z Set UV_CACHE_DIR to /home/runner/work/_temp/setup-uv-cache
+2026-10-06T12:49:53.4238205Z Successfully installed uv version 0.12.23
+2026-10-06T12:49:53.5246014Z Searching files using cache dependency glob: /home/runner/work/pytest/pytest/**/*requirements*.txt,/home/runner/work/pytest/pytest/**/*requirements*.in,/home/runner/work/pytest/pytest/**/*constraints*.txt,/home/runner/work/pytest/pytest/**/*constraints*.in,/home/runner/work/pytest/pytest/**/pyproject.toml,/home/runner/work/pytest/pytest/**/uv.lock,/home/runner/work/pytest/pytest/**/*.py.lock
+2026-10-06T12:49:53.6066326Z /home/runner/work/pytest/pytest/doc/en/broken-dep-constraints.txt
+2026-10-06T12:49:53.6186504Z /home/runner/work/pytest/pytest/doc/en/requirements.txt
+2026-10-06T12:49:53.6197231Z /home/runner/work/pytest/pytest/pyproject.toml
+2026-10-06T12:49:53.6444786Z /home/runner/work/pytest/pytest/testing/plugins_integration/requirements.txt
+2026-10-06T12:49:53.6487557Z /home/runner/work/pytest/pytest/uv.lock
+2026-10-06T12:49:53.6496343Z Found 5 files to hash.
+2026-10-06T12:49:53.6567738Z Trying to restore cache from GitHub Actions cache with key: setup-uv-2-x86_64-unknown-linux-gnu-ubuntu-24.04-3.10.22-pruned-5de108dcd8e106c30c9824bf28fa38a04decb9f9de47c261676d948d060e90e4
+2026-10-06T12:49:54.0504404Z Cache hit for: setup-uv-2-x86_64-unknown-linux-gnu-ubuntu-24.04-3.10.22-pruned-5de108dcd8e106c30c9824bf28fa38a04decb9f9de47c261676d948d060e90e4
+2026-10-06T12:49:55.1285461Z Received 4164778 of 4164778 (100.0%), 4.4 MBs/sec
+2026-10-06T12:49:55.1285881Z Cache Size: ~4 MB (4164778 B)
+2026-10-06T12:49:55.1311351Z [command]/usr/bin/tar -xf /home/runner/work/_temp/7bc3f59b-9ec8-4852-a703-8711399701d1/cache.tzst -P -C /home/runner/work/pytest/pytest --use-compress-program unzstd
+2026-10-06T12:49:55.1536400Z Cache restored successfully
+2026-10-06T12:49:55.1542152Z cache restored from GitHub Actions cache with key: setup-uv-2-x86_64-unknown-linux-gnu-ubuntu-24.04-3.10.22-pruned-5de108dcd8e106c30c9824bf28fa38a04decb9f9de47c261676d948d060e90e4
+2026-10-06T12:49:55.2657398Z ##[end-action id=__self.__astral-sh_setup-uv;outcome=success;conclusion=success;duration_ms=3069]
+2026-10-06T12:49:55.2661467Z ##[start-action display=Install tox;id=__self.__run]
+2026-10-06T12:49:55.2694740Z ##[group]Run if [ -n "$PYTHON_VERSION" ]; then
+2026-10-06T12:49:55.2695183Z [36;1mif [ -n "$PYTHON_VERSION" ]; then[0m
+2026-10-06T12:49:55.2695613Z [36;1m  uv tool install --python "$PYTHON_VERSION" tox --with tox-uv[0m
+2026-10-06T12:49:55.2695996Z [36;1melse[0m
+2026-10-06T12:49:55.2696253Z [36;1m  uv tool install tox --with tox-uv[0m
+2026-10-06T12:49:55.2696537Z [36;1mfi[0m
+2026-10-06T12:49:55.2930442Z shell: /usr/bin/bash --noprofile --norc -e -o pipefail {0}
+2026-10-06T12:49:55.2930832Z env:
+2026-10-06T12:49:55.2931059Z   PYTEST_ADDOPTS: --color=yes
+2026-10-06T12:49:55.2931403Z   pythonLocation: /opt/hostedtoolcache/Python/3.10.22/x64
+2026-10-06T12:49:55.2931889Z   PKG_CONFIG_PATH: /opt/hostedtoolcache/Python/3.10.22/x64/lib/pkgconfig
+2026-10-06T12:49:55.2932331Z   Python_ROOT_DIR: /opt/hostedtoolcache/Python/3.10.22/x64
+2026-10-06T12:49:55.2932732Z   Python2_ROOT_DIR: /opt/hostedtoolcache/Python/3.10.22/x64
+2026-10-06T12:49:55.2933134Z   Python3_ROOT_DIR: /opt/hostedtoolcache/Python/3.10.22/x64
+2026-10-06T12:49:55.2933700Z   LD_LIBRARY_PATH: /opt/hostedtoolcache/Python/3.10.22/x64/lib
+2026-10-06T12:49:55.2934131Z   UV_PYTHON_INSTALL_DIR: /home/runner/work/_temp/uv-python-dir
+2026-10-06T12:49:55.2934517Z   UV_CACHE_DIR: /home/runner/work/_temp/setup-uv-cache
+2026-10-06T12:49:55.2934847Z   PYTHON_VERSION: 3.10
+2026-10-06T12:49:55.2935092Z ##[endgroup]
+2026-10-06T12:49:55.6404794Z Resolved 17 packages in 245ms
+2026-10-06T12:49:55.7374149Z Downloading virtualenv (5.2MiB)
+2026-10-06T12:49:55.7375390Z Downloading uv (19.6MiB)
+2026-10-06T12:49:55.9279672Z  Downloaded virtualenv
+2026-10-06T12:49:56.0895042Z  Downloaded uv
+2026-10-06T12:49:56.0897437Z Prepared 17 packages in 448ms
+2026-10-06T12:49:56.0975739Z Installed 17 packages in 7ms
+2026-10-06T12:49:56.0976221Z  + cachetools==7.2.1
+2026-10-06T12:49:56.0976623Z  + colorama==0.4.6
+2026-10-06T12:49:56.0976966Z  + distlib==0.4.3
+2026-10-06T12:49:56.0977311Z  + filelock==4.0.12
+2026-10-06T12:49:56.0977672Z  + packaging==26.3
+2026-10-06T12:49:56.0978038Z  + platformdirs==4.12.3
+2026-10-06T12:49:56.0978404Z  + pluggy==1.6.0
+2026-10-06T12:49:56.0978770Z  + pyproject-api==1.11.3
+2026-10-06T12:49:56.0979176Z  + python-discovery==1.6.1
+2026-10-06T12:49:56.0979713Z  + tomli==2.4.1
+2026-10-06T12:49:56.0980209Z  + tomli-w==1.2.0
+2026-10-06T12:49:56.0980537Z  + tox==4.64.9
+2026-10-06T12:49:56.0980860Z  + tox-uv==1.36.1
+2026-10-06T12:49:56.0981217Z  + tox-uv-bare==1.36.1
+2026-10-06T12:49:56.0981827Z  + typing-extensions==4.16.0
+2026-10-06T12:49:56.0982237Z  + uv==0.12.23
+2026-10-06T12:49:56.0982534Z  + virtualenv==21.14.5
+2026-10-06T12:49:56.0989234Z Installed 1 executable: tox
+2026-10-06T12:49:56.1029051Z ##[end-action id=__self.__run;outcome=success;conclusion=success;duration_ms=836]
+2026-10-06T12:49:56.1069753Z ##[group]Run tox run -e py310-xdist --installpkg `find dist/*.tar.gz`
+2026-10-06T12:49:56.1070285Z [36;1mtox run -e py310-xdist --installpkg `find dist/*.tar.gz`[0m
+2026-10-06T12:49:56.1138766Z shell: /usr/bin/bash --noprofile --norc -e -o pipefail {0}
+2026-10-06T12:49:56.1139148Z env:
+2026-10-06T12:49:56.1139374Z   PYTEST_ADDOPTS: --color=yes
+2026-10-06T12:49:56.1139721Z   pythonLocation: /opt/hostedtoolcache/Python/3.10.22/x64
+2026-10-06T12:49:56.1140191Z   PKG_CONFIG_PATH: /opt/hostedtoolcache/Python/3.10.22/x64/lib/pkgconfig
+2026-10-06T12:49:56.1140641Z   Python_ROOT_DIR: /opt/hostedtoolcache/Python/3.10.22/x64
+2026-10-06T12:49:56.1141054Z   Python2_ROOT_DIR: /opt/hostedtoolcache/Python/3.10.22/x64
+2026-10-06T12:49:56.1141453Z   Python3_ROOT_DIR: /opt/hostedtoolcache/Python/3.10.22/x64
+2026-10-06T12:49:56.1141855Z   LD_LIBRARY_PATH: /opt/hostedtoolcache/Python/3.10.22/x64/lib
+2026-10-06T12:49:56.1142271Z   UV_PYTHON_INSTALL_DIR: /home/runner/work/_temp/uv-python-dir
+2026-10-06T12:49:56.1142695Z   UV_CACHE_DIR: /home/runner/work/_temp/setup-uv-cache
+2026-10-06T12:49:56.1143061Z   _PYTEST_TOX_POSARGS_JUNIT: --junitxml=junit.xml
+2026-10-06T12:49:56.1143432Z ##[endgroup]
+2026-10-06T12:49:56.7921693Z py310-xdist: venv> /home/runner/.local/share/uv/tools/tox/bin/uv venv -p cpython3.10 --allow-existing '--prompt=pytest[py310-xdist]' --python-preference system /home/runner/work/pytest/pytest/.tox/py310-xdist
+2026-10-06T12:49:56.8076496Z py310-xdist: install_dependency-groups> /home/runner/.local/share/uv/tools/tox/bin/uv pip install argcomplete 'asynctest; python_version < "3.11"' 'attrs>=23.1' 'coverage>=7.5' 'hypothesis>=6.75' mock 'numpy>=1.26' 'pexpect>=4.9' 'pytest-xdist>=3.5' pyyaml requests setuptools xmlschema
+2026-10-06T12:49:57.7198297Z .pkg_external: venv> /home/runner/.local/share/uv/tools/tox/bin/uv venv -p /home/runner/.local/share/uv/tools/tox/bin/python --allow-existing '--prompt=pytest[.pkg_external]' --python-preference system /home/runner/work/pytest/pytest/.tox/.pkg_external
+2026-10-06T12:49:57.8201481Z .pkg_external: freeze> /home/runner/.local/share/uv/tools/tox/bin/uv --color never pip freeze
+2026-10-06T12:49:57.8873213Z .pkg_external: 
+2026-10-06T12:49:58.8627985Z .pkg_external_sdist_meta: install_requires> python -I -m pip install 'setuptools-scm[toml]>=10.1' 'setuptools>=77'
+2026-10-06T12:50:00.5601747Z .pkg_external_sdist_meta: _optional_hooks /home/runner/work/pytest/pytest/.tox/.pkg_external/tmp/sdist-extract/pytest-9.2.0.dev355+g2950bc239> python /home/runner/.local/share/uv/tools/tox/lib/python3.10/site-packages/pyproject_api/_backend.py True setuptools.build_meta
+2026-10-06T12:50:00.8881343Z .pkg_external_sdist_meta: get_requires_for_build_sdist /home/runner/work/pytest/pytest/.tox/.pkg_external/tmp/sdist-extract/pytest-9.2.0.dev355+g2950bc239> python /home/runner/.local/share/uv/tools/tox/lib/python3.10/site-packages/pyproject_api/_backend.py True setuptools.build_meta
+2026-10-06T12:50:03.3557941Z .pkg_external_sdist_meta: get_requires_for_build_wheel /home/runner/work/pytest/pytest/.tox/.pkg_external/tmp/sdist-extract/pytest-9.2.0.dev355+g2950bc239> python /home/runner/.local/share/uv/tools/tox/lib/python3.10/site-packages/pyproject_api/_backend.py True setuptools.build_meta
+2026-10-06T12:50:03.8306932Z .pkg_external_sdist_meta: freeze> python -m pip freeze --all
+2026-10-06T12:50:04.0444913Z .pkg_external_sdist_meta: packaging==26.3,pip==26.2.1,setuptools==84.0.0,setuptools-scm==10.3.4,tomli==2.4.1,typing_extensions==4.16.0,vcs-versioning==2.5.0
+2026-10-06T12:50:04.0450857Z .pkg_external_sdist_meta: prepare_metadata_for_build_wheel /home/runner/work/pytest/pytest/.tox/.pkg_external/tmp/sdist-extract/pytest-9.2.0.dev355+g2950bc239> python /home/runner/.local/share/uv/tools/tox/lib/python3.10/site-packages/pyproject_api/_backend.py True setuptools.build_meta
+2026-10-06T12:50:04.5165104Z py310-xdist: install_package_deps> /home/runner/.local/share/uv/tools/tox/bin/uv pip install 'colorama>=0.4; sys_platform == "win32"' 'exceptiongroup>=1; python_version < "3.11"' 'iniconfig>=2' 'packaging>=24' 'pluggy<2,>=1.5' 'pygments>=2.15' 'tomli>=2; python_version < "3.11"'
+2026-10-06T12:50:04.5258186Z py310-xdist: install_package> /home/runner/.local/share/uv/tools/tox/bin/uv pip install --reinstall --no-deps pytest@/home/runner/work/pytest/pytest/dist/pytest-9.2.0.dev355+g2950bc239.tar.gz
+2026-10-06T12:50:06.1684772Z py310-xdist: freeze> /home/runner/.local/share/uv/tools/tox/bin/uv --color never pip freeze
+2026-10-06T12:50:06.1771500Z py310-xdist: argcomplete==3.7.2,asynctest==0.13.0,attrs==26.1.0,certifi==2026.7.22,charset-normalizer==3.5.2,coverage==7.16.2,elementpath==5.1.4,exceptiongroup==1.3.1,execnet==2.1.2,hypothesis==6.168.5,idna==3.20,iniconfig==2.3.0,mock==5.2.0,numpy==2.2.6,packaging==26.3,pexpect==4.9.0,pluggy==1.6.0,ptyprocess==0.7.0,pygments==2.21.0,pytest @ file:///home/runner/work/pytest/pytest/dist/pytest-9.2.0.dev355+g2950bc239.tar.gz,pytest-xdist==3.8.0,pyyaml==6.0.3,requests==2.34.2,setuptools==84.0.0,sortedcontainers==2.4.0,tomli==2.4.1,typing-extensions==4.16.0,urllib3==2.8.0,xmlschema==4.3.2
+2026-10-06T12:50:06.1779065Z py310-xdist: commands[0]> pytest --junitxml=junit.xml -n auto
+2026-10-06T12:50:17.5835537Z [1m============================= test session starts ==============================[0m
+2026-10-06T12:50:17.5864541Z platform linux -- Python 3.10.22, pytest-9.2.0.dev355+g2950bc239, pluggy-1.6.0
+2026-10-06T12:50:17.5894092Z cachedir: .tox/py310-xdist/.pytest_cache
+2026-10-06T12:50:17.5924047Z rootdir: /home/runner/work/pytest/pytest
+2026-10-06T12:50:17.5976719Z configfile: pyproject.toml
+2026-10-06T12:50:17.6015288Z testpaths: testing
+2026-10-06T12:50:17.6044273Z plugins: hypothesis-6.168.5, xdist-3.8.0
+2026-10-06T12:50:17.6074056Z created: 4/4 workers
+2026-10-06T12:50:17.6078183Z 4 workers [4709 items]
+2026-10-06T12:50:17.6103839Z 
+2026-10-06T12:50:17.6888045Z [32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m [  1%]
+2026-10-06T12:50:17.7943998Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33ms[0m[32m.[0m[32m [  3%]
+2026-10-06T12:50:18.0356115Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33mx[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m [  4%]
+2026-10-06T12:50:18.2311082Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33ms[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m [  6%]
+2026-10-06T12:50:18.4347892Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m [  7%]
+2026-10-06T12:50:18.6597865Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m [  9%]
+2026-10-06T12:50:19.2038780Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m [ 10%]
+2026-10-06T12:50:19.5056085Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33mX[0m[32m.[0m[32m.[0m[33ms[0m[32m.[0m[32m.[0m[33m [ 12%]
+2026-10-06T12:50:19.6444834Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 13%]
+2026-10-06T12:50:19.7601509Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33ms[0m[32m.[0m[33ms[0m[32m.[0m[33ms[0m[32m.[0m[32m.[0m[33ms[0m[33ms[0m[33ms[0m[33ms[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 15%]
+2026-10-06T12:50:19.9367889Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 16%]
+2026-10-06T12:50:20.3847856Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33mx[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 18%]
+2026-10-06T12:50:20.5728149Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 19%]
+2026-10-06T12:50:20.7627428Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33ms[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33ms[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 21%]
+2026-10-06T12:50:20.9808194Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 22%]
+2026-10-06T12:50:21.2305661Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33ms[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 24%]
+2026-10-06T12:50:22.0979512Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33ms[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 25%]
+2026-10-06T12:50:22.4458010Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 27%]
+2026-10-06T12:50:22.6837957Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 29%]
+2026-10-06T12:50:22.9048450Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 30%]
+2026-10-06T12:50:23.0732069Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 32%]
+2026-10-06T12:50:23.1728061Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 33%]
+2026-10-06T12:50:23.2574803Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 35%]
+2026-10-06T12:50:23.6362343Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33ms[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 36%]
+2026-10-06T12:50:23.9873217Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 38%]
+2026-10-06T12:50:26.3488019Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33ms[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 39%]
+2026-10-06T12:50:26.8806081Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 41%]
+2026-10-06T12:50:27.2608914Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 42%]
+2026-10-06T12:50:28.9428555Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33mx[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33ms[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33mx[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 44%]
+2026-10-06T12:50:30.4328306Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 45%]
+2026-10-06T12:50:32.1193134Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33ms[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 47%]
+2026-10-06T12:50:33.4477651Z [0m[32m.[0m[33ms[0m[33ms[0m[33ms[0m[33ms[0m[33ms[0m[33ms[0m[33ms[0m[33ms[0m[33ms[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 48%]
+2026-10-06T12:50:35.7428203Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 50%]
+2026-10-06T12:50:37.5237972Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 51%]
+2026-10-06T12:50:39.4938178Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 53%]
+2026-10-06T12:50:41.2417630Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33mx[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 55%]
+2026-10-06T12:50:42.6842065Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 56%]
+2026-10-06T12:50:44.8544026Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 58%]
+2026-10-06T12:50:46.4451338Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 59%]
+2026-10-06T12:50:48.4248121Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 61%]
+2026-10-06T12:50:49.8612423Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33ms[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 62%]
+2026-10-06T12:50:51.2108023Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33mx[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33ms[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 64%]
+2026-10-06T12:50:52.8908246Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33ms[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33ms[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 65%]
+2026-10-06T12:50:55.0758151Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 67%]
+2026-10-06T12:50:56.8477896Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33mx[0m[32m.[0m[32m.[0m[33mx[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 68%]
+2026-10-06T12:50:58.0291360Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 70%]
+2026-10-06T12:50:59.8595525Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33mx[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33ms[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 71%]
+2026-10-06T12:51:01.4940826Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 73%]
+2026-10-06T12:51:03.0797517Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33mx[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 74%]
+2026-10-06T12:51:04.1858040Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 76%]
+2026-10-06T12:51:05.5710299Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33ms[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 77%]
+2026-10-06T12:51:06.1778252Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33ms[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 79%]
+2026-10-06T12:51:07.5548350Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 81%]
+2026-10-06T12:51:09.5110847Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33ms[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 82%]
+2026-10-06T12:51:11.3997936Z [0m[32m.[0m[32m.[0m[32m.[0m[33mx[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 84%]
+2026-10-06T12:51:14.1108185Z [0m[32m.[0m[32m.[0m[33mx[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 85%]
+2026-10-06T12:51:17.0911644Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 87%]
+2026-10-06T12:51:20.2787990Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 88%]
+2026-10-06T12:51:22.9677367Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33ms[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 90%]
+2026-10-06T12:51:25.7790460Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33ms[0m[33ms[0m[33ms[0m[33ms[0m[33ms[0m[33ms[0m[33m [ 91%]
+2026-10-06T12:51:27.1528290Z [0m[33ms[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 93%]
+2026-10-06T12:51:29.0710059Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33ms[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33ms[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33ms[0m[33ms[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 94%]
+2026-10-06T12:51:36.2927549Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33ms[0m[32m.[0m[32m.[0m[33mx[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 96%]
+2026-10-06T12:51:44.1666389Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33mX[0m[32m.[0m[32m.[0m[33mX[0m[32m.[0m[32m.[0m[32m.[0m[33mX[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33mX[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33mX[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33mX[0m[32m.[0m[32m.[0m[32m.[0m[33ms[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33m [ 97%]
+2026-10-06T12:51:48.8840229Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[31mF[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[33ms[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[31m [ 99%]
+2026-10-06T12:51:52.1164168Z [0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[32m.[0m[31m                                            [100%][0m
+2026-10-06T12:51:52.1166172Z =================================== FAILURES ===================================
+2026-10-06T12:51:52.1167228Z [31m[1m_____________________ TestPDB.test_pdb_unittest_postmortem _____________________[0m
+2026-10-06T12:51:52.1197427Z [gw3] linux -- Python 3.10.22 /home/runner/work/pytest/pytest/.tox/py310-xdist/bin/python
+2026-10-06T12:51:52.1197983Z 
+2026-10-06T12:51:52.1198234Z self = <test_debugging.TestPDB object at 0x7fbd1568b2e0>
+2026-10-06T12:51:52.1199097Z pytester = <Pytester PosixPath('/tmp/pytest-of-runner/pytest-0/popen-gw3/test_pdb_unittest_postmortem0')>
+2026-10-06T12:51:52.1199737Z 
+2026-10-06T12:51:52.1200676Z     [0m[94mdef[39;49;00m[90m [39;49;00m[92mtest_pdb_unittest_postmortem[39;49;00m([96mself[39;49;00m, pytester: Pytester) -> [94mNone[39;49;00m:[90m[39;49;00m
+2026-10-06T12:51:52.1201731Z         p1 = pytester.makepyfile([90m[39;49;00m
+2026-10-06T12:51:52.1202660Z     [90m        [39;49;00m[33m"""[39;49;00m
+2026-10-06T12:51:52.1203146Z     [33m        import unittest[39;49;00m
+2026-10-06T12:51:52.1203843Z     [33m        class Blub(unittest.TestCase):[39;49;00m
+2026-10-06T12:51:52.1204404Z     [33m            def tearDown(self):[39;49;00m
+2026-10-06T12:51:52.1205145Z     [33m                self.filename = None[39;49;00m
+2026-10-06T12:51:52.1205679Z     [33m            def test_false(self):[39;49;00m
+2026-10-06T12:51:52.1206255Z     [33m                self.filename = 'debug' + '.me'[39;49;00m
+2026-10-06T12:51:52.1206784Z     [33m                assert 0[39;49;00m
+2026-10-06T12:51:52.1207229Z     [33m    """[39;49;00m[90m[39;49;00m
+2026-10-06T12:51:52.1207658Z         )[90m[39;49;00m
+2026-10-06T12:51:52.1208644Z         child = pytester.spawn_pytest([33mf[39;49;00m[33m"[39;49;00m[33m--pdb [39;49;00m[33m{[39;49;00mp1[33m}[39;49;00m[33m"[39;49;00m)[90m[39;49;00m
+2026-10-06T12:51:52.1209787Z         child.expect([33m"[39;49;00m[33mPdb[39;49;00m[33m"[39;49;00m)[90m[39;49;00m
+2026-10-06T12:51:52.1210752Z         child.sendline([33m"[39;49;00m[33mp self.filename[39;49;00m[33m"[39;49;00m)[90m[39;49;00m
+2026-10-06T12:51:52.1211477Z         child.sendeof()[90m[39;49;00m
+2026-10-06T12:51:52.1212224Z >       rest = child.read().decode([33m"[39;49;00m[33mutf8[39;49;00m[33m"[39;49;00m)[90m[39;49;00m
+2026-10-06T12:51:52.1212744Z 
+2026-10-06T12:51:52.1213149Z [1m[31m/home/runner/work/pytest/pytest/testing/test_debugging.py[0m:219: 
+2026-10-06T12:51:52.1214859Z _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+2026-10-06T12:51:52.1215979Z [1m[31m/home/runner/work/pytest/pytest/.tox/py310-xdist/lib/python3.10/site-packages/pexpect/spawnbase.py[0m:455: in read
+2026-10-06T12:51:52.1217089Z     [0m[96mself[39;49;00m.expect([96mself[39;49;00m.delimiter)[90m[39;49;00m
+2026-10-06T12:51:52.1218332Z [1m[31m/home/runner/work/pytest/pytest/.tox/py310-xdist/lib/python3.10/site-packages/pexpect/spawnbase.py[0m:354: in expect
+2026-10-06T12:51:52.1219552Z     [0m[94mreturn[39;49;00m [96mself[39;49;00m.expect_list(compiled_pattern_list,[90m[39;49;00m
+2026-10-06T12:51:52.1220815Z [1m[31m/home/runner/work/pytest/pytest/.tox/py310-xdist/lib/python3.10/site-packages/pexpect/spawnbase.py[0m:383: in expect_list
+2026-10-06T12:51:52.1221884Z     [0m[94mreturn[39;49;00m exp.expect_loop(timeout)[90m[39;49;00m
+2026-10-06T12:51:52.1222993Z [1m[31m/home/runner/work/pytest/pytest/.tox/py310-xdist/lib/python3.10/site-packages/pexpect/expect.py[0m:181: in expect_loop
+2026-10-06T12:51:52.1224210Z     [0m[94mreturn[39;49;00m [96mself[39;49;00m.timeout(e)[90m[39;49;00m
+2026-10-06T12:51:52.1224854Z _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+2026-10-06T12:51:52.1225222Z 
+2026-10-06T12:51:52.1225471Z self = <pexpect.expect.Expecter object at 0x7fbd0f3e6500>
+2026-10-06T12:51:52.1226002Z err = TIMEOUT('Timeout exceeded.')
+2026-10-06T12:51:52.1226267Z 
+2026-10-06T12:51:52.1226885Z     [0m[94mdef[39;49;00m[90m [39;49;00m[92mtimeout[39;49;00m([96mself[39;49;00m, err=[94mNone[39;49;00m):[90m[39;49;00m
+2026-10-06T12:51:52.1227742Z         spawn = [96mself[39;49;00m.spawn[90m[39;49;00m
+2026-10-06T12:51:52.1228220Z     [90m[39;49;00m
+2026-10-06T12:51:52.1228701Z         spawn.before = spawn._before.getvalue()[90m[39;49;00m
+2026-10-06T12:51:52.1229279Z         spawn.after = TIMEOUT[90m[39;49;00m
+2026-10-06T12:51:52.1229909Z         index = [96mself[39;49;00m.searcher.timeout_index[90m[39;49;00m
+2026-10-06T12:51:52.1230619Z         [94mif[39;49;00m index >= [94m0[39;49;00m:[90m[39;49;00m
+2026-10-06T12:51:52.1231207Z             spawn.match = TIMEOUT[90m[39;49;00m
+2026-10-06T12:51:52.1231737Z             spawn.match_index = index[90m[39;49;00m
+2026-10-06T12:51:52.1232284Z             [94mreturn[39;49;00m index[90m[39;49;00m
+2026-10-06T12:51:52.1232776Z         [94melse[39;49;00m:[90m[39;49;00m
+2026-10-06T12:51:52.1233714Z             spawn.match = [94mNone[39;49;00m[90m[39;49;00m
+2026-10-06T12:51:52.1234371Z             spawn.match_index = [94mNone[39;49;00m[90m[39;49;00m
+2026-10-06T12:51:52.1234992Z             msg = [96mstr[39;49;00m(spawn)[90m[39;49;00m
+2026-10-06T12:51:52.1236185Z             msg += [33m'[39;49;00m[33m\n[39;49;00m[33msearcher: [39;49;00m[33m%s[39;49;00m[33m'[39;49;00m % [96mself[39;49;00m.searcher[90m[39;49;00m
+2026-10-06T12:51:52.1237367Z             [94mif[39;49;00m err [95mis[39;49;00m [95mnot[39;49;00m [94mNone[39;49;00m:[90m[39;49;00m
+2026-10-06T12:51:52.1238387Z                 msg = [96mstr[39;49;00m(err) + [33m'[39;49;00m[33m\n[39;49;00m[33m'[39;49;00m + msg[90m[39;49;00m
+2026-10-06T12:51:52.1239070Z     [90m[39;49;00m
+2026-10-06T12:51:52.1239475Z             exc = TIMEOUT(msg)[90m[39;49;00m
+2026-10-06T12:51:52.1240389Z             exc.__cause__ = [94mNone[39;49;00m    [90m# in Python 3.x we can use "raise exc from None"[39;49;00m[90m[39;49;00m
+2026-10-06T12:51:52.1241226Z >           [94mraise[39;49;00m exc[90m[39;49;00m
+2026-10-06T12:51:52.1241855Z [1m[31mE           pexpect.exceptions.TIMEOUT: Timeout exceeded.[0m
+2026-10-06T12:51:52.1242611Z [1m[31mE           <pexpect.pty_spawn.spawn object at 0x7fbd0f3e6fe0>[0m
+2026-10-06T12:51:52.1243619Z [1m[31mE           command: /home/runner/work/pytest/pytest/.tox/py310-xdist/bin/python[0m
+2026-10-06T12:51:52.1246018Z [1m[31mE           args: ['/home/runner/work/pytest/pytest/.tox/py310-xdist/bin/python', '-mpytest', '--basetemp=/tmp/pytest-of-runner/pytest-0/popen-gw3/test_pdb_unittest_postmortem0/temp-pexpect', '--pdb', '/tmp/pytest-of-runner/pytest-0/popen-gw3/test_pdb_unittest_postmortem0/test_pdb_unittest_postmortem.py'][0m
+2026-10-06T12:51:52.1248129Z [1m[31mE           buffer (last 100 chars): b") p self.filename\r\n'debug.me'\r\n(Pdb) "[0m
+2026-10-06T12:51:52.1249044Z [1m[31mE           before (last 100 chars): b") p self.filename\r\n'debug.me'\r\n(Pdb) "[0m
+2026-10-06T12:51:52.1249844Z [1m[31mE           after: <class 'pexpect.exceptions.TIMEOUT'>[0m
+2026-10-06T12:51:52.1250422Z [1m[31mE           match: None[0m
+2026-10-06T12:51:52.1250868Z [1m[31mE           match_index: None[0m
+2026-10-06T12:51:52.1251324Z [1m[31mE           exitstatus: None[0m
+2026-10-06T12:51:52.1251788Z [1m[31mE           flag_eof: False[0m
+2026-10-06T12:51:52.1252232Z [1m[31mE           pid: 7418[0m
+2026-10-06T12:51:52.1252663Z [1m[31mE           child_fd: 16[0m
+2026-10-06T12:51:52.1253114Z [1m[31mE           closed: False[0m
+2026-10-06T12:51:52.1253689Z [1m[31mE           timeout: 10.0[0m
+2026-10-06T12:51:52.1254250Z [1m[31mE           delimiter: <class 'pexpect.exceptions.EOF'>[0m
+2026-10-06T12:51:52.1255403Z [1m[31mE           logfile: <_io.BufferedWriter name='/tmp/pytest-of-runner/pytest-0/popen-gw3/test_pdb_unittest_postmortem0/spawn.out'>[0m
+2026-10-06T12:51:52.1256379Z [1m[31mE           logfile_read: None[0m
+2026-10-06T12:51:52.1256859Z [1m[31mE           logfile_send: None[0m
+2026-10-06T12:51:52.1257298Z [1m[31mE           maxread: 2000[0m
+2026-10-06T12:51:52.1257741Z [1m[31mE           ignorecase: False[0m
+2026-10-06T12:51:52.1258224Z [1m[31mE           searchwindowsize: None[0m
+2026-10-06T12:51:52.1258732Z [1m[31mE           delaybeforesend: 0.05[0m
+2026-10-06T12:51:52.1259268Z [1m[31mE           delayafterclose: 0.1[0m
+2026-10-06T12:51:52.1259791Z [1m[31mE           delayafterterminate: 0.1[0m
+2026-10-06T12:51:52.1260321Z [1m[31mE           searcher: searcher_re:[0m
+2026-10-06T12:51:52.1260787Z [1m[31mE               0: EOF[0m
+2026-10-06T12:51:52.1261029Z 
+2026-10-06T12:51:52.1261698Z [1m[31m/home/runner/work/pytest/pytest/.tox/py310-xdist/lib/python3.10/site-packages/pexpect/expect.py[0m:144: TIMEOUT
+2026-10-06T12:51:52.1262725Z [33m=============================== warnings summary ===============================[0m
+2026-10-06T12:51:52.1263717Z testing/python/fixtures.py::TestShowFixtures::test_show_fixtures_deprecated_nodeid_fixture
+2026-10-06T12:51:52.1265560Z   /tmp/pytest-of-runner/pytest-0/popen-gw3/test_show_fixtures_deprecated_nodeid_fixture0/conftest.py:4: PytestRemovedIn10Warning: Passing nodeid to _register_fixture is deprecated. Pass node instead for fixture scoping.
+2026-10-06T12:51:52.1267147Z     session._fixturemanager._register_fixture(
+2026-10-06T12:51:52.1267465Z 
+2026-10-06T12:51:52.1267857Z testing/python/fixtures.py::TestShowFixtures::test_show_fixtures_deprecated_nodeid_fixture
+2026-10-06T12:51:52.1269434Z   /home/runner/work/pytest/pytest/.tox/py310-xdist/lib/python3.10/site-packages/_pytest/fixtures.py:2095: PytestRemovedIn10Warning: Passing baseid to FixtureDef is deprecated. Pass node instead for fixture scoping.
+2026-10-06T12:51:52.1270783Z     fixture_def = FixtureDef(
+2026-10-06T12:51:52.1271019Z 
+2026-10-06T12:51:52.1271335Z -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+2026-10-06T12:51:52.1271973Z =================================== XPASSES ====================================
+2026-10-06T12:51:52.1272657Z -------- generated xml file: /home/runner/work/pytest/pytest/junit.xml ---------
+2026-10-06T12:51:52.1273704Z [36m[1m=========================== short test summary info ============================[0m
+2026-10-06T12:51:52.1908805Z [31mFAILED[0m testing/test_debugging.py::[1mTestPDB::test_pdb_unittest_postmortem[0m - pexpect.exceptions.TIMEOUT: Timeout exceeded.
+2026-10-06T12:51:52.1909918Z <pexpect.pty_spawn.spawn object at 0x7fbd0f3e6fe0>
+2026-10-06T12:51:52.1910556Z command: /home/runner/work/pytest/pytest/.tox/py310-xdist/bin/python
+2026-10-06T12:51:52.1912492Z args: ['/home/runner/work/pytest/pytest/.tox/py310-xdist/bin/python', '-mpytest', '--basetemp=/tmp/pytest-of-runner/pytest-0/popen-gw3/test_pdb_unittest_postmortem0/temp-pexpect', '--pdb', '/tmp/pytest-of-runner/pytest-0/popen-gw3/test_pdb_unittest_postmortem0/test_pdb_unittest_postmortem.py']
+2026-10-06T12:51:52.1914731Z buffer (last 100 chars): b") p self.filename\r\n'debug.me'\r\n(Pdb) "
+2026-10-06T12:51:52.1915443Z before (last 100 chars): b") p self.filename\r\n'debug.me'\r\n(Pdb) "
+2026-10-06T12:51:52.1916024Z after: <class 'pexpect.exceptions.TIMEOUT'>
+2026-10-06T12:51:52.1916458Z match: None
+2026-10-06T12:51:52.1916740Z match_index: None
+2026-10-06T12:51:52.1917052Z exitstatus: None
+2026-10-06T12:51:52.1917360Z flag_eof: False
+2026-10-06T12:51:52.1917649Z pid: 7418
+2026-10-06T12:51:52.1917921Z child_fd: 16
+2026-10-06T12:51:52.1918200Z closed: False
+2026-10-06T12:51:52.1918487Z timeout: 10.0
+2026-10-06T12:51:52.1918821Z delimiter: <class 'pexpect.exceptions.EOF'>
+2026-10-06T12:51:52.1919694Z logfile: <_io.BufferedWriter name='/tmp/pytest-of-runner/pytest-0/popen-gw3/test_pdb_unittest_postmortem0/spawn.out'>
+2026-10-06T12:51:52.1920527Z logfile_read: None
+2026-10-06T12:51:52.1920831Z logfile_send: None
+2026-10-06T12:51:52.1921119Z maxread: 2000
+2026-10-06T12:51:52.1921410Z ignorecase: False
+2026-10-06T12:51:52.1921733Z searchwindowsize: None
+2026-10-06T12:51:52.1922085Z delaybeforesend: 0.05
+2026-10-06T12:51:52.1922430Z delayafterclose: 0.1
+2026-10-06T12:51:52.1922759Z delayafterterminate: 0.1
+2026-10-06T12:51:52.1923124Z searcher: searcher_re:
+2026-10-06T12:51:52.1923438Z     0: EOF
+2026-10-06T12:51:52.1924469Z [33mXPASS[0m testing/_py/test_local.py::[1mTestLocalPath::test_make_numbered_dir_multiprocess_safe[0m - #11603
+2026-10-06T12:51:52.1925695Z [33mXPASS[0m testing/test_debugging.py::[1mTestPDB::test_pdb_interaction_capturing_twice[0m - #10042
+2026-10-06T12:51:52.1926819Z [33mXPASS[0m testing/test_debugging.py::[1mTestPDB::test_pdb_with_injected_do_debug[0m - #10042
+2026-10-06T12:51:52.1927982Z [33mXPASS[0m testing/test_debugging.py::[1mTestDebuggingBreakpoints::test_pdb_not_altered[0m - #10042
+2026-10-06T12:51:52.1929163Z [33mXPASS[0m testing/test_debugging.py::[1mTestPDB::test_pdb_interaction_capturing_simple[0m - #10042
+2026-10-06T12:51:52.1930291Z [33mXPASS[0m testing/test_debugging.py::[1mtest_pdb_suspends_fixture_capturing[capfd][0m - #10042
+2026-10-06T12:51:52.1931825Z [33mXPASS[0m testing/test_debugging.py::[1mtest_pdb_suspends_fixture_capturing[capsys][0m - #10042
+2026-10-06T12:51:52.1933241Z [31m= [31m[1m1 failed[0m, [32m4638 passed[0m, [33m50 skipped[0m, [33m13 xfailed[0m, [33m7 xpassed[0m, [33m2 warnings[0m[31m in 105.31s (0:01:45)[0m[31m =[0m
+2026-10-06T12:51:52.3629023Z py310-xdist: exit 1 (106.18 seconds) /home/runner/work/pytest/pytest> pytest --junitxml=junit.xml -n auto pid=2769
+2026-10-06T12:51:52.3650928Z   py310-xdist: FAIL code 1 (115.58=setup[9.39]+cmd[106.18] seconds)
+2026-10-06T12:51:52.3651388Z   evaluation failed :( (115.71 seconds)
+2026-10-06T12:51:52.4035243Z ##[error]Process completed with exit code 1.
+2026-10-06T12:51:52.4143334Z Post job cleanup.
+2026-10-06T12:51:52.4147047Z ##[start-action display=Install uv;id=__f0b750ec-3e33-4522-a2ce-58934937e653.__astral-sh_setup-uv]
+2026-10-06T12:51:52.4150414Z ##[end-action id=__f0b750ec-3e33-4522-a2ce-58934937e653.__astral-sh_setup-uv;outcome=skipped;conclusion=skipped;duration_ms=0]
+2026-10-06T12:51:52.4216600Z Post job cleanup.
+2026-10-06T12:51:52.5059038Z [command]/usr/bin/git version
+2026-10-06T12:51:52.5105486Z git version 2.55.0
+2026-10-06T12:51:52.5137744Z Temporarily overriding HOME='/home/runner/work/_temp/06efe481-fd8a-404b-804f-c1968834d0f7' before making global git config changes
+2026-10-06T12:51:52.5138674Z Adding repository directory to the temporary git global config as a safe directory
+2026-10-06T12:51:52.5151564Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/pytest/pytest
+2026-10-06T12:51:52.5177033Z Removing SSH command configuration
+2026-10-06T12:51:52.5183289Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-10-06T12:51:52.5217964Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-10-06T12:51:52.5457333Z Removing HTTP extra header
+2026-10-06T12:51:52.5462121Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-10-06T12:51:52.5499130Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-10-06T12:51:52.5729176Z Removing includeIf entries pointing to credentials config files
+2026-10-06T12:51:52.5734974Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-10-06T12:51:52.5768886Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-10-06T12:51:52.6147729Z Cleaning up orphan processes

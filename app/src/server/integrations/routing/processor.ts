@@ -1,0 +1,1309 @@
+import {
+  forgeRuntimeWaitCode,
+  isForgeRuntimeWaitCode,
+  publicRoutingRetryReason,
+} from "./runtime-wait";
+import { routingRuntimeNotHeldSql } from "@/server/runtime/repository-reach";
+import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
+import { describeDbError } from "@/server/db/error";
+import {
+  lockFailureRecipientCandidates,
+  readReceiptTaskId,
+  recordDeadLetterTaskEvents,
+} from "./dead-letter-events";
+import { BACKGROUND_SWEEP_WATCHDOG_MS, runWithTickWatchdog } from "@/server/lib/tick-watchdog";
+import { ValidationCancellationConflictError } from "@/server/engine/validation-cancellation-errors";
+import { ExternalCauseBusyError } from "@/server/external-failure/mutation-busy";
+import {
+  ensureInboundFailureRegistry,
+  withInboundDelivery,
+  gateInboundDelivery,
+  inboundObservationNeedsSettlement,
+  routingExternalReport,
+} from "./external-failure";
+import {
+  inboundFailureObservationSql,
+  inboundDeliverySuppressedSql,
+  inboundDeliveryCauseSuppressedSql,
+  inboundDeliveryHasBlockedWorkSql,
+} from "./external-failure-sql";
+import { routeExternalBot } from "./passive-context";
+import { readEarlyIgnoredDisposition } from "./early-disposition";
+import type { RoutingTitleMutation } from "./task-title";
+import { readMutationOrigin } from "./mutation-origin";
+import { routingRefusalDecision } from "./settlement";
+import { notifyProjectSelectionRefusal } from "./project-refusal";
+import { MessageTextAttachmentRequired, prepareMessageTextAttachment } from "./message-render";
+import { ulid } from "ulid";
+import { prepareRoutingHumanDocumentRefParticipants } from "./human-document-refs";
+import { routeRearmedIntegrationInput } from "./rearmed-mutation";
+import { lockDecisionGroup } from "./decision-lock";
+import {
+  routeDecisionGroup,
+  processDecisionGroup,
+  createDecisionGroupJob,
+} from "./decision-groups";
+import {
+  publishHumanTextAttachments,
+  type HumanTextAttachments,
+} from "@/server/engine/human-text-attachments";
+import { routeIdentityHold } from "./identity-holds";
+import {
+  effectiveInbox,
+  loadEffectiveInbox,
+  prepareOccurrence,
+  resetPreparedOccurrence,
+} from "./occurrence-preparation";
+import { CodeOwnershipObservationChanged } from "./code-ownership";
+import { LifecyclePolicyBusyError } from "@/server/db/lifecycle-policy-busy";
+import { prepareRoutingCodeTarget, type RoutingCodeTargetPreparation } from "./code-target";
+import { logRoutingDiagnostic } from "./diagnostics";
+import { startRoutedTask } from "@/server/engine/routed-task-start";
+import {
+  evaluateRoutingDecision,
+  planCreateCandidates,
+  withFollowUpOwnerSkip,
+  withUnsupportedMatch,
+  readPreIdentityRoutingDecision,
+} from "./decision";
+import { publicErrorMessage } from "@/server/public-error";
+import { dbNow } from "@/server/db/sql-clock";
+import { ensureRoutingProviders } from "./providers";
+import {
+  prepareOriginalSubject,
+  lockOriginalDestination,
+  StagedSenderIneligible,
+  authorizeUnroutedActor,
+  discardStagedSubject,
+  routeIdentityHeldDeletion,
+} from "./mutations";
+import { and, or, sql, eq, isNull, isNotNull, inArray, gt, type SQL } from "drizzle-orm";
+import type { JsonValue } from "@/lib/json-value";
+import { getDb, type AppDb } from "@/server/db/client";
+import type { CandidateSnapshot, RenderedIntent, IntegrationActor } from "@/server/db/json-types";
+import {
+  integrationInbox,
+  integrationInboxDeliveries,
+  integrationReceipts,
+  externalFailureBlockedWork,
+  openIntegrationDeliveryStatusSql,
+} from "@/server/db/schema";
+import { disableTransactionJit, withoutJit } from "@/server/db/jit";
+import type { AppDbOrTx } from "@/server/runtime/session-authority";
+import type { Tx } from "@/server/task-state/tx";
+import {
+  claimDueRows,
+  completeDueRow,
+  defineDueClaim,
+  registeredDueWorkJobs,
+  registerDueWorkJob,
+  runDueWorkJobBatch,
+  type DueWorkJob,
+  type DueWorkOutcome,
+} from "@/server/scheduler/due-work";
+import { integrationDeliveryColumns } from "@/server/scheduler/due-work-columns";
+import {
+  getIntegrationProvider,
+  type InboxDelivery,
+  type InboxOccurrence,
+  type SenderResolution,
+} from "./registry";
+import { prepareRoutingWitness, withEffectiveActor } from "./eligibility";
+import { PrivateAccessTargetChanged } from "./private-access";
+import { routeExistingClaims, settleRoutingHolderHandoff } from "./claims";
+import { routeFollowUpLoops } from "./followup";
+import {
+  materializeIntegrationTask,
+  probeMaterializationHolder,
+  materializationChannels,
+  RoutingHolderHandoff,
+  type RoutingRevision,
+} from "./materialize";
+import { prepareTaskChannelDestinations } from "./channel-destinations";
+import { deliverExplicitTarget } from "./explicit-target";
+import {
+  lockRoutingDelivery,
+  RoutingRefusal,
+  RoutingRetry,
+  RoutingDeferred,
+  settleRoutingDelivery,
+} from "./settlement";
+import { readSenderLinkingUnavailable } from "./sender-linking";
+import type { ConditionResult } from "./template-language/conditions";
+import { declareCiHandoffSettled } from "../forge/ci-handoff";
+
+export interface RoutingPlan {
+  previousChannelContext?: import("@/server/db/json-types").PreviousChannelContext;
+  decision:
+    | "created"
+    | "ignored"
+    | "refused"
+    | "followup"
+    | "deduped"
+    | "held"
+    | "awaiting_identity"
+    | "awaiting_decision"
+    | "action";
+  runAsUserId?: string | null;
+  pending?: "permission_witness"[];
+  targetTaskId?: string | null;
+  reason: string | null;
+  unsupportedMatch?: true;
+  hasEnabledCreateCandidate?: boolean;
+  candidate: CandidateSnapshot | null;
+  revision: RoutingRevision | null;
+  conditionResults: ConditionResult[];
+  renderedIntent: RenderedIntent | null;
+}
+export interface RoutingStageContext {
+  inbox: InboxOccurrence;
+  delivery: InboxDelivery;
+  witness: JsonValue | null;
+  mutationStagingAuthority?: JsonValue | null;
+  senderResolution?: SenderResolution;
+  senderLinkingUnavailable?: boolean;
+  plan?: RoutingPlan;
+  codeTargetPreparation?: RoutingCodeTargetPreparation;
+  claimFilterMismatch?: boolean;
+  createOnly?: boolean;
+  groupRearmed?: boolean;
+  titleMutations?: RoutingTitleMutation[];
+  selectionActor?: IntegrationActor;
+  selectionWitness?: JsonValue | null;
+  /** Undefined leaves durable evidence in effect; null invalidates it for this run. */
+  latestFailureOwner?: string | null;
+}
+/** A stage owns its fenced transactions. True means it durably handled the delivery. */
+export type RoutingStageHook = (db: AppDb, context: RoutingStageContext) => Promise<boolean>;
+const stages: Partial<
+  Record<
+    | "identity"
+    | "attachments"
+    | "claims"
+    | "decision"
+    | "followup"
+    | "input_mutation"
+    | "capability_press",
+    RoutingStageHook
+  >
+> = {};
+export function registerRoutingStage(stage: keyof typeof stages, hook: RoutingStageHook): void {
+  if (stages[stage]) throw new Error(`Routing stage already registered: ${stage}`);
+  stages[stage] = hook;
+}
+
+/** Pure planning: no locks, inserts or updates, including in dry-run mode. */
+export async function planRouting(
+  tx: Tx,
+  delivery: InboxDelivery,
+  options: {
+    dryRun: boolean;
+    onlyLoopId?: string;
+    inbox?: InboxOccurrence;
+    viewerUserId?: string;
+    senderLinkingUnavailable?: boolean;
+  },
+): Promise<RoutingPlan> {
+  const inbox = options.inbox ?? (await loadEffectiveInbox(tx, delivery));
+  if (!inbox) throw new Error("Routing inbox is missing");
+  return options.dryRun
+    ? evaluateRoutingDecision(tx, delivery, inbox, {
+        viewerUserId: options.viewerUserId,
+        senderLinkingUnavailable: options.senderLinkingUnavailable,
+      })
+    : planCreateCandidates(
+        tx,
+        delivery,
+        inbox,
+        options.onlyLoopId,
+        options.senderLinkingUnavailable,
+      );
+}
+
+export async function prepareRoutingApplication(
+  db: AppDb,
+  context: RoutingStageContext,
+  plan: RoutingPlan,
+) {
+  const { inbox } = context;
+  if (inbox.actor.isBot && plan.revision?.runAsUserId)
+    inbox.wakeBotDestinationSponsor = {
+      projectId: plan.revision.projectId,
+      userId: plan.revision.runAsUserId,
+    };
+  context.codeTargetPreparation =
+    plan.decision === "created" &&
+    plan.revision?.config.action === "create" &&
+    plan.revision.config.workOn === "trigger_pr_head"
+      ? await prepareRoutingCodeTarget(db, inbox, plan.revision)
+      : undefined;
+  const revision = plan.revision;
+  const channelDestinations = prepareTaskChannelDestinations(
+    plan.decision === "created" && revision
+      ? materializationChannels(inbox, revision).map((channel) => ({
+          accountId: inbox.accountId,
+          projectId: revision.projectId,
+          channel,
+          actor: inbox.actor,
+          inbox,
+          stage: "materialize" as const,
+        }))
+      : [],
+  );
+  return {
+    channelDestinations,
+    documentAttachments: [] as HumanTextAttachments[],
+    reservedTaskId: ulid(),
+  };
+}
+export type RoutingApplication = Awaited<ReturnType<typeof prepareRoutingApplication>>;
+
+/** Acquire provider/project fences before a caller's group, task or delivery locks. */
+export async function lockRoutingApplicationAuthority(
+  tx: Tx,
+  context: RoutingStageContext,
+  plan: RoutingPlan,
+  application: RoutingApplication,
+): Promise<void> {
+  const { inbox, delivery } = context;
+  if (!plan.candidate) return;
+  delivery.destinationProjectId = plan.candidate.projectId;
+  if (plan.decision === "created")
+    await prepareRoutingHumanDocumentRefParticipants(tx, [
+      {
+        inbox,
+        taskId: application.reservedTaskId,
+        projectId: plan.candidate.projectId,
+        machineUserId: plan.revision?.runAsUserId ?? "",
+      },
+    ]);
+  const access = await lockOriginalDestination(tx, {
+    inbox,
+    machineUserId: plan.revision?.runAsUserId ?? "",
+    projectId: plan.candidate.projectId,
+    stage: "materialize",
+    subscriptionId: plan.candidate.subscriptionId,
+    deferPrincipal: true,
+    additionalFences: application.channelDestinations.fences,
+  });
+  if ("refused" in access) throw new RoutingRefusal(access.refused);
+  if (access.refreshedFrozen)
+    delivery.routingTrace = [
+      ...delivery.routingTrace,
+      { step: "authority", reason: "access_revision_refreshed" },
+    ];
+}
+
+/** Transactional writer shared by single deliveries and an atomic ordered group drain. */
+export async function applyRoutingInTransaction(
+  tx: Tx,
+  context: RoutingStageContext,
+  plan: RoutingPlan,
+  application: RoutingApplication,
+  options: { lockedDelivery?: InboxDelivery; reservedTaskId?: string } = {},
+): Promise<string | null> {
+  const { inbox, delivery } = context;
+  const live = options.lockedDelivery ?? (await lockRoutingDelivery(tx, delivery));
+  if (plan.decision === "created" && plan.candidate && plan.revision && plan.renderedIntent) {
+    const keys = await probeMaterializationHolder(tx, {
+      inbox,
+      revision: plan.revision,
+      intent: plan.renderedIntent,
+    });
+    const [current] = await tx
+      .select({ routingTrace: integrationInboxDeliveries.routingTrace })
+      .from(integrationInboxDeliveries)
+      .where(eq(integrationInboxDeliveries.id, live.id));
+    const trace = current?.routingTrace ?? live.routingTrace;
+    live.routingTrace = [
+      ...trace,
+      ...delivery.routingTrace.filter(
+        (entry) =>
+          !trace.some((stored) => stored.step === entry.step && stored.reason === entry.reason),
+      ),
+    ].slice(-64);
+    await tx
+      .update(integrationInboxDeliveries)
+      .set({ routingTrace: live.routingTrace })
+      .where(eq(integrationInboxDeliveries.id, live.id));
+    return materializeIntegrationTask(tx, {
+      inbox,
+      delivery: live,
+      candidate: plan.candidate,
+      revision: plan.revision,
+      intent: plan.renderedIntent,
+      witness: context.witness,
+      codeTargetPreparation: context.codeTargetPreparation,
+      keys,
+      channelDestinations: application.channelDestinations,
+      selectionActor: context.selectionActor,
+      selectionWitness: context.selectionWitness,
+      documentAttachments: application.documentAttachments,
+      reservedTaskId: options.reservedTaskId ?? application.reservedTaskId,
+    });
+  }
+  const ownerSkip = delivery.routingTrace.findLast(
+    (entry) =>
+      entry.step === "followup" &&
+      (entry.reason === "owner_closed" || entry.reason === "owner_reopen_expired"),
+  );
+  const reason = withFollowUpOwnerSkip(plan, ownerSkip?.reason).reason;
+  await settleRoutingDelivery(
+    tx,
+    live,
+    plan.decision === "refused" ? "refused" : "ignored",
+    reason,
+    { routingTrace: delivery.routingTrace },
+  );
+  return null;
+}
+
+export async function publishRoutingApplication(
+  db: AppDb,
+  application: RoutingApplication,
+): Promise<void> {
+  await publishHumanTextAttachments(db, application.documentAttachments);
+}
+
+export async function applyRouting(
+  db: AppDb,
+  context: RoutingStageContext,
+  plan: RoutingPlan,
+): Promise<void> {
+  const application = await prepareRoutingApplication(db, context, plan);
+  const taskId = await db.transaction(async (tx) => {
+    await lockRoutingApplicationAuthority(tx, context, plan, application);
+    const groupKey = getIntegrationProvider(context.inbox.provider).eventTypes[
+      context.inbox.eventType
+    ]?.decisionGroup?.key(context.inbox);
+    if (groupKey && plan.decision === "created") {
+      await lockDecisionGroup(tx, groupKey);
+      const [reserved] = await tx
+        .select()
+        .from(integrationInboxDeliveries)
+        .where(
+          and(
+            eq(integrationInboxDeliveries.decisionKey, groupKey),
+            eq(integrationInboxDeliveries.decisionReserved, true),
+            isNull(integrationInboxDeliveries.decisionGroupId),
+          ),
+        );
+      if (reserved) throw new RoutingDeferred("decision_reservation_pending");
+    }
+    return applyRoutingInTransaction(tx, context, plan, application);
+  });
+  await publishRoutingApplication(db, application);
+  if (taskId) await startMaterializedTask(db, taskId, context.delivery.id);
+}
+
+/** Kick durable routed first-start demand after the creation transaction commits. */
+export async function startMaterializedTask(
+  db: AppDb,
+  taskId: string,
+  deliveryId: string,
+): Promise<void> {
+  try {
+    await startRoutedTask(db, taskId);
+  } catch {
+    logRoutingDiagnostic({
+      stage: "postcommit",
+      code: "retryable_failure",
+      reason: "delivery_committed",
+      ids: { deliveryId },
+    });
+  }
+}
+
+function resetClaimFilterMismatch(context: RoutingStageContext): void {
+  context.claimFilterMismatch = false;
+}
+async function dispatch(db: AppDb, context: RoutingStageContext): Promise<void> {
+  const { delivery } = context;
+  resetClaimFilterMismatch(context);
+  if (delivery.decisionSequence && delivery.status === "pending" && delivery.taskId) {
+    const [root] = await db
+      .select()
+      .from(integrationInboxDeliveries)
+      .where(eq(integrationInboxDeliveries.id, delivery.decisionGroupId ?? delivery.id));
+    context.groupRearmed =
+      !!root?.decisionState && root.decisionState.drainedThrough >= delivery.decisionSequence;
+  }
+  if (context.groupRearmed) {
+    await routeRearmedIntegrationInput(db, context);
+    return;
+  }
+  if (delivery.decisionSequence) {
+    try {
+      await processDecisionGroup(db, delivery.decisionGroupId ?? delivery.id);
+    } catch {
+      throw new RoutingDeferred("decision_group_pending");
+    }
+    return;
+  }
+  if (delivery.status === "awaiting_decision" && !delivery.decisionSequence) {
+    if (stages.decision && (await stages.decision(db, context))) return;
+  }
+  const type = getIntegrationProvider(context.inbox.provider).eventTypes[context.inbox.eventType];
+  if (type?.routing === "identity_only") {
+    if (await (stages.identity ?? routeIdentityHold)(db, context)) return;
+    await db.transaction(async (tx) => {
+      await authorizeUnroutedActor(tx, context);
+      const live = await lockRoutingDelivery(tx, delivery);
+      await settleRoutingDelivery(tx, live, "ignored", "identity_linked");
+    });
+    return;
+  }
+  if (
+    getIntegrationProvider(context.inbox.provider).supportsPendingIdentity &&
+    type?.routing !== "explicit_target" &&
+    (context.inbox.eventClass === "fresh" || context.inbox.eventClass === "state_fact")
+  ) {
+    const unroutable = await db.transaction(async (tx) => {
+      const groupKey = type?.decisionGroup?.key(context.inbox);
+      if (groupKey) await lockDecisionGroup(tx, groupKey);
+      const noDemand = await readPreIdentityRoutingDecision(tx, delivery, context.inbox, "live", {
+        senderLinkingUnavailable: context.senderLinkingUnavailable,
+      });
+      if (!noDemand) return false;
+      if (noDemand.decision === "refused") throw new RoutingRefusal(noDemand.reason ?? "no_loop");
+      const live = await lockRoutingDelivery(tx, delivery);
+      await settleRoutingDelivery(tx, live, "ignored", noDemand.reason);
+      return true;
+    });
+    if (unroutable) return;
+  }
+  if (await (stages.identity ?? routeIdentityHold)(db, context)) return;
+  if (await prepareOriginalSubject(db, context)) return;
+  if (await routeExternalBot(db, context)) return;
+  const { inbox } = context;
+  if (stages.attachments) {
+    if (await stages.attachments(db, context)) return;
+  } else if (inbox.attachments?.length) throw new RoutingRefusal("unsupported_class");
+  if (!type) throw new RoutingRefusal("unsupported_class");
+  if (type.routing === "explicit_target") {
+    await deliverExplicitTarget(db, context);
+    return;
+  }
+  if (inbox.eventClass === "input_mutation" || inbox.eventClass === "capability_press") {
+    const hook = stages[inbox.eventClass];
+    if (hook && (await hook(db, context))) return;
+    throw new RoutingRefusal("unsupported_class");
+  }
+  if (!context.createOnly && type.decisionGroup && (await routeDecisionGroup(db, context))) return;
+  if (!context.createOnly && (await (stages.claims ?? routeExistingClaims)(db, context))) return;
+  if (
+    !context.createOnly &&
+    !context.claimFilterMismatch &&
+    (type.needsDecision || delivery.decisionActivatedAt)
+  ) {
+    if (stages.decision && (await stages.decision(db, context))) return;
+  }
+  const plan = context.claimFilterMismatch
+    ? undefined
+    : (context.plan ??
+      (await db.transaction((tx) =>
+        planRouting(tx, delivery, {
+          dryRun: false,
+          inbox,
+          senderLinkingUnavailable: context.senderLinkingUnavailable,
+        }),
+      )));
+  let unsupportedFollowUpMatch = false;
+  if (!context.createOnly) {
+    if (stages.followup) {
+      if (await stages.followup(db, context)) return;
+    } else {
+      const result = await routeFollowUpLoops(db, context, plan);
+      if (result.handled) return;
+      unsupportedFollowUpMatch = result.unsupportedMatch;
+    }
+  }
+  if (context.claimFilterMismatch) {
+    await db.transaction(async (tx) => {
+      const live = await lockRoutingDelivery(tx, delivery);
+      await settleRoutingDelivery(tx, live, "ignored", "claim_filter_mismatch", {
+        routingTrace: delivery.routingTrace,
+      });
+    });
+    return;
+  }
+  const projectRefusal = delivery.routingTrace.find((entry) => entry.step === "project_selection");
+  if (projectRefusal) throw new RoutingRefusal(projectRefusal.reason);
+  if (!plan) throw new Error("Routing create plan is missing");
+  context.plan = withUnsupportedMatch(plan, unsupportedFollowUpMatch);
+  try {
+    await applyRouting(db, context, context.plan);
+  } catch (error) {
+    if (!(error instanceof RoutingHolderHandoff)) throw error;
+    context.plan = undefined;
+    await settleRoutingHolderHandoff(db, context, error.claimIds);
+  }
+}
+/** State-fact provider I/O stays well inside the 60s delivery claim, matching enrichment. */
+const STATE_FACT_PREPARATION_TIMEOUT_MS = 30_000;
+
+function transient(error: Error): boolean {
+  return (
+    error instanceof RoutingRetry ||
+    error instanceof ValidationCancellationConflictError ||
+    error instanceof ExternalCauseBusyError ||
+    ("code" in error && ["55P03", "40001", "40P01"].includes(String(error.code))) ||
+    ("cause" in error && error.cause instanceof Error && transient(error.cause))
+  );
+}
+function effectiveFailureOwner(context: RoutingStageContext, delivery: InboxDelivery) {
+  return context.latestFailureOwner === undefined
+    ? delivery.failureOwnerTaskId
+    : context.latestFailureOwner;
+}
+
+async function lockDeliveryWithFailureRecipients(tx: Tx, context: RoutingStageContext) {
+  const [candidate] = await tx
+    .select()
+    .from(integrationInboxDeliveries)
+    .where(eq(integrationInboxDeliveries.id, context.delivery.id));
+  if (!candidate) throw new RoutingRetry("lost_lease");
+  const locked = await lockFailureRecipientCandidates(tx, [
+    effectiveFailureOwner(context, candidate),
+    await readReceiptTaskId(tx, candidate.receiptId),
+  ]);
+  const live = await lockRoutingDelivery(tx, context.delivery, { allowMissingReceipt: true });
+  const owner = effectiveFailureOwner(context, live);
+  const owners = locked.verify([owner, await readReceiptTaskId(tx, live.receiptId)]);
+  if (!owners) throw new RoutingRetry("failure_owner_moved");
+  return { live, owners, owner: owner && owners.has(owner) ? owner : null };
+}
+
+/** `routed.inbox` is the prepared occurrence once it returned from `dispatch`. */
+async function processClaimedIntegrationDeliveryInternal(
+  db: AppDb,
+  delivery: InboxDelivery,
+  routed: { inbox?: InboxOccurrence },
+): Promise<void> {
+  ensureRoutingProviders();
+  const [loaded] = await db
+    .select({
+      inbox: integrationInbox,
+      externalObservation: inboundFailureObservationSql(
+        delivery.id,
+        delivery.preparedOccurrence !== null,
+      ),
+    })
+    .from(integrationInbox)
+    .where(eq(integrationInbox.id, delivery.inboxId))
+    .limit(1);
+  if (!loaded) return;
+  const { inbox, externalObservation } = loaded;
+  if (!delivery.receiptId) {
+    await db.transaction(async (tx) => {
+      const live = await lockRoutingDelivery(tx, delivery, { allowMissingReceipt: true });
+      await settleRoutingDelivery(tx, live, "refused", "receipt_expired");
+    });
+    return;
+  }
+  if (
+    inboundObservationNeedsSettlement(externalObservation) &&
+    (await db.transaction(async (tx) => {
+      const live = await lockRoutingDelivery(tx, delivery, { allowMissingReceipt: true });
+      if (!live.receiptId) {
+        await settleRoutingDelivery(tx, live, "refused", "receipt_expired");
+        return true;
+      }
+      return gateInboundDelivery(tx, live, inbox, externalObservation);
+    }))
+  )
+    return;
+  const context: RoutingStageContext = {
+    inbox,
+    delivery,
+    witness: null,
+  };
+  let contentPrepared = false;
+  const readinessProvider = getIntegrationProvider(inbox.provider);
+  async function settleUnavailable(inbox: InboxOccurrence, prepared: boolean): Promise<boolean> {
+    if (!readinessProvider.routingAvailability) return false;
+    return db.transaction(async (tx) => {
+      const reason = await readinessProvider.routingAvailability?.(tx, {
+        inbox,
+        delivery,
+        prepared,
+        senderLinkingUnavailable: context.senderLinkingUnavailable ?? false,
+      });
+      if (!reason) return false;
+      const live = await lockRoutingDelivery(tx, delivery);
+      await settleRoutingDelivery(tx, live, "ignored", reason);
+      return true;
+    });
+  }
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const earlyIgnored = await db.transaction(async (tx) => {
+        const reason = await readEarlyIgnoredDisposition(tx, inbox);
+        if (!reason) return false;
+        const live = await lockRoutingDelivery(tx, delivery);
+        await settleRoutingDelivery(tx, live, "ignored", reason);
+        return true;
+      });
+      if (earlyIgnored) return;
+      // Identity maintenance is DB-only; expiry cannot depend on fresh provider evidence.
+      if (delivery.status === "awaiting_identity") {
+        context.inbox = effectiveInbox(inbox, delivery);
+        await (stages.identity ?? routeIdentityHold)(db, context);
+        return;
+      }
+      if (inbox.eventClass === "provider_state_fact") {
+        const provider = getIntegrationProvider(inbox.provider);
+        if (!provider.applyStateFact) throw new RoutingRefusal("unsupported_class");
+        await provider.prepareStateFact?.(db, {
+          inbox,
+          delivery,
+          signal: AbortSignal.timeout(STATE_FACT_PREPARATION_TIMEOUT_MS),
+          fence: async (tx) => {
+            await lockRoutingDelivery(tx, delivery);
+          },
+        });
+        const postCommit = await db.transaction(async (tx) => {
+          const result = await provider.applyStateFact?.(tx, { inbox, delivery });
+          if (!result) throw new RoutingRefusal("unsupported_class");
+          const live = await lockRoutingDelivery(tx, delivery);
+          await settleRoutingDelivery(tx, live, result.decision, result.reason);
+          await tx.delete(integrationInbox).where(eq(integrationInbox.id, inbox.id));
+          return result.postCommit ?? [];
+        });
+        if (postCommit.length) {
+          try {
+            await provider.runStateFactPostCommit?.(db, postCommit);
+          } catch {
+            logRoutingDiagnostic({
+              stage: "postcommit",
+              code: "unexpected_failure",
+              reason: "delivery_committed",
+            });
+          }
+        }
+        return;
+      }
+      if (inbox.eventClass === "input_mutation") {
+        const changed = await db.transaction(async (tx) => {
+          const origin = await readMutationOrigin(tx, inbox);
+          if (!origin) return false;
+          const live = await lockRoutingDelivery(tx, delivery);
+          const changed = delivery.createProjectId !== origin;
+          const selection = {
+            createProjectId: origin,
+            destinationProjectId: origin,
+            candidates: delivery.candidates.filter((candidate) => candidate.projectId === origin),
+            routingTrace: delivery.routingTrace.filter(
+              (entry) => entry.step !== "project_selection",
+            ),
+          };
+          await tx
+            .update(integrationInboxDeliveries)
+            .set(selection)
+            .where(eq(integrationInboxDeliveries.id, live.id));
+          Object.assign(delivery, selection);
+          return changed;
+        });
+        if (changed) contentPrepared = false;
+        // A signed retraction creates no work and must retire a held original even
+        // when its selected destination cannot accept new input.
+        if (await routeIdentityHeldDeletion(db, context)) return;
+      }
+      context.senderLinkingUnavailable = await readSenderLinkingUnavailable(db, inbox);
+      if (await settleUnavailable(contentPrepared ? context.inbox : inbox, contentPrepared)) return;
+      if (!contentPrepared) {
+        if (inbox.eventClass === "input_mutation")
+          context.mutationStagingAuthority = await readinessProvider.mutationStaging?.prepare(db, {
+            inbox,
+            delivery,
+          });
+        context.inbox = await prepareOccurrence(
+          db,
+          inbox,
+          delivery,
+          context.senderLinkingUnavailable,
+        );
+        if (await settleUnavailable(context.inbox, true)) return;
+        context.witness = await prepareRoutingWitness(db, context.inbox);
+        const provider = getIntegrationProvider(inbox.provider);
+        context.senderResolution =
+          context.inbox.eventClass === "capability_press"
+            ? null
+            : (context.inbox.actor.uncUserId ??
+              (await db.transaction(
+                (tx) => provider.resolveSender?.(tx, context.inbox) ?? Promise.resolve(null),
+              )));
+        if (delivery.decisionActivation) {
+          context.selectionActor = delivery.decisionActivation.actor;
+          context.selectionWitness = await prepareRoutingWitness(
+            db,
+            withEffectiveActor(context.inbox, context.selectionActor),
+          );
+        }
+        contentPrepared = true;
+      }
+      context.plan = undefined;
+      await dispatch(db, context);
+      routed.inbox = context.inbox;
+      return;
+    } catch (caught) {
+      if (caught instanceof MessageTextAttachmentRequired) {
+        await prepareMessageTextAttachment(db, context.delivery, caught.text);
+        continue;
+      }
+      const error =
+        caught instanceof LifecyclePolicyBusyError
+          ? new RoutingDeferred("lifecycle_policy_busy")
+          : caught instanceof ExternalCauseBusyError
+            ? new RoutingDeferred("external_cause_busy")
+            : caught;
+      const [committed] = await db
+        .select({ status: integrationInboxDeliveries.status })
+        .from(integrationInboxDeliveries)
+        .where(eq(integrationInboxDeliveries.id, delivery.id));
+      if (committed?.status === "settled") {
+        logRoutingDiagnostic({
+          stage: "postcommit",
+          code: "unexpected_failure",
+          reason: "delivery_committed",
+        });
+        return;
+      }
+      if (!(error instanceof Error)) throw new Error("integration_routing_failed");
+      if (
+        !contentPrepared &&
+        inbox.eventClass !== "provider_state_fact" &&
+        !(error instanceof RoutingDeferred) &&
+        !(error instanceof RoutingRefusal) &&
+        !transient(error)
+      )
+        throw error;
+      if (error instanceof RoutingDeferred) {
+        await db.transaction(async (tx) => {
+          const { live, owner } = await lockDeliveryWithFailureRecipients(tx, context);
+          await tx
+            .update(integrationInboxDeliveries)
+            .set({
+              destinationProjectId: delivery.destinationProjectId,
+              failureOwnerTaskId: owner,
+              routingTrace: [
+                ...live.routingTrace.slice(-63),
+                { step: "deferred", reason: error.reason },
+              ],
+            })
+            .where(eq(integrationInboxDeliveries.id, live.id));
+        });
+        throw error;
+      }
+      if (!(error instanceof RoutingRefusal) && !transient(error))
+        logRoutingDiagnostic({
+          stage: "processor",
+          code: "unexpected_failure",
+          reason: "delivery_failed",
+        });
+      if (error instanceof StagedSenderIneligible && attempt < 2) {
+        await discardStagedSubject(db, context);
+        continue;
+      }
+      if (transient(error) && attempt < 2) {
+        if (error instanceof CodeOwnershipObservationChanged) {
+          await resetPreparedOccurrence(db, delivery);
+          contentPrepared = false;
+        } else if (error instanceof PrivateAccessTargetChanged) contentPrepared = false;
+        continue;
+      }
+      const reason =
+        error instanceof RoutingRefusal
+          ? error.reason
+          : error instanceof CodeOwnershipObservationChanged
+            ? "stale_head"
+            : "dead_letter";
+      await db.transaction(async (tx) => {
+        await notifyProjectSelectionRefusal(tx, context.inbox, delivery, reason);
+        const { live, owners } =
+          reason === "dead_letter"
+            ? await lockDeliveryWithFailureRecipients(tx, context)
+            : {
+                live: await lockRoutingDelivery(tx, delivery, { allowMissingReceipt: true }),
+                owners: undefined,
+              };
+        const settledReason = live.receiptId ? reason : "receipt_expired";
+        await settleRoutingDelivery(
+          tx,
+          live,
+          routingRefusalDecision(settledReason),
+          settledReason,
+          {
+            destinationProjectId: delivery.destinationProjectId,
+            routingTrace: [
+              ...live.routingTrace.slice(-62),
+              {
+                step: "settlement",
+                reason:
+                  error instanceof RoutingRefusal || error instanceof RoutingRetry
+                    ? error.message.slice(0, 512)
+                    : publicErrorMessage(error),
+              },
+            ],
+            ...(context.plan?.candidate && context.plan.revision
+              ? {
+                  selectedSubscriptionId: context.plan.candidate.subscriptionId,
+                  selectedLoopId: context.plan.candidate.loopId,
+                  selectedRevisionId: context.plan.revision.id,
+                  subscriptionSnapshot: context.plan.revision.config.trigger,
+                  renderedIntent: context.plan.renderedIntent,
+                }
+              : {}),
+          },
+        );
+        if (owners)
+          await recordDeadLetterTaskEvents(tx, {
+            deliveryId: live.id,
+            provider: inbox.provider,
+            eventType: inbox.eventType,
+            reason: "dead_letter",
+            ownerTaskIds: owners,
+          });
+      });
+      return;
+    }
+  }
+}
+/** A scheduler must never receive a payload-bearing error or cause. */
+export async function processClaimedIntegrationDelivery(
+  db: AppDb,
+  delivery: InboxDelivery,
+): Promise<void> {
+  const routed: { inbox?: InboxOccurrence } = {};
+  try {
+    ensureInboundFailureRegistry();
+    await withInboundDelivery(delivery, () =>
+      processClaimedIntegrationDeliveryInternal(db, delivery, routed),
+    );
+  } catch (error) {
+    if (error instanceof RoutingDeferred) {
+      const reason = [
+        "runtime_offline",
+        "blocked_pending_disposition",
+        "enrichment_pending",
+        "ci_inventory_pending",
+      ].includes(error.reason)
+        ? error.reason
+        : "delivery_deferred";
+      throw new RoutingDeferred(reason, routingExternalReport(error.external));
+    }
+    logRoutingDiagnostic({
+      stage: "processor",
+      code: "retryable_failure",
+      reason: "delivery_failed",
+    });
+    if (error instanceof Error && transient(error)) throw new RoutingRetry("delivery_retry");
+    throw new Error("integration_routing_failed");
+  }
+  if (routed.inbox) await runAfterRouted(db, routed.inbox, delivery.id);
+}
+/**
+ * Provider follow-up runs outside the delivery context, after routing committed:
+ * the settled-delivery fence does not apply and a failure never changes the outcome.
+ */
+async function runAfterRouted(db: AppDb, inbox: InboxOccurrence, deliveryId: string) {
+  try {
+    await getIntegrationProvider(inbox.provider).afterRouted?.(db, { inbox, deliveryId });
+  } catch {
+    logRoutingDiagnostic({
+      stage: "postcommit",
+      code: "unexpected_failure",
+      reason: "after_routed_failed",
+    });
+  }
+}
+
+async function runIntegrationDeliveryAttempt(
+  db: AppDb,
+  row: InboxDelivery,
+): Promise<DueWorkOutcome> {
+  try {
+    await processClaimedIntegrationDelivery(db, row);
+    const [live] = await db
+      .select()
+      .from(integrationInboxDeliveries)
+      .where(eq(integrationInboxDeliveries.id, row.id));
+    return {
+      next: live?.decisionSequence
+        ? null
+        : live?.status === "awaiting_decision"
+          ? live.decisionExpiresAt
+          : live?.status === "awaiting_identity" || live?.status === "pending"
+            ? live.dueAt
+            : null,
+      preserveRetry: !isForgeRuntimeWaitCode(live?.retryLastError ?? null),
+    };
+  } catch (error) {
+    if (error instanceof RoutingDeferred)
+      return {
+        retryable:
+          forgeRuntimeWaitCode(routingExternalReport(error.external)) ?? `deferred:${error.reason}`,
+        external: routingExternalReport(error.external),
+      };
+    throw error;
+  }
+}
+
+const integrationDeliveryExternalClaim = {
+  externalSuppressed: inboundDeliveryCauseSuppressedSql(),
+  externalSettlement: async (owner: AppDbOrTx, row: InboxDelivery) => {
+    await settleExhaustedRoutingDelivery(owner, { row, retryGaveUpAtExact: null });
+  },
+};
+const runnableDeliverySql = (now?: Date | SQL) =>
+  sql`${inArray(integrationInboxDeliveries.status, ["pending", "held", "awaiting_decision", "awaiting_identity"])}
+    AND ${integrationInboxDeliveries.retryGaveUpAt} IS NULL
+    AND ${routingRuntimeNotHeldSql("integration_inbox_deliveries", now)}
+    AND NOT ${inboundDeliveryHasBlockedWorkSql(sql`${integrationInboxDeliveries.id}`)}`;
+
+async function processIntegrationDeliveryInternal(db: AppDb, id: string): Promise<void> {
+  const rows = await claimDueRows(db, {
+    ...integrationDeliveryColumns,
+    ...integrationDeliveryExternalClaim,
+    limit: 1,
+    extraPredicate: and(runnableDeliverySql(), eq(integrationInboxDeliveries.id, id)),
+  });
+  for (const row of rows) {
+    const outcome = await runIntegrationDeliveryAttempt(db, row);
+    await completeDueRow(db, {
+      ...integrationDeliveryColumns,
+      id: row.id,
+      token: row.claimToken ?? "",
+      outcome,
+    });
+  }
+  await settleExhaustedRoutingDeliveries(db);
+}
+export async function processIntegrationDelivery(db: AppDb, id: string): Promise<void> {
+  await routingWorkerBoundary(() => processIntegrationDeliveryInternal(db, id));
+}
+
+async function routingWorkerBoundary<T>(work: () => Promise<T>): Promise<T> {
+  try {
+    return await work();
+  } catch {
+    logRoutingDiagnostic({ stage: "worker", code: "retryable_failure", reason: "delivery_failed" });
+    throw new Error("integration_routing_failed");
+  }
+}
+
+const INTEGRATION_DELIVERY_POLL_MS = 1000;
+
+/**
+ * At most one exhausted-delivery sweep per poll interval across timer polls,
+ * backlog refills and wake batches, which all share the registered job. A
+ * skipped sweep runs on a later timer poll.
+ */
+function exhaustedSweepGate(intervalMs: number, clock: () => number) {
+  let lastAt: number | null = null;
+  let running: object | null = null;
+  return async (db: AppDb): Promise<void> => {
+    if (running || (lastAt !== null && clock() - lastAt < intervalMs)) return;
+    const thisRun = {};
+    running = thisRun;
+    lastAt = clock();
+    try {
+      await runWithTickWatchdog(
+        { name: "routing exhausted sweep", deadlineMs: BACKGROUND_SWEEP_WATCHDOG_MS },
+        (signal) => settleExhaustedRoutingDeliveries(db, signal),
+      );
+    } finally {
+      if (running === thisRun) running = null;
+    }
+  };
+}
+
+export function createIntegrationDeliveryJob(
+  db: AppDb,
+  options: { clock?: () => number } = {},
+): DueWorkJob<InboxDelivery> {
+  ensureInboundFailureRegistry();
+  const sweep = exhaustedSweepGate(
+    INTEGRATION_DELIVERY_POLL_MS,
+    options.clock ?? (() => performance.now()),
+  );
+  const claim = defineDueClaim({
+    ...integrationDeliveryColumns,
+    ...integrationDeliveryExternalClaim,
+    directRangeClaim: true,
+    name: "integration-inbox-delivery",
+    extraPredicate: runnableDeliverySql,
+  });
+  return {
+    planCases: () => [
+      ...claim.planCases(),
+      {
+        key: "integration-inbox-delivery:exhausted",
+        build: (owner) => exhaustedRoutingDeliveryCandidates(owner).getSQL(),
+        ...exhaustedRoutingPlanRules,
+      },
+      {
+        key: "integration-inbox-delivery:exhausted-candidate",
+        build: () => exhaustedRoutingProbe(),
+        ...exhaustedRoutingPlanRules,
+      },
+      {
+        key: "integration-inbox-delivery:exhausted-resume-candidate",
+        build: () => exhaustedRoutingProbe("80000000-0000-0000-0000-000000000000"),
+        ...exhaustedRoutingPlanRules,
+      },
+      {
+        key: "integration-inbox-delivery:exhausted-page",
+        build: () => exhaustedRoutingDeliveryPage({ limit: EXHAUSTED_SWEEP_PAGE_SIZE }),
+        ...exhaustedRoutingPlanRules,
+      },
+    ],
+    name: "integration-inbox-delivery",
+    pollMs: INTEGRATION_DELIVERY_POLL_MS,
+    concurrency: 4,
+    drainBacklog: true,
+    claim: (owner, { limit, now }) =>
+      routingWorkerBoundary(async () => {
+        const claimed = await claimDueRows(owner, claim, { limit, now });
+        // After the claim: its expired-lease completion can exhaust the retry budget.
+        await sweep(owner);
+        return claimed;
+      }),
+    run: (row) => routingWorkerBoundary(() => runIntegrationDeliveryAttempt(db, row)),
+    complete: (row, outcome) =>
+      routingWorkerBoundary(async () => {
+        await completeDueRow(db, {
+          ...integrationDeliveryColumns,
+          id: row.id,
+          token: row.claimToken ?? "",
+          outcome,
+        });
+      }),
+  };
+}
+export function registerIntegrationRoutingJobs(db: AppDb): () => void {
+  const unregister = [
+    registerDueWorkJob(createIntegrationDeliveryJob(db)),
+    registerDueWorkJob(createDecisionGroupJob(db)),
+  ];
+  return () => {
+    for (const stop of unregister) stop();
+  };
+}
+/** Best-effort latency optimization; the due scan is the durable guarantee. */
+export function wakeIntegrationRouting(db: AppDb = getDb()): void {
+  if (registeredDueWorkJobs().includes("integration-inbox-delivery"))
+    void runDueWorkJobBatch(db, "integration-inbox-delivery").catch(() => {
+      logRoutingDiagnostic({ stage: "wake", code: "unexpected_failure", reason: "wake_failed" });
+    });
+}
+
+const exhaustedRoutingPlanRules = {
+  selectiveOn: [
+    "integration_inbox_deliveries.retry_gave_up_at",
+    "integration_inbox_deliveries.claim_until",
+    "external_failure_blocked_work.work_kind",
+  ],
+  exactEligibilityIndex: "integration_inbox_deliveries_exhausted_idx",
+};
+
+function exhaustedRoutingProbe(after?: string) {
+  return exhaustedRoutingDeliveryPage({ after, limit: 1 });
+}
+
+/** Merge the bounded eligible arms into one ID-ordered settlement page. */
+function exhaustedRoutingDeliveryPage(page: { after?: string; limit: number }) {
+  const { id, status, retryGaveUpAt, decisionSequence, claimToken, claimUntil } =
+    integrationInboxDeliveries;
+  const links = externalFailureBlockedWork;
+  const open = sql`${openIntegrationDeliveryStatusSql(status)} AND ${decisionSequence} IS NULL`;
+  const exhausted = sql`${open} AND ${retryGaveUpAt} IS NOT NULL`;
+  const expired = sql`${claimUntil} IS NOT NULL AND ${claimUntil} <= ${dbNow()}`;
+  const resume = page.after === undefined ? sql`` : sql`AND ${gt(id, page.after)}`;
+  const resumeLink = page.after === undefined ? sql`` : sql`AND ${gt(links.workId, page.after)}`;
+  return sql`SELECT id FROM (
+    (SELECT ${id} FROM ${integrationInboxDeliveries}
+      WHERE ${exhausted} AND ${claimToken} IS NULL ${resume}
+      ORDER BY ${id} LIMIT ${page.limit})
+    UNION
+    (SELECT ${id} FROM ${integrationInboxDeliveries}
+      WHERE ${exhausted} AND ${expired} ${resume}
+      ORDER BY ${id} LIMIT ${page.limit})
+    UNION
+    (SELECT witness.work_id::uuid AS id FROM (
+      SELECT DISTINCT ${links.workId} FROM ${links}
+      WHERE ${links.workKind} = 'integration_inbox_deliveries' ${resumeLink}
+        AND EXISTS (SELECT 1 FROM ${integrationInboxDeliveries}
+          WHERE ${id} = ${links.workId}::uuid AND ${open}
+            AND ${retryGaveUpAt} IS NULL AND (${claimToken} IS NULL OR ${expired})
+          OFFSET 0)
+      ORDER BY ${links.workId} LIMIT ${page.limit}
+    ) AS witness)
+  ) AS eligible_page ORDER BY id LIMIT ${page.limit}`;
+}
+
+/** Discover eligible deliveries, or recheck a discovered row after owner locks. */
+export function exhaustedRoutingDeliveryCandidates(
+  tx: AppDbOrTx,
+  discovered?: {
+    row: Pick<InboxDelivery, "id" | "retryAttempts">;
+    retryGaveUpAtExact: string | null;
+  },
+  page: { after?: string; limit: number } = { limit: EXHAUSTED_SWEEP_PAGE_SIZE },
+) {
+  const query = tx
+    .select({
+      row: integrationInboxDeliveries,
+      // Preserve timestamp precision when comparing the discovery and locked snapshots.
+      retryGaveUpAtExact: sql<string | null>`${integrationInboxDeliveries.retryGaveUpAt}::text`,
+      inbox: integrationInbox,
+      externalObservation: inboundFailureObservationSql(
+        sql`${integrationInboxDeliveries.id}`,
+        sql`${integrationInboxDeliveries.preparedOccurrence} IS NOT NULL`,
+      ),
+    })
+    .from(integrationInboxDeliveries)
+    .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
+    .where(
+      and(
+        discovered
+          ? and(
+              eq(integrationInboxDeliveries.id, discovered.row.id),
+              eq(integrationInboxDeliveries.retryAttempts, discovered.row.retryAttempts),
+              sql`${integrationInboxDeliveries.retryGaveUpAt} IS NOT DISTINCT FROM ${discovered.retryGaveUpAtExact}::timestamptz`,
+              openIntegrationDeliveryStatusSql(integrationInboxDeliveries.status),
+              isNull(integrationInboxDeliveries.decisionSequence),
+              or(
+                isNull(integrationInboxDeliveries.claimToken),
+                sql`${integrationInboxDeliveries.claimUntil} <= ${dbNow()}`,
+              ),
+              or(
+                isNotNull(integrationInboxDeliveries.retryGaveUpAt),
+                inboundDeliverySuppressedSql(),
+              ),
+            )
+          : // Materialize the bounded ID page before probing full rows.
+            sql`${integrationInboxDeliveries.id} = ANY(ARRAY(${exhaustedRoutingDeliveryPage(page)}))`,
+      ),
+    );
+  return discovered
+    ? query.for("update", { of: integrationInboxDeliveries, skipLocked: true })
+    : query.orderBy(integrationInboxDeliveries.id).limit(page.limit);
+}
+
+/** Rows inspected per sweep pass. */
+const EXHAUSTED_SWEEP_PAGE_SIZE = 100;
+
+/** Per-database resume point: the last row a full page inspected. */
+const exhaustedSweepCursors = new WeakMap<object, string>();
+
+/**
+ * Expired-lease completion can exhaust the generic budget without running the processor.
+ * Each pass inspects one bounded page and resumes after it on the next pass, so contended
+ * rows cannot hide later settleable ones and a backlog never prolongs the claim callback.
+ */
+export async function settleExhaustedRoutingDeliveries(
+  db: AppDb,
+  signal?: AbortSignal,
+  pageSize = EXHAUSTED_SWEEP_PAGE_SIZE,
+): Promise<void> {
+  signal?.throwIfAborted();
+  const after = exhaustedSweepCursors.get(db);
+  const page = { after, limit: pageSize };
+  if (idleClaimProbe(db) && !(await db.execute(exhaustedRoutingProbe(after))).rows.length) {
+    exhaustedSweepCursors.delete(db);
+    return;
+  }
+  const candidates = await withoutJit(db, (tx) =>
+    exhaustedRoutingDeliveryCandidates(tx, undefined, page),
+  );
+  const last = candidates.at(-1)?.row.id;
+  if (candidates.length < pageSize || !last) exhaustedSweepCursors.delete(db);
+  else exhaustedSweepCursors.set(db, last);
+  for (const candidate of candidates) await settleExhaustedRoutingDelivery(db, candidate, signal);
+}
+
+async function settleExhaustedRoutingDelivery(
+  db: AppDbOrTx,
+  candidate: {
+    row: Pick<InboxDelivery, "id" | "retryAttempts" | "failureOwnerTaskId" | "receiptId">;
+    retryGaveUpAtExact: string | null;
+  },
+  signal?: AbortSignal,
+): Promise<boolean> {
+  signal?.throwIfAborted();
+  try {
+    // The rollback (or rollback to a savepoint) must complete before a busy
+    // recipient is treated as a skipped victim.
+    return await db.transaction(async (tx) => {
+      await disableTransactionJit(tx);
+      const locked = await lockFailureRecipientCandidates(
+        tx,
+        [candidate.row.failureOwnerTaskId, await readReceiptTaskId(tx, candidate.row.receiptId)],
+        { noWait: true },
+      );
+      const [current] = await exhaustedRoutingDeliveryCandidates(tx, candidate);
+      if (!current) return false;
+      const { row, inbox, externalObservation } = current;
+      const owners = locked.verify([
+        row.failureOwnerTaskId,
+        await readReceiptTaskId(tx, row.receiptId),
+      ]);
+      if (!owners) return false;
+      if (inboundObservationNeedsSettlement(externalObservation)) {
+        if (await gateInboundDelivery(tx, row, inbox, externalObservation)) return false;
+      }
+      signal?.throwIfAborted();
+      if (!row.retryGaveUpAt) return false;
+      const lastTrace = row.routingTrace.at(-1);
+      const deferredReason = row.retryLastError?.startsWith("deferred:")
+        ? row.retryLastError.slice("deferred:".length)
+        : lastTrace?.step === "deferred"
+          ? lastTrace.reason
+          : null;
+      const reason = row.receiptId
+        ? deferredReason
+          ? `deferred_exhausted:${deferredReason}`
+          : "dead_letter"
+        : "receipt_expired";
+      await tx
+        .update(integrationInboxDeliveries)
+        .set({
+          status: "settled",
+          identityHoldActive: false,
+          failureOwnerTaskId: null,
+          decision: "refused",
+          reason,
+          settledAt: dbNow(),
+          dueAt: null,
+          routingTrace: [
+            ...row.routingTrace.slice(-63),
+            {
+              step: "retry",
+              reason: publicRoutingRetryReason(row.retryLastError ?? "retry_exhausted"),
+            },
+          ],
+        })
+        .where(eq(integrationInboxDeliveries.id, row.id));
+      signal?.throwIfAborted();
+      if (row.receiptId)
+        await tx
+          .update(integrationReceipts)
+          .set({ decision: "refused", reason, updatedAt: dbNow() })
+          .where(eq(integrationReceipts.id, row.receiptId));
+      await declareCiHandoffSettled(tx, row.id);
+      await recordDeadLetterTaskEvents(tx, {
+        deliveryId: row.id,
+        provider: inbox.provider,
+        eventType: inbox.eventType,
+        reason: deferredReason ? "deferred_exhausted" : "dead_letter",
+        ownerTaskIds: owners,
+      });
+      signal?.throwIfAborted();
+      return true;
+    });
+  } catch (error) {
+    if (describeDbError(error)?.code !== "55P03") throw error;
+    return false;
+  }
+}

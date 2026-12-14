@@ -1,0 +1,1538 @@
+import { resolveCommitEmail } from "@/server/engine/git-identity";
+import { insertChatFailureEvent } from "@/server/engine/chat-failure-events";
+import { publicFailureReason, type PublicFailureCause } from "@/server/engine/chat-failure-copy";
+import {
+  lockActiveEffectLeaseForCommit,
+  type EffectLeaseRef,
+} from "@/server/task-state/effects/lease";
+import { NORMAL_RUNTIME_EFFECT_KINDS } from "@/server/task-state/effects/lanes";
+import { armAgentAttentionNotice } from "@/server/integrations/outbound/agent-attention";
+import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
+import { endedSpawnReservationValues } from "@/server/engine/spawn-reservation";
+import { resolveGitCredential, type GitActor } from "@/server/git/credentials";
+import { strandedRepairEpisodeValues } from "@/server/scheduler/stranded-retry";
+import { requestTaskDispatch } from "@/server/engine/scheduler-dispatch";
+import { requestDispatch } from "@/server/scheduler/wakeups";
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import { rearmEffect } from "@/server/task-state/effects/rearm";
+import { and, desc, eq, isNull, ne, or, sql } from "drizzle-orm";
+import type { PgUpdateSetSource } from "drizzle-orm/pg-core";
+import type { AppDb } from "@/server/db/client";
+import type { Tx } from "@/server/task-state/tx";
+import { withDbRetry } from "@/server/db/retry";
+import {
+  agents,
+  events,
+  projectLinks,
+  projects,
+  roles,
+  taskEffects,
+  taskStates,
+  tasks,
+  type AgentExecutionRepo,
+} from "@/server/db/schema";
+import type { GitConfigInput } from "@/server/runtime/commands";
+import {
+  hasRepo,
+  isRepoNotReadyError,
+  requireReadyRepo,
+  requireRepo,
+  projectRepoSelection,
+  type RepoProject,
+  type RepoConfig,
+} from "@/server/engine/repo";
+import {
+  collectTaskEventPublication,
+  insertTaskEventRow,
+  publishInsertedTaskEvent,
+} from "@/server/engine/events";
+import { runningTimeFor, stoppedAtFor } from "@/server/db/lifecycle";
+import { authorityForRuntime } from "@/server/runtime/connection";
+import type { AppDbOrTx, SessionAuthority } from "@/server/runtime/session-authority";
+import {
+  mutateTaskPresentation,
+  mutateTaskPresentationInTransaction,
+} from "@/server/task-state/presentation-mutation";
+import { serializeProjectionMutationInput } from "@/server/task-state/transition-input";
+import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
+import { commitOptionalTaskCardMutation } from "@/server/task-state/card-publication";
+import {
+  productionTaskEntityMutationBoundary,
+  publishCommittedTaskMutationWithoutPreImage,
+} from "@/server/engine/user-signals";
+
+export const EXECUTION_REPO_INVALIDATED = "execution_repo_invalidated";
+
+interface ExecutionInvalidationCleanup {
+  supersedingExecutionGeneration: number;
+  worktreePath: string;
+  repoUrl: string | null;
+  purgeSession: boolean;
+  reconciliationWitnessId?: string;
+}
+
+export interface ExecutionInvalidationLiveWitness {
+  reconciliationId: string;
+  snapshotDedupeKey: string;
+  runtimeId: string;
+  executionGeneration: number;
+  spawnIncarnationId: string;
+  worktreePath: string;
+}
+
+function invalidationCleanupPayload(
+  value: typeof taskEffects.$inferSelect.payload,
+): ExecutionInvalidationCleanup | null {
+  if (typeof value !== "object" || value === null || !("executionInvalidationCleanup" in value)) {
+    return null;
+  }
+  const cleanup = value.executionInvalidationCleanup;
+  if (
+    typeof cleanup !== "object" ||
+    cleanup === null ||
+    !("supersedingExecutionGeneration" in cleanup) ||
+    typeof cleanup.supersedingExecutionGeneration !== "number" ||
+    !("worktreePath" in cleanup) ||
+    typeof cleanup.worktreePath !== "string" ||
+    !("repoUrl" in cleanup) ||
+    (cleanup.repoUrl !== null && typeof cleanup.repoUrl !== "string") ||
+    !("purgeSession" in cleanup) ||
+    typeof cleanup.purgeSession !== "boolean" ||
+    ("reconciliationWitnessId" in cleanup &&
+      cleanup.reconciliationWitnessId !== undefined &&
+      typeof cleanup.reconciliationWitnessId !== "string")
+  ) {
+    return null;
+  }
+  return cleanup as ExecutionInvalidationCleanup;
+}
+
+export class ExecutionRepoUnavailableError extends Error {
+  constructor(
+    message = "Agent execution scope is invalid or unavailable; use Start to create a fresh execution session",
+  ) {
+    super(message);
+    this.name = "ExecutionRepoUnavailableError";
+  }
+}
+
+/**
+ * The invalidated execution cannot be cleaned up with exact incarnation
+ * authority, so no retry can succeed until a person removes it by hand.
+ */
+export class ExecutionTeardownManualError extends ExecutionRepoUnavailableError {
+  constructor(message: string) {
+    super(message);
+    this.name = "ExecutionTeardownManualError";
+  }
+}
+
+/** The task runtime pin moved after the caller read it; re-read and retry. */
+export class TaskRuntimePinChangedError extends Error {
+  constructor(message = "The task runtime changed concurrently; retry") {
+    super(message);
+    this.name = "TaskRuntimePinChangedError";
+  }
+}
+
+export interface AgentExecutionTarget {
+  snapshot: AgentExecutionRepo;
+  project: RepoProject;
+}
+
+function snapshotFor(
+  project: RepoProject,
+  readOnly: boolean,
+  deliveryCode: "required" | "not_required" = "required",
+): AgentExecutionRepo {
+  if ((!readOnly && deliveryCode === "not_required") || !hasRepo(project))
+    return { kind: "scratch", projectId: project.id, readOnly };
+  const repo = requireRepo(project);
+  return {
+    kind: "git",
+    projectId: project.id,
+    repoUrl: repo.repoUrl,
+    defaultBranch: repo.defaultBranch,
+    gitProvider: repo.gitProvider,
+    readOnly,
+  };
+}
+
+/**
+ * Repository identity only. `defaultBranch` is deliberately absent: it is live
+ * project configuration, and a branch edit must not strand a running session.
+ */
+export function snapshotsMatch(left: AgentExecutionRepo, right: AgentExecutionRepo): boolean {
+  return (
+    left.kind === right.kind &&
+    left.projectId === right.projectId &&
+    left.readOnly === right.readOnly &&
+    (left.kind === "scratch" ||
+      (right.kind === "git" &&
+        left.repoUrl === right.repoUrl &&
+        left.gitProvider === right.gitProvider))
+  );
+}
+
+/** Resolve current authoring configuration at an agent birth/fresh-reset boundary. */
+export async function resolveNewAgentExecutionTarget(
+  db: AppDbOrTx,
+  hostProjectId: string,
+  roleId: string,
+  deliveryCode: "required" | "not_required",
+): Promise<AgentExecutionTarget> {
+  const [target] = await db
+    .select({
+      scopeProjectId: roles.scopeProjectId,
+      project: projectRepoSelection(),
+      linkId: projectLinks.id,
+    })
+    .from(roles)
+    .leftJoin(projects, eq(projects.id, sql`coalesce(${roles.scopeProjectId}, ${hostProjectId})`))
+    .leftJoin(
+      projectLinks,
+      and(
+        eq(projectLinks.sourceProjectId, hostProjectId),
+        eq(projectLinks.targetProjectId, roles.scopeProjectId),
+      ),
+    )
+    .where(eq(roles.id, roleId))
+    .limit(1);
+  if (!target) throw new ExecutionRepoUnavailableError("Agent role not found");
+  return resolvePreparedNewAgentExecutionTarget({ ...target, deliveryCode });
+}
+
+/** Configuration only; callers must discover the role, target project and host link together. */
+export function resolvePreparedNewAgentExecutionTarget(target: {
+  project: RepoProject | null;
+  scopeProjectId: string | null;
+  linkId: string | null;
+  deliveryCode: "required" | "not_required";
+}): AgentExecutionTarget {
+  const { project, scopeProjectId, linkId } = target;
+  if (!project?.id)
+    throw new ExecutionRepoUnavailableError("Agent execution project is unavailable");
+  if (scopeProjectId !== null && linkId === null)
+    throw new ExecutionRepoUnavailableError("Agent scope link is invalid or unavailable");
+  return { snapshot: snapshotFor(project, scopeProjectId !== null, target.deliveryCode), project };
+}
+
+/**
+ * The snapshot a pre-snapshot agent row (null `executionRepo`) executes on:
+ * its task's writable host, as {@link resolveStoredAgentExecutionTarget}
+ * backfills it. Null when the task or its project is gone.
+ */
+export async function legacyAgentExecutionSnapshot(
+  db: AppDbOrTx,
+  taskId: string,
+): Promise<AgentExecutionRepo | null> {
+  const [host] = await db
+    .select({
+      project: projectRepoSelection(),
+      deliveryCode: sql<
+        "required" | "not_required"
+      >`CASE WHEN ${tasks.codeTarget} IS NOT NULL THEN 'required' ELSE ${tasks.deliveryCode} END`,
+    })
+    .from(projects)
+    .innerJoin(tasks, eq(tasks.projectId, projects.id))
+    .where(eq(tasks.id, taskId))
+    .limit(1);
+  return host ? snapshotFor(host.project, false, host.deliveryCode) : null;
+}
+
+/** Load an agent's immutable target and current credentials; never consult role edits. */
+export async function resolveStoredAgentExecutionTarget(
+  db: AppDb,
+  agent: Pick<
+    typeof agents.$inferSelect,
+    "id" | "taskId" | "roleId" | "executionRepo" | "errorType" | "executionGeneration"
+  >,
+  projectSnapshot?: RepoProject,
+): Promise<AgentExecutionTarget> {
+  if (agent.errorType === EXECUTION_REPO_INVALIDATED) throw new ExecutionRepoUnavailableError();
+  const snapshot = agent.executionRepo;
+  if (!snapshot) {
+    // Defensive compatibility for a row created before the snapshot migration:
+    // it is always pinned to the task's writable HOST. Consulting the role here
+    // could silently change a legacy session to the role's current scope.
+    const [task] = await db
+      .select({
+        projectId: tasks.projectId,
+        deliveryCode: sql<
+          "required" | "not_required"
+        >`CASE WHEN ${tasks.codeTarget} IS NOT NULL THEN 'required' ELSE ${tasks.deliveryCode} END`,
+      })
+      .from(tasks)
+      .where(eq(tasks.id, agent.taskId))
+      .limit(1);
+    if (!task) throw new ExecutionRepoUnavailableError("Agent task not found");
+    const [host] = await db
+      .select(projectRepoSelection())
+      .from(projects)
+      .where(eq(projects.id, task.projectId))
+      .limit(1);
+    if (!host) throw new ExecutionRepoUnavailableError("Agent host project not found");
+    const hostSnapshot = snapshotFor(host, false, task.deliveryCode);
+    const legacyBoundary = productionTaskEntityMutationBoundary(db);
+    const captured = await legacyBoundary.settle(
+      db.transaction((tx) =>
+        legacyBoundary.mutateInTransaction(tx, agent.taskId, async (ownerTx) => {
+          const rows = await ownerTx
+            .update(agents)
+            .set({
+              executionRepo: hostSnapshot,
+              executionProjectId: host.id,
+            })
+            .where(
+              and(
+                eq(agents.id, agent.id),
+                eq(agents.executionGeneration, agent.executionGeneration),
+              ),
+            )
+            .returning();
+          // Backfilling a pre-snapshot row writes the value every reader already
+          // derives for it (the task's writable host), so nothing observable
+          // changes and this declares no source.
+          return { value: rows, sources: [] };
+        }),
+      ),
+      [agent.taskId],
+    );
+    if (captured.length === 0) {
+      throw new ExecutionRepoUnavailableError(
+        "Agent execution was superseded while resolving its repository",
+      );
+    }
+    return { snapshot: hostSnapshot, project: host };
+  }
+  const project =
+    projectSnapshot?.id === snapshot.projectId
+      ? projectSnapshot
+      : (
+          await db
+            .select(projectRepoSelection())
+            .from(projects)
+            .where(eq(projects.id, snapshot.projectId))
+            .limit(1)
+        )[0];
+  if (!project) throw new ExecutionRepoUnavailableError();
+  // Repository identity is immutable. Token rotation is intentionally ignored.
+  const [taskPolicy] = await db
+    .select({
+      deliveryCode: sql<
+        "required" | "not_required"
+      >`CASE WHEN ${tasks.codeTarget} IS NOT NULL THEN 'required' ELSE ${tasks.deliveryCode} END`,
+    })
+    .from(tasks)
+    .where(eq(tasks.id, agent.taskId))
+    .limit(1);
+  const current = snapshotFor(project, snapshot.readOnly, taskPolicy?.deliveryCode);
+  if (!snapshotsMatch(current, snapshot)) throw new ExecutionRepoUnavailableError();
+  return { snapshot, project };
+}
+
+export function executionRepoIsReadOnly(
+  agent: Pick<typeof agents.$inferSelect, "executionRepo">,
+): boolean {
+  return agent.executionRepo?.readOnly === true;
+}
+
+export async function buildExecutionSpawnGitConfig(
+  db: AppDbOrTx,
+  target: AgentExecutionTarget,
+  args: {
+    worktree: (repo: RepoConfig) => GitConfigInput["worktree"];
+    user:
+      | {
+          id: string;
+          name: string;
+          email: string;
+          gitEmail: string | null;
+        }
+      | undefined;
+    wireName: string;
+    preloadedOverride?: { projectId: string; gitEmail: string | null };
+    actor?: GitActor;
+    fresh?: boolean;
+  },
+): Promise<GitConfigInput | null> {
+  if (target.snapshot.kind === "scratch") return null;
+  const repo = await requireReadyRepo(db, target.project);
+  const credential = await resolveGitCredential(db, {
+    projectId: target.project.id,
+    op: "fetch",
+    actor: args.actor ?? null,
+    fresh: args.fresh,
+  });
+  return {
+    repoUrl: repo.repoUrl,
+    gitToken: credential.envelope,
+    authScheme: credential.authScheme,
+    coverageFence: credential.coverageFence,
+    expiresAt: credential.expiresAt,
+    credentialProjectId: target.project.id,
+    worktree: target.snapshot.readOnly
+      ? { type: "Detached", parentBranch: repo.defaultBranch }
+      : args.worktree(repo),
+    userName: args.user ? `${args.user.name} [@${args.wireName}]` : undefined,
+    userEmail: args.user
+      ? await resolveCommitEmail(db, {
+          user: args.user,
+          projectId: target.project.id,
+          preloadedOverride: args.preloadedOverride,
+        })
+      : undefined,
+  };
+}
+
+export interface FenceClaim {
+  /**
+   * The row as it read immediately before the winning UPDATE — i.e. the exact
+   * snapshot `invalidated` was classified from, and the one whose runtime
+   * handle/generation any follow-up runtime command must use.
+   */
+  observed: typeof agents.$inferSelect;
+  /** Whether that observation carried the durable repository-invalidation fence. */
+  invalidated: boolean;
+  /** The row written by the winning UPDATE; undefined when no attempt claimed it. */
+  updated?: typeof agents.$inferSelect;
+}
+
+/** Attempts `claimAgentRowWithFence` makes before giving up on a contended row. */
+export const FENCE_CLAIM_ATTEMPTS = 3;
+
+/**
+ * Write an agent row whose contents depend on the repository-invalidation
+ * fence, claiming the *exact* `(executionGeneration, marker-present?)` pair the
+ * values were classified from.
+ *
+ * Every caller here reads the row, decides "is this agent fenced?", and then
+ * writes a state/stopReason/errorType set that is only correct for that answer.
+ * A plain `WHERE id` update turns any concurrent change of that answer into a
+ * silently corrupt HYBRID row: invalidation landing in the gap leaves
+ * `state:"unknown"` next to `errorType: execution_repo_invalidated`; a manual
+ * Start landing in the gap leaves `state:"errored"` + `stopReason:
+ * execution_repo_invalidated` next to a cleared marker. Nothing re-derives
+ * either half afterwards, and `resolveStoredAgentExecutionTarget` /
+ * `handleRuntimeSocketClosed` then disagree about whether the agent is fenced.
+ *
+ * So the predicate carries BOTH halves of the classification:
+ *   - the observed generation, which every fence write increments; and
+ *   - the observed marker state — present, or (for the not-fenced branch)
+ *     "anything that is not this marker", so an unrelated `nudge_loop`
+ *     errorType is not mistaken for a concurrent fence.
+ *
+ * On a miss the row is re-read, re-classified, and retried, because a miss
+ * means the answer changed, not that the write is unwanted. Bounded at
+ * `FENCE_CLAIM_ATTEMPTS`: this is a race window, not a fight. A caller that
+ * gets `updated === undefined` must treat the write as not applied.
+ */
+export async function claimAgentRowWithFence(
+  db: AppDb,
+  input: {
+    /** Caller's snapshot; used for the first attempt without a re-read. */
+    agent: typeof agents.$inferSelect;
+    attempts?: number;
+    /** Additional admission work under the task lock after the successful claim. */
+    onClaimed?: (tx: Tx, claimedAgent: typeof agents.$inferSelect) => Promise<void>;
+    /** Values for this classification. Called once per attempt. */
+    values: (claim: {
+      observed: typeof agents.$inferSelect;
+      invalidated: boolean;
+    }) => PgUpdateSetSource<typeof agents>;
+    /**
+     * Runtime switch: classify from the agent row read under its lock (task row
+     * first), move the task pin from `expected` to `next` in the same
+     * transaction, and throw {@link TaskRuntimePinChangedError} without writing
+     * anything when the pin is no longer `expected`. `observed` is then the
+     * locked pre-write row, the exact identity a stop of the old incarnation
+     * must address.
+     */
+    taskRuntimePin?: { expected: string | null; next: string | null };
+    /** Advance a not-fenced row to the next execution generation in the same write. */
+    bumpGeneration?: boolean;
+  },
+): Promise<FenceClaim> {
+  if (input.taskRuntimePin) return claimAgentRowForRuntimeSwitch(db, input, input.taskRuntimePin);
+  let observed = input.agent;
+  const attempts = input.attempts ?? FENCE_CLAIM_ATTEMPTS;
+  const [task] = await db
+    .select({ projectId: tasks.projectId })
+    .from(tasks)
+    .where(eq(tasks.id, observed.taskId))
+    .limit(1);
+  if (!task)
+    return {
+      observed,
+      invalidated: observed.errorType === EXECUTION_REPO_INVALIDATED,
+    };
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const invalidated = observed.errorType === EXECUTION_REPO_INVALIDATED;
+    const updated = await commitOptionalTaskCardMutation<(typeof agents.$inferSelect)[]>(
+      db,
+      {
+        taskId: observed.taskId,
+        projectId: task.projectId,
+        writerKind: "agent",
+        entitySources: ["agents"],
+        signals: [{ tag: "agentChanged" }, { tag: "taskChanged" }],
+      },
+      async (tx) => {
+        const values = input.values({ observed, invalidated });
+        const rows = await tx
+          .update(agents)
+          .set({
+            ...values,
+            ...strandedRepairEpisodeValues(values),
+            ...(values.pid === null ? endedSpawnReservationValues() : {}),
+          })
+          .where(
+            and(
+              eq(agents.id, observed.id),
+              eq(agents.executionGeneration, observed.executionGeneration),
+              invalidated
+                ? eq(agents.errorType, EXECUTION_REPO_INVALIDATED)
+                : or(isNull(agents.errorType), ne(agents.errorType, EXECUTION_REPO_INVALIDATED)),
+            ),
+          )
+          .returning();
+        if (rows[0]) await input.onClaimed?.(tx, rows[0]);
+        return { changed: rows.length > 0, value: rows };
+      },
+    ).then((settled) => settled.value);
+    if (updated[0]) {
+      return { observed, invalidated, updated: updated[0] };
+    }
+    const [fresh] = await db.select().from(agents).where(eq(agents.id, observed.id)).limit(1);
+    // Row gone (task deleted mid-flight): nothing left to claim or repair.
+    if (!fresh) return { observed, invalidated };
+    observed = fresh;
+  }
+  return {
+    observed,
+    invalidated: observed.errorType === EXECUTION_REPO_INVALIDATED,
+  };
+}
+
+async function claimAgentRowForRuntimeSwitch(
+  db: AppDb,
+  input: Parameters<typeof claimAgentRowWithFence>[1],
+  pin: { expected: string | null; next: string | null },
+): Promise<FenceClaim> {
+  const { taskId } = input.agent;
+  const [task] = await db
+    .select({ projectId: tasks.projectId })
+    .from(tasks)
+    .where(eq(tasks.id, taskId))
+    .limit(1);
+  if (!task)
+    return {
+      observed: input.agent,
+      invalidated: input.agent.errorType === EXECUTION_REPO_INVALIDATED,
+    };
+  const pinMoves = pin.next !== pin.expected;
+  let claim: FenceClaim | undefined;
+  await commitOptionalTaskCardMutation(
+    db,
+    {
+      taskId,
+      projectId: task.projectId,
+      writerKind: "agent",
+      entitySources: pinMoves ? ["agents", "tasks"] : ["agents"],
+      signals: [{ tag: "agentChanged" }, { tag: "taskChanged" }],
+    },
+    async (tx) => {
+      const [lockedTask] = await tx
+        .select({ runtimeId: tasks.runtimeId })
+        .from(tasks)
+        .where(eq(tasks.id, taskId))
+        .for(TASK_ROW_LOCK)
+        .limit(1);
+      if (!lockedTask) return { changed: false, value: undefined };
+      if (lockedTask.runtimeId !== pin.expected) throw new TaskRuntimePinChangedError();
+      const [observed] = await tx
+        .select()
+        .from(agents)
+        .where(and(eq(agents.id, input.agent.id), eq(agents.taskId, taskId)))
+        .for("update")
+        .limit(1);
+      if (!observed) return { changed: false, value: undefined };
+      const invalidated = observed.errorType === EXECUTION_REPO_INVALIDATED;
+      const values = input.values({ observed, invalidated });
+      const [updated] = await tx
+        .update(agents)
+        .set({
+          ...values,
+          ...strandedRepairEpisodeValues(values),
+          ...(values.pid === null ? endedSpawnReservationValues() : {}),
+          // A fenced row already sits at its superseding generation, which its
+          // teardown gate checks exactly.
+          ...(input.bumpGeneration && !invalidated
+            ? { executionGeneration: observed.executionGeneration + 1 }
+            : {}),
+        })
+        .where(
+          and(
+            eq(agents.id, observed.id),
+            eq(agents.executionGeneration, observed.executionGeneration),
+          ),
+        )
+        .returning();
+      if (!updated) throw new Error(`agent ${String(observed.id)} changed under its row lock`);
+      if (pinMoves) {
+        await tx.update(tasks).set({ runtimeId: pin.next }).where(eq(tasks.id, taskId));
+        await requestDispatch(tx, [pin.expected, pin.next]);
+      }
+      claim = { observed, invalidated, updated };
+      return { changed: true, value: undefined };
+    },
+  );
+  return (
+    claim ?? {
+      observed: input.agent,
+      invalidated: input.agent.errorType === EXECUTION_REPO_INVALIDATED,
+    }
+  );
+}
+
+async function latestInvalidationStopEffect(
+  db: AppDbOrTx,
+  agent: Pick<typeof agents.$inferSelect, "id" | "taskId" | "executionGeneration">,
+) {
+  const rows = await db
+    .select()
+    .from(taskEffects)
+    .where(
+      and(
+        eq(taskEffects.taskId, agent.taskId),
+        eq(taskEffects.effectKind, "runtime_stop"),
+        eq(taskEffects.agentId, String(agent.id)),
+      ),
+    )
+    .orderBy(desc(taskEffects.createdAt), desc(taskEffects.id))
+    .limit(32);
+  return rows.find(
+    (effect) =>
+      invalidationCleanupPayload(effect.payload)?.supersedingExecutionGeneration ===
+      agent.executionGeneration,
+  );
+}
+
+async function armExecutionInvalidationReconciliationStop(
+  db: AppDb,
+  observed: typeof agents.$inferSelect,
+  witness: ExecutionInvalidationLiveWitness,
+  authority: SessionAuthority,
+): Promise<{ kind: "effect"; id: string } | { kind: "baseline_missing" } | null> {
+  if (witness.worktreePath.length === 0) return null;
+  const witnessHash = hashTaskStatePayload(witness);
+  const commandId = `execution-invalidation-reconcile:${String(observed.id)}:${witnessHash}`;
+  const armed = await authority.runFenced(db, async (tx) => {
+    const [current] = await tx
+      .select()
+      .from(agents)
+      .where(and(eq(agents.id, observed.id), eq(agents.taskId, observed.taskId)))
+      .limit(1)
+      .for("update");
+    if (
+      current?.runtimeId !== witness.runtimeId ||
+      current.runtimeId !== authority.runtimeId ||
+      current.executionGeneration !== observed.executionGeneration ||
+      current.errorType !== EXECUTION_REPO_INVALIDATED ||
+      current.turnIncarnationId !== witness.spawnIncarnationId
+    ) {
+      return null;
+    }
+
+    const priorEffects = await tx
+      .select()
+      .from(taskEffects)
+      .where(
+        and(
+          eq(taskEffects.taskId, current.taskId),
+          eq(taskEffects.effectKind, "runtime_stop"),
+          eq(taskEffects.agentId, String(current.id)),
+        ),
+      )
+      .orderBy(desc(taskEffects.createdAt), desc(taskEffects.id))
+      .limit(64);
+    const [witnessEvent] = await tx
+      .select({ createdAt: events.createdAt })
+      .from(events)
+      .where(
+        and(
+          eq(events.taskId, current.taskId),
+          eq(events.agentId, current.id),
+          eq(events.eventType, "AgentLifecycleReconciled"),
+          eq(events.dedupeKey, witness.snapshotDedupeKey),
+        ),
+      )
+      .limit(1);
+    if (!witnessEvent) return null;
+    const invalidationEffects = priorEffects.filter(
+      (effect) => invalidationCleanupPayload(effect.payload) !== null,
+    );
+    if (invalidationEffects.length === 0) return { kind: "baseline_missing" as const };
+    const exactWitnessEffect = priorEffects.find((effect) => {
+      const cleanup = invalidationCleanupPayload(effect.payload);
+      return (
+        cleanup?.reconciliationWitnessId === witness.reconciliationId &&
+        effect.runtimeId === witness.runtimeId &&
+        effect.executionGeneration === witness.executionGeneration &&
+        effect.spawnIncarnationId === witness.spawnIncarnationId
+      );
+    });
+    if (exactWitnessEffect) {
+      return {
+        kind: "effect" as const,
+        effectId: exactWitnessEffect.id,
+        transition: null,
+      };
+    }
+
+    // A process may report either the generation invalidation superseded or
+    // the still-fenced row generation from a spawn that raced the fence. No
+    // other generation/incarnation can authorize destructive reconciliation.
+    const witnessOwnsFencedExecution =
+      witness.executionGeneration === current.executionGeneration ||
+      priorEffects.some((effect) => {
+        const cleanup = invalidationCleanupPayload(effect.payload);
+        return (
+          cleanup?.supersedingExecutionGeneration === current.executionGeneration &&
+          effect.runtimeId === witness.runtimeId &&
+          effect.executionGeneration === witness.executionGeneration &&
+          effect.spawnIncarnationId === witness.spawnIncarnationId
+        );
+      });
+    if (!witnessOwnsFencedExecution) return null;
+
+    // The outbox lease is the only cleanup owner. A later authoritative
+    // witness may replace succeeded, dead, or ambiguous evidence, but it must
+    // not arm beside an attempt which can still be claimed or is already held.
+    const active = priorEffects.find(
+      (effect) =>
+        invalidationCleanupPayload(effect.payload) !== null &&
+        (effect.state === "pending" || effect.state === "leased"),
+    );
+    if (active) return { kind: "effect" as const, effectId: active.id, transition: null };
+
+    // A snapshot reconciler can commit its witness and then wait behind a
+    // concurrent sweep. If that sweep settles the exact incarnation after the
+    // witness was recorded, this witness is stale with respect to the cleanup
+    // and cannot authorize another send.
+    const settledAfterWitness = priorEffects.find((effect) => {
+      const cleanup = invalidationCleanupPayload(effect.payload);
+      return (
+        cleanup !== null &&
+        effect.runtimeId === witness.runtimeId &&
+        effect.executionGeneration === witness.executionGeneration &&
+        effect.spawnIncarnationId === witness.spawnIncarnationId &&
+        cleanup.worktreePath === witness.worktreePath &&
+        effect.state !== "pending" &&
+        effect.state !== "leased" &&
+        effect.updatedAt.getTime() >= witnessEvent.createdAt.getTime()
+      );
+    });
+    if (settledAfterWitness) {
+      return {
+        kind: "effect" as const,
+        effectId: settledAfterWitness.id,
+        transition: null,
+      };
+    }
+
+    const cleanup: ExecutionInvalidationCleanup = {
+      supersedingExecutionGeneration: current.executionGeneration,
+      worktreePath: witness.worktreePath,
+      repoUrl: current.executionRepo?.kind === "git" ? current.executionRepo.repoUrl : null,
+      purgeSession: true,
+      reconciliationWitnessId: witness.reconciliationId,
+    };
+    const mutationInput = {
+      ownerMutations: [
+        {
+          ownerKind: "agent" as const,
+          ownerId: current.id,
+          expected: {
+            runtimeId: current.runtimeId,
+            executionGeneration: current.executionGeneration,
+            turnIncarnationId: current.turnIncarnationId,
+            errorType: current.errorType,
+            retryNotBefore: current.retryNotBefore,
+            retryReason: current.retryReason,
+            worktreePath: current.worktreePath,
+          },
+          changes: {
+            runtimeId: current.runtimeId,
+            executionGeneration: current.executionGeneration,
+            turnIncarnationId: current.turnIncarnationId,
+            errorType: EXECUTION_REPO_INVALIDATED,
+            // The invalidation fence takes the row over permanently, so any
+            // armed retry is dead: the resume pass would re-select this agent
+            // every tick and be refused by the runtime-capacity guard every
+            // time. Cleared in the same transaction that writes the marker.
+            retryNotBefore: null,
+            retryReason: null,
+            worktreePath: witness.worktreePath,
+          },
+        },
+      ],
+      effects: [
+        {
+          kind: "runtime_stop" as const,
+          target: String(current.id),
+          payload: {
+            reason: "execution scope invalidation reconciliation",
+            executionInvalidationCleanup: cleanup,
+          },
+          runtimeOwner: {
+            runtimeId: witness.runtimeId,
+            agentId: String(current.id),
+            executionGeneration: witness.executionGeneration,
+            spawnIncarnationId: witness.spawnIncarnationId,
+          },
+        },
+      ],
+    };
+    const transition = await mutateTaskPresentationInTransaction(
+      tx,
+      {
+        taskId: current.taskId,
+        commandId,
+        kind: "recompute_projections",
+        ingress: "active_agents_reconcile",
+        payloadHash: hashTaskStatePayload(mutationInput),
+      },
+      serializeProjectionMutationInput(mutationInput),
+    );
+    if (!transition.replayed && current.retryNotBefore !== null)
+      await requestTaskDispatch(tx, current.taskId);
+    const [effect] = await tx
+      .select({ id: taskEffects.id })
+      .from(taskEffects)
+      .where(
+        and(
+          eq(taskEffects.originKey, transition.originKey),
+          eq(taskEffects.effectKind, "runtime_stop"),
+          eq(taskEffects.target, String(current.id)),
+        ),
+      )
+      .limit(1);
+    return effect ? { kind: "effect" as const, effectId: effect.id, transition } : null;
+  });
+  if (!armed) return null;
+  if (armed.kind === "baseline_missing") return armed;
+  if (armed.transition && !armed.transition.replayed) {
+    await publishCommittedTaskMutationWithoutPreImage(db, {
+      taskId: armed.transition.taskId,
+      signals: [{ tag: "agentChanged" }, { tag: "taskChanged" }],
+    });
+  }
+  return { kind: "effect", id: armed.effectId };
+}
+
+async function armExecutionInvalidationStop(
+  db: AppDb,
+  agent: typeof agents.$inferSelect,
+  authority?: SessionAuthority,
+): Promise<string | null> {
+  if (agent.errorType === EXECUTION_REPO_INVALIDATED) {
+    const existing = await latestInvalidationStopEffect(db, agent);
+    if (existing) return existing.id;
+    if (
+      agent.runtimeId === null ||
+      agent.turnIncarnationId === null ||
+      agent.executionGeneration === 0
+    ) {
+      return null;
+    }
+    const cleanup: ExecutionInvalidationCleanup = {
+      supersedingExecutionGeneration: agent.executionGeneration,
+      worktreePath: agent.worktreePath,
+      repoUrl: agent.executionRepo?.kind === "git" ? agent.executionRepo.repoUrl : null,
+      purgeSession: true,
+    };
+    const effect = {
+      kind: "runtime_stop" as const,
+      target: String(agent.id),
+      payload: {
+        reason: "execution scope invalidated",
+        executionInvalidationCleanup: cleanup,
+      },
+      runtimeOwner: {
+        runtimeId: agent.runtimeId,
+        agentId: String(agent.id),
+        executionGeneration: agent.executionGeneration - 1,
+        spawnIncarnationId: agent.turnIncarnationId,
+      },
+    };
+    const mutationInput = { ownerMutations: [], effects: [effect] };
+    const command = {
+      taskId: agent.taskId,
+      commandId: `execution-invalidation-recovery:${String(agent.id)}:${String(agent.executionGeneration - 1)}:${agent.turnIncarnationId}`,
+      kind: "recompute_projections" as const,
+      ingress: "effect_callback" as const,
+      payloadHash: hashTaskStatePayload(mutationInput),
+    };
+    const serialized = serializeProjectionMutationInput(mutationInput);
+    const transition = authority
+      ? await db.transaction(async (tx) => {
+          await authority.assertHeld(tx);
+          return mutateTaskPresentationInTransaction(tx, command, serialized);
+        })
+      : await mutateTaskPresentation(db, command, serialized);
+    if (authority && !transition.replayed) {
+      await publishCommittedTaskMutationWithoutPreImage(
+        db,
+        {
+          taskId: transition.taskId,
+          signals: [{ tag: "agentChanged" }, { tag: "taskChanged" }],
+        },
+        authority,
+      );
+    }
+    const [armed] = await db
+      .select({ id: taskEffects.id })
+      .from(taskEffects)
+      .where(
+        and(
+          eq(taskEffects.originKey, transition.originKey),
+          eq(taskEffects.effectKind, "runtime_stop"),
+          eq(taskEffects.target, String(agent.id)),
+        ),
+      )
+      .limit(1);
+    return armed?.id ?? null;
+  }
+
+  const now = new Date();
+  const runningMs =
+    agent.state === "working" && agent.runningSince !== null
+      ? agent.runningMs + Math.max(0, now.getTime() - agent.runningSince.getTime())
+      : agent.runningMs;
+  const supersedingExecutionGeneration = agent.executionGeneration + 1;
+  const repoUrl = agent.executionRepo?.kind === "git" ? agent.executionRepo.repoUrl : null;
+  const cleanup: ExecutionInvalidationCleanup = {
+    supersedingExecutionGeneration,
+    worktreePath: agent.worktreePath,
+    repoUrl,
+    purgeSession: true,
+  };
+  const effects =
+    agent.runtimeId !== null && agent.turnIncarnationId !== null
+      ? [
+          {
+            kind: "runtime_stop" as const,
+            target: String(agent.id),
+            payload: {
+              reason: "execution scope invalidated",
+              executionInvalidationCleanup: cleanup,
+            },
+            runtimeOwner: {
+              runtimeId: agent.runtimeId,
+              agentId: String(agent.id),
+              executionGeneration: agent.executionGeneration,
+              spawnIncarnationId: agent.turnIncarnationId,
+            },
+          },
+        ]
+      : [];
+  const commandId = `execution-invalidation:${String(agent.id)}:${String(agent.executionGeneration)}:${agent.turnIncarnationId ?? "legacy"}`;
+  const mutationInput = {
+    ownerMutations: [
+      {
+        ownerKind: "agent" as const,
+        ownerId: agent.id,
+        expected: {
+          runtimeId: agent.runtimeId,
+          executionGeneration: agent.executionGeneration,
+          state: agent.state,
+          pid: agent.pid,
+          errorType: agent.errorType,
+          retryNotBefore: agent.retryNotBefore,
+          retryReason: agent.retryReason,
+          intentionalStopAt: agent.intentionalStopAt,
+          stopReason: agent.stopReason,
+          stoppedAt: agent.stoppedAt,
+          runningMs: agent.runningMs,
+          runningSince: agent.runningSince,
+        },
+        changes: {
+          runtimeId: agent.runtimeId,
+          executionGeneration: supersedingExecutionGeneration,
+          state: "errored" as const,
+          pid: null,
+          errorType: EXECUTION_REPO_INVALIDATED,
+          // Same reason as the fence above: a permanent takeover leaves nothing
+          // for the retry pass to resume.
+          retryNotBefore: null,
+          retryReason: null,
+          intentionalStopAt: now,
+          stopReason: EXECUTION_REPO_INVALIDATED,
+          stoppedAt: now,
+          runningMs,
+          runningSince: null,
+        },
+      },
+    ],
+    effects,
+  };
+  let transition;
+  let event;
+  try {
+    const command = {
+      taskId: agent.taskId,
+      commandId,
+      kind: "recompute_projections" as const,
+      ingress: "effect_callback" as const,
+      payloadHash: hashTaskStatePayload(mutationInput),
+    };
+    const serialized = serializeProjectionMutationInput(mutationInput);
+    // Tell a Slack thread its coordinator lost the repository underneath it.
+    // The task stays `running`, so no terminal notice fires and the 👀 on the
+    // human's message keeps claiming work is happening. `transition.replayed`
+    // plus the `expected.state` CAS above are the edge: only the writer that
+    // actually flipped the row arms this, and a replay of the same command does
+    // not.
+    //
+    // Armed INSIDE the transaction that flips the row, on both paths. Arming
+    // after the commit loses the notice for good if anything between the two
+    // throws: every retry then sees `replayed === true` and arms nothing, and
+    // the failure mode is silence, which nobody reports.
+    //
+    const armErrorNotice = async (tx: AppDbOrTx, replayed: boolean): Promise<void> => {
+      if (!replayed && agent.retryNotBefore !== null) await requestTaskDispatch(tx, agent.taskId);
+      if (replayed || agent.state === "errored") return;
+      await armAgentAttentionNotice(tx, {
+        taskId: agent.taskId,
+        agentId: agent.id,
+        errorType: EXECUTION_REPO_INVALIDATED,
+        now,
+      });
+    };
+    if (authority) {
+      const fenced = await db.transaction(async (tx) => {
+        await authority.assertHeld(tx);
+        const result = await mutateTaskPresentationInTransaction(tx, command, serialized);
+        const inserted = result.replayed
+          ? undefined
+          : await insertTaskEventRow(tx, {
+              taskId: agent.taskId,
+              agentId: agent.id,
+              eventType: "AgentStateChanged",
+              source: "system",
+              payload: {
+                type: "AgentStateChanged",
+                agentId: String(agent.id),
+                executionGeneration: supersedingExecutionGeneration,
+                state: {
+                  newState: "errored",
+                  errorType: EXECUTION_REPO_INVALIDATED,
+                },
+              },
+            });
+        await armErrorNotice(tx, result.replayed);
+        return { transition: result, event: inserted };
+      });
+      transition = fenced.transition;
+      event = fenced.event;
+      if (!transition.replayed) {
+        await publishCommittedTaskMutationWithoutPreImage(db, {
+          taskId: transition.taskId,
+          signals: [{ tag: "agentChanged" }, { tag: "taskChanged" }],
+        });
+      }
+    } else {
+      // `mutateTaskPresentation` owns its own transaction, so the notice
+      // could only be armed after its commit. Its in-transaction twin is the
+      // seam the fenced path above already uses; `withDbRetry` keeps the
+      // serialization-failure retry it would otherwise give up, and the
+      // duplicate-command case lands in the `catch` below, which re-reads the
+      // agent and returns the invalidation stop effect the winner recorded.
+      transition = await withDbRetry(() =>
+        db.transaction(async (tx) => {
+          const result = await mutateTaskPresentationInTransaction(tx, command, serialized);
+          await armErrorNotice(tx, result.replayed);
+          return result;
+        }),
+      );
+    }
+  } catch (error) {
+    const [current] = await db.select().from(agents).where(eq(agents.id, agent.id)).limit(1);
+    if (current?.errorType === EXECUTION_REPO_INVALIDATED) {
+      return (await latestInvalidationStopEffect(db, current))?.id ?? null;
+    }
+    throw error;
+  }
+
+  if (!transition.replayed && !event) {
+    event = await insertTaskEventRow(db, {
+      taskId: agent.taskId,
+      agentId: agent.id,
+      eventType: "AgentStateChanged",
+      source: "system",
+      payload: {
+        type: "AgentStateChanged",
+        agentId: String(agent.id),
+        executionGeneration: supersedingExecutionGeneration,
+        state: { newState: "errored", errorType: EXECUTION_REPO_INVALIDATED },
+      },
+    });
+  }
+  if (event) await publishInsertedTaskEvent(db, event);
+  if (effects.length === 0) return null;
+  const [effect] = await db
+    .select({ id: taskEffects.id })
+    .from(taskEffects)
+    .where(
+      and(
+        eq(taskEffects.originKey, transition.originKey),
+        eq(taskEffects.effectKind, "runtime_stop"),
+        eq(taskEffects.target, String(agent.id)),
+      ),
+    )
+    .limit(1);
+  return effect?.id ?? null;
+}
+
+export type ExecutionInvalidationTeardownStatus = "succeeded" | "retryable" | "manual";
+
+/** Run one bounded pass of the exact durable teardown captured by invalidation. */
+export async function ensureExecutionInvalidationTeardown(
+  db: AppDb,
+  agent: typeof agents.$inferSelect,
+  reconciliation?: {
+    witness: ExecutionInvalidationLiveWitness;
+    authority: SessionAuthority;
+  },
+): Promise<ExecutionInvalidationTeardownStatus> {
+  let effect;
+  if (reconciliation) {
+    const armed = await armExecutionInvalidationReconciliationStop(
+      db,
+      agent,
+      reconciliation.witness,
+      reconciliation.authority,
+    );
+    if (armed?.kind === "effect") {
+      [effect] = await db.select().from(taskEffects).where(eq(taskEffects.id, armed.id)).limit(1);
+    } else if (armed?.kind === "baseline_missing") {
+      const baselineId = await armExecutionInvalidationStop(db, agent, reconciliation.authority);
+      if (baselineId !== null) {
+        [effect] = await db
+          .select()
+          .from(taskEffects)
+          .where(eq(taskEffects.id, baselineId))
+          .limit(1);
+      }
+    }
+  } else {
+    effect = await latestInvalidationStopEffect(db, agent);
+  }
+  if (!effect) {
+    if (reconciliation) return "manual";
+    const armedId = await armExecutionInvalidationStop(db, agent);
+    if (armedId !== null) {
+      [effect] = await db.select().from(taskEffects).where(eq(taskEffects.id, armedId)).limit(1);
+    }
+  }
+  if (!effect) return "manual";
+  if (effect.state === "succeeded") return "succeeded";
+  if (effect.state === "ambiguous" || effect.state === "dead") return "manual";
+  if (effect.state === "leased") return "retryable";
+  // An explicit Start or ActiveAgents reconnect is fresh evidence that the
+  // runtime may now accept the exact persisted effect. Do not leave that
+  // recovery behind the backoff written by an earlier disconnected attempt.
+  // The pending-state predicate keeps concurrent callers from disturbing an
+  // active lease; the outbox lease remains the sole dispatch owner.
+  // Narrowing is lost inside the boundary callback; pin the id here.
+  const rearmEffectId = effect.id;
+  const rearmBoundary = productionTaskEntityMutationBoundary(db);
+  await rearmBoundary.settle(
+    db.transaction((tx) =>
+      rearmBoundary.mutateInTransaction(tx, agent.taskId, async (ownerTx) => {
+        await rearmEffect(ownerTx, rearmEffectId, { predicate: eq(taskEffects.state, "pending") });
+        // Only the backoff clock moves; no entity field or slice reads it.
+        return { value: undefined, sources: [] };
+      }),
+    ),
+    [agent.taskId],
+  );
+  await runEffectSweep(db, {
+    kinds: NORMAL_RUNTIME_EFFECT_KINDS,
+    effectIds: [effect.id],
+    limit: 1,
+  });
+  const [settled] = await db
+    .select({ state: taskEffects.state })
+    .from(taskEffects)
+    .where(eq(taskEffects.id, effect.id))
+    .limit(1);
+  if (settled?.state === "succeeded") {
+    const cleanup = invalidationCleanupPayload(effect.payload);
+    if (
+      reconciliation &&
+      (cleanup?.worktreePath !== reconciliation.witness.worktreePath ||
+        effect.runtimeId !== reconciliation.witness.runtimeId ||
+        effect.executionGeneration !== reconciliation.witness.executionGeneration ||
+        effect.spawnIncarnationId !== reconciliation.witness.spawnIncarnationId)
+    ) {
+      // The baseline retains its captured path. The snapshot owns separate cleanup for its path.
+      return ensureExecutionInvalidationTeardown(db, agent, reconciliation);
+    }
+    return "succeeded";
+  }
+  if (settled?.state === "pending" || settled?.state === "leased") return "retryable";
+  return "manual";
+}
+
+/**
+ * The single admission gate for replacing an execution whose repository is no
+ * longer valid. The fence stays visible while its durable runtime_stop effect
+ * stops the exact old incarnation, removes its worktree, purges its provider
+ * session, and clears the matching database projection. Callers may only claim
+ * or spawn the replacement after this returns.
+ *
+ * `agent` may predate the invalidation write. In that case the gate first arms
+ * the canonical fence and effect. A concurrent caller which already crossed
+ * the gate advances the generation, so this invocation fails as superseded
+ * rather than treating the replacement as another respawn candidate.
+ */
+export async function requireExecutionInvalidationTeardown(
+  db: AppDb,
+  agent: typeof agents.$inferSelect,
+): Promise<typeof agents.$inferSelect> {
+  const expectedGeneration =
+    agent.errorType === EXECUTION_REPO_INVALIDATED
+      ? agent.executionGeneration
+      : agent.executionGeneration + 1;
+  const teardown = await ensureExecutionInvalidationTeardown(db, agent);
+  if (teardown === "retryable") {
+    throw new ExecutionRepoUnavailableError(
+      "The previous agent execution is still being stopped; reconnect its runtime and retry Start",
+    );
+  }
+  if (teardown === "manual") {
+    const location = agent.worktreePath ? ` at ${agent.worktreePath}` : "";
+    throw new ExecutionTeardownManualError(
+      `The previous agent execution could not be cleaned up with exact incarnation authority. Stop agent ${String(agent.id)}, remove its worktree${location}, and purge its provider session manually before retrying Start`,
+    );
+  }
+
+  const [current] = await db.select().from(agents).where(eq(agents.id, agent.id)).limit(1);
+  if (current === undefined) {
+    throw new ExecutionRepoUnavailableError(
+      "The invalidated agent execution was already superseded; retry against the current agent state",
+    );
+  }
+  if (
+    current.executionGeneration !== expectedGeneration ||
+    current.errorType !== EXECUTION_REPO_INVALIDATED
+  ) {
+    throw new ExecutionRepoUnavailableError(
+      "The invalidated agent execution was already superseded; retry against the current agent state",
+    );
+  }
+  if (
+    current.worktreePath !== "" ||
+    current.sessionId !== null ||
+    current.promptSnapshot !== null ||
+    current.promptSnapshotFingerprint !== null
+  ) {
+    throw new ExecutionRepoUnavailableError(
+      `The previous agent execution cleanup did not reconcile its worktree and session projection. Remove the worktree for agent ${String(agent.id)} and purge its provider session manually before retrying Start`,
+    );
+  }
+  return current;
+}
+
+/** Stop and fence every agent whose immutable target matches the invalidated identity. */
+export async function invalidateAgentExecutionTargets(
+  db: AppDb,
+  input: { executionProjectId: string; hostProjectId?: string },
+): Promise<void> {
+  const conditions = [
+    eq(agents.executionProjectId, input.executionProjectId),
+    isNull(taskStates.outcome),
+  ];
+  if (input.hostProjectId) conditions.push(eq(tasks.projectId, input.hostProjectId));
+  const rows = await db
+    .select({ agent: agents })
+    .from(agents)
+    .innerJoin(tasks, eq(tasks.id, agents.taskId))
+    .innerJoin(taskStates, eq(taskStates.taskId, tasks.id))
+    .where(and(...conditions));
+  for (const { agent } of rows) {
+    const effectId = await armExecutionInvalidationStop(db, agent);
+    if (effectId !== null && agent.runtimeId !== null && authorityForRuntime(agent.runtimeId)) {
+      const [current] = await db.select().from(agents).where(eq(agents.id, agent.id)).limit(1);
+      if (current) await ensureExecutionInvalidationTeardown(db, current);
+    }
+  }
+}
+
+/** Post-ack CAS check; compensates a spawn that lost a race with invalidation. */
+export async function verifySpawnExecutionGeneration(
+  db: AppDb,
+  input: {
+    agentId: number;
+    runtimeId: string;
+    generation: number;
+    snapshot: AgentExecutionRepo;
+    worktreePath?: string;
+    authority?: SessionAuthority;
+  },
+): Promise<"valid" | "stale"> {
+  const [current] = await db
+    .select({
+      taskId: agents.taskId,
+      generation: agents.executionGeneration,
+      turnIncarnationId: agents.turnIncarnationId,
+      errorType: agents.errorType,
+      executionRepo: agents.executionRepo,
+      executionProjectId: agents.executionProjectId,
+      hostProjectId: tasks.projectId,
+      deliveryCode: sql<
+        "required" | "not_required"
+      >`CASE WHEN ${tasks.codeTarget} IS NOT NULL THEN 'required' ELSE ${tasks.deliveryCode} END`,
+      project: projectRepoSelection(),
+    })
+    .from(agents)
+    .innerJoin(tasks, eq(tasks.id, agents.taskId))
+    .leftJoin(projects, eq(projects.id, agents.executionProjectId))
+    .where(eq(agents.id, input.agentId))
+    .limit(1);
+  let currentLink = true;
+  if (input.snapshot.readOnly && current) {
+    const [link] = await db
+      .select({ id: projectLinks.id })
+      .from(projectLinks)
+      .where(
+        and(
+          eq(projectLinks.sourceProjectId, current.hostProjectId),
+          eq(projectLinks.targetProjectId, input.snapshot.projectId),
+        ),
+      )
+      .limit(1);
+    currentLink = link != null;
+  }
+  const currentIdentity = current?.project
+    ? snapshotsMatch(
+        snapshotFor(current.project, input.snapshot.readOnly, current.deliveryCode),
+        input.snapshot,
+      )
+    : false;
+  const valid =
+    current?.generation === input.generation &&
+    current.errorType !== EXECUTION_REPO_INVALIDATED &&
+    current.executionProjectId === input.snapshot.projectId &&
+    current.executionRepo != null &&
+    snapshotsMatch(current.executionRepo, input.snapshot) &&
+    currentIdentity &&
+    currentLink &&
+    (input.snapshot.readOnly || input.snapshot.projectId === current.hostProjectId);
+  if (valid) return "valid";
+
+  // This verifier owns only its input generation. A later reset may already
+  // have published another process under the runtime's reused agent id.
+  if (current?.generation !== input.generation) return "stale";
+
+  const [ownedSpawn] = await db
+    .select()
+    .from(agents)
+    .where(and(eq(agents.id, input.agentId), eq(agents.executionGeneration, input.generation)))
+    .limit(1);
+  if (ownedSpawn) {
+    const effectId = await armExecutionInvalidationStop(db, ownedSpawn, input.authority);
+    if (effectId !== null && authorityForRuntime(input.runtimeId)) {
+      const [fenced] = await db.select().from(agents).where(eq(agents.id, input.agentId)).limit(1);
+      if (fenced) await ensureExecutionInvalidationTeardown(db, fenced);
+    }
+  }
+  // Whether this call won compensation or another writer advanced the row
+  // first, the acknowledged spawn no longer owns the durable execution.
+  // Callers must stop here and must not run post-spawn effects.
+  return "stale";
+}
+
+/** A user-recovery marker a deterministic spawn preparation failure leaves on the agent. */
+export interface SpawnFailureMarker {
+  errorType: typeof REPO_NOT_READY | "spawn_failed";
+  message: string;
+}
+
+export const REPO_NOT_READY = "repo_not_ready";
+
+/** Agent columns a spawn failure marker writes onto the errored agent. */
+export function spawnFailureMarkerFields(marker: SpawnFailureMarker) {
+  return {
+    errorType: marker.errorType,
+    retryNotBefore: null,
+    retryReason: null,
+    lastErrorKind: null,
+    lastErrorProviderCode: null,
+    lastErrorMessage: marker.message,
+    lastErrorAt: null,
+  };
+}
+
+/** The transcript row that shows a marked spawn failure; publish it after commit. */
+export function insertSpawnFailureMarkerEvent(
+  tx: Parameters<typeof insertTaskEventRow>[0],
+  agent: { id: number; taskId: string; executionGeneration: number },
+  marker: SpawnFailureMarker,
+) {
+  return insertTaskEventRow(tx, {
+    taskId: agent.taskId,
+    agentId: agent.id,
+    eventType: "AgentStateChanged",
+    source: "system",
+    payload: {
+      type: "AgentStateChanged",
+      agentId: String(agent.id),
+      executionGeneration: agent.executionGeneration,
+      state: {
+        newState: "errored",
+        errorType: marker.errorType,
+        errorMessage: marker.message,
+      },
+    },
+  });
+}
+
+/** The marker for a preparation failure that waits for the user, or null. */
+export function spawnFailureMarker(error: Error | null | undefined): SpawnFailureMarker | null {
+  return error && isRepoNotReadyError(error)
+    ? { errorType: REPO_NOT_READY, message: error.message }
+    : null;
+}
+
+interface SpawnFailureSettlement {
+  lease: EffectLeaseRef;
+  chatFailure?: { cause: PublicFailureCause };
+}
+
+/**
+ * Mark only the spawn generation whose post-claim preparation failed. With a
+ * marker the agent keeps `errorType` and the copy until the user recovers it,
+ * and the task transcript gets a readable error row.
+ */
+export function failSpawnExecutionGeneration(
+  db: AppDb,
+  input: { agentId: number; generation: number; runtimeId?: string; spawnIncarnationId?: string },
+  authority: SessionAuthority | null,
+  marker: SpawnFailureMarker | null = null,
+  settlement?: SpawnFailureSettlement,
+): Promise<boolean> {
+  return settleUnsentSpawnExecutionGeneration(db, input, authority, "errored", marker, settlement);
+}
+
+/** Park only the exact unsent execution while its runtime is unavailable. */
+export function parkUnsentSpawnExecutionGeneration(
+  db: AppDb,
+  input: {
+    agentId: number;
+    generation: number;
+    runtimeId: string;
+    spawnIncarnationId: string | null;
+  },
+  authority: SessionAuthority | null,
+): Promise<boolean> {
+  return settleUnsentSpawnExecutionGeneration(db, input, authority, "unknown");
+}
+
+async function settleUnsentSpawnExecutionGeneration(
+  db: AppDb,
+  input: {
+    agentId: number;
+    generation: number;
+    runtimeId?: string;
+    spawnIncarnationId?: string | null;
+  },
+  authority: SessionAuthority | null,
+  state: "unknown" | "errored",
+  marker: SpawnFailureMarker | null = null,
+  settlement?: SpawnFailureSettlement,
+): Promise<boolean> {
+  const [owner] = await db
+    .select({ taskId: agents.taskId, projectId: tasks.projectId })
+    .from(agents)
+    .innerJoin(tasks, eq(tasks.id, agents.taskId))
+    .where(eq(agents.id, input.agentId))
+    .limit(1);
+  if (owner === undefined) return false;
+  const markerFields = marker && state === "errored" ? spawnFailureMarkerFields(marker) : {};
+  let markerEvent: Awaited<ReturnType<typeof insertTaskEventRow>>;
+  const result = await commitOptionalTaskCardMutation<string | null>(
+    db,
+    {
+      taskId: owner.taskId,
+      projectId: owner.projectId,
+      writerKind: "agent",
+      entitySources: ["agents"],
+      signals: [{ tag: "agentChanged" }, { tag: "taskChanged" }],
+    },
+    async (tx) => {
+      if (authority) await authority.assertHeld(tx);
+      if (settlement) {
+        const locked = await lockActiveEffectLeaseForCommit(tx, settlement.lease);
+        if (
+          locked.outcome !== "applied" ||
+          locked.effect.taskId !== owner.taskId ||
+          locked.effect.agentId !== String(input.agentId) ||
+          locked.effect.runtimeId !== input.runtimeId ||
+          locked.effect.executionGeneration !== input.generation ||
+          locked.effect.spawnIncarnationId !== input.spawnIncarnationId
+        )
+          return { changed: false, value: null };
+      }
+      const rows = await tx
+        .update(agents)
+        .set({
+          ...endedSpawnReservationValues(),
+          state,
+          pid: null,
+          ...stoppedAtFor(state),
+          ...runningTimeFor(state),
+          ...markerFields,
+        })
+        .where(
+          and(
+            eq(agents.id, input.agentId),
+            eq(agents.executionGeneration, input.generation),
+            isNull(agents.pid),
+            ...(state === "unknown" ? [eq(agents.state, "working")] : []),
+            ...(input.runtimeId === undefined ? [] : [eq(agents.runtimeId, input.runtimeId)]),
+            ...(input.spawnIncarnationId === undefined
+              ? []
+              : [
+                  input.spawnIncarnationId === null
+                    ? isNull(agents.turnIncarnationId)
+                    : eq(agents.turnIncarnationId, input.spawnIncarnationId),
+                ]),
+          ),
+        )
+        .returning();
+      const claimed = rows[0];
+      if (claimed === undefined) return { changed: false, value: null };
+      if (marker && state === "errored")
+        markerEvent = await insertSpawnFailureMarkerEvent(tx, claimed, marker);
+      else if (settlement?.chatFailure && state === "errored" && input.spawnIncarnationId) {
+        const inserted = await insertChatFailureEvent(tx, {
+          taskId: claimed.taskId,
+          agentId: claimed.id,
+          payload: {
+            type: "SystemExternalFailed",
+            operation: "spawn_preparation",
+            reason: publicFailureReason(settlement.chatFailure.cause),
+          },
+          dedupeKey: `spawn-preparation-failed:${String(claimed.id)}:${String(input.generation)}:${input.spawnIncarnationId}`,
+        });
+        if (inserted.inserted) await collectTaskEventPublication(tx, inserted.row);
+      }
+      return { changed: true, value: claimed.taskId };
+    },
+  ).then((settled) => settled.value);
+  if (markerEvent) await publishInsertedTaskEvent(db, markerEvent);
+  return result !== null;
+}

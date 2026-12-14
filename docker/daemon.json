@@ -1,0 +1,18 @@
+{
+  "storage-driver": "overlay2",
+  "data-root": "/var/lib/docker",
+  "exec-opts": ["native.cgroupdriver=cgroupfs"],
+  "log-driver": "json-file",
+  "log-opts": {
+    "max-size": "10m",
+    "max-file": "3"
+  },
+  "default-ulimits": {
+    "nofile": {
+      "Name": "nofile",
+      "Hard": 1048576,
+      "Soft": 1048576
+    }
+  },
+  "hosts": ["unix:///run/unc-docker/dockerd.sock"]
+}

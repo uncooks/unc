@@ -1,0 +1,468 @@
+import { tryRecordOwnedSourceContext } from "./passive-context";
+import { isAddressed } from "./address";
+import { and, asc, eq, sql } from "drizzle-orm";
+import { createHash } from "node:crypto";
+import type { AppDb } from "@/server/db/client";
+import {
+  integrationInbox,
+  integrationInboxDeliveries,
+  integrationOutbox,
+  integrationReceipts,
+  integrationSubjects,
+} from "@/server/db/schema";
+import type { Tx } from "@/server/task-state/tx";
+import { effectiveInbox, loadEffectiveInbox } from "./occurrence-preparation";
+import {
+  getIntegrationProvider,
+  scopedKey,
+  type ConnectionIdentity,
+  type InboxDelivery,
+  type InboxOccurrence,
+} from "./registry";
+import { dbNow } from "@/server/db/sql-clock";
+import { dueWorkTime } from "@/server/scheduler/due-work-time";
+import { enqueueOutboxOp } from "../outbound/enqueue";
+import { lockIntegrationSubject } from "./subject-lock";
+import { subjectWhere } from "./mutations";
+import { lockRoutingDelivery, settleRoutingDelivery, RoutingRetry } from "./settlement";
+import { processIntegrationDelivery, type RoutingStageHook } from "./processor";
+import { readSenderLinkingUnavailable, senderLinkUnavailableReason } from "./sender-linking";
+
+export interface IdentityHoldOrigin {
+  holdId: string;
+  status: InboxDelivery["status"];
+  expiresAt: Date | null;
+  generation: number;
+  connection: ConnectionIdentity;
+  senderProviderUserId: string;
+  inbox: InboxOccurrence;
+}
+
+/** Provider-neutral snapshot; authority and handlers must recheck their own lifecycle fences. */
+export async function loadIdentityHoldOrigin(
+  db: AppDb | Tx,
+  holdId: string,
+): Promise<IdentityHoldOrigin | null> {
+  const [row] = await db
+    .select({ delivery: integrationInboxDeliveries, inbox: integrationInbox })
+    .from(integrationInboxDeliveries)
+    .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
+    .where(eq(integrationInboxDeliveries.id, holdId))
+    .limit(1);
+  if (!row?.delivery.identityKey) return null;
+  // Prompt coordinates remain stable across leader settlement within a generation.
+  const [leader] = await db
+    .select({ delivery: integrationInboxDeliveries, inbox: integrationInbox })
+    .from(integrationInboxDeliveries)
+    .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
+    .where(
+      and(
+        eq(integrationInboxDeliveries.identityKey, row.delivery.identityKey),
+        eq(integrationInboxDeliveries.identityGeneration, row.delivery.identityGeneration),
+        eq(integrationInboxDeliveries.status, "awaiting_identity"),
+      ),
+    )
+    .orderBy(
+      sql`${integrationInboxDeliveries.identityGroupId} IS NULL DESC`,
+      asc(integrationInboxDeliveries.id),
+    )
+    .limit(1);
+  const origin = leader ?? row;
+  return {
+    holdId,
+    status: origin.delivery.status,
+    expiresAt: origin.delivery.identityExpiresAt,
+    generation: origin.delivery.identityGeneration,
+    connection: {
+      accountId: origin.inbox.accountId,
+      provider: origin.inbox.provider,
+      connectionKey: origin.inbox.connectionKey,
+    },
+    senderProviderUserId: origin.inbox.actor.providerUserId,
+    inbox: effectiveInbox(origin.inbox, origin.delivery),
+  };
+}
+
+const HOLD_TTL_MS = 24 * 60 * 60 * 1000;
+const IDENTITY_POLL_MS = 60_000;
+
+export function identityHoldKey(
+  inbox: ConnectionIdentity & {
+    actor: { providerUserId: string };
+    conversationKey?: string | null;
+    subjectKey?: string | null;
+    occurrenceId: string;
+  },
+): string {
+  return scopedKey(
+    inbox,
+    "identity",
+    JSON.stringify([
+      inbox.actor.providerUserId,
+      inbox.conversationKey ?? inbox.subjectKey ?? inbox.occurrenceId,
+    ]),
+  );
+}
+
+export async function lockIdentityHoldKey(tx: Tx, key: string) {
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
+}
+
+/** Group gate precedes sorted delivery rows, then subject arbitration. */
+export async function lockIdentityHoldGroup(tx: Tx, key: string): Promise<InboxDelivery[]> {
+  await lockIdentityHoldKey(tx, key);
+  const members = await tx
+    .select()
+    .from(integrationInboxDeliveries)
+    .where(eq(integrationInboxDeliveries.identityKey, key))
+    .orderBy(asc(integrationInboxDeliveries.id))
+    .for("update");
+  const active = members.filter((row) => row.status === "awaiting_identity");
+  for (const generation of new Set(active.map((row) => row.identityGeneration))) {
+    const live = active.filter((row) => row.identityGeneration === generation);
+    if (live.some((row) => !row.identityGroupId)) continue;
+    const leader = live[0];
+    if (!leader) continue;
+    await tx
+      .update(integrationInboxDeliveries)
+      .set({ identityGroupId: leader.id })
+      .where(
+        and(
+          eq(integrationInboxDeliveries.identityKey, key),
+          eq(integrationInboxDeliveries.identityGeneration, generation),
+        ),
+      );
+    await tx
+      .update(integrationInboxDeliveries)
+      .set({ identityGroupId: null, dueAt: dbNow() })
+      .where(eq(integrationInboxDeliveries.id, leader.id));
+    for (const member of members.filter((row) => row.identityGeneration === generation))
+      member.identityGroupId = member.id === leader.id ? null : leader.id;
+  }
+  return members;
+}
+
+export async function settleIdentityHeldDelivery(
+  tx: Tx,
+  delivery: InboxDelivery,
+  reason: string,
+): Promise<void> {
+  if (delivery.identityKey) await lockIdentityHoldGroup(tx, delivery.identityKey);
+  const decision = ["deleted_before_identity", "identity_required_unaddressed"].includes(reason)
+    ? "ignored"
+    : "refused";
+  await tx
+    .update(integrationInboxDeliveries)
+    .set({
+      status: "settled",
+      identityHoldActive: false,
+      decision,
+      reason,
+      settledAt: dbNow(),
+      dueAt: null,
+      claimToken: null,
+      claimUntil: null,
+    })
+    .where(eq(integrationInboxDeliveries.id, delivery.id));
+  if (delivery.receiptId)
+    await tx
+      .update(integrationReceipts)
+      .set({ decision, reason, updatedAt: dbNow() })
+      .where(eq(integrationReceipts.id, delivery.receiptId));
+  if (delivery.identityKey) await lockIdentityHoldGroup(tx, delivery.identityKey);
+}
+
+/** Demand is durable before provider authority is acquired in a separately ordered transaction. */
+async function enqueueIdentityPrompt(db: AppDb, holdId: string): Promise<void> {
+  try {
+    await db.transaction(async (tx) => {
+      const hold = await loadIdentityHoldOrigin(tx, holdId);
+      if (hold?.status !== "awaiting_identity" || !isAddressed(hold.inbox)) return;
+      const [anchor] = await tx
+        .select()
+        .from(integrationInboxDeliveries)
+        .where(eq(integrationInboxDeliveries.id, holdId));
+      if (!anchor?.identityKey) return;
+      // An existing operation retains sent/ambiguous/pending state through promotion.
+      const [existing] = await tx
+        .select({ id: integrationOutbox.id })
+        .from(integrationOutbox)
+        .innerJoin(
+          integrationInboxDeliveries,
+          eq(integrationInboxDeliveries.id, integrationOutbox.identityHoldId),
+        )
+        .where(
+          and(
+            eq(integrationInboxDeliveries.identityKey, anchor.identityKey),
+            eq(integrationInboxDeliveries.identityGeneration, hold.generation),
+            eq(integrationOutbox.op, "identity_prompt"),
+          ),
+        )
+        .limit(1);
+      if (existing) return;
+      await enqueueOutboxOp(tx, {
+        subject: {
+          kind: "connection_user",
+          connection: hold.connection,
+          recipientProviderUserId: hold.senderProviderUserId,
+          authorization: { identity_hold: holdId },
+          originChannel: null,
+        },
+        op: "identity_prompt",
+        payload: { op: "identity_prompt", holdId, reason: "identity_required" },
+        actor: { kind: "system" },
+        idempotencyKey: `identity-prompt:${createHash("sha256").update(anchor.identityKey).digest("hex")}:${String(hold.generation)}`,
+      });
+    });
+  } catch {
+    // The held delivery is the durable demand; its next poll retries prompt publication.
+  }
+}
+
+/** Reactivate the frozen delivery, never reconstruct candidates or reset its retry budget. */
+export async function resumeIdentityHolds(
+  db: AppDb,
+  connection: ConnectionIdentity,
+  providerUserId: string,
+): Promise<void> {
+  const snapshots = await db
+    .select({ delivery: integrationInboxDeliveries, inbox: integrationInbox })
+    .from(integrationInboxDeliveries)
+    .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
+    .where(
+      and(
+        eq(integrationInbox.accountId, connection.accountId),
+        eq(integrationInbox.provider, connection.provider),
+        eq(integrationInbox.connectionKey, connection.connectionKey),
+        eq(integrationInboxDeliveries.status, "awaiting_identity"),
+      ),
+    )
+    .orderBy(asc(integrationInboxDeliveries.admittedAt), asc(integrationInboxDeliveries.id));
+  const keys = [
+    ...new Set(
+      snapshots
+        .filter((row) => row.inbox.actor.providerUserId === providerUserId)
+        .map((row) => row.delivery.identityKey)
+        .filter((key): key is string => key !== null),
+    ),
+  ].sort();
+  const activated: string[] = [];
+  for (const key of keys) {
+    await db.transaction(async (tx) => {
+      const rows = await lockIdentityHoldGroup(tx, key);
+      const now = await dueWorkTime(tx);
+      for (const row of rows.filter((row) => row.status === "awaiting_identity")) {
+        const inbox = await loadEffectiveInbox(tx, row);
+        if (
+          !inbox ||
+          inbox.accountId !== connection.accountId ||
+          inbox.provider !== connection.provider ||
+          inbox.connectionKey !== connection.connectionKey ||
+          inbox.actor.providerUserId !== providerUserId
+        )
+          continue;
+        if (row.identityExpiresAt && row.identityExpiresAt <= now) {
+          await settleIdentityHeldDelivery(tx, row, "identity_expired");
+          continue;
+        }
+        const sender =
+          inbox.actor.uncUserId ??
+          (await getIntegrationProvider(inbox.provider).resolveSender?.(tx, inbox));
+        if (sender && typeof sender === "object") continue;
+        // Null after a mapping removal is context-only on the ordinary admission path.
+        await tx
+          .update(integrationInboxDeliveries)
+          .set({
+            status: "pending",
+            identityHoldActive: false,
+            decision: null,
+            reason: null,
+            dueAt: dbNow(),
+            claimToken: null,
+            claimUntil: null,
+          })
+          .where(eq(integrationInboxDeliveries.id, row.id));
+        if (row.receiptId)
+          await tx
+            .update(integrationReceipts)
+            .set({ decision: null, reason: null, updatedAt: dbNow() })
+            .where(eq(integrationReceipts.id, row.receiptId));
+        activated.push(row.id);
+      }
+    });
+  }
+  const order = new Map(snapshots.map((row, i) => [row.delivery.id, i]));
+  activated.sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0));
+  for (const id of activated) await processIntegrationDelivery(db, id);
+}
+
+export const routeIdentityHold: RoutingStageHook = async (db, context) => {
+  const { inbox, delivery } = context;
+  const provider = getIntegrationProvider(inbox.provider);
+  if (delivery.status === "awaiting_identity" && !isAddressed(inbox)) {
+    await db.transaction(async (tx) => {
+      await settleIdentityHeldDelivery(tx, delivery, "identity_required_unaddressed");
+    });
+    return true;
+  }
+  if (delivery.status === "awaiting_identity") {
+    await resumeIdentityHolds(db, inbox, inbox.actor.providerUserId);
+    const [current] = await db
+      .select()
+      .from(integrationInboxDeliveries)
+      .where(eq(integrationInboxDeliveries.id, delivery.id));
+    if (current?.status === "awaiting_identity") {
+      await enqueueIdentityPrompt(db, current.identityGroupId ?? current.id);
+      await db.transaction(async (tx) => {
+        await lockIdentityHoldGroup(tx, current.identityKey ?? identityHoldKey(inbox));
+        const live = await lockRoutingDelivery(tx, delivery);
+        const now = await dueWorkTime(tx);
+        await tx
+          .update(integrationInboxDeliveries)
+          .set({
+            dueAt: new Date(
+              Math.min(
+                live.identityExpiresAt?.getTime() ?? now.getTime(),
+                now.getTime() + IDENTITY_POLL_MS,
+              ),
+            ),
+          })
+          .where(eq(integrationInboxDeliveries.id, live.id));
+      });
+    }
+    return true;
+  }
+  if (
+    !provider.supportsPendingIdentity ||
+    !context.senderResolution ||
+    typeof context.senderResolution !== "object" ||
+    inbox.actor.machine ||
+    inbox.actor.isBot ||
+    (inbox.eventClass !== "fresh" && inbox.eventClass !== "state_fact")
+  )
+    return false;
+  const addressed = isAddressed(inbox);
+  if (!addressed && (await tryRecordOwnedSourceContext(db, context))) return true;
+  const unavailable =
+    context.senderLinkingUnavailable ?? (await readSenderLinkingUnavailable(db, inbox));
+  if (!addressed || unavailable) {
+    await db.transaction(async (tx) => {
+      const live = await lockRoutingDelivery(tx, delivery);
+      await settleRoutingDelivery(
+        tx,
+        live,
+        "ignored",
+        unavailable ? senderLinkUnavailableReason : "identity_required_unaddressed",
+      );
+    });
+    return true;
+  }
+  const key = identityHoldKey(inbox);
+  const holdId = await db.transaction(async (tx) => {
+    const now = await dueWorkTime(tx);
+    const defaultExpiry = new Date(now.getTime() + HOLD_TTL_MS);
+    const observed = await tx
+      .select()
+      .from(integrationInboxDeliveries)
+      .where(eq(integrationInboxDeliveries.identityKey, key));
+    const observedRoot = observed.find(
+      (row) =>
+        row.status === "awaiting_identity" &&
+        !row.identityGroupId &&
+        row.identityExpiresAt &&
+        row.identityExpiresAt > now,
+    );
+    const observedGeneration =
+      observedRoot?.identityGeneration ??
+      Math.max(0, ...observed.map((row) => row.identityGeneration)) + 1;
+    // Provider installation/claim authority precedes the group and delivery locks.
+    const armed = await provider.armIdentityPending?.(tx, {
+      inbox,
+      delivery,
+      holdId: observedRoot?.id ?? delivery.id,
+      generation: observedGeneration,
+      expiresAt: observedRoot?.identityExpiresAt ?? defaultExpiry,
+      witness: context.witness,
+    });
+    const members = await lockIdentityHoldGroup(tx, key);
+    const live = await lockRoutingDelivery(tx, delivery);
+    const sender = inbox.actor.uncUserId ?? (await provider.resolveSender?.(tx, inbox));
+    if (!sender || typeof sender === "string") return null;
+    for (const member of members.filter(
+      (row) =>
+        row.status === "awaiting_identity" && row.identityExpiresAt && row.identityExpiresAt <= now,
+    ))
+      await settleIdentityHeldDelivery(tx, member, "identity_expired");
+    const root = members.find(
+      (row) =>
+        row.status === "awaiting_identity" &&
+        !row.identityGroupId &&
+        row.identityExpiresAt &&
+        row.identityExpiresAt > now,
+    );
+    const generation =
+      root?.identityGeneration ?? Math.max(0, ...members.map((row) => row.identityGeneration)) + 1;
+    if ((root?.id ?? null) !== (observedRoot?.id ?? null) || generation !== observedGeneration)
+      throw new RoutingRetry("identity_group_changed");
+    const expiresAt =
+      root?.identityExpiresAt ??
+      new Date(
+        Math.min(defaultExpiry.getTime(), armed?.expiresAt?.getTime() ?? defaultExpiry.getTime()),
+      );
+    if (inbox.subjectKey) {
+      await lockIntegrationSubject(tx, { ...inbox, subjectKey: inbox.subjectKey });
+      const [slot] = await tx.select().from(integrationSubjects).where(subjectWhere(inbox));
+      if (slot?.tombstone) {
+        await settleRoutingDelivery(tx, live, "ignored", "tombstoned");
+        return null;
+      }
+      if (slot?.canonicalDeliveryId && slot.canonicalDeliveryId !== live.id) {
+        await settleRoutingDelivery(tx, live, "ignored", "subject_already_routed");
+        return null;
+      }
+      await tx
+        .insert(integrationSubjects)
+        .values({
+          accountId: inbox.accountId,
+          provider: inbox.provider,
+          connectionKey: inbox.connectionKey,
+          subjectKey: inbox.subjectKey,
+          canonicalDeliveryId: live.id,
+          handoff: "awaiting_identity",
+          reopenAuthority: inbox.reopenAuthority,
+        })
+        .onConflictDoNothing();
+      await tx
+        .update(integrationSubjects)
+        .set({ canonicalDeliveryId: live.id, handoff: "awaiting_identity", updatedAt: dbNow() })
+        .where(subjectWhere(inbox));
+    }
+    await tx
+      .update(integrationInboxDeliveries)
+      .set({
+        status: "awaiting_identity",
+        identityHoldActive: true,
+        decision: "awaiting_identity",
+        identityKey: key,
+        identityGroupId: root?.id ?? null,
+        identityGeneration: generation,
+        identityExpiresAt: expiresAt,
+        dueAt: new Date(Math.min(expiresAt.getTime(), now.getTime() + IDENTITY_POLL_MS)),
+      })
+      .where(eq(integrationInboxDeliveries.id, live.id));
+    if (live.receiptId)
+      await tx
+        .update(integrationReceipts)
+        .set({ decision: "awaiting_identity", reason: null, updatedAt: dbNow() })
+        .where(eq(integrationReceipts.id, live.receiptId));
+    return root?.id ?? live.id;
+  });
+  if (holdId) await enqueueIdentityPrompt(db, holdId);
+  // A mapping committed before the hold, even if its wake observed no demand.
+  await resumeIdentityHolds(db, inbox, inbox.actor.providerUserId);
+  const [live] = await db
+    .select({ status: integrationInboxDeliveries.status })
+    .from(integrationInboxDeliveries)
+    .where(eq(integrationInboxDeliveries.id, delivery.id));
+  return live?.status === "awaiting_identity" || live?.status === "settled";
+};

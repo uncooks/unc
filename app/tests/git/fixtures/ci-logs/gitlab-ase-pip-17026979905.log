@@ -1,0 +1,280 @@
+2026-10-08T10:27:19.168856Z 00O [0KRunning with gitlab-runner 19.4.1 (3c39fceb)[0;m
+2026-10-08T10:27:19.168873Z 00O [0K  on lyn.fysik.dtu.dk b6XC3srB6, system ID: s_32de9c38ab1c[0;m
+2026-10-08T10:27:19.168876Z 00O [0K  UUID: 019f2f96-491f-7bab-85d5-53b4df4e5e02[0;m
+2026-10-08T10:27:19.168917Z 00O [0K[36;1mResolving secrets[0;m[0;m
+2026-10-08T10:27:19.169111Z 00O section_start:1791455239:prepare_executor[0K
+2026-10-08T10:27:19.169115Z 00O+[0K[36;1mPreparing the "docker" executor[0;m[0;m
+2026-10-08T10:27:19.180310Z 00O [0KUsing Docker executor with image registry.gitlab.com/ase/ase:ase-main ...[0;m
+2026-10-08T10:27:19.710989Z 00O [0KUsing effective pull policy of [always] for container registry.gitlab.com/ase/ase:ase-main[0;m
+2026-10-08T10:27:19.712199Z 00O [0KAuthenticating with credentials from job payload (GitLab Registry)[0;m
+2026-10-08T10:27:19.712210Z 00O [0KPulling docker image registry.gitlab.com/ase/ase:ase-main ...[0;m
+2026-10-08T10:27:20.722589Z 00O [0KUsing docker image sha256:5df4a3ee45f96ec918b64a7c646e42ca22b71afb346006d1532ba971fb4ce383 for registry.gitlab.com/ase/ase:ase-main with digest registry.gitlab.com/ase/ase@sha256:54b12c37431ed6d59c02e545567d7b44acd956b2631638e9d2e06cd8a1fb1168 ...[0;m
+2026-10-08T10:27:20.722606Z 00O section_end:1791455240:prepare_executor[0K
+2026-10-08T10:27:20.722773Z 00O+section_start:1791455240:prepare_script[0K
+2026-10-08T10:27:20.722779Z 00O+[0K[36;1mPreparing environment[0;m[0;m
+2026-10-08T10:27:20.723302Z 00O [0KUsing effective pull policy of [always] for container sha256:30b2d3439d6f9154fe4fa7282e65ab2ad588ca51a37cc6c03fe9ccff7d59c758[0;m
+2026-10-08T10:27:20.921624Z 01O Running on runner-b6xc3srb6-project-470007-concurrent-0 via lyn.fysik.dtu.dk...
+2026-10-08T10:27:21.034369Z 00O section_end:1791455241:prepare_script[0K
+2026-10-08T10:27:21.034942Z 00O+section_start:1791455241:get_sources[0K
+2026-10-08T10:27:21.034948Z 00O+[0K[36;1mGetting source from Git repository[0;m[0;m
+2026-10-08T10:27:21.183552Z 01O [32;1mGitaly correlation ID: a47473c75ab931a2-CPH[0;m
+2026-10-08T10:27:21.187637Z 01O [32;1mFetching changes...[0;m
+2026-10-08T10:27:21.189546Z 01O Reinitialized existing Git repository in /builds/ase/ase/.git/
+2026-10-08T10:27:21.191262Z 01O [32;1mCreated fresh repository.[0;m
+2026-10-08T10:27:22.040042Z 01O [32;1mChecking out 2c1f2ab6 as detached HEAD (ref is simplify-scriv-categories)...[0;m
+2026-10-08T10:27:22.059430Z 01O Removing .pytest_cache/
+2026-10-08T10:27:22.067907Z 01O Removing ase.egg-info/
+2026-10-08T10:27:22.067910Z 01O Removing ase/_4/__pycache__/
+2026-10-08T10:27:22.067910Z 01O Removing ase/_4/calculators/__pycache__/
+2026-10-08T10:27:22.067911Z 01O Removing ase/_4/optimize/__pycache__/
+2026-10-08T10:27:22.067912Z 01O Removing ase/_4/optimize/_symopt/__pycache__/
+2026-10-08T10:27:22.067913Z 01O Removing ase/_4/plugins/__pycache__/
+2026-10-08T10:27:22.067913Z 01O Removing ase/__pycache__/
+2026-10-08T10:27:22.067914Z 01O Removing ase/build/__pycache__/
+2026-10-08T10:27:22.067914Z 01O Removing ase/calculators/__pycache__/
+2026-10-08T10:27:22.067915Z 01O Removing ase/calculators/demon/__pycache__/
+2026-10-08T10:27:22.067915Z 01O Removing ase/calculators/exciting/__pycache__/
+2026-10-08T10:27:22.067916Z 01O Removing ase/calculators/lammps/__pycache__/
+2026-10-08T10:27:22.067916Z 01O Removing ase/calculators/openmx/__pycache__/
+2026-10-08T10:27:22.067916Z 01O Removing ase/calculators/siesta/__pycache__/
+2026-10-08T10:27:22.067917Z 01O Removing ase/calculators/turbomole/__pycache__/
+2026-10-08T10:27:22.067917Z 01O Removing ase/calculators/vasp/__pycache__/
+2026-10-08T10:27:22.067918Z 01O Removing ase/cli/__pycache__/
+2026-10-08T10:27:22.067918Z 01O Removing ase/cluster/__pycache__/
+2026-10-08T10:27:22.067919Z 01O Removing ase/collections/__pycache__/
+2026-10-08T10:27:22.067919Z 01O Removing ase/constraints/__pycache__/
+2026-10-08T10:27:22.067919Z 01O Removing ase/data/__pycache__/
+2026-10-08T10:27:22.067920Z 01O Removing ase/db/__pycache__/
+2026-10-08T10:27:22.067920Z 01O Removing ase/dft/__pycache__/
+2026-10-08T10:27:22.067921Z 01O Removing ase/geometry/__pycache__/
+2026-10-08T10:27:22.067921Z 01O Removing ase/geometry/dimensionality/__pycache__/
+2026-10-08T10:27:22.067921Z 01O Removing ase/gui/__pycache__/
+2026-10-08T10:27:22.067922Z 01O Removing ase/io/__pycache__/
+2026-10-08T10:27:22.067922Z 01O Removing ase/io/castep/__pycache__/
+2026-10-08T10:27:22.074356Z 01O Removing ase/io/espresso_namelist/__pycache__/
+2026-10-08T10:27:22.074358Z 01O Removing ase/io/nwchem/__pycache__/
+2026-10-08T10:27:22.074359Z 01O Removing ase/io/octopus/__pycache__/
+2026-10-08T10:27:22.074361Z 01O Removing ase/io/runner/__pycache__/
+2026-10-08T10:27:22.074362Z 01O Removing ase/io/vasp_parsers/__pycache__/
+2026-10-08T10:27:22.074363Z 01O Removing ase/lattice/__pycache__/
+2026-10-08T10:27:22.074365Z 01O Removing ase/md/__pycache__/
+2026-10-08T10:27:22.074366Z 01O Removing ase/mep/__pycache__/
+2026-10-08T10:27:22.074367Z 01O Removing ase/optimize/__pycache__/
+2026-10-08T10:27:22.074369Z 01O Removing ase/optimize/gpmin/__pycache__/
+2026-10-08T10:27:22.074370Z 01O Removing ase/optimize/precon/__pycache__/
+2026-10-08T10:27:22.074371Z 01O Removing ase/spacegroup/__pycache__/
+2026-10-08T10:27:22.074373Z 01O Removing ase/spectrum/__pycache__/
+2026-10-08T10:27:22.074374Z 01O Removing ase/test/__pycache__/
+2026-10-08T10:27:22.074375Z 01O Removing ase/test/ase4/__pycache__/
+2026-10-08T10:27:22.074376Z 01O Removing ase/test/ase4/atoms/__pycache__/
+2026-10-08T10:27:22.074378Z 01O Removing ase/test/ase4/calculator/__pycache__/
+2026-10-08T10:27:22.074379Z 01O Removing ase/test/ase4/optimize/__pycache__/
+2026-10-08T10:27:22.074380Z 01O Removing ase/test/ase4/symopt/__pycache__/
+2026-10-08T10:27:22.074382Z 01O Removing ase/test/atoms/__pycache__/
+2026-10-08T10:27:22.074383Z 01O Removing ase/test/bandstructure/__pycache__/
+2026-10-08T10:27:22.074384Z 01O Removing ase/test/bravais/__pycache__/
+2026-10-08T10:27:22.074386Z 01O Removing ase/test/build_/__pycache__/
+2026-10-08T10:27:22.074387Z 01O Removing ase/test/calculator/__pycache__/
+2026-10-08T10:27:22.074388Z 01O Removing ase/test/calculator/abinit/__pycache__/
+2026-10-08T10:27:22.074390Z 01O Removing ase/test/calculator/ace/__pycache__/
+2026-10-08T10:27:22.074391Z 01O Removing ase/test/calculator/aims/__pycache__/
+2026-10-08T10:27:22.077296Z 01O Removing ase/test/calculator/amber/__pycache__/
+2026-10-08T10:27:22.077315Z 01O Removing ase/test/calculator/castep/__pycache__/
+2026-10-08T10:27:22.077316Z 01O Removing ase/test/calculator/cp2k/__pycache__/
+2026-10-08T10:27:22.077316Z 01O Removing ase/test/calculator/crystal/__pycache__/
+2026-10-08T10:27:22.077317Z 01O Removing ase/test/calculator/demon/__pycache__/
+2026-10-08T10:27:22.077317Z 01O Removing ase/test/calculator/demonnano/__pycache__/
+2026-10-08T10:27:22.077318Z 01O Removing ase/test/calculator/dftb/__pycache__/
+2026-10-08T10:27:22.077318Z 01O Removing ase/test/calculator/dmol/__pycache__/
+2026-10-08T10:27:22.077319Z 01O Removing ase/test/calculator/elk/__pycache__/
+2026-10-08T10:27:22.077319Z 01O Removing ase/test/calculator/espresso/__pycache__/
+2026-10-08T10:27:22.077320Z 01O Removing ase/test/calculator/exciting/__pycache__/
+2026-10-08T10:27:22.077320Z 01O Removing ase/test/calculator/gamess_us/__pycache__/
+2026-10-08T10:27:22.077321Z 01O Removing ase/test/calculator/gaussian/__pycache__/
+2026-10-08T10:27:22.077321Z 01O Removing ase/test/calculator/gpaw_/__pycache__/
+2026-10-08T10:27:22.077321Z 01O Removing ase/test/calculator/gromacs/__pycache__/
+2026-10-08T10:27:22.077322Z 01O Removing ase/test/calculator/kim/__pycache__/
+2026-10-08T10:27:22.077322Z 01O Removing ase/test/calculator/lammps/__pycache__/
+2026-10-08T10:27:22.077323Z 01O Removing ase/test/calculator/lammpslib/__pycache__/
+2026-10-08T10:27:22.077323Z 01O Removing ase/test/calculator/lammpsrun/__pycache__/
+2026-10-08T10:27:22.077324Z 01O Removing ase/test/calculator/nwchem/__pycache__/
+2026-10-08T10:27:22.077324Z 01O Removing ase/test/calculator/octopus/__pycache__/
+2026-10-08T10:27:22.082777Z 01O Removing ase/test/calculator/onetep/__pycache__/
+2026-10-08T10:27:22.082779Z 01O Removing ase/test/calculator/openmx/__pycache__/
+2026-10-08T10:27:22.082780Z 01O Removing ase/test/calculator/plumed/__pycache__/
+2026-10-08T10:27:22.082782Z 01O Removing ase/test/calculator/psi4/__pycache__/
+2026-10-08T10:27:22.082783Z 01O Removing ase/test/calculator/qchem/__pycache__/
+2026-10-08T10:27:22.082785Z 01O Removing ase/test/calculator/siesta/__pycache__/
+2026-10-08T10:27:22.082786Z 01O Removing ase/test/calculator/siesta/lrtddft/__pycache__/
+2026-10-08T10:27:22.082788Z 01O Removing ase/test/calculator/socketio/__pycache__/
+2026-10-08T10:27:22.082789Z 01O Removing ase/test/calculator/turbomole/__pycache__/
+2026-10-08T10:27:22.082790Z 01O Removing ase/test/calculator/vasp/__pycache__/
+2026-10-08T10:27:22.082792Z 01O Removing ase/test/cell/__pycache__/
+2026-10-08T10:27:22.082793Z 01O Removing ase/test/cli/__pycache__/
+2026-10-08T10:27:22.082794Z 01O Removing ase/test/constraints/__pycache__/
+2026-10-08T10:27:22.082796Z 01O Removing ase/test/db/__pycache__/
+2026-10-08T10:27:22.082797Z 01O Removing ase/test/dft/__pycache__/
+2026-10-08T10:27:22.082798Z 01O Removing ase/test/emt/__pycache__/
+2026-10-08T10:27:22.082800Z 01O Removing ase/test/filter/__pycache__/
+2026-10-08T10:27:22.082801Z 01O Removing ase/test/fio/__pycache__/
+2026-10-08T10:27:22.082802Z 01O Removing ase/test/fio/aims/__pycache__/
+2026-10-08T10:27:22.082804Z 01O Removing ase/test/fio/castep/__pycache__/
+2026-10-08T10:27:22.082805Z 01O Removing ase/test/fio/exciting/__pycache__/
+2026-10-08T10:27:22.082806Z 01O Removing ase/test/fio/octopus/__pycache__/
+2026-10-08T10:27:22.082808Z 01O Removing ase/test/fio/runner/__pycache__/
+2026-10-08T10:27:22.104526Z 01O Removing ase/test/fio/vasp/__pycache__/
+2026-10-08T10:27:22.104527Z 01O Removing ase/test/forcefields/__pycache__/
+2026-10-08T10:27:22.104528Z 01O Removing ase/test/geometry/__pycache__/
+2026-10-08T10:27:22.104528Z 01O Removing ase/test/lammpsdata/__pycache__/
+2026-10-08T10:27:22.104529Z 01O Removing ase/test/md/__pycache__/
+2026-10-08T10:27:22.104529Z 01O Removing ase/test/neb/__pycache__/
+2026-10-08T10:27:22.104530Z 01O Removing ase/test/neighbor/__pycache__/
+2026-10-08T10:27:22.104530Z 01O Removing ase/test/optimize/__pycache__/
+2026-10-08T10:27:22.104531Z 01O Removing ase/test/precon/__pycache__/
+2026-10-08T10:27:22.104531Z 01O Removing ase/test/spacegroup/__pycache__/
+2026-10-08T10:27:22.104546Z 01O Removing ase/test/spectrum/__pycache__/
+2026-10-08T10:27:22.104546Z 01O Removing ase/test/standardization/__pycache__/
+2026-10-08T10:27:22.104547Z 01O Removing ase/test/testdata/rotated_bz-failed-diff.png
+2026-10-08T10:27:22.104547Z 01O Removing ase/test/transport/__pycache__/
+2026-10-08T10:27:22.104548Z 01O Removing ase/test/vibrations/__pycache__/
+2026-10-08T10:27:22.104548Z 01O Removing ase/transport/__pycache__/
+2026-10-08T10:27:22.104548Z 01O Removing ase/utils/__pycache__/
+2026-10-08T10:27:22.104549Z 01O Removing ase/vibrations/__pycache__/
+2026-10-08T10:27:22.104549Z 01O Removing ase/visualize/__pycache__/
+2026-10-08T10:27:22.104550Z 01O Removing pip-cache/
+2026-10-08T10:27:22.136361Z 01O 
+2026-10-08T10:27:22.136412Z 01O [32;1mSkipping Git submodules setup[0;m
+2026-10-08T10:27:22.255831Z 00O section_end:1791455242:get_sources[0K
+2026-10-08T10:27:22.256340Z 00O+section_start:1791455242:restore_cache[0K
+2026-10-08T10:27:22.256349Z 00O+[0K[36;1mRestoring cache[0;m[0;m
+2026-10-08T10:27:22.457504Z 01O [32;1mChecking cache for main-1-protected...[0;m
+2026-10-08T10:27:22.504587Z 01E No URL provided, cache will not be downloaded from shared cache server. Instead a local version of cache will be extracted.[0;m 
+2026-10-08T10:27:22.508557Z 01O [32;1mSuccessfully extracted cache[0;m
+2026-10-08T10:27:23.913228Z 00O section_end:1791455243:restore_cache[0K
+2026-10-08T10:27:23.915231Z 00O+section_start:1791455243:step_script[0K
+2026-10-08T10:27:23.915249Z 00O+[0K[36;1mExecuting "step_script" stage of the job script[0;m[0;m
+2026-10-08T10:27:23.915284Z 00O [0KUsing effective pull policy of [always] for container registry.gitlab.com/ase/ase:ase-main[0;m
+2026-10-08T10:27:23.917184Z 00O [0KUsing docker image sha256:5df4a3ee45f96ec918b64a7c646e42ca22b71afb346006d1532ba971fb4ce383 for registry.gitlab.com/ase/ase:ase-main with digest registry.gitlab.com/ase/ase@sha256:54b12c37431ed6d59c02e545567d7b44acd956b2631638e9d2e06cd8a1fb1168 ...[0;m
+2026-10-08T10:27:24.149611Z 01O [32;1m$ python --version[0;m
+2026-10-08T10:27:24.151031Z 01O Python 3.14.5
+2026-10-08T10:27:24.151204Z 01O [32;1m$ pip install --upgrade pytest-cov>=7.0.0 coverage>=7.10.6[0;m
+2026-10-08T10:27:26.192200Z 01E 
+2026-10-08T10:27:26.192204Z 01E [notice] A new release of pip is available: 26.1.1 -> 26.2.1
+2026-10-08T10:27:26.192205Z 01E [notice] To update, run: pip install --upgrade pip
+2026-10-08T10:27:26.283229Z 01O [32;1m$ pip install --no-deps --editable .[0;m
+2026-10-08T10:27:27.532827Z 01O Defaulting to user installation because normal site-packages is not writeable
+2026-10-08T10:27:27.571825Z 01O Obtaining file:///builds/ase/ase
+2026-10-08T10:27:27.573525Z 01E 
+2026-10-08T10:27:27.573528Z 01E [notice] A new release of pip is available: 26.1.1 -> 26.2.1
+2026-10-08T10:27:27.573528Z 01E [notice] To update, run: pip install --upgrade pip
+2026-10-08T10:27:27.577881Z 01E ERROR: Exception:
+2026-10-08T10:27:27.577883Z 01E Traceback (most recent call last):
+2026-10-08T10:27:27.577884Z 01E   File "/usr/local/lib/python3.14/site-packages/pip/_internal/cli/base_command.py", line 109, in _run_wrapper
+2026-10-08T10:27:27.577884Z 01E     status = _inner_run()
+2026-10-08T10:27:27.577885Z 01E   File "/usr/local/lib/python3.14/site-packages/pip/_internal/cli/base_command.py", line 102, in _inner_run
+2026-10-08T10:27:27.577886Z 01E     return self.run(options, args)
+2026-10-08T10:27:27.577886Z 01E            ~~~~~~~~^^^^^^^^^^^^^^^
+2026-10-08T10:27:27.577886Z 01E   File "/usr/local/lib/python3.14/site-packages/pip/_internal/cli/req_command.py", line 101, in wrapper
+2026-10-08T10:27:27.577887Z 01E     return func(self, options, args)
+2026-10-08T10:27:27.577887Z 01E   File "/usr/local/lib/python3.14/site-packages/pip/_internal/commands/install.py", line 479, in run
+2026-10-08T10:27:27.577888Z 01E     requirement_set = resolver.resolve(
+2026-10-08T10:27:27.577888Z 01E         reqs, check_supported_wheels=not options.target_dir
+2026-10-08T10:27:27.577889Z 01E     )
+2026-10-08T10:27:27.577889Z 01E   File "/usr/local/lib/python3.14/site-packages/pip/_internal/resolution/resolvelib/resolver.py", line 79, in resolve
+2026-10-08T10:27:27.577924Z 01E     collected = self.factory.collect_root_requirements(root_reqs)
+2026-10-08T10:27:27.577925Z 01E   File "/usr/local/lib/python3.14/site-packages/pip/_internal/resolution/resolvelib/factory.py", line 597, in collect_root_requirements
+2026-10-08T10:27:27.577926Z 01E     reqs = list(
+2026-10-08T10:27:27.577926Z 01E         self._make_requirements_from_install_req(
+2026-10-08T10:27:27.577927Z 01E     ...<2 lines>...
+2026-10-08T10:27:27.577927Z 01E         )
+2026-10-08T10:27:27.577928Z 01E     )
+2026-10-08T10:27:27.577928Z 01E   File "/usr/local/lib/python3.14/site-packages/pip/_internal/resolution/resolvelib/factory.py", line 553, in _make_requirements_from_install_req
+2026-10-08T10:27:27.577929Z 01E     cand = self._make_base_candidate_from_link(
+2026-10-08T10:27:27.577929Z 01E         ireq.link,
+2026-10-08T10:27:27.577930Z 01E     ...<2 lines>...
+2026-10-08T10:27:27.577930Z 01E         version=None,
+2026-10-08T10:27:27.577931Z 01E     )
+2026-10-08T10:27:27.577931Z 01E   File "/usr/local/lib/python3.14/site-packages/pip/_internal/resolution/resolvelib/factory.py", line 207, in _make_base_candidate_from_link
+2026-10-08T10:27:27.577932Z 01E     self._editable_candidate_cache[link] = EditableCandidate(
+2026-10-08T10:27:27.577932Z 01E                                            ~~~~~~~~~~~~~~~~~^
+2026-10-08T10:27:27.577933Z 01E         link,
+2026-10-08T10:27:27.577933Z 01E         ^^^^^
+2026-10-08T10:27:27.577934Z 01E     ...<3 lines>...
+2026-10-08T10:27:27.577934Z 01E         version=version,
+2026-10-08T10:27:27.577934Z 01E         ^^^^^^^^^^^^^^^^
+2026-10-08T10:27:27.577935Z 01E     )
+2026-10-08T10:27:27.577935Z 01E     ^
+2026-10-08T10:27:27.577935Z 01E   File "/usr/local/lib/python3.14/site-packages/pip/_internal/resolution/resolvelib/candidates.py", line 351, in __init__
+2026-10-08T10:27:27.577936Z 01E     super().__init__(
+2026-10-08T10:27:27.577937Z 01E     ~~~~~~~~~~~~~~~~^
+2026-10-08T10:27:27.577937Z 01E         link=link,
+2026-10-08T10:27:27.577937Z 01E         ^^^^^^^^^^
+2026-10-08T10:27:27.577938Z 01E     ...<4 lines>...
+2026-10-08T10:27:27.577938Z 01E         version=version,
+2026-10-08T10:27:27.577938Z 01E         ^^^^^^^^^^^^^^^^
+2026-10-08T10:27:27.577939Z 01E     )
+2026-10-08T10:27:27.577939Z 01E     ^
+2026-10-08T10:27:27.577940Z 01E   File "/usr/local/lib/python3.14/site-packages/pip/_internal/resolution/resolvelib/candidates.py", line 168, in __init__
+2026-10-08T10:27:27.577940Z 01E     self.dist = self._prepare()
+2026-10-08T10:27:27.577941Z 01E                 ~~~~~~~~~~~~~^^
+2026-10-08T10:27:27.577941Z 01E   File "/usr/local/lib/python3.14/site-packages/pip/_internal/resolution/resolvelib/candidates.py", line 246, in _prepare
+2026-10-08T10:27:27.577942Z 01E     dist = self._prepare_distribution()
+2026-10-08T10:27:27.577942Z 01E   File "/usr/local/lib/python3.14/site-packages/pip/_internal/resolution/resolvelib/candidates.py", line 361, in _prepare_distribution
+2026-10-08T10:27:27.577943Z 01E     return self._factory.preparer.prepare_editable_requirement(self._ireq)
+2026-10-08T10:27:27.577944Z 01E            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^
+2026-10-08T10:27:27.577944Z 01E   File "/usr/local/lib/python3.14/site-packages/pip/_internal/operations/prepare.py", line 717, in prepare_editable_requirement
+2026-10-08T10:27:27.577945Z 01E     dist = _get_prepared_distribution(
+2026-10-08T10:27:27.577945Z 01E         req,
+2026-10-08T10:27:27.577946Z 01E     ...<3 lines>...
+2026-10-08T10:27:27.577946Z 01E         self.check_build_deps,
+2026-10-08T10:27:27.577946Z 01E     )
+2026-10-08T10:27:27.577947Z 01E   File "/usr/local/lib/python3.14/site-packages/pip/_internal/operations/prepare.py", line 77, in _get_prepared_distribution
+2026-10-08T10:27:27.577948Z 01E     abstract_dist.prepare_distribution_metadata(
+2026-10-08T10:27:27.577948Z 01E     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^
+2026-10-08T10:27:27.577949Z 01E         build_env_installer, build_isolation, check_build_deps
+2026-10-08T10:27:27.577952Z 01E         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+2026-10-08T10:27:27.577953Z 01E     )
+2026-10-08T10:27:27.577953Z 01E     ^
+2026-10-08T10:27:27.577954Z 01E   File "/usr/local/lib/python3.14/site-packages/pip/_internal/distributions/sdist.py", line 42, in prepare_distribution_metadata
+2026-10-08T10:27:27.577954Z 01E     self.req.load_pyproject_toml()
+2026-10-08T10:27:27.577955Z 01E     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+2026-10-08T10:27:27.577955Z 01E   File "/usr/local/lib/python3.14/site-packages/pip/_internal/req/req_install.py", line 492, in load_pyproject_toml
+2026-10-08T10:27:27.577956Z 01E     pyproject_toml_data = load_pyproject_toml(
+2026-10-08T10:27:27.577956Z 01E         self.pyproject_toml_path, self.setup_py_path, str(self)
+2026-10-08T10:27:27.577957Z 01E     )
+2026-10-08T10:27:27.577957Z 01E   File "/usr/local/lib/python3.14/site-packages/pip/_internal/pyproject.py", line 64, in load_pyproject_toml
+2026-10-08T10:27:27.577958Z 01E     pp_toml = tomllib.loads(f.read())
+2026-10-08T10:27:27.577958Z 01E   File "/usr/local/lib/python3.14/tomllib/_parser.py", line 174, in loads
+2026-10-08T10:27:27.577959Z 01E     pos = key_value_rule(src, pos, out, header, parse_float)
+2026-10-08T10:27:27.577960Z 01E   File "/usr/local/lib/python3.14/tomllib/_parser.py", line 403, in key_value_rule
+2026-10-08T10:27:27.577960Z 01E     pos, key, value = parse_key_value_pair(src, pos, parse_float)
+2026-10-08T10:27:27.577961Z 01E                       ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+2026-10-08T10:27:27.577961Z 01E   File "/usr/local/lib/python3.14/tomllib/_parser.py", line 446, in parse_key_value_pair
+2026-10-08T10:27:27.577962Z 01E     pos, value = parse_value(src, pos, parse_float)
+2026-10-08T10:27:27.577962Z 01E                  ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+2026-10-08T10:27:27.577963Z 01E   File "/usr/local/lib/python3.14/tomllib/_parser.py", line 695, in parse_value
+2026-10-08T10:27:27.577963Z 01E     return parse_array(src, pos, parse_float)
+2026-10-08T10:27:27.577964Z 01E   File "/usr/local/lib/python3.14/tomllib/_parser.py", line 505, in parse_array
+2026-10-08T10:27:27.577964Z 01E     raise TOMLDecodeError("Unclosed array", src, pos)
+2026-10-08T10:27:27.577965Z 01E tomllib.TOMLDecodeError: Unclosed array (at line 154, column 5)
+2026-10-08T10:27:27.912674Z 00O section_end:1791455247:step_script[0K
+2026-10-08T10:27:27.913078Z 00O+section_start:1791455247:after_script[0K
+2026-10-08T10:27:27.913099Z 00O+[0K[36;1mRunning after_script[0;m[0;m
+2026-10-08T10:27:28.041243Z 01O [32;1mRunning after script...[0;m
+2026-10-08T10:27:28.041258Z 01O [32;1m$ coverage xml[0;m
+2026-10-08T10:27:28.440565Z 01O Couldn't read config file pyproject.toml: Unclosed array (at line 154, column 5)
+2026-10-08T10:27:28.705874Z 00O section_end:1791455248:after_script[0K
+2026-10-08T10:27:28.705885Z 00O+[0;33mWARNING: after_script failed, but job will continue unaffected: exit code 1[0;m
+2026-10-08T10:27:28.706784Z 00O section_start:1791455248:upload_artifacts_on_failure[0K
+2026-10-08T10:27:28.706791Z 00O+[0K[36;1mUploading artifacts for failed job[0;m[0;m
+2026-10-08T10:27:28.884132Z 01O [32;1mUploading artifacts...[0;m
+2026-10-08T10:27:28.925031Z 01E [0;33mWARNING: report.xml: no matching files. Ensure that the artifact path is relative to the working directory (/builds/ase/ase)[0;m 
+2026-10-08T10:27:28.925037Z 01E [31;1mERROR: No files to upload                         [0;m 
+2026-10-08T10:27:28.965731Z 01O [32;1mUploading artifacts...[0;m
+2026-10-08T10:27:29.007683Z 01E [0;33mWARNING: coverage.xml: no matching files. Ensure that the artifact path is relative to the working directory (/builds/ase/ase)[0;m 
+2026-10-08T10:27:29.007687Z 01E [31;1mERROR: No files to upload                         [0;m 
+2026-10-08T10:27:29.176438Z 00O section_end:1791455249:upload_artifacts_on_failure[0K
+2026-10-08T10:27:29.176852Z 00O+section_start:1791455249:cleanup_file_variables[0K
+2026-10-08T10:27:29.176858Z 00O+[0K[36;1mCleaning up project directory and file based variables[0;m[0;m
+2026-10-08T10:27:29.535385Z 00O section_end:1791455249:cleanup_file_variables[0K
+2026-10-08T10:27:29.542323Z 00O [31;1mERROR: Job failed: exit code 2[0;m

@@ -1,0 +1,479 @@
+import { readFileSync } from "node:fs";
+import { z } from "zod";
+import { describe, expect, it } from "vitest";
+import {
+  decodeBase64Url,
+  gitTokenBinding,
+  mcpSecretBinding,
+  mcpStdioSecretBinding,
+  sealedEnvelopeSchema,
+  type SealedEnvelope,
+  type SecretBinding,
+} from "@/lib/sealed-secret";
+import { openSealedSecret } from "../helpers/secrets";
+import {
+  commandAckSchema,
+  gitPushStatusResultSchema,
+  controlPlaneToRuntimeMessageSchema,
+  mcpOAuthRefreshResultSchema,
+  providerOpErrorSchema,
+  providerOpResultSchemas,
+  providerOperationSchema,
+  runtimeSignalSchema,
+  RUNTIME_PROTOCOL_VERSION,
+  RUNTIME_SIGNAL_EXECUTION_IDENTITY,
+} from "@/server/runtime/protocol";
+import { RUNTIME_SIGNAL_AUTHORITY_CLASSIFICATION } from "@/server/runtime/signals";
+
+function fixture(name: string) {
+  return z
+    .json()
+    .parse(
+      JSON.parse(
+        readFileSync(
+          new URL(`../../../runtime/tests/fixtures/${name}.json`, import.meta.url),
+          "utf8",
+        ),
+      ),
+    );
+}
+
+const cases = z
+  .array(z.object({ name: z.string(), message: z.unknown(), acks: z.array(z.unknown()).min(1) }))
+  .parse(fixture("protocol_secret_operations"));
+const key = z
+  .object({ account: z.object({ privateKey: z.string() }) })
+  .parse(fixture("sealed_secret_vectors"));
+
+type Json = z.infer<ReturnType<typeof z.json>>;
+function envelopes(value: Json): SealedEnvelope[] {
+  const parsed = sealedEnvelopeSchema.safeParse(value);
+  if (parsed.success) return [parsed.data];
+  if (Array.isArray(value)) return value.flatMap(envelopes);
+  if (value !== null && typeof value === "object") return Object.values(value).flatMap(envelopes);
+  return [];
+}
+function legacyEnvelopes(value: Json): Json {
+  const parsed = sealedEnvelopeSchema.safeParse(value);
+  if (parsed.success) {
+    const { kid, enc, ct } = parsed.data;
+    return { kid, enc, ct };
+  }
+  if (Array.isArray(value)) return value.map(legacyEnvelopes);
+  if (value !== null && typeof value === "object")
+    return Object.fromEntries(
+      Object.entries(value).map(([name, item]) => [name, legacyEnvelopes(item)]),
+    );
+  return value;
+}
+
+async function checkEnvelope(envelope: SealedEnvelope, expected: SecretBinding): Promise<void> {
+  expect(envelope.v).toBe(2);
+  expect(envelope.bind).toEqual(expected);
+  const privateKey = decodeBase64Url(key.account.privateKey);
+  try {
+    expect(await openSealedSecret(privateKey, envelope)).not.toBe("");
+  } finally {
+    privateKey.fill(0);
+  }
+}
+
+describe("shared secret-operation protocol corpus", () => {
+  it("keeps user lookup host-scoped and validates immutable identity results", () => {
+    expect(
+      providerOperationSchema.parse({ type: "resolveUser", login: "dependabot[bot]" }),
+    ).toEqual({ type: "resolveUser", login: "dependabot[bot]" });
+    expect(
+      providerOperationSchema.safeParse({
+        type: "resolveUser",
+        login: "robot",
+        expectedRepositoryId: "1",
+      }).success,
+    ).toBe(false);
+    for (const login of ["", "a".repeat(257), "bad\nlogin", "bad\u0085login"]) {
+      expect(providerOperationSchema.safeParse({ type: "resolveUser", login }).success).toBe(false);
+    }
+    for (const userId of ["0", "01", "-1", "1".repeat(21)]) {
+      expect(
+        providerOpResultSchemas.resolveUser.safeParse({
+          ok: true,
+          value: { userId, login: "robot" },
+        }).success,
+      ).toBe(false);
+    }
+  });
+
+  it("covers every provider op exactly once with success and business-error ACKs", () => {
+    expect(new Set(cases.map((entry) => entry.name)).size).toBe(cases.length);
+    const operations: string[] = [];
+    const errorClasses = new Set<string>();
+    const authSchemes = new Set<string>();
+    let rejectedAcks = 0;
+    for (const entry of cases) {
+      const message = controlPlaneToRuntimeMessageSchema.parse(entry.message);
+      expect(message.v).toBe(RUNTIME_PROTOCOL_VERSION);
+      const command = message.command;
+      if (command.type !== "ProviderOp") continue;
+      operations.push(command.op.type);
+      authSchemes.add(command.authScheme);
+      const outcomes = new Set<boolean>();
+      for (const raw of entry.acks) {
+        const ack = commandAckSchema.parse(raw);
+        expect(ack.commandId).toBe(message.commandId);
+        if (!ack.accepted) {
+          expect(ack.errorCode).toBe("redaction_capacity_exceeded");
+          expect(ack.error).toBe("runtime redaction registry is full");
+          expect(ack.result).toBeUndefined();
+          rejectedAcks += 1;
+          continue;
+        }
+        const result = providerOpResultSchemas[command.op.type].parse(ack.result);
+        expect(result).toEqual(ack.result);
+        outcomes.add(result.ok);
+        if (!result.ok) errorClasses.add(result.error.class);
+      }
+      expect(outcomes, entry.name).toEqual(new Set([true, false]));
+    }
+    expect(operations.sort()).toEqual(
+      providerOperationSchema.options.map((op) => op.shape.type.value).sort(),
+    );
+    expect([...errorClasses].sort()).toEqual([...providerOpErrorSchema.shape.class.options].sort());
+    expect(rejectedAcks).toBe(1);
+    expect([...authSchemes].sort()).toEqual([
+      "github_token",
+      "gitlab_oauth",
+      "gitlab_private_token",
+    ]);
+  });
+
+  it.each(cases)("preserves commands and each operation-specific ACK: $name", async (entry) => {
+    const message = controlPlaneToRuntimeMessageSchema.parse(entry.message);
+    expect(message).toEqual(entry.message);
+    const command = message.command;
+    if (command.type === "ProviderOp")
+      await checkEnvelope(command.token, gitTokenBinding(command.repoUrl));
+    else if (command.type === "PrepareRepo" || command.type === "FetchRepo") {
+      if (!command.gitToken) throw new Error("missing fixture token");
+      await checkEnvelope(command.gitToken, gitTokenBinding(command.repoUrl));
+    } else if (command.type === "RenewGitPushCredential")
+      await checkEnvelope(command.gitToken, gitTokenBinding(command.repoUrl));
+    else if (command.type === "GitPush") {
+      if (!command.gitToken) throw new Error("missing fixture token");
+      await checkEnvelope(command.gitToken, gitTokenBinding(command.repoUrl));
+      expect(command.agentId).toBe("1");
+      expect(command.expectedRemoteHeadSha).toBe("a".repeat(40));
+      expect(command.alreadyLandedProofSha).toBeUndefined();
+    } else if (command.type === "GitPushSsh") {
+      await checkEnvelope(command.sshPrivateKey, {
+        purpose: "ssh-key",
+        target: "ssh://github.com",
+        label: "",
+      });
+      expect(command.agentId).toBe("1");
+      expect(command.expectedRemoteHeadSha).toBe("a".repeat(40));
+      expect(command.alreadyLandedProofSha).toBeUndefined();
+    } else if (command.type === "GetGitPushStatus") {
+      expect(command.agentId).toBe("1");
+      expect(Object.keys(command).sort()).toEqual(["agentId", "pushId", "type"]);
+    } else if (command.type === "RefuseGitPushCredentialRenewal")
+      expect(Object.keys(command).sort()).toEqual(["pushId", "renewalId", "repoUrl", "type"]);
+    else if (command.type === "McpOAuthRefresh")
+      await checkEnvelope(
+        command.refreshToken,
+        mcpSecretBinding("mcp-oauth-refresh", command.serverUrl),
+      );
+    else if (command.type === "UpdateMcpServers") {
+      expect(command.mcpConfigRevision).toBeGreaterThan(0);
+      expect(command.executionGeneration).toBeGreaterThan(0);
+      expect(Object.keys(command.servers).sort()).toEqual(
+        entry.name === "update-mcp-stdio" ? ["fetch"] : ["bearer", "oauth", "static"],
+      );
+      for (const server of Object.values(command.servers)) {
+        if ("transport" in server) {
+          for (const [name, envelope] of Object.entries(server.env))
+            await checkEnvelope(
+              envelope,
+              mcpStdioSecretBinding(server.command, server.package, name),
+            );
+          continue;
+        }
+        expect(server.integrationId).toBeTruthy();
+        if (server.auth?.bearer)
+          await checkEnvelope(server.auth.bearer, mcpSecretBinding("mcp-bearer", server.url));
+        if (server.auth?.oauthAccess) {
+          expect(server.auth.credentialRevision).toBeGreaterThan(0);
+          await checkEnvelope(
+            server.auth.oauthAccess,
+            mcpSecretBinding("mcp-oauth-access", server.url),
+          );
+        }
+        for (const [name, value] of Object.entries(server.auth?.headers ?? {}))
+          await checkEnvelope(value, mcpSecretBinding("mcp-header", server.url, name));
+      }
+    } else throw new Error(`Unexpected command ${command.type}`);
+    for (const raw of entry.acks) {
+      const ack = commandAckSchema.parse(raw);
+      expect(ack).toEqual(raw);
+      expect(ack.commandId).toBe(message.commandId);
+      if (!ack.accepted) {
+        expect(command.type).toBe("ProviderOp");
+        expect(ack.errorCode).toBe("redaction_capacity_exceeded");
+        expect(ack.error).toBe("runtime redaction registry is full");
+        expect(ack.result).toBeUndefined();
+        continue;
+      }
+      if (command.type === "ProviderOp") providerOpResultSchemas[command.op.type].parse(ack.result);
+      else if (command.type === "GitPush" || command.type === "GitPushSsh")
+        expect(ack.result).toEqual({ pushId: command.pushId, started: true });
+      else if (command.type === "GetGitPushStatus")
+        expect(gitPushStatusResultSchema.parse(ack.result)).toEqual({
+          pushId: command.pushId,
+          running: false,
+        });
+      else if (command.type === "McpOAuthRefresh") {
+        const result = mcpOAuthRefreshResultSchema.parse(ack.result);
+        expect(result).toEqual(ack.result);
+        if (result.ok) {
+          await checkEnvelope(
+            result.value.accessToken,
+            mcpSecretBinding("mcp-oauth-access", command.serverUrl),
+          );
+          if (result.value.refreshToken)
+            await checkEnvelope(
+              result.value.refreshToken,
+              mcpSecretBinding("mcp-oauth-refresh", command.serverUrl),
+            );
+        }
+      } else expect(ack.result).toBeUndefined();
+    }
+  });
+
+  it("carries direct sealed MCP auth and full-set revision in accepted SpawnAgent fixtures", async () => {
+    const entries = z
+      .array(
+        z.object({
+          name: z.string(),
+          message: z.unknown(),
+          expected: z.object({ accepted: z.boolean() }),
+        }),
+      )
+      .parse(fixture("protocol_spawn_commands"));
+    for (const entry of entries) {
+      if (!entry.expected.accepted) continue;
+      const message = controlPlaneToRuntimeMessageSchema.parse(entry.message);
+      if (message.command.type !== "SpawnAgent") throw new Error("Unexpected spawn fixture");
+      const config = message.command.mcpConfig;
+      expect(config.mcpConfigRevision).toBeGreaterThan(0);
+      expect(Object.keys(config.servers).sort()).toEqual(["bearer", "oauth", "static"]);
+      for (const server of Object.values(config.servers)) {
+        if ("transport" in server) {
+          for (const [name, envelope] of Object.entries(server.env))
+            await checkEnvelope(
+              envelope,
+              mcpStdioSecretBinding(server.command, server.package, name),
+            );
+          continue;
+        }
+        expect(server.integrationId).toBeTruthy();
+        if (server.auth?.bearer)
+          await checkEnvelope(server.auth.bearer, mcpSecretBinding("mcp-bearer", server.url));
+        if (server.auth?.oauthAccess) {
+          expect(server.auth.credentialRevision).toBeGreaterThan(0);
+          await checkEnvelope(
+            server.auth.oauthAccess,
+            mcpSecretBinding("mcp-oauth-access", server.url),
+          );
+        }
+        for (const [name, value] of Object.entries(server.auth?.headers ?? {}))
+          await checkEnvelope(value, mcpSecretBinding("mcp-header", server.url, name));
+      }
+    }
+  });
+
+  it("covers OAuth token rotation, nullable unchanged refresh/expiry, and every error class", () => {
+    const entry = cases.find((candidate) => candidate.name === "mcp-oauth-refresh");
+    if (!entry) throw new Error("Missing refresh fixture");
+    const results = entry.acks.map((raw) =>
+      mcpOAuthRefreshResultSchema.parse(commandAckSchema.parse(raw).result),
+    );
+    expect(
+      results.filter((result) => result.ok).map((result) => result.value.refreshToken === null),
+    ).toEqual([false, true]);
+    expect(
+      results.filter((result) => result.ok).map((result) => result.value.expiresAt === null),
+    ).toEqual([false, true]);
+    expect(
+      results
+        .filter((result) => !result.ok)
+        .map((result) => result.error.class)
+        .sort(),
+    ).toEqual([
+      "discovery",
+      "invalid",
+      "invalid_grant",
+      "redaction_capacity_exceeded",
+      "transient",
+    ]);
+  });
+
+  it.each([
+    undefined,
+    null,
+    {},
+    { ok: true },
+    { ok: true, value: { unexpected: true } },
+    { ok: false, error: { class: "new_error", message: "x" } },
+    { ok: false, error: { class: "invalid", message: "x", secret: "plaintext" } },
+  ])("rejects missing, malformed and unknown operation results: %j", (value) => {
+    for (const schema of Object.values(providerOpResultSchemas))
+      expect(schema.safeParse(value).success).toBe(false);
+    expect(mcpOAuthRefreshResultSchema.safeParse(value).success).toBe(false);
+  });
+
+  it("rejects unknown command operations, stale protocol versions and extra success fields", () => {
+    for (const entry of cases) {
+      const message = controlPlaneToRuntimeMessageSchema.parse(entry.message);
+      expect(
+        controlPlaneToRuntimeMessageSchema.safeParse({
+          ...message,
+          v: RUNTIME_PROTOCOL_VERSION - 1,
+        }).success,
+      ).toBe(false);
+      if (message.command.type !== "ProviderOp") continue;
+      expect(
+        controlPlaneToRuntimeMessageSchema.safeParse({
+          ...message,
+          command: { ...message.command, op: { type: "unregisteredProviderOperation" } },
+        }).success,
+      ).toBe(false);
+      for (const raw of entry.acks) {
+        const ack = commandAckSchema.parse(raw);
+        expect(
+          providerOpResultSchemas[message.command.op.type].safeParse({
+            ...ack.result,
+            extra: "unknown",
+          }).success,
+        ).toBe(false);
+      }
+    }
+  });
+
+  it("rejects a result decoded for a different operation", () => {
+    const entry = cases.find((candidate) => candidate.name === "provider-probe");
+    if (!entry) throw new Error("Missing probe fixture");
+    const ack = commandAckSchema.parse(entry.acks[0]);
+    expect(providerOpResultSchemas.checkBranch.safeParse(ack.result).success).toBe(false);
+    expect(mcpOAuthRefreshResultSchema.safeParse(ack.result).success).toBe(false);
+  });
+
+  it("rejects v1 envelopes in command tokens and OAuth results", () => {
+    for (const entry of cases) {
+      const message = controlPlaneToRuntimeMessageSchema.parse(entry.message);
+      const command = message.command;
+      if (command.type === "ProviderOp") {
+        const v1 = { kid: command.token.kid, enc: command.token.enc, ct: command.token.ct };
+        expect(
+          controlPlaneToRuntimeMessageSchema.safeParse({
+            ...message,
+            command: { ...command, token: v1 },
+          }).success,
+        ).toBe(false);
+      } else if (command.type === "RenewGitPushCredential") {
+        expect(
+          controlPlaneToRuntimeMessageSchema.safeParse(
+            legacyEnvelopes(z.json().parse(entry.message)),
+          ).success,
+        ).toBe(false);
+      } else if (command.type === "McpOAuthRefresh") {
+        const v1 = {
+          kid: command.refreshToken.kid,
+          enc: command.refreshToken.enc,
+          ct: command.refreshToken.ct,
+        };
+        expect(
+          controlPlaneToRuntimeMessageSchema.safeParse({
+            ...message,
+            command: { ...command, refreshToken: v1 },
+          }).success,
+        ).toBe(false);
+        for (const raw of entry.acks) {
+          const result = mcpOAuthRefreshResultSchema.parse(commandAckSchema.parse(raw).result);
+          if (result.ok)
+            expect(
+              mcpOAuthRefreshResultSchema.safeParse({
+                ...result,
+                value: { ...result.value, accessToken: v1 },
+              }).success,
+            ).toBe(false);
+        }
+      }
+    }
+  });
+
+  it("rejects v1 auth nested in direct-MCP spawn and update configs", () => {
+    for (const entry of cases) {
+      const message = controlPlaneToRuntimeMessageSchema.parse(entry.message);
+      if (
+        message.command.type === "UpdateMcpServers" &&
+        envelopes(z.json().parse(entry.message)).length > 0
+      )
+        expect(
+          controlPlaneToRuntimeMessageSchema.safeParse(
+            legacyEnvelopes(z.json().parse(entry.message)),
+          ).success,
+        ).toBe(false);
+    }
+    const entries = z
+      .array(z.object({ message: z.json(), expected: z.object({ accepted: z.boolean() }) }))
+      .parse(fixture("protocol_spawn_commands"));
+    for (const entry of entries.filter((candidate) => candidate.expected.accepted))
+      expect(
+        controlPlaneToRuntimeMessageSchema.safeParse(legacyEnvelopes(entry.message)).success,
+      ).toBe(false);
+  });
+
+  it.each(["purpose", "target", "label"] as const)(
+    "authenticates the envelope binding %s",
+    async (field) => {
+      const privateKey = decodeBase64Url(key.account.privateKey);
+      try {
+        const all = [
+          ...envelopes(fixture("protocol_secret_operations")),
+          ...envelopes(fixture("protocol_spawn_commands")),
+        ];
+        expect(all.length).toBeGreaterThan(cases.length);
+        for (const envelope of all) {
+          const bind = {
+            ...envelope.bind,
+            [field]:
+              field === "purpose"
+                ? envelope.bind.purpose === "runtime-env"
+                  ? "git-token"
+                  : "runtime-env"
+                : field === "target"
+                  ? "https://other.example.test/api"
+                  : "other-label",
+          };
+          const tampered = sealedEnvelopeSchema.parse({ ...envelope, bind });
+          await expect(openSealedSecret(privateKey, tampered)).rejects.toThrow();
+        }
+      } finally {
+        privateKey.fill(0);
+      }
+    },
+  );
+
+  it.each(["ExternalMcpCall", "McpCredentialsStale"] as const)(
+    "classifies %s with execution and session-authority fences",
+    (type) => {
+      const signals = z.array(z.object({ signal: z.unknown() })).parse(fixture("protocol_signals"));
+      const matching = signals
+        .map((entry) => runtimeSignalSchema.parse(entry.signal))
+        .filter((signal) => signal.type === type);
+      expect(matching).toHaveLength(1);
+      expect(RUNTIME_SIGNAL_EXECUTION_IDENTITY[type]).toBe("process");
+      expect(RUNTIME_SIGNAL_AUTHORITY_CLASSIFICATION[type]).toBe("fenced");
+      expect(matching[0]).toMatchObject({ agentId: "1", executionGeneration: 7 });
+    },
+  );
+});

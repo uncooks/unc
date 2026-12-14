@@ -1,0 +1,16 @@
+# Keep the build context (uploaded to the shared buildkitd over gRPC) lean. Only VCS,
+# editor caches, and build artifacts — the Dockerfiles COPY source (app/, runtime/,
+# Cargo.*, docker/), none of the below.
+.git
+.github
+.claude
+.cursor
+**/node_modules
+**/.next
+**/target
+target
+**/.pnpm-store
+.cargo
+test-results
+docs/.vitepress/cache
+docs/.vitepress/dist

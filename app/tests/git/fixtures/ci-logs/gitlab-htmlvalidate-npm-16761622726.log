@@ -1,0 +1,268 @@
+2026-09-27T09:27:53.373882Z 00O [0KRunning with gitlab-runner 19.5.0~pre.2159.ga8432a3e (a8432a3e)[0;m
+2026-09-27T09:27:53.373905Z 00O [0K  on k8s.saas-linux-small-amd64.runners-manager.gitlab.com/default nezyxEJex, system ID: r_AtnHjJlaqGgK[0;m
+2026-09-27T09:27:53.373908Z 00O [0K  UUID: 019fd6c6-56c4-78a2-8961-bbb53e204387[0;m
+2026-09-27T09:27:53.373915Z 00O [0K  feature flags: FF_USE_GIT_PROACTIVE_AUTH:true, FF_HASH_CACHE_KEYS:true, FF_MACHINE_OPTIONS_EXPAND_ENV:true, FF_DOCKER_MACHINE_JSON_OUTPUT:true[0;m
+2026-09-27T09:27:53.373947Z 00O [0K[36;1mResolving secrets[0;m[0;m
+2026-09-27T09:27:53.374179Z 00O section_start:1790501273:prepare_executor[0K
+2026-09-27T09:27:53.374183Z 00O+[0K[36;1mPreparing the "docker+machine" executor[0;m[0;m
+2026-09-27T09:27:53.518890Z 00O [0KUsing Docker executor with image node:22 ...[0;m
+2026-09-27T09:27:53.518936Z 00O [0KUsing helper image:  registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-a8432a3e  (overridden, default would be  registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-v19.5.0 )[0;m
+2026-09-27T09:27:53.518945Z 00O [0KUsing effective pull policy of [always] for container registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-a8432a3e[0;m
+2026-09-27T09:27:53.519479Z 00O [0KAuthenticating with credentials from job payload (GitLab Registry)[0;m
+2026-09-27T09:27:53.519487Z 00O [0KPulling docker image registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-a8432a3e ...[0;m
+2026-09-27T09:27:54.670591Z 00O [0KUsing docker image sha256:6bb853b7a2cda0cf31469babeb7e0edbdf202c63c5221070cfcf756214613e31 for registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-a8432a3e with digest registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper@sha256:2a3ccd2182c1ebedd2fa8efd30198b39b62861240c9bd07f1ffe0fe67871588a ...[0;m
+2026-09-27T09:27:56.130559Z 00O [0KUsing helper image:  registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-a8432a3e  (overridden, default would be  registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-v19.5.0 )[0;m
+2026-09-27T09:27:56.130574Z 00O [0KUsing effective pull policy of [always] for container registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-a8432a3e[0;m
+2026-09-27T09:27:56.131469Z 00O [0KUsing docker image sha256:6bb853b7a2cda0cf31469babeb7e0edbdf202c63c5221070cfcf756214613e31 for registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-a8432a3e with digest registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper@sha256:2a3ccd2182c1ebedd2fa8efd30198b39b62861240c9bd07f1ffe0fe67871588a ...[0;m
+2026-09-27T09:27:56.131480Z 00O [0KUsing effective pull policy of [always] for container node:22[0;m
+2026-09-27T09:27:56.131967Z 00O [0KPulling docker image node:22 ...[0;m
+2026-09-27T09:28:05.842955Z 00O [0KUsing docker image sha256:b37a4d56eedb5e42bca59c8d4782fa550e741fba5dbce943c53767d3ceee57e6 for node:22 with digest node@sha256:363e1587494626837fa7f9a23bdb453d13b0ff3c67c705c2805cfc69c2d2fad7 ...[0;m
+2026-09-27T09:28:05.843054Z 00O section_end:1790501285:prepare_executor[0K
+2026-09-27T09:28:05.843219Z 00O+section_start:1790501285:prepare_script[0K
+2026-09-27T09:28:05.843228Z 00O+[0K[36;1mPreparing environment[0;m[0;m
+2026-09-27T09:28:05.843277Z 00O [0KUsing helper image:  registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-a8432a3e  (overridden, default would be  registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-v19.5.0 )[0;m
+2026-09-27T09:28:05.843294Z 00O [0KUsing effective pull policy of [always] for container registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-a8432a3e[0;m
+2026-09-27T09:28:05.844213Z 00O [0KUsing docker image sha256:6bb853b7a2cda0cf31469babeb7e0edbdf202c63c5221070cfcf756214613e31 for registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-a8432a3e with digest registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper@sha256:2a3ccd2182c1ebedd2fa8efd30198b39b62861240c9bd07f1ffe0fe67871588a ...[0;m
+2026-09-27T09:28:05.844226Z 00O [0KUsing effective pull policy of [always] for container sha256:6bb853b7a2cda0cf31469babeb7e0edbdf202c63c5221070cfcf756214613e31[0;m
+2026-09-27T09:28:11.071678Z 01O Running on runner-nezyxejex-project-9713453-concurrent-0 via runner-nezyxejex-s-l-s-amd64-1790501236-e737766a...
+2026-09-27T09:28:11.196251Z 00O section_end:1790501291:prepare_script[0K
+2026-09-27T09:28:11.196951Z 00O+section_start:1790501291:get_sources[0K
+2026-09-27T09:28:11.196960Z 00O+[0K[36;1mGetting source from Git repository[0;m[0;m
+2026-09-27T09:28:11.463877Z 01O [32;1mGitaly correlation ID: 4609051e190d4830b63e5131674b395f[0;m
+2026-09-27T09:28:11.466989Z 01O [32;1mFetching changes...[0;m
+2026-09-27T09:28:11.468737Z 01O Initialized empty Git repository in /builds/html-validate/html-validate/.git/
+2026-09-27T09:28:11.470007Z 01O [32;1mCreated fresh repository.[0;m
+2026-09-27T09:28:19.955593Z 01O [32;1mChecking out e7b8eeb6 as detached HEAD (ref is bugfix/jest-vitest-autofix)...[0;m
+2026-09-27T09:28:20.031169Z 01O 
+2026-09-27T09:28:20.031182Z 01O [32;1mSkipping Git submodules setup[0;m
+2026-09-27T09:28:20.031184Z 01O [32;1m$ git remote set-url origin "${CI_REPOSITORY_URL}" || echo 'Not a git repository; skipping'[0;m
+2026-09-27T09:28:20.168963Z 00O section_end:1790501300:get_sources[0K
+2026-09-27T09:28:20.170184Z 00O+section_start:1790501300:step_script[0K
+2026-09-27T09:28:20.170195Z 00O+[0K[36;1mExecuting "step_script" stage of the job script[0;m[0;m
+2026-09-27T09:28:20.170207Z 00O [0KUsing effective pull policy of [always] for container node:22[0;m
+2026-09-27T09:28:20.171196Z 00O [0KUsing docker image sha256:b37a4d56eedb5e42bca59c8d4782fa550e741fba5dbce943c53767d3ceee57e6 for node:22 with digest node@sha256:363e1587494626837fa7f9a23bdb453d13b0ff3c67c705c2805cfc69c2d2fad7 ...[0;m
+2026-09-27T09:28:20.435852Z 01O [32;1m$ npm ci --no-fund --no-audit --no-update-notifier[0;m
+2026-09-27T09:28:29.702865Z 01O 
+2026-09-27T09:28:29.702873Z 01O > html-validate@11.16.0 prepare
+2026-09-27T09:28:29.702874Z 01O > husky
+2026-09-27T09:28:29.702875Z 01O 
+2026-09-27T09:28:29.752334Z 01O 
+2026-09-27T09:28:29.752348Z 01O added 837 packages in 9s
+2026-09-27T09:28:29.783034Z 01O [32;1m$ npm run build[0;m
+2026-09-27T09:28:29.847780Z 01O 
+2026-09-27T09:28:29.847785Z 01O > html-validate@11.16.0 prebuild
+2026-09-27T09:28:29.847786Z 01O > tsc
+2026-09-27T09:28:29.847787Z 01O 
+2026-09-27T09:28:30.874654Z 01O 
+2026-09-27T09:28:30.874664Z 01O > html-validate@11.16.0 build
+2026-09-27T09:28:30.874666Z 01O > node build.mjs
+2026-09-27T09:28:30.874667Z 01O 
+2026-09-27T09:28:31.301561Z 01O Building ESM bundle
+2026-09-27T09:28:31.301574Z 01O 
+2026-09-27T09:28:32.021144Z 01E   Circular dependency: src/index.ts -> src/cli/index.ts -> src/cli/cli.ts -> src/index.ts
+2026-09-27T09:28:32.021151Z 01E   Circular dependency: src/index.ts -> src/cli/index.ts -> src/cli/cli.ts -> src/cli/formatter.ts -> src/index.ts
+2026-09-27T09:28:32.905419Z 01O 
+2026-09-27T09:28:32.905495Z 01O dist/esm/
+2026-09-27T09:28:32.910517Z 01O  ├── browser.js  1.3 kB
+2026-09-27T09:28:32.910620Z 01O  ├── html-validate.js  8.1 kB
+2026-09-27T09:28:32.910688Z 01O  ├── html5.js  265 B
+2026-09-27T09:28:32.910717Z 01O  ├── index.js  1.6 kB
+2026-09-27T09:28:32.910752Z 01O  ├── jest-worker.js  2.0 kB
+2026-09-27T09:28:32.910784Z 01O  ├── jest.js  1.0 kB
+2026-09-27T09:28:32.910815Z 01O  ├── presets.js  410 B
+2026-09-27T09:28:32.910816Z 01O  ├── vitest-worker.js  2.0 kB
+2026-09-27T09:28:32.910850Z 01O  ├── vitest.js  1.1 kB
+2026-09-27T09:28:32.910981Z 01O  ├── browser.d.ts  34 B
+2026-09-27T09:28:32.910984Z 01O  ├── cli.js  20.3 kB
+2026-09-27T09:28:32.911037Z 01O  ├── core-browser.js  20.2 kB
+2026-09-27T09:28:32.911040Z 01O  ├── core-nodejs.js  39.8 kB
+2026-09-27T09:28:32.911076Z 01O  ├── core.js  466.1 kB
+2026-09-27T09:28:32.911113Z 01O  ├── elements.js  109.3 kB
+2026-09-27T09:28:32.911116Z 01O  ├── html-validate.d.ts  40 B
+2026-09-27T09:28:32.911118Z 01O  ├── html5.d.ts  32 B
+2026-09-27T09:28:32.911120Z 01O  ├── index.d.ts  32 B
+2026-09-27T09:28:32.911123Z 01O  ├── jest-matchers.js  8.5 kB
+2026-09-27T09:28:32.911160Z 01O  ├── jest-utils.js  3.7 kB
+2026-09-27T09:28:32.911162Z 01O  ├── jest-worker.d.ts  38 B
+2026-09-27T09:28:32.911208Z 01O  ├── jest.d.ts  31 B
+2026-09-27T09:28:32.911211Z 01O  ├── meta-helper.js  1.8 kB
+2026-09-27T09:28:32.911262Z 01O  ├── package.json  22 B
+2026-09-27T09:28:32.911282Z 01O  ├── presets.d.ts  34 B
+2026-09-27T09:28:32.911285Z 01O  ├── utils/
+2026-09-27T09:28:32.911318Z 01O  │   ├── natural-join.js  384 B
+2026-09-27T09:28:32.911442Z 01O  │   └── parse-image-candidate-string.js  981 B
+2026-09-27T09:28:32.911443Z 01O  ├── vitest-matchers.js  8.4 kB
+2026-09-27T09:28:32.911444Z 01O  ├── vitest-utils.js  4.4 kB
+2026-09-27T09:28:32.911447Z 01O  ├── vitest-worker.d.ts  40 B
+2026-09-27T09:28:32.911449Z 01O  └── vitest.d.ts  33 B
+2026-09-27T09:28:32.911451Z 01O 
+2026-09-27T09:28:32.911454Z 01O Done in 1.60s
+2026-09-27T09:28:32.911454Z 01O 
+2026-09-27T09:28:32.911683Z 01O Building CommonJS bundle
+2026-09-27T09:28:32.911686Z 01O 
+2026-09-27T09:28:33.478855Z 01E   Circular dependency: src/index.ts -> src/cli/index.ts -> src/cli/cli.ts -> src/index.ts
+2026-09-27T09:28:33.478870Z 01E   Circular dependency: src/index.ts -> src/cli/index.ts -> src/cli/cli.ts -> src/cli/formatter.ts -> src/index.ts
+2026-09-27T09:28:34.011486Z 01O 
+2026-09-27T09:28:34.011493Z 01O dist/cjs/
+2026-09-27T09:28:34.011912Z 01O  ├── browser.js  2.5 kB
+2026-09-27T09:28:34.011927Z 01O  ├── html-validate.js  8.4 kB
+2026-09-27T09:28:34.012064Z 01O  ├── html5.js  277 B
+2026-09-27T09:28:34.012067Z 01O  ├── index.js  2.9 kB
+2026-09-27T09:28:34.012110Z 01O  ├── jest-worker.js  2.1 kB
+2026-09-27T09:28:34.012111Z 01O  ├── jest.js  1.0 kB
+2026-09-27T09:28:34.012112Z 01O  ├── presets.js  557 B
+2026-09-27T09:28:34.012112Z 01O  ├── vitest-worker.js  2.1 kB
+2026-09-27T09:28:34.012164Z 01O  ├── vitest.js  1.1 kB
+2026-09-27T09:28:34.012166Z 01O  ├── browser.d.ts  34 B
+2026-09-27T09:28:34.012166Z 01O  ├── cli.js  21.7 kB
+2026-09-27T09:28:34.012167Z 01O  ├── core-browser.js  20.1 kB
+2026-09-27T09:28:34.012222Z 01O  ├── core-nodejs.js  40.6 kB
+2026-09-27T09:28:34.012223Z 01O  ├── core.js  468.2 kB
+2026-09-27T09:28:34.012224Z 01O  ├── elements.js  109.4 kB
+2026-09-27T09:28:34.012229Z 01O  ├── html-validate.d.ts  40 B
+2026-09-27T09:28:34.012230Z 01O  ├── html5.d.ts  32 B
+2026-09-27T09:28:34.012230Z 01O  ├── index.d.ts  32 B
+2026-09-27T09:28:34.012231Z 01O  ├── jest-matchers.js  8.7 kB
+2026-09-27T09:28:34.012232Z 01O  ├── jest-utils.js  3.7 kB
+2026-09-27T09:28:34.012233Z 01O  ├── jest-worker.d.ts  38 B
+2026-09-27T09:28:34.012268Z 01O  ├── jest.d.ts  31 B
+2026-09-27T09:28:34.012268Z 01O  ├── meta-helper.js  1.9 kB
+2026-09-27T09:28:34.012300Z 01O  ├── package.json  24 B
+2026-09-27T09:28:34.012301Z 01O  ├── presets.d.ts  34 B
+2026-09-27T09:28:34.012301Z 01O  ├── utils/
+2026-09-27T09:28:34.012302Z 01O  │   ├── natural-join.js  405 B
+2026-09-27T09:28:34.012309Z 01O  │   └── parse-image-candidate-string.js  1016 B
+2026-09-27T09:28:34.012310Z 01O  ├── vitest-matchers.js  9.0 kB
+2026-09-27T09:28:34.012310Z 01O  ├── vitest-utils.js  4.4 kB
+2026-09-27T09:28:34.012311Z 01O  ├── vitest-worker.d.ts  40 B
+2026-09-27T09:28:34.012312Z 01O  └── vitest.d.ts  33 B
+2026-09-27T09:28:34.012313Z 01O 
+2026-09-27T09:28:34.012313Z 01O Done in 1.10s
+2026-09-27T09:28:34.012351Z 01O 
+2026-09-27T09:28:34.013215Z 01O Running API Extractor in CI mode.
+2026-09-27T09:28:34.016640Z 01O Processing 4 configuration files:
+2026-09-27T09:28:34.016642Z 01O   - entrypoints/api-extractor-index.json
+2026-09-27T09:28:34.016642Z 01O   - entrypoints/api-extractor-browser.json
+2026-09-27T09:28:34.016643Z 01O   - entrypoints/api-extractor-jest.json
+2026-09-27T09:28:34.016644Z 01O   - entrypoints/api-extractor-vitest.json
+2026-09-27T09:28:34.016647Z 01O 
+2026-09-27T09:28:34.016647Z 01O Running entrypoints/api-extractor-index.json
+2026-09-27T09:28:34.752736Z 01O [36mUsing custom TSDoc config from /builds/html-validate/html-validate/tsdoc.json[39m
+2026-09-27T09:28:34.753122Z 01O Analysis will use the bundled TypeScript version 5.9.3
+2026-09-27T09:28:34.754056Z 01O *** The target project appears to use TypeScript 6.0.2 which is newer than the bundled compiler engine; consider upgrading API Extractor.
+2026-09-27T09:28:35.307992Z 01O [36mWriting: /builds/html-validate/html-validate/temp/index.api.json[39m
+2026-09-27T09:28:35.357313Z 01O [36mGenerating complete API report: /builds/html-validate/html-validate/etc/index.api.md[39m
+2026-09-27T09:28:35.411716Z 01O [36mThe API report is up to date: temp/index.api.md[39m
+2026-09-27T09:28:35.411729Z 01O [36mWriting package typings: /builds/html-validate/html-validate/dist/types/index.d.ts[39m
+2026-09-27T09:28:35.462521Z 01O API Extractor completed successfully
+2026-09-27T09:28:35.463174Z 01O 
+2026-09-27T09:28:35.463185Z 01O Patching module augmentations
+2026-09-27T09:28:35.477730Z 01O   Searching 638 declaration files in /builds/html-validate/html-validate/temp/types
+2026-09-27T09:28:35.498568Z 01O   Found 0 module augmentation(s) matching index.d.ts
+2026-09-27T09:28:35.498575Z 01O   Skipping writing patched declaration
+2026-09-27T09:28:35.498717Z 01O 
+2026-09-27T09:28:35.498719Z 01O Running entrypoints/api-extractor-browser.json
+2026-09-27T09:28:35.855034Z 01O [36mUsing custom TSDoc config from /builds/html-validate/html-validate/tsdoc.json[39m
+2026-09-27T09:28:35.855201Z 01O Analysis will use the bundled TypeScript version 5.9.3
+2026-09-27T09:28:35.856150Z 01O *** The target project appears to use TypeScript 6.0.2 which is newer than the bundled compiler engine; consider upgrading API Extractor.
+2026-09-27T09:28:36.146361Z 01O [36mWriting: /builds/html-validate/html-validate/temp/browser.api.json[39m
+2026-09-27T09:28:36.167878Z 01O [36mGenerating complete API report: /builds/html-validate/html-validate/etc/browser.api.md[39m
+2026-09-27T09:28:36.203343Z 01O [36mThe API report is up to date: temp/browser.api.md[39m
+2026-09-27T09:28:36.203348Z 01O [36mWriting package typings: /builds/html-validate/html-validate/dist/types/browser.d.ts[39m
+2026-09-27T09:28:36.220120Z 01O API Extractor completed successfully
+2026-09-27T09:28:36.220374Z 01O 
+2026-09-27T09:28:36.220375Z 01O Patching module augmentations
+2026-09-27T09:28:36.232815Z 01O   Searching 638 declaration files in /builds/html-validate/html-validate/temp/types
+2026-09-27T09:28:36.249808Z 01O   Found 0 module augmentation(s) matching browser.d.ts
+2026-09-27T09:28:36.249819Z 01O   Skipping writing patched declaration
+2026-09-27T09:28:36.250281Z 01O 
+2026-09-27T09:28:36.250348Z 01O Running entrypoints/api-extractor-jest.json
+2026-09-27T09:28:36.511900Z 01O [36mUsing custom TSDoc config from /builds/html-validate/html-validate/tsdoc.json[39m
+2026-09-27T09:28:36.511908Z 01O Analysis will use the bundled TypeScript version 5.9.3
+2026-09-27T09:28:36.512366Z 01O *** The target project appears to use TypeScript 6.0.2 which is newer than the bundled compiler engine; consider upgrading API Extractor.
+2026-09-27T09:28:36.605998Z 01O [36mWriting: /builds/html-validate/html-validate/temp/jest.api.json[39m
+2026-09-27T09:28:36.606594Z 01O [36mGenerating complete API report: /builds/html-validate/html-validate/etc/jest.api.md[39m
+2026-09-27T09:28:36.606848Z 01O [36mThe API report is up to date: temp/jest.api.md[39m
+2026-09-27T09:28:36.606850Z 01O [36mWriting package typings: /builds/html-validate/html-validate/dist/types/jest.d.ts[39m
+2026-09-27T09:28:36.607171Z 01O API Extractor completed successfully
+2026-09-27T09:28:36.607407Z 01O 
+2026-09-27T09:28:36.607408Z 01O Patching module augmentations
+2026-09-27T09:28:36.608639Z 01O   Searching 32 declaration files in /builds/html-validate/html-validate/temp/types/jest
+2026-09-27T09:28:36.609455Z 01O   Found 1 module augmentation(s) matching jest.d.ts
+2026-09-27T09:28:36.609457Z 01O   Writing /builds/html-validate/html-validate/dist/types/jest.d.ts
+2026-09-27T09:28:36.609994Z 01O 
+2026-09-27T09:28:36.610001Z 01O Running entrypoints/api-extractor-vitest.json
+2026-09-27T09:28:36.915471Z 01O [36mUsing custom TSDoc config from /builds/html-validate/html-validate/tsdoc.json[39m
+2026-09-27T09:28:36.915567Z 01O Analysis will use the bundled TypeScript version 5.9.3
+2026-09-27T09:28:36.916324Z 01O *** The target project appears to use TypeScript 6.0.2 which is newer than the bundled compiler engine; consider upgrading API Extractor.
+2026-09-27T09:28:37.160177Z 01O [36mWriting: /builds/html-validate/html-validate/temp/vitest.api.json[39m
+2026-09-27T09:28:37.160716Z 01O [36mGenerating complete API report: /builds/html-validate/html-validate/etc/vitest.api.md[39m
+2026-09-27T09:28:37.160889Z 01O [36mThe API report is up to date: temp/vitest.api.md[39m
+2026-09-27T09:28:37.160891Z 01O [36mWriting package typings: /builds/html-validate/html-validate/dist/types/vitest.d.ts[39m
+2026-09-27T09:28:37.161179Z 01O API Extractor completed successfully
+2026-09-27T09:28:37.161302Z 01O 
+2026-09-27T09:28:37.161310Z 01O Patching module augmentations
+2026-09-27T09:28:37.162479Z 01O   Searching 33 declaration files in /builds/html-validate/html-validate/temp/types/vitest
+2026-09-27T09:28:37.163617Z 01O   Found 1 module augmentation(s) matching vitest.d.ts
+2026-09-27T09:28:37.163619Z 01O   Writing /builds/html-validate/html-validate/dist/types/vitest.d.ts
+2026-09-27T09:28:37.163967Z 01O 
+2026-09-27T09:28:37.164229Z 01O Writing dist/types/html5.d.ts
+2026-09-27T09:28:37.164408Z 01O Writing dist/types/presets.d.ts
+2026-09-27T09:28:37.164421Z 01O Copying JSON schemas
+2026-09-27T09:28:37.164422Z 01O 
+2026-09-27T09:28:37.165059Z 01O   src/schema/config.json -> dist/schema/config.json
+2026-09-27T09:28:37.165164Z 01O   src/schema/elements.json -> dist/schema/elements.json
+2026-09-27T09:28:37.206633Z 01O 
+2026-09-27T09:28:37.206638Z 01O > html-validate@11.16.0 postbuild
+2026-09-27T09:28:37.206639Z 01O > npm run --workspaces --if-present build
+2026-09-27T09:28:37.206640Z 01O 
+2026-09-27T09:28:37.280995Z 01O 
+2026-09-27T09:28:37.281003Z 01O > @html-validate/test-utils@1.0.0 prebuild
+2026-09-27T09:28:37.281005Z 01O > tsc
+2026-09-27T09:28:37.281005Z 01O 
+2026-09-27T09:28:37.426689Z 01O 
+2026-09-27T09:28:37.426693Z 01O > @html-validate/test-utils@1.0.0 build
+2026-09-27T09:28:37.426694Z 01O > node build.mjs
+2026-09-27T09:28:37.426695Z 01O 
+2026-09-27T09:28:37.737642Z 01E 
+2026-09-27T09:28:37.737650Z 01E   ../../dist/cjs/test-utils.js      2.7kb
+2026-09-27T09:28:37.737651Z 01E   ../../dist/cjs/test-utils.js.map  3.8kb
+2026-09-27T09:28:37.737652Z 01E 
+2026-09-27T09:28:37.737653Z 01E ⚡ Done in 3ms
+2026-09-27T09:28:37.740591Z 01E 
+2026-09-27T09:28:37.740593Z 01E   ../../dist/esm/test-utils.js      1.0kb
+2026-09-27T09:28:37.740637Z 01E   ../../dist/esm/test-utils.js.map  3.5kb
+2026-09-27T09:28:37.740638Z 01E 
+2026-09-27T09:28:37.740639Z 01E ⚡ Done in 1ms
+2026-09-27T09:28:37.741618Z 01O 
+2026-09-27T09:28:37.741620Z 01O   ../../dist/esm/test-utils.js  1.0kb  100.0%
+2026-09-27T09:28:37.741621Z 01O    └ src/test-utils.ts          899b    87.7%
+2026-09-27T09:28:37.741622Z 01O 
+2026-09-27T09:28:37.741802Z 01O Running API Extractor in CI mode.
+2026-09-27T09:28:37.745497Z 01O Processing 1 configuration file:
+2026-09-27T09:28:37.745510Z 01O   - api-extractor.json
+2026-09-27T09:28:37.745513Z 01O 
+2026-09-27T09:28:37.745513Z 01O Running api-extractor.json
+2026-09-27T09:28:38.372740Z 01O [36mUsing custom TSDoc config from /builds/html-validate/html-validate/internal/test-utils/tsdoc.json[39m
+2026-09-27T09:28:38.372853Z 01O Analysis will use the bundled TypeScript version 5.9.3
+2026-09-27T09:28:38.373826Z 01O *** The target project appears to use TypeScript 6.0.2 which is newer than the bundled compiler engine; consider upgrading API Extractor.
+2026-09-27T09:28:38.615544Z 01O [36mFound metadata in /builds/html-validate/html-validate/dist/cjs/tsdoc-metadata.json[39m
+2026-09-27T09:28:38.630100Z 01O [36mWriting: /builds/html-validate/html-validate/internal/test-utils/temp/test-utils.api.json[39m
+2026-09-27T09:28:38.637968Z 01O [36mGenerating complete API report: /builds/html-validate/html-validate/etc/test-utils.api.md[39m
+2026-09-27T09:28:38.640918Z 01O [36mThe API report is up to date: temp/test-utils.api.md[39m
+2026-09-27T09:28:38.640924Z 01O [36mWriting package typings: /builds/html-validate/html-validate/dist/types/test-utils.d.ts[39m
+2026-09-27T09:28:38.642347Z 01O API Extractor completed successfully
+2026-09-27T09:28:38.642704Z 01O 
+2026-09-27T09:28:38.642706Z 01O Patching module augmentations
+2026-09-27T09:28:38.644503Z 01O   Searching 3 declaration files in /builds/html-validate/html-validate/internal/test-utils/temp/types
+2026-09-27T09:28:38.645151Z 01O   Found 0 module augmentation(s) matching test-utils.d.ts
+2026-09-27T09:28:38.645153Z 01O   Skipping writing patched declaration
+2026-09-27T09:28:38.645250Z 01O 
+2026-09-27T09:28:38.663493Z 01O [32;1m$ npm install -w tests/vitest --include-workspace-root $(npx -y npm-min-peer vitest --major ${VERSION} --with-name)[0;m
+2026-09-27T09:28:44.791246Z 01E npm error Cannot read properties of null (reading 'edgesOut')
+2026-09-27T09:28:44.792198Z 01E npm error A complete log of this run can be found in: /root/.npm/_logs/2026-09-27T09_28_39_710Z-debug-0.log
+2026-09-27T09:28:48.522518Z 00O section_end:1790501328:step_script[0K
+2026-09-27T09:28:48.523645Z 00O+section_start:1790501328:cleanup_file_variables[0K
+2026-09-27T09:28:48.523653Z 00O+[0K[36;1mCleaning up project directory and file based variables[0;m[0;m
+2026-09-27T09:28:48.913058Z 00O section_end:1790501328:cleanup_file_variables[0K
+2026-09-27T09:28:49.089187Z 00O [31;1mERROR: Job failed: exit code 1[0;m

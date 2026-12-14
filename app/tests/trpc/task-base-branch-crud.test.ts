@@ -1,0 +1,302 @@
+import { sealTestSecret } from "../helpers/secrets";
+/**
+ * Tests for the custom base-branch input on task.create / task.createQuick /
+ * task.update:
+ *  - Empty/omitted `baseBranch` normalizes to `null` (use project.defaultBranch).
+ *  - A non-empty value persists verbatim (trimmed).
+ *  - `task.update`'s baseBranch edit is gated to authoritative phase `setup`,
+ *    the same as brief/content.
+ */
+import { describe, expect, it } from "vitest";
+import { getAuth } from "@/server/auth/auth";
+import { createTRPCContext } from "@/server/trpc/context";
+import { appRouter } from "@/server/trpc/router";
+import { must } from "../helpers/assert";
+import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
+import { signUpAndCreateOrganization } from "../helpers/fixtures";
+import { runGuardedTerminalCommand } from "@/server/task-state/terminal-writers";
+import { resolveTaskState } from "@/server/task-state/resolve";
+
+async function setup(email: string, handle: string) {
+  const auth = await getAuth();
+  const { headers, organizationId } = await signUpAndCreateOrganization({
+    auth,
+    email,
+    password: "password12345",
+    handle,
+    organizationHandle: `${handle}-org`,
+  });
+  return { headers, organizationId };
+}
+
+describe("task.create — baseBranch normalization", () => {
+  it("persists a non-empty baseBranch verbatim (trimmed)", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { headers, organizationId } = await setup("tbb-c1@example.com", "tbb-c1");
+      const ctx = await createTRPCContext(headers);
+      ctx.db = db;
+      const caller = appRouter.createCaller(ctx);
+
+      const project = must(
+        await caller.project.createForAccount({
+          accountId: organizationId,
+          slug: "tbb-c1-p",
+          repoUrl: "https://github.com/o/r",
+          defaultBranch: "main",
+          gitProvider: "github",
+          gitToken: await sealTestSecret(db, organizationId, "tok"),
+        }),
+        "project",
+      );
+
+      const task = must(
+        await caller.task.create({
+          projectId: project.id,
+          slug: "t1",
+          title: "T",
+          content: "c",
+          baseBranch: "  feature-base  ",
+        }),
+        "task",
+      );
+      expect(task.baseBranch).toBe("feature-base");
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("normalizes an empty-string baseBranch to null", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { headers, organizationId } = await setup("tbb-c2@example.com", "tbb-c2");
+      const ctx = await createTRPCContext(headers);
+      ctx.db = db;
+      const caller = appRouter.createCaller(ctx);
+
+      const project = must(
+        await caller.project.createForAccount({
+          accountId: organizationId,
+          slug: "tbb-c2-p",
+          repoUrl: "https://github.com/o/r",
+          defaultBranch: "main",
+          gitProvider: "github",
+          gitToken: await sealTestSecret(db, organizationId, "tok"),
+        }),
+        "project",
+      );
+
+      const task = must(
+        await caller.task.create({
+          projectId: project.id,
+          slug: "t1",
+          title: "T",
+          content: "c",
+          baseBranch: "",
+        }),
+        "task",
+      );
+      expect(task.baseBranch).toBeNull();
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("defaults to null when baseBranch is omitted", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { headers, organizationId } = await setup("tbb-c3@example.com", "tbb-c3");
+      const ctx = await createTRPCContext(headers);
+      ctx.db = db;
+      const caller = appRouter.createCaller(ctx);
+
+      const project = must(
+        await caller.project.createForAccount({
+          accountId: organizationId,
+          slug: "tbb-c3-p",
+          repoUrl: "https://github.com/o/r",
+          defaultBranch: "main",
+          gitProvider: "github",
+          gitToken: await sealTestSecret(db, organizationId, "tok"),
+        }),
+        "project",
+      );
+
+      const task = must(
+        await caller.task.create({ projectId: project.id, slug: "t1", title: "T", content: "c" }),
+        "task",
+      );
+      expect(task.baseBranch).toBeNull();
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});
+
+describe("task.createQuick — baseBranch normalization", () => {
+  it("persists a non-empty baseBranch and normalizes empty to null", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { headers, organizationId } = await setup("tbb-q1@example.com", "tbb-q1");
+      const ctx = await createTRPCContext(headers);
+      ctx.db = db;
+      const caller = appRouter.createCaller(ctx);
+
+      const project = must(
+        await caller.project.createForAccount({
+          accountId: organizationId,
+          slug: "tbb-q1-p",
+          repoUrl: "https://github.com/o/r",
+          defaultBranch: "main",
+          gitProvider: "github",
+          gitToken: await sealTestSecret(db, organizationId, "tok"),
+        }),
+        "project",
+      );
+      const coord = must(
+        await caller.role.create({
+          projectId: project.id,
+          name: "C",
+          description: "Coordinator",
+          systemPrompt: "c",
+          agent: { type: "claude", model: "sonnet" },
+        }),
+        "coord",
+      );
+      const wf = must(
+        await caller.workflow.create({
+          projectId: project.id,
+          name: "W",
+          coordinatorRoleId: coord.id,
+          roleIds: [],
+        }),
+        "wf",
+      );
+
+      const withBranch = must(
+        await caller.task.createQuick({
+          projectId: project.id,
+          brief: "Do the thing",
+          workflowId: wf.id,
+          baseBranch: "release-v2",
+        }),
+        "task with branch",
+      );
+      expect(withBranch.baseBranch).toBe("release-v2");
+
+      const withoutBranch = must(
+        await caller.task.createQuick({
+          projectId: project.id,
+          brief: "Do another thing",
+          workflowId: wf.id,
+          baseBranch: "",
+        }),
+        "task without branch",
+      );
+      expect(withoutBranch.baseBranch).toBeNull();
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});
+
+describe("task.update — baseBranch normalization + setup gating", () => {
+  it("updates baseBranch while the task is in setup, normalizing empty to null", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { headers, organizationId } = await setup("tbb-u1@example.com", "tbb-u1");
+      const ctx = await createTRPCContext(headers);
+      ctx.db = db;
+      const caller = appRouter.createCaller(ctx);
+
+      const project = must(
+        await caller.project.createForAccount({
+          accountId: organizationId,
+          slug: "tbb-u1-p",
+          repoUrl: "https://github.com/o/r",
+          defaultBranch: "main",
+          gitProvider: "github",
+          gitToken: await sealTestSecret(db, organizationId, "tok"),
+        }),
+        "project",
+      );
+      const task = must(
+        await caller.task.create({ projectId: project.id, slug: "t1", title: "T", content: "c" }),
+        "task",
+      );
+      expect(task.state.phase).toBe("setup");
+
+      const updated = await caller.task.update({
+        projectId: project.id,
+        taskId: task.id,
+        baseBranch: "feature-base",
+      });
+      expect(updated.baseBranch).toBe("feature-base");
+
+      const cleared = await caller.task.update({
+        projectId: project.id,
+        taskId: task.id,
+        baseBranch: "",
+      });
+      expect(cleared.baseBranch).toBeNull();
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("rejects a baseBranch edit once the task has left setup", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { headers, organizationId } = await setup("tbb-u2@example.com", "tbb-u2");
+      const ctx = await createTRPCContext(headers);
+      ctx.db = db;
+      const caller = appRouter.createCaller(ctx);
+
+      const project = must(
+        await caller.project.createForAccount({
+          accountId: organizationId,
+          slug: "tbb-u2-p",
+          repoUrl: "https://github.com/o/r",
+          defaultBranch: "main",
+          gitProvider: "github",
+          gitToken: await sealTestSecret(db, organizationId, "tok"),
+        }),
+        "project",
+      );
+      const task = must(
+        await caller.task.create({ projectId: project.id, slug: "t1", title: "T", content: "c" }),
+        "task",
+      );
+
+      const state = await resolveTaskState(db, task.id);
+      if (!state) throw new Error("task state missing");
+      await runGuardedTerminalCommand(db, {
+        taskId: task.id,
+        commandId: "base-branch-test-abandon",
+        expectedRevision: state.revision,
+        ingress: "browser",
+        actionOwner: { ownerKind: "task", ownerId: null },
+        proposal: {
+          type: "close",
+          fromPhase: "setup",
+          closure: { outcome: "abandoned", cause: "user" },
+        },
+      });
+
+      await expect(
+        caller.task.update({ projectId: project.id, taskId: task.id, baseBranch: "feature-base" }),
+      ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+
+      // Title-only edits remain allowed after setup.
+      const stillEditable = await caller.task.update({
+        projectId: project.id,
+        taskId: task.id,
+        title: "New Title",
+      });
+      expect(stillEditable.title).toBe("New Title");
+      expect(stillEditable.baseBranch).toBeNull();
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});

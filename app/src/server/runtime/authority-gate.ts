@@ -1,0 +1,49 @@
+import { withLockSite } from "@/server/db/error";
+import { acquireRowLocks } from "@/server/db/row-lock-busy";
+import { asc, inArray, sql } from "drizzle-orm";
+import { runtimeAuthorityGates } from "@/server/db/schema";
+import type { AppDbOrTx } from "./session-authority";
+
+/**
+ * Acquire sorted gates before runtime capacity and owner locks. Canvas locks
+ * precede gates on Canvas-capable paths; exclusive writers follow that order.
+ * See session-authority.ts for the domain runtime SHARE exceptions.
+ */
+export async function lockRuntimeAuthorityGates(
+  tx: AppDbOrTx,
+  runtimeIds: readonly string[],
+  mode: "share" | "update" = "share",
+  options?: { noWait: true },
+): Promise<string[]> {
+  const site = "runtime authority gate";
+  return withLockSite(site, async () => {
+    if (runtimeIds.length === 0) return [];
+    // Re-read on every acquisition: transaction-local settings follow savepoint rollback.
+    await tx.execute(sql`SELECT set_config('lock_timeout',
+    CASE WHEN current_setting('lock_timeout')::interval = interval '0'
+      OR current_setting('lock_timeout')::interval > interval '2 seconds'
+    THEN '2000ms' ELSE current_setting('lock_timeout') END, true)`);
+    const ids = [...new Set(runtimeIds)].sort();
+    const query = tx
+      .select()
+      .from(runtimeAuthorityGates)
+      .where(inArray(runtimeAuthorityGates.runtimeId, ids))
+      .orderBy(asc(runtimeAuthorityGates.runtimeId));
+    const rows = options?.noWait
+      ? await acquireRowLocks(tx, {
+          site,
+          ids,
+          lock: () => query.for(mode, { skipLocked: true }),
+          idOf: (row) => row.runtimeId,
+          existing: async (missing, db) =>
+            (
+              await db
+                .select({ id: runtimeAuthorityGates.runtimeId })
+                .from(runtimeAuthorityGates)
+                .where(inArray(runtimeAuthorityGates.runtimeId, missing))
+            ).map((row) => row.id),
+        })
+      : await query.for(mode);
+    return rows.map((row) => row.runtimeId);
+  });
+}

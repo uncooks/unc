@@ -1,0 +1,104 @@
+{
+  "total_time": 253.85100000000003,
+  "total_count": 4107,
+  "success_count": 3751,
+  "failed_count": 1,
+  "skipped_count": 355,
+  "error_count": 0,
+  "test_suites": [
+    {
+      "name": "main",
+      "total_time": 210.15300000000002,
+      "total_count": 3982,
+      "success_count": 3634,
+      "failed_count": 1,
+      "skipped_count": 347,
+      "error_count": 0,
+      "suite_error": null,
+      "test_cases": [
+        {
+          "status": "failed",
+          "name": "test_complete",
+          "classname": "ase.test.cli.test_complete",
+          "file": null,
+          "execution_time": 0.013,
+          "system_output": "def test_complete():\n>       update(path, commands, test=True)\n\n/builds/ase/ase/ase/test/cli/test_complete.py:8: \n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ \n\npath = PosixPath('/builds/ase/ase/ase/cli/complete.py')\nsubcommands = [('info', 'ase.cli.info'), ('test', 'ase.test'), ('gui', 'ase.gui.ag'), ('db', 'ase.cli.db'), ('run', 'ase.cli.run'), ('band-structure', 'ase.cli.band_structure'), ...]\ntest = True\n\n    def update(\n        path: Path, subcommands: list[tuple[str, str]], test: bool = False\n    ) -> None:\n        \"\"\"Update commands dict in complete.py.\n    \n        Use test=True to test that no changes are needed.\n    \n        Refactor with care!  This function is also used by GPAW.\n        \"\"\"\n    \n        import textwrap\n        from importlib import import_module\n    \n        dct: dict[str, list[str]] = {}\n    \n        class Subparser:\n            def __init__(self, command):\n                self.command = command\n                dct[command] = []\n    \n            def add_argument(self, *args, **kwargs):\n                dct[command].extend(arg for arg in args if arg.startswith('-'))\n    \n            def add_argument_group(self, name):\n                return self\n    \n            def add_mutually_exclusive_group(self, required=False):\n                return self\n    \n        for command, module_name in subcommands:\n            module = import_module(module_name)\n            module.CLICommand.add_arguments(Subparser(command))\n    \n        txt = 'commands = {'\n        for command, opts in sorted(dct.items()):\n            txt += \"\\n    '\" + command + \"':\\n        [\"\n            if opts:\n                txt += '\\n'.join(\n                    textwrap.wrap(\n                        \"'\" + \"', '\".join(opts) + \"'],\",\n                        width=65,\n                        break_on_hyphens=False,\n                        subsequent_indent='         ',\n                    )\n                )\n            else:\n                txt += '],'\n        txt = txt[:-1] + '}\\n'\n    \n        with path.open() as fd:\n            lines = fd.readlines()\n    \n        a = lines.index('# Beginning of computer generated data:\\n')\n        b = lines.index('# End of computer generated data\\n')\n    \n        if test:\n            if ''.join(lines[a + 1 : b]) != txt:\n>               raise ValueError(\n                    'Please update ase/cli/complete.py using '\n                    '\"python3 -m ase.cli.completion\".'\n                )\nE               ValueError: Please update ase/cli/complete.py using \"python3 -m ase.cli.completion\".\n\n/builds/ase/ase/ase/cli/completion.py:90: ValueError",
+          "stack_trace": null,
+          "recent_failures": null
+        },
+        {
+          "status": "success",
+          "name": "test_doctest[ase.phonons]",
+          "classname": "ase.test.test_doctests",
+          "file": null,
+          "execution_time": 32.918,
+          "system_output": null,
+          "stack_trace": null,
+          "recent_failures": null
+        },
+        {
+          "status": "success",
+          "name": "test_propagate_nvt[nvtberendsen-FixBondLengths]",
+          "classname": "ase.test.md.test_nvt_npt",
+          "file": null,
+          "execution_time": 27.444,
+          "system_output": null,
+          "stack_trace": null,
+          "recent_failures": null
+        },
+        {
+          "status": "success",
+          "name": "test_db[json]",
+          "classname": "ase.test.db.test_db",
+          "file": null,
+          "execution_time": 23.089,
+          "system_output": null,
+          "stack_trace": null,
+          "recent_failures": null
+        }
+      ]
+    },
+    {
+      "name": "calculators-lite",
+      "total_time": 43.69800000000001,
+      "total_count": 125,
+      "success_count": 117,
+      "failed_count": 0,
+      "skipped_count": 8,
+      "error_count": 0,
+      "suite_error": null,
+      "test_cases": [
+        {
+          "status": "success",
+          "name": "test_ch4_reaction[cp2k]",
+          "classname": "ase.test.calculator.test_ch4_energy",
+          "file": null,
+          "execution_time": 10.331,
+          "system_output": null,
+          "stack_trace": null,
+          "recent_failures": null
+        },
+        {
+          "status": "success",
+          "name": "test_si_stress[siesta]",
+          "classname": "ase.test.calculator.test_si_stress",
+          "file": null,
+          "execution_time": 7.131,
+          "system_output": null,
+          "stack_trace": null,
+          "recent_failures": null
+        },
+        {
+          "status": "success",
+          "name": "test_bands[siesta]",
+          "classname": "ase.test.calculator.siesta.test_bandstructure",
+          "file": null,
+          "execution_time": 5.994,
+          "system_output": null,
+          "stack_trace": null,
+          "recent_failures": null
+        }
+      ]
+    }
+  ]
+}

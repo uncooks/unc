@@ -1,0 +1,2160 @@
+import { createHmac } from "node:crypto";
+import { encryptAppSecret } from "@/server/app-secrets";
+import { effectRetryClock } from "../helpers/effect-retry-clock";
+import { GitProviderError } from "@/server/git/errors";
+import { withTaskExecutionPolicy } from "@/lib/task-policy";
+import { createTaskWithLifecycle } from "@/server/task-state/create";
+import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
+import { seedManagerWorkflow, setProjectManagerRole } from "@/server/engine/manager-workflow";
+import { createParticipationPeer, expectTaskParticipation } from "../helpers/task-participation";
+import { updateTaskPolicy } from "../helpers/fixtures";
+/**
+ * `updateStatus` is the browser's abandon command. It accepts only the rendered
+ * version-free exact task action, closes through the terminal lifecycle writer,
+ * and replays an already committed command without firing cleanup twice.
+ */
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { and, eq, inArray } from "drizzle-orm";
+import {
+  events,
+  pendingAgentInputs,
+  taskResults,
+  agents,
+  artifacts,
+  memories,
+  memoryKinds,
+  memoryStages,
+  projects,
+  providerEventReceipts,
+  forgeSelfOperations,
+  resultAttemptPublications,
+  resultAttempts,
+  resultItems,
+  runtimes,
+  taskEffects,
+  taskStates,
+  tasks,
+} from "@/server/db/schema";
+import { ulid } from "ulid";
+import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
+import { scaffoldTask } from "../helpers/fixtures";
+import { acceptConversationResult, submitConversationResult } from "../helpers/result-fixtures";
+import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { markRuntimeReady, registerStubRuntimeSocket } from "@/server/runtime/connection";
+import type { TestDb } from "../helpers/db";
+
+vi.mock("@/server/engine/worktree-cleanup", async () => {
+  const actual = await vi.importActual<typeof import("@/server/engine/worktree-cleanup")>(
+    "@/server/engine/worktree-cleanup",
+  );
+  return { ...actual, cleanupTaskWorktrees: vi.fn(() => Promise.resolve()) };
+});
+
+vi.mock("@/server/git/provider", async () => {
+  const actual =
+    await vi.importActual<typeof import("@/server/git/provider")>("@/server/git/provider");
+  vi.spyOn(actual, "createGitProviderForProject").mockImplementation(vi.fn());
+  return actual;
+});
+
+vi.mock("@/server/runtime/connection", async (importOriginal) => {
+  const { acceptCommandWithAck, checkedCommandWithAckMock } =
+    await import("../helpers/runtime-command-mocks");
+  return {
+    ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
+    isRuntimeConnected: vi.fn(() => true),
+    sendCommandWithAck: checkedCommandWithAckMock(acceptCommandWithAck),
+  };
+});
+
+vi.mock("@/server/runtime/commands", async () => {
+  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
+    await import("../helpers/runtime-command-mocks");
+  const actual = await vi.importActual<typeof import("@/server/runtime/commands")>(
+    "@/server/runtime/commands",
+  );
+  return { ...actual, sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand) };
+});
+
+vi.mock("@/server/engine/lifecycle", async () => {
+  const actual = await vi.importActual<typeof import("@/server/engine/lifecycle")>(
+    "@/server/engine/lifecycle",
+  );
+  return {
+    ...actual,
+    executeSpawnWorker: vi.fn(() => Promise.resolve()),
+    buildCoordinatorInitialPrompt: vi.fn(() => Promise.resolve("test-initial-prompt")),
+    buildInitialPrompt: vi.fn(() => Promise.resolve("test-initial-prompt")),
+  };
+});
+
+// One-shot stale read for the setup-only cancel: `updateStatus` sees the
+// snapshot the move read, while the row has moved on under it.
+const staleResolve = vi.hoisted(() => ({
+  next: null as Awaited<ReturnType<typeof import("@/server/task-state/resolve").resolveTaskState>>,
+}));
+vi.mock("@/server/task-state/resolve", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/server/task-state/resolve")>();
+  return {
+    ...actual,
+    resolveTaskState: vi.fn((...args: Parameters<typeof actual.resolveTaskState>) => {
+      const stale = staleResolve.next;
+      if (stale !== null) {
+        staleResolve.next = null;
+        return Promise.resolve(stale);
+      }
+      return actual.resolveTaskState(...args);
+    }),
+  };
+});
+
+vi.mock("@/server/mcp/auth", () => ({
+  signMcpJwt: vi.fn(() => Promise.resolve("test-jwt-token")),
+  getMcpJwtSecret: vi.fn(() => "test-secret"),
+}));
+
+import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestration";
+import { reopenCompletedTaskForAgent } from "@/server/engine/review";
+import { claimTaskCloseTransition } from "@/server/engine/close-transition";
+import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
+import { createGitProviderForProject } from "@/server/git/provider";
+import type { PullRequestStatus } from "@/server/git/provider-types";
+import {
+  ingestProviderTerminalEvent,
+  providerStatusTerminalInput,
+} from "@/server/engine/results/provider-terminal";
+import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
+import { closeOccurrenceMatches } from "@/server/engine/results/pr-cleanup";
+import { installTestCodeTarget } from "../helpers/code-target";
+import { commitResultSubmission } from "@/server/engine/results/submission";
+import { requestResultChanges } from "@/server/engine/results/review";
+import { cancelOpenResultInTransaction } from "@/server/engine/results/cancellation";
+import { loadTaskResultViews } from "@/server/engine/results/task-view";
+import { loadAcceptedExternalResults } from "@/server/engine/results/external-view";
+import * as channelLifecycle from "@/server/integrations/outbound/lifecycle";
+import { bindTaskToSlackConversation, seedSlackIntegration } from "../helpers/slack";
+import { applyDormancyPark } from "@/server/task-state/seams/dormancy";
+import { resolveTaskState } from "@/server/task-state/resolve";
+import { cleanupTaskWorktrees } from "@/server/engine/worktree-cleanup";
+import { actionCredentials, abandonActionCredentials } from "../helpers/action-envelope";
+import { readTaskStatus } from "../helpers/task-lifecycle";
+
+beforeEach(() => {
+  process.env.VITEST = "true";
+  vi.mocked(cleanupTaskWorktrees).mockClear();
+});
+
+function buildCtx(db: TestDb, s: Awaited<ReturnType<typeof scaffoldTask>>) {
+  return {
+    db,
+    session: {
+      session: {
+        id: "sess-test",
+        userId: s.userId,
+        expiresAt: new Date(Date.now() + 86400_000),
+        token: "test",
+        createdAt: new Date(),
+        updatedAt: new Date(),
+        activeOrganizationId: s.accountId,
+      },
+      user: {
+        id: s.userId,
+        name: "test",
+        email: "test@test.local",
+        emailVerified: true,
+        image: null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    },
+  };
+}
+
+describe("updateStatus expectedPhase (cross-project move)", () => {
+  const abandon = { kind: "abandon", ownerKind: "task", ownerId: null } as const;
+  async function cancelledEvents(db: TestDb, taskId: string) {
+    return db
+      .select({ id: events.id })
+      .from(events)
+      .where(and(eq(events.taskId, taskId), eq(events.eventType, "TaskCancelled")));
+  }
+
+  it("cancels a setup task, and still lets Archive cancel a started one", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const setup = await scaffoldTask(db, { withWorker: false, taskStatus: "created" });
+      const caller = taskOrchestrationRouter.createCaller(buildCtx(db, setup));
+      await caller.updateStatus({
+        projectId: setup.projectId,
+        id: setup.taskId,
+        commandId: "move-setup",
+        action: abandon,
+        expectedPhase: "setup",
+      });
+      const [closed] = await db
+        .select()
+        .from(taskStates)
+        .where(eq(taskStates.taskId, setup.taskId));
+      expect(closed).toMatchObject({ phase: "closed", outcome: "abandoned" });
+
+      const started = await scaffoldTask(db, { withWorker: false, taskStatus: "planning" });
+      const archiver = taskOrchestrationRouter.createCaller(buildCtx(db, started));
+      await archiver.updateStatus({
+        projectId: started.projectId,
+        id: started.taskId,
+        commandId: "archive-started",
+        action: abandon,
+      });
+      const [archived] = await db
+        .select()
+        .from(taskStates)
+        .where(eq(taskStates.taskId, started.taskId));
+      expect(archived).toMatchObject({ phase: "closed", outcome: "abandoned" });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("refuses a started task and leaves its run live", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { withWorker: false, taskStatus: "planning" });
+      const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
+      await expect(
+        caller.updateStatus({
+          projectId: s.projectId,
+          id: s.taskId,
+          commandId: "move-started",
+          action: abandon,
+          expectedPhase: "setup",
+        }),
+      ).rejects.toMatchObject({ code: "CONFLICT" });
+      const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
+      expect(state?.phase).toBe("plan");
+      expect(await cancelledEvents(db, s.taskId)).toHaveLength(0);
+      expect(vi.mocked(cleanupTaskWorktrees)).not.toHaveBeenCalled();
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it.each([
+    ["started", "planning", "plan"],
+    ["closed", "completed", "closed"],
+  ] as const)(
+    "refuses at the lock a task %s after the setup read",
+    async (_label, status, phase) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const s = await scaffoldTask(db, { withWorker: false, taskStatus: "created" });
+        const setupRead = await resolveTaskState(db, s.taskId);
+        expect(setupRead?.phase).toBe("setup");
+        await installLegacyTaskStatusPreset(db, s.taskId, status);
+        const before = await cancelledEvents(db, s.taskId);
+        staleResolve.next = setupRead;
+        const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
+        await expect(
+          caller.updateStatus({
+            projectId: s.projectId,
+            id: s.taskId,
+            commandId: `move-raced-${status}`,
+            action: abandon,
+            expectedPhase: "setup",
+          }),
+        ).rejects.toMatchObject({ code: "CONFLICT" });
+        const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
+        expect(state?.phase).toBe(phase);
+        expect(state?.outcome ?? null).not.toBe("abandoned");
+        expect(await cancelledEvents(db, s.taskId)).toHaveLength(before.length);
+      } finally {
+        staleResolve.next = null;
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+});
+
+describe("updateStatus expectedSource (cross-project move witness)", () => {
+  const abandon = { kind: "abandon", ownerKind: "task", ownerId: null } as const;
+  async function witness(db: TestDb, taskId: string) {
+    const [row] = await db.select().from(tasks).where(eq(tasks.id, taskId));
+    if (!row) throw new Error("task row");
+    return {
+      kind: row.kind,
+      workflowId: row.workflowId,
+      deliveryCode: row.deliveryCode,
+      textSeq: row.textSeq,
+      requirePlanApproval: row.requirePlanApproval,
+    };
+  }
+
+  it("abandons a source that still matches what was copied", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { withWorker: false, taskStatus: "created" });
+      const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
+      await caller.updateStatus({
+        projectId: s.projectId,
+        id: s.taskId,
+        commandId: "move-witnessed",
+        action: abandon,
+        expectedPhase: "setup",
+        expectedSource: await witness(db, s.taskId),
+      });
+      const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
+      expect(state).toMatchObject({ phase: "closed", outcome: "abandoned" });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it.each(["text", "approval", "kind", "product"] as const)(
+    "refuses when the source's %s changed since it was read",
+    async (label) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const s = await scaffoldTask(db, { withWorker: false, taskStatus: "created" });
+        const read = await witness(db, s.taskId);
+        const change =
+          label === "text"
+            ? { textSeq: read.textSeq + 1 }
+            : label === "approval"
+              ? { requirePlanApproval: !read.requirePlanApproval }
+              : label === "kind"
+                ? { kind: read.kind === "collab" ? ("regular" as const) : ("collab" as const) }
+                : {
+                    deliveryCode:
+                      read.deliveryCode === "required"
+                        ? ("not_required" as const)
+                        : ("required" as const),
+                  };
+        await db.update(tasks).set(change).where(eq(tasks.id, s.taskId));
+        const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
+        await expect(
+          caller.updateStatus({
+            projectId: s.projectId,
+            id: s.taskId,
+            commandId: `move-changed-${label}`,
+            action: abandon,
+            expectedPhase: "setup",
+            expectedSource: read,
+          }),
+        ).rejects.toMatchObject({ code: "CONFLICT" });
+        const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
+        expect(state?.phase).toBe("setup");
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+});
+
+describe("updateStatus composite abandon action", () => {
+  async function conversationalCaller(db: TestDb) {
+    const s = await scaffoldTask(db, { withWorker: false, taskStatus: "running" });
+    await updateTaskPolicy(db, s.taskId, {
+      kind: "collab",
+      deliveryCode: "not_required",
+      origin: "channel",
+    });
+    return { s, caller: taskOrchestrationRouter.createCaller(buildCtx(db, s)) };
+  }
+
+  async function insertSharedMemory(db: TestDb, projectId: string) {
+    const kindId = ulid(),
+      memoryId = ulid();
+    await db
+      .insert(memoryKinds)
+      .values({ id: kindId, projectId, name: `kind-${kindId}`, description: "test" });
+    await db.insert(memories).values({
+      id: memoryId,
+      projectId,
+      seq: 999,
+      kindId,
+      description: "working",
+      content: "body",
+    });
+    return memoryId;
+  }
+
+  it("closes a running task as abandoned and replays the exact command without side effects", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { withWorker: false, taskStatus: "running" });
+      const peerId = await createParticipationPeer(db, s.accountId);
+      const caller = taskOrchestrationRouter.createCaller(buildCtx(db, { ...s, userId: peerId }));
+      const credentials = await abandonActionCredentials(db, s.taskId, "abandon-once");
+      await expect(
+        caller.updateStatus({ projectId: s.projectId, id: s.taskId, ...credentials }),
+      ).resolves.toMatchObject({ id: s.taskId });
+      const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
+      expect(state).toMatchObject({ phase: "closed", outcome: "abandoned" });
+      await expectTaskParticipation(db, s.taskId, s.userId, [peerId]);
+      expect(vi.mocked(cleanupTaskWorktrees)).toHaveBeenCalledTimes(1);
+
+      await expect(
+        caller.updateStatus({ projectId: s.projectId, id: s.taskId, ...credentials }),
+      ).resolves.toMatchObject({ id: s.taskId });
+      await expectTaskParticipation(db, s.taskId, s.userId, [peerId]);
+      expect(vi.mocked(cleanupTaskWorktrees)).toHaveBeenCalledTimes(1);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("rejects an abandon envelope after the task has already closed", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { withWorker: false, taskStatus: "completed" });
+      const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
+      await expect(
+        caller.updateStatus({
+          projectId: s.projectId,
+          id: s.taskId,
+          commandId: "late-abandon",
+          action: {
+            kind: "abandon",
+            ownerKind: "task",
+            ownerId: null,
+          },
+        }),
+      ).rejects.toMatchObject({ code: "CONFLICT" });
+      expect(vi.mocked(cleanupTaskWorktrees)).not.toHaveBeenCalled();
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("rejects every non-abandon action before mutation", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { withWorker: false, taskStatus: "created" });
+      const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
+      await expect(
+        caller.updateStatus({
+          projectId: s.projectId,
+          id: s.taskId,
+          commandId: "invalid-start",
+          // @ts-expect-error updateStatus accepts only the exact abandon identity
+          action: { kind: "start_task", ownerKind: "task", ownerId: null },
+        }),
+      ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+      expect(
+        await readTaskStatus(
+          db,
+          (await db.select().from(tasks).where(eq(tasks.id, s.taskId)))[0]?.id,
+        ),
+      ).toBe("created");
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("accepts an exact abandon identity after an unrelated same-cycle projection update", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { withWorker: false, taskStatus: "running" });
+      const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
+      const credentials = await abandonActionCredentials(db, s.taskId);
+      const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
+      await db
+        .update(taskStates)
+        .set({ lifecycleVersion: (state?.lifecycleVersion ?? 1) + 1 })
+        .where(eq(taskStates.taskId, s.taskId));
+      await expect(
+        caller.updateStatus({
+          projectId: s.projectId,
+          id: s.taskId,
+          ...credentials,
+        }),
+      ).resolves.toMatchObject({ id: s.taskId });
+      expect(vi.mocked(cleanupTaskWorktrees)).toHaveBeenCalledTimes(1);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("preserves shared conversation knowledge when the user abandons the task", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { s, caller } = await conversationalCaller(db);
+      const memoryId = await insertSharedMemory(db, s.projectId);
+      await caller.updateStatus({
+        projectId: s.projectId,
+        id: s.taskId,
+        ...(await abandonActionCredentials(db, s.taskId)),
+      });
+      expect((await db.select().from(memories).where(eq(memories.id, memoryId)))[0]).toBeDefined();
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});
+
+/**
+ * A submitted Result attempt under review, published as pull request 91 from
+ * `headSha`, with the matching PR artifact the sidebar reads.
+ */
+async function seedPublishedReview(db: TestDb, s: Awaited<ReturnType<typeof scaffoldTask>>) {
+  await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
+  const branch = "archive-merged-91";
+  const headSha = "c".repeat(40);
+  await updateTaskPolicy(db, s.taskId, {
+    deliveryCode: "required",
+    resultRequirement: "required",
+    validationEffort: "off",
+  });
+  await db.update(agents).set({ branchName: branch }).where(eq(agents.id, s.coordinator.id));
+  const sourceArtifactId = ulid();
+  await db.insert(artifacts).values({
+    id: sourceArtifactId,
+    projectId: s.projectId,
+    taskId: s.taskId,
+    agentId: s.coordinator.id,
+    type: "commit",
+    title: "Published head",
+    refData: { branch, sha: headSha, message: "Published head" },
+  });
+  const attempt = await commitResultSubmission(db, {
+    taskId: s.taskId,
+    projectId: s.projectId,
+    coordinatorAgentId: s.coordinator.id,
+    executionGeneration: 0,
+    expectedCycle: 1,
+    request: { commandId: "archive-merged-submit", summary: "Published Result", include: [] },
+    repository: {
+      kind: "repository_snapshot",
+      branch,
+      headSha,
+      provider: "github",
+      prNumber: null,
+      prUrl: null,
+      mergeCommitSha: null,
+      providerReceipt: { state: "open" },
+      sourceArtifactId,
+    },
+  });
+  const [item] = await db
+    .select({ id: resultItems.id })
+    .from(resultItems)
+    .where(and(eq(resultItems.attemptId, attempt.attemptId), eq(resultItems.role, "primary")))
+    .limit(1);
+  if (!item) throw new Error("published Result primary item missing");
+  await db.insert(resultAttemptPublications).values({
+    id: ulid(),
+    projectId: s.projectId,
+    taskId: s.taskId,
+    resultId: attempt.resultId,
+    attemptId: attempt.attemptId,
+    primaryItemId: item.id,
+    provider: "github",
+    providerPullRequestId: "91",
+    providerPullRequestNumber: 91,
+    providerPullRequestUrl: "https://github.com/o/r/pull/91",
+    baseBranch: "main",
+    headBranch: branch,
+    submittedHeadSha: headSha,
+    publicationCommandId: "archive-merged-publication",
+  });
+  await db.insert(artifacts).values({
+    id: ulid(),
+    taskId: s.taskId,
+    agentId: s.coordinator.id,
+    type: "pr",
+    title: "PR 91",
+    refData: {
+      providerId: "91",
+      headBranch: branch,
+      headSha,
+      repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
+    },
+    prNumber: 91,
+    prUrl: "https://github.com/o/r/pull/91",
+  });
+  const status = {
+    id: "91",
+    number: 91,
+    state: "open" as const,
+    webUrl: "https://github.com/o/r/pull/91",
+    sourceRepositoryId: "7",
+    targetRepositoryId: "7",
+    mergeable: true,
+    headBranch: branch,
+    headSha,
+    mergeCommitSha: null,
+    targetBranch: "main",
+    mergedAt: null,
+  };
+  return { attempt, status };
+}
+
+describe("updateStatus on a merged pull request", () => {
+  it("completes the task through the provider merge and replays the exact command", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+      const { attempt, status } = await seedPublishedReview(db, s);
+      const mergedAt = new Date(Date.now() + 60_000).toISOString();
+      const getPullRequestStatus = vi.fn().mockResolvedValue({
+        ...status,
+        state: "merged",
+        mergeCommitSha: "d".repeat(40),
+        mergedAt,
+      });
+      vi.mocked(createGitProviderForProject).mockReturnValue({ getPullRequestStatus } as never);
+      const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
+      const credentials = await abandonActionCredentials(db, s.taskId, "archive-merged-once");
+
+      await expect(
+        caller.updateStatus({ projectId: s.projectId, id: s.taskId, ...credentials }),
+      ).resolves.toMatchObject({ id: s.taskId, outcome: "success" });
+      expect(getPullRequestStatus).toHaveBeenCalledWith({ number: 91 });
+      expect(await resolveTaskState(db, s.taskId)).toMatchObject({
+        phase: "closed",
+        outcome: "success",
+        closure: { cause: "pr_merged" },
+      });
+      const [accepted] = await db
+        .select({ state: resultAttempts.state })
+        .from(resultAttempts)
+        .where(eq(resultAttempts.id, attempt.attemptId));
+      expect(accepted?.state).toBe("accepted");
+      const receipts = await db
+        .select({
+          deliveryId: providerEventReceipts.deliveryId,
+          resolution: providerEventReceipts.resolution,
+          taskId: providerEventReceipts.taskId,
+        })
+        .from(providerEventReceipts)
+        .where(eq(providerEventReceipts.projectId, s.projectId));
+      expect(receipts).toEqual([
+        {
+          deliveryId: `provider-status:archive:${s.taskId}:archive-merged-once`,
+          resolution: "matched",
+          taskId: s.taskId,
+        },
+      ]);
+
+      await expect(
+        caller.updateStatus({ projectId: s.projectId, id: s.taskId, ...credentials }),
+      ).resolves.toMatchObject({ id: s.taskId, outcome: "success" });
+      expect(getPullRequestStatus).toHaveBeenCalledTimes(1);
+      expect(
+        await db
+          .select()
+          .from(providerEventReceipts)
+          .where(eq(providerEventReceipts.projectId, s.projectId)),
+      ).toHaveLength(1);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("does not replay an archive receipt that never closed the task as a completion", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+      const { status } = await seedPublishedReview(db, s);
+      const credentials = await abandonActionCredentials(db, s.taskId, "archive-ignored-receipt");
+      await db.insert(providerEventReceipts).values({
+        id: ulid(),
+        projectId: s.projectId,
+        provider: "github",
+        deliveryId: `provider-status:archive:${s.taskId}:archive-ignored-receipt`,
+        payloadHash: "0".repeat(64),
+        eventKind: "pull_request_merged",
+        subjectKind: "pull_request",
+        providerSubjectId: "91",
+        providerSubjectNumber: 91,
+        taskId: s.taskId,
+        eventPayload: {
+          providerPullRequestId: "91",
+          number: 91,
+          headBranch: status.headBranch,
+          terminalHeadSha: status.headSha,
+          mergeCommitSha: "d".repeat(40),
+          occurredAt: "2026-09-01T00:00:00.000Z",
+        },
+        resolution: "unmatched",
+        resolvedAt: new Date("2026-09-01T00:00:01.000Z"),
+      });
+      vi.mocked(createGitProviderForProject).mockReturnValue({
+        getPullRequestStatus: vi.fn().mockResolvedValue(status),
+      } as never);
+      const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
+
+      await expect(
+        caller.updateStatus({ projectId: s.projectId, id: s.taskId, ...credentials }),
+      ).rejects.toMatchObject({ code: "CONFLICT" });
+      expect(await resolveTaskState(db, s.taskId)).toMatchObject({
+        phase: "assess",
+        assessMode: "deliverable",
+      });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("refuses the archive when the provider status cannot be read", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+      const { attempt } = await seedPublishedReview(db, s);
+      vi.mocked(createGitProviderForProject).mockReturnValue({
+        getPullRequestStatus: vi.fn().mockRejectedValue(
+          new GitProviderError("unselected body", 405, "invalid", {
+            wireProvider: "github",
+            wireDetail: {
+              providerClass: "invalid",
+              httpStatus: 405,
+              message: "Status unavailable https://user:secret@example.test",
+            },
+          }),
+        ),
+      } as never);
+      const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
+      const credentials = await abandonActionCredentials(db, s.taskId, "archive-provider-down");
+
+      await expect(
+        caller.updateStatus({ projectId: s.projectId, id: s.taskId, ...credentials }),
+      ).rejects.toMatchObject({
+        code: "PRECONDITION_FAILED",
+        message: "GitHub returned HTTP 405: Status unavailable",
+      });
+      expect(await resolveTaskState(db, s.taskId)).toMatchObject({
+        phase: "assess",
+        assessMode: "deliverable",
+      });
+      const [untouched] = await db
+        .select({ state: resultAttempts.state })
+        .from(resultAttempts)
+        .where(eq(resultAttempts.id, attempt.attemptId));
+      expect(untouched?.state).toBe("submitted");
+      expect(vi.mocked(cleanupTaskWorktrees)).not.toHaveBeenCalled();
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it.each(["cancel", "failed archive", "lost close response", "retargeted known request"] as const)(
+    "closes the task-owned open request after %s and preserves its terminal owner",
+    async (mode) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+        const { status } = await seedPublishedReview(db, s);
+        let live: PullRequestStatus = status;
+        if (mode === "retargeted known request") {
+          await db.insert(forgeSelfOperations).values({
+            accountId: s.accountId,
+            taskId: s.taskId,
+            ownerKey: "retargeted-create",
+            provider: "github",
+            host: "github.com",
+            repoId: "7",
+            kind: "pr_open",
+            target: status.headBranch,
+            sha: status.headSha,
+            prEvidence: {
+              projectId: s.projectId,
+              cycle: 1,
+              repoUrl: "https://github.com/o/r",
+              headBranch: status.headBranch,
+              baseBranch: status.targetBranch,
+              deadlineAt: new Date().toISOString(),
+              request: {
+                id: status.id,
+                number: status.number,
+                url: status.webUrl,
+                sourceRepositoryId: "7",
+                targetRepositoryId: "7",
+              },
+            },
+          });
+          live = { ...status, targetBranch: "release" };
+        }
+        const getPullRequestStatus = vi.fn(() => Promise.resolve(live));
+        const updatePullRequest = vi.fn(() => {
+          live = {
+            ...live,
+            state: "closed",
+            closedAt: new Date(Math.floor(Date.now() / 1000) * 1000).toISOString(),
+          };
+          return mode === "lost close response"
+            ? Promise.reject(new Error("Close response lost"))
+            : Promise.resolve();
+        });
+        vi.mocked(createGitProviderForProject).mockReturnValue({
+          getPullRequestStatus,
+          updatePullRequest,
+        } as never);
+        const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
+        if (mode === "failed archive") {
+          await claimTaskCloseTransition(db, s.taskId, {
+            status: "failed",
+            cause: "runtime",
+            ingress: "scheduler",
+            commandId: "failure-before-pr-archive",
+          });
+          expect(
+            await db.select().from(taskEffects).where(eq(taskEffects.effectKind, "pr_close")),
+          ).toEqual([]);
+          await caller.archiveFailure({
+            projectId: s.projectId,
+            id: s.taskId,
+            ...(await actionCredentials(db, s.taskId, "archive_failure")),
+          });
+        } else {
+          await caller.updateStatus({
+            projectId: s.projectId,
+            id: s.taskId,
+            ...(await abandonActionCredentials(db, s.taskId)),
+          });
+        }
+        const [priorState] = await db
+          .select()
+          .from(taskStates)
+          .where(eq(taskStates.taskId, s.taskId));
+        const [priorTask] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
+        const [cleanup] = await db
+          .select()
+          .from(taskEffects)
+          .where(and(eq(taskEffects.taskId, s.taskId), eq(taskEffects.effectKind, "pr_close")));
+        expect(cleanup?.state).toBe("pending");
+        if (!cleanup) throw new Error("Missing PR cleanup");
+        await runEffectSweep(db, { kinds: ["pr_close"], effectIds: [cleanup.id], limit: 1 });
+        if (mode === "lost close response") {
+          expect(
+            (await db.select().from(taskEffects).where(eq(taskEffects.id, cleanup.id)))[0]?.state,
+          ).toBe("pending");
+          await runEffectSweep(db, {
+            kinds: ["pr_close"],
+            effectIds: [cleanup.id],
+            limit: 1,
+            now: await effectRetryClock(db, { effectIds: [cleanup.id] }),
+          });
+        }
+        expect(updatePullRequest).toHaveBeenCalledOnce();
+        expect(updatePullRequest).toHaveBeenCalledWith(expect.objectContaining({ number: 91 }), {
+          state: "closed",
+        });
+        expect(
+          (await db.select().from(taskEffects).where(eq(taskEffects.id, cleanup.id)))[0]?.state,
+        ).toBe("succeeded");
+        const [witness] = await db
+          .select()
+          .from(forgeSelfOperations)
+          .where(eq(forgeSelfOperations.kind, "pr_close"));
+        if (!witness?.prEvidence || !live.closedAt) throw new Error("Missing close witness");
+        expect(
+          closeOccurrenceMatches(
+            {
+              ...witness,
+              dispatchedAt: new Date("2026-01-01T05:00:00.350Z"),
+              prEvidence: {
+                ...witness.prEvidence,
+                closeOccurredAt: undefined,
+                completedAt: "2026-01-01T05:00:00.900Z",
+                deadlineAt: "2026-01-01T05:00:20.350Z",
+              },
+            },
+            new Date("2026-01-01T05:00:00Z"),
+          ),
+        ).toBe(true);
+        const { POST } = await import("@/app/api/webhooks/[projectId]/route");
+        const { drainForgeStateFacts } = await import("../helpers/forge-routing");
+        const { createPrReconcileJob } = await import("@/server/scheduler/due-work-jobs");
+        const secret = "cleanup-close-test-secret";
+        await db
+          .update(projects)
+          .set({
+            webhookSecret: encryptAppSecret(
+              {
+                table: "projects",
+                column: "webhook_secret_ciphertext",
+                rowId: s.projectId,
+              },
+              secret,
+            ),
+          })
+          .where(eq(projects.id, s.projectId));
+        const body = JSON.stringify({
+          repository: { id: 7, full_name: "o/r", html_url: "https://github.com/o/r" },
+          action: "closed",
+          number: live.number,
+          pull_request: {
+            id: Number(live.id),
+            number: live.number,
+            state: "closed",
+            merged: false,
+            merged_at: null,
+            closed_at: live.closedAt,
+            updated_at: live.closedAt,
+            merge_commit_sha: null,
+            head: { ref: live.headBranch, sha: live.headSha, repo: { id: 7 } },
+            base: { ref: live.targetBranch, repo: { id: 7 } },
+          },
+        });
+        const response = await POST(
+          new Request(`https://unc.test/api/webhooks/${s.projectId}`, {
+            method: "POST",
+            headers: {
+              "x-github-event": "pull_request",
+              "x-github-delivery": "cleanup-closed",
+              "x-hub-signature-256": `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`,
+            },
+            body,
+          }),
+          { params: Promise.resolve({ projectId: s.projectId }) },
+        );
+        expect(response.status).toBe(200);
+        await drainForgeStateFacts(db);
+        const job = createPrReconcileJob(db);
+        const [claimed] = await job.claim(db, { limit: 1 });
+        if (!claimed) throw new Error("Missing close webhook demand");
+        await job.complete(claimed, await job.run(claimed));
+        expect(
+          await db
+            .select()
+            .from(providerEventReceipts)
+            .where(eq(providerEventReceipts.taskId, s.taskId)),
+        ).toMatchObject([{ resolution: "ignored", ingressLifecycleEventId: null }]);
+        const receipt = providerStatusTerminalInput({
+          repository: { host: "github.com", forgeRepoId: "7" },
+          projectId: s.projectId,
+          provider: "github",
+          commandRowId: "cleanup-receipt",
+          taskId: s.taskId,
+          providerPullRequestId: live.id,
+          number: live.number,
+          headBranch: live.headBranch,
+          terminalHeadSha: live.headSha,
+          mergeCommitSha: null,
+          occurredAt: new Date(live.closedAt),
+          state: "closed",
+        });
+        expect(await ingestProviderTerminalEvent(db, receipt)).toMatchObject({
+          applied: false,
+          resolution: "ignored",
+        });
+        expect(await ingestProviderTerminalEvent(db, receipt)).toMatchObject({
+          replayed: true,
+          applied: false,
+          resolution: "ignored",
+        });
+        expect(
+          (await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId)))[0],
+        ).toMatchObject({
+          outcome: priorState?.outcome,
+          closureCause: priorState?.closureCause,
+          phaseChangedAt: priorState?.phaseChangedAt,
+          lastLifecycleEventId: priorState?.lastLifecycleEventId,
+        });
+        expect(
+          (await db.select().from(tasks).where(eq(tasks.id, s.taskId)))[0]?.errorArchivedAt,
+        ).toEqual(priorTask?.errorArchivedAt);
+        const later = new Date(Date.parse(live.closedAt) + 86_400_000);
+        expect(closeOccurrenceMatches(witness, later)).toBe(false);
+        // A distinct close after reopening retains the normal provider authority.
+        expect(
+          await ingestProviderTerminalEvent(
+            db,
+            providerStatusTerminalInput({
+              repository: { host: "github.com", forgeRepoId: "7" },
+              projectId: s.projectId,
+              provider: "github",
+              commandRowId: "external-reclose",
+              taskId: s.taskId,
+              providerPullRequestId: live.id,
+              number: live.number,
+              headBranch: live.headBranch,
+              terminalHeadSha: live.headSha,
+              mergeCommitSha: null,
+              occurredAt: later,
+              state: "closed",
+            }),
+          ),
+        ).not.toMatchObject({ resolution: "ignored" });
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it.each(["merged", "closed", "mismatched", "repository changed"] as const)(
+    "does not mutate a PR after cancellation when live evidence is %s",
+    async (mode) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const s = await scaffoldTask(db, { withWorker: false });
+        const { status } = await seedPublishedReview(db, s);
+        let live: PullRequestStatus = status;
+        const getPullRequestStatus = vi.fn(() => Promise.resolve(live));
+        const updatePullRequest = vi.fn(() => Promise.resolve());
+        vi.mocked(createGitProviderForProject).mockReturnValue({
+          getPullRequestStatus,
+          updatePullRequest,
+        } as never);
+        const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
+        await caller.updateStatus({
+          projectId: s.projectId,
+          id: s.taskId,
+          ...(await abandonActionCredentials(db, s.taskId)),
+        });
+        if (mode === "repository changed")
+          await db.update(projects).set({ forgeRepoId: "8" }).where(eq(projects.id, s.projectId));
+        else if (mode === "mismatched") live = { ...status, sourceRepositoryId: "8" };
+        else live = { ...status, state: mode };
+        getPullRequestStatus.mockClear();
+        await runEffectSweep(db, { kinds: ["pr_close"], limit: 1 });
+        expect(updatePullRequest).not.toHaveBeenCalled();
+        expect(getPullRequestStatus).toHaveBeenCalledTimes(mode === "repository changed" ? 0 : 1);
+        expect(
+          await db
+            .select()
+            .from(taskEffects)
+            .where(and(eq(taskEffects.taskId, s.taskId), eq(taskEffects.effectKind, "pr_close"))),
+        ).toMatchObject([{ state: "succeeded" }]);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it.each([
+    "same repository code target",
+    "same repository adoption",
+    "same repository unresolved create",
+    "other repository code target",
+  ] as const)("protects active shared PR owners: %s", async (mode) => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { withWorker: false });
+      const { status } = await seedPublishedReview(db, s);
+      const peer = await scaffoldTask(db, {
+        withWorker: false,
+        accountId: s.accountId,
+        userId: s.userId,
+      });
+      const repoId = mode === "other repository code target" ? "8" : "7";
+      await db.update(projects).set({ forgeRepoId: repoId }).where(eq(projects.id, peer.projectId));
+      if (mode.includes("code target")) {
+        const binding = await installTestCodeTarget(db, peer.taskId, { branch: status.headBranch });
+        await db
+          .update(tasks)
+          .set({
+            codeTarget: {
+              ...binding.target,
+              repository: { ...binding.target.repository, forgeRepoId: repoId },
+            },
+          })
+          .where(eq(tasks.id, peer.taskId));
+      } else {
+        await db.insert(forgeSelfOperations).values({
+          accountId: peer.accountId,
+          taskId: peer.taskId,
+          ownerKey: "peer-operation",
+          provider: "github",
+          host: "github.com",
+          repoId,
+          kind: mode === "same repository adoption" ? "pr_adopt" : "pr_open",
+          target: status.headBranch,
+          sha: status.headSha,
+          prEvidence: {
+            projectId: peer.projectId,
+            cycle: 1,
+            repoUrl: "https://github.com/o/r",
+            headBranch: status.headBranch,
+            baseBranch: status.targetBranch,
+            deadlineAt: new Date().toISOString(),
+            ...(mode === "same repository adoption"
+              ? {
+                  request: {
+                    id: status.id,
+                    number: status.number,
+                    url: status.webUrl,
+                    sourceRepositoryId: "7",
+                    targetRepositoryId: "7",
+                  },
+                }
+              : {}),
+          },
+        });
+      }
+      let live: PullRequestStatus = status;
+      const updatePullRequest = vi.fn(() => {
+        live = { ...live, state: "closed" };
+        return Promise.resolve();
+      });
+      vi.mocked(createGitProviderForProject).mockReturnValue({
+        getPullRequestStatus: vi.fn(() => Promise.resolve(live)),
+        updatePullRequest,
+      } as never);
+      const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
+      await caller.updateStatus({
+        projectId: s.projectId,
+        id: s.taskId,
+        ...(await abandonActionCredentials(db, s.taskId)),
+      });
+      await runEffectSweep(db, { kinds: ["pr_close"], limit: 1 });
+      expect(
+        await db
+          .select()
+          .from(taskEffects)
+          .where(and(eq(taskEffects.taskId, s.taskId), eq(taskEffects.effectKind, "pr_close"))),
+      ).toMatchObject([{ state: "succeeded" }]);
+      expect(updatePullRequest).toHaveBeenCalledTimes(
+        mode === "other repository code target" ? 1 : 0,
+      );
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("abandons the task when the pull request is still open", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+      const { status } = await seedPublishedReview(db, s);
+      vi.mocked(createGitProviderForProject).mockReturnValue({
+        getPullRequestStatus: vi.fn().mockResolvedValue(status),
+      } as never);
+      const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
+      const credentials = await abandonActionCredentials(db, s.taskId, "archive-open-pr");
+
+      await expect(
+        caller.updateStatus({ projectId: s.projectId, id: s.taskId, ...credentials }),
+      ).resolves.toMatchObject({ id: s.taskId, outcome: "abandoned" });
+      expect(await resolveTaskState(db, s.taskId)).toMatchObject({
+        phase: "closed",
+        outcome: "abandoned",
+      });
+      expect(
+        await db
+          .select()
+          .from(providerEventReceipts)
+          .where(eq(providerEventReceipts.projectId, s.projectId)),
+      ).toHaveLength(0);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});
+
+/** Pin a connected runtime so a closed-success follow-up reopen can admit. */
+async function pinConnectedRuntime(db: TestDb, s: Awaited<ReturnType<typeof scaffoldTask>>) {
+  const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
+  const authority = registerStubRuntimeSocket(runtimeId);
+  markRuntimeReady(runtimeId, authority.connectionId, authority.activeConnectionSeq);
+  await db
+    .update(runtimes)
+    .set({
+      status: "connected",
+      activeConnectionId: authority.connectionId,
+      activeConnectionSeq: authority.activeConnectionSeq,
+      connectionLeaseAt: new Date(),
+      availableAdapters: [
+        { id: "claude", name: "Claude", models: [{ efforts: [], id: "sonnet" }] },
+      ],
+    })
+    .where(eq(runtimes.id, runtimeId));
+  await db
+    .update(agents)
+    .set({ runtimeId, agentConfig: { type: "claude", model: "sonnet" } })
+    .where(eq(agents.id, s.coordinator.id));
+  await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, s.taskId));
+}
+
+/** Complete the open cycle by user acceptance, with no provider receipt. Returns the close event id. */
+async function completeByUser(db: TestDb, taskId: string): Promise<string> {
+  const state = await resolveTaskState(db, taskId);
+  if (!state) throw new Error("task state missing");
+  await claimTaskCloseTransition(db, taskId, {
+    status: "completed",
+    cause: "user",
+    commandId: `test:archive-user-close:${taskId}:${ulid()}`,
+    ingress: "browser",
+    expectedRevision: state.revision,
+    eagerDevNotification: false,
+  });
+  const [closed] = await db
+    .select({ eventId: taskStates.lastLifecycleEventId })
+    .from(taskStates)
+    .where(eq(taskStates.taskId, taskId));
+  if (!closed?.eventId) throw new Error("close event missing");
+  return closed.eventId;
+}
+
+/**
+ * Settle the closed cycle's stop and cleanup, then reopen it as a follow-up
+ * cycle through the real reopen writer. Returns the reopen time.
+ */
+async function reopenClosedTask(db: TestDb, s: Awaited<ReturnType<typeof scaffoldTask>>) {
+  const closed = await resolveTaskState(db, s.taskId);
+  if (closed?.phase !== "closed") throw new Error("task is not closed");
+  const owners = await db.select().from(agents).where(eq(agents.taskId, s.taskId));
+  for (const owner of owners) {
+    if (owner.runtimeId === null || owner.turnIncarnationId === null) continue;
+    const { runtimeId, turnIncarnationId } = owner;
+    await db.transaction((tx) =>
+      appendAndProjectAgentLifecycle(tx, {
+        taskId: s.taskId,
+        agentId: owner.id,
+        dedupeKey: `test:archive-close-exit:${closed.transitionId}:${String(owner.id)}`,
+        previousLifecycleEventId: owner.lastLifecycleEventId,
+        source: "runtime",
+        payload: {
+          type: "AgentLifecycleExited",
+          agentId: owner.id,
+          runtimeId,
+          executionGeneration: owner.executionGeneration,
+          spawnIncarnationId: turnIncarnationId,
+          exitCode: 0,
+          signal: null,
+          reason: "stopped",
+        },
+      }),
+    );
+  }
+  await db
+    .update(taskEffects)
+    .set({ state: "succeeded" })
+    .where(
+      and(
+        eq(taskEffects.taskId, s.taskId),
+        inArray(taskEffects.effectKind, ["runtime_stop", "worktree_cleanup"]),
+      ),
+    );
+  const [coordinator] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
+  if (!coordinator) throw new Error("coordinator missing");
+  const reopened = await reopenCompletedTaskForAgent(db, s.taskId, coordinator, {
+    userId: s.userId,
+    source: "user",
+  });
+  expect(reopened).toMatchObject({ reopened: true });
+  const state = await resolveTaskState(db, s.taskId);
+  expect(state).toMatchObject({ phase: "execute", cycle: 2 });
+  if (!state) throw new Error("reopened state missing");
+  return state.phaseChangedAt;
+}
+
+async function projectReceipts(db: TestDb, projectId: string) {
+  return db
+    .select({
+      deliveryId: providerEventReceipts.deliveryId,
+      resolution: providerEventReceipts.resolution,
+    })
+    .from(providerEventReceipts)
+    .where(eq(providerEventReceipts.projectId, projectId));
+}
+
+describe("updateStatus on a reopened task", () => {
+  it("abandons when the merge that closed cycle 1 is still the newest pull request", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+      await pinConnectedRuntime(db, s);
+      const { status } = await seedPublishedReview(db, s);
+      const merged = {
+        ...status,
+        state: "merged" as const,
+        mergeCommitSha: "d".repeat(40),
+        targetBranch: "main",
+        mergedAt: new Date(Date.now() - 60_000).toISOString(),
+      };
+      const getPullRequestStatus = vi.fn().mockResolvedValue(merged);
+      vi.mocked(createGitProviderForProject).mockReturnValue({ getPullRequestStatus } as never);
+      const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
+      await expect(
+        caller.updateStatus({
+          projectId: s.projectId,
+          id: s.taskId,
+          ...(await abandonActionCredentials(db, s.taskId, "archive-cycle-1")),
+        }),
+      ).resolves.toMatchObject({ outcome: "success" });
+      await reopenClosedTask(db, s);
+      const before = await projectReceipts(db, s.projectId);
+      expect(before).toHaveLength(1);
+
+      await expect(
+        caller.updateStatus({
+          projectId: s.projectId,
+          id: s.taskId,
+          ...(await abandonActionCredentials(db, s.taskId, "archive-cycle-2")),
+        }),
+      ).resolves.toMatchObject({ id: s.taskId, outcome: "abandoned" });
+      expect(await resolveTaskState(db, s.taskId)).toMatchObject({
+        phase: "closed",
+        outcome: "abandoned",
+        cycle: 2,
+      });
+      expect(await projectReceipts(db, s.projectId)).toEqual(before);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("abandons when a merge receipt closed cycle 1, even if the provider dates the merge after the reopen", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+      await pinConnectedRuntime(db, s);
+      const { status } = await seedPublishedReview(db, s);
+      const closeEventId = await completeByUser(db, s.taskId);
+      await db.insert(providerEventReceipts).values({
+        id: ulid(),
+        projectId: s.projectId,
+        provider: "github",
+        deliveryId: "webhook-merge-91",
+        payloadHash: "1".repeat(64),
+        eventKind: "pull_request_merged",
+        subjectKind: "pull_request",
+        providerSubjectId: "91",
+        providerSubjectNumber: 91,
+        taskId: s.taskId,
+        ingressLifecycleSubjectKind: "task",
+        ingressLifecycleEventId: closeEventId,
+        eventPayload: {
+          providerPullRequestId: "91",
+          number: 91,
+          headBranch: status.headBranch,
+          terminalHeadSha: status.headSha,
+          mergeCommitSha: "d".repeat(40),
+          occurredAt: new Date().toISOString(),
+        },
+        // Reconciliation found no publication for it, but it closed cycle 1.
+        resolution: "unmatched",
+        resolvedAt: new Date(),
+      });
+      const reopenedAt = await reopenClosedTask(db, s);
+      vi.mocked(createGitProviderForProject).mockReturnValue({
+        getPullRequestStatus: vi.fn().mockResolvedValue({
+          ...status,
+          state: "merged",
+          mergeCommitSha: "d".repeat(40),
+          targetBranch: "main",
+          mergedAt: new Date(reopenedAt.getTime() + 60_000).toISOString(),
+        }),
+      } as never);
+      const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
+
+      await expect(
+        caller.updateStatus({
+          projectId: s.projectId,
+          id: s.taskId,
+          ...(await abandonActionCredentials(db, s.taskId, "archive-receipt-consumed")),
+        }),
+      ).resolves.toMatchObject({ id: s.taskId, outcome: "abandoned" });
+      expect(await projectReceipts(db, s.projectId)).toEqual([
+        { deliveryId: "webhook-merge-91", resolution: "unmatched" },
+      ]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("abandons when the provider merged the pull request before the reopen and no receipt recorded it", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+      await pinConnectedRuntime(db, s);
+      const { status } = await seedPublishedReview(db, s);
+      await completeByUser(db, s.taskId);
+      const reopenedAt = await reopenClosedTask(db, s);
+      vi.mocked(createGitProviderForProject).mockReturnValue({
+        getPullRequestStatus: vi.fn().mockResolvedValue({
+          ...status,
+          state: "merged",
+          mergeCommitSha: "d".repeat(40),
+          targetBranch: "main",
+          mergedAt: new Date(reopenedAt.getTime() - 60_000).toISOString(),
+        }),
+      } as never);
+      const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
+
+      await expect(
+        caller.updateStatus({
+          projectId: s.projectId,
+          id: s.taskId,
+          ...(await abandonActionCredentials(db, s.taskId, "archive-merged-before-reopen")),
+        }),
+      ).resolves.toMatchObject({ id: s.taskId, outcome: "abandoned" });
+      expect(await projectReceipts(db, s.projectId)).toEqual([]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("completes cycle 2 on a new pull request merged after the reopen", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+      await pinConnectedRuntime(db, s);
+      await seedPublishedReview(db, s);
+      await completeByUser(db, s.taskId);
+      const reopenedAt = await reopenClosedTask(db, s);
+      const branch = "archive-merged-92";
+      const headSha = "e".repeat(40);
+      await db.insert(artifacts).values({
+        id: ulid(),
+        taskId: s.taskId,
+        agentId: s.coordinator.id,
+        type: "pr",
+        title: "PR 92",
+        refData: { providerId: "92", headBranch: branch, headSha },
+        prNumber: 92,
+        prUrl: "https://github.com/o/r/pull/92",
+      });
+      const getPullRequestStatus = vi.fn().mockResolvedValue({
+        id: "92",
+        number: 92,
+        state: "merged",
+        webUrl: "https://github.com/o/r/pull/92",
+        mergeable: true,
+        headBranch: branch,
+        headSha,
+        mergeCommitSha: "f".repeat(40),
+        targetBranch: "main",
+        mergedAt: new Date(reopenedAt.getTime() + 60_000).toISOString(),
+      });
+      vi.mocked(createGitProviderForProject).mockReturnValue({ getPullRequestStatus } as never);
+      const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
+
+      await expect(
+        caller.updateStatus({
+          projectId: s.projectId,
+          id: s.taskId,
+          ...(await abandonActionCredentials(db, s.taskId, "archive-cycle-2-merge")),
+        }),
+      ).resolves.toMatchObject({ id: s.taskId, outcome: "success" });
+      expect(getPullRequestStatus).toHaveBeenCalledWith({ number: 92 });
+      expect(await resolveTaskState(db, s.taskId)).toMatchObject({
+        phase: "closed",
+        outcome: "success",
+        cycle: 2,
+        closure: { cause: "pr_merged" },
+      });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});
+
+async function offersClose(db: TestDb, taskId: string) {
+  return (
+    (await resolveTaskState(db, taskId))?.availableActions.some(
+      (action) => action.kind === "close_conversation",
+    ) ?? false
+  );
+}
+
+async function seedUnsettledMemoryStage(
+  db: TestDb,
+  s: Awaited<ReturnType<typeof scaffoldTask>>,
+  cycle: number,
+) {
+  const kindId = ulid();
+  await db
+    .insert(memoryKinds)
+    .values({ id: kindId, projectId: s.projectId, name: "entity", description: "Entities" });
+  await db.insert(memoryStages).values({
+    id: ulid(),
+    projectId: s.projectId,
+    ownerTaskId: s.taskId,
+    cycle,
+    seq: 1,
+    op: "create",
+    baseKind: "none",
+    description: "Knowledge",
+    content: "Proposed knowledge",
+    kindId,
+  });
+}
+
+describe("member Close conversation", () => {
+  it("closes a follow-up-reopened task on its previous-cycle accepted Result, publishing staged memories directly", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+      await pinConnectedRuntime(db, s);
+      await bindTaskToSlackConversation(db, s, (await seedSlackIntegration(db, s)).binding);
+      await db.update(projects).set({ repoUrl: null }).where(eq(projects.id, s.projectId));
+      const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
+      if (!task) throw new Error("Task missing");
+      await updateTaskPolicy(db, s.taskId, {
+        executionPolicy: {
+          ...task.executionPolicy,
+          retention: "standard",
+          resultRequirement: "required",
+          deliveryCode: "not_required",
+        },
+      });
+      const accepted = await acceptConversationResult(db, s, "cycle-one");
+      expect(await resolveTaskState(db, s.taskId)).toMatchObject({
+        phase: "closed",
+        outcome: "success",
+        cycle: 1,
+      });
+      await reopenClosedTask(db, s);
+      expect(await offersClose(db, s.taskId)).toBe(true);
+      await seedUnsettledMemoryStage(db, s, 2);
+      await expect(
+        claimTaskCloseTransition(db, s.taskId, {
+          status: "completed",
+          cause: "user",
+          commandId: "close-without-closing-result",
+          ingress: "browser",
+          eagerDevNotification: false,
+        }),
+      ).rejects.toThrow(/settled staged memories/);
+      const effectsBefore = await db
+        .select({ id: taskEffects.id })
+        .from(taskEffects)
+        .where(eq(taskEffects.taskId, s.taskId));
+      const closeNotice = vi.spyOn(channelLifecycle, "armChannelTerminalResult");
+      try {
+        await taskOrchestrationRouter.createCaller(buildCtx(db, s)).closeConversation({
+          projectId: s.projectId,
+          taskId: s.taskId,
+          ...(await actionCredentials(db, s.taskId, "close_conversation", "close-cycle-two")),
+        });
+        expect(closeNotice).toHaveBeenLastCalledWith(
+          expect.anything(),
+          expect.objectContaining({ id: s.taskId }),
+          expect.any(String),
+          expect.objectContaining({
+            status: "completed",
+            summary: "Conversation Result cycle-one",
+          }),
+          { hasResult: true, attemptId: accepted.attemptId },
+        );
+      } finally {
+        closeNotice.mockRestore();
+      }
+      expect(await resolveTaskState(db, s.taskId)).toMatchObject({
+        phase: "closed",
+        outcome: "success",
+        cycle: 2,
+        closure: { cause: "user" },
+      });
+      const completions = (
+        await db.select().from(events).where(eq(events.taskId, s.taskId)).orderBy(events.id)
+      )
+        .filter((event) => event.eventType === "TaskCompleted")
+        .map((event) => event.payload);
+      expect(completions).toHaveLength(2);
+      expect(completions[1]).toMatchObject({
+        cycle: 2,
+        cause: "user",
+        closingResult: { cycle: 1, resultId: accepted.resultId, attemptId: accepted.attemptId },
+      });
+      expect((await loadTaskResultViews(db, s.taskId)).winningAcceptedResult?.attempts[0]?.id).toBe(
+        accepted.attemptId,
+      );
+      const before = new Set(effectsBefore.map((effect) => effect.id));
+      const armed = (
+        await db
+          .select()
+          .from(taskEffects)
+          .where(eq(taskEffects.taskId, s.taskId))
+          .orderBy(taskEffects.id)
+      ).filter((effect) => !before.has(effect.id));
+      const armedKinds = armed.map((effect) => effect.effectKind);
+      expect(armedKinds).toContain("memory_stage_publish_direct");
+      expect(armedKinds).toContain("worktree_cleanup");
+      expect(
+        armedKinds.filter((kind) => kind.startsWith("provider_") || kind.includes("document")),
+      ).toEqual([]);
+      const external = (await loadAcceptedExternalResults(db, [s.taskId])).get(s.taskId);
+      expect(external?.attemptId).toMatch(/\/result\/1-1$/);
+      expect(external?.summary).toBe("Conversation Result cycle-one");
+      // The closing pointer is checked against the exact accepted review, not trusted.
+      const closeEvent = (
+        await db.select().from(events).where(eq(events.taskId, s.taskId)).orderBy(events.id)
+      ).findLast((event) => event.eventType === "TaskCompleted");
+      if (!closeEvent) throw new Error("close event missing");
+      const payload = closeEvent.payload;
+      if (payload.type !== "TaskCompleted" || !payload.closingResult)
+        throw new Error("closing Result pointer missing");
+      const pointer = payload.closingResult;
+      for (const tampered of [
+        { reviewId: ulid() },
+        { resultId: ulid() },
+        { attemptId: ulid() },
+        { cycle: 2 },
+      ]) {
+        await db
+          .update(events)
+          .set({ payload: { ...payload, closingResult: { ...pointer, ...tampered } } })
+          .where(eq(events.id, closeEvent.id));
+        await expect(loadTaskResultViews(db, s.taskId)).rejects.toThrow();
+        await expect(loadAcceptedExternalResults(db, [s.taskId])).rejects.toThrow();
+      }
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("closes a Manager conversation without a Result, publishing staged memories and posting no Result", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+      await pinConnectedRuntime(db, s);
+      await bindTaskToSlackConversation(db, s, (await seedSlackIntegration(db, s)).binding);
+      const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
+      if (!task) throw new Error("Task missing");
+      const workflowId = await db.transaction(async (tx) => {
+        await setProjectManagerRole(tx, s.projectId, s.coordinatorRoleId);
+        return seedManagerWorkflow(tx, s.projectId);
+      });
+      await updateTaskPolicy(db, s.taskId, {
+        kind: "manager",
+        workflowId,
+        executionPolicy: {
+          ...task.executionPolicy,
+          retention: "conversation",
+          resultRequirement: "optional",
+          deliveryCode: "not_required",
+        },
+      });
+      expect(await offersClose(db, s.taskId)).toBe(true);
+      await seedUnsettledMemoryStage(db, s, (await resolveTaskState(db, s.taskId))?.cycle ?? 1);
+      const effectsBefore = new Set(
+        (
+          await db
+            .select({ id: taskEffects.id })
+            .from(taskEffects)
+            .where(eq(taskEffects.taskId, s.taskId))
+        ).map((effect) => effect.id),
+      );
+      const closeNotice = vi.spyOn(channelLifecycle, "armChannelTerminalResult");
+      try {
+        await taskOrchestrationRouter.createCaller(buildCtx(db, s)).closeConversation({
+          projectId: s.projectId,
+          taskId: s.taskId,
+          ...(await actionCredentials(db, s.taskId, "close_conversation", "close-no-result")),
+        });
+        expect(closeNotice).toHaveBeenLastCalledWith(
+          expect.anything(),
+          expect.objectContaining({ id: s.taskId }),
+          expect.any(String),
+          expect.objectContaining({ status: "completed", summary: task.title }),
+          { hasResult: false, attemptId: undefined },
+        );
+      } finally {
+        closeNotice.mockRestore();
+      }
+      expect(await resolveTaskState(db, s.taskId)).toMatchObject({
+        phase: "closed",
+        outcome: "success",
+        closure: { cause: "user" },
+      });
+      const completed = (await db.select().from(events).where(eq(events.taskId, s.taskId))).find(
+        (event) => event.eventType === "TaskCompleted",
+      )?.payload;
+      expect(completed).toMatchObject({ cause: "user" });
+      expect(completed).not.toHaveProperty("closingResult");
+      expect((await loadTaskResultViews(db, s.taskId)).winningAcceptedResult).toBeNull();
+      const armedKinds = (
+        await db.select().from(taskEffects).where(eq(taskEffects.taskId, s.taskId))
+      )
+        .filter((effect) => !effectsBefore.has(effect.id))
+        .map((effect) => effect.effectKind);
+      expect(armedKinds).toContain("memory_stage_publish_direct");
+      expect(armedKinds).not.toContain("memory_stage_discard");
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("a cycle closed without a closing Result never resolves an earlier cycle's accepted Result", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+      await pinConnectedRuntime(db, s);
+      await db.update(projects).set({ repoUrl: null }).where(eq(projects.id, s.projectId));
+      await updateTaskPolicy(db, s.taskId, {
+        deliveryCode: "not_required",
+        resultRequirement: "required",
+        validationEffort: "off",
+      });
+      const accepted = await acceptConversationResult(db, s, "no-pointer-cycle-one");
+      expect((await loadTaskResultViews(db, s.taskId)).winningAcceptedResult?.attempts[0]?.id).toBe(
+        accepted.attemptId,
+      );
+      await reopenClosedTask(db, s);
+      await completeByUser(db, s.taskId);
+      expect(await resolveTaskState(db, s.taskId)).toMatchObject({
+        phase: "closed",
+        outcome: "success",
+        cycle: 2,
+      });
+      expect((await loadTaskResultViews(db, s.taskId)).winningAcceptedResult).toBeNull();
+      expect((await loadAcceptedExternalResults(db, [s.taskId])).has(s.taskId)).toBe(false);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("closes a dormant conversation on its accepted checkpoint and arms teardown", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+      const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
+      if (!task) throw new Error("Task missing");
+      await updateTaskPolicy(db, s.taskId, {
+        kind: "collab",
+        executionPolicy: {
+          ...task.executionPolicy,
+          retention: "conversation",
+          resultRequirement: "optional",
+          deliveryCode: "not_required",
+        },
+      });
+      const accepted = await acceptConversationResult(db, s, "dormant-checkpoint");
+      const anchor = new Date();
+      await db.update(tasks).set({ dormancyStartedAt: anchor }).where(eq(tasks.id, s.taskId));
+      expect(
+        await applyDormancyPark(db, {
+          taskId: s.taskId,
+          anchor,
+          now: anchor,
+          agents: await db.select().from(agents).where(eq(agents.taskId, s.taskId)),
+        }),
+      ).toMatchObject({ parked: true });
+      expect(await resolveTaskState(db, s.taskId)).toMatchObject({
+        phase: "assess",
+        assessMode: "dormant",
+      });
+      expect(await offersClose(db, s.taskId)).toBe(true);
+      await taskOrchestrationRouter.createCaller(buildCtx(db, s)).closeConversation({
+        projectId: s.projectId,
+        taskId: s.taskId,
+        ...(await actionCredentials(db, s.taskId, "close_conversation", "close-dormant")),
+      });
+      expect(await resolveTaskState(db, s.taskId)).toMatchObject({
+        phase: "closed",
+        assessMode: "none",
+        outcome: "success",
+        closure: { cause: "user" },
+      });
+      expect(
+        (await db.select().from(events).where(eq(events.taskId, s.taskId))).find(
+          (event) => event.eventType === "TaskCompleted",
+        )?.payload,
+      ).toMatchObject({ closingResult: { attemptId: accepted.attemptId } });
+      expect(
+        (await db.select().from(taskEffects).where(eq(taskEffects.taskId, s.taskId))).map(
+          (effect) => effect.effectKind,
+        ),
+      ).toContain("worktree_cleanup");
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("refuses Close behind a newer open or changes-requested Result and closes on the latest accepted one once it is cancelled", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+      const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
+      if (!task) throw new Error("Task missing");
+      await updateTaskPolicy(db, s.taskId, {
+        kind: "collab",
+        executionPolicy: {
+          ...task.executionPolicy,
+          retention: "conversation",
+          resultRequirement: "optional",
+          deliveryCode: "not_required",
+        },
+      });
+      expect(await offersClose(db, s.taskId)).toBe(true);
+      const first = await acceptConversationResult(db, s, "first");
+      const latest = await acceptConversationResult(db, s, "latest");
+      expect(await offersClose(db, s.taskId)).toBe(true);
+      const newer = await submitConversationResult(db, s, "newer");
+      expect(await offersClose(db, s.taskId)).toBe(false);
+      const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
+      const close = {
+        projectId: s.projectId,
+        taskId: s.taskId,
+        commandId: "close-behind-newer",
+        action: { kind: "close_conversation" as const, ownerKind: "task" as const, ownerId: null },
+      };
+      await expect(caller.closeConversation(close)).rejects.toThrow("stale");
+      await requestResultChanges(db, {
+        taskId: s.taskId,
+        resultId: newer.resultId,
+        attemptId: newer.attemptId,
+        actorUserId: s.userId,
+        feedback: "Needs another pass.",
+        commandId: "newer-request-changes",
+      });
+      expect(
+        (await db.select().from(taskResults).where(eq(taskResults.id, newer.resultId)))[0]?.state,
+      ).toBe("open");
+      expect(await offersClose(db, s.taskId)).toBe(false);
+      await expect(caller.closeConversation(close)).rejects.toThrow("stale");
+      expect(await cancelOpenResultInTransaction(db, { taskId: s.taskId, expectedCycle: 1 })).toBe(
+        true,
+      );
+      expect(await offersClose(db, s.taskId)).toBe(true);
+      await caller.closeConversation({
+        projectId: s.projectId,
+        taskId: s.taskId,
+        ...(await actionCredentials(db, s.taskId, "close_conversation", "close-after-cancel")),
+      });
+      const completed = (
+        await db.select().from(events).where(eq(events.taskId, s.taskId)).orderBy(events.id)
+      ).find((event) => event.eventType === "TaskCompleted");
+      expect(completed?.payload).toMatchObject({
+        closingResult: { cycle: 1, resultId: latest.resultId, attemptId: latest.attemptId },
+      });
+      expect(latest.resultId).not.toBe(first.resultId);
+      expect((await loadTaskResultViews(db, s.taskId)).winningAcceptedResult?.attempts[0]?.id).toBe(
+        latest.attemptId,
+      );
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("preserves a live integration send lease and admits the same command only after release", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { withWorker: false, taskStatus: "running" });
+      const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
+      if (!task) throw new Error("Task missing");
+      await updateTaskPolicy(db, s.taskId, {
+        kind: "collab",
+        executionPolicy: {
+          ...task.executionPolicy,
+          retention: "conversation",
+          resultRequirement: "optional",
+          deliveryCode: "not_required",
+        },
+      });
+      await acceptConversationResult(db, s, "close-after-input-send");
+      const input = {
+        projectId: s.projectId,
+        taskId: s.taskId,
+        ...(await actionCredentials(db, s.taskId, "close_conversation", "close-after-input-send")),
+      };
+      const leaseId = ulid();
+      await db.insert(pendingAgentInputs).values({
+        id: leaseId,
+        taskId: s.taskId,
+        targetAgentId: s.coordinator.id,
+        kind: "review_notice",
+        payload: "Integration input in flight",
+        integrationDeliveryId: "00000000-0000-4000-8000-000000000812",
+        dispatchClaimedAt: new Date(),
+        deliveryAttemptId: "held-send-attempt",
+        sentSpawnIncarnationId: "held-spawn-incarnation",
+      });
+      const before = {
+        events: await db
+          .select()
+          .from(events)
+          .where(eq(events.taskId, s.taskId))
+          .orderBy(events.id),
+        effects: await db
+          .select()
+          .from(taskEffects)
+          .where(eq(taskEffects.taskId, s.taskId))
+          .orderBy(taskEffects.id),
+        inputs: await db
+          .select()
+          .from(pendingAgentInputs)
+          .where(eq(pendingAgentInputs.taskId, s.taskId)),
+      };
+      const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
+      await expect(caller.closeConversation(input)).rejects.toThrow("task is closing, retry");
+      expect(await resolveTaskState(db, s.taskId)).toMatchObject({
+        phase: "execute",
+        outcome: null,
+      });
+      expect({
+        events: await db
+          .select()
+          .from(events)
+          .where(eq(events.taskId, s.taskId))
+          .orderBy(events.id),
+        effects: await db
+          .select()
+          .from(taskEffects)
+          .where(eq(taskEffects.taskId, s.taskId))
+          .orderBy(taskEffects.id),
+        inputs: await db
+          .select()
+          .from(pendingAgentInputs)
+          .where(eq(pendingAgentInputs.taskId, s.taskId)),
+      }).toEqual(before);
+      await db.delete(pendingAgentInputs).where(eq(pendingAgentInputs.id, leaseId));
+      await expect(caller.closeConversation(input)).resolves.toMatchObject({
+        commandOutcome: { replayed: false, state: "accepted" },
+      });
+      expect(await resolveTaskState(db, s.taskId)).toMatchObject({
+        phase: "closed",
+        outcome: "success",
+      });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it.each(["collab", "manager"] as const)(
+    "closes a %s conversation on its accepted Result once and retains exact browser actor/hash replay authority",
+    async (kind) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const s = await scaffoldTask(db, { withWorker: false, taskStatus: "running" });
+        const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
+        if (!task) throw new Error("Task missing");
+        const workflowId =
+          kind === "manager"
+            ? await db.transaction(async (tx) => {
+                await setProjectManagerRole(tx, s.projectId, s.coordinatorRoleId);
+                return seedManagerWorkflow(tx, s.projectId);
+              })
+            : s.workflowId;
+        await updateTaskPolicy(db, s.taskId, {
+          kind,
+          workflowId,
+          executionPolicy: {
+            ...task.executionPolicy,
+            retention: "conversation",
+            resultRequirement: "optional",
+            deliveryCode: "not_required",
+          },
+        });
+        let siblingId: string | undefined;
+        if (kind === "manager") {
+          siblingId = await createTaskWithLifecycle(db, {
+            task: withTaskExecutionPolicy({
+              deliveryCode: "not_required",
+              resultRequirement: "optional",
+              id: crypto.randomUUID(),
+              projectId: s.projectId,
+              number: 2,
+              kind: "manager",
+              workflowId,
+              createdBy: s.userId,
+              slug: "other-manager",
+              title: "Other manager",
+              content: "",
+            }),
+            commandId: crypto.randomUUID(),
+            ingress: "browser",
+            receipt: { scope: "project", scopeId: s.projectId },
+          });
+          await installLegacyTaskStatusPreset(db, siblingId, "running");
+          await db.insert(agents).values({
+            taskId: siblingId,
+            roleId: s.coordinatorRoleId,
+            wireName: "coordinator",
+            instanceIndex: 1,
+            state: "idle",
+            agentConfig: { type: "claude", model: "sonnet" },
+            worktreePath: "",
+            branchName: "",
+          });
+        }
+        const siblingSnapshot = async () =>
+          siblingId
+            ? {
+                task: await db.select().from(tasks).where(eq(tasks.id, siblingId)),
+                state: await resolveTaskState(db, siblingId),
+                agents: await db
+                  .select()
+                  .from(agents)
+                  .where(eq(agents.taskId, siblingId))
+                  .orderBy(agents.id),
+                effects: await db
+                  .select()
+                  .from(taskEffects)
+                  .where(eq(taskEffects.taskId, siblingId))
+                  .orderBy(taskEffects.id),
+                events: await db
+                  .select()
+                  .from(events)
+                  .where(eq(events.taskId, siblingId))
+                  .orderBy(events.id),
+              }
+            : null;
+        const siblingBefore = await siblingSnapshot();
+        const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
+        expect(await offersClose(db, s.taskId)).toBe(true);
+        const accepted = await acceptConversationResult(db, s, `close-${kind}`);
+        const input = {
+          projectId: s.projectId,
+          taskId: s.taskId,
+          ...(await actionCredentials(
+            db,
+            s.taskId,
+            "close_conversation",
+            "close-conversation-browser",
+          )),
+        };
+        await expect(caller.closeConversation(input)).resolves.toMatchObject({
+          commandOutcome: {
+            kind: "closeConversation",
+            commandId: input.commandId,
+            replayed: false,
+            state: "accepted",
+          },
+        });
+        expect(await resolveTaskState(db, s.taskId)).toMatchObject({
+          phase: "closed",
+          outcome: "success",
+          cycle: 1,
+        });
+        expect(
+          (
+            await db.select().from(events).where(eq(events.taskId, s.taskId)).orderBy(events.id)
+          ).find((event) => event.eventType === "TaskCompleted")?.payload,
+        ).toMatchObject({
+          closingResult: {
+            cycle: 1,
+            resultId: accepted.resultId,
+            attemptId: accepted.attemptId,
+          },
+        });
+        const before = {
+          state: await resolveTaskState(db, s.taskId),
+          events: await db
+            .select()
+            .from(events)
+            .where(eq(events.taskId, s.taskId))
+            .orderBy(events.id),
+          effects: await db
+            .select()
+            .from(taskEffects)
+            .where(eq(taskEffects.taskId, s.taskId))
+            .orderBy(taskEffects.id),
+        };
+        await expect(caller.closeConversation(input)).resolves.toMatchObject({
+          commandOutcome: { replayed: true },
+        });
+        expect({
+          state: await resolveTaskState(db, s.taskId),
+          events: await db
+            .select()
+            .from(events)
+            .where(eq(events.taskId, s.taskId))
+            .orderBy(events.id),
+          effects: await db
+            .select()
+            .from(taskEffects)
+            .where(eq(taskEffects.taskId, s.taskId))
+            .orderBy(taskEffects.id),
+        }).toEqual(before);
+        expect(before.events.filter((event) => event.eventType === "TaskCompleted")).toHaveLength(
+          1,
+        );
+        await expect(
+          caller.closeConversation({ ...input, projectId: "foreign-project" }),
+        ).rejects.toMatchObject({ code: "CONFLICT" });
+        const foreign = await scaffoldTask(db, { withWorker: false });
+        await expect(
+          taskOrchestrationRouter.createCaller(buildCtx(db, foreign)).closeConversation(input),
+        ).rejects.toMatchObject({ code: kind === "manager" ? "NOT_FOUND" : "CONFLICT" });
+        expect({
+          state: await resolveTaskState(db, s.taskId),
+          events: await db
+            .select()
+            .from(events)
+            .where(eq(events.taskId, s.taskId))
+            .orderBy(events.id),
+          effects: await db
+            .select()
+            .from(taskEffects)
+            .where(eq(taskEffects.taskId, s.taskId))
+            .orderBy(taskEffects.id),
+        }).toEqual(before);
+        await expect(
+          caller.closeConversation({ ...input, commandId: "fresh-closed-command" }),
+        ).rejects.toThrow("stale");
+        expect(await siblingSnapshot()).toEqual(siblingBefore);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it("refuses a required-Result task without an accepted Result, foreign membership, wrong owners and a newly opened Result behind a rendered action", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { withWorker: false, taskStatus: "running" });
+      const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
+      const input = {
+        projectId: s.projectId,
+        taskId: s.taskId,
+        commandId: "close-conversation-guards",
+        action: { kind: "close_conversation" as const, ownerKind: "task" as const, ownerId: null },
+      };
+      const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
+      if (!task) throw new Error("Task missing");
+      const conversationPolicy = (resultRequirement: "required" | "optional") =>
+        updateTaskPolicy(db, s.taskId, {
+          kind: "collab",
+          executionPolicy: {
+            ...task.executionPolicy,
+            retention: "conversation",
+            resultRequirement,
+            deliveryCode: "not_required",
+          },
+        });
+      await conversationPolicy("required");
+      expect(await offersClose(db, s.taskId)).toBe(false);
+      await expect(caller.closeConversation(input)).rejects.toThrow("stale");
+      await conversationPolicy("optional");
+      await acceptConversationResult(db, s, "close-guards");
+      expect(await offersClose(db, s.taskId)).toBe(true);
+      for (const patch of [{ kind: "goal" as const }, { goalTaskId: s.taskId }]) {
+        await db.update(tasks).set(patch).where(eq(tasks.id, s.taskId));
+        expect(await offersClose(db, s.taskId)).toBe(false);
+        await expect(caller.closeConversation(input)).rejects.toThrow(
+          "does not allow member closure",
+        );
+        await db
+          .update(tasks)
+          .set({ kind: "collab", goalTaskId: null, parentTaskId: null })
+          .where(eq(tasks.id, s.taskId));
+      }
+      const foreign = await scaffoldTask(db, { withWorker: false });
+      await expect(
+        taskOrchestrationRouter.createCaller(buildCtx(db, foreign)).closeConversation(input),
+      ).rejects.toThrow();
+      await expect(
+        caller.closeConversation({ ...input, projectId: foreign.projectId }),
+      ).rejects.toThrow();
+      await expect(
+        caller.closeConversation({
+          ...input,
+          action: { kind: "abandon", ownerKind: "task", ownerId: null },
+        }),
+      ).rejects.toThrow("exact Close conversation");
+      await db.insert(taskResults).values({
+        id: ulid(),
+        projectId: s.projectId,
+        taskId: s.taskId,
+        number: 2,
+        cycle: 1,
+        state: "open",
+      });
+      await expect(caller.closeConversation(input)).rejects.toThrow("stale");
+      expect(await resolveTaskState(db, s.taskId)).toMatchObject({
+        phase: "execute",
+        outcome: null,
+      });
+      expect(
+        (
+          await db.select().from(events).where(eq(events.taskId, s.taskId)).orderBy(events.id)
+        ).filter((event) => event.eventType === "TaskCompleted"),
+      ).toEqual([]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});

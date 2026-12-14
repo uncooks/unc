@@ -1,0 +1,388 @@
+import { setRuntimeStateStream } from "../helpers/runtime-fixtures";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { and, eq } from "drizzle-orm";
+import {
+  agents,
+  events,
+  pendingAgentInputs,
+  projects,
+  runtimes,
+  secrets,
+  taskEffects,
+  tasks,
+  todos,
+} from "@/server/db/schema";
+import { NO_CREDENTIAL_MESSAGE } from "@/lib/connection-label";
+import { projectRepoSelection, supportsTaskDeliverable } from "@/server/engine/repo";
+import { taskRouter } from "@/server/trpc/routers/task";
+import {
+  coverRepository,
+  installFakeCoverage,
+  revokeFakeCoverage,
+  seedFakeIntegration,
+  uninstallFakeCoverage,
+} from "../helpers/fake-coverage";
+import { authorityForRuntime, markRuntimeReady } from "@/server/runtime/connection";
+import { sendRuntimeCommand } from "@/server/runtime/commands";
+import { sessionAuthority } from "@/server/runtime/session-authority";
+import { handleRuntimeSignal } from "@/server/runtime/signals";
+import { mcpAssign } from "@/server/engine/todo-create";
+import { assignFromUser } from "@/server/engine/task-colleagues";
+import { dispatchManualAgentSpawn } from "@/server/engine/spawn-repair";
+import { sweepOwnerlessPendingInputs } from "@/server/engine/pending-input-outbox";
+import { resolveTaskState } from "@/server/task-state/resolve";
+import { tryAutoRespawn } from "@/server/engine/lifecycle";
+import { resetCounterForUserAction } from "@/server/engine/system-input-counter";
+import { agentInputCapability } from "@/server/engine/agent-input-capability";
+import { humanizeErrorDetail } from "@/lib/agent-error-copy";
+import { normalizeErrorLabel } from "@/lib/agent-error-kind";
+import { flushBackgroundWork } from "@/server/engine/background";
+import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
+import { buildMcpSession, scaffoldTask } from "../helpers/fixtures";
+import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
+import {
+  identifiedRuntimeSignal,
+  testSignalContext,
+  TEST_STREAM_EPOCH,
+} from "../helpers/runtime-signal";
+
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
+import * as commands from "@/server/runtime/commands";
+import { isRuntimeConnected, runtimeHasCapability } from "@/server/runtime/connection";
+import { checkedSpyOn } from "../helpers/runtime-command-mocks";
+
+let db: TestDb;
+let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
+beforeEach(async () => {
+  process.env.VITEST = "true";
+  process.env.MCP_SESSION_JWT_SECRET = "test-mcp-jwt-secret-min-16-chars!!";
+  process.env.UNC_PUBLIC_URL = "http://127.0.0.1:3000";
+  ({ db, pglite } = await createTestDatabase());
+  checkedSpyOn(commands, "sendRuntimeCommand");
+  vi.mocked(isRuntimeConnected).mockReturnValue(true);
+  vi.mocked(runtimeHasCapability).mockReturnValue(true);
+  vi.mocked(sendRuntimeCommand).mockReset();
+  vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
+  vi.mocked(authorityForRuntime).mockImplementation((id) => sessionAuthority(id, `test:${id}`, 1));
+});
+afterEach(async () => {
+  await flushBackgroundWork();
+  await destroyTestDatabase(pglite);
+});
+async function agent(id: number) {
+  const [row] = await db.select().from(agents).where(eq(agents.id, id));
+  if (!row) throw new Error("Agent missing");
+  return row;
+}
+function workerSpawns(workerId: number) {
+  return vi
+    .mocked(sendRuntimeCommand)
+    .mock.calls.filter(
+      ([, command]) => command.type === "SpawnAgent" && command.agentId === String(workerId),
+    );
+}
+async function connectedWorkerTask() {
+  const s = await scaffoldTask(db, {
+    withWorker: true,
+    workerState: "unknown",
+    coordinatorState: "idle",
+  });
+  if (!s.worker) throw new Error("Worker missing");
+  const workerId = s.worker.id;
+  const { runtimeId } = await createTestRuntime(db, {
+    accountId: s.accountId,
+    availableAdapters: [{ id: "claude", name: "Claude", models: [{ efforts: [], id: "opus" }] }],
+  });
+  await db
+    .update(runtimes)
+    .set({
+      status: "connected",
+      connectionLeaseAt: new Date(),
+      activeConnectionId: `test:${runtimeId}`,
+      activeConnectionSeq: 1,
+    })
+    .where(eq(runtimes.id, runtimeId));
+  await setRuntimeStateStream(db, runtimeId, { epoch: TEST_STREAM_EPOCH, sequence: 0 });
+  markRuntimeReady(runtimeId, `test:${runtimeId}`, 1);
+  await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, s.taskId));
+  await db
+    .update(agents)
+    .set({ runtimeId, pid: 101, turnIncarnationId: crypto.randomUUID() })
+    .where(eq(agents.id, s.coordinator.id));
+  await db
+    .update(agents)
+    .set({ runtimeId: null, sessionId: null, pid: null })
+    .where(eq(agents.id, workerId));
+  return { ...s, workerId, runtimeId };
+}
+async function failedWorker(errorClass: "permanent" | null = "permanent") {
+  const s = await connectedWorkerTask();
+  const { workerId, runtimeId } = s;
+  const assignment = await mcpAssign(db, buildMcpSession(s, "coordinator"), {
+    agent_id: "worker",
+    content: "Finish the held assignment",
+  });
+  // Assignment commits the spawn owner; tracked dispatch settles the runtime ACK.
+  await flushBackgroundWork();
+  expect(workerSpawns(workerId)).toHaveLength(1);
+  const owner = await agent(workerId);
+  const signal = identifiedRuntimeSignal({
+    type: "SpawnFailed",
+    agentId: String(workerId),
+    executionGeneration: owner.executionGeneration,
+    spawnIncarnationId: owner.turnIncarnationId,
+    error: "child stdio closed before listen URL appeared",
+    ...(errorClass === null ? {} : { errorClass }),
+  });
+  const context = testSignalContext({
+    runtimeId,
+    connectionId: `test:${runtimeId}`,
+    signalId: crypto.randomUUID(),
+    sessionAuthority: sessionAuthority(runtimeId, `test:${runtimeId}`, 1),
+  });
+  await handleRuntimeSignal(signal, context);
+  return { ...s, workerId, runtimeId, assignment, signal, context };
+}
+
+describe("terminal worker spawn failure", () => {
+  it("retains the assignment through automatic sweeps and launches once on Start", async () => {
+    const s = await failedWorker();
+    expect(await agent(s.workerId)).toMatchObject({
+      state: "errored",
+      pid: null,
+      errorType: "spawn_failed",
+      retryNotBefore: null,
+    });
+    const [failedEffect] = await db
+      .select()
+      .from(taskEffects)
+      .where(
+        and(
+          eq(taskEffects.effectKind, "runtime_spawn"),
+          eq(taskEffects.agentId, String(s.workerId)),
+        ),
+      );
+    expect(failedEffect?.state).toBe("dead");
+    const state = await resolveTaskState(db, s.taskId);
+    expect(state?.health).toBe("degraded");
+    expect(state?.attention).toContain("recovery");
+    expect(
+      (await db.select().from(todos).where(eq(todos.id, s.assignment.todoId)))[0]?.completed,
+    ).toBe(false);
+    for (let pass = 0; pass < 2; pass += 1)
+      await sweepOwnerlessPendingInputs(db, { runtimeId: s.runtimeId });
+    expect(await tryAutoRespawn(db, s.workerId)).toEqual({ ok: false, refused: "spawn_failed" });
+    expect(workerSpawns(s.workerId)).toHaveLength(1);
+    expect(
+      await db
+        .select()
+        .from(taskEffects)
+        .where(
+          and(eq(taskEffects.effectKind, "agent_spawn_request"), eq(taskEffects.taskId, s.taskId)),
+        ),
+    ).toHaveLength(1);
+    expect(
+      await db
+        .select()
+        .from(pendingAgentInputs)
+        .where(eq(pendingAgentInputs.targetAgentId, s.workerId)),
+    ).toHaveLength(1);
+    await handleRuntimeSignal(s.signal, s.context);
+    const notices = await db
+      .select()
+      .from(events)
+      .where(and(eq(events.taskId, s.taskId), eq(events.eventType, "SystemInput")));
+    expect(
+      notices.filter(
+        (row) => row.payload.type === "SystemInput" && row.payload.kind === "worker_spawn_failed",
+      ),
+    ).toHaveLength(1);
+    await dispatchManualAgentSpawn(db, {
+      taskId: s.taskId,
+      agentId: s.workerId,
+      executionGeneration: 0,
+    });
+    expect(workerSpawns(s.workerId)).toHaveLength(2);
+    expect((await agent(s.workerId)).errorType).toBeNull();
+    await sweepOwnerlessPendingInputs(db, { runtimeId: s.runtimeId });
+    expect(workerSpawns(s.workerId)).toHaveLength(2);
+  });
+
+  it("keeps a permanent failure fenced after a late exact process exit", async () => {
+    const s = await failedWorker();
+    const failed = await agent(s.workerId);
+    await handleRuntimeSignal(
+      identifiedRuntimeSignal({
+        type: "AgentExited",
+        agentId: String(s.workerId),
+        executionGeneration: failed.executionGeneration,
+        spawnIncarnationId: failed.turnIncarnationId,
+        exitCode: 23,
+        signal: null,
+        exitReason: "error",
+      }),
+      { ...s.context, signalId: crypto.randomUUID() },
+    );
+    await flushBackgroundWork();
+    expect(await agent(s.workerId)).toMatchObject({
+      state: "errored",
+      pid: null,
+      errorType: "spawn_failed",
+      retryNotBefore: null,
+      retryReason: null,
+    });
+    for (let pass = 0; pass < 2; pass += 1)
+      await sweepOwnerlessPendingInputs(db, { runtimeId: s.runtimeId });
+    expect(workerSpawns(s.workerId)).toHaveLength(1);
+    expect(
+      await db
+        .select()
+        .from(taskEffects)
+        .where(
+          and(eq(taskEffects.effectKind, "agent_spawn_request"), eq(taskEffects.taskId, s.taskId)),
+        ),
+    ).toHaveLength(1);
+    expect((await agent(s.workerId)).errorType).toBe("spawn_failed");
+  });
+
+  it("queues coordinator assignments and lifts the fence for a user @mention", async () => {
+    const s = await failedWorker();
+    await mcpAssign(db, buildMcpSession(s, "coordinator"), {
+      agent_id: "worker",
+      content: "Additional work",
+    });
+    await sweepOwnerlessPendingInputs(db, { runtimeId: s.runtimeId });
+    expect((await agent(s.workerId)).errorType).toBe("spawn_failed");
+    expect(workerSpawns(s.workerId)).toHaveLength(1);
+    expect(
+      await db
+        .select()
+        .from(pendingAgentInputs)
+        .where(eq(pendingAgentInputs.targetAgentId, s.workerId)),
+    ).toHaveLength(2);
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
+    if (!task) throw new Error("Task missing");
+    await assignFromUser(db, {
+      task,
+      coordinator: await agent(s.coordinator.id),
+      agent: await agent(s.workerId),
+      content: "@worker retry now",
+      commandId: crypto.randomUUID(),
+      userId: s.userId,
+    });
+    await flushBackgroundWork();
+    expect((await agent(s.workerId)).errorType).toBeNull();
+    expect(workerSpawns(s.workerId)).toHaveLength(2);
+  });
+
+  it("clears an unclassified terminal failure on explicit user input", async () => {
+    const s = await failedWorker(null);
+    expect((await agent(s.workerId)).errorType).toBe("spawn_failed");
+    await resetCounterForUserAction(db, s.workerId);
+    expect((await agent(s.workerId)).errorType).toBeNull();
+    expect(normalizeErrorLabel("spawn_failed")).toBe("spawn_failed");
+    expect(humanizeErrorDetail("spawn_failed")).toContain("failed to start");
+    expect(
+      agentInputCapability(
+        {
+          ...(await agent(s.workerId)),
+          state: "errored",
+          errorType: "spawn_failed",
+        },
+        null,
+      ),
+    ).toEqual({ capability: "queue" });
+  });
+});
+
+describe("a code project that lost its connection", () => {
+  afterEach(() => {
+    uninstallFakeCoverage();
+  });
+
+  it("fails the spawn with the problem copy, waits for the user, and refuses code tasks", async () => {
+    await installFakeCoverage(db);
+    const s = await connectedWorkerTask();
+    const integrationId = await seedFakeIntegration(db, { accountId: s.accountId });
+    await coverRepository(db, {
+      integrationId,
+      accountId: s.accountId,
+      repoUrl: "https://github.com/o/r",
+    });
+    await db.delete(secrets).where(eq(secrets.scopeId, s.projectId));
+    const [covered] = await db
+      .select(projectRepoSelection())
+      .from(projects)
+      .where(eq(projects.id, s.projectId));
+    expect(covered?.connectionReady).toBe(true);
+    await revokeFakeCoverage(db, { integrationId });
+
+    await mcpAssign(db, buildMcpSession(s, "coordinator"), {
+      agent_id: "worker",
+      content: "Work on the repository",
+    });
+    await flushBackgroundWork();
+    expect(workerSpawns(s.workerId)).toHaveLength(0);
+    const failed = await agent(s.workerId);
+    expect(failed).toMatchObject({
+      state: "errored",
+      errorType: "repo_not_ready",
+      lastErrorMessage: NO_CREDENTIAL_MESSAGE,
+      retryNotBefore: null,
+    });
+    expect(failed.executionRepo).toMatchObject({ kind: "git", repoUrl: "https://github.com/o/r" });
+    const requests = await db
+      .select({ state: taskEffects.state })
+      .from(taskEffects)
+      .where(
+        and(eq(taskEffects.effectKind, "agent_spawn_request"), eq(taskEffects.taskId, s.taskId)),
+      );
+    expect(requests.map((request) => request.state)).toEqual(["succeeded"]);
+    const transcript = await db
+      .select({ payload: events.payload })
+      .from(events)
+      .where(and(eq(events.taskId, s.taskId), eq(events.eventType, "AgentStateChanged")));
+    expect(transcript.map((row) => row.payload)).toContainEqual(
+      expect.objectContaining({
+        agentId: String(s.workerId),
+        state: {
+          newState: "errored",
+          errorType: "repo_not_ready",
+          errorMessage: NO_CREDENTIAL_MESSAGE,
+        },
+      }),
+    );
+
+    for (let pass = 0; pass < 2; pass += 1)
+      await sweepOwnerlessPendingInputs(db, { runtimeId: s.runtimeId });
+    expect(await tryAutoRespawn(db, s.workerId)).toMatchObject({ ok: false });
+    expect(workerSpawns(s.workerId)).toHaveLength(0);
+    expect((await agent(s.workerId)).errorType).toBe("repo_not_ready");
+
+    await resetCounterForUserAction(db, s.workerId);
+    expect((await agent(s.workerId)).errorType).toBeNull();
+
+    const [project] = await db
+      .select(projectRepoSelection())
+      .from(projects)
+      .where(eq(projects.id, s.projectId));
+    if (!project) throw new Error("Project missing");
+    expect(supportsTaskDeliverable(project, "code")).toBe(false);
+    expect(supportsTaskDeliverable(project, "answer")).toBe(true);
+    const caller = taskRouter.createCaller({
+      db,
+      session: { user: { id: s.userId }, session: {} },
+    } as never);
+    await expect(
+      caller.create({
+        projectId: s.projectId,
+        slug: "needs-repo",
+        title: "Needs the repository",
+        content: "Change the code",
+        deliverable: "code",
+      }),
+    ).rejects.toMatchObject({ code: "PRECONDITION_FAILED", message: NO_CREDENTIAL_MESSAGE });
+  });
+});

@@ -1,0 +1,9 @@
+[
+  { "url": "https://host/org/repo.git", "key": "host-org-repo" },
+  { "url": "git@host:org/repo.git", "key": "host:org-repo" },
+  { "url": "https://user@host/org/repo/", "key": "host-org-repo" },
+  { "url": "https://host/group/subgroup/repo.git", "key": "host-group-subgroup-repo" },
+  { "url": "ssh://user@host:2222/group/repo.git/", "key": "host:2222-group-repo.git" },
+  { "url": "host/org/repo.git.git", "key": "host-org-repo.git" },
+  { "url": "", "key": "" }
+]

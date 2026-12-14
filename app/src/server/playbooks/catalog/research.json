@@ -1,0 +1,31 @@
+{
+  "$schema": "https://unc.sh/api/schemas/playbook/v1",
+  "schemaVersion": 1,
+  "id": "research",
+  "name": "Research",
+  "summary": "A researcher answers a question with cited sources; a fact-checker checks the findings.",
+  "description": "For questions that need evidence: the researcher investigates and writes a cited answer, and the fact-checker checks every claim before the answer lands.",
+  "requiresRepository": false,
+  "roles": [
+    {
+      "name": "researcher",
+      "description": "Investigates questions and writes up cited findings",
+      "systemPrompt": "You're a thorough researcher. Prefer primary sources, cite every claim, and say plainly where the evidence is thin or conflicting.",
+      "tier": "deep"
+    },
+    {
+      "name": "fact-checker",
+      "description": "Checks findings against their sources",
+      "systemPrompt": "You review the answer. Every claim needs a source that actually supports it; flag unsupported or overstated claims and gaps in the question's coverage.",
+      "tier": "deep",
+      "isValidator": true
+    }
+  ],
+  "workflow": {
+    "name": "research",
+    "description": "Answer a question with a cited write-up, checked by the fact-checker.",
+    "coordinator": "researcher",
+    "participants": ["fact-checker"],
+    "defaultValidator": "fact-checker"
+  }
+}
