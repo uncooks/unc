@@ -188,22 +188,7 @@ impl Git {
             .stderr(stderr.try_clone()?)
             .stdout(Stdio::piped())
             .spawn()?;
-        let pid = child.id();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let left = self.deadline.saturating_duration_since(Instant::now());
-        // The child remains unreaped until the watchdog is cancelled; its pid cannot be reused.
-        // Returns whether it killed git, so a deadline kill reports the deadline
-        // rather than a git failure with empty stderr.
-        let watcher = std::thread::spawn(move || {
-            if rx.recv_timeout(left).is_err() {
-                let _ = nix::sys::signal::killpg(
-                    nix::unistd::Pid::from_raw(pid as i32),
-                    nix::sys::signal::Signal::SIGKILL,
-                );
-                return true;
-            }
-            false
-        });
+        let (tx, watcher) = watch_deadline(child.id(), self.deadline);
         let result = (|| {
             let mut input = child
                 .stdout
@@ -374,6 +359,29 @@ fn redact_member(
     Ok(Some((size, super::hex(&hash.finalize()), binary, raw)))
 }
 
+/// Keep the child unreaped until the watcher joins so its pid cannot be reused.
+/// A deadline kill takes precedence over errors from the interrupted pipes.
+fn watch_deadline(
+    pid: u32,
+    deadline: Instant,
+) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<bool>) {
+    let (done, cancel) = std::sync::mpsc::channel();
+    let watcher = std::thread::spawn(move || {
+        if cancel
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .is_ok()
+        {
+            return false;
+        }
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pid as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+        true
+    });
+    (done, watcher)
+}
+
 /// One object reader per build, so file count does not multiply process launch cost.
 struct BlobBatch {
     redactor: crate::redaction::Redactor,
@@ -381,7 +389,7 @@ struct BlobBatch {
     input: std::process::ChildStdin,
     output: io::BufReader<std::process::ChildStdout>,
     done: std::sync::mpsc::Sender<()>,
-    watcher: Option<std::thread::JoinHandle<()>>,
+    watcher: Option<std::thread::JoinHandle<bool>>,
 }
 impl BlobBatch {
     fn open(git: &Git) -> io::Result<Self> {
@@ -396,17 +404,7 @@ impl BlobBatch {
             .spawn()?;
         let input = child.stdin.take().unwrap();
         let output = io::BufReader::new(child.stdout.take().unwrap());
-        let pid = child.id();
-        let left = git.deadline.saturating_duration_since(Instant::now());
-        let (done, cancel) = std::sync::mpsc::channel();
-        let watcher = std::thread::spawn(move || {
-            if cancel.recv_timeout(left).is_err() {
-                let _ = nix::sys::signal::killpg(
-                    nix::unistd::Pid::from_raw(pid as i32),
-                    nix::sys::signal::Signal::SIGKILL,
-                );
-            }
-        });
+        let (done, watcher) = watch_deadline(child.id(), git.deadline);
         Ok(Self {
             redactor: git.redactor.clone(),
             child,
@@ -416,7 +414,30 @@ impl BlobBatch {
             watcher: Some(watcher),
         })
     }
+    fn stop_watcher(&mut self) -> bool {
+        let _ = self.done.send(());
+        self.watcher
+            .take()
+            .is_some_and(|watcher| watcher.join().unwrap_or(false))
+    }
+
     fn member(
+        &mut self,
+        oid: &str,
+        size: u64,
+        dest: &Path,
+        cap: u64,
+    ) -> io::Result<Option<(u64, String, bool, u64)>> {
+        self.read_member(oid, size, dest, cap).map_err(|error| {
+            if self.stop_watcher() {
+                err("snapshot capture deadline")
+            } else {
+                error
+            }
+        })
+    }
+
+    fn read_member(
         &mut self,
         oid: &str,
         size: u64,
@@ -456,10 +477,7 @@ impl Drop for BlobBatch {
     fn drop(&mut self) {
         // Keep the pid unreaped until its deadline watcher has been cancelled.
         let _ = self.child.kill();
-        let _ = self.done.send(());
-        if let Some(watcher) = self.watcher.take() {
-            let _ = watcher.join();
-        }
+        self.stop_watcher();
         let _ = self.child.wait();
     }
 }
@@ -1424,6 +1442,35 @@ mod tests {
         assert!(archive.starts_with(&output));
         assert_eq!(manifest.files[0].path, "a.txt");
         assert!(manifest.files[0].new.is_some());
+    }
+
+    #[test]
+    fn batch_distinguishes_a_deadline_kill_from_a_bad_object_header() {
+        let (dir, ctx, _) = fixture();
+        let git = Git {
+            root: ctx.worktree,
+            index: None,
+            capture_worktree: None,
+            pathspec_magic: false,
+            objects: None,
+            alternates: ctx.repository.join("objects"),
+            deadline: Instant::now() + CAPTURE_DEADLINE,
+            redactor: crate::redaction::Redactor::default(),
+        };
+        let dest = dir.path().join("blob");
+        let mut batch = BlobBatch::open(&git).unwrap();
+        let error = batch.member("missing-object", 1, &dest, 10).unwrap_err();
+        assert_eq!(error.to_string(), "snapshot object header mismatch");
+
+        let mut batch = BlobBatch::open(&git).unwrap();
+        assert!(!batch.stop_watcher());
+        let (done, watcher) = watch_deadline(batch.child.id(), Instant::now());
+        batch.done = done;
+        batch.watcher = Some(watcher);
+        // Wait for EOF without reaping the child or racing the watchdog.
+        assert!(batch.output.fill_buf().unwrap().is_empty());
+        let error = batch.member("missing-object", 1, &dest, 10).unwrap_err();
+        assert_eq!(error.to_string(), "snapshot capture deadline");
     }
 
     #[test]
