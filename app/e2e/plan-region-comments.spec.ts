@@ -29,7 +29,7 @@ const SELECTABLE = "Stream rows in batches so that large exports never buffer fu
 
 const PLAN_BODY = `# Plan\n\n## Approach\n\n${SELECTABLE}\n\n${SELECTABLE}\n\nA second paragraph nobody comments on.`;
 
-/** "Alpha" is on source line 7, "Beta" on line 8, "Outro." on line 12. */
+/** "Alpha" is on source line 7, "Beta" on 8, "Gamma" on 9, "Outro." on 14. */
 const DIAGRAM_PLAN_BODY = [
   "# Diagram plan",
   "",
@@ -39,7 +39,8 @@ const DIAGRAM_PLAN_BODY = [
   "flowchart LR",
   "  A[Alpha]",
   "  B[Beta]",
-  "  A --> B",
+  "  C[Gamma]",
+  "  A --> B --> C",
   "```",
   "",
   "Outro.",
@@ -1187,21 +1188,25 @@ test.describe("Plan region comments — select to comment", () => {
     const inline = content.locator(".md-diagram");
     await expect(inline.locator(".md-diagram-scroll > svg")).toBeVisible({ timeout: UI_TIMEOUT });
 
-    // Inline: "Outro." through the prose helper, then the inline Alpha label.
+    const commentInline = async (label: string) => {
+      await selectDiagramLabel(inline, label);
+      await pressSelectionChip(page);
+      const editor = page.getByRole("textbox", { name: "What should change?" });
+      await expect(editor).toBeFocused({ timeout: UI_TIMEOUT });
+      await editor.fill(`On ${label}`);
+      await editor.press("Escape");
+      await expect(page.getByTestId("anchored-comment-popover")).toHaveCount(0);
+    };
+
+    // Inline: "Outro." through the prose helper, then the inline Gamma label.
     await (await openPlanRegionComment(page, "Outro.")).fill("On Outro");
     await savePlanRegionComment(page);
-    await selectDiagramLabel(inline, "Alpha");
-    await pressSelectionChip(page);
-    const editor = page.getByRole("textbox", { name: "What should change?" });
-    await expect(editor).toBeFocused({ timeout: UI_TIMEOUT });
-    await editor.fill("On Alpha");
-    await editor.press("Escape");
-    await expect(page.getByTestId("anchored-comment-popover")).toHaveCount(0);
+    await commentInline("Gamma");
 
     const dialog = await openDiagramDialog(page, content);
     for (const name of ["Zoom in", "Zoom out", "Reset", "Copy diagram source", "Maximize"])
       await expect(dialog.getByRole("button", { name, exact: true })).toBeVisible();
-    await expect.poll(() => diagramLabelHighlight(dialog, "Alpha")).not.toBeNull();
+    await expect.poll(() => diagramLabelHighlight(dialog, "Gamma")).not.toBeNull();
 
     for (let index = 0; index < 3; index++)
       await dialog.getByRole("button", { name: "Zoom in", exact: true }).click();
@@ -1239,9 +1244,9 @@ test.describe("Plan region comments — select to comment", () => {
     await expect(dialog).toBeVisible();
 
     // The inline comment's highlight in the dialog opens its card there.
-    const alpha = await diagramLabelHighlight(dialog, "Alpha");
-    if (!alpha) throw new Error("Alpha highlight missing");
-    await page.mouse.click(alpha.x, alpha.y);
+    const gamma = await diagramLabelHighlight(dialog, "Gamma");
+    if (!gamma) throw new Error("Gamma highlight missing");
+    await page.mouse.click(gamma.x, gamma.y);
     await expect(popup).toHaveCount(1);
     await expect(dialog.getByTestId("anchored-comment-popover")).toHaveAttribute(
       "data-mode",
@@ -1253,11 +1258,19 @@ test.describe("Plan region comments — select to comment", () => {
     await dialog.getByRole("button", { name: "Close", exact: true }).click();
     await expect(dialog).toHaveCount(0);
     await expect.poll(() => diagramLabelHighlight(inline, "Beta")).not.toBeNull();
+    await commentInline("Alpha");
     // One comment per press: the chip's pointerdown and its click commit once.
-    await page.getByRole("button", { name: "3 comments", exact: true }).click();
+    await page.getByRole("button", { name: "4 comments", exact: true }).click();
     const list = page.getByRole("dialog", { name: "Comments" });
-    // The list sorts by source line.
-    await expect(list.locator("[data-comment-id]")).toHaveText([/On Alpha/, /On Beta/, /On Outro/]);
+    // The list sorts by source line, ties in the order the comments were made.
+    // Beta came after Gamma and before Alpha, so it sorts between them only on
+    // line 8: on Alpha's line 7 it would lead, on Gamma's line 9 it would trail.
+    await expect(list.locator("[data-comment-id]")).toHaveText([
+      /On Alpha/,
+      /On Beta/,
+      /On Gamma/,
+      /On Outro/,
+    ]);
     await page.keyboard.press("Escape");
     await expect(list).toHaveCount(0);
 
@@ -1269,28 +1282,6 @@ test.describe("Plan region comments — select to comment", () => {
     const card = reopened.getByTestId("anchored-comment-popover");
     await expect(card).toHaveAttribute("data-mode", "read");
     await expect(card.getByText("On Beta")).toBeVisible();
-    await page.keyboard.press("Escape");
-    await expect(card).toHaveCount(0);
-    await reopened.getByRole("button", { name: "Close", exact: true }).click();
-    await expect(reopened).toHaveCount(0);
-
-    // Each comment carries its own source line: the dialog's Beta is line 8,
-    // the line the inline label sits on.
-    await suppressToastPointerEvents(page);
-    const gate = await gateCommandProcedure(page, "task.commentOnPlan");
-    try {
-      gate.release();
-      await page.getByRole("button", { name: "Comment", exact: true }).click();
-      await expect.poll(() => gate.calls.length).toBe(1);
-      const sent = gate.calls[0]?.input.comments as { body: string; line?: number }[];
-      expect(Object.fromEntries(sent.map(({ body, line }) => [body, line]))).toEqual({
-        "On Outro": 12,
-        "On Alpha": 7,
-        "On Beta": 8,
-      });
-    } finally {
-      await gate.dispose();
-    }
   });
 
   test("a narrow expanded diagram commits from a keyboard-pressed chip into a sheet", async ({

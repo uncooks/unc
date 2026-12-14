@@ -2634,6 +2634,7 @@ test.describe("artifact dialog: header actions, navigation and comments", () => 
     const context = await browser.newContext({
       baseURL: origin,
       hasTouch: true,
+      isMobile: true,
       viewport: { width: 390, height: 844 },
     });
     const page = await context.newPage();
@@ -2675,7 +2676,12 @@ test.describe("artifact dialog: header actions, navigation and comments", () => 
           .poll(() => dialog.evaluate((element) => element.getAnimations({ subtree: true }).length))
           .toBe(0);
       await settled();
+      // The zoomed surface claims touch: left to the browser, a vertical drag
+      // is a page scroll and cancels the pan after its first move.
       const surface = canvas.locator("xpath=../..");
+      await expect
+        .poll(() => surface.evaluate((element) => getComputedStyle(element).touchAction))
+        .toBe("none");
       const frame = await surface.boundingBox();
       const before = await canvas.boundingBox();
       if (!frame || !before) throw new Error("diagram surface has no box");
@@ -2683,7 +2689,7 @@ test.describe("artifact dialog: header actions, navigation and comments", () => 
       try {
         const start = { x: frame.x + 12, y: frame.y + 12 };
         await finger.start(start);
-        await finger.moveTo({ x: start.x, y: start.y + 150 }, 10);
+        await finger.moveTo({ x: start.x, y: start.y + 150 }, 5);
         await finger.end();
       } finally {
         await finger.dispose();
