@@ -53,6 +53,7 @@ const mocks = vi.hoisted(() => {
     webhookAuthentication: undefined as "signed" | "secret_token" | undefined,
     webhookSource: null as "github_app" | "project" | null,
     coverage: null as { kind: string; label: string; integrationId: string } | null,
+    coverageFetching: false,
     probe: vi.fn(),
     project: {
       id: "synthetic-project",
@@ -165,9 +166,9 @@ vi.mock("@/components/providers", () => {
         repositoryCoverage: {
           useQuery: () => ({
             data: mocks.coverage,
-            isFetching: false,
+            isFetching: mocks.coverageFetching,
             isPlaceholderData: false,
-            isSuccess: true,
+            isSuccess: !mocks.coverageFetching,
             isError: false,
           }),
         },
@@ -221,6 +222,28 @@ function submit(tree: ReactNode) {
   const preventDefault: () => void = vi.fn();
   form.onSubmit({ preventDefault } as SyntheticEvent<HTMLFormElement>);
 }
+/** A form control that takes its next value and shows its own refusal. */
+interface FieldControl {
+  children?: ReactNode;
+  testId?: string;
+  onChange: (next: string) => void;
+  disabled: boolean;
+  error: string | null;
+}
+function field(tree: ReactNode, testId: string): FieldControl {
+  const node = jsxNodes<FieldControl>(tree).find((entry) => entry.props.testId === testId);
+  if (!node) throw new Error(`${testId} missing`);
+  return node.props;
+}
+/** A tRPC BAD_REQUEST refusing the given inputs, as the server's error formatter shapes it. */
+function inputRefusal(inputErrors: Record<string, string>) {
+  const message = Object.values(inputErrors).join(" ");
+  return new TRPCClientError(message, {
+    result: {
+      error: { code: -32600, message, data: { code: "BAD_REQUEST", httpStatus: 400, inputErrors } },
+    },
+  });
+}
 function create(connectRepository = true, gitToken = "synthetic-token") {
   mocks.index = 0;
   mocks.states = [
@@ -249,6 +272,7 @@ beforeEach(() => {
   mocks.onboardingCreate.mockResolvedValue({ id: "created", slug: "synthetic-project" });
   mocks.fail = new Error("Synthetic request failed");
   mocks.coverage = null;
+  mocks.coverageFetching = false;
   mocks.project.connection = {
     kind: "pat",
     integrationId: null,
@@ -559,6 +583,78 @@ describe("project creation fields", () => {
       expect(mocks.onboardingCreate).not.toHaveBeenCalled();
     },
   );
+
+  it("shows an over-long slug as it is typed, sends nothing for it, and clears it on correction", async () => {
+    vi.useFakeTimers();
+    mocks.statefulHooks = true;
+    const form = mountForm(draft, repository);
+    field(form.render(), "new-project-slug").onChange("a".repeat(129));
+    expect(field(form.render(), "new-project-slug").error).toBe(
+      "Slug must be at most 128 characters",
+    );
+    await vi.advanceTimersByTimeAsync(400);
+    expect(form.saveDraft).not.toHaveBeenCalled();
+    submit(form.render());
+    find(form.render(), (props) => props["data-testid"] === "new-project-back-git").onClick?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(form.saveDraft).not.toHaveBeenCalled();
+    expect(form.onBack).not.toHaveBeenCalled();
+    expect(mocks.onboardingProbe).not.toHaveBeenCalled();
+    expect(mocks.error).not.toHaveBeenCalled();
+
+    field(form.render(), "new-project-slug").onChange("a".repeat(128));
+    expect(field(form.render(), "new-project-slug").error).toBeNull();
+    await vi.advanceTimersByTimeAsync(400);
+    expect(form.saveDraft).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ slug: "a".repeat(128) }),
+    );
+  });
+
+  it("holds the form during the Back flush and shows its delayed slug refusal under Slug", async () => {
+    mocks.statefulHooks = true;
+    const form = mountForm(draft, repository);
+    let refuse: (failure: Error) => void = () => undefined;
+    form.saveDraft.mockImplementationOnce(
+      () =>
+        new Promise<void>((_, reject) => {
+          refuse = reject;
+        }),
+    );
+    find(form.render(), (props) => props["data-testid"] === "new-project-back-git").onClick?.();
+    const held = form.render();
+    expect(field(held, "new-project-slug").disabled).toBe(true);
+    expect(find(held, (props) => props["data-testid"] === "new-project-back-git").disabled).toBe(
+      true,
+    );
+    refuse(inputRefusal({ "draft.slug": "Slug refused" }));
+    await vi.waitFor(() => {
+      expect(field(form.render(), "new-project-slug").error).toBe("Slug refused");
+    });
+    expect(field(form.render(), "new-project-slug").disabled).toBe(false);
+    expect(form.onBack).not.toHaveBeenCalled();
+    expect(mocks.error).not.toHaveBeenCalled();
+  });
+
+  it("shows an empty slug and a server slug refusal under Slug instead of a toast", async () => {
+    mocks.statefulHooks = true;
+    const empty = mountForm({ ...draft, slug: "" }, repository);
+    submit(empty.render());
+    await vi.waitFor(() => {
+      expect(field(empty.render(), "new-project-slug").error).toBe("Slug is required");
+    });
+    expect(mocks.onboardingProbe).not.toHaveBeenCalled();
+    harness.dispose();
+
+    mocks.onboardingCreate.mockRejectedValue(inputRefusal({ slug: "This name is reserved" }));
+    const form = mountForm(draft, repository);
+    submit(form.render());
+    await vi.waitFor(() => {
+      expect(field(form.render(), "new-project-slug").error).toBe("This name is reserved");
+    });
+    expect(mocks.error).not.toHaveBeenCalled();
+    field(form.render(), "new-project-slug").onChange("renamed");
+    expect(field(form.render(), "new-project-slug").error).toBeNull();
+  });
 
   it("autosaves only project fields with the new description", async () => {
     vi.useFakeTimers();
@@ -909,12 +1005,84 @@ describe("coverage-aware repository forms", () => {
     expect(mocks.publicKey).not.toHaveBeenCalled();
   });
 
-  it("refuses an uncovered create without a token with the both-ways-out copy", async () => {
-    submit(create(true, ""));
-    await vi.waitFor(() => {
-      expect(mocks.error).toHaveBeenCalledWith(UNCOVERED_REPOSITORY_MESSAGE);
-    });
-    expect(mocks.probe).not.toHaveBeenCalled();
+  function mountSettings(repoUrl: string, gitToken = "") {
+    mocks.statefulHooks = true;
+    const render = harness.mount();
+    const view = () => render(() => ProjectCreateForm({ accountId: "synthetic-account" }));
+    field(view(), "new-project-repo").onChange(repoUrl);
+    if (gitToken) field(view(), "new-project-token").onChange(gitToken);
+    return view;
+  }
+
+  it("shows an uncovered create without a token under Git token with the both-ways-out copy", async () => {
+    try {
+      const view = mountSettings("https://git.example.test/o/r");
+      submit(view());
+      await vi.waitFor(() => {
+        expect(field(view(), "new-project-token").error).toBe(UNCOVERED_REPOSITORY_MESSAGE);
+      });
+      expect(mocks.probe).not.toHaveBeenCalled();
+      expect(mocks.error).not.toHaveBeenCalled();
+      field(view(), "new-project-token").onChange("synthetic-token");
+      expect(field(view(), "new-project-token").error).toBeNull();
+    } finally {
+      harness.dispose();
+      mocks.statefulHooks = false;
+    }
+  });
+
+  it.each([
+    [
+      "the server's missing-token refusal while coverage is pending",
+      new TRPCClientError(UNCOVERED_REPOSITORY_MESSAGE, {
+        result: {
+          error: {
+            code: -32600,
+            message: UNCOVERED_REPOSITORY_MESSAGE,
+            data: { code: "BAD_REQUEST", httpStatus: 400, inputErrors: null },
+          },
+        },
+      }),
+      "new-project-token",
+      UNCOVERED_REPOSITORY_MESSAGE,
+    ],
+    [
+      "a repository URL refusal",
+      inputRefusal({ repoUrl: "GitHub repo URL must include owner and repository" }),
+      "new-project-repo",
+      "GitHub repo URL must include owner and repository",
+    ],
+  ])("shows %s under its field", async (_, refusal, testId, message) => {
+    try {
+      mocks.coverageFetching = true;
+      mocks.fail = refusal;
+      const view = mountSettings("https://github.com/acme");
+      submit(view());
+      await vi.waitFor(() => {
+        expect(field(view(), testId).error).toBe(message);
+      });
+      expect(mocks.probe).toHaveBeenCalledOnce();
+      expect(mocks.error).not.toHaveBeenCalled();
+    } finally {
+      harness.dispose();
+      mocks.statefulHooks = false;
+    }
+  });
+
+  it("shows a URL the token cannot be bound to under Repository URL without probing", async () => {
+    try {
+      const view = mountSettings("ssh://git@github.com/acme/project", "synthetic-token");
+      submit(view());
+      await vi.waitFor(() => {
+        expect(field(view(), "new-project-repo").error).toContain("protocol ssh:");
+      });
+      expect(mocks.probe).not.toHaveBeenCalled();
+      expect(mocks.publicKey).not.toHaveBeenCalled();
+      expect(mocks.error).not.toHaveBeenCalled();
+    } finally {
+      harness.dispose();
+      mocks.statefulHooks = false;
+    }
   });
 });
 

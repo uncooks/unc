@@ -41,6 +41,7 @@ import { authClient } from "@/lib/auth-client";
 import { slugifyHandle } from "@/lib/slugify-handle";
 import { normalizeAccountSlug } from "@/lib/account-slug";
 import { accountSlugFieldSchema } from "@/lib/slug-regex";
+import { FieldError } from "@/components/ui/field-error";
 import { useEntityUrls } from "@/contexts/tenant-host";
 import { trpc } from "@/components/providers";
 import { cn } from "@/lib/utils";
@@ -77,6 +78,29 @@ function projectRepository(
       ? { envelope: stagedToken.envelope, last4: stagedToken.last4 }
       : undefined;
   return { repoUrl, connection, gitToken };
+}
+
+/** Sign-up inputs that can carry their own error; `slug` is the organization handle. */
+type SignUpField = "email" | "handle" | "password" | "slug";
+
+/** The sign-up route's per-input refusals, or null when it named none. */
+function signUpFieldErrors(
+  fields: Partial<Record<string, string>> | undefined,
+): Partial<Record<SignUpField, string>> | null {
+  const refused: Partial<Record<SignUpField, string>> = {};
+  for (const field of ["email", "handle", "password"] as const) {
+    const message = fields?.[field];
+    if (message) refused[field] = message;
+  }
+  return Object.keys(refused).length ? refused : null;
+}
+
+/** Ties an input to its `FieldError` while it has one. */
+function fieldErrorProps(id: string, message: string | undefined) {
+  return {
+    "aria-invalid": message ? true : undefined,
+    "aria-describedby": message ? id : undefined,
+  } as const;
 }
 
 const STEPS = [
@@ -179,7 +203,17 @@ function OnboardingContent() {
   // Set while one submit creates both the account and the organization: the
   // progress row the sign-up creates must not swap in the organization-only form.
   const [registering, setRegistering] = useState(false);
-  const [emailError, setEmailError] = useState<string | null>(null);
+  // Sign-up refusals of one input, shown under it and cleared when it changes.
+  const [fieldErrors, setFieldErrors] = useState<Partial<Record<SignUpField, string>>>({});
+  const clearFieldErrors = (...fields: SignUpField[]) => {
+    setFieldErrors((current) =>
+      fields.some((field) => current[field])
+        ? Object.fromEntries(
+            Object.entries(current).filter(([field]) => !fields.includes(field as SignUpField)),
+          )
+        : current,
+    );
+  };
   const [verificationSentTo, setVerificationSentTo] = useState<string | null>(null);
   // Returning from the verification link: suggest the handle the account step would have.
   const sessionEmail = session.data?.user.email;
@@ -314,7 +348,7 @@ function OnboardingContent() {
   if (errorStep !== current) {
     setErrorStep(current);
     setError(null);
-    setEmailError(null);
+    setFieldErrors({});
   }
   const runtimeQuery = trpc.runtime.list.useQuery(undefined, {
     enabled: progress?.step === "connect",
@@ -359,12 +393,12 @@ function OnboardingContent() {
   async function submitRegister() {
     const orgSlug = accountSlugFieldSchema().safeParse(normalizeAccountSlug(orgValue));
     if (collectOrganization && !orgSlug.success) {
-      setError(orgSlug.error.issues[0]?.message ?? "Invalid slug");
+      setFieldErrors({ slug: orgSlug.error.issues[0]?.message ?? "Invalid slug" });
       return;
     }
     setPending(true);
     setError(null);
-    setEmailError(null);
+    setFieldErrors({});
     try {
       if (!progress) {
         setRegistering(true);
@@ -377,12 +411,18 @@ function OnboardingContent() {
         const body = (await response.json().catch(() => ({}))) as {
           error?: string;
           message?: string;
+          fields?: Partial<Record<string, string>>;
           verificationRequired?: boolean;
           signInRequired?: boolean;
         };
         if (!response.ok) {
           if (body.error === "onboarding_admin_email") {
-            setEmailError("Use the email set as instance admin for this server.");
+            setFieldErrors({ email: "Use the email set as instance admin for this server." });
+            return;
+          }
+          const refused = signUpFieldErrors(body.fields);
+          if (refused) {
+            setFieldErrors(refused);
             return;
           }
           throw new Error(
@@ -513,26 +553,22 @@ function OnboardingContent() {
                                 disabled={pending}
                                 value={email}
                                 data-testid="onboarding-email"
-                                aria-describedby={emailError ? "ob-email-error" : undefined}
-                                aria-invalid={!!emailError}
+                                {...fieldErrorProps("ob-email-error", fieldErrors.email)}
                                 onChange={(e) => {
                                   const next = e.target.value;
                                   setEmail(next);
-                                  setEmailError(null);
                                   const base = next.split("@")[0]?.split("+")[0] ?? "";
+                                  // Auto-suggested values change too, so their errors go with them.
+                                  clearFieldErrors(
+                                    "email",
+                                    ...(handleTouched ? [] : (["handle"] as const)),
+                                    ...(orgTouched ? [] : (["slug"] as const)),
+                                  );
                                   if (!handleTouched) setHandle(slugifyHandle(base));
                                   if (!orgTouched) setOrgHandle(normalizeAccountSlug(base));
                                 }}
                               />
-                              {emailError ? (
-                                <p
-                                  id="ob-email-error"
-                                  role="alert"
-                                  className="mt-1 text-12 text-destructive"
-                                >
-                                  {emailError}
-                                </p>
-                              ) : null}
+                              <FieldError id="ob-email-error" message={fieldErrors.email} />
                             </div>
                           </SettingsRow>
                           <SettingsRow
@@ -540,34 +576,42 @@ function OnboardingContent() {
                             htmlFor="ob-handle"
                             description="Used by LLMs. Lowercase, [a-z0-9-]"
                           >
-                            <Input
-                              id="ob-handle"
-                              className="sm:w-80"
-                              autoComplete="nickname"
-                              required
-                              disabled={pending}
-                              value={handle}
-                              data-testid="onboarding-handle"
-                              onChange={(e) => {
-                                setHandleTouched(true);
-                                setHandle(e.target.value);
-                              }}
-                            />
+                            <div className="min-w-0 sm:w-80">
+                              <Input
+                                id="ob-handle"
+                                autoComplete="nickname"
+                                required
+                                disabled={pending}
+                                value={handle}
+                                data-testid="onboarding-handle"
+                                {...fieldErrorProps("ob-handle-error", fieldErrors.handle)}
+                                onChange={(e) => {
+                                  setHandleTouched(true);
+                                  setHandle(e.target.value);
+                                  clearFieldErrors("handle");
+                                }}
+                              />
+                              <FieldError id="ob-handle-error" message={fieldErrors.handle} />
+                            </div>
                           </SettingsRow>
                           <SettingsRow label="Password" htmlFor="ob-password">
-                            <Input
-                              id="ob-password"
-                              className="sm:w-80"
-                              type="password"
-                              autoComplete="new-password"
-                              required
-                              disabled={pending}
-                              value={password}
-                              data-testid="onboarding-password"
-                              onChange={(e) => {
-                                setPassword(e.target.value);
-                              }}
-                            />
+                            <div className="min-w-0 sm:w-80">
+                              <Input
+                                id="ob-password"
+                                type="password"
+                                autoComplete="new-password"
+                                required
+                                disabled={pending}
+                                value={password}
+                                data-testid="onboarding-password"
+                                {...fieldErrorProps("ob-password-error", fieldErrors.password)}
+                                onChange={(e) => {
+                                  setPassword(e.target.value);
+                                  clearFieldErrors("password");
+                                }}
+                              />
+                              <FieldError id="ob-password-error" message={fieldErrors.password} />
+                            </div>
                           </SettingsRow>
                         </>
                       )}
@@ -577,19 +621,23 @@ function OnboardingContent() {
                           htmlFor="ob-org-handle"
                           description="Starts with a letter; lowercase letters, digits and hyphens, up to 63 characters."
                         >
-                          <Input
-                            id="ob-org-handle"
-                            className="sm:w-80"
-                            autoComplete="organization"
-                            required
-                            disabled={pending}
-                            value={orgValue}
-                            data-testid="onboarding-org-handle"
-                            onChange={(e) => {
-                              setOrgTouched(true);
-                              setOrgHandle(e.target.value);
-                            }}
-                          />
+                          <div className="min-w-0 sm:w-80">
+                            <Input
+                              id="ob-org-handle"
+                              autoComplete="organization"
+                              required
+                              disabled={pending}
+                              value={orgValue}
+                              data-testid="onboarding-org-handle"
+                              {...fieldErrorProps("ob-org-handle-error", fieldErrors.slug)}
+                              onChange={(e) => {
+                                setOrgTouched(true);
+                                setOrgHandle(e.target.value);
+                                clearFieldErrors("slug");
+                              }}
+                            />
+                            <FieldError id="ob-org-handle-error" message={fieldErrors.slug} />
+                          </div>
                         </SettingsRow>
                       ) : null}
                       <div className="mt-4 flex justify-end">

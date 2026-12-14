@@ -146,6 +146,8 @@ interface FieldProps {
   onChange: (next: string) => void;
   disabled: boolean;
   testId: string;
+  /** A refusal of this field's value, shown under the input. */
+  error?: string | null;
 }
 
 export function RepoUrlRow(
@@ -169,6 +171,7 @@ export function RepoUrlRow(
           disabled={props.disabled}
           placeholder="https://github.com/org/repo"
           ariaLabel="Repository URL"
+          error={props.error ?? null}
           data-testid={props.testId}
         />
         {props.status}
@@ -206,6 +209,7 @@ export function GitTokenRow({
         // and a flex-shrunk input would clip its placeholder.
         className="sm:w-60 sm:shrink-0"
         ariaLabel={label}
+        error={props.error ?? null}
         data-testid={props.testId}
       />
     </SettingsRow>

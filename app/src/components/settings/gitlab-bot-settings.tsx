@@ -24,7 +24,12 @@ import {
 import { InlineEdit } from "@/components/ui/inline-edit";
 import { Spinner } from "@/components/ui/spinner";
 import { useNow } from "@/hooks/use-now";
-import { gitlabAccessCanPush, gitlabAccessLevelName } from "@/lib/gitlab-bot";
+import {
+  GITLAB_BOT_NOT_A_BOT_MESSAGE,
+  gitlabAccessCanPush,
+  gitlabAccessLevelName,
+} from "@/lib/gitlab-bot";
+import { inputErrors } from "@/lib/trpc-input-errors";
 import { formatRelativeAgo } from "@/lib/relative-time";
 import {
   computeLast4,
@@ -82,9 +87,33 @@ function gitlabBotDiagnostic(error: Error): string | undefined {
 }
 
 function gitlabBotFormError(error: Error): string {
+  const refused = inputErrors(error);
+  const input = refused.hostUrl ?? refused.token;
+  if (input) return input;
   const message = gitlabBotErrorMessage(error.message);
   const diagnostic = gitlabBotDiagnostic(error);
   return diagnostic ? `${message} ${diagnostic}` : message;
+}
+
+/** Refusals that are about the bot token itself, not the host or the server. */
+const TOKEN_REFUSALS: ReadonlySet<string> = new Set([
+  "token_invalid",
+  "gitlab_bot_no_push_access",
+  GITLAB_BOT_NOT_A_BOT_MESSAGE,
+]);
+
+/** The add-form input a refusal names, or null for one that belongs below the form. */
+function gitlabBotErrorField(error: Error): "host" | "token" | null {
+  const refused = inputErrors(error);
+  if (error.message === "invalid_gitlab_host" || refused.hostUrl) return "host";
+  if (TOKEN_REFUSALS.has(error.message) || refused.token) return "token";
+  return null;
+}
+
+/** An add-form error: under GitLab URL, under Bot token, or below the form (null). */
+interface BotFormError {
+  field: "host" | "token" | null;
+  message: string;
 }
 
 /** The detail's Refresh copy: the host is read-only there, so nothing asks to fix the URL. */
@@ -204,7 +233,7 @@ export function GitlabBotAddSubview({
   const [sealed, setSealed] = useState<SealedSecretInput | null>(null);
   const [result, setResult] = useState<ProbeView | null>(null);
   const [probing, setProbing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<BotFormError | null>(null);
   const [mode, setMode] = useState<IntegrationAccessMode>("all_projects");
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
 
@@ -217,6 +246,20 @@ export function GitlabBotAddSubview({
     setSealed(null);
     setResult(null);
     setProbing(false);
+  };
+
+  // eslint-disable-next-line @typescript-eslint/no-restricted-types -- reads caught values.
+  const failed = (failure: unknown, fallback: string): BotFormError | null => {
+    const message = requestErrorMessage(failure, (error) =>
+      error instanceof Error ? gitlabBotFormError(error) : errorText(error, fallback),
+    );
+    if (!message) return null;
+    return { field: failure instanceof Error ? gitlabBotErrorField(failure) : null, message };
+  };
+
+  // An edit retires the refusal of that field; form-level errors stay until the next attempt.
+  const clearFieldError = (): void => {
+    setError((current) => (current?.field ? null : current));
   };
 
   const runProbe = async (): Promise<void> => {
@@ -247,13 +290,7 @@ export function GitlabBotAddSubview({
       if (generation.current !== started) return;
       setSealed(null);
       setResult(null);
-      setError(
-        requestErrorMessage(failure, (error) =>
-          error instanceof Error
-            ? gitlabBotFormError(error)
-            : errorText(error, "GitLab bot probe failed"),
-        ),
-      );
+      setError(failed(failure, "GitLab bot probe failed"));
     } finally {
       if (generation.current === started) setProbing(false);
     }
@@ -309,13 +346,10 @@ export function GitlabBotAddSubview({
               onDone();
             }
           } catch (failure) {
-            setError(
-              requestErrorMessage(failure, (error) =>
-                error instanceof Error
-                  ? gitlabBotFormError(error)
-                  : errorText(error, "Could not add the GitLab bot"),
-              ),
-            );
+            const next = failed(failure, "Could not add the GitLab bot");
+            // A field refusal lands on its field only while the form still holds the
+            // values it refused; after an edit it moves below the form.
+            setError(next && !submission.matches() ? { ...next, field: null } : next);
             throw failure;
           }
         });
@@ -352,10 +386,12 @@ export function GitlabBotAddSubview({
             ariaLabel="GitLab URL"
             {...submission.asyncProps}
             data-testid="settings-gitlab-bot-url"
+            error={error?.field === "host" ? error.message : null}
             onChange={(value) => {
               submission.changed();
               setHostUrl(value);
               forget();
+              clearFieldError();
             }}
             onBlur={() => {
               void runProbe();
@@ -375,10 +411,14 @@ export function GitlabBotAddSubview({
             ariaLabel="Bot token"
             {...submission.asyncProps}
             data-testid="settings-gitlab-bot-token"
+            error={
+              error?.field === "token" ? error.message : pushRefused ? NO_PUSH_ACCESS_MESSAGE : null
+            }
             onChange={(value) => {
               submission.changed();
               setToken(value);
               forget();
+              clearFieldError();
             }}
             onBlur={() => {
               void runProbe();
@@ -427,15 +467,6 @@ export function GitlabBotAddSubview({
               </button>
             </SettingsRow>
             <MembershipList namespaces={result.namespaces} checked="Checked just now" />
-            {pushRefused ? (
-              <p
-                role="alert"
-                className="text-12 text-destructive"
-                data-testid="settings-gitlab-bot-no-push"
-              >
-                {NO_PUSH_ACCESS_MESSAGE}
-              </p>
-            ) : null}
           </>
         ) : null}
       </SettingsSection>
@@ -469,13 +500,13 @@ export function GitlabBotAddSubview({
           </span>
         </SettingsSection>
       ) : null}
-      {error ? (
+      {error && !error.field ? (
         <p
           role="alert"
           className="text-12 text-destructive wrap-anywhere"
           data-testid="settings-gitlab-bot-error"
         >
-          {error}
+          {error.message}
         </p>
       ) : null}
       {embedded ? (

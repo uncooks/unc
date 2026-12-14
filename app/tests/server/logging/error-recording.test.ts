@@ -23,6 +23,8 @@ import { logs, type LogRecord } from "@opentelemetry/api-logs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { logTrpcError, publicProcedure, router } from "@/server/trpc/init";
 import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
+import { z } from "zod";
+import { InputFieldsError } from "@/server/trpc/input-fields-error";
 import { CommandRefusedError } from "@/server/task-state/command-outcome";
 import { McpToolError } from "@/server/engine/mcp-tool-error";
 import {
@@ -441,6 +443,65 @@ describe("public failure responses", () => {
         }),
       ),
     ).toBe("Internal server error");
+  });
+});
+
+describe("tRPC input errors", () => {
+  const inputRouter = router({
+    parsed: publicProcedure
+      .input(
+        z.object({
+          name: z.string().max(3, "Name too long"),
+          draft: z.object({ slug: z.string().max(2, "Slug too long") }),
+        }),
+      )
+      .query(() => "ok"),
+    named: publicProcedure.query(() => {
+      throw new TRPCError({
+        code: "BAD_REQUEST",
+        message: "Bad URL",
+        cause: new InputFieldsError({ repoUrl: "Bad URL" }),
+      });
+    }),
+    internal: publicProcedure.query(() => z.string().max(1, "Internal").parse("long")),
+    plain: publicProcedure.query(() => {
+      throw new TRPCError({ code: "BAD_REQUEST", message: "Refused" });
+    }),
+  });
+  async function inputErrorsOf(path: string, input?: object) {
+    const query = input ? `?input=${encodeURIComponent(JSON.stringify({ json: input }))}` : "";
+    const response = await fetchRequestHandler({
+      endpoint: "/trpc",
+      req: new Request(`http://localhost/trpc/${path}${query}`),
+      router: inputRouter,
+      createContext: () => ({ db: {} as never, session: null }),
+    });
+    const body = (await response.json()) as {
+      error: { json: { data: { code: string; inputErrors: Record<string, string> | null } } };
+    };
+    const { code, inputErrors } = body.error.json.data;
+    return { code, inputErrors };
+  }
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("names refused inputs by path only for input BAD_REQUESTs", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    expect(await inputErrorsOf("parsed", { name: "long", draft: { slug: "long" } })).toEqual({
+      code: "BAD_REQUEST",
+      inputErrors: { name: "Name too long", "draft.slug": "Slug too long" },
+    });
+    expect(await inputErrorsOf("named")).toEqual({
+      code: "BAD_REQUEST",
+      inputErrors: { repoUrl: "Bad URL" },
+    });
+    expect(await inputErrorsOf("internal")).toEqual({
+      code: "INTERNAL_SERVER_ERROR",
+      inputErrors: null,
+    });
+    expect(await inputErrorsOf("plain")).toEqual({ code: "BAD_REQUEST", inputErrors: null });
   });
 });
 

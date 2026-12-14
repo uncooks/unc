@@ -33,19 +33,13 @@ import type { SealedEnvelope } from "@/lib/sealed-secret";
 import type { GitActor, ResolvedGitCredential } from "@/server/git/credentials";
 import { getDb } from "@/server/db/client";
 import { createGitProviderForSnapshot } from "@/server/git/provider";
-import { parseGitHubRepoUrl, parseGitLabRepoUrl } from "@/server/git/repo-url";
+import { inferGitProvider } from "@/server/git/repo-url";
 import { skipE2EBranchOperations } from "@/server/git/e2e-branch-operations";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 
 /** The provider a repository URL names. Throws `GitProviderError` for neither. */
 export function repositoryProvider(repoUrl: string): "github" | "gitlab" {
-  try {
-    parseGitHubRepoUrl(repoUrl);
-    return "github";
-  } catch {
-    parseGitLabRepoUrl(repoUrl);
-    return "gitlab";
-  }
+  return inferGitProvider(repoUrl);
 }
 
 /** Probe the repository through a runtime before storing its project row. */

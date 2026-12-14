@@ -1214,6 +1214,20 @@ describe("repo re-point unregisters the old repository's webhook", () => {
     },
   );
 
+  it("refuses a URL that names no repository as a repoUrl input error and keeps coverage null", async () => {
+    const message = "GitHub repo URL must include owner and repository";
+    await expect(
+      caller.project.probeRepository({ accountId, repoUrl: "https://github.com/acme" }),
+    ).rejects.toMatchObject({
+      code: "BAD_REQUEST",
+      message,
+      cause: { fields: { repoUrl: message } },
+    });
+    expect(
+      await caller.project.repositoryCoverage({ accountId, repoUrl: "https://github.com/acme" }),
+    ).toBeNull();
+  });
+
   it("maps a missing runtime to PRECONDITION_FAILED", async () => {
     vi.stubEnv("UNC_E2E_REAL_GIT", "1");
     await db.update(runtimes).set({ status: "disconnected" });

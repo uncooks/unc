@@ -4,7 +4,7 @@ import { jsonValueSchema, type JsonValue } from "@/lib/json-value";
 import { RUNTIME_NAME_MAX_LENGTH } from "@/lib/runtime-limits";
 import { loginViaApi } from "./helpers/login";
 import { openAccountSettings } from "./helpers/sidebar";
-import { expect, test, type Route, type Request } from "@playwright/test";
+import { expect, test, type Locator, type Route, type Request } from "@playwright/test";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { createTrpcClient } from "./helpers/trpc-client";
@@ -61,6 +61,22 @@ async function fetchRoute(route: Route) {
       if (!reset) throw error;
     }
   }
+}
+/** The error is under `input`: it is the input's description, the only alert with the text, and no toast. */
+async function expectFieldError(input: Locator, text: string) {
+  await expect(input).toHaveAttribute("aria-invalid", "true");
+  const id = await input.getAttribute("aria-describedby");
+  if (!id) throw new Error("The invalid input names no description");
+  const page = input.page();
+  const alert = page.locator(`[id="${id}"]`);
+  await expect(alert).toHaveAttribute("role", "alert");
+  await expect(alert).toContainText(text);
+  await expect(page.getByRole("alert").filter({ hasText: text })).toHaveCount(1);
+  await expect(page.locator("[data-sonner-toast]").filter({ hasText: text })).toHaveCount(0);
+}
+async function expectFieldCleared(input: Locator) {
+  await expect(input).not.toHaveAttribute("aria-invalid", "true");
+  await expect(input).not.toHaveAttribute("aria-describedby", /./);
 }
 test("first-run onboarding resumes runtime and forge redirects, offers each repository source and completes once", async ({
   page,
@@ -203,8 +219,16 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     const preview = routes.track(async (route: Route) => {
       if (route.request().url().includes("instanceAdmin.githubApp.startManifest")) {
         const input = z
-          .record(z.string(), z.object({ json: z.object({ public: z.boolean() }) }))
+          .record(
+            z.string(),
+            z.object({ json: z.object({ public: z.boolean(), type: z.string() }) }),
+          )
           .parse(route.request().postDataJSON());
+        // Onboarding's organization login check runs on the real server.
+        if (surface === "onboarding" && input["0"]?.json.type === "organization") {
+          await route.continue();
+          return;
+        }
         const isPublic = input["0"]?.json.public;
         if (isPublic === undefined) throw new Error("Visibility missing from creation input");
         await route.fulfill({
@@ -309,6 +333,18 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
         choice(surface === "settings" ? "Only acme-inc" : "Only my GitHub account"),
       ).toBeVisible();
       await capture(`${surface}-github-app-creation`);
+      if (surface === "onboarding") {
+        const owner = page.getByTestId("github-app-owner");
+        await owner.getByRole("button", { name: "Organization", exact: true }).click();
+        const login = page.getByTestId("onboarding-github-login");
+        await login.fill("-acme-");
+        await page.getByRole("button", { name: "Create GitHub App", exact: true }).click();
+        await expectFieldError(login, "Invalid GitHub organization");
+        expect(posted).toEqual([]);
+        await login.fill("acme-inc");
+        await expectFieldCleared(login);
+        await owner.getByRole("button", { name: "My GitHub account", exact: true }).click();
+      }
       for (const isPublic of [false, true]) {
         if (surface === "settings") await page.getByTestId("github-app-org").fill("acme-inc");
         await choice(
@@ -440,12 +476,19 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
   await page.goto("/onboarding");
   await expect(page.getByTestId("onboarding-email")).toBeEditable();
   await page.getByTestId("onboarding-email").fill("wrong@example.com");
-  await page.getByTestId("onboarding-password").fill("password12345");
+  const passwordInput = page.getByTestId("onboarding-password");
+  await passwordInput.fill("short");
   await page.getByTestId("onboarding-register-submit").click();
-  await expect(
-    page.getByText("Use the email set as instance admin for this server."),
-  ).toBeVisible();
+  await expectFieldError(passwordInput, "Password must be at least 8 characters");
+  await passwordInput.fill("password12345");
+  await expectFieldCleared(passwordInput);
+  await page.getByTestId("onboarding-register-submit").click();
+  await expectFieldError(
+    page.getByTestId("onboarding-email"),
+    "Use the email set as instance admin for this server.",
+  );
   await page.getByTestId("onboarding-email").fill(E2E_INSTANCE_ADMIN_EMAIL);
+  await expectFieldCleared(page.getByTestId("onboarding-email"));
   // With email enabled the account step collects no organization.
   await expect(page.getByTestId("onboarding-org-handle")).toHaveCount(0);
   let signupRequests = 0;
@@ -481,7 +524,12 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
   await expect(page.getByTestId("onboarding-org-handle")).toBeEditable();
   await expect(page.getByText(E2E_INSTANCE_ADMIN_EMAIL, { exact: true })).toBeVisible();
   expect(bootstrapRequests).toBe(0);
+  await page.getByTestId("onboarding-org-handle").fill("admin");
+  await page.getByTestId("onboarding-register-submit").click();
+  await expectFieldError(page.getByTestId("onboarding-org-handle"), "This name is reserved");
+  expect(bootstrapRequests).toBe(0);
   await page.getByTestId("onboarding-org-handle").fill("onboarding-org");
+  await expectFieldCleared(page.getByTestId("onboarding-org-handle"));
   let bootstrapReached!: (route: Route) => void;
   const bootstrapRequest = new Promise<Route>((resolve) => {
     bootstrapReached = resolve;
@@ -674,9 +722,15 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
   await expect(gitContinue).toBeDisabled();
   await repoInput.fill("not a repository URL");
   await expect(githubSource).toHaveCount(0);
+  await expectFieldError(repoInput, "Paste a full https:// link to the repository.");
+  // Valid, but longer than the 2048 characters the onboarding draft keeps.
+  const longRepoPrefix = "https://github.com/e2e-owner/";
+  await repoInput.fill(`${longRepoPrefix}${"r".repeat(2049 - longRepoPrefix.length)}`);
+  await expectFieldError(repoInput, "2048");
   await repoInput.fill(
     `https://oauth2:${secretMarker}@github.com/e2e-owner/resume-project?access_token=${secretMarker}#${secretMarker}`,
   );
+  await expectFieldCleared(repoInput);
   await expect(gitlabSource).toBeDisabled();
   await expect(githubSource).toBeEnabled();
   await patSwitch.click();
@@ -693,9 +747,10 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
   await expect(page.getByRole("heading", { name: "Create a runtime" })).toBeVisible();
   await page.getByTestId("settings-runtime-name").fill("x".repeat(RUNTIME_NAME_MAX_LENGTH + 1));
   await page.getByTestId("settings-runtime-submit").click();
-  await expect(
-    page.locator("[data-sonner-toast]").filter({ hasText: String(RUNTIME_NAME_MAX_LENGTH) }),
-  ).toBeVisible();
+  await expectFieldError(
+    page.getByTestId("settings-runtime-name"),
+    `Name must be at most ${String(RUNTIME_NAME_MAX_LENGTH)} characters`,
+  );
   await page.getByTestId("settings-runtime-name").focus();
   await page.evaluate(
     () =>
@@ -706,6 +761,7 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
       ),
   );
   await page.getByTestId("settings-runtime-name").fill("First runtime");
+  await expectFieldCleared(page.getByTestId("settings-runtime-name"));
   await page.getByTestId("settings-runtime-submit").click();
   await expect(page.getByTestId("settings-runtime-api-key")).toBeVisible();
   const oldId = await page.getByTestId("settings-runtime-id").inputValue();
@@ -1102,7 +1158,13 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     await expect(linkingNote).toContainText("Set up GitLab sign-in");
     await repoInput.fill("https://github.com/acme");
     await expect(linkingNote).toHaveCount(0);
+    await tokenInput.fill(pat);
+    await gitContinue.click();
+    await expectFieldError(repoInput, "GitHub repo URL must include owner and repository");
+    await expect(gitHeading).toBeVisible();
+    await tokenInput.fill("");
     await repoInput.fill(patRepo);
+    await expectFieldCleared(repoInput);
     await expect(linkingNote).toContainText(
       "link their GitHub account in Profile → Linked accounts",
     );
@@ -1184,6 +1246,11 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
 
     await continuePat();
     await expectProjectFields();
+    const projectSlug = page.getByTestId("new-project-slug");
+    await projectSlug.fill("a".repeat(129));
+    await expectFieldError(projectSlug, "Slug must be at most 128 characters");
+    await projectSlug.fill("web-app");
+    await expectFieldCleared(projectSlug);
     const description = "First-run project for testing repository-backed onboarding and workflows.";
     await page.getByTestId("new-project-description").fill(description);
     await expect(page.getByText(`${description.length}/333`, { exact: true })).toBeVisible();

@@ -11,6 +11,7 @@ import { useRequestErrorMessage } from "@/hooks/use-request-error-message";
 import { toast } from "sonner";
 import { trpc } from "@/components/providers";
 import { InlineEdit } from "@/components/ui/inline-edit";
+import { inputErrors } from "@/lib/trpc-input-errors";
 import { SettingsFormActions, SettingsRow } from "@/components/ui/settings";
 import {
   Select,
@@ -86,6 +87,8 @@ export function RuntimeCreateForm({
   const [assigneeUserId, setAssigneeUserId] = useState(
     initialDraft ? initialDraft.assigneeUserId : initialAssigneeUserId,
   );
+  // A refusal of the name, shown under it until the name changes.
+  const [nameError, setNameError] = useState<string | null>(null);
   const targetAccount =
     accountId ??
     adminAccounts.find(({ id }) => id === pickedAccountId)?.id ??
@@ -108,6 +111,11 @@ export function RuntimeCreateForm({
       onCreated?.(data);
     },
     onError: (e) => {
+      const refused = inputErrors(e).name;
+      if (refused) {
+        setNameError(refused);
+        return;
+      }
       const message = requestErrorMessage(e);
       if (message) toast.error(message);
     },
@@ -149,7 +157,7 @@ export function RuntimeCreateForm({
     }
     const n = name.trim();
     if (!n) {
-      toast.error("Name is required");
+      setNameError("Name is required");
       return;
     }
     if (onboarding) {
@@ -176,10 +184,14 @@ export function RuntimeCreateForm({
         <InlineEdit
           id="runtime-name"
           value={name}
-          onChange={setName}
+          onChange={(next) => {
+            setName(next);
+            setNameError(null);
+          }}
           disabled={isPending}
           placeholder="e.g. mac"
           ariaLabel="Name"
+          error={nameError}
           data-testid="settings-runtime-name"
         />
       </SettingsRow>

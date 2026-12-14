@@ -30,8 +30,11 @@ import { users } from "@/server/db/schema";
  * email enabled it instead returns `verificationRequired: true` and no session.
  */
 const bodySchema = z.object({
-  email: z.email().max(320),
-  password: z.string().min(8).max(256),
+  email: z.email("Enter a valid email address").max(320, "Email must be at most 320 characters"),
+  password: z
+    .string()
+    .min(8, "Password must be at least 8 characters")
+    .max(256, "Password must be at most 256 characters"),
   handle: slugFieldSchema(128, "Invalid handle"),
 });
 
@@ -41,10 +44,17 @@ export async function POST(req: Request) {
     try {
       const parsed = bodySchema.safeParse(await req.json().catch(() => ({})));
       if (!parsed.success) {
+        // First message per field, so the form shows each under its input.
+        const fields: Record<string, string> = {};
+        for (const issue of parsed.error.issues) {
+          const key = issue.path[0];
+          if (typeof key === "string" && !(key in fields)) fields[key] = issue.message;
+        }
         return NextResponse.json(
           {
             error: "invalid_body",
             message: `Invalid sign-up details: ${parsed.error.issues.map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`).join("; ")}`,
+            fields,
           },
           { status: 400 },
         );

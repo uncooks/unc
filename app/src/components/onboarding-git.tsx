@@ -33,6 +33,9 @@ import { TRPCClientError } from "@trpc/client";
 import type { AppRouter } from "@/server/trpc/router";
 import type { ConnectionInput } from "@/server/git/select-validation-credential";
 import { useSealGitToken } from "@/hooks/use-seal-git-token";
+import { useDebouncedValue } from "@/hooks/use-debounced-value";
+import { inputErrors } from "@/lib/trpc-input-errors";
+import { FieldError } from "@/components/ui/field-error";
 import { slugFromRepositoryUrl } from "@/lib/slugify-handle";
 import {
   GitTokenRow,
@@ -162,6 +165,10 @@ function GithubPanel({
   const [login, setLogin] = useState("");
   const [linking, setLinking] = useState(false);
   const [error, setError] = useState<{ step: string; message: string } | null>(null);
+  // A refusal of the organization login, shown under its input until it changes.
+  const [loginError, setLoginError] = useState<string | null>(null);
+  // From the Create click until the manifest request settles: the login it sends stays put.
+  const [creating, setCreating] = useState(false);
   const configured = status.data?.appConfigured === true;
   const reauth =
     outcome?.step === "link" &&
@@ -287,15 +294,22 @@ function GithubPanel({
                 <ToggleGroupItem value="organization">Organization</ToggleGroupItem>
               </ToggleGroup>
               {owner === "organization" ? (
-                <Input
-                  className="min-w-0 flex-1 sm:max-w-56"
-                  aria-label="GitHub organization"
-                  placeholder="acme-inc"
-                  value={login}
-                  onChange={(e) => {
-                    setLogin(e.target.value);
-                  }}
-                />
+                <div className="min-w-0 flex-1 sm:max-w-56">
+                  <Input
+                    aria-label="GitHub organization"
+                    placeholder="acme-inc"
+                    value={login}
+                    disabled={creating}
+                    aria-invalid={loginError ? true : undefined}
+                    aria-describedby={loginError ? "onboarding-github-login-error" : undefined}
+                    data-testid="onboarding-github-login"
+                    onChange={(e) => {
+                      setLogin(e.target.value);
+                      setLoginError(null);
+                    }}
+                  />
+                  <FieldError id="onboarding-github-login-error" message={loginError} />
+                </div>
               ) : null}
             </div>
             <p className="text-12 text-t3">
@@ -377,31 +391,45 @@ function GithubPanel({
         {!configured ? (
           <button
             className="btn btn-primary"
-            disabled={start.isPending || (owner === "organization" && !login.trim())}
+            disabled={creating || (owner === "organization" && !login.trim())}
             onClick={() => {
               setError(null);
+              setLoginError(null);
+              setCreating(true);
               void beforeRedirect()
                 .then((saved) => {
-                  if (!saved) return;
+                  if (!saved) {
+                    setCreating(false);
+                    return;
+                  }
                   start.mutate(
                     owner === "organization"
                       ? { type: owner, login: login.trim(), public: isPublic }
                       : { type: "user", public: isPublic },
                     {
                       onError: (e) => {
+                        const refused = owner === "organization" ? inputErrors(e).login : undefined;
+                        if (refused) {
+                          setLoginError(refused);
+                          return;
+                        }
                         const message = requestErrorMessage(e);
                         if (message) setError({ step: "create", message });
+                      },
+                      onSettled: () => {
+                        setCreating(false);
                       },
                     },
                   );
                 })
                 .catch((failure: Error) => {
+                  setCreating(false);
                   const message = requestErrorMessage(failure);
                   if (message) setError({ step: "create", message });
                 });
             }}
           >
-            <PendingIcon pending={start.isPending} icon={Plus} />
+            <PendingIcon pending={creating} icon={Plus} />
             Create GitHub App
           </button>
         ) : !linked ? (
@@ -487,6 +515,28 @@ function GitlabTokenSteps() {
 }
 
 type Source = keyof OnboardingSources;
+/** A Git step error: under the repository URL field, in a source section, or below the form (null). */
+interface GitError {
+  source: Source | "repoUrl" | null;
+  message: string;
+}
+
+/** Where a Git step failure shows: a refusal of the repository URL under its field, anything else at `source`. */
+function gitFailure(
+  // eslint-disable-next-line @typescript-eslint/no-restricted-types -- reads caught values.
+  failure: unknown,
+  source: Source | null,
+  // eslint-disable-next-line @typescript-eslint/no-restricted-types -- formatter accepts caught values.
+  describe: (failure: unknown) => string | null,
+): GitError | null {
+  const refused = inputErrors(failure);
+  const url = refused.repoUrl ?? refused["draft.repoUrl"];
+  if (url) return { source: "repoUrl", message: url };
+  const message = describe(failure);
+  return message ? { source, message } : null;
+}
+
+const REPOSITORY_URL_SHAPE_MESSAGE = "Paste a full https:// link to the repository.";
 interface GitSave {
   sources?: OnboardingSources;
   draft?: OnboardingDraftPatch;
@@ -551,9 +601,11 @@ export function OnboardingGit({
   const [token, setToken] = useState("");
   const [saving, setSaving] = useState(false);
   const [probing, setProbing] = useState(false);
-  const [error, setError] = useState<{ source: Source | null; message: string } | null>(null);
+  const [error, setError] = useState<GitError | null>(null);
   const [runtimeDialog, setRuntimeDialog] = useState(false);
   const safeUrl = safeOnboardingRepositoryUrl(repoUrl);
+  // Text that is no http(s) URL is refused once typing pauses, not on every keystroke.
+  const settledUrl = useDebouncedValue(repoUrl.trim(), 400);
   const origin = safeUrl ? new URL(safeUrl).origin : "";
   const githubHost = isGithubOrigin(origin);
   const health = useServerHealth();
@@ -683,8 +735,8 @@ export function OnboardingGit({
       attempted.current = snapshot;
       void save(JSON.parse(snapshot) as GitSave, revision).catch((failure: Error) => {
         if (generation.current === started) {
-          const message = requestErrorMessage(failure);
-          if (message) setError({ source: activeSource, message });
+          const next = gitFailure(failure, activeSource, requestErrorMessage);
+          if (next) setError(next);
         }
       });
     }, 400);
@@ -727,12 +779,17 @@ export function OnboardingGit({
     try {
       return await persist();
     } catch (failure) {
-      const message = requestErrorMessage(failure);
-      if (message) setError({ source: "github", message });
+      report(failure, "github");
       return false;
     } finally {
       setSaving(false);
     }
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-restricted-types -- reads caught values.
+  function report(failure: unknown, source: Source | null) {
+    const next = gitFailure(failure, source, requestErrorMessage);
+    if (next) setError(next);
   }
 
   function edited(cancelDraft = true) {
@@ -798,10 +855,7 @@ export function OnboardingGit({
       if (!(await persist(next))) return;
       if (enabled && !connected) setRuntimeDialog(true);
     } catch (failure) {
-      if (generation.current === started) {
-        const message = requestErrorMessage(failure);
-        if (message) setError({ source, message });
-      }
+      if (generation.current === started) report(failure, source);
     } finally {
       setSaving(false);
     }
@@ -825,8 +879,7 @@ export function OnboardingGit({
         revision,
       );
     } catch (failure) {
-      const message = requestErrorMessage(failure);
-      if (message) setError({ source: activeSource, message });
+      report(failure, activeSource);
     } finally {
       setSaving(false);
     }
@@ -839,8 +892,7 @@ export function OnboardingGit({
       if (!(await persist())) return;
       await save({ step: runtimeId ? "connect" : "runtime" }, revision);
     } catch (failure) {
-      const message = requestErrorMessage(failure);
-      if (message) setError({ source: activeSource, message });
+      report(failure, activeSource);
     } finally {
       setSaving(false);
     }
@@ -909,13 +961,11 @@ export function OnboardingGit({
         try {
           if (await persist(null)) setRuntimeDialog(true);
         } catch (saveFailure) {
-          const message = requestErrorMessage(saveFailure);
-          if (message) setError({ source: activeSource, message });
+          report(saveFailure, activeSource);
         }
         return;
       }
-      const message = requestErrorMessage(failure);
-      if (message) setError({ source: activeSource, message });
+      report(failure, activeSource);
     } finally {
       if (generation.current === started) {
         setProbing(false);
@@ -942,8 +992,14 @@ export function OnboardingGit({
         "Fallback if the GitHub App or GitLab bot isn't an option. Agents push with a token you paste here.",
     },
   ];
-  const coverageError = requestErrorMessage(coverage.error);
+  // A coverage refusal of the URL itself belongs under the field, not in a source section.
+  const coverageUrlError = inputErrors(coverage.error).repoUrl ?? null;
+  const coverageError = coverageUrlError ? null : requestErrorMessage(coverage.error);
   const integrationsError = requestErrorMessage(integrations.error);
+  const urlError =
+    (error?.source === "repoUrl" ? error.message : null) ??
+    coverageUrlError ??
+    (settledUrl && settledUrl === repoUrl.trim() && !safeUrl ? REPOSITORY_URL_SHAPE_MESSAGE : null);
   return (
     <div className="flex flex-col gap-3">
       <RepoUrlRow
@@ -952,6 +1008,7 @@ export function OnboardingGit({
         value={repoUrl}
         onChange={chooseUrl}
         disabled={saving}
+        error={urlError}
         hint={
           activeSource === "gitlab" && hintBot ? (
             <>

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { SealedSecretInput } from "./sealed-secret";
 import { PROJECT_DESCRIPTION_MAX } from "./project-description";
+import { PROJECT_SLUG_MAX } from "./slug-regex";
 
 /** Only HTTP repository metadata belongs in durable onboarding state. */
 export function safeOnboardingRepositoryUrl(value: string): string {
@@ -30,7 +31,7 @@ const onboardingDraftFields = z
     source: z.enum(["github", "gitlab", "pat"]),
     integrationId: z.string().max(128),
     connectRepository: z.boolean(),
-    slug: z.string().max(128),
+    slug: z.string().max(PROJECT_SLUG_MAX),
     description: z.string().max(PROJECT_DESCRIPTION_MAX),
     repoUrl: z.string().max(2048).transform(safeOnboardingRepositoryUrl),
     defaultBranch: z.string().max(256),

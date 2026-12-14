@@ -1,3 +1,4 @@
+import { InputFieldsError } from "@/server/trpc/input-fields-error";
 import {
   BRANCH_NAME_TEMPLATE_MAX_LENGTH,
   DEFAULT_BRANCH_NAME_TEMPLATE,
@@ -480,6 +481,20 @@ export async function createProjectInAccount(
 
 const listFilesCache = new Map<string, { at: number; result: ListFilesResult }>();
 const LIST_FILES_TTL_MS = 60_000;
+
+/** The provider `repoUrl` names; a URL that is no project path refuses the `repoUrl` input. */
+function repositoryUrlProvider(repoUrl: string): "github" | "gitlab" {
+  try {
+    return repositoryProvider(repoUrl);
+  } catch (e) {
+    if (!(e instanceof GitProviderError)) throw e;
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: e.message,
+      cause: new InputFieldsError({ repoUrl: e.message }),
+    });
+  }
+}
 
 function rethrowGitValidation(e: Error): never {
   if (e instanceof GitProviderError) {
@@ -1252,8 +1267,8 @@ export const projectRouter = router({
       if (input.gitToken)
         requireSecretBinding(input.gitToken.envelope, gitTokenBinding(input.repoUrl));
       const actor = { userId: ctx.session.user.id };
+      const gitProvider = repositoryUrlProvider(input.repoUrl);
       try {
-        const gitProvider = repositoryProvider(input.repoUrl);
         const selection = await selectValidationCredential(
           ctx.db,
           {

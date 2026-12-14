@@ -27,6 +27,13 @@ type InlineEditProps<R> = {
    * invisible control in a row whose label promises something editable.
    */
   placeholder: string;
+  /**
+   * A refusal of this field's value from outside the widget (a server input
+   * error, a form-level check), shown under the input like a `validate` error.
+   * Passing the prop, even as null, keeps the error wrapper mounted so the
+   * input never remounts when an error appears.
+   */
+  error?: string | null;
   className?: string;
   ariaLabel?: string;
   "data-testid"?: string;
@@ -106,6 +113,7 @@ export function InlineEdit<R>({
   disabled,
   autoFocus,
   placeholder,
+  error: fieldError,
   className,
   ariaLabel,
   "data-testid": testId,
@@ -146,6 +154,8 @@ export function InlineEdit<R>({
   const shown = save ? (remoteDraft?.value ?? remote.value) : controlled ? value : draft;
   const dirty = save ? normalize(shown) !== remote.value : !controlled && draft !== value;
   const error = dirty ? (validate?.(shown) ?? null) : null;
+  const shownError = error ?? fieldError ?? null;
+  const wrapped = validate != null || fieldError !== undefined;
   const errorId = `${remoteKey}-error`;
 
   function submitRemote(): void {
@@ -190,7 +200,7 @@ export function InlineEdit<R>({
 
   const field = (
     <div
-      className={cn("iedit", dirty && "dirty", validate ? "w-full" : className)}
+      className={cn("iedit", dirty && "dirty", wrapped ? "w-full" : className)}
       {...(save ? remote.asyncProps : { "data-async": asyncState })}
     >
       <input
@@ -217,8 +227,8 @@ export function InlineEdit<R>({
         value={shown}
         placeholder={placeholder}
         aria-label={ariaLabel}
-        aria-invalid={error ? true : undefined}
-        aria-describedby={error ? errorId : undefined}
+        aria-invalid={shownError ? true : undefined}
+        aria-describedby={shownError ? errorId : undefined}
         onPointerDown={(e) => {
           const el = e.currentTarget;
           const interaction = ++focusInteraction.current;
@@ -328,12 +338,12 @@ export function InlineEdit<R>({
       ) : null}
     </div>
   );
-  return validate ? (
+  return wrapped ? (
     <div className={cn("iedit flex-col items-stretch gap-1", className)}>
       {field}
-      {error && (
-        <p id={errorId} role="alert" className="text-xs text-destructive">
-          {error}
+      {shownError && (
+        <p id={errorId} role="alert" className="text-xs text-destructive wrap-anywhere">
+          {shownError}
         </p>
       )}
     </div>
