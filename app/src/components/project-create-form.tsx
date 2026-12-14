@@ -39,6 +39,7 @@ import {
   GitTokenRow,
   RepoUrlRow,
   gitProviderFromUrl,
+  repositoryUrlError,
   gitTokenRequiredError,
   useRepositoryCoverage,
 } from "@/components/repository-fields";
@@ -254,7 +255,8 @@ export function ProjectCreateForm({
   const intent = () => (onboarding ? { revision: onboarding.revision() } : undefined);
   function changeRepository(url: string) {
     setRepoUrl(url);
-    clearFieldErrors("repoUrl", ...(slugTouched ? [] : (["slug"] as const)));
+    // The token refusal judged the previous repository's coverage.
+    clearFieldErrors("repoUrl", "gitToken", ...(slugTouched ? [] : (["slug"] as const)));
     if (!slugTouched) setSlug(slugFromRepositoryUrl(url));
   }
   const submitting = useRef(false);
@@ -329,6 +331,13 @@ export function ProjectCreateForm({
         ...(!slug.trim() && { slug: "Slug is required" }),
         ...(!safeRepoUrl && { repoUrl: "Repository URL is required" }),
       });
+      return;
+    }
+    // The URL is judged before its credential, as the server does: a URL that names
+    // no repository has no coverage, which is not a reason to ask for a token.
+    const urlError = onboarding ? null : repositoryUrlError(safeRepoUrl);
+    if (urlError) {
+      setFieldErrors({ repoUrl: urlError });
       return;
     }
     const tokenError = onboarding ? null : gitTokenRequiredError(gitToken.trim(), coverage);

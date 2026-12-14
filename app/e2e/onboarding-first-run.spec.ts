@@ -938,6 +938,17 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
       await saveHandled;
       await page.unroute(savePattern, holdSave);
     }
+    // With the App, no credential check ever runs for a URL that names no
+    // repository, so the field itself says what is wrong.
+    await repoInput.fill("https://github.com/acme");
+    await expectFieldError(repoInput, "GitHub repo URL must include owner and repository");
+    await expect(gitContinue).toBeDisabled();
+    await repoInput.fill(coveredRepo);
+    await expectFieldCleared(repoInput);
+    await expect
+      .poll(async () => (await client.bootstrap.status.query()).progress?.draft.repoUrl)
+      .toBe(coveredRepo);
+    await expect(githubSource).toBeChecked();
     await expectConfiguredGithubFixture();
     await exerciseCreation("onboarding");
     await captureConfiguredOnboarding();

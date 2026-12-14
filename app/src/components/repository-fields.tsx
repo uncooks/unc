@@ -6,6 +6,8 @@ import { keepPreviousData } from "@tanstack/react-query";
 import { trpc } from "@/components/providers";
 import { useDebouncedValue } from "@/hooks/use-debounced-value";
 import { UNCOVERED_REPOSITORY_MESSAGE } from "@/lib/connection-label";
+import { errorText } from "@/lib/error-text";
+import { inferGitProvider } from "@/server/git/repo-url";
 import { InlineEdit } from "@/components/ui/inline-edit";
 import { SettingsRow } from "@/components/ui/settings";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -25,6 +27,16 @@ export function gitProviderFromUrl(url: string): GitProviderHint | null {
   if (url.includes("github.com")) return "github";
   if (url.includes("gitlab")) return "gitlab";
   return null;
+}
+
+/** Why `url` names no repository, by the parser the server applies, or null when it names one. */
+export function repositoryUrlError(url: string): string | null {
+  try {
+    inferGitProvider(url);
+    return null;
+  } catch (error) {
+    return errorText(error, "Invalid repository URL");
+  }
 }
 
 /** The permissions and limitations of each supported token kind. */

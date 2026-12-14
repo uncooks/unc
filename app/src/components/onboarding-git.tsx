@@ -41,6 +41,7 @@ import {
   GitTokenRow,
   RepoUrlRow,
   gitProviderFromUrl,
+  repositoryUrlError,
   useRepositoryCoverage,
 } from "@/components/repository-fields";
 import {
@@ -999,7 +1000,11 @@ export function OnboardingGit({
   const urlError =
     (error?.source === "repoUrl" ? error.message : null) ??
     coverageUrlError ??
-    (settledUrl && settledUrl === repoUrl.trim() && !safeUrl ? REPOSITORY_URL_SHAPE_MESSAGE : null);
+    (settledUrl && settledUrl === repoUrl.trim()
+      ? safeUrl
+        ? repositoryUrlError(safeUrl)
+        : REPOSITORY_URL_SHAPE_MESSAGE
+      : null);
   return (
     <div className="flex flex-col gap-3">
       <RepoUrlRow

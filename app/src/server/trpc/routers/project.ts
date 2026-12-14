@@ -139,7 +139,7 @@ import { isTransientProviderError } from "@/server/external-failure/classify";
 import type { ListFilesResult } from "@/server/git/provider-types";
 import { createGitProviderForProject } from "@/server/git/provider";
 import { refreshProjectBranchRules } from "@/server/git/branch-rules";
-import { probeProjectRepository, repositoryProvider } from "@/server/git/probe-repository";
+import { probeProjectRepository } from "@/server/git/probe-repository";
 import { canonicalRepoUrl, inferGitProvider, repoUrlInputSchema } from "@/server/git/repo-url";
 import {
   checkBranchExists,
@@ -485,7 +485,7 @@ const LIST_FILES_TTL_MS = 60_000;
 /** The provider `repoUrl` names; a URL that is no project path refuses the `repoUrl` input. */
 function repositoryUrlProvider(repoUrl: string): "github" | "gitlab" {
   try {
-    return repositoryProvider(repoUrl);
+    return inferGitProvider(repoUrl);
   } catch (e) {
     if (!(e instanceof GitProviderError)) throw e;
     throw new TRPCError({
@@ -1326,7 +1326,7 @@ export const projectRouter = router({
       );
       let provider: "github" | "gitlab";
       try {
-        provider = repositoryProvider(input.repoUrl);
+        provider = inferGitProvider(input.repoUrl);
       } catch {
         return null;
       }

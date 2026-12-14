@@ -2776,17 +2776,19 @@ describe("GitLab bot add form field errors", () => {
     expect(form.html()).not.toContain("settings-gitlab-bot-no-push");
   });
 
-  it.each(["gitlab-bot-token", "gitlab-bot-url"])(
-    "moves a create refusal below the form after an edit to %s",
-    async (edited) => {
+  it.each([
+    ["gitlab-bot-token", "token_invalid", null],
+    ["gitlab-bot-url", "token_invalid", null],
+    ["gitlab-bot-token", "gitlab_unreachable", "GitLab could not be reached."],
+  ])(
+    "after an edit to %s, a create refusal %s shows only when it is form-level",
+    async (edited, code, alert) => {
       mocks.probeBot.mockResolvedValue(probed(30));
       let refuse: (failure: Error) => void = () => undefined;
-      mocks.createBot.mockImplementation(
-        () =>
-          new Promise((_, reject) => {
-            refuse = reject;
-          }),
-      );
+      const created = new Promise<never>((_, reject) => {
+        refuse = reject;
+      });
+      mocks.createBot.mockReturnValue(created);
       const form = mountBotForm();
       await form.enter("gitlab-bot-token", "test-token");
       form.submit();
@@ -2794,10 +2796,11 @@ describe("GitLab bot add form field errors", () => {
         expect(mocks.createBot).toHaveBeenCalledOnce();
       });
       form.input(edited).onChange?.(edited === "gitlab-bot-url" ? "https://gitlab.com/" : "next");
-      refuse(refusal("token_invalid"));
-      await vi.waitFor(() => {
-        expect(form.html()).toContain('data-testid="settings-gitlab-bot-error"');
-      });
+      refuse(refusal(code));
+      // The form awaited the same promise first, so its catch has run once this settles.
+      await created.catch(() => undefined);
+      if (alert) expect(form.html()).toContain(alert);
+      expect(form.html().includes('data-testid="settings-gitlab-bot-error"')).toBe(alert !== null);
       expect(form.input("gitlab-bot-token").error).toBeNull();
       expect(form.input("gitlab-bot-url").error).toBeNull();
     },

@@ -37,11 +37,6 @@ import { inferGitProvider } from "@/server/git/repo-url";
 import { skipE2EBranchOperations } from "@/server/git/e2e-branch-operations";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 
-/** The provider a repository URL names. Throws `GitProviderError` for neither. */
-export function repositoryProvider(repoUrl: string): "github" | "gitlab" {
-  return inferGitProvider(repoUrl);
-}
-
 /** Probe the repository through a runtime before storing its project row. */
 export async function probeProjectRepository(
   accountId: string,
@@ -52,7 +47,7 @@ export async function probeProjectRepository(
   /** A coverage-issued credential, used when `envelope` is null. */
   credential?: ResolvedGitCredential,
 ): Promise<{ gitProvider: "github" | "gitlab"; defaultBranch: string; repoId?: string | null }> {
-  const provider = repositoryProvider(repoUrl);
+  const provider = inferGitProvider(repoUrl);
   if (skipE2EBranchOperations()) return { gitProvider: provider, defaultBranch: "main" };
   return (
     await createGitProviderForSnapshot(db, {

@@ -198,6 +198,7 @@ import {
   WebhookRow,
 } from "@/components/project-settings-repository";
 import { type ProjectConnectionView, UNCOVERED_REPOSITORY_MESSAGE } from "@/lib/connection-label";
+import { repositoryUrlError } from "@/components/repository-fields";
 
 function find(node: ReactNode, predicate: (props: ElementProps) => boolean): ElementProps {
   for (const child of Children.toArray(node)) {
@@ -1025,6 +1026,14 @@ describe("coverage-aware repository forms", () => {
       expect(mocks.error).not.toHaveBeenCalled();
       field(view(), "new-project-token").onChange("synthetic-token");
       expect(field(view(), "new-project-token").error).toBeNull();
+      field(view(), "new-project-token").onChange("");
+      submit(view());
+      await vi.waitFor(() => {
+        expect(field(view(), "new-project-token").error).toBe(UNCOVERED_REPOSITORY_MESSAGE);
+      });
+      // The refusal judged that repository's coverage, so another repository retires it.
+      field(view(), "new-project-repo").onChange("https://git.example.test/o/other");
+      expect(field(view(), "new-project-token").error).toBeNull();
     } finally {
       harness.dispose();
       mocks.statefulHooks = false;
@@ -1056,7 +1065,7 @@ describe("coverage-aware repository forms", () => {
     try {
       mocks.coverageFetching = true;
       mocks.fail = refusal;
-      const view = mountSettings("https://github.com/acme");
+      const view = mountSettings("https://github.com/acme/project");
       submit(view());
       await vi.waitFor(() => {
         expect(field(view(), testId).error).toBe(message);
@@ -1069,12 +1078,33 @@ describe("coverage-aware repository forms", () => {
     }
   });
 
-  it("shows a URL the token cannot be bound to under Repository URL without probing", async () => {
+  it.each([
+    ["a settled uncovered URL that names no repository", "https://github.com/acme", ""],
+    ["an ssh:// URL with a token", "ssh://git@github.com/acme/project", "synthetic-token"],
+  ])("shows %s under Repository URL before any token check", async (_, repoUrl, gitToken) => {
     try {
-      const view = mountSettings("ssh://git@github.com/acme/project", "synthetic-token");
+      const view = mountSettings(repoUrl, gitToken);
       submit(view());
       await vi.waitFor(() => {
-        expect(field(view(), "new-project-repo").error).toContain("protocol ssh:");
+        expect(field(view(), "new-project-repo").error).toBe(repositoryUrlError(repoUrl));
+      });
+      expect(repositoryUrlError(repoUrl)).not.toBeNull();
+      expect(field(view(), "new-project-token").error).toBeNull();
+      expect(mocks.probe).not.toHaveBeenCalled();
+      expect(mocks.publicKey).not.toHaveBeenCalled();
+      expect(mocks.error).not.toHaveBeenCalled();
+    } finally {
+      harness.dispose();
+      mocks.statefulHooks = false;
+    }
+  });
+
+  it("shows a URL the token cannot be bound to under Repository URL without probing", async () => {
+    try {
+      const view = mountSettings("https://user@github.com/acme/project", "synthetic-token");
+      submit(view());
+      await vi.waitFor(() => {
+        expect(field(view(), "new-project-repo").error).toContain("username or password");
       });
       expect(mocks.probe).not.toHaveBeenCalled();
       expect(mocks.publicKey).not.toHaveBeenCalled();

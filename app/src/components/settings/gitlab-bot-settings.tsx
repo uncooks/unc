@@ -347,9 +347,8 @@ export function GitlabBotAddSubview({
             }
           } catch (failure) {
             const next = failed(failure, "Could not add the GitLab bot");
-            // A field refusal lands on its field only while the form still holds the
-            // values it refused; after an edit it moves below the form.
-            setError(next && !submission.matches() ? { ...next, field: null } : next);
+            // A field refusal names the values Create sent; an edit since then retired it.
+            if (!next?.field || submission.matches()) setError(next);
             throw failure;
           }
         });
