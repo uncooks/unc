@@ -596,7 +596,13 @@ describe("project creation fields", () => {
     await vi.advanceTimersByTimeAsync(400);
     expect(form.saveDraft).not.toHaveBeenCalled();
     submit(form.render());
-    find(form.render(), (props) => props["data-testid"] === "new-project-back-git").onClick?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(form.saveDraft).not.toHaveBeenCalled();
+    // Create has settled, so only the slug check can refuse Back.
+    const back = () =>
+      find(form.render(), (props) => props["data-testid"] === "new-project-back-git");
+    expect(back().disabled).toBe(false);
+    back().onClick?.();
     await vi.advanceTimersByTimeAsync(0);
     expect(form.saveDraft).not.toHaveBeenCalled();
     expect(form.onBack).not.toHaveBeenCalled();

@@ -1172,9 +1172,30 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     await expect(linkingNote).toContainText("Set up GitLab sign-in");
     await repoInput.fill("https://github.com/acme");
     await expect(linkingNote).toHaveCount(0);
-    await tokenInput.fill(pat);
-    await gitContinue.click();
-    await expectFieldError(repoInput, "GitHub repo URL must include owner and repository");
+    const ownerOnlyRefusal = "GitHub repo URL must include owner and repository";
+    await expectFieldError(repoInput, ownerOnlyRefusal);
+    // The local hint has the parser's copy; the probe's structured refusal is
+    // rewritten to its own copy so the field shows which of the two it routed.
+    const probeRefusal = "The repository probe refused this URL";
+    let probeRefused = false;
+    const probeRoute = async (route: Route) => {
+      if (!procedures(route.request()).includes("project.probeRepository")) return route.continue();
+      const response = await fetchRoute(route);
+      const body = await response.text();
+      probeRefused = body.includes(
+        JSON.stringify({ inputErrors: { repoUrl: ownerOnlyRefusal } }).slice(1, -1),
+      );
+      await route.fulfill({ response, body: body.replaceAll(ownerOnlyRefusal, probeRefusal) });
+    };
+    await page.route("**/api/trpc/**", probeRoute);
+    try {
+      await tokenInput.fill(pat);
+      await gitContinue.click();
+      await expectFieldError(repoInput, probeRefusal);
+      expect(probeRefused).toBe(true);
+    } finally {
+      await page.unroute("**/api/trpc/**", probeRoute);
+    }
     await expect(gitHeading).toBeVisible();
     await tokenInput.fill("");
     await repoInput.fill(patRepo);
