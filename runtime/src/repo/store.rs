@@ -149,7 +149,6 @@ impl ResolvedRepo {
     pub(crate) fn matches_endpoint(&self, repo_url: &str) -> io::Result<bool> {
         Ok(endpoint_key(&effective_git_endpoint(repo_url)?)? == self.marker.endpoint_key)
     }
-
 }
 
 #[derive(Clone, Default)]
@@ -1410,20 +1409,20 @@ impl RepoStore {
     /// destination after its absence is proven. The caller holds its
     /// workspace claim and the store lock, and keeps the private claim until
     /// this is durable.
-    pub(crate) fn prune_absent_linked(
-        &self,
-        store: &ResolvedRepo,
-        path: &Path,
-    ) -> io::Result<()> {
+    pub(crate) fn prune_absent_linked(&self, store: &ResolvedRepo, path: &Path) -> io::Result<()> {
         self.check_marker(&store.layout, &store.bare, &store.marker)?;
         if self.quarantine_marker(store.bucket())?.is_some() {
             return Err(invalid("Git store bucket is quarantined"));
         }
         let relative = self.workspace_relative(&store.layout, path)?;
-        if !matches!(path_parts(&relative)?.as_slice(), ["agents", _, "scratch", _])
-            || optional_dir(&self.root, &relative)?.is_some()
+        if !matches!(
+            path_parts(&relative)?.as_slice(),
+            ["agents", _, "scratch", _]
+        ) || optional_dir(&self.root, &relative)?.is_some()
         {
-            return Err(invalid("linked prune requires a positively absent checkout"));
+            return Err(invalid(
+                "linked prune requires a positively absent checkout",
+            ));
         }
         self.check_linked_claim(&relative, &store.marker, true)?;
         let Some(regs) = optional_dir(&store.bare, Path::new("worktrees"))? else {
@@ -1464,7 +1463,9 @@ impl RepoStore {
         let manifest = crate::linked_repos::read_manifest(&self.root, agent)?;
         let Some(claim) = manifest.get(*dirname) else {
             return if required {
-                Err(invalid("linked Git registration lacks an exact private claim"))
+                Err(invalid(
+                    "linked Git registration lacks an exact private claim",
+                ))
             } else {
                 Ok(())
             };
@@ -1475,7 +1476,9 @@ impl RepoStore {
                 None => !marker.legacy,
             }
         {
-            return Err(invalid("linked Git registration conflicts with the private claim"));
+            return Err(invalid(
+                "linked Git registration conflicts with the private claim",
+            ));
         }
         Ok(())
     }

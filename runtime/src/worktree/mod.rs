@@ -119,9 +119,11 @@ pub(crate) fn add_detached_to_absent_path(
     match worktree_path.symlink_metadata() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
-        Ok(_) => return Err(WorktreeCliError::CommandFailed(
-            "detached checkout destination is occupied".into(),
-        )),
+        Ok(_) => {
+            return Err(WorktreeCliError::CommandFailed(
+                "detached checkout destination is occupied".into(),
+            ))
+        }
     }
     let status = crate::sandbox::git_worktree_command(worktree_path)
         .arg("-C")

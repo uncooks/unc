@@ -3675,9 +3675,15 @@ mod tests {
         let workdir = tempfile::tempdir().unwrap();
         let engine =
             Arc::new(RuntimeEngine::new().with_repos_dir(Some(workdir.path().to_path_buf())));
-        let store = Arc::new(DurableSignalStore::open(workdir.path(), "01TEST00000000000000000000")
-            .await.unwrap());
-        engine.install_durable_signal_store(store.clone()).await.unwrap();
+        let store = Arc::new(
+            DurableSignalStore::open(workdir.path(), "01TEST00000000000000000000")
+                .await
+                .unwrap(),
+        );
+        engine
+            .install_durable_signal_store(store.clone())
+            .await
+            .unwrap();
         let incarnation = Uuid::new_v4();
         let execution_key = crate::ws_client::SessionExecutionKey {
             agent_id: "busy-agent".into(),
@@ -3760,13 +3766,28 @@ mod tests {
             .is_empty());
         drop(lease);
         client.clone().run_session_work(run(text.clone())).await;
-        assert!(!ack_rx.recv().await.unwrap().accepted, "missing proof is retryable");
+        assert!(
+            !ack_rx.recv().await.unwrap().accepted,
+            "missing proof is retryable"
+        );
         assert!(client.completed_commands.lock().unwrap().entries.is_empty());
-        store.begin_session_execution(execution_key.clone()).await.unwrap();
-        let cwd = workdir.path().canonicalize().unwrap().join("agents/busy-agent/scratch");
-        store.record_session_execution(crate::ws_client::SessionExecution {
-            key: execution_key, cwd: Some(cwd.to_str().unwrap().into()), repo: None,
-        }).await.unwrap();
+        store
+            .begin_session_execution(execution_key.clone())
+            .await
+            .unwrap();
+        let cwd = workdir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("agents/busy-agent/scratch");
+        store
+            .record_session_execution(crate::ws_client::SessionExecution {
+                key: execution_key,
+                cwd: Some(cwd.to_str().unwrap().into()),
+                repo: None,
+            })
+            .await
+            .unwrap();
         client.clone().run_session_work(run(text.clone())).await;
         assert!(ack_rx.recv().await.unwrap().accepted);
         let artifact = workdir.path().join("agents/busy-agent/retained");
@@ -3803,7 +3824,11 @@ mod tests {
     async fn export_session_command_ack_is_prompt_in_session_worker() {
         let _executors = crate::blocking::isolate_test_executors(4, 4);
         let workdir = tempfile::tempdir().unwrap();
-        let cwd = workdir.path().canonicalize().unwrap().join("agents/42/scratch");
+        let cwd = workdir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("agents/42/scratch");
         std::fs::create_dir_all(&cwd).unwrap();
         let engine =
             Arc::new(RuntimeEngine::new().with_repos_dir(Some(workdir.path().to_path_buf())));

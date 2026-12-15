@@ -286,8 +286,13 @@ impl PinnedRoot {
     }
 
     pub(crate) fn sync_directory(&self) -> io::Result<()> {
-        let dir = fs::openat(&self.fd, ".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
-            .map_err(os_error)?;
+        let dir = fs::openat(
+            &self.fd,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(os_error)?;
         fs::fsync(&dir).map_err(os_error)
     }
 
@@ -650,7 +655,14 @@ impl PinnedRoot {
         identity: (u64, u64),
     ) -> io::Result<()> {
         assisted(self, relative, Some(identity), || {
-            clear_dir_from_fd(&self.fd, relative, keep, runtime_uid(), Some(identity), || {})
+            clear_dir_from_fd(
+                &self.fd,
+                relative,
+                keep,
+                runtime_uid(),
+                Some(identity),
+                || {},
+            )
         })
     }
 
@@ -984,7 +996,10 @@ fn clear_dir_from_fd<F: FnOnce()>(
     }
     if let Some(expected) = expected {
         if file_identity(&fs::fstat(&dir).map_err(os_error)?) != expected {
-            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "cleanup target identity changed"));
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "cleanup target identity changed",
+            ));
         }
     }
     after_open();

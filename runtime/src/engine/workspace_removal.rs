@@ -198,9 +198,7 @@ pub(super) fn unlink_git_workspace(
     }
     // Revalidate the store after unlink and use its pinned descriptor. Never
     // invoke Git on a same-name repository installed during the removal.
-    if (binding.is_some() || have_bare_inode)
-        && (current_workspace.is_some() || proof.is_some())
-    {
+    if (binding.is_some() || have_bare_inode) && (current_workspace.is_some() || proof.is_some()) {
         let current = store
             .lookup_bucket(bucket)?
             .ok_or_else(|| RuntimeError::Other("Git store vanished before prune".into()))?;

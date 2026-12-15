@@ -56,8 +56,10 @@ const PRIVATE_FILE: Mode = Mode::from_raw_mode(0o600);
 
 mod retention;
 mod session;
-pub(crate) use session::{SessionExecution, SessionExecutionKey, SessionPurgeReceipt, SessionPurgeTargets, SessionRepo};
 pub(crate) use retention::RetainedItem;
+pub(crate) use session::{
+    SessionExecution, SessionExecutionKey, SessionPurgeReceipt, SessionPurgeTargets, SessionRepo,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

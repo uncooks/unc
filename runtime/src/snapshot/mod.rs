@@ -1005,19 +1005,24 @@ impl SnapshotRuntime {
             let store = store.clone();
             let context = ctx.clone();
             let verified = crate::blocking::run_short_blocking(move || {
-                stores.verify_workspace(&store, &context.worktree).is_ok_and(|workspace| {
-                    workspace.identity().is_ok_and(|(dev, ino)| {
-                        dev == context.device && ino == context.inode
+                stores
+                    .verify_workspace(&store, &context.worktree)
+                    .is_ok_and(|workspace| {
+                        workspace
+                            .identity()
+                            .is_ok_and(|(dev, ino)| dev == context.device && ino == context.inode)
                     })
-                })
-            }).await.unwrap_or(false);
+            })
+            .await
+            .unwrap_or(false);
             if verified {
                 self.capture_final_snapshot(
                     &ctx.agent_id,
                     Some(ctx.execution_generation),
                     Some(ctx.spawn_incarnation_id),
                     Some(&ctx.worktree),
-                ).await;
+                )
+                .await;
             }
         }
     }
@@ -2987,13 +2992,20 @@ mod tests {
         let stores = engine.repo_store().unwrap();
         let binding = crate::repo::RepoBinding::local(&ctx.worktree).unwrap();
         let layout = stores.provisional(&binding).unwrap();
-        let resolved = stores.initialize(&layout, &binding, |staged| {
-            git2::build::RepoBuilder::new().bare(true)
-                .clone(binding.endpoint(), &staged.descriptor_path()).unwrap();
-            Ok(())
-        }).unwrap();
+        let resolved = stores
+            .initialize(&layout, &binding, |staged| {
+                git2::build::RepoBuilder::new()
+                    .bare(true)
+                    .clone(binding.endpoint(), &staged.descriptor_path())
+                    .unwrap();
+                Ok(())
+            })
+            .unwrap();
         let wt = resolved.layout().worktree_path("1").unwrap();
-        git(&layout.bare_path(), &["worktree", "add", wt.to_str().unwrap(), "main"]);
+        git(
+            &layout.bare_path(),
+            &["worktree", "add", wt.to_str().unwrap(), "main"],
+        );
         fs::write(wt.join("a"), "before remove\n").unwrap();
         let runtime = engine.signal_sender().snapshots.clone();
         runtime

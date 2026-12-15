@@ -12,7 +12,6 @@ mod model_resolution_tests;
 pub mod process_tree;
 pub(super) mod repo_preparation;
 mod retention;
-mod workspace_removal;
 pub mod session_export;
 mod session_paths;
 #[cfg(test)]
@@ -21,6 +20,7 @@ mod signal_sender;
 pub mod spawn_snapshot;
 mod wireframe_bundle;
 mod workspace_claims;
+mod workspace_removal;
 use workspace_claims::{
     AgentClaimProof, WorkspaceClaimKeys, WorkspaceClaimKind, WorkspaceClaimLease, WorkspaceClaims,
     WorkspaceKey,
@@ -1074,9 +1074,9 @@ impl FreshAgentRoots {
             None
         };
         if let Some(subtree) = subtree {
-            if let Err(error) = crate::linked_repos::verify_linked_subtree(
-                &self.repo_store, &self.agents, &subtree,
-            ) {
+            if let Err(error) =
+                crate::linked_repos::verify_linked_subtree(&self.repo_store, &self.agents, &subtree)
+            {
                 tracing::warn!(%error, agent = %self.agent_id, "preserving unresolved spawn artifacts");
                 return;
             }
@@ -1090,7 +1090,9 @@ impl FreshAgentRoots {
         } else if self.created_scratch {
             let scratch = std::path::Path::new("scratch");
             if let Ok(Some((device, inode))) = self.agent_root.directory_identity(scratch) {
-                let _ = self.agent_root.remove_dir_all_if_identity(scratch, device, inode);
+                let _ = self
+                    .agent_root
+                    .remove_dir_all_if_identity(scratch, device, inode);
             }
         }
         if self.created_runtime {
@@ -3453,7 +3455,11 @@ impl RuntimeEngine {
         let cleanup_obligation = obligation.clone();
         let has_git = obligation.bare_relative.is_some();
         let repo_guard = if has_git {
-            Some(self.repo_locks.acquire_normalized(workspace_removal::bucket(&obligation.worktree_relative)?).await)
+            Some(
+                self.repo_locks
+                    .acquire_normalized(workspace_removal::bucket(&obligation.worktree_relative)?)
+                    .await,
+            )
         } else {
             None
         };
@@ -3487,17 +3493,25 @@ impl RuntimeEngine {
                 Some(bare) => {
                     let bucket = workspace_removal::bucket(&obligation.worktree_relative)?;
                     if bare != &std::path::PathBuf::from(format!("{bucket}.git")) {
-                        return Err(RuntimeError::Other("retained spawn cleanup bare path changed".into()));
+                        return Err(RuntimeError::Other(
+                            "retained spawn cleanup bare path changed".into(),
+                        ));
                     }
                     workspace_removal::unlink_git_workspace(
-                        &roots, &obligation.worktree_relative, None, None,
-                        Some(identity), Some(&key),
+                        &roots,
+                        &obligation.worktree_relative,
+                        None,
+                        None,
+                        Some(identity),
+                        Some(&key),
                     )?;
                 }
                 None => {
                     workspace_removal::verify_agent_subtree(&roots, &obligation.worktree_relative)?;
                     roots.agents.remove_dir_all_if_identity(
-                        &obligation.worktree_relative, identity.0, identity.1,
+                        &obligation.worktree_relative,
+                        identity.0,
+                        identity.1,
                     )?;
                 }
             }
@@ -3926,9 +3940,13 @@ impl RuntimeEngine {
             execution_generation: cleanup_record.execution_generation,
             spawn_incarnation_id: cleanup_record.spawn_incarnation_id,
         };
-        let git_bucket = cleanup_record.worktree.as_ref()
+        let git_bucket = cleanup_record
+            .worktree
+            .as_ref()
             .filter(|_| cleanup_record.bare_repo.is_some())
-            .map(|w| workspace_removal::bucket(std::path::Path::new(&w.relative)).map(str::to_owned))
+            .map(|w| {
+                workspace_removal::bucket(std::path::Path::new(&w.relative)).map(str::to_owned)
+            })
             .transpose()?;
         let cleanup = move || {
             let record = &cleanup_record;
@@ -3947,12 +3965,20 @@ impl RuntimeEngine {
                 let relative = std::path::Path::new(&path.relative);
                 if let Some(bare) = record.bare_repo.as_ref() {
                     workspace_removal::unlink_git_workspace(
-                        &roots, relative, None, Some(bare),
-                        Some((path.target_device, path.target_inode)), Some(&cleanup_key),
+                        &roots,
+                        relative,
+                        None,
+                        Some(bare),
+                        Some((path.target_device, path.target_inode)),
+                        Some(&cleanup_key),
                     )?;
                 } else {
                     workspace_removal::verify_agent_subtree(&roots, relative)?;
-                    root.remove_dir_all_if_identity(relative, path.target_device, path.target_inode)?;
+                    root.remove_dir_all_if_identity(
+                        relative,
+                        path.target_device,
+                        path.target_inode,
+                    )?;
                 }
             }
             if !agent_dirs {
@@ -3969,7 +3995,10 @@ impl RuntimeEngine {
                         ));
                     }
                     if root.path() == roots.agents.path() {
-                        workspace_removal::verify_agent_subtree(&roots, std::path::Path::new(&path.relative))?;
+                        workspace_removal::verify_agent_subtree(
+                            &roots,
+                            std::path::Path::new(&path.relative),
+                        )?;
                     }
                     root.remove_dir_all(std::path::Path::new(&path.relative))
                         .or_else(|error| {
@@ -3990,7 +4019,8 @@ impl RuntimeEngine {
                     git_blocking_phase(move || {
                         let _guard = guard;
                         cleanup()
-                    }).await
+                    })
+                    .await
                 } else {
                     blocking_phase(cleanup).await
                 }
@@ -4696,7 +4726,8 @@ impl RuntimeEngine {
                     &key.agent_id,
                     key.execution_generation.zip(key.spawn_incarnation_id),
                     &worktree_path,
-                ).await?;
+                )
+                .await?;
                 let roots = self.cleanup_roots.as_ref().ok_or_else(|| {
                     RuntimeError::Other(format!(
                         "StopAgent {}: no pinned cleanup root",
@@ -4726,18 +4757,26 @@ impl RuntimeEngine {
                 )];
                 let roots = roots.clone();
                 let key_for_cleanup = key.clone();
-                let bucket = repo_root.as_ref()
+                let bucket = repo_root
+                    .as_ref()
                     .map(|_| workspace_removal::bucket(&relative).map(str::to_owned))
                     .transpose()?;
                 if let (Some(bare), Some(bucket)) = (repo_root.as_ref(), bucket.as_deref()) {
                     if *bare != roots.repos.path().join(format!("{bucket}.git")) {
-                        return Err(RuntimeError::Other("live worktree bare path changed".into()));
+                        return Err(RuntimeError::Other(
+                            "live worktree bare path changed".into(),
+                        ));
                     }
                 }
                 let cleanup = move || {
                     if repo_root.is_some() {
                         workspace_removal::unlink_git_workspace(
-                            &roots, &relative, None, None, None, Some(&key_for_cleanup),
+                            &roots,
+                            &relative,
+                            None,
+                            None,
+                            None,
+                            Some(&key_for_cleanup),
                         )?;
                     } else {
                         workspace_removal::verify_agent_subtree(&roots, &relative)?;
@@ -4758,7 +4797,8 @@ impl RuntimeEngine {
                         git_blocking_phase(move || {
                             let _guard = guard;
                             cleanup()
-                        }).await
+                        })
+                        .await
                     }
                 })
                 .await?;
@@ -4784,8 +4824,14 @@ impl RuntimeEngine {
         }
     }
 
-    async fn latest_session_exit(&self, agent_id: &AgentId) -> Option<crate::ws_client::ExitedAgentRecord> {
-        self.exited_agents.read().await.values()
+    async fn latest_session_exit(
+        &self,
+        agent_id: &AgentId,
+    ) -> Option<crate::ws_client::ExitedAgentRecord> {
+        self.exited_agents
+            .read()
+            .await
+            .values()
             .filter(|record| record.agent_id == agent_id.0)
             .max_by_key(|r| (r.execution_generation.unwrap_or(0), r.ordinal.unwrap_or(0)))
             .cloned()
@@ -4813,10 +4859,18 @@ impl RuntimeEngine {
                 })
             });
             let rollout = if from_locator {
-                locator.as_ref().and_then(|l| l.rollout.clone())
-                    .or_else(|| record.as_ref().and_then(|r| r.live_session_facts.codex_rollout.clone()))
+                locator
+                    .as_ref()
+                    .and_then(|l| l.rollout.clone())
+                    .or_else(|| {
+                        record
+                            .as_ref()
+                            .and_then(|r| r.live_session_facts.codex_rollout.clone())
+                    })
             } else {
-                record.as_ref().and_then(|r| r.live_session_facts.codex_rollout.clone())
+                record
+                    .as_ref()
+                    .and_then(|r| r.live_session_facts.codex_rollout.clone())
             };
             let located = locator.and_then(|l| l.execution);
             let execution = match (located, execution) {
@@ -4824,7 +4878,10 @@ impl RuntimeEngine {
                 (Some(l), _) => Some(l),
                 (None, e) => e,
             };
-            let worktree = execution.as_ref().and_then(|e| e.cwd.as_ref()).map(std::path::PathBuf::from);
+            let worktree = execution
+                .as_ref()
+                .and_then(|e| e.cwd.as_ref())
+                .map(std::path::PathBuf::from);
             let facts = rollout
                 .filter(|path| Self::durable_root_matches(&roots.codex_home, path))
                 .map(|path| {
@@ -6433,7 +6490,8 @@ impl RuntimeEngine {
                 "fork reuseCapture requires captureId".into(),
             ));
         }
-        let git = git.ok_or_else(|| RuntimeError::Other("fork requires a verified Git store".into()))?;
+        let git =
+            git.ok_or_else(|| RuntimeError::Other("fork requires a verified Git store".into()))?;
         let binding = repo_binding_for_command(&git.repo_url, &git.verified_owner)?;
         let stores = self.repo_store()?.clone();
         let layout = stores.provisional(&binding)?;
@@ -6449,32 +6507,56 @@ impl RuntimeEngine {
             if !handle.repo_binding.as_ref().is_some_and(|source| {
                 source.endpoint_key() == binding.endpoint_key() && source.owner() == binding.owner()
             }) {
-                return Err(RuntimeError::Other("fork source is in a different verified Git store".into()));
+                return Err(RuntimeError::Other(
+                    "fork source is in a different verified Git store".into(),
+                ));
             }
-            let branch = record.worktree_name.clone()
+            let branch = record
+                .worktree_name
+                .clone()
                 .ok_or_else(|| RuntimeError::Other("fork source has no worktree branch".into()))?;
-            let path = handle.worktree_path.clone()
+            let path = handle
+                .worktree_path
+                .clone()
                 .ok_or_else(|| RuntimeError::Other("fork source has no worktree path".into()))?;
-            let bare = handle.repo_root.clone()
+            let bare = handle
+                .repo_root
+                .clone()
                 .ok_or_else(|| RuntimeError::Other("fork source has no Git store".into()))?;
             (path, branch, bare)
         };
-        let guard = self.repo_locks.try_acquire_bucket(layout.bucket()).await
+        let guard = self
+            .repo_locks
+            .try_acquire_bucket(layout.bucket())
+            .await
             .ok_or_else(fork_capture::busy)?;
         let source = fs.clone();
         let adapter = adapter.to_owned();
         blocking_phase(move || {
             let _guard = guard;
-            let resolved = stores.lookup(&binding)?
+            let resolved = stores
+                .lookup(&binding)?
                 .ok_or_else(|| RuntimeError::Other("fork Git store not available".into()))?;
             if resolved.layout() != &layout || resolved.layout().bare_path() != source_bare {
-                return Err(RuntimeError::Other("fork source physical Git store changed".into()));
+                return Err(RuntimeError::Other(
+                    "fork source physical Git store changed".into(),
+                ));
             }
-            let commit = fork_capture::source_commit(&stores, &resolved, &src_wt, &source.agent_id, &source_branch)?;
+            let commit = fork_capture::source_commit(
+                &stores,
+                &resolved,
+                &src_wt,
+                &source.agent_id,
+                &source_branch,
+            )?;
             let snapshot = match adapter.as_str() {
                 "claude" => Some(fork_capture::read_transcript(&src_wt, &source.session_id)?),
                 "codex" => None,
-                _ => return Err(RuntimeError::Other(format!("forking is not supported for adapter {adapter}"))),
+                _ => {
+                    return Err(RuntimeError::Other(format!(
+                        "forking is not supported for adapter {adapter}"
+                    )))
+                }
             };
             Ok(PreparedFork {
                 snapshot,
@@ -6482,7 +6564,8 @@ impl RuntimeEngine {
                 source_branch: None,
                 capture_store: Some(resolved.marker().clone()),
             })
-        }).await
+        })
+        .await
     }
 
     async fn is_exact_spawn_resend(
@@ -8217,7 +8300,9 @@ impl RuntimeEngine {
                     }
                 }
                 if canonical.as_os_str() != wt.as_os_str() {
-                    return Err(RuntimeError::Other("CleanWorktree requires the exact worktree path".into()));
+                    return Err(RuntimeError::Other(
+                        "CleanWorktree requires the exact worktree path".into(),
+                    ));
                 }
                 if self.cleaning.read().await.contains_key(&expected_agent_id) {
                     return Err(RuntimeError::Other(format!(
@@ -8228,7 +8313,8 @@ impl RuntimeEngine {
                 let repo_guard = self.repo_locks.acquire_normalized(bucket).await;
                 let workspace_proof = git_blocking_phase(move || {
                     workspace_removal::verify_checkout(&clean_roots, &relative, None, true)
-                }).await?;
+                })
+                .await?;
                 self.signal_tx
                     .snapshots
                     .capture_final_owner_snapshot(
@@ -8515,7 +8601,14 @@ impl RuntimeEngine {
                 // workspace (see `cleanup_agent_workspace`): a repo-less agent
                 // has a directory but no git, and probing it would resolve
                 // against whatever repository happens to enclose it.
-                let (repo_root, worktree_path, worktree_relative, assigned_branch, owner, owner_status) = {
+                let (
+                    repo_root,
+                    worktree_path,
+                    worktree_relative,
+                    assigned_branch,
+                    owner,
+                    owner_status,
+                ) = {
                     let agents = self.agents.read().await;
                     let handle = agents
                         .get(&agent_id)
@@ -8544,7 +8637,9 @@ impl RuntimeEngine {
                     return Ok(Some(serde_json::json!({ "gitBacked": false })));
                 }
                 let wt = worktree_path.ok_or_else(|| {
-                    RuntimeError::Other("WorktreeStatus live Git owner has no workspace path".into())
+                    RuntimeError::Other(
+                        "WorktreeStatus live Git owner has no workspace path".into(),
+                    )
                 })?;
                 // Read the stream cursor before the repository snapshot. Any
                 // repository fact emitted during or after the git probe then
@@ -8568,7 +8663,10 @@ impl RuntimeEngine {
                 let roots = self.cleanup_roots.clone().ok_or_else(|| {
                     RuntimeError::Other("WorktreeStatus requires admitted roots".into())
                 })?;
-                let repo_guard = self.repo_locks.acquire_normalized(workspace_removal::bucket(&relative)?).await;
+                let repo_guard = self
+                    .repo_locks
+                    .acquire_normalized(workspace_removal::bucket(&relative)?)
+                    .await;
                 let expected_bare = repo_root.clone();
                 let assigned_for_probe = assigned_branch.clone();
                 let probe_path = wt.clone();
@@ -8576,10 +8674,15 @@ impl RuntimeEngine {
                     .run_timed(move || {
                         let _repo_guard = repo_guard;
                         let workspace = workspace_removal::verify_checkout(
-                            &roots, &relative, expected_bare.as_deref(), false,
+                            &roots,
+                            &relative,
+                            expected_bare.as_deref(),
+                            false,
                         )?;
                         if workspace.path() != probe_path {
-                            return Err(RuntimeError::Other("WorktreeStatus workspace path changed".into()));
+                            return Err(RuntimeError::Other(
+                                "WorktreeStatus workspace path changed".into(),
+                            ));
                         }
                         let status = worktree::monitor::worktree_status(
                             &probe_path,
@@ -10073,32 +10176,58 @@ impl RuntimeEngine {
                 }
 
                 let hints = session_paths::SessionHints::new(
-                    repo_url.as_deref(), verified_owner.as_ref(), saved_worktree_path,
+                    repo_url.as_deref(),
+                    verified_owner.as_ref(),
+                    saved_worktree_path,
                 )?;
                 let live_identity = self
-                    .agents.read().await.get(&agent_id)
+                    .agents
+                    .read()
+                    .await
+                    .get(&agent_id)
                     .and_then(|h| h.worktree_path.clone());
-                let ExitedSessionMetadata { worktree: exited_identity, facts: exited_facts, execution, .. } =
-                    self.exited_export_metadata(&agent_id, cleanup_roots).await?;
+                let ExitedSessionMetadata {
+                    worktree: exited_identity,
+                    facts: exited_facts,
+                    execution,
+                    ..
+                } = self
+                    .exited_export_metadata(&agent_id, cleanup_roots)
+                    .await?;
                 // Recovered workspace caches can only identify a physical tree,
                 // not its historical cwd spelling after an offline mount rename.
                 if let Some(e) = execution.as_ref().filter(|e| e.cwd.is_some()) {
                     hints.check(e)?;
                 }
                 let cached = if self.signal_tx.durable_store().is_none() {
-                    self.workspace_identities.read().await.get(&agent_id).map(|id| id.path.clone())
+                    self.workspace_identities
+                        .read()
+                        .await
+                        .get(&agent_id)
+                        .map(|id| id.path.clone())
                 } else {
                     None
                 };
-                let worktree_path = if let Some(cwd) = live_identity.or(exited_identity).or(cached) {
-                    if hints.cwd.as_ref().is_some_and(|p| std::path::Path::new(p).as_os_str() != cwd.as_os_str()) {
-                        return Err(RuntimeError::Other("session cwd does not match export address".into()));
+                let worktree_path = if let Some(cwd) = live_identity.or(exited_identity).or(cached)
+                {
+                    if hints
+                        .cwd
+                        .as_ref()
+                        .is_some_and(|p| std::path::Path::new(p).as_os_str() != cwd.as_os_str())
+                    {
+                        return Err(RuntimeError::Other(
+                            "session cwd does not match export address".into(),
+                        ));
                     }
                     cwd
                 } else {
                     self.existing_export_cwd(
-                        &agent_id, &hints, repo_url.as_deref(), verified_owner.as_ref(),
-                    ).await?
+                        &agent_id,
+                        &hints,
+                        repo_url.as_deref(),
+                        verified_owner.as_ref(),
+                    )
+                    .await?
                 };
                 tracing::info!(
                     agent_id = %agent_id,
@@ -10142,15 +10271,16 @@ impl RuntimeEngine {
                             )))
                         }
                     };
-                    let project_name =
-                        crate::adapter::claude_jsonl::project_dir_for_exact_cwd(&admission_workspace)
-                            .file_name()
-                            .ok_or_else(|| {
-                                RuntimeError::Other(
-                                    "ExportAgentSession derived no Claude project name".into(),
-                                )
-                            })?
-                            .to_owned();
+                    let project_name = crate::adapter::claude_jsonl::project_dir_for_exact_cwd(
+                        &admission_workspace,
+                    )
+                    .file_name()
+                    .ok_or_else(|| {
+                        RuntimeError::Other(
+                            "ExportAgentSession derived no Claude project name".into(),
+                        )
+                    })?
+                    .to_owned();
                     let claude_project_root = match admission_roots
                         .claude_projects
                         .child(std::path::Path::new(&project_name), false)
@@ -10742,12 +10872,19 @@ impl RuntimeEngine {
                 agent_id,
             } => {
                 let hints = session_paths::SessionHints::new(
-                    repo_url.as_deref(), verified_owner.as_ref(), worktree_path,
+                    repo_url.as_deref(),
+                    verified_owner.as_ref(),
+                    worktree_path,
                 )?;
                 self.purge_session(
-                    agent_id, task_id, expected_execution_generation, expected_spawn_incarnation_id,
-                    hints, command_id,
-                ).await
+                    agent_id,
+                    task_id,
+                    expected_execution_generation,
+                    expected_spawn_incarnation_id,
+                    hints,
+                    command_id,
+                )
+                .await
             }
             _ => unreachable!("workspace cleanup command"),
         }
@@ -11972,16 +12109,20 @@ async fn setup_linked_repos(
     use crate::linked_repos::LinkedRepoReconciler;
     use crate::types::WorktreeCliError;
 
-    let incoming = linked.iter().map(|entry| {
-        let binding = repo_binding_for_command(&entry.repo_url, &entry.verified_owner)?;
-        Ok((entry.dir_name.as_str(), binding))
-    }).collect::<Result<std::collections::BTreeMap<_, _>>>()?;
+    let incoming = linked
+        .iter()
+        .map(|entry| {
+            let binding = repo_binding_for_command(&entry.repo_url, &entry.verified_owner)?;
+            Ok((entry.dir_name.as_str(), binding))
+        })
+        .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
     let store_handle = stores.clone();
     let scratch_path = scratch.to_owned();
     let id = agent_id.to_owned();
     let mut reconciler = spawn_filesystem_phase(filesystem_ops, filesystem_notify, move || {
         Ok(LinkedRepoReconciler::new(store_handle, &scratch_path, &id)?)
-    }).await?;
+    })
+    .await?;
 
     for dir in reconciler.claimed_dirs() {
         let (returned, bucket) = spawn_filesystem_phase(filesystem_ops, filesystem_notify, {
@@ -11990,7 +12131,8 @@ async fn setup_linked_repos(
                 let bucket = reconciler.existing_bucket(&dir)?;
                 Ok((reconciler, bucket))
             }
-        }).await?;
+        })
+        .await?;
         reconciler = returned;
         let guard = if let Some(bucket) = &bucket {
             Some(repo_locks.acquire_normalized(bucket).await)
@@ -12002,7 +12144,8 @@ async fn setup_linked_repos(
             let _guard = guard;
             reconciler.reconcile_existing(&dir, bucket.as_deref(), keep.as_ref())?;
             Ok(reconciler)
-        }).await?;
+        })
+        .await?;
     }
 
     for entry in linked.iter().cloned() {
@@ -12094,7 +12237,8 @@ async fn setup_linked_repos(
                 Ok((reconciler, result))
             }).await
         };
-        let (returned, result) = repo_preparation::observe_repo(checkout, op_rx, progress_tx).await?;
+        let (returned, result) =
+            repo_preparation::observe_repo(checkout, op_rx, progress_tx).await?;
         reconciler = returned;
         if let Err(error) = result {
             if error.error_class() == ErrorClass::AuthRejected {
@@ -12116,7 +12260,8 @@ async fn setup_linked_repos(
         let agents = stores.root().child(std::path::Path::new("agents"), false)?;
         crate::linked_repos::verify_linked_subtree(&stores, &agents, &scratch)?;
         Ok(())
-    }).await
+    })
+    .await
 }
 
 /// The slow part of an agent spawn, run asynchronously after the `SpawnAgent`
@@ -12327,7 +12472,9 @@ fn spawn_cancelled_cleanup_continuation(
                 if let Some(bare) = bare {
                     let bucket = workspace_removal::bucket(&relative)?;
                     if bare != std::path::PathBuf::from(format!("{bucket}.git")) {
-                        return Err(RuntimeError::Other("cancelled spawn bare path changed".into()));
+                        return Err(RuntimeError::Other(
+                            "cancelled spawn bare path changed".into(),
+                        ));
                     }
                     workspace_removal::unlink_git_workspace(
                         &roots,
@@ -12349,7 +12496,8 @@ fn spawn_cancelled_cleanup_continuation(
                     }
                 }
                 Ok(())
-            }).await;
+            })
+            .await;
             if result.is_ok() {
                 let mut reservations = spawning.write().await;
                 if reservations.get(&agent_id).is_some_and(|reservation| {
@@ -12978,7 +13126,12 @@ async fn perform_spawn_inner(
         return Ok(SpawnOutcome::Cancelled);
     }
     engine
-        .begin_session_attempt(&agent_id, &task_id, execution_generation, spawn.spawn_incarnation_id)
+        .begin_session_attempt(
+            &agent_id,
+            &task_id,
+            execution_generation,
+            spawn.spawn_incarnation_id,
+        )
         .await?;
     let session_repo = session_paths::spawn_session_repo(git.as_ref())?;
     spawn.model = adapter_catalog.resolve_model(adapter.name(), &spawn.model)?;
@@ -13167,12 +13320,20 @@ async fn perform_spawn_inner(
                 (prior_store.as_ref().filter(|_| !healthy), &prior_workspace)
             {
                 crate::blocking::with_operation_lifetime(repo_guard.clone(), async {
-                    let prior = engine.persist_owned_session_before_replacement(
-                        &agent_id, &selection.binding, &wt_path,
-                    ).await?;
-                    signal_tx.snapshots.capture_replaced_checkout(&wt_path, &stores, resolved, None).await;
+                    let prior = engine
+                        .persist_owned_session_before_replacement(
+                            &agent_id,
+                            &selection.binding,
+                            &wt_path,
+                        )
+                        .await?;
+                    signal_tx
+                        .snapshots
+                        .capture_replaced_checkout(&wt_path, &stores, resolved, None)
+                        .await;
                     Ok::<_, RuntimeError>(prior)
-                }).await?
+                })
+                .await?
             } else {
                 None
             };
@@ -13180,11 +13341,16 @@ async fn perform_spawn_inner(
             // local start must instead have a pre-existing store witness.
             if prior_store.is_none()
                 && (fork_from.is_some()
-                    || matches!(&gc.worktree, WorktreeKind::Branch {
-                        local_start_point: true, ..
-                    } | WorktreeKind::Branch {
-                        preserve_existing_branch: true, ..
-                    }))
+                    || matches!(
+                        &gc.worktree,
+                        WorktreeKind::Branch {
+                            local_start_point: true,
+                            ..
+                        } | WorktreeKind::Branch {
+                            preserve_existing_branch: true,
+                            ..
+                        }
+                    ))
             {
                 return Err(RuntimeError::Other(
                     "local start requires an existing verified Git store".into(),
@@ -13201,7 +13367,10 @@ async fn perform_spawn_inner(
             let spawn_repo_url = gc.repo_url.clone();
             let capture_id = fork_from.as_ref().and_then(|source| source.capture_id);
             let fork_requested = fork_from.is_some();
-            let cleanup_roots = engine.cleanup_roots.clone().expect("Git spawn has admitted roots");
+            let cleanup_roots = engine
+                .cleanup_roots
+                .clone()
+                .expect("Git spawn has admitted roots");
             let checkout_relative = selection.layout.worktree_relative(&agent_id.0)?;
             let clone_failed = clone_failed.clone();
             let result = git_blocking_phase(move || {
@@ -13655,7 +13824,14 @@ async fn perform_spawn_inner(
         .await?;
     if let Some(path) = worktree_path.as_ref() {
         engine
-            .record_session_cwd(&agent_id, &task_id, execution_generation, spawn.spawn_incarnation_id, session_repo, path)
+            .record_session_cwd(
+                &agent_id,
+                &task_id,
+                execution_generation,
+                spawn.spawn_incarnation_id,
+                session_repo,
+                path,
+            )
             .await?;
         spawn.working_dir = path.clone();
         workspace_identities
@@ -13722,7 +13898,9 @@ async fn perform_spawn_inner(
         if created_workspace || !keep_reused_workspace {
             if let Some(wt) = worktree_path.clone() {
                 if !created_workspace {
-                    engine.persist_owned_session_before_removal(&agent_id, None, &wt).await?;
+                    engine
+                        .persist_owned_session_before_removal(&agent_id, None, &wt)
+                        .await?;
                 }
                 let roots = engine.cleanup_roots.clone().ok_or_else(|| {
                     RuntimeError::Other("cancelled spawn cleanup requires admitted roots".into())
@@ -13732,12 +13910,25 @@ async fn perform_spawn_inner(
                     execution_generation,
                     spawn_incarnation_id: spawn.spawn_incarnation_id,
                 };
-                let root = if git_backed { &roots.worktrees } else { &roots.agents };
-                let relative = wt.strip_prefix(root.path()).map_err(|_| {
-                    RuntimeError::Other("cancelled spawn workspace escaped admitted root".into())
-                })?.to_path_buf();
+                let root = if git_backed {
+                    &roots.worktrees
+                } else {
+                    &roots.agents
+                };
+                let relative = wt
+                    .strip_prefix(root.path())
+                    .map_err(|_| {
+                        RuntimeError::Other(
+                            "cancelled spawn workspace escaped admitted root".into(),
+                        )
+                    })?
+                    .to_path_buf();
                 let guard = if git_backed {
-                    Some(repo_locks.acquire_normalized(workspace_removal::bucket(&relative)?).await)
+                    Some(
+                        repo_locks
+                            .acquire_normalized(workspace_removal::bucket(&relative)?)
+                            .await,
+                    )
                 } else {
                     None
                 };
@@ -13746,15 +13937,25 @@ async fn perform_spawn_inner(
                     let _operation = operation;
                     let _guard = guard;
                     if git_backed {
-                        workspace_removal::unlink_git_workspace(&roots, &relative, None, None, None, Some(&key))?;
+                        workspace_removal::unlink_git_workspace(
+                            &roots,
+                            &relative,
+                            None,
+                            None,
+                            None,
+                            Some(&key),
+                        )?;
                     } else {
                         workspace_removal::verify_agent_subtree(&roots, &relative)?;
                         if let Some((device, inode)) = roots.agents.directory_identity(&relative)? {
-                            roots.agents.remove_dir_all_if_identity(&relative, device, inode)?;
+                            roots
+                                .agents
+                                .remove_dir_all_if_identity(&relative, device, inode)?;
                         }
                     }
                     Ok(())
-                }).await?;
+                })
+                .await?;
             }
         }
         return Ok(SpawnOutcome::Cancelled);
@@ -15446,9 +15647,14 @@ mod tests {
             *engine.cleanup_artifact_gate.lock().unwrap() = Some(artifacts.clone());
             let incarnation = uuid::Uuid::new_v4();
             let cmd = if purge {
-                let durable = Arc::new(crate::ws_client::DurableSignalStore::open(
-                    repos.path(), "01TEST00000000000000000000",
-                ).await.unwrap());
+                let durable = Arc::new(
+                    crate::ws_client::DurableSignalStore::open(
+                        repos.path(),
+                        "01TEST00000000000000000000",
+                    )
+                    .await
+                    .unwrap(),
+                );
                 engine.install_durable_signal_store(durable).await.unwrap();
                 test_session_witness(&engine, &id, 0, incarnation, &scratch).await;
                 test_purge_command(&id, 0, incarnation)
@@ -15572,15 +15778,26 @@ mod tests {
         let wt = selected.worktree_path(&id).unwrap();
         std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
         worktree::worktree_add_branch(
-            &selected.layout.bare_path(), &wt, "cleanup", "HEAD", false, false,
-        ).unwrap();
+            &selected.layout.bare_path(),
+            &wt,
+            "cleanup",
+            "HEAD",
+            false,
+            false,
+        )
+        .unwrap();
         let bucket = selected.layout.bucket();
         let repo_guard = engine.repo_locks.acquire_normalized(bucket).await;
         let gate = Arc::new(crate::blocking::DelayGate::default());
         let _release = crate::blocking::ReleaseGateOnDrop(gate.clone());
         *engine.cleanup_unlink_gate.lock().unwrap() = Some(gate.clone());
         let mut cmd = remove_worktree_command(&wt, &id, false);
-        if let Command::RemoveWorktree { repo_url, verified_owner, .. } = &mut cmd {
+        if let Command::RemoveWorktree {
+            repo_url,
+            verified_owner,
+            ..
+        } = &mut cmd
+        {
             *repo_url = Some(url.into());
             *verified_owner = Some(test_command_owner(url));
         }
@@ -15598,7 +15815,11 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), gate.wait_for_entries(1))
             .await
             .unwrap();
-        assert!(engine.repo_locks.try_acquire_for_test(bucket).await.is_none());
+        assert!(engine
+            .repo_locks
+            .try_acquire_for_test(bucket)
+            .await
+            .is_none());
         assert!(engine
             .repo_locks
             .try_acquire_for_test("https://example.com/other/repo")
@@ -15606,7 +15827,11 @@ mod tests {
             .is_some());
         gate.release();
         job.await.unwrap().unwrap();
-        assert!(engine.repo_locks.try_acquire_for_test(bucket).await.is_some());
+        assert!(engine
+            .repo_locks
+            .try_acquire_for_test(bucket)
+            .await
+            .is_some());
     }
 
     #[tokio::test]
@@ -19026,10 +19251,19 @@ esac
     #[tokio::test]
     async fn purge_agent_session_requires_repos_dir() {
         let engine = RuntimeEngine::new();
-        let err = engine.handle_command(test_purge_command(
-            &AgentId::new("agent-1"), 0, uuid::Uuid::new_v4(),
-        )).await.expect_err("missing repos_dir must be rejected");
-        assert!(err.to_string().contains("--repos-dir required for PurgeAgentSession"), "{err}");
+        let err = engine
+            .handle_command(test_purge_command(
+                &AgentId::new("agent-1"),
+                0,
+                uuid::Uuid::new_v4(),
+            ))
+            .await
+            .expect_err("missing repos_dir must be rejected");
+        assert!(
+            err.to_string()
+                .contains("--repos-dir required for PurgeAgentSession"),
+            "{err}"
+        );
     }
 
     fn test_purge_command(agent: &AgentId, generation: u64, incarnation: uuid::Uuid) -> Command {
@@ -19045,11 +19279,20 @@ esac
     }
 
     async fn test_session_witness(
-        engine: &RuntimeEngine, agent: &AgentId, generation: u64, incarnation: uuid::Uuid,
+        engine: &RuntimeEngine,
+        agent: &AgentId,
+        generation: u64,
+        incarnation: uuid::Uuid,
         cwd: &std::path::Path,
     ) {
-        engine.begin_session_attempt(agent, "1", Some(generation), Some(incarnation)).await.unwrap();
-        engine.record_session_cwd(agent, "1", Some(generation), Some(incarnation), None, cwd).await.unwrap();
+        engine
+            .begin_session_attempt(agent, "1", Some(generation), Some(incarnation))
+            .await
+            .unwrap();
+        engine
+            .record_session_cwd(agent, "1", Some(generation), Some(incarnation), None, cwd)
+            .await
+            .unwrap();
     }
 
     /// A removal that genuinely fails to free the disk must be *rejected*, not
@@ -19282,11 +19525,20 @@ esac
                 forge_origin: "https://example.com".into(),
                 repository_id: "55".into(),
             };
-            let binding = workspace_removal::verified_binding(Some(repo_url.into()), Some(owner.clone()))
-                .unwrap().unwrap();
+            let binding =
+                workspace_removal::verified_binding(Some(repo_url.into()), Some(owner.clone()))
+                    .unwrap()
+                    .unwrap();
             let create = |bare: &std::path::Path| {
                 git(&["init", "--bare", "-b", "main"], bare);
-                git(&["fetch", src.path().to_str().unwrap(), "HEAD:refs/heads/main"], bare);
+                git(
+                    &[
+                        "fetch",
+                        src.path().to_str().unwrap(),
+                        "HEAD:refs/heads/main",
+                    ],
+                    bare,
+                );
                 git(&["remote", "add", "origin", binding.endpoint()], bare);
             };
             let root = crate::safe_remove::PinnedRoot::admit(repos.path(), false).unwrap();
@@ -19296,13 +19548,17 @@ esac
                 let bare = repos.path().join(format!("{bucket}.git"));
                 std::fs::create_dir(&bare).unwrap();
                 create(&bare);
-                store.record_legacy_offline(&bucket, &binding, repo_url).unwrap();
+                store
+                    .record_legacy_offline(&bucket, &binding, repo_url)
+                    .unwrap();
             } else {
                 let layout = store.provisional(&binding).unwrap();
-                store.initialize(&layout, &binding, |bare| {
-                    create(bare.path());
-                    Ok(())
-                }).unwrap();
+                store
+                    .initialize(&layout, &binding, |bare| {
+                        create(bare.path());
+                        Ok(())
+                    })
+                    .unwrap();
             }
             let resolved = store.lookup(&binding).unwrap().unwrap();
             let bare = resolved.layout().bare_path();
@@ -19310,11 +19566,14 @@ esac
             let sibling = resolved.layout().worktree_path("56").unwrap();
             std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
             worktree::worktree_add_branch(&bare, &wt, "agent-55", "HEAD", false, false).unwrap();
-            worktree::worktree_add_branch(&bare, &sibling, "agent-56", "HEAD", false, false).unwrap();
+            worktree::worktree_add_branch(&bare, &sibling, "agent-56", "HEAD", false, false)
+                .unwrap();
             std::fs::write(sibling.join("dirty"), b"keep me").unwrap();
             let generation = 7;
             let incarnation = uuid::Uuid::new_v4();
-            store.record_pre_unlink(&resolved, &wt, "55", generation, incarnation).unwrap();
+            store
+                .record_pre_unlink(&resolved, &wt, "55", generation, incarnation)
+                .unwrap();
             std::fs::remove_file(wt.join(".git")).unwrap();
             drop(store);
             let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
@@ -19327,13 +19586,28 @@ esac
                 cursor,
                 check_paths: None,
             };
-            let first = engine.handle_command(list(repo_url, None)).await.unwrap().unwrap();
+            let first = engine
+                .handle_command(list(repo_url, None))
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(first["entries"][0]["path"], wt.to_str().unwrap());
             let cursor = first["nextCursor"].as_str().unwrap().to_owned();
-            let empty = engine.handle_command(list(unrelated, None)).await.unwrap().unwrap();
+            let empty = engine
+                .handle_command(list(unrelated, None))
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(empty["entries"].as_array().unwrap().len(), 0);
-            assert!(engine.handle_command(list(unrelated, Some(cursor.clone()))).await.is_err());
-            let second = engine.handle_command(list(repo_url, Some(cursor))).await.unwrap().unwrap();
+            assert!(engine
+                .handle_command(list(unrelated, Some(cursor.clone())))
+                .await
+                .is_err());
+            let second = engine
+                .handle_command(list(repo_url, Some(cursor)))
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(second["entries"][0]["path"], sibling.to_str().unwrap());
 
             let remove = |url: &str| Command::RemoveWorktree {
@@ -19345,8 +19619,10 @@ esac
                 expected_spawn_incarnation_id: None,
             };
             assert!(engine.handle_command(remove(unrelated)).await.is_err());
-            assert!(engine.handle_command(remove(repo_url)).await.is_err(),
-                "ownerless commands cannot adopt a pending unlink proof");
+            assert!(
+                engine.handle_command(remove(repo_url)).await.is_err(),
+                "ownerless commands cannot adopt a pending unlink proof"
+            );
             let roots = engine.cleanup_roots.as_ref().unwrap();
             let key = CleanupExecutionKey {
                 agent_id: AgentId::new("55"),
@@ -19354,14 +19630,25 @@ esac
                 spawn_incarnation_id: Some(incarnation),
             };
             workspace_removal::unlink_git_workspace(
-                roots, wt.strip_prefix(roots.worktrees.path()).unwrap(), Some(&binding),
-                None, None, Some(&key),
-            ).unwrap();
+                roots,
+                wt.strip_prefix(roots.worktrees.path()).unwrap(),
+                Some(&binding),
+                None,
+                None,
+                Some(&key),
+            )
+            .unwrap();
             assert!(!wt.exists());
             assert_eq!(std::fs::read(sibling.join("dirty")).unwrap(), b"keep me");
-            assert_eq!(std::fs::read_dir(bare.join("worktrees")).unwrap().count(), 1);
+            assert_eq!(
+                std::fs::read_dir(bare.join("worktrees")).unwrap().count(),
+                1
+            );
             let resolved = roots.repo_store.lookup(&binding).unwrap().unwrap();
-            roots.repo_store.verify_workspace(&resolved, &sibling).unwrap();
+            roots
+                .repo_store
+                .verify_workspace(&resolved, &sibling)
+                .unwrap();
         }
     }
 
@@ -19389,7 +19676,8 @@ esac
                     repo_url,
                     verified_owner: with_url.then(|| crate::types::VerifiedRepoOwner {
                         provider: crate::types::GitProviderKind::Gitlab,
-                        forge_origin: "https://example.com".into(), repository_id: "55".into(),
+                        forge_origin: "https://example.com".into(),
+                        repository_id: "55".into(),
                     }),
                     worktree_path: victim.to_str().unwrap().to_string(),
                     expected_agent_id: None,
@@ -20272,7 +20560,14 @@ esac
                 .unwrap(),
             );
             engine.install_durable_signal_store(store).await.unwrap();
-            test_session_witness(&engine, &agent_id, 8, incarnation, &worktree.canonicalize().unwrap()).await;
+            test_session_witness(
+                &engine,
+                &agent_id,
+                8,
+                incarnation,
+                &worktree.canonicalize().unwrap(),
+            )
+            .await;
             let handle = fake_supervisor_handle_for_identity(
                 &agent_id,
                 None,
@@ -20404,18 +20699,21 @@ esac
         std::fs::write(scratch.join("owned"), b"owned").unwrap();
         let other = roots.worktrees.path().join("other/9");
         std::fs::create_dir_all(&other).unwrap();
-        engine.handle_command(Command::RemoveWorktree {
-            repo_url: Some("https://example.com/o/elsewhere".into()),
-            verified_owner: Some(crate::types::VerifiedRepoOwner {
-                provider: crate::types::GitProviderKind::Gitlab,
-                forge_origin: "https://example.com".into(),
-                repository_id: "88".into(),
-            }),
-            worktree_path: scratch.to_str().unwrap().to_owned(),
-            expected_agent_id: None,
-            expected_execution_generation: None,
-            expected_spawn_incarnation_id: None,
-        }).await.unwrap();
+        engine
+            .handle_command(Command::RemoveWorktree {
+                repo_url: Some("https://example.com/o/elsewhere".into()),
+                verified_owner: Some(crate::types::VerifiedRepoOwner {
+                    provider: crate::types::GitProviderKind::Gitlab,
+                    forge_origin: "https://example.com".into(),
+                    repository_id: "88".into(),
+                }),
+                worktree_path: scratch.to_str().unwrap().to_owned(),
+                expected_agent_id: None,
+                expected_execution_generation: None,
+                expected_spawn_incarnation_id: None,
+            })
+            .await
+            .unwrap();
         assert!(!scratch.exists());
         assert!(other.exists());
     }
@@ -20428,21 +20726,32 @@ esac
         let unexplained = f.worktree.join("unexplained-checkout");
         std::fs::create_dir_all(unexplained.join(".git")).unwrap();
         std::fs::write(unexplained.join("dirty"), b"keep me").unwrap();
-        let direct = f.engine.handle_command(Command::RemoveWorktree {
-            repo_url: None,
-            verified_owner: None,
-            worktree_path: f.worktree.to_str().unwrap().to_owned(),
-            expected_agent_id: None,
-            expected_execution_generation: None,
-            expected_spawn_incarnation_id: None,
-        }).await;
+        let direct = f
+            .engine
+            .handle_command(Command::RemoveWorktree {
+                repo_url: None,
+                verified_owner: None,
+                worktree_path: f.worktree.to_str().unwrap().to_owned(),
+                expected_agent_id: None,
+                expected_execution_generation: None,
+                expected_spawn_incarnation_id: None,
+            })
+            .await;
         assert!(direct.is_err());
-        let entry = retained_inventory(&f.engine).await.into_iter()
+        let entry = retained_inventory(&f.engine)
+            .await
+            .into_iter()
             .find(|e| matches!(e, crate::types::RetainedEntry::Workspace { .. }))
             .unwrap();
-        let retained = f.engine.reconcile_retained(entry, crate::types::RetainedScope::Agent).await;
+        let retained = f
+            .engine
+            .reconcile_retained(entry, crate::types::RetainedScope::Agent)
+            .await;
         assert!(retained.is_err());
-        assert_eq!(std::fs::read(unexplained.join("dirty")).unwrap(), b"keep me");
+        assert_eq!(
+            std::fs::read(unexplained.join("dirty")).unwrap(),
+            b"keep me"
+        );
         assert!(f.agent_dir().exists());
     }
 
@@ -20641,7 +20950,9 @@ esac
         assert!(std::process::Command::new("git")
             .current_dir(&bare)
             .args(["remote", "add", "origin", "https://example.com/o/unrelated"])
-            .status().unwrap().success());
+            .status()
+            .unwrap()
+            .success());
         // Git prunes a registration that has no gitdir file.
         let unrelated = bare.join("worktrees/unrelated");
         std::fs::create_dir_all(&unrelated).unwrap();
@@ -22043,9 +22354,12 @@ esac
             std::fs::write(replacement.join("keep"), b"private").unwrap();
             let cleanup = FreshAgentRoots {
                 agent_id: "1".into(),
-                repo_store: Arc::new(repo::RepoStore::open(
-                    crate::safe_remove::PinnedRoot::admit(repos.path(), false).unwrap()
-                ).unwrap()),
+                repo_store: Arc::new(
+                    repo::RepoStore::open(
+                        crate::safe_remove::PinnedRoot::admit(repos.path(), false).unwrap(),
+                    )
+                    .unwrap(),
+                ),
                 agents: agents.clone(),
                 agent_root: root.clone(),
                 runtime_private,
@@ -22251,25 +22565,53 @@ esac
                 let url = forge.url("group/repo");
                 let owner = crate::types::VerifiedRepoOwner {
                     provider: crate::types::GitProviderKind::Gitlab,
-                    forge_origin: url::Url::parse(&url).unwrap().origin().ascii_serialization(),
+                    forge_origin: url::Url::parse(&url)
+                        .unwrap()
+                        .origin()
+                        .ascii_serialization(),
                     repository_id: "1".into(),
                 };
                 let binding = repo_binding_for_command(&url, &owner).unwrap();
-                let stores = repo::RepoStore::open(crate::safe_remove::PinnedRoot::admit(&clone_root, true).unwrap()).unwrap();
+                let stores = repo::RepoStore::open(
+                    crate::safe_remove::PinnedRoot::admit(&clone_root, true).unwrap(),
+                )
+                .unwrap();
                 let layout = stores.provisional(&binding).unwrap();
-                let resolved = stores.initialize(&layout, &binding, |staged| {
-                    let cloned = git2::build::RepoBuilder::new().bare(true)
-                        .clone(forge.repo_path("group/repo").to_str().unwrap(), &staged.descriptor_path()).unwrap();
-                    cloned.remote_set_url("origin", binding.endpoint()).unwrap();
-                    Ok(())
-                }).unwrap();
+                let resolved = stores
+                    .initialize(&layout, &binding, |staged| {
+                        let cloned = git2::build::RepoBuilder::new()
+                            .bare(true)
+                            .clone(
+                                forge.repo_path("group/repo").to_str().unwrap(),
+                                &staged.descriptor_path(),
+                            )
+                            .unwrap();
+                        cloned.remote_set_url("origin", binding.endpoint()).unwrap();
+                        Ok(())
+                    })
+                    .unwrap();
                 let source_worktree = layout.worktree_path("capture-source").unwrap();
                 worktree::worktree_add_branch(
-                    &layout.bare_path(), &source_worktree, "source", "HEAD", false, false,
-                ).unwrap();
-                let captured_commit = git2::Repository::open_bare(layout.bare_path()).unwrap()
-                    .refname_to_id("refs/heads/source").unwrap();
-                (forge, owner, binding, resolved, source_worktree, captured_commit)
+                    &layout.bare_path(),
+                    &source_worktree,
+                    "source",
+                    "HEAD",
+                    false,
+                    false,
+                )
+                .unwrap();
+                let captured_commit = git2::Repository::open_bare(layout.bare_path())
+                    .unwrap()
+                    .refname_to_id("refs/heads/source")
+                    .unwrap();
+                (
+                    forge,
+                    owner,
+                    binding,
+                    resolved,
+                    source_worktree,
+                    captured_commit,
+                )
             })
             .await
             .unwrap();
@@ -22306,7 +22648,9 @@ esac
             .insert(source_id.clone(), source);
         let capture_id = uuid::Uuid::new_v4();
         let expired = fork_capture::tests::seed_expired_capture(
-            engine.repo_store().unwrap(), &resolved, captured_commit,
+            engine.repo_store().unwrap(),
+            &resolved,
+            captured_commit,
         );
         let make_command = |reuse_capture, token: &str| Command::SpawnAgent {
             task_id: "1".into(),
@@ -22367,7 +22711,10 @@ esac
                         ..
                     } => {
                         assert_eq!(error_class, Some(ErrorClass::AuthRejected));
-                        assert_eq!(failed_repo_url.as_deref(), Some(forge.url("group/repo").as_str()));
+                        assert_eq!(
+                            failed_repo_url.as_deref(),
+                            Some(forge.url("group/repo").as_str())
+                        );
                         break;
                     }
                     Signal::AgentSpawned { .. } => panic!("expired fork launched"),
@@ -22476,7 +22823,6 @@ esac
         restarted.stop_all_agents().await;
     }
 
-
     #[tokio::test(flavor = "current_thread")]
     async fn fork_capture_capacity_wait_releases_spawn_guards_for_reconnect_inventory() {
         // `jsonl_path_for` reads CLAUDE_CONFIG_DIR. Hold the same process-global
@@ -22492,7 +22838,15 @@ esac
         let (resolved, _) = fork_capture::tests::fixture_store(stores, &binding);
         let source_worktree = resolved.layout().worktree_path(&source_id.0).unwrap();
         let bare = resolved.layout().bare_path();
-        worktree::worktree_add_branch(&bare, &source_worktree, "source-branch", "HEAD", false, false).unwrap();
+        worktree::worktree_add_branch(
+            &bare,
+            &source_worktree,
+            "source-branch",
+            "HEAD",
+            false,
+            false,
+        )
+        .unwrap();
         let owner = crate::types::VerifiedRepoOwner {
             provider: binding.owner().provider,
             forge_origin: binding.owner().forge_origin.clone(),
@@ -22505,11 +22859,8 @@ esac
         std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
         std::fs::write(&transcript, "{}\n").unwrap();
 
-        let mut source = fake_supervisor_handle(
-            &source_id,
-            Some(bare),
-            Some(source_worktree.clone()),
-        );
+        let mut source =
+            fake_supervisor_handle(&source_id, Some(bare), Some(source_worktree.clone()));
         source.repo_binding = Some(binding.clone());
         let (_source_status_tx, source_status_rx) = watch::channel(AgentRecord {
             id: source_id.clone(),
@@ -23611,7 +23962,11 @@ esac
 
     // --- Idempotent SpawnAgent and deferred replacement ---------------------
 
-    pub(super) fn mock_spawn_command(agent_id: &AgentId, generation: u64, incarnation: uuid::Uuid) -> Command {
+    pub(super) fn mock_spawn_command(
+        agent_id: &AgentId,
+        generation: u64,
+        incarnation: uuid::Uuid,
+    ) -> Command {
         Command::SpawnAgent {
             task_id: "1".into(),
             agent_id: agent_id.clone(),
@@ -24201,9 +24556,11 @@ esac
             .await
             .expect_err("CleanWorktree must not run in a deferred spawn's workspace");
         assert!(error.to_string().contains("deferred"), "{error}");
-        let durable = Arc::new(crate::ws_client::DurableSignalStore::open(
-            repos.path(), "01TEST00000000000000000000",
-        ).await.unwrap());
+        let durable = Arc::new(
+            crate::ws_client::DurableSignalStore::open(repos.path(), "01TEST00000000000000000000")
+                .await
+                .unwrap(),
+        );
         engine.install_durable_signal_store(durable).await.unwrap();
         let error = engine
             .handle_command(test_purge_command(&agent_id, 2, successor))
@@ -24314,23 +24671,40 @@ esac
                 forge.set_repository_identity(1, "group/repo");
                 let url = forge.url("group/repo");
                 let owner = spawn_test_owner(
-                    &url::Url::parse(&url).unwrap().origin().ascii_serialization(),
+                    &url::Url::parse(&url)
+                        .unwrap()
+                        .origin()
+                        .ascii_serialization(),
                 );
                 let binding = repo_binding_for_command(&url, &owner).unwrap();
                 let stores = repo::RepoStore::open(
                     crate::safe_remove::PinnedRoot::admit(&clone_root, true).unwrap(),
-                ).unwrap();
+                )
+                .unwrap();
                 let layout = stores.provisional(&binding).unwrap();
-                let resolved = stores.initialize(&layout, &binding, |staged| {
-                    let cloned = git2::build::RepoBuilder::new().bare(true)
-                        .clone(forge.repo_path("group/repo").to_str().unwrap(), &staged.descriptor_path()).unwrap();
-                    cloned.remote_set_url("origin", binding.endpoint()).unwrap();
-                    Ok(())
-                }).unwrap();
+                let resolved = stores
+                    .initialize(&layout, &binding, |staged| {
+                        let cloned = git2::build::RepoBuilder::new()
+                            .bare(true)
+                            .clone(
+                                forge.repo_path("group/repo").to_str().unwrap(),
+                                &staged.descriptor_path(),
+                            )
+                            .unwrap();
+                        cloned.remote_set_url("origin", binding.endpoint()).unwrap();
+                        Ok(())
+                    })
+                    .unwrap();
                 let source_worktree = layout.worktree_path("deferred-fork-source").unwrap();
                 worktree::worktree_add_branch(
-                    &layout.bare_path(), &source_worktree, "source", "HEAD", false, false,
-                ).unwrap();
+                    &layout.bare_path(),
+                    &source_worktree,
+                    "source",
+                    "HEAD",
+                    false,
+                    false,
+                )
+                .unwrap();
                 (forge, owner, binding, resolved, source_worktree)
             })
             .await
