@@ -723,6 +723,8 @@ export async function validateTaskRefAttachmentsInTransaction(
     if (!readable) {
       if (actor.kind === "agent" && !local)
         throw new McpToolError(`Ref ${citation.value} is not readable by the sending task`);
+      if (actor.kind === "human" && wireframe && !input.bestEffortLocalWireframes)
+        throw new McpToolError("wireframe is unavailable");
       if ((actor.kind === "agent" || input.bestEffortLocalWireframes) && local && wireframe)
         preparedWireframeCitations.push({ ...proof, target: null });
       continue;
@@ -732,7 +734,6 @@ export async function validateTaskRefAttachmentsInTransaction(
       throw new McpToolError("Attachment endpoint is being retained; retry");
     if (isWireframe(key) && "wireframeId" in key && target.wireframeRevision) {
       const localHuman = actor.kind === "human" && local;
-      if (localHuman && !input.bestEffortLocalWireframes) continue;
       preparedWireframeCitations.push({
         ...proof,
         target: {
