@@ -680,6 +680,11 @@ export const TASK_ENTITY_OWNER_WRITE_ALLOWLIST = [
       "Direct writes to document_observations, result_attempts, result_items, result_reviews, result_validation_links, task_results await boundary migration.",
   },
   {
+    file: "src/server/engine/task-ref-attachments.ts",
+    reason:
+      "Citation changes commit with the enclosing task interaction under the prepared owner batch.",
+  },
+  {
     file: "src/server/engine/wireframe-attachments.ts",
     reason: "Wireframe participation changes are committed by the enclosing task interaction.",
   },
