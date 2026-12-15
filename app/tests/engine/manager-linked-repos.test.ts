@@ -556,7 +556,7 @@ describe("Manager-task coordinator linked workspace", () => {
         })),
       );
       vi.mocked(runtimeHasCapability).mockReturnValue(false);
-      await respawnAgent(db, s.coordinator.id);
+      await respawnAgent(db, s.coordinator.id, { firstStart: true });
       const spawn = vi
         .mocked(commands.sendRuntimeCommand)
         .mock.calls.map((call) => call[1])
