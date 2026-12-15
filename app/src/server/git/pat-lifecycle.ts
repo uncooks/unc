@@ -29,6 +29,7 @@ import {
   GIT_PAT_PROOF_TTL_MS,
   earliestPatExpiry,
   patExpired,
+  patVerificationAffectsHealth,
   requirePatRepositories,
   requirePatToken,
   verifyPatRepositories,
@@ -537,15 +538,6 @@ async function lockStoredPat(tx: Tx, input: StoredPatInput, snapshot: StoredSnap
   return { row, slot, config: config.data };
 }
 
-function changesHealth(denied: PatVerificationFailure) {
-  return (
-    denied === "credential_rejected" ||
-    denied === "repository_identity_mismatch" ||
-    denied === "write_denied" ||
-    denied === "public_write_unverified"
-  );
-}
-
 async function verifyStoredPat(db: AppDb, input: StoredPatInput, change: StoredChange) {
   assertRuntimeIoOutsideTransaction("ProviderOp");
   const target: StoredPatInput = { ...input };
@@ -577,30 +569,39 @@ async function verifyStoredPat(db: AppDb, input: StoredPatInput, change: StoredC
     verifiedAt: snapshot.verifiedAt,
   });
 
-  await db.transaction(async (tx) => {
+  const failure = await db.transaction(async (tx) => {
     const current = await lockStoredPat(tx, target, snapshot);
     const now = await wallClock(tx);
+    const existingExpiry = change.kind === "replace" ? null : current.config.expiresAt;
+    // A previously known expiry already excludes this credential. New expiry
+    // evidence must be settled, rather than rejected before it can exclude it.
+    requireFreshProof(start, existingExpiry, now);
     const expiresAt = earliestPatExpiry(
-      change.kind === "replace" ? null : current.config.expiresAt,
-      "proof" in outcome ? outcome.proof.expiresAt : null,
+      existingExpiry,
+      "proof" in outcome ? outcome.proof.expiresAt : outcome.expiresAt,
     );
-    requireFreshProof(start, expiresAt, now);
+    const expired = patExpired(expiresAt, now);
     const owner = integrationOwner(target.accountId, target.integrationId);
     const lifecycleRevision = current.row.lifecycleRevision + 1;
     const refreshSeq = current.config.refreshSeq + (change.kind === "refresh" ? 1 : 0);
-    if ("denied" in outcome) {
-      if (change.kind === "refresh" && changesHealth(outcome.denied))
+    if ("denied" in outcome || expired) {
+      const denied = !expired && "denied" in outcome ? outcome.denied : "git_pat_expired";
+      if (change.kind === "refresh" && patVerificationAffectsHealth(denied))
         await tx
           .update(integrations)
           .set({
-            config: { ...current.config, refreshSeq },
+            config: {
+              ...current.config,
+              refreshSeq,
+              expiresAt: expired ? expiresAt : existingExpiry,
+            },
             healthCheckedAt: now,
-            healthError: outcome.denied,
+            healthError: denied,
             lifecycleRevision,
             updatedAt: now,
           })
           .where(owner);
-      return;
+      return denied;
     }
     const verifiedSecret =
       change.kind === "replace"
@@ -624,8 +625,9 @@ async function verifyStoredPat(db: AppDb, input: StoredPatInput, change: StoredC
         updatedAt: now,
       })
       .where(owner);
+    return null;
   });
-  if ("denied" in outcome) throw refused(outcome.denied);
+  if (failure) throw refused(failure);
   return { integrationId: target.integrationId };
 }
 
