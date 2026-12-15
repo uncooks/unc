@@ -1227,7 +1227,14 @@ export async function goalSettlementRecipientAllowedInTransaction(
   recipientTaskId: string,
 ): Promise<boolean> {
   if (recipientTaskId === childTaskId) return true;
-  if (!(await resolveDirectGoalBridgePair(tx, recipientTaskId, childTaskId))) return false;
+  const pair = await resolveGoalBridgePair(tx, recipientTaskId, childTaskId);
+  if (!pair) return false;
+  if (pair.goal.kind === "goal") {
+    // An explicit goalie-requested round reports to its requester even when
+    // the child normally routes its own reviews to members.
+    if (pair.child.parentTaskId !== pair.goal.id || pair.child.relatedTaskId !== pair.goal.id)
+      return false;
+  } else if (!isDirectGoalBridgePair(pair.goal, pair.child)) return false;
   const permission = await childInputAdmission(tx, {
     taskId: recipientTaskId,
     sourceChildTaskId: childTaskId,

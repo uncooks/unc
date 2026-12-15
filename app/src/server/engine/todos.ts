@@ -52,6 +52,7 @@ import { takeOverTerminalMemoryRepairCycle } from "./memory/terminal-repair-owne
 import type { AvailableAction } from "@/lib/task-state/dto";
 import { matchQuestionAnswers } from "@/lib/question-answer";
 import type { AppDb } from "@/server/db/client";
+import { withReadConnection } from "@/server/db/read-connection";
 import { appendPublicationTail } from "@/server/replica/publication-batch";
 import { collectPostcommitPublication } from "@/server/scheduler/dispatch-collection";
 import type { Tx } from "@/server/task-state/tx";
@@ -238,14 +239,11 @@ export interface BrowserQuestionCommand {
   action: AvailableAction;
 }
 
-interface BrowserQuestionActionGuard {
+interface ValidatedBrowserQuestionAction {
   advisoryQuestion?: QuestionWithGoal;
   todoId: string;
   state: TaskLifecycleState;
   replay: boolean;
-}
-
-interface ValidatedBrowserQuestionAction extends BrowserQuestionActionGuard {
   command: BrowserQuestionCommand;
 }
 
@@ -278,14 +276,6 @@ function browserQuestionActionUnavailableReason(
   if (action.ownerKind !== "todo" || action.ownerId !== question.id)
     return `${action.kind} targets ${action.ownerKind} ${action.ownerId}, not question ${question.id}`;
   return null;
-}
-
-function browserQuestionActionAvailable(
-  state: TaskLifecycleState | null,
-  question: Parameters<typeof browserQuestionActionUnavailableReason>[1],
-  action: AvailableAction,
-): boolean {
-  return browserQuestionActionUnavailableReason(state, question, action) === null;
 }
 
 function questionParentMovedError(
@@ -328,11 +318,12 @@ export async function runBrowserQuestionAction<T>(
   opts: {
     taskId: string;
     todoSeq: number;
-    command: BrowserQuestionCommand;
+    /** A bound command, or browser scope verification and binding on the advisory reader. */
+    command: BrowserQuestionCommand | ((reader: AppDb) => Promise<BrowserQuestionCommand>);
     /** Deterministic concurrency seam; production callers leave this unset. */
     afterValidationBeforeClaim?: () => void | Promise<void>;
   },
-  operation: (guard: BrowserQuestionActionGuard) => Promise<T>,
+  operation: (guard: ValidatedBrowserQuestionAction) => Promise<T>,
 ): Promise<T> {
   const prior = questionActionLocks.get(opts.taskId) ?? Promise.resolve();
   let release!: () => void;
@@ -343,78 +334,65 @@ export async function runBrowserQuestionAction<T>(
   questionActionLocks.set(opts.taskId, tail);
   await prior;
   try {
-    const [prepared] = await db
-      .select({
-        question: todos,
-        state: taskStates,
-        parentTaskId: tasks.parentTaskId,
-        questionProjectId: tasks.projectId,
-        questionCreatorUserId: tasks.createdBy,
-      })
-      .from(todos)
-      .leftJoin(taskStates, eq(taskStates.taskId, todos.taskId))
-      .innerJoin(tasks, eq(tasks.id, todos.taskId))
-      .where(and(eq(todos.taskId, opts.taskId), eq(todos.seq, opts.todoSeq)))
-      .limit(1);
-    const todoRows = prepared ? [prepared.question] : [];
-    const state = prepared?.state ? taskLifecycleStateFromRow(prepared.state) : null;
-    const todoId = todoRows[0]?.id;
-    const { action, commandId } = opts.command;
-    if (todoId === undefined) {
-      throw new BrowserQuestionActionConflictError(
-        `Question #${String(opts.todoSeq)} not found on task ${opts.taskId}`,
-      );
-    }
-    if (action.ownerKind !== "todo" || action.ownerId !== todoId) {
-      throw new BrowserQuestionActionConflictError(
-        `${action.kind} targets ${action.ownerKind} ${action.ownerId}, not question ${todoId}`,
-      );
-    }
+    const guard = await withReadConnection(db, async (reader) => {
+      const command =
+        typeof opts.command === "function" ? await opts.command(reader) : opts.command;
+      const { action, commandId } = command;
+      const [prepared] = await reader
+        .select({
+          question: todos,
+          state: taskStates,
+          parentTaskId: tasks.parentTaskId,
+          questionProjectId: tasks.projectId,
+          questionCreatorUserId: tasks.createdBy,
+        })
+        .from(todos)
+        .leftJoin(taskStates, eq(taskStates.taskId, todos.taskId))
+        .innerJoin(tasks, eq(tasks.id, todos.taskId))
+        .where(and(eq(todos.taskId, opts.taskId), eq(todos.seq, opts.todoSeq)))
+        .limit(1);
+      const state = prepared?.state ? taskLifecycleStateFromRow(prepared.state) : null;
+      if (!prepared)
+        throw new BrowserQuestionActionConflictError(
+          `Question #${String(opts.todoSeq)} not found on task ${opts.taskId}`,
+        );
+      const { question } = prepared;
+      if (action.ownerKind !== "todo" || action.ownerId !== question.id)
+        throw new BrowserQuestionActionConflictError(
+          `${action.kind} targets ${action.ownerKind} ${action.ownerId}, not question ${question.id}`,
+        );
 
-    if (state !== null && browserQuestionActionAvailable(state, todoRows[0] ?? null, action)) {
-      await opts.afterValidationBeforeClaim?.();
-      return await operation({
-        todoId,
+      const unavailable = browserQuestionActionUnavailableReason(state, question, action);
+      if (
+        state === null ||
+        (unavailable !== null &&
+          !(await browserQuestionCommandCommitted(
+            reader,
+            opts.taskId,
+            question.pendingAnswer,
+            commandId,
+          )))
+      )
+        throw new BrowserQuestionActionConflictError(
+          unavailable ?? `Question ${question.id} is no longer offered for ${action.kind}`,
+        );
+
+      return {
+        todoId: question.id,
         state,
-        advisoryQuestion: prepared
-          ? {
-              ...prepared.question,
-              parentTaskId: prepared.parentTaskId,
-              questionProjectId: prepared.questionProjectId,
-              questionCreatorUserId: prepared.questionCreatorUserId,
-            }
-          : undefined,
-        replay: false,
-      });
-    }
-
-    if (
-      state === null ||
-      !(await browserQuestionCommandCommitted(
-        db,
-        opts.taskId,
-        todoRows[0]?.pendingAnswer ?? null,
-        commandId,
-      ))
-    ) {
-      throw new BrowserQuestionActionConflictError(
-        browserQuestionActionUnavailableReason(state, todoRows[0] ?? null, action) ??
-          `Question ${todoId} is no longer offered for ${action.kind}`,
-      );
-    }
-    return await operation({
-      todoId,
-      state,
-      advisoryQuestion: prepared
-        ? {
-            ...prepared.question,
-            parentTaskId: prepared.parentTaskId,
-            questionProjectId: prepared.questionProjectId,
-            questionCreatorUserId: prepared.questionCreatorUserId,
-          }
-        : undefined,
-      replay: true,
+        advisoryQuestion: {
+          ...question,
+          parentTaskId: prepared.parentTaskId,
+          questionProjectId: prepared.questionProjectId,
+          questionCreatorUserId: prepared.questionCreatorUserId,
+        },
+        replay: unavailable !== null,
+        command,
+      };
     });
+    // The advisory connection is released before any prelock or write begins.
+    if (!guard.replay) await opts.afterValidationBeforeClaim?.();
+    return await operation(guard);
   } finally {
     release();
     if (questionActionLocks.get(opts.taskId) === tail) questionActionLocks.delete(opts.taskId);
