@@ -807,6 +807,117 @@ describe("account Git PAT administration", () => {
     expect(await getEnvelopeWithIdentity(db, slot(integrationId))).toEqual(originalSecret);
   });
 
+  it.each([
+    { scenario: "five undated memberships expire", count: 5, mixed: false },
+    {
+      scenario: "early expiry and transient checks precede a later stronger denial",
+      count: 6,
+      mixed: true,
+    },
+  ])("checks every GitLab repository on refresh when $scenario", async ({ count, mixed }) => {
+    await connect();
+    await seedProject(p1);
+    const tokenExpiresAt = "2099-06-01T00:00:00Z";
+    const retainedDeadline = "2098-06-01T00:00:00Z";
+    const elapsed = "2000-01-01T00:00:00Z";
+    const repos = Array.from({ length: count }, (_, i) => ({
+      ...proof(`${gitlabOrigin}/Team/Group/Repo-${i}`, String(61 + i), "gitlab"),
+      expiresAt: tokenExpiresAt,
+      membershipExpiresAt: mixed && i === 1 ? retainedDeadline : null,
+    }));
+    for (const repo of repos) evidence.set(repo.repoUrl, repo);
+    const { integrationId } = await caller.accountGitPat.create({
+      ...(await input(
+        repos.map((repo) => repo.repoUrl),
+        "gitlab",
+      )),
+      access: { mode: "all_projects" },
+    });
+    const before = await detail(integrationId);
+    const secret = await getEnvelopeWithIdentity(db, slot(integrationId));
+    const previousCoverage = await verifiedPatCoverage(db, accountId, integrationId);
+    expect(previousCoverage.map((entry) => entry.membershipExpiresAt)).toEqual(
+      repos.map((repo) => repo.membershipExpiresAt),
+    );
+    const read = (forgeRepoId: string) =>
+      readEligibleAccountPats(db, {
+        accountId,
+        projectId: p1,
+        provider: "gitlab",
+        origin: gitlabOrigin,
+        forgeRepoId,
+      });
+    for (const repo of repos) expect(await read(repo.repoId)).toMatchObject([{ integrationId }]);
+
+    const expiredIds = new Set(
+      repos.filter((_, i) => !mixed || i === 0 || i === 4).map((repo) => repo.repoId),
+    );
+    for (const [i, repo] of repos.entries()) {
+      if (expiredIds.has(repo.repoId)) {
+        evidence.set(repo.repoUrl, {
+          denied: "membership_expired",
+          repoId: repo.repoId,
+          membershipExpiresAt: elapsed,
+        });
+      } else if (i === 1) {
+        evidence.set(repo.repoUrl, { ...repo, membershipExpiresAt: null });
+      } else if (i === 2) {
+        evidence.set(repo.repoUrl, { denied: "transient" });
+      } else if (i === 5) {
+        evidence.set(repo.repoUrl, { denied: "credential_rejected" });
+      }
+    }
+
+    send.mockClear();
+    const expectedDenial = mixed ? "credential_rejected" : "git_pat_membership_expired";
+    await expect(caller.accountGitPat.refresh(await baseline(integrationId))).rejects.toMatchObject(
+      {
+        code: "PRECONDITION_FAILED",
+        message: expectedDenial,
+      },
+    );
+    const checked = send.mock.calls.map(([, command]) => {
+      if (command.type !== "ProviderOp" || command.op.type !== "verifyGitPatRepository") {
+        throw new Error("Unexpected refresh command");
+      }
+      return { repoUrl: command.repoUrl, repoId: command.op.expectedRepositoryId };
+    });
+    expect(checked.sort((a, b) => a.repoUrl.localeCompare(b.repoUrl))).toEqual(
+      repos.map(({ repoUrl, repoId }) => ({ repoUrl, repoId })),
+    );
+    expect(await verifiedPatCoverage(db, accountId, integrationId)).toEqual(
+      previousCoverage.map((entry) =>
+        expiredIds.has(entry.forgeRepoId) ? { ...entry, membershipExpiresAt: elapsed } : entry,
+      ),
+    );
+    expect(await rows()).toMatchObject([
+      {
+        healthError: mixed ? expectedDenial : null,
+        lifecycleRevision: before.lifecycleRevision + 1,
+        accessRevision: before.accessRevision,
+      },
+    ]);
+    expect(await detail(integrationId)).toMatchObject({
+      status: mixed ? "unhealthy" : "membership_expired",
+      expiresAt: tokenExpiresAt,
+    });
+    for (const repo of repos) expect(await read(repo.repoId)).toEqual([]);
+
+    for (const repo of repos) evidence.set(repo.repoUrl, { ...repo, membershipExpiresAt: null });
+    await caller.accountGitPat.refresh(await baseline(integrationId));
+    expect(await getEnvelopeWithIdentity(db, slot(integrationId))).toEqual(secret);
+    expect(await rows()).toMatchObject([{ healthError: null }]);
+    expect(
+      (await verifiedPatCoverage(db, accountId, integrationId)).map((entry) => ({
+        forgeRepoId: entry.forgeRepoId,
+        membershipExpiresAt: entry.membershipExpiresAt,
+      })),
+    ).toEqual(repos.map((repo) => ({ forgeRepoId: repo.repoId, membershipExpiresAt: null })));
+    for (const repo of repos) {
+      expect(await read(repo.repoId)).toMatchObject([{ integrationId, expiresAt: tokenExpiresAt }]);
+    }
+  });
+
   it("keeps a legacy GitLab coverage entry with no membership deadline eligible", async () => {
     await connect();
     await seedProject(p1);
