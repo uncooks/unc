@@ -547,17 +547,6 @@ async function sendHook<Operation extends RemoteHookOperation>(
   const operation = remoteHookOperationSchema.parse(input.operation);
   assertOperation(fence, operation);
   const target = fence.target;
-  const runtime = await selectRuntimeForProviderOp(db, {
-    accountId: target.accountId,
-    requiredCapability: REPOSITORY_BOUND_HOOKS_CAPABILITY,
-  }).catch(preflightError);
-  const authority = authorityForRuntime(runtime.id);
-  if (
-    !authority ||
-    authority.connectionId !== runtime.activeConnectionId ||
-    authority.activeConnectionSeq !== runtime.activeConnectionSeq
-  )
-    throw runtimeSessionSupersededError(runtime.name, { mutationUnsent: true });
   const owner = journalOwner(fence);
   const admitted = await withUnsentDispatchContention("remote hook preparation", () =>
     db.transaction((tx) => lockHookAdmission(tx, fence, operation, "prepare")),
@@ -592,7 +581,21 @@ async function sendHook<Operation extends RemoteHookOperation>(
     },
   }).catch(preflightError);
   let transportInvoked = false;
+  // Refused authority cannot wake a runtime. Check the owner and failure gate
+  // before runtime availability so deletion can settle a definitive refusal.
   const result = await withExternalCause(admission, async () => {
+    const runtime = await selectRuntimeForProviderOp(db, {
+      accountId: target.accountId,
+      requiredCapability: REPOSITORY_BOUND_HOOKS_CAPABILITY,
+    }).catch(preflightError);
+    const authority = authorityForRuntime(runtime.id);
+    if (
+      !authority ||
+      authority.connectionId !== runtime.activeConnectionId ||
+      authority.activeConnectionSeq !== runtime.activeConnectionSeq
+    )
+      throw runtimeSessionSupersededError(runtime.name, { mutationUnsent: true });
+
     const lease = await withUnsentDispatchContention("remote hook lease", () =>
       db.transaction(async (tx) => {
         const current = await lockHookAdmission(tx, admitted.fence, operation, "reserve");

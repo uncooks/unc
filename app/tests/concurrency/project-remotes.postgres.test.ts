@@ -8,6 +8,7 @@ import { z } from "zod";
 import type { JsonValue } from "@/lib/json-value";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { importExecutionRepoOwner } from "@/server/engine/execution-repo-owner-import";
+import { requestHardDeletion } from "@/server/engine/hard-deletion";
 import { offlineBackfill } from "@/server/git/offline-backfill";
 import { digest, originalPatAuthority, originalWebhookRemote } from "@/server/git/legacy-authority";
 import { rotateAppSecrets } from "@/server/app-secrets/rotate";
@@ -65,6 +66,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { gitTokenBinding } from "@/lib/sealed-secret";
 import {
   accounts,
+  hardDeletionRequests,
   members,
   projectHookCleanups,
   projectHookReconciles,
@@ -78,6 +80,7 @@ import {
   projectGitRemotes,
   projects,
   remoteBranchRules,
+  runtimes,
   secrets,
   tasks,
   users,
@@ -810,6 +813,91 @@ describePostgres("project remote storage", () => {
     const manifest = { snapshotId: "backup", snapshotAt: verifiedAt, projects: [proof, empty] };
     return { proof, manifest, source, stored, ciphertext, forgeAutomation };
   }
+
+  it("audits hard deletion of a revoked hook registrar without waking a compatible runtime", async () => {
+    const { db } = first;
+    const { accountId, projectId } = owner;
+    const { manifest } = await populated();
+    const { baseline } = await offlineBackfill(db, manifest, dry);
+    await offlineBackfill(db, manifest, { mode: "apply", baseline, cutoverReady: true });
+    const remote = must(await originalWebhookRemote(db, owner), "installed original hook");
+    const ref = { ...owner, remoteId: remote.id };
+    const { credentialWitness } = await remoteHookDispatch.prepare(db, ref);
+    expect(remote).toMatchObject({ webhookId: "17", webhookCredentialWitness: credentialWitness });
+    await db.insert(runtimes).values({
+      id: "asleep",
+      accountId,
+      name: "asleep",
+      apiKeyHash: "fixture",
+      status: "idle",
+      type: "unc_cloud",
+      capabilities: [REPOSITORY_BOUND_HOOKS_CAPABILITY],
+    });
+    const actorUserId = "hook-admin";
+    await db
+      .insert(users)
+      .values({ id: actorUserId, name: "Hook admin", email: "hook-admin@example.test" });
+    await db.insert(members).values({
+      id: actorUserId,
+      organizationId: accountId,
+      userId: actorUserId,
+      role: "admin",
+      createdAt: new Date(),
+    });
+    const { integrationId, lifecycleRevision, accessRevision } = credentialWitness;
+    await setGitPatAccess(db, {
+      accountId,
+      actorUserId,
+      integrationId,
+      lifecycleRevision,
+      accessRevision,
+      access: { mode: "selected_projects", projectIds: ["two"] },
+    });
+    await expect(remoteHookDispatch.prepare(db, ref)).rejects.toThrow(
+      "Repository connection changed",
+    );
+    await requestHardDeletion(db, {
+      target: { kind: "project", ...owner },
+      actorUserId,
+      forceAbandonSlackCanvases: false,
+      forceAbandonSlackTokens: false,
+    });
+    const cleanup = createRemoteHookCleanup({
+      dispatch: remoteHookDispatch,
+      admission: remoteHookDelivery,
+    });
+    const teardown = () => cleanup.teardownForDeletion(db, { ...owner, requestId: projectId });
+    expect(await teardown()).toEqual({ settled: true, notBefore: null });
+    expect(await teardown()).toEqual({ settled: true, notBefore: null });
+
+    const [journal] = await db
+      .select()
+      .from(projectHookCleanups)
+      .where(eq(projectHookCleanups.remoteId, remote.id));
+    expect(journal).toMatchObject({
+      deletionRequestId: projectId,
+      credentialWitness,
+      forgeRepoId: remote.forgeRepoId,
+      hookId: "17",
+      providerDispatchStartedAt: null,
+      outcome: "gave_up",
+      retryLastError: "hook_credential_unavailable",
+    });
+    const [request] = await db
+      .select()
+      .from(hardDeletionRequests)
+      .where(eq(hardDeletionRequests.id, projectId));
+    expect(request?.abandonedHooks).toMatchObject([
+      {
+        projectId,
+        remoteId: remote.id,
+        repoUrl: remote.repoUrl,
+        hookId: "17",
+        reason: "hook_credential_unavailable",
+      },
+    ]);
+    expect(await db.transaction((tx) => cleanup.settledForDeletion(tx, [projectId]))).toBe(true);
+  });
 
   it.each(["github", "gitlab"] as const)(
     "composes migrated %s ingress, reconciliation, replay and retirement with repository-bound dispatch",
