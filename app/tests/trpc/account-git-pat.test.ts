@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { createTRPCClient, httpLink } from "@trpc/client";
 import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
@@ -1032,6 +1032,71 @@ describe("account Git PAT administration", () => {
     );
     expect(await lastCandidate()).toEqual([]);
   });
+
+  it.each([4, 5])(
+    "uses the estimated token deadline only to schedule another batch (%i repositories)",
+    async (count) => {
+      await connect();
+      const { rows: clocks } = await db.execute<{ deadline: string }>(
+        sql`SELECT (clock_timestamp() + interval '60 seconds')::text AS deadline`,
+      );
+      const deadline = clocks[0]?.deadline;
+      if (!deadline) throw new Error("Missing database deadline fixture");
+      const expiresAt = new Date(deadline).toISOString();
+      const repos = Array.from({ length: count }, (_, i) =>
+        proof(`${origin}/team/scheduling-${i}`, String(200 + i)),
+      );
+      for (const repo of repos) evidence.set(repo.repoUrl, { ...repo, expiresAt });
+      const { integrationId } = await caller.accountGitPat.create(
+        await input(repos.map((repo) => repo.repoUrl)),
+      );
+      const before = await detail(integrationId);
+      expect(before).toMatchObject({ status: "verified", expiresAt });
+      const starting = await baseline(integrationId);
+      for (const repo of repos) evidence.set(repo.repoUrl, repo);
+      const fifth = repos[4];
+      if (fifth) evidence.set(fifth.repoUrl, { denied: "credential_rejected" });
+
+      send.mockClear();
+      const respond = send.getMockImplementation();
+      if (!respond) throw new Error("Missing runtime response fixture");
+      let monotonic = performance.now();
+      let completed = 0;
+      const clock = vi.spyOn(performance, "now").mockImplementation(() => monotonic);
+      try {
+        await send.withImplementation(
+          async (...args) => {
+            const ack = await respond(...args);
+            if (++completed === 4) monotonic += 75_000;
+            return ack;
+          },
+          async () => {
+            const refresh = caller.accountGitPat.refresh(starting);
+            if (count === 4) await expect(refresh).resolves.toEqual({ integrationId });
+            else
+              await expect(refresh).rejects.toMatchObject({
+                code: "PRECONDITION_FAILED",
+                message: "transient",
+              });
+          },
+        );
+      } finally {
+        clock.mockRestore();
+      }
+
+      expect(completed).toBe(4);
+      expect(send.mock.calls).toHaveLength(4);
+      const after = await detail(integrationId);
+      if (count === 5) expect(after).toEqual(before);
+      else
+        expect(after).toMatchObject({
+          status: "verified",
+          expiresAt,
+          lifecycleRevision: starting.lifecycleRevision + 1,
+          accessRevision: starting.accessRevision,
+        });
+    },
+  );
 
   it("stops starting GitLab refresh batches at the budget and settles completed evidence", async () => {
     await connect();
