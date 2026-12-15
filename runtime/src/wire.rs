@@ -4231,20 +4231,18 @@ fn validate_repo_url(route: &str, allow_historical_http: bool) -> Result<(), Str
 
 fn validate_repo_owner(route: &str, owner: &VerifiedRepoOwner) -> Result<(), String> {
     validate_repo_url(route, false)?;
-    let actual_origin = crate::kbs::envelope::canonical_origin(route)?;
-    let owner_origin = match (owner.provider, actual_origin.as_str()) {
-        (crate::types::GitProviderKind::Github, "https://www.github.com") => "https://github.com",
-        _ => actual_origin.as_str(),
-    };
-    let id = &owner.repository_id;
-    if id.is_empty()
-        || id.len() > 20
-        || id.starts_with('0')
-        || !id.bytes().all(|byte| byte.is_ascii_digit())
-        || owner.forge_origin.len() > 1024
-        || owner_origin != owner.forge_origin
-    {
+    if owner.forge_origin.len() > 1024 {
         return Err("invalid verified git repository owner".into());
+    }
+    let binding = crate::repo::RepoBinding::new(
+        route,
+        owner.provider,
+        &owner.forge_origin,
+        &owner.repository_id,
+    )
+    .map_err(|_| "invalid verified git repository owner")?;
+    if binding.owner().forge_origin != owner.forge_origin {
+        return Err("noncanonical verified git repository origin".into());
     }
     Ok(())
 }
@@ -6340,7 +6338,7 @@ mod tests {
             ("GitPushSsh", "sshPrivateKey"),
             ("ProvideAuthInput", "input"),
         ] {
-            let mut command = serde_json::json!({"type":kind,"agentId":"42","repoUrl":"https://example.com/repo", "verifiedOwner": {"provider":"github","forgeOrigin":"https://example.com","repositoryId":"17"},"branch":"main","pushId":"push","adapterType":"codex"});
+            let mut command = serde_json::json!({"type":kind,"agentId":"42","repoUrl":"https://example.com/repo", "verifiedOwner": {"provider":"gitlab","forgeOrigin":"https://example.com","repositoryId":"17"},"branch":"main","pushId":"push","adapterType":"codex"});
             command[field] = serde_json::json!("plaintext-secret");
             assert!(serde_json::from_value::<WireCommand>(command).is_err());
         }
@@ -6367,8 +6365,8 @@ mod tests {
                 "projectSlug": "unc",
                 "files": [],
             "gitConfig": {
-                "repoUrl": "https://example.com/owner/repo", "verifiedOwner": {"provider":"github","forgeOrigin":"https://example.com","repositoryId":"17"},
-                "authScheme": "github_token", "gitToken": "",
+                "repoUrl": "https://example.com/owner/repo", "verifiedOwner": {"provider":"gitlab","forgeOrigin":"https://example.com","repositoryId":"17"},
+                "authScheme": "gitlab_private_token", "gitToken": "",
                 "worktree": worktree
             }
         }))
@@ -9108,7 +9106,7 @@ mod tests {
         ] {
             let raw = serde_json::json!({
                 "v": PROTOCOL_VERSION, "kind": "command", "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
-                "command": {"type": "FetchRepo", "agentId": "42", "repoUrl": "https://example.com/repo", "verifiedOwner": {"provider":"github","forgeOrigin":"https://example.com","repositoryId":"17"},
+                "command": {"type": "FetchRepo", "agentId": "42", "repoUrl": "https://example.com/repo", "verifiedOwner": {"provider":"gitlab","forgeOrigin":"https://example.com","repositoryId":"17"},
                     "gitToken": null, "authScheme": null, "branch": branch}
             });
             let msg: ControlPlaneMessage = decode_message(&raw.to_string()).unwrap();
@@ -9127,7 +9125,7 @@ mod tests {
     fn bounded_fetch_validates_deadline() {
         for deadline in [0_u64, 1_800_000_000_000, 9_007_199_254_740_992] {
             let raw = serde_json::json!({"v":PROTOCOL_VERSION,"kind":"command","commandId":"fetch",
-                "command":{"type":"FetchRepo","agentId":"1","repoUrl":"https://forge/repo", "verifiedOwner": {"provider":"github","forgeOrigin":"https://forge","repositoryId":"17"},
+                "command":{"type":"FetchRepo","agentId":"1","repoUrl":"https://forge/repo", "verifiedOwner": {"provider":"gitlab","forgeOrigin":"https://forge","repositoryId":"17"},
                     "gitToken":null,"authScheme":null,"deadlineMs":deadline}});
             let msg: ControlPlaneMessage = decode_message(&raw.to_string()).unwrap();
             let result = wire_command_to_command(msg.command);
@@ -9144,8 +9142,8 @@ mod tests {
             "command": {
                 "type": "FetchRepo",
                 "agentId": "42",
-                "repoUrl": "https://example.com/owner/repo", "verifiedOwner": {"provider":"github","forgeOrigin":"https://example.com","repositoryId":"17"},
-                "authScheme": "github_token", "gitToken": "token-xyz"
+                "repoUrl": "https://example.com/owner/repo", "verifiedOwner": {"provider":"gitlab","forgeOrigin":"https://example.com","repositoryId":"17"},
+                "authScheme": "gitlab_private_token", "gitToken": "token-xyz"
             }
         }"#;
         let msg: ControlPlaneMessage = decode_message(raw).unwrap();
@@ -9162,7 +9160,10 @@ mod tests {
             } => {
                 assert_eq!(branch, None);
                 assert_eq!(deadline_ms, None);
-                assert_eq!(auth_scheme, Some(crate::types::GitAuthScheme::GithubToken));
+                assert_eq!(
+                    auth_scheme,
+                    Some(crate::types::GitAuthScheme::GitlabPrivateToken)
+                );
                 assert_eq!(agent_id.to_string(), "42");
                 assert_eq!(repo_url, "https://example.com/owner/repo");
                 assert_eq!(git_token, "token-xyz");

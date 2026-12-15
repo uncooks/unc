@@ -443,6 +443,28 @@ fn secret_vector(purpose: &str) -> Value {
 fn sealed(purpose: &str) -> Value {
     secret_vector(purpose)["envelope"].clone()
 }
+fn sealed_named(name: &str) -> Value {
+    secret_vectors()["envelopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["name"] == name)
+        .unwrap_or_else(|| panic!("missing sealed vector {name}"))["envelope"]
+        .clone()
+}
+
+fn github_owner(id: &str) -> Value {
+    json!({"provider":"github", "forgeOrigin":"https://github.com", "repositoryId":id})
+}
+
+fn gitlab_owner() -> Value {
+    json!({"provider":"gitlab", "forgeOrigin":"https://gitlab.example", "repositoryId":"91"})
+}
+
+fn gitlab_probe_credential() -> Value {
+    json!({"gitToken":sealed_named("gitlab-project-probe"), "authScheme":"gitlab_private_token"})
+}
+
 fn sealed_for_target(purpose: &str, target: &str) -> Value {
     secret_vectors()["envelopes"]
         .as_array()
@@ -818,7 +840,7 @@ fn secret_operations() -> Value {
     let mut cases = Vec::new();
     let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV:prepare-repo";
     cases.push(json!({"name":"prepare-repo", "message":command_message(id, json!({
-        "type":"PrepareRepo", "repoUrl":"https://github.com/owner/repo", "gitToken":sealed("git-token"), "authScheme":"github_token"
+        "type":"PrepareRepo", "repoUrl":"https://github.com/owner/repo", "verifiedOwner":github_owner("17"), "gitToken":sealed("git-token"), "authScheme":"github_token"
     })), "acks":[CommandAckMessage::accepted(id.into())]}));
     for (index, op) in provider_operations().into_iter().enumerate() {
         let op_json = serde_json::to_value(&op).unwrap();
@@ -959,9 +981,13 @@ fn secret_operations() -> Value {
             "git-push-explicit-lease"
         };
         let id = format!("01ARZ3NDEKTSV4RRFFQ69G5FAV:{name}");
-        let mut command = json!({"type":if ssh {"GitPushSsh"} else {"GitPush"}, "agentId":"1", "repoUrl":"https://github.com/owner/repo", "branch":"feature/x", "pushId":"explicit-lease", "prePushHookTimeoutSecs":60, "expectedRemoteHeadSha":"a".repeat(40)});
+        let mut command = json!({"type":if ssh {"GitPushSsh"} else {"GitPush"}, "agentId":"1", "repoUrl":"https://github.com/owner/repo", "verifiedOwner":github_owner("17"), "branch":"feature/x", "pushId":"explicit-lease", "prePushHookTimeoutSecs":60, "expectedRemoteHeadSha":"a".repeat(40)});
         if ssh {
             command["sshPrivateKey"] = sealed("ssh-key");
+            command["taskId"] = json!("9");
+            command["worktreePath"] = json!("/runtime/repos/worktrees/opaque-bucket/1");
+            command["expectedExecutionGeneration"] = json!(7);
+            command["expectedSpawnIncarnationId"] = json!("00000000-0000-4000-8000-00000000c005");
         } else {
             command["gitToken"] = sealed("git-token");
             command["authScheme"] = json!("github_token");
@@ -969,6 +995,14 @@ fn secret_operations() -> Value {
         }
         cases.push(json!({"name":name, "message":command_message(&id, command), "acks":[CommandAckMessage::accepted_with_result(id.clone(), json!({"pushId":"explicit-lease", "started":true}))]}));
     }
+    let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV:gitlab-oauth-push";
+    cases.push(json!({"name":"gitlab-oauth-push", "message":command_message(id, json!({
+        "type":"GitPush", "agentId":"1", "repoUrl":"https://gitlab.example/team/repo",
+        "verifiedOwner":gitlab_owner(), "branch":"feature/x", "pushId":"explicit-lease",
+        "prePushHookTimeoutSecs":60, "expectedRemoteHeadSha":"a".repeat(40),
+        "authScheme":"gitlab_oauth", "gitToken":sealed_named("gitlab-user-write"),
+        "probeCredential":gitlab_probe_credential(), "credentialExpiresAt":null
+    })), "acks":[CommandAckMessage::accepted_with_result(id.into(), json!({"pushId":"explicit-lease", "started":true}))]}));
     let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV:get-git-push-status";
     cases.push(json!({"name":"get-git-push-status","message":command_message(id, json!({
         "type":"GetGitPushStatus","agentId":"1","pushId":"push-credential-renewal"
@@ -986,9 +1020,19 @@ fn secret_operations() -> Value {
         json!({"name":"renew-git-push-credential","message":command_message(id, json!({
         "type":"RenewGitPushCredential","pushId":"push-credential-renewal",
         "renewalId":"00000000-0000-4000-8000-00000000c004",
-        "repoUrl":"https://github.com/owner/repo","gitToken":sealed("git-token"),
+        "repoUrl":"https://github.com/owner/repo","verifiedOwner":github_owner("17"),"gitToken":sealed("git-token"),
         "authScheme":"github_token","credentialExpiresAt":null
     })),"acks":[CommandAckMessage::accepted(id.into())]}),
+    );
+    let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV:renew-gitlab-oauth-credential";
+    cases.push(
+        json!({"name":"renew-gitlab-oauth-credential","message":command_message(id, json!({
+        "type":"RenewGitPushCredential","pushId":"push-credential-renewal",
+        "renewalId":"00000000-0000-4000-8000-00000000c004",
+        "repoUrl":"https://gitlab.example/team/repo", "verifiedOwner":gitlab_owner(),
+        "authScheme":"gitlab_oauth", "gitToken":sealed_named("gitlab-user-write"),
+        "probeCredential":gitlab_probe_credential(), "credentialExpiresAt":null
+    })), "acks":[CommandAckMessage::accepted(id.into())]}),
     );
     let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV:mcp-oauth-refresh";
     let refresh = secret_vector("mcp-oauth-refresh");
@@ -1078,8 +1122,8 @@ fn spawn_message(command_id: &str, incarnation: &str) -> Value {
             "executionGeneration": 7,
             "adapterType": "codex",
             "config": {"model":"gpt-5.4","extraArgs":[],"env":{},"sealedEnv":{env["bind"]["label"].as_str().unwrap():env["envelope"]},"guardrailPolicy":{"commandPrefixes":[]},"inactivityIdleSecs":120,"autoCompactTokens":300000},
-            "gitConfig": {"repoUrl":"https://github.com/owner/repo", "authScheme": "github_token", "gitToken":git, "worktree":{"type":"Detached","parentBranch":"main"}},
-            "linkedRepos":[{"dirName":"linked", "repoUrl":"https://github.com/owner/linked", "authScheme": "github_token", "gitToken":git,"defaultBranch":"main"}],
+            "gitConfig": {"repoUrl":"https://github.com/owner/repo", "verifiedOwner":github_owner("17"), "authScheme": "github_token", "gitToken":git, "worktree":{"type":"Detached","parentBranch":"main"}},
+            "linkedRepos":[{"dirName":"linked", "repoUrl":"https://github.com/owner/linked", "verifiedOwner":github_owner("18"), "authScheme": "github_token", "gitToken":git,"defaultBranch":"main"}],
             "mcpConfig": {"mcpConfigRevision":8,"servers":direct_mcp_servers()},
             "projectSlug": "unc",
             "files": [{"path": "unc/wireframe/schema.json", "content": "{}"}],
