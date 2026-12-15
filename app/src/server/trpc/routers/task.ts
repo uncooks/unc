@@ -136,10 +136,7 @@ import {
   type CreateTaskWithLifecycleInput,
 } from "@/server/task-state/create";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
-import {
-  commitTaskCardMutation,
-  commitOptionalTaskCardMutation,
-} from "@/server/task-state/card-publication";
+import { commitOptionalTaskCardMutation } from "@/server/task-state/card-publication";
 import {
   compositeTaskEntitySelect,
   materializeSelectedTaskEntity,

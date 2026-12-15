@@ -20,6 +20,8 @@ import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import {
   readTaskExecutionRepository,
   pinnedRepositoryMatchesSnapshot,
+  TaskRepositoryExecutionHeld,
+  TaskRepositoryUnavailable,
 } from "@/server/git/task-repository";
 import { assertBranchRules } from "@/server/git/branch-rules";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
@@ -133,7 +135,11 @@ async function readLockedOwner(tx: AppDbOrTx, witness: OwnerWitness, updateAgent
       legacyProjectIdentity(project) !== witness.legacyProjectIdentity)
   )
     throw new ProjectRepositoryMismatchError();
-  const selected = await readTaskExecutionRepository(tx, task, project);
+  const selected = await readTaskExecutionRepository(tx, task, project).catch((error: unknown) => {
+    if (error instanceof TaskRepositoryUnavailable || error instanceof TaskRepositoryExecutionHeld)
+      throw new ProjectRepositoryMismatchError();
+    throw error;
+  });
   if (hashTaskStatePayload(selected) !== witness.repositoryIdentity)
     throw new ProjectRepositoryMismatchError();
   const [coord] = await tx
@@ -232,29 +238,28 @@ async function recordFetchNotice(
   cause: PublicFailureCause,
 ) {
   const { witness } = target;
-  const row = await db.transaction(async (tx) => {
-    if (!(await lockProjectRow(tx, witness.projectId, "share"))) return null;
-    await tx
-      .select({ id: tasks.id })
-      .from(tasks)
-      .where(eq(tasks.id, witness.taskId))
-      .for(TASK_ROW_LOCK);
-    try {
+  const row = await db
+    .transaction(async (tx) => {
+      if (!(await lockProjectRow(tx, witness.projectId, "share"))) return null;
+      await tx
+        .select({ id: tasks.id })
+        .from(tasks)
+        .where(eq(tasks.id, witness.taskId))
+        .for(TASK_ROW_LOCK);
       await readLockedOwner(tx, witness, false);
-    } catch (error) {
-      if (error instanceof ProjectRepositoryMismatchError || error instanceof TRPCError)
-        return null;
+      const result = await insertChatFailureEvent(tx, {
+        taskId: witness.taskId,
+        agentId: witness.agentId,
+        payload: { type: "SystemExternalFailed", operation, reason: publicFailureReason(cause) },
+        dedupeKey: `fetch-${operation === "fetch" ? "failed" : "warning"}:${witness.taskId}:${requestId}`,
+        publication: "caller",
+      });
+      return result.inserted ? result.row : null;
+    })
+    .catch((error: unknown) => {
+      if (error instanceof ProjectRepositoryMismatchError) return null;
       throw error;
-    }
-    const result = await insertChatFailureEvent(tx, {
-      taskId: witness.taskId,
-      agentId: witness.agentId,
-      payload: { type: "SystemExternalFailed", operation, reason: publicFailureReason(cause) },
-      dedupeKey: `fetch-${operation === "fetch" ? "failed" : "warning"}:${witness.taskId}:${requestId}`,
-      publication: "caller",
     });
-    return result.inserted ? result.row : null;
-  });
   if (row) await publishInsertedTaskEvent(db, row);
 }
 

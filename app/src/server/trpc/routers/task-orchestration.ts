@@ -124,7 +124,6 @@ import { runningTimeFor, stoppedAtFor } from "@/server/db/lifecycle";
 import {
   McpToolError,
   isMcpToolError,
-  deliverOrQueueToAgent,
   requestPendingInputDrain,
   type DeliveryResult,
 } from "@/server/engine/delivery";

@@ -9,7 +9,7 @@ import {
   spawnCoordinatorAndDeliverTask,
 } from "@/server/engine/scheduled-dispatch";
 import { must } from "../helpers/assert";
-import { scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
+import { updateTaskPolicy } from "../helpers/fixtures";
 
 import { flushBackgroundWork } from "@/server/engine/background";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
