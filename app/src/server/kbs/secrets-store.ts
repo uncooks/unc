@@ -1,3 +1,4 @@
+import { lockPatSlot, patSecretTimestamp } from "@/server/git/pat-storage";
 import { armAccountKeyReseal } from "./account-key-reseal-demand";
 import { lockAccountKeyGenerations } from "./account-custody";
 import { SECRET_NAMES } from "./secret-names";
@@ -66,10 +67,17 @@ export async function putSealedSecret(
         ? "Secret key must be active or retiring and belong to the account"
         : "Secret key must be active and belong to the account",
     });
+  const isPat = input.scope !== "runtime" && input.name === SECRET_NAMES.gitPatToken;
+  if (
+    isPat &&
+    (input.scope !== "account" ||
+      !(await lockPatSlot(tx, input.accountId, input.scopeId, envelope.bind)))
+  )
+    throw new TRPCError({ code: "BAD_REQUEST", message: "Invalid account PAT slot or binding" });
   const purpose: SecretBinding["purpose"] =
     input.scope === "runtime"
       ? "runtime-env"
-      : input.scope === "project" || input.name === SECRET_NAMES.gitlabBotToken
+      : isPat || input.scope === "project" || input.name === SECRET_NAMES.gitlabBotToken
         ? "git-token"
         : input.name.startsWith(SECRET_NAMES.mcpEnvPrefix)
           ? "mcp-env"
@@ -169,7 +177,10 @@ export async function getEnvelopeWithIdentity(
   const [row] = await db
     .select({
       secretId: secrets.id,
-      updatedAt: secrets.updatedAt,
+      updatedAt:
+        identity.scope === "account" && identity.name === SECRET_NAMES.gitPatToken
+          ? patSecretTimestamp()
+          : secrets.updatedAt,
       kid: secrets.kid,
       bindPurpose: secrets.bindPurpose,
       bindTarget: secrets.bindTarget,
@@ -195,7 +206,12 @@ export async function getEnvelopeWithIdentity(
     ct,
     bind: { purpose: row.bindPurpose, target: row.bindTarget, label: row.bindLabel },
   });
-  return { envelope, secretId: row.secretId, secretUpdatedAt: row.updatedAt.toISOString() };
+  return {
+    envelope,
+    secretId: row.secretId,
+    secretUpdatedAt:
+      typeof row.updatedAt === "string" ? row.updatedAt : row.updatedAt.toISOString(),
+  };
 }
 
 export async function getEnvelope(

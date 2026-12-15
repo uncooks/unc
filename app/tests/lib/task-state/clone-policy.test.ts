@@ -155,6 +155,7 @@ const FIELD_MATRIX = [
   ["planValidationPassOffset", "interactive_duplicate", "exclude"],
   ["resultValidationPassOffset", "interactive_duplicate", "exclude"],
   ["goalChildValidationEffort", "interactive_duplicate", "copy"],
+  ["remoteId", "interactive_duplicate", "exclude"],
   ["baseBranch", "interactive_duplicate", "copy"],
   ["coordinatorAgentOverride", "interactive_duplicate", "copy"],
   ["workerAgentOverrides", "interactive_duplicate", "copy"],
@@ -193,7 +194,7 @@ describe("TASK_CLONE_FIELD_POLICY", () => {
   });
 
   it("covers every tasks column once for the interactive purpose", () => {
-    expect(TASK_CLONE_COLUMNS).toHaveLength(110);
+    expect(TASK_CLONE_COLUMNS).toHaveLength(111);
     for (const column of TASK_CLONE_COLUMNS) {
       const rows = FIELD_MATRIX.filter(([c]) => c === column);
       expect(rows.map(([, p]) => p)).toEqual(["interactive_duplicate"]);

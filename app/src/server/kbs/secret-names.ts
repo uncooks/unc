@@ -1,4 +1,5 @@
 export const SECRET_NAMES = {
+  gitPatToken: "git_pat_token",
   gitToken: "git_token",
   /** Account scope, scopeId = the gitlab_bot integration id, bound to the host origin. */
   gitlabBotToken: "gitlab_bot_token",

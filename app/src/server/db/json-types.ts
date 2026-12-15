@@ -1438,11 +1438,40 @@ export type GitlabBotConfig = z.infer<typeof gitlabBotConfigSchema>;
 
 export type GitlabBotCoverageEntry = GitlabBotMembership;
 
+export const gitPatConfigSchema = z.strictObject({
+  provider: z.enum(["github", "gitlab"]),
+  origin: z.string().min(1),
+  owner: z.strictObject({ login: z.string().min(1), email: z.string().nullable() }),
+  expiresAt: z.iso.datetime().nullable(),
+  refreshSeq: z.number().int().nonnegative(),
+  verifiedSecret: z
+    .strictObject({
+      id: z.string().min(1),
+      updatedAt: z.iso.datetime({ precision: 6 }),
+    })
+    .nullable(),
+});
+export const gitPatCoverageSchema = z
+  .array(
+    z.strictObject({
+      forgeRepoId: z.string().regex(/^[1-9][0-9]{0,19}$/),
+      repoUrl: z.string().max(4096),
+      repoUrlKey: z.string().min(1),
+      verifiedAt: z.iso.datetime(),
+    }),
+  )
+  .max(2000);
+type GitPatCoverageEntry = z.infer<typeof gitPatCoverageSchema>[number];
+
 export type AccountIntegrationConfig =
+  | z.infer<typeof gitPatConfigSchema>
   | GitlabInstanceConfig
   | GithubAppInstallationConfig
   | GitlabBotConfig;
-export type AccountIntegrationCoverageEntry = GithubAppCoverageEntry | GitlabBotCoverageEntry;
+export type AccountIntegrationCoverageEntry =
+  | GithubAppCoverageEntry
+  | GitlabBotCoverageEntry
+  | GitPatCoverageEntry;
 
 /** The github_app entries of a stored coverage array. */
 export function githubAppCoverageEntries(

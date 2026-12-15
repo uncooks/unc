@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { GitProviderError } from "@/server/git/errors";
-import { normalizeGitHubRepoUrl } from "@/lib/sealed-secret";
+import { gitTokenBinding, normalizeGitHubRepoUrl } from "@/lib/sealed-secret";
 
 export type ParsedGitHubRepo = Readonly<{
   owner: string;
@@ -16,6 +16,10 @@ export type ParsedGitLabRepo = Readonly<{
 
 function stripGitSuffix(path: string): string {
   return path.replace(/\.git$/i, "");
+}
+
+function forgeProjectPath(url: URL): string {
+  return stripGitSuffix(url.pathname.replace(/^\/+|\/+$/g, ""));
 }
 
 const WEB_ORIGIN_HINT =
@@ -150,7 +154,7 @@ export function parseGitHubRepoUrl(repoUrl: string): ParsedGitHubRepo {
   if (host !== "github.com") {
     throw new GitProviderError("GitHub provider requires a github.com repo URL");
   }
-  const segments = stripGitSuffix(u.pathname.replace(/^\/+/, ""))
+  const segments = forgeProjectPath(u)
     .split("/")
     .filter((s) => s.length > 0);
   if (segments.length < 2) {
@@ -205,10 +209,52 @@ export function parseGitLabRepoUrl(repoUrl: string): ParsedGitLabRepo {
     throw new GitProviderError("Could not parse repository URL. Paste a full https:// link.");
   }
   requireHttpOrHttpsRepoUrl(u);
-  const path = stripGitSuffix(u.pathname.replace(/^\/+/, "")).replace(/\/$/, "");
+  const path = forgeProjectPath(u);
   if (!path) {
     throw new GitProviderError("GitLab repo URL must include a project path");
   }
   const apiBase = `${u.origin}/api/v4`;
   return { apiBase, projectPath: path };
+}
+
+// GitLab::PathRegex::PROJECT_WILDCARD_ROUTES (lib/gitlab/path_regex.rb).
+// Match complete routes only after a possible namespace/project pair.
+// The segment grammar already excludes the modern /-/ separator.
+const GITLAB_PROJECT_ROUTE =
+  /(?:^|\/)(?:badges|blame|blob|builds|commits|create|create_dir|edit|environments\/folders|files|find_file|gitlab-lfs\/objects|info\/lfs\/objects|new|preview|raw|refs|tree|update|wikis)(?:\/|$)/i;
+
+/**
+ * Storage syntax check only. Non-reserved GitLab aliases like issues/123 can
+ * also name nested projects; callers need forge or historical clone evidence.
+ */
+export function repositoryCoordinates(input: string) {
+  // WHATWG accepts missing or extra scheme slashes and can erase traversal
+  // before the raw path check sees a recognizable authority.
+  const raw = input.trim();
+  const invalid = "Expected a credential-free repository clone URL";
+  if (!/^https?:\/\/[^/\\?#@\s]+\//i.test(raw) || /[?#@]/.test(raw))
+    throw new GitProviderError(invalid);
+  const repoUrl = canonicalRepoUrl(raw);
+  const url = new URL(repoUrl);
+  const gitProvider = inferGitProvider(repoUrl);
+  // Reserve case variants together on both forges, even without an immutable ID.
+  // Keep the original path for transport and legacy identity comparisons.
+  const repoUrlKey = repositoryIdentityKey(repoUrl, gitProvider)?.toLowerCase();
+  const segments = stripGitSuffix(url.pathname.slice(1).replace(/\/$/, "")).split("/");
+  if (
+    !repoUrlKey ||
+    repoUrl.length > 4096 ||
+    segments.length < 2 ||
+    segments.some((part, index) => {
+      if (gitProvider === "github" && index === 1)
+        return !/^[a-zA-Z0-9_.-]+$/.test(part) || part === "." || part === "..";
+      return (
+        !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(part) || part.endsWith(".") || /\.git$/i.test(part)
+      );
+    }) ||
+    (gitProvider === "github" && (url.origin !== "https://github.com" || segments.length !== 2)) ||
+    (gitProvider === "gitlab" && GITLAB_PROJECT_ROUTE.test(segments.slice(2).join("/")))
+  )
+    throw new GitProviderError(invalid);
+  return { repoUrl, repoUrlKey, gitProvider, origin: gitTokenBinding(repoUrl).target };
 }

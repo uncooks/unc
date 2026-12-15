@@ -469,9 +469,13 @@ describe("updateStatus composite abandon action", () => {
         const peerId = await createParticipationPeer(db, s.accountId);
         const caller = taskOrchestrationRouter.createCaller(buildCtx(db, { ...s, userId: peerId }));
         const credentials = await abandonActionCredentials(db, taskId, "abandon-once");
-        await expect(
-          caller.updateStatus({ projectId: s.projectId, id: taskId, ...credentials }),
-        ).resolves.toMatchObject({ id: taskId });
+        const fresh = await caller.updateStatus({
+          projectId: s.projectId,
+          id: taskId,
+          ...credentials,
+        });
+        expect(fresh).toMatchObject({ id: taskId });
+        expect(fresh).not.toHaveProperty("remoteId");
         const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, taskId));
         expect(state).toMatchObject({ phase: "closed", outcome: "abandoned" });
         await expectTaskParticipation(db, taskId, s.userId, [peerId]);
@@ -479,9 +483,13 @@ describe("updateStatus composite abandon action", () => {
         expect(pending).toMatchObject([{ state: "pending", target: String(s.coordinator.id) }]);
         expect(await readTaskStatus(db, s.taskId)).toBe("cancelled");
 
-        await expect(
-          caller.updateStatus({ projectId: s.projectId, id: taskId, ...credentials }),
-        ).resolves.toMatchObject({ id: taskId });
+        const replayed = await caller.updateStatus({
+          projectId: s.projectId,
+          id: taskId,
+          ...credentials,
+        });
+        expect(replayed).toMatchObject({ id: taskId });
+        expect(replayed).not.toHaveProperty("remoteId");
         await expectTaskParticipation(db, taskId, s.userId, [peerId]);
         expect(cleanupTaskWorktrees).not.toHaveBeenCalled();
         expect(await cleanupEffects(db, s.taskId)).toEqual(pending);
@@ -708,9 +716,13 @@ describe("updateStatus on a merged pull request", () => {
       const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
       const credentials = await abandonActionCredentials(db, s.taskId, "archive-merged-once");
 
-      await expect(
-        caller.updateStatus({ projectId: s.projectId, id: s.taskId, ...credentials }),
-      ).resolves.toMatchObject({ id: s.taskId, outcome: "success" });
+      const fresh = await caller.updateStatus({
+        projectId: s.projectId,
+        id: s.taskId,
+        ...credentials,
+      });
+      expect(fresh).toMatchObject({ id: s.taskId, outcome: "success" });
+      expect(fresh).not.toHaveProperty("remoteId");
       expect(getPullRequestStatus).toHaveBeenCalledWith({ number: 91 });
       expect(await resolveTaskState(db, s.taskId)).toMatchObject({
         phase: "closed",
@@ -738,9 +750,13 @@ describe("updateStatus on a merged pull request", () => {
         },
       ]);
 
-      await expect(
-        caller.updateStatus({ projectId: s.projectId, id: s.taskId, ...credentials }),
-      ).resolves.toMatchObject({ id: s.taskId, outcome: "success" });
+      const replayed = await caller.updateStatus({
+        projectId: s.projectId,
+        id: s.taskId,
+        ...credentials,
+      });
+      expect(replayed).toMatchObject({ id: s.taskId, outcome: "success" });
+      expect(replayed).not.toHaveProperty("remoteId");
       expect(getPullRequestStatus).toHaveBeenCalledTimes(1);
       expect(
         await db
