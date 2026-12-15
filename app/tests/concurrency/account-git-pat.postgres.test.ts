@@ -8,6 +8,7 @@ import {
   accountIntegrations,
   accounts,
   members,
+  projectHookReconciles,
   projects,
   secrets,
   users,
@@ -22,10 +23,12 @@ import {
   setGitPatAccess,
 } from "@/server/git/pat-lifecycle";
 import { getAccountGitPat, previewAccountGitPatImpact } from "@/server/git/pat-projections";
-import { verifiedPatCoverage } from "@/server/git/pat-storage";
+import { digest, originalPatAuthority } from "@/server/git/legacy-authority";
+import { offlineBackfill } from "@/server/git/offline-backfill";
+import { patSecretTimestamp, verifiedPatCoverage } from "@/server/git/pat-storage";
 import { insertProjectRemote } from "@/server/git/project-remotes";
 import { LocalKbsBroker } from "@/server/kbs/key-broker";
-import { getEnvelopeWithIdentity, SECRET_NAMES } from "@/server/kbs/secrets-store";
+import { getEnvelopeWithIdentity, putSealedSecret, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
 import { awaitGateBeforeSettle, makeGate } from "../helpers/db-gate";
@@ -504,6 +507,90 @@ describePostgres("account Git PAT authority races", () => {
       forgeRepoId,
     });
   }
+
+  it("refreshes migrated coverage without widening grants and fences legacy witnesses on replacement", async () => {
+    const { db } = writer;
+    const projectId = PROJECT;
+    const repository = { repoUrl: GITLAB_REPO, gitProvider: "gitlab" as const, forgeRepoId: "41" };
+    await db
+      .update(projects)
+      .set({ ...repository, defaultBranch: "main" })
+      .where(eq(projects.id, projectId));
+    await putSealedSecret(db, {
+      accountId,
+      scope: "project",
+      scopeId: projectId,
+      name: SECRET_NAMES.gitToken,
+      ...(await sign(TOKEN, GITLAB_ORIGIN)),
+    });
+    await writer.query(
+      "update secrets set updated_at='2025-01-01 01:02:03.123456Z' where scope_id=$1",
+      [projectId],
+    );
+    await db.delete(projectHookReconciles).where(eq(projectHookReconciles.projectId, projectId));
+    const [stored] = await db
+      .select({ secret: secrets, stamp: patSecretTimestamp() })
+      .from(secrets)
+      .where(eq(secrets.scopeId, projectId));
+    if (!stored) throw new Error("Missing legacy PAT");
+    const { id, kid, bindPurpose, bindTarget, bindLabel, ciphertext, last4 } = stored.secret;
+    const verifiedAt = new Date().toISOString();
+    const pat = {
+      slot: "project/git_token",
+      secretId: id,
+      updatedAt: stored.stamp,
+      sealedDigest: digest([kid, bindPurpose, bindTarget, bindLabel, ciphertext, last4]),
+      owner: { login: "operator", email: null },
+      expiresAt: null,
+      membershipExpiresAt: new Date(Date.now() + 86400000).toISOString(),
+      tokenRepository: true,
+      tokenWrite: true,
+      principalPush: true,
+    };
+    const current = { ...repository, origin: GITLAB_ORIGIN, verifiedAt, webhookId: null, pat };
+    const manifest = {
+      snapshotId: "backup",
+      snapshotAt: verifiedAt,
+      projects: [
+        { accountId, projectId, current, code: [] },
+        { accountId, projectId: OTHER_PROJECT, current: null, code: [] },
+      ],
+    };
+    const { baseline } = await offlineBackfill(db, manifest, { mode: "preflight" });
+    await offlineBackfill(db, manifest, { mode: "apply", baseline, cutoverReady: true });
+    const witness = {
+      accountId,
+      projectId,
+      provider: repository.gitProvider,
+      repoUrl: repository.repoUrl,
+      forgeRepoId: repository.forgeRepoId,
+      secretId: id,
+      secretUpdatedAt: new Date(stored.stamp).toISOString(),
+    };
+    const original = await originalPatAuthority(db, witness);
+    if (!original) throw new Error("Missing migrated PAT");
+    const { integrationId } = original;
+    const admin = {
+      accountId,
+      actorUserId,
+      integrationId,
+      lifecycleRevision: 0,
+      accessRevision: 0,
+    };
+    await refreshGitPat(db, admin);
+    expect(await originalPatAuthority(db, witness)).toEqual(original);
+    expect(await gitlabCandidates("41")).toMatchObject([
+      { secretUpdatedAt: stored.stamp, expiresAt: null },
+    ]);
+    await replaceGitPat(db, {
+      ...admin,
+      lifecycleRevision: 1,
+      token: await sign(REPLACEMENT, GITLAB_ORIGIN),
+    });
+    expect(await originalPatAuthority(db, witness)).toBeNull();
+    expect(await gitlabCandidates("41")).toHaveLength(1);
+    expect((await snapshot(integrationId)).grants).toEqual([{ projectId }]);
+  });
 
   it("settles a newly learned GitLab membership deadline without dropping live sibling coverage", async () => {
     const now = Date.now();
