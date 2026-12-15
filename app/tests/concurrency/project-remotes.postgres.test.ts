@@ -2014,6 +2014,19 @@ describePostgres("project remote storage", () => {
         ),
       });
       expect(await originalPatAuthority(db, fixture.witness)).toBeNull();
+      const replacementStatus = await getRemoteForgeAutomationStatus(
+        db,
+        originalRef,
+        patBinding.runAsUserId,
+      );
+      expect(replacementStatus.status).toMatchObject({
+        ready: true,
+        state: "suspended",
+        connectionKey: `git_pat:${migrated.integrationId}`,
+        epoch: patBinding.epoch,
+      });
+      const beforeReplacementAttempt = await readInputsAndReplies();
+      const beforeReplacementReads = operations.length;
       const afterRevocation = JSON.stringify({
         ...fixture.prior.payload,
         issue: {
@@ -2022,13 +2035,23 @@ describePostgres("project remote storage", () => {
           html_url: "https://github.com/team/repo/issues/19",
         },
       });
-      expect([200, 404]).toContain(
-        (await direct("issues", afterRevocation, "after-pat-replacement")).status,
-      );
-      expect(await processFreshForge("github.issue.updated")).toBe(0);
+      expect((await direct("issues", afterRevocation, "after-pat-replacement")).status).toBe(200);
+      expect(
+        await processFreshForge("github.issue.updated", {
+          status: "settled",
+          decision: "ignored",
+          reason: "forge_automation_not_configured",
+        }),
+      ).toBe(1);
       expect(
         await db.select().from(tasks).where(eq(tasks.projectId, owner.projectId)),
       ).toHaveLength(5);
+      expect(await readInputsAndReplies()).toEqual(beforeReplacementAttempt);
+      expect(
+        operations
+          .slice(beforeReplacementReads)
+          .filter(({ op }) => op.type === "getCollaboratorPermission"),
+      ).toEqual([]);
     } finally {
       mint.mockRestore();
       await server.close();
