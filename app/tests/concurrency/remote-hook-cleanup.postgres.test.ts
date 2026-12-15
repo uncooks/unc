@@ -342,6 +342,58 @@ describePostgres("remote hook cleanup and retirement", () => {
     ).toBe(false);
   });
 
+  it("transfers a reconcile restore attempt without granting restore authority to cleanup", async () => {
+    const ref = { accountId, projectId, remoteId: "github" };
+    const repoUrl = "https://github.com/group/repo";
+    const callbackUrl = `https://unc.test/api/webhooks/${projectId}/${ref.remoteId}`;
+    const pat = { ...credentialWitness, kind: "git_pat" as const, integrationId: "original-pat" };
+    const attemptWitness = {
+      ...pat,
+      restore: { claimToken: randomUUID(), demandGeneration: 13, marker: "prior-app" },
+    };
+    await owner.db.insert(projectGitRemotes).values({
+      id: ref.remoteId,
+      accountId,
+      projectId,
+      name: ref.remoteId,
+      repoUrl,
+      repoUrlKey: "github.com/group/repo",
+      defaultBranch: "main",
+      gitProvider: "github",
+      origin: "https://github.com",
+      forgeRepoId: "73",
+      state: "attached",
+    });
+    await owner.db.insert(projectWebhookRegistrations).values({
+      id: randomUUID(),
+      projectId,
+      remoteId: ref.remoteId,
+      forgeRepoId: "73",
+      repoUrl,
+      provider: "github",
+      callbackUrl,
+      credentialWitness: attemptWitness,
+      state: "ready",
+      webhookId: "47",
+    });
+    expect(await owner.db.transaction((tx) => service.beginRetirement(tx, ref))).toMatchObject({
+      kind: "pending",
+    });
+    const [row] = await owner.db
+      .select()
+      .from(projectHookCleanups)
+      .where(eq(projectHookCleanups.remoteId, ref.remoteId));
+    expect(row?.credentialWitness).toEqual(pat);
+    await tick(ref.remoteId);
+    expect(attempts.at(-1)?.fence.credentialWitness).toEqual(pat);
+    expect(attempts.at(-1)?.operation).toMatchObject({
+      type: "deleteWebhook",
+      webhookId: "47",
+      expectedRepositoryId: "73",
+      webhookUrl: callbackUrl,
+    });
+  });
+
   it("hard deletion requires the exact live request and journals GitLab recovery before bound delete", async () => {
     const attemptId = randomUUID();
     await owner.db.insert(projectWebhookRegistrations).values({

@@ -35,11 +35,7 @@ import {
   type RemoteHookManualBlock,
   type RemoteHookOperation,
 } from "./remote-hook-contracts";
-import {
-  gateRemoteHookFailure,
-  remoteHookFailureKey,
-  settleRemoteHookFailure,
-} from "./remote-hook-failure";
+import { remoteHookFailureKey, settleRemoteHookFailure } from "./remote-hook-failure";
 import { isRuntimeAbsentError } from "./runtime-required";
 
 export type RemoteHookCleanupRow = typeof cleanups.$inferSelect;
@@ -151,10 +147,14 @@ function targetForAttempt(remote: Remote, row: Registration): RemoteHookCleanupT
     !row.callbackUrl
   )
     throw new Error("Hook attempt lacks matching frozen repository evidence");
+  // Restore demand authorizes registration, not cleanup. Retain all other
+  // fields for strict validation of the frozen credential generation.
+  const witness = { ...row.credentialWitness };
+  if ("restore" in witness) delete witness.restore;
   return {
     target: targetOf(remote),
     callback: callbackFor(refOf(remote), row.callbackUrl),
-    credentialWitness: remoteHookCredentialWitnessSchema.parse(row.credentialWitness),
+    credentialWitness: remoteHookCredentialWitnessSchema.parse(witness),
     installedGeneration: null,
     hookId: row.webhookId ?? `registration:${row.id}`,
     ...(row.webhookId ? {} : { registrationId: row.id }),
@@ -646,9 +646,9 @@ function failureOf(error: Error, row: RemoteHookCleanupRow) {
 export function createRemoteHookCleanup(deps: {
   dispatch: RemoteHookDispatchApi;
   admission: RemoteHookCleanupAdmission;
-  failure?: { gate: typeof gateRemoteHookFailure; settle: typeof settleRemoteHookFailure };
+  failure?: { settle: typeof settleRemoteHookFailure };
 }) {
-  const failure = deps.failure ?? { gate: gateRemoteHookFailure, settle: settleRemoteHookFailure };
+  const failure = deps.failure ?? { settle: settleRemoteHookFailure };
 
   async function run(db: AppDb, row: RemoteHookCleanupRow, now: Date): Promise<CleanupOutcome> {
     if (!row.claimToken) throw new Error("Cleanup claim required");
@@ -677,26 +677,16 @@ export function createRemoteHookCleanup(deps: {
       deletionRequestId: row.deletionRequestId,
       credentialWitness: input.credentialWitness,
     };
-    // This witness is used only on conclusive success under the same credential.
-    // Dispatch repeats admission after any in-claim credential renewal.
-    const admission = await failure.gate(db, {
-      target: input.target,
-      credential: input.credentialWitness,
-      operation: operation.type,
-      owner: cleanupWorkOwner(row),
-      firstFailedAt: row.retryFirstFailedAt,
-      now,
-    });
+    // Let dispatch reverify the original registrar before gating its actual generation.
+    // A gate for the frozen generation would let stale failure state obstruct renewal.
     try {
       if (operation.type === "findWebhookRegistration") {
         const result = await deps.dispatch.send(db, { fence, operation });
-        return { next: null, recoveredHookId: result.id, externalSuccess: admission };
+        return { next: null, recoveredHookId: result.id };
       }
       const result = await deps.dispatch.send(db, { fence, operation });
       // A 404 or callback mismatch is not proof of deletion, even for hard deletion.
-      return result?.notFound
-        ? { retryable: "hook_cleanup_unconfirmed" }
-        : { next: null, externalSuccess: admission };
+      return result?.notFound ? { retryable: "hook_cleanup_unconfirmed" } : { next: null };
     } catch (caught) {
       const error = asError(caught);
       const external = externalFailureFromError(error);
