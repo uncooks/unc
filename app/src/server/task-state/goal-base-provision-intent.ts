@@ -136,7 +136,7 @@ async function appendIntent(
   tx: Tx,
   taskId: string,
   actorId: string | null,
-  intent: import("@/lib/task-state/first-start-provision").GoalBaseProvisionIntent["intent"],
+  intent: ReturnType<typeof goalBaseProvisionIntentSchema.parse>["intent"],
 ) {
   await insertTaskEventRow(tx, {
     taskId,
