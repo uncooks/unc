@@ -641,10 +641,12 @@ async fn a_linked_checkout_is_refused_when_the_bare_store_has_no_origin() {
     let config_before = fs::read_to_string(bare.join("config")).unwrap();
     assert!(refs_before.contains("refs/heads/main"));
 
-    let eng = RuntimeEngine::new().with_repos_dir(Some(repos_dir.path().to_path_buf()));
-    let mut sig = eng.subscribe_signals();
-    let scratch = spawn(&eng, &mut sig, "5113", vec![linked("be", &be)]).await;
-    assert!(!scratch.join("be").exists());
+    let result = RuntimeEngine::new().try_with_repos_dir(Some(repos_dir.path().to_path_buf()));
+    let error = result
+        .err()
+        .expect("unclassified Git store must block volume admission");
+    assert!(error.to_string().contains("no local origin"), "{error}");
+    assert!(!repos_dir.path().join("agents/5113/scratch/be").exists());
     assert!(manifest_entries(repos_dir.path(), "5113").is_empty());
     assert_eq!(
         git_out(&["for-each-ref"]),

@@ -6454,7 +6454,8 @@ impl RuntimeEngine {
                 .ok_or_else(|| RuntimeError::Other("fork source has no Git store".into()))?;
             (path, branch, bare)
         };
-        let guard = self.repo_locks.acquire_normalized(layout.bucket()).await;
+        let guard = self.repo_locks.try_acquire_bucket(layout.bucket()).await
+            .ok_or_else(fork_capture::busy)?;
         let source = fs.clone();
         let adapter = adapter.to_owned();
         blocking_phase(move || {

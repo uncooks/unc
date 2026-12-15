@@ -34,6 +34,14 @@ fn invalid() -> RuntimeError {
     RuntimeError::Other("fork capture missing, expired or mismatched".into())
 }
 
+pub(super) fn busy() -> RuntimeError {
+    crate::types::WorktreeCliError::Transport {
+        message: "fork source Git store is busy".into(),
+        transient: true,
+    }
+    .into()
+}
+
 impl ForkCapture {
     fn bucket(&self) -> Result<String> {
         match &self.store {
@@ -88,7 +96,7 @@ impl Store {
         if !meta.is_file() || meta.nlink() != 1 {
             return Err(invalid());
         }
-        lock.lock_exclusive()?;
+        lock.try_lock_exclusive()?;
         root.child(Path::new("entries"), true)?;
         Ok(Self {
             root,
@@ -390,9 +398,22 @@ impl RuntimeEngine {
 
         if live.is_some() {
             // Never take a second store lock under the capture-directory flock.
-            self.sweep_fork_captures().await;
+            if let Err(error) = sweep(
+                &stores,
+                &self.repo_locks,
+                chrono::Utc::now().timestamp(),
+                Some(id),
+            )
+            .await
+            {
+                tracing::warn!(%error, "fork capture could not enumerate expiry candidates");
+            }
         }
-        let guard = self.repo_locks.acquire_normalized(layout.bucket()).await;
+        let guard = self
+            .repo_locks
+            .try_acquire_bucket(layout.bucket())
+            .await
+            .ok_or_else(busy)?;
         blocking_phase(move || {
             let _guard = guard;
             let resolved = stores.lookup(&binding)?.ok_or_else(invalid)?;
@@ -490,16 +511,31 @@ impl RuntimeEngine {
         let Ok(stores) = self.repo_store() else {
             return;
         };
-        if let Err(error) = sweep(stores, &self.repo_locks, chrono::Utc::now().timestamp()).await {
+        if let Err(error) = sweep(
+            stores,
+            &self.repo_locks,
+            chrono::Utc::now().timestamp(),
+            None,
+        )
+        .await
+        {
             tracing::warn!(%error, "fork capture age sweep could not enumerate candidates");
         }
     }
 }
 
-async fn sweep(stores: &repo::RepoStore, locks: &RepoLockMap, now: i64) -> Result<()> {
+async fn sweep(
+    stores: &repo::RepoStore,
+    locks: &RepoLockMap,
+    now: i64,
+    preserve: Option<uuid::Uuid>,
+) -> Result<()> {
     let repos = stores.root().clone();
     let ids = blocking_phase(move || Store::open(repos)?.ids(Some(now))).await?;
     for id in ids {
+        if preserve == Some(id) {
+            continue;
+        }
         let result = async {
             let repos = stores.root().clone();
             let Some((bucket, digest)) = blocking_phase(move || {
@@ -516,12 +552,10 @@ async fn sweep(stores: &repo::RepoStore, locks: &RepoLockMap, now: i64) -> Resul
             };
 
             // A long push on one repository must not pin the sweep for all others.
-            let guard = tokio::time::timeout(
-                std::time::Duration::from_millis(25),
-                locks.acquire_normalized(&bucket),
-            )
-            .await
-            .map_err(|_| RuntimeError::Other(format!("Git store {bucket} is busy")))?;
+            let guard = locks
+                .try_acquire_bucket(&bucket)
+                .await
+                .ok_or_else(|| RuntimeError::Other(format!("Git store {bucket} is busy")))?;
             let stores = stores.clone();
             blocking_phase(move || {
                 let _guard = guard;
@@ -666,6 +700,7 @@ pub(super) mod tests {
             &restarted,
             &RepoLockMap::new(),
             chrono::Utc::now().timestamp(),
+            None,
         )
         .await
         .unwrap();
