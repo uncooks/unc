@@ -1057,6 +1057,7 @@ export type InternalDocumentEventPayload =
 
 /** Strict JSON payload stored in `events.payload`. */
 export type InternalBrowserCommandEventPayload =
+  | import("@/lib/task-state/first-start-provision").GoalBaseProvisionIntent
   | Readonly<{
       type: "TaskExecutionCommandAccepted";
       paused: boolean;
