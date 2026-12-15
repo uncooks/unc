@@ -469,24 +469,26 @@ export const projectRemotesRouter = router({
       );
       const remoteId = await ctx.db.transaction(async (tx) => {
         const proof = await confirm(tx, prepared, () => lockRemoteActor(tx, accountId, userId));
-        const { rows } = await lockRemoteSettings(tx, input, version);
+        const settings = await lockRemoteSettings(tx, input, version);
+        const { rows, history } = settings;
         const { repoUrlKey } = repositoryCoordinates(proof.repoUrl);
         if (rows.length && !name)
           throw new TRPCError({ code: "BAD_REQUEST", message: "Enter a remote name." });
-        if (
-          rows.some(
-            (r) =>
-              r.name === name ||
-              r.repoUrlKey === repoUrlKey ||
-              (r.origin === proof.origin &&
-                r.gitProvider === proof.gitProvider &&
-                r.forgeRepoId === proof.forgeRepoId),
-          )
-        )
+        const matches = (r: typeof projectGitRemotes.$inferSelect) =>
+          r.repoUrlKey === repoUrlKey ||
+          (r.origin === proof.origin &&
+            r.gitProvider === proof.gitProvider &&
+            r.forgeRepoId === proof.forgeRepoId);
+        if (rows.some((r) => r.name === name || matches(r)))
           throw new TRPCError({
             code: "CONFLICT",
             message: "Remote name or repository already in use.",
           });
+        for (const prior of history.filter(matches)) {
+          const reasons = await removalBlockers(tx, settings, prior);
+          if (reasons.length)
+            throw new TRPCError({ code: "PRECONDITION_FAILED", message: reasons.join(" ") });
+        }
         const row = await insertProjectRemote(tx, {
           accountId,
           projectId,

@@ -1,7 +1,7 @@
 import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { TRPCError } from "@trpc/server";
-import { and, eq, isNull, ne, sql, or, inArray, isNotNull } from "drizzle-orm";
+import { and, eq, isNull, sql, or, inArray, isNotNull } from "drizzle-orm";
 import { lockAccountNotDeleting } from "@/server/db/account-deletion-authority";
 import {
   agents,
@@ -16,6 +16,8 @@ import type { Tx } from "@/server/task-state/tx";
 import { outstandingTaskWork } from "./backfill-evidence";
 import { pendingWork } from "./backfill-fence";
 import { digest, matchesClone } from "./legacy-authority";
+import { executionGitRepository } from "./verified-repository-owner";
+import { effectiveGitRepoUrl } from "./repo-url";
 import { remoteConnections } from "./remote-connection";
 
 export function stale(): never {
@@ -55,23 +57,23 @@ export async function lockRemoteSettings(
   const rows = await tx
     .select()
     .from(remotes)
-    .where(
-      and(
-        eq(remotes.accountId, owner.accountId),
-        eq(remotes.projectId, owner.projectId),
-        ne(remotes.state, "retired"),
-      ),
-    )
+    .where(and(eq(remotes.accountId, owner.accountId), eq(remotes.projectId, owner.projectId)))
     .orderBy(remotes.id)
     .for("update");
   const version = settingsVersion(owner.projectId, rows);
   if (expected !== undefined && version !== expected) stale();
-  return { project, rows, version };
+  return {
+    project,
+    rows: rows.filter((r) => r.state !== "retired"),
+    history: rows.filter((r) => r.state === "retired"),
+    version,
+  };
 }
 
 type Remote = typeof remotes.$inferSelect;
 type Settings = Awaited<ReturnType<typeof lockRemoteSettings>>;
 
+// Tombstones advance the version even on an empty → attached → empty round trip.
 function settingsVersion(projectId: string, rows: Remote[]) {
   return digest([
     projectId,
@@ -111,22 +113,23 @@ export async function remoteViews(tx: Tx, accountId: string, projectId?: string)
           remotes.projectId,
           owners.map((p) => p.id),
         ),
-        ne(remotes.state, "retired"),
       ),
     )
     .orderBy(remotes.id);
+  const visible = rows.filter((r) => r.state !== "retired");
   const connections = await remoteConnections(
     tx,
-    rows.map(({ accountId, projectId, id }) => ({ accountId, projectId, remoteId: id })),
+    visible.map(({ accountId, projectId, id }) => ({ accountId, projectId, remoteId: id })),
   );
-  const byId = new Map(rows.map((r, i) => [r.id, connections[i]]));
+  const byId = new Map(visible.map((r, i) => [r.id, connections[i]]));
   const groups = Map.groupBy(rows, (r) => r.projectId);
   return owners.map((project) => {
-    const active = groups.get(project.id) ?? [];
+    const all = groups.get(project.id) ?? [];
+    const active = all.filter((r) => r.state !== "retired");
     return {
       projectId: project.id,
       slug: project.slug,
-      version: settingsVersion(project.id, active),
+      version: settingsVersion(project.id, all),
       defaultRemoteId: active.find((r) => r.isDefault)?.id ?? null,
       remotes: active.map(
         ({
@@ -211,11 +214,24 @@ async function executionClaims(tx: Tx, remote: Remote) {
       ),
     )
     .orderBy(agents.id);
-  return candidates.filter(
-    ({ snapshot }) =>
-      !snapshot ||
-      (snapshot.kind === "git" && matchesClone(remote, snapshot.repoUrl, snapshot.gitProvider)),
-  );
+  return candidates.filter(({ snapshot }) => {
+    if (!snapshot) return true;
+    if (snapshot.kind === "scratch") return false;
+    const owner = executionGitRepository(snapshot)?.verifiedOwner;
+    if (owner)
+      return (
+        owner.provider === remote.gitProvider &&
+        owner.forgeOrigin === remote.origin &&
+        owner.repositoryId === remote.forgeRepoId
+      );
+    if (snapshot.verifiedOwner) return true;
+    try {
+      return matchesClone(remote, effectiveGitRepoUrl(snapshot.repoUrl), snapshot.gitProvider);
+    } catch {
+      // Ambiguous historical ownership must be reconciled before retirement.
+      return true;
+    }
+  });
 }
 
 async function taskBlocker(tx: Tx, remote: Remote) {

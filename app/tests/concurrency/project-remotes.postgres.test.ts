@@ -157,6 +157,20 @@ describePostgres("project remote storage", () => {
     });
     expect(await check(a.id)).toContainEqual(expect.stringMatching(/linked/));
     expect(await check(b.id)).toEqual([]);
+    // A linked workspace retains its immutable owner even across a rename.
+    await first.query(
+      "update agents set execution_repo=execution_repo || $1::jsonb where task_id=$2",
+      [
+        JSON.stringify({
+          repoUrl: b.repoUrl,
+          effectiveRepoUrl: b.repoUrl,
+          verifiedOwner: { provider: "github", forgeOrigin: a.origin, repositoryId: a.forgeRepoId },
+        }),
+        taskId,
+      ],
+    );
+    expect(await check(a.id)).toContainEqual(expect.stringMatching(/linked/));
+    expect(await check(b.id)).toEqual([]);
     await insertPendingEffect(first, {
       taskId,
       lifecycleEventId: await loadBaselineLifecycleEvent(first, taskId),

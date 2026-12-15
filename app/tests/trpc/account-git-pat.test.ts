@@ -468,6 +468,14 @@ describe("account Git PAT administration", () => {
     await api.remove({ ...(await current()), ...a });
     await api.remove({ ...(await current()), ...b });
     expect(await api.get(target)).toMatchObject({ remotes: [], defaultRemoteId: null });
+    await expect(api.add(add)).rejects.toMatchObject({ code: "CONFLICT" });
+    await db.execute(
+      sql`insert into project_hook_reconciles(project_id,due_at) values (${p1},now())`,
+    );
+    await expect(api.add({ ...(await current()), preview: first })).rejects.toThrow(
+      /hook reconcile/,
+    );
+    await db.execute(sql`delete from project_hook_reconciles where project_id=${p1}`);
     const replacement = await api.add({ ...(await current()), preview: first });
     expect(replacement.remoteId).not.toBe(a.remoteId);
     expect(
