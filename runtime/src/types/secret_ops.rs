@@ -246,6 +246,12 @@ pub enum ProviderOperation {
         base_sha_or_ref: String,
     },
     RegisterWebhook {
+        #[serde(
+            default,
+            deserialize_with = "present_repository_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expected_repository_id: Option<String>,
         webhook_url: String,
         secret: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -256,10 +262,22 @@ pub enum ProviderOperation {
         registration_id: Option<String>,
     },
     FindWebhookRegistration {
+        #[serde(
+            default,
+            deserialize_with = "present_repository_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expected_repository_id: Option<String>,
         registration_id: String,
         webhook_url: String,
     },
     UpdateWebhookEvents {
+        #[serde(
+            default,
+            deserialize_with = "present_repository_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expected_repository_id: Option<String>,
         webhook_id: String,
         webhook_url: String,
         secret: String,
@@ -267,7 +285,15 @@ pub enum ProviderOperation {
         disabled: Option<bool>,
     },
     DeleteWebhook {
+        #[serde(
+            default,
+            deserialize_with = "present_repository_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expected_repository_id: Option<String>,
         webhook_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
     },
     ListRepoFiles {
         r#ref: String,
@@ -577,6 +603,31 @@ pub enum McpCredentialsStaleReason {
 mod tests {
     use super::ProviderOperation;
     use serde_json::json;
+
+    #[test]
+    fn bound_hook_repository_id_is_validated_when_present() {
+        for legacy in [
+            json!({"type":"registerWebhook","webhookUrl":"https://control.example/hook","secret":"test"}),
+            json!({"type":"findWebhookRegistration","webhookUrl":"https://control.example/hook","registrationId":"attempt"}),
+            json!({"type":"updateWebhookEvents","webhookUrl":"https://control.example/hook","webhookId":"17","secret":"test"}),
+            json!({"type":"deleteWebhook","webhookId":"17"}),
+        ] {
+            let op = serde_json::from_value::<ProviderOperation>(legacy.clone()).unwrap();
+            assert_eq!(serde_json::to_value(op).unwrap(), legacy);
+            for bad in [
+                json!(null),
+                json!(7),
+                json!(""),
+                json!("0"),
+                json!("01"),
+                json!("123456789012345678901"),
+            ] {
+                let mut wire = legacy.clone();
+                wire["expectedRepositoryId"] = bad;
+                assert!(serde_json::from_value::<ProviderOperation>(wire).is_err());
+            }
+        }
+    }
 
     #[test]
     fn removed_review_read_operations_are_rejected() {
