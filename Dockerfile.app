@@ -1,8 +1,7 @@
 # =============================================================================
 # unc — Next.js Control Plane
 # =============================================================================
-# Multi-stage build. Cannot use Next.js standalone mode because custom
-# server.ts imports app source via tsx path aliases at runtime.
+# Multi-stage build. Next.js standalone mode does not include the custom server.
 #
 # Build context: repo root (not app/)
 # =============================================================================
@@ -68,11 +67,10 @@ RUN --mount=type=cache,id=hf-models,target=/hf-cache,sharing=locked \
     HF_HOME=/hf-cache node --import tsx scripts/bake-embed-model.ts /app/models
 
 # .next/cache is the Turbopack build cache (~740 MB), never read by the running server.
-# The .map files are Turbopack's server source maps (~1.3 GB). The running server reads
-# them only to map error stacks through bundled chunks (tsx enables Node source maps);
-# the image drops them, so those frames stay minified. Code tsx runs from source keeps
-# its TypeScript frames.
-RUN pnpm build && rm -rf .next/cache && find .next -name '*.map' -delete
+# Drop Turbopack's server maps (~1.3 GB). Keep the custom server's linked map
+# so Node can report TypeScript frames for the custom server.
+RUN pnpm build && rm -rf .next/cache \
+    && find .next -name '*.map' ! -path '.next/unc-server/server.cjs.map' -delete
 
 # Migration snapshots (~630 MB) feed only drizzle-kit generate/check. Every migrator
 # (scripts/db-migrate.ts, drizzle-kit migrate, the e2e PGlite bootstrap) reads
@@ -98,7 +96,7 @@ RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
 # Packages the production install still links that the server never loads:
 # - onnxruntime-web: @huggingface/transformers' node build inlines its own copy;
 # - @next/swc-*: next's build compiler, never loaded by the production server;
-# - typescript: only a resolved peer of @trpc/* and vue; tsx compiles with esbuild;
+# - typescript: only a resolved peer of @trpc/* and vue;
 # - onnxruntime-node's darwin, win32 and other-arch binaries: it loads
 #   bin/napi-v6/<platform>/<arch>, so only this build's linux/<arch> stays.
 # Fails the build unless exactly one onnxruntime-node is installed and its host
@@ -134,7 +132,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN groupadd --system --gid 1001 nodejs && \
     useradd --system --uid 1001 --gid nodejs nextjs
 
-# Production dependencies only (tsx runs the server, drizzle-kit the hosted migrations)
+# Production dependencies only (tsx runs maintenance scripts).
 COPY --from=deps /app/node_modules ./node_modules
 COPY --from=builder /app/package.json ./
 COPY --from=builder /ms-playwright /ms-playwright
@@ -143,8 +141,7 @@ COPY --from=builder /ms-playwright /ms-playwright
 COPY --from=builder /app/.next ./.next
 COPY --from=builder /app/public ./public
 
-# Custom server + source (tsx resolves @/* path aliases via tsconfig at runtime)
-COPY --from=builder /app/server.ts ./
+# Source and aliases for maintenance scripts and the separate Mermaid worker.
 COPY --from=builder /app/src ./src
 COPY --from=builder /app/tsconfig.json ./
 
@@ -180,4 +177,4 @@ EXPOSE 3000
 # node is PID 1 so SIGTERM reaches the shutdown handler, which pushes the
 # restart notice and closes sockets cleanly. A wrapper (npx, sh) in between
 # dies on SIGTERM without forwarding it.
-CMD ["node", "--import", "tsx", "server.ts"]
+CMD ["node", "--enable-source-maps", ".next/unc-server/server.cjs"]
