@@ -14,8 +14,8 @@ On an N100 chat-mean failure, diagnostics print at most 15 lines of normalized S
 
 - **C1a chat:** `db7cba82c:app/tests/concurrency/SQL_BUDGETS.md`, closed-accounting 30-run baseline.
 - **C1b product:** `6fac5b268:app/tests/concurrency/SQL_BUDGETS.md`, 35-run acceptance/mutation/MCP baseline.
-- **C1c runtime/scheduler/background:** `ff4511332:app/tests/concurrency/SQL_BUDGETS.md`, five-run baseline. The assignment records the C1c N 100 closed reference at **25,647S/6,546C** ([task 1671](unc://unc/task/1671)). Extended retention50 and graph32 fixtures are labelled separately where no original C1c row exists.
-- **Measured configuration R1:** exact generation/incarnation-matched reconciliation fact batching; production source `52d624784`, frozen pins `8f144d8ef`. Chat/product/background rows are measured costs, not projections. Configuration R0 has the same other batch-admission checks but no equality requirement between observed/current execution generation and spawn incarnation; R1 requires both exact matches. Complete flow rows and logs are retained with the task artifacts.
+- **C1c runtime/scheduler/background:** `ff4511332:app/tests/concurrency/SQL_BUDGETS.md`, five-run baseline. The C1c N 100 closed reference is **25,647 statements / 6,546 checkouts**. Extended retention50 and graph32 fixtures are labelled separately where no original C1c row exists.
+- **Measured configuration R1:** exact generation/incarnation-matched reconciliation fact batching; production source `52d624784`, frozen pins `8f144d8ef`. Chat/product/background rows are measured costs, not projections. Configuration R0 has the same other batch-admission checks but no equality requirement between observed/current execution generation and spawn incarnation; R1 requires both exact matches.
 
 ## Chat before / after
 
@@ -32,7 +32,7 @@ All four final warm flows have zero rollbacks and zero lazy publication groups. 
 
 ## Product before / after
 
-Warm successful requests; acceptance admission and accepted are not interchangeable. Full totals include separately measured due/teardown work. Ask/assign command-conflict cases are excluded from the successful-row comparison but retained in the full raw ledger.
+Warm successful requests; acceptance admission and accepted are not interchangeable. Full totals include separately measured due/teardown work. Ask/assign command-conflict cases are measured separately and excluded from this successful-row comparison.
 
 | flow            | C1b settled               | final settled S/T/C | C1b total                     | final total S/T/C | final due S/T/C |
 | --------------- | ------------------------- | ------------------- | ----------------------------- | ----------------- | --------------- |
@@ -50,9 +50,9 @@ Final acceptance admission: merge 31/3/9, accept 160/4/11, no-round 108/3/11, go
 
 ### Integrated first-start gate and audit
 
-Actual closed warm settled **248/20/56**, below **250 statements /60 checkouts**; cold 255/21/58, replay 8/0/7. Zero and 100 unrelated owners both measure 248/20/56. No above-target exception is requested. Fixed receipt normalization is **275/21/71** and is not the integrated gate. Due work is 75/13/27; due MCP 17/2/7 stays separately charged.
+Actual closed warm settled **248/20/56**, below **250 statements /60 checkouts**; cold 255/21/58, replay 8/0/7. Zero and 100 unrelated owners both measure 248/20/56. Fixed receipt normalization is **275/21/71** and is not the integrated gate. Due work is 75/13/27; due MCP 17/2/7 stays separately charged.
 
-The [44-candidate checklist and per-statement retained-purpose/checkout residual audit](unc://unc/artifact/39005) maps all 10 B / 11 C / 23 D candidates to callers and retained identities; [raw base/final SQL ledger](unc://unc/artifact/39006) counts every eliminated statement once. Thirty-nine candidate statements and 47 additional unique statements account for 334→248; two candidates are already retained on the base and three are retained safety/anchor reads. This is not an irreducibility claim.
+The first-start audit covers 44 candidates across three groups (10, 11 and 23) and counts each eliminated statement once. Thirty-nine candidate statements and 47 additional unique statements account for 334→248; two candidates are already retained on the base and three are retained safety/anchor reads. This is not an irreducibility claim.
 
 | connection/phase        | base S/T/C | final S/T/C | scope                                                          |
 | ----------------------- | ---------- | ----------- | -------------------------------------------------------------- |
@@ -68,7 +68,7 @@ Preparation/configuration reuse is exact-Tx and mutation-aware: current locked o
 
 ## Runtime signals before / after
 
-Warm real socket on the task #1791 S4 guardrails; ACK is synchronous send time, lane includes cursor/background settlement. ACK overlap with the cursor writer can vary; the cold/warm/replay ceilings remain independently pinned. Telemetry snapshots without protocol ACK report only lane. Follow-up quiescence/effect work remains independently charged and gated, not credited as receipt savings.
+Warm measurements use a real socket and include the runtime authority-gate caps described below. ACK is synchronous send time; the lane includes cursor/background settlement. ACK overlap with the cursor writer can vary; the cold/warm/replay ceilings remain independently pinned. Telemetry snapshots without protocol ACK report only lane. Follow-up quiescence/effect work remains independently charged and gated, not credited as receipt savings.
 
 | signal                                       | C1c ACK     | final ACK S/T/C | C1c lane    | final lane S/T/C |
 | -------------------------------------------- | ----------- | --------------- | ----------- | ---------------- |
@@ -97,7 +97,7 @@ live→working restates the working state, turn and incarnation the agent row al
 
 Fresh ActiveAgents unchanged-owner snapshots have size-independent authoritative installation; changed groups retain per-group lifecycle writes. Exact completed replay remains idempotent. Receipt completion is 11/1/1 with 0 or100 unrelated task owners; bounded history/replay tests include10,000 and 100,000 historical receipts.
 
-### Runtime gate-cap accounting (#1791)
+### Runtime gate-cap accounting
 
 Every gate acquisition adds exactly one transaction-local `set_config` statement.
 The socket spec pins both the total statement count and the acquisition/cap count
@@ -164,7 +164,7 @@ PG18; 100 agents/30 tasks/one runtime; pool 20;10ms driver delay; 600 frames at 
 
 Query/client/driver-tx/op identities, checkout request/acquire/release, pool occupancy/waiting, and lane enqueue/start/end are retained. A separately labelled harness-only observer samples waiter/blocker backend identities every 100ms, with attempted/completed/missed coverage and unresolved mapping counts. Checkout duration, lane queueing and sampled DB lock wait are distinct. Raw journals preserve sub-interval limitations and transactionid ambiguity; sample×0.1s is an aggregate occupancy estimate, not exact per-acquisition duration.
 
-Normal/diag share the same layer; UNC_LOAD_DIAG changes metadata only for this selected case. Exact mode-only pending-input SQL differs in exclusion-list length/placeholder numbering; collapsed query families match. Conditional preflights, owner inspections and delayed Handshake descendants retain their original client/tx/op/window; no relabelling or omission reconciles the modes. The [final matched comparison](unc://unc/artifact/39013) and raw journals linked below retain identities and resolutions; configuration R0 matched observations in artifacts38988/38990 are separate from calibration cohort A and frozen-pin proof cohort P. An unexplained mode difference requires controlled additional runs; six observations alone prove no equivalence.
+Normal/diag share the same layer; UNC_LOAD_DIAG changes metadata only for this selected case. Exact mode-only pending-input SQL differs in exclusion-list length/placeholder numbering; collapsed query families match. Conditional preflights, owner inspections and delayed Handshake descendants retain their original client/tx/op/window; no relabelling or omission reconciles the modes. R0 matched observations are separate from calibration cohort A and frozen-pin proof cohort P. An unexplained mode difference requires controlled additional runs; six observations alone prove no equivalence.
 
 ### Named configuration observations (not final proof)
 
@@ -192,9 +192,9 @@ The N100 fixture represents a newly created runtime and explicitly seeds its zer
 
 Gate = **max + 3 × sample SD**, denominator **N−1**, rounded upward to four-decimal means or integer p95. Fail closed if **3SD > 10% of mean** for mean ≥10; below 10, absolute tolerance is 1 in that metric's units. Each normal and diagnostic stratum must pass independently. Pool only after query/client/tx/op/window reconciliation; unexplained differences require additional controlled runs and a causal resolution. Never silently discard outliers or widen pins. This is an **empirical regression envelope, not statistical assurance**.
 
-**Calibration cohort A** contains **12 observations: normal 6 / diag 6**. Subcohort A1 has normal3/diag3; A2 has normal3; A3 has diag3. [Raw values, N, mean, max, sample SD, guards and ceilings](unc://unc/artifact/39011) are reported separately by mode and pool and reproduced from committed `runtime-load-calibration.json` using `scripts/calibrate-runtime-load.ts`. All mode and pooled guards pass. Every observation is retained. Calibration and passing proof are disjoint cohorts.
+**Calibration cohort A** contains **12 observations: normal 6 / diag 6**. Subcohort A1 has normal3/diag3; A2 has normal3; A3 has diag3. Reproduce raw values, N, mean, max, sample SD, guards and ceilings by mode and pool from the committed `runtime-load-calibration.json` using `scripts/calibrate-runtime-load.ts`. All mode and pooled guards pass. Every observation is retained. Calibration and passing proof are disjoint cohorts.
 
-**Empty-claim branch witness W:** a heavy30-candidate pass has30 guarded inspections +4 ordinary boundaries, or35 transactions with one empty SKIP LOCKED claim. A2 normal3 and A3 diagnostic1/3 reproduce the35-transaction branch with exact driver identities. [Gate configuration Q34 (pin identity `1fa3ec323`) exceedance evidence](unc://unc/artifact/39012) retains the35 >34 observations. Cohort A derives the frozen ceiling **37** from max35 +3×sample SD0.452267, with upward integer rounding. Other concurrent ceilings are lower than Q34’s; closed caps are equal. Comparison gate configuration Q9.6 has transaction-mean ceiling9.6, exceeded by five A1 samples. The number of existing guarded inspections varies with receipt/advisory progress under fixed arrivals; it is not a new mandatory writer transaction.
+**Empty-claim branch witness W:** a heavy30-candidate pass has30 guarded inspections +4 ordinary boundaries, or35 transactions with one empty SKIP LOCKED claim. A2 normal3 and A3 diagnostic1/3 reproduce the35-transaction branch with exact driver identities. The observed 35 transactions exceed gate configuration Q34’s ceiling of 34 (pin identity `1fa3ec323`). Cohort A derives the frozen ceiling **37** from max35 +3×sample SD0.452267, with upward integer rounding. Other concurrent ceilings are lower than Q34’s; closed caps are equal. Comparison gate configuration Q9.6 has transaction-mean ceiling9.6, exceeded by five A1 samples. The number of existing guarded inspections varies with receipt/advisory progress under fixed arrivals; it is not a new mandatory writer transaction.
 
 **Frozen-pin proof cohort P** comprises independent normal3→diag3 processes on the frozen pins: both strata pass3/3. No cohort A observation is counted as cohort P. The proof contract requires frozen pins and unchanged source/instrumentation/workload; relevant changes invalidate the affected sequence.
 
@@ -234,15 +234,15 @@ Independent hard caps stay **16,049S/2,689C** for N 100 and **18,732S/3,200C** f
 
 N 100 starts no tasks: first-start savings are not credited as contention fixes. The common layer identifies the receipt-retention counter as the dominant blocker. Completion/retention is finalized after owner/card/due-work preparation and before final wakeups, reducing hold time without moving receipt completion out of its commit. Scheduler advisory preparation uses one joined task/state/coordinator snapshot instead of three scopes; all writer locks/currentness checks remain. Runtime publication seeds only the final committed card capture, never an initial pre-image.
 
-| statement owner   | base samples / waiter-seconds | final samples / waiter-seconds | disposition                                                              |
-| ----------------- | ----------------------------- | ------------------------------ | ------------------------------------------------------------------------ |
-| receipt retention | 6184 / 618.4                  | 117 / 11.7                     | fixed in receipt root finalization owner                                 |
-| tasks             | 1284 / 128.4                  | 202 / 20.2                     | upstream blocking reduced; bounded residual deferred by owner decision12 |
-| runtimes          | 191 / 19.1                    | 95 / 9.5                       | bounded residual deferred by owner decision12                            |
-| task_states       | 38 / 3.8                      | 11 / 1.1                       | bounded residual deferred by owner decision12                            |
-| scheduler_wakeups | 9 / 0.9                       | 17 / 1.7                       | bounded residual deferred by owner decision12                            |
+| statement owner   | base samples / waiter-seconds | final samples / waiter-seconds | disposition                                                          |
+| ----------------- | ----------------------------- | ------------------------------ | -------------------------------------------------------------------- |
+| receipt retention | 6184 / 618.4                  | 117 / 11.7                     | fixed in receipt root finalization owner                             |
+| tasks             | 1284 / 128.4                  | 202 / 20.2                     | upstream blocking reduced; bounded residual; further tuning deferred |
+| runtimes          | 191 / 19.1                    | 95 / 9.5                       | bounded residual; further tuning deferred                            |
+| task_states       | 38 / 3.8                      | 11 / 1.1                       | bounded residual; further tuning deferred                            |
+| scheduler_wakeups | 9 / 0.9                       | 17 / 1.7                       | bounded residual; further tuning deferred                            |
 
-100ms sample×0.1s estimates cumulative waiter occupancy, not exact lock duration or distinct acquisitions. SQL identifies the statement owner, not necessarily the physical relation behind a transactionid wait. [Matched per-run measurements, blocker/backend/driver-tx/op witnesses and coverage](unc://unc/artifact/39013) retain these limits. Residuals are measured observations, **not irreducibility claims**; [owner decision 12](unc://unc/task/1671/12) approves deferring further owner/retention/runtime/wakeup tuning. No schema, lock-policy or invariant change is included.
+100ms sample×0.1s estimates cumulative waiter occupancy, not exact lock duration or distinct acquisitions. SQL identifies the statement owner, not necessarily the physical relation behind a transactionid wait. Residuals are measured observations, **not irreducibility claims**. Further owner/retention/runtime/wakeup tuning is outside the scope of this comparison. No schema, lock-policy or invariant change is included.
 
 | metric                                   | base six-run range | final six-run range |
 | ---------------------------------------- | ------------------ | ------------------- |
@@ -264,11 +264,11 @@ N 100 starts no tasks: first-start savings are not credited as contention fixes.
 
 Worktree latency is mixed; no universal latency-improvement claim is made. Pass execution excludes serialized-chain queueing; scheduled arrival-to-completion includes it (steady-boundary timestamp +2s×(index+1), sub-millisecond boundary-write offset). Receipt completion at 0/100 unrelated owners is 11/1/1 including one gate cap; first-start independently stays 248/20/56. No other closed SQL/checkout cap rises. Six-round real-PG crossed receipt/chat/task/retention stress has zero 40P01, lock timeouts or hidden driver retries. Injected finalization failure commits no receipt/transcript/counter and emits no ACK; savepoint registration restoration and live outer-Tx callbacks are tested.
 
-Final proof has zero mode-only normalized SQL families and two mode-only exact/window/origin tuples: conditional chat preflight (diag 2/client7/chat#5/autocommit after tx291 COMMIT) and pass#6 candidate pages (diag 2/client10, diag 3/client1) differing only in exclusion-list arity/placeholder numbering. The same families and conditional paths occur in both modes across independent calibration/control cohorts. Delayed Handshake/ActiveAgents descendants keep their original op and execution window. All twelve base/final journals have zero query-end driver errors. Waiter mappings have zero unresolved samples; blocker mappings retain **40 base /7 final ambiguous links**, with candidate identities rather than invented unique attribution. Completed/attempted/missed sample counts, interval coverage and gaps are reported per run in the linked evidence.
+Final proof has zero mode-only normalized SQL families and two mode-only exact/window/origin tuples: conditional chat preflight (diag 2/client7/chat#5/autocommit after tx291 COMMIT) and pass#6 candidate pages (diag 2/client10, diag 3/client1) differing only in exclusion-list arity/placeholder numbering. The same families and conditional paths occur in both modes across independent calibration/control cohorts. Delayed Handshake/ActiveAgents descendants keep their original op and execution window. All twelve base/final journals have zero query-end driver errors. Waiter mappings have zero unresolved samples; blocker mappings retain **40 base /7 final ambiguous links**, with candidate identities rather than invented unique attribution. Matched runs track completed, attempted and missed samples, interval coverage and gaps separately. Base diagnostic run 3 contributes **1,045** of **6,184** receipt-wait samples.
 
 ## Reconciliation configuration R0 / R1 count comparison
 
-Cohorts A and P use configuration R1. [Complete R0→R1 count differences](unc://unc/artifact/39009) include scheduler stage/owner splits; first-start and all chat successful closed rows have equal counts. Independent clock-dependent fixtures do not isolate a causal effect of the batching predicate on every asynchronous count.
+Cohorts A and P use configuration R1. First-start and all successful closed chat rows have equal counts between R0 and R1; the demand and independent calibration measurements below differ. Independent clock-dependent fixtures do not isolate a causal effect of the batching predicate on every asynchronous count.
 
 | measurement                                   | configuration R0       | configuration R1       |
 | --------------------------------------------- | ---------------------- | ---------------------- |
@@ -283,7 +283,7 @@ Cohorts A and P use configuration R1. [Complete R0→R1 count differences](unc:/
 | N100 independent calibration normal S/C range | 15557–15638 /2543–2557 | 15485–15574 /2532–2547 |
 | N100 independent calibration diag S/C range   | 15450–15569 /2533–2544 | 15543–15610 /2541–2555 |
 
-Configuration R0 cohort B is retained in [artifact39004](unc://unc/artifact/39004), excluded from R1 calibration/proof metrics. The R1 calibration rows in this comparison refer to subcohort A1 (normal3/diag3), not aggregate cohort A or proof cohort P.
+Configuration R0 cohort B is excluded from R1 calibration and proof metrics. The R1 calibration rows in this comparison refer to subcohort A1 (normal3/diag3), not aggregate cohort A or proof cohort P.
 
 ## Receipt finalization lock inventory
 
@@ -291,7 +291,7 @@ Configuration R0 cohort B is retained in [artifact39004](unc://unc/artifact/3900
 
 Existing owner-specific prefixes (authority gates/runtime, Canvas/chat, goal-first task, state/agent and due-work owners) and project card counters precede **receipt completion/retention**, which precedes the **ascending scheduler wakeup batch**. Publication recovery marker insertion follows without taking owner/card/chat locks. Runtime/signal keys order multiple receipt finalizers. No finalizer may take an owner/card/chat lock, queue a preparation, or produce due demand.
 
-`dispatch-collection.ts` runs all owner/card precommit preparations, drains task due work and document-sync demand, executes receipt finalizers, then seals and flushes wakeups. Root rollback covers every phase. Savepoint rollback restores finalizer registrations; released savepoints do not execute finalizers. The callback receives the live outer handle, not a released savepoint handle. Completion/retention and transcript stay in the same transaction, and ACK follows successful COMMIT. This is scheduling of existing locks, not a lock-mode/schema/invariant change (owner decision task 1671/11).
+`dispatch-collection.ts` runs all owner/card precommit preparations, drains task due work and document-sync demand, executes receipt finalizers, then seals and flushes wakeups. Root rollback covers every phase. Savepoint rollback restores finalizer registrations; released savepoints do not execute finalizers. The callback receives the live outer handle, not a released savepoint handle. Completion/retention and transcript stay in the same transaction, and ACK follows successful COMMIT. This is scheduling of existing locks, not a lock-mode/schema/invariant change.
 
 ### Every receipt-retention writer
 
@@ -368,35 +368,9 @@ ownership. Agent, binding, document and receipt locks follow these task prefixes
 
 The inventory has no reverse acquisition requiring an additional lock-policy decision. Internal owner lock rules remain unchanged; the late-lock boundary does not impose a single linear order among unrelated domains.
 
-## Verification and evidence
+## Verification
 
-Configuration verification: 72 chat/product/background PG tests passed (one skip), 54 receipt/socket PG tests passed (23 skips), 98 owner/lifecycle/idle-wake unit tests passed. All 3 guarded-calibration regression tests pass. Final `pnpm check` and affected-file format results, complete run logs and raw archives are linked with the Result. The verification scope covers affected folders and PostgreSQL concurrency specifications, not the full repository suite. Broad verification scope U (engine/runtime/scheduler/task-state/server): **7,770 passed, 20 skipped, one todo; zero failures** across 391 files (389 passed, two skipped). Dedicated PostgreSQL18.6 scope G: **1,697 passed, three skipped; zero failures**, all **160** concurrency specifications passed. Targeted catalogue/worker and preparation/replanning/validator checks: **69 unit +43 PostgreSQL passed**. All 2,066 frozen measured-input hashes match; these fixture/catalogue/document changes do not change production or the N100 proof configuration.
-
-### Downloadable raw evidence
-
-| Cohort                                        | Part 1                            | Part 2                            |
-| --------------------------------------------- | --------------------------------- | --------------------------------- |
-| Calibration subcohort A1 (6 observations)     | [39017](unc://unc/artifact/39017) | [39018](unc://unc/artifact/39018) |
-| Calibration subcohorts A2/A3 (6 observations) | [39019](unc://unc/artifact/39019) | [39020](unc://unc/artifact/39020) |
-| Frozen-pin proof cohort P (normal3/diag3)     | [39015](unc://unc/artifact/39015) | [39016](unc://unc/artifact/39016) |
-
-The two ordered binary parts reconstruct each `.tar.xz` archive. [Byte counts and SHA256s](unc://unc/artifact/39021) verify the downloads. For example:
-
-```sh
-cat c11-fresh-frozen-proof.tar.xz.part-00 c11-fresh-frozen-proof.tar.xz.part-01 > c11-fresh-frozen-proof.tar.xz
-tar -xJf c11-fresh-frozen-proof.tar.xz
-```
-
-[Complete final flow tables](unc://unc/artifact/39014), [flow/regression logs and identity witnesses](unc://unc/artifact/39022), [matched base inventory](unc://unc/artifact/38973) and [six complete raw base runs: part1](unc://unc/artifact/39043), [part2](unc://unc/artifact/39044), [baseline checksums](unc://unc/artifact/39045) and [artifact-storage roundtrip verification](unc://unc/artifact/39046) retain the other comparison inputs. The raw proof archive includes its exact head, complete source manifest, verification output, launch script and all six logs/journals. The control archive contains every A2/A3 observation, Q34 gate measurements, branch witnesses and source checks.
-
-The matched-base download is **6,762,760 bytes**, SHA256 **`d53d575be8cabae821e150836d28125b1c400c68640de4e3df7afe9ddd4b1aaf`**. The manifest records every part and journal checksum. Diagnostic run3 contains **84,221,992 bytes**, ends with `measurement-stop`, and contributes **1,045** of **6,184** receipt-wait samples. Artifact-storage readback verifies identical hashes and complete xz/tar streams.
-
-```sh
-cat matched-base-complete.tar.xz.part-00 matched-base-complete.tar.xz.part-01 > matched-base-complete.tar.xz
-echo 'd53d575be8cabae821e150836d28125b1c400c68640de4e3df7afe9ddd4b1aaf  matched-base-complete.tar.xz' | sha256sum -c -
-xz -t matched-base-complete.tar.xz
-tar -xJf matched-base-complete.tar.xz
-```
+Configuration verification: 72 chat/product/background PG tests passed (one skip), 54 receipt/socket PG tests passed (23 skips), 98 owner/lifecycle/idle-wake unit tests passed. All 3 guarded-calibration regression tests pass. The verification scope covers affected folders and PostgreSQL concurrency specifications, not the full repository suite. Broad verification scope U (engine/runtime/scheduler/task-state/server): **7,770 passed, 20 skipped, one todo; zero failures** across 391 files (389 passed, two skipped). Dedicated PostgreSQL18.6 scope G: **1,697 passed, three skipped; zero failures**, all **160** concurrency specifications passed. Targeted catalogue/worker and preparation/replanning/validator checks: **69 unit +43 PostgreSQL passed**. All 2,066 frozen measured-input hashes match; these fixture/catalogue/document changes do not change production or the N100 proof configuration.
 
 ## Concurrent calibration and transaction-origin accounting
 
@@ -410,9 +384,9 @@ The host-loopback normal3/diag3 cohort is failed environmental calibration,
 excluded from eligible pin evidence. Diagnostic pass means 180.8/144.1333/184.1333
 and Worktree means 17.21/17.21/15.21 fail the stability guard. The failed guards and raw observations are retained in
 `runtime-load-calibration.host-loopback-failed.json`, excluded from the calibration pins.
-[SYN_SENT evidence](unc://unc/artifact/39061) shows loopback connections to
-PostgreSQL port 55432 and app port 20387 with six retransmissions before backend
-authentication, not production pool exhaustion.
+Loopback connections to PostgreSQL port 55432 and app port 20387 remained in
+`SYN_SENT` with six retransmissions before backend authentication. The failure
+is attributed to the loopback path, not production pool exhaustion.
 
 Qualified co-loaded runs use a container-local PostgreSQL connection,
 PostgreSQL 18.6, max_connections=400, fsync/synchronous_commit/full_page_writes off,
@@ -429,7 +403,6 @@ ceiling. Every observation is retained; the failed cohort is neither pooled into
 eligible strata nor silently discarded. Full raw rows for all 30
 historical/eligible/excluded calibration observations agree between canonical
 TypeScript transaction-origin replay and independent journal reconstruction.
-Normalized SQL family reconciliation is recorded in the raw evidence archive.
 
 | Concurrent pin                            | Ceiling  | Winning stratum                                                                          |
 | ----------------------------------------- | -------- | ---------------------------------------------------------------------------------------- |
@@ -455,11 +428,6 @@ Document-notice settled-phase maxima are cold 29/2 and warm 32/2:
 preparation/claim/final fences can cross the chat response boundary. Cold
 cumulative 132/9, total 160/15, frame 79/4 and delivery 19/2 are exact. Warm
 cumulative 121/8, total 149/14, frame 69/3 and delivery 19/2 are exact. Neither the response nor the frame waits for notice settlement.
-
-Evidence: [deterministic SQL ledger](unc://unc/artifact/39080),
-[complete SQL identity catalog](unc://unc/artifact/39081),
-[verification commands/environment](unc://unc/artifact/39082), and
-[raw cohort/proof archives and checksums](unc://unc/artifact/39090).
 
 ## Deterministic scheduler-pass witnesses
 
@@ -537,9 +505,9 @@ On an empty PostgreSQL database the explicit chat and background-refresh invento
 
 The first and subsequent explicit CI head settle polls have the same empty shape as the direct account-key re-seal claim: BEGIN, SET LOCAL jit = off, the modifying claim and COMMIT (4 statements, 1 transaction, 1 checkout). Both inventories require zero claimed rows. The parked-head wake sweep is counted separately.
 
-## Task 1813 healthy admission calibration
+## Healthy external-operation admission calibration
 
-Paired baseline: pre-1813 `origin/main` **eb484375d** (its app budget specs/pins match 357a5eb63). Integrated production: **683e4ed9a**, including the attributable-history fix 39fcd0185. `S/T/C` counts every driver statement, BEGIN transaction and checkout; raw totals include separately pinned authority caps. Idle/periodic work remains separately accounted, not discarded.
+Paired baseline: `origin/main` at **eb484375d** (app budget specs and pins match 357a5eb63). Integrated production: **683e4ed9a**, including the attributable-history fix 39fcd0185. `S/T/C` counts every driver statement, BEGIN transaction and checkout; raw totals include separately pinned authority caps. Idle/periodic work remains separately accounted, not discarded.
 
 | Flow / checkpoint                                      | Main S/T/C → integrated S/T/C                         | Added reads; reached admissions N                                                 |
 | ------------------------------------------------------ | ----------------------------------------------------- | --------------------------------------------------------------------------------- |
@@ -573,7 +541,7 @@ The memory subtotal uses `{spy:true}` plus a beforeAll call-through implementati
 
 Chat uses two completed final invocations plus retained observed phase witnesses; product uses three completed invocations, the last memory-instrumented. Pins contain no percentage slack. Goalie's309–314 admission /285–290 accepted /320–325 toSettled spread is one 5-statement transaction crossing the cut; identical cold/warm work shares its observed maximum. Explicit recycle ACK/exit orders retain their 12-statement/one-checkout difference. All raw statements remain counted.
 
-Every pin raised by the earlier 1813 CI changes is listed below (`S/T/C` where checkouts are pinned, otherwise `S/T`):
+The table compares the main, intermediate and final values for every pin raised during healthy-admission calibration (`S/T/C` where checkouts are pinned, otherwise `S/T`):
 
 | Pin                                                              | Main → intermediate → final                                                       |
 | ---------------------------------------------------------------- | --------------------------------------------------------------------------------- |
@@ -596,7 +564,7 @@ The last row is the measured new global pending-unblock maintenance poll (clock+
 
 Paths: production relative to `app/src/server/`, tests relative to `app/tests/`. Shared-wrapper witnesses are explicitly identified; they are not separate end-to-end measurements of every leaf.
 
-| Production callers (Context inventory)                                                                                                                                                                                     | Count case / inheritance                                                                                                                                                                                                                                                                                                                                                                                         |
+| Production callers                                                                                                                                                                                                         | Count case / inheritance                                                                                                                                                                                                                                                                                                                                                                                         |
 | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `external-failure/cause.ts`, `attempt.ts`, `attempt-cache.ts`, folded observation decoder                                                                                                                                  | `server/external-failure.test.ts` primitive absent/reset/SQL-projection/cache/invalidation/owner cases; `helpers/tx-concurrency-guard.test.ts` counter controls/no-op-DML/CTEs; PG `concurrency/external-failure-causes.postgres.test.ts` raw observer + races                                                                                                                                                   |
 | `task-state/effects/external.ts`, `claim.ts`, dispatcher; `git/provider.ts`; `engine/git-push-requests.ts`; `results/publication.ts`                                                                                       | `git/provider-factory.test.ts:3809` effect healthy budgets, all four provider-backed families, exact lease/fingerprint assertion→factory→client reuse, changed credential, healthy claim3; actual held-PAT fallback and per-send rebind cases. Whole-flow `concurrency/product-sql-budget.postgres.test.ts` merge/closed recycle                                                                                 |
@@ -621,11 +589,11 @@ Paths: production relative to `app/src/server/`, tests relative to `app/tests/`.
 | `engine/mcp-refresh-failure.ts`, `mcp-oauth-refresh.ts`, exhausted-only `mcp-oauth-refresh-retry.ts`                                                                                                                       | `runtime/mcp-live-config.test.ts:844` OAuth refresh26 vs baseline25, early observation not cached, credential/pending cases; PG `concurrency/provider-mcp-oauth.postgres.test.ts` retains exhausted retry/fences                                                                                                                                                                                                 |
 | `storage/failure-policy.ts`, `maintenance.ts`                                                                                                                                                                              | `storage/blob-maintenance.postgres.test.ts:985` local/S3 absent/reset per-delete folded fence2; :1832–1903 full/mixed/empty/legacy batches, including mixed72 baseline                                                                                                                                                                                                                                           |
 
-No Linear production admission caller exists. Credential/config/repository change writers and explicit Retry resets are excluded from the healthy-operation bound, not omitted count failures. Every Context-inventory gated caller has a direct counter witness or the identified migrated shared-wrapper witness; no uncovered independent admission/clear wrapper found. This coverage statement does not convert shared-boundary counts into unmeasured whole-leaf totals.
+No Linear production admission caller exists. Credential/config/repository change writers and explicit Retry resets are excluded from the healthy-operation bound, not omitted count failures. Each gated caller listed above has a direct counter witness or the identified shared-wrapper witness; the audit found no uncovered independent admission/clear wrapper. This coverage statement does not convert shared-boundary counts into unmeasured whole-leaf totals.
 
 ## Manager-as-task redundant-read folds
 
-Task 1934 comparison against the manager-as-task re-baseline (task 1929).
+The baseline is the manager-as-task configuration before redundant-read folding.
 Counts below include authority guardrail statements; `S/T/C` means driver
 statements / BEGINs / checkouts. Domain ceilings in `sql-budgets.ts` separately
 charge those guardrails. All transaction ceilings, N100 chat accounting and
@@ -659,10 +627,10 @@ return NOT_FOUND. Fresh operations independently authorize project membership.
 
 Provider terminal claims forward the full locked task through `heldTask` on
 merged and closed branches. This removes the entry SELECT **and** the final
-return SELECT in the terminal helper: two statements per successful settlement,
-rather than the single entry read identified in the task brief. Lifecycle reads,
-initial lock scope and terminal checks are unchanged. Merge acceptance therefore
-saves three statements in aggregate, including the browser privacy fold.
+return SELECT in the terminal helper: two statements per successful settlement.
+Lifecycle reads, initial lock scope and terminal checks are unchanged. Merge
+acceptance therefore saves three statements in aggregate, including the
+browser privacy fold.
 
 Verification: pgvector PostgreSQL 18, max_connections=400, supported two-worker
 lane; 171 files passed, 2,141 tests passed and four skipped. Targeted unit runs
