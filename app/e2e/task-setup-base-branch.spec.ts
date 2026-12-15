@@ -1430,8 +1430,26 @@ test.describe("task setup: base branch with several remotes", () => {
         expect(
           await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
         ).toBe(true);
+
+        // A saved branch that is missing marks the closed value; Escape on a
+        // reopened pair still returns focus there.
+        await page.keyboard.press("Enter");
+        await expect(rest).toHaveText(`another/${long}`);
+        await expect(rest).toHaveAttribute("aria-invalid", "true");
+        await expect(rest).toBeFocused();
+        await expect(error).toHaveText(`Branch "${long}" does not exist on another.`);
+        await page.keyboard.press("Enter");
+        await expect(branch).toBeFocused();
         await page.keyboard.press("Escape");
-        await expect(rest).toHaveText("another/main");
+        await expect(pair).toHaveCount(0);
+        await expect(rest).toBeFocused();
+        await page.keyboard.press("x");
+        await expect(rest).toHaveText(`another/${long}`);
+        await expect
+          .poll(
+            async () => (await client.task.repositorySetup.query({ projectId, taskId })).baseBranch,
+          )
+          .toBe(long);
       } finally {
         await stub.dispose();
       }

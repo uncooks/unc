@@ -645,11 +645,13 @@ function RepositoryPairField({
     node instanceof Node &&
     (groupRef.current?.contains(node) === true || popupRef.current?.contains(node) === true);
 
-  if (!editing && !invalid) {
+  // Open or closed follows editing alone; a missing branch only marks the value.
+  if (!editing) {
     return (
       <PickerButton
         ref={restRef}
         disabled={disabled}
+        aria-invalid={invalid || undefined}
         aria-label={`Base branch: ${remoteName}/${branch}`}
         data-testid="task-setup-base-branch"
         data-async={asyncState}
@@ -671,7 +673,7 @@ function RepositoryPairField({
         className="flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1.5"
         onFocus={open}
         onBlur={(event) => {
-          if (!editing || selectOpen.current || inside(event.relatedTarget)) return;
+          if (selectOpen.current || inside(event.relatedTarget)) return;
           if (pressed.current) commitOnRelease();
           else close(true, false);
         }}
@@ -732,7 +734,7 @@ function RepositoryPairField({
         <input
           // A click on the value means "edit it"; the field takes focus as it opens.
           // eslint-disable-next-line jsx-a11y/no-autofocus
-          autoFocus={editing}
+          autoFocus
           type="text"
           spellCheck={false}
           autoComplete="off"
@@ -749,14 +751,12 @@ function RepositoryPairField({
           className={cn(BRANCH_INPUT, invalid && BRANCH_INPUT_INVALID)}
         />
       </div>
-      {editing && (
-        <span
-          className="max-w-full text-right text-12 text-t3 wrap-anywhere"
-          data-testid="task-setup-base-pair-caption"
-        >
-          Push and open PR against {remoteName}/{branch}.
-        </span>
-      )}
+      <span
+        className="max-w-full text-right text-12 text-t3 wrap-anywhere"
+        data-testid="task-setup-base-pair-caption"
+      >
+        Push and open PR against {remoteName}/{branch}.
+      </span>
     </>
   );
 }
