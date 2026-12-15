@@ -167,6 +167,8 @@ export async function prepareHumanTextReferencesInTransaction(
     extraTaskIds?: readonly string[];
     extraProjectIds?: readonly string[];
     acquireProviderAuthority?: () => Promise<void>;
+    /** Enter the domain parent prefix after authority and before the retention owner batch. */
+    beforeTaskOwners?: (taskIds: readonly string[]) => Promise<void>;
   } = {},
 ): Promise<void> {
   const discovered = await discoverHumanTextReferencesInTransaction(tx, input);
@@ -183,6 +185,11 @@ export async function prepareHumanTextReferencesInTransaction(
   } else {
     await prelockHumanTextReferenceProjectsInTransaction(tx, discovered, options.extraProjectIds);
   }
+  if (options.beforeTaskOwners)
+    await options.beforeTaskOwners([
+      ...(options.extraTaskIds ?? []),
+      ...discovered.flatMap(({ prepared }) => [...prepared.taskIds]),
+    ]);
   await lockHumanTextReferenceOwnersInTransaction(tx, discovered, options.extraTaskIds);
 }
 

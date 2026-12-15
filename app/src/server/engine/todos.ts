@@ -37,6 +37,7 @@ export { BrowserQuestionActionConflictError } from "./browser-question-action-er
 import { recordHumanTaskAction } from "@/server/engine/task-participants";
 import { acquireGoalChildEntry, assertGoalChildEntry } from "./goal-child-entry";
 import { markTaskOwnerAcquisition } from "@/server/task-state/entry-lock-order";
+import { lockRootCollabTaskRows } from "@/server/task-state/task-batch-locks";
 import { settleGoalQuestionInput } from "./goal-child-input-settlement";
 import { normalWorkProjectAccount } from "@/server/db/normal-work-authority";
 import { seedTaskOwnerForPublication } from "@/server/task-state/entity-publication";
@@ -188,6 +189,22 @@ async function settleCompletedGoalQuestion(
     questionId: source.id,
     mirrorId: source.linkedTodoId,
   });
+}
+
+/** Preserve the question's parent-state prefix before any attachment takes a child task row. */
+function enterQuestionParentBeforeRefOwners(
+  tx: Tx,
+  question: Pick<QuestionWithGoal, "taskId" | "parentTaskId">,
+) {
+  return async (ownerTaskIds: readonly string[]) => {
+    if (question.parentTaskId === null) return;
+    if (ownerTaskIds.length)
+      await lockRootCollabTaskRows(tx, [
+        ...ownerTaskIds.filter((id) => id !== question.taskId),
+        question.parentTaskId,
+      ]);
+    await acquireGoalChildEntry(tx, question.taskId, question.parentTaskId);
+  };
 }
 
 /** Goal MCP bodies reuse their enclosing transaction and its acquisition receipt. */
@@ -786,9 +803,9 @@ export async function dismissQuestionAsUser(
                 taskId: opts.taskId,
                 markdown: opts.message,
               },
-              { extraTaskIds: t.parentTaskId ? [opts.taskId, t.parentTaskId] : [] },
+              { beforeTaskOwners: enterQuestionParentBeforeRefOwners(tx, t) },
             );
-          await acquireGoalChildEntry(tx, opts.taskId, t.parentTaskId);
+          else await acquireGoalChildEntry(tx, opts.taskId, t.parentTaskId);
         },
         entitySources: ["todos.questions"],
         signals: [{ tag: "todoChanged" }, { tag: "taskChanged" }],
@@ -1399,7 +1416,7 @@ export async function answerQuestionCore(
                 markdown: authoredQuestionAnswers(t, opts.answers).join("\n"),
               },
               {
-                extraTaskIds: t.parentTaskId ? [opts.taskId, t.parentTaskId] : [],
+                beforeTaskOwners: enterQuestionParentBeforeRefOwners(tx, t),
                 async acquireProviderAuthority() {
                   channelProofs = await acquireForgeAttachmentAuthorities(
                     tx,
@@ -1409,8 +1426,7 @@ export async function answerQuestionCore(
                 },
               },
             );
-          }
-          await acquireGoalChildEntry(tx, opts.taskId, t.parentTaskId);
+          } else await acquireGoalChildEntry(tx, opts.taskId, t.parentTaskId);
         },
         // Either the answer completes the question or a Slack claim parks it in
         // `pendingAnswer`; both move the question set, and the Slack branch also
@@ -1822,11 +1838,19 @@ async function commitLocalQuestionAnswerInTransaction(
   await tx.select().from(taskStates).where(eq(taskStates.taskId, opts.taskId)).for("update");
   if (t.createdByAgentId !== null)
     await tx.select().from(agents).where(eq(agents.id, t.createdByAgentId)).for("update");
-  const [current] = await tx.select().from(todos).where(eq(todos.id, t.id)).for("update");
+  const [current] = await tx
+    .select()
+    .from(todos)
+    .where(and(eq(todos.id, t.id), eq(todos.taskId, opts.taskId)))
+    .for("update");
+  // A concurrent mirror may establish the backlink on this open source.
+  // Complete the exact source and settle the reciprocal link from the locked row.
   if (
     !current ||
     current.completed ||
-    current.linkedTodoId !== t.linkedTodoId ||
+    current.targetType !== t.targetType ||
+    current.createdByAgentId !== t.createdByAgentId ||
+    (t.targetType !== "user" && current.linkedTodoId !== t.linkedTodoId) ||
     current.childAdmissionId !== t.childAdmissionId ||
     questionRevision(current) !== questionRevision(t) ||
     JSON.stringify(current.pendingAnswer) !== JSON.stringify(t.pendingAnswer)

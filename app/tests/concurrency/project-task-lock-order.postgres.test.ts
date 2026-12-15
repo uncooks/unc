@@ -1,4 +1,7 @@
-import { activeDocumentTaskAttachmentSql } from "@/server/db/task-attachment-rows";
+import {
+  activeDocumentTaskAttachmentSql,
+  activeTaskAttachmentSql,
+} from "@/server/db/task-attachment-rows";
 import {
   updateTaskPolicy,
   buildMcpSession,
@@ -2281,7 +2284,8 @@ describePostgres("goal child lock order", () => {
           transactions: queries.filter((q) => /^begin\b/i.test(q)).length,
         }),
       );
-      expect(queries.length).toBe(browser ? 25 : 17);
+      // Plain dismissal prose requires no citation-target discovery or revalidation.
+      expect(queries.length).toBe(browser ? 23 : 17);
     });
   }
 
@@ -3561,9 +3565,10 @@ describePostgres("goal child lock order", () => {
     actor: PostgresSession,
     goal: GoalFixture,
     source: typeof todos.$inferSelect,
+    citation?: string,
   ) {
     try {
-      await completeSource(kind, actor, goal, source);
+      await completeSource(kind, actor, goal, source, citation);
     } catch (error) {
       if (!(error instanceof BrowserQuestionActionConflictError))
         expect(error).toMatchObject({ message: "todo already completed" });
@@ -3581,6 +3586,7 @@ describePostgres("goal child lock order", () => {
     actor: PostgresSession,
     goal: GoalFixture,
     source: typeof todos.$inferSelect,
+    citation?: string,
   ) {
     const command = {
       commandId: `complete:${kind}:${source.id}`,
@@ -3604,7 +3610,7 @@ describePostgres("goal child lock order", () => {
                 todoId: source.id,
                 userId: goal.fixture.userId,
                 userWire: "user_joe",
-                message: "Dismissed directly",
+                message: citation ? `Dismissed directly; see ${citation}` : "Dismissed directly",
                 browserAction: { ...guard, command },
               })
             : answerQuestionAsUser(actor.db, {
@@ -3613,7 +3619,7 @@ describePostgres("goal child lock order", () => {
                 projectId: goal.fixture.projectId,
                 userId: goal.fixture.userId,
                 userWire: "user_joe",
-                answers: ["Direct answer"],
+                answers: [citation ? `Direct answer; see ${citation}` : "Direct answer"],
                 browserAction: { ...guard, command },
               }),
       );
@@ -3745,6 +3751,9 @@ describePostgres("goal child lock order", () => {
         const producer = await prepareProducer("question", goal, child, true);
         const [source] = await seeder.db.select().from(todos).where(eq(todos.taskId, child.id));
         if (!source) throw new Error("source missing");
+        const citation = completion.startsWith("browser")
+          ? formatTaskRef(goal.session.projectSlug, goal.session.taskNumber)
+          : undefined;
         // Another source notice on the same child must survive exact-question settlement.
         await deliverOrQueueToAgent(seeder.db, {
           taskId: goal.goalTaskId,
@@ -3770,13 +3779,13 @@ describePostgres("goal child lock order", () => {
           );
         const first = mirrorFirst
           ? observe(mirrorChildQuestionToGoalie(mirror.db, source))
-          : observe(completeSource(completion, actor, goal, source));
+          : observe(completeSource(completion, actor, goal, source, citation));
         let second: Promise<object> | undefined;
         try {
           await env.waitUntilBlocked(mirrorFirst ? mirror : actor, { operation: first });
           await expectChildOwnerUnlocked(child.id);
           second = mirrorFirst
-            ? observe(completeSource(completion, actor, goal, source))
+            ? observe(completeSource(completion, actor, goal, source, citation))
             : observe(mirrorChildQuestionToGoalie(mirror.db, source));
           await env.waitUntilBlocked(mirrorFirst ? actor : mirror, { operation: second });
         } finally {
@@ -3800,9 +3809,24 @@ describePostgres("goal child lock order", () => {
           ),
         ).toEqual([{ ref_id: `goal:${child.id}:escalation` }]);
         await expectOneChildAnswer(source);
+        if (citation) {
+          expect(
+            await seeder.db
+              .select({ source: taskAttachments.retentionSourceTaskId })
+              .from(taskAttachments)
+              .where(
+                and(
+                  eq(taskAttachments.taskId, child.id),
+                  eq(taskAttachments.kind, "task"),
+                  eq(taskAttachments.independent, true),
+                  activeTaskAttachmentSql(taskAttachments),
+                ),
+              ),
+          ).toEqual([{ source: goal.goalTaskId }]);
+        }
         // Delayed captured producers cannot recreate the mirror or its notice.
         expect(await producer.emit()).toBe(false);
-        await replayCompletion(completion, actor, goal, source);
+        await replayCompletion(completion, actor, goal, source, citation);
         await expectOneChildAnswer(source);
         expect(
           await env.readCommitted(
