@@ -1,3 +1,6 @@
+import { startRoutedTask } from "@/server/engine/routed-task-start";
+import { refreshRemoteBranchRules } from "@/server/git/remote-branch-rules";
+import { taskRouter } from "@/server/trpc/routers/task";
 import { nextTaskEntityAgentPart } from "@/server/task-state/entity-agent-part";
 import { taskEntityAgentReadRowsSql } from "@/server/task-state/entity-agent-read";
 import { ulid } from "ulid";
@@ -23,6 +26,7 @@ import {
   integrationOutbox,
   projects,
   projectGitRemotes,
+  remoteBranchRules,
   pendingAgentInputs,
   taskAgentResumeOwners,
   taskEffects,
@@ -56,6 +60,9 @@ import { readTaskExecutionRepository } from "@/server/git/task-repository";
 import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 
 const baseBranch = vi.hoisted(() => ({
+  actualCheck: undefined as
+    | typeof import("@/server/engine/runtime-pinning").checkSelectedBaseBranch
+    | undefined,
   actual: undefined as
     | typeof import("@/server/engine/runtime-pinning").ensureBaseBranchAvailable
     | undefined,
@@ -64,6 +71,7 @@ const baseBranch = vi.hoisted(() => ({
 vi.mock("@/server/engine/runtime-pinning", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/server/engine/runtime-pinning")>();
   baseBranch.actual = actual.ensureBaseBranchAvailable;
+  baseBranch.actualCheck = actual.checkSelectedBaseBranch;
   return {
     ...actual,
     checkSelectedBaseBranch: vi.fn<typeof actual.checkSelectedBaseBranch>(),
@@ -158,6 +166,36 @@ async function expectFencedWithoutReplacement(
   expect(respawnAgent).not.toHaveBeenCalled();
 }
 
+async function seedPinnedInstallation(
+  db: Parameters<typeof scaffoldTask>[0],
+  accountId: string,
+  repositoryId: string,
+  repoPath: string,
+) {
+  await db.insert(accountIntegrations).values({
+    id: ulid(),
+    accountId,
+    provider: "github_app",
+    externalId: "1919",
+    displayName: "Pinned installation",
+    config: {
+      targetLogin: "o",
+      targetType: "Organization",
+      repositorySelection: "selected",
+      suspendedAt: null,
+      boundByUserId: null,
+      coverageSyncedAt: null,
+      capabilities: {
+        events: null,
+        appPermissions: null,
+        permissions: { metadata: "read", contents: "write", workflows: "write" },
+        checkedAt: new Date().toISOString(),
+      },
+    },
+    coverage: [{ repoId: repositoryId, key: repoPath, fullName: repoPath }],
+  });
+}
+
 describe("first-start durable admission", () => {
   it("uses the saved repository and arms only explicitly authorized goal provisioning after a default switch", async () => {
     const { db, pglite } = await createTestDatabase();
@@ -188,28 +226,7 @@ describe("first-start durable admission", () => {
         await setDefaultProjectRemote(tx, { ...owned, id: b.id });
         return [a, b] as const;
       });
-      await db.insert(accountIntegrations).values({
-        id: ulid(),
-        accountId: s.accountId,
-        provider: "github_app",
-        externalId: "1919",
-        displayName: "B installation",
-        config: {
-          targetLogin: "o",
-          targetType: "Organization",
-          repositorySelection: "selected",
-          suspendedAt: null,
-          boundByUserId: null,
-          coverageSyncedAt: null,
-          capabilities: {
-            events: null,
-            appPermissions: null,
-            permissions: { metadata: "read", contents: "write", workflows: "write" },
-            checkedAt: new Date().toISOString(),
-          },
-        },
-        coverage: [{ repoId: "19", key: "o/b", fullName: "o/b" }],
-      });
+      await seedPinnedInstallation(db, s.accountId, "19", "o/b");
       async function create(kind: "goal" | "regular", number: number) {
         const id = ulid();
         await createTaskWithLifecycle(db, {
@@ -361,6 +378,134 @@ describe("first-start durable admission", () => {
       await destroyTestDatabase(pglite);
     }
   });
+  it("saves and starts an unsigned release despite a signed default, while rejecting the signed task base", async () => {
+    const { db, pglite } = await createTestDatabase();
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const rules = vi
+      .spyOn(RuntimeGitProvider.prototype, "branchRules")
+      .mockImplementation(function (this: RuntimeGitProvider, branch) {
+        expect(this.repository.forgeRepoId).toBe("19");
+        return Promise.resolve({ requiresSignedCommits: branch === "main" });
+      });
+    const check = vi.spyOn(RuntimeGitProvider.prototype, "checkBranch").mockResolvedValue({
+      exists: true,
+    });
+    try {
+      if (!baseBranch.actualCheck) throw new Error("Missing actual branch check");
+      vi.mocked(checkSelectedBaseBranch).mockImplementation(baseBranch.actualCheck);
+      const { s, input } = await fixture(db);
+      await db
+        .update(runtimes)
+        .set({
+          availableAdapters: [
+            {
+              id: "claude",
+              name: "Claude",
+              models: [{ id: "sonnet", efforts: [] }],
+            },
+          ],
+        })
+        .where(eq(runtimes.id, input.runtimeId));
+      const remote = await db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          accountId: s.accountId,
+          projectId: s.projectId,
+          state: "attached",
+          origin: "https://github.com",
+          gitProvider: "github",
+          defaultBranch: "main",
+          name: "origin",
+          repoUrl: "https://github.com/o/b",
+          forgeRepoId: "19",
+        }),
+      );
+      const ref = { accountId: s.accountId, projectId: s.projectId, remoteId: remote.id };
+      await seedPinnedInstallation(db, s.accountId, "19", "o/b");
+      expect(await refreshRemoteBranchRules(db, ref)).toBe(true);
+      expect(
+        await db.select().from(remoteBranchRules).where(eq(remoteBranchRules.remoteId, remote.id)),
+      ).toMatchObject([{ branch: "main", forgeRepoId: "19", requiresSignedCommits: true }]);
+      rules.mockClear();
+
+      const caller = taskRouter.createCaller({
+        db,
+        session: { user: { id: s.userId }, session: {} },
+      } as never);
+      async function save(branch: string, number: number) {
+        const taskId = ulid();
+        await createTaskWithLifecycle(db, {
+          task: withTaskExecutionPolicy({
+            id: taskId,
+            projectId: s.projectId,
+            number,
+            slug: `task-${String(number)}`,
+            kind: "regular",
+            workflowId: s.workflowId,
+            title: "Pinned start",
+            content: "",
+            createdBy: s.userId,
+            deliveryCode: "not_required",
+            resultRequirement: "required",
+          }),
+          ingress: "browser",
+          commandId: ulid(),
+          receipt: { scope: "project", scopeId: s.projectId },
+        });
+        const scope = { projectId: s.projectId, taskId };
+        const before = await caller.repositorySetup(scope);
+        expect(before.remotes).toEqual([
+          { id: remote.id, name: "origin", isDefault: true, defaultBranch: "main", ready: false },
+        ]);
+        await caller.update({
+          ...scope,
+          deliverable: "code",
+          remoteId: remote.id,
+          baseBranch: branch,
+          expectedCardChangeSeq: before.cardChangeSeq,
+        });
+        const [task] = await db.select().from(tasks).where(eq(tasks.id, taskId));
+        if (!task) throw new Error("Missing task");
+        expect(task).toMatchObject({ remoteId: remote.id, baseBranch: branch });
+        return task;
+      }
+      const main = await save("main", 2);
+      const release = await save("release", 3);
+      await expect(
+        executeCanonicalFirstStart(db, {
+          task: main,
+          ingress: "browser",
+          runtimeId: input.runtimeId,
+          coordinatorRoleId: s.coordinatorRoleId,
+          spawnConfig: input.spawnConfig,
+          autoResumeOnQuota: false,
+          action: { commandId: ulid() },
+        }),
+      ).rejects.toThrow('Branch "main" requires signed commits');
+      expect(check).not.toHaveBeenCalled();
+      expect(await db.select().from(taskEffects).where(eq(taskEffects.taskId, main.id))).toEqual(
+        [],
+      );
+
+      await updateTaskPolicy(db, release.id, {
+        runtimeId: input.runtimeId,
+        autoStartRequestedAt: new Date(),
+      });
+      await expect(
+        deferredPostCommitWork.run([], () => startRoutedTask(db, release.id)),
+      ).resolves.toBe("started");
+      expect(rules.mock.calls).toEqual([["main"], ["release"]]);
+      expect(check).toHaveBeenCalledExactlyOnceWith("release");
+      const effects = await db.select().from(taskEffects).where(eq(taskEffects.taskId, release.id));
+      expect(effects.map((effect) => effect.effectKind)).toEqual(["runtime_spawn"]);
+    } finally {
+      rules.mockRestore();
+      check.mockRestore();
+      vi.mocked(checkSelectedBaseBranch).mockReset();
+      vi.unstubAllEnvs();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("retries a rolled-back admission without duplicating its assignment or committed hook", async () => {
     const { db, pglite } = await createTestDatabase();
     const transaction = db.transaction.bind(db);

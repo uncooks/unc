@@ -14,7 +14,7 @@ import type { Tx } from "@/server/task-state/tx";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { legacyOriginId, matchesClone } from "./legacy-authority";
 import { defaultProjectRemote, readProjectRemote } from "./project-remotes";
-import { remoteConnections, type RemoteRef } from "./remote-connection";
+import { readRemoteCredentialConnection, type RemoteRef } from "./remote-connection";
 import { effectiveGitRepoUrl, sameRepositoryUrl } from "./repo-url";
 import { RepoNotReadyError } from "./repo-not-ready";
 import {
@@ -280,12 +280,8 @@ export async function readFrozenProjectExecutionRepository(
 }
 
 /** Credential readiness only. Signed rules belong to the exact operation branch. */
-export async function readPinnedRepositoryReadiness(
-  db: AppDbOrTx,
-  target: PinnedExecutionRepository,
-) {
-  const [connection] = await remoteConnections(db, [target.ref]);
-  return connection ?? null;
+export function readPinnedRepositoryReadiness(db: AppDbOrTx, target: PinnedExecutionRepository) {
+  return readRemoteCredentialConnection(db, target.ref);
 }
 
 export async function assertPinnedRepositoryReady(
