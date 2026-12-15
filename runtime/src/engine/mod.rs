@@ -1020,7 +1020,6 @@ struct SpawnParams {
     created_agent_root: bool,
     created_runtime_root: bool,
     spawning: Arc<RwLock<HashMap<AgentId, SpawnReservation>>>,
-    repos_dir: Option<std::path::PathBuf>,
     codex_root: Option<crate::safe_remove::PinnedRoot>,
     workspace_identities: Arc<RwLock<HashMap<AgentId, WorkspaceIdentity>>>,
     repo_locks: Arc<RepoLockMap>,
@@ -1969,6 +1968,15 @@ struct CleanupRoots {
     /// and sweep its own orphans: each copy holds every credential in the
     /// store, and `TempDir::drop` does not run under SIGKILL.
     opencode_auth: crate::safe_remove::PinnedRoot,
+}
+
+impl std::fmt::Debug for CleanupRoots {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CleanupRoots")
+            .field("repos", &self.repos)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CleanupRoots {
@@ -7568,15 +7576,6 @@ impl RuntimeEngine {
                         created_agent_root,
                         created_runtime_root,
                         spawning: engine.spawning.clone(),
-                        // Filesystem work for the detached spawn stays rooted at
-                        // the descriptor admitted at engine construction. The
-                        // configured pathname is only an external display value;
-                        // a later rename or symlink replacement must not redirect
-                        // clone, fetch, worktree, or scratch creation.
-                        repos_dir: engine
-                            .cleanup_roots
-                            .as_ref()
-                            .map(|roots| roots.repos.descriptor_path()),
                         codex_root: engine
                             .cleanup_roots
                             .as_ref()
@@ -12853,7 +12852,6 @@ async fn perform_spawn_inner(
         created_agent_root,
         created_runtime_root,
         spawning,
-        repos_dir,
         codex_root,
         workspace_identities,
         repo_locks,
@@ -13077,6 +13075,20 @@ async fn perform_spawn_inner(
                     Ok::<_, RuntimeError>(())
                 })
                 .await?;
+            }
+            // Bare initialization populates local heads from the network. A
+            // local start must instead have a pre-existing store witness.
+            if prior_store.is_none()
+                && (fork_from.is_some()
+                    || matches!(&gc.worktree, WorktreeKind::Branch {
+                        local_start_point: true, ..
+                    } | WorktreeKind::Branch {
+                        preserve_existing_branch: true, ..
+                    }))
+            {
+                return Err(RuntimeError::Other(
+                    "local start requires an existing verified Git store".into(),
+                ));
             }
             let job_cancel = cancel.clone();
             filesystem_ops.fetch_add(1, Ordering::SeqCst);
@@ -15114,6 +15126,7 @@ mod tests {
                 if let Command::SpawnAgent { git, .. } = &mut cmd {
                     *git = Some(GitConfig {
                         repo_url: "https://example.com/another/repo".into(),
+                        verified_owner: spawn_test_owner("https://example.com"),
                         git_token: Default::default(),
                         auth_scheme: None,
                         worktree: WorktreeKind::Detached {
@@ -15657,7 +15670,7 @@ esac
         );
     }
 
-    fn spawn_test_owner(origin: &str) -> crate::types::VerifiedRepoOwner {
+    pub(super) fn spawn_test_owner(origin: &str) -> crate::types::VerifiedRepoOwner {
         crate::types::VerifiedRepoOwner {
             provider: crate::types::GitProviderKind::Gitlab,
             forge_origin: origin.into(),
@@ -15665,7 +15678,7 @@ esac
         }
     }
 
-    fn git_for_expected_parent(
+    pub(super) fn git_for_expected_parent(
         local_start_point: bool,
         expected_parent_sha: Option<&str>,
     ) -> GitConfig {
@@ -15716,7 +15729,7 @@ esac
         }
     }
 
-    fn init_expected_parent_repo() -> (tempfile::TempDir, String) {
+    pub(super) fn init_expected_parent_repo() -> (tempfile::TempDir, String) {
         let repo = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
             let output = std::process::Command::new("git")
@@ -15755,6 +15768,7 @@ esac
                       preserve: bool,
                       branch: &str| GitConfig {
             repo_url: "https://example.com/repo".into(),
+            verified_owner: spawn_test_owner("https://example.com"),
             git_token: Default::default(),
             auth_scheme: None,
             user_name: None,
@@ -15899,6 +15913,7 @@ esac
         let sha = "b".repeat(40);
         let review = |preserve: bool, expected: Option<String>, adopt: bool| GitConfig {
             repo_url: "https://example.com/repo".into(),
+            verified_owner: spawn_test_owner("https://example.com"),
             git_token: Default::default(),
             auth_scheme: None,
             user_name: None,
@@ -23235,7 +23250,7 @@ esac
 
     // --- Idempotent SpawnAgent and deferred replacement ---------------------
 
-    fn mock_spawn_command(agent_id: &AgentId, generation: u64, incarnation: uuid::Uuid) -> Command {
+    pub(super) fn mock_spawn_command(agent_id: &AgentId, generation: u64, incarnation: uuid::Uuid) -> Command {
         Command::SpawnAgent {
             task_id: "1".into(),
             agent_id: agent_id.clone(),
@@ -27684,6 +27699,9 @@ esac
 
 #[cfg(test)]
 mod cleanup_root_tests {
+    use super::tests::{
+        git_for_expected_parent, init_expected_parent_repo, mock_spawn_command, spawn_test_owner,
+    };
     use super::*;
 
     #[test]
