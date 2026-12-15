@@ -4695,7 +4695,7 @@ export async function dispatchSpawnFenced(
     await lockNormalWorkAccounts(tx, { projectIds: [scope.projectId] });
     await assertCoverageFences(tx, opts.coverageFences ?? []);
     await lockNormalWorkProjects(tx, [scope.projectId]);
-    if (opts.gitRepoOwner) await assertSpawnGitProject(tx, opts.gitRepoOwner);
+    if (opts.gitRepoOwner) await assertSpawnGitProject(tx, scope.projectId, opts.gitRepoOwner);
     if (opts.linkedRepoOwners?.length) {
       if (!opts.expectedRuntimeId)
         throw new SessionSupersededError("Linked repository runtime owner is missing");

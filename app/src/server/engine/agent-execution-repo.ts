@@ -266,9 +266,8 @@ export function resolvePreparedNewAgentExecutionTarget(target: {
 }
 
 /**
- * The snapshot a pre-snapshot agent row (null `executionRepo`) executes on:
- * its task's writable host, as {@link resolveStoredAgentExecutionTarget}
- * backfills it. Null when the task or its project is gone.
+ * Only a scratch workspace can recover from a missing execution snapshot
+ * here. A Git execution requires its own historical repository evidence.
  */
 export async function legacyAgentExecutionSnapshot(
   db: AppDbOrTx,

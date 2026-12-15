@@ -72,6 +72,8 @@ export async function importExecutionRepoOwner(
     const snapshot = row?.executionRepo;
     if (
       !row ||
+      row.source !== "runtime" ||
+      row.pid !== null ||
       row.runtimeId !== input.runtimeId ||
       row.taskId !== input.taskId ||
       row.executionGeneration !== input.executionGeneration ||

@@ -888,7 +888,8 @@ async function lockRuntimeStartDispatchOwners(
     // Runtime capacity precedes project readers, including queued project writers.
     await lockNormalWorkProjects(tx, [scope.projectId]);
     // Credential integrations and project precede task/agent owners.
-    if (input.launch.gitRepoOwner) await assertSpawnGitProject(tx, input.launch.gitRepoOwner);
+    if (input.launch.gitRepoOwner)
+      await assertSpawnGitProject(tx, scope.projectId, input.launch.gitRepoOwner);
     if (input.launch.linkedRepoOwners?.length) {
       await assertLinkedRepoWorkspaceOwners(tx, {
         taskId: input.attempt.taskId,

@@ -162,6 +162,20 @@ export async function assertSpawnGitProject(tx: AppDbOrTx, repo: LinkedRepoOwner
     .for("share");
   if (!project || projectGitRoute(project, repo.verifiedOwner)?.repoUrl !== repo.repoUrl)
     throw new SessionSupersededError("Spawn project repository owner changed");
+  if (repo.credentialProjectId !== hostProjectId) {
+    const [link] = await tx
+      .select({ id: projectLinks.id })
+      .from(projectLinks)
+      .where(
+        and(
+          eq(projectLinks.sourceProjectId, hostProjectId),
+          eq(projectLinks.targetProjectId, repo.credentialProjectId),
+          eq(projectLinks.accountId, project.accountId),
+        ),
+      )
+      .for("share");
+    if (!link) throw new SessionSupersededError("Spawn repository scope link changed");
+  }
 }
 
 /** Hold direct link and repository ownership through the synchronous socket send. */

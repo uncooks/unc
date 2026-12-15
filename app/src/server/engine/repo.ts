@@ -4,11 +4,7 @@ import type { GitConfigInput } from "@/server/runtime/commands";
 import { eq, getColumns, sql } from "drizzle-orm";
 import { projects, type GitProvider } from "@/server/db/schema";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
-import {
-  resolveGitCredential,
-  verifyGitTransportOwner,
-  type GitActor,
-} from "@/server/git/credentials";
+import { resolveGitCredential, type GitActor } from "@/server/git/credentials";
 import {
   canonicalVerifiedForgeOrigin,
   verifiedRepositoryOwnerSchema,
