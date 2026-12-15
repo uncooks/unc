@@ -22,6 +22,7 @@ import {
   type SettingsModalTab,
 } from "@/components/settings/settings-modal-shell";
 import { ProjectCreateForm } from "@/components/project-create-form";
+import { useRemoteSurfaces } from "@/hooks/use-remote-surfaces";
 import { UncCloudAction, UncSignInButton } from "@/components/unc-cloud/unc-sign-in-button";
 import { CloudRuntimeStub } from "@/components/unc-cloud/cloud-runtime-stub";
 import { RuntimesSettingsTable } from "@/components/runtimes-settings-table";
@@ -232,6 +233,86 @@ interface DeleteTarget {
   consent: HardDeletionConsent | null;
 }
 
+type ProjectRepository =
+  | { state: "unresolved" }
+  | { state: "none" }
+  | { state: "resolved"; repoUrl: string; defaultBranch: string; more: number };
+
+/**
+ * Where each project's code lives, for the Projects table. Scalar columns on
+ * the legacy contract; the default remote on the project remotes contract.
+ * Until the contract and its list resolve, a project's repository is unknown,
+ * which is not the same as having none.
+ */
+function useProjectRepositories(accountId: string) {
+  const { surfaces } = useRemoteSurfaces();
+  const remotes = trpc.projectRemotes.list.useQuery(
+    { accountId },
+    {
+      enabled: surfaces?.remotes === true,
+      staleTime: 0,
+      refetchOnMount: true,
+      refetchOnWindowFocus: true,
+    },
+  );
+  const byProject = useMemo(
+    () => new Map((remotes.data ?? []).map((view) => [view.projectId, view])),
+    [remotes.data],
+  );
+  return (row: {
+    id: string;
+    repoUrl: string | null;
+    defaultBranch: string | null;
+  }): ProjectRepository => {
+    if (surfaces === undefined) return { state: "unresolved" };
+    if (!surfaces.remotes)
+      return row.repoUrl
+        ? {
+            state: "resolved",
+            repoUrl: row.repoUrl,
+            defaultBranch: row.defaultBranch ?? "",
+            more: 0,
+          }
+        : { state: "none" };
+    const view = remotes.isSuccess ? byProject.get(row.id) : undefined;
+    if (!view) return { state: "unresolved" };
+    const attached = view.remotes.filter((remote) => remote.state === "attached");
+    const main = attached.find((remote) => remote.isDefault);
+    return main
+      ? {
+          state: "resolved",
+          repoUrl: main.repoUrl,
+          defaultBranch: main.defaultBranch,
+          more: attached.length - 1,
+        }
+      : { state: "none" };
+  };
+}
+
+function ProjectRepositoryCells({ repository }: { repository: ProjectRepository }) {
+  if (repository.state !== "resolved") {
+    const text = repository.state === "none" ? "—" : "…";
+    const tone = repository.state === "none" ? "text-[var(--t1)]" : "text-t3";
+    return (
+      <>
+        <TableCell className={`w-full max-w-0 truncate ${tone}`}>{text}</TableCell>
+        <TableCell className={`mono ${tone}`}>{text}</TableCell>
+      </>
+    );
+  }
+  return (
+    <>
+      <TableCell className="w-full max-w-0 truncate text-[var(--t1)]" title={repository.repoUrl}>
+        {repository.repoUrl}
+        {repository.more > 0 ? (
+          <span className="ml-1.5 text-t3">+{String(repository.more)}</span>
+        ) : null}
+      </TableCell>
+      <TableCell className="mono text-[var(--t1)]">{repository.defaultBranch || "—"}</TableCell>
+    </>
+  );
+}
+
 function ProjectsTab({
   accountId,
   accountSlug,
@@ -243,8 +324,9 @@ function ProjectsTab({
 }) {
   const utils = trpc.useUtils();
   const subview = useSettingsSubview();
-  const { openProjectSettings } = useSettingsModal();
+  const { openProjectSettings, openOrgSettings } = useSettingsModal();
   const { data: rows, isLoading, error } = trpc.project.listForAccount.useQuery({ accountId });
+  const repositories = useProjectRepositories(accountId);
   const { data: deletionOutcomes } = trpc.project.listDeletionOutcomes.useQuery({ accountId });
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
   const [requestedAbandonCanvases, setForceAbandonCanvases] = useState(false);
@@ -326,6 +408,9 @@ function ProjectsTab({
               content: (
                 <ProjectCreateForm
                   accountId={accountId}
+                  onOpenIntegrations={() => {
+                    openOrgSettings(accountSlug, "integrations");
+                  }}
                   onCancel={() => {
                     subview.close();
                   }}
@@ -361,13 +446,7 @@ function ProjectsTab({
                   }))}
             >
               <TableCell className="mono name">{row.slug}</TableCell>
-              <TableCell
-                className="w-full max-w-0 truncate text-[var(--t1)]"
-                title={row.repoUrl ?? undefined}
-              >
-                {row.repoUrl ?? "—"}
-              </TableCell>
-              <TableCell className="mono text-[var(--t1)]">{row.defaultBranch ?? "—"}</TableCell>
+              <ProjectRepositoryCells repository={repositories(row)} />
               <TableCell className="text-end">
                 {row.deletion?.state === "deleting" ? (
                   <HardDeletionStatusLabel

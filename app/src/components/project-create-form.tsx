@@ -36,13 +36,32 @@ import { PROJECT_SLUG_MAX } from "@/lib/slug-regex";
 import { UNCOVERED_REPOSITORY_MESSAGE } from "@/lib/connection-label";
 import { inputErrors } from "@/lib/trpc-input-errors";
 import {
+  CREDENTIAL_URL_MESSAGE,
   GitTokenRow,
   RepoUrlRow,
+  RepositoryCoverageStatus,
+  coverageProblemText,
   gitProviderFromUrl,
   repositoryUrlError,
   gitTokenRequiredError,
+  strictRepositoryUrl,
   useRepositoryCoverage,
 } from "@/components/repository-fields";
+import {
+  RemoteFormFailureNotice,
+  RemoteSurfacesRetry,
+  StaleRepositoryForm,
+} from "@/components/repository-cutover";
+import { useDebouncedValue } from "@/hooks/use-debounced-value";
+import {
+  StaleRepositoryFormError,
+  useCutoverFence,
+  useRemoteSurfaces,
+} from "@/hooks/use-remote-surfaces";
+import {
+  UNVERIFIED_REPOSITORY_MESSAGE,
+  useRemoteVerification,
+} from "@/hooks/use-remote-verification";
 
 export interface OnboardingProjectRepository {
   repoUrl: string;
@@ -113,6 +132,14 @@ type ProjectField = "slug" | "repoUrl" | "gitToken";
 
 const SLUG_TOO_LONG_MESSAGE = `Slug must be at most ${String(PROJECT_SLUG_MAX)} characters`;
 
+export const UNCONFIRMED_PROJECT_MESSAGE =
+  "Couldn't confirm the project was created. Check the project list before trying again.";
+const PATH_CHANGED_MESSAGE = "Repository setup changed. Review the form and create again.";
+
+function normalizeSlug(slug: string): string {
+  return slug.trim().toLowerCase().replace(/\s+/g, "-");
+}
+
 export function ProjectCreateForm({
   accountId,
   onCancel,
@@ -120,6 +147,7 @@ export function ProjectCreateForm({
   onCreated,
   onConnectRuntime,
   onCreatingChange,
+  onOpenIntegrations,
   onboarding,
   repository = null,
 }: {
@@ -133,6 +161,8 @@ export function ProjectCreateForm({
   repository?: OnboardingProjectRepository | null;
   accountId: string;
   onConnectRuntime?: () => void;
+  /** Leaves the form for the organization's integrations. */
+  onOpenIntegrations?: () => void;
   onCreatingChange?: (creating: boolean) => void;
   onCancel?: () => void;
   cancelLabel?: string;
@@ -189,6 +219,31 @@ export function ProjectCreateForm({
   const [created, setCreated] = useState(false);
   const hasRepository = onboarding ? repository !== null : connectRepository;
   const safeRepoUrl = onboarding ? (repository?.repoUrl ?? "") : repoUrl.trim();
+  // The contract this form was opened under. An ordinary form follows a switch
+  // and says so; onboarding remounts under the page's path key instead.
+  const remoteSurfaces = useRemoteSurfaces();
+  const liveRemotes = remoteSurfaces.surfaces?.remotes;
+  const [openedRemotes, setOpenedRemotes] = useState<boolean | undefined>(liveRemotes);
+  const [pathChanged, setPathChanged] = useState(false);
+  if (openedRemotes === undefined && liveRemotes !== undefined) setOpenedRemotes(liveRemotes);
+  const fence = useCutoverFence("remotes", openedRemotes);
+  if (!onboarding && fence.stale && liveRemotes !== undefined && liveRemotes !== openedRemotes) {
+    setOpenedRemotes(liveRemotes);
+    setPathChanged(true);
+  }
+  const remotesPath = openedRemotes === true;
+  const pathUnresolved = openedRemotes === undefined;
+  const verification = useRemoteVerification(accountId);
+  const [unconfirmed, setUnconfirmed] = useState(false);
+  const trimmedRepoUrl = repoUrl.trim();
+  const strict =
+    !onboarding && remotesPath && trimmedRepoUrl ? strictRepositoryUrl(trimmedRepoUrl) : null;
+  const typedRepoUrl = useDebouncedValue(trimmedRepoUrl, 400);
+  // A credential is refused at once; any other shape once typing stops.
+  const strictError =
+    strict?.error && (strict.error === CREDENTIAL_URL_MESSAGE || typedRepoUrl === trimmedRepoUrl)
+      ? strict.error
+      : null;
   const runtime = trpc.runtime.repositoryStatus.useQuery(
     { accountId },
     {
@@ -201,9 +256,12 @@ export function ProjectCreateForm({
   const runtimeRequired = !onboarding && connectRepository && runtime.data?.connected === false;
   const coverage = useRepositoryCoverage({
     accountId,
-    repoUrl: safeRepoUrl,
-    enabled: !onboarding && connectRepository,
+    repoUrl: remotesPath ? (strict?.url ?? "") : safeRepoUrl,
+    enabled: !onboarding && connectRepository && !pathUnresolved,
+    path: remotesPath ? "remotes" : "legacy",
+    deniedAt: verification.deniedAt,
   });
+  const coverageReady = !!strict?.url && coverage.ready && coverage.settledFor === strict.url;
   const connection = repository?.connection;
   const repositoryAttention =
     onboarding && repository && !created
@@ -255,6 +313,8 @@ export function ProjectCreateForm({
   const intent = () => (onboarding ? { revision: onboarding.revision() } : undefined);
   function changeRepository(url: string) {
     setRepoUrl(url);
+    verification.clear();
+    setUnconfirmed(false);
     // The token refusal judged the previous repository's coverage.
     clearFieldErrors("repoUrl", "gitToken", ...(slugTouched ? [] : (["slug"] as const)));
     if (!slugTouched) setSlug(slugFromRepositoryUrl(url));
@@ -278,6 +338,8 @@ export function ProjectCreateForm({
   /** Show a failure under the input it refuses, or as a toast. */
   // eslint-disable-next-line @typescript-eslint/no-restricted-types -- caught values are formatted by requestErrorMessage.
   const fail = (error: unknown, format?: (error: unknown) => string) => {
+    // The form already shows the switch: it follows the new contract or remounts.
+    if (error instanceof StaleRepositoryFormError) return;
     const refused = inputErrors(error);
     const next: Partial<Record<ProjectField, string>> = {};
     const slugRefusal = refused.slug ?? refused["draft.slug"];
@@ -292,7 +354,86 @@ export function ProjectCreateForm({
 
   const sealGitToken = useSealGitToken(accountId);
 
+  async function remotesCreated(p: { id: string; slug: string }) {
+    await Promise.all([
+      utils.project.list.invalidate(),
+      utils.project.listForAccount.invalidate({ accountId }),
+      utils.projectRemotes.list.invalidate({ accountId }),
+    ]);
+    toast.success("Project created");
+    onCreated?.({ id: p.id, slug: p.slug });
+  }
+
+  /** New project on the project remotes contract: probe, then create with its preview. */
+  async function createOnRemotes(): Promise<void> {
+    const slugValue = normalizeSlug(slug);
+    if (!slugValue) {
+      setFieldErrors({ slug: "Slug is required" });
+      return;
+    }
+    const url = connectRepository ? (strict?.url ?? null) : null;
+    let preview;
+    if (connectRepository) {
+      if (!url || !coverageReady) {
+        setFieldErrors({
+          repoUrl:
+            strict?.error ??
+            (url ? coverageProblemText(coverage.problems) : "Repository URL is required"),
+        });
+        return;
+      }
+      if (runtimeRequired) {
+        verification.setFailure({ kind: "runtime" });
+        return;
+      }
+      await fence.ensure();
+      try {
+        preview = await utils.client.projectRemotes.probe.mutate({ accountId, repoUrl: url });
+      } catch (error) {
+        if (!verification.refuse(error, { repoUrl: url }))
+          verification.setFailure({ kind: "message", message: UNVERIFIED_REPOSITORY_MESSAGE });
+        return;
+      }
+    }
+    await fence.ensure();
+    onCreatingChange?.(true);
+    try {
+      const created = await utils.client.projectRemotes.createForAccount.mutate({
+        accountId,
+        slug: slugValue,
+        description,
+        memoryEnabled,
+        playbookIds,
+        defaultKinds,
+        ...(preview ? { preview } : {}),
+      });
+      await remotesCreated(created);
+    } catch (error) {
+      const slugRefusal = inputErrors(error).slug;
+      if (slugRefusal) setFieldErrors({ slug: slugRefusal });
+      else if (!verification.refuse(error, { repoUrl: url })) {
+        // The create may have committed: show what the lists say, never resend.
+        setUnconfirmed(true);
+        void Promise.all([
+          utils.project.list.invalidate(),
+          utils.project.listForAccount.invalidate({ accountId }),
+          utils.projectRemotes.list.invalidate({ accountId }),
+        ]);
+      }
+    } finally {
+      onCreatingChange?.(false);
+    }
+  }
+
   async function handleCreate(): Promise<void> {
+    if (!onboarding && pathUnresolved) return;
+    verification.clear();
+    setUnconfirmed(false);
+    if (!onboarding && remotesPath) {
+      if (description.length > PROJECT_DESCRIPTION_MAX || slugTooLong) return;
+      await createOnRemotes();
+      return;
+    }
     if (
       created ||
       repositoryAttention ||
@@ -307,6 +448,7 @@ export function ProjectCreateForm({
         return;
       }
       try {
+        if (!onboarding) await fence.ensure();
         await create({
           accountId,
           slug: slug.trim().toLowerCase().replace(/\s+/g, "-"),
@@ -356,6 +498,7 @@ export function ProjectCreateForm({
       }
     }
     try {
+      if (!onboarding) await fence.ensure();
       // The project starts on the remote's default branch; Settings can change it.
       const result = onboarding
         ? await utils.client.project.probeRepository.mutate({
@@ -370,6 +513,7 @@ export function ProjectCreateForm({
             gitToken: await sealGitToken(gitToken, safeRepoUrl),
             connection: undefined,
           });
+      if (!onboarding) await fence.ensure();
       await create({
         accountId,
         slug: slug.trim().toLowerCase().replace(/\s+/g, "-"),
@@ -514,6 +658,7 @@ export function ProjectCreateForm({
   );
 
   if (kbsKeyPending) return <KbsKeyPendingNotice />;
+  if (!onboarding && fence.stale) return <StaleRepositoryForm onClose={onCancel} />;
   return (
     <form onSubmit={submit} className="settings-col flex flex-col">
       <CreateField label="Slug" htmlFor="proj-slug" description="Lowercase, [a-z0-9-]">
@@ -544,30 +689,66 @@ export function ProjectCreateForm({
                 value={repoUrl}
                 onChange={changeRepository}
                 disabled={pending}
-                error={fieldErrors.repoUrl ?? null}
+                error={fieldErrors.repoUrl ?? strictError}
+                status={
+                  remotesPath && !strictError ? (
+                    <RepositoryCoverageStatus
+                      coverage={coverage}
+                      onOpenIntegrations={onOpenIntegrations}
+                      testId="new-project-coverage"
+                    />
+                  ) : undefined
+                }
               />
-              <GitTokenRow
-                id="proj-token"
-                testId="new-project-token"
-                value={gitToken}
-                onChange={(next) => {
-                  setGitToken(next);
-                  clearFieldErrors("gitToken");
-                }}
-                provider={gitProviderFromUrl(repoUrl)}
-                coveredBy={coverage.coveredBy}
-                disabled={pending}
-                error={fieldErrors.gitToken ?? null}
-              />
+              {pathUnresolved || remotesPath ? null : (
+                <GitTokenRow
+                  id="proj-token"
+                  testId="new-project-token"
+                  value={gitToken}
+                  onChange={(next) => {
+                    setGitToken(next);
+                    clearFieldErrors("gitToken");
+                  }}
+                  provider={gitProviderFromUrl(repoUrl)}
+                  coveredBy={coverage.coveredBy}
+                  disabled={pending}
+                  error={fieldErrors.gitToken ?? null}
+                />
+              )}
             </>
           ) : null}
         </>
       ) : null}
       {memoryChoice}
       {playbookChoice}
-      {runtimeRequired ? <RepositoryRuntimeRequired onConnect={onConnectRuntime} /> : null}
+      {runtimeRequired && verification.failure?.kind !== "runtime" ? (
+        <RepositoryRuntimeRequired onConnect={onConnectRuntime} />
+      ) : null}
+      {verification.failure ? (
+        <RemoteFormFailureNotice
+          failure={verification.failure}
+          onOpenIntegrations={onOpenIntegrations}
+          onConnectRuntime={onConnectRuntime}
+          testId="new-project-verification-error"
+        />
+      ) : null}
       {repositoryAttention ? (
         <SettingsAttentionCallout>{repositoryAttention}</SettingsAttentionCallout>
+      ) : null}
+      {pathChanged ? (
+        <SettingsAttentionCallout className="mt-4" data-testid="new-project-path-changed">
+          {PATH_CHANGED_MESSAGE}
+        </SettingsAttentionCallout>
+      ) : null}
+      {unconfirmed ? (
+        <SettingsAttentionCallout className="mt-4" data-testid="new-project-unconfirmed">
+          {UNCONFIRMED_PROJECT_MESSAGE}
+        </SettingsAttentionCallout>
+      ) : null}
+      {remoteSurfaces.error && pathUnresolved ? (
+        <div className="mt-4">
+          <RemoteSurfacesRetry onRetry={remoteSurfaces.retry} />
+        </div>
       ) : null}
       {/* Back rides the left slot — the same slot the workflow and role forms
           give to Archive: an action on the thing being edited, not on the
@@ -581,7 +762,9 @@ export function ProjectCreateForm({
           created ||
           runtimeRequired ||
           !!repositoryAttention ||
-          description.length > PROJECT_DESCRIPTION_MAX
+          description.length > PROJECT_DESCRIPTION_MAX ||
+          (!onboarding && pathUnresolved) ||
+          (!onboarding && remotesPath && connectRepository && !coverageReady)
         }
         submitTestId="new-project-save"
       >

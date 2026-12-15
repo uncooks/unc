@@ -47,18 +47,20 @@ export function useRemoteSurfaces() {
 export function useCutoverFence(group: RemoteSurfaceGroup, opened: boolean | undefined) {
   const utils = trpc.useUtils();
   const { surfaces } = useRemoteSurfaces();
-  const [latched, setLatched] = useState(false);
+  // The path a forced fetch refused, so the form stays stopped even if the read flips back.
+  const [refused, setRefused] = useState<boolean | null>(null);
   const ensure = useCallback(async () => {
     if (opened === undefined) throw new StaleRepositoryFormError();
     const fresh = await utils.remoteCutover.surfaces.fetch(undefined, { staleTime: 0 });
     if (fresh[group] !== opened) {
-      setLatched(true);
+      setRefused(opened);
       throw new StaleRepositoryFormError();
     }
   }, [utils, group, opened]);
+  const live = surfaces?.[group];
   const stale =
-    latched || (opened !== undefined && surfaces !== undefined && surfaces[group] !== opened);
-  return { ensure, stale };
+    opened !== undefined && (refused === opened || (live !== undefined && live !== opened));
+  return { ensure, stale, live };
 }
 
 /** A missing procedure means the served contract changed: re-resolve it. */

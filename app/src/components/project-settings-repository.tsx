@@ -53,12 +53,13 @@ import {
   gitTokenRequiredError,
   isHttpRepositoryUrl,
   useRepositoryCoverage,
-  type RepositoryCoverageState,
+  type LegacyCoverage,
 } from "@/components/repository-fields";
 import { gitProviderLabel } from "@/lib/git-provider-options";
 import {
   BRANCH_RULES_UNCHECKED,
   settingsProblemMessage,
+  type ConnectionProblem,
   type ProjectConnectionView,
 } from "@/lib/connection-label";
 import { useSettingsModalOptional } from "@/contexts/settings-modal";
@@ -131,15 +132,21 @@ export function ProjectConnectionRow({
   onOpenIntegration,
   onRefresh,
   refreshing = false,
+  problemText = settingsProblemMessage,
+  openAnyIntegration = false,
 }: {
   connection: ProjectConnectionView;
   failureStatus?: ReactNode;
   onOpenIntegration?: (integrationId: string) => void;
   onRefresh?: () => void;
   refreshing?: boolean;
+  /** Copy for one blocking problem; the default names the project's Git token. */
+  problemText?: (problem: ConnectionProblem) => string;
+  /** Offer Open for an account PAT too, not only an App or bot. */
+  openAnyIntegration?: boolean;
 }) {
   const integrationId =
-    connection.kind === "github_app" || connection.kind === "gitlab_bot"
+    openAnyIntegration || connection.kind === "github_app" || connection.kind === "gitlab_bot"
       ? connection.integrationId
       : null;
   return (
@@ -201,7 +208,7 @@ export function ProjectConnectionRow({
           className="mb-2"
           data-testid={`settings-connection-problem-${problem.code}`}
         >
-          {settingsProblemMessage(problem)}
+          {problemText(problem)}
         </SettingsAttentionCallout>
       ))}
     </>
@@ -220,7 +227,11 @@ function normalizeBranchTemplate(value: string): string {
   return trimmed === DEFAULT_BRANCH_NAME_TEMPLATE ? "" : trimmed;
 }
 
-function BranchNameTemplateField({ project }: { project: ProjectFormData }) {
+export function BranchNameTemplateField({
+  project,
+}: {
+  project: Pick<ProjectFormData, "id" | "branchNameTemplate">;
+}) {
   const update = trpc.project.update.useMutation();
   const remote = useAsyncControl({
     key: `${project.id}:branchNameTemplate`,
@@ -594,7 +605,7 @@ function RepositoryRows({
 export function localAttachErrors(
   repoUrl: string,
   gitToken: string,
-  coverage: RepositoryCoverageState,
+  coverage: LegacyCoverage,
 ): string[] {
   const errors: string[] = [];
   if (!repoUrl) {
