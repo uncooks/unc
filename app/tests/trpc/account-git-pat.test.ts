@@ -1,5 +1,5 @@
 import { and, eq } from "drizzle-orm";
-import { afterEach, beforeEach, describe, expect, it, type Mock } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { createTRPCClient, httpLink } from "@trpc/client";
 import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
 import superjson from "superjson";
@@ -916,6 +916,80 @@ describe("account Git PAT administration", () => {
     for (const repo of repos) {
       expect(await read(repo.repoId)).toMatchObject([{ integrationId, expiresAt: tokenExpiresAt }]);
     }
+  });
+
+  it("stops starting GitLab refresh batches at the budget and settles completed evidence", async () => {
+    await connect();
+    const repos = Array.from({ length: 5 }, (_, i) =>
+      proof(`${gitlabOrigin}/Team/Group/Budget-${i}`, String(71 + i), "gitlab"),
+    );
+    for (const repo of repos) evidence.set(repo.repoUrl, repo);
+    const { integrationId } = await caller.accountGitPat.create({
+      ...(await input(
+        repos.map((repo) => repo.repoUrl),
+        "gitlab",
+      )),
+      access: { mode: "all_projects" },
+    });
+    const starting = await baseline(integrationId);
+    const stored = await verifiedPatCoverage(db, accountId, integrationId);
+    const elapsed = "2000-01-01T00:00:00Z";
+    const [expired, transient, , , unprobed] = repos;
+    if (!expired || !transient || !unprobed) throw new Error("Missing GitLab budget fixture");
+    evidence.set(expired.repoUrl, {
+      denied: "membership_expired",
+      repoId: expired.repoId,
+      membershipExpiresAt: elapsed,
+    });
+    evidence.set(transient.repoUrl, { denied: "transient" });
+    evidence.set(unprobed.repoUrl, { denied: "credential_rejected" });
+
+    send.mockClear();
+    const respond = send.getMockImplementation();
+    if (!respond) throw new Error("Missing runtime response fixture");
+    let monotonic = performance.now();
+    let completed = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => monotonic);
+    try {
+      await send.withImplementation(
+        async (...args) => {
+          const ack = await respond(...args);
+          if (++completed === 4) monotonic += 90_001;
+          return ack;
+        },
+        async () => {
+          await expect(caller.accountGitPat.refresh(starting)).rejects.toMatchObject({
+            code: "PRECONDITION_FAILED",
+            message: "git_pat_membership_expired",
+          });
+        },
+      );
+    } finally {
+      clock.mockRestore();
+    }
+
+    expect(completed).toBe(4);
+    expect(
+      send.mock.calls
+        .map(([, command]) => {
+          if (command.type !== "ProviderOp") throw new Error("Unexpected refresh command");
+          return command.repoUrl;
+        })
+        .sort(),
+    ).toEqual(repos.slice(0, 4).map((repo) => repo.repoUrl));
+    expect(await verifiedPatCoverage(db, accountId, integrationId)).toEqual(
+      stored.map((entry) =>
+        entry.forgeRepoId === expired.repoId ? { ...entry, membershipExpiresAt: elapsed } : entry,
+      ),
+    );
+    expect(await rows()).toMatchObject([
+      {
+        healthError: null,
+        lifecycleRevision: starting.lifecycleRevision + 1,
+        accessRevision: starting.accessRevision,
+      },
+    ]);
+    expect(await detail(integrationId)).toMatchObject({ status: "partially_verified" });
   });
 
   it("keeps a legacy GitLab coverage entry with no membership deadline eligible", async () => {
