@@ -2222,7 +2222,8 @@ function SlackBindingRow({
 
 /**
  * The per-project effects of a confirmation. A long list scrolls inside the
- * dialog, so its title and actions stay on screen at any viewport height.
+ * dialog, so its title and actions stay on screen at any viewport height; long
+ * URLs wrap anywhere so the list never widens the dialog.
  */
 export function ImpactList({ children }: { children: React.ReactNode }) {
   return (
@@ -2230,7 +2231,7 @@ export function ImpactList({ children }: { children: React.ReactNode }) {
       role="region"
       aria-label="Affected remotes"
       tabIndex={0}
-      className="-mx-1 flex max-h-[50dvh] flex-col gap-4 overflow-y-auto px-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+      className="-mx-1 flex max-h-[50dvh] min-w-0 flex-col gap-4 overflow-y-auto px-1 text-left wrap-anywhere outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
       data-testid="settings-impact-list"
     >
       {children}
@@ -2251,7 +2252,7 @@ export function GitPatRemovalEffects({ impact }: { impact: GitPatAccessImpact })
       </span>
       <ul className="list-disc space-y-1 pl-5">
         {impact.remotes.map((remote) => (
-          <li key={remote.remoteId} className="min-w-0 break-words">
+          <li key={remote.remoteId} className="min-w-0 wrap-anywhere">
             {remote.remoteName} <span className="font-mono text-12">{remote.repoUrl}</span>
           </li>
         ))}

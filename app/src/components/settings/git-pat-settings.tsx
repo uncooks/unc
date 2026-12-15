@@ -537,13 +537,21 @@ interface VerifiedDraft {
   proof: GitPatProof;
 }
 
+interface ProjectsRetry {
+  retrying: boolean;
+  onRetry: () => void;
+}
+
 /**
  * The account's projects, read live: a subview element is stored when it
  * opens, so a list passed in then would stay whatever had loaded by that time.
+ * A read that failed before any data arrived is `failed`, never an empty
+ * organization.
  */
 function useAccountProjects(accountId: string): {
   projects: readonly IntegrationProjectOption[];
-  loading: boolean;
+  status: "loading" | "failed" | "ready";
+  retry: ProjectsRetry;
 } {
   const query = trpc.project.listForAccount.useQuery({ accountId });
   const projects = useMemo(
@@ -555,7 +563,37 @@ function useAccountProjects(accountId: string): {
       })),
     [query.data],
   );
-  return { projects, loading: query.isLoading };
+  const status = query.data ? "ready" : query.isError ? "failed" : "loading";
+  return {
+    projects,
+    status,
+    retry: {
+      retrying: query.isFetching,
+      onRetry: () => {
+        void query.refetch();
+      },
+    },
+  };
+}
+
+function GitPatProjectsFailed({ retrying, onRetry }: ProjectsRetry) {
+  return (
+    <SettingsAttentionCallout className="text-13" data-testid="settings-git-pat-projects-error">
+      <span className="flex flex-wrap items-center justify-between gap-2">
+        Projects could not be loaded.
+        <button
+          type="button"
+          className="btn btn-ghost"
+          disabled={retrying}
+          onClick={onRetry}
+          data-testid="settings-git-pat-projects-retry"
+        >
+          <PendingIcon pending={retrying} icon={RefreshCw} />
+          Retry
+        </button>
+      </span>
+    </SettingsAttentionCallout>
+  );
 }
 
 export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onDone: () => void }) {
@@ -563,7 +601,8 @@ export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onD
   const entryId = subview?.entryId;
   const requestErrorMessage = useRequestErrorMessage();
   const kbsKeyPending = useKbsKeyPending(accountId);
-  const { projects, loading: projectsLoading } = useAccountProjects(accountId);
+  const { projects, status: projectsStatus, retry: projectsRetry } = useAccountProjects(accountId);
+  const projectsReady = projectsStatus === "ready";
   const utils = trpc.useUtils();
   const seal = useSealGitToken(accountId);
   const probe = trpc.accountGitPat.probe.useMutation();
@@ -648,7 +687,7 @@ export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onD
       onSubmit={(event) => {
         event.preventDefault();
         const draft = verified;
-        if (!draft || pending || probing || projectsLoading) return;
+        if (!draft || pending || probing || !projectsReady) return;
         setError(null);
         submission.submit(async () => {
           try {
@@ -781,7 +820,7 @@ export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onD
         description="Only integrations with All projects access can cover a new project during creation."
         data-testid="settings-git-pat-add-access"
       >
-        {projectsLoading ? (
+        {projectsStatus === "loading" ? (
           <p
             className="flex items-center gap-2 py-2 text-12 text-[var(--t3)]"
             role="status"
@@ -790,6 +829,8 @@ export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onD
             <Spinner className="size-3" />
             Loading projects…
           </p>
+        ) : projectsStatus === "failed" ? (
+          <GitPatProjectsFailed {...projectsRetry} />
         ) : (
           <>
             <ProjectAccessControls
@@ -831,7 +872,7 @@ export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onD
         submitLabel="Save"
         submitTestId="settings-git-pat-submit"
         pending={pending}
-        disabled={!verified || probing || projectsLoading}
+        disabled={!verified || probing || !projectsReady}
         onCancel={done}
       />
     </form>
@@ -997,12 +1038,15 @@ function GitPatRemoveControl({
 export function GitPatDetailView({
   detail,
   projects,
+  projectsFailed = null,
   actions,
   busy = false,
   now: fixedNow,
 }: {
   detail: GitPatDetail;
   projects: readonly IntegrationProjectOption[];
+  /** The project read failed: access cannot be shown or changed until a retry lands. */
+  projectsFailed?: ProjectsRetry | null;
   actions: GitPatDetailActions;
   /** A committed write is reloading: no further writes until it lands. */
   busy?: boolean;
@@ -1136,18 +1180,24 @@ export function GitPatDetailView({
         ) : null}
         <VerifiedRepositories coverage={detail.coverage} now={now} />
       </SettingsSection>
-      <IntegrationProjectAccessSection
-        integrationName={name}
-        provider="git_pat"
-        accessMode={detail.accessMode}
-        selectedProjectIds={detail.grantedProjectIds}
-        accessRevision={detail.accessRevision}
-        lifecycleRevision={detail.lifecycleRevision}
-        projects={projects}
-        actions={actions}
-        strictReview
-        disabled={busy}
-      />
+      {projectsFailed ? (
+        <SettingsSection title="Project access" data-testid="settings-git_pat-project-access">
+          <GitPatProjectsFailed {...projectsFailed} />
+        </SettingsSection>
+      ) : (
+        <IntegrationProjectAccessSection
+          integrationName={name}
+          provider="git_pat"
+          accessMode={detail.accessMode}
+          selectedProjectIds={detail.grantedProjectIds}
+          accessRevision={detail.accessRevision}
+          lifecycleRevision={detail.lifecycleRevision}
+          projects={projects}
+          actions={actions}
+          strictReview
+          disabled={busy}
+        />
+      )}
       <SettingsSection
         title="Matching remotes"
         description="Project remotes on these repositories within this token's project access. Another integration can take precedence."
@@ -1271,7 +1321,7 @@ export function GitPatDetailSubview({
   const subview = useSettingsSubview();
   const entryId = subview?.entryId;
   const { utils, input, query, source } = useGitPatDetail(accountId, integrationId, true);
-  const { projects, loading: projectsLoading } = useAccountProjects(accountId);
+  const { projects, status: projectsStatus, retry: projectsRetry } = useAccountProjects(accountId);
   const refresh = trpc.accountGitPat.refresh.useMutation();
   const setAccess = trpc.accountGitPat.setAccess.useMutation();
   const remove = trpc.accountGitPat.remove.useMutation();
@@ -1437,11 +1487,13 @@ export function GitPatDetailSubview({
       />
     );
   // Only this open's own successful read is shown: never a cached earlier one.
-  if (!query.isFetchedAfterMount || !query.data || projectsLoading) return <SettingsLoading />;
+  if (!query.isFetchedAfterMount || !query.data || projectsStatus === "loading")
+    return <SettingsLoading />;
   return (
     <GitPatDetailView
       detail={query.data}
       projects={projects}
+      projectsFailed={projectsStatus === "failed" ? projectsRetry : null}
       actions={actions}
       busy={committed !== null}
     />

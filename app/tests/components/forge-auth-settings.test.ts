@@ -176,6 +176,9 @@ const mocks = vi.hoisted(() => ({
     projects: null as null | {
       data?: { id: string; slug: string; repoUrl: string | null }[];
       isLoading: boolean;
+      isError?: boolean;
+      isFetching?: boolean;
+      refetch?: ReturnType<typeof vi.fn>;
     },
     subview: null as null | {
       entryId?: number;
@@ -3526,6 +3529,7 @@ describe("Git personal access tokens", () => {
     onProjectChange?: (projectId: string, checked: boolean) => void;
     onRetry?: () => void;
     onCancel?: () => void;
+    projectsFailed?: { retrying: boolean; onRetry: () => void } | null;
     notice?: string | null;
     actions?: GitPatDetailActions;
     busy?: boolean;
@@ -3855,6 +3859,35 @@ describe("Git personal access tokens", () => {
       expect(controls.projects.map((project) => project.id)).toEqual(["p1", "p2"]);
       expect(text(form.html())).toContain("0 of 2 selected");
     });
+
+    it("tells a failed project read from an empty organization and retries it, keeping the draft", async () => {
+      const refetch = vi.fn();
+      mocks.pat.probe.mockResolvedValue(proof);
+      mocks.pat.projects = { data: undefined, isLoading: false, isError: true, refetch };
+      const form = mountAdd();
+      form.fill();
+      form.verify();
+      await vi.waitFor(() => {
+        expect(form.html()).toContain("settings-git-pat-verified");
+      });
+      expect(form.html()).toContain('data-testid="settings-git-pat-projects-error"');
+      expect(text(form.html())).not.toContain("0 of 0 selected");
+      expect(form.nodes().some((node) => node.type === ProjectAccessControls)).toBe(false);
+      expect(form.saveDisabled()).toBe(true);
+      const failed = () =>
+        form.find((props) => typeof props.onRetry === "function").props as Props & {
+          retrying: boolean;
+        };
+      failed().onRetry?.();
+      expect(refetch).toHaveBeenCalledOnce();
+      mocks.pat.projects = { ...mocks.pat.projects, isFetching: true };
+      expect(failed().retrying).toBe(true);
+      mocks.pat.projects = { data: [{ id: "p1", slug: "api", repoUrl: null }], isLoading: false };
+      expect(form.html()).not.toContain("settings-git-pat-projects-error");
+      expect(text(form.html())).toContain("0 of 1 selected");
+      expect(form.find((props) => props.id === "git-pat-token").props.value).toBe(plaintext);
+      expect(form.saveDisabled()).toBe(false);
+    });
   });
 
   describe("detail view", () => {
@@ -3871,6 +3904,29 @@ describe("Git personal access tokens", () => {
       };
     }
     const now = new Date("2026-12-15T10:00:00.000Z");
+
+    it("replaces the access editor with Retry while the project read has failed", () => {
+      const onRetry = vi.fn();
+      const shownWith = (projectsFailed: Props["projectsFailed"]) =>
+        mount(GitPatDetailView, {
+          detail: patDetail(),
+          projects: [],
+          projectsFailed,
+          actions: actions(),
+          now,
+        });
+      const failed = shownWith({ retrying: false, onRetry });
+      expect(failed.nodes().some((node) => node.type === IntegrationProjectAccessSection)).toBe(
+        false,
+      );
+      expect(failed.html()).toContain('data-testid="settings-git-pat-projects-error"');
+      expect(failed.html()).toContain('data-testid="settings-git-pat-detail"');
+      const ready = shownWith(null);
+      expect(ready.nodes().some((node) => node.type === IntegrationProjectAccessSection)).toBe(
+        true,
+      );
+      expect(ready.html()).not.toContain("settings-git-pat-projects-error");
+    });
 
     it("shows the masked suffix, owner, host and coverage without secrets", () => {
       const html = renderToStaticMarkup(
@@ -4015,6 +4071,26 @@ describe("Git personal access tokens", () => {
       };
       throw new Error("boom");
     };
+
+    it("passes a failed project read to the view and retries it", () => {
+      const refetch = vi.fn();
+      mocks.pat.projects = {
+        data: undefined,
+        isLoading: false,
+        isError: true,
+        isFetching: false,
+        refetch,
+      };
+      const view = mountDetail();
+      const failed = view.root().props.projectsFailed;
+      expect(failed).toMatchObject({ retrying: false });
+      expect(view.html()).toContain('data-testid="settings-git-pat-projects-error"');
+      failed?.onRetry();
+      expect(refetch).toHaveBeenCalledOnce();
+      mocks.pat.projects = { data: [{ id: "p1", slug: "api", repoUrl: null }], isLoading: false };
+      expect(view.root().props.projectsFailed).toBeNull();
+      expect(view.html()).not.toContain("settings-git-pat-projects-error");
+    });
 
     it("never paints cached detail before this open's read, and hides it when access is denied", () => {
       mocks.pat.get = { data: patDetail(), ...ok, isFetchedAfterMount: false };
@@ -4618,6 +4694,8 @@ describe("Git personal access tokens", () => {
       /<span[^>]*role="region"[^>]*aria-label="Affected remotes"[^>]*tabindex="0"/u,
     );
     expect(html).toMatch(/class="[^"]*max-h-\[50dvh\][^"]*overflow-y-auto/u);
+    // A long URL must not set the dialog's minimum width.
+    expect(html).toMatch(/class="[^"]*min-w-0[^"]*wrap-anywhere/u);
   });
 
   describe("replace token", () => {
