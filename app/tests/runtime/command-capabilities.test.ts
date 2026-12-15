@@ -29,6 +29,7 @@ import {
 import {
   MCP_STDIO_CAPABILITY,
   REPOSITORY_BOUND_BRANCHES_CAPABILITY,
+  REPOSITORY_EDITOR_READS_CAPABILITY,
   providerOperationCapability,
   SPAWN_CONTINUE_INPUT_CAPABILITY,
   RUNTIME_PROTOCOL_VERSION,
@@ -832,7 +833,7 @@ describe("runtime command dispatch", () => {
     }
   });
 
-  it("uses only branch-capable v36 peers for bound operations, including at the relay socket", async () => {
+  it("requires the matching v36 capability for bound branches and editor trees at the relay socket", async () => {
     const { db, pglite } = await createTestDatabase();
     const { port, close } = await startRuntimeWsTestServer();
     let replicas: Awaited<ReturnType<typeof socketOwnerTestReplicas>> | undefined;
@@ -864,6 +865,7 @@ describe("runtime command dispatch", () => {
       const ops = [
         { type: "checkBranch", branch: "topic" },
         { type: "pushBranch", branchName: "topic", baseShaOrRef: "main" },
+        { type: "listRepoFiles", ref: "topic" },
       ] as const;
       function recordAndAck(socket: WebSocket) {
         const received: ControlPlaneToRuntimeMessage["command"][] = [];
@@ -888,16 +890,20 @@ describe("runtime command dispatch", () => {
       await vi.waitFor(() => {
         expect(pair.caller.remote(old.runtimeId)).toBeDefined();
       });
-      const denial = {
-        name: "CommandNotDispatchedError",
-        missingCapabilities: [REPOSITORY_BOUND_BRANCHES_CAPABILITY],
-      };
       for (const op of ops) {
         const bound = { ...op, expectedRepositoryId: "7" };
+        const capability =
+          op.type === "listRepoFiles"
+            ? REPOSITORY_EDITOR_READS_CAPABILITY
+            : REPOSITORY_BOUND_BRANCHES_CAPABILITY;
+        const denial = {
+          name: "CommandNotDispatchedError",
+          missingCapabilities: [capability],
+        };
         await expect(
           selectRuntimeForProviderOp(db, {
             accountId,
-            requiredCapability: providerOperationCapability(bound),
+            requiredCapability: capability,
           }),
         ).rejects.toThrow("Connect a runtime to reach the repository");
         const command = { ...base, op: bound };
@@ -927,6 +933,7 @@ describe("runtime command dispatch", () => {
 
       const socket = await connect(port, capable.runtimeId, capable.apiKey, [
         REPOSITORY_BOUND_BRANCHES_CAPABILITY,
+        REPOSITORY_EDITOR_READS_CAPABILITY,
       ]);
       const current = authorityForRuntime(capable.runtimeId);
       if (!current) throw new Error("Missing runtime authority");
