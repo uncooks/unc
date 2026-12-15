@@ -1,351 +1,750 @@
-//! Read-only linked-repo checkouts inside a repo-less agent's scratch workspace.
-//!
-//! A collab superproject's manager spawns with no `gitConfig` and lands in
-//! `<repos_dir>/agents/<agent_id>/scratch` (see
-//! [`crate::repo::scratch_workspace_dir_for`]). When that project links
-//! repo-backed projects, the control plane sends one [`LinkedRepo`] per link and
-//! this module puts a detached-HEAD checkout of each at `<scratch>/<dir_name>`.
-//!
-//! **The scratch workspace belongs to the AGENT, and it is reused across
-//! respawns.** So the question this module has to answer before it deletes
-//! anything is: did *this runtime* create that directory, or did the agent? Two
-//! independent pieces of evidence must agree, and neither is enough alone:
-//!
-//! 1. **The manifest** — `<repos_dir>/runtime/<agent_id>/linked-repos.json`, recording
-//!    the directory name and the repo URL of every checkout this runtime made.
-//!    It lives in runtime-owned space, NOT in the workspace: a record kept in
-//!    the agent's own writable cwd is a record the agent can rewrite, and this
-//!    one authorises deletion.
-//! 2. **Git's own account of the directory** — its `.git` file must resolve to
-//!    a worktree registration inside the bare clone of exactly the repo the
-//!    manifest names. A directory the agent created has no such registration,
-//!    so a manifest entry alone can never condemn it.
-//!
-//! The record is keyed by agent id and rewritten on every spawn: entries whose
-//! directory no longer exists are dropped, and a reconcile that owns nothing
-//! deletes the file. What it does NOT do is disappear when an agent is retired
-//! for good — a few hundred bytes per agent that ever had a linked checkout,
-//! inert and self-healing if that id is ever spawned again. Threading its
-//! deletion through both teardown paths buys less than it risks.
-//!
-//! Both together are what make revocation safe. The incoming list says what
-//! SHOULD be there; only the manifest says what IS; only git says whether the
-//! thing on disk is really ours. An empty incoming list is an ordinary
-//! reconcile that clears everything — which is why the caller runs this even
-//! when there is nothing to check out.
-use std::collections::HashMap;
+//! Linked scratch checkouts require both a private creation claim and a
+//! reciprocal Git registration in the exact verified physical store.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::engine::is_safe_filename;
-use crate::repo;
-use crate::types::LinkedRepo;
-use crate::worktree;
+use crate::repo::{self, RepoBinding, RepoStore, ResolvedRepo, StoreOwnerMarker};
+use crate::safe_remove::PinnedRoot;
 
-#[derive(Debug, Serialize, Deserialize)]
-struct ManifestEntry {
-    dir: String,
-    repo_url: String,
+const MAX_MANIFEST: u64 = 256 * 1024;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LinkedStoreClaim {
+    pub workspace_relative: PathBuf,
+    pub store: StoreOwnerMarker,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ManifestEntry {
+    pub dir: String,
+    pub repo_url: String,
+    /// Absent only for a v35 checkout backed by an offline-verified legacy store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<LinkedStoreClaim>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Manifest {
-    version: u32,
+    version: u8,
     repos: Vec<ManifestEntry>,
 }
 
-/// Read what this runtime last recorded: directory name → repo URL. Absent,
-/// unreadable or malformed all mean "own nothing", which is the safe answer —
-/// an unowned directory is refused rather than clobbered.
-fn read_manifest(path: &Path) -> std::io::Result<HashMap<String, String>> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
-        Err(error) => return Err(error),
-    };
-    let manifest = serde_json::from_str::<Manifest>(&text).map_err(std::io::Error::other)?;
-    Ok(manifest
-        .repos
-        .into_iter()
-        .filter(|entry| is_safe_filename(&entry.dir))
-        .map(|entry| (entry.dir, entry.repo_url))
-        .collect())
+fn invalid(reason: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason.into())
 }
 
-fn write_manifest(path: &Path, entries: &[(String, String)]) -> std::io::Result<()> {
-    if entries.is_empty() {
-        return match std::fs::remove_file(path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            result => result,
-        };
+fn manifest_path(agent: &str) -> PathBuf {
+    Path::new("runtime").join(agent).join("linked-repos.json")
+}
+
+pub(crate) fn read_manifest(
+    root: &PinnedRoot,
+    agent: &str,
+) -> io::Result<BTreeMap<String, ManifestEntry>> {
+    if !is_safe_filename(agent) {
+        return Err(invalid("unsafe linked workspace owner"));
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    let file = match root.open_regular(&manifest_path(agent)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(error),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_MANIFEST + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_MANIFEST {
+        return Err(invalid("linked repository manifest exceeds its limit"));
+    }
+    let manifest: Manifest = serde_json::from_slice(&bytes)
+        .map_err(|_| invalid("invalid linked repository manifest"))?;
+    if manifest.version != 1 {
+        return Err(invalid("unsupported linked repository manifest version"));
+    }
+    let mut entries = BTreeMap::new();
+    for entry in manifest.repos {
+        if !is_safe_filename(&entry.dir) {
+            return Err(invalid("unsafe linked repository manifest directory"));
+        }
+        if let Some(claim) = &entry.claim {
+            if claim.workspace_relative
+                != Path::new("agents")
+                    .join(agent)
+                    .join("scratch")
+                    .join(&entry.dir)
+                || repo::effective_git_endpoint(&entry.repo_url)? != entry.repo_url
+            {
+                return Err(invalid("invalid linked repository creation claim"));
+            }
+        }
+        if entries.insert(entry.dir.clone(), entry).is_some() {
+            return Err(invalid("duplicate linked repository manifest directory"));
+        }
+    }
+    Ok(entries)
+}
+
+fn write_manifest(
+    root: &PinnedRoot,
+    agent: &str,
+    owned: &BTreeMap<String, ManifestEntry>,
+) -> io::Result<()> {
+    let path = manifest_path(agent);
+    if owned.is_empty() {
+        return match root.remove_regular(&path) {
+            Ok(()) => {
+                File::open(root.child(path.parent().unwrap(), false)?.descriptor_path())?.sync_all()
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        };
     }
     let manifest = Manifest {
         version: 1,
-        repos: entries
-            .iter()
-            .map(|(dir, repo_url)| ManifestEntry {
-                dir: dir.clone(),
-                repo_url: repo_url.clone(),
-            })
-            .collect(),
+        repos: owned.values().cloned().collect(),
     };
-    std::fs::write(
-        path,
-        serde_json::to_vec_pretty(&manifest).map_err(std::io::Error::other)?,
-    )
-}
-
-/// Resolve the bare repo a linked worktree points at, from its `.git` file.
-///
-/// `None` for anything that is not a linked worktree — a plain directory, a
-/// file, a `.git` the agent wrote by hand that points nowhere real. This is the
-/// evidence git itself provides, and it is the half of ownership the agent
-/// cannot fabricate by editing a record.
-fn bare_repo_of(worktree_path: &Path) -> Option<PathBuf> {
-    let contents = std::fs::read_to_string(worktree_path.join(".git")).ok()?;
-    let target = contents
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("gitdir:"))?
-        .trim();
-    // `<bare>/worktrees/<id>` — two levels up is the bare repo. Relative
-    // targets (git >= 2.48 with `worktree.useRelativePaths`) resolve against
-    // the worktree directory, not the process CWD.
-    let gitdir = if Path::new(target).is_absolute() {
-        PathBuf::from(target)
-    } else {
-        worktree_path.join(target)
-    };
-    if !gitdir.is_dir() {
-        return None;
+    let bytes = serde_json::to_vec(&manifest).map_err(io::Error::other)?;
+    if bytes.len() as u64 > MAX_MANIFEST {
+        return Err(invalid("linked repository manifest exceeds its limit"));
     }
-    let bare = gitdir.parent()?.parent()?;
-    bare.is_dir().then(|| bare.to_path_buf())
+    root.write_regular_atomic(&path, &bytes)?;
+    // Fsync the lineage as well, including on first creation of a runtime dir.
+    for dir in [path.parent().unwrap(), Path::new("runtime")] {
+        File::open(root.child(dir, false)?.descriptor_path())?.sync_all()?;
+    }
+    File::open(root.descriptor_path())?.sync_all()
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
+fn checkout_exists(scratch: &PinnedRoot, dir: &str) -> io::Result<bool> {
+    match fs::symlink_metadata(scratch.descriptor_path().join(dir)) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
-/// Tracks ownership across one spawn's reconcile. See the module docs.
-pub struct LinkedRepoReconciler {
-    repos_dir: PathBuf,
+/// A missing manifest is not permission to expose or remove linked worktrees.
+/// A normal repository directory (.git directory) is not a linked checkout.
+fn check_unexplained(
+    stores: &RepoStore,
+    scratch: &PinnedRoot,
+    owned: &BTreeMap<String, ManifestEntry>,
+) -> io::Result<()> {
+    fn has_pointer(path: &Path) -> io::Result<bool> {
+        match fs::symlink_metadata(path.join(".git")) {
+            Ok(meta) => Ok(!meta.is_dir()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+    if has_pointer(&scratch.descriptor_path())? {
+        return Err(invalid("scratch workspace has an unexplained Git pointer"));
+    }
+    for entry in fs::read_dir(scratch.descriptor_path())? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir()
+            && !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| owned.contains_key(name))
+        {
+            // Pin the exact child; do not follow a replacement symlink.
+            let child = scratch.child(Path::new(&entry.file_name()), false)?;
+            if has_pointer(&child.descriptor_path())?
+                || (entry.file_name().to_str().is_some_and(is_safe_filename)
+                    && stores.linked_unlink_proof(child.path())?.is_some())
+            {
+                return Err(invalid(format!(
+                    "unexplained linked Git checkout at {:?}; restore verified offline manifest evidence",
+                    entry.file_name()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) struct LinkedRepoReconciler {
+    stores: RepoStore,
+    scratch: PinnedRoot,
     agent_id: String,
-    scratch: PathBuf,
-    manifest_path: PathBuf,
-    /// What the previous spawn recorded: directory → repo URL.
-    owned: HashMap<String, String>,
-    /// Claimed this spawn, in order, successful or not: a half-created checkout
-    /// must stay owned, or the next spawn could never clean it up.
-    claimed: Vec<(String, String)>,
-    failures: Vec<String>,
+    owned: BTreeMap<String, ManifestEntry>,
 }
 
 impl LinkedRepoReconciler {
-    pub fn new(repos_dir: &Path, scratch: &Path, agent_id: &str) -> Self {
-        let manifest_path = repo::linked_repos_manifest_for(repos_dir, agent_id);
-        let mut failures = Vec::new();
-        let owned = read_manifest(&manifest_path).unwrap_or_else(|error| {
-            failures.push(format!(
-                "could not read linked repository manifest: {error}"
+    pub(crate) fn new(stores: RepoStore, scratch: &Path, agent_id: &str) -> io::Result<Self> {
+        let owned = read_manifest(stores.root(), agent_id)?;
+        let pinned = stores
+            .root()
+            .child(&Path::new("agents").join(agent_id).join("scratch"), false)?;
+        if pinned.path() != scratch {
+            return Err(invalid(
+                "linked worktree is not in the admitted scratch workspace",
             ));
-            HashMap::new()
-        });
-        Self {
-            repos_dir: repos_dir.to_path_buf(),
-            agent_id: agent_id.to_string(),
-            scratch: scratch.to_path_buf(),
+        }
+        check_unexplained(&stores, &pinned, &owned)?;
+        Ok(Self {
+            stores,
+            scratch: pinned,
+            agent_id: agent_id.into(),
             owned,
-            manifest_path,
-            claimed: Vec::new(),
-            failures,
-        }
+        })
     }
 
-    /// Whether `<scratch>/<dir>` is really the checkout the manifest claims it
-    /// is: a linked worktree registered in the bare clone of `repo_url`.
-    ///
-    /// A missing directory answers `true` — there is nothing there to protect,
-    /// and the caller wants to know "may I write here", not "does this exist".
-    fn is_our_checkout(&self, dir: &str, repo_url: &str) -> bool {
-        let path = self.scratch.join(dir);
-        match std::fs::symlink_metadata(&path) {
-            Err(_) => return true,
-            Ok(meta) if meta.file_type().is_symlink() => return false,
-            Ok(_) => {}
-        }
-        let Some(bare) = bare_repo_of(&path) else {
-            return false;
+    pub(crate) fn stores(&self) -> &RepoStore {
+        &self.stores
+    }
+
+    pub(crate) fn claimed_dirs(&self) -> Vec<String> {
+        self.owned.keys().cloned().collect()
+    }
+
+    /// Select only the lock key. Authorization happens again after locking.
+    pub(crate) fn existing_bucket(&self, dir: &str) -> io::Result<Option<String>> {
+        let Some(entry) = self.owned.get(dir) else {
+            return Ok(None);
         };
-        same_path(&bare, &repo::bare_clone_dir_for(&self.repos_dir, repo_url))
-    }
-
-    /// Delete every checkout we own that `incoming` no longer asks for at the
-    /// same directory from the same repository — projects whose link was
-    /// revoked, and projects whose repository changed under an unchanged slug.
-    ///
-    /// Repositories compare by [`repo::repo_identity`], not by the bare-clone
-    /// cache key: two repositories that share a key are still different, and
-    /// the old tree must go before anything is fetched.
-    pub fn reclaim_stale(&mut self, incoming: &[LinkedRepo]) {
-        let keep: HashMap<&str, String> = incoming
-            .iter()
-            .map(|r| (r.dir_name.as_str(), repo::repo_identity(&r.repo_url)))
-            .collect();
-        let stale: Vec<(String, String)> = self
-            .owned
-            .iter()
-            .filter(|(dir, url)| keep.get(dir.as_str()) != Some(&repo::repo_identity(url)))
-            .map(|(dir, url)| (dir.clone(), url.clone()))
-            .collect();
-        for (dir, repo_url) in stale {
-            let path = self.scratch.join(&dir);
-            if !self.is_our_checkout(&dir, &repo_url) {
-                // Whatever is there now, git does not agree it is the checkout
-                // we made — so it is not ours to delete. Drop the claim and
-                // leave the directory alone.
-                self.failures.push(format!(
-                    "recorded linked checkout {dir} is no longer owned; left in place"
+        let path = self.scratch.path().join(dir);
+        let proof = self.stores.linked_unlink_proof(&path)?;
+        let claimed = entry
+            .claim
+            .as_ref()
+            .map(|claim| claim.store.bucket.as_str());
+        if let Some(proof) = &proof {
+            if claimed.is_some_and(|bucket| bucket != proof.store.bucket) {
+                return Err(invalid(
+                    "linked unlink proof points to another physical store",
                 ));
-                self.owned.remove(&dir);
-                continue;
             }
-            tracing::info!(path = %path.display(), "linked repos: reclaiming revoked checkout");
-            let bare = bare_repo_of(&path);
-            if let Err(e) = self.remove_checkout(&dir) {
-                // Keep the claim, and the git registration that proves it, so
-                // the next spawn retries instead of forgetting the checkout.
-                self.failures.push(format!(
-                    "could not remove revoked linked checkout {dir}: {e}"
-                ));
-                continue;
-            }
-            // Gone; prune so the bare clone forgets the worktree.
-            if let Some(error) = bare.and_then(|bare| worktree::force_clean_worktree(&bare, &path))
+        }
+        if checkout_exists(&self.scratch, dir)? {
+            let worktree = self.scratch.child(Path::new(dir), false)?;
+            // A present broken or unreadable pointer is not absent.
+            let bucket = match fs::symlink_metadata(worktree.descriptor_path().join(".git")) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound && proof.is_some() => {
+                    proof.as_ref().unwrap().store.bucket.clone()
+                }
+                Err(error) => return Err(error),
+                Ok(_) => self.stores.linked_checkout_bucket(&worktree)?,
+            };
+            if claimed.is_some_and(|expected| expected != bucket)
+                || proof
+                    .as_ref()
+                    .is_some_and(|proof| proof.store.bucket != bucket)
             {
-                self.failures.push(format!(
-                    "could not prune the revoked checkout {dir}: {error}"
+                return Err(invalid("linked checkout points to another physical store"));
+            }
+            return Ok(Some(bucket));
+        }
+        Ok(proof
+            .map(|proof| proof.store.bucket)
+            .or_else(|| claimed.map(str::to_owned)))
+    }
+
+    pub(crate) fn reconcile_existing(
+        &mut self,
+        dir: &str,
+        locked_bucket: Option<&str>,
+        keep: Option<&RepoBinding>,
+    ) -> io::Result<()> {
+        self.reconcile_existing_inner(dir, locked_bucket, keep, || Ok(()))
+    }
+
+    fn reconcile_existing_inner(
+        &mut self,
+        dir: &str,
+        locked_bucket: Option<&str>,
+        keep: Option<&RepoBinding>,
+        after_pointer_unlink: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        if self.existing_bucket(dir)?.as_deref() != locked_bucket {
+            return Err(invalid(
+                "linked checkout changed while waiting for its store",
+            ));
+        }
+        let entry = self
+            .owned
+            .get(dir)
+            .ok_or_else(|| invalid("missing linked claim"))?;
+        let path = self.scratch.path().join(dir);
+        let exists = checkout_exists(&self.scratch, dir)?;
+        if let Some(bucket) = locked_bucket {
+            let store = self
+                .stores
+                .lookup_bucket(bucket)?
+                .ok_or_else(|| invalid("linked checkout has no verified physical Git store"))?;
+            if entry
+                .claim
+                .as_ref()
+                .is_some_and(|claim| claim.store != *store.marker())
+            {
+                return Err(invalid(
+                    "linked creation claim names a different verified store",
                 ));
             }
-            self.owned.remove(&dir);
-        }
-    }
-
-    /// Delete `<scratch>/<dir>` through descriptors pinned from the
-    /// runtime-owned agents root. The scratch dir and everything in it belong
-    /// to the agent, so no component below `agents/` is resolved by pathname:
-    /// a symlink swapped in anywhere is refused, never followed, and read-only
-    /// directories inside the checkout (a Go module cache) are made writable
-    /// before their entries go (`safe_remove`).
-    fn remove_checkout(&self, dir: &str) -> std::io::Result<()> {
-        let agents = crate::agent_paths::agent_dir_for(&self.repos_dir, &self.agent_id);
-        let agents = agents.parent().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "agent dir has no root")
-        })?;
-        let scratch = crate::safe_remove::PinnedRoot::admit(agents, false)?
-            .child(&Path::new(&self.agent_id).join("scratch"), false)?;
-        if !same_path(scratch.path(), &self.scratch) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "reconciled workspace is not the agent's scratch dir",
-            ));
-        }
-        // `.git` goes last. It is the only proof the next spawn has that this
-        // directory is our checkout (`is_our_checkout`), so a removal that
-        // fails partway must leave it in place for that spawn to retry.
-        let checkout = Path::new(dir);
-        match scratch.clear_dir_except(checkout, std::ffi::OsStr::new(".git")) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            other => other?,
-        }
-        match scratch.remove_dir_all(checkout) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            other => other,
-        }
-    }
-
-    /// The path to check `dir_name` out at, or `None` when the workspace holds
-    /// something there that this runtime did not put there.
-    pub fn claim(&mut self, entry: &LinkedRepo) -> Option<PathBuf> {
-        let dir_name = entry.dir_name.as_str();
-        if !is_safe_filename(dir_name) {
-            // Validated on the ack path; belt and braces, because this is the
-            // one place a wire string becomes a path component.
-            self.failures
-                .push("refusing unsafe linked repository directory name".into());
-            return None;
-        }
-        let path = self.scratch.join(dir_name);
-        // Occupied by anything we cannot prove is a checkout of THIS repo — the
-        // agent's own work, or a checkout of a different one — the agent keeps
-        // it. `worktree_add_detached` would delete it otherwise.
-        //
-        // Note this asks git, not the manifest. Re-checking-out over an
-        // existing worktree of the same repo is safe whatever the record says,
-        // and deciding it here means a lost or truncated manifest costs a
-        // refresh, not a workspace that can never be updated again.
-        if !self.is_our_checkout(dir_name, &entry.repo_url) {
-            self.failures.push(format!(
-                "linked checkout {dir_name} is occupied by an unowned directory"
-            ));
-            return None;
-        }
-        // The bare store is keyed by a flattened URL that distinct
-        // repositories can share. An existing store is reused only when its
-        // recorded origin is this repository; one that names another
-        // repository, or cannot name any (a clone interrupted before its
-        // origin was written), is refused rather than shown as this one. Only
-        // an absent store goes on to a fresh clone.
-        let bare = repo::bare_clone_dir_for(&self.repos_dir, &entry.repo_url);
-        if std::fs::symlink_metadata(&bare).is_ok() {
-            match repo::bare_origin_url(&bare) {
-                Some(origin)
-                    if repo::repo_identity(&origin) == repo::repo_identity(&entry.repo_url) => {}
-                Some(_) => {
-                    self.failures.push(format!(
-                        "linked checkout {dir_name} shares a bare clone cache key with a different repository; not checked out"
-                    ));
-                    return None;
+            let mut proof = self.stores.linked_unlink_proof(&path)?;
+            let workspace = match proof.as_ref() {
+                Some(proof) => self.stores.resume_linked_unlink(&store, &path, proof)?,
+                None if exists => Some(self.stores.verify_workspace(&store, &path)?),
+                None => None,
+            };
+            if let Some(pinned) = workspace {
+                if proof.is_none()
+                    && keep.is_some_and(|binding| {
+                        binding.endpoint_key() == store.marker().endpoint_key
+                            && *binding.owner() == store.marker().owner
+                    })
+                {
+                    return Ok(());
                 }
-                None => {
-                    self.failures.push(format!(
-                        "linked checkout {dir_name}: bare clone has no readable origin; not checked out"
-                    ));
-                    return None;
+                let checkout = Path::new(dir);
+                let identity = pinned.identity()?;
+                // All fallible content cleanup leaves the reciprocal pointer
+                // intact. The durable witness covers the final pointer/rmdir gap.
+                self.scratch.clear_dir_except_if_identity(
+                    checkout,
+                    std::ffi::OsStr::new(".git"),
+                    identity,
+                )?;
+                if proof.is_none() {
+                    proof = Some(self.stores.record_linked_unlink(&store, &path, &pinned)?);
                 }
+                let exact = self
+                    .stores
+                    .resume_linked_unlink(&store, &path, proof.as_ref().unwrap())?
+                    .ok_or_else(|| invalid("linked checkout disappeared during unlink"))?;
+                match exact.remove_regular(Path::new(".git")) {
+                    Ok(()) => exact.sync_directory()?,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+                after_pointer_unlink()?;
+                self.scratch
+                    .remove_empty_child_if_identity(checkout, identity)?;
             }
+            self.scratch.sync_directory()?;
+            self.stores.prune_absent_linked(&store, &path)?;
+            if let Some(proof) = &proof {
+                self.stores.finish_linked_unlink(proof)?;
+            }
+        } else if exists {
+            return Err(invalid("occupied linked checkout has no verified store"));
         }
-        self.claimed
-            .push((dir_name.to_string(), entry.repo_url.clone()));
-        Some(path)
+        self.owned.remove(dir);
+        write_manifest(self.stores.root(), &self.agent_id, &self.owned)
     }
 
-    /// Persist ownership of everything still on disk: what we claimed this
-    /// spawn plus anything we owned and never got to (a cancelled spawn).
-    pub fn finish(mut self) -> Vec<String> {
-        let mut entries: Vec<(String, String)> = Vec::new();
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let remaining = self.owned.iter().map(|(d, u)| (d.clone(), u.clone()));
-        for (dir, repo_url) in self.claimed.iter().cloned().chain(remaining) {
-            if !seen.insert(dir.clone()) {
-                continue;
-            }
-            if self.scratch.join(&dir).exists() {
-                entries.push((dir, repo_url));
-            }
+    /// Record the exact destination and physical store durably before invoking Git.
+    /// An existing checkout must be independently corroborated; an unrelated
+    /// plain directory is never taken over.
+    pub(crate) fn claim(
+        &mut self,
+        dir: &str,
+        binding: &RepoBinding,
+        store: &ResolvedRepo,
+    ) -> io::Result<Option<(PathBuf, bool)>> {
+        if !is_safe_filename(dir) {
+            return Err(invalid("unsafe linked repository directory"));
         }
-        entries.sort();
-        if let Err(error) = write_manifest(&self.manifest_path, &entries) {
-            self.failures.push(format!(
-                "could not write linked repository manifest: {error}"
+        let path = self.scratch.path().join(dir);
+        let existing = checkout_exists(&self.scratch, dir)?;
+        if existing {
+            if !self.owned.contains_key(dir) {
+                return Ok(None);
+            }
+            self.stores.verify_workspace(store, &path)?;
+        }
+        let relative = path
+            .strip_prefix(self.stores.root().path())
+            .map_err(|_| invalid("linked claim destination is outside the volume"))?;
+        self.owned.insert(
+            dir.into(),
+            ManifestEntry {
+                dir: dir.into(),
+                repo_url: binding.endpoint().into(),
+                claim: Some(LinkedStoreClaim {
+                    workspace_relative: relative.to_owned(),
+                    store: store.marker().clone(),
+                }),
+            },
+        );
+        write_manifest(self.stores.root(), &self.agent_id, &self.owned)?;
+        Ok(Some((path, existing)))
+    }
+
+    pub(crate) fn checkout_destination(&self, dir: &str) -> PathBuf {
+        self.scratch.descriptor_path().join(dir)
+    }
+
+    pub(crate) fn verify_checkout(
+        &self,
+        store: &ResolvedRepo,
+        path: &Path,
+    ) -> io::Result<PinnedRoot> {
+        self.stores.verify_workspace(store, path)
+    }
+}
+
+fn subtree_reconciler(
+    stores: &RepoStore,
+    agents: &PinnedRoot,
+    path: &Path,
+) -> io::Result<Option<LinkedRepoReconciler>> {
+    let relative = if path.is_absolute() {
+        path.strip_prefix(agents.path())
+            .map_err(|_| invalid("linked subtree is outside the agents root"))?
+    } else {
+        path
+    };
+    let parts: Vec<_> = relative
+        .components()
+        .map(|component| component.as_os_str())
+        .collect();
+    let agent = match parts.as_slice() {
+        [agent] => *agent,
+        [agent, scratch] if *scratch == "scratch" => *agent,
+        _ => return Err(invalid("linked subtree must be an agent parent or scratch")),
+    };
+    let agent = agent
+        .to_str()
+        .filter(|agent| is_safe_filename(agent))
+        .ok_or_else(|| invalid("unsafe linked subtree owner"))?;
+    let scratch_path = Path::new(agent).join("scratch");
+    let scratch = match agents.child(&scratch_path, false) {
+        Ok(scratch) => scratch,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let reconciler = LinkedRepoReconciler::new(stores.clone(), scratch.path(), agent)?;
+    if scratch.identity()? != reconciler.scratch.identity()? {
+        return Err(invalid("linked subtree changed during verification"));
+    }
+    Ok(Some(reconciler))
+}
+
+impl LinkedRepoReconciler {
+    /// Reread the manifest and rescan the admitted scratch directory just
+    /// before launch. A replacement scratch is not this spawn's workspace.
+    pub(crate) fn reopen_for_launch(self) -> io::Result<Self> {
+        let fresh = Self::new(self.stores.clone(), self.scratch.path(), &self.agent_id)?;
+        if fresh.scratch.identity()? != self.scratch.identity()? {
+            return Err(invalid("linked launch workspace changed during setup"));
+        }
+        Ok(fresh)
+    }
+
+    /// The caller holds this claim's physical store lock, if any.
+    fn verify_claim(
+        &self,
+        dir: &str,
+        locked_bucket: Option<&str>,
+        allow_unlink_replay: bool,
+    ) -> io::Result<()> {
+        let scratch_relative = Path::new("agents").join(&self.agent_id).join("scratch");
+        if self.stores.root().directory_identity(&scratch_relative)?
+            != Some(self.scratch.identity()?)
+            || self.existing_bucket(dir)?.as_deref() != locked_bucket
+        {
+            return Err(invalid(
+                "linked checkout changed while waiting for verification",
             ));
         }
-        self.failures
+        let entry = self
+            .owned
+            .get(dir)
+            .ok_or_else(|| invalid("missing linked claim"))?;
+        let path = self.scratch.path().join(dir);
+        let exists = checkout_exists(&self.scratch, dir)?;
+        let proof = self.stores.linked_unlink_proof(&path)?;
+        let Some(bucket) = locked_bucket else {
+            if exists || proof.is_some() {
+                return Err(invalid("linked checkout has no verified store"));
+            }
+            return Ok(());
+        };
+        let store = self
+            .stores
+            .lookup_bucket(bucket)?
+            .ok_or_else(|| invalid("linked checkout has no verified physical Git store"))?;
+        if entry
+            .claim
+            .as_ref()
+            .is_some_and(|claim| claim.store != *store.marker())
+        {
+            return Err(invalid(
+                "linked claim conflicts with the verified physical Git store",
+            ));
+        }
+        if let Some(proof) = proof {
+            if !allow_unlink_replay {
+                return Err(invalid("linked checkout has an unfinished unlink"));
+            }
+            self.stores.resume_linked_unlink(&store, &path, &proof)?;
+        } else if exists {
+            self.verify_checkout(&store, &path)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_launch_claim(&self, dir: &str, bucket: Option<&str>) -> io::Result<()> {
+        self.verify_claim(dir, bucket, false)
+    }
+}
+
+fn verify_claims(
+    reconciler: &LinkedRepoReconciler,
+    locks: &repo::RepoLockMap,
+    held_bucket: Option<&str>,
+) -> io::Result<()> {
+    for dir in reconciler.owned.keys() {
+        let bucket = reconciler.existing_bucket(dir)?;
+        let _guard = lock_for_cleanup(locks, bucket.as_deref(), held_bucket)?;
+        reconciler.verify_claim(dir, bucket.as_deref(), true)?;
+    }
+    Ok(())
+}
+
+fn lock_for_cleanup(
+    locks: &repo::RepoLockMap,
+    bucket: Option<&str>,
+    held_bucket: Option<&str>,
+) -> io::Result<Option<tokio::sync::OwnedMutexGuard<()>>> {
+    match bucket {
+        Some(bucket) if Some(bucket) != held_bucket => locks
+            .try_acquire_bucket_now(bucket)
+            .map(Some)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "linked Git store busy; retry cleanup",
+                )
+            }),
+        _ => Ok(None),
+    }
+}
+
+/// Nonwaiting, read-only preflight before deleting unrelated session data.
+pub(crate) fn verify_linked_subtree(
+    stores: &RepoStore,
+    agents: &PinnedRoot,
+    path: &Path,
+    locks: &repo::RepoLockMap,
+) -> io::Result<()> {
+    if let Some(reconciler) = subtree_reconciler(stores, agents, path)? {
+        verify_claims(&reconciler, locks, None)?;
+    }
+    Ok(())
+}
+
+/// Deletion under the caller's workspace claim. Detach linked checkouts before
+/// the generic walk can encounter their Git metadata. Blocking cleanup and
+/// Drop never wait on a busy bucket or acquire a lock recursively.
+pub(crate) fn unlink_agent_subtree(
+    stores: &RepoStore,
+    agents: &PinnedRoot,
+    locks: &repo::RepoLockMap,
+    relative: &Path,
+    expected: Option<(u64, u64)>,
+    held_bucket: Option<&str>,
+) -> io::Result<()> {
+    let Some(identity) = agents.directory_identity(relative)? else {
+        return Ok(());
+    };
+    if expected.is_some_and(|expected| expected != identity) {
+        return Err(invalid("agent cleanup target identity changed"));
+    }
+    let parent = relative.components().count() == 1;
+    let scratch_relative = if parent {
+        relative.join("scratch")
+    } else {
+        relative.to_owned()
+    };
+    let scratch_identity = agents.directory_identity(&scratch_relative)?;
+    if let Some(mut reconciler) = subtree_reconciler(stores, agents, relative)? {
+        if scratch_identity != Some(reconciler.scratch.identity()?) {
+            return Err(invalid("linked cleanup scratch identity changed"));
+        }
+        verify_claims(&reconciler, locks, held_bucket)?;
+        for dir in reconciler.claimed_dirs() {
+            if agents.directory_identity(relative)? != Some(identity)
+                || agents.directory_identity(&scratch_relative)? != scratch_identity
+            {
+                return Err(invalid("linked cleanup subtree identity changed"));
+            }
+            let bucket = reconciler.existing_bucket(&dir)?;
+            let _guard = lock_for_cleanup(locks, bucket.as_deref(), held_bucket)?;
+            reconciler.reconcile_existing(&dir, bucket.as_deref(), None)?;
+        }
+        // Do not hand an unexplained checkout to generic recursive removal.
+        check_unexplained(stores, &reconciler.scratch, &reconciler.owned)?;
+    }
+    if agents.directory_identity(relative)? != Some(identity)
+        || agents.directory_identity(&scratch_relative)? != scratch_identity
+    {
+        return Err(invalid("linked cleanup subtree identity changed"));
+    }
+    if !parent {
+        return agents.remove_dir_all_if_identity(relative, identity.0, identity.1);
+    }
+    if let Some((dev, ino)) = scratch_identity {
+        agents.remove_dir_all_if_identity(&scratch_relative, dev, ino)?;
+    }
+    // A replacement scratch created between phases must not be emptied by
+    // the parent walk. The final rmdir then refuses the nonempty parent.
+    agents.clear_dir_except_if_identity(relative, std::ffi::OsStr::new("scratch"), identity)?;
+    agents.remove_empty_child_if_identity(relative, identity)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::worktree;
+
+    #[test]
+    fn linked_claim_survives_restart_before_and_after_registration() {
+        let volume = tempfile::tempdir().unwrap();
+        let root = PinnedRoot::admit(volume.path(), false).unwrap();
+        let stores = RepoStore::open(root.clone()).unwrap();
+        let agents = root.child(Path::new("agents/agent/scratch"), true).unwrap();
+        let path = agents.path();
+        let binding = RepoBinding::local(Path::new("/test/linked-repo")).unwrap();
+        let layout = stores.provisional(&binding).unwrap();
+        let resolved = stores
+            .initialize(&layout, &binding, |staged| {
+                let bare = git2::Repository::init_bare(staged.descriptor_path()).unwrap();
+                bare.remote("origin", binding.endpoint()).unwrap();
+                let tree = bare.treebuilder(None).unwrap().write().unwrap();
+                let sig = git2::Signature::now("test", "test@example.com").unwrap();
+                bare.commit(
+                    Some("HEAD"),
+                    &sig,
+                    &sig,
+                    "seed",
+                    &bare.find_tree(tree).unwrap(),
+                    &[],
+                )
+                .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        let mut reconciler = LinkedRepoReconciler::new(stores, path, "agent").unwrap();
+        let (checkout, exists) = reconciler
+            .claim("linked", &binding, &resolved)
+            .unwrap()
+            .unwrap();
+        assert!(!exists);
+        assert!(!checkout.exists());
+        drop(reconciler);
+
+        let stores = RepoStore::open(root.clone()).unwrap();
+        let mut reconciler = LinkedRepoReconciler::new(stores.clone(), path, "agent").unwrap();
+        assert_eq!(
+            reconciler.existing_bucket("linked").unwrap().as_deref(),
+            Some(resolved.bucket())
+        );
+        reconciler
+            .reconcile_existing("linked", Some(resolved.bucket()), None)
+            .unwrap();
+        assert!(read_manifest(&root, "agent").unwrap().is_empty());
+
+        reconciler
+            .claim("linked", &binding, &resolved)
+            .unwrap()
+            .unwrap();
+        worktree::add_detached_to_absent_path(
+            &resolved.bare().descriptor_path(),
+            &reconciler.checkout_destination("linked"),
+            "HEAD",
+        )
+        .unwrap();
+        drop(reconciler);
+
+        let stores = RepoStore::open(root.clone()).unwrap();
+        let mut reconciler = LinkedRepoReconciler::new(stores.clone(), path, "agent").unwrap();
+        let agents = root.child(Path::new("agents"), false).unwrap();
+        verify_linked_subtree(
+            &stores,
+            &agents,
+            Path::new("agent"),
+            &repo::RepoLockMap::new(),
+        )
+        .unwrap();
+
+        // Both path-only parent cleanup and revocation refuse a replacement
+        // pointer even though the directory and private claim still exist.
+        let pointer = checkout.join(".git");
+        let original = fs::read(&pointer).unwrap();
+        let original_manifest = fs::read(root.path().join(manifest_path("agent"))).unwrap();
+        fs::write(
+            &pointer,
+            format!(
+                "gitdir: {}/wrong.git/worktrees/linked\n",
+                root.path().display()
+            ),
+        )
+        .unwrap();
+        assert!(verify_linked_subtree(
+            &stores,
+            &agents,
+            Path::new("agent"),
+            &repo::RepoLockMap::new()
+        )
+        .is_err());
+        assert!(reconciler
+            .reconcile_existing("linked", Some(resolved.bucket()), None)
+            .is_err());
+        assert_eq!(
+            fs::read(root.path().join(manifest_path("agent"))).unwrap(),
+            original_manifest
+        );
+        assert!(checkout.exists());
+        fs::write(&pointer, original).unwrap();
+        let err = reconciler
+            .reconcile_existing_inner("linked", Some(resolved.bucket()), None, || {
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "simulated crash",
+                ))
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(checkout.exists());
+        assert!(!pointer.exists());
+        assert!(stores.linked_unlink_proof(&checkout).unwrap().is_some());
+        drop(reconciler);
+
+        let stores = RepoStore::open(root.clone()).unwrap();
+        let parent = Path::new("agent");
+        unlink_agent_subtree(
+            &stores,
+            &agents,
+            &repo::RepoLockMap::new(),
+            parent,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!checkout.exists());
+        assert!(read_manifest(&root, "agent").unwrap().is_empty());
+        assert_eq!(
+            fs::read_dir(resolved.layout().bare_path().join("worktrees"))
+                .unwrap()
+                .count(),
+            0
+        );
+        verify_linked_subtree(
+            &stores,
+            &agents,
+            Path::new("agent"),
+            &repo::RepoLockMap::new(),
+        )
+        .unwrap();
     }
 }

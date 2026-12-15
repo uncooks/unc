@@ -13,10 +13,12 @@ import { findTaskCoordinator as selectManagerAgent } from "@/lib/task-status-age
 import { actionCredentials } from "../helpers/action-envelope";
 import { CommandAckLostError } from "@/server/runtime/connection";
 import { newWireCommandId } from "@/server/runtime/command-id";
+import * as gitCredentials from "@/server/git/credentials";
 import { resolveGitCredential, setGitCredentialResolverForTests } from "@/server/git/credentials";
+import { gitTokenBinding } from "@/lib/sealed-secret";
 import { projectRepoSelection } from "@/server/engine/repo";
 import { projectGitEnvelope as envelopeForProject } from "../helpers/secrets";
-import { seedProjectGitToken, seedAccount } from "../helpers/secrets";
+import { seedProjectGitToken, seedAccount, sealTestSecret } from "../helpers/secrets";
 import { connectTestRuntime } from "../helpers/runtime-fixtures";
 /**
  * Linked-repo workspaces for a repo-less project's manager.
@@ -30,7 +32,7 @@ import { connectTestRuntime } from "../helpers/runtime-fixtures";
  * payload is sent: telling a manager to read
  * `./be` when no such directory exists is worse than telling it nothing.
  */
-import { describe, expect, it, vi, beforeEach } from "vitest";
+import { afterEach, describe, expect, it, vi, beforeEach } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
 import { NO_CREDENTIAL_MESSAGE } from "@/lib/connection-label";
 import { ulid } from "ulid";
@@ -77,7 +79,38 @@ import {
 import { buildManagerContext } from "@/server/engine/manager";
 import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestration";
 
+const repositoryIds: Record<string, string> = {
+  be: "101",
+  fe: "102",
+  product: "103",
+  other: "104",
+  host: "105",
+};
+
+function fixtureRoute(slug: string) {
+  const repositoryId = repositoryIds[slug];
+  if (!repositoryId) throw new Error(`No forge ID for ${slug}`);
+  return {
+    repoUrl: `https://github.com/o/${slug}`,
+    verifiedOwner: { provider: "github", forgeOrigin: "https://github.com", repositoryId } as const,
+  };
+}
+
+const forgeOwners = new Map<string, ReturnType<typeof fixtureRoute>["verifiedOwner"]>();
+
+function registerForgeRepo(accountId: string, slug: string) {
+  const route = fixtureRoute(slug);
+  forgeOwners.set(JSON.stringify([accountId, route.repoUrl]), route.verifiedOwner);
+  return route;
+}
+
 beforeEach(async () => {
+  vi.spyOn(gitCredentials, "verifyGitTransportOwner").mockImplementation((_db, proof) => {
+    const owner = forgeOwners.get(JSON.stringify([proof.accountId, proof.repoUrl]));
+    if (!owner || owner.repositoryId !== proof.forgeRepoId || owner.provider !== proof.provider)
+      throw new Error("Forge proof does not match the fixture account and repository");
+    return Promise.resolve(owner);
+  });
   checkedSpyOn(commands, "sendRuntimeCommand");
   vi.mocked(connection.isRuntimeConnected).mockReturnValue(true);
   vi.mocked(connection.runtimeHasCapability).mockReturnValue(true);
@@ -94,9 +127,22 @@ beforeEach(async () => {
   const { acceptRuntimeCommand } = await import("../helpers/runtime-command-mocks");
   vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
     const ack = await acceptRuntimeCommand(...args);
-    if (args[1].type === "SpawnAgent") await reportSpawn(dbForRuntime(), args[1], true);
+    if (args[1].type === "SpawnAgent") {
+      await reportSpawn(
+        dbForRuntime(),
+        args[1],
+        true,
+        undefined,
+        args[1].gitConfig ? "/tmp/manager-worktree" : undefined,
+      );
+    }
     return ack;
   });
+});
+
+afterEach(() => {
+  vi.mocked(gitCredentials.verifyGitTransportOwner).mockRestore();
+  forgeOwners.clear();
 });
 
 let runtimeDb: TestDb;
@@ -117,15 +163,17 @@ async function seedProject(
   opts: { accountId: string; slug: string; repo: boolean },
 ): Promise<string> {
   const projectId = ulid();
+  const route = opts.repo ? registerForgeRepo(opts.accountId, opts.slug) : null;
   await db.insert(projects).values({
     id: projectId,
     slug: opts.slug,
     accountId: opts.accountId,
-    ...(opts.repo
+    ...(route
       ? {
-          repoUrl: `https://github.com/o/${opts.slug}`,
+          repoUrl: route.repoUrl,
           defaultBranch: "main",
-          gitProvider: "github" as const,
+          gitProvider: route.verifiedOwner.provider,
+          forgeRepoId: route.verifiedOwner.repositoryId,
         }
       : { repoUrl: null, defaultBranch: null, gitProvider: null }),
   });
@@ -357,7 +405,7 @@ describe("resolveLinkedRepoWorkspaces", () => {
           credentialProjectId: s.linkedIds.be,
           coverageFence: null,
           expiresAt: null,
-          repoUrl: "https://github.com/o/be",
+          ...fixtureRoute("be"),
           gitToken: await envelopeForProject(db, s.linkedIds.be ?? ""),
           defaultBranch: "main",
         },
@@ -368,7 +416,7 @@ describe("resolveLinkedRepoWorkspaces", () => {
           credentialProjectId: s.linkedIds.fe,
           coverageFence: null,
           expiresAt: null,
-          repoUrl: "https://github.com/o/fe",
+          ...fixtureRoute("fe"),
           gitToken: await envelopeForProject(db, s.linkedIds.fe ?? ""),
           defaultBranch: "main",
         },
@@ -411,7 +459,45 @@ describe("resolveLinkedRepoWorkspaces", () => {
       await destroyTestDatabase(pglite);
     }
   });
+
+  it("refuses a credential-ready link without a verified owner", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffold(db);
+      const beId = s.linkedIds.be ?? "";
+      await db.update(projects).set({ forgeRepoId: null }).where(eq(projects.id, beId));
+      expect(await hostProject(db, beId)).toMatchObject({
+        connectionReady: true,
+        effectiveForgeRepoId: null,
+      });
+      await expect(
+        resolveLinkedRepoWorkspaces(db, {
+          hostProject: await hostProject(db, s.hostId),
+          runtimeId: s.runtimeId,
+        }),
+      ).rejects.toMatchObject({
+        name: "SessionSupersededError",
+        message: "Linked repository verified identity is unavailable",
+      });
+      expect(gitCredentials.verifyGitTransportOwner).not.toHaveBeenCalled();
+      expect(commands.sendRuntimeCommand).not.toHaveBeenCalled();
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
 });
+
+const linkedRouteFixtures = (["be", "fe"] as const).map((dirName) => ({
+  dirName,
+  ...fixtureRoute(dirName),
+}));
+
+function frozenLinkedRoutes(s: Scaffold) {
+  return linkedRouteFixtures.map((repo) => ({
+    ...repo,
+    credentialProjectId: s.linkedIds[repo.dirName],
+  }));
+}
 
 describe("Manager-task coordinator linked workspace", () => {
   it("matches scratch prompt and payload", async () => {
@@ -465,6 +551,7 @@ describe("Manager-task coordinator linked workspace", () => {
       if (spawn?.type !== "SpawnAgent") throw new Error("spawn missing");
       expect(spawn.gitConfig ?? null).toBeNull();
       expect(spawn.linkedRepos ?? []).toHaveLength(2);
+      expect(spawn.linkedRepos).toMatchObject(linkedRouteFixtures);
       expect((spawn.initialPrompt ?? "").includes("[linked repositories]")).toBe(true);
       for (const repo of spawn.linkedRepos ?? [])
         expect(spawn.initialPrompt).toContain(`./${repo.dirName}`);
@@ -494,7 +581,7 @@ describe("Manager-task coordinator linked workspace", () => {
 });
 
 describe("manager linked workspace final dispatch fence", () => {
-  it.each(["unchanged", "link", "repository", "host", "authority", "validator"] as const)(
+  it.each(["unchanged", "link", "repository", "owner", "host", "authority", "validator"] as const)(
     "revalidates frozen owners at the send boundary: %s",
     async (change) => {
       const { db, pglite } = await createTestDatabase();
@@ -523,13 +610,18 @@ describe("manager linked workspace final dispatch fence", () => {
           sourceProjectId: s.projectId,
           targetProjectId: targetId,
         });
-        const owners = [{ credentialProjectId: targetId, repoUrl: "https://github.com/o/be" }];
+        const owners = [{ credentialProjectId: targetId, ...fixtureRoute("be") }];
         if (change === "link")
           await db.delete(projectLinks).where(eq(projectLinks.sourceProjectId, s.projectId));
         if (change === "repository")
           await db
             .update(projects)
             .set({ repoUrl: "https://github.com/o/repointed" })
+            .where(eq(projects.id, targetId));
+        if (change === "owner")
+          await db
+            .update(projects)
+            .set({ forgeRepoId: fixtureRoute("other").verifiedOwner.repositoryId })
             .where(eq(projects.id, targetId));
         if (change === "host")
           await db
@@ -563,7 +655,10 @@ describe("manager linked workspace final dispatch fence", () => {
           await expect(attempt).resolves.toBeUndefined();
           expect(dispatch).toHaveBeenCalledOnce();
         } else {
-          await expect(attempt).rejects.toMatchObject({ name: "SessionSupersededError" });
+          await expect(attempt).rejects.toMatchObject({
+            name: "SessionSupersededError",
+            ...(change === "owner" ? { message: "Linked repository identity changed" } : {}),
+          });
           expect(dispatch).not.toHaveBeenCalled();
         }
       } finally {
@@ -601,7 +696,7 @@ describe("the manager spawn", () => {
           authScheme:
             (await envelopeForProject(db, s.linkedIds.be ?? "")) == null ? null : "github_token",
           dirName: "be",
-          repoUrl: "https://github.com/o/be",
+          ...fixtureRoute("be"),
           gitToken: await envelopeForProject(db, s.linkedIds.be ?? ""),
           defaultBranch: "main",
         },
@@ -609,13 +704,16 @@ describe("the manager spawn", () => {
           authScheme:
             (await envelopeForProject(db, s.linkedIds.fe ?? "")) == null ? null : "github_token",
           dirName: "fe",
-          repoUrl: "https://github.com/o/fe",
+          ...fixtureRoute("fe"),
           gitToken: await envelopeForProject(db, s.linkedIds.fe ?? ""),
           defaultBranch: "main",
         },
       ]);
       // Repo-less host: still no git config, still a scratch workspace.
       expect(spawn?.gitConfig ?? null).toBeNull();
+      expect(spawn?.initialPrompt).toContain("[linked repositories]");
+      expect(spawn?.initialPrompt).toContain("./be");
+      expect(spawn?.initialPrompt).toContain("./fe");
 
       const prompt = await buildManagerContext(db, {
         projectId: s.hostId,
@@ -642,6 +740,7 @@ describe("the manager spawn", () => {
         integrationId,
         accountId: s.accountId,
         repoUrl: "https://github.com/o/be",
+        forgeRepoId: fixtureRoute("be").verifiedOwner.repositoryId,
       });
       await db.delete(secrets).where(eq(secrets.scopeId, beId));
       const caller = taskOrchestrationRouter.createCaller({
@@ -677,6 +776,7 @@ describe("the manager spawn", () => {
           }[];
         }
       ).firstStartLinkedRepos;
+      expect(linkedRepos).toMatchObject(frozenLinkedRoutes(s));
       expect(linkedRepos.map((r) => [r.dirName, r.coverageFence])).toEqual([
         ["be", { integrationId, ...integration }],
         ["fe", null],
@@ -808,7 +908,7 @@ describe("manager start on an idle runtime", () => {
         firstStartLinkedRepos: { dirName: string }[];
       };
       expect(payload.firstStart).toBe(true);
-      expect(payload.firstStartLinkedRepos.map((repo) => repo.dirName)).toEqual(["be", "fe"]);
+      expect(payload.firstStartLinkedRepos).toMatchObject(frozenLinkedRoutes(s));
       expect(
         await db.select().from(taskEffects).where(eq(taskEffects.effectKind, "db_repair")),
       ).toEqual([]);
@@ -865,6 +965,7 @@ describe("manager start on an idle runtime", () => {
         .mock.calls.filter(([, command]) => command.type === "SpawnAgent");
       expect(spawns).toHaveLength(1);
       const [, spawned] = spawns[0] ?? [];
+      expect(spawned).toMatchObject({ type: "SpawnAgent", linkedRepos: linkedRouteFixtures });
       expect(
         spawned?.type === "SpawnAgent"
           ? spawned.files.map((file) => file.path.split("/").slice(1).join("/"))
@@ -930,7 +1031,7 @@ describe("manager start on an idle runtime", () => {
       const command = spawns[0]?.[1];
       if (command?.type !== "SpawnAgent") throw new Error("Respawn command missing");
       expect(command.gitConfig ?? null).toBeNull();
-      expect(command.linkedRepos?.map((repo) => repo.dirName)).toEqual(["be", "fe"]);
+      expect(command.linkedRepos).toMatchObject(linkedRouteFixtures);
       expect(
         (await db.select().from(taskEffects).where(eq(taskEffects.id, owner.id)))[0]?.state,
       ).toBe("succeeded");
@@ -951,16 +1052,14 @@ describe("linked credential expiry metadata", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffold(db);
-      const base = await resolveGitCredential(db, {
-        projectId: s.linkedIds.be ?? "",
-        op: "fetch",
-        actor: null,
-      });
+      const byProject = await fixtureCredentials(db, Object.values(s.linkedIds));
       const expiry = new Date(Date.now() + 30_000);
       const freshExpiry = new Date(Date.now() + 3600_000);
       const requests: boolean[] = [];
       setGitCredentialResolverForTests((_db, request) => {
         requests.push(request.fresh === true);
+        const base = byProject.get(request.projectId ?? "");
+        if (!base) throw new Error("Missing linked credential fixture");
         return Promise.resolve({ ...base, expiresAt: request.fresh ? freshExpiry : expiry });
       });
       const host = await hostProject(db, s.hostId);
@@ -983,6 +1082,20 @@ describe("linked credential expiry metadata", () => {
   });
 });
 
+async function fixtureCredentials(db: TestDb, projectIds: string[]) {
+  return new Map(
+    await Promise.all(
+      projectIds.map(
+        async (projectId) =>
+          [
+            projectId,
+            await resolveGitCredential(db, { projectId, op: "fetch", actor: null }),
+          ] as const,
+      ),
+    ),
+  );
+}
+
 describe("manager first-start credential reissue", () => {
   it.each([
     "success",
@@ -997,12 +1110,15 @@ describe("manager first-start credential reissue", () => {
       const s = await scaffold(db);
       const restart = outcome.startsWith("restart_");
       const main = outcome === "restart_main";
+      const failedRoute = fixtureRoute(main ? "host" : "be");
       if (main) {
+        registerForgeRepo(s.accountId, "host");
         await db
           .update(projects)
           .set({
-            repoUrl: "https://github.com/o/host",
-            gitProvider: "github",
+            repoUrl: failedRoute.repoUrl,
+            gitProvider: failedRoute.verifiedOwner.provider,
+            forgeRepoId: failedRoute.verifiedOwner.repositoryId,
             defaultBranch: "main",
           })
           .where(eq(projects.id, s.hostId));
@@ -1013,15 +1129,34 @@ describe("manager first-start credential reissue", () => {
         });
       }
       const failedProjectId = main ? s.hostId : (s.linkedIds.be ?? "");
-      const base = await resolveGitCredential(db, {
-        projectId: failedProjectId,
-        op: "fetch",
-        actor: null,
-      });
+      const byProject = await fixtureCredentials(db, [
+        ...Object.values(s.linkedIds),
+        ...(main ? [s.hostId] : []),
+      ]);
+      const replacementToken = (
+        await sealTestSecret(
+          db,
+          s.accountId,
+          "renewed-manager-token",
+          gitTokenBinding(failedRoute.repoUrl),
+        )
+      ).envelope;
       const requests: string[] = [];
       setGitCredentialResolverForTests((_db, request) => {
         requests.push(`${request.projectId ?? ""}:${String(request.fresh === true)}`);
-        return Promise.resolve({ ...base, expiresAt: new Date(Date.now() - 1) });
+        const base = byProject.get(request.projectId ?? "");
+        if (!base) throw new Error("Missing manager credential fixture");
+        return Promise.resolve(
+          request.projectId !== failedProjectId
+            ? base
+            : {
+                ...base,
+                envelope: request.fresh ? replacementToken : base.envelope,
+                expiresAt: new Date(
+                  Date.now() + (request.fresh && !outcome.endsWith("second_expiry") ? 60_000 : -1),
+                ),
+              },
+        );
       });
       let calls = 0;
       const linkedBytes: string[] = [];
@@ -1170,6 +1305,33 @@ describe("manager first-start credential reissue", () => {
         outcome === "ambiguous" ? 0 : 1,
       );
       if (outcome !== "ambiguous") expect(requests.at(-1)).toBe(`${failedProjectId}:true`);
+      function failedCheckout(command: (typeof commands)[number] | undefined) {
+        return main
+          ? command?.gitConfig
+          : command?.linkedRepos?.find((repo) => repo.dirName === "be");
+      }
+      expect(failedCheckout(commands[0])).toMatchObject({
+        ...failedRoute,
+        gitToken: byProject.get(failedProjectId)?.envelope,
+      });
+      if (!main) {
+        expect(commands[0]?.linkedRepos?.[1]).toMatchObject({
+          ...fixtureRoute("fe"),
+          dirName: "fe",
+          gitToken: byProject.get(s.linkedIds.fe ?? "")?.envelope,
+        });
+      }
+      if (outcome !== "ambiguous") {
+        expect(failedCheckout(commands[1])).toMatchObject({
+          ...failedRoute,
+          gitToken: replacementToken,
+        });
+        expect(commands[1]?.initialPrompt).toBe(commands[0]?.initialPrompt);
+        if (!main) {
+          expect(commands[1]?.linkedRepos).toMatchObject(linkedRouteFixtures);
+          expect(commands[1]?.linkedRepos?.[1]).toEqual(commands[0]?.linkedRepos?.[1]);
+        }
+      }
       if (outcome === "restart_second_expiry") {
         const [dead] = await db.select().from(taskEffects).where(eq(taskEffects.state, "dead"));
         if (!dead) throw new Error("Terminal launch missing");
@@ -1268,6 +1430,7 @@ describe("project repository warm-up", () => {
       );
       const command = vi.mocked(commands.sendRuntimeCommand).mock.calls[0]?.[1];
       if (command?.type !== "PrepareRepo") throw new Error("PrepareRepo missing");
+      expect(command.verifiedOwner).toEqual(fixtureRoute("product").verifiedOwner);
       expect(command.gitToken).toMatchObject({ v: 2 });
       expect(await db.select().from(taskEffects)).toEqual([]);
     } finally {
@@ -1316,16 +1479,16 @@ describe("project repository warm-up", () => {
       const validation = await import("@/server/git/validate-project-credentials");
       const branchRules = await import("@/server/git/branch-rules");
       const { projectRouter } = await import("@/server/trpc/routers/project");
-      const { sealTestSecret } = await import("../helpers/secrets");
-      const { gitTokenBinding } = await import("@/lib/sealed-secret");
       const entered = Promise.withResolvers<undefined>();
       const heldCredential =
         Promise.withResolvers<Awaited<ReturnType<typeof resolveGitCredential>>>();
       const heldAck =
         Promise.withResolvers<Awaited<ReturnType<typeof commands.sendRuntimeCommand>>>();
-      const validate = vi
-        .spyOn(validation, "validateProjectGitCredentials")
-        .mockResolvedValue({ login: null, email: null });
+      const validate = vi.spyOn(validation, "validateProjectGitCredentials").mockResolvedValue({
+        login: null,
+        email: null,
+        repoId: fixtureRoute("product").verifiedOwner.repositoryId,
+      });
       const refresh = vi
         .spyOn(branchRules, "refreshProjectBranchRules")
         .mockResolvedValue(undefined);
@@ -1354,7 +1517,13 @@ describe("project repository warm-up", () => {
               return heldCredential.promise;
             });
         } else {
-          vi.mocked(commands.sendRuntimeCommand).mockImplementationOnce(() => {
+          const send = vi.mocked(commands.sendRuntimeCommand);
+          const normalSend = send.getMockImplementation();
+          send.mockImplementation((...args) => {
+            if (args[1].type !== "PrepareRepo") {
+              if (!normalSend) throw new Error("Runtime fixture missing");
+              return normalSend(...args);
+            }
             entered.resolve(undefined);
             if (failure === "dispatch error")
               return Promise.reject(new Error("private runtime diagnostic"));

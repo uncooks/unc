@@ -1,3 +1,4 @@
+import { effectiveGitEndpoint, parseGitEndpoint } from "@/lib/git-endpoint";
 import { z } from "zod";
 import { GitProviderError } from "@/server/git/errors";
 import { gitTokenBinding, normalizeGitHubRepoUrl } from "@/lib/sealed-secret";
@@ -79,7 +80,7 @@ export function assertCanonicalRepoPath(repoUrl: string): void {
     } catch {
       throw new GitProviderError(DOT_SEGMENT_HINT);
     }
-    if (decoded === "." || decoded === ".." || /[/\\]/.test(decoded))
+    if (decoded === "." || decoded === ".." || /[\u0000-\u001f\u007f/\\]/.test(decoded))
       throw new GitProviderError(DOT_SEGMENT_HINT);
   }
 }
@@ -93,14 +94,43 @@ export function assertCanonicalRepoPath(repoUrl: string): void {
 export function canonicalRepoUrl(repoUrl: string): string {
   const raw = repoUrl.trim();
   assertCanonicalRepoPath(raw);
-  let u: URL;
   try {
-    u = new URL(raw);
-  } catch {
-    throw new GitProviderError("Could not parse repository URL. Paste a full https:// link.");
+    const { url, port } = parseGitEndpoint(raw);
+    // Keep an explicit HTTP :80 in the logical selection so the effective
+    // HTTPS endpoint remains distinguishable from the omitted-port selection.
+    if (url.protocol === "http:" && port === "80")
+      return `http://${url.hostname}:80${url.pathname}`;
+    return normalizeGitHubRepoUrl(url.href);
+  } catch (error) {
+    throw new GitProviderError((error as Error).message);
   }
-  requireHttpOrHttpsRepoUrl(u);
-  return normalizeGitHubRepoUrl(u.href);
+}
+
+/** Parse the exact TLS route used for Git transport and provider proof. */
+export function effectiveGitRepoUrl(repoUrl: string): string {
+  const raw = repoUrl.trim();
+  assertCanonicalRepoPath(raw);
+  try {
+    return effectiveGitEndpoint(raw).href;
+  } catch (error) {
+    throw new GitProviderError((error as Error).message);
+  }
+}
+
+/** A provider probe must address the whole clone path, not a parsed prefix. */
+export function assertGitTransportProvider(repoUrl: string, provider: "github" | "gitlab"): void {
+  const url = new URL(repoUrl);
+  const parts = forgeProjectPath(url).split("/");
+  if (
+    url.protocol !== "https:" ||
+    inferGitProvider(repoUrl) !== provider ||
+    url.pathname.startsWith("//") ||
+    url.pathname.endsWith("//") ||
+    parts.length < 2 ||
+    parts.some((part) => !part || part.includes("%")) ||
+    (provider === "github" && (url.port || parts.length !== 2))
+  )
+    throw new GitProviderError("Repository HTTPS endpoint cannot be verified");
 }
 
 /**
@@ -110,7 +140,7 @@ export function canonicalRepoUrl(repoUrl: string): string {
  */
 export function repositoryIdentityKey(url: string, provider: "github" | "gitlab"): string | null {
   try {
-    const parsed = new URL(canonicalRepoUrl(url));
+    const parsed = new URL(normalizeGitHubRepoUrl(effectiveGitRepoUrl(canonicalRepoUrl(url))));
     const path = stripGitSuffix(parsed.pathname.replace(/\/+$/, ""));
     return `${parsed.host}${provider === "github" ? path.toLowerCase() : path}`;
   } catch {

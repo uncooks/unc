@@ -2,7 +2,7 @@
 
 import { trpc } from "@/components/providers";
 import { getVerifiedSealingKey } from "@/lib/kbs-account-key";
-import { computeLast4, gitTokenBinding, sealSecret } from "@/lib/sealed-secret";
+import { computeLast4, gitTransportTokenBinding, sealSecret } from "@/lib/sealed-secret";
 
 /** Seal a typed token to the repository origin using the verified account key. */
 export function useSealGitToken(accountId: string) {
@@ -14,7 +14,12 @@ export function useSealGitToken(accountId: string) {
       accountId,
     });
     return {
-      envelope: await sealSecret(key.publicKey, key.kid, plaintext, gitTokenBinding(repoUrl)),
+      envelope: await sealSecret(
+        key.publicKey,
+        key.kid,
+        plaintext,
+        gitTransportTokenBinding(repoUrl),
+      ),
       last4: computeLast4(plaintext),
     };
   };

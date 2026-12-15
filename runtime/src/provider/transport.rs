@@ -401,6 +401,10 @@ impl Transport {
     /// Verify the mutable path, then address all repository requests by immutable id.
     /// Clones share mutation state, response budget, and the original deadline.
     pub(super) async fn bind_repository(&self, expected: &str) -> Result<Self> {
+        self.bind_repository_at_path(expected, None).await
+    }
+
+    async fn bind_repository_at_path(&self, expected: &str, path: Option<&str>) -> Result<Self> {
         if expected.is_empty()
             || expected.len() > 20
             || expected.starts_with('0')
@@ -409,7 +413,16 @@ impl Transport {
             return Err(ProviderError::invalid("invalid expected repository id"));
         }
         let repository = self.get("", &[]).await?;
-        if id(&repository, "id")? != expected {
+        let exact_path_matches = match (self.provider, path) {
+            (GitProviderKind::Github, Some(path)) => {
+                string(&repository, "full_name")?.eq_ignore_ascii_case(path)
+            }
+            (GitProviderKind::Gitlab, Some(path)) => {
+                string(&repository, "path_with_namespace")? == path
+            }
+            (_, None) => true,
+        };
+        if !exact_path_matches || id(&repository, "id")? != expected {
             return Err(ProviderError::class(
                 "repository_identity_mismatch",
                 "repository identity does not match frozen authority",
@@ -868,4 +881,52 @@ impl Transport {
     pub async fn get(&self, suffix: &str, query: &[(&str, &str)]) -> Result<Value> {
         self.json(Method::GET, suffix, query, None).await
     }
+}
+
+/// Verify the repository named by the actual Git route. Do not send an ID-routed
+/// probe: it could succeed after the mutable Git path has been reassigned.
+pub(super) async fn verify_git_repository(
+    binding: &crate::repo::RepoBinding,
+    token: SecretString,
+    auth: crate::types::GitAuthScheme,
+    ca_bundle: Option<&Path>,
+    budget: Duration,
+) -> Result<()> {
+    let owner = binding.owner();
+    let mut transport = Transport::new(
+        owner.provider,
+        binding.endpoint(),
+        &owner.forge_origin,
+        token,
+        auth,
+        Instant::now(),
+        budget.as_millis().try_into().unwrap_or(u64::MAX),
+        ca_bundle,
+        false,
+    )?;
+
+    let raw = transport.repository_url.path().trim_matches('/');
+    let raw = if raw.to_ascii_lowercase().ends_with(".git") {
+        &raw[..raw.len() - 4]
+    } else {
+        raw
+    };
+    let path = percent_encoding::percent_decode_str(raw)
+        .decode_utf8()
+        .map_err(|_| ProviderError::invalid("invalid Git repository path"))?;
+    let parts: Vec<_> = path.split('/').collect();
+    if parts.len() < 2 || parts.iter().any(|part| part.is_empty()) {
+        return Err(ProviderError::invalid("unsupported Git repository path"));
+    }
+    transport.project = match owner.provider {
+        GitProviderKind::Github if parts.len() == 2 => {
+            format!("repos/{}/{}", segment(parts[0])?, segment(parts[1])?)
+        }
+        GitProviderKind::Gitlab => format!("projects/{}", segment(&path)?),
+        _ => return Err(ProviderError::invalid("unsupported Git repository path")),
+    };
+    transport
+        .bind_repository_at_path(&owner.repository_id, Some(&path))
+        .await?;
+    Ok(())
 }

@@ -1033,26 +1033,29 @@ async function prepareFirstStart(
     throw new FirstStartLegacySnapshotRequired();
   }
   const executionTarget = await resolveCodeTargetExecutionTarget(input.task, async () =>
-    recordedLaunchOwner
-      ? await resolveStoredAgentExecutionTarget(db, recordedLaunchOwner.agent)
-      : input.existingAgent
-        ? await resolveStoredAgentExecutionTarget(db, input.existingAgent)
-        : preparation?.coordinatorRole?.id === input.coordinatorRoleId &&
-            preparation.coordinatorRole.scopeProjectId === null
-          ? resolvePreparedNewAgentExecutionTarget({
-              project,
-              scopeProjectId: null,
-              linkId: null,
-              deliveryCode: input.task.codeTarget ? "required" : input.task.deliveryCode,
-            })
-          : await resolveNewAgentExecutionTarget(
-              db,
-              input.task.projectId,
-              input.coordinatorRoleId,
-              input.task.codeTarget ? "required" : input.task.deliveryCode,
-            ),
+    recordedLaunchOwner?.agent.executionRepo
+      ? // Receipt replay compares retained inputs. It cannot grant dispatch authority.
+        { snapshot: recordedLaunchOwner.agent.executionRepo, project }
+      : recordedLaunchOwner
+        ? await resolveStoredAgentExecutionTarget(db, recordedLaunchOwner.agent)
+        : input.existingAgent
+          ? await resolveStoredAgentExecutionTarget(db, input.existingAgent)
+          : preparation?.coordinatorRole?.id === input.coordinatorRoleId &&
+              preparation.coordinatorRole.scopeProjectId === null
+            ? resolvePreparedNewAgentExecutionTarget({
+                project,
+                scopeProjectId: null,
+                linkId: null,
+                deliveryCode: input.task.codeTarget ? "required" : input.task.deliveryCode,
+              })
+            : await resolveNewAgentExecutionTarget(
+                db,
+                input.task.projectId,
+                input.coordinatorRoleId,
+                input.task.codeTarget ? "required" : input.task.deliveryCode,
+              ),
   );
-  assertCodeTargetRepository(input.task, executionTarget);
+  if (!recordedLaunchOwner) assertCodeTargetRepository(input.task, executionTarget);
   const codeTargetLaunch = recordedPayload?.success
     ? recordedPayload.data.codeTargetLaunch
     : freezeCodeTargetLaunch(input.task);
@@ -1246,6 +1249,19 @@ async function executeCanonicalFirstStartInOutboxBoundary(
   } = prepared;
   let { assignmentPayload, firstStartParentBranch, firstStartExpectedParentSha, effectiveLaunch } =
     prepared;
+  const legacyExecutionProjection = effectiveLaunch.runtimeProtocolVersion <= 35;
+  const snapshot = executionTarget.snapshot;
+  const hashedExecutionRepo =
+    legacyExecutionProjection && snapshot.kind === "git"
+      ? {
+          kind: snapshot.kind,
+          projectId: snapshot.projectId,
+          repoUrl: snapshot.repoUrl,
+          defaultBranch: snapshot.defaultBranch,
+          gitProvider: snapshot.gitProvider,
+          readOnly: snapshot.readOnly,
+        }
+      : snapshot;
   const hashStartConfiguration = (launchTask: typeof tasks.$inferSelect) =>
     canonicalSha256({
       action,
@@ -1256,6 +1272,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
               dirName: repo.dirName,
               repoUrl: repo.repoUrl,
               credentialProjectId: repo.credentialProjectId ?? null,
+              ...(legacyExecutionProjection ? {} : { verifiedOwner: repo.verifiedOwner ?? null }),
             })),
           }),
       ingress: input.ingress,
@@ -1267,7 +1284,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
       branchName,
       initialPrompt,
       promptFingerprint,
-      executionRepo: executionTarget.snapshot,
+      executionRepo: hashedExecutionRepo,
       codeTarget: launchTask.codeTarget,
       ...(launchTask.startPointRequestSha
         ? { startPointRequestSha: launchTask.startPointRequestSha }
