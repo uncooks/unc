@@ -236,6 +236,100 @@ describe("offline execution owner evidence", () => {
       await destroyTestDatabase(pglite);
     }
   });
+
+  it("imports two exact parked routes against one independently verified volume origin", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { projectId, taskId, workerAgentId, coordinatorAgentId, runtimeId } =
+        await seedProjectWithOneAgent(db);
+      const bucket = "forge.example.test-team-Repo";
+      const parked = [
+        {
+          agentId: workerAgentId,
+          repoUrl: "http://forge.example.test:443/team/Repo.git",
+          effectiveRepoUrl: "https://forge.example.test/team/Repo.git",
+          generation: 2,
+          incarnation: crypto.randomUUID(),
+        },
+        {
+          agentId: coordinatorAgentId,
+          repoUrl: "https://forge.example.test/team/Repo/",
+          effectiveRepoUrl: "https://forge.example.test/team/Repo/",
+          generation: 4,
+          incarnation: crypto.randomUUID(),
+        },
+      ].map((row) => ({ ...row, path: `/repos/worktrees/${bucket}/${row.agentId}` }));
+      const owner = {
+        provider: "gitlab",
+        forgeOrigin: "https://forge.example.test",
+        repositoryId: "123",
+      } as const;
+      const marker = {
+        ...owner,
+        bucket,
+        originUrl: "https://forge.example.test:443/team/Repo",
+        worktreePaths: parked.map((row) => row.path),
+      };
+      for (const row of parked) {
+        const snapshot = {
+          kind: "git",
+          projectId,
+          repoUrl: row.repoUrl,
+          defaultBranch: "main",
+          gitProvider: owner.provider,
+          readOnly: false,
+        } as const;
+        const [original] = await db
+          .update(agents)
+          .set({
+            executionProjectId: projectId,
+            executionRepo: snapshot,
+            state: "unknown",
+            pid: null,
+            worktreePath: row.path,
+            executionGeneration: row.generation,
+            turnIncarnationId: row.incarnation,
+          })
+          .where(eq(agents.id, row.agentId))
+          .returning();
+        const evidence = {
+          agentId: row.agentId,
+          taskId,
+          runtimeId,
+          executionGeneration: row.generation,
+          spawnIncarnationId: row.incarnation,
+          worktreePath: row.path,
+          volume: { ...marker, repoUrl: row.repoUrl },
+        };
+        for (const delta of [
+          { originUrl: "https://forge.example.test/team/repo" }, // GitLab path case is significant.
+          { originUrl: "https://forge.example.test:8443/team/Repo" },
+          { originUrl: "https://forge.example.test/team/Other" },
+          { originUrl: "https://forge.example.test/team/Repo/", provider: "github" },
+          { repoUrl: marker.originUrl }, // An alias is not an exact row witness.
+          { worktreePaths: parked.filter((other) => other !== row).map((other) => other.path) },
+        ]) {
+          await expect(
+            importExecutionRepoOwner(db, { ...evidence, volume: { ...evidence.volume, ...delta } }),
+          ).rejects.toThrow("Execution repository owner import refused");
+        }
+        await expect(importExecutionRepoOwner(db, evidence)).resolves.toBe("imported");
+        await expect(importExecutionRepoOwner(db, evidence, true)).resolves.toBe("verified");
+        await expect(importExecutionRepoOwner(db, evidence)).resolves.toBe("verified");
+        const [saved] = await db.select().from(agents).where(eq(agents.id, row.agentId));
+        expect(saved).toEqual({
+          ...original,
+          executionRepo: {
+            ...snapshot,
+            effectiveRepoUrl: row.effectiveRepoUrl,
+            verifiedOwner: owner,
+          },
+        });
+      }
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
 });
 
 describe("execution-repo invalidation — the fence is announced, once", () => {
