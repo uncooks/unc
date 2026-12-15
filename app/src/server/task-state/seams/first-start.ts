@@ -1120,7 +1120,15 @@ async function prepareFirstStart(
       : [];
   const firstStartLinkedRepos =
     managerAuthority && executionTarget.snapshot.kind === "scratch"
-      ? linkedRepos.map((repo) => ({ ...repo, expiresAt: repo.expiresAt?.toISOString() ?? null }))
+      ? linkedRepos.map((repo) => {
+          const retained = durableLinkedRepoSchema.parse({
+            ...repo,
+            expiresAt: repo.expiresAt?.toISOString() ?? null,
+          });
+          // Runtime envelopes can carry optional undefined fields. A durable
+          // effect must contain only the JSON form of this validated data.
+          return durableLinkedRepoSchema.parse(JSON.parse(JSON.stringify(retained)));
+        })
       : undefined;
   const initialPrompt =
     recordedLaunchOwner?.agent.promptSnapshot ??

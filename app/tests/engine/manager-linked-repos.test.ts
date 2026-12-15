@@ -514,7 +514,7 @@ function frozenLinkedRoutes(s: Scaffold) {
 }
 
 describe("Manager-task coordinator linked workspace", () => {
-  it("matches scratch prompt and payload", async () => {
+  it("does not rebuild linked checkouts or advertise them for a scratch restart without birth evidence", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const linked = await scaffold(db);
@@ -556,7 +556,7 @@ describe("Manager-task coordinator linked workspace", () => {
         })),
       );
       vi.mocked(runtimeHasCapability).mockReturnValue(false);
-      await respawnAgent(db, s.coordinator.id, { firstStart: true });
+      await respawnAgent(db, s.coordinator.id);
       const spawn = vi
         .mocked(commands.sendRuntimeCommand)
         .mock.calls.map((call) => call[1])
@@ -564,11 +564,8 @@ describe("Manager-task coordinator linked workspace", () => {
       expect(spawn?.type).toBe("SpawnAgent");
       if (spawn?.type !== "SpawnAgent") throw new Error("spawn missing");
       expect(spawn.gitConfig ?? null).toBeNull();
-      expect(spawn.linkedRepos ?? []).toHaveLength(2);
-      expect(spawn.linkedRepos).toMatchObject(linkedRouteFixtures);
-      expect((spawn.initialPrompt ?? "").includes("[linked repositories]")).toBe(true);
-      for (const repo of spawn.linkedRepos ?? [])
-        expect(spawn.initialPrompt).toContain(`./${repo.dirName}`);
+      expect(spawn.linkedRepos ?? []).toHaveLength(0);
+      expect(spawn.initialPrompt).not.toContain("[linked repositories]");
       expect(spawn.initialPrompt).toContain("userHandle:");
       expect(spawn.files.some((file) => file.path.includes("loop"))).toBe(true);
       const { signMcpJwt } = await import("@/server/mcp/auth");
