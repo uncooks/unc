@@ -248,20 +248,15 @@ describe("pushCoordinatorWithSshKey", () => {
           requiresSignedCommits: true,
           checkedAt: new Date(),
         });
-        await expect(
-          pushCoordinatorWithSshKey(
-            db,
-            s.taskId,
-            (await sealTestSecret(db, s.accountId, "key-bytes")).envelope,
-          ),
-        ).rejects.toMatchObject({
+        const push = pushCoordinatorWithSshKey(
+          db,
+          s.taskId,
+          (await sealTestSecret(db, s.accountId, "key-bytes")).envelope,
+        );
+        await expect(push).rejects.toThrow("Branch main requires signed commits");
+        await expect(push).rejects.toMatchObject({
           name: "RepoNotReadyError",
-          problems: [
-            {
-              code: SIGNED_COMMITS_REQUIRED,
-              message: expect.stringContaining("Branch main requires signed commits"),
-            },
-          ],
+          problems: [{ code: SIGNED_COMMITS_REQUIRED }],
         });
         expect(sendRuntimeCommand).not.toHaveBeenCalled();
         expect(
