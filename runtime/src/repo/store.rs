@@ -20,6 +20,16 @@ const KEY_PREFIX: &str = "unc-store-v2-";
 const MAX_METADATA: u64 = 256 * 1024;
 type Inode = (u64, u64);
 
+struct StoreLock(File);
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        // Release the open-file-description lock even if a concurrent fork
+        // inherited the descriptor and has not reached close-on-exec yet.
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
 fn key_leaf(endpoint_key: &str) -> String {
     format!("{KEY_PREFIX}{}", sha256_hex(endpoint_key.as_bytes()))
 }
@@ -255,6 +265,7 @@ impl RepoStore {
     pub fn verified_retention_scope(&self) -> io::Result<Vec<StoreOwnerMarker>> {
         let lock = self.private.open_regular(Path::new("volume.lock"))?;
         FileExt::try_lock_shared(&lock)?;
+        let _lock = StoreLock(lock);
         let index = self.scan(false)?;
         if !index.quarantined.is_empty() || !index.unproven.is_empty() {
             return Err(invalid("Git store retention scope is not fully proven"));
@@ -280,7 +291,7 @@ impl RepoStore {
         Ok(owners)
     }
 
-    fn lock(&self, relative: &str) -> io::Result<File> {
+    fn lock(&self, relative: &str) -> io::Result<StoreLock> {
         // Only a private path composed from fixed strings or a validated bucket.
         let file = OpenOptions::new()
             .read(true)
@@ -294,7 +305,7 @@ impl RepoStore {
             return Err(invalid("Git store lock is not a private regular file"));
         }
         FileExt::lock_exclusive(&file)?;
-        Ok(file)
+        Ok(StoreLock(file))
     }
 
     fn layout(&self, bucket: &str) -> RepoLayout {
