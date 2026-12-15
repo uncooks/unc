@@ -962,8 +962,9 @@ async function runGuardedTerminalCommandInTransaction(
   const cleanupIntents: TaskEffectIntent[] =
     failedClosure && !reclaimFailedWorktrees
       ? []
-      : cleanupOwners.flatMap((agent): TaskEffectIntent[] =>
-          retainedScratchOwnerIds.has(agent.id)
+      : cleanupOwners.flatMap((agent): TaskEffectIntent[] => {
+          const repository = executionGitRepository(agent.executionRepo);
+          return retainedScratchOwnerIds.has(agent.id)
             ? []
             : [
                 {
@@ -974,11 +975,11 @@ async function runGuardedTerminalCommandInTransaction(
                     runtimeId: agent.runtimeId,
                     executionGeneration: agent.executionGeneration,
                     spawnIncarnationId: agent.spawnIncarnationId,
-                    repository: executionGitRepository(agent.executionRepo) ?? undefined,
+                    ...(repository === null ? {} : { repository }),
                   },
                 },
-              ],
-        );
+              ];
+        });
 
   /*
    * The liveness predicate is the one `cleanupTaskWorktreeEffect` stops on, so
