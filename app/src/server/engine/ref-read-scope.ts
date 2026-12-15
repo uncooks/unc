@@ -235,9 +235,11 @@ async function hasWireframeParticipant(db: AppDb | Tx, wireframeId: string) {
   return !!row;
 }
 
+type RefHandoffReader = Pick<ResolvedMcpSession, "accountId" | "source" | "taskId" | "userId">;
+
 async function checkHandoffRefAuthority(
   tx: Tx,
-  session: ResolvedMcpSession,
+  session: RefHandoffReader,
   ownerTaskId: string | null,
   prelock: boolean,
 ) {
@@ -272,6 +274,15 @@ async function checkHandoffRefAuthority(
       if (!selfRead) throw refUnavailable("Requested ref");
     }
   }
+}
+
+/** Signed source requests recheck the same live provenance as the original read. */
+export function assertExactRefHandoffReadAccess(
+  tx: Tx,
+  session: RefHandoffReader,
+  ownerTaskId: string | null,
+): Promise<void> {
+  return checkHandoffRefAuthority(tx, session, ownerTaskId, false);
 }
 
 /** Prefix for callers that acquire a task fence after preparing authority. */
@@ -389,12 +400,12 @@ export async function assertRefReadableInTransaction(
     branch = undefined;
   }
   if (branch) {
-    await checkHandoffRefAuthority(tx, session, target.ownerTaskId, false);
+    await assertExactRefHandoffReadAccess(tx, session, target.ownerTaskId);
     return { target, branch };
   }
   const grant = await resolveCoveringRefAttachment(tx, session, target, expected?.attachmentId);
   if (!grant) throw refUnavailable(value);
-  await checkHandoffRefAuthority(tx, session, target.ownerTaskId, false);
+  await assertExactRefHandoffReadAccess(tx, session, target.ownerTaskId);
   return { target, branch: "attachment", attachmentId: grant.id };
 }
 

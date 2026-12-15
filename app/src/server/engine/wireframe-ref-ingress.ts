@@ -1,5 +1,12 @@
+import { hasManagerAuthority } from "@/lib/manager-authority";
+import {
+  assertRefReadableInTransaction,
+  type RefReadAuthority,
+} from "@/server/engine/ref-read-scope";
+import type { WireframeReadScope } from "@/server/engine/wireframe-source";
 import { projectAccessSql } from "@/server/db/normal-work-authority";
 import {
+  findWireframeCitationInTransaction,
   releaseWireframeSetupParticipation,
   upsertWireframeParticipation,
   wireframeParticipationSql,
@@ -42,10 +49,23 @@ export interface AuthorizedWireframeReference {
   linked: boolean;
 }
 
+/** Bound evidence from the attachment admission transaction, not from caller input. */
+export interface PreparedWireframeCitation {
+  taskId: string;
+  accountId: string;
+  hostProjectId: string;
+  value: string;
+  /** Null represents an accepted unresolved or unreadable destination-local citation. */
+  target: { wireframeId: string; wireframeProjectId: string; revisionId: string } | null;
+}
+
 export interface AssociateWireframeReferencesInput extends AuthorControlledWireframeText {
   taskId: string;
   actor: WireframeCitationActor;
   participationOrigin?: "setup" | "independent";
+  preparedWireframeCitations?: readonly PreparedWireframeCitation[];
+  /** A verified secondary delivery may validate a citation already committed for this recipient. */
+  acceptHeldWireframeCitations?: boolean;
   /** Prelock local identities removed by this setup edit together with new citations. */
   previousSetupMarkdown?: string;
 }
@@ -102,7 +122,7 @@ async function lockDirectLink(
   tx: Tx,
   host: Pick<HostTaskAuthority, "accountId" | "projectId">,
   targetProjectId: string,
-): Promise<void> {
+): Promise<boolean> {
   const [link] = await tx
     .select({ id: projectLinks.id })
     .from(projectLinks)
@@ -115,7 +135,7 @@ async function lockDirectLink(
     )
     .for("key share", { of: projectLinks })
     .limit(1);
-  if (!link) throw unavailable();
+  return !!link;
 }
 
 async function resolveTargetProject(
@@ -254,21 +274,56 @@ async function resolveWireframeReferencesInTransaction(
     }
   }
 
+  const prepared = new Map(input.preparedWireframeCitations?.map((proof) => [proof.value, proof]));
   const results: AuthorizedWireframeReference[] = [];
   const seen = new Set<string>();
   for (const ref of refs) {
+    const proof = prepared.get(ref.value);
+    if (
+      proof &&
+      (proof.taskId !== input.taskId ||
+        proof.accountId !== host.accountId ||
+        proof.hostProjectId !== host.projectId)
+    )
+      throw unavailable();
+    if (proof?.target === null) {
+      if (ref.projectSlug !== host.projectSlug) throw unavailable();
+      continue;
+    }
     const targetProject = await resolveTargetProject(tx, host.accountId, ref.projectSlug);
     const linked = targetProject.id !== host.projectId;
-    if (linked) await lockDirectLink(tx, host, targetProject.id);
+    const directLink = linked && !proof ? await lockDirectLink(tx, host, targetProject.id) : false;
+    if (linked && !directLink && !proof && !input.acceptHeldWireframeCitations) throw unavailable();
     const target = await resolveRevision(
       tx,
       targetProject,
       ref,
       linked ? "key share" : "no key update",
     );
-    if (linked || input.actor.kind !== "human") await requireParticipation(tx, target.identityId);
+    if (
+      proof?.target &&
+      (proof.target.wireframeId !== target.identityId ||
+        proof.target.wireframeProjectId !== target.projectId ||
+        proof.target.revisionId !== target.revisionId)
+    )
+      throw unavailable();
+    const held =
+      !proof && input.acceptHeldWireframeCitations
+        ? await findWireframeCitationInTransaction(tx, {
+            accountId: host.accountId,
+            taskId: input.taskId,
+            taskProjectId: host.projectId,
+            sourceProjectId: target.projectId,
+            wireframeId: target.identityId,
+            requestedRevisionId: ref.revision === null ? null : target.revisionId,
+          })
+        : null;
+    if (!proof && !held) {
+      if (linked && !directLink) throw unavailable();
+      if (linked || input.actor.kind !== "human") await requireParticipation(tx, target.identityId);
+    }
 
-    if (!linked && attach) {
+    if (!linked && attach && !held && (!proof || input.actor.kind === "human")) {
       await upsertWireframeParticipation(tx, {
         accountId: host.accountId,
         projectId: host.projectId,
@@ -369,27 +424,60 @@ async function resolveReadInTransaction(
   if (!host) throw unavailable();
   const targetProject = await resolveTargetProject(tx, host.accountId, ref.projectSlug);
   const linked = targetProject.id !== host.id;
-  if (linked) {
-    await lockDirectLink(tx, { projectId: host.id, accountId: host.accountId }, targetProject.id);
-  }
+  if (
+    linked &&
+    !(await lockDirectLink(tx, { projectId: host.id, accountId: host.accountId }, targetProject.id))
+  )
+    throw unavailable();
   const target = await resolveRevision(tx, targetProject, ref, "key share");
   await requireParticipation(tx, target.identityId);
   return authorized(ref, target, linked);
 }
 
-/** MCP read authority stays pinned to the session host, ignoring execution-repo scope. */
+export interface AuthorizedWireframeRead extends AuthorizedWireframeReference {
+  readAuthority: RefReadAuthority;
+  readScope: WireframeReadScope;
+}
+
+/** Pass the original ref and expected proof again under the serving fence. */
 export async function resolveMcpWireframeReadAuthority(
-  db: AppDb,
+  db: AppDb | Tx,
   session: ResolvedMcpSession,
   ref: string,
-): Promise<AuthorizedWireframeReference> {
-  return db.transaction((tx) =>
-    resolveReadInTransaction(tx, {
-      hostProjectId: session.projectId,
-      accountId: session.accountId,
-      ref,
-    }),
-  );
+  expected?: RefReadAuthority,
+): Promise<AuthorizedWireframeRead> {
+  const readAuthority = await assertRefReadableInTransaction(db, session, ref, expected);
+  const { target } = readAuthority;
+  const { key, wireframeRevision: revision } = target;
+  if (
+    !key ||
+    !revision ||
+    (target.ref.kind !== "wireframe" && target.ref.kind !== "wireframeRevision") ||
+    (key.kind !== "wireframe" && key.kind !== "wireframeRevision") ||
+    readAuthority.branch === "ownedChild"
+  )
+    throw unavailable();
+  const principal = { managerAuthority: hasManagerAuthority(session), userId: session.userId };
+  const readScope: WireframeReadScope =
+    readAuthority.branch === "attachment"
+      ? { ...principal, branch: "attachment", attachmentId: readAuthority.attachmentId }
+      : { ...principal, branch: readAuthority.branch };
+  return {
+    value: ref,
+    wireframeId: key.wireframeId,
+    wireframeProjectId: target.project.id,
+    wireframeProjectSlug: target.project.slug,
+    revisionId: revision.id,
+    version: revision.version,
+    exactRef: formatWireframeRevisionRef(
+      target.project.slug,
+      target.ref.wireframeSequence,
+      revision.version,
+    ),
+    linked: target.project.id !== session.projectId,
+    readAuthority,
+    readScope,
+  };
 }
 
 /** Trusted core for non-MCP source routes that already resolved the host. */
