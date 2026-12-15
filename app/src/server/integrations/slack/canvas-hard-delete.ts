@@ -23,7 +23,7 @@ import {
   slackCanvasPublicationDocuments,
   slackCanvasPublishRequests,
   taskChannels,
-  taskDocumentAttachments,
+  taskAttachments,
   taskSubscriptions,
   tasks,
 } from "@/server/db/schema";
@@ -82,9 +82,11 @@ async function discover(db: SyncDb, scope: HardDeleteScope) {
       ),
     );
   const attachmentIds = db
-    .select({ documentId: taskDocumentAttachments.documentId })
-    .from(taskDocumentAttachments)
-    .where(idsMatch(deletingTaskIds, taskDocumentAttachments.taskId));
+    .select({ documentId: taskAttachments.documentId })
+    .from(taskAttachments)
+    .where(
+      and(eq(taskAttachments.kind, "document"), idsMatch(deletingTaskIds, taskAttachments.taskId)),
+    );
   const scopedDocuments = await db
     .select()
     .from(documents)

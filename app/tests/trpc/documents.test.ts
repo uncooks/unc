@@ -22,7 +22,7 @@ import {
   projectIntegrations,
   slackCanvasBindingState,
   tasks,
-  taskDocumentAttachments,
+  taskAttachments,
 } from "@/server/db/schema";
 import {
   loadDocumentAuthorityProjections,
@@ -354,10 +354,7 @@ describe("document router — protected project reads", () => {
       }),
     ).rejects.toMatchObject({ code: "NOT_FOUND" });
     expect(
-      await db
-        .select()
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.taskId, managerId)),
+      await db.select().from(taskAttachments).where(eq(taskAttachments.taskId, managerId)),
     ).toEqual([]);
     await expect(
       memberCaller.document.list({ projectId: manager.projectId, actingTaskId: managerId }),
@@ -1459,10 +1456,7 @@ describe("document router — protected project reads", () => {
       },
     ]);
     expect(
-      await db
-        .select()
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.id, attachment.id)),
+      await db.select().from(taskAttachments).where(eq(taskAttachments.id, attachment.id)),
     ).toEqual([]);
     expect(await db.select().from(tasks).where(eq(tasks.id, project.taskId))).toHaveLength(1);
     const auditAfterDelete = await db

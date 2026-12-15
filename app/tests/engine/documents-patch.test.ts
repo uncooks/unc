@@ -172,20 +172,20 @@ describe("documents — content-gated patch and version-gated update", () => {
     expect(observed.queries).toHaveLength(9);
     expect(observed.queries.some((query) => query.sql.includes("WITH RECURSIVE"))).toBe(false);
     const attachmentQuery = observed.queries.find((query) =>
-      query.sql.includes('from "task_document_attachments" inner join'),
+      query.sql.includes('from "task_attachments" inner join'),
     );
     expect(attachmentQuery?.params).toContain(session.taskId);
     expect(attachmentQuery?.params).toContain(session.accountId);
     expect(attachmentQuery?.params).toContain(session.projectId);
-    expect(attachmentQuery?.sql).toContain('"task_document_attachments"."revoked_at" is null');
-    // The four retention pins (binding, attachment, result, proposal) share one
-    // UNION ALL query that binds every listed document id once per pin.
+    expect(attachmentQuery?.sql.toLowerCase()).toContain('"task_attachments"."revoked_at" is null');
+    // Five pin probes (binding, document grant, observation grant, result,
+    // proposal) share one UNION ALL query and each bind the listed ids once.
     const proposalQueries = observed.queries.filter((query) =>
       query.sql.includes('from "document_proposals"'),
     );
     expect(proposalQueries).toHaveLength(1);
     const pinQueryFixedParams = (paramCount: number | undefined, documentCount: number) =>
-      (paramCount ?? 0) - 4 * documentCount;
+      (paramCount ?? 0) - 5 * documentCount;
     const fixedParams = pinQueryFixedParams(
       proposalQueries[0]?.params.length,
       observedList.documents.length,

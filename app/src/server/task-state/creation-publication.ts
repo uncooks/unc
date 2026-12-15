@@ -1,5 +1,6 @@
-import { eq } from "drizzle-orm";
-import { taskDocumentAttachments } from "@/server/db/schema";
+import { and, eq } from "drizzle-orm";
+import { activeDocumentTaskAttachmentSql } from "@/server/db/task-attachment-rows";
+import { taskAttachments } from "@/server/db/schema";
 import {
   collectPrecommitPreparation,
   hasPrecommitPreparation,
@@ -32,18 +33,16 @@ export function registerTaskCreationPublication(
     `task-creation:${taskId}`,
     async (ownerTx, root) => {
       const [attachment] = await ownerTx
-        .select({ id: taskDocumentAttachments.id })
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.taskId, taskId))
+        .select({ id: taskAttachments.id })
+        .from(taskAttachments)
+        .where(
+          and(eq(taskAttachments.taskId, taskId), activeDocumentTaskAttachmentSql(taskAttachments)),
+        )
         .limit(1);
       const targets: TaskEntityMutationTarget[] = [
         {
           taskId,
-          sources: [
-            "tasks",
-            "reducer",
-            ...(attachment ? ["task_document_attachments" as const] : []),
-          ],
+          sources: ["tasks", "reducer", ...(attachment ? ["task_attachments" as const] : [])],
         },
         ...additionalTargets.map((target) => ({ ...target })),
       ];

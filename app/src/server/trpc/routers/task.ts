@@ -897,6 +897,7 @@ const taskCrudRouter = router({
           resultInvalidationPostcommit,
         });
         attachmentNotices = await attachDirectHumanDocumentRefsInTransaction(tx, {
+          origin: "setup",
           prepared: preparedRefs,
           emitted,
           kind: "direct_human_message",
@@ -1084,6 +1085,7 @@ const taskCrudRouter = router({
           }
           await createTaskWithLifecycle(tx, createRequest);
           attachmentNotices = await attachDirectHumanDocumentRefsInTransaction(tx, {
+            origin: "setup",
             prepared: preparedRefs,
             emitted,
             kind: "direct_human_message",
@@ -1296,6 +1298,7 @@ const taskCrudRouter = router({
               const editsText = input.brief !== undefined || input.content !== undefined;
               if (!editsText) {
                 attachmentNotices = await attachDirectHumanDocumentRefsInTransaction(tx, {
+                  origin: "setup",
                   prepared: preparedRefs.get(tx),
                   emitted,
                   kind: "direct_human_message",

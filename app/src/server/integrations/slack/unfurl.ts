@@ -1,3 +1,4 @@
+import { activeDocumentTaskAttachmentSql } from "@/server/db/task-attachment-rows";
 import { recordDisclosureUnfurl } from "../outbound/disclosure-grants";
 import {
   prepareSlackUnfurlReadSources,
@@ -6,14 +7,14 @@ import {
 } from "./unfurl-disclosure";
 /** Persisted, generation-fenced decorations; titles require source-scoped entity disclosure. */
 import { createHash } from "node:crypto";
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import type { DisclosureEntity } from "@/server/db/json-types";
 import {
   accounts,
   documents,
   documentRevisions,
-  taskDocumentAttachments,
+  taskAttachments,
   taskChannels,
   projects,
   taskStates,
@@ -152,22 +153,22 @@ async function resolveEntity(
   const [attachment] = row.taskId
     ? []
     : await db
-        .select({ taskId: taskDocumentAttachments.taskId })
-        .from(taskDocumentAttachments)
-        .innerJoin(taskChannels, eq(taskChannels.taskId, taskDocumentAttachments.taskId))
+        .select({ taskId: taskAttachments.taskId })
+        .from(taskAttachments)
+        .innerJoin(taskChannels, eq(taskChannels.taskId, taskAttachments.taskId))
         .where(
           and(
-            eq(taskDocumentAttachments.accountId, context.integration.accountId),
-            eq(taskDocumentAttachments.taskProjectId, context.project.id),
-            eq(taskDocumentAttachments.documentId, row.documentId),
-            isNull(taskDocumentAttachments.revokedAt),
+            eq(taskAttachments.accountId, context.integration.accountId),
+            eq(taskAttachments.taskProjectId, context.project.id),
+            eq(taskAttachments.documentId, row.documentId),
+            activeDocumentTaskAttachmentSql(taskAttachments),
             eq(taskChannels.provider, "slack"),
             eq(taskChannels.status, "active"),
             sql`${taskChannels.coordinates}->>'installationId' = ${context.integration.id}`,
             sql`${taskChannels.coordinates}->>'channel' = ${channel}`,
           ),
         )
-        .orderBy(desc(taskDocumentAttachments.createdAt), desc(taskDocumentAttachments.id))
+        .orderBy(desc(taskAttachments.createdAt), desc(taskAttachments.id))
         .limit(1);
   const taskId = row.taskId ?? attachment?.taskId;
   if (!taskId) return null;

@@ -52,7 +52,7 @@ import {
   slackCanvasBindingState,
   taskStates,
   tasks,
-  taskDocumentAttachments,
+  taskAttachments,
 } from "@/server/db/schema";
 import { buildSearchTsQueries } from "@/server/db/text-search";
 import { isMcpToolError } from "@/server/engine/delivery";
@@ -386,9 +386,11 @@ export const documentRouter = router({
           ? sql`false`
           : sql`NOT ${liveBinding} AND (
               EXISTS (
-                SELECT 1 FROM ${taskDocumentAttachments} attachment
+                SELECT 1 FROM ${taskAttachments} attachment
                 WHERE attachment.document_id = ${documents.id}
                   AND attachment.task_id = ${input.actingTaskId}
+                  AND attachment.kind = 'document'
+                  AND attachment.revoked_at IS NULL AND NOT attachment.origin_pending
                   AND attachment.agent_access = 'edit'
               ) OR (
                 ${documents.placement} = 'task'
@@ -473,8 +475,8 @@ export const documentRouter = router({
             eq(documents.state, "live"),
             input.taskId
               ? sql`(${documents.sourceTaskId} = ${input.taskId} OR EXISTS (
-                  SELECT 1 FROM ${taskDocumentAttachments} a
-                  WHERE a.document_id = ${documents.id} AND a.task_id = ${input.taskId} AND a.revoked_at IS NULL
+                  SELECT 1 FROM ${taskAttachments} a
+                  WHERE a.document_id = ${documents.id} AND a.task_id = ${input.taskId} AND a.revoked_at IS NULL AND NOT a.origin_pending AND a.kind = 'document'
                 ))`
               : // A task's own documents include ones a member deleted from the Library.
                 notReleasedSql(),

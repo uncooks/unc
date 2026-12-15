@@ -23,7 +23,7 @@ import {
   taskEffects,
   taskResults,
   taskStates,
-  taskDocumentAttachments,
+  taskAttachments,
 } from "@/server/db/schema";
 import { submitResult } from "@/server/engine/results/service";
 import {
@@ -786,9 +786,9 @@ describe("result-provider-authority", () => {
         ).toHaveLength(0);
 
         await db
-          .update(taskDocumentAttachments)
+          .update(taskAttachments)
           .set({ consumedRevisionId: secondRevisionId })
-          .where(eq(taskDocumentAttachments.taskId, seeded.taskId));
+          .where(eq(taskAttachments.taskId, seeded.taskId));
         const accepted = await commitResultSubmission(db, {
           ...base,
           request: {

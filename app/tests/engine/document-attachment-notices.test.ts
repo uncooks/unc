@@ -1,8 +1,9 @@
+import { activeDocumentTaskAttachmentSql } from "@/server/db/task-attachment-rows";
 import { storeTestBlob } from "../helpers/upload-storage";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { and, asc, eq, isNull } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import { GENERAL_DOCUMENT_KIND_NAME } from "@/lib/document-markdown";
 import { EmittedSystemInputs } from "@/server/engine/pending-input-insert";
@@ -18,7 +19,7 @@ import {
   events,
   pendingAgentInputs,
   runtimes,
-  taskDocumentAttachments,
+  taskAttachments,
   uploads,
   type FrozenDocumentManifestEntry,
 } from "@/server/db/schema";
@@ -114,9 +115,9 @@ vi.mock("@/server/runtime/commands", async () => {
             revisionId === null
               ? []
               : await activeDb
-                  .select({ consumedRevisionId: taskDocumentAttachments.consumedRevisionId })
-                  .from(taskDocumentAttachments)
-                  .where(eq(taskDocumentAttachments.consumedRevisionId, revisionId))
+                  .select({ consumedRevisionId: taskAttachments.consumedRevisionId })
+                  .from(taskAttachments)
+                  .where(eq(taskAttachments.consumedRevisionId, revisionId))
                   .limit(1);
           sendSnapshots.push({
             ...pending,
@@ -672,12 +673,12 @@ describe("coordinator document attachment notices", () => {
         ),
       ).toEqual(["batch-ordinary-tail"]);
       const active = await f.db
-        .select({ documentId: taskDocumentAttachments.documentId })
-        .from(taskDocumentAttachments)
+        .select({ documentId: taskAttachments.documentId })
+        .from(taskAttachments)
         .where(
           and(
-            eq(taskDocumentAttachments.taskId, f.host.taskId),
-            isNull(taskDocumentAttachments.revokedAt),
+            eq(taskAttachments.taskId, f.host.taskId),
+            activeDocumentTaskAttachmentSql(taskAttachments),
           ),
         );
       expect(active).toEqual([{ documentId: second.id }]);
