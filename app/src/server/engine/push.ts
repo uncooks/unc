@@ -305,6 +305,7 @@ export async function recordSuccessfulPush(
      * and again before the PR is created and recorded.
      */
     stillOwned?: (tx: AppDbOrTx) => Promise<boolean>;
+    stillOwnedForPublication?: (tx: AppDbOrTx) => Promise<boolean>;
   },
 ): Promise<"recorded" | "not-owned"> {
   const artifact = await recordBranchPushArtifact(db, {
@@ -325,21 +326,36 @@ export async function recordSuccessfulPush(
     // source never authorizes forge publication.
     const expected = opts.publicationRepository;
     const mayPublish = async (tx: AppDbOrTx) => {
-      const [current] = await tx.select(projectRepoSelection()).from(projects)
-        .where(eq(projects.id, project.id)).limit(1);
-      if (!current || current.repoUrl !== expected.repoUrl ||
-          current.gitProvider !== expected.provider || !current.forgeRepoId ||
-          current.forgeRepoId !== expected.forgeRepoId) return false;
+      const [current] = await tx
+        .select(projectRepoSelection())
+        .from(projects)
+        .where(eq(projects.id, project.id))
+        .limit(1);
+      if (
+        !current ||
+        current.repoUrl !== expected.repoUrl ||
+        current.gitProvider !== expected.provider ||
+        !current.forgeRepoId ||
+        current.forgeRepoId !== expected.forgeRepoId
+      )
+        return false;
       const [connection] = await resolveProjectConnections(tx, [current]);
-      return connection?.ready === true && connection.kind !== null &&
-        (await opts.stillOwned?.(tx)) === true;
+      return (
+        connection?.ready === true &&
+        connection.kind !== null &&
+        (await opts.stillOwnedForPublication?.(tx)) === true
+      );
     };
-    if (!(await mayPublish(db))) return "recorded";
+    if (!(await mayPublish(db))) return "recorded" as const;
     stillOwned = mayPublish;
   }
   const repo = requireRepo(project);
-  if (opts.ssh && (repo.repoUrl !== opts.publicationRepository.repoUrl ||
-      project.forgeRepoId !== opts.publicationRepository.forgeRepoId)) return "recorded";
+  if (
+    opts.ssh &&
+    (repo.repoUrl !== opts.publicationRepository.repoUrl ||
+      project.forgeRepoId !== opts.publicationRepository.forgeRepoId)
+  )
+    return "recorded" as const;
   return autoCreatePullRequest(
     db,
     taskId,
@@ -353,26 +369,30 @@ export async function recordSuccessfulPush(
     opts.actor === undefined ? { userId: task.createdBy } : opts.actor,
     opts.publicationRepository,
     opts.pushRequestId,
-  ).then((result) => opts.ssh && result === "not-owned" ? "recorded" as const : result).catch((error: Error) => {
-    if (opts.ssh && (
-      error instanceof RoutingRetry ||
-      error instanceof FrozenForgeAuthorityStaleError ||
-      error instanceof ProjectRepositoryMismatchError ||
-      error instanceof RepoNotReadyError ||
-      !(await stillOwned?.(db))
-    )) return "recorded";
-    if (
-      error instanceof UnsentDispatchContentionError ||
-      error instanceof ExternalAdmissionSupersededError ||
-      error instanceof EffectLeaseLostError ||
-      error instanceof RoutingRetry ||
-      error instanceof FrozenForgeAuthorityStaleError ||
-      error instanceof ProjectRepositoryMismatchError ||
-      isLockContention(error)
-    )
-      throw error;
-    throw new PullRequestStageError(error);
-  });
+  )
+    .then((result) => (opts.ssh && result === "not-owned" ? ("recorded" as const) : result))
+    .catch(async (error: Error) => {
+      if (
+        opts.ssh &&
+        (error instanceof RoutingRetry ||
+          error instanceof FrozenForgeAuthorityStaleError ||
+          error instanceof ProjectRepositoryMismatchError ||
+          error instanceof RepoNotReadyError ||
+          !(await stillOwned?.(db)))
+      )
+        return "recorded" as const;
+      if (
+        error instanceof UnsentDispatchContentionError ||
+        error instanceof ExternalAdmissionSupersededError ||
+        error instanceof EffectLeaseLostError ||
+        error instanceof RoutingRetry ||
+        error instanceof FrozenForgeAuthorityStaleError ||
+        error instanceof ProjectRepositoryMismatchError ||
+        isLockContention(error)
+      )
+        throw error;
+      throw new PullRequestStageError(error);
+    });
 }
 
 /**
@@ -434,10 +454,13 @@ export async function recordBranchPushArtifact(
       .select(projectRepoSelection())
       .from(projects)
       .where(eq(projects.id, input.project.id));
-    if (!currentProject || (!input.ssh && (
-      currentProject.repoUrl !== input.repository.repoUrl ||
-      !sameForgeSource(source, await projectForgeSource(tx, currentProject))
-    ))) return "not-owned" as const;
+    if (
+      !currentProject ||
+      (!input.ssh &&
+        (currentProject.repoUrl !== input.repository.repoUrl ||
+          !sameForgeSource(source, await projectForgeSource(tx, currentProject))))
+    )
+      return "not-owned" as const;
     const reservation = await reserveArtifactInsert(tx, {
       projectId: input.project.id,
       taskId: input.taskId,
