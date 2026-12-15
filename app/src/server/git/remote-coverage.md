@@ -20,6 +20,15 @@ FROM git_push_requests
 WHERE origin = 'ssh' AND state IN ('dispatching', 'awaiting_result', 'running');
 ```
 
+Before migration, capture the affirmative rows in `project_branch_rules` (project, provider, URL and branch). Keep the affected lane closed until every saved affirmative is accounted for against the exact migrated remote and branch, remains readable at admission and both send fences, and cannot be overwritten by a sibling route. Never use a default or unrelated route's rule as a substitute.
+
+```sql
+SELECT project_id, git_provider, repo_url, branch
+FROM project_branch_rules
+WHERE requires_signed_commits
+ORDER BY project_id, branch;
+```
+
 From `app/`, with the stopped deployment's database and app-secret keyring configured, apply the schema and run the offline cutover with a protected, fresh manifest. Save the baseline from the first preflight and reuse it when resuming an interrupted apply.
 
 ```sh
@@ -28,15 +37,6 @@ pnpm exec tsx scripts/git-backfill.ts preflight "$MANIFEST"
 # Set BASELINE to the baseline printed by preflight.
 pnpm exec tsx scripts/git-backfill.ts apply "$MANIFEST" "$BASELINE" --fenced-and-cutover-ready
 pnpm exec tsx scripts/git-backfill.ts verify "$MANIFEST" "$BASELINE"
-```
-
-Before migration, capture the affirmative rows in `project_branch_rules` (project, provider, URL and branch). Keep the affected lane closed until every saved affirmative is accounted for against the exact migrated remote and branch, remains readable at admission and both send fences, and cannot be overwritten by a sibling route. Never use a default or unrelated route's rule as a substitute.
-
-```sql
-SELECT project_id, git_provider, repo_url, branch
-FROM project_branch_rules
-WHERE requires_signed_commits
-ORDER BY project_id, branch;
 ```
 
 With writers still held, check for missing or invalid pins. Include active repository tasks and any retained writable coordinator checkout that could still request SSH. Settled history without an executable checkout does not need an attached remote. Require no rows; do not enable a legacy scalar lane to work around missing pins.
