@@ -21,6 +21,19 @@ use serde_json::{json, Value};
 use std::time::Instant;
 use transport::{ProviderError, Transport};
 
+fn branch_source_commit(value: &Value, field: &str) -> transport::Result<String> {
+    let sha = transport::string(value, field)?;
+    if !matches!(sha.len(), 40 | 64)
+        || !sha.bytes().all(|b| b.is_ascii_hexdigit())
+        || sha.bytes().all(|b| b == b'0')
+    {
+        return Err(ProviderError::invalid(
+            "branch source has no full commit SHA",
+        ));
+    }
+    Ok(sha)
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "This boundary accepts the admitted provider command and its runtime transport policy."

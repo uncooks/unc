@@ -901,12 +901,30 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             base_sha_or_ref,
             ..
         } => {
+            // Resolve an explicit source by literal branch name, not GitLab's
+            // generic create ref, which can also name a commit or tag.
+            let source = if let Some(branch) = base_sha_or_ref
+                .strip_prefix("refs/heads/")
+                .filter(|_| bound.is_some())
+            {
+                let data = t
+                    .get(&format!("/repository/branches/{}", segment(branch)?), &[])
+                    .await?;
+                if string(&data, "name")? != branch {
+                    return Err(ProviderError::invalid(
+                        "provider returned a different source branch",
+                    ));
+                }
+                super::branch_source_commit(&data["commit"], "id")?
+            } else {
+                base_sha_or_ref
+            };
             let data = t
                 .json(
                     Method::POST,
                     "/repository/branches",
                     &[],
-                    Some(json!({"branch":branch_name,"ref":base_sha_or_ref})),
+                    Some(json!({"branch":branch_name,"ref":source})),
                 )
                 .await?;
             Ok(json!({"branchName":string(&data,"name")?,"tipSha":string(&data["commit"],"id")?}))
