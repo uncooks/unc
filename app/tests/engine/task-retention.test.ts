@@ -1,3 +1,8 @@
+import {
+  discoverTaskRetentionComponent,
+  proveTaskRetentionComponent,
+  sweepExpiredTaskRetentionWitnesses,
+} from "@/server/db/task-retention-components";
 import { collectHeartbeat } from "@/server/telemetry/collect";
 import { ensureTelemetrySettings } from "@/server/telemetry/settings";
 import { scaffoldLinkedCollabChild } from "../helpers/dev-task";
@@ -84,7 +89,9 @@ import {
   taskResults,
   roles,
   taskStates,
+  taskAttachments,
   taskDocumentAttachments,
+  taskRetentionBlockedWitnesses,
   taskWireframeAttachments,
   tasks,
   taskRetentionClaims,
@@ -421,6 +428,119 @@ describe("drainRetentionJobs", () => {
   afterEach(async () => {
     await destroyTestDatabase(pglite);
   });
+
+  it("classifies cross-project SCCs without letting a one-way citation extend the deletion group", async () => {
+    const a = await scaffoldTask(db, { withWorker: false });
+    const b = await scaffoldTask(db, {
+      accountId: a.accountId,
+      userId: a.userId,
+      withWorker: false,
+    });
+    const c = await scaffoldTask(db, {
+      accountId: a.accountId,
+      userId: a.userId,
+      withWorker: false,
+    });
+    const cite = (id: string, holder: ScaffoldResult, source: ScaffoldResult) => ({
+      id,
+      accountId: a.accountId,
+      taskProjectId: holder.projectId,
+      taskId: holder.taskId,
+      sourceProjectId: source.projectId,
+      retentionSourceTaskId: source.taskId,
+      kind: "task" as const,
+      independent: true,
+    });
+    await db
+      .insert(taskAttachments)
+      .values([
+        cite("a cites b", a, b),
+        cite("b cites a", b, a),
+        cite("b cites c", b, c),
+        { ...cite("revoked external pin", c, b), revokedAt: new Date() },
+      ]);
+    const componentIds = [a.taskId, b.taskId].sort();
+    await expect(discoverTaskRetentionComponent(db, b)).resolves.toMatchObject({
+      kind: "candidate",
+      taskIds: componentIds,
+      retainedByAttachments: true,
+    });
+    await expect(discoverTaskRetentionComponent(db, c)).resolves.toMatchObject({ kind: "blocked" });
+    await expect(
+      db.transaction((tx) =>
+        proveTaskRetentionComponent(tx, { accountId: a.accountId, taskIds: componentIds }),
+      ),
+    ).resolves.toBe("complete");
+    await expect(
+      db.transaction((tx) =>
+        proveTaskRetentionComponent(tx, { accountId: a.accountId, taskIds: [c.taskId] }),
+      ),
+    ).resolves.toBe("pinned");
+    await expect(
+      db.transaction((tx) =>
+        proveTaskRetentionComponent(tx, {
+          accountId: a.accountId,
+          taskIds: [...componentIds, c.taskId],
+        }),
+      ),
+    ).resolves.toBe("changed");
+  });
+
+  it.each(["oldest-first", "newest-first"] as const)(
+    "reuses every oversized chain witness during a %s discovery pass",
+    async (direction) => {
+      const oldest = await scaffoldTask(db, { withWorker: false, taskNumber: 1 });
+      const ids = [oldest.taskId];
+      for (let number = 2; number <= 9; number++)
+        ids.push(await createProjectTask(db, oldest, { number, status: "completed" }));
+      await db.insert(taskAttachments).values(
+        ids.slice(1).map((id, index) => {
+          const source = ids[index];
+          if (source === undefined) throw new Error("Missing chain predecessor");
+          return {
+            id: `chain-${String(index)}`,
+            accountId: oldest.accountId,
+            taskProjectId: oldest.projectId,
+            taskId: id,
+            sourceProjectId: oldest.projectId,
+            retentionSourceTaskId: source,
+            kind: "task" as const,
+            independent: true,
+          };
+        }),
+      );
+
+      const observed = observeTestDatabase(pglite);
+      const now = new Date();
+      const last = ids.at(-1);
+      const order = direction === "oldest-first" ? ids : [...ids].reverse();
+      for (const taskId of order)
+        await expect(
+          discoverTaskRetentionComponent(observed.db, {
+            projectId: oldest.projectId,
+            taskId,
+            now,
+            memoryBudget: { nodes: 2, edges: 2 },
+          }),
+        ).resolves.toMatchObject({ kind: taskId === last ? "candidate" : "blocked" });
+
+      expect(
+        observed.queries.filter(({ sql }) => sql.includes("CREATE TEMP TABLE retention_edges")),
+      ).toHaveLength(1);
+      expect(
+        observed.queries.filter(({ sql }) => sql.includes("CREATE TEMP TABLE retention_dfs")),
+      ).toHaveLength(1);
+      expect(await db.select().from(taskRetentionBlockedWitnesses)).toHaveLength(ids.length - 1);
+
+      await db.delete(taskAttachments).where(eq(taskAttachments.id, "chain-0"));
+      await expect(discoverTaskRetentionComponent(db, { ...oldest, now })).resolves.toMatchObject({
+        kind: "candidate",
+        taskIds: [oldest.taskId],
+      });
+      await sweepExpiredTaskRetentionWitnesses(db, new Date(now.getTime() + 16 * 60_000));
+      expect(await db.select().from(taskRetentionBlockedWitnesses)).toEqual([]);
+    },
+  );
 
   it("finalizes document drains and recovery before aggregate authority and the sole card statement", async () => {
     const s = await scaffoldTask(db, { taskStatus: "completed", withWorker: false });
