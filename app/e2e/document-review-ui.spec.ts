@@ -5,6 +5,7 @@ import { connectFakeRuntime, type FakeRuntime } from "./helpers/fake-runtime";
 import { createE2eMcpClient } from "./helpers/mcp";
 import { loginViaApi } from "./helpers/login";
 import { gotoResolved } from "./helpers/nav";
+import { openDiagramDialog, selectDiagramLabel } from "./helpers/plan-region-comment";
 import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { createTrpcClient } from "./helpers/trpc-client";
 
@@ -1243,6 +1244,83 @@ test.describe("document attachments and review drawers", () => {
     await expect(frozen.getByRole("heading", { name: "Escalation ladder" })).toBeVisible();
     await expect(frozen.getByTestId("content-mode-new")).toHaveCount(0);
     await expect(frozen.getByTestId("document-diff-new-body")).toHaveCount(0);
+  });
+
+  test("an expanded diagram's label comment joins the document review's list", async ({ page }) => {
+    await loginViaApi(page, { email: seed.email, password: seed.password });
+    const unique = suffix();
+    const task = await client.task.create.mutate({
+      projectId,
+      workflowId,
+      slug: `diagram-rev-${unique}`,
+      title: "Draw the paging flow",
+      content: "Draw the paging flow.",
+      deliverable: "answer",
+      requirePlanApproval: false,
+    });
+    const coordinator = await client.e2e.injectAgent.mutate({
+      projectId,
+      taskId: task.id,
+      roleId,
+      wireName: "coordinator",
+      state: "working",
+      runtimeId: fakeRuntime?.runtimeId,
+    });
+    await client.e2e.setTaskStatePreset.mutate({
+      projectId,
+      taskId: task.id,
+      preset: "executing",
+    });
+    const mcp = await createE2eMcpClient(baseURL(), {
+      projectId,
+      task: `task_${String(task.number)}`,
+      sub: "coordinator",
+      role: "coordinator",
+      executionGeneration: 0,
+    });
+    const created = await mcp.callToolJson<{ result_ref: string }>("create_document", {
+      title: "Paging flow",
+      kind: "general",
+      body: "# Paging flow\n\nTo be drawn.",
+      rationale: "Start the paging flow.",
+    });
+    const written = await mcp.callToolJson<{ result_ref: string }>("update_document", {
+      ref: created.result_ref,
+      title: "Paging flow",
+      kind: "general",
+      body: "# Paging flow\n\n```mermaid\nflowchart LR\n  A[Alpha]\n  B[Beta]\n  A --> B\n```",
+      rationale: "Draw the flow.",
+    });
+    await client.e2e.injectChatMessage.mutate({
+      projectId,
+      taskId: task.id,
+      kind: "agent",
+      agentId: coordinator.agentId,
+      text: `Updated ${written.result_ref}.`,
+    });
+    await gotoResolved(page, `${baseURL()}/api/go/task/${task.id}`);
+
+    await page.locator(`a.md-ref[href="${written.result_ref}"]`).first().click();
+    const review = page.getByRole("dialog", { name: "Paging flow" });
+    await expect(review.getByTestId("content-mode-new")).toHaveAttribute("aria-selected", "true", {
+      timeout: UI_TIMEOUT,
+    });
+    const dialog = await openDiagramDialog(page, review.getByTestId("document-diff-new-body"));
+    await selectDiagramLabel(dialog.getByTestId("diagram-dialog-canvas"), "Beta");
+    await dialog.getByTestId("diagram-selection-comment").click({ timeout: UI_TIMEOUT });
+    const editor = dialog.getByRole("textbox", { name: "What should change?" });
+    await expect(editor).toBeFocused({ timeout: UI_TIMEOUT });
+    await editor.fill("Name the second step.");
+    await editor.press("Escape");
+    await expect(dialog.getByTestId("anchored-comment-popover")).toHaveCount(0);
+    await dialog.getByRole("button", { name: "Close", exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+
+    await review.getByRole("button", { name: "1 comment", exact: true }).click();
+    const list = page.getByRole("dialog", { name: "Comments" });
+    await expect(list.locator("[data-comment-id]")).toHaveText([
+      /body: Beta.*Name the second step\./,
+    ]);
   });
 
   test("change rail walks every change in both drawer modes", async ({ page }) => {

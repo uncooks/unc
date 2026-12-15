@@ -5,6 +5,7 @@ import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode, RefObject, SyntheticEvent } from "react";
 import { Download, ExternalLink, Maximize2, Shrink } from "lucide-react";
 import { ZoomPan } from "@/components/zoom-pan";
+import { viewerDialogClass } from "@/components/viewer-dialog-size";
 import type { ArtifactType } from "@/server/db/schema";
 import { cn } from "@/lib/utils";
 import {
@@ -221,6 +222,10 @@ export function ArtifactDialog({
     if (!direction || !shown || !baseKey) return;
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     const target = event.target;
+    // React bubbles keys through portals: a dialog opened from inside this
+    // one (an expanded diagram) is a React child but not a DOM one, and its
+    // arrows must not step the artifact out from under it.
+    if (!(target instanceof Node) || !event.currentTarget.contains(target)) return;
     if (
       target instanceof HTMLElement &&
       (target.isContentEditable ||
@@ -246,16 +251,7 @@ export function ArtifactDialog({
         onKeyDown={step}
         className={cn(
           "flex flex-col gap-3",
-          canMaximize
-            ? cn(
-                // Mobile: edge-to-edge full screen (no wasted margins).
-                "h-[100dvh] max-h-[100dvh] w-screen max-w-[100vw] rounded-none p-3",
-                // >= sm: a large floating card, height-capped so any aspect ratio fits.
-                "sm:h-[80vh] sm:max-h-[80vh] sm:w-[90vw] sm:max-w-[80rem] sm:rounded-xl sm:p-4",
-                // Maximized (desktop only — mobile is already full screen).
-                maximized && "sm:h-[96vh] sm:max-h-[96vh] sm:w-[96vw] sm:max-w-none",
-              )
-            : "sm:max-w-lg",
+          canMaximize ? viewerDialogClass(maximized) : "sm:max-w-lg",
         )}
       >
         {/* Grouped with the built-in close button in the top-right corner. */}

@@ -164,20 +164,22 @@ function OpenCommentPopover({
       popup.style.left = `${String(localBody.left)}px`;
       popup.style.top = `${String(localBody.top)}px`;
       popup.style.visibility = "visible";
-      const origin = toContent(contentRoot.getBoundingClientRect());
-      const contentBody = narrow ? null : toContent(body);
-      const offset = (rect: Rect): Rect => ({
-        left: rect.left - origin.left,
-        top: rect.top - origin.top,
-        right: rect.right - origin.left,
-        bottom: rect.bottom - origin.top,
-      });
+      // The silhouette is portaled into `contentRoot`, so it is drawn in that
+      // element's own CSS pixels. Converting from client coordinates through
+      // `contentRoot` divides out any transform on it (a zoomed diagram), where
+      // scroll-root units would be scaled a second time.
+      const local = (client: Rect) => clientRectToContentRect(client, contentRoot);
+      const shapeBody = narrow ? null : local(body);
+      const localBottom = local(
+        toViewport({ ...measurement.last, top: measurement.bottom, bottom: measurement.bottom }),
+      ).bottom;
       path.setAttribute(
         "d",
-        unionPath(measurement.fragments.map(offset), contentBody ? offset(contentBody) : null, {
-          pad: 4,
-          radius: 8,
-        }),
+        unionPath(
+          measurement.fragments.map((fragment) => local(toViewport(fragment))),
+          shapeBody,
+          { pad: 4, radius: 8 },
+        ),
       );
       const visible = {
         left: Math.max(bounds.left, rootBounds.left) + 8,
@@ -197,8 +199,8 @@ function OpenCommentPopover({
       shape.style.height = `${String(
         Math.max(
           contentRoot.clientHeight,
-          (contentBody?.bottom ?? measurement.bottom) - origin.top + 8,
-          measurement.bottom - origin.top + reserve + 8,
+          (shapeBody?.bottom ?? localBottom) + 8,
+          localBottom + reserve + 8,
         ),
       )}px`;
       if (reveal && scrollReveal) {

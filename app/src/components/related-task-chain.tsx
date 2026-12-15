@@ -202,7 +202,7 @@ export function TaskRowTooltipContent({
 }: React.ComponentProps<typeof TaskRowTooltipBody> & { side: "left" | "right" }) {
   const isMobile = useIsMobile();
   return (
-    <TooltipContent side={isMobile ? "bottom" : side} align="center">
+    <TooltipContent side={isMobile ? "bottom" : side} align="center" className="max-w-lg">
       <TaskRowTooltipBody {...body} />
     </TooltipContent>
   );

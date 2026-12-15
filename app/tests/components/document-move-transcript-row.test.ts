@@ -332,6 +332,7 @@ describe("commit transcript row", () => {
 describe("external MCP call transcript row", () => {
   function renderCall(
     over: Partial<Extract<ChatTranscriptEvent, { kind: "external-mcp-call" }>>,
+    expanded = false,
   ): string {
     const ev: ChatTranscriptEvent = {
       id: "mcp-call",
@@ -345,38 +346,70 @@ describe("external MCP call transcript row", () => {
       agentId: 17,
       ...over,
     };
+    const store = new TranscriptRowState();
+    if (expanded) store.set(ev.id, "mcp-error", true);
+    const scope = {
+      store,
+      row: ev.id,
+      children: createElement(ChatTranscriptEventRow, { ev, projectId: "project-db-id" }),
+    };
     return renderToStaticMarkup(
-      createElement(
-        UncLinkProvider,
-        null,
-        createElement(ChatTranscriptEventRow, { ev, projectId: "project-db-id" }),
-      ),
+      createElement(UncLinkProvider, null, createElement(TranscriptRowScope, scope)),
     );
   }
 
-  it("names a failure over a successful transport a tool error and shows its text", () => {
-    const html = renderCall({
-      httpStatus: 200,
-      error:
-        "Error executing tool describe_log_groups\nMCP server error log:\n[error] AccessDenied",
-    });
-    expect(html).toContain("tool error");
+  const toolFailure = {
+    httpStatus: 200,
+    error: "Error executing tool describe_log_groups\nMCP server error log:\n[error] AccessDenied",
+  };
+
+  it("collapses a tool error behind one red header", () => {
+    const html = renderCall(toolFailure);
+    expect(html).toContain("cloudwatch · describe_log_groups · tool error");
     expect(html).not.toContain("transport error");
-    expect(html).toContain("[error] AccessDenied");
-    expect(html).toContain("<pre");
+    expect(html).toContain('aria-expanded="false"');
+    expect(html).toContain("is-error");
+    expect(html).not.toContain("<pre");
+    expect(html).not.toContain("AccessDenied");
+    // One label, one colour: no grey detail and no second red.
+    expect(html).not.toContain("chat-meta-detail");
+    expect(html).not.toContain("text-destructive");
   });
 
-  it("keeps transport error for non-2xx and legacy rows without httpStatus", () => {
-    const failed = renderCall({ httpStatus: 503, error: "HTTP 503" });
-    expect(failed).toContain("transport error");
-    expect(failed).toContain("HTTP 503");
-    const legacy = renderCall({});
-    expect(legacy).toContain("transport error");
-    expect(legacy).not.toContain("<pre");
+  it("shows the tool error text once expanded", () => {
+    const html = renderCall(toolFailure, true);
+    expect(html).toContain('aria-expanded="true"');
+    expect(html).toMatch(/<pre[^>]*>[^<]*\[error\] AccessDenied<\/pre>/);
   });
 
-  it("shows latency and no detail for a successful call", () => {
+  it("keeps transport error for non-2xx, its text behind the disclosure", () => {
+    const collapsed = renderCall({ httpStatus: 503, error: "HTTP 503" });
+    expect(collapsed).toContain("cloudwatch · describe_log_groups · transport error");
+    expect(collapsed).not.toContain("HTTP 503");
+    expect(collapsed).not.toContain("<pre");
+    const expanded = renderCall({ httpStatus: 503, error: "HTTP 503" }, true);
+    expect(expanded).toMatch(/<pre[^>]*>HTTP 503<\/pre>/);
+  });
+
+  it("discloses by error text alone: a legacy row without httpStatus is transport", () => {
+    const bare = renderCall({}, true);
+    expect(bare).toContain("transport error");
+    expect(bare).not.toContain("aria-expanded");
+    expect(bare).not.toContain("<pre");
+    const withText = renderCall({ error: "connection reset" });
+    expect(withText).toContain("transport error");
+    expect(withText).toContain('aria-expanded="false"');
+    expect(renderCall({ error: "connection reset" }, true)).toMatch(
+      /<pre[^>]*>connection reset<\/pre>/,
+    );
+  });
+
+  it("shows server, tool and latency for a successful call", () => {
     const html = renderCall({ status: "ok", httpStatus: 200 });
+    expect(html).toContain("cloudwatch");
+    expect(html).toContain("· describe_log_groups");
+    expect(html).toContain("120ms");
+    expect(html).not.toContain("aria-expanded");
     expect(html).not.toContain("error");
     expect(html).not.toContain("<pre");
   });

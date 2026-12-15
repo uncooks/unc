@@ -1,6 +1,12 @@
 import { wireframeDocumentSchema } from "@/lib/wireframe/document-schema";
 import { createWireframeDocument } from "@/lib/wireframe/model";
-import { openPlanRegionComment, savePlanRegionComment } from "./helpers/plan-region-comment";
+import {
+  diagramLabelHighlight,
+  openDiagramDialog,
+  openPlanRegionComment,
+  savePlanRegionComment,
+  selectDiagramLabel,
+} from "./helpers/plan-region-comment";
 import { test, expect } from "@playwright/test";
 import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { createTrpcClient } from "./helpers/trpc-client";
@@ -22,6 +28,23 @@ const UI_TIMEOUT = 20_000;
 const SELECTABLE = "Stream rows in batches so that large exports never buffer fully in memory.";
 
 const PLAN_BODY = `# Plan\n\n## Approach\n\n${SELECTABLE}\n\n${SELECTABLE}\n\nA second paragraph nobody comments on.`;
+
+/** "Alpha" is on source line 7, "Beta" on 8, "Gamma" on 9, "Outro." on 14. */
+const DIAGRAM_PLAN_BODY = [
+  "# Diagram plan",
+  "",
+  "Intro.",
+  "",
+  "```mermaid",
+  "flowchart LR",
+  "  A[Alpha]",
+  "  B[Beta]",
+  "  C[Gamma]",
+  "  A --> B --> C",
+  "```",
+  "",
+  "Outro.",
+].join("\n");
 
 function projectBaseURL(): string {
   const base = test.info().project.use.baseURL;
@@ -87,6 +110,7 @@ test.describe("Plan region comments — select to comment", () => {
   let taskId = "";
   let planId = "";
   let drawerTaskId = "";
+  let diagramTaskId = "";
   let mentionToken = "";
   let documentRef = "";
   let mentionTaskRef = "";
@@ -226,6 +250,26 @@ test.describe("Plan region comments — select to comment", () => {
       projectId,
       taskId: drawerTaskId,
       content: PLAN_BODY,
+    });
+    const diagramTask = await client.task.create.mutate({
+      projectId,
+      workflowId: workflowResult.id,
+      slug: `diagram-planrc-${unique.slice(0, 12)}`,
+      title: "Diagram plan",
+      content: "Review this diagram",
+      requirePlanApproval: true,
+      deliverable: "answer",
+    });
+    diagramTaskId = diagramTask.id;
+    await client.e2e.setTaskStatePreset.mutate({
+      projectId,
+      taskId: diagramTaskId,
+      preset: "plan_authoring",
+    });
+    await client.e2e.injectPendingPlan.mutate({
+      projectId,
+      taskId: diagramTaskId,
+      content: DIAGRAM_PLAN_BODY,
     });
   });
 
@@ -1132,5 +1176,135 @@ test.describe("Plan region comments — select to comment", () => {
     await expectNoCommandNotices(page);
     await expect(rejected.getByText("This needs a rethink.")).toBeVisible();
     await expect(page.getByText("Select any part of the plan to comment on it.")).toBeHidden();
+  });
+
+  test("an expanded diagram comments through the plan: zoom, drag-select, highlights and source order", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await loginViaApi(page, { email: seed.email, password: seed.password });
+    await gotoResolved(page, `${projectBaseURL()}/api/go/task/${diagramTaskId}`);
+    const content = page.getByTestId("plan-comment-content");
+    const inline = content.locator(".md-diagram");
+    await expect(inline.locator(".md-diagram-scroll > svg")).toBeVisible({ timeout: UI_TIMEOUT });
+
+    const commentInline = async (label: string) => {
+      await selectDiagramLabel(inline, label);
+      await pressSelectionChip(page);
+      const editor = page.getByRole("textbox", { name: "What should change?" });
+      await expect(editor).toBeFocused({ timeout: UI_TIMEOUT });
+      await editor.fill(`On ${label}`);
+      await editor.press("Escape");
+      await expect(page.getByTestId("anchored-comment-popover")).toHaveCount(0);
+    };
+
+    // Inline: "Outro." through the prose helper, then the inline Gamma label.
+    await (await openPlanRegionComment(page, "Outro.")).fill("On Outro");
+    await savePlanRegionComment(page);
+    await commentInline("Gamma");
+
+    const dialog = await openDiagramDialog(page, content);
+    for (const name of ["Zoom in", "Zoom out", "Reset", "Copy diagram source", "Maximize"])
+      await expect(dialog.getByRole("button", { name, exact: true })).toBeVisible();
+    await expect.poll(() => diagramLabelHighlight(dialog, "Gamma")).not.toBeNull();
+
+    for (let index = 0; index < 3; index++)
+      await dialog.getByRole("button", { name: "Zoom in", exact: true }).click();
+    await expect(dialog.getByText("195%", { exact: true })).toBeVisible();
+    // The zoom eases in: measure the label once its transform has settled.
+    await expect
+      .poll(() => dialog.evaluate((element) => element.getAnimations({ subtree: true }).length))
+      .toBe(0);
+
+    // A mouse drag across the zoomed "Beta" label selects it rather than panning.
+    const beta = dialog.getByTestId("diagram-dialog-canvas").getByText("Beta", { exact: true });
+    const betaBox = await beta.boundingBox();
+    if (!betaBox) throw new Error("Beta label has no box");
+    await page.mouse.move(betaBox.x + 1, betaBox.y + betaBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(betaBox.x + betaBox.width - 1, betaBox.y + betaBox.height / 2, {
+      steps: 8,
+    });
+    await page.mouse.up();
+    await dialog.getByTestId("diagram-selection-comment").click({ timeout: UI_TIMEOUT });
+    const dialogEditor = dialog.getByRole("textbox", { name: "What should change?" });
+    await expect(dialogEditor).toBeFocused({ timeout: UI_TIMEOUT });
+    // The open card's silhouette sits on the label under the zoom.
+    const shape = await dialog.locator(".comment-union-shape").boundingBox();
+    const label = await beta.boundingBox();
+    if (!shape || !label) throw new Error("silhouette or label has no box");
+    expect(shape.x).toBeLessThan(label.x + label.width);
+    expect(shape.x + shape.width).toBeGreaterThan(label.x);
+    expect(shape.y).toBeLessThan(label.y + label.height);
+    expect(shape.y + shape.height).toBeGreaterThan(label.y);
+    await dialogEditor.fill("On Beta");
+    await dialogEditor.press("Escape");
+    const popup = page.getByTestId("anchored-comment-popover");
+    await expect(popup).toHaveCount(0);
+    await expect(dialog).toBeVisible();
+
+    // The inline comment's highlight in the dialog opens its card there.
+    const gamma = await diagramLabelHighlight(dialog, "Gamma");
+    if (!gamma) throw new Error("Gamma highlight missing");
+    await page.mouse.click(gamma.x, gamma.y);
+    await expect(popup).toHaveCount(1);
+    await expect(dialog.getByTestId("anchored-comment-popover")).toHaveAttribute(
+      "data-mode",
+      "read",
+    );
+    await page.keyboard.press("Escape");
+    await expect(popup).toHaveCount(0);
+
+    await dialog.getByRole("button", { name: "Close", exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect.poll(() => diagramLabelHighlight(inline, "Beta")).not.toBeNull();
+    await commentInline("Alpha");
+    // One comment per press: the chip's pointerdown and its click commit once.
+    await page.getByRole("button", { name: "4 comments", exact: true }).click();
+    const list = page.getByRole("dialog", { name: "Comments" });
+    // The list sorts by source line, ties in the order the comments were made.
+    // Beta came after Gamma and before Alpha, so it sorts between them only on
+    // line 8: on Alpha's line 7 it would lead, on Gamma's line 9 it would trail.
+    await expect(list.locator("[data-comment-id]")).toHaveText([
+      /On Alpha/,
+      /On Beta/,
+      /On Gamma/,
+      /On Outro/,
+    ]);
+    await page.keyboard.press("Escape");
+    await expect(list).toHaveCount(0);
+
+    const reopened = await openDiagramDialog(page, content);
+    await expect.poll(() => diagramLabelHighlight(reopened, "Beta")).not.toBeNull();
+    const betaPoint = await diagramLabelHighlight(reopened, "Beta");
+    if (!betaPoint) throw new Error("Beta highlight missing");
+    await page.mouse.click(betaPoint.x, betaPoint.y);
+    const card = reopened.getByTestId("anchored-comment-popover");
+    await expect(card).toHaveAttribute("data-mode", "read");
+    await expect(card.getByText("On Beta")).toBeVisible();
+  });
+
+  test("a narrow expanded diagram commits from a keyboard-pressed chip into a sheet", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 900, height: 900 });
+    await loginViaApi(page, { email: seed.email, password: seed.password });
+    await gotoResolved(page, `${projectBaseURL()}/api/go/task/${diagramTaskId}`);
+    const dialog = await openDiagramDialog(page, page.getByTestId("plan-comment-content"));
+    await selectDiagramLabel(dialog.getByTestId("diagram-dialog-canvas"), "Beta");
+    const chip = dialog.getByTestId("diagram-selection-comment");
+    await expect(chip).toBeVisible({ timeout: UI_TIMEOUT });
+    await chip.focus();
+    await chip.press("Enter");
+    const card = dialog.getByTestId("anchored-comment-popover");
+    await expect(card).toHaveAttribute("data-narrow", "true");
+    const editor = card.getByRole("textbox", { name: "What should change?" });
+    await expect(editor).toBeFocused({ timeout: UI_TIMEOUT });
+    await editor.fill("Keyboard Beta");
+    await editor.press("Escape");
+    await expect(card).toHaveCount(0);
+    await dialog.getByRole("button", { name: "Close", exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "1 comment", exact: true })).toBeVisible();
   });
 });

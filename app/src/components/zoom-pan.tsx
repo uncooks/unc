@@ -36,6 +36,7 @@ export function ZoomPan({
   className,
   onTap,
   doubleClickZoom = true,
+  selectable = false,
   onTransformChange,
   rootRef,
   ref,
@@ -50,6 +51,11 @@ export function ZoomPan({
    */
   onTap?: (point: { clientX: number; clientY: number }) => void;
   doubleClickZoom?: boolean;
+  /**
+   * Content text stays selectable. Presses on `data-zoom-pan-ignore` elements
+   * (the selectable text) never pan, so selection works at any zoom.
+   */
+  selectable?: boolean;
   onTransformChange?: (transform: ZoomPanTransform) => void;
   /** The outer, untransformed element; it clips and is never a scroll container. */
   rootRef?: Ref<HTMLDivElement>;
@@ -173,11 +179,16 @@ export function ZoomPan({
         ref={surfaceRef}
         className={cn(
           "size-full",
+          // Zoomed, a finger pans the content, not the page: a surface that
+          // left touch to the browser would scroll it and cancel the drag on
+          // its first move. A long press on text still selects.
           zoom > 1
-            ? "cursor-grab active:cursor-grabbing"
+            ? "cursor-grab touch-none active:cursor-grabbing"
             : onTap
               ? "cursor-crosshair"
-              : "cursor-zoom-in",
+              : selectable
+                ? "cursor-default"
+                : "cursor-zoom-in",
         )}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
@@ -199,7 +210,7 @@ export function ZoomPan({
         }}
       >
         <div
-          className="flex size-full select-none items-center justify-center"
+          className={cn("flex size-full items-center justify-center", !selectable && "select-none")}
           style={{ transform, transition: dragging ? "none" : "transform 80ms ease-out" }}
         >
           {children}

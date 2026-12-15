@@ -28,6 +28,11 @@ import {
   type CommentUploadGate,
 } from "@/components/inline-comment";
 import { MarkdownView } from "@/components/markdown-view";
+import {
+  DiagramCommentProvider,
+  type DiagramCommentHost,
+} from "@/components/diagram-comment-context";
+import { useSelectionCommentChip } from "@/components/comments/use-selection-comment-chip";
 import { acquirePositionedRoot } from "@/components/comments/positioned-root";
 import { useKeyboardInset } from "@/hooks/use-keyboard-inset";
 import { useIsNarrow } from "@/hooks/use-mobile";
@@ -98,7 +103,7 @@ export function PlanReview({
   const narrow = useIsNarrow();
   const keyboardInset = useKeyboardInset();
   const liveText = useRef("");
-  const { anchors, register, remove, hitTest } = useTextCommentAnchors({
+  const { anchors, register, remove, rangeOf, hitTest } = useTextCommentAnchors({
     scrollRoot,
     contentRoot,
     activeId: active?.id,
@@ -170,7 +175,6 @@ export function PlanReview({
     height: number;
     above: boolean;
   } | null>(null);
-  const chipRange = useRef<Range | null>(null);
   const host =
     // A drawer, or a modal that opts in, hosts the narrow sheet so its focus
     // trap keeps the card inside.
@@ -178,22 +182,14 @@ export function PlanReview({
     contentRoot?.ownerDocument.body ??
     null;
   useEffect(() => (scrollRoot ? acquirePositionedRoot(scrollRoot) : undefined), [scrollRoot]);
-  /** The current selection when it lies within this instance's prose. */
-  const proseSelection = useCallback((): { range: Range; quote: string } | null => {
-    if (!contentRoot) return null;
-    const selection = window.getSelection();
-    if (!selection || selection.isCollapsed || !selection.rangeCount) return null;
-    const range = selection.getRangeAt(0);
-    if (!contentRoot.contains(range.startContainer) || !contentRoot.contains(range.endContainer))
-      return null;
-    const quote = selection.toString().trim();
-    if (!quote || range.getBoundingClientRect().height === 0) return null;
-    return { range, quote };
-  }, [contentRoot]);
-  const commitSelection = useCallback(
-    (picked: { range: Range; quote: string } | null) => {
-      if (!picked || !onAddComment || gate.holdSwitch()) return;
-      const { range, quote } = picked;
+  /**
+   * Anchors a new comment to `range`, a Range in this instance's prose, and
+   * reports it to the host. Null when the host is holding (an upload in
+   * flight) or takes no comments.
+   */
+  const anchorNew = useCallback(
+    (range: Range, quote: string): string | null => {
+      if (!onAddComment || gate.holdSwitch()) return null;
       const id = crypto.randomUUID();
       register(id, range);
       registered.current.add(id);
@@ -201,113 +197,53 @@ export function PlanReview({
         ? selectionLines(range, quote)
         : selectionSourceLines(range, quote, content);
       onAddComment({ id, quote, body: "", ...source });
-      window.getSelection()?.removeAllRanges();
-      chipRange.current = null;
-      setChip(null);
-      setActive({ id, mode: "edit", anchored: true });
+      return id;
     },
     [content, onAddComment, register, gate, selectionLines],
   );
   /**
-   * Selecting never creates a comment by itself: copy and browser find-in-page
-   * (which moves the document selection per typed letter) must leave the
-   * prose alone. The native selection stays adjustable and a chip beside it
-   * commits on press.
-   *
    * The chip lives in the scroll content, so it scrolls with its selection
    * natively. It is sticky within a track spanning the selection plus one chip
    * above and below: it sits below the selection (above it when the visible
    * space below runs out), rides the visible edge while any of the track is in
    * view, and leaves with the selection once scrolled past it.
    */
-  const placeChip = useCallback(() => {
-    const range = chipRange.current;
-    const rects = range ? Array.from(range.getClientRects()) : [];
-    const first = rects[0];
-    const last = rects.at(-1);
-    if (!first || !last || !scrollRoot) {
-      setChip(null);
-      return;
-    }
-    const bounds = visibleChipBounds(contentRoot ?? scrollRoot);
-    const toContent = (rect: { left: number; top: number; right: number; bottom: number }) =>
-      clientRectToContentRect(rect, scrollRoot);
-    const visible = toContent(bounds);
-    const top = toContent(first).top - CHIP_GAP - CHIP_HEIGHT;
-    const bottom = toContent(last).bottom + CHIP_GAP + CHIP_HEIGHT;
-    setChip({
-      left: clamp(toContent(last).left, visible.left, visible.right - CHIP_WIDTH),
-      top,
-      height: bottom - top,
-      above: bottom > visible.bottom,
-    });
-  }, [scrollRoot, contentRoot]);
-  /** Commits the live selection, or the chip's clone once the press collapsed it. */
-  const commitChip = useCallback(() => {
-    const picked = proseSelection();
-    const range = picked?.range ?? chipRange.current;
-    if (!range) return;
-    commitSelection({ range, quote: picked?.quote ?? range.toString().trim() });
-  }, [proseSelection, commitSelection]);
-  useEffect(() => {
-    if (!onAddComment || !contentRoot) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    // A held mouse is still choosing: the chip appears on release.
-    let held = false;
-    let touch = false;
-    const syncChip = () => {
-      const picked = proseSelection();
-      chipRange.current = picked ? picked.range.cloneRange() : null;
-      placeChip();
-    };
-    const selectionChanged = () => {
-      clearTimeout(timer);
-      if (held) return;
-      if (touch) {
-        syncChip();
-        return;
-      }
-      timer = setTimeout(syncChip, 200);
-    };
-    const pointerDown = (event: PointerEvent) => {
-      if (event.target instanceof Element && event.target.closest("[data-plan-selection-chip]"))
-        return;
-      touch = event.pointerType === "touch";
-      held = !touch && event.button === 0;
-      if (held) {
-        clearTimeout(timer);
-        chipRange.current = null;
+  const placeChip = useCallback(
+    (range: Range | null) => {
+      const rects = range ? Array.from(range.getClientRects()) : [];
+      const first = rects[0];
+      const last = rects.at(-1);
+      if (!first || !last || !scrollRoot) {
         setChip(null);
+        return;
       }
-    };
-    const pointerUp = () => {
-      if (!held) return;
-      held = false;
-      clearTimeout(timer);
-      // After the browser finalizes the selection for this release.
-      timer = setTimeout(syncChip, 0);
-    };
-    const resized = () => {
-      if (chipRange.current) placeChip();
-    };
-    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(resized) : null;
-    observer?.observe(contentRoot);
-    if (scrollRoot) observer?.observe(scrollRoot);
-    window.visualViewport?.addEventListener("resize", resized);
-    document.addEventListener("selectionchange", selectionChanged);
-    document.addEventListener("pointerdown", pointerDown, true);
-    document.addEventListener("pointerup", pointerUp, true);
-    document.addEventListener("pointercancel", pointerUp, true);
-    return () => {
-      clearTimeout(timer);
-      document.removeEventListener("selectionchange", selectionChanged);
-      document.removeEventListener("pointerdown", pointerDown, true);
-      document.removeEventListener("pointerup", pointerUp, true);
-      document.removeEventListener("pointercancel", pointerUp, true);
-      observer?.disconnect();
-      window.visualViewport?.removeEventListener("resize", resized);
-    };
-  }, [contentRoot, scrollRoot, onAddComment, proseSelection, placeChip]);
+      const bounds = visibleChipBounds(contentRoot ?? scrollRoot);
+      const toContent = (rect: { left: number; top: number; right: number; bottom: number }) =>
+        clientRectToContentRect(rect, scrollRoot);
+      const visible = toContent(bounds);
+      const top = toContent(first).top - CHIP_GAP - CHIP_HEIGHT;
+      const bottom = toContent(last).bottom + CHIP_GAP + CHIP_HEIGHT;
+      setChip({
+        left: clamp(toContent(last).left, visible.left, visible.right - CHIP_WIDTH),
+        top,
+        height: bottom - top,
+        above: bottom > visible.bottom,
+      });
+    },
+    [scrollRoot, contentRoot],
+  );
+  const { commitChip } = useSelectionCommentChip({
+    enabled: !!onAddComment,
+    contentRoot,
+    observe: scrollRoot,
+    place: placeChip,
+    commit: ({ range, quote }) => {
+      const id = anchorNew(range, quote);
+      if (id === null) return false;
+      setActive({ id, mode: "edit", anchored: true });
+      return true;
+    },
+  });
   const hitAt = useCallback(
     (clientX: number, clientY: number) => {
       if (!scrollRoot) return null;
@@ -337,6 +273,45 @@ export function PlanReview({
     () => ({ projectId, taskId, repoUrl, defaultBranch, onUploaded, attachesDocuments }),
     [projectId, taskId, repoUrl, defaultBranch, onUploaded, attachesDocuments],
   );
+  // An expanded diagram's dialog comments through this instance: its anchors
+  // land on the inline diagram's labels and its drafts in this host's list.
+  const diagramHost = useMemo<DiagramCommentHost | null>(
+    () =>
+      onAddComment
+        ? {
+            comments,
+            rangeOf,
+            add: anchorNew,
+            edit: (id, body) => {
+              onEditComment?.(id, body);
+            },
+            draft: (id, body) => {
+              liveText.current = body;
+              onEditComment?.(id, body);
+            },
+            remove: (id) => {
+              onRemoveComment?.(id);
+            },
+            release: () => {
+              liveText.current = "";
+            },
+            holdSwitch: gate.holdSwitch,
+            uploading: gate.uploading,
+            pending,
+          }
+        : null,
+    [
+      onAddComment,
+      comments,
+      rangeOf,
+      anchorNew,
+      onEditComment,
+      onRemoveComment,
+      gate.holdSwitch,
+      gate.uploading,
+      pending,
+    ],
+  );
   const card = {
     body: activeComment?.body ?? "",
     // Any upload on the surface, the general note's included, holds Save, and
@@ -362,15 +337,19 @@ export function PlanReview({
         <div
           ref={mountContent}
           data-testid="plan-comment-content"
+          // React bubbles events through portals: a diagram dialog opened from
+          // this prose is a React child but not a DOM one, and its presses must
+          // not hit-test this instance's highlights hidden under the modal.
           onPointerMove={(event) => {
-            if (!onAddComment) return;
+            if (!onAddComment || !ownsTarget(event)) return;
             setHoveredId(hitAt(event.clientX, event.clientY));
           }}
           onPointerLeave={() => {
             setHoveredId(null);
           }}
           onClickCapture={(event) => {
-            if (!onAddComment || window.getSelection()?.toString().trim()) return;
+            if (!onAddComment || !ownsTarget(event) || window.getSelection()?.toString().trim())
+              return;
             const id = hitAt(event.clientX, event.clientY);
             if (!id) return;
             event.preventDefault();
@@ -380,14 +359,16 @@ export function PlanReview({
             else setActive({ id, mode: "read", anchored: registered.current.has(id) });
           }}
         >
-          <MarkdownView
-            projectId={projectId}
-            taskId={taskId}
-            repoUrl={repoUrl}
-            defaultBranch={defaultBranch}
-            className={cn("text-sm text-t1", hoveredId && "cursor-pointer", className)}
-            value={content}
-          />
+          <DiagramCommentProvider value={diagramHost}>
+            <MarkdownView
+              projectId={projectId}
+              taskId={taskId}
+              repoUrl={repoUrl}
+              defaultBranch={defaultBranch}
+              className={cn("text-sm text-t1", hoveredId && "cursor-pointer", className)}
+              value={content}
+            />
+          </DiagramCommentProvider>
         </div>
         {railHost &&
           createPortal(
@@ -462,7 +443,7 @@ export function PlanReview({
                 size="sm"
                 data-testid="plan-selection-comment"
                 className="pointer-events-auto sticky top-2 bottom-2 w-fit shadow-md"
-                data-plan-selection-chip=""
+                data-selection-comment-chip=""
                 onPointerDown={(event) => {
                   // Commit before the press can collapse the selection.
                   event.preventDefault();
@@ -478,6 +459,11 @@ export function PlanReview({
       </CommentProseProvider>
     </CommentUploadsProvider>
   );
+}
+
+/** True when the event's target is a DOM descendant of the element handling it. */
+function ownsTarget(event: { target: EventTarget; currentTarget: Element }): boolean {
+  return event.target instanceof Node && event.currentTarget.contains(event.target);
 }
 
 /** The chip's box, with room for its "Comment" label at button size sm. */

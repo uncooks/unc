@@ -9,6 +9,8 @@ import { gotoResolved } from "./helpers/nav";
 import { openProjectSettings } from "./helpers/sidebar";
 import { captureBackgroundErrors } from "./helpers/background-errors";
 import { todoIdFromText, createE2eMcpClient } from "./helpers/mcp";
+import { openDiagramDialog, selectDiagramLabel } from "./helpers/plan-region-comment";
+import { touch } from "./helpers/touch";
 
 function projectBaseURL(): string {
   const base = test.info().project.use.baseURL;
@@ -1907,6 +1909,7 @@ test.describe("artifact dialog: header actions, navigation and comments", () => 
 
   let seed: Awaited<ReturnType<typeof seedAuthUserAndOrg>>;
   let slug = "";
+  let projectId = "";
   let hostTaskId = "";
   let ownerTaskId = "";
   const ids = { markdown: "", image: "", tall: "", file: "" };
@@ -1998,6 +2001,7 @@ test.describe("artifact dialog: header actions, navigation and comments", () => 
     });
     if (!project) throw new Error("Failed to create project");
     slug = project.slug;
+    projectId = project.id;
     const role = await client.role.create.mutate({
       projectId: project.id,
       name: "Artifact-Coordinator",
@@ -2578,5 +2582,172 @@ test.describe("artifact dialog: header actions, navigation and comments", () => 
         );
       })
       .toBe(true);
+  });
+
+  // Runs last: it adds the owner's newest artifact.
+  test("a Markdown artifact's expanded diagram keeps its arrows and comments through the artifact", async ({
+    page,
+  }) => {
+    const origin = projectBaseURL();
+    await loginViaApi(page, { email: seed.email, password: seed.password });
+    const cookies = await page.context().cookies();
+    const client = createTrpcClient(origin, cookies.map((c) => `${c.name}=${c.value}`).join("; "));
+    const flow = await client.e2e.injectSeqArtifact.mutate({
+      projectId,
+      taskId: ownerTaskId,
+      title: "Paging flow",
+      transcript: true,
+      markdown: "# Flow\n\n```mermaid\nflowchart LR\n  A[Alpha]\n  B[Beta]\n  A --> B\n```",
+    });
+    await gotoResolved(page, `${origin}/api/go/task/${ownerTaskId}`);
+    await suppressToastPointerEvents(page);
+    await page.getByTestId(`transcript-artifact-${flow.artifactId}`).click();
+    const view = page.locator('[data-slot="dialog-content"]:not([data-testid="diagram-dialog"])');
+    const title = view.locator('[data-slot="dialog-title"]');
+    await expect(title).toContainText("Paging flow", { timeout: 10_000 });
+
+    // Arrows inside the diagram dialog stay there: the artifact does not step
+    // to the older one under it.
+    const expanded = await openDiagramDialog(page, view);
+    await expanded.getByRole("button", { name: "Zoom in", exact: true }).focus();
+    await page.keyboard.press("ArrowLeft");
+    await expect(expanded).toBeVisible();
+    await expect(title).toContainText("Paging flow");
+
+    await selectDiagramLabel(expanded.getByTestId("diagram-dialog-canvas"), "Beta");
+    await expanded.getByTestId("diagram-selection-comment").click({ timeout: 10_000 });
+    const editor = expanded.getByRole("textbox", { name: "What should change?" });
+    await expect(editor).toBeFocused({ timeout: 10_000 });
+    await editor.fill("Name the second step.");
+    await editor.press("Escape");
+    await expect(expanded.getByTestId("anchored-comment-popover")).toHaveCount(0);
+    await expanded.getByRole("button", { name: "Close", exact: true }).click();
+    await expect(expanded).toHaveCount(0);
+    await expect(view.getByRole("button", { name: "1 comment", exact: true })).toBeVisible();
+    await expect(title).toContainText("Paging flow");
+  });
+
+  test("a streamed reply's expanded diagram stays open through the next chunk and the final message, and pans by touch", async ({
+    browser,
+  }) => {
+    const origin = projectBaseURL();
+    const context = await browser.newContext({
+      baseURL: origin,
+      hasTouch: true,
+      isMobile: true,
+      viewport: { width: 390, height: 844 },
+    });
+    const page = await context.newPage();
+    try {
+      await loginViaApi(page, seed);
+      const cookies = await context.cookies();
+      const client = createTrpcClient(
+        origin,
+        cookies.map((c) => `${c.name}=${c.value}`).join("; "),
+      );
+      const responseId = Date.now() % 1_000_000_000;
+      const prose =
+        "Streamed flow:\n\n```mermaid\nflowchart TD\n  A[Alpha]\n  B[Beta]\n  A --> B\n```\n";
+      const ending = "\nThat is the whole flow.";
+      const stream = (delta: string) =>
+        client.e2e.injectAgentResponseDelta.mutate({
+          projectId,
+          taskId: ownerTaskId,
+          responseId,
+          delta,
+        });
+      await stream(prose);
+      await gotoResolved(page, `${origin}/api/go/task/${ownerTaskId}`);
+      const reply = page.locator(".milkdown-wrap", { hasText: "Streamed flow:" });
+      const dialog = await openDiagramDialog(page, reply);
+      const canvas = dialog.getByTestId("diagram-dialog-canvas");
+
+      // The next chunk of the same reply re-renders its prose and the block's
+      // controls; the dialog is not theirs to close.
+      await stream(ending);
+      await expect(reply).toContainText("That is the whole flow.", { timeout: 10_000 });
+      await expect(dialog).toBeVisible();
+      await expect(canvas.locator(":scope > svg")).toBeVisible();
+
+      // Zoomed, a vertical finger drag from blank canvas pans the whole way.
+      await dialog.getByRole("button", { name: "Zoom in", exact: true }).click();
+      await expect(dialog.getByText("125%", { exact: true })).toBeVisible();
+      const settled = () =>
+        expect
+          .poll(() => dialog.evaluate((element) => element.getAnimations({ subtree: true }).length))
+          .toBe(0);
+      await settled();
+      // The zoomed surface claims touch: left to the browser, a vertical drag
+      // is a page scroll and cancels the pan after its first move.
+      const surface = canvas.locator("xpath=../..");
+      await expect
+        .poll(() => surface.evaluate((element) => getComputedStyle(element).touchAction))
+        .toBe("none");
+      const frame = await surface.boundingBox();
+      const before = await canvas.boundingBox();
+      if (!frame || !before) throw new Error("diagram surface has no box");
+      const finger = await touch(page);
+      try {
+        const start = { x: frame.x + 12, y: frame.y + 12 };
+        await finger.start(start);
+        await finger.moveTo({ x: start.x, y: start.y + 150 }, 5);
+        await finger.end();
+      } finally {
+        await finger.dispose();
+      }
+      await settled();
+      const after = await canvas.boundingBox();
+      if (!after) throw new Error("diagram canvas has no box");
+      expect(after.y - before.y).toBeCloseTo(150, -1);
+      expect(after.x - before.x).toBeCloseTo(0, -1);
+
+      // The final message supersedes the streamed preview and replaces its
+      // row; the dialog, its zoom and its pan stay.
+      await client.e2e.injectChatMessage.mutate({
+        projectId,
+        taskId: ownerTaskId,
+        kind: "agent",
+        text: prose + ending,
+        responseId,
+      });
+      await expect(reply).not.toHaveClass(/animate-pulse/, { timeout: 10_000 });
+      await expect(reply).toHaveCount(1);
+      await expect(dialog).toBeVisible();
+      await expect(dialog.getByText("125%", { exact: true })).toBeVisible();
+      expect(await canvas.boundingBox()).toEqual(after);
+    } finally {
+      await context.close();
+    }
+  });
+
+  test("a streamed reply's expanded diagram belongs to the page it opened on", async ({ page }) => {
+    const origin = projectBaseURL();
+    await loginViaApi(page, seed);
+    const cookies = await page.context().cookies();
+    const client = createTrpcClient(origin, cookies.map((c) => `${c.name}=${c.value}`).join("; "));
+    await client.e2e.injectAgentResponseDelta.mutate({
+      projectId,
+      taskId: ownerTaskId,
+      responseId: Date.now() % 1_000_000_000,
+      delta: "Paged flow:\n\n```mermaid\nflowchart TD\n  A[Alpha]\n  B[Beta]\n  A --> B\n```\n",
+    });
+    await gotoResolved(page, `${origin}/api/go/task/${hostTaskId}`);
+    const hostUrl = page.url();
+    await page.getByTestId(`sidebar-task-link-${ownerTaskId}`).click();
+    const reply = page.locator(".milkdown-wrap", { hasText: "Paged flow:" });
+    const dialog = await openDiagramDialog(page, reply);
+    await dialog.getByRole("button", { name: "Maximize", exact: true }).click();
+    await expect(dialog.getByRole("button", { name: "Restore", exact: true })).toBeVisible();
+
+    // Back is a new page: the viewer closes with the page it opened on.
+    await page.goBack();
+    await expect(page).toHaveURL(hostUrl);
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByTestId(`sidebar-task-link-${ownerTaskId}`)).toBeVisible();
+
+    // And forgets it: expanded again, it starts at its default size.
+    await page.goForward();
+    const reopened = await openDiagramDialog(page, reply);
+    await expect(reopened.getByRole("button", { name: "Maximize", exact: true })).toBeVisible();
   });
 });
