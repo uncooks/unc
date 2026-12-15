@@ -286,9 +286,13 @@ pub(crate) fn provider_diagnostic(redactor: &Redactor, text: &str) -> String {
     .replace('\n', " ")
 }
 
-/// Preserve public causes, component identifiers and the missing-commit status
+/// Preserve public causes, component identifiers and fixed protocol markers
 /// even when their spelling matches a registered secret.
 pub(crate) fn redact_provider_result(redactor: &Redactor, result: &mut Value) {
+    let callback_mismatch = result.pointer("/error/class").and_then(Value::as_str)
+        == Some("invalid")
+        && result.pointer("/error/message").and_then(Value::as_str)
+            == Some(crate::provider::HOOK_CALLBACK_MISMATCH);
     let public_code = result.pointer_mut("/error/publicCode").map(Value::take);
     let components = result
         .pointer_mut("/value/componentErrors")
@@ -296,6 +300,10 @@ pub(crate) fn redact_provider_result(redactor: &Redactor, result: &mut Value) {
     let missing_commit =
         result.pointer("/value/status").and_then(Value::as_str) == Some("missing_commit");
     redactor.redact_json_strings(result);
+    if callback_mismatch {
+        result["error"]["class"] = Value::String("invalid".into());
+        result["error"]["message"] = Value::String(crate::provider::HOOK_CALLBACK_MISMATCH.into());
+    }
     if let Some(code) = public_code {
         result["error"]["publicCode"] = code;
     }
@@ -627,6 +635,24 @@ mod tests {
         let message = item["message"].as_str().unwrap();
         assert!(message.starts_with("[redacted] [url] "));
         assert!(message.len() <= PROVIDER_DIAGNOSTIC_BYTES);
+    }
+
+    #[test]
+    fn bound_hook_manual_marker_survives_ack_redaction() {
+        let redactor = Redactor::default();
+        let marker = crate::provider::HOOK_CALLBACK_MISMATCH;
+        redactor.register(marker.as_bytes()).unwrap();
+        redactor.register(b"invalid").unwrap();
+        let mut ack = json!({"result":{"ok":false,"error":{
+            "class":"invalid","message":marker,"diagnostic":"private invalid state","unsent":true
+        }}});
+        redact_command_ack(&redactor, &mut ack, AckContentPolicy::Provider);
+        assert_eq!(
+            ack["result"]["error"],
+            json!({
+                "class":"invalid","message":marker,"diagnostic":"private [redacted] state","unsent":true
+            })
+        );
     }
 
     #[test]
