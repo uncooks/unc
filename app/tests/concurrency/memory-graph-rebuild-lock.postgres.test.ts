@@ -34,7 +34,11 @@ import {
   exactNeighborEdgesSql,
   refreshChunkNeighborGraph,
 } from "@/server/engine/memory/embedding/graph";
-import { applyMemoryIndex, type ComputedIndex } from "@/server/engine/memory/embedding/incremental";
+import {
+  applyMemoryIndex,
+  applyMemoryIndexes,
+  type ComputedIndex,
+} from "@/server/engine/memory/embedding/incremental";
 import { readChunkGraphClaim } from "@/server/engine/memory/embedding/graph-refresh";
 import {
   armMemoryGraphWork,
@@ -1002,6 +1006,53 @@ describePostgres("memory chunk-graph rebuild vs incremental reindex", () => {
     const dirty = await readChunkGraphClaim(seeder.db, projectId);
     expect(dirty.map((row) => row.memoryId).sort()).toEqual([id.a, id.b, id.c].sort());
   }, 120_000);
+
+  it("indexes more memories and chunks in one transaction than one statement can bind", async () => {
+    const scaffold = await scaffoldTask(seeder.db, {
+      withWorker: false,
+      taskSlug: "mgl-bulk-index",
+    });
+    const projectId = scaffold.projectId;
+    const kindId = ulid();
+    const kindName = "general-bulk-index";
+    await seeder.db
+      .insert(memoryKinds)
+      .values({ id: kindId, projectId, name: kindName, description: "graph lock spec" });
+    // 65,536 existing memories: one id bind each would exceed the limit in the
+    // chunk delete, and two each in the description update. The first memory's
+    // 8,200 chunks would need 65,600 binds in one insert.
+    const prefix = ulid();
+    await seeder.db.execute(sql`
+      INSERT INTO memories (id, project_id, kind_id, seq, description, content, visibility)
+      SELECT ${prefix} || '-' || lpad(g::text, 5, '0'), ${projectId}, ${kindId}, g,
+             'bulk memory', 'bulk content', ${MEMORY_VISIBILITY_ALL}
+      FROM generate_series(1, 65536) g`);
+    const ids = Array.from(
+      { length: 65_536 },
+      (_, i) => `${prefix}-${String(i + 1).padStart(5, "0")}`,
+    );
+    const chunked = computedIndex(kindName, 8200, 1);
+    await seeder.db.transaction((tx) =>
+      applyMemoryIndexes(
+        tx,
+        projectId,
+        ids.map((memoryId, i) => ({
+          memoryId,
+          index: i === 0 ? chunked : { chunks: [], descriptionVector: null },
+          existing: true,
+        })),
+      ),
+    );
+    const [written] = await env.readCommitted<{ chunks: number; described: number }>(
+      `SELECT (SELECT count(*)::int FROM memory_chunks c JOIN memories m ON m.id = c.memory_id
+               WHERE m.project_id = $1) AS chunks,
+              (SELECT count(*)::int FROM memories
+               WHERE project_id = $1 AND description_embedding IS NOT NULL) AS described`,
+      [projectId],
+    );
+    expect(written).toEqual({ chunks: 8200, described: 1 });
+    expect(await readChunkGraphClaim(seeder.db, projectId)).toHaveLength(ids.length);
+  }, 300_000);
 
   it("coalesces five writers across 30 memories and accounts for every refresh pass", async () => {
     const corpus = await seedCorpus("burst", { memoryCount: 30 });
