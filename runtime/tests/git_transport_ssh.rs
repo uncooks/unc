@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -57,6 +58,8 @@ struct Forge {
     root: PathBuf,
     accepted: ssh_key::PublicKey,
     auth_log: Arc<Mutex<Vec<String>>>,
+    services: Arc<Mutex<Vec<String>>>,
+    stall_write: Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct Conn {
@@ -115,6 +118,11 @@ impl russh::server::Handler for Conn {
         let name = path.trim_matches('\'').trim_start_matches('/');
         if !matches!(program, "git-upload-pack" | "git-receive-pack") || name.contains("..") {
             session.channel_failure(channel)?;
+            return Ok(());
+        }
+        self.forge.services.lock().unwrap().push(program.to_owned());
+        if program == "git-receive-pack" && self.forge.stall_write.swap(false, Ordering::SeqCst) {
+            session.channel_success(channel)?;
             return Ok(());
         }
         let mut child = tokio::process::Command::new(program)
@@ -302,10 +310,14 @@ fn ssh_push_authenticates_from_memory_and_runs_no_repo_or_ssh_config_code() {
 
     // Loopback SSH forge on an ephemeral port.
     let auth_log = Arc::new(Mutex::new(Vec::new()));
+    let services = Arc::new(Mutex::new(Vec::<String>::new()));
+    let stall_write = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut forge = Forge {
         root: forge_root.path().to_path_buf(),
         accepted: ssh_key::PublicKey::from_openssh(public.trim()).unwrap(),
         auth_log: auth_log.clone(),
+        services: services.clone(),
+        stall_write: stall_write.clone(),
     };
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let listener = runtime
@@ -403,9 +415,102 @@ fn ssh_push_authenticates_from_memory_and_runs_no_repo_or_ssh_config_code() {
         git(&forge_repo, &["rev-parse", "refs/heads/feature"]),
         moved
     );
+    // On a no-hook push, only a non-mutating upload-pack advertisement
+    // precedes the final permission, even when the remote has extra refs.
+    let read_only_service = ["git-upload-pack"];
+    git(&forge_repo, &["update-ref", "refs/tags/foreign", &moved]);
+    let refs_before = git(
+        &bare,
+        &["for-each-ref", "--format=%(refname) %(objectname)"],
+    );
+    let calls = AtomicUsize::new(0);
+    let refuse = |_| {
+        assert_eq!(calls.fetch_add(1, Ordering::SeqCst), 0);
+        assert_eq!(services.lock().unwrap().as_slice(), read_only_service);
+        Err(unc_runtime::types::WorktreeCliError::PermissionDenied(
+            "known route conflict".into(),
+        ))
+    };
+    services.lock().unwrap().clear();
+    let error = repo::push_branch_with_permission(
+        &bare,
+        &target,
+        "feature",
+        None,
+        Some(&moved),
+        None,
+        None,
+        Some(&refuse),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.error_class(),
+        unc_runtime::types::ErrorClass::PermissionDenied
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(services.lock().unwrap().as_slice(), read_only_service);
+    assert_eq!(
+        git(
+            &bare,
+            &["for-each-ref", "--format=%(refname) %(objectname)"]
+        ),
+        refs_before
+    );
+    assert_eq!(
+        git(&forge_repo, &["rev-parse", "refs/heads/feature"]),
+        moved
+    );
+
+    // Loss of the first write's response does not trigger a second write.
+    calls.store(0, Ordering::SeqCst);
+    services.lock().unwrap().clear();
+    stall_write.store(true, Ordering::SeqCst);
+    let allow = |_| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(services.lock().unwrap().as_slice(), read_only_service);
+        Ok(())
+    };
+    assert!(repo::push_branch_with_permission(
+        &bare,
+        &target,
+        "feature",
+        None,
+        Some(&moved),
+        None,
+        None,
+        Some(&allow)
+    )
+    .is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        services
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.as_str() == "git-receive-pack")
+            .count(),
+        1
+    );
+    assert_eq!(
+        git(&forge_repo, &["rev-parse", "refs/heads/feature"]),
+        moved
+    );
+
     // Publishing is allowed only after the caller explicitly supplies the new lease.
-    let pushed_head = repo::push_branch(&bare, &target, "feature", None, Some(&moved), None, None)
-        .expect("ssh push");
+    services.lock().unwrap().clear();
+    calls.store(0, Ordering::SeqCst);
+    let pushed_head = repo::push_branch_with_permission(
+        &bare,
+        &target,
+        "feature",
+        None,
+        Some(&moved),
+        None,
+        None,
+        Some(&allow),
+    )
+    .expect("ssh push");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(pushed_head, head);
     assert_eq!(git(&forge_repo, &["rev-parse", "refs/heads/feature"]), head);
     assert_eq!(
@@ -414,11 +519,13 @@ fn ssh_push_authenticates_from_memory_and_runs_no_repo_or_ssh_config_code() {
     );
     let forge_refs = git(&forge_repo, &["for-each-ref", "--format=%(refname)"]);
     assert!(!forge_refs.contains("refs/heads/other"), "{forge_refs}");
-    // The pre-push fetch populated tracking refs over SSH.
-    assert_eq!(
-        git(&bare, &["rev-parse", "refs/remotes/origin/main"]),
-        main_before
+    // Only the branch that successfully landed gets a tracking ref.
+    let local_refs = git(&bare, &["for-each-ref", "--format=%(refname)"]);
+    assert!(
+        !local_refs.contains("refs/remotes/origin/main"),
+        "{local_refs}"
     );
+    assert!(!local_refs.contains("refs/tags/foreign"), "{local_refs}");
     assert_eq!(
         git(&bare, &["rev-parse", "refs/remotes/origin/feature"]),
         head
@@ -546,6 +653,91 @@ fn ssh_push_authenticates_from_memory_and_runs_no_repo_or_ssh_config_code() {
         !String::from_utf8_lossy(&environ).contains(key_line),
         "hook env carries the private key"
     );
+    // A held hook on a branch with no prior lease sees a replacement at
+    // release: a matching remote OID still needs permission, not a success.
+    git(&worktree, &["switch", "-c", "absent"]);
+    let ready = record.path().join("ready");
+    let release = record.path().join("release");
+    assert!(std::process::Command::new("mkfifo")
+        .args([&ready, &release])
+        .status()
+        .unwrap()
+        .success());
+    let hook = checked_hooks.path().join("pre-push");
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh
+cat >/dev/null
+printf ready > '{}'
+read decision < '{}'
+",
+            ready.display(),
+            release.display()
+        ),
+    )
+    .unwrap();
+    services.lock().unwrap().clear();
+    let check = unc_runtime::pre_push_hook::prepare(&worktree, &bare, &target, "absent")
+        .unwrap()
+        .unwrap();
+    assert!(check.pin.remote.is_none());
+    std::thread::scope(|scope| {
+        let held = scope.spawn(|| {
+            unc_runtime::pre_push_hook::run(
+                &check,
+                &worktree,
+                &target.url,
+                "absent",
+                Duration::from_secs(10),
+                None,
+            )
+        });
+        assert_eq!(std::fs::read_to_string(&ready).unwrap(), "ready");
+        git(&forge_repo, &["update-ref", "refs/heads/absent", &next]);
+        std::fs::write(
+            &release,
+            "continue
+",
+        )
+        .unwrap();
+        held.join().unwrap().unwrap();
+    });
+    let refs_before = git(
+        &bare,
+        &["for-each-ref", "--format=%(refname) %(objectname)"],
+    );
+    let refused = repo::push_branch_with_permission(
+        &bare,
+        &target,
+        "absent",
+        Some(check.pin),
+        None,
+        None,
+        None,
+        Some(&|_| {
+            Err(unc_runtime::types::WorktreeCliError::PermissionDenied(
+                "replacement".into(),
+            ))
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(
+        refused.error_class(),
+        unc_runtime::types::ErrorClass::PermissionDenied
+    );
+    assert_eq!(
+        services.lock().unwrap().as_slice(),
+        ["git-upload-pack", "git-upload-pack"]
+    );
+    assert_eq!(
+        git(
+            &bare,
+            &["for-each-ref", "--format=%(refname) %(objectname)"]
+        ),
+        refs_before
+    );
+
     // A forge that accepts TCP but never sends an SSH banner must release
     // the in-process libssh2 call without a detached worker or helper process.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

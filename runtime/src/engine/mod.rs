@@ -3,6 +3,7 @@ mod artifact_upload;
 pub mod exit_status;
 mod fork_capture;
 mod git_push_renewal;
+mod git_push_ssh_permission;
 pub mod http_supervisor;
 #[cfg(test)]
 mod materialization_tests;
@@ -54,6 +55,7 @@ use crate::types::{
 };
 use crate::worktree;
 use git_push_renewal::{PushCredentialRenewals, RenewedCredential};
+use git_push_ssh_permission::SshPushPermissions;
 pub(crate) use signal_sender::signal_identity;
 pub use signal_sender::SignalSender;
 
@@ -1872,6 +1874,7 @@ pub struct RuntimeEngine {
     /// running push's id.
     pushes_in_flight: Arc<std::sync::Mutex<HashMap<(std::path::PathBuf, String), String>>>,
     push_credential_renewals: PushCredentialRenewals,
+    ssh_push_permissions: SshPushPermissions,
     /// Runtime instance id (ULID), from the `Connect` CLI arg. Threaded into
     /// per-agent tracing spans so every supervisor log carries `runtime_id`.
     /// `None` in the local harness / tests.
@@ -3263,6 +3266,7 @@ impl RuntimeEngine {
             spawn_setups: Arc::new(SpawnSetups::default()),
             pushes_in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             push_credential_renewals: PushCredentialRenewals::default(),
+            ssh_push_permissions: SshPushPermissions::default(),
             runtime_id: None,
             adapter_catalog: Arc::new(AdapterCatalog::empty()),
             auth_tasks: Arc::new(RwLock::new(HashMap::new())),
@@ -9359,6 +9363,15 @@ impl RuntimeEngine {
                     serde_json::json!({ "pushId": push_id, "running": running }),
                 ))
             }
+            Command::SetGitPushSshPermission {
+                push_id,
+                permission_id,
+                allowed,
+            } => {
+                self.ssh_push_permissions
+                    .decide(push_id, permission_id, allowed)?;
+                Ok(None)
+            }
             Command::RefuseGitPushCredentialRenewal {
                 push_id,
                 renewal_id,
@@ -11145,6 +11158,7 @@ impl RuntimeEngine {
         let repo_locks = self.repo_locks.clone();
         let in_flight = self.pushes_in_flight.clone();
         let renewals = self.push_credential_renewals.clone();
+        let ssh_permissions = self.ssh_push_permissions.clone();
         use tracing::instrument::WithSubscriber;
         tokio::spawn(
             async move {
@@ -11165,6 +11179,7 @@ impl RuntimeEngine {
                             &signal_tx,
                             &repo_locks,
                             &renewals,
+                            &ssh_permissions,
                         ),
                     ),
                 )
@@ -11237,8 +11252,8 @@ impl RuntimeEngine {
             PushWorkspace::admit(selected, path, evidence)
         })
         .await?;
-        let (target, auth_scheme) = match job.credential {
-            GitPushCredential::Token(target, auth_scheme) => (target, auth_scheme),
+        let (target, auth_scheme, ssh) = match job.credential {
+            GitPushCredential::Token(target, auth_scheme) => (target, auth_scheme, false),
             GitPushCredential::Ssh(_, key) => {
                 let witness = workspace.clone();
                 let target = repo::RepoTransport::ssh_verified(
@@ -11247,7 +11262,7 @@ impl RuntimeEngine {
                     self.ssh_host_pins()?,
                     Arc::new(move || witness.verify().map(|_| ())),
                 )?;
-                (target, None)
+                (target, None, true)
             }
         };
         let job = RunningGitPush {
@@ -11258,6 +11273,7 @@ impl RuntimeEngine {
             hook_timeout: job.hook_timeout,
             target,
             auth_scheme,
+            ssh,
             ca_bundle: self.upstream_transport().ca_bundle,
             merge_check_base: job.merge_check_base,
             credential_expires_at: job.credential_expires_at,
@@ -11370,6 +11386,7 @@ impl RuntimeEngine {
             // under agents W; neither can cross this shutdown fence.
             let _agents = self.agents.write().await;
             self.shutting_down.store(true, Ordering::SeqCst);
+            self.ssh_push_permissions.shutdown();
         }
         // Setup has no published reservation yet. Let its owned operation
         // observe shutdown and unwind before draining services and owners.
@@ -12894,6 +12911,7 @@ struct GitPushJob {
 
 /// A push that owns its branch reservation and active transport credential.
 struct RunningGitPush {
+    ssh: bool,
     repo_url: String,
     verified_owner: crate::types::VerifiedRepoOwner,
     branch: String,
@@ -12953,13 +12971,46 @@ async fn run_git_push_job(
     signal_tx: &SignalSender,
     repo_locks: &Arc<RepoLockMap>,
     renewals: &PushCredentialRenewals,
+    ssh_permissions: &SshPushPermissions,
 ) -> Result<String> {
     let mut target = Arc::new(job.target);
     let bucket = workspace.selected.bucket().to_owned();
+    let ssh_permission: Option<Arc<repo::SshPushPermission<'static>>> = job.ssh.then(|| {
+        let registry = ssh_permissions.clone();
+        let signals = signal_tx.clone();
+        let push_id = job.push_id.clone();
+        let witness = workspace.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let consumed = AtomicBool::new(false);
+        Arc::new(move |remaining: Duration| {
+            let deadline = std::time::Instant::now() + remaining;
+            if consumed.swap(true, Ordering::SeqCst) {
+                return Err(crate::types::WorktreeCliError::PermissionDenied(
+                    "SSH push permission already consumed".into(),
+                ));
+            }
+            witness.verify()?;
+            runtime.block_on(registry.request(
+                &push_id,
+                &signals,
+                deadline.saturating_duration_since(std::time::Instant::now()),
+            ))?;
+            witness.verify()?;
+            registry.check_open()?;
+            if std::time::Instant::now() >= deadline {
+                return Err(crate::types::WorktreeCliError::Transport {
+                    message: "SSH push permission deadline elapsed".into(),
+                    transient: true,
+                });
+            }
+            Ok(())
+        }) as Arc<repo::SshPushPermission<'static>>
+    });
     let landed = {
         let (witness, target, branch) = (workspace.clone(), target.clone(), job.branch.clone());
         let expected_remote_head_sha = job.expected_remote_head_sha.clone();
         let already_landed_proof_sha = job.already_landed_proof_sha.clone();
+        let ssh_permission = ssh_permission.clone();
         repo_locks
             .with_bucket_lock_blocking(&bucket, move || {
                 let (resolved, _) = witness.verify()?;
@@ -12973,6 +13024,9 @@ async fn run_git_push_job(
                         already_landed_proof_sha.as_deref(),
                         head,
                     )?;
+                    if let Some(permission) = ssh_permission {
+                        permission(crate::git_transport::GIT_NETWORK_OPERATION_TIMEOUT)?;
+                    }
                     return Ok(Some(head.to_string()));
                 }
                 crate::git_transport::verify_expected_remote_head(
@@ -13102,7 +13156,7 @@ async fn run_git_push_job(
     repo_locks
         .with_bucket_lock_blocking(&bucket, move || {
             let (resolved, _) = workspace.verify()?;
-            repo::push_branch(
+            repo::push_branch_with_permission(
                 &resolved.bare().descriptor_path(),
                 &target,
                 &branch,
@@ -13110,6 +13164,7 @@ async fn run_git_push_job(
                 expected_remote_head_sha.as_deref(),
                 already_landed_proof_sha.as_deref(),
                 merge_check_base.as_deref(),
+                ssh_permission.as_deref(),
             )
         })
         .await
@@ -29853,6 +29908,7 @@ mod cleanup_root_tests {
                     &engine.signal_tx,
                     &engine.repo_locks,
                     &engine.push_credential_renewals,
+                    &engine.ssh_push_permissions,
                 ),
             )
             .await

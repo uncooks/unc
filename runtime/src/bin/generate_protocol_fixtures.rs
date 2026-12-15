@@ -82,6 +82,15 @@ fn normalize_signals(path: &Path) -> Result<String, String> {
         seeds.push(json!({"v":unc_runtime::wire::PROTOCOL_VERSION,"kind":"signal","signalId":"00000000-0000-4000-8000-00000000fa11","emittedAt":1_798_905_600_000u64,"ordinal":42,
             "signal":{"type":"AgentArtifactFailed","agentId":"1","executionGeneration":7,"spawnIncarnationId":"11111111-1111-4111-8111-111111111111","presentId":"present-failed","error":"upload failed"}}));
     }
+    if !seeds
+        .iter()
+        .any(|e| e["signal"]["type"] == "GitPushSshPermissionRequested")
+    {
+        seeds.push(json!({"v":unc_runtime::wire::PROTOCOL_VERSION,"kind":"signal",
+            "signalId":"00000000-0000-4000-8000-00000000fa18","emittedAt":1_798_905_600_000u64,"ordinal":42,
+            "signal":{"type":"GitPushSshPermissionRequested","pushId":"push-ssh-permission",
+                      "permissionId":"00000000-0000-4000-8000-00000000c006"}}));
+    }
     let failure = json!({
         "v":unc_runtime::wire::PROTOCOL_VERSION,
         "kind":"signal",
@@ -1076,6 +1085,13 @@ fn secret_operations() -> Value {
     cases.push(json!({"name":"get-git-push-status","message":command_message(id, json!({
         "type":"GetGitPushStatus","agentId":"1","pushId":"push-credential-renewal"
     })),"acks":[CommandAckMessage::accepted_with_result(id.into(), json!({"pushId":"push-credential-renewal","running":false}))]}));
+    let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV:set-git-push-ssh-permission";
+    cases.push(
+        json!({"name":"set-git-push-ssh-permission","message":command_message(id, json!({
+        "type":"SetGitPushSshPermission","pushId":"push-ssh-permission",
+        "permissionId":"00000000-0000-4000-8000-00000000c006","allowed":true
+    })),"acks":[CommandAckMessage::accepted(id.into())]}),
+    );
     let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV:refuse-git-push-renewal";
     cases.push(
         json!({"name":"refuse-git-push-renewal","message":command_message(id, json!({

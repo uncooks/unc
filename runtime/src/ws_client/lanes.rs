@@ -21,6 +21,7 @@ pub(super) enum LaneKey {
     Integration(String),
     /// Refresh-only work must not occupy the coordinator's command lane.
     BoundedFetch(String),
+    SshPushPermission,
 }
 
 /// Lanes a command occupies. A fork also occupies its source agent's lane,
@@ -100,6 +101,7 @@ pub(super) fn command_lane_keys(command: &WireCommand) -> Vec<LaneKey> {
         | WireCommand::StartPreviewTunnel { agent_id, .. }
         | WireCommand::StopPreviewTunnel { agent_id, .. }
         | WireCommand::PurgeAgentSession { agent_id, .. } => vec![agent(agent_id)],
+        WireCommand::SetGitPushSshPermission(_) => vec![LaneKey::SshPushPermission],
         WireCommand::RefuseGitPushCredentialRenewal { .. }
         | WireCommand::RenewGitPushCredential { .. }
         | WireCommand::ListRetainedMetadata { .. }
