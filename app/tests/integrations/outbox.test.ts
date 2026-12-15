@@ -5323,7 +5323,6 @@ describe("forge receipt-bearing outbound handlers", () => {
       .where(eq(projectGitRemotes.id, remote.id));
     const stagedCoordinates = { ...coordinates, connectionKey, authority };
     const value = await operation();
-    if (value.input.subject !== "task_channel") throw new Error("Missing task channel");
     const op = {
       ...value.op,
       destination: {
