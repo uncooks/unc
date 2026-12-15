@@ -2321,6 +2321,7 @@ export const projectGitRemotes = pgTable(
     gitProvider: text("git_provider").$type<GitProvider>().notNull(),
     origin: text("origin").notNull(),
     forgeRepoId: text("forge_repo_id"),
+    repositoryConflictRevision: uuid("repository_conflict_revision"),
     state: text("state").$type<ProjectRemoteState>().notNull(),
     isDefault: boolean("is_default").notNull().default(false),
     ...repositoryHookColumns(),

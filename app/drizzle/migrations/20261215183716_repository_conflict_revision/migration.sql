@@ -1,0 +1,1 @@
+ALTER TABLE "project_git_remotes" ADD COLUMN "repository_conflict_revision" uuid;
