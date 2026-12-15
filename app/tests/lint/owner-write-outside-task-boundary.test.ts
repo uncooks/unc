@@ -30,6 +30,7 @@ const OWNER_WRITE_ALLOWLIST_CEILING = new Set([
   "src/server/db/wave1-deletion.ts",
   "src/server/engine/agent-launch.ts",
   "src/server/engine/artifacts.ts",
+  "src/server/engine/wireframe-attachments.ts",
   "src/server/engine/conversation-containers.ts",
   "src/server/engine/delivery.ts",
   "src/server/engine/document-attachment-producers.ts",

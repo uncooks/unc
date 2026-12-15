@@ -1,3 +1,4 @@
+import { wireframeParticipationSql } from "@/server/engine/wireframe-attachments";
 import { isManagerKind } from "@/lib/manager-task";
 import { productionTaskEntityMutationBoundary } from "@/server/engine/user-signals";
 import { recordHumanTaskAction } from "@/server/engine/task-participants";
@@ -16,7 +17,7 @@ import {
   runtimes,
   tasks,
   taskStates,
-  taskWireframeAttachments,
+  taskAttachments,
   wireframeRevisions,
   wireframes,
 } from "@/server/db/schema";
@@ -195,11 +196,12 @@ async function resolveCommentTarget(
       ),
     )
     .innerJoin(
-      taskWireframeAttachments,
+      taskAttachments,
       and(
-        eq(taskWireframeAttachments.projectId, wireframes.projectId),
-        eq(taskWireframeAttachments.taskId, input.taskId),
-        eq(taskWireframeAttachments.wireframeId, wireframes.id),
+        eq(taskAttachments.taskProjectId, wireframes.projectId),
+        eq(taskAttachments.taskId, input.taskId),
+        eq(taskAttachments.wireframeId, wireframes.id),
+        wireframeParticipationSql(),
       ),
     )
     .where(

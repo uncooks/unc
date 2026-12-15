@@ -13,7 +13,7 @@ import {
   plans,
   projectSerials,
   taskPlanCycleClaims,
-  taskWireframeAttachments,
+  taskAttachments,
 } from "@/server/db/schema";
 import { e2eRouter } from "@/server/trpc/routers/e2e";
 import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestration";
@@ -328,8 +328,8 @@ describe("task.commentOnPlan", () => {
       expect(
         await db
           .select()
-          .from(taskWireframeAttachments)
-          .where(eq(taskWireframeAttachments.wireframeId, draft.wireframeId)),
+          .from(taskAttachments)
+          .where(eq(taskAttachments.wireframeId, draft.wireframeId)),
       ).toHaveLength(1);
       expect(
         await db
@@ -415,8 +415,8 @@ describe("task.commentOnPlan", () => {
       expect(
         await db
           .select()
-          .from(taskWireframeAttachments)
-          .where(eq(taskWireframeAttachments.wireframeId, draft.wireframeId)),
+          .from(taskAttachments)
+          .where(eq(taskAttachments.wireframeId, draft.wireframeId)),
       ).toHaveLength(0);
       expect(
         await db

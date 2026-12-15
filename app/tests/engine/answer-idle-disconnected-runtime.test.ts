@@ -15,7 +15,7 @@
  */
 import { describe, expect, it, vi, beforeAll, beforeEach } from "vitest";
 import { eq } from "drizzle-orm";
-import { pendingAgentInputs, taskWireframeAttachments, todos } from "@/server/db/schema";
+import { pendingAgentInputs, taskAttachments, todos } from "@/server/db/schema";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask, buildMcpSession } from "../helpers/fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
@@ -91,8 +91,8 @@ describe("answerQuestionAsUser — asker idle but runtime disconnected", () => {
       expect(
         await db
           .select()
-          .from(taskWireframeAttachments)
-          .where(eq(taskWireframeAttachments.wireframeId, draft.wireframeId)),
+          .from(taskAttachments)
+          .where(eq(taskAttachments.wireframeId, draft.wireframeId)),
       ).toEqual([]);
     } finally {
       await destroyTestDatabase(pglite);
