@@ -801,8 +801,8 @@ export async function pinTaskRuntime(
 }
 
 /**
- * Provider operations use this replica's ready sockets. Foreign socket owners
- * cannot dispatch here. A fallback leaves the task's worktree pin unchanged.
+ * Select across ready replicas. The socket owner rechecks readiness at send.
+ * A fallback leaves the task's worktree pin unchanged.
  */
 export async function selectRuntimeForProviderOp(
   db: AppDbOrTx,

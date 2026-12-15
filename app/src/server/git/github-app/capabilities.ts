@@ -56,6 +56,7 @@ export function nextCapabilitySnapshot(
     events: stored.events,
     appPermissions: stored.appPermissions,
     permissions: candidate.permissions,
+    permissionsCheckedAt: candidate.permissionsCheckedAt ?? candidate.checkedAt,
     ...(stored.app !== undefined ? { app: stored.app } : {}),
     checkedAt: stored.checkedAt,
   };
@@ -138,8 +139,7 @@ export function freshInstallationPermissions(
   nowMs: number,
 ): Record<string, string> | null {
   if (!capabilities?.permissions) return null;
-  // A merged snapshot retains the older metadata timestamp, a conservative freshness bound.
-  const age = nowMs - Date.parse(capabilities.checkedAt);
+  const age = nowMs - Date.parse(capabilities.permissionsCheckedAt ?? capabilities.checkedAt);
   return age >= 0 && age <= GITHUB_APP_CAPABILITY_TTL_MS ? capabilities.permissions : null;
 }
 

@@ -1365,6 +1365,8 @@ export const githubAppCapabilitiesSchema = z.strictObject({
   /** Null when App metadata was unavailable or ownerless; absent on older snapshots. */
   app: githubAppIdentitySchema.nullable().optional(),
   checkedAt: z.iso.datetime(),
+  /** Separate only when the snapshot retains App metadata from another read. */
+  permissionsCheckedAt: z.iso.datetime().optional(),
 });
 export type GithubAppCapabilities = z.infer<typeof githubAppCapabilitiesSchema>;
 
