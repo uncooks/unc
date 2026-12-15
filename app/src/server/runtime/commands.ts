@@ -505,7 +505,7 @@ export function prepareRepoCommand(
 export function fetchRepoCommand(
   agentId: string,
   repository: VerifiedGitRepository,
-  credential: ResolvedGitCredential,
+  credential: Pick<ResolvedGitCredential, "envelope" | "authScheme">,
   branch?: string,
   deadlineMs?: number,
 ): Extract<RuntimeCommandBody, { type: "FetchRepo" }> {
@@ -1049,6 +1049,8 @@ export function exportAgentSessionCommand(args: {
   adapter: RuntimeAdapterType;
   sessionId: string | null;
   repoUrl: string | null;
+  verifiedOwner?: VerifiedRepositoryOwner;
+  worktreePath?: string;
   exportId: string;
   eventsUrl: string;
   uploadUrl: string;

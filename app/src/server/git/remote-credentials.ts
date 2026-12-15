@@ -1,6 +1,11 @@
+import {
+  executionFetchCredentialWitnessSchema,
+  type ExecutionFetchCredentialWitness,
+} from "./remote-credential-contract";
+export type { ExecutionFetchCredentialWitness } from "./remote-credential-contract";
+import { createHash } from "node:crypto";
 import type { BaseBranchProvisionPayload } from "@/lib/task-state/first-start-provision";
 import { and, eq } from "drizzle-orm";
-import { z } from "zod";
 import { normalizeBranchName } from "@/lib/git-ref";
 import type { SealedEnvelope } from "@/lib/sealed-secret";
 import type { AppDb } from "@/server/db/client";
@@ -23,14 +28,12 @@ import {
   finishRemoteFence,
   lockRemoteCoverage,
   requireRemoteSelection,
-  remoteAnchorSchema,
   type RemoteAnchor,
   type RemoteRef,
   type SetupRequest,
 } from "./remote-connection";
 import { effectiveGitRepoUrl, repositoryCoordinates, sameRepositoryUrl } from "./repo-url";
 import type { PinnedExecutionRepository } from "./task-repository";
-import { effectiveGitRepoUrlSchema } from "./verified-repository-owner";
 import { assertUserCredentialFence } from "./user-credential-fence";
 
 async function issue(
@@ -224,18 +227,6 @@ export async function assertRemoteCredential(tx: Tx, { anchor, credential }: Pre
 
 const branchIndependent = { branchIndependent: true } as const;
 
-/** Retained evidence, not selection. Restore the id from the live exact task or frozen checkout. */
-export const executionFetchCredentialWitnessSchema = z.strictObject({
-  anchor: remoteAnchorSchema.omit({ remoteId: true }).extend({
-    projectId: z.string().min(1),
-    forgeRepoId: remoteAnchorSchema.shape.forgeRepoId.unwrap(),
-    purpose: z.literal("automation"),
-  }),
-  transportUrl: effectiveGitRepoUrlSchema,
-  kid: z.string().min(1),
-  expiresAt: z.iso.datetime().nullable(),
-});
-export type ExecutionFetchCredentialWitness = z.infer<typeof executionFetchCredentialWitnessSchema>;
 
 export interface ExecutionFetchCredential {
   anchor: RemoteAnchor;
@@ -264,6 +255,16 @@ function assertExecutionAnchor(
     throw new CoverageChangedError();
 }
 
+// Authority evidence, not a second repository selector. Project defaults are
+// deliberately absent: only the saved task pair binds a converted launch.
+function executionTaskBinding(target: PinnedExecutionRepository): string | undefined {
+  return target.taskWitness === undefined
+    ? undefined
+    : createHash("sha256")
+        .update(JSON.stringify([target.ref.remoteId, target.baseBranch, target.taskWitness]))
+        .digest("hex");
+}
+
 /** @public Rebuild the original anchor using independently resolved checkout ownership. */
 export function restoreExecutionFetchCredential(
   target: PinnedExecutionRepository,
@@ -275,6 +276,7 @@ export function restoreExecutionFetchCredential(
   const anchor = { ...parsed.anchor, remoteId: target.ref.remoteId };
   assertExecutionAnchor(target, anchor, transportUrl);
   if (
+    parsed.taskBinding !== executionTaskBinding(target) ||
     parsed.transportUrl !== transportUrl ||
     parsed.kid !== envelope.kid ||
     (anchor.slot !== null && anchor.slot.kid !== envelope.kid)
@@ -295,12 +297,14 @@ function retainExecutionFetchCredential(
   credential: ResolvedGitCredential,
   transportUrl: string,
 ) {
-  const { remoteId: _remoteId, ...evidence } = anchor;
+  const { remoteId, ...evidence } = anchor;
+  if (remoteId !== target.ref.remoteId) throw new CoverageChangedError();
   const witness = executionFetchCredentialWitnessSchema.parse({
     anchor: evidence,
     kid: credential.envelope.kid,
     transportUrl,
     expiresAt: credential.expiresAt?.toISOString() ?? null,
+    taskBinding: executionTaskBinding(target),
   });
   if (credential.principal !== anchor.kind) throw new CoverageChangedError();
   return restoreExecutionFetchCredential(target, witness, credential.envelope, transportUrl);
@@ -341,7 +345,7 @@ export async function renewExecutionFetchCredential(
 export async function lockExecutionCredentialCoverage(
   tx: Tx,
   accountId: string,
-  credentials: readonly ExecutionFetchCredential[],
+  credentials: readonly { anchor: { accountId: string } }[],
   assertSessionGate: () => Promise<void>,
 ) {
   if (credentials.some(({ anchor }) => anchor.accountId !== accountId))

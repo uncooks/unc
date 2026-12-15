@@ -1,3 +1,6 @@
+import { accountIntegrations, projects } from "@/server/db/schema";
+import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
+import { insertProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
 import { gitPushRequests } from "@/server/db/schema";
 import { installTestCodeTarget } from "../helpers/code-target";
 import { freezeCodeTargetLaunch } from "@/server/engine/code-target-launch";
@@ -449,6 +452,144 @@ describe("runtime_wake SpawnAgent dispatch", () => {
     await runEffectSweep(db, { effectIds: [fixture.effect.id] });
     expect(sends()).toBe(1);
   });
+
+  it.each(["default", "credential", "base"] as const)(
+    "revalidates a non-default pinned wake after the dispatch marker (%s)",
+    async (change) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const mint = vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockResolvedValue({
+        token: "pinned-wake-token",
+        expiresAt: new Date(Date.now() + 3_600_000),
+        permissions: { contents: "read", metadata: "read" },
+        repositoryIds: [17],
+        repositorySelection: "selected",
+      });
+      try {
+        const fixture = await insertWakeEffect();
+        const [scope] = await db
+          .select({ projectId: tasks.projectId, accountId: projects.accountId })
+          .from(tasks)
+          .innerJoin(projects, eq(projects.id, tasks.projectId))
+          .where(eq(tasks.id, fixture.taskId));
+        if (!scope) throw new Error("Missing test task scope");
+        const common = {
+          ...scope,
+          defaultBranch: "main",
+          state: "attached",
+          gitProvider: "github",
+          origin: "https://github.com",
+        } as const;
+        const pinned = await db.transaction((tx) =>
+          insertProjectRemote(tx, {
+            ...common,
+            name: "work",
+            repoUrl: "https://github.com/o/pinned",
+            forgeRepoId: "17",
+          }),
+        );
+        const other = await db.transaction((tx) =>
+          insertProjectRemote(tx, {
+            ...common,
+            name: "other",
+            repoUrl: "https://github.com/o/other",
+            forgeRepoId: "18",
+          }),
+        );
+        const integrationId = ulid();
+        await db.insert(accountIntegrations).values({
+          id: integrationId,
+          accountId: scope.accountId,
+          provider: "github_app",
+          externalId: "1717",
+          displayName: "Pinned wake installation",
+          config: {
+            targetLogin: "o",
+            targetType: "Organization",
+            repositorySelection: "selected",
+            suspendedAt: null,
+            boundByUserId: null,
+            coverageSyncedAt: null,
+            capabilities: {
+              events: null,
+              appPermissions: null,
+              permissions: { metadata: "read", contents: "read" },
+              checkedAt: new Date().toISOString(),
+            },
+          },
+          coverage: [{ repoId: "17", key: "o/pinned", fullName: "o/pinned" }],
+        });
+        await updateTaskPolicy(db, fixture.taskId, {
+          baseBranch: "main",
+          deliveryCode: "required",
+        });
+        await db.update(tasks).set({ remoteId: pinned.id }).where(eq(tasks.id, fixture.taskId));
+        const owner = {
+          provider: "github",
+          forgeOrigin: "https://github.com",
+          repositoryId: "17",
+        } as const;
+        await db
+          .update(agents)
+          .set({
+            executionProjectId: scope.projectId,
+            executionRepo: {
+              kind: "git",
+              projectId: scope.projectId,
+              repoUrl: pinned.repoUrl,
+              effectiveRepoUrl: pinned.repoUrl,
+              defaultBranch: "main",
+              gitProvider: "github",
+              verifiedOwner: owner,
+              readOnly: false,
+            },
+          })
+          .where(eq(agents.id, fixture.agentId));
+        const sent = countSends();
+        const afterRuntimeDispatchMarked = vi.fn(async () => {
+          if (change === "credential") {
+            await db
+              .update(accountIntegrations)
+              .set({ coverage: [] })
+              .where(eq(accountIntegrations.id, integrationId));
+          } else if (change === "base") {
+            await db
+              .update(tasks)
+              .set({ baseBranch: "release" })
+              .where(eq(tasks.id, fixture.taskId));
+          } else {
+            await db.transaction((tx) => setDefaultProjectRemote(tx, other));
+          }
+        });
+        await runEffectSweep(db, { effectIds: [fixture.effect.id], afterRuntimeDispatchMarked });
+        expect(afterRuntimeDispatchMarked).toHaveBeenCalledOnce();
+        expect(sent()).toBe(change === "default" ? 1 : 0);
+        const [record] = await db
+          .select()
+          .from(spawnCredentialWitnesses)
+          .where(eq(spawnCredentialWitnesses.effectId, fixture.effect.id));
+        expect(record?.repoExpiries).toMatchObject([
+          {
+            remote: { owner, witness: { transportUrl: pinned.repoUrl } },
+          },
+        ]);
+        const command = runtimeMocks.sendCommandWithAck.mock.calls[0]?.[1].command;
+        expect(command).toMatchObject({
+          type: "SpawnAgent",
+          gitConfig: { repoUrl: pinned.repoUrl, verifiedOwner: owner },
+        });
+        if (command?.type !== "SpawnAgent") throw new Error("Expected SpawnAgent");
+        expect(command.gitConfig).not.toHaveProperty("remoteCredential");
+        expect(
+          runtimeMocks.sendCommandWithAck.mock.calls.every(
+            ([, message]) => message.command.type === "SpawnAgent",
+          ),
+        ).toBe(true);
+      } finally {
+        mint.mockRestore();
+        vi.unstubAllEnvs();
+      }
+    },
+  );
 
   it("rechecks personal placement at the fenced dispatch boundary", async () => {
     const fixture = await insertWakeEffect();

@@ -1,9 +1,10 @@
+import { remoteAnchorSchema } from "./remote-credential-contract";
 import { TRPCError } from "@trpc/server";
 import {
   baseBranchProvisionPayloadSchema,
+  boundBaseProvisionSource,
   type BaseBranchProvisionPayload,
 } from "@/lib/task-state/first-start-provision";
-import { assertSelectedBaseProvisionRecipe } from "@/server/task-state/goal-base-provision-intent";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import {
   createSendWitness,
@@ -65,7 +66,6 @@ import { resolveProjectRepositoryId } from "@/server/git/connection";
 import { CoverageChangedError } from "@/server/git/connection";
 import { WebhookRegistrationChangedError } from "@/server/git/errors";
 import {
-  remoteAnchorSchema,
   lockRemoteCoverage,
   finishRemoteFence,
   type RemoteAnchor,
@@ -1850,8 +1850,7 @@ function checkBaseProvisionOperation(
     (op.type !== "checkBranch" && op.type !== "pushBranch" && op.type !== "branch_rules") ||
     op.expectedRepositoryId !== owner.repositoryId ||
     (op.type === "pushBranch"
-      ? op.branchName !== recipe.branch ||
-        op.baseShaOrRef !== (bound.sourceSha ?? recipe.defaultBranch)
+      ? op.branchName !== recipe.branch || op.baseShaOrRef !== boundBaseProvisionSource(recipe)
       : op.branch !== recipe.branch)
   )
     throw new CoverageChangedError();
@@ -1899,6 +1898,8 @@ const remoteProvisionDispatchPolicy = defineDispatchPolicy(
     )
       throw new CoverageChangedError();
     const effectId = lease.owner.id;
+    const { assertSelectedBaseProvisionRecipe } =
+      await import("@/server/task-state/goal-base-provision-intent");
     return withUnsentDispatchContentionRetry(
       "base branch provision dispatch",
       (send) =>

@@ -31,7 +31,7 @@ export const goalBaseProvisionIntentSchema = z
   .refine(({ actorId, intent }) => intent.kind === "revoke" || actorId !== null);
 export type GoalBaseProvisionIntent = z.infer<typeof goalBaseProvisionIntentSchema>;
 
-export const boundProvisionWitnessSchema = z.strictObject({
+const boundProvisionWitnessSchema = z.strictObject({
   remoteId: z.string().min(1),
   repositoryOwner,
   intentEventId: z.string().min(1),
@@ -51,6 +51,11 @@ export const baseBranchProvisionPayloadSchema = z
   })
   .strict();
 export type BaseBranchProvisionPayload = z.infer<typeof baseBranchProvisionPayloadSchema>;
+
+/** A raw SHA and a literal branch must never share a provider interpretation. */
+export function boundBaseProvisionSource(recipe: BaseBranchProvisionPayload): string {
+  return recipe.bound?.sourceSha ?? `refs/heads/${recipe.defaultBranch}`;
+}
 
 export const firstStartProvisionEffectIdSchema = z.ulid().nullable();
 

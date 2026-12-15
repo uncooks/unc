@@ -1070,16 +1070,7 @@ async function prepareFirstStart(
                 input.task,
               ),
   );
-  if (taskRepository?.kind === "pinned") {
-    if (
-      input.task.codeTarget &&
-      (executionTarget.snapshot.readOnly ||
-        !pinnedRepositoryMatchesSnapshot(taskRepository, executionTarget.snapshot))
-    )
-      throw new TaskRepositoryUnavailable();
-  } else if (!recordedLaunchOwner) {
-    assertCodeTargetRepository(input.task, executionTarget);
-  }
+  if (!recordedLaunchOwner) assertCodeTargetRepository(input.task, executionTarget);
   const firstStartForgeAvailable =
     canBrowseForge &&
     (recordedLaunchOwner || !taskRepositoryExecutionEnabled()
@@ -1469,16 +1460,6 @@ async function executeCanonicalFirstStartInOutboxBoundary(
       const task = await lockTaskOwnerRow(tx, owners, input.task.id, "no_key_update");
       if (!task) throw new Error("Task first-start owner is missing");
 
-      if (taskRepository?.kind !== "pinned" && input.task.remoteId === null)
-        assertCodeTargetRepository(task, executionTarget, codeTargetLaunch);
-      if (task.codeTarget && taskRepository?.kind !== "pinned" && input.task.remoteId === null) {
-        await assertCodeTargetExecutionBinding(
-          tx,
-          task,
-          executionTarget.snapshot,
-          codeTargetLaunch,
-        );
-      }
       if (
         JSON.stringify(canonicalJson(task.codeTarget)) !==
           JSON.stringify(canonicalJson(input.task.codeTarget)) ||
@@ -1710,6 +1691,14 @@ async function executeCanonicalFirstStartInOutboxBoundary(
       }
       if (taskRepository === null) throw new TaskRepositoryUnavailable();
       const lockedRepository = await assertLockedTaskExecutionRepository(tx, task, taskRepository);
+      if (task.codeTarget) {
+        await assertCodeTargetExecutionBinding(
+          tx,
+          task,
+          executionTarget.snapshot,
+          codeTargetLaunch,
+        );
+      }
       if (lockedRepository.kind === "pinned") {
         await assertPinnedRepositoryReady(tx, lockedRepository);
         if (replacementSource !== null) {

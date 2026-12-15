@@ -1697,6 +1697,7 @@ export async function mcpCancelGoalChild(
                 runtimeId: agent.runtimeId,
                 executionGeneration: agent.executionGeneration,
                 spawnIncarnationId: agent.turnIncarnationId,
+                repository: executionGitRepository(agent.executionRepo) ?? undefined,
                 archiveRetirement: {
                   goalTaskId,
                   commandId,

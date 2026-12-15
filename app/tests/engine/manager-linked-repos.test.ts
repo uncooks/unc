@@ -1,3 +1,4 @@
+import { insertProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
@@ -555,7 +556,7 @@ describe("Manager-task coordinator linked workspace", () => {
         })),
       );
       vi.mocked(runtimeHasCapability).mockReturnValue(false);
-      await respawnAgent(db, s.coordinator.id);
+      await respawnAgent(db, s.coordinator.id, { firstStart: true });
       const spawn = vi
         .mocked(commands.sendRuntimeCommand)
         .mock.calls.map((call) => call[1])
@@ -862,6 +863,98 @@ describe("the manager spawn", () => {
   });
 });
 
+async function convertLinkedFixture(db: TestDb, fixture: Scaffold) {
+  vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+  const be = fixture.linkedIds.be;
+  if (!be) throw new Error("Linked project missing");
+  // Keep the focus on one repository-bearing link. The other linked project
+  // has no converted repository; it is not part of this checkout.
+  await db
+    .delete(projectLinks)
+    .where(
+      and(
+        eq(projectLinks.sourceProjectId, fixture.hostId),
+        eq(projectLinks.targetProjectId, fixture.linkedIds.fe ?? ""),
+      ),
+    );
+  const fake = await installFakeCoverage(db);
+  const old = fixtureRoute("be");
+  const next = fixtureRoute("other");
+  const attach = (route: typeof old, name: string, branch: string) =>
+    db.transaction((tx) =>
+      insertProjectRemote(tx, {
+        accountId: fixture.accountId,
+        projectId: be,
+        name,
+        defaultBranch: branch,
+        state: "attached",
+        origin: route.verifiedOwner.forgeOrigin,
+        gitProvider: route.verifiedOwner.provider,
+        repoUrl: route.repoUrl,
+        forgeRepoId: route.verifiedOwner.repositoryId,
+      }),
+    );
+  const original = await attach(old, "origin", "frozen-main");
+  const alternate = await attach(next, "alternate", "another-main");
+  const install = async (label: string, externalId: string) => {
+    const id = ulid();
+    await db.insert(accountIntegrations).values({
+      id,
+      accountId: fixture.accountId,
+      provider: "github_app",
+      externalId,
+      displayName: label,
+      config: {
+        targetLogin: "o",
+        targetType: "Organization",
+        repositorySelection: "selected",
+        suspendedAt: null,
+        boundByUserId: null,
+        coverageSyncedAt: null,
+        capabilities: {
+          events: null,
+          appPermissions: null,
+          permissions: { metadata: "read", contents: "write", workflows: "write" },
+          checkedAt: new Date().toISOString(),
+        },
+      },
+      coverage: [old, next].map(({ repoUrl, verifiedOwner }) => {
+        const path = new URL(repoUrl).pathname.slice(1);
+        return { repoId: verifiedOwner.repositoryId, key: path, fullName: path };
+      }),
+    });
+    for (const route of [old, next]) {
+      await coverRepository(db, {
+        integrationId: id,
+        accountId: fixture.accountId,
+        repoUrl: route.repoUrl,
+        forgeRepoId: route.verifiedOwner.repositoryId,
+      });
+    }
+    return id;
+  };
+  const oldWinner = await install("original authority", "1919");
+  return {
+    fake,
+    oldWinner,
+    switch: async () => {
+      await db.transaction((tx) =>
+        setDefaultProjectRemote(tx, {
+          accountId: fixture.accountId,
+          projectId: be,
+          id: alternate.id,
+        }),
+      );
+      await db
+        .update(accountIntegrations)
+        .set({ disabledAt: new Date() })
+        .where(eq(accountIntegrations.id, oldWinner));
+      return install("wake authority", "2020");
+    },
+    expected: [{ dirName: "be", ...old, defaultBranch: original.defaultBranch }],
+  };
+}
+
 describe("manager start on an idle runtime", () => {
   async function sleepRuntime(db: TestDb, runtimeId: string) {
     await db
@@ -993,65 +1086,131 @@ describe("manager start on an idle runtime", () => {
     }
   });
 
-  it("arms a respawn on the idle runtime without sending", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const s = await scaffold(db);
-      const first = await startManager(db, s);
-      const [firstOwner] = (await db.select().from(taskEffects)).filter(
-        (e) => e.effectKind === "runtime_spawn",
-      );
-      if (!firstOwner) throw new Error("First spawn missing");
-      await db
-        .update(agents)
-        .set({
-          state: "unknown",
-          pid: null,
-          runtimeSpawnTerminalIncarnationId: sql`${agents.turnIncarnationId}`,
-        })
-        .where(eq(agents.id, first.agentId));
-      await sleepRuntime(db, s.runtimeId);
-      const { sendRuntimeCommand } = await import("@/server/runtime/commands");
-      vi.mocked(sendRuntimeCommand).mockClear();
+  it.each([
+    "legacy",
+    "switched_default",
+    "revoked_after_mark",
+    "explicit_empty",
+    "missing",
+  ] as const)(
+    "reconciles an idle manager's later respawn from its birth evidence: %s",
+    async (variant) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const s = await scaffold(db);
+        const converted =
+          variant === "switched_default" || variant === "revoked_after_mark"
+            ? await convertLinkedFixture(db, s)
+            : null;
+        if (variant === "explicit_empty")
+          await db.delete(projectLinks).where(eq(projectLinks.sourceProjectId, s.hostId));
+        const first = await startManager(db, s);
+        const [firstOwner] = (await db.select().from(taskEffects)).filter(
+          (e) => e.effectKind === "runtime_spawn",
+        );
+        if (!firstOwner) throw new Error("First spawn missing");
+        const [originalAgent] = await db.select().from(agents).where(eq(agents.id, first.agentId));
+        expect(firstOwner.state).toBe("succeeded");
+        const wakeWinner = await converted?.switch();
+        if (variant === "explicit_empty") {
+          await db.insert(projectLinks).values({
+            id: ulid(),
+            accountId: s.accountId,
+            sourceProjectId: s.hostId,
+            targetProjectId: s.linkedIds.be ?? "",
+          });
+        }
+        if (variant === "missing") {
+          await db
+            .update(taskEffects)
+            .set({
+              payload: sql`${taskEffects.payload} - 'firstStartLinkedRepos'`,
+            })
+            .where(eq(taskEffects.id, firstOwner.id));
+        }
+        await db
+          .update(agents)
+          .set({
+            state: "unknown",
+            pid: null,
+            runtimeSpawnTerminalIncarnationId: sql`${agents.turnIncarnationId}`,
+          })
+          .where(eq(agents.id, first.agentId));
+        await sleepRuntime(db, s.runtimeId);
+        const { sendRuntimeCommand } = await import("@/server/runtime/commands");
+        vi.mocked(sendRuntimeCommand).mockClear();
 
-      const respawned = await startManager(db, s);
-      expect(respawned.agentId).toBe(first.agentId);
-      expect(vi.mocked(sendRuntimeCommand)).not.toHaveBeenCalled();
-      const [owner] = (await pendingStarts(db)).filter(
-        (effect) => effect.effectKind === "runtime_spawn",
-      );
-      expect(owner).toBeDefined();
-      expect(
-        (await db.select().from(tasks).where(eq(tasks.id, firstOwner.taskId)))[0]?.runtimeId,
-      ).toBe(s.runtimeId);
-      expect((owner?.payload as { firstStart?: boolean }).firstStart).not.toBe(true);
-      const { hasRuntimeDueWork } = await import("@/server/runtime/idle");
-      expect(await hasRuntimeDueWork(db, s.runtimeId, new Date(Date.now() + 5_000))).toBe(true);
-      const authority = sessionAuthority(s.runtimeId, crypto.randomUUID(), 1);
-      await connectTestRuntime(db, s.runtimeId, { session: authority });
-      vi.mocked(authorityForRuntime).mockImplementation((id) =>
-        id === s.runtimeId ? authority : null,
-      );
-      const { runEffectSweep } = await import("@/server/task-state/effects/dispatcher");
-      if (!owner) throw new Error("Ordinary respawn repair missing");
-      await runEffectSweep(db, { effectIds: [owner.id], limit: 1 });
-      await flushBackgroundWork();
-      const spawns = vi
-        .mocked(sendRuntimeCommand)
-        .mock.calls.filter(([, command]) => command.type === "SpawnAgent");
-      expect(spawns).toHaveLength(1);
-      expect(spawns[0]?.[0]).toBe(s.runtimeId);
-      const command = spawns[0]?.[1];
-      if (command?.type !== "SpawnAgent") throw new Error("Respawn command missing");
-      expect(command.gitConfig ?? null).toBeNull();
-      expect(command.linkedRepos).toMatchObject(linkedRouteFixtures);
-      expect(
-        (await db.select().from(taskEffects).where(eq(taskEffects.id, owner.id)))[0]?.state,
-      ).toBe("succeeded");
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
+        const respawned = await startManager(db, s);
+        expect(respawned.agentId).toBe(first.agentId);
+        expect(vi.mocked(sendRuntimeCommand)).not.toHaveBeenCalled();
+        const [owner] = (await pendingStarts(db)).filter(
+          (effect) => effect.effectKind === "runtime_spawn",
+        );
+        expect(owner).toBeDefined();
+        expect(
+          (await db.select().from(tasks).where(eq(tasks.id, firstOwner.taskId)))[0]?.runtimeId,
+        ).toBe(s.runtimeId);
+        expect((owner?.payload as { firstStart?: boolean }).firstStart).not.toBe(true);
+        const { hasRuntimeDueWork } = await import("@/server/runtime/idle");
+        expect(await hasRuntimeDueWork(db, s.runtimeId, new Date(Date.now() + 5_000))).toBe(true);
+        const authority = sessionAuthority(s.runtimeId, crypto.randomUUID(), 1);
+        await connectTestRuntime(db, s.runtimeId, { session: authority });
+        vi.mocked(authorityForRuntime).mockImplementation((id) =>
+          id === s.runtimeId ? authority : null,
+        );
+        const { runEffectSweep } = await import("@/server/task-state/effects/dispatcher");
+        if (!owner) throw new Error("Ordinary respawn repair missing");
+        const revoke = vi.fn(async () => {
+          await db
+            .delete(projectLinks)
+            .where(
+              and(
+                eq(projectLinks.sourceProjectId, s.hostId),
+                eq(projectLinks.targetProjectId, s.linkedIds.be ?? ""),
+              ),
+            );
+        });
+        await runEffectSweep(db, {
+          effectIds: [owner.id],
+          limit: 1,
+          ...(variant === "revoked_after_mark" ? { afterRuntimeDispatchMarked: revoke } : {}),
+        });
+        await flushBackgroundWork();
+        const spawns = vi
+          .mocked(sendRuntimeCommand)
+          .mock.calls.filter(([, command]) => command.type === "SpawnAgent");
+        if (variant === "revoked_after_mark" || variant === "missing") {
+          expect(revoke).toHaveBeenCalledTimes(variant === "revoked_after_mark" ? 1 : 0);
+          expect(spawns).toHaveLength(0);
+          return;
+        }
+        expect(spawns).toHaveLength(1);
+        expect(spawns[0]?.[0]).toBe(s.runtimeId);
+        const command = spawns[0]?.[1];
+        if (command?.type !== "SpawnAgent") throw new Error("Respawn command missing");
+        expect(command.gitConfig ?? null).toBeNull();
+        expect(command.linkedRepos ?? []).toMatchObject(
+          converted?.expected ?? (variant === "explicit_empty" ? [] : linkedRouteFixtures),
+        );
+        if (converted) {
+          expect(
+            converted.fake.issued.map((issue) => [issue.integrationId, issue.forgeRepoId]),
+          ).toEqual([
+            [converted.oldWinner, "101"],
+            [wakeWinner, "101"],
+          ]);
+        }
+        expect(command.initialPrompt).toBe(originalAgent?.promptSnapshot);
+        expect(
+          (await db.select().from(taskEffects).where(eq(taskEffects.id, owner.id)))[0]?.state,
+        ).toBe("succeeded");
+      } finally {
+        uninstallFakeCoverage();
+        vi.unstubAllEnvs();
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
 });
 
 describe("formatLinkedRepoPromptBlock", () => {

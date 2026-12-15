@@ -27,9 +27,11 @@ import { runSendBoundary } from "../helpers/runtime-command-mocks";
 import { TEST_CONNECTION_ID, testSignalContext } from "../helpers/runtime-signal";
 import { parseCommitRefData } from "@/lib/commit-artifact";
 import {
+  accountIntegrations,
   agents,
   artifacts,
   events,
+  externalFailureCauses,
   projects,
   runtimes,
   taskEffects,
@@ -86,18 +88,64 @@ vi.mock("@/server/runtime/connection", async () => {
   });
 });
 
-// `amendGoalBase` fetches and messages the coordinator first; the arm under
-// test happens in the base write that follows.
-const { requestGitRebase } = vi.hoisted(() => ({
-  requestGitRebase: vi.fn((_db: TestDb, opts: { proposedBaseBranch?: string | null }) =>
-    Promise.resolve({ baseBranch: opts.proposedBaseBranch ?? "main" }),
-  ),
+// Keep the amendment's actual owner transaction and stub external Git I/O.
+let mockAmendExternalIo = false;
+const { checkAmendBranch, fetchAmend } = vi.hoisted(() => ({
+  checkAmendBranch: vi.fn(),
+  fetchAmend: vi.fn(),
 }));
-vi.mock("@/server/trpc/routers/task-orchestration", async () => {
-  const actual = await vi.importActual<typeof import("@/server/trpc/routers/task-orchestration")>(
-    "@/server/trpc/routers/task-orchestration",
-  );
-  return { ...actual, requestGitRebase };
+vi.mock("@/server/git/branch-rules", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/server/git/branch-rules")>();
+  return {
+    ...actual,
+    assertBranchRules: (...args: Parameters<typeof actual.assertBranchRules>) =>
+      mockAmendExternalIo ? Promise.resolve() : actual.assertBranchRules(...args),
+  };
+});
+vi.mock("@/server/engine/runtime-pinning", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/server/engine/runtime-pinning")>();
+  return {
+    ...actual,
+    checkSelectedBaseBranch: (...args: Parameters<typeof actual.checkSelectedBaseBranch>) => {
+      if (!mockAmendExternalIo) return actual.checkSelectedBaseBranch(...args);
+      checkAmendBranch(...args);
+      return Promise.resolve({ exists: true });
+    },
+  };
+});
+vi.mock("@/server/git/credentials", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/server/git/credentials")>();
+  return {
+    ...actual,
+    resolveGitCredential: (...args: Parameters<typeof actual.resolveGitCredential>) =>
+      mockAmendExternalIo && args[1].op === "fetch"
+        ? Promise.resolve({
+            envelope: TEST_SEALED_ENVELOPE,
+            authScheme: "github_token",
+            principal: "pat",
+            expiresAt: null,
+            coverageFence: null,
+            authority: null,
+          })
+        : actual.resolveGitCredential(...args),
+  };
+});
+vi.mock("@/server/engine/repo-fetch", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/server/engine/repo-fetch")>();
+  const ack = () => Promise.resolve({ accepted: true });
+  return {
+    ...actual,
+    sendTaskFetchRepo: (...args: Parameters<typeof actual.sendTaskFetchRepo>) => {
+      if (!mockAmendExternalIo) return actual.sendTaskFetchRepo(...args);
+      fetchAmend(...args);
+      return ack();
+    },
+    sendPinnedTaskFetchRepo: (...args: Parameters<typeof actual.sendPinnedTaskFetchRepo>) => {
+      if (!mockAmendExternalIo) return actual.sendPinnedTaskFetchRepo(...args);
+      fetchAmend(...args);
+      return ack();
+    },
+  };
 });
 
 vi.mock("@/server/runtime/commands", async (importOriginal) => {
@@ -179,6 +227,7 @@ async function openDb() {
 }
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   await destroyTestDatabase(pglite);
   pglite = undefined;
 });
@@ -404,6 +453,7 @@ beforeEach(async () => {
   sentCommands.length = 0;
   beforeReply = null;
   beforeRepoDispatch = null;
+  mockAmendExternalIo = false;
   resetRuntimeConnectionsForTests();
   resetTaskStateStoreForTests();
   resetUiHubForTests();
@@ -2255,6 +2305,173 @@ describe("commit artifact reconcile after a base change at a standing head", () 
     );
   }
 
+  async function pinSecondRepository(ctx: Awaited<ReturnType<typeof seed>>) {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const { insertProjectRemote } = await import("@/server/git/project-remotes");
+    const second = await ctx.db.transaction(async (tx) => {
+      const owner = {
+        accountId: ctx.accountId,
+        projectId: ctx.projectId,
+        origin: "https://github.com",
+        gitProvider: "github",
+        state: "attached",
+        defaultBranch: "main",
+      } as const;
+      await insertProjectRemote(tx, {
+        ...owner,
+        repoUrl: repository.repoUrl,
+        forgeRepoId: "1",
+      });
+      return insertProjectRemote(tx, {
+        ...owner,
+        name: "second",
+        repoUrl: "https://github.com/o/second",
+        forgeRepoId: "2",
+      });
+    });
+    const checkout = {
+      repoUrl: second.repoUrl,
+      verifiedOwner: { ...repository.verifiedOwner, repositoryId: "2" },
+    };
+    await ctx.db
+      .update(tasks)
+      .set({
+        remoteId: second.id,
+        deliveryCode: "required",
+        runtimeId: ctx.runtimeId,
+      })
+      .where(eq(tasks.id, ctx.taskId));
+    await ctx.db
+      .update(agents)
+      .set({
+        executionRepo: {
+          ...checkout,
+          kind: "git",
+          projectId: ctx.projectId,
+          effectiveRepoUrl: checkout.repoUrl,
+          gitProvider: "github",
+          defaultBranch: "main",
+          readOnly: false,
+        },
+      })
+      .where(eq(agents.id, ctx.coordinatorAgentId));
+    const appId = ulid();
+    const checkedAt = new Date().toISOString();
+    await ctx.db.insert(accountIntegrations).values({
+      id: appId,
+      accountId: ctx.accountId,
+      provider: "github_app",
+      externalId: "42",
+      displayName: "Second repository App",
+      accessMode: "all_projects",
+      config: {
+        targetLogin: "o",
+        targetType: "Organization",
+        repositorySelection: "selected",
+        suspendedAt: null,
+        boundByUserId: null,
+        coverageSyncedAt: checkedAt,
+        capabilities: {
+          events: null,
+          appPermissions: null,
+          permissions: { contents: "write", workflows: "write", metadata: "read" },
+          checkedAt,
+        },
+      },
+      coverage: [{ repoId: "2", fullName: "o/second", key: "o/second" }],
+    });
+    return { checkout, credentialKey: `app:${appId}` };
+  }
+
+  async function blockReconcile(
+    ctx: Awaited<ReturnType<typeof seed>>,
+    repoId: "1" | "2",
+    credentialKey: string,
+  ) {
+    await ctx.db.insert(externalFailureCauses).values({
+      id: ulid(),
+      accountId: ctx.accountId,
+      system: "git",
+      scopeKey: `repo:github:github.com:${repoId}`,
+      workKind: "commit_artifact_reconcile:ListBranchCommits",
+      credentialKey,
+      blockedAt: new Date(),
+      disposition: "access",
+    });
+  }
+
+  it("reconciles an amended stable head only on the task's pinned repository", async () => {
+    const ctx = await seedWithTwoCommits();
+    const { checkout, credentialKey } = await pinSecondRepository(ctx);
+    await updateTaskPolicy(ctx.db, ctx.taskId, { kind: "goal" });
+    await blockReconcile(ctx, "1", credentialKey);
+    await ctx.db.update(projects).set({ repoUrl: null }).where(eq(projects.id, ctx.projectId));
+
+    await observeHead(ctx);
+    reply = fullReply;
+    expect(await runReconciles(ctx.db)).toEqual(["settled"]);
+
+    await amendCaller(ctx).amendGoalBase({
+      projectId: ctx.projectId,
+      taskId: ctx.taskId,
+      baseBranch: "release",
+    });
+    expect(checkAmendBranch).toHaveBeenCalledWith(ctx.db, expect.objectContaining(checkout), {
+      branch: "release",
+    });
+    expect(fetchAmend).toHaveBeenCalledWith(
+      ctx.db,
+      expect.objectContaining({ runtimeId: ctx.runtimeId }),
+      expect.objectContaining({ repository: checkout, branch: "release" }),
+      expect.any(Object),
+    );
+    expect(await runReconciles(ctx.db)).toEqual(["settled"]);
+    expect(sentCommands.filter(({ type }) => type === "ListBranchCommits")).toEqual(
+      ["main", "release"].map((baseBranch) =>
+        expect.objectContaining({ type: "ListBranchCommits", ...checkout, baseBranch }),
+      ),
+    );
+  });
+
+  it("blocks the pinned walk on its own credential's denial", async () => {
+    const ctx = await seedWithTwoCommits();
+    const { credentialKey } = await pinSecondRepository(ctx);
+    await observeHead(ctx);
+    await blockReconcile(ctx, "2", credentialKey);
+    await runEffectSweep(ctx.db, { kinds: ["commit_artifact_reconcile"] });
+    expect(sentCommands).toEqual([]);
+    expect(await effectRows(ctx.db, ctx.taskId)).toEqual([
+      expect.objectContaining({ state: "dead" }),
+    ]);
+  });
+
+  it.each(["execution generation", "saved base"] as const)(
+    "does not apply a pinned reply after the %s changes",
+    async (changed) => {
+      const ctx = await seedWithTwoCommits();
+      await pinSecondRepository(ctx);
+      await observeHead(ctx);
+      reply = fullReply;
+      beforeReply = async () => {
+        if (changed === "execution generation") {
+          await ctx.db
+            .update(agents)
+            .set({ executionGeneration: sql`${agents.executionGeneration} + 1` })
+            .where(eq(agents.id, ctx.coordinatorAgentId));
+        } else {
+          await ctx.db.update(tasks).set({ baseBranch: "release" }).where(eq(tasks.id, ctx.taskId));
+        }
+      };
+      expect(await runReconciles(ctx.db)).toEqual(["retry_scheduled"]);
+      expect(await rows(ctx.db, ctx.taskId)).toEqual([
+        expect.objectContaining({ sha: sha("a"), retired: false }),
+        expect.objectContaining({ sha: sha("b"), retired: false }),
+      ]);
+      expect(await runReconciles(ctx.db)).toEqual(["settled"]);
+      expect(sentBases()).toEqual(["main", changed === "saved base" ? "release" : "main"]);
+    },
+  );
+
   /** Arm at the head and settle on a baseless walk that leaves `old` unpaired. */
   async function settlePartial(ctx: Awaited<ReturnType<typeof seed>>) {
     await observeHead(ctx);
@@ -2297,6 +2514,7 @@ describe("commit artifact reconcile after a base change at a standing head", () 
   }
 
   function amendCaller(ctx: Awaited<ReturnType<typeof seed>>) {
+    mockAmendExternalIo = true;
     return taskRouter.createCaller({
       db: ctx.db,
       session: {

@@ -44,8 +44,9 @@ type SetupTaskPatch = Partial<
 >;
 
 export interface SetupTaskMutationHooks {
-  /** Root preparation precedes the entity/card and task owners. */
+  /** Internal explicit confirmation; omitted by public setup requests. */
   goalBaseProvision?: { actor: { userId: string }; request: GoalBaseProvisionRequest };
+  /** Root preparation precedes the entity/card and task owners. */
   rootPrelock?: (tx: Tx) => Promise<void>;
   afterEligibility?: () => void | Promise<void>;
   /** `previous` is the locked row before this edit's patch. */

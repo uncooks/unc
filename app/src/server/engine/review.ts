@@ -1,4 +1,7 @@
 import type { FollowupBase } from "@/server/engine/followup-base";
+import { isDeepStrictEqual } from "node:util";
+import { loadAgentManagerAuthority } from "@/server/engine/manager-authority";
+import { loadScratchManagerLinkedRepos } from "@/server/engine/linked-repos";
 import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { terminalTeardownBackfillKey } from "./terminal-teardown-backfill";
 import { isTerminalTeardownBackfillProjectionOrigin } from "@/server/task-state/effects/pre-execution";
@@ -52,6 +55,7 @@ import {
   gitPushRequests,
   pendingAgentInputs,
   plans,
+  projectLinks,
   projects,
   resultAttempts,
   taskEffects,
@@ -72,6 +76,9 @@ import {
 import {
   buildExecutionSpawnGitConfig,
   resolveStoredAgentExecutionTarget,
+  resolveAgentSnapshotTarget,
+  snapshotsMatch,
+  type AgentExecutionTarget,
   spawnFailureMarker,
   spawnFailureMarkerFields,
   verifySpawnExecutionGeneration,
@@ -199,7 +206,7 @@ import { and, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm"
 import crypto from "node:crypto";
 import { ulid } from "ulid";
 import {
-  assertCodeTargetExecutionBinding,
+  CodeTargetRepositoryMismatchError,
   assertCodeTargetRepository,
   codeTargetWorktree,
   freezeCodeTargetLaunch,
@@ -1658,6 +1665,76 @@ export async function getFollowupCycleOwner(db: AppDb | Tx, taskId: string, cycl
   return state && reopenedOwnerMatchesState(reopened, state, cycle) ? owner : null;
 }
 
+async function lockReopenProjects(tx: Tx, hostId: string, target: AgentExecutionTarget) {
+  const targetId = target.snapshot.projectId;
+  const ids = hostId === targetId ? [hostId] : [hostId, targetId];
+  const locked = await tx
+    .select({ id: projects.id })
+    .from(projects)
+    .where(and(inArray(projects.id, ids), eq(projects.accountId, target.project.accountId)))
+    .orderBy(projects.id)
+    .for("share");
+  if (locked.length !== ids.length)
+    throw new CodeTargetRepositoryMismatchError("The task or checkout project no longer exists");
+  if (hostId !== targetId) {
+    const [link] = await tx
+      .select({ id: projectLinks.id })
+      .from(projectLinks)
+      .where(
+        and(
+          eq(projectLinks.accountId, target.project.accountId),
+          eq(projectLinks.sourceProjectId, hostId),
+          eq(projectLinks.targetProjectId, targetId),
+        ),
+      )
+      .for("share");
+    if (!link)
+      throw new CodeTargetRepositoryMismatchError("The checkout project link changed before reopen");
+  }
+}
+
+async function assertLockedReopenRepository(
+  tx: Tx,
+  expectedTask: typeof tasks.$inferSelect,
+  agent: typeof agents.$inferSelect,
+  prepared: AgentExecutionTarget,
+  lockedTask?: typeof tasks.$inferSelect,
+) {
+  const task =
+    lockedTask ?? (await tx.select().from(tasks).where(eq(tasks.id, expectedTask.id)).limit(1))[0];
+  const snapshot = agent.executionRepo;
+  if (
+    !task ||
+    task.projectId !== expectedTask.projectId ||
+    !snapshot ||
+    !snapshotsMatch(prepared.snapshot, snapshot) ||
+    agent.executionProjectId !== snapshot.projectId
+  ) {
+    throw new CodeTargetRepositoryMismatchError("The frozen agent checkout changed before reopen");
+  }
+  const scopedCodeTarget = agent.wireName === "coordinator";
+  if (
+    scopedCodeTarget &&
+    (!isDeepStrictEqual(task.codeTarget, expectedTask.codeTarget) ||
+      task.codeTargetEpoch !== expectedTask.codeTargetEpoch ||
+      task.codeTargetRemoteHeadSha !== expectedTask.codeTargetRemoteHeadSha ||
+      task.codeTargetAdoptFromSha !== expectedTask.codeTargetAdoptFromSha)
+  )
+    throw new CodeTargetRepositoryMismatchError("The code target changed before reopen");
+  const current = await resolveCodeTargetExecutionTarget(task, () =>
+    resolveAgentSnapshotTarget(tx, task, snapshot),
+  );
+  if (
+    current.pinnedRepository?.ref.remoteId !== prepared.pinnedRepository?.ref.remoteId ||
+    current.pinnedRepository?.baseBranch !== prepared.pinnedRepository?.baseBranch
+  ) {
+    throw new CodeTargetRepositoryMismatchError(
+      "The selected repository or branch changed before reopen",
+    );
+  }
+  if (scopedCodeTarget) assertCodeTargetRepository(task, current, freezeCodeTargetLaunch(task));
+}
+
 /** Handoff authority joins the shared pre-task reopen resource hook. */
 function followupPrelock(
   options: IntegrationReopenOptions,
@@ -2080,15 +2157,8 @@ async function reopenCompletedTaskForAgentInOutboxBoundary(
             taskId,
             opts.authenticatedIntegrationDelivery,
           );
+        await assertLockedReopenRepository(tx, task, lockedAgent, executionTarget);
         if (task.codeTarget) {
-          const [lockedTask] = await tx.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
-          if (
-            !lockedTask ||
-            lockedTask.codeTargetEpoch !== task.codeTargetEpoch ||
-            lockedTask.codeTargetRemoteHeadSha !== task.codeTargetRemoteHeadSha ||
-            JSON.stringify(lockedTask.codeTarget) !== JSON.stringify(task.codeTarget)
-          )
-            return declineAgentLiveTransition("task_not_reopenable");
           const [activePush] = await tx
             .select({ id: gitPushRequests.id })
             .from(gitPushRequests)
@@ -2113,12 +2183,6 @@ async function reopenCompletedTaskForAgentInOutboxBoundary(
             .limit(1);
           if (activePush || cleanup)
             return declineAgentLiveTransition("code_target_reopen_pending_disposition");
-          await assertCodeTargetExecutionBinding(
-            tx,
-            lockedTask,
-            lockedAgent.executionRepo,
-            codeTargetLaunch ? { ...codeTargetLaunch, epoch: task.codeTargetEpoch } : undefined,
-          );
         }
         if (
           opts.terminalMemoryRepair &&
@@ -2344,11 +2408,13 @@ async function reopenCompletedTaskForAgentInOutboxBoundary(
       {
         lockTaskStateBeforeAgent: true,
         beforeTaskLock: followupPrelock(opts, taskId, rt.id),
-        afterRuntimeAuthority: (tx) =>
-          prelockReopenParticipants(tx, {
+        afterRuntimeAuthority: async (tx) => {
+          await prelockReopenParticipants(tx, {
             reviewPrelock: opts.reviewPrelock,
             reopenParticipants: opts.reopenParticipants,
-          }),
+          });
+          await lockReopenProjects(tx, task.projectId, executionTarget);
+        },
       },
     );
   } catch (error) {
@@ -2575,11 +2641,29 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
     if (state?.phase !== "closed" || closedWitness === null) return false;
     try {
       const transition = await runGuardedReopenCommand(db, {
-        beforeTaskLock: (tx) =>
-          prelockReopenParticipants(tx, {
+        beforeTaskLock: async (tx) => {
+          await prelockReopenParticipants(tx, {
             ...opts,
             beforeTaskLock: followupPrelock(opts, taskId, agent.runtimeId ?? task.runtimeId),
-          }),
+          });
+          await lockReopenProjects(tx, task.projectId, executionTarget);
+        },
+        assertReopenOwners: async (tx, lockedTask) => {
+          const [lockedAgent] = await tx
+            .select()
+            .from(agents)
+            .where(and(eq(agents.id, agent.id), eq(agents.taskId, task.id)))
+            .for("share");
+          if (
+            !lockedAgent ||
+            lockedAgent.executionGeneration !== agent.executionGeneration ||
+            lockedAgent.turnIncarnationId !== agent.turnIncarnationId
+          )
+            throw new CodeTargetRepositoryMismatchError(
+              "Agent execution owner changed before reopen",
+            );
+          await assertLockedReopenRepository(tx, task, lockedAgent, executionTarget, lockedTask);
+        },
         taskId,
         terminalEventId: closedWitness.eventId,
         commandId: `conversation-followup:${closedWitness.eventId}:${String(agent.id)}:${String(agent.executionGeneration)}`,
@@ -2811,6 +2895,7 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
       deferCapacityToStartEffect: true,
     },
     async ({ tx, runtime, agent: snapshot }) => {
+      await assertLockedReopenRepository(tx, task, snapshot, executionTarget);
       let lockedAgent: typeof agents.$inferSelect | undefined = snapshot;
       if (opts.source === "user" && opts.userId !== "") {
         await resetCounterForUserActionInTransaction(tx, lockedAgent, {
@@ -3057,11 +3142,13 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
     },
     {
       beforeTaskLock: followupPrelock(opts, taskId, rt.id),
-      afterRuntimeAuthority: (tx) =>
-        prelockReopenParticipants(tx, {
+      afterRuntimeAuthority: async (tx) => {
+        await prelockReopenParticipants(tx, {
           reviewPrelock: opts.reviewPrelock,
           reopenParticipants: opts.reopenParticipants,
-        }),
+        });
+        await lockReopenProjects(tx, task.projectId, executionTarget);
+      },
     },
   );
   if (liveClaim.kind !== "committed") {
@@ -3153,6 +3240,17 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
             .where(eq(users.id, task.createdBy))
         : [];
 
+    const linkedRepos =
+      executionTarget.snapshot.kind === "scratch" &&
+      (await loadAgentManagerAuthority(db, claimedAgent.id))
+        ? ((await loadScratchManagerLinkedRepos(db, {
+            agent: claimedAgent,
+            hostProject: project,
+            runtimeId: rt.id,
+            actor: { userId: task.createdBy },
+            prepareCredentials: true,
+          })) ?? [])
+        : [];
     await executeDurableSpawn({
       db,
       coordinatorRuntimeId: rt.id,
@@ -3165,6 +3263,7 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
       effort: resolveSpawnEffort(agent.agentConfig, rt.availableAdapters),
       sessionId: claimedAgent.sessionId ?? undefined,
       codeTargetLaunch,
+      linkedRepos,
       gitConfig: codeTargetLaunch
         ? await buildExecutionSpawnGitConfig(db, executionTarget, {
             worktree: (repo) => codeTargetWorktree(codeTargetLaunch, taskBaseBranch(task, repo)),

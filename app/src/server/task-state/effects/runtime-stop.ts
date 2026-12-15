@@ -1,3 +1,4 @@
+import { verifiedGitRepositorySchema } from "@/server/git/verified-repository-owner";
 import { describeLockContention } from "@/server/db/error";
 import {
   createSendWitness,
@@ -804,10 +805,16 @@ export async function handleRuntimeStopEffect(
           { ...stopArgs, cleanup: true },
         );
         try {
+          const repository = invalidationCleanup.verifiedOwner
+            ? verifiedGitRepositorySchema.parse({
+                repoUrl: invalidationCleanup.repoUrl,
+                verifiedOwner: invalidationCleanup.verifiedOwner,
+              })
+            : undefined;
           if (invalidationCleanup.worktreePath !== "")
             await sendRuntimeCommand(
               runtimeId,
-              removeWorktreeCommand(undefined, invalidationCleanup.worktreePath, {
+              removeWorktreeCommand(repository, invalidationCleanup.worktreePath, {
                 agentId: effect.agentId,
                 executionGeneration,
                 spawnIncarnationId,

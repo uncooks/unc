@@ -345,6 +345,7 @@ export const EFFECT_INTENT_SPECS = {
         runtimeId: z.string().min(1).nullable(),
         executionGeneration: z.number().int().nonnegative(),
         spawnIncarnationId: z.string().min(1).nullable(),
+        repository: verifiedGitRepositorySchema.optional(),
         purgeSessions: z.boolean().optional(),
         deleteAllUploads: z.boolean().optional(),
         archiveRetirement: archiveRetirementCleanupSchema.optional(),
@@ -495,6 +496,13 @@ export const EFFECT_INTENT_SPECS = {
         branch: z.string().min(1),
         /** The physical repository authority captured with the branch observation. */
         repository: verifiedGitRepositorySchema.optional(),
+        /** Pinned local reads carry an observed credential identity, never a token. */
+        pinned: z
+          .strictObject({
+            executionGeneration: z.number().int().nonnegative(),
+            credentialKey: z.string().min(1),
+          })
+          .optional(),
         /** The task's resolved base when this was armed. Diagnostic only: the
          * handler re-resolves the base from the task and project on every
          * attempt and fences the apply on it. Null for a repo-less project and
