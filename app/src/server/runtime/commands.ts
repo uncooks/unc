@@ -8,6 +8,7 @@ import {
   type RuntimeDispatchFence,
 } from "./dispatch-policy";
 import type { GitAuthScheme, ResolvedGitCredential } from "@/server/git/credentials";
+import type { VerifiedGitRepository } from "@/server/git/verified-repository-owner";
 import type { CoverageFence } from "@/lib/connection-label";
 import { runtimeEnvBinding, type SealedEnvelope } from "@/lib/sealed-secret";
 import { requireSecretBinding } from "@/server/kbs/bindings";
@@ -443,14 +444,9 @@ export function worktreeStatusCommand(
   };
 }
 
-export function inspectGitMergeCommand(input: {
-  agentId: string;
-  repoUrl: string;
-  submittedSha: string;
-  acceptedHeadSha?: string;
-  mergeSha: string;
-  canonicalBranchRef?: string;
-}): Extract<RuntimeCommandBody, { type: "InspectGitMerge" }> {
+export function inspectGitMergeCommand(
+  input: Omit<Extract<RuntimeCommandBody, { type: "InspectGitMerge" }>, "type">,
+): Extract<RuntimeCommandBody, { type: "InspectGitMerge" }> {
   return { type: "InspectGitMerge", ...input };
 }
 
@@ -467,13 +463,9 @@ export function inspectGitMergeCommand(input: {
  * in `known`, which is what lets a row whose commit is unreachable but not yet
  * pruned still be recognised.
  */
-export function listBranchCommitsCommand(input: {
-  agentId: string;
-  repoUrl: string;
-  branch: string;
-  baseBranch?: string;
-  knownShas: string[];
-}): Extract<RuntimeCommandBody, { type: "ListBranchCommits" }> {
+export function listBranchCommitsCommand(
+  input: Omit<Extract<RuntimeCommandBody, { type: "ListBranchCommits" }>, "type">,
+): Extract<RuntimeCommandBody, { type: "ListBranchCommits" }> {
   return { type: "ListBranchCommits", ...input };
 }
 
@@ -493,7 +485,7 @@ export function prepareRepoCommand(
 
 export function fetchRepoCommand(
   agentId: string,
-  repoUrl: string,
+  repository: VerifiedGitRepository,
   credential: ResolvedGitCredential,
   branch?: string,
   deadlineMs?: number,
@@ -503,7 +495,7 @@ export function fetchRepoCommand(
     ...(deadlineMs === undefined ? {} : { deadlineMs }),
     ...(branch === undefined ? {} : { branch }),
     agentId,
-    repoUrl,
+    ...repository,
     gitToken: credential.envelope,
     authScheme: credential.authScheme,
   };

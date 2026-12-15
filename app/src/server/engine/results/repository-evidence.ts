@@ -2,6 +2,7 @@ import { GitProviderError } from "@/server/git/errors";
 import { forgeFailureDetail } from "@/server/engine/chat-failure-copy";
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 import type { ResolvedGitCredential } from "@/server/git/credentials";
+import type { VerifiedGitRepository } from "@/server/git/verified-repository-owner";
 import type { RepoRuntimeDispatchOptions } from "@/server/engine/repo-runtime";
 import type { AppDb } from "@/server/db/client";
 import type { agents, tasks } from "@/server/db/schema";
@@ -154,7 +155,7 @@ export async function inspectRepositoryMergeLineage(input: {
   task: Pick<typeof tasks.$inferSelect, "id" | "projectId" | "runtimeId">;
   agent: Pick<typeof agents.$inferSelect, "id" | "taskId" | "runtimeId"> | null;
   agentId: number | null;
-  repoUrl: string;
+  repository: VerifiedGitRepository;
   credential: ResolvedGitCredential;
   submittedSha: string;
   acceptedHeadSha: string;
@@ -192,7 +193,7 @@ export async function inspectRepositoryMergeLineage(input: {
         target,
         {
           agentId: String(input.agentId ?? "repository"),
-          repoUrl: input.repoUrl,
+          repository: input.repository,
           credential: input.credential,
         },
         {
@@ -215,7 +216,7 @@ export async function inspectRepositoryMergeLineage(input: {
         target,
         inspectGitMergeCommand({
           agentId: String(input.agentId ?? "repository"),
-          repoUrl: input.repoUrl,
+          ...input.repository,
           submittedSha: input.submittedSha,
           acceptedHeadSha: input.acceptedHeadSha,
           mergeSha: input.mergeSha,

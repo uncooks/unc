@@ -215,6 +215,11 @@ const productionCreateGitProvider = vi.hoisted(() =>
 );
 // Keep cyclic engine consumers on the same spy without mutating the actual factory.
 vi.mock("@/server/git/provider", { spy: true });
+vi.mock("@/server/git/credentials", async (original) => ({
+  ...(await original<typeof import("@/server/git/credentials")>()),
+  verifyGitTransportOwner: () =>
+    Promise.resolve({ provider: "github", forgeOrigin: "https://github.com", repositoryId: "7" }),
+}));
 // Passthrough, so a test can hold the webhook's inline sweep and run the
 // reconcile effect itself.
 vi.mock("@/server/task-state/effects/dispatcher", { spy: true });
@@ -259,7 +264,20 @@ async function seedPublishedResult(
   const submittedHeadSha = n.toString(16).padStart(40, "1").slice(-40);
   await db
     .update(agents)
-    .set({ runtimeId: runtime.runtimeId, branchName: branch })
+    .set({
+      runtimeId: runtime.runtimeId,
+      branchName: branch,
+      executionRepo: {
+        kind: "git",
+        projectId: seeded.projectId,
+        repoUrl: "https://github.com/o/r",
+        effectiveRepoUrl: "https://github.com/o/r",
+        verifiedOwner: { provider: "github", forgeOrigin: "https://github.com", repositoryId: "7" },
+        gitProvider: "github",
+        defaultBranch: "main",
+        readOnly: false,
+      },
+    })
     .where(eq(agents.id, seeded.coordinator.id));
   await db.insert(artifacts).values({
     id: ulid(),

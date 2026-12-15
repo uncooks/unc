@@ -35,6 +35,7 @@ import {
  * from acquiring two independently maintained runtime-kind lists.
  */
 import { z } from "zod";
+import { verifiedGitRepositorySchema } from "@/server/git/verified-repository-owner";
 import { NOTIFICATION_CATEGORIES } from "@/lib/notification-categories";
 import { effectiveFirstStartLaunchSpecSchema } from "@/server/task-state/effective-launch";
 import { goalStartWitnessSchema } from "@/server/task-state/goal-start-witness";
@@ -507,6 +508,8 @@ export const EFFECT_INTENT_SPECS = {
         agentId: z.number().int().positive(),
         /** The branch the agent was assigned, which is the ref the runtime walks. */
         branch: z.string().min(1),
+        /** The physical repository authority captured with the branch observation. */
+        repository: verifiedGitRepositorySchema.optional(),
         /** The task's resolved base when this was armed. Diagnostic only: the
          * handler re-resolves the base from the task and project on every
          * attempt and fences the apply on it. Null for a repo-less project and

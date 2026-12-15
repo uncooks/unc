@@ -44,7 +44,8 @@ import {
   withPrArtifactRepository,
   type VerifiedPrIdentity,
 } from "@/server/engine/pr-artifact-repository";
-import { projectRepoSelection, requireRepo, type RepoProject } from "@/server/engine/repo";
+import { projectRepoSelection, type RepoProject } from "@/server/engine/repo";
+import { executionGitRepository } from "@/server/git/verified-repository-owner";
 import { sendTaskFetchRepo } from "@/server/engine/repo-fetch";
 import { RepoRuntimeTargetError, resolveRepoRuntimeTarget } from "@/server/engine/repo-runtime";
 import {
@@ -411,7 +412,6 @@ export async function publishMergeConflictNotice(
   notice: MergeConflictNotice,
   options: { retryErrors?: boolean; checkpoint?: (tx: Tx) => Promise<void> } = {},
 ): Promise<void> {
-  const repo = requireRepo(project);
   const { prNumber, targetBranch } = payload;
   const { task, coordinator, artifact, event: insertedEvent } = notice;
   if (
@@ -424,6 +424,16 @@ export async function publishMergeConflictNotice(
   try {
     const resolution = await resolveRepoRuntimeTarget(db, task, coordinator);
     if (resolution.outcome === "available") {
+      const repository = executionGitRepository(coordinator.executionRepo);
+      if (
+        !repository ||
+        repository.verifiedOwner.provider !== payload.repository.provider ||
+        repository.verifiedOwner.repositoryId !== payload.repository.forgeRepoId
+      )
+        throw new RepoRuntimeTargetError(
+          "unavailable",
+          "Repository execution identity unavailable",
+        );
       const credential = await resolveGitCredential(db, {
         projectId: project.id,
         op: "fetch",
@@ -432,7 +442,7 @@ export async function publishMergeConflictNotice(
       await sendTaskFetchRepo(
         db,
         resolution.target,
-        { agentId: String(coordinator.id), repoUrl: repo.repoUrl, credential },
+        { agentId: String(coordinator.id), repository, credential },
         // The durable notice handler propagates a certified refusal to the dispatcher.
         options.retryErrors ? { nonWaiting: true } : {},
       );
