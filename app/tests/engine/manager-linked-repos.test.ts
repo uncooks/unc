@@ -1139,6 +1139,16 @@ describe("manager start on an idle runtime", () => {
         await sleepRuntime(db, s.runtimeId);
         const { sendRuntimeCommand } = await import("@/server/runtime/commands");
         vi.mocked(sendRuntimeCommand).mockClear();
+        const { acceptRuntimeCommand } = await import("../helpers/runtime-command-mocks");
+        let acceptedSpawns = 0;
+        vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+          const ack = await acceptRuntimeCommand(...args);
+          if (args[1].type === "SpawnAgent") {
+            acceptedSpawns++;
+            await reportSpawn(db, args[1], true);
+          }
+          return ack;
+        });
 
         const respawned = await startManager(db, s);
         expect(respawned.agentId).toBe(first.agentId);
@@ -1181,10 +1191,12 @@ describe("manager start on an idle runtime", () => {
           .mock.calls.filter(([, command]) => command.type === "SpawnAgent");
         if (variant === "revoked_after_mark" || variant === "missing") {
           expect(revoke).toHaveBeenCalledTimes(variant === "revoked_after_mark" ? 1 : 0);
-          expect(spawns).toHaveLength(0);
+          expect(spawns).toHaveLength(variant === "revoked_after_mark" ? 1 : 0);
+          expect(acceptedSpawns).toBe(0);
           return;
         }
         expect(spawns).toHaveLength(1);
+        expect(acceptedSpawns).toBe(1);
         expect(spawns[0]?.[0]).toBe(s.runtimeId);
         const command = spawns[0]?.[1];
         if (command?.type !== "SpawnAgent") throw new Error("Respawn command missing");
