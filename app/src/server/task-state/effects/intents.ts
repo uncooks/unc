@@ -1,4 +1,9 @@
 import {
+  purgeRepositorySchema,
+  sessionPurgeAddressSchema,
+  sessionPurgeOwnerSchema,
+} from "@/server/engine/session-purge-owner";
+import {
   reportedProcessIdentitiesSchema,
   runtimeProcessingFailurePayloadSchema,
 } from "@/server/runtime/runtime-processing-failure-contract";
@@ -223,15 +228,13 @@ const ordinaryRuntimeStopPayloadSchema = z
     validatorRecycleToken: z.string().min(1).optional(),
     goalAcceptanceFreezeToken: z.string().min(1).optional(),
     conversationRolloverId: z.string().min(1).optional(),
-    executionInvalidationCleanup: z
-      .object({
+    executionInvalidationCleanup: purgeRepositorySchema
+      .extend({
         supersedingExecutionGeneration: z.number().int().positive(),
         worktreePath: z.string(),
-        repoUrl: z.string().nullable(),
         purgeSession: z.boolean(),
         reconciliationWitnessId: z.string().min(1).optional(),
       })
-      .strict()
       .optional(),
   })
   .strict();
@@ -354,16 +357,7 @@ export const EFFECT_INTENT_SPECS = {
         parentEffectId: z.string().min(1),
         cycle: z.number().int().nonnegative(),
         runtimeId: z.string().min(1),
-        sessions: z
-          .array(
-            z
-              .object({
-                agentId: z.number().int().positive(),
-                repoUrl: z.string().nullable(),
-              })
-              .strict(),
-          )
-          .max(256),
+        sessions: z.array(sessionPurgeAddressSchema).max(256),
       })
       .strict(),
   ),
@@ -435,17 +429,7 @@ export const EFFECT_INTENT_SPECS = {
     z
       .object({
         deleteAllUploads: z.boolean().optional(),
-        sessionOwners: z
-          .array(
-            z
-              .object({
-                agentId: z.number().int().positive(),
-                runtimeId: z.string().min(1),
-                repoUrl: z.string().nullable(),
-              })
-              .strict(),
-          )
-          .max(256),
+        sessionOwners: z.array(sessionPurgeOwnerSchema).max(256),
       })
       .strict(),
   ),
