@@ -274,32 +274,36 @@ describe("shared secret-operation protocol corpus", () => {
         { denied: "repository_identity_mismatch", repositoryObservation: githubRoute },
       ]),
     );
-    for (const provider of ["github", "gitlab"] as const) {
-      const values = providerAcks(
-        `provider-verifyGitPatRepository-${provider}`,
-        "verifyGitPatRepository",
-      );
-      expect(values).toContainEqual({
-        denied: "repository_identity_mismatch",
-        repositoryObservation: expect.objectContaining({ gitProvider: provider, repoId: "18" }),
-      });
-      if (provider === "gitlab")
-        expect(values).toContainEqual(
-          expect.objectContaining({
-            denied: "membership_expired",
-            repositoryObservation: expect.objectContaining({ gitProvider: "gitlab", repoId: "17" }),
-          }),
-        );
-    }
+    expect(
+      providerAcks("provider-verifyGitPatRepository-github", "verifyGitPatRepository"),
+    ).toContainEqual({ denied: "write_denied", repositoryObservation: githubRoute });
+    const gitlabRoute: RepositoryObservation = {
+      gitProvider: "gitlab",
+      repoId: "18",
+      repoUrl: "https://gitlab.example/team/repo",
+    };
+    expect(
+      providerAcks("provider-verifyGitPatRepository-gitlab", "verifyGitPatRepository"),
+    ).toEqual(
+      expect.arrayContaining([
+        { denied: "repository_identity_mismatch", repositoryObservation: gitlabRoute },
+        expect.objectContaining({
+          denied: "membership_expired",
+          repositoryObservation: { ...gitlabRoute, repoId: "17" },
+        }),
+      ]),
+    );
     const bot = providerAcks("provider-gitlabBotCoverage", "gitlabBotCoverage");
-    const directProject = expect.objectContaining({ gitProvider: "gitlab" });
+    const directProjects: RepositoryObservation[] = [
+      { gitProvider: "gitlab", repoId: "91", repoUrl: "https://gitlab.example/Team/Platform" },
+    ];
     expect(bot).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
           memberships: expect.any(Array),
-          repositoryObservations: expect.arrayContaining([directProject]),
+          repositoryObservations: directProjects,
         }),
-        { denied: "transient", repositoryObservations: expect.arrayContaining([directProject]) },
+        { denied: "transient", repositoryObservations: directProjects },
       ]),
     );
   });
