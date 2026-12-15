@@ -1729,7 +1729,7 @@ const taskCrudRouter = router({
               (repositoryPatch.baseBranch !== undefined &&
                 repositoryPatch.baseBranch !== task.baseBranch))
           )
-            await revokeGoalBaseProvisionIntent(tx, task.id);
+            await revokeGoalBaseProvisionIntent(tx, task.id, ctx.session.user.id);
           await recordHumanTaskAction(tx, { taskId: input.taskId, userId: ctx.session.user.id });
           const updatedRows = await tx
             .select()
