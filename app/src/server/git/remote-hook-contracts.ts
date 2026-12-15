@@ -246,6 +246,17 @@ export const remoteHookRetryEnvelopeSchema = fanoutInput.extend({
   deliveryId: z.string().min(1).max(1024),
   target: remoteHookTargetSchema,
   source: remoteHookDeliverySourceSchema,
+  /** Written only by transport at first direct binding; null records no winner. */
+  automationWitness: z
+    .strictObject({
+      kind: z.enum(["github_app", "gitlab_bot", "pat"]),
+      integrationId: id,
+      installationId: repositoryId.nullable(),
+      lifecycleRevision: revision,
+      accessRevision: revision,
+    })
+    .nullable()
+    .optional(),
 });
 export type RemoteHookRetryEnvelope = z.infer<typeof remoteHookRetryEnvelopeSchema>;
 

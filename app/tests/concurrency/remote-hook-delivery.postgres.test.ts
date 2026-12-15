@@ -130,12 +130,12 @@ describePostgres("remote webhook transport", () => {
     };
   }
 
-  async function app() {
+  async function app(id = "installation", externalId = "42") {
     await first.db.insert(accountIntegrations).values({
-      id: "installation",
+      id,
       accountId,
       provider: "github_app",
-      externalId: "42",
+      externalId,
       accessMode: "all_projects",
       displayName: "GitHub App",
       config: {
@@ -233,6 +233,110 @@ describePostgres("remote webhook transport", () => {
     await expect(
       remoteHookDelivery.ingest(first.db, { ...direct(github), bodySha256: "b".repeat(64) }, admit),
     ).rejects.toBeInstanceOf(WebhookDeliveryConflictError);
+  });
+
+  it("replays direct evidence with the same automation winner, and never expands a null witness", async () => {
+    const a = await remote("a", "ra", "shared");
+    const fail: RemoteHookConsumer = () => Promise.reject(new Error("pause admission"));
+    const noWinner = {
+      ...direct(a, "no-winner"),
+      automationWitness: {
+        kind: "github_app",
+        integrationId: "installation",
+        installationId: "42",
+        lifecycleRevision: 0,
+        accessRevision: 0,
+      },
+    } satisfies RemoteHookRetryEnvelope;
+    await expect(remoteHookDelivery.ingest(first.db, noWinner, fail)).rejects.toThrow(
+      "pause admission",
+    );
+    await app();
+    expect(
+      await remoteHookDelivery.ingest(first.db, noWinner, (_, delivery) => {
+        expect(delivery.input.automationWitness).toBeNull();
+        expect(delivery.automation).toBeNull();
+        return Promise.resolve("admitted");
+      }),
+    ).toBe("admitted");
+
+    const same = direct(a, "same-winner");
+    await expect(remoteHookDelivery.ingest(first.db, same, fail)).rejects.toThrow(
+      "pause admission",
+    );
+    await first.db
+      .update(accountIntegrations)
+      .set({ lifecycleRevision: 4, accessRevision: 6 })
+      .where(eq(accountIntegrations.id, "installation"));
+    const [sameReceipt] = await first.db
+      .select()
+      .from(webhookDeliveries)
+      .where(eq(webhookDeliveries.deliveryId, same.deliveryId));
+    const replayAt = must(sameReceipt?.nextAttemptAt, "same-winner replay");
+    expect(
+      await recoverRemoteHookDeliveries(
+        first.db,
+        (_, delivery) => {
+          expect(delivery.input.automationWitness).toMatchObject({
+            integrationId: "installation",
+            lifecycleRevision: 0,
+            accessRevision: 0,
+          });
+          expect(delivery.automation).toMatchObject({
+            integrationId: "installation",
+            lifecycleRevision: 4,
+            accessRevision: 6,
+          });
+          return Promise.resolve("admitted");
+        },
+        { now: replayAt },
+      ),
+    ).toEqual({ retried: 1, failed: 0 });
+
+    const lost = direct(a, "lost-winner");
+    await expect(remoteHookDelivery.ingest(first.db, lost, fail)).rejects.toThrow(
+      "pause admission",
+    );
+    await first.db.delete(accountIntegrations).where(eq(accountIntegrations.id, "installation"));
+    await app("replacement", "43");
+    const consumer = vi.fn(admit);
+    expect(await remoteHookDelivery.ingest(first.db, lost, consumer)).toBe("rejected");
+    expect(consumer).not.toHaveBeenCalled();
+    const [rejected] = await first.db
+      .select()
+      .from(webhookDeliveries)
+      .where(eq(webhookDeliveries.deliveryId, lost.deliveryId));
+    expect(rejected).toMatchObject({ status: "done", remoteOutcome: "rejected" });
+    expect(rejected?.remoteRetry?.automationWitness?.integrationId).toBe("installation");
+  });
+
+  it("does not rediscover a completed historical installation delivery", async () => {
+    const envelope = installation("legacy-installation-receipt");
+    await first.db.insert(webhookDeliveries).values({
+      id: "legacy-installation-receipt",
+      scope: "installation",
+      installationId: envelope.installationId,
+      deliveryId: envelope.deliveryId,
+      event: envelope.event,
+      bodySha256: envelope.bodySha256,
+      status: "done",
+      completedAt: now(),
+    });
+    const discovery = vi.fn(() =>
+      Promise.reject(new Error("completed receipt must not rediscover")),
+    );
+    const consumer = vi.fn(admit);
+    expect(await remoteHookDelivery.fanout(first.db, envelope, discovery, consumer)).toBe(
+      "duplicate",
+    );
+    await expect(
+      remoteHookDelivery.fanout(first.db, { ...envelope, event: "different" }, discovery, consumer),
+    ).rejects.toBeInstanceOf(WebhookDeliveryConflictError);
+    expect(discovery).not.toHaveBeenCalled();
+    expect(consumer).not.toHaveBeenCalled();
+    const [receipt] = await first.db.select().from(webhookDeliveries);
+    expect(receipt?.installationFanout).toBeNull();
+    expect(await first.db.select().from(webhookInstallationTargets)).toEqual([]);
   });
 
   it("keeps the first recipients during backoff and refreshes the same winning source on resend", async () => {
