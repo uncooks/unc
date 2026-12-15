@@ -1493,7 +1493,8 @@ async function seedPublishedResultWithProviderKindProposal(db: AppDb, n: number)
 beforeEach(async () => {
   const provider =
     await vi.importActual<typeof import("@/server/git/provider")>("@/server/git/provider");
-  vi.spyOn(provider.RuntimeGitProvider.prototype, "probe").mockResolvedValue({
+  const { RuntimeGitProvider } = await import("@/server/git/provider");
+  vi.spyOn(RuntimeGitProvider.prototype, "probe").mockResolvedValue({
     gitProvider: "github",
     defaultBranch: "main",
     repoId: "7",
