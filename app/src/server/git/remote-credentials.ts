@@ -34,6 +34,7 @@ import {
 } from "./remote-connection";
 import { effectiveGitRepoUrl, repositoryCoordinates, sameRepositoryUrl } from "./repo-url";
 import type { PinnedExecutionRepository } from "./task-repository";
+import type { SetupActor } from "./setup-actor";
 import { assertUserCredentialFence } from "./user-credential-fence";
 
 async function issue(
@@ -78,12 +79,16 @@ function provider(
   db: AppDb,
   anchor: RemoteAnchor,
   onUsed?: (credential: ResolvedGitCredential) => void,
-  selected?: { taskId?: string; recipe?: BaseBranchProvisionPayload },
+  options?:
+    | { kind: "execution"; taskId?: string; recipe?: BaseBranchProvisionPayload }
+    | { kind: "setup"; actor?: SetupActor },
 ) {
+  const selected = options?.kind === "execution" ? options : undefined;
   return new RuntimeGitProvider(
     db,
     {
       remote: anchor,
+      setupActor: options?.kind === "setup" ? options.actor : undefined,
       taskId: selected?.taskId,
       ...(selected?.recipe && selected.taskId
         ? { baseProvision: { taskId: selected.taskId, recipe: selected.recipe } }
@@ -141,7 +146,11 @@ export async function createSelectedBranchProvider(
     anchor.forgeRepoId !== selected.verifiedOwner.repositoryId
   )
     throw new CoverageChangedError();
-  return provider(db, anchor, undefined, { taskId: selected.taskWitness?.id, recipe });
+  return provider(db, anchor, undefined, {
+    kind: "execution",
+    taskId: selected.taskWitness?.id,
+    recipe,
+  });
 }
 
 /** @public Transient, not a write to the project/branch cache. */
@@ -412,7 +421,7 @@ export async function probeRemote(
       kid = credential.envelope.kid;
       if (credential.expiresAt) deadline = Math.min(deadline, credential.expiresAt.getTime());
     },
-    setupActor,
+    { kind: "setup", actor: setupActor },
   );
   if (admit) await db.transaction((tx) => admit(tx, anchor));
   const { repoId, gitProvider, defaultBranch } = await runtime.probe();

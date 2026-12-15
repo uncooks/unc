@@ -1,4 +1,5 @@
 import { remoteAnchorSchema } from "./remote-credential-contract";
+import { setupActorSchema, lockSetupDispatch, type SetupActor } from "./setup-actor";
 import { TRPCError } from "@trpc/server";
 import {
   baseBranchProvisionPayloadSchema,
@@ -167,6 +168,7 @@ export interface HookCleanupLeaseOwner {
 interface ProviderSnapshot {
   remote?: RemoteAnchor;
   baseProvision?: { taskId: string; recipe: BaseBranchProvisionPayload };
+  setupActor?: SetupActor;
   frozenForgeAuthority?: ForgeFrozenAuthority;
   webhookFence?: WebhookRegistrationFence;
   hookCleanup?: HookCleanupLeaseOwner;
@@ -470,7 +472,11 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         const common = { runtime: { id: runtime.id }, op, deadlineAt, nonWaiting } as const;
         const remote = this.snapshot.remote;
         const provision = this.snapshot.baseProvision;
-        if (remote && !!options.dispatchLease !== !!provision) throw new CoverageChangedError();
+        if (
+          remote &&
+          (!!options.dispatchLease !== !!provision || (provision && this.snapshot.setupActor))
+        )
+          throw new CoverageChangedError();
         const fence =
           remote && provision && options.dispatchLease
             ? remoteProvisionDispatchPolicy.fence(context, {
@@ -486,6 +492,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
               ? remoteDispatchPolicy.fence(context, {
                   ...common,
                   anchor: remote,
+                  setupActor: this.snapshot.setupActor,
                   kid: credential.envelope.kid,
                   expiresAt: credential.expiresAt?.getTime() ?? null,
                 })
