@@ -5,6 +5,7 @@ import { gitTokenBinding } from "@/lib/sealed-secret";
 import { decryptAppSecret } from "@/server/app-secrets";
 import type { AppDb } from "@/server/db/client";
 import {
+  accounts,
   members,
   projectGitRemotes,
   projectHookCleanups,
@@ -14,7 +15,7 @@ import {
   users,
 } from "@/server/db/schema";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
-import { GitProviderError } from "@/server/git/errors";
+import { GitProviderError, GitProviderRateLimitedError } from "@/server/git/errors";
 import { readProjectRemote } from "@/server/git/project-remotes";
 import type {
   PreparedRemoteHookAdmin,
@@ -315,6 +316,133 @@ describe("remote hook registration", () => {
     });
   });
 
+  it("falls back after definitive GitLab bot activation denial, only after bot-owned cleanup", async () => {
+    const first = repo("one", "gitlab"),
+      sibling = repo("two", "gitlab");
+    await attach(first, witness("gitlab_bot", 2));
+    await attach(sibling, witness("gitlab_bot", 2));
+    const original = must(prepared.get(first.remoteId));
+    const pat = witness("git_pat", 3);
+    const spy = vi.spyOn(dispatch, "prepare").mockImplementation(async (_db, ref) => {
+      const row = await installed({ ...first, ...ref });
+      return row.webhookBotDenied
+        ? {
+            ...original,
+            credentialWitness: pat,
+            anchor: {
+              ...original.anchor,
+              kind: "pat",
+              integrationId: pat.integrationId,
+              lifecycleRevision: pat.lifecycleRevision,
+              accessRevision: pat.accessRevision,
+              slot: pat.slot,
+            },
+          }
+        : original;
+    });
+    try {
+      send
+        .mockResolvedValueOnce({ id: "disabled-bot-hook", pendingActivation: true })
+        .mockResolvedValueOnce(null)
+        .mockRejectedValueOnce(new GitProviderError("Activation forbidden", 403, "forbidden"));
+      await expect(registration.register(db, first)).rejects.toHaveProperty(
+        "name",
+        "RemoteHookRegistrationPendingError",
+      );
+      expect(await installed(first)).toMatchObject({
+        webhookId: null,
+        webhookBotDenied: { integrationId: "bot", lifecycleRevision: 2 },
+      });
+      const [candidate] = await db.select().from(projectHookCleanups);
+      expect(candidate).toMatchObject({
+        remoteId: first.remoteId,
+        hookId: "disabled-bot-hook",
+        credentialWitness: original.credentialWitness,
+      });
+      expect(send.mock.calls.map(([call]) => call.operation.type)).toEqual([
+        "registerWebhook",
+        "updateWebhookEvents",
+        "updateWebhookEvents",
+      ]);
+      await db
+        .update(projectHookCleanups)
+        .set({ outcome: "deleted", completedAt: new Date() })
+        .where(eq(projectHookCleanups.id, must(candidate).id));
+      send.mockResolvedValueOnce({ id: "pat-hook" });
+      await expect(registration.register(db, first)).resolves.toBe("registered");
+      expect(send.mock.calls.at(-1)?.[0].fence.credentialWitness).toEqual(pat);
+      expect(await installed(first)).toMatchObject({
+        webhookId: "pat-hook",
+        webhookRegistrarKind: "git_pat",
+      });
+      expect(await installed(sibling)).toMatchObject({ webhookId: null, webhookBotDenied: null });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("keeps a GitLab 403 rate limit on the same registrar for create, activation, and update", async () => {
+    const first = repo("one", "gitlab");
+    const bot = witness("gitlab_bot");
+    await attach(first, bot);
+    const throttled = new GitProviderRateLimitedError("Retry after delay", 403);
+    send.mockRejectedValueOnce(throttled);
+    await expect(registration.register(db, first)).rejects.toBe(throttled);
+    expect(await installed(first)).toMatchObject({ webhookId: null, webhookBotDenied: null });
+    const [createAttempt] = await db.select().from(projectWebhookRegistrations);
+    expect(createAttempt).toMatchObject({ state: "retired", manualBlock: null });
+
+    send
+      .mockResolvedValueOnce({ id: "disabled", pendingActivation: true })
+      .mockRejectedValueOnce(throttled);
+    await expect(registration.register(db, first)).rejects.toBe(throttled);
+    expect(await installed(first)).toMatchObject({ webhookId: null, webhookBotDenied: null });
+    const [candidate] = await db.select().from(projectHookCleanups);
+    expect(candidate).toMatchObject({ hookId: "disabled", credentialWitness: bot });
+    await db
+      .update(projectHookCleanups)
+      .set({ outcome: "deleted", completedAt: new Date() })
+      .where(eq(projectHookCleanups.id, must(candidate).id));
+    send.mockResolvedValueOnce({ id: "live" });
+    await expect(registration.register(db, first)).resolves.toBe("registered");
+    const row = await installed(first);
+    await db
+      .update(projectGitRemotes)
+      .set({ webhookEventsVersion: 1 })
+      .where(eq(projectGitRemotes.id, first.remoteId));
+    const delivery: RemoteHookRetryEnvelope = {
+      version: 1,
+      target: first,
+      source: {
+        kind: "direct",
+        hookId: "live",
+        installedGeneration: must(row.webhookInstalledGeneration),
+        callback: { route: "remote", url: must(row.webhookCallbackUrl) },
+      },
+      deliveryId: "throttled",
+      event: "Push Hook",
+      action: null,
+      bodySha256: "0".repeat(64),
+      receivedAt: new Date().toISOString(),
+      payload: {},
+    };
+    send.mockRejectedValueOnce(
+      new GitProviderError("Retry after delay", 403, "forbidden", {
+        wireDetail: { providerClass: "rate_limited", httpStatus: 403 },
+      }),
+    );
+    await expect(registration.upgrade(db, delivery)).rejects.toThrow("Retry after delay");
+    expect(await installed(first)).toMatchObject({
+      webhookEventsVersion: 1,
+      webhookId: "live",
+      webhookBotDenied: null,
+    });
+    expect(
+      send.mock.calls.every(([call]) => call.fence.credentialWitness.kind === "gitlab_bot"),
+    ).toBe(true);
+    await expect(registration.status(db, first)).resolves.toMatchObject({ manualBlock: null });
+  });
+
   it("only retries proven-unsent GitHub POST; lost replies need an exact authorized acknowledgement", async () => {
     const first = repo("one", "github"),
       second = repo("two", "github");
@@ -541,6 +669,116 @@ describe("remote hook registration", () => {
       }),
     ).resolves.toBe(true);
     expect(await registration.status(db, first)).toMatchObject({ manualBlock: null });
+  });
+
+  it.each(["attached", "retiring", "project deletion", "account deletion"] as const)(
+    "rearms an existing restore demand only for an attached live owner (%s)",
+    async (state) => {
+      const first = repo("one", "github"),
+        second = repo("two", "github");
+      await attach(first);
+      await attach(second);
+      await db
+        .update(projectGitRemotes)
+        .set({ webhookCutoverIntegrationId: "app-original" })
+        .where(eq(projectGitRemotes.id, first.remoteId));
+      await db.insert(remoteHookReconciles).values([
+        { remoteId: first.remoteId, projectId: PROJECT, demandGeneration: 3 },
+        { remoteId: second.remoteId, projectId: PROJECT, demandGeneration: 8 },
+      ]);
+      send.mockRejectedValueOnce(new GitProviderError("Lost ack", null, "ambiguous"));
+      await expect(registration.register(db, first)).resolves.toBe("manual");
+      const block = must((await registration.status(db, first)).manualBlock);
+      if (block.owner.kind !== "registration") throw new Error("Wrong manual owner");
+      if (state === "retiring")
+        await db
+          .update(projectGitRemotes)
+          .set({ state })
+          .where(eq(projectGitRemotes.id, first.remoteId));
+      if (state === "project deletion")
+        await db
+          .update(projects)
+          .set({ canvasDeletionStartedAt: new Date() })
+          .where(eq(projects.id, PROJECT));
+      if (state === "account deletion")
+        await db
+          .update(accounts)
+          .set({ deletionStartedAt: new Date() })
+          .where(eq(accounts.id, ACCOUNT));
+      await expect(
+        registration.acknowledgeManualResolution(db, {
+          ...first,
+          ...block.owner,
+          generation: block.generation,
+          actorUserId: "owner",
+          evidence: "Verified removal of outstanding hook",
+        }),
+      ).resolves.toBe(true);
+      const demands = await db.select().from(remoteHookReconciles);
+      const restore = must(demands.find(({ remoteId }) => remoteId === first.remoteId));
+      expect(restore.demandGeneration).toBe(state === "attached" ? 4 : 3);
+      if (state === "attached") expect(restore.dueAt).toBeInstanceOf(Date);
+      else expect(restore.dueAt).toBeNull();
+      expect(demands.find(({ remoteId }) => remoteId === second.remoteId)).toMatchObject({
+        demandGeneration: 8,
+        dueAt: null,
+      });
+    },
+  );
+
+  it("rearms restoration after manual acknowledgement of the exact old App-cutover cleanup", async () => {
+    const first = repo("one", "github");
+    await attach(first);
+    send.mockResolvedValueOnce({ id: "legacy" });
+    await expect(registration.register(db, first)).resolves.toBe("registered");
+    const row = await installed(first);
+    await db
+      .update(projectGitRemotes)
+      .set({ webhookCutoverIntegrationId: "app-original" })
+      .where(eq(projectGitRemotes.id, first.remoteId));
+    await db.insert(remoteHookReconciles).values({
+      remoteId: first.remoteId,
+      projectId: PROJECT,
+      demandGeneration: 3,
+      retryGaveUpAt: new Date(),
+      retryAttempts: 2,
+    });
+    const cleanupId = randomUUID();
+    await db.insert(projectHookCleanups).values({
+      id: cleanupId,
+      accountId: ACCOUNT,
+      projectId: PROJECT,
+      remoteProjectId: PROJECT,
+      remoteId: first.remoteId,
+      repoUrl: first.repoUrl,
+      provider: first.provider,
+      forgeRepoId: first.forgeRepoId,
+      hookId: "legacy",
+      callbackUrl: row.webhookCallbackUrl,
+      installedGeneration: row.webhookInstalledGeneration,
+      credentialWitness: row.webhookCredentialWitness,
+      completedAt: new Date(),
+      outcome: "gave_up",
+      manualBlock: { code: "credential_unavailable", generation: randomUUID() },
+    });
+    const block = must((await registration.status(db, first)).manualBlock);
+    if (block.owner.kind !== "cleanup") throw new Error("Wrong manual owner");
+    await expect(
+      registration.acknowledgeManualResolution(db, {
+        ...first,
+        ...block.owner,
+        generation: block.generation,
+        actorUserId: "owner",
+        evidence: "Verified previous hook removal in provider settings",
+      }),
+    ).resolves.toBe(true);
+    expect(await installed(first)).toMatchObject({
+      webhookId: null,
+      webhookCutoverIntegrationId: "app-original",
+    });
+    const [restore] = await db.select().from(remoteHookReconciles);
+    expect(restore).toMatchObject({ demandGeneration: 4, retryAttempts: 0, retryGaveUpAt: null });
+    expect(restore?.dueAt).toBeInstanceOf(Date);
   });
 
   it("fences stale reconcile demand before send and refuses a prepared sibling", async () => {
