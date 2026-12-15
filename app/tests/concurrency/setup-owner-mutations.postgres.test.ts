@@ -91,6 +91,14 @@ interface RaceFixture {
   runtimeId: string;
 }
 
+// Current hosts advertise both capabilities; the downgraded host retains read
+// support but cannot perform an identity-bound branch lookup or creation.
+const legacyBranchHostCapabilities = [...HOST_RUNTIME_CAPABILITIES, "repository-bound-reads-v1"];
+const boundBranchHostCapabilities = [
+  ...legacyBranchHostCapabilities,
+  REPOSITORY_BOUND_BRANCHES_CAPABILITY,
+];
+
 describePostgres("setup task owner mutation authority", () => {
   let env: PostgresTestEnv;
   let seeder: PostgresSession;
@@ -105,7 +113,10 @@ describePostgres("setup task owner mutation authority", () => {
     await env.destroy();
   });
 
-  async function seedRaceFixture(label: string): Promise<RaceFixture> {
+  async function seedRaceFixture(
+    label: string,
+    workspace: "code" | "answer" = "code",
+  ): Promise<RaceFixture> {
     const scaffold = await scaffoldVerifiedGitTask(seeder.db, {
       withWorker: false,
       taskStatus: "created",
@@ -115,6 +126,11 @@ describePostgres("setup task owner mutation authority", () => {
     const runtime = await createTestRuntime(seeder.db, {
       accountId: scaffold.accountId,
     });
+    if (workspace === "answer")
+      await seeder.db
+        .update(agents)
+        .set({ executionRepo: { kind: "scratch", projectId: scaffold.projectId, readOnly: false } })
+        .where(eq(agents.id, scaffold.coordinator.id));
     // Keep queue ownership in the first-start fixture.
 
     const [task] = await seeder.db.select().from(tasks).where(eq(tasks.id, scaffold.taskId));
@@ -450,7 +466,7 @@ describePostgres("setup task owner mutation authority", () => {
   it.each(["code", "answer", "branch"] as const)(
     "rejects a stale start after a %s edit",
     async (change) => {
-      const f = await seedRaceFixture("stale");
+      const f = await seedRaceFixture("stale", change === "code" ? "answer" : "code");
       if (change === "code")
         await updateTaskPolicy(seeder.db, f.task.id, { deliveryCode: "not_required" });
       const starter = await env.session("stale " + change);
@@ -484,9 +500,11 @@ describePostgres("setup task owner mutation authority", () => {
     const b = await attachTestRemote(seeder, f, "other", secondBase);
     const credential = await seedPinnedGithubCredential(seeder.db, f.accountId, [a, b]);
     const { runtimeId } = await createTestRuntime(seeder.db, { accountId: f.accountId });
-    const capabilities = [...HOST_RUNTIME_CAPABILITIES, REPOSITORY_BOUND_BRANCHES_CAPABILITY];
-    await seeder.db.update(runtimes).set({ capabilities }).where(eq(runtimes.id, runtimeId));
-    const session = registerStubRuntimeSocket(runtimeId, capabilities);
+    await seeder.db
+      .update(runtimes)
+      .set({ capabilities: boundBranchHostCapabilities })
+      .where(eq(runtimes.id, runtimeId));
+    const session = registerStubRuntimeSocket(runtimeId, boundBranchHostCapabilities);
     await connectTestRuntime(seeder.db, runtimeId, { session });
     if (kind === "goal")
       await seeder.db
@@ -636,21 +654,19 @@ describePostgres("setup task owner mutation authority", () => {
       );
       expect(unrelated?.blockedAt).toBeInstanceOf(Date);
 
-      const oldCapabilities = [...HOST_RUNTIME_CAPABILITIES];
       await seeder.db
         .update(runtimes)
-        .set({ capabilities: oldCapabilities })
+        .set({ capabilities: legacyBranchHostCapabilities })
         .where(eq(runtimes.id, runtimeId));
       await connectTestRuntime(seeder.db, runtimeId, {
-        session: registerStubRuntimeSocket(runtimeId, oldCapabilities),
+        session: registerStubRuntimeSocket(runtimeId, legacyBranchHostCapabilities),
       });
       const { runtimeId: capableId } = await createTestRuntime(seeder.db, {
         accountId: f.accountId,
       });
-      const capabilities = [...oldCapabilities, REPOSITORY_BOUND_BRANCHES_CAPABILITY];
       await seeder.db
         .update(runtimes)
-        .set({ status: "idle", capabilities })
+        .set({ status: "idle", capabilities: boundBranchHostCapabilities })
         .where(eq(runtimes.id, capableId));
       const due = async (id: string) =>
         (
@@ -673,7 +689,7 @@ describePostgres("setup task owner mutation authority", () => {
       expect(sent).not.toHaveBeenCalled();
 
       await connectTestRuntime(seeder.db, capableId, {
-        session: registerStubRuntimeSocket(capableId, capabilities),
+        session: registerStubRuntimeSocket(capableId, boundBranchHostCapabilities),
       });
       expect(await runEffectSweep(seeder.db, sweep)).toMatchObject({ claimed: 1 });
       expect(sent.mock.calls).toMatchObject(
@@ -1254,7 +1270,7 @@ describePostgres("setup task owner mutation authority", () => {
   }, 60_000);
 
   it("refuses a collab start whose prompt predates a plan-approval opt-in, then starts in plan", async () => {
-    const fixture = await seedRaceFixture("collab-start-mode");
+    const fixture = await seedRaceFixture("collab-start-mode", "answer");
     const [direct] = await updateTaskPolicy(seeder.db, fixture.task.id, {
       kind: "collab",
       deliveryCode: "not_required",
