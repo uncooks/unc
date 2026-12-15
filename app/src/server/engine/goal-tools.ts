@@ -1,4 +1,8 @@
 import {
+  assertPinnedRepositoryReady,
+  pinnedRepositoryMatchesSnapshot,
+  readTaskExecutionRepository,
+  taskRepositoryExecutionEnabled,
   taskRepositoryMode,
   selectTaskRepository,
   TaskRepositoryUnavailable,
@@ -920,6 +924,7 @@ export async function mcpCreateGoalChild(
           executionGeneration: agents.executionGeneration,
           branchName: agents.branchName,
           runtimeId: agents.runtimeId,
+          executionRepo: agents.executionRepo,
         })
         .from(agents)
         .where(eq(agents.id, session.agentId))
@@ -945,6 +950,18 @@ export async function mcpCreateGoalChild(
         !LIVE_AGENT_STATES.includes(lockedGoalie.state as never)
       ) {
         throw new McpToolError("goalie session is no longer authoritative");
+      }
+      if (taskRepositoryExecutionEnabled()) {
+        const selected = await readTaskExecutionRepository(tx, lockedGoal);
+        if (selected.kind === "pinned") {
+          if (
+            !lockedGoalie.executionRepo ||
+            lockedGoalie.executionRepo.readOnly ||
+            !pinnedRepositoryMatchesSnapshot(selected, lockedGoalie.executionRepo)
+          )
+            throw new TaskRepositoryUnavailable();
+          await assertPinnedRepositoryReady(tx, selected);
+        }
       }
       if (replacementSource !== null && normalizedFromResult !== undefined) {
         const [lockedSource] = await tx
