@@ -642,6 +642,30 @@ impl PinnedRoot {
         })
     }
 
+    /// Finish an already-cleared directory without moving it to a temporary
+    /// name. A crash or failed rmdir leaves the journal's exact path intact.
+    pub(crate) fn remove_empty_child_if_identity(
+        &self,
+        leaf: &Path,
+        expected: (u64, u64),
+    ) -> io::Result<()> {
+        let names = relative_components(leaf, false)?;
+        let [name] = names.as_slice() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected one child name",
+            ));
+        };
+        let stat = fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW).map_err(os_error)?;
+        if !FileType::from_raw_mode(stat.st_mode).is_dir() || file_identity(&stat) != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "cleanup target identity changed",
+            ));
+        }
+        fs::unlinkat(&self.fd, name, AtFlags::REMOVEDIR).map_err(os_error)
+    }
+
     pub fn clear_dir_except(&self, relative: &Path, keep: &OsStr) -> io::Result<()> {
         assisted(self, relative, None, || {
             clear_dir_from_fd(&self.fd, relative, keep, runtime_uid(), None, || {})

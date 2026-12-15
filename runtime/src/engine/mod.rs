@@ -1051,6 +1051,8 @@ struct SpawnParams {
 
 struct FreshAgentRoots {
     agent_id: String,
+    repo_locks: Arc<RepoLockMap>,
+    scratch_identity: Option<(u64, u64)>,
     repo_store: Arc<repo::RepoStore>,
     agents: crate::safe_remove::PinnedRoot,
     agent_root: crate::safe_remove::PinnedRoot,
@@ -1066,34 +1068,41 @@ struct FreshAgentRoots {
 impl FreshAgentRoots {
     fn reclaim(&self) {
         let relative = std::path::Path::new(&self.agent_id);
-        let subtree = if self.created_agent {
-            Some(relative.to_path_buf())
-        } else if self.created_scratch {
-            Some(relative.join("scratch"))
+        let result = if self.created_agent {
+            self.agent_root.identity().and_then(|identity| {
+                crate::linked_repos::unlink_agent_subtree(
+                    &self.repo_store,
+                    &self.agents,
+                    &self.repo_locks,
+                    relative,
+                    Some(identity),
+                    None,
+                )
+            })
+        } else if let Some(scratch_identity) =
+            self.scratch_identity.filter(|_| self.created_scratch)
+        {
+            self.agent_root.identity().and_then(|identity| {
+                if self.agents.directory_identity(relative)? != Some(identity) {
+                    return Err(std::io::Error::other(
+                        "agent parent replaced before scratch cleanup",
+                    ));
+                }
+                crate::linked_repos::unlink_agent_subtree(
+                    &self.repo_store,
+                    &self.agents,
+                    &self.repo_locks,
+                    &relative.join("scratch"),
+                    Some(scratch_identity),
+                    None,
+                )
+            })
         } else {
-            None
+            Ok(())
         };
-        if let Some(subtree) = subtree {
-            if let Err(error) =
-                crate::linked_repos::verify_linked_subtree(&self.repo_store, &self.agents, &subtree)
-            {
-                tracing::warn!(%error, agent = %self.agent_id, "preserving unresolved spawn artifacts");
-                return;
-            }
-        }
-        if self.created_agent {
-            if let Ok((device, inode)) = self.agent_root.identity() {
-                let _ = self
-                    .agents
-                    .remove_dir_all_if_identity(relative, device, inode);
-            }
-        } else if self.created_scratch {
-            let scratch = std::path::Path::new("scratch");
-            if let Ok(Some((device, inode))) = self.agent_root.directory_identity(scratch) {
-                let _ = self
-                    .agent_root
-                    .remove_dir_all_if_identity(scratch, device, inode);
-            }
+        if let Err(error) = result {
+            tracing::warn!(%error, agent = %self.agent_id, "preserving unresolved spawn artifacts");
+            return;
         }
         if self.created_runtime {
             let _ = self.runtime_private.remove_dir_all(relative);
@@ -1108,6 +1117,8 @@ impl Drop for FreshAgentRoots {
         }
         let cleanup = Self {
             agent_id: self.agent_id.clone(),
+            repo_locks: self.repo_locks.clone(),
+            scratch_identity: self.scratch_identity,
             repo_store: self.repo_store.clone(),
             agents: self.agents.clone(),
             agent_root: self.agent_root.clone(),
@@ -1953,6 +1964,7 @@ struct ExitedSessionMetadata {
 
 #[derive(Clone)]
 struct CleanupRoots {
+    repo_locks: Arc<RepoLockMap>,
     repos: crate::safe_remove::PinnedRoot,
     repo_store: Arc<repo::RepoStore>,
     ssh_host_pins: Arc<repo::SshHostPins>,
@@ -2061,6 +2073,7 @@ impl CleanupRoots {
             repo::SshHostPins::load(&repos),
         )?);
         Ok(Self {
+            repo_locks: Arc::new(RepoLockMap::new()),
             worktrees_identity: worktrees.identity()?,
             repos,
             repo_store,
@@ -3314,7 +3327,8 @@ impl RuntimeEngine {
         if let Some(path) = repos_dir {
             // No path prefix here: `CleanupRoots::admit` names the root that
             // failed, which is not always this one.
-            let roots = CleanupRoots::admit(&path)?;
+            let mut roots = CleanupRoots::admit(&path)?;
+            roots.repo_locks = self.repo_locks.clone();
             self.repos_dir = Some(roots.repos.path().to_owned());
             self.opencode_auth =
                 crate::adapter::OpencodeAuthState::new(Some(roots.opencode_auth.clone()));
@@ -3505,11 +3519,11 @@ impl RuntimeEngine {
                     )?;
                 }
                 None => {
-                    workspace_removal::verify_agent_subtree(&roots, &obligation.worktree_relative)?;
-                    roots.agents.remove_dir_all_if_identity(
+                    workspace_removal::unlink_agent_subtree(
+                        &roots,
                         &obligation.worktree_relative,
-                        identity.0,
-                        identity.1,
+                        Some(identity),
+                        None,
                     )?;
                 }
             }
@@ -3946,6 +3960,7 @@ impl RuntimeEngine {
                 workspace_removal::bucket(std::path::Path::new(&w.relative)).map(str::to_owned)
             })
             .transpose()?;
+        let cleanup_git_bucket = git_bucket.clone();
         let cleanup = move || {
             let record = &cleanup_record;
             let path = record.worktree.as_ref();
@@ -3971,11 +3986,11 @@ impl RuntimeEngine {
                         Some(&cleanup_key),
                     )?;
                 } else {
-                    workspace_removal::verify_agent_subtree(&roots, relative)?;
-                    root.remove_dir_all_if_identity(
+                    workspace_removal::unlink_agent_subtree(
+                        &roots,
                         relative,
-                        path.target_device,
-                        path.target_inode,
+                        Some((path.target_device, path.target_inode)),
+                        None,
                     )?;
                 }
             }
@@ -3993,10 +4008,14 @@ impl RuntimeEngine {
                         ));
                     }
                     if root.path() == roots.agents.path() {
-                        workspace_removal::verify_agent_subtree(
+                        workspace_removal::unlink_agent_subtree(
                             &roots,
                             std::path::Path::new(&path.relative),
+                            ((path.target_device, path.target_inode) != (0, 0))
+                                .then_some((path.target_device, path.target_inode)),
+                            cleanup_git_bucket.as_deref(),
                         )?;
+                        continue;
                     }
                     root.remove_dir_all(std::path::Path::new(&path.relative))
                         .or_else(|error| {
@@ -4443,21 +4462,15 @@ impl RuntimeEngine {
                 gate.wait();
             }
             let relative = std::path::Path::new(&id);
-            workspace_removal::verify_agent_subtree(&roots, relative)?;
-            for (name, root) in [
-                ("agents", &roots.agents),
-                ("runtime", &roots.runtime_private),
-            ] {
-                root.remove_dir_all(relative)
-                    .or_else(|error| {
-                        (error.kind() == std::io::ErrorKind::NotFound)
-                            .then_some(())
-                            .ok_or(error)
-                    })
-                    .map_err(|error| {
-                        RuntimeError::Other(format!("{name} cleanup failed: {error}"))
-                    })?;
-            }
+            workspace_removal::unlink_agent_subtree(&roots, relative, None, None)?;
+            roots
+                .runtime_private
+                .remove_dir_all(relative)
+                .or_else(|error| {
+                    (error.kind() == std::io::ErrorKind::NotFound)
+                        .then_some(())
+                        .ok_or(error)
+                })?;
             Ok(())
         };
         self.with_foreign_reclaim(&agent_id.0, &targets, || blocking_phase(cleanup.clone()))
@@ -4777,10 +4790,7 @@ impl RuntimeEngine {
                             Some(&key_for_cleanup),
                         )?;
                     } else {
-                        workspace_removal::verify_agent_subtree(&roots, &relative)?;
-                        if let Some((device, inode)) = pinned_root.directory_identity(&relative)? {
-                            pinned_root.remove_dir_all_if_identity(&relative, device, inode)?;
-                        }
+                        workspace_removal::unlink_agent_subtree(&roots, &relative, None, None)?;
                     }
                     Ok(())
                 };
@@ -7632,12 +7642,8 @@ impl RuntimeEngine {
                         let id = agent_id.clone();
                         let cleanup_result = blocking_phase(move || {
                             if created_agent_root {
-                                workspace_removal::verify_agent_subtree(&roots, std::path::Path::new(&id.0))?;
-                                let (device, inode) = root.identity()?;
-                                roots.agents.remove_dir_all_if_identity(
-                                    std::path::Path::new(&id.0),
-                                    device,
-                                    inode,
+                                workspace_removal::unlink_agent_subtree(
+                                    &roots, std::path::Path::new(&id.0), Some(root.identity()?), None,
                                 )?;
                             }
                             if created_runtime_root {
@@ -10656,7 +10662,9 @@ impl RuntimeEngine {
                         let relative = std::path::PathBuf::from(&key.agent_id.0);
                         let (agent_root, runtime_root) = blocking_phase(move || {
                             Ok((
-                                Self::durable_relative_path(&agents_root, &relative, None)
+                                Self::durable_relative_path(
+                                    &agents_root, &relative, agents_root.directory_identity(&relative)?,
+                                )
                                     .map_err(|e| RuntimeError::Other(e.to_string()))?,
                                 Self::durable_relative_path(&runtime_root, &relative, None)
                                     .map_err(|e| RuntimeError::Other(e.to_string()))?,
@@ -10706,15 +10714,9 @@ impl RuntimeEngine {
                             return Err(RuntimeError::Other("RemoveWorktree workspace identity changed".into()));
                         }
                         if agent_scratch {
-                            workspace_removal::verify_agent_subtree(&roots, &relative)?;
-                            if let Some((device, inode)) = expected_workspace {
-                                roots.agents.remove_dir_all_if_identity(&relative, device, inode)?;
-                            } else {
-                                if let Some((device, inode)) = roots.agents.directory_identity(&relative)? {
-                                    roots.agents.remove_dir_all_if_identity(&relative, device, inode)?;
-                                }
-                            }
-                            Ok(())
+                            workspace_removal::unlink_agent_subtree(
+                                &roots, &relative, expected_workspace, None,
+                            )
                         } else {
                             workspace_removal::unlink_git_workspace(
                                 &roots, &relative, binding.as_ref(), None,
@@ -10789,6 +10791,18 @@ impl RuntimeEngine {
                         pinned_agents.clone(),
                         std::path::PathBuf::from(&owner_for_agent),
                     )];
+                    let parent_root = pinned_agents.clone();
+                    let parent_path = std::path::PathBuf::from(&owner_for_agent);
+                    let admitted_parent = cleanup_record.as_ref().map(|record| {
+                        (record.agent_root.target_device, record.agent_root.target_inode)
+                    }).filter(|identity| *identity != (0, 0));
+                    let expected_parent = blocking_phase(move || {
+                        let found = parent_root.directory_identity(&parent_path)?;
+                        if found.is_some() && admitted_parent.is_some() && found != admitted_parent {
+                            return Err(RuntimeError::Other("RemoveWorktree agent root was replaced".into()));
+                        }
+                        Ok(found)
+                    }).await?;
                     let remove_agent_dir = {
                         let roots = roots.clone();
                         #[cfg(test)]
@@ -10796,19 +10810,12 @@ impl RuntimeEngine {
                         move || {
                             #[cfg(test)]
                             if let Some(gate) = gate.as_ref() { gate.wait(); }
-                            workspace_removal::verify_agent_subtree(&roots, std::path::Path::new(&owner_for_agent))?;
-                            roots.agents
-                                .remove_dir_all(std::path::Path::new(&owner_for_agent))
-                                .or_else(|e| {
-                                    if e.kind() == std::io::ErrorKind::NotFound {
-                                        Ok(())
-                                    } else {
-                                        Err(e)
-                                    }
-                                })
-                                .map_err(|e| {
-                                    RuntimeError::Other(format!("agent cleanup failed: {e}"))
-                                })
+                            let relative = std::path::Path::new(&owner_for_agent);
+                            let found = roots.agents.directory_identity(relative)?;
+                            if found.is_some() && found != expected_parent {
+                                return Err(RuntimeError::Other("RemoveWorktree agent root was replaced".into()));
+                            }
+                            workspace_removal::unlink_agent_subtree(&roots, relative, expected_parent, None)
                         }
                     };
                     self.with_foreign_reclaim(&owner, &agent_targets, || {
@@ -12253,9 +12260,10 @@ async fn setup_linked_repos(
     }
     let stores = stores.clone();
     let scratch = scratch.to_owned();
+    let repo_locks = repo_locks.clone();
     spawn_filesystem_phase(filesystem_ops, filesystem_notify, move || {
         let agents = stores.root().child(std::path::Path::new("agents"), false)?;
-        crate::linked_repos::verify_linked_subtree(&stores, &agents, &scratch)?;
+        crate::linked_repos::verify_linked_subtree(&stores, &agents, &scratch, &repo_locks)?;
         Ok(())
     })
     .await
@@ -12465,8 +12473,7 @@ fn spawn_cancelled_cleanup_continuation(
                     ));
                 }
                 let rel_agent = std::path::Path::new(&key.agent_id.0);
-                workspace_removal::verify_agent_subtree(&roots, rel_agent)?;
-                if let Some(bare) = bare {
+                let held_bucket = if let Some(bare) = bare {
                     let bucket = workspace_removal::bucket(&relative)?;
                     if bare != std::path::PathBuf::from(format!("{bucket}.git")) {
                         return Err(RuntimeError::Other(
@@ -12481,16 +12488,18 @@ fn spawn_cancelled_cleanup_continuation(
                         target,
                         Some(&key),
                     )?;
+                    Some(bucket)
                 } else {
-                    workspace_removal::verify_agent_subtree(&roots, &relative)?;
-                    if let Some((device, inode)) = worktrees.directory_identity(&relative)? {
-                        worktrees.remove_dir_all_if_identity(&relative, device, inode)?;
-                    }
-                }
-                for root in [&roots.agents, &roots.runtime_private] {
-                    if let Some((device, inode)) = root.directory_identity(rel_agent)? {
-                        root.remove_dir_all_if_identity(rel_agent, device, inode)?;
-                    }
+                    workspace_removal::unlink_agent_subtree(&roots, &relative, target, None)?;
+                    None
+                };
+                workspace_removal::unlink_agent_subtree(&roots, rel_agent, None, held_bucket)?;
+                if let Some((device, inode)) =
+                    roots.runtime_private.directory_identity(rel_agent)?
+                {
+                    roots
+                        .runtime_private
+                        .remove_dir_all_if_identity(rel_agent, device, inode)?;
                 }
                 Ok(())
             })
@@ -13156,8 +13165,10 @@ async fn perform_spawn_inner(
                 created_runtime_root || !roots.runtime_private.is_directory(agent_relative)?;
             let created_scratch =
                 !setup_agent_root.is_directory(std::path::Path::new("scratch"))?;
-            let fresh_roots = FreshAgentRoots {
+            let mut fresh_roots = FreshAgentRoots {
                 agent_id: root_agent_id.clone(),
+                repo_locks: roots.repo_locks.clone(),
+                scratch_identity: None,
                 repo_store: roots.repo_store.clone(),
                 agents: roots.agents.clone(),
                 agent_root: setup_agent_root.clone(),
@@ -13171,6 +13182,7 @@ async fn perform_spawn_inner(
             };
             let runtime_root = roots.runtime_private.child(agent_relative, true)?;
             let scratch_root = setup_agent_root.child(std::path::Path::new("scratch"), true)?;
+            fresh_roots.scratch_identity = Some(scratch_root.identity()?);
             for file in &root_files {
                 crate::agent_paths::write_agent_file_atomic(
                     &setup_agent_root,
@@ -13944,12 +13956,7 @@ async fn perform_spawn_inner(
                             Some(&key),
                         )?;
                     } else {
-                        workspace_removal::verify_agent_subtree(&roots, &relative)?;
-                        if let Some((device, inode)) = roots.agents.directory_identity(&relative)? {
-                            roots
-                                .agents
-                                .remove_dir_all_if_identity(&relative, device, inode)?;
-                        }
+                        workspace_removal::unlink_agent_subtree(&roots, &relative, None, None)?;
                     }
                     Ok(())
                 })
@@ -22368,6 +22375,8 @@ esac
             std::fs::write(replacement.join("keep"), b"private").unwrap();
             let cleanup = FreshAgentRoots {
                 agent_id: "1".into(),
+                repo_locks: Arc::new(RepoLockMap::new()),
+                scratch_identity: None,
                 repo_store: Arc::new(
                     repo::RepoStore::open(
                         crate::safe_remove::PinnedRoot::admit(repos.path(), false).unwrap(),

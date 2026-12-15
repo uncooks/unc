@@ -37,7 +37,29 @@ fn remove_pinned(
 }
 
 pub(super) fn verify_agent_subtree(roots: &CleanupRoots, rel: &Path) -> Result<()> {
-    crate::linked_repos::verify_linked_subtree(&roots.repo_store, &roots.agents, rel)?;
+    crate::linked_repos::verify_linked_subtree(
+        &roots.repo_store,
+        &roots.agents,
+        rel,
+        &roots.repo_locks,
+    )?;
+    Ok(())
+}
+
+pub(super) fn unlink_agent_subtree(
+    roots: &CleanupRoots,
+    relative: &Path,
+    expected: Option<(u64, u64)>,
+    held_bucket: Option<&str>,
+) -> Result<()> {
+    crate::linked_repos::unlink_agent_subtree(
+        &roots.repo_store,
+        &roots.agents,
+        &roots.repo_locks,
+        relative,
+        expected,
+        held_bucket,
+    )?;
     Ok(())
 }
 

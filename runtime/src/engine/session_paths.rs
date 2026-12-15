@@ -620,6 +620,7 @@ impl RuntimeEngine {
         #[cfg(test)]
         let artifact_gate = self.cleanup_artifact_gate.lock().unwrap().clone();
         let transcript = targets.transcript;
+        let agent_target = targets.agent.clone();
         let agent_relative = PathBuf::from(&agent.0);
         let proof_roots = roots.clone();
         let proof_path = agent_relative.clone();
@@ -631,6 +632,7 @@ impl RuntimeEngine {
             // Session ownership does not authorize removal of a quarantined
             // linked checkout. Recheck even when resuming a pending receipt,
             // before deleting the transcript or touching either artifact root.
+            verify_purge_agent(&proof_roots, &proof_path, agent_target.as_ref())?;
             workspace_removal::verify_agent_subtree(&proof_roots, &proof_path)?;
             unlink_target(&proof_roots.claude_projects, transcript.as_ref())
         })
@@ -642,8 +644,16 @@ impl RuntimeEngine {
             if let Some(gate) = artifact_gate.as_ref() {
                 gate.wait();
             }
-            workspace_removal::verify_agent_subtree(&roots, &agent_relative)?;
-            unlink_target(&roots.agents, targets.agent.as_ref())?;
+            verify_purge_agent(&roots, &agent_relative, targets.agent.as_ref())?;
+            if let Some(target) = targets.agent.as_ref() {
+                workspace_removal::unlink_agent_subtree(
+                    &roots,
+                    &agent_relative,
+                    Some((target.target_device, target.target_inode)),
+                    None,
+                )?;
+                roots.agents.sync_directory()?;
+            }
             unlink_target(&roots.runtime_private, targets.runtime.as_ref())
         };
         self.with_foreign_reclaim(&agent.0, &foreign, || git_blocking_phase(cleanup.clone()))
@@ -697,6 +707,28 @@ fn capture_target(root: &PinnedRoot, relative: &Path) -> Result<Option<DurableRe
             RuntimeEngine::durable_relative_path(root, relative, Some(identity)).map_err(Into::into)
         })
         .transpose()
+}
+
+fn verify_purge_agent(
+    roots: &CleanupRoots,
+    relative: &Path,
+    target: Option<&DurableRelativePath>,
+) -> Result<()> {
+    if target.is_some_and(|target| {
+        !RuntimeEngine::durable_root_matches(&roots.agents, target)
+            || relative != Path::new(&target.relative)
+    }) || roots
+        .agents
+        .directory_identity(relative)?
+        .is_some_and(|actual| {
+            target.map(|target| (target.target_device, target.target_inode)) != Some(actual)
+        })
+    {
+        return Err(RuntimeError::Other(
+            "session purge agent target changed".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn unlink_target(root: &PinnedRoot, target: Option<&DurableRelativePath>) -> Result<()> {
@@ -916,6 +948,101 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn session_paths_restarts_after_linked_pointer_unlink_without_quarantining_sibling() {
+        let _executors = crate::blocking::isolate_test_executors(2, 4);
+        let f = Fixture::new();
+        let engine = f.engine_at("repos").await;
+        let (cwd, transcript) = f.launch(&engine, 0, f.token).await;
+        engine
+            .persist_owned_session_before_removal(&f.agent, Some((0, f.token)), &cwd)
+            .await
+            .unwrap();
+
+        let roots = engine.cleanup_roots.as_ref().unwrap();
+        let stores = roots.repo_store.as_ref().clone();
+        let binding = repo::RepoBinding::local(Path::new("/test/linked-retry")).unwrap();
+        let (resolved, _) = crate::engine::fork_capture::tests::fixture_store(&stores, &binding);
+        let sibling = resolved.layout().worktree_path("sibling").unwrap();
+        worktree::add_detached_to_absent_path(&resolved.bare().descriptor_path(), &sibling, "HEAD")
+            .unwrap();
+        std::fs::write(sibling.join("keep"), b"dirty sibling").unwrap();
+        let mut linked =
+            crate::linked_repos::LinkedRepoReconciler::new(stores.clone(), &cwd, &f.agent.0)
+                .unwrap();
+        let (checkout, _) = linked
+            .claim("linked", &binding, &resolved)
+            .unwrap()
+            .unwrap();
+        worktree::add_detached_to_absent_path(
+            &resolved.bare().descriptor_path(),
+            &linked.checkout_destination("linked"),
+            "HEAD",
+        )
+        .unwrap();
+
+        // Stop the enclosing command after its durable receipt and transcript
+        // removal. Simulate an interrupted linked teardown at its last unlink.
+        let gate = Arc::new(crate::blocking::DelayGate::default());
+        let release = crate::blocking::ReleaseGateOnDrop(gate.clone());
+        *engine.cleanup_artifact_gate.lock().unwrap() = Some(gate.clone());
+        let purge = tokio::spawn({
+            let engine = engine.clone();
+            let command = f.command("task");
+            async move {
+                engine
+                    .handle_command_with_id(command, Some("linked-restart"))
+                    .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), gate.wait_for_entries(1))
+            .await
+            .unwrap();
+        assert!(!transcript.exists());
+        let guard = roots.repo_locks.acquire_normalized(resolved.bucket()).await;
+        let witness = stores.verify_workspace(&resolved, &checkout).unwrap();
+        stores
+            .record_linked_unlink(&resolved, &checkout, &witness)
+            .unwrap();
+        witness.remove_regular(Path::new(".git")).unwrap();
+        witness.sync_directory().unwrap();
+        // Keep the lock until the worker refuses rather than allowing cleanup
+        // now; the same durable state is then replayed by a fresh runtime.
+        drop(release);
+        assert!(purge.await.unwrap().is_err());
+        drop(guard);
+        assert!(checkout.exists());
+        drop(engine);
+
+        let engine = f.engine_at("repos").await;
+        let stores = engine.repo_store().unwrap();
+        let reopened = stores.lookup(&binding).unwrap().unwrap();
+        stores.verify_workspace(&reopened, &sibling).unwrap();
+        let proof = stores.linked_unlink_proof(&checkout).unwrap().unwrap();
+        let original = checkout.with_extension("original");
+        std::fs::rename(&checkout, &original).unwrap();
+        std::fs::create_dir(&checkout).unwrap();
+        assert!(stores
+            .resume_linked_unlink(&reopened, &checkout, &proof)
+            .is_err());
+        assert!(checkout.exists());
+        std::fs::remove_dir(&checkout).unwrap();
+        std::fs::rename(&original, &checkout).unwrap();
+
+        engine
+            .handle_command_with_id(f.command("task"), Some("linked-restart"))
+            .await
+            .unwrap();
+        assert!(!cwd.exists());
+        assert!(stores.linked_unlink_proof(&checkout).unwrap().is_none());
+        let reopened = stores.lookup(&binding).unwrap().unwrap();
+        stores.verify_workspace(&reopened, &sibling).unwrap();
+        assert_eq!(
+            std::fs::read(sibling.join("keep")).unwrap(),
+            b"dirty sibling"
+        );
     }
 
     #[tokio::test]

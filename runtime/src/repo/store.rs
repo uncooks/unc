@@ -120,6 +120,21 @@ pub struct PartialUnlinkProof {
     pub store: StoreOwnerMarker,
 }
 
+/// A manifest-backed linked deletion uses its exact scratch, checkout and
+/// reciprocal registration as authority, even when enclosing cleanup has no
+/// execution tuple. It occupies the same private journal as worktree proofs.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct LinkedUnlinkProof {
+    version: u8,
+    workspace_relative: PathBuf,
+    scratch_identity: Inode,
+    workspace_identity: Inode,
+    registration_name: PathBuf,
+    registration_identity: Inode,
+    pub(crate) store: StoreOwnerMarker,
+}
+
 #[derive(Clone, Debug)]
 pub struct ResolvedRepo {
     layout: RepoLayout,
@@ -1237,6 +1252,14 @@ impl RepoStore {
                     // cleanup authority but does not strand healthy siblings.
                     continue;
                 };
+                if matches!(
+                    path_parts(&relative)?.as_slice(),
+                    ["agents", _, "scratch", _]
+                ) && self.linked_unlink_proof(workspace.path())?.is_some()
+                    && !self.matches_partial(&relative, &workspace, marker)?
+                {
+                    return Err(invalid("workspace conflicts with its linked unlink proof"));
+                }
                 match self.read_checkout_pointer(&workspace)? {
                     Some(pointer) if pointer == registration.path() => {}
                     None if self.matches_partial(&relative, &workspace, marker)? => {}
@@ -1331,6 +1354,14 @@ impl RepoStore {
         workspace: &PinnedRoot,
         marker: &StoreOwnerMarker,
     ) -> io::Result<bool> {
+        if matches!(path_parts(rel)?.as_slice(), ["agents", _, "scratch", _]) {
+            let Some(proof) = self.linked_unlink_proof(workspace.path())? else {
+                return Ok(false);
+            };
+            return Ok(proof.store == *marker
+                && proof.workspace_identity == workspace.identity()?
+                && self.linked_registration_matches(&proof, workspace.path())?);
+        }
         let Some(proof): Option<PartialUnlinkProof> = read_json(&self.private, &partial_path(rel))?
         else {
             return Ok(false);
@@ -1405,6 +1436,170 @@ impl RepoStore {
         Ok(bucket.into())
     }
 
+    pub(crate) fn linked_unlink_proof(&self, path: &Path) -> io::Result<Option<LinkedUnlinkProof>> {
+        let rel = path
+            .strip_prefix(self.root.path())
+            .map_err(|_| invalid("linked unlink path is outside the volume"))?;
+        if !matches!(path_parts(rel)?.as_slice(), ["agents", _, "scratch", _]) {
+            return Err(invalid("invalid linked unlink path"));
+        }
+        let proof: Option<LinkedUnlinkProof> = read_json(&self.private, &partial_path(rel))?;
+        if proof.as_ref().is_some_and(|p| {
+            p.version != 1
+                || p.workspace_relative != rel
+                || path_parts(&p.registration_name).is_err()
+                || p.registration_name.components().count() != 1
+        }) {
+            return Err(invalid("invalid durable linked unlink proof"));
+        }
+        Ok(proof)
+    }
+
+    pub(crate) fn record_linked_unlink(
+        &self,
+        store: &ResolvedRepo,
+        path: &Path,
+        witness: &PinnedRoot,
+    ) -> io::Result<LinkedUnlinkProof> {
+        let relative = self.workspace_relative(&store.layout, path)?;
+        if !matches!(
+            path_parts(&relative)?.as_slice(),
+            ["agents", _, "scratch", _]
+        ) {
+            return Err(invalid("invalid linked unlink path"));
+        }
+        let workspace = self.verify_workspace(store, path)?;
+        if workspace.identity()? != witness.identity()? {
+            return Err(invalid("linked checkout changed before unlink"));
+        }
+        let pointer = self
+            .read_checkout_pointer(&workspace)?
+            .ok_or_else(|| invalid("linked workspace Git pointer is missing"))?;
+        let name = pointer
+            .strip_prefix(store.layout.bare_path().join("worktrees"))
+            .map_err(|_| invalid("linked checkout points to another store"))?;
+        let registration = store
+            .bare
+            .child(&Path::new("worktrees").join(name), false)?;
+        let scratch = self.root.child(relative.parent().unwrap(), false)?;
+        let proof = LinkedUnlinkProof {
+            version: 1,
+            workspace_relative: relative,
+            scratch_identity: scratch.identity()?,
+            workspace_identity: workspace.identity()?,
+            registration_name: name.to_owned(),
+            registration_identity: registration.identity()?,
+            store: store.marker.clone(),
+        };
+        if self
+            .linked_unlink_proof(path)?
+            .is_some_and(|old| old != proof)
+        {
+            return Err(invalid(
+                "different unlink proof already owns this linked checkout",
+            ));
+        }
+        write_json(
+            &self.private,
+            &partial_path(&proof.workspace_relative),
+            &proof,
+        )?;
+        self.private
+            .child(Path::new("partial"), false)?
+            .sync_directory()?;
+        self.private.sync_directory()?;
+        self.root.sync_directory()?;
+        Ok(proof)
+    }
+
+    fn linked_registration_matches(
+        &self,
+        proof: &LinkedUnlinkProof,
+        path: &Path,
+    ) -> io::Result<bool> {
+        let layout = self.layout(&proof.store.bucket);
+        let relative = self.workspace_relative(&layout, path)?;
+        if relative != proof.workspace_relative
+            || self.root.directory_identity(relative.parent().unwrap())?
+                != Some(proof.scratch_identity)
+        {
+            return Ok(false);
+        }
+        let bare = self.root.child(&layout.bare_relative(), false)?;
+        let registration = bare.child(
+            &Path::new("worktrees").join(&proof.registration_name),
+            false,
+        )?;
+        Ok(bare.identity()? == proof.store.bare_identity
+            && registration.identity()? == proof.registration_identity
+            && self.registration_workspace(&layout, &registration)? == relative)
+    }
+
+    pub(crate) fn resume_linked_unlink(
+        &self,
+        store: &ResolvedRepo,
+        path: &Path,
+        proof: &LinkedUnlinkProof,
+    ) -> io::Result<Option<PinnedRoot>> {
+        self.check_marker(&store.layout, &store.bare, &store.marker)?;
+        if *store.marker() != proof.store
+            || self.quarantine_marker(store.bucket())?.is_some()
+            || self.linked_unlink_proof(path)?.as_ref() != Some(proof)
+        {
+            return Err(invalid(
+                "linked unlink proof differs from the verified store",
+            ));
+        }
+        self.verify_linked_claim(&proof.workspace_relative, &proof.store)?;
+        if self
+            .root
+            .directory_identity(proof.workspace_relative.parent().unwrap())?
+            != Some(proof.scratch_identity)
+        {
+            return Err(invalid("linked unlink scratch identity changed"));
+        }
+        let Some(workspace) = optional_dir(&self.root, &proof.workspace_relative)? else {
+            return Ok(None);
+        };
+        if workspace.identity()? != proof.workspace_identity
+            || !self.linked_registration_matches(proof, path)?
+        {
+            return Err(invalid("partial linked unlink identity changed"));
+        }
+        if let Some(pointer) = self.read_checkout_pointer(&workspace)? {
+            if pointer
+                != store
+                    .layout
+                    .bare_path()
+                    .join("worktrees")
+                    .join(&proof.registration_name)
+            {
+                return Err(invalid(
+                    "partial linked unlink points to another registration",
+                ));
+            }
+            self.verify_workspace(store, path)?;
+        }
+        Ok(Some(workspace))
+    }
+
+    pub(crate) fn finish_linked_unlink(&self, proof: &LinkedUnlinkProof) -> io::Result<()> {
+        let workspace = self.root.path().join(&proof.workspace_relative);
+        if self.linked_unlink_proof(&workspace)?.as_ref() != Some(proof)
+            || self
+                .root
+                .directory_identity(&proof.workspace_relative)?
+                .is_some()
+        {
+            return Err(invalid("cannot retire live or changed linked unlink proof"));
+        }
+        let path = partial_path(&proof.workspace_relative);
+        self.private.remove_regular(&path)?;
+        self.private
+            .child(Path::new("partial"), false)?
+            .sync_directory()
+    }
+
     /// Retire only the reciprocal registration for this exact linked
     /// destination after its absence is proven. The caller holds its
     /// workspace claim and the store lock, and keeps the private claim until
@@ -1425,24 +1620,73 @@ impl RepoStore {
             ));
         }
         self.check_linked_claim(&relative, &store.marker, true)?;
-        let Some(regs) = optional_dir(&store.bare, Path::new("worktrees"))? else {
-            return Ok(());
-        };
+        let regs = optional_dir(&store.bare, Path::new("worktrees"))?;
         let mut matched = None;
-        for entry in fs::read_dir(regs.descriptor_path())? {
-            let name = PathBuf::from(entry?.file_name());
-            let registration = regs.child(&name, false)?;
-            if self.registration_workspace(&store.layout, &registration)? == relative {
-                if matched.is_some() {
-                    return Err(invalid("duplicate linked checkout registration"));
+        if let Some(regs) = &regs {
+            for entry in fs::read_dir(regs.descriptor_path())? {
+                let name = PathBuf::from(entry?.file_name());
+                let registration = regs.child(&name, false)?;
+                if self.registration_workspace(&store.layout, &registration)? == relative {
+                    if matched.is_some() {
+                        return Err(invalid("duplicate linked checkout registration"));
+                    }
+                    matched = Some((name, registration.identity()?));
                 }
-                matched = Some((name, registration.identity()?));
             }
         }
-        if let Some((name, (dev, ino))) = matched {
-            regs.remove_dir_all_if_identity(&name, dev, ino)?;
-            File::open(regs.descriptor_path())?.sync_all()?;
+        let proof = self.linked_unlink_proof(path)?;
+        if let Some(proof) = &proof {
+            if proof.store != *store.marker()
+                || matched.as_ref().is_some_and(|(name, identity)| {
+                    name != &proof.registration_name || *identity != proof.registration_identity
+                })
+            {
+                return Err(invalid("linked registration changed before prune"));
+            }
         }
+        // Move the entire admin directory out of Git's active namespace
+        // before clearing it. The exact proof can also finish a staged prune.
+        let staged_name = match &proof {
+            Some(_) => sha256_hex(relative.as_os_str().as_encoded_bytes()),
+            None if matched.is_some() => uuid::Uuid::new_v4().to_string(),
+            None => return Ok(()),
+        };
+        let staged_name = Path::new(&staged_name);
+        let staging = store.bare.child(Path::new("unc-linked-pruned"), true)?;
+        store.bare.sync_directory()?;
+        if let Some((name, identity)) = matched {
+            let regs = regs.as_ref().unwrap();
+            if regs.directory_identity(&name)? != Some(identity)
+                || staging.directory_identity(staged_name)?.is_some()
+            {
+                return Err(invalid("linked registration changed before staging"));
+            }
+            let source = regs.descriptor_path().join(name);
+            let destination = staging.descriptor_path().join(staged_name);
+            #[cfg(target_os = "linux")]
+            rustix::fs::renameat_with(
+                rustix::fs::CWD,
+                source,
+                rustix::fs::CWD,
+                destination,
+                rustix::fs::RenameFlags::NOREPLACE,
+            )?;
+            #[cfg(not(target_os = "linux"))]
+            fs::rename(source, destination)?;
+            regs.sync_directory()?;
+            staging.sync_directory()?;
+            staging.remove_dir_all_if_identity(staged_name, identity.0, identity.1)?;
+        } else if let Some(identity) = staging.directory_identity(staged_name)? {
+            if proof.as_ref().map(|proof| proof.registration_identity) != Some(identity) {
+                return Err(invalid("staged linked registration identity changed"));
+            }
+            if let Some(regs) = &regs {
+                regs.sync_directory()?;
+            }
+            staging.sync_directory()?;
+            staging.remove_dir_all_if_identity(staged_name, identity.0, identity.1)?;
+        }
+        staging.sync_directory()?;
         Ok(())
     }
 

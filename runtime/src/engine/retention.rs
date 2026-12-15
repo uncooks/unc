@@ -246,18 +246,36 @@ impl RuntimeEngine {
                     .await?;
                 } else {
                     blocking_phase(move || {
-                        // The artifact root contains scratch. Never recurse through it
-                        // if a new scratch appeared after the workspace phase.
-                        if check_scratch
-                            && root.directory_identity(&path.join("scratch"))?.is_some()
-                        {
-                            workspace_removal::verify_agent_subtree(&roots, &path)?;
-                            return Ok(());
-                        }
                         if root.path() == roots.agents.path() {
-                            workspace_removal::verify_agent_subtree(&roots, &path)?;
+                            if identity(root.identity()?) != witness.root {
+                                return Err(RuntimeError::Other(
+                                    "retained agent root changed".into(),
+                                ));
+                            }
+                            if check_scratch
+                                && root.directory_identity(&path.join("scratch"))?.is_some()
+                            {
+                                return Err(RuntimeError::Other(
+                                    "scratch appeared after retained workspace removal".into(),
+                                ));
+                            }
+                            let Some(target) = root.directory_identity(&path)? else {
+                                return Ok(());
+                            };
+                            if witness.target.as_ref() != Some(&identity(target)) {
+                                return Err(RuntimeError::Other(
+                                    "retained agent target changed".into(),
+                                ));
+                            }
+                            workspace_removal::unlink_agent_subtree(
+                                &roots,
+                                &path,
+                                Some(target),
+                                None,
+                            )
+                        } else {
+                            remove_observed(&root, &path, &witness)
                         }
-                        remove_observed(&root, &path, &witness)
                     })
                     .await?;
                 }
