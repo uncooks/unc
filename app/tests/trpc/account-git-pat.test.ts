@@ -763,11 +763,13 @@ describe("account Git PAT administration", () => {
       },
     ]);
     const beforeExplicitExpiry = await baseline(integrationId);
+    const { healthCheckedAt } = await detail(integrationId);
     evidence.set(nested, {
       denied: "membership_expired",
       repoId: first.repoId,
       membershipExpiresAt: elapsed,
     });
+    evidence.set(siblingUrl, { denied: "transient" });
     await expect(caller.accountGitPat.refresh(beforeExplicitExpiry)).rejects.toMatchObject({
       code: "PRECONDITION_FAILED",
       message: "git_pat_membership_expired",
@@ -775,6 +777,7 @@ describe("account Git PAT administration", () => {
     expect(await rows()).toMatchObject([
       {
         healthError: null,
+        healthCheckedAt,
         lifecycleRevision: beforeExplicitExpiry.lifecycleRevision + 1,
         accessRevision: beforeExplicitExpiry.accessRevision,
       },
@@ -797,6 +800,7 @@ describe("account Git PAT administration", () => {
     ]);
 
     evidence.set(nested, first);
+    evidence.set(siblingUrl, sibling);
     await caller.accountGitPat.refresh(await baseline(integrationId));
     expect(await pinned("45")).toMatchObject([{ integrationId, expiresAt: originalDeadline }]);
     expect(await pinned("46")).toMatchObject([{ integrationId, expiresAt: tokenExpiresAt }]);
