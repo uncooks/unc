@@ -291,30 +291,79 @@ impl RuntimeEngine {
         expected: Option<(u64, uuid::Uuid)>,
         workspace: &Path,
     ) -> Result<()> {
+        self.persist_cleanup_session(agent, expected, None, workspace, false)
+            .await
+    }
+
+    /// A legacy command without an incarnation must match the literal cwd
+    /// and any generation it supplied; it cannot adopt a newer execution.
+    pub(super) async fn persist_command_session_before_removal(
+        &self,
+        agent: &AgentId,
+        expected_generation: Option<u64>,
+        expected_incarnation: Option<uuid::Uuid>,
+        workspace: &Path,
+    ) -> Result<()> {
+        self.persist_cleanup_session(
+            agent,
+            expected_generation.zip(expected_incarnation),
+            expected_generation,
+            workspace,
+            true,
+        )
+        .await
+    }
+
+    async fn persist_cleanup_session(
+        &self,
+        agent: &AgentId,
+        expected: Option<(u64, uuid::Uuid)>,
+        expected_generation: Option<u64>,
+        workspace: &Path,
+        require_literal_path: bool,
+    ) -> Result<()> {
         let Some(store) = self.signal_tx.durable_store() else {
             return Ok(());
         };
-        let matches = |e: &SessionExecution| match expected {
-            Some(tuple) => (e.key.generation, e.key.incarnation) == tuple,
-            None => e
+        let matches = |e: &SessionExecution| {
+            let path_matches = e
                 .cwd
                 .as_deref()
-                .is_some_and(|p| Path::new(p).as_os_str() == workspace.as_os_str()),
+                .is_some_and(|p| Path::new(p).as_os_str() == workspace.as_os_str());
+            match expected {
+                Some(tuple) => {
+                    (e.key.generation, e.key.incarnation) == tuple
+                        && (!require_literal_path || path_matches)
+                }
+                None => {
+                    expected_generation.is_none_or(|generation| e.key.generation == generation)
+                        && path_matches
+                }
+            }
+        };
+        let addresses_same_execution = |e: &SessionExecution| {
+            expected.is_some_and(|tuple| (e.key.generation, e.key.incarnation) == tuple)
         };
         if let Some(locator) = store.session_locator(agent.0.clone()).await? {
-            if locator.execution.as_ref().is_some_and(&matches) {
-                return Ok(());
+            if let Some(execution) = locator.execution.as_ref() {
+                if matches(execution) {
+                    return Ok(());
+                }
+                if addresses_same_execution(execution) {
+                    return Err(ambiguous_cwd());
+                }
             }
         }
         let record = self.latest_session_exit(agent).await;
-        if let Some(e) = store
-            .session_execution(agent.0.clone())
-            .await?
-            .filter(&matches)
-        {
-            let record = record.filter(|r| key_matches(r, &e.key));
-            store.persist_exact_session_locator(record, e).await?;
-            return Ok(());
+        if let Some(e) = store.session_execution(agent.0.clone()).await? {
+            if matches(&e) {
+                let record = record.clone().filter(|r| key_matches(r, &e.key));
+                store.persist_exact_session_locator(record, e).await?;
+                return Ok(());
+            }
+            if addresses_same_execution(&e) {
+                return Err(ambiguous_cwd());
+            }
         }
         if let Some((generation, incarnation)) = expected {
             if let Some(record) = record.filter(|r| {
