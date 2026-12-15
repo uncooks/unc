@@ -11220,10 +11220,16 @@ describe("core human document ingress", () => {
         .where(eq(taskAttachments.taskId, result.taskId ?? "")),
     ).toEqual([
       expect.objectContaining({
-        documentProjectId: linked.projectId,
+        kind: "document",
+        sourceProjectId: linked.projectId,
+        taskProjectId: s.projectId,
         documentId: doc.id,
         consumedRevisionId: doc.revision.id,
         grantedByUserId: s.userId,
+        independent: true,
+        setup: false,
+        originPending: false,
+        revokedAt: null,
       }),
     ]);
   });
