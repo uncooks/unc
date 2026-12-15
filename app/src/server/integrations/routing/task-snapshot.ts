@@ -4,6 +4,7 @@ import { formatTaskRef } from "@/lib/unc-ref";
 import { projects, tasks, users, workflows } from "@/server/db/schema";
 import { legacyAgentExecutionSnapshot } from "@/server/engine/agent-execution-repo";
 import { getCoordinatorAgentForTask } from "@/server/engine/coordinator";
+import { hasRepo } from "@/server/engine/repo";
 import { formatUserWire } from "@/server/ids/wire";
 import type { Tx } from "@/server/task-state/tx";
 import type { RoutingTask } from "./registry";
@@ -14,6 +15,9 @@ export async function readRoutingTaskSnapshot(tx: Tx, task: RoutingTask): Promis
   const [row] = await tx
     .select({
       projectSlug: projects.slug,
+      repoUrl: projects.repoUrl,
+      defaultBranch: projects.defaultBranch,
+      gitProvider: projects.gitProvider,
       user: users.name,
       workflow: workflows.name,
     })
@@ -31,6 +35,7 @@ export async function readRoutingTaskSnapshot(tx: Tx, task: RoutingTask): Promis
   const executionRepo = coordinator?.branchName
     ? (coordinator.executionRepo ?? (await legacyAgentExecutionSnapshot(tx, task.id)))
     : null;
+  const baseBranch = task.baseBranch ?? (hasRepo(row) ? row.defaultBranch : null);
   return {
     id: task.number,
     ref: formatTaskRef(row.projectSlug, task.number),
@@ -40,7 +45,7 @@ export async function readRoutingTaskSnapshot(tx: Tx, task: RoutingTask): Promis
     ...(coordinator?.branchName && executionRepo?.kind === "git" && !executionRepo.readOnly
       ? { branch: coordinator.branchName }
       : {}),
-    ...(task.baseBranch !== null ? { baseBranch: task.baseBranch } : {}),
+    ...(baseBranch !== null ? { baseBranch } : {}),
     user: formatUserWire(row.user),
     ...(row.workflow !== null ? { workflow: row.workflow } : {}),
   };
