@@ -114,7 +114,8 @@ async function prepare(tx: Tx, evidence: Evidence) {
   requireEvidence(!moved || existing.length === expected.length, "partial remote set", projectId);
   for (const row of existing) {
     const wanted = expected.find((r) => r.id === row.id);
-    const { webhookSecret, createdAt, updatedAt, repositoryConflictRevision, ...identity } = row;
+    const { repositoryConflictRevision, ...checkpoint } = row;
+    const { webhookSecret, createdAt, updatedAt } = checkpoint;
     const clear =
       webhookSecret === null
         ? null
@@ -122,7 +123,7 @@ async function prepare(tx: Tx, evidence: Evidence) {
     requireEvidence(
       wanted &&
         repositoryConflictRevision === null &&
-        isDeepStrictEqual(identity, wanted) &&
+        isDeepStrictEqual(checkpoint, { ...wanted, webhookSecret, createdAt, updatedAt }) &&
         clear === (row.isDefault ? hook : null),
       "remote checkpoint mismatch",
       projectId,
