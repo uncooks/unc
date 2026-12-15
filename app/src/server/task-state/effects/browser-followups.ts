@@ -1,3 +1,6 @@
+import { assertSelectedBaseProvisionRecipe } from "@/server/task-state/goal-base-provision-intent";
+import { readTaskExecutionRepository } from "@/server/git/task-repository";
+import { REPOSITORY_BOUND_BRANCHES_CAPABILITY } from "@/server/runtime/protocol";
 import { forgeFailureNotice } from "@/server/engine/chat-failure-stages/forge";
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 import {
@@ -23,7 +26,10 @@ import {
   routeChatMentions,
   type MentionTarget,
 } from "@/server/engine/chat-mentions";
-import { ensureBaseBranchAvailable } from "@/server/engine/runtime-pinning";
+import {
+  ensureBaseBranchAvailable,
+  ensureSelectedBaseBranchAvailable,
+} from "@/server/engine/runtime-pinning";
 import { GitProviderError } from "@/server/git/errors";
 import { isTransientProviderError } from "@/server/external-failure/classify";
 import { EFFECT_INTENT_SPECS } from "./intents";
@@ -45,20 +51,27 @@ async function handleBrowserFollowupInner(
   const { task, project } = snapshot;
   if (effect.effectKind === "base_branch_provision") {
     const payload = EFFECT_INTENT_SPECS.base_branch_provision.payloadSchema.parse(effect.payload);
-    if (
-      project.id !== payload.projectId ||
-      project.repoUrl !== payload.repoUrl ||
-      task.baseBranch !== payload.branch
-    )
-      return { outcome: "compensated", error: "Base branch repository owner changed" };
     try {
-      await assertEffectExternalOperation("checkBranch");
-      await ensureBaseBranchAvailable(
-        { ...project, defaultBranch: payload.defaultBranch },
-        payload.branch,
-        { provisionIfMissing: true, taskId: task.id, actor: { userId: task.createdBy } },
-        db,
-      );
+      if (payload.bound) {
+        const selected = await assertSelectedBaseProvisionRecipe(db, task, payload);
+        await ensureSelectedBaseBranchAvailable(db, selected, payload);
+      } else {
+        const selection = await readTaskExecutionRepository(db, task);
+        if (
+          selection.kind !== "legacy" ||
+          project.id !== payload.projectId ||
+          project.repoUrl !== payload.repoUrl ||
+          task.baseBranch !== payload.branch
+        )
+          return { outcome: "compensated", error: "Base branch repository owner changed" };
+        await assertEffectExternalOperation("checkBranch");
+        await ensureBaseBranchAvailable(
+          { ...project, defaultBranch: payload.defaultBranch },
+          payload.branch,
+          { provisionIfMissing: true, taskId: task.id, actor: { userId: task.createdBy } },
+          db,
+        );
+      }
     } catch (error) {
       if (error instanceof UnsentDispatchContentionError)
         return { outcome: "contention_waiting" as const, site: error.site };
@@ -69,7 +82,14 @@ async function handleBrowserFollowupInner(
           chatFailure: forgeFailureNotice("base_branch", undefined, undefined, "unknown"),
         };
       }
-      if (isRuntimeAbsentError(error) && (await isRepositoryRuntimeWaitable(db, project.accountId)))
+      if (
+        isRuntimeAbsentError(error) &&
+        (await isRepositoryRuntimeWaitable(
+          db,
+          project.accountId,
+          payload.bound ? REPOSITORY_BOUND_BRANCHES_CAPABILITY : undefined,
+        ))
+      )
         return { outcome: "waiting", reason: "base branch provisioning waits for a runtime" };
       const external = await effectExternalFailure(error, "checkBranch");
       if (external)

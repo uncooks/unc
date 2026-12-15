@@ -2679,43 +2679,33 @@ async fn apply_native_wait_decisions(
     }
 }
 
-/// Facts a protocol only learns while it is running, published for consumers
-/// that live outside the supervisor task.
-///
-/// Today that consumer is `ExportAgentSession`, which reconstructs everything
-/// it can from `--repos-dir` (so it works after the agent exits) but takes the
-/// authoritative value when a live agent happens to be around: the provider's
-/// own rollout path beats a filename search, and opencode's transcript is only
-/// reachable while its HTTP server is up.
-///
-/// `std::sync::Mutex`, not the tokio one: every access is a single field
-/// read/write with no await in between.
-#[derive(Default, Debug)]
-pub struct LiveSessionFacts {
-    /// Base URL of an HTTP-mode adapter's local server (no trailing slash).
-    pub http_base_url: std::sync::Mutex<Option<String>>,
-    /// Rollout JSONL path Codex reported for the live thread.
-    pub codex_rollout_path: std::sync::Mutex<Option<std::path::PathBuf>>,
+/// Adapter facts published by one execution. Snapshot the session and its
+/// export locations together so a reconnect cannot relabel a rollout.
+#[derive(Clone, Debug, Default)]
+pub struct SessionExportFacts {
+    pub session_id: Option<String>,
+    pub http_base_url: Option<String>,
+    pub codex_rollout_path: Option<PathBuf>,
 }
 
-impl LiveSessionFacts {
-    pub fn http_base_url(&self) -> Option<String> {
-        self.http_base_url.lock().ok().and_then(|g| g.clone())
-    }
+#[derive(Default, Debug)]
+pub struct LiveSessionFacts(std::sync::Mutex<SessionExportFacts>);
 
-    pub fn codex_rollout_path(&self) -> Option<std::path::PathBuf> {
-        self.codex_rollout_path.lock().ok().and_then(|g| g.clone())
+impl LiveSessionFacts {
+    pub fn snapshot(&self) -> SessionExportFacts {
+        self.0.lock().map(|facts| facts.clone()).unwrap_or_default()
     }
 
     pub fn set_http_base_url(&self, url: &str) {
-        if let Ok(mut g) = self.http_base_url.lock() {
-            *g = Some(url.to_string());
+        if let Ok(mut facts) = self.0.lock() {
+            facts.http_base_url = Some(url.to_owned());
         }
     }
 
-    pub fn set_codex_rollout_path(&self, path: &std::path::Path) {
-        if let Ok(mut g) = self.codex_rollout_path.lock() {
-            *g = Some(path.to_path_buf());
+    pub fn set_session(&self, id: &str, rollout: Option<&std::path::Path>) {
+        if let Ok(mut facts) = self.0.lock() {
+            facts.session_id = Some(id.to_owned());
+            facts.codex_rollout_path = rollout.map(PathBuf::from);
         }
     }
 }
@@ -3609,6 +3599,7 @@ pub async fn run_supervisor(
     // lives.
     docker_claim: DockerClaim,
     repository_flush: mpsc::UnboundedReceiver<RepositoryFlushReply>,
+    live_facts: Arc<LiveSessionFacts>,
 ) {
     let future = run_supervisor_with_git(
         agent_id,
@@ -3634,6 +3625,7 @@ pub async fn run_supervisor(
         docker_claim,
         GitExecution {
             flush_rx: Some(repository_flush),
+            live_facts: Some(live_facts),
             ..GitExecution::default()
         },
     );
@@ -3773,6 +3765,7 @@ struct GitExecution {
     /// `submit_result` flush requests from the engine. See
     /// [`RepositoryFlushReply`].
     flush_rx: Option<mpsc::UnboundedReceiver<RepositoryFlushReply>>,
+    live_facts: Option<Arc<LiveSessionFacts>>,
     #[cfg(test)]
     poll_gate: Option<std::sync::Arc<crate::blocking::DelayGate>>,
     #[cfg(test)]
@@ -3783,6 +3776,7 @@ impl Default for GitExecution {
         Self {
             executor: crate::blocking::global_executor().clone(),
             flush_rx: None,
+            live_facts: None,
             #[cfg(test)]
             poll_gate: None,
             #[cfg(test)]
@@ -6020,6 +6014,9 @@ async fn run_supervisor_with_git(
                 if !session_id_emitted {
                     if let Some(ref mut tailer) = session_tailer {
                         if let Some(sid) = tailer.session_id() {
+                            if let Some(facts) = &git_execution.live_facts {
+                                facts.set_session(&sid, None);
+                            }
                             let _ = signal_tx.send(Signal::SessionStarted {
                                 agent_id: agent_id.clone(),
                                 execution_generation,

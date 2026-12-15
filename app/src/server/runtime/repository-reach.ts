@@ -33,6 +33,11 @@ import { ASLEEP_RUNTIME_STATUSES } from "@/server/runtime/presence";
 import { isRuntimeAbsentError } from "@/server/git/runtime-required";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { closedTaskSql, dueOwnersClosedSql } from "@/server/scheduler/due-owner-liveness";
+import {
+  taskRepositoryExecutionEnabled,
+  taskRepositoryLaunchAllowedSql,
+} from "@/server/git/task-repository";
+import { REPOSITORY_BOUND_BRANCHES_CAPABILITY } from "@/server/runtime/protocol";
 
 /**
  * Repository reach: socket-free work that reaches the forge picks its runtime
@@ -67,10 +72,30 @@ const asleepSql = (): SQL =>
     sql`, `,
   )})`;
 
+function capabilitySql(alias: string, required?: string | SQL): SQL {
+  if (required === undefined) return sql`true`;
+  const advertised = sql`${sql.identifier(alias)}.capabilities`;
+  return typeof required === "string"
+    ? sql`${required} = ANY(${advertised})`
+    : sql`(${required} IS NULL OR ${required} = ANY(${advertised}))`;
+}
+
+function provisionCapabilitySql(): SQL | undefined {
+  if (!taskRepositoryExecutionEnabled()) return undefined;
+  return sql`(CASE WHEN task_effects.effect_kind = 'base_branch_provision'
+    AND task_effects.payload ? 'bound'
+    THEN ${REPOSITORY_BOUND_BRANCHES_CAPABILITY}::text END)`;
+}
+
 /** Some serving runtime is connected or asleep: a wait for it can end. */
-export function repositoryRuntimeWaitableSql(account: SQL, now?: Date | SQL): SQL<boolean> {
+export function repositoryRuntimeWaitableSql(
+  account: SQL,
+  now?: Date | SQL,
+  requiredCapability?: string,
+): SQL<boolean> {
   return sql<boolean>`coalesce((SELECT true FROM runtimes reach_rt
-    WHERE ${servesAccountSql(account)} AND (${connectedSql(now)} OR ${asleepSql()})
+    WHERE ${servesAccountSql(account)} AND ${capabilitySql("reach_rt", requiredCapability)}
+      AND (${connectedSql(now)} OR ${asleepSql()})
     LIMIT 1), false)`;
 }
 
@@ -84,9 +109,21 @@ export function repositoryRuntimeNotHeldSql(
   account: SQL,
   now?: Date | SQL,
   alreadyAdmitted = false,
+  requiredCapability?: string | SQL,
 ): SQL<boolean> {
-  return sql<boolean>`(${alreadyAdmitted ? sql`false` : repositoryAccountWorkSuppressedSql(account, now)} OR COALESCE((SELECT bool_or(${connectedSql(now)}) OR NOT bool_or(${asleepSql()})
-    FROM runtimes reach_rt WHERE ${servesAccountSql(account)}), true))`;
+  const liveOrUnplaceable = sql`bool_or(${connectedSql(now)}) OR NOT bool_or(${asleepSql()})`;
+  // A bound recipe may outlive a reconnect to an older binary. Leave it
+  // unclaimed until a matching live session exists rather than retrying unsent.
+  const available =
+    requiredCapability === undefined
+      ? sql`COALESCE(${liveOrUnplaceable}, true)`
+      : typeof requiredCapability === "string"
+        ? sql`COALESCE(bool_or(${connectedSql(now)}), false)`
+        : sql`CASE WHEN ${requiredCapability} IS NULL THEN COALESCE(${liveOrUnplaceable}, true)
+          ELSE COALESCE(bool_or(${connectedSql(now)}), false) END`;
+  return sql<boolean>`(${alreadyAdmitted ? sql`false` : repositoryAccountWorkSuppressedSql(account, now)} OR (SELECT ${available}
+    FROM runtimes reach_rt WHERE ${servesAccountSql(account)}
+      AND ${capabilitySql("reach_rt", requiredCapability)}))`;
 }
 
 /** No serving runtime is connected, and one is asleep: the work waits for its wake. */
@@ -104,9 +141,15 @@ const servingOrder = (alias: string, live: SQL, pin: SQL | null) => {
  * The runtime that serves the account's repository work: connected first, as
  * provider selection prefers live sockets, then the task pin, Shared, and id.
  */
-export function repositoryServingRuntimeSql(account: SQL, pin: SQL | null, now?: Date | SQL): SQL {
+export function repositoryServingRuntimeSql(
+  account: SQL,
+  pin: SQL | null,
+  now?: Date | SQL,
+  requiredCapability?: string,
+): SQL {
   return sql`(SELECT reach_rt.id FROM runtimes reach_rt
-    WHERE ${servesAccountSql(account)} AND (${connectedSql(now)} OR ${asleepSql()})
+    WHERE ${servesAccountSql(account)} AND ${capabilitySql("reach_rt", requiredCapability)}
+      AND (${connectedSql(now)} OR ${asleepSql()})
     ORDER BY ${servingOrder("reach_rt", connectedSql(now), pin)}
     LIMIT 1)`;
 }
@@ -115,9 +158,10 @@ export function repositoryServingRuntimeSql(account: SQL, pin: SQL | null, now?:
 export async function isRepositoryRuntimeWaitable(
   db: AppDbOrTx,
   accountId: string,
+  requiredCapability?: string,
 ): Promise<boolean> {
   const result = await db.execute<{ waitable: boolean }>(
-    sql`SELECT ${repositoryRuntimeWaitableSql(sql`${accountId}`)} AS waitable`,
+    sql`SELECT ${repositoryRuntimeWaitableSql(sql`${accountId}`, undefined, requiredCapability)} AS waitable`,
   );
   return result.rows[0]?.waitable === true;
 }
@@ -380,7 +424,7 @@ export function repositoryEffectNotHeldSql(
     REPOSITORY_REACH_EFFECT_KINDS.map((kind) => sql`${kind}`),
     sql`, `,
   )}) OR ${closedTaskRepositoryEffectSql()}
-    OR ${repositoryRuntimeNotHeldSql(repositoryReachAccounts.taskEffect, now, alreadyAdmitted)})`;
+    OR ${repositoryRuntimeNotHeldSql(repositoryReachAccounts.taskEffect, now, alreadyAdmitted, provisionCapabilitySql())})`;
 }
 
 /**
@@ -544,14 +588,15 @@ export function runtimeRepositoryDemandSql(
   const clock = clockSql(now);
   // All demand arms choose from the same account and presence snapshot.
   const servingCandidates = sql`serving AS MATERIALIZED (
-    SELECT r.* FROM (SELECT reach_rt.id, reach_rt.account_id, reach_rt.assignee_user_id,
+    SELECT r.* FROM (SELECT reach_rt.id, reach_rt.account_id, reach_rt.assignee_user_id, reach_rt.capabilities,
       ${connectedSql(now)} AS live, ${asleepSql()} AS asleep FROM runtimes reach_rt
       WHERE reach_rt.account_id = (SELECT account_id FROM runtimes WHERE id = ${runtimeId})) r
     WHERE live OR asleep)`;
-  const serves = (account: SQL, pin: SQL | null) =>
+  const serves = (account: SQL, pin: SQL | null, requiredCapability?: SQL) =>
     candidate
       ? sql`true`
       : sql`(SELECT s.id FROM serving s WHERE s.account_id = ${account}
+      AND ${capabilitySql("s", requiredCapability)}
       ORDER BY ${servingOrder("s", sql`s.live`, pin)} LIMIT 1) = ${runtimeId}`;
   const accounts = repositoryReachAccounts;
   const rowArm = (
@@ -640,11 +685,13 @@ export function runtimeRepositoryDemandSql(
         candidate
           ? sql`true`
           : sql`NOT ${repositoryWorkSuppressedSql("task_effects", "retry_first_failed_at", "id", now)}
-      AND NOT ${closedTaskRepositoryEffectSql()}`
+      AND NOT ${closedTaskRepositoryEffectSql()}
+      AND (task_effects.effect_kind <> 'base_branch_provision'
+        OR ${taskRepositoryLaunchAllowedSql(sql`task_effects.task_id`)})`
       }
       AND task_effects.retry_gave_up_at IS NULL
       AND greatest(task_effects.available_at, task_effects.retry_not_before) <= ${clock}
-      AND ${serves(accounts.taskEffect, taskPin(sql`task_effects.task_id`))})
+      AND ${serves(accounts.taskEffect, taskPin(sql`task_effects.task_id`), provisionCapabilitySql())})
     OR ${prDemand}
     OR ${rowArm(
       "artifacts",

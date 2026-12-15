@@ -11,6 +11,7 @@ import "@/server/engine/repo-runtime";
 import "@/server/engine/project-repo-warmup";
 import "@/server/engine/results/publication";
 import "@/server/engine/results/repository-lineage-probe";
+import "@/server/engine/session-export-dispatch";
 import "@/server/engine/workspace-clean";
 import "@/server/engine/worktree-cleanup";
 import "@/server/engine/worktree-sweep";

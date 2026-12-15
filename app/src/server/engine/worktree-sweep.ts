@@ -1,3 +1,10 @@
+import { EXECUTION_REPO_INVALIDATED } from "@/server/engine/agent-execution-repo";
+import {
+  executionCleanupRepository,
+  sameCleanupRepository,
+  verifiedGitRepositorySchema,
+  type VerifiedGitRepository,
+} from "@/server/git/verified-repository-owner";
 import { schedulerAdmissionSchema } from "@/server/scheduler/admission-context";
 import { z } from "zod";
 import { defineDispatchPolicy } from "@/server/runtime/dispatch-policy";
@@ -212,8 +219,8 @@ export interface SweepCandidate {
   decision: SweepDecision;
   /** Absolute path to delete, as reported by the runtime. */
   path: string;
-  /** Snapshot URL compared on reread, never used to derive a storage path. */
-  repoUrl: string | undefined;
+  /** Frozen store evidence; no project Git defaults are used for deletion. */
+  repository: VerifiedGitRepository | null;
   /** Present for every row-derived aged deletion; absent only for true orphans. */
   expectedOwner:
     | {
@@ -500,7 +507,7 @@ export interface AgentContext {
   taskState: { phase: TaskPhase; finishedAt: Date | null; outcome: TaskOutcome | null } | null;
   /** `tasks.error_archived_at !== null` — the user dismissed this failure. */
   errorArchived: boolean;
-  repoUrl: string | null;
+  repoUrl?: string | null;
 }
 
 /**
@@ -771,6 +778,7 @@ interface SweepOwners {
   pathsById: Map<number, { runtimeId: string | null; path: string }>;
   byId: Map<number, AgentContext>;
   ownersById: Map<number, SweepCandidate["expectedOwner"]>;
+  repositories: Map<number, VerifiedGitRepository | null | undefined>;
   cleanContextById: Map<
     number,
     { retired: boolean; alreadyCleaned: boolean; hasCommand: boolean; owner: WorkspaceCleanOwner }
@@ -790,9 +798,9 @@ async function loadSweepOwners(
       runtimeId: agents.runtimeId,
       taskId: agents.taskId,
       taskErrorArchivedAt: tasks.errorArchivedAt,
-      repoUrl: projects.repoUrl,
       cleanupCommand: projects.cleanupCommand,
       executionRepo: agents.executionRepo,
+      errorType: agents.errorType,
       worktreePath: agents.worktreePath,
       executionGeneration: agents.executionGeneration,
       spawnIncarnationId: agents.turnIncarnationId,
@@ -846,6 +854,7 @@ async function loadSweepOwners(
   const pathsById: SweepOwners["pathsById"] = new Map();
   const byId = new Map<number, AgentContext>();
   const ownersById = new Map<number, SweepCandidate["expectedOwner"]>();
+  const repositories: SweepOwners["repositories"] = new Map();
   const cleanContextById = new Map<
     number,
     { retired: boolean; alreadyCleaned: boolean; hasCommand: boolean; owner: WorkspaceCleanOwner }
@@ -856,14 +865,14 @@ async function loadSweepOwners(
       agentState: row.agentState,
       taskState: sweepStateByTaskId.get(row.taskId) ?? null,
       errorArchived: row.taskErrorArchivedAt !== null,
-      repoUrl:
-        row.executionRepo?.kind === "git"
-          ? row.executionRepo.repoUrl
-          : row.executionRepo?.kind === "scratch"
-            ? null
-            : row.repoUrl,
     });
     if (row.runtimeId !== runtimeId) continue;
+    repositories.set(
+      row.agentId,
+      row.errorType === EXECUTION_REPO_INVALIDATED
+        ? undefined
+        : executionCleanupRepository(row.executionRepo),
+    );
     cleanContextById.set(row.agentId, {
       retired: agentWorkspaceIsRetired({
         state: row.agentState,
@@ -899,7 +908,7 @@ async function loadSweepOwners(
       });
     }
   }
-  return { pathsById, byId, ownersById, cleanContextById };
+  return { pathsById, byId, ownersById, repositories, cleanContextById };
 }
 
 /**
@@ -921,7 +930,7 @@ async function candidateStillSweepable(
     entry: { agentId: number };
     path: string;
     decision: string;
-    repoUrl?: string;
+    repository: VerifiedGitRepository | null;
     expectedOwner?: {
       executionGeneration: number;
       spawnIncarnationId: string;
@@ -938,7 +947,8 @@ async function candidateStillSweepable(
   const decision = classifyWorktree(ctx, now, WORKTREE_SWEEP_GRACE_MS);
   if (decision !== c.decision || !sweepDecisionIsSafe(ctx, decision)) return false;
   if (decision === "sweep-orphan") return true;
-  if ((ctx?.repoUrl ?? undefined) !== c.repoUrl) return false;
+  if (!sameCleanupRepository(c.repository, fresh.repositories.get(c.entry.agentId))) return false;
+  if (c.repository !== null && known?.path !== c.path) return false;
   const owner = fresh.ownersById.get(c.entry.agentId);
   const expected = c.expectedOwner;
   if (owner === undefined || expected === undefined) return false;
@@ -963,7 +973,7 @@ async function classifyWorktreePage(
     throw new Error("ListWorktrees page exceeded the bounded DB owner join size");
   }
   scan.maxDbOwnerIdsPerPage = Math.max(scan.maxDbOwnerIdsPerPage, ids.length);
-  const { pathsById, byId, ownersById, cleanContextById } = await loadSweepOwners(
+  const { pathsById, byId, ownersById, repositories, cleanContextById } = await loadSweepOwners(
     db,
     runtimeId,
     ids,
@@ -1027,7 +1037,12 @@ async function classifyWorktreePage(
     }
     scan.sweepable += 1;
     addToTally(scan.sweepableBytes, entry.sizeBytes);
-    if (!pathMatchesEntry(entry.path, entry)) {
+    const repository = ctx ? repositories.get(entry.agentId) : null;
+    if (
+      !pathMatchesEntry(entry.path, entry) ||
+      repository === undefined ||
+      (repository !== null && pathsById.get(entry.agentId)?.path !== entry.path)
+    ) {
       scan.skippedUndeletable += 1;
       addToTally(scan.skippedUndeletableBytes, entry.sizeBytes);
       continue;
@@ -1037,7 +1052,7 @@ async function classifyWorktreePage(
       entry,
       decision,
       path: entry.path,
-      repoUrl: ctx?.repoUrl ?? undefined,
+      repository,
       expectedOwner: ownersById.get(entry.agentId),
     });
   }
@@ -1421,7 +1436,7 @@ export async function sweepWorktrees(
       await sendRuntimeCommand(
         c.runtimeId,
         c.expectedOwner
-          ? removeWorktreeCommand(undefined, c.path, c.expectedOwner)
+          ? removeWorktreeCommand(c.repository ?? undefined, c.path, c.expectedOwner)
           : removeOrphanWorktreeCommand(c.path),
         undefined,
         options.authority,
@@ -1579,7 +1594,7 @@ const worktreeSweepDispatchPolicy = defineDispatchPolicy(
       entry: z.object({ agentId: z.number().int() }),
       path: z.string(),
       decision: z.string(),
-      repoUrl: z.string().optional(),
+      repository: verifiedGitRepositorySchema.nullable(),
       expectedOwner: z
         .object({
           executionGeneration: z.number().int(),

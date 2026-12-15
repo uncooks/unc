@@ -458,7 +458,7 @@ export async function runTaskDataRetention(
     let cleanupPending = false;
     for (const member of candidate.members) {
       try {
-        await cleanupTaskWorktrees(db, member.id, candidate.project.repoUrl, {
+        await cleanupTaskWorktrees(db, member.id, null, {
           deleteAllUploads: true,
           purgeSessions: true,
           beforeCleanup,

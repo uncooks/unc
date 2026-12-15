@@ -345,6 +345,7 @@ export const EFFECT_INTENT_SPECS = {
         runtimeId: z.string().min(1).nullable(),
         executionGeneration: z.number().int().nonnegative(),
         spawnIncarnationId: z.string().min(1).nullable(),
+        repository: verifiedGitRepositorySchema.optional(),
         purgeSessions: z.boolean().optional(),
         deleteAllUploads: z.boolean().optional(),
         archiveRetirement: archiveRetirementCleanupSchema.optional(),

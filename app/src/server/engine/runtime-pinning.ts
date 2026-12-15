@@ -1,3 +1,8 @@
+import { signedCommitsBaseMessage } from "@/lib/connection-label";
+import { normalizeBranchName } from "@/lib/git-ref";
+import type { BaseBranchProvisionPayload } from "@/lib/task-state/first-start-provision";
+import { createSelectedBranchProvider } from "@/server/git/remote-credentials";
+import type { PinnedExecutionRepository } from "@/server/git/task-repository";
 import { assertBranchRules } from "@/server/git/branch-rules";
 import { readyRuntimeSessions, runtimeHasCapability } from "@/server/runtime/connection";
 import {
@@ -145,6 +150,49 @@ export async function ensureBaseBranchAvailable(
     throw new GitProviderError(`Branch "${branch}" does not exist on origin`, 404);
   }
   await gitProvider.pushBranch({ branchName: branch, baseShaOrRef: repo.defaultBranch });
+}
+
+/** Advisory rules are read live in the selected remote; known signing requirements block. */
+async function checkSelectedBranch(
+  provider: Pick<
+    Awaited<ReturnType<typeof createSelectedBranchProvider>>,
+    "branchRules" | "checkBranch"
+  >,
+  branch: string,
+) {
+  const normalized = normalizeBranchName(branch);
+  if (!normalized.ok || normalized.value !== branch)
+    throw new GitProviderError("Invalid base branch.");
+  const { requiresSignedCommits } = await provider.branchRules(branch);
+  if (requiresSignedCommits === true) throw new GitProviderError(signedCommitsBaseMessage(branch));
+  return provider.checkBranch(branch);
+}
+
+export async function checkSelectedBaseBranch(
+  db: AppDb,
+  selected: PinnedExecutionRepository,
+  opts?: { branch?: string },
+): Promise<{ exists: boolean }> {
+  return checkSelectedBranch(
+    await createSelectedBranchProvider(db, selected),
+    opts?.branch ?? selected.baseBranch,
+  );
+}
+
+/** Retry by lookup, never by blindly replaying the potentially accepted creation. */
+export async function ensureSelectedBaseBranchAvailable(
+  db: AppDb,
+  selected: PinnedExecutionRepository,
+  recipe: BaseBranchProvisionPayload,
+) {
+  if (!recipe.bound || !selected.taskWitness || recipe.branch !== selected.baseBranch)
+    throw new GitProviderError("Base branch provisioning authority is missing.");
+  const provider = await createSelectedBranchProvider(db, selected, recipe);
+  if ((await checkSelectedBranch(provider, recipe.branch)).exists) return;
+  await provider.pushBranch({
+    branchName: recipe.branch,
+    baseShaOrRef: recipe.bound.sourceSha ?? recipe.defaultBranch,
+  });
 }
 
 /**
