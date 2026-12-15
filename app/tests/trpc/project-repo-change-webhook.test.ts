@@ -53,6 +53,7 @@ import {
   type SealedEnvelope,
   type SealedSecretInput,
   gitTokenBinding,
+  gitTransportTokenBinding,
   runtimeEnvBinding,
 } from "@/lib/sealed-secret";
 import {
@@ -2686,6 +2687,28 @@ describe("repo re-point unregisters the old repository's webhook", () => {
         hooks.signedCommits = null;
         vi.unstubAllEnvs();
       }
+    });
+
+    it("stores and rotates only TLS-bound PATs for an HTTP project alias", async () => {
+      const repoUrl = repo("gitlab.com").replace("https://gitlab.com", "http://gitlab.com:80");
+      const legacy = await pat("old-http", repoUrl);
+      const tls = gitTransportTokenBinding(repoUrl);
+      const gitToken = await sealTestSecret(db, accountId, "https-pat", tls);
+      hooks.owners.set(gitToken.envelope.ct, { login: "alice", email: null, repoId: "301" });
+      await expect(create({ repoUrl, gitToken: legacy })).rejects.toMatchObject({
+        code: "BAD_REQUEST",
+      });
+      const id = await create({ repoUrl, gitToken });
+      expect(await row(id)).toMatchObject({ repoUrl, forgeRepoId: "301", gitProvider: "gitlab" });
+      expect((await readProjectPat(db, id))?.envelope).toEqual(gitToken.envelope);
+      await expect(caller.project.update({ id, gitToken: legacy })).rejects.toMatchObject({
+        code: "BAD_REQUEST",
+      });
+      expect((await readProjectPat(db, id))?.envelope).toEqual(gitToken.envelope);
+      const replacement = await sealTestSecret(db, accountId, "https-replacement", tls);
+      hooks.owners.set(replacement.envelope.ct, { login: "alice", email: null, repoId: "301" });
+      await caller.project.update({ id, gitToken: replacement });
+      expect((await readProjectPat(db, id))?.envelope).toEqual(replacement.envelope);
     });
 
     it("stores GitLab PAT repository ids on creation, probe and repoint", async () => {

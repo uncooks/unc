@@ -53,7 +53,11 @@ import {
   type WebhookRestoreClaim,
 } from "@/server/git/github-app/project-hook-mode";
 import { armProjectHookReconcile } from "@/server/git/github-app/project-hook-demand";
-import { gitTokenBinding, sameGitTokenOrigin, type SealedSecretInput } from "@/lib/sealed-secret";
+import {
+  gitTransportTokenBinding,
+  sameGitTransportTokenOrigin,
+  type SealedSecretInput,
+} from "@/lib/sealed-secret";
 import { requireSecretBinding } from "@/server/kbs/bindings";
 import { TRPCError } from "@trpc/server";
 import { decryptAppSecret, encryptAppSecret } from "@/server/app-secrets";
@@ -1042,10 +1046,10 @@ export async function repointProjectRepository(
         current.id,
         patch.autoResumeOnQuota,
         async (tx) => {
-          const target = gitTokenBinding(patch.repoUrl ?? current.repoUrl ?? "");
+          const target = gitTransportTokenBinding(patch.repoUrl ?? current.repoUrl ?? "");
           const crossOrigin =
             current.repoUrl !== null &&
-            !sameGitTokenOrigin(current.repoUrl, patch.repoUrl ?? current.repoUrl);
+            !sameGitTransportTokenOrigin(current.repoUrl, patch.repoUrl ?? current.repoUrl);
           // A covered cross-origin repoint without a new token drops the PAT of
           // the old origin, and its owner identity with it.
           const dropStalePat = !token && crossOrigin && coverageFence !== null;

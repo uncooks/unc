@@ -1,7 +1,12 @@
+import { assertGitTransportProvider, effectiveGitRepoUrl } from "./repo-url";
 import { assertBranchRules } from "./branch-rules";
 import type { SealedEnvelope } from "@/lib/sealed-secret";
 import { getDb, type AppDb } from "@/server/db/client";
-import { GitProviderError, RepositoryIdLookupUnavailableError } from "@/server/git/errors";
+import {
+  GitProviderError,
+  ProjectRepositoryMismatchError,
+  RepositoryIdLookupUnavailableError,
+} from "@/server/git/errors";
 import type { GitActor, ResolvedGitCredential } from "@/server/git/credentials";
 import { createGitProviderForProject, createGitProviderForSnapshot } from "@/server/git/provider";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
@@ -31,6 +36,7 @@ export async function validateProjectGitCredentials(
   if (skipE2EBranchOperations()) return { login: null, email: null };
   const branch = input.defaultBranch.trim();
   if (!branch) throw new GitProviderError("Default branch is required.");
+  assertGitTransportProvider(effectiveGitRepoUrl(input.repoUrl), input.gitProvider);
   const provider = await createGitProviderForSnapshot(db, {
     ...input,
     provider: input.gitProvider,
@@ -40,6 +46,7 @@ export async function validateProjectGitCredentials(
   const validated = await provider.validateCredentials(branch);
   if (validated.repoId) return validated;
   const probe = await provider.probe();
+  if (probe.gitProvider !== input.gitProvider) throw new ProjectRepositoryMismatchError();
   if (!probe.repoId) throw new RepositoryIdLookupUnavailableError();
   return { ...validated, repoId: probe.repoId };
 }
