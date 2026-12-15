@@ -52,6 +52,7 @@ const EXPECTED_VARIANTS: &[&str] = &[
     "PlaywrightSessionsChanged",
     "InputDeliveryDropped",
     "GitPushCredentialRenewalRequested",
+    "GitPushSshPermissionRequested",
     "PrePushHookStarted",
     "GitPushFinished",
 ];
@@ -121,6 +122,7 @@ fn variant_name(signal: &WireSignal) -> &'static str {
         WireSignal::PlaywrightSessionsChanged { .. } => "PlaywrightSessionsChanged",
         WireSignal::InputDeliveryDropped { .. } => "InputDeliveryDropped",
         WireSignal::GitPushCredentialRenewalRequested { .. } => "GitPushCredentialRenewalRequested",
+        WireSignal::GitPushSshPermissionRequested(_) => "GitPushSshPermissionRequested",
         WireSignal::PrePushHookStarted { .. } => "PrePushHookStarted",
         WireSignal::GitPushFinished { .. } => "GitPushFinished",
     }
@@ -986,6 +988,19 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
                 assert_eq!(agent_id.to_string(), "1");
                 assert_eq!(push_id, "push-credential-renewal");
                 assert_eq!(acks[0]["result"]["running"], false);
+            }
+            Command::SetGitPushSshPermission {
+                push_id,
+                permission_id,
+                allowed,
+            } => {
+                assert_eq!(push_id, "push-ssh-permission");
+                assert_eq!(
+                    permission_id.to_string(),
+                    "00000000-0000-4000-8000-00000000c006"
+                );
+                assert!(allowed);
+                assert!(acks[0].get("result").is_none());
             }
             Command::RefuseGitPushCredentialRenewal {
                 push_id,

@@ -182,6 +182,7 @@ fn signal_content(redactor: &Redactor, value: &mut Value) {
         | WireSignal::RepoFetchDue { .. }
         | WireSignal::BranchStatus { .. }
         | WireSignal::AuthComplete { .. }
+        | WireSignal::GitPushSshPermissionRequested(_)
         | WireSignal::GitPushCredentialRenewalRequested { .. }
         | WireSignal::PrePushHookStarted { .. }
         | WireSignal::SessionStarted { .. }
@@ -504,6 +505,7 @@ pub(crate) fn command_ack_policy(command: &crate::wire::WireCommand) -> AckConte
         }
         WireCommand::SpawnAgent { .. } => AckContentPolicy::Structural,
         WireCommand::GetGitPushStatus { .. }
+        | WireCommand::SetGitPushSshPermission(_)
         | WireCommand::RefuseGitPushCredentialRenewal { .. }
         | WireCommand::RenewGitPushCredential { .. } => AckContentPolicy::Structural,
         WireCommand::GitPush { .. } => AckContentPolicy::Structural,
