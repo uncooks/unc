@@ -75,6 +75,7 @@ import {
   type PreparedAgentLaunch,
 } from "@/server/engine/agent-launch";
 import { assertCodeTargetExecutionBinding } from "@/server/engine/code-target-launch";
+import { attributedCredentialExpired } from "@/server/engine/credential-expiry";
 import { recordDreamWakeNoSend } from "@/server/engine/dream-wake";
 import { dispatchDurableSpawnLaunch } from "@/server/engine/durable-spawn";
 import {
@@ -149,6 +150,7 @@ import { RuntimeCapacityExhaustedError } from "@/server/task-state/runtime-capac
 import { TaskTerminalLeaseBusyError } from "@/server/task-state/terminal-lease";
 import type { Tx } from "@/server/task-state/tx";
 import { and, eq, getColumns, inArray, like, sql, type SQL } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { z } from "zod";
 import { claimEffects, effectOwnedLocallySql, type TaskEffectRow } from "./claim";
 import {
@@ -2054,17 +2056,100 @@ export type RuntimeSpawnDispatchOutcome =
   | "stale"
   | "handed_off";
 
+/** A consumed witness and its lifecycle edge authorize exactly one incarnation change. */
+async function ownsFirstStartCredentialReissue(
+  db: AppDb,
+  effect: TaskEffectRow,
+  original: RuntimeSpawnAttempt,
+  replacement: RuntimeSpawnAttempt,
+): Promise<boolean> {
+  if (
+    original.firstStart !== true ||
+    original.credentialReissueRoot !== undefined ||
+    original.spawnIncarnationId === replacement.spawnIncarnationId ||
+    replacement.credentialReissueRoot !== original.commandId ||
+    replacement.restartBudget !== "charge"
+  )
+    return false;
+  const { requestId, transientRetries } = payloadSchema.parse(effect.payload);
+  if (
+    runtimeSpawnCommandId(requestId, transientRetries, original.spawnIncarnationId) !==
+    original.commandId
+  )
+    return false;
+
+  const failed = alias(events, "credential_reissue_failure");
+  const [proof] = await db
+    .select({ repoExpiries: spawnCredentialWitnesses.repoExpiries })
+    .from(spawnCredentialWitnesses)
+    .innerJoin(
+      agents,
+      and(
+        eq(agents.id, spawnCredentialWitnesses.agentId),
+        eq(agents.taskId, original.taskId),
+        eq(agents.runtimeId, original.runtimeId),
+        eq(agents.executionGeneration, original.executionGeneration),
+        eq(agents.turnIncarnationId, replacement.spawnIncarnationId),
+      ),
+    )
+    .innerJoin(
+      taskStates,
+      and(eq(taskStates.taskId, agents.taskId), eq(taskStates.cycle, original.originCycle)),
+    )
+    .innerJoin(
+      events,
+      and(
+        eq(events.lifecycleTaskId, agents.taskId),
+        eq(events.lifecycleAgentId, agents.id),
+        eq(events.eventType, "AgentLifecycleSpawnRequested"),
+        eq(events.source, "system"),
+        like(events.dedupeKey, "runtime-signal:%:credential-reissue"),
+        sql`${events.payload}->>'spawnIncarnationId' = ${replacement.spawnIncarnationId}`,
+      ),
+    )
+    .innerJoin(
+      failed,
+      and(
+        eq(failed.id, events.previousLifecycleEventId),
+        eq(failed.lifecycleTaskId, events.lifecycleTaskId),
+        eq(failed.lifecycleAgentId, events.lifecycleAgentId),
+        eq(failed.eventType, "AgentLifecycleSpawnFailed"),
+        sql`${failed.payload}->>'spawnIncarnationId' = ${original.spawnIncarnationId}`,
+      ),
+    )
+    .where(
+      and(
+        eq(spawnCredentialWitnesses.commandId, original.commandId),
+        eq(spawnCredentialWitnesses.rootCommandId, original.commandId),
+        eq(spawnCredentialWitnesses.kind, "start"),
+        eq(spawnCredentialWitnesses.effectId, original.effectId),
+        eq(spawnCredentialWitnesses.taskId, original.taskId),
+        eq(spawnCredentialWitnesses.agentId, original.agentId),
+        eq(spawnCredentialWitnesses.runtimeId, original.runtimeId),
+        eq(spawnCredentialWitnesses.generation, original.executionGeneration),
+        eq(spawnCredentialWitnesses.incarnation, original.spawnIncarnationId),
+        eq(spawnCredentialWitnesses.reissued, true),
+      ),
+    )
+    .limit(1);
+  return (
+    proof !== undefined &&
+    attributedCredentialExpired(proof.repoExpiries, replacement.credentialReissueRepo)
+  );
+}
+
 /**
  * Prove that the exact logical spawn remains durably owned after an inline
  * dispatch attempt. Pending work belongs to the recovery sweeper, a live lease
  * belongs to its current dispatcher (and is recoverable after expiry), and an
- * ambiguous attempt belongs to runtime-evidence settlement. A dead or
- * identity-changed row cannot support a successful first-start response.
+ * ambiguous attempt belongs to runtime-evidence settlement. A proven
+ * credential reissue hands off recovery and assignment delivery to its
+ * successor. A dead owner still reports its actual failure.
  */
 export async function assertRuntimeSpawnRecoveryOwnership(
   db: AppDb,
   attempt: RuntimeSpawnAttempt,
-): Promise<void> {
+): Promise<"exact" | "credential_reissue"> {
   const [effect] = await db
     .select()
     .from(taskEffects)
@@ -2081,10 +2166,6 @@ export async function assertRuntimeSpawnRecoveryOwnership(
     persisted.agentId !== attempt.agentId ||
     persisted.runtimeId !== attempt.runtimeId ||
     persisted.executionGeneration !== attempt.executionGeneration ||
-    persisted.spawnIncarnationId !== attempt.spawnIncarnationId ||
-    persisted.commandId !== attempt.commandId ||
-    persisted.credentialReissueRoot !== attempt.credentialReissueRoot ||
-    persisted.credentialReissueRepo !== attempt.credentialReissueRepo ||
     JSON.stringify(persisted.launch) !== JSON.stringify(attempt.launch) ||
     JSON.stringify(persisted.codeTargetLaunch) !== JSON.stringify(attempt.codeTargetLaunch) ||
     persisted.originCycle !== attempt.originCycle ||
@@ -2094,13 +2175,22 @@ export async function assertRuntimeSpawnRecoveryOwnership(
       JSON.stringify(attempt.firstStartLinkedRepos) ||
     persisted.firstStartParentBranch !== attempt.firstStartParentBranch ||
     persisted.firstStartExpectedParentSha !== attempt.firstStartExpectedParentSha ||
-    persisted.restartBudget !== attempt.restartBudget ||
     persisted.recoveryRequestId !== attempt.recoveryRequestId ||
+    JSON.stringify(persisted.goalStartWitness) !== JSON.stringify(attempt.goalStartWitness) ||
     JSON.stringify(persisted.continueInput) !== JSON.stringify(attempt.continueInput) ||
     JSON.stringify(persisted.effectiveLaunch) !== JSON.stringify(attempt.effectiveLaunch) ||
     persisted.schedulerClaimId !== attempt.schedulerClaimId ||
     JSON.stringify(persisted.schedulerClaim) !== JSON.stringify(attempt.schedulerClaim)
   ) {
+    throw new Error("Runtime spawn effect identity changed before ownership was established");
+  }
+  const exact =
+    persisted.spawnIncarnationId === attempt.spawnIncarnationId &&
+    persisted.commandId === attempt.commandId &&
+    persisted.credentialReissueRoot === attempt.credentialReissueRoot &&
+    persisted.credentialReissueRepo === attempt.credentialReissueRepo &&
+    persisted.restartBudget === attempt.restartBudget;
+  if (!exact && !(await ownsFirstStartCredentialReissue(db, effect, attempt, persisted))) {
     throw new Error("Runtime spawn effect identity changed before ownership was established");
   }
 
@@ -2121,6 +2211,7 @@ export async function assertRuntimeSpawnRecoveryOwnership(
       effect.lastError ?? "Runtime spawn effect became ambiguous before exact dispatch",
     );
   }
+  return exact ? "exact" : "credential_reissue";
 }
 
 /** Claim and dispatch one already-committed auto-resume effect by exact id. */

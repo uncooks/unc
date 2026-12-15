@@ -14,6 +14,7 @@ import {
   pendingAgentInputs,
   projects,
   runtimes,
+  spawnCredentialWitnesses,
   taskChannels,
   taskLabels,
   taskEffects,
@@ -54,6 +55,7 @@ import { getIntegrationProvider } from "@/server/integrations/routing/registry";
 import { setSlackRoutingClientFactory } from "@/server/integrations/slack/routing-provider";
 import { registerStubRuntimeSocket } from "@/server/runtime/connection";
 import { HOST_RUNTIME_CAPABILITIES } from "@/server/runtime/protocol";
+import { runtimeSpawnAttemptFromEffect } from "@/server/task-state/effects/runtime-spawn";
 import * as launch from "@/server/task-state/effective-launch";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { executeCanonicalFirstStart } from "@/server/task-state/seams/first-start";
@@ -186,6 +188,104 @@ beforeEach(() => {
 });
 
 describe("canonical first-start assignment outbox", () => {
+  it("does not deliver an assignment after an unproven credential reissue", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const errors = vi.spyOn(console, "error");
+    try {
+      const fixture = await scaffoldVerifiedGitTask(db, {
+        taskStatus: "created",
+        coordinatorState: "unknown",
+        withWorker: false,
+      });
+      const { runtimeId } = await createTestRuntime(db, { accountId: fixture.accountId });
+      const [task] = await db.select().from(tasks).where(eq(tasks.id, fixture.taskId));
+      const [coordinator] = await db
+        .select()
+        .from(agents)
+        .where(eq(agents.id, fixture.coordinator.id));
+      if (!task || !coordinator) throw new Error("Missing first-start fixture");
+      hooks.sweep.mockImplementationOnce(async (sweepDb: AppDb) => {
+        const [effect] = await sweepDb
+          .select()
+          .from(taskEffects)
+          .where(and(eq(taskEffects.taskId, task.id), eq(taskEffects.effectKind, "runtime_spawn")));
+        const payload = effect?.payload;
+        if (!effect || typeof payload !== "object" || payload === null || Array.isArray(payload))
+          throw new Error("Missing original spawn effect");
+        const original = runtimeSpawnAttemptFromEffect(effect);
+        const spawnIncarnationId = randomUUID();
+        await sweepDb.transaction(async (tx) => {
+          await tx
+            .update(agents)
+            .set({ turnIncarnationId: spawnIncarnationId })
+            .where(eq(agents.id, coordinator.id));
+          // A spent root does not authorize an arbitrary incarnation. The
+          // exact lifecycle edge for the new incarnation must also exist.
+          await tx.insert(spawnCredentialWitnesses).values({
+            commandId: original.commandId,
+            rootCommandId: original.commandId,
+            effectId: original.effectId,
+            taskId: original.taskId,
+            agentId: original.agentId,
+            runtimeId: original.runtimeId,
+            generation: original.executionGeneration,
+            incarnation: original.spawnIncarnationId,
+            repoExpiries: [
+              { repoUrl: "https://github.com/o/r", expiresAt: new Date(0).toISOString() },
+            ],
+            reissued: true,
+            kind: "start",
+          });
+          await tx
+            .update(taskEffects)
+            .set({
+              spawnIncarnationId,
+              payload: {
+                ...payload,
+                credentialReissueRoot: original.commandId,
+                credentialReissueRepo: "https://github.com/o/r",
+                restartBudget: "charge",
+              },
+            })
+            .where(eq(taskEffects.id, effect.id));
+        });
+        return { claimed: 1 };
+      });
+      await executeCanonicalFirstStart(db, {
+        task,
+        coordinatorRoleId: fixture.coordinatorRoleId,
+        runtimeId,
+        spawnConfig: coordinator.agentConfig,
+        autoResumeOnQuota: false,
+        action: { commandId: randomUUID() },
+        ingress: "browser",
+        existingAgent: coordinator,
+      });
+      await flushBackgroundWork();
+
+      expect(
+        errors.mock.calls.some(
+          ([label, error]) =>
+            label === "[background] first start spawn and assignment:" &&
+            error instanceof Error &&
+            error.message ===
+              "Runtime spawn effect identity changed before ownership was established",
+        ),
+      ).toBe(true);
+      expect(hooks.deliver).not.toHaveBeenCalled();
+      const pending = await db
+        .select()
+        .from(pendingAgentInputs)
+        .where(eq(pendingAgentInputs.taskId, task.id));
+      expect(pending).toHaveLength(1);
+      expect(pending[0]).toMatchObject({ kind: "task_assignment", dispatchClaimedAt: null });
+    } finally {
+      hooks.sweep.mockReset();
+      errors.mockRestore();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("replays a v35 first-start receipt on reconnect without replacing its launch or assignment", async () => {
     const { db, pglite } = await createTestDatabase();
     try {

@@ -807,7 +807,10 @@ async function runFirstStartPostlude(
     if (sweep.claimed > 1) {
       throw new Error("First-start exact spawn sweep claimed more than its committed effect");
     }
-    await assertRuntimeSpawnRecoveryOwnership(db, input.committed.spawnAttempt);
+    const owner = await assertRuntimeSpawnRecoveryOwnership(db, input.committed.spawnAttempt);
+    // The replacement launch owns recovery. Its process evidence drains the
+    // single assignment row already committed for this agent.
+    if (owner === "credential_reissue") return;
 
     if (input.committed.assignmentPending) {
       await deliverOrQueueToAgent(db, {
