@@ -1,8 +1,9 @@
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { gitTokenBinding } from "@/lib/sealed-secret";
-import { getAuth } from "@/server/auth/auth";
+import { getAuth, resetAuthForTests } from "@/server/auth/auth";
 import { setTestDb } from "@/server/db/client";
+import { gitPatConfigSchema } from "@/server/db/json-types";
 import {
   accountIntegrationProjects,
   accountIntegrations,
@@ -24,6 +25,7 @@ import { insertProjectRemote } from "@/server/git/project-remotes";
 import { LocalKbsBroker } from "@/server/kbs/key-broker";
 import { getEnvelopeWithIdentity, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
+import { resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
 import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter } from "@/server/trpc/router";
 import { awaitGateBeforeSettle, makeGate } from "../helpers/db-gate";
@@ -74,6 +76,8 @@ describePostgres("account Git PAT authority races", () => {
   }
 
   beforeEach(async () => {
+    resetAuthForTests();
+    resetRuntimeConnectionsForTests();
     env = await createPostgresTestEnv({ label: "git_pat_races", schema: { kind: "app" } });
     reader = await env.session("PAT verifier / reader");
     writer = await env.session("concurrent PAT writer");
@@ -136,6 +140,8 @@ describePostgres("account Git PAT authority races", () => {
   afterEach(async () => {
     vi.useRealTimers();
     nextProof = undefined;
+    resetAuthForTests();
+    resetRuntimeConnectionsForTests();
     setTestDb(null);
     await env.destroy();
   });
@@ -244,6 +250,7 @@ describePostgres("account Git PAT authority races", () => {
     "rejects a refresh overtaken by a committed %s",
     async (winnerKind) => {
       const baseline = await create();
+      const before = await snapshot(baseline.integrationId);
       await withPendingRefresh(baseline, async (finishProof, refresh) => {
         if (winnerKind === "refresh") {
           await refreshGitPat(writer.db, baseline);
@@ -264,6 +271,10 @@ describePostgres("account Git PAT authority races", () => {
             expect.objectContaining({ forgeRepoId: "41" }),
             expect.objectContaining({ forgeRepoId: "42" }),
           ]);
+        } else {
+          expect(gitPatConfigSchema.parse(winner.row?.config).refreshSeq).toBe(
+            gitPatConfigSchema.parse(before.row?.config).refreshSeq + 1,
+          );
         }
         finishProof();
         await expect(refresh).rejects.toMatchObject(conflict);
