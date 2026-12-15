@@ -1811,7 +1811,10 @@ describePostgres("project remote storage", () => {
       );
       expect(unconfigured.status).toMatchObject({ state: "unconfigured" });
       expect((await native("pull_request", siblingPr, "disabled-sibling")).status).toBe(200);
-      expect(await processFreshForge("github.pr.updated")).toBe(0);
+      expect(await db.transaction((tx) => hasPendingForgeRepositoryFacts(tx, siblingRef))).toBe(
+        true,
+      );
+      await processFreshForge("github.pr.updated");
       expect(
         await db.select().from(tasks).where(eq(tasks.projectId, owner.projectId)),
       ).toHaveLength(1);
