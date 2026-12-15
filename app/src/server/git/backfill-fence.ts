@@ -1,4 +1,5 @@
 import { sql } from "drizzle-orm";
+import { SECRET_NAMES } from "@/server/kbs/secret-names";
 import { requireEvidence, type Tx } from "./backfill-evidence";
 
 // The operator fence spans transactions. NOWAIT also refuses a concurrent writer
@@ -7,6 +8,7 @@ export async function fence(tx: Tx) {
   await tx.execute(sql`set local time zone 'UTC'`);
   await tx.execute(sql`lock table projects, project_git_remotes, secrets, account_keys,
  account_integrations, account_integration_projects, tasks, task_states, task_results,
+ github_app_installation_reconciles, integration_change_events, instance_settings, credential_accounts,
  task_effects, task_agent_resume_owners, agents, artifacts, git_push_requests,
  pr_reconciles, provider_event_receipts, result_member_merge_commands,
  project_hook_cleanups, project_hook_reconciles, project_webhook_registrations,
@@ -15,11 +17,19 @@ export async function fence(tx: Tx) {
  in share row exclusive mode nowait`);
 }
 
+// These changes arm project hook reconciliation even after installation sync.
+const hookChange = sql`provider in ('github_app','gitlab_bot')`;
+
 // Unresolved work is an empty-set invariant, not permission to rebind a queue entry.
 export async function checkPending(tx: Tx) {
   const pending = await tx.execute<{ kind: string; id: string }>(sql`
  select 'hook cleanup' kind,id from project_hook_cleanups
  where completed_at is null or outcome='gave_up' or provider_dispatch_lease_until>now()
+ union all select 'installation reconcile',installation_id from github_app_installation_reconciles
+ where generation<>reconciled_generation or due_at is not null or claim_token is not null
+ or claim_until is not null or retry_gave_up_at is not null
+ union all select 'hook eligibility change',id::text from integration_change_events
+ where ${hookChange} and consumed_at is null
  union all select 'hook reconcile',project_id from project_hook_reconciles
  where due_at is not null or claim_token is not null or retry_gave_up_at is not null
  union all select 'webhook reconcile',project_id from project_webhook_reconciles
@@ -89,6 +99,7 @@ const gitIntegration = sql`provider in ('github_app','gitlab_bot','gitlab_instan
 const forgeDeliveries = sql`select d.* from integration_inbox_deliveries d
  join integration_inbox i on i.id=d.inbox_id where i.provider in ('github','gitlab')`;
 const forgeOutbox = sql`select * from integration_outbox where destination->>'provider' in ('github','gitlab')`;
+const botSlot = sql`scope='account' and name=${SECRET_NAMES.gitlabBotToken}`;
 
 const scopedRows = {
   task_effects: sql`select * from task_effects where effect_kind in ('webhook_merge_conflict_notice','webhook_ci_completion')`,
@@ -96,6 +107,14 @@ const scopedRows = {
   users: sql`select id,git_email from users where git_email is not null`,
   account_integrations: sql`select * from account_integrations where ${gitIntegration}`,
   account_integration_projects: sql`select g.* from account_integration_projects g join account_integrations i on i.id=g.account_integration_id where ${gitIntegration}`,
+  integration_change_events: sql`select * from integration_change_events where ${hookChange}`,
+  instance_settings: sql`select * from instance_settings where key in ('github_app','private_forge_hosts')`,
+  credential_accounts: sql`select * from credential_accounts where provider_id in ('github','gitlab') or gitlab_instance_id is not null`,
+  // Only PAT slots move. Their key references remain stable across checkpoints.
+  secrets: sql`select * from secrets where ${botSlot}`,
+  account_keys: sql`select * from account_keys where id in (select kid from secrets where ${botSlot}
+    or (scope='project' and name=${SECRET_NAMES.gitToken})
+    or (scope='account' and name=${SECRET_NAMES.gitPatToken}))`,
   provider_event_receipts: sql`select * from provider_event_receipts where ${forge}`,
   project_routing_keys: sql`select * from project_routing_keys where ${forge}`,
   project_subscriptions: sql`select * from project_subscriptions where ${forge}`,

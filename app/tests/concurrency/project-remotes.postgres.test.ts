@@ -44,6 +44,7 @@ import {
   type PostgresSession,
 } from "../helpers/postgres";
 import { openTestSecret, sealTestSecret, seedAccount, unverifiedPat } from "../helpers/secrets";
+import { seedGitlabBot } from "../helpers/fake-gitlab-bot";
 
 const owner = { accountId: "account", projectId: "one" };
 const repo = {
@@ -856,6 +857,113 @@ describePostgres("project remote storage", () => {
     ).rejects.toThrow("interrupted");
     await first.query("delete from integration_inbox where occurrence_id='duplicate'");
     await expect(offlineBackfill(db, manifest, apply)).rejects.toThrow("baseline");
+    await expect(
+      offlineBackfill(db, manifest, { mode: "verify", baseline: report.baseline }),
+    ).rejects.toThrow("baseline");
+  });
+
+  it("requires installation and downstream hook reconciliation even with a done receipt", async () => {
+    const { db } = first;
+    const { manifest } = await populated();
+    await first.query(`insert into webhook_deliveries(id,scope,installation_id,delivery_id,body_sha256,event,status,completed_at)
+       values ('receipt','installation','101','delivery',repeat('a',64),'push','done',now())`);
+    await first.query(`insert into github_app_installation_reconciles(installation_id,generation,due_at)
+       values ('101',1,now())`);
+    const blocked = () =>
+      expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("installation reconcile");
+    await blocked();
+    await first.query("update github_app_installation_reconciles set due_at=null");
+    await blocked();
+    await first.query(
+      "update github_app_installation_reconciles set reconciled_generation=1,due_at=now()",
+    );
+    await blocked();
+    await first.query(
+      "update github_app_installation_reconciles set due_at=null,claim_token='claim',claim_until=now()",
+    );
+    await blocked();
+    await first.query(
+      "update github_app_installation_reconciles set claim_token=null,claim_until=null,retry_gave_up_at=now()",
+    );
+    await blocked();
+    await first.query("update github_app_installation_reconciles set retry_gave_up_at=null");
+    await first.query(`insert into integration_change_events(account_id,integration_id,provider,kind,lifecycle_revision)
+       values ('account','app','github_app','synced',1),('account','bot','gitlab_bot','removed',2)`);
+    await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("hook eligibility change");
+    await first.query(
+      "update integration_change_events set consumed_at=now() where provider='github_app'",
+    );
+    await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("hook eligibility change");
+    await first.query(
+      "update integration_change_events set consumed_at=now() where provider='gitlab_bot'",
+    );
+    const { baseline } = await offlineBackfill(db, manifest, dry);
+    await offlineBackfill(db, manifest, { mode: "apply", baseline, cutoverReady: true });
+    await first.query("update github_app_installation_reconciles set generation=2");
+    await expect(offlineBackfill(db, manifest, { mode: "verify", baseline })).rejects.toThrow(
+      "installation reconcile",
+    );
+  });
+
+  it("binds unchanged GitLab bot slots and GitHub App settings without exposing them", async () => {
+    const { db } = first;
+    const { proof } = await populated();
+    const gitlab = {
+      gitProvider: "gitlab" as const,
+      repoUrl: "https://gitlab.example/team/app",
+      forgeRepoId: "77",
+    };
+    await db
+      .update(projects)
+      .set({ ...gitlab, defaultBranch: "main" })
+      .where(eq(projects.id, "two"));
+    await seedGitlabBot(db, {
+      accountId: owner.accountId,
+      memberships: [{ kind: "group", path: "team", accessLevel: 30 }],
+      grants: ["two"],
+    });
+    const current = {
+      ...gitlab,
+      origin: "https://gitlab.example",
+      webhookId: null,
+      verifiedAt,
+      pat: null,
+    };
+    const manifest = {
+      snapshotId: "backup",
+      snapshotAt: verifiedAt,
+      projects: [proof, { ...empty, current }],
+    };
+    await first.query(`insert into instance_settings(key,value) values ('github_app',
+      '{"clientSecretCiphertext":"as1.client","privateKeyCiphertext":"as1.private"}')`);
+    const report = await offlineBackfill(db, manifest, dry);
+    const restore = { ...dry, baseline: report.baseline };
+    const apply = { mode: "apply", baseline: report.baseline, cutoverReady: true } as const;
+    const [bot] = await db
+      .select()
+      .from(secrets)
+      .where(eq(secrets.name, SECRET_NAMES.gitlabBotToken));
+    if (!bot) throw new Error("Missing bot slot");
+    expect(JSON.stringify(report)).not.toContain(bot.ciphertext);
+    expect(JSON.stringify(report)).not.toContain("as1.private");
+    await first.query(
+      "update instance_settings set value=value || jsonb_build_object('privateKeyCiphertext','as1.changed') where key='github_app'",
+    );
+    await expect(offlineBackfill(db, manifest, restore)).rejects.toThrow("baseline");
+    await first.query(
+      "update instance_settings set value=value || jsonb_build_object('privateKeyCiphertext','as1.private') where key='github_app'",
+    );
+    expect(await offlineBackfill(db, manifest, restore)).toEqual(report);
+    await first.query(
+      "create temporary table saved_bot as select * from secrets where name='gitlab_bot_token'",
+    );
+    await db.delete(secrets).where(eq(secrets.id, bot.id));
+    await expect(offlineBackfill(db, manifest, restore)).rejects.toThrow("baseline");
+    await expect(offlineBackfill(db, manifest, apply)).rejects.toThrow("baseline");
+    await first.query("insert into secrets select * from saved_bot");
+    await offlineBackfill(db, manifest, restore);
+    await offlineBackfill(db, manifest, apply);
+    await db.delete(secrets).where(eq(secrets.id, bot.id));
     await expect(
       offlineBackfill(db, manifest, { mode: "verify", baseline: report.baseline }),
     ).rejects.toThrow("baseline");
