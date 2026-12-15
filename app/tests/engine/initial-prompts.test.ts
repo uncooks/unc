@@ -59,6 +59,7 @@ import {
   scaffoldTask,
   hostExecutionTarget,
   promoteToManagerTask,
+  scopedExecutionTarget,
   type ScaffoldResult,
 } from "../helpers/fixtures";
 import { projectRepoSelection, requireRepo } from "@/server/engine/repo";
@@ -965,11 +966,11 @@ describe("unified-coordinator-context", () => {
       const { db, pglite } = await createTestDatabase();
       try {
         const s = await scaffoldTask(db, { taskSlug: "workspace", taskNumber: 7 });
-        const build = async () =>
+        const build = async (target = hostExecutionTarget) =>
           buildCoordinatorInitialPrompt(db, {
             taskId: s.taskId,
             projectId: s.projectId,
-            executionTarget: await hostExecutionTarget(db, s.projectId),
+            executionTarget: await target(db, s.projectId),
             roleId: s.coordinatorRoleId,
             adapterType: "claude",
           });
@@ -978,11 +979,17 @@ describe("unified-coordinator-context", () => {
           "verify the acceptance criteria, commit your work and finish",
           "how to pull commits of other workers",
           "Workers commit to their own branches",
+          "and commit it.",
         ];
 
         const writable = await build();
         for (const text of GIT_TEXT) expect(writable).toContain(text);
         expect(writable).not.toMatch(/\[\/?GIT\]/);
+
+        const readOnly = await build(scopedExecutionTarget);
+        for (const text of GIT_TEXT) expect(readOnly).not.toContain(text);
+        expect(readOnly).toContain("implement and test the work yourself. You can ask the user");
+        expect(readOnly).toContain("gitStatus: Detached advisory read-only checkout.");
 
         await db
           .update(projects)
@@ -991,6 +998,7 @@ describe("unified-coordinator-context", () => {
         await deleteSecrets(db, "project", s.projectId, [SECRET_NAMES.gitToken]);
         const scratch = await build();
         for (const text of GIT_TEXT) expect(scratch).not.toContain(text);
+        expect(scratch).toContain("implement and test the work yourself. You can ask the user");
         expect(scratch).toContain(
           "verify the acceptance criteria, and finish as the Result contract",
         );
