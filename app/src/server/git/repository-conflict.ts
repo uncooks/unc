@@ -95,25 +95,23 @@ export async function recordRepositoryObservationsInTransaction(
     .orderBy(remotes.id)
     .for("no key update", options.noWait ? { noWait: true } : undefined);
 
+  const conflicts = rows.filter((row) =>
+    byKey
+      .get(row.repoUrlKey)
+      ?.some(
+        (observation) =>
+          observation.repoId !== row.forgeRepoId && matchesRepositoryRoute(row, observation),
+      ),
+  );
+  if (!conflicts.length) return 0;
   await assertFresh?.(tx);
-  let count = 0;
-  for (const row of rows) {
-    if (
-      !byKey
-        .get(row.repoUrlKey)
-        ?.some(
-          (observation) =>
-            observation.repoId !== row.forgeRepoId && matchesRepositoryRoute(row, observation),
-        )
-    )
-      continue;
+  for (const row of conflicts) {
     await tx
       .update(remotes)
       .set({ repositoryConflictRevision: randomUUID() })
       .where(eq(remotes.id, row.id));
-    count++;
   }
-  return count;
+  return conflicts.length;
 }
 
 /** For observations whose account/credential admission does not require transaction-local locks. */

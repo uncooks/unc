@@ -101,8 +101,18 @@ function invalidGrants() {
   return new TRPCError({ code: "BAD_REQUEST", message: "git_pat_invalid_grants" });
 }
 
+class StalePatObservationError extends TRPCError {
+  constructor() {
+    super({ code: "CONFLICT", message: "git_pat_changed" });
+  }
+}
+
+function proofTimedOut(start: number) {
+  return performance.now() - start >= GIT_PAT_PROOF_TTL_MS;
+}
+
 function requireFreshProof(start: number, expiresAt: string | null, now: Date) {
-  if (performance.now() - start >= GIT_PAT_PROOF_TTL_MS) throw changed();
+  if (proofTimedOut(start)) throw changed();
   if (patExpired(expiresAt, now)) throw refused("git_pat_expired");
 }
 
@@ -116,10 +126,10 @@ function assertObservationFresh(start: number, verifiedAt: Date) {
     const now = await wallClock(tx);
     if (
       now.getTime() < verifiedAt.getTime() ||
-      now.getTime() - verifiedAt.getTime() >= GIT_PAT_PROOF_TTL_MS
+      now.getTime() - verifiedAt.getTime() >= GIT_PAT_PROOF_TTL_MS ||
+      proofTimedOut(start)
     )
-      throw changed();
-    requireFreshProof(start, null, now);
+      throw new StalePatObservationError();
   };
 }
 
@@ -632,16 +642,22 @@ async function verifyStoredPat(db: AppDb, input: StoredPatInput, change: StoredC
     verifiedAt: snapshot.verifiedAt,
   });
 
-  if (outcome.repositoryObservations.length)
-    await db.transaction(async (tx) => {
-      await lockStoredPatObservation(tx, target, snapshot, change.kind === "replace");
-      await recordRepositoryObservationsInTransaction(
-        tx,
-        target.accountId,
-        outcome.repositoryObservations,
-        assertObservationFresh(start, snapshot.verifiedAt),
-      );
-    });
+  if (outcome.repositoryObservations.length) {
+    try {
+      await db.transaction(async (tx) => {
+        await lockStoredPatObservation(tx, target, snapshot, change.kind === "replace");
+        await recordRepositoryObservationsInTransaction(
+          tx,
+          target.accountId,
+          outcome.repositoryObservations,
+          assertObservationFresh(start, snapshot.verifiedAt),
+        );
+      });
+    } catch (error) {
+      // Refusing a stale route write cannot suppress expiry settlement for this PAT.
+      if (!(error instanceof StalePatObservationError)) throw error;
+    }
+  }
 
   const failure = await db.transaction(async (tx) => {
     const current = await lockStoredPat(tx, target, snapshot);

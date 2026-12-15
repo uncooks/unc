@@ -1150,6 +1150,40 @@ describePostgres("account Git PAT authority races", () => {
     },
   );
 
+  it("settles newly learned PAT expiry without marking a stale contradictory route", async () => {
+    const now = Date.now();
+    const expiry = now + 60 * 60_000;
+    const moveClock = await installReadClock(now);
+    const baseline = await create();
+    const remote = await attachRemote(REPO, "43");
+    expiresAt = new Date(expiry).toISOString();
+    await withPendingRefresh(baseline, async (finishProof, refresh) => {
+      await holder.query("BEGIN");
+      try {
+        await holder.query("SELECT id FROM project_git_remotes WHERE id = $1 FOR NO KEY UPDATE", [
+          remote.remoteId,
+        ]);
+        finishProof();
+        expect(await env.waitUntilBlocked(reader, { operation: refresh })).toContain(holder.pid);
+        await moveClock(expiry + 1);
+        await holder.query("COMMIT");
+        await expect(refresh).rejects.toMatchObject({
+          code: "PRECONDITION_FAILED",
+          message: "git_pat_expired",
+        });
+        expect((await snapshot(baseline.integrationId)).row).toMatchObject({
+          config: { expiresAt, refreshSeq: 1 },
+          lifecycleRevision: baseline.lifecycleRevision + 1,
+          healthError: "git_pat_expired",
+        });
+        const pinned = await readProjectRemote(writer.db, { ...remote, id: remote.remoteId });
+        expect(pinned?.repositoryConflictRevision).toBeNull();
+      } finally {
+        await holder.query("ROLLBACK");
+      }
+    });
+  });
+
   function gitlabCandidates(forgeRepoId: string) {
     return readEligibleAccountPats(reader.db, {
       accountId,
