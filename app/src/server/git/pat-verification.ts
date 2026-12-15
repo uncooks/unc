@@ -26,17 +26,22 @@ type Verification = Extract<
   { ok: true }
 >["value"];
 type Denial = Extract<Verification, { denied: string }>["denied"];
-export type PatVerificationFailure = Denial | "git_pat_runtime_required" | "git_pat_expired";
+export type PatVerificationFailure =
+  | Denial
+  | "git_pat_runtime_required"
+  | "git_pat_expired"
+  | "git_pat_membership_expired";
 
 const denialPriority = {
   transient: 0,
   git_pat_runtime_required: 1,
   unverified: 2,
-  public_write_unverified: 3,
-  write_denied: 4,
-  repository_identity_mismatch: 5,
-  credential_rejected: 6,
-  git_pat_expired: 7,
+  git_pat_membership_expired: 3,
+  public_write_unverified: 4,
+  write_denied: 5,
+  repository_identity_mismatch: 6,
+  credential_rejected: 7,
+  git_pat_expired: 8,
 } satisfies Record<PatVerificationFailure, number>;
 
 export function patVerificationAffectsHealth(denied: PatVerificationFailure) {
@@ -97,6 +102,28 @@ export function earliestPatExpiry(a: string | null, b: string | null): string | 
 
 export function patExpired(expiry: string | null, now: Date): boolean {
   return expiry !== null && Date.parse(expiry) <= now.getTime();
+}
+
+export function patMembershipExpired(coverage: Coverage, now: Date) {
+  return coverage.some((entry) => patExpired(entry.membershipExpiresAt ?? null, now));
+}
+
+/** Incomplete proof may narrow retained deadlines but cannot grant or renew coverage. */
+export function narrowPatMembershipDeadlines(prior: Coverage, observed: Coverage): Coverage | null {
+  const observedByKey = new Map(observed.map((entry) => [entry.repoUrlKey, entry]));
+  const coverage = prior.map((entry) => {
+    const observation = observedByKey.get(entry.repoUrlKey);
+    const deadline = observation?.membershipExpiresAt;
+    if (
+      observation?.forgeRepoId !== entry.forgeRepoId ||
+      deadline == null ||
+      (entry.membershipExpiresAt != null &&
+        Date.parse(deadline) >= Date.parse(entry.membershipExpiresAt))
+    )
+      return entry;
+    return { ...entry, membershipExpiresAt: deadline };
+  });
+  return coverage.some((entry, index) => entry !== prior[index]) ? coverage : null;
 }
 
 function attestationDenial(
@@ -169,7 +196,14 @@ export async function verifyPatRepositories(
     start: number;
     verifiedAt: Date;
   },
-): Promise<{ proof: PatProof } | { denied: PatVerificationFailure; expiresAt: string | null }> {
+): Promise<
+  | { proof: PatProof }
+  | {
+      denied: PatVerificationFailure;
+      expiresAt: string | null;
+      observedCoverage: Coverage;
+    }
+> {
   assertRuntimeIoOutsideTransaction("ProviderOp");
   const expectedIds = new Map(input.retained?.map((row) => [row.repoUrlKey, row.forgeRepoId]));
   const ids = new Set<string>();
@@ -178,7 +212,7 @@ export async function verifyPatRepositories(
   let expiresAt: string | null = null;
   for (let offset = 0; offset < input.repositories.length; offset += PROBE_CONCURRENCY) {
     if (performance.now() - input.start >= GIT_PAT_PROOF_TTL_MS)
-      return { denied: "transient", expiresAt };
+      return { denied: "transient", expiresAt, observedCoverage: coverage };
     const batch = await Promise.all(
       input.repositories.slice(offset, offset + PROBE_CONCURRENCY).map(async (repo) => ({
         repo,
@@ -214,13 +248,15 @@ export async function verifyPatRepositories(
         repoUrl: repo.repoUrl,
         repoUrlKey: repo.repoUrlKey,
         verifiedAt: input.verifiedAt.toISOString(),
+        membershipExpiresAt: result.membershipExpiresAt,
       });
     }
-    if (patExpired(expiresAt, input.verifiedAt)) return { denied: "git_pat_expired", expiresAt };
+    if (patExpired(expiresAt, input.verifiedAt))
+      return { denied: "git_pat_expired", expiresAt, observedCoverage: coverage };
     const [denied] = denials.sort((a, b) => denialPriority[b] - denialPriority[a]);
-    if (denied) return { denied, expiresAt };
+    if (denied) return { denied, expiresAt, observedCoverage: coverage };
   }
-  if (!owner) return { denied: "unverified", expiresAt };
+  if (!owner) return { denied: "unverified", expiresAt, observedCoverage: coverage };
   return {
     proof: {
       gitProvider: input.gitProvider,
