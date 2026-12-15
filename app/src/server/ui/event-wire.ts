@@ -608,6 +608,7 @@ function wireSignalShortFromPayload(signal: HistoricalRuntimeSignal): WireSignal
     case "ForkContextFailed":
     case "GitPushFinished":
     case "GitPushCredentialRenewalRequested":
+    case "GitPushSshPermissionRequested":
     case "SpawnProgress":
     case "RepoFetchDue":
     case "PrePushHookStarted":

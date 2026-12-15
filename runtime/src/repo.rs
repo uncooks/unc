@@ -20,6 +20,7 @@ use crate::timing::{DeadlineCommand, LOCAL_GIT_TIMEOUT};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::Mutex;
 
@@ -627,7 +628,16 @@ pub type RepoTransport = PushTarget;
 /// lock before every task-scoped SSH Git attempt.
 pub type VerifyPushStore = Arc<dyn Fn() -> Result<(), WorktreeCliError> + Send + Sync>;
 
+/// One bounded control-plane decision, called under the admitted checkout and store lock.
+#[doc(hidden)]
+pub type SshPushPermission<'a> =
+    dyn Fn(Duration) -> Result<(), WorktreeCliError> + Send + Sync + 'a;
+
 impl PushTarget {
+    pub(crate) fn is_pinned_ssh(&self) -> bool {
+        self.credential.is_pinned_ssh()
+    }
+
     pub fn from_binding(
         binding: &RepoBinding,
         token: &str,
@@ -755,9 +765,10 @@ impl PushTarget {
 /// Push `refs/heads/<branch>` to origin with a lease.
 ///
 /// A best-effort pre-fetch (wildcard refspec + prune) brings tracking refs in
-/// sync first. Unpinned, the lease is `refs/remotes/origin/<branch>`: the push
-/// fails if the remote moved since. An absent tracking ref (branch new, or
-/// deleted remotely, e.g. delete-on-merge) lets the push recreate it. Pinned,
+/// sync first for HTTPS/local; SSH requires [`push_branch_with_permission`]
+/// and uses only a non-mutating ref advertisement.
+/// Unpinned, the lease is the observed branch head. An absent SSH branch must
+/// stay absent up to negotiation so a concurrent creation is not overwritten. Pinned,
 /// the push sends exactly the commit a pre-push hook checked and leases on the
 /// remote value the hook was given. Only that one ref can change on the forge.
 /// With `merge_check_base`, the pre-fetch must succeed, the head must merge
@@ -772,7 +783,31 @@ pub fn push_branch(
     already_landed_proof_sha: Option<&str>,
     merge_check_base: Option<&str>,
 ) -> Result<String, WorktreeCliError> {
-    git_transport::push_branch(
+    push_branch_with_permission(
+        bare_path,
+        target,
+        branch,
+        pin,
+        expected_remote_head_sha,
+        already_landed_proof_sha,
+        merge_check_base,
+        None,
+    )
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn push_branch_with_permission(
+    bare_path: &Path,
+    target: &PushTarget,
+    branch: &str,
+    pin: Option<git_transport::PushPin>,
+    expected_remote_head_sha: Option<&str>,
+    already_landed_proof_sha: Option<&str>,
+    merge_check_base: Option<&str>,
+    permission: Option<&SshPushPermission<'_>>,
+) -> Result<String, WorktreeCliError> {
+    git_transport::push_branch_with_permission(
         bare_path,
         &target.url,
         &target.credential,
@@ -782,6 +817,7 @@ pub fn push_branch(
         already_landed_proof_sha,
         merge_check_base,
         git_transport::NETWORK_RETRY,
+        permission,
     )
     .result
 }
