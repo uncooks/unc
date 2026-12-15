@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import type { AppDb } from "@/server/db/client";
-import type { WebhookDeliveryScope } from "@/server/db/json-types";
+import type { LegacyWebhookDeliveryScope } from "@/server/db/json-types";
 import { MILLISECOND_NOW, webhookDeliveries } from "@/server/db/schema";
 import { retryAfterFailure } from "@/server/retry-policy";
 
@@ -20,7 +20,7 @@ export class WebhookDeliveryConflictError extends Error {
 export const WEBHOOK_CLAIM_LEASE_MS = 3 * 60_000;
 
 export interface WebhookDeliveryKey {
-  scope: WebhookDeliveryScope;
+  scope: LegacyWebhookDeliveryScope;
   installationId: string | null;
   projectId: string | null;
   deliveryId: string;
@@ -48,6 +48,11 @@ export type WebhookClaim =
 export interface ClaimWebhookOptions {
   /** Runs last in the claim transaction for every outcome. */
   inClaim?: (tx: Tx, claim: WebhookClaim) => Promise<void>;
+}
+
+/** Scalar workers must not claim or expire receipts owned by remote transport. */
+export function legacyWebhookDeliverySql() {
+  return sql`${webhookDeliveries.scope} <> 'remote' AND ${webhookDeliveries.installationFanout} IS NULL`;
 }
 
 function keyFilter(key: WebhookDeliveryKey) {
@@ -127,6 +132,7 @@ export async function claimInTransaction(
     .select({
       id: webhookDeliveries.id,
       status: webhookDeliveries.status,
+      remoteOwned: sql<boolean>`${webhookDeliveries.installationFanout} IS NOT NULL`,
       event: webhookDeliveries.event,
       bodySha256: webhookDeliveries.bodySha256,
       leaseLive: sql<boolean>`${webhookDeliveries.leaseUntil} > now()`,
@@ -135,7 +141,7 @@ export async function claimInTransaction(
     .where(keyFilter(incoming))
     .limit(1)
     .for("update");
-  if (!row) return { kind: "in_progress" };
+  if (!row || row.remoteOwned) return { kind: "in_progress" };
   if (row.event !== incoming.event || row.bodySha256 !== incoming.bodySha256) {
     logMismatch(incoming, row);
     if (incoming.scope === "project") throw new WebhookDeliveryConflictError();
@@ -175,6 +181,7 @@ export async function lockWebhookClaim(
         eq(webhookDeliveries.id, receiptId),
         eq(webhookDeliveries.claimToken, claimToken),
         eq(webhookDeliveries.status, "claimed"),
+        legacyWebhookDeliverySql(),
       ),
     )
     .limit(1)
@@ -215,6 +222,7 @@ export async function finishWebhookDelivery(
         eq(webhookDeliveries.id, receiptId),
         eq(webhookDeliveries.claimToken, claimToken),
         eq(webhookDeliveries.status, "claimed"),
+        legacyWebhookDeliverySql(),
       ),
     )
     .returning({ id: webhookDeliveries.id });
@@ -240,6 +248,7 @@ export async function failWebhookDelivery(
         eq(webhookDeliveries.id, receiptId),
         eq(webhookDeliveries.claimToken, claimToken),
         eq(webhookDeliveries.status, "claimed"),
+        legacyWebhookDeliverySql(),
       ),
     )
     .limit(1)

@@ -14,7 +14,7 @@ export {
   type ProviderDispatchOwner,
   type ProviderDispatchLease,
 } from "./provider-dispatch-contract";
-import { and, eq, getColumns, sql } from "drizzle-orm";
+import { and, eq, getColumns, isNull, sql } from "drizzle-orm";
 import type { AppDb } from "./client";
 import type { Tx } from "@/server/task-state/tx";
 import {
@@ -246,7 +246,12 @@ async function readOwner(tx: Tx, owner: ProviderDispatchOwner) {
         })
         .from(projectWebhookRegistrations)
         .innerJoin(projects, eq(projects.id, projectWebhookRegistrations.projectId))
-        .where(eq(projectWebhookRegistrations.id, owner.id))
+        .where(
+          and(
+            eq(projectWebhookRegistrations.id, owner.id),
+            isNull(projectWebhookRegistrations.remoteId),
+          ),
+        )
         .for("update", { of: projectWebhookRegistrations });
       // A retired attempt keeps its lease evidence but admits no further provider call.
       if (!row || row.state === "retired") throw new ProviderDispatchLeaseExpired();
@@ -267,7 +272,7 @@ async function readOwner(tx: Tx, owner: ProviderDispatchOwner) {
           claimCurrent: sql<boolean>`coalesce(${projectHookCleanups.claimUntil} > clock_timestamp(), false)`,
         })
         .from(projectHookCleanups)
-        .where(eq(projectHookCleanups.id, owner.id))
+        .where(and(eq(projectHookCleanups.id, owner.id), isNull(projectHookCleanups.remoteId)))
         .for("update");
       if (!row || row.token !== owner.claimToken || !row.claimCurrent)
         throw new ProviderDispatchLeaseExpired();

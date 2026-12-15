@@ -70,7 +70,7 @@ import {
   assertWebhookRegistrationFence,
   type WebhookRegistrationFence,
 } from "@/server/git/webhook-registration";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { bindingMatches, gitTokenBinding, type SealedEnvelope } from "@/lib/sealed-secret";
 import {
@@ -1425,6 +1425,7 @@ async function assertDeletionHookTeardown(
     .where(
       and(
         eq(projectHookCleanups.id, owner.id),
+        isNull(projectHookCleanups.remoteId),
         eq(projectHookCleanups.projectId, projectId),
         eq(projectHookCleanups.claimToken, owner.claimToken),
         sql`${projectHookCleanups.claimUntil} > clock_timestamp()`,
@@ -1525,7 +1526,12 @@ const providerDispatchPolicy = defineDispatchPolicy(
               const [cleanup] = await tx
                 .select({ projectId: projectHookCleanups.projectId })
                 .from(projectHookCleanups)
-                .where(eq(projectHookCleanups.id, snapshot.hookCleanup.id));
+                .where(
+                  and(
+                    eq(projectHookCleanups.id, snapshot.hookCleanup.id),
+                    isNull(projectHookCleanups.remoteId),
+                  ),
+                );
               if (!cleanup)
                 throw new GitProviderError("Hook cleanup owner changed", null, "forbidden");
               return cleanup.projectId ?? undefined;
