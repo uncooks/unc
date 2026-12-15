@@ -1149,13 +1149,13 @@ async function handleCommitArtifactReconcileEffectInner(
           return { value: { outcome: "lost_lease", changed: false }, sources: [] };
         if (
           pinned &&
-          (applySelection?.kind !== "pinned" ||
+          (applyTask?.runtimeId !== owner.task.runtimeId ||
+            applySelection?.kind !== "pinned" ||
             applySelection.ref.remoteId !== pinned.ref.remoteId ||
             !sameVerifiedGitRepository(pinned, applySelection) ||
             !isDeepStrictEqual(pinned.taskWitness, applySelection.taskWitness) ||
             !matchesPinnedReconcileAgent(applySelection, currentAgent, payload.branch) ||
-            !isDeepStrictEqual(currentAgent, agent) ||
-            applyTask.runtimeId !== owner.task.runtimeId)
+            !isDeepStrictEqual(currentAgent, agent))
         )
           throw new CommitReconcileChangedError("commit reconcile owner changed");
         const staleReason =
