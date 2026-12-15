@@ -731,8 +731,14 @@ fn read_retention_snapshot(private: &PinnedRoot) -> Result<RetentionMap, Snapsho
 /// Derive an opaque key bound to the exact physical store and owner. Endpoint
 /// aliases only share retention when the resolver proves they reach this store.
 fn physical_key(marker: &StoreOwnerMarker) -> String {
+    use std::fmt::Write as _;
     let payload = serde_json::to_vec(marker).expect("serializable Git store owner marker");
-    format!("{VERIFIED_KEY_PREFIX}{:x}", Sha256::digest(payload))
+    let mut key = String::with_capacity(VERIFIED_KEY_PREFIX.len() + 64);
+    key.push_str(VERIFIED_KEY_PREFIX);
+    for byte in Sha256::digest(payload) {
+        write!(key, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    key
 }
 
 fn effective_policies(mut repos: RetentionMap) -> RetentionMap {
