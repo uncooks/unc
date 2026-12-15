@@ -1,3 +1,4 @@
+import { canonicalVerifiedForgeOrigin } from "@/server/git/verified-repository-owner";
 import { gitTokenBinding } from "@/lib/sealed-secret";
 import { uiEventWireSchema } from "@/lib/ui-event-wire";
 import { uiEventWireFromRow } from "@/server/ui/event-wire";
@@ -212,6 +213,15 @@ import {
 const HEAD = fullGitShaSchema.parse("a".repeat(40));
 
 beforeEach(() => {
+  vi.spyOn(gitCredentials, "verifyGitTransportOwner").mockImplementation((_db, proof) => {
+    const forgeOrigin = canonicalVerifiedForgeOrigin(proof.repoUrl, proof.provider);
+    if (!forgeOrigin || !proof.forgeRepoId) throw new Error("Missing verified owner fixture");
+    return Promise.resolve({
+      provider: proof.provider,
+      forgeOrigin,
+      repositoryId: proof.forgeRepoId,
+    });
+  });
   readySessions.clear();
   vi.mocked(runtimeHasCapability).mockImplementation(
     (_runtimeId, capability) => capability === "mcp-stdio-v1",
@@ -253,6 +263,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.mocked(gitCredentials.verifyGitTransportOwner).mockRestore();
   setMockGitPushOutcome(null);
   setGitCredentialResolverForTests(null);
 });
@@ -385,7 +396,7 @@ function webRepoSpelling(url: string): string {
 describe("git push requests", () => {
   it("separates the linked GitLab writer from a project-only probe through renewal and refuses a revoked probe", async () => {
     const { db, pglite } = await createTestDatabase();
-    const verify = vi.spyOn(gitCredentials, "verifyGitTransportOwner");
+    const verify = vi.mocked(gitCredentials.verifyGitTransportOwner);
     try {
       const fixture = await setup(db);
       const repoUrl = "https://gitlab.example/o/r";
@@ -470,7 +481,6 @@ describe("git push requests", () => {
       expect(wire).not.toHaveBeenCalled();
       expect((await onlyRow(db)).credentialPrincipal).toBe("user:link");
     } finally {
-      verify.mockRestore();
       await destroyTestDatabase(pglite);
     }
   });
@@ -3024,6 +3034,12 @@ async function fetchFixture(db: AppDb, existing?: Awaited<ReturnType<typeof setu
     gitProvider: project.gitProvider,
     defaultBranch: project.defaultBranch,
     readOnly: false,
+    effectiveRepoUrl: project.repoUrl,
+    verifiedOwner: {
+      provider: project.gitProvider,
+      forgeOrigin: new URL(project.repoUrl).origin,
+      repositoryId: project.forgeRepoId ?? "7",
+    },
   };
   const hint = {
     type: "RepoFetchDue" as const,
@@ -3408,7 +3424,10 @@ describe("coverage-backed pushes and fetches", () => {
       await expect(
         sendTaskFetchRepo(db, resolution.target, {
           agentId: f.hint.agentId,
-          repoUrl: f.executionRepo.repoUrl,
+          repository: {
+            repoUrl: f.executionRepo.effectiveRepoUrl,
+            verifiedOwner: f.executionRepo.verifiedOwner,
+          },
           credential,
         }),
       ).rejects.toThrow(CONNECTION_CHANGED_MESSAGE);
@@ -3540,7 +3559,18 @@ describe("task FetchRepo credential reissue", () => {
       await sendTaskFetchRepo(
         db,
         resolution.target,
-        { agentId: String(s.coordinator.id), repoUrl, credential },
+        {
+          agentId: String(s.coordinator.id),
+          repository: {
+            repoUrl,
+            verifiedOwner: {
+              provider: "github",
+              forgeOrigin: new URL(repoUrl).origin,
+              repositoryId: "17",
+            },
+          },
+          credential,
+        },
         { commandId: newWireCommandId(), timeoutMs: 10_000, lockOwners },
       );
       const sends = vi
@@ -3612,7 +3642,14 @@ describe("task FetchRepo credential reissue", () => {
         await expect(
           sendTaskFetchRepo(db, resolution.target, {
             agentId: String(s.coordinator.id),
-            repoUrl: project.repoUrl,
+            repository: {
+              repoUrl: project.repoUrl,
+              verifiedOwner: {
+                provider: "github",
+                forgeOrigin: new URL(project.repoUrl).origin,
+                repositoryId: "7",
+              },
+            },
             credential,
           }),
         ).rejects.toThrow();

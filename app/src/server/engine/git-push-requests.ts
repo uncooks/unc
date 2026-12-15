@@ -857,12 +857,14 @@ async function prepareTokenPushBinding(
   });
   const reader =
     writer.authScheme === "gitlab_oauth"
-      ? await resolveGitCredential(db, {
+      ? await resolveOptionalGitCredential(db, {
           projectId: row.projectId,
           op: "provider_read",
           actor: null,
         })
       : undefined;
+  if (writer.authScheme === "gitlab_oauth" && !reader)
+    throw new GitPushFenceError("GitLab push requires an authorized repository identity probe");
   const probeAuthority = reader?.authority;
   if (
     reader &&
@@ -1376,7 +1378,7 @@ async function driveGitPushInner(
                 });
               }
             : gitPushOwnerPolicy.bind({
-                row: { id: row.id, origin: row.origin, runtimeId: row.runtimeId },
+                row,
                 sendAttempts: counted.sendAttempts,
                 sshExecution,
                 caller: options.lockOwners?.policy,
@@ -3045,10 +3047,11 @@ async function resolveGitPushRenewal(
     op: "push" as const,
     actor: automationOnly ? null : gitPushActor(row, task),
   };
-  const credential = await (automationOnly
+  const credential = await (automationOnly || linkedGitLab
     ? resolveOptionalGitCredential(db, request)
     : resolveGitCredential(db, request));
   if (!credential) {
+    if (linkedGitLab) return null;
     await failRow(db, row.id, NO_LINK_FALLBACK, "credential_reissue_exhausted");
     return null;
   }
@@ -3287,9 +3290,25 @@ async function renewalOwnerMatches(tx: AppDbOrTx, row: GitPushRequestRow): Promi
 }
 
 registerRuntimePolicyError("GitPushFenceError", GitPushFenceError.prototype);
+const pushStartOwnerSchema = z.object({
+  id: z.string(),
+  origin: z.enum(["auto", "manual", "ssh", "goal", "publication"]),
+  runtimeId: z.string(),
+  projectId: z.string(),
+  taskId: z.string(),
+  ownerEffectId: z.string().nullable(),
+  coordinatorAgentId: z.number().int(),
+  branch: z.string(),
+  repoUrl: z.string(),
+  gitProvider: z.enum(["github", "gitlab"]),
+  forgeRepoId: z.string().nullable(),
+  defaultBranch: z.string(),
+  codeTargetEpoch: z.number().int().nullable(),
+});
+
 async function lockGitPushStartOwner(
   tx: AppDbOrTx,
-  expected: Pick<GitPushRequestRow, "id" | "origin" | "runtimeId">,
+  expected: z.infer<typeof pushStartOwnerSchema>,
   sendAttempts: number,
   sshExecution: SshPushExecution | null,
 ) {
@@ -3303,7 +3322,17 @@ async function lockGitPushStartOwner(
     locked?.state !== "dispatching" ||
     locked.sendAttempts !== sendAttempts ||
     locked.origin !== expected.origin ||
-    locked.runtimeId !== expected.runtimeId
+    locked.runtimeId !== expected.runtimeId ||
+    locked.projectId !== expected.projectId ||
+    locked.taskId !== expected.taskId ||
+    locked.ownerEffectId !== expected.ownerEffectId ||
+    locked.coordinatorAgentId !== expected.coordinatorAgentId ||
+    locked.branch !== expected.branch ||
+    locked.repoUrl !== expected.repoUrl ||
+    locked.gitProvider !== expected.gitProvider ||
+    locked.forgeRepoId !== expected.forgeRepoId ||
+    locked.defaultBranch !== expected.defaultBranch ||
+    locked.codeTargetEpoch !== expected.codeTargetEpoch
   )
     throw new GitPushFenceError("push is no longer dispatching");
   if (!(await gitPushOwnerMatches(tx, locked, true, { sentExecution: sshExecution ?? undefined })))
@@ -3344,11 +3373,7 @@ async function lockGitPushStartOwner(
 const gitPushOwnerPolicy = defineDispatchOwnerPolicy(
   "git-push-owner",
   z.object({
-    row: z.object({
-      id: z.string(),
-      runtimeId: z.string(),
-      origin: z.enum(["auto", "manual", "ssh", "goal", "publication"]),
-    }),
+    row: pushStartOwnerSchema,
     sendAttempts: z.number().int().positive(),
     sshExecution: sshPushExecutionSchema.nullable(),
     caller: dispatchPolicySchema.optional(),
