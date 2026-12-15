@@ -1,4 +1,6 @@
-import { sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
+import { projectBranchRules, type GitProvider } from "@/server/db/schema";
+import { sameRepositoryUrl } from "./repo-url";
 import {
   GITHUB_APP_ADMINISTRATION_READ_REQUIRED,
   GITHUB_APP_ADMINISTRATION_READ_MESSAGE,
@@ -42,6 +44,30 @@ export async function readSignedCommitProblem(
     WHERE current_project.id = ${projectId}
   `);
   return rows[0];
+}
+
+/** Reads only a matching affirmative rule. The caller owns the project policy barrier. */
+export async function readSshSignedCommitProblem(
+  db: AppDbOrTx,
+  target: { projectId: string; repoUrl: string; gitProvider: GitProvider; defaultBranch: string },
+): Promise<ConnectionProblem | undefined> {
+  const [rule] = await db
+    .select({ repoUrl: projectBranchRules.repoUrl })
+    .from(projectBranchRules)
+    .where(
+      and(
+        eq(projectBranchRules.projectId, target.projectId),
+        eq(projectBranchRules.gitProvider, target.gitProvider),
+        eq(projectBranchRules.branch, target.defaultBranch),
+        eq(projectBranchRules.requiresSignedCommits, true),
+      ),
+    );
+  if (!rule || !sameRepositoryUrl(rule.repoUrl, target.repoUrl, target.gitProvider))
+    return undefined;
+  return {
+    code: SIGNED_COMMITS_REQUIRED,
+    message: `Branch ${target.defaultBranch}${SIGNED_COMMITS_SETTINGS_SUFFIX}`,
+  };
 }
 
 export const signedCommitProblemSource: ProjectProblemSource = {
