@@ -106,20 +106,24 @@ async function probe(tx: Tx, input: DiscoveryInput, accountId: string) {
     : ({ kind: "candidate", accountId, taskIds, retainedByAttachments: false } as const);
 }
 
+export function expiredBlockedTaskRetentionWitnessesSql(now?: Date) {
+  return sql`
+    DELETE FROM task_retention_blocked_witnesses
+    WHERE ctid = ANY(ARRAY(
+      SELECT ctid FROM task_retention_blocked_witnesses
+      WHERE expires_at <= ${now ? sql`${now}::timestamptz` : sql`statement_timestamp()`}
+      ORDER BY expires_at, account_id, task_id
+      LIMIT ${EXPIRED_MEMO_BATCH}
+      FOR UPDATE SKIP LOCKED
+    ))
+  `;
+}
+
 export async function sweepExpiredTaskRetentionWitnesses(
   db: Pick<AppDb, "execute"> | Tx,
   now?: Date,
 ) {
-  await db.execute(sql`
-    WITH expired AS (
-      SELECT account_id, task_id FROM task_retention_blocked_witnesses
-      WHERE expires_at <= ${moment(now)}
-      ORDER BY expires_at, account_id, task_id LIMIT ${EXPIRED_MEMO_BATCH}
-      FOR UPDATE SKIP LOCKED
-    )
-    DELETE FROM task_retention_blocked_witnesses m USING expired e
-    WHERE m.account_id = e.account_id AND m.task_id = e.task_id
-  `);
+  await db.execute(expiredBlockedTaskRetentionWitnessesSql(now));
 }
 
 /**

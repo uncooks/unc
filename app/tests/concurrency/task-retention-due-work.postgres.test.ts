@@ -1934,10 +1934,24 @@ describePostgres("task-owned retention concurrency", () => {
       { kind: "task", ownerId: member.taskId },
     ]);
     expect(await seed.db.select().from(taskRetentionGuards)).toHaveLength(3);
+    const holder = await env.session("retired guard holder");
+    await holder.query("BEGIN");
+    try {
+      await holder.query(
+        "SELECT owner_id FROM task_retention_guards WHERE kind = 'task' AND owner_id = $1 FOR UPDATE",
+        [member.taskId],
+      );
+      await seed.db.transaction((tx) =>
+        reapTaskRetentionProofRows(tx, { at: shifted(2 * DAY_MS), limit: 1 }),
+      );
+      expect(await seed.db.select().from(taskRetentionCleanupWitnesses)).toEqual([]);
+      expect(await seed.db.select().from(taskRetentionRetiredGuards)).toHaveLength(1);
+    } finally {
+      await holder.query("ROLLBACK");
+    }
     await seed.db.transaction((tx) =>
       reapTaskRetentionProofRows(tx, { at: shifted(2 * DAY_MS), limit: 1 }),
     );
-    expect(await seed.db.select().from(taskRetentionCleanupWitnesses)).toEqual([]);
     expect(await seed.db.select().from(taskRetentionRetiredGuards)).toEqual([]);
     expect(await seed.db.select().from(taskRetentionGuards)).toHaveLength(2);
   });

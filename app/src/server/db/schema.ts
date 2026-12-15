@@ -10665,6 +10665,12 @@ export const taskAttachments = pgTable(
     index("task_attachments_document_idx").on(t.documentId),
     index("task_attachments_wireframe_idx").on(t.wireframeId),
     index("task_attachments_observation_document_idx").on(t.observationDocumentId),
+    index("task_attachments_active_document_pin_idx")
+      .on(t.documentId)
+      .where(sql`${t.kind} = 'document' AND ${t.revokedAt} IS NULL AND NOT ${t.originPending}`),
+    index("task_attachments_active_observation_pin_idx")
+      .on(t.observationDocumentId)
+      .where(sql`${t.kind} = 'observation' AND ${t.revokedAt} IS NULL AND NOT ${t.originPending}`),
     index("task_attachments_document_fk_idx").on(t.sourceProjectId, t.documentId),
     index("task_attachments_revision_fk_idx").on(t.documentId, t.consumedRevisionId),
     index("task_attachments_first_revision_fk_idx").on(t.documentId, t.firstConsumedRevisionId),
