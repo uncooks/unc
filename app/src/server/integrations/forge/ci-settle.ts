@@ -961,7 +961,7 @@ async function settledGeneration(
   // A failed-items identity that changed is a new generation without legacy lookups.
   if (row.lastFingerprint?.startsWith(CI_FAILED_FINGERPRINT_PREFIX))
     return nextCiGeneration(row, outcome, fingerprint);
-  // A failure settled before failed-only identities stored its full inventory and branch.
+  // An unprefixed failed fingerprint represents the full inventory and its observed branch.
   const failed = outcome === "failed";
   if (failed && row.lastFingerprint === ciInventoryFingerprint(read.items, branch))
     return row.generation;
