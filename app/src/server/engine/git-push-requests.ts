@@ -75,6 +75,7 @@ import {
   requireRepo,
 } from "@/server/engine/repo";
 import { lockProjectRow } from "@/server/engine/project-row-lock";
+import { readSignedCommitProblem } from "@/server/git/branch-rule-problems";
 import { wireCommandId } from "@/server/runtime/command-id";
 import { rearmEffect } from "@/server/task-state/effects/rearm";
 import { loadCurrentPushId } from "@/server/task-state/effects/current-push";
@@ -2726,8 +2727,12 @@ async function insertAndArm(
       .where(eq(taskStates.taskId, input.task.id))
       .limit(1);
     if (!origin) throw new Error(`Task ${input.task.id} has no lifecycle projection`);
-    if (input.owner.origin === "ssh" && !input.sshExecution)
-      throw new GitPushAdmissionRollback("code_target_repository_mismatch");
+    if (input.owner.origin === "ssh") {
+      if (!input.sshExecution)
+        throw new GitPushAdmissionRollback("code_target_repository_mismatch");
+      const problem = await readSignedCommitProblem(tx, input.project.id);
+      if (problem) throw new RepoNotReadyError(input.project.slug, [problem]);
+    }
     const intents = preallocateEffectIntents([
       {
         kind: "git_push",

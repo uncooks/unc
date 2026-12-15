@@ -32,6 +32,7 @@ import {
   taskStates,
   taskEffects,
   taskRetentionClaims,
+  runtimes,
 } from "@/server/db/schema";
 import { runningTimeFor, stoppedAtFor, validatorRecycleStopArmed } from "@/server/db/lifecycle";
 import {
@@ -348,6 +349,12 @@ export async function purgeAgentSessionsEffect(
   effect: TaskEffectRow,
 ): Promise<EffectHandlerResult> {
   const payload = EFFECT_INTENT_SPECS.agent_session_purge.payloadSchema.parse(effect.payload);
+  const [runtime] = await db
+    .select({ id: runtimes.id })
+    .from(runtimes)
+    .where(eq(runtimes.id, payload.runtimeId))
+    .limit(1);
+  if (!runtime) return { outcome: "compensated", error: "source_runtime_deleted" };
   const authority = authorityForRuntime(payload.runtimeId);
   if (!authority || !isRuntimeConnected(payload.runtimeId)) {
     return { outcome: "retryable", error: "Owning runtime unavailable for session purge" };
