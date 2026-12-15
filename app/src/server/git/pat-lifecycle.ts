@@ -574,6 +574,7 @@ async function verifyStoredPat(db: AppDb, input: StoredPatInput, change: StoredC
     origin,
     gitProvider: config.provider,
     retained: coverage,
+    refresh: change.kind === "refresh",
     start,
     verifiedAt: snapshot.verifiedAt,
   });

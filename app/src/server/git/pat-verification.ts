@@ -18,6 +18,9 @@ import type { z } from "zod";
 export const MAX_GIT_PAT_REPOSITORIES = 50;
 const PROBE_CONCURRENCY = 4;
 export const GIT_PAT_PROOF_TTL_MS = 120_000;
+// Leave room for a final ProviderOp batch (20s provider + 5s ACK) and
+// settlement under the existing proof lifetime.
+const REFRESH_BATCH_CUTOFF_MS = GIT_PAT_PROOF_TTL_MS - 30_000;
 
 type Repository = ReturnType<typeof repositoryCoordinates>;
 type Coverage = z.infer<typeof gitPatCoverageSchema>;
@@ -200,6 +203,7 @@ export async function verifyPatRepositories(
     origin: string;
     repositories: readonly Repository[];
     retained?: Coverage;
+    refresh?: boolean;
     start: number;
     verifiedAt: Date;
   },
@@ -216,20 +220,21 @@ export async function verifyPatRepositories(
   const ids = new Set<string>();
   const coverage: Coverage = [];
   const observedCoverage: MembershipObservation[] = [];
+  const denials: PatVerificationFailure[] = [];
   let owner: { userId: string; login: string; email: string | null } | undefined;
   let expiresAt: string | null = null;
+  const batchCutoffMs = input.refresh ? REFRESH_BATCH_CUTOFF_MS : GIT_PAT_PROOF_TTL_MS;
   for (let offset = 0; offset < input.repositories.length; offset += PROBE_CONCURRENCY) {
-    if (performance.now() - input.start >= GIT_PAT_PROOF_TTL_MS)
-      return { denied: "transient", expiresAt, observedCoverage };
+    if (performance.now() - input.start >= batchCutoffMs) {
+      denials.push("transient");
+      break;
+    }
     const batch = await Promise.all(
       input.repositories.slice(offset, offset + PROBE_CONCURRENCY).map(async (repo) => ({
         repo,
         result: await verifyRepository(db, input, repo, expectedIds.get(repo.repoUrlKey)),
       })),
     );
-    // A completed batch can observe a definitive loss and an inconclusive
-    // response together. Only the strongest evidence may drive settlement.
-    const denials: PatVerificationFailure[] = [];
     for (const { repo, result } of batch) {
       const expectedId = expectedIds.get(repo.repoUrlKey);
       if ("denied" in result) {
@@ -279,11 +284,13 @@ export async function verifyPatRepositories(
         verifiedAt: input.verifiedAt.toISOString(),
       });
     }
-    if (patExpired(expiresAt, input.verifiedAt))
-      return { denied: "git_pat_expired", expiresAt, observedCoverage };
-    const [denied] = denials.sort((a, b) => denialPriority[b] - denialPriority[a]);
-    if (denied) return { denied, expiresAt, observedCoverage };
+    if (patExpired(expiresAt, input.verifiedAt)) denials.push("git_pat_expired");
+    // A refresh may learn independent losses from later repositories. Only
+    // an entirely successful scan can publish or renew coverage.
+    if (!input.refresh && denials.length > 0) break;
   }
+  const [denied] = denials.sort((a, b) => denialPriority[b] - denialPriority[a]);
+  if (denied) return { denied, expiresAt, observedCoverage };
   if (!owner) return { denied: "unverified", expiresAt, observedCoverage };
   return {
     proof: {
