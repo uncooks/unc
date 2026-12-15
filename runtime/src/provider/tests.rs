@@ -9173,3 +9173,44 @@ async fn bound_editor_trees_resolve_sha_shaped_branch_names() {
         server.abort();
     }
 }
+
+#[tokio::test]
+async fn bound_gitlab_branch_check_requires_branch_specific_absence() {
+    let (t, server) = fake(GitProviderKind::Gitlab, |event| match event.uri.as_str() {
+        "/api/v4/projects/g%2Fp" => response(200, json!({"id":17})),
+        "/api/v4/projects/17/repository/branches/missing" => {
+            response(404, json!({"message":"404 Branch Not Found"}))
+        }
+        "/api/v4/projects/17/repository/branches/hidden" => {
+            response(404, json!({"message":"404 Repository Not Found"}))
+        }
+        "/api/v4/projects/17/repository/branches/project" => {
+            response(404, json!({"message":"404 Project Not Found"}))
+        }
+        "/api/v4/projects/17/repository/branches/generic" => {
+            response(404, json!({"message":"404 Not Found"}))
+        }
+        "/api/v4/projects/17/repository/branches/proxy" => raw(404, "404 Branch Not Found"),
+        "/api/v4/projects/g%2Fp/repository/branches/legacy" => raw(404, ""),
+        path => panic!("unexpected endpoint: {path}"),
+    })
+    .await;
+    let check =
+        |branch: &str| json!({"type":"checkBranch","branch":branch,"expectedRepositoryId":"17"});
+    assert_eq!(
+        gl(&t, check("missing")).await.unwrap(),
+        json!({"exists":false})
+    );
+    for branch in ["hidden", "project", "generic", "proxy"] {
+        let error = gl(&t, check(branch)).await.unwrap_err();
+        assert_eq!(error.class, "not_found");
+        assert_eq!(error.http_status, Some(404));
+    }
+    assert_eq!(
+        gl(&t, json!({"type":"checkBranch","branch":"legacy"}))
+            .await
+            .unwrap(),
+        json!({"exists":false})
+    );
+    server.abort();
+}

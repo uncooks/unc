@@ -189,7 +189,10 @@ export function editorRepository(
             pair = selected;
           }
         }
-        if (scope.remoteId !== pair.remoteId || (ref !== undefined && ref !== pair.baseBranch))
+        if (
+          scope.remoteId !== pair.remoteId ||
+          (ref !== undefined && ref.trim() !== pair.baseBranch)
+        )
           stale();
         if (local || (!legacy && !pair.remoteId)) return { kind: "empty" as const };
         if (legacy) return { kind: "legacy" as const, project, baseBranch: pair.baseBranch };

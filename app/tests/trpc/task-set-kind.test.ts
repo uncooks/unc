@@ -907,12 +907,23 @@ describe("task repository editor", () => {
       ).rejects.toMatchObject({ code: "CONFLICT" });
       await expect(files({ ...scope, remoteId: b.id })).rejects.toMatchObject({ code: "CONFLICT" });
       const branch = "release/next";
+      const pasted = " release/next ";
+      const pending = { ...preview, draft: { ...draft, baseBranch: pasted } };
+      expect(
+        await caller.project.listRepoFiles({ projectId, scope: pending, ref: pasted }),
+      ).toMatchObject({
+        baseBranch: branch,
+        files: [{ path: "two/release/next/readme.md" }],
+      });
+      const blank = { ...preview, draft: { ...draft, baseBranch: "   " } };
+      expect(
+        await caller.project.listRepoFiles({ projectId, scope: blank, ref: "main" }),
+      ).toMatchObject({ baseBranch: "main" });
+      await expect(
+        caller.project.listRepoFiles({ projectId, scope: blank, ref: "   " }),
+      ).rejects.toMatchObject({ code: "CONFLICT" });
       const lookup = () =>
-        caller.project.checkBranchExists({
-          projectId,
-          branch,
-          scope: { ...preview, draft: { ...draft, baseBranch: branch } },
-        });
+        caller.project.checkBranchExists({ projectId, branch: pasted, scope: pending });
       rules.mockRejectedValueOnce(new GitProviderError("no administration permission", 403));
       check.mockResolvedValueOnce({ exists: false });
       expect(await lookup()).toMatchObject({
@@ -932,7 +943,7 @@ describe("task repository editor", () => {
         ...input,
         expectedCardChangeSeq: scope.expectedCardChangeSeq,
         remoteId: b.id,
-        baseBranch: branch,
+        baseBranch: pasted,
       };
       await caller.task.update(save);
       const saved = await read();

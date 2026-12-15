@@ -890,7 +890,13 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                     false,
                 )
                 .await?;
-            if res.status.as_u16() == 404 {
+            // Project metadata can be visible even when the Repository feature is hidden.
+            if res.status.as_u16() == 404
+                && (bound.is_none()
+                    || (!res.truncated
+                        && serde_json::from_slice::<Value>(&res.bytes)
+                            .is_ok_and(|body| body["message"] == "404 Branch Not Found")))
+            {
                 return Ok(json!({"exists":false}));
             }
             res.check()?;
