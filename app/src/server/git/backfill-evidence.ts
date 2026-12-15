@@ -2,6 +2,7 @@ import { eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { normalizeBranchName } from "@/lib/git-ref";
 import type { AppDb } from "@/server/db/client";
+import { readCodeTargetRecoveryClosedOwner } from "@/server/engine/code-target-launch";
 import { taskCodeTargetSchema, gitPatConfigSchema } from "@/server/db/json-types";
 import {
   agents,
@@ -263,6 +264,12 @@ export async function planPins(tx: Tx, evidence: Evidence, current: Root | null)
       "unsettled or reopenable old target",
       id,
     );
+    if (task.outcome === "abandoned" && task.codeTarget !== null)
+      requireEvidence(
+        !(await readCodeTargetRecoveryClosedOwner(tx, id)),
+        "reopenable PR recovery on old target",
+        id,
+      );
     const remoteId = digest([
       "legacy-history-v1",
       accountId,

@@ -9,7 +9,7 @@ export async function fence(tx: Tx) {
   await tx.execute(sql`lock table projects, project_git_remotes, secrets, account_keys,
  account_integrations, account_integration_projects, tasks, task_states, task_results,
  github_app_installation_reconciles, integration_change_events, instance_settings, credential_accounts,
- task_effects, task_agent_resume_owners, agents, artifacts, git_push_requests,
+ task_effects, task_agent_resume_owners, events, agents, artifacts, git_push_requests,
  pr_reconciles, provider_event_receipts, result_member_merge_commands,
  project_hook_cleanups, project_hook_reconciles, project_webhook_registrations,
  project_webhook_reconciles, webhook_deliveries, integration_inbox, integration_inbox_deliveries,

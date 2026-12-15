@@ -1,10 +1,14 @@
 import { offlineBackfill } from "@/server/git/offline-backfill";
 import { digest, originalPatAuthority, originalWebhookRemote } from "@/server/git/legacy-authority";
 import { rotateAppSecrets } from "@/server/app-secrets/rotate";
+import { fullGitShaSchema } from "@/server/db/json-types";
+import { appendAndProjectTaskLifecycle } from "@/server/lifecycle/projector";
+import { readCodeTargetRecoveryClosedOwner } from "@/server/engine/code-target-launch";
 import {
   insertTaskWithBaselineState,
   insertPendingEffect,
   loadBaselineLifecycleEvent,
+  seedProjectFixture,
 } from "../helpers/postgres-task-state";
 import { resolveTargetConnection } from "@/server/git/connection";
 import { eq, sql } from "drizzle-orm";
@@ -1055,6 +1059,73 @@ describePostgres("project remote storage", () => {
     expect(await db.select().from(accountIntegrations)).toEqual([]);
     expect(await db.select().from(projectGitRemotes)).toEqual([]);
   });
+  it("blocks retirement only while the applied PR cancellation authorizes recovery", async () => {
+    const { db } = first;
+    const fixture = await seedProjectFixture(first);
+    const { accountId, projectId } = fixture;
+    await db
+      .update(projects)
+      .set({
+        repoUrl: root.repoUrl,
+        gitProvider: root.gitProvider,
+        forgeRepoId: root.forgeRepoId,
+        defaultBranch: "main",
+      })
+      .where(eq(projects.id, projectId));
+    const taskId = await insertTaskWithBaselineState(first, fixture, { number: 1 });
+    await db
+      .update(tasks)
+      .set({
+        codeTarget: {
+          kind: "trigger_pr_head",
+          repository: {
+            provider: secondRoot.gitProvider,
+            repoUrl: secondRoot.repoUrl,
+            forgeRepoId: secondRoot.forgeRepoId,
+          },
+          branch: "feature/foo",
+          baseBranch: "main",
+          initialHeadSha: fullGitShaSchema.parse("a".repeat(40)),
+        },
+        codeTargetPushRefusedAt: new Date(verifiedAt),
+      })
+      .where(eq(tasks.id, taskId));
+    const cancel = async (recovery: boolean) => {
+      const previousLifecycleEventId = await loadBaselineLifecycleEvent(first, taskId);
+      await db.transaction((tx) =>
+        appendAndProjectTaskLifecycle(tx, {
+          taskId,
+          previousLifecycleEventId,
+          source: "user",
+          dedupeKey: `cancel:${previousLifecycleEventId}`,
+          payload: {
+            type: "TaskCancelled",
+            cycle: 1,
+            cause: "user",
+            ...(recovery ? { codeTargetRecoveryReopen: true as const } : {}),
+          },
+        }),
+      );
+    };
+    const current = { ...root, webhookId: null, verifiedAt, pat: null };
+    const code = [{ ...secondRoot, taskId, defaultBranch: "main", settled: true }];
+    const manifest = {
+      snapshotId: "backup",
+      snapshotAt: verifiedAt,
+      projects: [{ ...empty, projectId: "one" }, empty, { accountId, projectId, current, code }],
+    };
+    await cancel(true);
+    expect(await readCodeTargetRecoveryClosedOwner(db, taskId)).not.toBeNull();
+    await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("reopenable PR recovery");
+    expect(await db.select().from(projectGitRemotes)).toEqual([]);
+    await cancel(false);
+    expect(await readCodeTargetRecoveryClosedOwner(db, taskId)).toBeNull();
+    await expect(offlineBackfill(db, manifest, dry)).resolves.toMatchObject({
+      pins: 1,
+      remotes: 2,
+    });
+  });
+
   it("pins only proven Code, keeps PR and checkout branches distinct and retires only settled history", async () => {
     const { db } = first;
     await db
