@@ -42,7 +42,10 @@ const cases = z
   .array(z.object({ name: z.string(), message: z.unknown(), acks: z.array(z.unknown()).min(1) }))
   .parse(fixture("protocol_secret_operations"));
 const key = z
-  .object({ account: z.object({ privateKey: z.string() }) })
+  .object({
+    account: z.object({ privateKey: z.string() }),
+    envelopes: z.array(z.object({ name: z.string(), plaintext: z.string() })),
+  })
   .parse(fixture("sealed_secret_vectors"));
 
 type Json = z.infer<ReturnType<typeof z.json>>;
@@ -67,18 +70,64 @@ function legacyEnvelopes(value: Json): Json {
   return value;
 }
 
-async function checkEnvelope(envelope: SealedEnvelope, expected: SecretBinding): Promise<void> {
+async function checkEnvelope(
+  envelope: SealedEnvelope,
+  expected: SecretBinding,
+  expectedPlaintext?: string,
+): Promise<void> {
   expect(envelope.v).toBe(2);
   expect(envelope.bind).toEqual(expected);
   const privateKey = decodeBase64Url(key.account.privateKey);
   try {
-    expect(await openSealedSecret(privateKey, envelope)).not.toBe("");
+    const plaintext = await openSealedSecret(privateKey, envelope);
+    if (expectedPlaintext === undefined) expect(plaintext).not.toBe("");
+    else expect(plaintext).toBe(expectedPlaintext);
   } finally {
     privateKey.fill(0);
   }
 }
 
 describe("shared secret-operation protocol corpus", () => {
+  it.each([
+    ["gitlab-oauth-push", "GitPush"],
+    ["renew-gitlab-oauth-credential", "RenewGitPushCredential"],
+  ] as const)("opens a separate GitLab project probe token for %s", async (name, type) => {
+    const entry = cases.find((candidate) => candidate.name === name);
+    if (!entry) throw new Error(`Missing fixture ${name}`);
+    const message = controlPlaneToRuntimeMessageSchema.parse(entry.message);
+    const { command } = message;
+    if (command.type !== type || !command.gitToken || !command.probeCredential)
+      throw new Error("Missing GitLab write or project probe credential");
+    const probe = command.probeCredential;
+    expect(command.authScheme).toBe("gitlab_oauth");
+    expect(command.verifiedOwner.provider).toBe("gitlab");
+    expect(probe.authScheme).toBe("gitlab_private_token");
+
+    const write = key.envelopes.find((vector) => vector.name === "gitlab-user-write");
+    const read = key.envelopes.find((vector) => vector.name === "gitlab-project-probe");
+    if (!write || !read) throw new Error("Missing synthetic GitLab credential vectors");
+    expect(write.plaintext).not.toBe(read.plaintext);
+    const binding = gitTokenBinding(command.repoUrl);
+    await checkEnvelope(command.gitToken, binding, write.plaintext);
+    await checkEnvelope(probe.gitToken, binding, read.plaintext);
+
+    expect(
+      controlPlaneToRuntimeMessageSchema.safeParse({
+        ...message,
+        command: { ...command, probeCredential: undefined },
+      }).success,
+    ).toBe(false);
+    expect(
+      controlPlaneToRuntimeMessageSchema.safeParse({
+        ...message,
+        command: {
+          ...command,
+          probeCredential: { ...probe, gitToken: legacyEnvelopes(z.json().parse(probe.gitToken)) },
+        },
+      }).success,
+    ).toBe(false);
+  });
+
   it("keeps user lookup host-scoped and validates immutable identity results", () => {
     expect(
       providerOperationSchema.parse({ type: "resolveUser", login: "dependabot[bot]" }),
