@@ -4,7 +4,6 @@ import {
   boundBaseProvisionSource,
   type BaseBranchProvisionPayload,
 } from "@/lib/task-state/first-start-provision";
-import { assertSelectedBaseProvisionRecipe } from "@/server/task-state/goal-base-provision-intent";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import {
   createSendWitness,
@@ -1899,6 +1898,8 @@ const remoteProvisionDispatchPolicy = defineDispatchPolicy(
     )
       throw new CoverageChangedError();
     const effectId = lease.owner.id;
+    const { assertSelectedBaseProvisionRecipe } =
+      await import("@/server/task-state/goal-base-provision-intent");
     return withUnsentDispatchContentionRetry(
       "base branch provision dispatch",
       (send) =>
