@@ -618,7 +618,6 @@ export const TASK_ENTITY_OWNER_TABLES = [
   "result_validation_links",
   "task_agent_pause_scopes",
   "task_agent_resume_owners",
-  "task_document_attachments",
   "task_attachments",
   "task_effects",
   "task_followup_cycle_owners",
@@ -703,7 +702,7 @@ export const TASK_ENTITY_OWNER_WRITE_ALLOWLIST = [
   {
     file: "src/server/engine/document-attachment-producers.ts",
     reason:
-      "Attachment ingress writes inside caller-owned transactions; the caller publishes task_document_attachments after commit.",
+      "Attachment ingress writes inside caller-owned transactions; the caller publishes task_attachments after commit.",
   },
   {
     file: "src/server/engine/document-attachments.ts",
