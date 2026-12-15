@@ -67,7 +67,7 @@ function slot(integrationId: string) {
   return { scope: "account" as const, scopeId: integrationId, name: SECRET_NAMES.gitPatToken };
 }
 
-function expectNoEnvelope<T>(value: T, envelope: { enc: string; ct: string; kid: string }) {
+function expectNoEnvelope(value: object, envelope: { enc: string; ct: string; kid: string }) {
   const serialized = JSON.stringify(value);
   for (const hidden of [envelope.enc, envelope.ct, envelope.kid, firstToken, secondToken]) {
     expect(serialized).not.toContain(hidden);
@@ -238,14 +238,9 @@ describe("account Git PAT administration", () => {
       const request = await input([...repoUrls], gitProvider);
       const preview = await caller.accountGitPat.probe(request);
       expect(preview.owner).toEqual({ login: owner.login, email: owner.email });
-      expect(preview.coverage).toEqual(
-        expect.arrayContaining(
-          repoUrls.map((repoUrl, i) =>
-            expect.objectContaining({ repoUrl, forgeRepoId: repoIds[i] }),
-          ),
-        ),
-      );
-      expect(preview.coverage).toHaveLength(repoUrls.length);
+      expect(
+        preview.coverage.map(({ repoUrl, forgeRepoId }) => ({ repoUrl, forgeRepoId })),
+      ).toEqual(repoUrls.map((repoUrl, i) => ({ repoUrl, forgeRepoId: repoIds[i] })));
       expectNoEnvelope(preview, request.token.envelope);
       await assertEmpty();
 
@@ -287,16 +282,16 @@ describe("account Git PAT administration", () => {
       ]);
       send.mockClear();
       await caller.accountGitPat.refresh(await baseline(integrationId));
-      expect(send.mock.calls.map((call) => call[1])).toEqual(
-        expect.arrayContaining(
-          repoUrls.map((repoUrl, i) =>
-            expect.objectContaining({
-              repoUrl,
-              op: { type: "verifyGitPatRepository", expectedRepositoryId: repoIds[i] },
-            }),
-          ),
-        ),
-      );
+      expect(send.mock.calls).toHaveLength(repoUrls.length);
+      const refreshed = send.mock.calls.map((call) => call[1]);
+      for (const [i, repoUrl] of repoUrls.entries()) {
+        expect(refreshed).toContainEqual(
+          expect.objectContaining({
+            repoUrl,
+            op: { type: "verifyGitPatRepository", expectedRepositoryId: repoIds[i] },
+          }),
+        );
+      }
     },
   );
 
@@ -568,6 +563,31 @@ describe("account Git PAT administration", () => {
     expect(await eligible(p1, "43")).toEqual([]);
   });
 
+  it("marks a verified generation ineligible when refresh proves it has expired", async () => {
+    await connect();
+    await seedProject(p1);
+    const { integrationId } = await caller.accountGitPat.create({
+      ...(await input()),
+      access: { mode: "selected_projects", projectIds: [p1] },
+    });
+    const revisions = await baseline(integrationId);
+    expect(await eligible(p1)).toMatchObject([{ integrationId }]);
+    const expired = "2000-01-01T00:00:00Z";
+    evidence.set(alpha, { ...proof(alpha, "42"), expiresAt: expired });
+    await expect(caller.accountGitPat.refresh(revisions)).rejects.toMatchObject({
+      message: "git_pat_expired",
+    });
+    const saved = await detail(integrationId);
+    expect(saved).toMatchObject({
+      status: "expired",
+      lifecycleRevision: revisions.lifecycleRevision + 1,
+      accessRevision: revisions.accessRevision,
+      grantedProjectIds: [p1],
+    });
+    expect(saved.expiresAt).toBe(expired);
+    expect(await eligible(p1)).toEqual([]);
+  });
+
   it("preserves the earliest known expiry and refuses verification for disabled and expired rows", async () => {
     await connect();
     const earlier = "2098-04-04T00:00:00Z";
@@ -603,7 +623,7 @@ describe("account Git PAT administration", () => {
 
     await db
       .update(accountIntegrations)
-      .set({ disabledAt: new Date() })
+      .set({ disabledAt: new Date(), disabledReason: "revoked" })
       .where(eq(accountIntegrations.id, integrationId));
     send.mockClear();
     await expect(caller.accountGitPat.refresh(await baseline(integrationId))).rejects.toMatchObject(
@@ -666,9 +686,7 @@ describe("account Git PAT administration", () => {
     });
     const mutation = await baseline(integrationId);
     const inventory = await viewer.accountGitPat.list({ accountId });
-    expect(inventory).toEqual([
-      { id: integrationId, gitProvider: "github", status: expect.any(String) },
-    ]);
+    expect(inventory).toEqual([{ id: integrationId, gitProvider: "github", status: "verified" }]);
     expect(await viewer.accountGitPat.listForProject({ projectId: p1 })).toEqual([
       { id: integrationId, gitProvider: "github", remoteIds: [matched.id] },
     ]);
