@@ -54,6 +54,7 @@ import {
   gitPushRequests,
   pendingAgentInputs,
   plans,
+  projectLinks,
   projects,
   resultAttempts,
   taskEffects,
@@ -1663,10 +1664,22 @@ export async function getFollowupCycleOwner(db: AppDb | Tx, taskId: string, cycl
   return state && reopenedOwnerMatchesState(reopened, state, cycle) ? owner : null;
 }
 
-async function lockReopenProject(tx: Tx, projectId: string) {
-  const [project] = await tx.select({ id: projects.id }).from(projects)
-    .where(eq(projects.id, projectId)).for("share");
-  if (!project) throw new CodeTargetRepositoryMismatchError("The task project no longer exists");
+async function lockReopenProjects(tx: Tx, hostId: string, target: AgentExecutionTarget) {
+  const targetId = target.snapshot.projectId;
+  const ids = hostId === targetId ? [hostId] : [hostId, targetId];
+  const locked = await tx.select({ id: projects.id, accountId: projects.accountId }).from(projects)
+    .where(and(inArray(projects.id, ids), eq(projects.accountId, target.project.accountId)))
+    .orderBy(projects.id).for("share");
+  if (locked.length !== ids.length)
+    throw new CodeTargetRepositoryMismatchError("The task or checkout project no longer exists");
+  if (hostId !== targetId) {
+    const [link] = await tx.select({ id: projectLinks.id }).from(projectLinks).where(and(
+      eq(projectLinks.accountId, target.project.accountId),
+      eq(projectLinks.sourceProjectId, hostId),
+      eq(projectLinks.targetProjectId, targetId),
+    )).for("share");
+    if (!link) throw new CodeTargetRepositoryMismatchError("The checkout project link changed before reopen");
+  }
 }
 
 async function assertLockedReopenRepository(
@@ -2379,7 +2392,7 @@ async function reopenCompletedTaskForAgentInOutboxBoundary(
             reviewPrelock: opts.reviewPrelock,
             reopenParticipants: opts.reopenParticipants,
           });
-          await lockReopenProject(tx, task.projectId);
+          await lockReopenProjects(tx, task.projectId, executionTarget);
         },
       },
     );
@@ -2612,7 +2625,7 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
             ...opts,
             beforeTaskLock: followupPrelock(opts, taskId, agent.runtimeId ?? task.runtimeId),
           });
-          await lockReopenProject(tx, task.projectId);
+          await lockReopenProjects(tx, task.projectId, executionTarget);
         },
         assertReopenOwners: async (tx, lockedTask) => {
           const [lockedAgent] = await tx.select().from(agents)
@@ -3106,7 +3119,7 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
           reviewPrelock: opts.reviewPrelock,
           reopenParticipants: opts.reopenParticipants,
         });
-        await lockReopenProject(tx, task.projectId);
+        await lockReopenProjects(tx, task.projectId, executionTarget);
       },
     },
   );
