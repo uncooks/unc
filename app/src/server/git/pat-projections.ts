@@ -9,7 +9,7 @@ import {
   projects,
 } from "@/server/db/schema";
 import type { Tx } from "@/server/task-state/tx";
-import { readPatRows, readPatSnapshot } from "./pat-eligibility";
+import { patMembershipExpired, readPatRows, readPatSnapshot } from "./pat-eligibility";
 import { repositoryCoordinates, sameRepositoryUrl } from "./repo-url";
 import type { GitPatAccess } from "./pat-management-input";
 
@@ -84,10 +84,10 @@ async function readAdminPat(tx: Tx, input: Target) {
 async function matchingRemotes(
   tx: Tx,
   accountId: string,
-  snapshot: Pick<Awaited<ReturnType<typeof readAdminPat>>, "config" | "coverage">,
+  snapshot: Pick<Awaited<ReturnType<typeof readAdminPat>>, "config" | "eligibleCoverage">,
 ) {
-  const { config, coverage } = snapshot;
-  if (!config || !coverage.length) return [];
+  const { config, eligibleCoverage } = snapshot;
+  if (!config || !eligibleCoverage.length) return [];
   return tx
     .select({
       projectId: projects.id,
@@ -108,7 +108,7 @@ async function matchingRemotes(
         isNull(projects.canvasDeletionStartedAt),
         inArray(
           remotes.forgeRepoId,
-          coverage.map((entry) => entry.forgeRepoId),
+          eligibleCoverage.map((entry) => entry.forgeRepoId),
         ),
       ),
     )
@@ -146,7 +146,10 @@ export function getAccountGitPat(db: AppDb, input: Target) {
       healthCheckedAt: row.healthCheckedAt,
       accessMode: row.accessMode,
       grantedProjectIds,
-      coverage,
+      coverage: coverage.map((entry) => ({
+        ...entry,
+        membershipExpired: patMembershipExpired(entry, row.nowMs),
+      })),
       lifecycleRevision: row.lifecycleRevision,
       accessRevision: row.accessRevision,
       impact: matches
@@ -277,9 +280,9 @@ export function listGitPatsForProject(
       projectId: input.projectId,
     });
     return rows.flatMap((row) => {
-      const { config, coverage, status } = readPatSnapshot(row);
-      if (!config || status !== "verified") return [];
-      const repoIds = new Set(coverage.map((entry) => entry.forgeRepoId));
+      const { config, eligibleCoverage } = readPatSnapshot(row);
+      if (!config || !eligibleCoverage.length) return [];
+      const repoIds = new Set(eligibleCoverage.map((entry) => entry.forgeRepoId));
       const remoteIds = projectRemotes
         .filter(
           (remote) =>
