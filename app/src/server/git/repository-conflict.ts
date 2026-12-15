@@ -7,8 +7,13 @@ import type { Tx } from "@/server/task-state/tx";
 import { effectiveGitRepoUrl, repositoryCoordinates, sameRepositoryUrl } from "./repo-url";
 import { canonicalVerifiedForgeOrigin } from "./verified-repository-owner";
 
-type Route = { gitProvider: GitProvider; repoUrl: string };
-export type RepositoryObservation = Route & { repoId: string };
+interface Route {
+  gitProvider: GitProvider;
+  repoUrl: string;
+}
+export interface RepositoryObservation extends Route {
+  repoId: string;
+}
 type Remote = typeof remotes.$inferSelect;
 type PinnedRepository = Remote & { forgeRepoId: string; state: "attached" };
 
@@ -166,8 +171,7 @@ export function historicalRepositoryCoordinates(
   current: RepositoryObservation | null,
 ): RepositoryObservation | null {
   if (
-    !remote ||
-    remote.repositoryConflictRevision !== null ||
+    remote?.repositoryConflictRevision !== null ||
     remote.forgeRepoId !== frozen.repoId ||
     current?.repoId !== frozen.repoId ||
     !observationCoordinates(current) ||
