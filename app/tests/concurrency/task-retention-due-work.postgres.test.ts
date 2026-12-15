@@ -6,7 +6,14 @@ import {
   sweepReleasedDocuments,
 } from "@/server/engine/documents";
 import * as documentRetention from "@/server/db/wave1-deletion";
-import { deadlockCount, nowaitProbe } from "../helpers/postgres-lock-probes";
+import { deadlockCount, expectRowLockWait, nowaitProbe } from "../helpers/postgres-lock-probes";
+import {
+  acquireTaskRetentionEnrollmentGuards,
+  insertTaskRetentionCleanupWitness,
+  reapTaskRetentionProofRows,
+  removeTaskRetentionCleanupWitness,
+} from "@/server/db/task-retention-witness";
+import type { Tx } from "@/server/task-state/tx";
 import * as retentionGroup from "@/server/db/task-retention-group";
 import {
   armProjectRetentionPolicyChange,
@@ -66,7 +73,11 @@ import {
   artifacts,
   pendingAgentInputs,
   taskEffects,
+  taskAttachments,
   taskRetentionClaims,
+  taskRetentionCleanupWitnesses,
+  taskRetentionGuards,
+  taskRetentionRetiredGuards,
   validations,
   events,
   providerEventReceipts,
@@ -1477,6 +1488,208 @@ describePostgres("task-owned retention concurrency", () => {
         return "UPDATE integration_outbox SET status = 'sending' WHERE id = $1";
     }
   }
+  async function seedCleanupWitness(tx: Tx, ownerId: string, token: string, taskIds: string[]) {
+    await tx
+      .insert(taskRetentionClaims)
+      .values(taskIds.map((taskId) => ({ taskId, leaseOwnerTaskId: ownerId, token })));
+    expect(
+      await insertTaskRetentionCleanupWitness(tx, {
+        ownerId,
+        token,
+        expiresAt: shifted(DAY_MS),
+      }),
+    ).toBe(true);
+  }
+
+  it("enrollment witness sees a writer that starts before claims exist, without locking unrelated project tasks", async () => {
+    const owner = await accepted(await seedArchivedRetentionTask(seed.db));
+    const member = await accepted(await sibling(owner, 2));
+    const unrelated = await accepted(await sibling(owner, 3));
+    const memberReceipt = await insertBlocker("unresolved-receipt", member, true);
+    const unrelatedOutbox = await insertBlocker("leased-outbox", unrelated);
+    const enroll = await env.session("witness enrollment");
+    const writer = await env.session("witness member writer");
+    const sender = await env.session("unrelated confirmed send");
+    await sender.query("SET statement_timeout = '4s'");
+    const guarded = barrier(),
+      resume = barrier();
+    const scope = { projectIds: [owner.projectId], taskIds: [owner.taskId, member.taskId] };
+    const pendingEnrollment = enroll.db.transaction(async (tx) => {
+      expect(await acquireTaskRetentionEnrollmentGuards(tx, scope)).toBe(true);
+      guarded.release();
+      await resume.wait;
+      await seedCleanupWitness(tx, owner.taskId, "first", scope.taskIds);
+    });
+    try {
+      await Promise.race([guarded.wait, pendingEnrollment]);
+      const mutation = writer.query(blockSql("unresolved-receipt"), [memberReceipt]);
+      const settled = Promise.allSettled([mutation]);
+      try {
+        await expectRowLockWait(
+          env,
+          writer,
+          enroll,
+          {
+            table: "task_retention_guards",
+            key: "owner_id",
+            ids: [member.taskId],
+          },
+          { operation: mutation },
+        );
+        await sender.query(
+          "UPDATE integration_outbox SET status = 'sent', provider_dispatch_lease_until = NULL WHERE id = $1",
+          [unrelatedOutbox],
+        );
+        expect(
+          (
+            await seed.db
+              .select({ status: integrationOutbox.status })
+              .from(integrationOutbox)
+              .where(eq(integrationOutbox.id, unrelatedOutbox))
+          )[0]?.status,
+        ).toBe("sent");
+        expect(await seed.db.select().from(taskRetentionCleanupWitnesses)).toEqual([]);
+      } finally {
+        resume.release();
+        await settled;
+      }
+      await mutation;
+    } finally {
+      resume.release();
+      await pendingEnrollment;
+    }
+    expect(await seed.db.select().from(taskRetentionCleanupWitnesses)).toMatchObject([
+      { ownerId: owner.taskId, token: "first", dirty: true },
+    ]);
+  });
+
+  it("enrollment witness fails NOWAIT against an existing member writer and fails closed on a missing guard", async () => {
+    const owner = await accepted(await seedArchivedRetentionTask(seed.db));
+    const member = await accepted(await sibling(owner, 2));
+    const blocker = await insertBlocker("reconcile-effect", member, true);
+    const writer = await env.session("witness dependency writer");
+    const enroll = await env.session("witness enroll contender");
+    const scope = { taskIds: [owner.taskId, member.taskId], projectIds: [owner.projectId] };
+    await writer.query("BEGIN");
+    try {
+      await writer.query(blockSql("reconcile-effect"), [blocker]);
+      await expect(
+        enroll.db.transaction((tx) => acquireTaskRetentionEnrollmentGuards(tx, scope)),
+      ).rejects.toSatisfy((error: Error) => describeDbError(error)?.code === "55P03");
+    } finally {
+      await writer.query("COMMIT");
+    }
+    await enroll.db.transaction(async (tx) => {
+      expect(await acquireTaskRetentionEnrollmentGuards(tx, scope)).toBe(true);
+      const [effect] = await tx
+        .select({ state: taskEffects.state })
+        .from(taskEffects)
+        .where(eq(taskEffects.id, blocker));
+      expect(effect?.state).toBe("pending");
+    });
+    await seed.db
+      .delete(taskRetentionGuards)
+      .where(
+        and(eq(taskRetentionGuards.kind, "task"), eq(taskRetentionGuards.ownerId, member.taskId)),
+      );
+    expect(
+      await enroll.db.transaction((tx) => acquireTaskRetentionEnrollmentGuards(tx, scope)),
+    ).toBe(false);
+  });
+
+  it.each(["claim", "policy", "legacy edge", "attachment", "teardown"] as const)(
+    "enrollment witness invalidates the exact group token on %s and cannot reset it",
+    async (change) => {
+      const owner = await accepted(await seedArchivedRetentionTask(seed.db));
+      const member = await accepted(await sibling(owner, 2));
+      await seed.db.transaction(async (tx) => {
+        expect(
+          await acquireTaskRetentionEnrollmentGuards(tx, {
+            projectIds: [owner.projectId],
+            taskIds: [owner.taskId, member.taskId],
+          }),
+        ).toBe(true);
+        await seedCleanupWitness(tx, owner.taskId, "prior", [owner.taskId, member.taskId]);
+      });
+      // Lease renewal and non-eligibility bookkeeping never touch the witness.
+      await seed.query(
+        "UPDATE tasks SET task_data_retention_claim_until = clock_timestamp() WHERE id = $1",
+        [member.taskId],
+      );
+      expect((await seed.db.select().from(taskRetentionCleanupWitnesses))[0]?.dirty).toBe(false);
+      if (change === "claim") {
+        await seed.db
+          .update(taskRetentionClaims)
+          .set({ token: "replacement" })
+          .where(eq(taskRetentionClaims.taskId, member.taskId));
+      } else if (change === "policy") {
+        await seed.db
+          .update(projects)
+          .set({ taskDataRetentionDays: null })
+          .where(eq(projects.id, member.projectId));
+      } else if (change === "legacy edge") {
+        await seed.db.insert(resultItems).values(edgeValues(member, owner, "related_result"));
+      } else if (change === "attachment") {
+        const outside = await sibling(owner, 3);
+        await seed.db.insert(taskAttachments).values({
+          id: ulid(),
+          accountId: owner.accountId,
+          kind: "task",
+          independent: true,
+          taskId: outside.taskId,
+          taskProjectId: outside.projectId,
+          retentionSourceTaskId: member.taskId,
+          sourceProjectId: member.projectId,
+        });
+      } else {
+        await seed.db
+          .update(projects)
+          .set({ canvasDeletionStartedAt: now })
+          .where(eq(projects.id, member.projectId));
+      }
+
+      await seed.db.transaction(async (tx) => {
+        expect((await tx.select().from(taskRetentionCleanupWitnesses))[0]?.dirty).toBe(true);
+        expect(
+          await insertTaskRetentionCleanupWitness(tx, {
+            ownerId: owner.taskId,
+            token: "prior",
+            expiresAt: shifted(2 * DAY_MS),
+          }),
+        ).toBe(false);
+        expect((await tx.select().from(taskRetentionCleanupWitnesses))[0]?.dirty).toBe(true);
+        await tx.delete(taskRetentionClaims).where(eq(taskRetentionClaims.token, "prior"));
+        await removeTaskRetentionCleanupWitness(tx, { ownerId: owner.taskId, token: "prior" });
+      });
+      expect(await seed.db.select().from(taskRetentionCleanupWitnesses)).toEqual([]);
+    },
+  );
+
+  it("enrollment witness reaps expired proofs and guards whose owners are gone", async () => {
+    const owner = await seedArchivedRetentionTask(seed.db);
+    const member = await sibling(owner, 2);
+    await seed.db.transaction(async (tx) => {
+      expect(
+        await acquireTaskRetentionEnrollmentGuards(tx, {
+          projectIds: [owner.projectId],
+          taskIds: [owner.taskId, member.taskId],
+        }),
+      ).toBe(true);
+      await seedCleanupWitness(tx, owner.taskId, "prior", [owner.taskId, member.taskId]);
+    });
+    await seed.db.delete(tasks).where(eq(tasks.id, member.taskId));
+    expect(await seed.db.select().from(taskRetentionRetiredGuards)).toEqual([
+      { kind: "task", ownerId: member.taskId },
+    ]);
+    expect(await seed.db.select().from(taskRetentionGuards)).toHaveLength(3);
+    await seed.db.transaction((tx) =>
+      reapTaskRetentionProofRows(tx, { at: shifted(2 * DAY_MS), limit: 1 }),
+    );
+    expect(await seed.db.select().from(taskRetentionCleanupWitnesses)).toEqual([]);
+    expect(await seed.db.select().from(taskRetentionRetiredGuards)).toEqual([]);
+    expect(await seed.db.select().from(taskRetentionGuards)).toHaveLength(2);
+  });
+
   async function acceptedGoalGroup() {
     const goal = await accepted(await archivedGoal());
     const child = await accepted(await goalChild(goal, 2));

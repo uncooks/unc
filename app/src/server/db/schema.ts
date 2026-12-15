@@ -11131,6 +11131,47 @@ export const taskRetentionClaims = pgTable(
 );
 
 /**
+ * Scheduler-only enrollment fences. No owner FK: deletion must not erase the
+ * lock identity while its dependent rows are still cascading.
+ */
+export const taskRetentionGuards = pgTable(
+  "task_retention_guards",
+  {
+    kind: text("kind").$type<"project" | "task">().notNull(),
+    ownerId: text("owner_id").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.kind, t.ownerId] }),
+    check("task_retention_guards_kind_check", sql`${t.kind} IN ('project', 'task')`),
+  ],
+);
+
+/** Reap only deleted owners without scanning live guards or upgrading a writer's guard lock. */
+export const taskRetentionRetiredGuards = pgTable(
+  "task_retention_retired_guards",
+  {
+    kind: text("kind").$type<"project" | "task">().notNull(),
+    ownerId: text("owner_id").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.kind, t.ownerId] })],
+);
+
+/** One non-renewable proof per initiating scheduler lease, not per group member. */
+export const taskRetentionCleanupWitnesses = pgTable(
+  "task_retention_cleanup_witnesses",
+  {
+    ownerId: text("owner_id").notNull(),
+    token: text("token").notNull(),
+    dirty: boolean("dirty").notNull().default(false),
+    expiresAt: timestamp("expires_at", { mode: "date", withTimezone: true }).notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.ownerId, t.token] }),
+    index("task_retention_cleanup_witnesses_expiry_idx").on(t.expiresAt, t.ownerId, t.token),
+  ],
+);
+
+/**
  * A short-lived bearer handle that lets one Slack user review one exact Result
  * attempt from a Work Object details panel. Only the SHA-256 of the 32-byte
  * random token is stored; the raw token lives in the embed URL. It grants no
@@ -13930,6 +13971,9 @@ export const fullSchema = {
   findingDecisions,
   ownerNotificationIntents,
   taskRetentionClaims,
+  taskRetentionGuards,
+  taskRetentionRetiredGuards,
+  taskRetentionCleanupWitnesses,
   slackInstallationSecrets,
   slackProjectBindingSettings,
   projectMembers,
