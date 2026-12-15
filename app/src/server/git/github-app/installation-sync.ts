@@ -356,7 +356,12 @@ async function settleInstallationObservations(
   credentialGeneration: string | null,
   observations: readonly RepositoryObservation[],
 ) {
-  if (!binding || input.bind || !observations.length) return;
+  if (
+    !binding ||
+    (input.bind && input.bind.accountId !== binding.accountId) ||
+    !observations.length
+  )
+    return;
   await db.transaction(async (tx) => {
     const account = await lockAccountDeletionAuthority(tx, binding.accountId);
     if (account.deletionStartedAt) return;
@@ -612,12 +617,14 @@ async function applyFetched(
   if (input.bind) {
     if (row && row.accountId !== input.bind.accountId) return { kind: "bound_elsewhere" };
     await input.bind.authorize?.(tx);
-    await recordRepositoryObservationsInTransaction(
-      tx,
-      input.bind.accountId,
-      fetched.repositoryObservations,
-    );
     if (!row) {
+      // The first observation cannot precede authorization of its account.
+      // An existing binding already settled its observations independently.
+      await recordRepositoryObservationsInTransaction(
+        tx,
+        input.bind.accountId,
+        fetched.repositoryObservations,
+      );
       const id = ulid();
       await tx.insert(accountIntegrations).values({
         id,

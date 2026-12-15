@@ -218,6 +218,39 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     expect(await coverageIds()).toEqual([A.id, B.id]);
   });
 
+  it("settles a partial rebind only through the existing account binding", async () => {
+    const remote = await pinAppRoute();
+    await bindSeed();
+    github.install(42, { repos: [{ ...A, id: 21 }, B] });
+    github.setPageSize(1);
+    github.setIntercept((request) =>
+      request.path === "/installation/repositories" && request.search.get("page") === "2"
+        ? new Response("{}", { status: 503 })
+        : undefined,
+    );
+    const authorize = vi.fn(() => Promise.resolve());
+    await expect(
+      syncInstallation(db(first), {
+        installationId: 42,
+        trigger: "bind",
+        github: github.deps,
+        bind: { accountId: "another-account", userId: "gh-user", authorize },
+      }),
+    ).resolves.toEqual({ kind: "bound_elsewhere" });
+    expect(await remote()).toMatchObject({ repositoryConflictRevision: null });
+    await expect(
+      syncInstallation(db(first), {
+        installationId: 42,
+        trigger: "bind",
+        github: github.deps,
+        bind: { accountId: "gh-account", userId: "gh-user", authorize },
+      }),
+    ).rejects.toMatchObject({ reason: "github" });
+    expect(authorize).not.toHaveBeenCalled();
+    expect(await remote()).toMatchObject({ repositoryConflictRevision: expect.any(String) });
+    expect(await coverageIds()).toEqual([A.id, B.id]);
+  });
+
   it("does not settle a first bind whose authorization is rejected", async () => {
     const remote = await pinAppRoute();
     github.install(42, { repos: [{ ...A, id: 21 }] });
