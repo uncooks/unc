@@ -52,6 +52,11 @@ export const baseBranchProvisionPayloadSchema = z
   .strict();
 export type BaseBranchProvisionPayload = z.infer<typeof baseBranchProvisionPayloadSchema>;
 
+/** A raw SHA and a literal branch must never share a provider interpretation. */
+export function boundBaseProvisionSource(recipe: BaseBranchProvisionPayload): string {
+  return recipe.bound?.sourceSha ?? `refs/heads/${recipe.defaultBranch}`;
+}
+
 export const firstStartProvisionEffectIdSchema = z.ulid().nullable();
 
 export const firstStartRecoverySchema = z

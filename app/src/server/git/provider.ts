@@ -1,6 +1,7 @@
 import { TRPCError } from "@trpc/server";
 import {
   baseBranchProvisionPayloadSchema,
+  boundBaseProvisionSource,
   type BaseBranchProvisionPayload,
 } from "@/lib/task-state/first-start-provision";
 import { assertSelectedBaseProvisionRecipe } from "@/server/task-state/goal-base-provision-intent";
@@ -1850,8 +1851,7 @@ function checkBaseProvisionOperation(
     (op.type !== "checkBranch" && op.type !== "pushBranch" && op.type !== "branch_rules") ||
     op.expectedRepositoryId !== owner.repositoryId ||
     (op.type === "pushBranch"
-      ? op.branchName !== recipe.branch ||
-        op.baseShaOrRef !== (bound.sourceSha ?? recipe.defaultBranch)
+      ? op.branchName !== recipe.branch || op.baseShaOrRef !== boundBaseProvisionSource(recipe)
       : op.branch !== recipe.branch)
   )
     throw new CoverageChangedError();
