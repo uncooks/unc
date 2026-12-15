@@ -236,7 +236,7 @@ export async function assertLinkedRepoWorkspaceOwners(
     .from(tasks)
     .innerJoin(projects, eq(projects.id, tasks.projectId))
     .where(eq(tasks.id, opts.taskId));
-  if (!host || host.repoUrl !== null || (await projectHasRepositoryRows(tx, host.id)))
+  if (host?.repoUrl !== null || (await projectHasRepositoryRows(tx, host.id)))
     throw new SessionSupersededError("Linked repository host no longer has a scratch workspace");
   for (const repo of [...opts.repos].sort((a, b) =>
     (a.credentialProjectId ?? "").localeCompare(b.credentialProjectId ?? ""),
@@ -450,7 +450,7 @@ export async function loadScratchManagerLinkedRepos(
     throw missingLinkedManifest();
   const parts = linkedManifestParts(
     payload.data,
-    birth.state === "succeeded" && birth.dispatchedAt !== null && entry?.physical === true,
+    birth.state === "succeeded" && birth.dispatchedAt !== null && entry.physical,
   );
   const copies = await db
     .select({
@@ -504,7 +504,7 @@ export async function loadScratchManagerLinkedRepos(
       ? [
           {
             payload: resume.acceptedLaunch,
-            physical: birth.dispatchedAt !== null && entry?.physical === true,
+            physical: birth.dispatchedAt !== null && entry.physical,
           },
         ]
       : []),
