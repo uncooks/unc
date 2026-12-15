@@ -21,6 +21,18 @@ pub struct VerifiedRepoOwner {
     pub repository_id: String,
 }
 
+/// Retention decisions are keyed by both the URL and the verified repository
+/// identity until the runtime resolves them against its physical stores.
+pub type RepoRetentionPolicies =
+    std::collections::BTreeMap<(String, VerifiedRepoOwner), Option<u32>>;
+
+/// A read credential used only to probe the immutable repository ID.
+#[derive(Clone)]
+pub struct RepoProbeCredential {
+    pub git_token: SecretString,
+    pub auth_scheme: GitAuthScheme,
+}
+
 /// Authentication selected by the control plane for one forge credential.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
