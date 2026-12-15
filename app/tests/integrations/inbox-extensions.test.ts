@@ -1,3 +1,4 @@
+import { insertProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
 import { fixtureCredentials, insertFixtureCredential } from "../helpers/fixture-authority";
 import * as entitySourceDeclarations from "@/server/task-state/entity-source-declarations";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
@@ -1533,6 +1534,104 @@ describe("trigger-head code targets", () => {
       revalidate: () => Promise.resolve({ ok: true }),
     });
   });
+  it.each([false, true])(
+    "pins Other PR heads and refuses mismatched or retired repositories (group: %s)",
+    async (grouped) => {
+      const published = await headLoop();
+      const [revision] = await db
+        .select()
+        .from(projectLoopRevisions)
+        .where(eq(projectLoopRevisions.id, published.revisionId));
+      if (revision?.config.action !== "create") throw new Error("Missing head loop");
+      await db
+        .update(projectLoopRevisions)
+        .set({ config: { ...revision.config, product: "other" } })
+        .where(eq(projectLoopRevisions.id, published.revisionId));
+      const spec = getIntegrationProvider("fixture-trigger-head").eventTypes.head!;
+      if (grouped)
+        spec.decisionGroup = {
+          key: (inbox) => "group:" + inbox.id,
+          policy: { durationMs: 7200000, expiry: "sliding", maxMessages: 10, maxBytes: 40000 },
+          candidates: () => Promise.resolve([]),
+          authorizeSelection: () => Promise.resolve({ ok: true }),
+        };
+      try {
+        const data = {
+          accountId: s.accountId,
+          projectId: s.projectId,
+          origin: "https://github.com",
+          gitProvider: "github" as const,
+          defaultBranch: "trunk",
+          state: "attached" as const,
+        };
+        await db.transaction((tx) =>
+          insertProjectRemote(tx, {
+            ...data,
+            repoUrl: "https://github.com/o/r",
+            forgeRepoId: "41",
+          }),
+        );
+        const remote = await db.transaction((tx) =>
+          insertProjectRemote(tx, {
+            ...data,
+            name: "other",
+            repoUrl: "https://github.com/o/other",
+            forgeRepoId: "42",
+          }),
+        );
+        const route = async (id: string) => {
+          setFixtureTriggerHeadHooks({
+            prepare: () =>
+              Promise.resolve({
+                ...preparedHead(),
+                repository: { provider: "github", repoUrl: remote.repoUrl, forgeRepoId: id },
+              }),
+            revalidate: () => Promise.resolve({ ok: true }),
+          });
+          const admitted = await admit(headOccurrence());
+          await processIntegrationDelivery(db, admitted.deliveryId!);
+          return delivery(admitted.deliveryId);
+        };
+        const before = await db.select().from(tasks);
+        expect(await route("99")).toMatchObject({
+          decision: "refused",
+          reason: "invalid_code_target",
+          taskId: null,
+        });
+        await db.transaction((tx) => retireProjectRemote(tx, remote, "retiring"));
+        expect(await route("42")).toMatchObject({
+          decision: "refused",
+          reason: "invalid_code_target",
+          taskId: null,
+        });
+        expect(await db.select().from(taskSubscriptions)).toHaveLength(0);
+        expect(await db.select().from(tasks)).toEqual(before);
+        await db.transaction((tx) => retireProjectRemote(tx, remote, "retired"));
+        const attached = await db.transaction((tx) =>
+          insertProjectRemote(tx, {
+            ...data,
+            name: "other",
+            repoUrl: remote.repoUrl,
+            forgeRepoId: "42",
+          }),
+        );
+        const result = await route("42");
+        expect(result?.decision).toBe("created");
+        const [row] = await db
+          .select()
+          .from(tasks)
+          .where(eq(tasks.id, result?.taskId ?? ""));
+        expect(row).toMatchObject({
+          remoteId: attached.id,
+          deliveryCode: "not_required",
+          baseBranch: "release/target",
+        });
+        if (grouped) expect(result?.decisionState?.phase).toBe("active");
+      } finally {
+        delete spec.decisionGroup;
+      }
+    },
+  );
   it.each([40, 64])(
     "persists a registered trigger-head target with a full SHA length=%s",
     async (length) => {

@@ -1,3 +1,5 @@
+import { attachTestRemote, repositoryPreflight } from "../helpers/postgres-task-state";
+import { setDefaultProjectRemote } from "@/server/git/project-remotes";
 import { fixtureCredentials, insertFixtureCredential } from "../helpers/fixture-authority";
 import { seedAccount } from "../helpers/secrets";
 import { flushBackgroundWork } from "@/server/engine/background";
@@ -687,7 +689,10 @@ describePostgres("INB-05 integration inbox concurrency", () => {
     60_000,
   );
 
-  async function scheduleFixture(overlapPolicy: "skip" | "follow_up" = "skip") {
+  async function scheduleFixture(
+    overlapPolicy: "skip" | "follow_up" = "skip",
+    product: "code" | "other" = "other",
+  ) {
     const f = await fixture();
     const scheduleInput = {
       projectId: f.projectId,
@@ -703,6 +708,7 @@ describePostgres("INB-05 integration inbox concurrency", () => {
       },
       config: {
         title: "Weekly {payload.nominalFireAt}",
+        product,
         ...(overlapPolicy === "follow_up"
           ? {
               dedupeKeyTemplate: "weekly",
@@ -722,6 +728,41 @@ describePostgres("INB-05 integration inbox concurrency", () => {
     if (!subscription) throw new Error("Missing schedule subscription");
     return { ...f, schedule: subscription, scheduleInput };
   }
+
+  it("offline preflight counts pending schedules and the scheduled task retains its creation pair", async () => {
+    const { tickSchedule } = await import("@/server/integrations/schedule/due-work");
+    const f = await scheduleFixture("follow_up", "code");
+    const origin = await attachTestRemote(seed, f);
+    const other = await attachTestRemote(seed, f, "other", "different");
+    const before = await repositoryPreflight(seed);
+    const tick = await tickSchedule(seed.db, f.schedule.id, {
+      now: new Date("2030-01-07T09:00:00Z"),
+    });
+    if (!tick || "refused" in tick || !tick.deliveryId) throw new Error("No schedule tick");
+    expect((await repositoryPreflight(seed)).routing).toBeGreaterThan(before.routing ?? 0);
+    await processIntegrationDelivery(seed.db, tick.deliveryId);
+    await seed.db.transaction((tx) => setDefaultProjectRemote(tx, other));
+    const [row] = await seed.db
+      .select()
+      .from(tasks)
+      .where(eq(tasks.inboxDeliveryId, tick.deliveryId));
+    if (!row) throw new Error("Missing scheduled task");
+    expect(row).toMatchObject({ remoteId: origin.id, baseBranch: "trunk", source: "schedule" });
+    expect((await repositoryPreflight(seed)).routing).toBe(before.routing);
+    await seed.query(
+      "UPDATE task_subscriptions SET hard_expires_at=now()+interval '90 seconds' WHERE task_id=$1",
+      [row.id],
+    );
+    expect((await repositoryPreflight(seed)).expiring_holders).toBeGreaterThan(
+      before.expiring_holders ?? 0,
+    );
+    // Expiry without a subsequent delivery leaves the holder reopenable on disk.
+    await seed.query(
+      "UPDATE task_subscriptions SET status='reopenable', expires_at=now()-interval '1 day' WHERE task_id=$1",
+      [row.id],
+    );
+    expect((await repositoryPreflight(seed)).expiring_holders).toBe(before.expiring_holders);
+  });
 
   it("ScheduleTick: racing ticks commit one occurrence and cursor together", async () => {
     const { tickSchedule } = await import("@/server/integrations/schedule/due-work");
@@ -6262,6 +6303,51 @@ describePostgres("INB-05 integration inbox concurrency", () => {
           await observed;
           await gate.drop();
         }
+      },
+    );
+
+    it.each(["confirm", "dismiss"] as const)(
+      "offline preflight counts an ambiguous root without inbox work until %s",
+      async (action) => {
+        const before = await repositoryPreflight(seed);
+        const { f, root } = await rootFixture("stop");
+        const pending = (before.pending_roots ?? 0) + 1;
+        expect((await repositoryPreflight(seed)).pending_roots).toBe(pending);
+        fixtureOutboundControls.dispatch = () => Promise.resolve({ ambiguous: true as const });
+        const { job, claimed } = await claimOne(first.db);
+        expect(claimed.id).toBe(root.id);
+        await job.run(claimed);
+        const live = await outboxRow(root.id);
+        expect(live.status).toBe("unconfirmed");
+        expect(live.rootClaimId).toBeTruthy();
+        expect(
+          await seed.query("SELECT id FROM integration_inbox WHERE account_id=$1", [f.accountId]),
+        ).toEqual([]);
+        expect(await repositoryPreflight(seed)).toMatchObject({
+          routing: before.routing,
+          pending_roots: pending,
+        });
+        if (action === "confirm") {
+          const conversation = randomUUID();
+          fixtureOutboundControls.receipts.set(live.marker ?? live.id, {
+            providerMessageId: conversation,
+            coordinates: { connectionKey: f.identity.connectionKey, conversation },
+          });
+          const reconcile = createIntegrationOutboxReconcileJob(second.db);
+          const claims = await reconcile.claim(second.db, { limit: 1 });
+          expect(claims.map((row) => row.id)).toEqual([root.id]);
+          for (const claim of claims) await reconcile.run(claim);
+          expect((await outboxRow(root.id)).status).toBe("sent");
+        } else {
+          await closeOwner(first.db, f);
+          expect((await repositoryPreflight(seed)).pending_roots).toBe(pending);
+          await expect(
+            integrationOutboxRouter
+              .createCaller(routerContext(second.db, f))
+              .dismiss({ opId: root.id }),
+          ).resolves.toMatchObject({ resolution: "dismissed" });
+        }
+        expect((await repositoryPreflight(seed)).pending_roots).toBe(before.pending_roots);
       },
     );
 

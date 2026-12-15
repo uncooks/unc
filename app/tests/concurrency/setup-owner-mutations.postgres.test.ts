@@ -1,3 +1,18 @@
+import { withTaskExecutionPolicy } from "@/lib/task-policy";
+import { createTaskWithLifecycle } from "@/server/task-state/create";
+import { fullGitShaSchema } from "@/server/db/json-types";
+import { resolvePreparedNewAgentExecutionTarget } from "@/server/engine/agent-execution-repo";
+import { projectRepoSelection } from "@/server/engine/repo";
+import {
+  attachTestRemote,
+  repositoryPreflight,
+  insertPendingEffect,
+  loadBaselineLifecycleEvent,
+} from "../helpers/postgres-task-state";
+import { taskRouter } from "@/server/trpc/routers/task";
+import { setDefaultProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
+import { startRoutedTask } from "@/server/engine/routed-task-start";
+import { claimEffects } from "@/server/task-state/effects/claim";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { InvalidTaskStateProjectionError } from "@/lib/task-state/dashboard";
@@ -8,6 +23,7 @@ import { afterAll, beforeAll, expect, it } from "vitest";
 import {
   agents,
   appRelations,
+  projects,
   projectTaskCardCounters,
   taskCardChanges,
   taskStates,
@@ -125,6 +141,392 @@ describePostgres("setup task owner mutation authority", () => {
       hooks,
     });
   }
+
+  async function saved(id: string) {
+    const [row] = await seeder.db.select().from(tasks).where(eq(tasks.id, id));
+    if (!row) throw new Error("task missing");
+    return row;
+  }
+
+  it("pins concurrent creates at their project lock and replays the original draft after retirement", async () => {
+    const fixture = await scaffoldTask(seeder.db, { taskStatus: "created" });
+    const { projectId, userId, workflowId } = fixture;
+    const origin = await attachTestRemote(seeder, fixture);
+    const second = await attachTestRemote(seeder, fixture, "other", "release/stable");
+    await seeder.query("DELETE FROM secrets WHERE scope_id=$1", [projectId]);
+    const browser = (session: PostgresSession) =>
+      taskRouter.createCaller({
+        db: session.db,
+        session: { user: { id: userId }, session: {} },
+      } as never);
+    const caller = browser(seeder);
+    const input = { projectId, workflowId, brief: "Pin repository" };
+    const before = await caller.createQuick(input);
+    const a = await env.session("first browser"),
+      b = await env.session("second browser");
+    await seeder.db
+      .transaction(async (tx) => {
+        await setDefaultProjectRemote(tx, second);
+        const left = browser(a).createQuick(input);
+        const right = browser(b).create({
+          projectId,
+          title: "Parallel",
+          content: "Pin",
+          slug: "parallel",
+        });
+        const both = Promise.all([left, right]);
+        await Promise.all(
+          [a, b].map(async (actor) => {
+            expect(await env.waitUntilBlocked(actor, { operation: both })).toContain(seeder.pid);
+          }),
+        );
+        return { both };
+      })
+      .then(async ({ both }) => {
+        for (const row of await both)
+          expect(await saved(row.id)).toMatchObject({
+            remoteId: second.id,
+            baseBranch: "release/stable",
+          });
+      });
+    expect(await saved(before.id)).toMatchObject({ remoteId: origin.id, baseBranch: "trunk" });
+    const draft = {
+      ...input,
+      draftId: crypto.randomUUID(),
+      remoteId: origin.id,
+      baseBranch: "feature/same",
+    };
+    const pinned = await caller.createQuick(draft);
+    const other = await caller.createQuick({
+      ...input,
+      remoteId: second.id,
+      baseBranch: draft.baseBranch,
+    });
+    expect(await saved(other.id)).toMatchObject({
+      remoteId: second.id,
+      baseBranch: draft.baseBranch,
+    });
+    const clone = await caller.duplicate({ projectId, sourceTaskId: pinned.id });
+    expect(await saved(clone.id)).toMatchObject({
+      remoteId: origin.id,
+      baseBranch: draft.baseBranch,
+    });
+    await seeder.db.transaction((tx) => retireProjectRemote(tx, origin, "retiring"));
+    await expect(
+      caller.duplicate({ projectId, sourceTaskId: pinned.id, commandId: ulid() }),
+    ).rejects.toThrow("unavailable");
+    await seeder.db.transaction((tx) => retireProjectRemote(tx, origin, "retired"));
+    expect((await caller.createQuick(draft)).id).toBe(pinned.id);
+    await expect(caller.createQuick({ ...draft, remoteId: second.id })).rejects.toThrow(
+      "different payload",
+    );
+    await expect(caller.createQuick({ ...input, remoteId: origin.id })).rejects.toThrow(
+      "unavailable",
+    );
+    const foreign = await scaffoldTask(seeder.db, { taskStatus: "created" });
+    await expect(
+      caller.createQuick({ ...input, remoteId: (await attachTestRemote(seeder, foreign)).id }),
+    ).rejects.toThrow("unavailable");
+  });
+
+  it("drops PR Other and local goal checkout authority on standalone clones", async () => {
+    const fixture = await scaffoldTask(seeder.db, { taskStatus: "created" });
+    const { projectId, userId, workflowId } = fixture;
+    const caller = taskRouter.createCaller({
+      db: seeder.db,
+      session: { user: { id: userId }, session: {} },
+    } as never);
+    const common = {
+      projectId,
+      workflowId,
+      createdBy: userId,
+      content: "Work",
+      title: "Work",
+      slug: "target",
+    };
+    async function duplicateChild(number: number, remoteId: string | null) {
+      const child = await createTaskWithLifecycle(seeder.db, {
+        task: withTaskExecutionPolicy({
+          ...common,
+          id: ulid(),
+          number,
+          goalTaskId: fixture.taskId,
+          parentTaskId: fixture.taskId,
+          remoteId,
+          baseBranch: "local/only",
+        }),
+        commandId: ulid(),
+        receipt: { scope: "task", scopeId: fixture.taskId },
+        ingress: "mcp_agent",
+      });
+      return caller.duplicate({ projectId, sourceTaskId: child });
+    }
+    await seeder.query("UPDATE tasks SET kind='goal',base_branch='main' WHERE id=$1", [
+      fixture.taskId,
+    ]);
+    const legacy = await duplicateChild(199, null);
+    expect(await saved(legacy.id)).toMatchObject({
+      remoteId: null,
+      baseBranch: "local/only",
+      goalTaskId: null,
+      parentTaskId: null,
+    });
+
+    await attachTestRemote(seeder, fixture);
+    const remote = await attachTestRemote(seeder, fixture, "other", "ordinary/base");
+    const pr = await createTaskWithLifecycle(seeder.db, {
+      task: withTaskExecutionPolicy({
+        ...common,
+        id: ulid(),
+        number: 200,
+        deliveryCode: "not_required",
+        codeTarget: {
+          kind: "trigger_pr_head" as const,
+          branch: "pr/head",
+          initialHeadSha: fullGitShaSchema.parse("a".repeat(40)),
+          baseBranch: "pr/base",
+          repository: {
+            provider: remote.gitProvider,
+            forgeRepoId: remote.forgeRepoId,
+            repoUrl: remote.repoUrl,
+          },
+        },
+      }),
+      commandId: ulid(),
+      receipt: { scope: "project", scopeId: projectId },
+      ingress: "integration",
+    });
+    expect(await saved(pr)).toMatchObject({
+      remoteId: remote.id,
+      baseBranch: "pr/base",
+      deliveryCode: "not_required",
+    });
+    const scratch = await caller.duplicate({ projectId, sourceTaskId: pr });
+    expect(await saved(scratch.id)).toMatchObject({
+      remoteId: null,
+      baseBranch: null,
+      codeTarget: null,
+    });
+    await seeder.query("UPDATE tasks SET remote_id=$2 WHERE id=$1", [fixture.taskId, remote.id]);
+    const clone = await duplicateChild(201, remote.id);
+    expect(await saved(clone.id)).toMatchObject({
+      remoteId: remote.id,
+      baseBranch: "ordinary/base",
+      goalTaskId: null,
+      parentTaskId: null,
+    });
+  });
+
+  it("saves Type and repository together with a locked card revision", async () => {
+    const fixture = await scaffoldTask(seeder.db, { taskStatus: "created" });
+    const { projectId, userId, workflowId } = fixture;
+    const origin = await attachTestRemote(seeder, fixture);
+    const second = await attachTestRemote(seeder, fixture, "other", "v2/main");
+    await seeder.query("DELETE FROM secrets WHERE scope_id=$1", [projectId]);
+    const caller = taskRouter.createCaller({
+      db: seeder.db,
+      session: { user: { id: userId }, session: {} },
+    } as never);
+    const row = await caller.createQuick({
+      projectId,
+      workflowId,
+      brief: "Setup",
+      deliverable: "answer",
+    });
+    const key = { projectId, taskId: row.id };
+    const edit = async () => ({
+      ...key,
+      expectedCardChangeSeq: (await saved(row.id)).cardChangeSeq ?? 0,
+    });
+    const initial = await edit();
+    await caller.setTaskKind({
+      ...initial,
+      kind: "regular",
+      workflowId,
+      deliverable: "code",
+      baseBranch: "a/b",
+    });
+    expect(await saved(row.id)).toMatchObject({ remoteId: origin.id, baseBranch: "a/b" });
+    await expect(caller.update({ ...initial, remoteId: second.id })).rejects.toThrow("reload");
+    await expect(caller.update({ ...key, remoteId: second.id })).rejects.toThrow("reload");
+    await caller.update({ ...(await edit()), remoteId: second.id });
+    expect(await saved(row.id)).toMatchObject({ remoteId: second.id, baseBranch: "v2/main" });
+    await expect(
+      caller.setTaskKind({ ...initial, kind: "regular", deliverable: "answer" }),
+    ).rejects.toThrow("reload");
+    await caller.update({ ...(await edit()), remoteId: origin.id, baseBranch: "v2/main" });
+    expect(await saved(row.id)).toMatchObject({ remoteId: origin.id, baseBranch: "v2/main" });
+    await caller.update({ ...(await edit()), deliverable: "answer" });
+    expect(await saved(row.id)).toMatchObject({ remoteId: null, baseBranch: null });
+    await caller.update({ ...(await edit()), deliverable: "code" });
+    expect(await saved(row.id)).toMatchObject({ remoteId: origin.id, baseBranch: "trunk" });
+    const stale = await edit();
+    const editor = await env.session("editor behind routing claim");
+    await seeder.query("BEGIN");
+    let pending: ReturnType<typeof commitSetupTaskEdit>;
+    try {
+      await seeder.query("UPDATE tasks SET auto_start_requested_at=now() WHERE id=$1", [row.id]);
+      pending = commitSetupTaskEdit(editor.db, {
+        ...stale,
+        remoteId: second.id,
+        projectSupportsDeliverable: () => true,
+      });
+      expect(await env.waitUntilBlocked(editor, { operation: pending })).toContain(seeder.pid);
+    } finally {
+      await seeder.query("COMMIT");
+    }
+    await expect(pending).rejects.toThrow("fixed");
+    await seeder.query("UPDATE tasks SET source='schedule' WHERE id=$1", [row.id]);
+    await seeder.db.transaction((tx) => setDefaultProjectRemote(tx, second));
+    await expect(caller.update({ ...(await edit()), remoteId: second.id })).rejects.toThrow(
+      "fixed",
+    );
+    expect(await startRoutedTask(seeder.db, row.id)).toBe("waiting");
+    expect(await saved(row.id)).toMatchObject({
+      remoteId: origin.id,
+      baseBranch: "trunk",
+    });
+    expect((await saved(row.id)).autoStartRequestedAt).toBeInstanceOf(Date);
+    const lifecycleEventId = await loadBaselineLifecycleEvent(seeder, row.id);
+    const ids = [];
+    for (const kind of ["runtime_spawn", "runtime_wake", "base_branch_provision"] as const)
+      ids.push(
+        await insertPendingEffect(seeder, {
+          kind,
+          target: kind,
+          taskId: row.id,
+          lifecycleEventId,
+          agentId: kind === "runtime_wake" ? "8" : "7",
+        }),
+      );
+    expect(await claimEffects(seeder.db, { effectIds: ids, limit: 3 })).toEqual([]);
+    expect(
+      await seeder.query(
+        "SELECT count(*)::int AS pending FROM task_effects WHERE id IN ($1,$2,$3) AND state='pending' AND attempts=0",
+        ids,
+      ),
+    ).toEqual([{ pending: 3 }]);
+  });
+
+  it.each(["code", "answer", "branch"] as const)(
+    "rejects a stale start after a %s edit",
+    async (change) => {
+      const f = await seedRaceFixture("stale");
+      if (change === "code")
+        await updateTaskPolicy(seeder.db, f.task.id, { deliveryCode: "not_required" });
+      const starter = await env.session("stale " + change);
+      const task = await saved(f.task.id);
+      await expect(
+        startTask(
+          starter,
+          { ...f, task },
+          {
+            afterPromptPreparation: async () => {
+              await commitSetupTaskEdit(seeder.db, {
+                projectId: f.projectId,
+                taskId: task.id,
+                projectSupportsDeliverable: () => true,
+                ...(change === "branch"
+                  ? { baseBranch: "different/base" }
+                  : { deliverable: change }),
+              });
+            },
+          },
+        ),
+      ).rejects.toThrow("repository or product changed");
+      expect((await resolveTaskState(seeder.db, task.id))?.phase).toBe("setup");
+    },
+  );
+
+  it("blocks pinned start before prompt preparation", async () => {
+    const f = await seedRaceFixture("pinned");
+    const remote = await attachTestRemote(seeder, {
+      accountId:
+        (
+          await seeder.query<{ account_id: string }>(
+            "SELECT account_id FROM projects WHERE id=$1",
+            [f.projectId],
+          )
+        )[0]?.account_id ?? "",
+      projectId: f.projectId,
+    });
+    await seeder.query("UPDATE tasks SET remote_id=$2 WHERE id=$1", [f.task.id, remote.id]);
+    await expect(
+      startTask(
+        seeder,
+        { ...f, task: await saved(f.task.id) },
+        {
+          afterPromptPreparation: () => {
+            throw new Error("prepared");
+          },
+        },
+      ),
+    ).rejects.toThrow("upgraded Git");
+  });
+
+  it("keeps historical-only projects scratch, including advisory linked checkouts", async () => {
+    const fixture = await scaffoldTask(seeder.db, { taskStatus: "created" });
+    const { projectId, userId, workflowId } = fixture;
+    const browser = taskRouter.createCaller({
+      db: seeder.db,
+      session: { user: { id: userId }, session: {} },
+    } as never);
+    const scalar = { projectId, workflowId, brief: "Scalar draft", draftId: crypto.randomUUID() };
+    const original = await browser.createQuick(scalar);
+    expect(await saved(original.id)).toMatchObject({ remoteId: null, deliveryCode: "required" });
+    const remote = await attachTestRemote(seeder, fixture);
+    const input = { projectId, workflowId, brief: "Converted draft", draftId: crypto.randomUUID() };
+    const draft = await browser.createQuick(input);
+    const before = await repositoryPreflight(seeder);
+    await seeder.query("UPDATE tasks SET base_branch=NULL WHERE id=$1", [draft.id]);
+    expect((await repositoryPreflight(seeder)).missing_bases).toBe((before.missing_bases ?? 0) + 1);
+    await seeder.query("UPDATE project_git_remotes SET default_branch='changed' WHERE id=$1", [
+      remote.id,
+    ]);
+    await seeder.query("UPDATE tasks SET base_branch=$2 WHERE id=$1", [
+      draft.id,
+      remote.defaultBranch,
+    ]);
+    expect((await repositoryPreflight(seeder)).missing_bases).toBe(before.missing_bases);
+    await seeder.db.transaction(async (tx) => {
+      await retireProjectRemote(tx, remote, "retiring");
+      await retireProjectRemote(tx, remote, "retired");
+    });
+    expect((await browser.createQuick(input)).id).toBe(draft.id);
+    expect((await browser.createQuick(scalar)).id).toBe(original.id);
+    await expect(browser.createQuick({ ...scalar, brief: "Changed" })).rejects.toThrow(
+      "different payload",
+    );
+    expect(await saved(draft.id)).toMatchObject({ remoteId: remote.id, baseBranch: "trunk" });
+    const fresh = { projectId, workflowId, brief: "New draft" };
+    await expect(browser.createQuick({ ...fresh, deliverable: "code" })).rejects.toThrow(
+      "unavailable",
+    );
+    const scratch = await saved((await browser.createQuick(fresh)).id);
+    expect(scratch).toMatchObject({
+      remoteId: null,
+      baseBranch: null,
+      deliveryCode: "not_required",
+    });
+    const linked = await scaffoldTask(seeder.db, {
+      accountId: fixture.accountId,
+      userId,
+      taskStatus: "created",
+    });
+    const [project] = await seeder.db
+      .select(projectRepoSelection())
+      .from(projects)
+      .where(eq(projects.id, linked.projectId));
+    if (!project) throw new Error("Missing advisory project");
+    expect(
+      resolvePreparedNewAgentExecutionTarget({
+        project,
+        scopeProjectId: linked.projectId,
+        linkId: "link",
+        deliveryCode: scratch.deliveryCode,
+      }).snapshot,
+    ).toMatchObject({ kind: "git", projectId: linked.projectId, readOnly: true });
+  });
 
   async function runEditFirstRace(
     kind: "edit",

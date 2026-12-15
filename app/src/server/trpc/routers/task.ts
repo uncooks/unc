@@ -1,3 +1,5 @@
+import { lockNormalTaskCreation } from "@/server/db/normal-work-authority";
+import { taskRepositoryMode, setupRepositoryPatch } from "@/server/git/task-repository";
 import { isMemberValidationCancellation } from "@/lib/lifecycle-events";
 import { documentRefsInputSchema } from "@/server/trpc/input-bounds";
 import {
@@ -136,7 +138,10 @@ import {
   type CreateTaskWithLifecycleInput,
 } from "@/server/task-state/create";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
-import { commitTaskCardMutation } from "@/server/task-state/card-publication";
+import {
+  commitTaskCardMutation,
+  commitOptionalTaskCardMutation,
+} from "@/server/task-state/card-publication";
 import {
   armCommitArtifactReconcileForBaseChange,
   reconcileBaseBranch,
@@ -774,7 +779,8 @@ const taskCrudRouter = router({
           content: taskContentSchema,
           requirePlanApproval: z.boolean().default(true),
           deliverable: taskDeliverableSchema.optional(),
-          // Empty/omitted means "use project.defaultBranch".
+          // The selected repository supplies the default base.
+          remoteId: z.string().min(1).optional(),
           baseBranch: z.string().max(256).optional(),
           documentRefs: documentRefsInputSchema.optional(),
         })
@@ -836,17 +842,23 @@ const taskCrudRouter = router({
           }
           kind = workflowKind;
         }
-        const deliverable = input.deliverable ?? (kind === "collab" ? "answer" : "code");
+        const mode = await taskRepositoryMode(tx, input.projectId);
+        const legacy = mode === "legacy";
+        const scratchDefault =
+          kind === "regular" && mode === "history" && !input.remoteId && !input.baseBranch?.trim();
+        const deliverable =
+          input.deliverable ?? (kind === "collab" || scratchDefault ? "answer" : "code");
         if (kind === "collab" && deliverable === "code") {
           throw new TRPCError({
             code: "BAD_REQUEST",
             message: "Collab workflows require an answer deliverable",
           });
         }
-        const notReady = await codeDeliverableNotReady(tx, project, deliverable);
+
+        const notReady = legacy && (await codeDeliverableNotReady(tx, project, deliverable));
         if (notReady)
           throw new TRPCError({ code: "PRECONDITION_FAILED", message: notReady.message });
-        if (!supportsTaskDeliverable(project, deliverable)) {
+        if (legacy && !supportsTaskDeliverable(project, deliverable)) {
           throw new TRPCError({
             code: "BAD_REQUEST",
             message: "Code tasks require a project with a repository",
@@ -877,6 +889,7 @@ const taskCrudRouter = router({
             ...policy,
             ...(preferredEffort !== null ? { validationEffort: preferredEffort } : {}),
             origin: "ui",
+            ...(input.remoteId !== undefined ? { remoteId: input.remoteId } : {}),
             // Answer work has no branch even when a stale/hand-written client
             // submits one. This is part of the insert, not a repair mutation.
             baseBranch:
@@ -937,7 +950,8 @@ const taskCrudRouter = router({
         requirePlanApproval: z.boolean().optional(),
         deliverable: taskDeliverableSchema.optional(),
         draftId: z.uuid().optional(),
-        // Empty/omitted means "use project.defaultBranch".
+        // The selected repository supplies the default base.
+        remoteId: z.string().min(1).optional(),
         baseBranch: z.string().max(256).optional(),
         // 'goal' inserts a kind='goal' task: brief is the goal seed text,
         // title/content stay empty until the goalie fills content itself —
@@ -1016,17 +1030,26 @@ const taskCrudRouter = router({
               message: `Workflow ${wf.name} is a ${kind} workflow, not a ${input.kind} workflow`,
             });
           }
-          const deliverable = input.deliverable ?? (kind === "collab" ? "answer" : "code");
+          const mode = await taskRepositoryMode(tx, input.projectId);
+          const legacy = mode === "legacy";
+          const scratchDefault =
+            kind === "regular" &&
+            mode === "history" &&
+            !input.remoteId &&
+            !input.baseBranch?.trim();
+          const deliverable =
+            input.deliverable ?? (kind === "collab" || scratchDefault ? "answer" : "code");
           if (kind === "collab" && deliverable === "code") {
             throw new TRPCError({
               code: "BAD_REQUEST",
               message: "Collab workflows require an answer deliverable",
             });
           }
-          const notReady = await codeDeliverableNotReady(tx, project, deliverable);
+
+          const notReady = legacy && (await codeDeliverableNotReady(tx, project, deliverable));
           if (notReady)
             throw new TRPCError({ code: "PRECONDITION_FAILED", message: notReady.message });
-          if (!supportsTaskDeliverable(project, deliverable)) {
+          if (legacy && !supportsTaskDeliverable(project, deliverable)) {
             throw new TRPCError({
               code: "BAD_REQUEST",
               message: "Code tasks require a project with a repository",
@@ -1064,6 +1087,7 @@ const taskCrudRouter = router({
               ...policy,
               ...(preferredEffort !== null ? { validationEffort: preferredEffort } : {}),
               origin: "ui",
+              ...(input.remoteId !== undefined ? { remoteId: input.remoteId } : {}),
               // Answer work has no branch even when a stale/hand-written client
               // submits one. This is part of the insert, not a repair mutation.
               baseBranch:
@@ -1079,12 +1103,36 @@ const taskCrudRouter = router({
             receipt: { scope: "project", scopeId: input.projectId },
             resultInvalidationPostcommit,
           };
-          if ((input.documentRefs?.length ?? 0) > 0) {
-            createRequest.receiptPayloadHash = hashTaskStatePayload({
-              kind: "browser_quick_create_with_documents",
-              taskPayloadHash: deriveCreateReplayIdentity(createRequest),
-              documentRefs: input.documentRefs,
+          const hasDocuments = (input.documentRefs?.length ?? 0) > 0;
+          const convertedDraft = !legacy && input.draftId !== undefined;
+          if (hasDocuments || convertedDraft) {
+            // Scalar drafts encode omitted regular deliverables as Code, even
+            // when the converted project now has only retired repositories.
+            const taskPayloadHash = deriveCreateReplayIdentity({
+              ...createRequest,
+              task:
+                convertedDraft && scratchDefault && input.deliverable === undefined
+                  ? { ...createRequest.task, ...taskCreationPolicy({ product: "code" }) }
+                  : createRequest.task,
             });
+            const legacyHash = hasDocuments
+              ? hashTaskStatePayload({
+                  kind: "browser_quick_create_with_documents",
+                  taskPayloadHash,
+                  documentRefs: input.documentRefs,
+                })
+              : taskPayloadHash;
+            if (convertedDraft) {
+              createRequest.receiptPayloadHash = hashTaskStatePayload({
+                kind: "browser_repository_draft",
+                ...input,
+                brief,
+                userId,
+              });
+              createRequest.legacyReceiptPayloadHashes = [legacyHash];
+            } else {
+              createRequest.receiptPayloadHash = legacyHash;
+            }
           }
           await createTaskWithLifecycle(tx, createRequest);
           attachmentNotices = await attachDirectHumanDocumentRefsInTransaction(tx, {
@@ -1198,6 +1246,8 @@ const taskCrudRouter = router({
         // Empty content is a real edit: deleting a field's only pill saves "".
         content: taskUpdateContentSchema.optional(),
         deliverable: taskDeliverableSchema.optional(),
+        remoteId: z.string().min(1).optional(),
+        expectedCardChangeSeq: z.number().int().nonnegative().optional(),
         // Empty string clears the override (falls back to project.defaultBranch).
         baseBranch: z.string().max(256).optional(),
         documentRefs: documentRefsInputSchema.optional(),
@@ -1217,11 +1267,6 @@ const taskCrudRouter = router({
           markdown: input.content === undefined ? undefined : normalizeMarkdown(input.content),
         },
       ]);
-      if (input.deliverable !== undefined) {
-        const notReady = await codeDeliverableNotReady(ctx.db, project, input.deliverable);
-        if (notReady)
-          throw new TRPCError({ code: "PRECONDITION_FAILED", message: notReady.message });
-      }
       const urlPolicy = getExternalDocumentUrlPolicy();
       const preparedRefs = new WeakMap<Tx, PreparedDirectHumanDocumentRefs>();
       let attachmentNotices: DocumentAttachmentNoticeTrigger[] = [];
@@ -1266,6 +1311,14 @@ const taskCrudRouter = router({
                   ...(current ? { revocableText: setupAuthorText(current) } : {}),
                 }),
               );
+              if (
+                input.deliverable !== undefined &&
+                (await taskRepositoryMode(tx, input.projectId)) === "legacy"
+              ) {
+                const notReady = await codeDeliverableNotReady(tx, project, input.deliverable);
+                if (notReady)
+                  throw new TRPCError({ code: "PRECONDITION_FAILED", message: notReady.message });
+              }
             },
             beforeCommit: async (tx, finalTask, previousTask) => {
               await recordHumanTaskAction(tx, {
@@ -1397,6 +1450,9 @@ const taskCrudRouter = router({
           // project's first workflow of that kind is used (regular/goal only).
           workflowId: z.string().min(1).optional(),
           deliverable: taskDeliverableSchema.optional(),
+          expectedCardChangeSeq: z.number().int().nonnegative().optional(),
+          remoteId: z.string().min(1).optional(),
+          baseBranch: z.string().max(256).optional(),
         })
         .refine((input) => input.kind !== "collab" || input.workflowId !== undefined, {
           message: "A collab task needs a collab workflow",
@@ -1419,9 +1475,10 @@ const taskCrudRouter = router({
       if (!existing[0]) {
         throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
       }
-      const updated = await commitTaskCardMutation(
+      const { value: updated } = await commitOptionalTaskCardMutation(
         ctx.db,
         {
+          beforeTaskLock: (tx) => lockNormalTaskCreation(tx, input.projectId),
           taskId: input.taskId,
           projectId: input.projectId,
           writerKind: "task",
@@ -1502,7 +1559,13 @@ const taskCrudRouter = router({
                 : (input.deliverable ?? currentDeliverable);
           // Readiness gates only an Other → Code change; an existing Code
           // draft may change workflow on a disconnected repository.
-          if (deliverable === "code" && currentDeliverable !== "code") {
+          const pair = await setupRepositoryPatch(
+            tx,
+            task,
+            input,
+            deliverable === "code" ? "required" : "not_required",
+          );
+          if (!pair && deliverable === "code" && currentDeliverable !== "code") {
             const notReady = await codeDeliverableNotReady(tx, project, deliverable);
             if (notReady)
               throw new TRPCError({ code: "PRECONDITION_FAILED", message: notReady.message });
@@ -1615,6 +1678,10 @@ const taskCrudRouter = router({
               ...childPolicyReset,
               ...policy,
               ...answerFields,
+              ...(pair ??
+                (deliverable === "code" && input.baseBranch !== undefined
+                  ? { baseBranch: input.baseBranch.trim() || null }
+                  : {})),
               ...(preferredEffort !== null
                 ? {
                     validationEffort: preferredEffort,
@@ -1629,7 +1696,7 @@ const taskCrudRouter = router({
             .from(tasks)
             .where(and(eq(tasks.id, input.taskId), taskVisibleToUserSql(ctx.session.user.id)))
             .limit(1);
-          return updatedRows[0] ?? task;
+          return { changed: true, value: updatedRows[0] ?? task };
         },
       );
       return taskMutationResponse(updated);
@@ -1669,6 +1736,11 @@ const taskCrudRouter = router({
       if (!task) {
         throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
       }
+      if (task.remoteId !== null)
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message: "Pinned task repositories require upgraded Git consumers",
+        });
       if (task.codeTarget !== null)
         throw new TRPCError({
           code: "PRECONDITION_FAILED",

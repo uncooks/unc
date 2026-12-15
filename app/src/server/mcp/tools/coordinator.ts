@@ -1,3 +1,4 @@
+import { taskRepositoryMode } from "@/server/git/task-repository";
 import {
   mcpListCollabChildren,
   mcpCollabFindingDecision,
@@ -124,6 +125,7 @@ import {
 
 import {
   createTaskWithLifecycle,
+  withInferredProductReplay,
   DuplicateCreateClaim,
   recoverTaskCreateClaim,
   type CreateTaskWithLifecycleInput,
@@ -838,8 +840,17 @@ export function registerCoordinatorTools(
                 let artifactReservation:
                   | Awaited<ReturnType<typeof reserveArtifactInsert>>
                   | undefined;
-                const deliverable = kind === "collab" ? "answer" : defaultTaskDeliverable(project);
-                const notReady = await codeDeliverableNotReady(tx, project, deliverable);
+                const mode = await taskRepositoryMode(tx, session.projectId);
+                const deliverable =
+                  kind === "collab"
+                    ? "answer"
+                    : mode === "legacy"
+                      ? defaultTaskDeliverable(project)
+                      : mode === "attached"
+                        ? "code"
+                        : "answer";
+                const notReady =
+                  mode === "legacy" && (await codeDeliverableNotReady(tx, project, deliverable));
                 if (notReady) throw new McpToolError(notReady.message);
                 const num = await allocateProjectOwnedSerial(tx, session.projectId, "task");
                 newNumber = num;
@@ -854,7 +865,7 @@ export function registerCoordinatorTools(
                   currentEffort: "off",
                   workflowId: resolvedWorkflowId,
                 });
-                createRequest = {
+                createRequest = withInferredProductReplay({
                   task: withTaskExecutionPolicy({
                     id,
                     projectId: session.projectId,
@@ -905,7 +916,7 @@ export function registerCoordinatorTools(
                     return null;
                   },
                   resultInvalidationPostcommit,
-                };
+                });
                 taskId = await createTaskWithLifecycle(tx, createRequest);
                 // The prelock holds every candidate owner, so a closing owner
                 // either committed first (refuse here) or waits for this draft.

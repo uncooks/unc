@@ -1,3 +1,4 @@
+import { repositoryPreflight } from "../helpers/postgres-task-state";
 import { jsonValueSchema } from "@/lib/json-value";
 import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
@@ -328,6 +329,14 @@ describePostgres("paused accepted fork ownership", () => {
       }),
     ]);
   }
+
+  it("offline preflight counts queued fork attempts and deferred source batches", async () => {
+    const before = await repositoryPreflight(seed);
+    await fixture(2, true);
+    const after = await repositoryPreflight(seed);
+    expect(after.fork_attempts).toBeGreaterThan(before.fork_attempts ?? 0);
+    expect(after.fork_batches).toBeGreaterThan(before.fork_batches ?? 0);
+  });
 
   it.each(["before_marker", "after_marker"] as const)(
     "pause wins at the %s direct fork send fence",

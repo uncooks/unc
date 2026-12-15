@@ -1,3 +1,8 @@
+import {
+  taskRepositoryMode,
+  selectTaskRepository,
+  TaskRepositoryUnavailable,
+} from "@/server/git/task-repository";
 import { armPrCleanup } from "@/server/engine/results/pr-cleanup";
 import { recordWorktreeStatusFailure } from "@/server/engine/chat-failure-events";
 import {
@@ -761,19 +766,6 @@ export async function mcpCreateGoalChild(
   }
 
   const goal = await loadGoalTask(db, goalTaskId);
-  const projectRows = await db
-    .select(projectRepoSelection())
-    .from(projects)
-    .where(eq(projects.id, session.projectId))
-    .limit(1);
-  const project = projectRows[0];
-  if (!project) throw new McpToolError("project not found");
-  const notReady = await codeDeliverableNotReady(db, project, "code");
-  if (notReady) throw new McpToolError(notReady.message);
-  if (!supportsTaskDeliverable(project, "code")) {
-    throw new McpToolError("Goal children require a project with a repository");
-  }
-
   // Plan gate — the goalie must have set the goal target before spinning up
   // children. Target = goal content populated (via fill_task_details) and, when
   // the goal requires plan approval, an approved goal plan.
@@ -861,6 +853,21 @@ export async function mcpCreateGoalChild(
     await withNotificationPublicationTransaction(db, async (tx) => {
       await lockNormalTaskCreation(tx, session.projectId);
       await lockProjectInsertFence(tx, session.projectId);
+      if ((await taskRepositoryMode(tx, session.projectId)) === "legacy") {
+        const projectRows = await tx
+          .select(projectRepoSelection())
+          .from(projects)
+          .where(eq(projects.id, session.projectId))
+          .limit(1);
+        const project = projectRows[0];
+        if (!project) throw new McpToolError("project not found");
+        const notReady = await codeDeliverableNotReady(tx, project, "code");
+        if (notReady) throw new McpToolError(notReady.message);
+        if (!supportsTaskDeliverable(project, "code")) {
+          throw new McpToolError("Goal children require a project with a repository");
+        }
+      }
+
       const lockedWorkflow = await lockWorkflowForKind(tx, wf.id, "share");
       if (
         lockedWorkflow?.projectId !== session.projectId ||
@@ -956,6 +963,8 @@ export async function mcpCreateGoalChild(
         if (
           lockedSource?.projectId !== session.projectId ||
           lockedSource.goalTaskId !== goalTaskId ||
+          lockedSource.remoteId !== lockedGoal.remoteId ||
+          (lockedGoal.remoteId !== null && lockedSource.baseBranch !== lockedGoalie.branchName) ||
           lockedSource.relatedTaskId !== goalTaskId
         ) {
           throw new McpToolError(`create_child_source_not_direct_child:${normalizedFromResult}`);
@@ -1187,6 +1196,7 @@ export async function mcpCreateGoalChild(
         title: input.title,
         content,
         brief,
+        remoteId: lockedGoal.remoteId,
         baseBranch: lockedGoalie.branchName,
         workerAgentOverrides: childWorkerOverrides,
         createdBy: lockedGoal.createdBy,
@@ -1829,6 +1839,7 @@ export async function mcpPromoteTaskToBacklog(
     );
   }
   await withNotificationPublicationTransaction(db, async (tx) => {
+    await lockNormalTaskCreation(tx, session.projectId);
     const authority = await lockParentCommandAuthority(tx, session, goalTaskId);
     const [locked] = await tx
       .select()
@@ -1855,11 +1866,17 @@ export async function mcpPromoteTaskToBacklog(
     ) {
       throw new McpToolError("task ownership changed before promotion");
     }
+    let detachedBase = {};
+    if (locked.goalTaskId) {
+      if (locked.remoteId !== authority.goal.remoteId) throw new TaskRepositoryUnavailable();
+      detachedBase = (await selectTaskRepository(tx, { ...locked, baseBranch: null }, true)) ?? {};
+    }
     await tx
       .update(tasks)
       .set({
         promotedToBacklogAt: new Date(),
         relatedTaskId: goalTaskId,
+        ...detachedBase,
         goalTaskId: null,
         parentTaskId: null,
         autoStartRequestedAt: null,

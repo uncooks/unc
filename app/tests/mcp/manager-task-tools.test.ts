@@ -1,3 +1,6 @@
+import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
+import { attachTestRemote } from "../helpers/postgres-task-state";
+import { retireProjectRemote } from "@/server/git/project-remotes";
 import { readCoordinationText, readTaskText } from "../helpers/mcp-text";
 import { readPresentationFields } from "../helpers/runtime-materialization";
 import { observeCreation } from "../helpers/creation-publication";
@@ -768,6 +771,51 @@ describe("manager task MCP tools — fill_task_details", () => {
 });
 
 describe("manager task MCP tools — create_task", () => {
+  it("replays current and legacy manager receipts after the last remote retires", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const m = await scaffoldManagerWithPat(db);
+      const remote = await attachTestRemote({ db }, m);
+      const input = { slug: "pin-replay", title: "Pinned", content: "Work", workflow: "W" };
+      const create = (title = input.title) =>
+        callTool(m.rawToken, "create_task", { ...input, title }, 712);
+      const first = await create();
+      expect(isErrorResponse(first)).toBe(false);
+      const [row] = await db.select().from(tasks).where(eq(tasks.slug, input.slug));
+      const task = must(row, "manager draft");
+      expect(task).toMatchObject({ remoteId: remote.id, deliveryCode: "required" });
+      await db.transaction(async (tx) => {
+        await retireProjectRemote(tx, remote, "retiring");
+        await retireProjectRemote(tx, remote, "retired");
+      });
+      expect((await create()).result).toEqual(first.result);
+
+      const legacyHash = hashTaskStatePayload({
+        kind: "create_task",
+        ingress: "mcp_agent",
+        task: {
+          projectId: m.projectId,
+          slug: input.slug,
+          title: input.title,
+          content: input.content,
+          kind: "regular",
+          deliveryCode: "required",
+          resultRequirement: "required",
+          workflowId: task.workflowId,
+          requirePlanApproval: true,
+          createdBy: task.createdBy,
+        },
+      });
+      expect(task.creationRequestHash).not.toBe(legacyHash);
+      await db.update(tasks).set({ creationRequestHash: legacyHash }).where(eq(tasks.id, task.id));
+      expect((await create()).result).toEqual(first.result);
+      expect(isErrorResponse(await create("Changed"))).toBe(true);
+      expect(await db.select().from(tasks).where(eq(tasks.slug, input.slug))).toHaveLength(1);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("applies the creator's preferred validation effort and replays it after the preference changes", async () => {
     const { db, pglite } = await createTestDatabase();
     try {

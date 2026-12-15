@@ -314,8 +314,8 @@ export const TASK_CLONE_FIELD_POLICY = {
   },
   remoteId: {
     interactive_duplicate: {
-      disposition: "exclude",
-      note: "Remote selection is not part of task creation.",
+      disposition: "copy",
+      note: "Standalone Code clones retain the source repository pin.",
     },
   },
   baseBranch: {
@@ -579,7 +579,12 @@ export function isExternallyBound(
   return source.integrationOriginChannelKey != null;
 }
 
-type TaskCloneReadColumn = "id" | "createdBy" | "loopRevisionId" | "integrationOriginChannelKey";
+type TaskCloneReadColumn =
+  | "goalTaskId"
+  | "id"
+  | "createdBy"
+  | "loopRevisionId"
+  | "integrationOriginChannelKey";
 
 export type TaskCloneSource = Readonly<
   Pick<typeof tasks.$inferSelect, TaskCloneCopyColumn | TaskCloneReadColumn>
@@ -767,6 +772,13 @@ function materializeFields(source: TaskCloneSource, purpose: TaskClonePurpose): 
   const fields: Partial<typeof tasks.$inferInsert> = {};
   for (const column of COPY_COLUMNS[purpose]) {
     copyInto(fields, source, column);
+  }
+  if (source.deliveryCode !== "required") {
+    fields.remoteId = null;
+    fields.baseBranch = null;
+  } else if (source.goalTaskId && source.remoteId != null) {
+    // Only a pinned child can resolve an ordinary base on its own remote.
+    fields.baseBranch = null;
   }
   if (fields.integrationProvenance === null && source.loopRevisionId != null) {
     fields.integrationProvenance = {

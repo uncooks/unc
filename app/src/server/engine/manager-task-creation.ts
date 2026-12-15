@@ -1,3 +1,4 @@
+import { taskRepositoryMode } from "@/server/git/task-repository";
 import { createHash } from "node:crypto";
 import { and, eq, isNull } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
@@ -158,8 +159,10 @@ export async function createManagerTask(
       await lockProjectInsertFence(tx, input.projectId);
       const project = await getProjectForDeliverable(tx, input.userId, input.projectId);
       const workflow = await lockManagerWorkflow(tx, input.projectId);
-      const code = hasRepo(project);
-      const notReady = await codeDeliverableNotReady(tx, project, code ? "code" : "answer");
+      const mode = await taskRepositoryMode(tx, input.projectId);
+      const code = mode === "legacy" ? hasRepo(project) : mode === "attached";
+      const notReady =
+        mode === "legacy" && (await codeDeliverableNotReady(tx, project, code ? "code" : "answer"));
       if (notReady) throw new TRPCError({ code: "PRECONDITION_FAILED", message: notReady.message });
       const number = await allocateProjectOwnedSerial(tx, input.projectId, "task");
       request = {

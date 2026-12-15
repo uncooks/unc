@@ -1,3 +1,4 @@
+import { taskRepositoryMode } from "@/server/git/task-repository";
 import { flushFrozenResultInvalidationPostcommit } from "@/server/engine/results/invalidation";
 
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
@@ -201,17 +202,6 @@ async function executeClone(
     if (row === undefined) throw new Error("task clone receipt points at a missing task");
     return row;
   }
-  // A Code clone needs a repository something can clone, like every other
-  // creation surface. A committed winner above replays regardless.
-  if (source.deliveryCode === "required") {
-    const [project] = await db
-      .select(projectRepoSelection())
-      .from(projects)
-      .where(eq(projects.id, source.projectId))
-      .limit(1);
-    const notReady = project ? await codeDeliverableNotReady(db, project, "code") : null;
-    if (notReady) throw notReady;
-  }
   const prepared = await prepareUploads(db, source, spec, key);
   try {
     const taskId = randomUUID();
@@ -235,8 +225,21 @@ async function executeClone(
             requestingUserId: spec.identity.createdBy,
           });
           await lockProjectInsertFence(tx, source.projectId);
+          if (
+            source.deliveryCode === "required" &&
+            (await taskRepositoryMode(tx, source.projectId)) === "legacy"
+          ) {
+            const [project] = await tx
+              .select(projectRepoSelection())
+              .from(projects)
+              .where(eq(projects.id, source.projectId))
+              .limit(1);
+            const notReady = project ? await codeDeliverableNotReady(tx, project, "code") : null;
+            if (notReady) throw notReady;
+          }
           const number = await allocateProjectOwnedSerial(tx, source.projectId, "task");
           createRequest = {
+            requireRepositoryPin: true,
             task: withTaskExecutionPolicy({
               ...fields,
               id: taskId,

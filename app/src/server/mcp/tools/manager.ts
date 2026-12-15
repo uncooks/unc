@@ -1,3 +1,4 @@
+import { taskRepositoryMode } from "@/server/git/task-repository";
 import { mcpTaskVisibleSql } from "@/lib/manager-task-mcp-visibility";
 import { preferredValidationEffort } from "@/server/engine/preferred-validation-effort";
 import { assertGeneralWorkflow } from "@/server/engine/workflow-kind";
@@ -92,6 +93,7 @@ import { allocateProjectOwnedSerial, lockProjectInsertFence } from "@/server/eng
 import { InvalidRoleScopeError, validateRoleScope } from "@/server/engine/role-scope";
 import {
   createTaskWithLifecycle,
+  withInferredProductReplay,
   DuplicateCreateClaim,
   recoverTaskCreateClaim,
 } from "@/server/task-state/create";
@@ -1270,15 +1272,21 @@ export function registerManagerTools(
                 lockedWorkflow,
                 (message) => new McpToolError(message),
               );
+              const mode = await taskRepositoryMode(tx, session.projectId);
               const deliverable =
                 kind === "goal"
                   ? "code"
                   : kind === "collab"
                     ? "answer"
-                    : defaultTaskDeliverable(project);
-              const notReady = await codeDeliverableNotReady(tx, project, deliverable);
+                    : mode === "legacy"
+                      ? defaultTaskDeliverable(project)
+                      : mode === "attached"
+                        ? "code"
+                        : "answer";
+              const notReady =
+                mode === "legacy" && (await codeDeliverableNotReady(tx, project, deliverable));
               if (notReady) throw new McpToolError(notReady.message);
-              if (!supportsTaskDeliverable(project, deliverable)) {
+              if (mode === "legacy" && !supportsTaskDeliverable(project, deliverable)) {
                 throw new McpToolError("Goal tasks require a project with a repository");
               }
               const num = await allocateProjectOwnedSerial(tx, session.projectId, "task");
@@ -1295,7 +1303,7 @@ export function registerManagerTools(
                 currentEffort: "off",
                 workflowId: lockedWorkflow.id,
               });
-              createRequest = {
+              createRequest = withInferredProductReplay({
                 task: withTaskExecutionPolicy({
                   id: proposedId,
                   projectId: session.projectId,
@@ -1315,7 +1323,7 @@ export function registerManagerTools(
                 commandId,
                 ingress: "mcp_agent",
                 receipt: { scope: "task", scopeId: session.taskId },
-              };
+              });
               taskId = await createTaskWithLifecycle(tx, createRequest);
               await associateWireframeReferencesInTransaction(tx, {
                 kind: "author_controlled_wireframe_text",
