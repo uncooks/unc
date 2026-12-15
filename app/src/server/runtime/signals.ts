@@ -524,6 +524,7 @@ export const RUNTIME_SIGNAL_AUTHORITY_CLASSIFICATION = {
   PrePushHookStarted: "fenced",
   GitPushFinished: "fenced",
   GitPushCredentialRenewalRequested: "fenced",
+  GitPushSshPermissionRequested: "fenced",
   RepoFetchDue: "fenced",
 } as const satisfies Record<RuntimeSignal["type"], RuntimeSignalAuthorityClassification>;
 

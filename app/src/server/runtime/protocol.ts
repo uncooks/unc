@@ -1645,6 +1645,12 @@ export const retainedPageSchema = z
 export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
   rewrapAccountSecretsCommandSchema,
   configureToolchainsCommandSchema,
+  z.strictObject({
+    type: z.literal("SetGitPushSshPermission"),
+    pushId: gitPushIdSchema,
+    permissionId: z.uuid(),
+    allowed: z.boolean(),
+  }),
   z
     .object({
       type: z.literal("GetGitPushStatus"),
@@ -3523,6 +3529,13 @@ const runtimeSignalOptionsExceptSpawnFailed = [
     .strict(),
   z
     .object({
+      type: z.literal("GitPushSshPermissionRequested"),
+      pushId: gitPushIdSchema,
+      permissionId: z.uuid(),
+    })
+    .strict(),
+  z
+    .object({
       type: z.literal("GitPushCredentialRenewalRequested"),
       pushId: gitPushIdSchema,
       renewalId: z.uuid(),
@@ -4053,6 +4066,7 @@ export const RUNTIME_SIGNAL_PROJECTION_STREAM = {
   PrePushHookStarted: "signal_id_only",
   GitPushFinished: "signal_id_only",
   GitPushCredentialRenewalRequested: "signal_id_only",
+  GitPushSshPermissionRequested: "signal_id_only",
   RepoFetchDue: "signal_id_only",
   InputSent: "signal_id_only",
   AgentExited: "ordered_state",
@@ -4142,6 +4156,7 @@ export const RUNTIME_SIGNAL_EXECUTION_IDENTITY = {
   PrePushHookStarted: "none",
   GitPushFinished: "none",
   GitPushCredentialRenewalRequested: "none",
+  GitPushSshPermissionRequested: "none",
   RepoFetchDue: "process",
   InputSent: "turn",
   AgentExited: "process",
