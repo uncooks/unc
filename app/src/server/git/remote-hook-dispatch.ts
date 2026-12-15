@@ -365,7 +365,11 @@ async function lockHookAdmission(
   assertLeaseCurrentUntil(cleanup.claimUntil, nowMs, CALL_BUDGET_MS);
   if (cleanup.retryNotBefore && cleanup.retryNotBefore.getTime() > nowMs) stale();
   if (op.type === "findWebhookRegistration") {
-    if (cleanup.registrationId !== op.registrationId || cleanup.hookId !== op.registrationId)
+    // The journal reserves a namespaced synthetic hook ID; the runtime needs the bare marker.
+    if (
+      cleanup.registrationId !== op.registrationId ||
+      cleanup.hookId !== `registration:${op.registrationId}`
+    )
       stale();
   } else if (op.type === "deleteWebhook") {
     if (cleanup.registrationId !== null || cleanup.hookId !== op.webhookId) stale();
