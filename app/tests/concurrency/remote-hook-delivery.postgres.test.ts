@@ -24,8 +24,9 @@ import { createForgeRemoteIngress } from "@/server/integrations/forge/remote-ing
 import { forgeRoutingEvidenceSchema } from "@/server/integrations/forge/remote-ingress-contracts";
 import { withForgeRemotePublication } from "@/server/integrations/forge/remote-publication";
 import { setForgeRepositoryDefaultProject } from "@/server/integrations/routing/admission";
-import { publishLoopRevision } from "@/server/integrations/routing/loop-publication";
+import { createLoop, publishLoopRevision } from "@/server/integrations/routing/loop-publication";
 import {
+  prepareLoopCreation,
   prepareLoopRevision,
   prepareLoopSeed,
 } from "@/server/integrations/routing/metadata-authority";
@@ -1258,22 +1259,8 @@ describePostgres("remote webhook transport", () => {
       const revision = await first.db.transaction(async (tx) => {
         await lockRemoteCoverage(tx, accountId);
         const frozen = must(await prepareForgeRemoteAuthority(tx, b.ref), "active B authority");
-        const key = forgeSeedSystemKey(
-          frozen.provider,
-          b.connection.connectionKey,
-          frozen.repository,
-          `follow-up:${event}`,
-        );
-        const [seed] = await tx
-          .select({ id: projectLoops.id })
-          .from(projectLoops)
-          .where(
-            and(eq(projectLoops.projectId, b.target.projectId), eq(projectLoops.systemKey, key)),
-          );
-        const loopId = must(seed, "Connect-published B follow-up").id;
         return withForgeRemotePublication(tx, frozen, async () => {
           const definition = {
-            loopId,
             name: `Attach B ${eventType}`,
             action: "follow_up" as const,
             runAsUserId: userId,
@@ -1290,8 +1277,27 @@ describePostgres("remote webhook transport", () => {
               afterClose: { mode: "stop" as const, ttlDays: 0 },
             },
           };
-          await prepareLoopRevision(tx, loopId, definition);
-          return publishLoopRevision(tx, definition, userId);
+          if (event === "pr.updated") {
+            const authored = { ...definition, projectId: b.target.projectId };
+            await prepareLoopCreation(tx, authored);
+            return createLoop(tx, authored, userId);
+          }
+          const key = forgeSeedSystemKey(
+            frozen.provider,
+            b.connection.connectionKey,
+            frozen.repository,
+            `follow-up:${event}`,
+          );
+          const [seed] = await tx
+            .select({ id: projectLoops.id })
+            .from(projectLoops)
+            .where(
+              and(eq(projectLoops.projectId, b.target.projectId), eq(projectLoops.systemKey, key)),
+            );
+          const loopId = must(seed, "Connect-published B comment follow-up").id;
+          const authored = { ...definition, loopId };
+          await prepareLoopRevision(tx, loopId, authored);
+          return publishLoopRevision(tx, authored, userId);
         });
       });
       const taskId = ulid();
@@ -1852,6 +1858,16 @@ describePostgres("remote webhook transport", () => {
         .where(eq(accountIntegrations.id, "installation"));
       await installApp(["a", "b"], "other-installation", "43");
       const b = await activate(other);
+      // Select B for the replacement source without changing the signed occurrence.
+      await first.db.transaction(async (tx) => {
+        await lockRemoteCoverage(tx, accountId);
+        await setForgeRepositoryDefaultProject(
+          tx,
+          b.connection,
+          { origin, id: repoId },
+          b.target.projectId,
+        );
+      });
       await recover("replacement");
       const [original] = await first.db
         .select()
