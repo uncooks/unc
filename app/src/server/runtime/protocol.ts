@@ -846,7 +846,13 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
       .optional(),
     expectedRepositoryId: forgeWireIdSchema.optional(),
   }),
-  z.object({ type: z.literal("checkBranch"), branch: z.string().min(1).max(256) }).strict(),
+  z
+    .object({
+      type: z.literal("checkBranch"),
+      expectedRepositoryId: forgeWireIdSchema.optional(),
+      branch: z.string().min(1).max(256),
+    })
+    .strict(),
   pushBranchInputSchema.extend({ type: z.literal("pushBranch") }).strict(),
   z
     .object({
@@ -875,7 +881,13 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
     })
     .strict(),
   z.object({ type: z.literal("deleteWebhook"), webhookId: z.string() }).strict(),
-  z.object({ type: z.literal("listRepoFiles"), ref: z.string() }).strict(),
+  z
+    .object({
+      type: z.literal("listRepoFiles"),
+      expectedRepositoryId: forgeWireIdSchema.optional(),
+      ref: z.string(),
+    })
+    .strict(),
   z
     .object({
       type: z.literal("findPullRequests"),
@@ -999,6 +1011,11 @@ export type ProviderOperation = z.infer<typeof providerOperationSchema>;
 
 /** Shared by runtime preference and the last physical-socket check. */
 export function repositoryReadCapability(op: ProviderOperation) {
+  if (
+    (op.type === "checkBranch" || op.type === "listRepoFiles") &&
+    op.expectedRepositoryId !== undefined
+  )
+    return "repository-editor-reads-v1";
   const required =
     op.type === "gitlabBotCoverage"
       ? op.includeEvidence
