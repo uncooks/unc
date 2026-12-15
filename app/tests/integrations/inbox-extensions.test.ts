@@ -6,6 +6,7 @@ import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { decodeTime, ulid } from "ulid";
 import { detachTaskChannel } from "@/server/integrations/routing/manual-attachment";
 import { attachManualForgeChannel } from "../helpers/forge-routing";
+import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import { ExternalCauseBusyError } from "@/server/external-failure/mutation-busy";
 import { externalFailureCauses } from "@/server/db/schema";
@@ -11878,6 +11879,7 @@ describe("transactional decision groups", () => {
           acceptance: { eventTypes: [inbox.eventType] },
           orderingGroupId: root.id,
         });
+        await seedVerifiedGitCoordinator(db, s);
         await installLegacyTaskStatusPreset(db, s.taskId, "running");
         await closeRootOwner();
         await db
