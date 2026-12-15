@@ -135,6 +135,8 @@ pub(super) struct Reply {
 pub(super) enum PatRequest {
     Repository,
     Identity,
+    GitlabGroup,
+    GitlabDirectMember,
     PublicCollaborator,
 }
 
@@ -574,8 +576,13 @@ impl Transport {
         }
         let accept =
             (self.provider == GitProviderKind::Github).then_some("application/vnd.github+json");
+        let query = if purpose == PatRequest::GitlabGroup {
+            &[("with_projects", "false")][..]
+        } else {
+            &[]
+        };
         let response = self
-            .send(Method::GET, suffix, &[], None, root, accept)
+            .send(Method::GET, suffix, query, None, root, accept)
             .await
             .map_err(Denial::transport)?;
         let status = response.status();
@@ -627,18 +634,19 @@ impl Transport {
                 Denial::Unverified
             });
         }
+        if (purpose == PatRequest::PublicCollaborator && code == 204)
+            || (purpose == PatRequest::GitlabDirectMember && code == 404)
+        {
+            return Ok(Reply {
+                provider: self.provider,
+                status,
+                headers: HeaderMap::new(),
+                bytes: Vec::new(),
+                truncated: false,
+            });
+        }
         if purpose == PatRequest::PublicCollaborator {
-            return if code == 204 {
-                Ok(Reply {
-                    provider: self.provider,
-                    status,
-                    headers: HeaderMap::new(),
-                    bytes: Vec::new(),
-                    truncated: false,
-                })
-            } else {
-                Err(Denial::PublicWriteUnverified)
-            };
+            return Err(Denial::PublicWriteUnverified);
         }
         if code != 200 {
             return Err(Denial::Unverified);
