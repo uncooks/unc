@@ -1032,25 +1032,31 @@ describePostgres("memory chunk-graph rebuild vs incremental reindex", () => {
       (_, i) => `${prefix}-${String(i + 1).padStart(5, "0")}`,
     );
     const chunked = computedIndex(kindName, 8200, 1);
+    // The last memory of every 4,096 gets a description vector, so a skipped
+    // description-update slice leaves its sample null.
+    const described = ids.filter((_, i) => i === 0 || i % 4096 === 4095);
     await seeder.db.transaction((tx) =>
       applyMemoryIndexes(
         tx,
         projectId,
         ids.map((memoryId, i) => ({
           memoryId,
-          index: i === 0 ? chunked : { chunks: [], descriptionVector: null },
+          index:
+            i === 0
+              ? chunked
+              : { chunks: [], descriptionVector: i % 4096 === 4095 ? vector(2) : null },
           existing: true,
         })),
       ),
     );
-    const [written] = await env.readCommitted<{ chunks: number; described: number }>(
+    const [written] = await env.readCommitted<{ chunks: number; described: string[] }>(
       `SELECT (SELECT count(*)::int FROM memory_chunks c JOIN memories m ON m.id = c.memory_id
                WHERE m.project_id = $1) AS chunks,
-              (SELECT count(*)::int FROM memories
+              (SELECT coalesce(array_agg(id ORDER BY id), '{}') FROM memories
                WHERE project_id = $1 AND description_embedding IS NOT NULL) AS described`,
       [projectId],
     );
-    expect(written).toEqual({ chunks: 8200, described: 1 });
+    expect(written).toEqual({ chunks: 8200, described });
     expect(await readChunkGraphClaim(seeder.db, projectId)).toHaveLength(ids.length);
   }, 300_000);
 
