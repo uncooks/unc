@@ -1,3 +1,4 @@
+import { REMOTE_HOOK_DISPATCH_POLICY } from "@/server/runtime/dispatch-policy";
 import { runWithTickWatchdog } from "@/server/lib/tick-watchdog";
 import "@/server/db/unsent-dispatch-contention";
 import { errorNames, errorPrototypes, registerRuntimePolicyError } from "./runtime-policy-errors";
@@ -9,6 +10,7 @@ import type { AppDb } from "@/server/db/client";
 import {
   commandAckSchema,
   controlPlaneToRuntimeMessageSchema,
+  repositoryHookCapability,
   type CommandAckMessage,
 } from "@/server/runtime/protocol";
 import {
@@ -152,8 +154,17 @@ export class RuntimeReplicaRouter implements RuntimeReplicaPort {
             session.connectionId,
             session.activeConnectionSeq,
           );
-          const context = { db: this.db, authority };
+          const context = { db: this.db, authority, command: message.command };
           const fence = request.fence;
+          if (
+            message.command.type === "ProviderOp" &&
+            repositoryHookCapability(message.command.op) &&
+            fence?.kind !== REMOTE_HOOK_DISPATCH_POLICY
+          )
+            throw new CommandNotDispatchedError(
+              "Repository-bound hooks require a remote hook owner",
+            );
+
           const before = request.before;
           if (before) validateDispatchPolicy(before);
           if (fence) validateDispatchPolicy(fence);

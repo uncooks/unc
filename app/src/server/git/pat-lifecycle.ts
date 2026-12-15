@@ -1,3 +1,4 @@
+import type { SetupActor } from "./setup-actor";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { TRPCError } from "@trpc/server";
@@ -19,6 +20,7 @@ import {
   secrets,
   type GitProvider,
 } from "@/server/db/schema";
+import { emitIntegrationChange } from "@/server/integrations/change-events";
 import { assertRuntimeIoOutsideTransaction } from "@/server/db/transaction-scope";
 import { lockAccountKeyGenerations } from "@/server/kbs/account-custody";
 import { SECRET_NAMES, putSealedSecret } from "@/server/kbs/secrets-store";
@@ -46,6 +48,7 @@ interface PatActor {
 }
 
 interface NewPatInput extends PatActor {
+  setupActor?: SetupActor;
   gitProvider: GitProvider;
   repoUrls: readonly string[];
   token: SealedSecretInput;
@@ -82,6 +85,45 @@ interface PreparedPat extends NewPatAuthority {
 
 /** Never expose the sealed token or the publication authority on the proof handle. */
 const preparedPats = new WeakMap<VerifiedPatWitness, PreparedPat>();
+
+/** Only the exact singleton coverage may back an onboarding attachment. */
+export function onboardingRepository(
+  witness: VerifiedPatWitness,
+  expected: {
+    repoUrl: string;
+    repoUrlKey: string;
+    gitProvider: GitProvider;
+    origin: string;
+    forgeRepoId: string;
+  },
+) {
+  const proof = preparedPats.get(witness)?.proof;
+  const entry = proof?.coverage[0];
+  if (
+    proof?.coverage.length !== 1 ||
+    !entry ||
+    proof.origin !== expected.origin ||
+    proof.gitProvider !== expected.gitProvider ||
+    entry.repoUrl !== expected.repoUrl ||
+    entry.repoUrlKey !== expected.repoUrlKey ||
+    entry.forgeRepoId !== expected.forgeRepoId
+  )
+    throw changed();
+  return {
+    repoUrl: entry.repoUrl,
+    gitProvider: proof.gitProvider,
+    origin: proof.origin,
+    forgeRepoId: entry.forgeRepoId,
+  };
+}
+
+/** Sample database time after the caller locks the exact onboarding revision. */
+export async function confirmOnboardingPat(tx: Tx, witness: VerifiedPatWitness) {
+  const prepared = preparedPats.get(witness);
+  if (!prepared) throw changed();
+  await lockPreparedActor(tx, prepared, true);
+  requirePublishableProof(prepared.start, prepared.proof, await wallClock(tx));
+}
 
 function changed() {
   return new TRPCError({ code: "CONFLICT", message: "git_pat_changed" });
@@ -176,7 +218,7 @@ async function lockPreparedActor(tx: Tx, prepared: NewPatAuthority, ownerOnly = 
   if ((await readActiveKid(tx, prepared.actor.accountId)) !== prepared.activeKid) throw changed();
 }
 
-async function preparePat(db: AppDb, input: NewPatInput) {
+async function preparePat(db: AppDb, input: NewPatInput, admit?: () => Promise<void>) {
   assertRuntimeIoOutsideTransaction("ProviderOp");
   const actor = { accountId: input.accountId, actorUserId: input.actorUserId };
   const gitProvider = input.gitProvider;
@@ -192,12 +234,14 @@ async function preparePat(db: AppDb, input: NewPatInput) {
     },
     { isolationLevel: "repeatable read", accessMode: "read only" },
   );
+  await admit?.();
   const start = performance.now();
   const outcome = await verifyPatRepositories(db, {
     accountId: actor.accountId,
     gitProvider,
     origin,
     repositories,
+    setupActor: input.setupActor,
     token,
     start,
     verifiedAt,
@@ -209,8 +253,9 @@ async function preparePat(db: AppDb, input: NewPatInput) {
 export async function prepareVerifiedPat(
   db: AppDb,
   input: NewPatInput,
+  admit?: () => Promise<void>,
 ): Promise<VerifiedPatWitness> {
-  const { outcome, ...prepared } = await preparePat(db, input);
+  const { outcome, ...prepared } = await preparePat(db, input, admit);
   if ("denied" in outcome) {
     // Do not return old verification evidence to an actor who lost authority.
     await db.transaction((tx) => lockPreparedActor(tx, prepared));
@@ -390,6 +435,15 @@ export async function insertVerifiedPat(
       updatedAt: now,
     })
     .where(integrationOwner(actor.accountId, integrationId));
+  await emitIntegrationChange(tx, {
+    accountId: actor.accountId,
+    integrationId,
+    provider: "git_pat",
+    kind: "bound",
+    lifecycleRevision: 0,
+    accessRevision: 0,
+  });
+  if (input.requireOwner) requirePublishableProof(prepared.start, proof, await wallClock(tx));
   return { integrationId };
 }
 
@@ -612,7 +666,7 @@ async function verifyStoredPat(db: AppDb, input: StoredPatInput, change: StoredC
           ? narrowPatMembershipDeadlines(coverage, observedCoverage)
           : null;
         const healthLoss = patVerificationAffectsHealth(denied);
-        if (healthLoss || narrowed)
+        if (healthLoss || narrowed) {
           await tx
             .update(integrations)
             .set({
@@ -627,6 +681,15 @@ async function verifyStoredPat(db: AppDb, input: StoredPatInput, change: StoredC
               updatedAt: now,
             })
             .where(owner);
+          await emitIntegrationChange(tx, {
+            accountId: target.accountId,
+            integrationId: target.integrationId,
+            provider: "git_pat",
+            kind: "sync_failed",
+            lifecycleRevision,
+            accessRevision: current.row.accessRevision,
+          });
+        }
       }
       return denied;
     }
@@ -652,6 +715,14 @@ async function verifyStoredPat(db: AppDb, input: StoredPatInput, change: StoredC
         updatedAt: now,
       })
       .where(owner);
+    await emitIntegrationChange(tx, {
+      accountId: target.accountId,
+      integrationId: target.integrationId,
+      provider: "git_pat",
+      kind: change.kind === "replace" ? "lifecycle" : "synced",
+      lifecycleRevision,
+      accessRevision: current.row.accessRevision,
+    });
     return null;
   });
   if (failure) throw refused(failure);
@@ -701,6 +772,14 @@ export async function setGitPatAccess(db: AppDb, input: StoredPatInput & { acces
         updatedAt: await wallClock(tx),
       })
       .where(integrationOwner(accountId, integrationId));
+    await emitIntegrationChange(tx, {
+      accountId,
+      integrationId,
+      provider: "git_pat",
+      kind: "access_changed",
+      lifecycleRevision: row.lifecycleRevision,
+      accessRevision: row.accessRevision + 1,
+    });
   });
   return { integrationId };
 }
@@ -711,9 +790,17 @@ export async function removeGitPat(db: AppDb, input: StoredPatInput) {
   await db.transaction(async (tx) => {
     await lockPatActor(tx, input);
     await lockAccountKeyGenerations(tx, accountId);
-    await readIntegration(tx, input, { lock: true });
+    const row = await readIntegration(tx, input, { lock: true });
     await tx.delete(secrets).where(slotOwner(accountId, integrationId));
     await tx.delete(integrations).where(integrationOwner(accountId, integrationId));
+    await emitIntegrationChange(tx, {
+      accountId,
+      integrationId,
+      provider: "git_pat",
+      kind: "removed",
+      lifecycleRevision: row.lifecycleRevision + 1,
+      accessRevision: row.accessRevision,
+    });
   });
   return { integrationId };
 }

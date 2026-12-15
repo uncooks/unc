@@ -134,8 +134,14 @@ export function ownerQuery(
   const project = d.task
     ? sql`coalesce(${column(d.project ?? "project_id")}, (SELECT project_id FROM tasks WHERE tasks.id = ${column(d.task)}))`
     : column(d.project ?? "project_id");
+  const scalarOwner =
+    table === "project_hook_cleanups"
+      ? sql` AND ${column("remote_id")} IS NULL`
+      : table === "webhook_deliveries"
+        ? sql` AND ${column("scope")} <> 'remote' AND ${column("installation_fanout")} IS NULL`
+        : sql``;
   const from = sql`FROM ${ownerInScope ? sql`(SELECT ${d.table}.*)` : d.table} AS forge_owner_source
-    ${ownerInScope ? sql`` : sql`WHERE ${column(d.id ?? "id")} = ${id}`}`;
+    ${ownerInScope ? sql`WHERE TRUE` : sql`WHERE ${column(d.id ?? "id")} = ${id}`}${scalarOwner}`;
   if (keysOnly) {
     if (d.authority) return sql`SELECT ${column("authority")} ${from}`;
     if (d.installation) return sql`SELECT ${column("installation_id")} ${from}`;

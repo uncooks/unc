@@ -1,3 +1,4 @@
+import type { SetupActor } from "./setup-actor";
 import { and, eq } from "drizzle-orm";
 import { normalizeBranchName } from "@/lib/git-ref";
 import type { AppDb } from "@/server/db/client";
@@ -22,10 +23,82 @@ import {
   requireRemoteSelection,
   type RemoteAnchor,
   type RemoteRef,
+  type RemoteSelection,
   type SetupRequest,
 } from "./remote-connection";
 import { repositoryCoordinates, sameRepositoryUrl } from "./repo-url";
 import { assertUserCredentialFence } from "./user-credential-fence";
+
+import type { AppDbOrTx } from "@/server/runtime/session-authority";
+import {
+  remoteHookCredentialWitnessSchema,
+  remoteHookTargetSchema,
+  type PreparedRemoteHookAdmin,
+  type RemoteHookCredentialWitness,
+} from "./remote-hook-contracts";
+
+export function remoteHookWitness(anchor: RemoteAnchor) {
+  if (!anchor.slot || anchor.kind === "github_app" || anchor.purpose !== "webhook_admin")
+    return null;
+  return remoteHookCredentialWitnessSchema.parse({
+    kind: anchor.kind === "pat" ? "git_pat" : "gitlab_bot",
+    integrationId: anchor.integrationId,
+    lifecycleRevision: anchor.lifecycleRevision,
+    accessRevision: anchor.accessRevision,
+    slot: anchor.slot,
+  });
+}
+
+export async function remoteHookCredential(
+  db: AppDbOrTx,
+  selection: RemoteSelection | null,
+): Promise<{ credential: ResolvedGitCredential; credentialWitness: RemoteHookCredentialWitness }> {
+  if (!selection) throw new CoverageChangedError();
+  const { anchor, envelope } = selection;
+  const credentialWitness = remoteHookWitness(anchor);
+  if (!envelope || !credentialWitness || anchor.kind === "github_app")
+    throw new CoverageChangedError();
+  const { integrationId, lifecycleRevision, accessRevision, slot } = credentialWitness;
+  const coverageFence = { integrationId, lifecycleRevision, accessRevision };
+  await validateGitCredentialEnvelope(db, {
+    accountId: anchor.accountId,
+    repoUrl: anchor.repoUrl,
+    envelope,
+  });
+  const identity = { secretId: slot.secretId, secretUpdatedAt: slot.updatedAt };
+  return {
+    credentialWitness,
+    credential: {
+      envelope,
+      principal: anchor.kind,
+      authScheme: anchor.provider === "github" ? "github_token" : "gitlab_private_token",
+      expiresAt: anchor.expiresAt ? new Date(anchor.expiresAt) : null,
+      coverageFence,
+      authority:
+        anchor.kind === "pat"
+          ? { kind: "pat", ...identity }
+          : { kind: "bot", integrationId, coverageFence, ...identity },
+    },
+  };
+}
+
+export async function prepareRemoteHookAdmin(
+  db: AppDb,
+  ref: RemoteRef,
+): Promise<PreparedRemoteHookAdmin> {
+  const selection = await requireRemoteSelection(db, ref, "webhook_admin");
+  const { anchor } = selection;
+  const target = remoteHookTargetSchema.parse({
+    accountId: anchor.accountId,
+    projectId: anchor.projectId,
+    remoteId: anchor.remoteId,
+    repoUrl: anchor.repoUrl,
+    provider: anchor.provider,
+    forgeRepoId: anchor.forgeRepoId,
+    origin: repositoryCoordinates(anchor.repoUrl).origin,
+  });
+  return { target, anchor, ...(await remoteHookCredential(db, selection)) };
+}
 
 async function issue(
   db: AppDb,
@@ -68,11 +141,13 @@ function provider(
   db: AppDb,
   anchor: RemoteAnchor,
   onUsed?: (credential: ResolvedGitCredential) => void,
+  setupActor?: SetupActor,
 ) {
   return new RuntimeGitProvider(
     db,
     {
       remote: anchor,
+      setupActor,
       accountId: anchor.accountId,
       projectId: anchor.projectId ?? undefined,
       provider: anchor.provider,
@@ -88,10 +163,11 @@ function provider(
   );
 }
 
-/** @public Only repository-bound reads are admitted, including on relay. */
+/** @public Only repository-bound reads are admitted, including on relay. An expected anchor prevents reselection. */
 export async function createRemoteProvider(
   db: AppDb,
   ref: RemoteRef,
+  expectedAnchor?: RemoteAnchor,
 ): Promise<
   Pick<
     RuntimeGitProvider,
@@ -104,11 +180,22 @@ export async function createRemoteProvider(
     | "repository"
   >
 > {
+  if (expectedAnchor) {
+    if (
+      expectedAnchor.accountId !== ref.accountId ||
+      expectedAnchor.projectId !== ref.projectId ||
+      expectedAnchor.remoteId !== ref.remoteId ||
+      expectedAnchor.purpose !== "automation"
+    )
+      throw new CoverageChangedError();
+    await currentRemoteSelection(db, expectedAnchor);
+    return provider(db, expectedAnchor);
+  }
   const { anchor } = await requireRemoteSelection(db, ref);
   return provider(db, anchor);
 }
 
-/** @public Transient, not a write to the project/branch cache. */
+/** @public Returns a transient repository-scoped branch observation. */
 export async function checkRemoteBranch(db: AppDb, ref: RemoteRef) {
   const { anchor } = await requireRemoteSelection(db, ref);
   if (!anchor.defaultBranch) throw new CoverageChangedError();
@@ -216,14 +303,25 @@ function checkPatMembership(anchor: RemoteAnchor, observed: string | null) {
 }
 
 /** @public Server-owned handle; never reconstruct verification from browser fields. */
-export async function probeRemote(db: AppDb, request: SetupRequest) {
+export async function probeRemote(
+  db: AppDb,
+  request: SetupRequest,
+  admit?: (tx: Tx, winner: Pick<RemoteAnchor, "kind" | "integrationId">) => Promise<void>,
+  setupActor?: SetupActor,
+) {
   const { anchor, nowMs } = await requireRemoteSelection(db, request);
   let deadline = nowMs + 120_000;
   let kid = "";
-  const runtime = provider(db, anchor, (credential) => {
-    kid = credential.envelope.kid;
-    if (credential.expiresAt) deadline = Math.min(deadline, credential.expiresAt.getTime());
-  });
+  const runtime = provider(
+    db,
+    anchor,
+    (credential) => {
+      kid = credential.envelope.kid;
+      if (credential.expiresAt) deadline = Math.min(deadline, credential.expiresAt.getTime());
+    },
+    setupActor,
+  );
+  if (admit) await db.transaction((tx) => admit(tx, anchor));
   const { repoId, gitProvider, defaultBranch } = await runtime.probe();
   const branch = normalizeBranchName(defaultBranch);
   if (
@@ -236,6 +334,7 @@ export async function probeRemote(db: AppDb, request: SetupRequest) {
   )
     throw new ProjectRepositoryMismatchError();
   if (anchor.kind !== "github_app") {
+    if (admit) await db.transaction((tx) => admit(tx, anchor));
     const proof = await runtime.verifyGitPatRepository(repoId);
     if ("denied" in proof) {
       if (proof.denied === "membership_expired" && proof.repoId === repoId)
@@ -264,7 +363,9 @@ export async function probeRemote(db: AppDb, request: SetupRequest) {
     defaultBranch,
   });
   proofs.set(result, { anchor, kid, deadline, repoId, defaultBranch });
-  await db.transaction((tx) => confirmRemoteProbe(tx, request, result));
+  await db.transaction((tx) =>
+    confirmRemoteProbe(tx, request, result, admit ? () => admit(tx, anchor) : undefined),
+  );
   return result;
 }
 
@@ -273,6 +374,7 @@ export async function confirmRemoteProbe(
   tx: Tx,
   request: SetupRequest,
   handle: Awaited<ReturnType<typeof probeRemote>>,
+  lockMember?: () => Promise<void>,
 ) {
   const proof = proofs.get(handle);
   if (!proof) throw new CoverageChangedError();
@@ -284,7 +386,7 @@ export async function confirmRemoteProbe(
     repo.repoUrl !== anchor.repoUrl
   )
     throw new CoverageChangedError();
-  await lockRemoteCoverage(tx, anchor.accountId);
+  await lockRemoteCoverage(tx, anchor.accountId, lockMember);
   const [key] = await tx
     .select({ status: accountKeys.status, retire: accountKeys.retireRequestedAt })
     .from(accountKeys)

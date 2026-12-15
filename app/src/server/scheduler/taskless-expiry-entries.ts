@@ -32,6 +32,7 @@ import {
   webhookDeliveries,
 } from "@/server/db/schema";
 import { expireProjectHookCleanup } from "@/server/git/hook-cleanup";
+import { legacyWebhookDeliverySql } from "@/server/git/webhook-deliveries";
 import {
   blockedExternalWorkExpiryPlanCases,
   expireBlockedExternalWork,
@@ -88,7 +89,7 @@ export const REMAINING_TASKLESS_EXPIRY_ENTRIES: readonly TasklessExpiryEntry[] =
     table: webhookDeliveries,
     keyColumns: [webhookDeliveries.id],
     createdColumn: webhookDeliveries.createdAt,
-    ownerFree: all,
+    ownerFree: legacyWebhookDeliverySql(),
     leaseColumns: [webhookDeliveries.leaseUntil, webhookDeliveries.recoveryClaimUntil],
   },
   {
@@ -117,7 +118,7 @@ export const REMAINING_TASKLESS_EXPIRY_ENTRIES: readonly TasklessExpiryEntry[] =
     table: projectHookCleanups,
     keyColumns: [projectHookCleanups.id],
     createdColumn: projectHookCleanups.createdAt,
-    ownerFree: all,
+    ownerFree: sql`${projectHookCleanups.remoteId} IS NULL`,
     leaseColumns: [projectHookCleanups.claimUntil, projectHookCleanups.providerDispatchLeaseUntil],
     handler: expireProjectHookCleanup,
   },

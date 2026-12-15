@@ -56,7 +56,7 @@ export async function assertOwnerOfAccount(
   }
 }
 
-export async function getProjectForAccount(db: AppDb, projectId: string, accountId: string) {
+export async function getProjectForAccount(db: AppDbOrTx, projectId: string, accountId: string) {
   const rows = await db
     .select()
     .from(projects)

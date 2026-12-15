@@ -140,6 +140,17 @@ import type {
   InstanceSettingKey,
   InstanceSettingValue,
 } from "./json-types";
+import type {
+  RemoteHookCredentialWitness,
+  RemoteHookInstallationEnvelope,
+  RemoteHookInstallationSource,
+  RemoteHookManualBlock,
+  RemoteHookManualResolution,
+  RemoteHookRegistrarKind,
+  RemoteHookRetryEnvelope,
+  RemoteHookTarget,
+  RemoteHookTerminalOutcome,
+} from "@/server/git/remote-hook-contracts";
 import type { ProjectHarnessSettings } from "@/lib/harness-settings";
 import { PENDING_AGENT_INPUT_MAX_PAYLOAD_BYTES } from "@/lib/pending-agent-input";
 import { chatTextVec } from "@/server/db/text-search";
@@ -1343,6 +1354,15 @@ export const projectHookCleanups = pgTable(
       .notNull()
       .references(() => accounts.id, { onDelete: "cascade" }),
     projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
+    // Frozen identity survives project deletion; projectId is the optional live owner.
+    remoteId: text("remote_id"),
+    remoteProjectId: text("remote_project_id"),
+    forgeRepoId: text("forge_repo_id"),
+    callbackUrl: text("callback_url"),
+    credentialWitness: jsonb("credential_witness").$type<RemoteHookCredentialWitness>(),
+    installedGeneration: uuid("installed_generation"),
+    manualBlock: jsonb("manual_block").$type<RemoteHookManualBlock>(),
+    manualResolution: jsonb("manual_resolution").$type<RemoteHookManualResolution>(),
     provider: text("provider").$type<GitProvider>().notNull(),
     repoUrl: text("repo_url").notNull(),
     hookId: text("hook_id").notNull(),
@@ -1359,7 +1379,7 @@ export const projectHookCleanups = pgTable(
     ),
     completedAt: timestamp("completed_at", { mode: "date", withTimezone: true }),
     /** Only `deleted` is provider-confirmed; `cancelled` targets a hook that was restored live. */
-    outcome: text("outcome").$type<"deleted" | "cancelled" | "gave_up">(),
+    outcome: text("outcome").$type<"deleted" | "cancelled" | "gave_up" | "manual_resolved">(),
     /** Latest attempt admission; the high-water deadline also retains older overlapping attempts. */
     providerDispatchStartedAt: timestamp("provider_dispatch_started_at", {
       mode: "date",
@@ -1399,10 +1419,35 @@ export const projectHookCleanups = pgTable(
       "project_hook_cleanups_claim_pair_check",
       sql`(${t.claimToken} IS NULL) = (${t.claimUntil} IS NULL)`,
     ),
-    uniqueIndex("project_hook_cleanups_target_uidx").on(t.projectId, t.repoUrl, t.hookId),
+    uniqueIndex("project_hook_cleanups_legacy_target_uidx")
+      .on(t.projectId, t.repoUrl, t.hookId)
+      .where(sql`${t.remoteId} IS NULL`),
+    uniqueIndex("project_hook_cleanups_remote_target_uidx")
+      .on(t.remoteId, t.hookId)
+      .where(sql`${t.remoteId} IS NOT NULL`),
+    foreignKey({
+      name: "project_hook_cleanups_remote_owner_fk",
+      columns: [t.accountId, t.projectId, t.remoteId],
+      foreignColumns: [
+        projectGitRemotes.accountId,
+        projectGitRemotes.projectId,
+        projectGitRemotes.id,
+      ],
+    }),
+    check(
+      "project_hook_cleanups_remote_shape_check",
+      sql`(${t.remoteId} IS NULL AND ${t.remoteProjectId} IS NULL AND ${t.forgeRepoId} IS NULL
+          AND ${t.callbackUrl} IS NULL AND ${t.credentialWitness} IS NULL AND ${t.installedGeneration} IS NULL
+          AND ${t.manualBlock} IS NULL AND ${t.manualResolution} IS NULL)
+        OR (${t.remoteId} IS NOT NULL AND ${t.remoteProjectId} IS NOT NULL
+          AND (${t.projectId} IS NULL OR ${t.projectId} = ${t.remoteProjectId})
+          AND ${t.forgeRepoId} IS NOT NULL AND ${t.forgeRepoId} ~ '^[1-9][0-9]{0,19}$'
+          AND ${t.callbackUrl} IS NOT NULL AND ${t.credentialWitness} IS NOT NULL)`,
+    ),
     check(
       "project_hook_cleanups_outcome_check",
-      sql`${t.outcome} IS NULL OR ${t.outcome} IN ('deleted', 'cancelled', 'gave_up')`,
+      sql`${t.outcome} IS NULL OR ${t.outcome} IN ('deleted', 'cancelled', 'gave_up')
+        OR (${t.outcome} = 'manual_resolved' AND ${t.manualResolution} IS NOT NULL)`,
     ),
     index("project_hook_cleanups_lease_idx")
       .on(t.accountId, t.projectId)
@@ -1481,6 +1526,7 @@ export const webhookDeliveries = pgTable(
     scope: text("scope").$type<WebhookDeliveryScope>().notNull(),
     installationId: text("installation_id"),
     projectId: text("project_id").references(() => projects.id, { onDelete: "cascade" }),
+    remoteId: text("remote_id"),
     deliveryId: text("delivery_id").notNull(),
     bodySha256: text("body_sha256").notNull(),
     event: text("event").notNull(),
@@ -1499,6 +1545,9 @@ export const webhookDeliveries = pgTable(
     retryProvider: text("retry_provider").$type<GitProvider>(),
     retryRepoSnapshot: jsonb("retry_repo_snapshot").$type<WebhookRetryRepoSnapshot>(),
     retryFence: jsonb("retry_fence").$type<CoverageFence>(),
+    remoteRetry: jsonb("remote_retry").$type<RemoteHookRetryEnvelope>(),
+    installationFanout: jsonb("installation_fanout").$type<RemoteHookInstallationEnvelope>(),
+    remoteOutcome: text("remote_outcome").$type<RemoteHookTerminalOutcome>(),
     redeliveryRequestedAt: timestamp("redelivery_requested_at", {
       mode: "date",
       withTimezone: true,
@@ -1511,6 +1560,7 @@ export const webhookDeliveries = pgTable(
   },
   (t) => [
     index("webhook_deliveries_expiry_idx").on(t.createdAt, t.id),
+    unique("webhook_deliveries_installation_owner_uidx").on(t.id, t.installationId),
     uniqueIndex("webhook_deliveries_installation_delivery_uidx")
       .on(t.installationId, t.deliveryId)
       .where(sql`${t.scope} = 'installation'`),
@@ -1520,6 +1570,17 @@ export const webhookDeliveries = pgTable(
     uniqueIndex("webhook_deliveries_app_delivery_uidx")
       .on(t.deliveryId)
       .where(sql`${t.scope} = 'app'`),
+    uniqueIndex("webhook_deliveries_remote_delivery_uidx")
+      .on(t.remoteId, t.deliveryId)
+      .where(sql`${t.scope} = 'remote'`),
+    index("webhook_deliveries_remote_pending_idx")
+      .on(t.remoteId, t.id)
+      .where(sql`${t.scope} = 'remote' AND ${t.status} <> 'done'`),
+    foreignKey({
+      name: "webhook_deliveries_remote_owner_fk",
+      columns: [t.projectId, t.remoteId],
+      foreignColumns: [projectGitRemotes.projectId, projectGitRemotes.id],
+    }).onDelete("cascade"),
     index("webhook_deliveries_failed_due_idx")
       .on(t.nextAttemptAt)
       .where(sql`${t.status} = 'failed' AND ${t.retryGaveUpAt} IS NULL`),
@@ -1528,9 +1589,17 @@ export const webhookDeliveries = pgTable(
       .where(sql`${t.status} = 'claimed'`),
     check(
       "webhook_deliveries_scope_check",
-      sql`(${t.scope} = 'installation' AND ${t.installationId} IS NOT NULL AND ${t.projectId} IS NULL)
-        OR (${t.scope} = 'project' AND ${t.projectId} IS NOT NULL AND ${t.installationId} IS NULL)
-        OR (${t.scope} = 'app' AND ${t.installationId} IS NULL AND ${t.projectId} IS NULL)`,
+      sql`(${t.scope} = 'installation' AND ${t.installationId} IS NOT NULL AND ${t.projectId} IS NULL AND ${t.remoteId} IS NULL)
+        OR (${t.scope} = 'project' AND ${t.projectId} IS NOT NULL AND ${t.installationId} IS NULL AND ${t.remoteId} IS NULL)
+        OR (${t.scope} = 'app' AND ${t.installationId} IS NULL AND ${t.projectId} IS NULL AND ${t.remoteId} IS NULL)
+        OR (${t.scope} = 'remote' AND ${t.projectId} IS NOT NULL AND ${t.remoteId} IS NOT NULL AND ${t.installationId} IS NULL)`,
+    ),
+    check(
+      "webhook_deliveries_remote_evidence_check",
+      sql`(${t.remoteRetry} IS NULL OR (${t.scope} = 'remote' AND ${t.remoteRetry}->>'version' = '1'))
+        AND (${t.installationFanout} IS NULL OR (${t.scope} = 'installation' AND ${t.installationFanout}->>'version' = '1'))
+        AND (${t.remoteOutcome} IS NULL OR (${t.status} = 'done' AND (${t.scope} = 'remote' OR ${t.installationFanout} IS NOT NULL)
+          AND ${t.remoteOutcome} IN ('admitted', 'duplicate', 'rejected', 'deletion_cancelled', 'exhausted')))`,
     ),
     check(
       "webhook_deliveries_status_check",
@@ -1615,6 +1684,17 @@ export const projectWebhookRegistrations = pgTable(
     projectId: text("project_id")
       .notNull()
       .references(() => projects.id, { onDelete: "cascade" }),
+    remoteId: text("remote_id"),
+    forgeRepoId: text("forge_repo_id"),
+    callbackUrl: text("callback_url"),
+    credentialWitness: jsonb("credential_witness").$type<
+      RemoteHookCredentialWitness & {
+        restore?: { claimToken: string; demandGeneration: number; marker: string | null };
+      }
+    >(),
+    expectedInstalledGeneration: uuid("expected_installed_generation"),
+    manualBlock: jsonb("manual_block").$type<RemoteHookManualBlock>(),
+    manualResolution: jsonb("manual_resolution").$type<RemoteHookManualResolution>(),
     repoUrl: text("repo_url").notNull(),
     provider: text("provider").$type<"github" | "gitlab">().notNull(),
     /** `update` journals an event upgrade of the installed hook; recovery reads only `register`. */
@@ -1641,6 +1721,22 @@ export const projectWebhookRegistrations = pgTable(
   },
   (t) => [
     index("project_webhook_registrations_project_idx").on(t.projectId, t.createdAt),
+    index("project_webhook_registrations_remote_idx")
+      .on(t.remoteId, t.createdAt)
+      .where(sql`${t.remoteId} IS NOT NULL`),
+    foreignKey({
+      name: "project_webhook_registrations_remote_owner_fk",
+      columns: [t.projectId, t.remoteId],
+      foreignColumns: [projectGitRemotes.projectId, projectGitRemotes.id],
+    }).onDelete("cascade"),
+    check(
+      "project_webhook_registrations_remote_shape_check",
+      sql`(${t.remoteId} IS NULL AND ${t.forgeRepoId} IS NULL AND ${t.callbackUrl} IS NULL
+          AND ${t.credentialWitness} IS NULL AND ${t.expectedInstalledGeneration} IS NULL
+          AND ${t.manualBlock} IS NULL AND ${t.manualResolution} IS NULL)
+        OR (${t.remoteId} IS NOT NULL AND ${t.forgeRepoId} IS NOT NULL AND ${t.forgeRepoId} ~ '^[1-9][0-9]{0,19}$'
+          AND ${t.callbackUrl} IS NOT NULL AND ${t.credentialWitness} IS NOT NULL)`,
+    ),
     check(
       "project_webhook_registrations_state_check",
       sql`${t.state} IN ('creating', 'ready', 'failed', 'unknown', 'retired')`,
@@ -2324,6 +2420,13 @@ export const projectGitRemotes = pgTable(
     state: text("state").$type<ProjectRemoteState>().notNull(),
     isDefault: boolean("is_default").notNull().default(false),
     ...repositoryHookColumns(),
+    webhookCallbackUrl: text("webhook_callback_url"),
+    webhookRegistrarKind: text("webhook_registrar_kind").$type<RemoteHookRegistrarKind>(),
+    webhookCredentialWitness: jsonb(
+      "webhook_credential_witness",
+    ).$type<RemoteHookCredentialWitness>(),
+    /** Hook/secret generation; encryption key rotation does not change it. */
+    webhookInstalledGeneration: uuid("webhook_installed_generation"),
     forgeAutomation: jsonb("forge_automation").$type<ForgeAutomation>(),
     forgeAutomationEpoch: text("forge_automation_epoch")
       .notNull()
@@ -2337,6 +2440,7 @@ export const projectGitRemotes = pgTable(
       foreignColumns: [projects.accountId, projects.id],
     }).onDelete("cascade"),
     unique("project_git_remotes_project_id_uidx").on(t.projectId, t.id),
+    unique("project_git_remotes_account_project_id_uidx").on(t.accountId, t.projectId, t.id),
     uniqueIndex("project_git_remotes_name_uidx")
       .on(t.projectId, t.name)
       .where(sql`${t.state} <> 'retired'`),
@@ -2368,6 +2472,146 @@ export const projectGitRemotes = pgTable(
       AND ${t.forgeRepoId} ~ '^[1-9][0-9]{0,19}$' IS NOT FALSE
       AND length(trim(${t.defaultBranch})) > 0 AND length(${t.repoUrlKey}) > 0
       AND length(${t.origin}) > 0 AND length(${t.repoUrl}) > 0`,
+    ),
+    check(
+      "project_git_remotes_webhook_evidence_check",
+      sql`(${t.webhookCallbackUrl} IS NULL AND ${t.webhookRegistrarKind} IS NULL
+          AND ${t.webhookCredentialWitness} IS NULL AND ${t.webhookInstalledGeneration} IS NULL)
+        OR (${t.webhookCallbackUrl} IS NOT NULL AND ${t.webhookRegistrarKind} IS NOT NULL
+          AND ${t.webhookRegistrarKind} IN ('git_pat', 'gitlab_bot') AND ${t.webhookIntegrationId} IS NOT NULL
+          AND (${t.webhookRegistrarKind} <> 'gitlab_bot' OR ${t.gitProvider} = 'gitlab')
+          AND ${t.webhookInstalledGeneration} IS NOT NULL AND ${t.webhookSecret} IS NOT NULL
+          AND (${t.webhookCredentialWitness}->>'kind' = ${t.webhookRegistrarKind}
+            AND ${t.webhookCredentialWitness}->>'integrationId' = ${t.webhookIntegrationId}) IS TRUE)`,
+    ),
+  ],
+);
+
+export const remoteBranchRules = pgTable(
+  "remote_branch_rules",
+  {
+    projectId: text("project_id").notNull(),
+    remoteId: text("remote_id").notNull(),
+    forgeRepoId: text("forge_repo_id").notNull(),
+    branch: text("branch").notNull(),
+    requiresSignedCommits: boolean("requires_signed_commits"),
+    readError: text("read_error").$type<"github_app_administration_read_required">(),
+    checkedAt: timestamp("checked_at", { withTimezone: true }).notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.remoteId, t.branch] }),
+    foreignKey({
+      name: "remote_branch_rules_remote_owner_fk",
+      columns: [t.projectId, t.remoteId],
+      foreignColumns: [projectGitRemotes.projectId, projectGitRemotes.id],
+    }).onDelete("cascade"),
+    check("remote_branch_rules_repo_id_check", sql`${t.forgeRepoId} ~ '^[1-9][0-9]{0,19}$'`),
+  ],
+);
+
+/** One leased generation arbitrates both provider reconcile modes per remote. */
+export const remoteHookReconciles = pgTable(
+  "remote_hook_reconciles",
+  {
+    remoteId: text("remote_id").primaryKey(),
+    projectId: text("project_id").notNull(),
+    demandGeneration: bigint("demand_generation", { mode: "number" }).notNull().default(0),
+    dueAt: timestamp("due_at", { mode: "date", withTimezone: true }),
+    claimToken: text("claim_token"),
+    claimUntil: timestamp("claim_until", { mode: "date", withTimezone: true }),
+    retryAttempts: integer("retry_attempts").notNull().default(0),
+    retryFirstFailedAt: timestamp("retry_first_failed_at", { mode: "date", withTimezone: true }),
+    retryNotBefore: timestamp("retry_not_before", { mode: "date", withTimezone: true }),
+    retryGaveUpAt: timestamp("retry_gave_up_at", { mode: "date", withTimezone: true }),
+    retryLastError: text("retry_last_error"),
+    createdAt: timestamp("created_at", { mode: "date", withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { mode: "date", withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    foreignKey({
+      name: "remote_hook_reconciles_remote_owner_fk",
+      columns: [t.projectId, t.remoteId],
+      foreignColumns: [projectGitRemotes.projectId, projectGitRemotes.id],
+    }).onDelete("cascade"),
+    index("remote_hook_reconciles_due_idx")
+      .on(effectiveDueAtSql(t.dueAt, t.retryNotBefore), t.remoteId)
+      .where(
+        sql`${t.dueAt} IS NOT NULL AND ${t.claimToken} IS NULL AND ${t.retryGaveUpAt} IS NULL`,
+      ),
+    index("remote_hook_reconciles_claim_idx")
+      .on(t.claimUntil)
+      .where(sql`${t.claimUntil} IS NOT NULL`),
+    check("remote_hook_reconciles_retry_check", sql`${t.retryAttempts} >= 0`),
+    check(
+      "remote_hook_reconciles_claim_pair_check",
+      sql`(${t.claimToken} IS NULL) = (${t.claimUntil} IS NULL)`,
+    ),
+    check(
+      "remote_hook_reconciles_generation_check",
+      sql`${t.demandGeneration} BETWEEN 0 AND 9007199254740991`,
+    ),
+  ],
+);
+
+/** Initial native recipients and their independent progress; parent owns retained payload and expiry. */
+export const webhookInstallationTargets = pgTable(
+  "webhook_installation_targets",
+  {
+    receiptId: text("receipt_id").notNull(),
+    installationId: text("installation_id").notNull(),
+    remoteId: text("remote_id").notNull(),
+    accountId: text("account_id").notNull(),
+    projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
+    target: jsonb("target").$type<RemoteHookTarget>().notNull(),
+    /** First provenance is immutable; only its liveness witness can refresh on replay. */
+    source: jsonb("source").$type<RemoteHookInstallationSource>().notNull(),
+    sourceWitness: jsonb("source_witness").$type<RemoteHookInstallationSource>(),
+    outcome: text("outcome").$type<RemoteHookTerminalOutcome>(),
+    claimToken: text("claim_token"),
+    claimUntil: timestamp("claim_until", { mode: "date", withTimezone: true }),
+    retryAttempts: integer("retry_attempts").notNull().default(0),
+    retryFirstFailedAt: timestamp("retry_first_failed_at", { mode: "date", withTimezone: true }),
+    retryNotBefore: timestamp("retry_not_before", { mode: "date", withTimezone: true }),
+    retryLastError: text("retry_last_error"),
+    completedAt: timestamp("completed_at", { mode: "date", withTimezone: true }),
+    createdAt: timestamp("created_at", { mode: "date", withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { mode: "date", withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.receiptId, t.remoteId] }),
+    foreignKey({
+      name: "webhook_installation_targets_receipt_owner_fk",
+      columns: [t.receiptId, t.installationId],
+      foreignColumns: [webhookDeliveries.id, webhookDeliveries.installationId],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "webhook_installation_targets_remote_owner_fk",
+      columns: [t.accountId, t.projectId, t.remoteId],
+      foreignColumns: [
+        projectGitRemotes.accountId,
+        projectGitRemotes.projectId,
+        projectGitRemotes.id,
+      ],
+    }),
+    index("webhook_installation_targets_remote_pending_idx")
+      .on(t.remoteId, t.receiptId)
+      .where(sql`${t.outcome} IS NULL`),
+    check(
+      "webhook_installation_targets_identity_check",
+      sql`(${t.target}->>'remoteId' = ${t.remoteId} AND ${t.target}->>'accountId' = ${t.accountId}
+        AND (${t.projectId} IS NULL OR ${t.target}->>'projectId' = ${t.projectId})
+        AND ${t.source}->>'kind' = 'installation' AND ${t.source}->>'installationId' = ${t.installationId}
+        AND (${t.sourceWitness} IS NULL OR (${t.sourceWitness}->>'kind' = 'installation'
+          AND ${t.sourceWitness}->>'installationId' = ${t.installationId}
+          AND ${t.sourceWitness}->>'integrationId' = ${t.source}->>'integrationId'))) IS TRUE`,
+    ),
+    check(
+      "webhook_installation_targets_progress_check",
+      sql`(${t.claimToken} IS NULL) = (${t.claimUntil} IS NULL)
+        AND ${t.retryAttempts} >= 0 AND (${t.outcome} IS NULL) = (${t.completedAt} IS NULL)
+        AND (${t.projectId} IS NOT NULL OR ${t.outcome} IS NOT NULL)
+        AND (${t.outcome} IS NULL OR (${t.claimToken} IS NULL
+          AND ${t.outcome} IN ('admitted', 'duplicate', 'rejected', 'deletion_cancelled', 'exhausted')))`,
     ),
   ],
 );
@@ -13699,10 +13943,13 @@ export const fullSchema = {
   invitations,
   projects,
   projectGitRemotes,
+  remoteBranchRules,
+  remoteHookReconciles,
   accountIntegrations,
   gitlabInstanceIdReservations,
   accountIntegrationProjects,
   webhookDeliveries,
+  webhookInstallationTargets,
   integrationChangeEvents,
   githubAppInstallStates,
   accountIntegrationEntities,

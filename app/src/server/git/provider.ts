@@ -1,3 +1,4 @@
+import { setupActorSchema, lockSetupDispatch, type SetupActor } from "./setup-actor";
 import {
   createSendWitness,
   withUnsentDispatchContention,
@@ -65,12 +66,16 @@ import {
 } from "./remote-connection";
 import { lockRuntimeAuthorityGates } from "@/server/runtime/authority-gate";
 import { accountKeys } from "@/server/db/schema";
-import { providerOperationSchema, repositoryReadCapability } from "@/server/runtime/protocol";
+import {
+  providerOperationSchema,
+  repositoryHookCapability,
+  repositoryReadCapability,
+} from "@/server/runtime/protocol";
 import {
   assertWebhookRegistrationFence,
   type WebhookRegistrationFence,
 } from "@/server/git/webhook-registration";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { bindingMatches, gitTransportTokenBinding, type SealedEnvelope } from "@/lib/sealed-secret";
 import {
@@ -160,6 +165,7 @@ export interface HookCleanupLeaseOwner {
 }
 interface ProviderSnapshot {
   remote?: RemoteAnchor;
+  setupActor?: SetupActor;
   frozenForgeAuthority?: ForgeFrozenAuthority;
   webhookFence?: WebhookRegistrationFence;
   hookCleanup?: HookCleanupLeaseOwner;
@@ -211,7 +217,7 @@ function credentialOp(op: ProviderOperation): GitCredentialOp {
   }
 }
 
-function providerError(
+export function providerError(
   error: ProviderError,
   provider: GitProviderError["wireProvider"],
   op: ProviderOperation,
@@ -414,7 +420,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       if (options.signal?.aborted) throw unsentProviderDeadline("Repository operation cancelled");
       const runtime = await selectRuntimeForProviderOp(this.db, {
         ...this.snapshot,
-        requiredCapability: repositoryReadCapability(op),
+        requiredCapability: repositoryHookCapability(op) ?? repositoryReadCapability(op),
       });
       const authority = authorityForRuntime(runtime.id);
       if (
@@ -465,6 +471,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
           ? remoteDispatchPolicy.fence(context, {
               ...common,
               anchor: remote,
+              setupActor: this.snapshot.setupActor,
               kid: credential.envelope.kid,
               expiresAt: credential.expiresAt?.getTime() ?? null,
             })
@@ -594,6 +601,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
               cause: failure,
               wireDetail: failure.wireDetail,
               wireProvider: failure.wireProvider,
+              mutationUnsent: failure.mutationUnsent,
             });
           throw failure;
         }
@@ -1142,6 +1150,7 @@ interface SnapshotProviderInput {
   forgeRepoId?: string | null;
   taskId?: string;
   actor: GitActor;
+  setupActor?: SetupActor;
   credential?: ResolvedGitCredential;
 }
 
@@ -1162,6 +1171,7 @@ export async function createGitProviderForSnapshot(
     webhookFence: snapshot.webhookFence,
     hookCleanup: snapshot.hookCleanup,
     verificationEnvelope: snapshot.envelope,
+    setupActor: snapshot.setupActor,
     resolve: (op, operation, fresh, targetKind) => {
       if (
         snapshot.provider === "github" &&
@@ -1440,6 +1450,7 @@ async function assertDeletionHookTeardown(
     .where(
       and(
         eq(projectHookCleanups.id, owner.id),
+        isNull(projectHookCleanups.remoteId),
         eq(projectHookCleanups.projectId, projectId),
         eq(projectHookCleanups.claimToken, owner.claimToken),
         sql`${projectHookCleanups.claimUntil} > clock_timestamp()`,
@@ -1456,6 +1467,7 @@ const providerDispatchPolicy = defineDispatchPolicy(
       id: z.string(),
     }),
     snapshot: z.object({
+      setupActor: setupActorSchema.optional(),
       frozenForgeAuthority: forgeFrozenAuthoritySchema.optional(),
       accountId: z.string(),
       provider: z.enum(["github", "gitlab"]),
@@ -1519,6 +1531,8 @@ const providerDispatchPolicy = defineDispatchPolicy(
         withLockSite("provider dispatch fence", () =>
           db.transaction(async (tx) => {
             await prepareProviderDispatchAccount(tx, snapshot.accountId);
+            if (snapshot.setupActor)
+              await lockSetupDispatch(tx, snapshot.accountId, snapshot.setupActor);
             await authority.assertHeld(tx);
             // Only installation/grant authority precedes runtime ownership. Frozen
             // project and credential locks belong after runtime admission.
@@ -1540,7 +1554,12 @@ const providerDispatchPolicy = defineDispatchPolicy(
               const [cleanup] = await tx
                 .select({ projectId: projectHookCleanups.projectId })
                 .from(projectHookCleanups)
-                .where(eq(projectHookCleanups.id, snapshot.hookCleanup.id));
+                .where(
+                  and(
+                    eq(projectHookCleanups.id, snapshot.hookCleanup.id),
+                    isNull(projectHookCleanups.remoteId),
+                  ),
+                );
               if (!cleanup)
                 throw new GitProviderError("Hook cleanup owner changed", null, "forbidden");
               return cleanup.projectId ?? undefined;
@@ -1659,7 +1678,7 @@ const providerDispatchPolicy = defineDispatchPolicy(
   },
 );
 
-async function assertProviderRuntime(tx: Tx, runtime: { id: string }, accountId: string) {
+export async function assertProviderRuntime(tx: Tx, runtime: { id: string }, accountId: string) {
   const runtimePredicate = eq(runtimes.id, runtime.id);
   const [current] = await acquireRowLocks(tx, {
     site: "provider dispatch runtime",
@@ -1738,6 +1757,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
   z.strictObject({
     runtime: z.strictObject({ id: z.string() }),
     anchor: z.lazy(() => remoteAnchorSchema),
+    setupActor: setupActorSchema.optional(),
     kid: z.string(),
     expiresAt: z.number().nullable(),
     op: providerOperationSchema,
@@ -1746,7 +1766,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
   }),
   async (
     { db, authority },
-    { runtime, anchor, kid, expiresAt, op, deadlineAt, nonWaiting },
+    { runtime, anchor, setupActor, kid, expiresAt, op, deadlineAt, nonWaiting },
     dispatch,
   ) => {
     if (!dispatch) return;
@@ -1759,6 +1779,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
         withLockSite("remote provider dispatch", () =>
           db.transaction(async (tx) => {
             await lockRemoteCoverage(tx, anchor.accountId, async () => {
+              if (setupActor) await lockSetupDispatch(tx, anchor.accountId, setupActor);
               await lockRuntimeAuthorityGates(tx, [runtime.id], "share", { noWait: true });
               await authority.assertHeld(tx);
             });

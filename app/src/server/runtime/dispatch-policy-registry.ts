@@ -1,6 +1,7 @@
 import type { DispatchPolicy } from "./dispatch-policy-schema";
 import { CommandNotDispatchedError } from "./command-errors";
 import type { z } from "zod";
+import type { RuntimeCommandBody } from "./protocol";
 import type { AppDb } from "@/server/db/client";
 import { replicaValueSchema, type ReplicaValue } from "@/server/replica/transport";
 import type { AppDbOrTx, SessionAuthority } from "./session-authority";
@@ -17,6 +18,7 @@ export interface DispatchPolicyContext {
   db: AppDb;
   authority: SessionAuthority;
   writer?: AppDbOrTx;
+  command?: RuntimeCommandBody;
 }
 type Executor = (
   context: DispatchPolicyContext,

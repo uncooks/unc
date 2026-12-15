@@ -1,3 +1,5 @@
+import { projectRemotesRouter } from "@/server/trpc/routers/project-remotes";
+import { onboardingDraftSchema } from "@/lib/onboarding";
 import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { createTRPCClient, httpLink } from "@trpc/client";
@@ -12,6 +14,9 @@ import {
   integrationChangeEvents,
   members,
   projects,
+  projectGitRemotes,
+  tasks,
+  onboardingProgress,
   projectWebhookReconciles,
   secrets,
 } from "@/server/db/schema";
@@ -84,6 +89,7 @@ describe("account Git PAT administration", () => {
   let accountId: string;
   let actorUserId: string;
   let send: Mock<typeof commands.sendRuntimeCommand>;
+  let probeId: string | undefined;
   let evidence: Map<string, Verification>;
 
   beforeEach(async () => {
@@ -99,6 +105,7 @@ describe("account Git PAT administration", () => {
     actorUserId = signed.userId;
     ctx = await createTRPCContext(signed.headers);
     caller = appRouter.createCaller(ctx);
+    probeId = undefined;
     evidence = new Map([
       [alpha, proof(alpha, "42")],
       [beta, proof(beta, "43")],
@@ -108,6 +115,20 @@ describe("account Git PAT administration", () => {
     send = checkedSpyOn(commands, "sendRuntimeCommand");
     send.mockImplementation(async (...args) => {
       const command = args[1];
+      if (command.type === "ProviderOp" && command.op.type === "probe") {
+        const reply = evidence.get(command.repoUrl);
+        return {
+          ...(await acceptRuntimeCommand(...args)),
+          result: {
+            ok: true,
+            value: {
+              gitProvider: command.provider,
+              defaultBranch: "main",
+              repoId: probeId ?? (reply && "repoId" in reply ? reply.repoId : "42"),
+            },
+          },
+        };
+      }
       if (command.type !== "ProviderOp" || command.op.type !== "verifyGitPatRepository") {
         throw new Error(`Unexpected runtime command: ${command.type}`);
       }
@@ -120,6 +141,7 @@ describe("account Git PAT administration", () => {
 
   afterEach(async () => {
     send.mockRestore();
+    vi.unstubAllEnvs();
     resetRuntimeConnectionsForTests();
     await destroyTestDatabase(pglite);
   });
@@ -225,9 +247,241 @@ describe("account Git PAT administration", () => {
     }
     return {
       caller: appRouter.createCaller(await createTRPCContext(user.headers)),
+      remotes: projectRemotesRouter.createCaller(await createTRPCContext(user.headers)),
       organizationId: user.organizationId,
     };
   }
+
+  it("uses only All on ordinary create, rejects credential fields and projects safe pinned defaults", async () => {
+    const api = projectRemotesRouter.createCaller(ctx);
+    const target = { accountId, repoUrl: alpha };
+    const request = { accountId, slug: "example" };
+    const withToken = { ...request, gitToken: await token() };
+    const withChoice = { ...target, connection: { kind: "pat" } };
+    await expect(api.createForAccount(withToken)).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(api.probe(withChoice)).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(api.probe(target)).rejects.toThrow(/Integrations/);
+    await connect();
+    const pat = await input();
+    const { integrationId } = await caller.accountGitPat.create(pat);
+    await expect(api.probe(target)).rejects.toThrow(/Integrations/);
+    await caller.accountGitPat.setAccess({
+      ...(await baseline(integrationId)),
+      access: { mode: "all_projects" },
+    });
+    expect(await api.coverage(target)).toMatchObject({ ready: true, kind: "pat", integrationId });
+    const preview = await api.probe(target);
+    const created = await api.createForAccount({ ...request, preview });
+    const view = await api.get({ accountId, projectId: created.id });
+    expect(view.remotes).toMatchObject([
+      {
+        name: "origin",
+        isDefault: true,
+        forgeRepoId: "42",
+        connection: { integrationId, ready: true },
+      },
+    ]);
+    expectNoEnvelope(view, pat.token.envelope);
+    expect(await api.list({ accountId })).toContainEqual(view);
+    const seeded = await db.select().from(tasks).where(eq(tasks.projectId, created.id));
+    expect(seeded.length).toBeGreaterThan(0);
+    expect(
+      seeded.every((t) => t.remoteId === view.defaultRemoteId && t.baseBranch === "main"),
+    ).toBe(true);
+    await caller.accountGitPat.create({ ...(await input()), access: { mode: "all_projects" } });
+    await expect(api.probe(target)).rejects.toThrow(/More than one integration.*integrations/i);
+    await expect(api.createForAccount({ ...request, slug: "tied", preview })).rejects.toThrow(
+      /More than one/,
+    );
+    expect(await api.list({ accountId })).toHaveLength(1);
+  });
+
+  it("rejects a preview moved across GitLab origins even with identical immutable IDs", async () => {
+    await connect();
+    const api = projectRemotesRouter.createCaller(ctx);
+    const second = "https://another.gitlab.test/Team/Subgroup/Alpha";
+    evidence.set(second, proof(second, "45", "gitlab"));
+    for (const repo of [nested, second]) {
+      await caller.accountGitPat.create({
+        accountId,
+        gitProvider: "gitlab",
+        repoUrls: [repo],
+        token: await token(firstToken, repo),
+        access: { mode: "all_projects" },
+      });
+    }
+    const preview = await api.probe({ accountId, repoUrl: nested });
+    const other = await api.probe({ accountId, repoUrl: second });
+    expect(other.forgeRepoId).toBe(preview.forgeRepoId);
+    await expect(
+      api.createForAccount({ accountId, slug: "stale", preview: { ...preview, repoUrl: second } }),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(await api.list({ accountId })).toEqual([]);
+  });
+
+  it("permits no Git without a runtime, consumes skip once and leaves seeds unpinned", async () => {
+    const api = projectRemotesRouter.createCaller(ctx);
+    await api.createForAccount({ accountId, slug: "notes" });
+    await db.insert(onboardingProgress).values({
+      userId: actorUserId,
+      accountId,
+      step: "project",
+      revision: 4,
+      draft: onboardingDraftSchema.parse({ connectRepository: false }),
+    });
+    const request = { accountId, slug: "skip", revision: 4 };
+    await expect(api.createOnboarding({ ...request, gitToken: await token() })).rejects.toThrow();
+    await api.createOnboarding(request);
+    await expect(api.createOnboarding({ ...request, slug: "duplicate" })).rejects.toThrow();
+    expect((await db.select().from(onboardingProgress))[0]?.completedAt).toBeTruthy();
+    expect((await api.list({ accountId })).map((v) => v.defaultRemoteId)).toEqual([null, null]);
+    const seeded = await db.select().from(tasks);
+    expect(seeded.length).toBeGreaterThan(0);
+    expect(seeded.every((t) => t.remoteId === null)).toBe(true);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("honors flushed Skip → Back draft, distinguishes runtime and PAT failures, and binds both verifications to preview", async () => {
+    vi.stubEnv("UNC_E2E_REAL_GIT", "1");
+    const api = projectRemotesRouter.createCaller(ctx);
+    const gitToken = await token();
+    const draft = onboardingDraftSchema.parse({
+      source: "pat",
+      repoUrl: alpha,
+      connectRepository: false,
+    });
+    await db.insert(onboardingProgress).values({
+      userId: actorUserId,
+      accountId,
+      step: "git",
+      revision: 6,
+      draft,
+      sources: { github: false, gitlab: false, pat: true },
+    });
+    const git = { accountId, gitToken, step: "git" as const, repoUrl: alpha, revision: 6 };
+    await expect(api.probeOnboarding({ ...git, revision: 5 })).rejects.toMatchObject({
+      code: "CONFLICT",
+    });
+    await expect(api.probeOnboarding(git)).rejects.toMatchObject({
+      message: "repository_runtime_required",
+    });
+    await connect();
+    evidence.set(alpha, { denied: "write_denied" });
+    await expect(api.probeOnboarding(git)).rejects.toMatchObject({
+      code: "BAD_REQUEST",
+      message: "write_denied",
+    });
+    evidence.set(alpha, proof(alpha, "42"));
+    const chosen = await api.probeOnboarding(git);
+    await db
+      .update(onboardingProgress)
+      .set({ step: "project", revision: 7, draft: { ...draft, connectRepository: true } });
+    const preview = await api.probeOnboarding({ ...git, revision: 7, step: "project" });
+    expect(preview).toEqual(chosen);
+    const save = { accountId, revision: 7, slug: "first", gitToken, preview };
+    send.mockClear();
+    await expect(
+      api.createOnboarding({ ...save, preview: { ...preview, repoUrl: beta, forgeRepoId: "43" } }),
+    ).rejects.toThrow();
+    await expect(
+      api.probeOnboarding({ ...git, revision: 7, step: "project", repoUrl: beta }),
+    ).rejects.toThrow();
+    expect(send).not.toHaveBeenCalled();
+    evidence.set(alpha, proof(alpha, "99"));
+    await expect(api.createOnboarding(save)).rejects.toThrow();
+    probeId = "42";
+    await expect(api.createOnboarding(save)).rejects.toThrow("git_pat_changed");
+    await assertEmpty();
+    expect(await api.list({ accountId })).toEqual([]);
+    expect((await db.select().from(onboardingProgress))[0]).toMatchObject({
+      revision: 7,
+      completedAt: null,
+    });
+    evidence.set(alpha, proof(alpha, "42"));
+    await db.execute(
+      sql`alter table account_integration_projects add constraint block_grant check(false)`,
+    );
+    await expect(api.createOnboarding(save)).rejects.toThrow();
+    await db.execute(sql`alter table account_integration_projects drop constraint block_grant`);
+    await assertEmpty();
+    expect(await api.list({ accountId })).toEqual([]);
+    expect((await db.select().from(onboardingProgress))[0]).toMatchObject({
+      revision: 7,
+      completedAt: null,
+    });
+    const created = await api.createOnboarding(save);
+    const [integration] = await rows();
+    expect(integration).toMatchObject({
+      accessMode: "selected_projects",
+      coverage: [{ repoUrl: alpha, forgeRepoId: "42" }],
+    });
+    expect(await grants(integration?.id ?? "")).toEqual([{ projectId: created.id }]);
+    expect((await db.select().from(onboardingProgress))[0]?.completedAt).toBeTruthy();
+    expect((await db.select().from(secrets)).filter((s) => s.scope === "project")).toEqual([]);
+    expectNoEnvelope(await api.list({ accountId }), gitToken.envelope);
+    await expect(api.createOnboarding(save)).rejects.toThrow();
+  });
+
+  it("adds same-branch remotes with stale, access and identity fences, then removes to zero and reuses origin", async () => {
+    const api = projectRemotesRouter.createCaller(ctx);
+    const target = { accountId, projectId: p1 };
+    await seedProject(p1);
+    await seedAccount(db, { id: foreignAccountId, slug: "foreign" });
+    await seedProject(p4, foreignAccountId);
+    await connect();
+    await caller.accountGitPat.create({
+      ...(await input([alpha, beta])),
+      access: { mode: "selected_projects", projectIds: [p1] },
+    });
+    const first = await api.probe({ ...target, repoUrl: alpha });
+    const version = (await api.get(target)).version;
+    const add = { ...target, version, preview: first };
+    send.mockClear();
+    const outsider = await otherActor();
+    await expect(outsider.remotes.probe({ ...target, repoUrl: alpha })).rejects.toThrow();
+    await expect(outsider.remotes.add(add)).rejects.toThrow();
+    await expect(api.add({ ...add, projectId: p4 })).rejects.toThrow();
+    expect(send).not.toHaveBeenCalled();
+    await expect(
+      api.add({ ...add, preview: { ...first, origin: gitlabOrigin } }),
+    ).rejects.toThrow();
+    const a = await api.add(add);
+    const preview = await api.probe({ ...target, repoUrl: beta });
+    await expect(api.add({ ...add, preview, name: "dev" })).rejects.toThrow();
+    const b = await api.add({
+      ...target,
+      preview,
+      name: "DEV",
+      version: (await api.get(target)).version,
+    });
+    const two = await api.get(target);
+    expect(two.remotes.map((r) => r.defaultBranch)).toEqual(["main", "main"]);
+    const edit = { ...target, version: two.version };
+    await expect(api.remove({ ...edit, ...a })).rejects.toThrow(/another default/);
+    await api.setDefault({ ...edit, ...b });
+    await expect(api.remove({ ...edit, ...a })).rejects.toThrow(/changed/);
+    const current = async () => ({ ...target, version: (await api.get(target)).version });
+    await api.updateBranch({ ...(await current()), ...b, defaultBranch: "stable/v2" });
+    expect((await api.get(target)).remotes.find((r) => r.id === a.remoteId)?.defaultBranch).toBe(
+      "main",
+    );
+    await api.remove({ ...(await current()), ...a });
+    await api.remove({ ...(await current()), ...b });
+    expect(await api.get(target)).toMatchObject({ remotes: [], defaultRemoteId: null });
+    await expect(api.add(add)).rejects.toMatchObject({ code: "CONFLICT" });
+    await db.execute(
+      sql`insert into project_hook_reconciles(project_id,due_at) values (${p1},date_trunc('milliseconds', now()))`,
+    );
+    await expect(api.add({ ...(await current()), preview: first })).rejects.toThrow(
+      /hook reconcile/,
+    );
+    await db.execute(sql`delete from project_hook_reconciles where project_id=${p1}`);
+    const replacement = await api.add({ ...(await current()), preview: first });
+    expect(replacement.remoteId).not.toBe(a.remoteId);
+    expect(
+      (await db.select().from(projectGitRemotes)).filter((r) => r.state === "retired"),
+    ).toHaveLength(2);
+  });
 
   it.each([
     { gitProvider: "github", repoUrls: [alpha, beta], repoIds: ["42", "43"] },
@@ -1483,7 +1737,28 @@ describe("account Git PAT administration", () => {
         { hasPat: false },
       ),
     ).toMatchObject({ candidates: [], connection: { ready: false } });
-    expect(await db.select().from(integrationChangeEvents)).toEqual([]);
+    expect(
+      await db.select().from(integrationChangeEvents).orderBy(integrationChangeEvents.id),
+    ).toMatchObject([
+      {
+        accountId,
+        integrationId,
+        provider: "git_pat",
+        kind: "bound",
+        lifecycleRevision: 0,
+        accessRevision: 0,
+        consumedAt: null,
+      },
+      {
+        accountId,
+        integrationId,
+        provider: "git_pat",
+        kind: "access_changed",
+        lifecycleRevision: 0,
+        accessRevision: 1,
+        consumedAt: null,
+      },
+    ]);
     expect(await db.select().from(projectWebhookReconciles)).toEqual([]);
 
     await putSealedSecret(db, { accountId, ...slot(integrationId), ...(await token(secondToken)) });
