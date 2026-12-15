@@ -1277,7 +1277,17 @@ describePostgres("project remote storage", () => {
         .select()
         .from(integrationInboxDeliveries)
         .where(eq(integrationInboxDeliveries.id, admitted.delivery.id));
-      expect(settled).toMatchObject({ status: "settled", decision: "created" });
+      expect(
+        {
+          connectionKey,
+          createProjectId: settled?.createProjectId,
+          status: settled?.status,
+          decision: settled?.decision,
+          reason: settled?.reason,
+          routingTrace: settled?.routingTrace,
+        },
+        "legacy issue routing through the published binding",
+      ).toMatchObject({ status: "settled", decision: "created", reason: null });
       const taskId = must(settled?.taskId, "task created by scalar occurrence");
       const [receipt] = await db
         .select()
@@ -1307,7 +1317,11 @@ describePostgres("project remote storage", () => {
       ...priorPayload,
       installation: { id: nativeInstallationId },
       repository: { id: Number(secondRoot.forgeRepoId), html_url: secondRoot.repoUrl },
-      issue: { ...priorPayload.issue, html_url: `${secondRoot.repoUrl}/issues/17` },
+      issue: {
+        ...priorPayload.issue,
+        html_url: `${secondRoot.repoUrl}/issues/17`,
+        body: `@unc ${nativeProjectId} discuss the readiness checklist`,
+      },
     };
     const [installation] = await db
       .select({
@@ -1750,7 +1764,7 @@ describePostgres("project remote storage", () => {
         installation: { id: nativeInstallationId },
         repository: { id: Number(secondRoot.forgeRepoId), html_url: secondRoot.repoUrl },
         issue: {
-          ...fixture.prior.payload.issue,
+          ...fixture.nativePrior.payload.issue,
           number: 18,
           html_url: `${secondRoot.repoUrl}/issues/18`,
         },
