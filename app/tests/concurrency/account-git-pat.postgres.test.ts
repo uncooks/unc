@@ -93,6 +93,7 @@ import {
   type PostgresTestEnv,
 } from "../helpers/postgres";
 import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
+import { installTestCodeTarget } from "../helpers/code-target";
 import { scaffoldTask } from "../helpers/fixtures";
 import { testSignalContext } from "../helpers/runtime-signal";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
@@ -664,14 +665,29 @@ describePostgres("SSH final permission against repository replacement and signed
     },
   );
 
-  it.each(policyRaces)(
-    "holds the signed-policy publication lock through the physical reply (initial $existing, relay=$relay)",
-    async ({ existing, relay }) => {
+  it.each([
+    ...policyRaces.map((race) => ({ ...race, ownership: "current" as const })),
+    { existing: "false", relay: false, ownership: "stale checkout" },
+    { existing: "absent", relay: true, ownership: "changed lease" },
+  ] as const)(
+    "orders policy publication after the allow and settles a landed push (initial $existing, relay=$relay, $ownership)",
+    async ({ existing, relay, ownership }) => {
       const f = await sshFixture();
+      const initialHeadSha = "a".repeat(40);
+      const landedHeadSha = "b".repeat(40);
+      const newerHeadSha = "c".repeat(40);
+      await installTestCodeTarget(seed.db, f.taskId, { initialHeadSha });
       await createObserver(f, true);
       await seedRule(f, existing);
       const push = await admit(f);
       expect(await drive(f, push.pushId)).toMatchObject({ state: "running" });
+      expect(sent).toEqual([
+        expect.objectContaining({
+          type: "GitPushSsh",
+          pushId: push.pushId,
+          expectedRemoteHeadSha: initialHeadSha,
+        }),
+      ]);
       const args = permissionArgs(f, push.pushId);
       const ackGate = makeGate();
       const replyGate = gateBeforeCommit(request);
@@ -724,6 +740,46 @@ describePostgres("SSH final permission against repository replacement and signed
         atRuleAck = undefined;
         await expect(publishRule(f)).resolves.toBe(true);
         expect(await readRule(f)).toBe(true);
+
+        const readLease = async () => {
+          const [task] = await env.readCommitted<{ code_target_remote_head_sha: string | null }>(
+            "SELECT code_target_remote_head_sha FROM tasks WHERE id = $1",
+            [f.taskId],
+          );
+          return task?.code_target_remote_head_sha;
+        };
+        expect(await readLease()).toBe(initialHeadSha);
+        if (ownership === "stale checkout")
+          await writer.db
+            .update(agents)
+            .set({ turnIncarnationId: randomUUID() })
+            .where(eq(agents.id, f.coordinator.id));
+        if (ownership === "changed lease")
+          await writer.db
+            .update(tasks)
+            .set({ codeTargetRemoteHeadSha: newerHeadSha })
+            .where(eq(tasks.id, f.taskId));
+
+        expect(
+          await signal(f, {
+            type: "GitPushFinished",
+            pushId: push.pushId,
+            branch: "b1",
+            headSha: landedHeadSha,
+          }),
+        ).toMatchObject({ ack: "completed" });
+        const [settled] = await env.readCommitted<{ state: string; head_sha: string | null }>(
+          "SELECT state, head_sha FROM git_push_requests WHERE id = $1",
+          [push.pushId],
+        );
+        expect(settled).toMatchObject({ state: "succeeded", head_sha: landedHeadSha });
+        expect(await readLease()).toBe(
+          ownership === "current"
+            ? landedHeadSha
+            : ownership === "changed lease"
+              ? newerHeadSha
+              : initialHeadSha,
+        );
       } finally {
         ackGate.release();
         replyGate.release();
