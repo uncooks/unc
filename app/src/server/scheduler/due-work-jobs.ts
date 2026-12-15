@@ -1,3 +1,4 @@
+import { sweepExpiredTaskRetentionWitnesses } from "@/server/db/task-retention-components";
 import { storageMaintenancePlanCases } from "@/server/storage/maintenance";
 import { retainedDocumentApplicationCandidatesQuery } from "@/server/engine/results/document-application-owner";
 import { runtimeEffectDueSql } from "./runtime-probes";
@@ -1094,6 +1095,7 @@ export function registerSchedulerDueWorkJobs(
           concurrency: 1,
           claim: async (connection) => {
             await sweepReleasedDocuments(connection);
+            await sweepExpiredTaskRetentionWitnesses(connection);
             return [];
           },
           run: () => Promise.resolve({ next: null }),

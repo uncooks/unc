@@ -108,7 +108,10 @@ export async function stageWeakRetentionGraph(
   `);
   await tx.execute(sql`INSERT INTO pg_temp.retention_graph_config VALUES (${seed.accountId}, 0)`);
 
-  const legacyNeighbors = taskRetentionNeighborsSql(sql.raw("r.project_id"), sql.raw("r.id"));
+  const legacyNeighbors = taskRetentionNeighborsSql(
+    sql.raw("retention_member.project_id"),
+    sql.raw("retention_member.id"),
+  );
   for (;;) {
     // Only static SQL fragments are interpolated inside the dollar-quoted body.
     await tx.execute(
@@ -126,8 +129,8 @@ export async function stageWeakRetentionGraph(
             SELECT id, queue_id FROM pg_temp.retention_nodes
             WHERE queue_id > visited_through ORDER BY queue_id LIMIT 256
           ), incident AS MATERIALIZED (
-            SELECT r.id AS holder, neighbor.id AS source, NULL::text AS attachment
-            FROM frontier f JOIN tasks r ON r.id = f.id
+            SELECT retention_member.id AS holder, neighbor.id AS source, NULL::text AS attachment
+            FROM frontier f JOIN tasks retention_member ON retention_member.id = f.id
             CROSS JOIN LATERAL (${legacyNeighbors}) neighbor
             UNION ALL
             SELECT found.task_id, found.retention_source_task_id, found.id

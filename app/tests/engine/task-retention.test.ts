@@ -1,3 +1,5 @@
+import { must } from "../helpers/assert";
+import * as retentionComponents from "@/server/db/task-retention-components";
 import {
   discoverTaskRetentionComponent,
   proveTaskRetentionComponent,
@@ -537,6 +539,155 @@ describe("drainRetentionJobs", () => {
       });
       await sweepExpiredTaskRetentionWitnesses(db, new Date(now.getTime() + 16 * 60_000));
       expect(await db.select().from(taskRetentionBlockedWitnesses)).toEqual([]);
+    },
+  );
+
+  it("expires a cross-project cycle from its only scheduled member after every policy matures", async () => {
+    const a = await scaffoldTask(db, { taskStatus: "completed", withWorker: false });
+    const b = await scaffoldTask(db, {
+      accountId: a.accountId,
+      userId: a.userId,
+      taskStatus: "completed",
+      withWorker: false,
+    });
+    const owners = [a, b].sort((x, y) => x.taskId.localeCompare(y.taskId));
+    const first = must(owners[0], "first cycle member");
+    const initiating = must(owners[1], "second cycle member");
+    await db.insert(taskAttachments).values(
+      (
+        [
+          [a, b],
+          [b, a],
+        ] as const
+      ).map(([holder, source]) => ({
+        id: holder.taskId,
+        accountId: a.accountId,
+        taskId: holder.taskId,
+        taskProjectId: holder.projectId,
+        retentionSourceTaskId: source.taskId,
+        sourceProjectId: source.projectId,
+        kind: "task" as const,
+        independent: true,
+      })),
+    );
+    const now = new Date();
+    for (const [member, days] of [
+      [first, 30],
+      [initiating, 10],
+    ] as const) {
+      await db
+        .update(projects)
+        .set({ taskDataRetentionDays: days, repoUrl: `https://example.com/${member.projectId}` })
+        .where(eq(projects.id, member.projectId));
+      await db
+        .update(taskStates)
+        .set({ finishedAt: new Date(now.getTime() - 20 * DAY_MS) })
+        .where(eq(taskStates.taskId, member.taskId));
+      await db
+        .update(tasks)
+        .set({ taskDataRetentionDueAt: member === initiating ? now : null })
+        .where(eq(tasks.id, member.taskId));
+    }
+    const maturity = new Date(now.getTime() + 10 * DAY_MS);
+    await expect(drainDueJob(db, "task-data-retention", now)).resolves.toMatchObject({
+      claimed: 1,
+      failed: 0,
+    });
+    expect((await taskRow(db, initiating.taskId))?.taskDataRetentionDueAt).toEqual(maturity);
+    expect((await taskRow(db, first.taskId))?.taskDataRetentionDueAt).toBeNull();
+    vi.mocked(cleanupTaskWorktrees).mockClear();
+    await expect(drainDueJob(db, "task-data-retention", maturity)).resolves.toMatchObject({
+      claimed: 1,
+      failed: 0,
+    });
+    expect(await db.select().from(tasks)).toEqual([]);
+    expect(await db.select().from(taskAttachments)).toEqual([]);
+    expect(
+      vi.mocked(cleanupTaskWorktrees).mock.calls.map(([, id, repoUrl]) => [id, repoUrl]),
+    ).toEqual(owners.map((member) => [member.taskId, `https://example.com/${member.projectId}`]));
+  });
+
+  it.each(["oldest-first", "newest-first"] as const)(
+    "drains an oversized %s scheduler chain with one cold graph and rearms a released source",
+    async (direction) => {
+      const oldest = await scaffoldTask(db, {
+        taskStatus: "completed",
+        withWorker: false,
+        taskNumber: 1,
+      });
+      const ids = [oldest.taskId];
+      for (let number = 2; number <= 9; number++)
+        ids.push(await createProjectTask(db, oldest, { number, status: "completed" }));
+      const latest = must(ids.at(-1), "chain tip");
+      await db.insert(taskAttachments).values(
+        ids.slice(1).map((id, index) => ({
+          id: `scheduled-chain-${String(index)}`,
+          accountId: oldest.accountId,
+          taskId: id,
+          taskProjectId: oldest.projectId,
+          retentionSourceTaskId: must(ids[index], "chain predecessor"),
+          sourceProjectId: oldest.projectId,
+          kind: "task" as const,
+          independent: true,
+        })),
+      );
+      const order = direction === "oldest-first" ? ids : [...ids].reverse();
+      const now = new Date();
+      await db
+        .update(projects)
+        .set({ taskDataRetentionDays: 30 })
+        .where(eq(projects.id, oldest.projectId));
+      for (const [index, id] of order.entries()) {
+        // Keep the unpinned tip in place until the first due-work drain ends.
+        await db
+          .update(taskStates)
+          .set({ finishedAt: new Date(now.getTime() - (id === latest ? 29 : 40) * DAY_MS) })
+          .where(eq(taskStates.taskId, id));
+        await db
+          .update(tasks)
+          .set({ taskDataRetentionDueAt: new Date(now.getTime() - (ids.length - index) * 1000) })
+          .where(eq(tasks.id, id));
+      }
+      const original = retentionComponents.discoverTaskRetentionComponent;
+      const discovery = vi
+        .spyOn(retentionComponents, "discoverTaskRetentionComponent")
+        .mockImplementation((connection, input) =>
+          original(connection, { ...input, memoryBudget: { nodes: 2, edges: 2 } }),
+        );
+      const observed = observeTestDatabase(pglite);
+      try {
+        await expect(
+          drainDueJob(observed.db, "task-data-retention", now, { limit: 1 }),
+        ).resolves.toMatchObject({ claimed: ids.length, failed: 0 });
+        expect(discovery.mock.calls.map(([, input]) => input.taskId)).toEqual(order);
+        expect(
+          observed.queries.filter(({ sql }) => sql.includes("CREATE TEMP TABLE retention_edges")),
+        ).toHaveLength(1);
+        expect(
+          observed.queries.filter(({ sql }) => sql.includes("CREATE TEMP TABLE retention_dfs")),
+        ).toHaveLength(1);
+        expect(await db.select().from(taskRetentionBlockedWitnesses)).toHaveLength(ids.length - 1);
+        // Wake the tip with its deadline now met and confirm one-way release
+        // wakes its surviving source before any memo expiry is needed.
+        await db
+          .update(taskStates)
+          .set({ finishedAt: new Date(now.getTime() - 40 * DAY_MS) })
+          .where(eq(taskStates.taskId, latest));
+        await db.update(tasks).set({ taskDataRetentionDueAt: now }).where(eq(tasks.id, latest));
+        await expect(
+          drainDueJob(observed.db, "task-data-retention", now, { limit: 1, maxBatches: 1 }),
+        ).resolves.toMatchObject({ claimed: 1, failed: 0 });
+        expect(await taskExists(db, latest)).toBe(false);
+        expect(
+          (await taskRow(db, must(ids.at(-2), "released source")))?.taskDataRetentionDueAt,
+        ).toEqual(now);
+        await expect(
+          drainDueJob(observed.db, "task-data-retention", now, { limit: 1 }),
+        ).resolves.toMatchObject({ claimed: ids.length - 1, failed: 0 });
+        expect(await db.select().from(tasks)).toEqual([]);
+      } finally {
+        discovery.mockRestore();
+      }
     },
   );
 
