@@ -5890,6 +5890,11 @@ describe("loop schedule trigger", () => {
           agentId: String(owner.coordinator.id),
           pushId: id,
           repoUrl: "https://github.com/acme/api",
+          verifiedOwner: {
+            provider: "github",
+            forgeOrigin: "https://github.com",
+            repositoryId: "7",
+          },
           branch: "feature/evidence",
           gitToken: null,
           authScheme: null,

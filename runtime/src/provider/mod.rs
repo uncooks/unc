@@ -258,3 +258,53 @@ async fn resolve_user(t: &Transport, login: &str) -> transport::Result<Value> {
     }
     found.ok_or_else(|| ProviderError::class("not_found", "provider user not found"))
 }
+
+/// Probe inside the caller's owned blocking operation. The Git path is mutable,
+/// so a separate REST request does not guarantee identity during transfer:
+/// operators must exclude repository path reassignment while transfers run.
+pub(crate) fn verify_git_repository(
+    binding: &crate::repo::RepoBinding,
+    token: crate::kbs::SecretString,
+    auth: crate::types::GitAuthScheme,
+    ca: Option<&std::path::Path>,
+    budget: std::time::Duration,
+    shared_write_token: bool,
+) -> Result<(), git2::Error> {
+    let handle = tokio::runtime::Handle::try_current().map_err(|_| {
+        git2::Error::from_str("repository identity probe requires the runtime executor")
+    })?;
+    handle
+        .block_on(transport::verify_git_repository(
+            binding, token, auth, ca, budget,
+        ))
+        .map_err(|error| {
+            let mismatch = error.class == "repository_identity_mismatch";
+            if shared_write_token && matches!(error.http_status, Some(401 | 403)) {
+                return git2::Error::new(
+                    git2::ErrorCode::Auth,
+                    git2::ErrorClass::Http,
+                    crate::git_transport::TOKEN_REJECTED_MESSAGE,
+                );
+            }
+            if matches!(error.class, "deadline" | "transient")
+                && !error
+                    .http_status
+                    .is_some_and(|s| s < 500 && !matches!(s, 408 | 429))
+            {
+                return git2::Error::new(
+                    git2::ErrorCode::Timeout,
+                    git2::ErrorClass::Net,
+                    "repository identity probe timed out or connection reset",
+                );
+            }
+            git2::Error::new(
+                git2::ErrorCode::Auth,
+                git2::ErrorClass::Callback,
+                if mismatch {
+                    "repository identity or path differs from frozen authority"
+                } else {
+                    "repository identity could not be verified using the authorized probe"
+                },
+            )
+        })
+}

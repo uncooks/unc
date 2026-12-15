@@ -387,7 +387,8 @@ export function gitPushCommand(
   repoUrl: string,
   credential: ResolvedGitCredential,
   branch: string,
-  start: GitPushStart,
+  start: GitPushStart &
+    Pick<Extract<RuntimeCommandBody, { type: "GitPush" }>, "verifiedOwner" | "probeCredential">,
 ): Extract<RuntimeCommandBody, { type: "GitPush" }> {
   const { mergeCheckBase, ...rest } = start;
   return {
@@ -414,7 +415,15 @@ export function gitPushSshCommand(
   repoUrl: string,
   sshPrivateKey: SealedEnvelope,
   branch: string,
-  start: Omit<GitPushStart, "mergeCheckBase">,
+  start: Omit<GitPushStart, "mergeCheckBase"> &
+    Pick<
+      Extract<RuntimeCommandBody, { type: "GitPushSsh" }>,
+      | "taskId"
+      | "worktreePath"
+      | "expectedExecutionGeneration"
+      | "expectedSpawnIncarnationId"
+      | "verifiedOwner"
+    >,
 ): Extract<RuntimeCommandBody, { type: "GitPushSsh" }> {
   return { type: "GitPushSsh", agentId, repoUrl, sshPrivateKey, branch, ...start };
 }
@@ -634,21 +643,28 @@ export function listWorktreesCommand(
 }
 
 /**
- * Permanently delete an agent's Claude CLI session transcript directory on its
- * owning runtime. The runtime reconstructs the worktree cwd from `repoUrl` +
- * `agentId` and confines the delete to `<claude-config>/projects/`. Sent only
- * from permanent-delete paths (task-data retention, project delete) — never
- * normal terminal teardown, since a resumed task replays that transcript.
- *
- * A `null` `repoUrl` (repo-less project) is not "unknown" — it SELECTS the
- * scratch-workspace layout the runtime must hash instead. Omitting the field is
- * how that is expressed on the wire; see the `protocol.ts` schema comment.
+ * Retire the exact execution's persisted session and artifacts. The path is
+ * an opaque hint; the runtime uses durable evidence, not a prospective cwd.
  */
-export function purgeAgentSessionCommand(
-  repoUrl: string | null | undefined,
-  agentId: string,
-): RuntimeCommandBody {
-  return { type: "PurgeAgentSession", ...(repoUrl ? { repoUrl } : {}), agentId };
+export function purgeAgentSessionCommand(input: {
+  agentId: string;
+  taskId: string;
+  executionGeneration: number;
+  spawnIncarnationId: string;
+  worktreePath?: string;
+  repoUrl?: string | null;
+  verifiedOwner?: VerifiedRepositoryOwner;
+}): RuntimeCommandBody {
+  return {
+    type: "PurgeAgentSession",
+    agentId: input.agentId,
+    taskId: input.taskId,
+    expectedExecutionGeneration: input.executionGeneration,
+    expectedSpawnIncarnationId: input.spawnIncarnationId,
+    ...(input.worktreePath ? { worktreePath: input.worktreePath } : {}),
+    ...(input.repoUrl ? { repoUrl: input.repoUrl } : {}),
+    ...(input.verifiedOwner ? { verifiedOwner: input.verifiedOwner } : {}),
+  };
 }
 
 export function sendInputCommand(

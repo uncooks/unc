@@ -4,51 +4,67 @@ use crate::repo::{Preparation, RepoProgress, SpawnProgressPhase};
 use std::future::Future;
 
 const PREPARE_REPO_TIMEOUT: Duration = Duration::from_secs(300);
-pub(super) type WarmRegistry = Arc<std::sync::Mutex<HashMap<String, Arc<AtomicBool>>>>;
+type WarmKey = (String, crate::types::VerifiedRepoOwner);
+pub(super) type WarmRegistry = Arc<std::sync::Mutex<HashMap<WarmKey, Arc<AtomicBool>>>>;
 pub(super) type ProgressTx = watch::Sender<Option<(SpawnProgressPhase, Option<u8>)>>;
 
 struct WarmGuard {
     registry: WarmRegistry,
-    url: String,
+    key: WarmKey,
 }
 impl Drop for WarmGuard {
     fn drop(&mut self) {
-        self.registry.lock().unwrap().remove(&self.url);
+        self.registry.lock().unwrap().remove(&self.key);
     }
+}
+
+/// Initialize the reserved layout without switching paths. The caller owns
+/// the physical bucket lock for the whole blocking operation.
+pub(super) fn clone_or_resolve(
+    stores: &repo::RepoStore,
+    layout: &repo::RepoLayout,
+    binding: &repo::RepoBinding,
+    transport: &repo::RepoTransport,
+    preparation: &Preparation,
+) -> std::result::Result<repo::ResolvedRepo, crate::types::WorktreeCliError> {
+    stores.initialize(layout, binding, |staged| {
+        transport.clone_into(
+            staged,
+            crate::git_transport::SPAWN_NETWORK_RETRY,
+            Some(preparation),
+        )
+    })
 }
 
 impl RuntimeEngine {
     pub(super) async fn prepare_repo(
         &self,
         url: String,
+        owner: crate::types::VerifiedRepoOwner,
         token: crate::kbs::SecretString,
         auth: Option<crate::types::GitAuthScheme>,
         command_id: Option<String>,
     ) -> Result<()> {
-        if repo::repo_dir_name(&url).is_none() {
-            return Err(RuntimeError::Other(
-                "PrepareRepo: invalid repository URL".into(),
-            ));
-        }
-        let repos = self
-            .repos_dir
-            .clone()
-            .ok_or_else(|| RuntimeError::Other("--repos-dir required for PrepareRepo".into()))?;
-        let root = self.cleanup_roots.as_ref().map(|roots| roots.repos.clone());
+        let binding = repo_binding_for_command(&url, &owner)?;
+        let stores = self.repo_store()?.clone();
+        let layout = stores.provisional(&binding)?;
+        let bucket = layout.bucket().to_owned();
+        let key = (bucket.clone(), owner);
+        let ca = self.upstream_transport().ca_bundle;
         let cancel = Arc::new(AtomicBool::new(false));
         {
             let mut tasks = self.warm_repos.lock().unwrap();
             if self.shutting_down.load(Ordering::SeqCst) {
                 return Err(RuntimeError::Other("runtime shutting down".into()));
             }
-            if tasks.contains_key(&url) {
+            if tasks.contains_key(&key) {
                 return Ok(());
             }
-            tasks.insert(url.clone(), cancel.clone());
+            tasks.insert(key.clone(), cancel.clone());
         }
         let guard = WarmGuard {
             registry: self.warm_repos.clone(),
-            url: url.clone(),
+            key,
         };
         let locks = self.repo_locks.clone();
         let deadline = std::time::Instant::now() + PREPARE_REPO_TIMEOUT;
@@ -57,14 +73,13 @@ impl RuntimeEngine {
             let running_cancel = cancel.clone();
             let failure = async move {
                 // Guard ownership moves into the blocking job: cancellation must not admit a second clone.
-                let progress = locks.progress(&url).await;
+                let progress = locks.progress(&bucket).await;
                 let lock = tokio::select! {
-                    lock = locks.acquire(&url) => lock,
+                    lock = locks.acquire_normalized(&bucket) => lock,
                     _ = wait_cancelled(&cancel, deadline) => {
                         return Some((RuntimeFailureCause::Timeout, "repository warmup waited too long for its repository lock".into()));
                     },
                 };
-                let prepared_url = url.clone();
                 let waiting_cancel = cancel.clone();
                 let job = crate::blocking::run_blocking(move || {
                     let _guard = guard;
@@ -80,20 +95,10 @@ impl RuntimeEngine {
                         },
                         progress,
                     };
-                    let bare = repo::ensure_bare_clone_observed(
-                        &repos,
-                        root.as_ref(),
-                        &prepared_url,
-                        &token,
-                        auth,
-                        crate::git_transport::SPAWN_NETWORK_RETRY,
-                        &preparation,
-                    )?;
-                    repo::fetch_bare_repo_observed(
-                        &bare,
-                        &prepared_url,
-                        &token,
-                        auth,
+                    let transport = repo::RepoTransport::from_binding(&binding, &token, auth, None, ca.as_deref())?;
+                    let resolved = clone_or_resolve(&stores, &layout, &binding, &transport, &preparation)?;
+                    transport.fetch_observed(
+                        &resolved.bare().descriptor_path(),
                         crate::git_transport::SPAWN_NETWORK_RETRY,
                         &preparation,
                     )
@@ -222,18 +227,32 @@ pub(super) async fn with_reporter<T>(
 mod tests {
     use super::*;
 
+    fn owner(origin: &str) -> crate::types::VerifiedRepoOwner {
+        crate::types::VerifiedRepoOwner {
+            provider: crate::types::GitProviderKind::Gitlab,
+            forge_origin: origin.into(),
+            repository_id: "1".into(),
+        }
+    }
+
     #[tokio::test]
     async fn prepare_repo_fast_ack_dedupes_and_shutdown_cancels_waiter() {
         let repos = tempfile::tempdir().unwrap();
         let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
         let mut signals = engine.signal_sender().subscribe();
         let url = "https://example.com/owner/repo";
-        let _lock = engine.repo_locks.acquire(url).await;
+        let owner = owner("https://example.com");
+        let store = engine.repo_store().unwrap();
+        let layout = store
+            .provisional(&repo_binding_for_command(url, &owner).unwrap())
+            .unwrap();
+        let _lock = engine.repo_locks.acquire_normalized(layout.bucket()).await;
         for command_id in ["warm-original", "warm-duplicate"] {
             engine
                 .handle_command_with_id(
                     Command::PrepareRepo {
                         repo_url: url.into(),
+                        verified_owner: owner.clone(),
                         git_token: Default::default(),
                         auth_scheme: None,
                     },
@@ -254,9 +273,9 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(!repo::bare_clone_dir_for(repos.path(), url).exists());
+        assert!(!layout.bare_path().exists());
         assert!(engine
-            .prepare_repo(url.into(), Default::default(), None, None)
+            .prepare_repo(url.into(), owner, Default::default(), None, None)
             .await
             .is_err());
         assert!(signals.try_recv().is_err());
@@ -273,6 +292,7 @@ mod tests {
             .handle_command_with_id(
                 Command::PrepareRepo {
                     repo_url: url,
+                    verified_owner: owner("local"),
                     git_token: Default::default(),
                     auth_scheme: None,
                 },
@@ -391,7 +411,7 @@ mod tests {
         let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
         let url = source.path().to_string_lossy().into_owned();
         engine
-            .prepare_repo(url.clone(), Default::default(), None, None)
+            .prepare_repo(url.clone(), owner("local"), Default::default(), None, None)
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -404,8 +424,10 @@ mod tests {
         })
         .await
         .unwrap();
-        let bare = repo::bare_clone_dir_for(repos.path(), &url);
-        assert!(bare.join("HEAD").exists());
+        let stores = engine.repo_store().unwrap();
+        let binding = repo_binding_for_command(&url, &owner("local")).unwrap();
+        let resolved = stores.lookup(&binding).unwrap().unwrap();
+        let bare = resolved.bare().descriptor_path();
         assert_eq!(
             git2::Repository::open_bare(&bare)
                 .unwrap()
@@ -414,7 +436,7 @@ mod tests {
                 .target(),
             source_repo.head().unwrap().target()
         );
-        let progress = engine.repo_locks.progress(&url).await;
+        let progress = engine.repo_locks.progress(resolved.bucket()).await;
         let previous_epoch = progress.borrow().epoch;
         let preparation = Preparation {
             control: crate::git_transport::OperationControl {
@@ -424,16 +446,20 @@ mod tests {
             },
             progress: progress.clone(),
         };
-        repo::ensure_bare_clone_observed(
-            repos.path(),
-            None,
-            &url,
-            "",
-            None,
-            crate::git_transport::SPAWN_NETWORK_RETRY,
+        let transport = repo::RepoTransport::from_binding(&binding, "", None, None, None).unwrap();
+        let _lock = engine
+            .repo_locks
+            .acquire_normalized(resolved.bucket())
+            .await;
+        let reused = clone_or_resolve(
+            stores,
+            resolved.layout(),
+            &binding,
+            &transport,
             &preparation,
         )
         .unwrap();
+        assert_eq!(reused.marker(), resolved.marker());
         assert_eq!(
             progress.borrow().epoch,
             previous_epoch,

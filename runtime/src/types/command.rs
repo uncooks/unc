@@ -372,14 +372,10 @@ pub enum Command {
     /// - `ssh_private_key` must NEVER appear in logs and must NEVER be
     ///   persisted. libgit2 authenticates with it from runtime memory (no
     ///   on-disk keyfile, no ssh-agent socket, no child process); see
-    ///   `git_transport::push_branch_ssh_url`.
-    /// - The push deliberately accepts any SSH host key (the transport's
-    ///   `certificate_check` returns `CertificateOk` for host keys). There
-    ///   is NO host-key pinning: an on-path attacker between the runtime and
-    ///   the git host could MITM the connection. This is an accepted
-    ///   trade-off for an ephemeral, user-initiated push that needs to work
-    ///   without persistent SSH config. Do not relax this comment without
-    ///   reviewing the threat model.
+    ///   `repo::PushTarget::ssh_verified`.
+    /// - Use the frozen task execution and its existing verified store. Do
+    ///   not allocate a store, perform a REST probe, or fall back to token push.
+    /// - Require a provisioned host-key pin for the exact SSH destination.
     GitPushSsh {
         agent_id: AgentId,
         repo_url: String,
