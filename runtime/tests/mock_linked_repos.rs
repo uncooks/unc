@@ -12,6 +12,9 @@
 //! code readable forever; without the second, linking a project whose slug
 //! matches a directory the agent created deletes the agent's work.
 
+#[path = "support/repo_owner.rs"]
+mod repo_owner;
+
 use std::fs;
 use std::path::Path;
 use std::process::Command as StdCommand;
@@ -50,6 +53,7 @@ fn linked(dir_name: &str, repo: &Path) -> LinkedRepo {
     LinkedRepo {
         dir_name: dir_name.to_string(),
         repo_url: repo.to_string_lossy().to_string(),
+        verified_owner: repo_owner::local(),
         git_token: Default::default(),
         auth_scheme: None,
         default_branch: "main".to_string(),
@@ -673,6 +677,7 @@ async fn ack_rejects_unusable_linked_repo_payloads() {
         mcp: McpConfig::default(),
         git: Some(GitConfig {
             repo_url: be.to_string_lossy().to_string(),
+            verified_owner: repo_owner::local(),
             git_token: Default::default(),
             auth_scheme: None,
             worktree: WorktreeKind::Detached {

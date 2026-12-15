@@ -19,10 +19,10 @@ import {
   type ProjectConnection,
 } from "@/server/git/connection";
 import type { GitActor, ResolvedGitCredential } from "@/server/git/credentials";
-import { GitProviderError } from "@/server/git/errors";
+import { GitProviderError, ProjectRepositoryMismatchError } from "@/server/git/errors";
 import { GITLAB_BOT_REPOSITORY_UNRESOLVED, repoUrlHost } from "@/server/git/gitlab-bot/coverage";
 import { gitlabHostOps } from "@/server/git/gitlab-bot/host-ops";
-import { parseGitLabRepoUrl } from "@/server/git/repo-url";
+import { effectiveGitRepoUrl, parseGitLabRepoUrl } from "@/server/git/repo-url";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 
 /**
@@ -114,6 +114,12 @@ export async function selectValidationCredential<T>(
       .safeParse(result);
     return parsed.success ? (parsed.data.repoId ?? null) : null;
   };
+  const checkedRepoId = (result: T, expected: string | null): string | null => {
+    const observed = validationRepoId(result);
+    if (expected !== null && observed !== null && expected !== observed)
+      throw new ProjectRepositoryMismatchError();
+    return observed;
+  };
   const issue = async (candidate: CoverageCandidate): Promise<ResolvedGitCredential> => {
     const issued = await coverageSource(candidate.kind).issueCredential(db, candidate, {
       op: "provider_read",
@@ -161,7 +167,11 @@ export async function selectValidationCredential<T>(
     const credential = await issue(candidate);
     const fence = candidateFence(candidate);
     const result = await attempt({ credential });
-    const forgeRepoId = validationRepoId(result) ?? (await forgeRepoIdFor(candidate, credential));
+    const expected =
+      candidate.forgeRepoId ?? (newPatResult === null ? null : validationRepoId(newPatResult));
+    const forgeRepoId =
+      checkedRepoId(result, expected) ?? (await forgeRepoIdFor(candidate, credential));
+    if (newPatResult !== null) checkedRepoId(newPatResult, forgeRepoId);
     return {
       patResult: newPatResult,
       result,
@@ -217,10 +227,11 @@ export async function gitlabProjectId(
   target: { accountId: string; repoUrl: string },
   credential: ResolvedGitCredential,
 ): Promise<string> {
-  const { projectPath } = parseGitLabRepoUrl(target.repoUrl);
+  const repoUrl = effectiveGitRepoUrl(target.repoUrl);
+  const { projectPath } = parseGitLabRepoUrl(repoUrl);
   const project = await gitlabHostOps(db, {
     accountId: target.accountId,
-    host: repoUrlHost(target.repoUrl) ?? "",
+    host: repoUrlHost(repoUrl) ?? "",
     credential,
   }).lookup(projectPath);
   return project.id;
