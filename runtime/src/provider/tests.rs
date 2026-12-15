@@ -8556,6 +8556,41 @@ async fn git_pat_gitlab_matches_project_and_token_owner_and_accepts_api_or_git_w
 }
 
 #[tokio::test]
+async fn git_pat_gitlab_checks_membership_state_separately_from_user_state() {
+    for (user_state, membership_state, denied) in [
+        ("active", None, None),
+        ("active", Some(json!("active")), None),
+        ("active", Some(json!("awaiting")), Some("write_denied")),
+        ("active", Some(json!("blocked")), Some("unverified")),
+        ("active", Some(Value::Null), Some("unverified")),
+        ("active", Some(json!(1)), Some("unverified")),
+        ("blocked", Some(json!("active")), Some("write_denied")),
+        ("deactivated", Some(json!("active")), Some("write_denied")),
+    ] {
+        let mut responses = gitlab_pat_responses();
+        responses["membership"]["state"] = json!(user_state);
+        if let Some(state) = membership_state {
+            responses["membership"]["membership_state"] = state;
+        }
+        let (t, task) = fake_gitlab_pat(responses).await;
+        let result = gl(
+            &t,
+            json!({"type":"verifyGitPatRepository","expectedRepositoryId":"17"}),
+        )
+        .await
+        .unwrap();
+        if let Some(reason) = denied {
+            assert_eq!(result, json!({"denied":reason}));
+        } else {
+            assert_eq!(result["repoId"], "17");
+            assert_eq!(result["owner"]["userId"], "42");
+            assert!(result.get("denied").is_none());
+        }
+        task.abort();
+    }
+}
+
+#[tokio::test]
 async fn git_pat_gitlab_rejects_missing_or_denied_identity_scope_expiry_and_role() {
     for (field, value, denied) in [
         ("/user/bot", json!(true), "unverified"),
