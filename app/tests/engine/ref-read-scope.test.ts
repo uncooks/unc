@@ -1,4 +1,16 @@
 import { eq } from "drizzle-orm";
+import { lockNormalWorkAccounts, lockNormalWorkProjects } from "@/server/db/normal-work-authority";
+import type { Tx } from "@/server/task-state/tx";
+import { extractDirectHumanTaskRefs, extractAgentTaskRefs } from "@/lib/document-ref-ingress";
+import {
+  applyTaskRefAttachmentsInTransaction,
+  discoverTaskRefAttachmentsInTransaction,
+  lockTaskRefAttachmentAuthorityInTransaction,
+  lockTaskRefAttachmentOwnersInTransaction,
+  promoteTaskRefAttachmentOwnersInTransaction,
+  prelockTaskRefAttachmentsInTransaction,
+  validateTaskRefAttachmentsInTransaction,
+} from "@/server/engine/task-ref-attachments";
 import { describe, expect, it } from "vitest";
 import {
   formatArtifactRef,
@@ -24,6 +36,7 @@ import {
   taskAttachments,
   taskPlanCycleClaims,
   taskResults,
+  tasks,
   todos,
   validationFindings,
   validations,
@@ -38,7 +51,7 @@ import {
   wireframeRefAttachmentCoversSql,
 } from "@/server/engine/ref-read-scope";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
-import { buildMcpSession, scaffoldTask } from "../helpers/fixtures";
+import { buildMcpSession, scaffoldCollabChildAdmission, scaffoldTask } from "../helpers/fixtures";
 import { seedSubmittedResult } from "../helpers/result-fixtures";
 
 describe("DB-only attachment read authority", () => {
@@ -292,6 +305,203 @@ describe("DB-only attachment read authority", () => {
           }),
         );
       expect(rows).toEqual([{ id: "wire-1" }]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});
+
+describe("accepted task-ref attachments", () => {
+  const humanRefs = (normalizedText: string) =>
+    extractDirectHumanTaskRefs({ kind: "direct_human_message", normalizedText, urlPolicy: null });
+
+  it.each([false, true])(
+    "reconciles from the combined setup without reviving untouched citations (independent first: %s)",
+    async (independentFirst) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const host = await scaffoldTask(db, { withWorker: false });
+        const source = await scaffoldTask(db, {
+          accountId: host.accountId,
+          userId: host.userId,
+          withWorker: false,
+        });
+        const sourceRef = formatTaskRef(source.projectSlug, source.taskNumber);
+        const lateRef = formatTodoRef(source.projectSlug, source.taskNumber, 3);
+        const proposed = `${sourceRef} ${lateRef}`;
+        const attach = (
+          text: string,
+          origin: "setup" | "independent",
+          combined?: string,
+          rollback = false,
+        ) =>
+          db.transaction(async (tx) => {
+            const proof = await discoverTaskRefAttachmentsInTransaction(tx, {
+              accountId: host.accountId,
+              projectId: host.projectId,
+              taskId: host.taskId,
+              actor: { kind: "human", userId: host.userId },
+              origin,
+              refs: humanRefs(text),
+              retainedSetupRefs: combined === undefined ? undefined : humanRefs(combined),
+            });
+            await prelockTaskRefAttachmentsInTransaction(tx, proof);
+            return tx.transaction(async (writer) => {
+              const admission = await validateTaskRefAttachmentsInTransaction(
+                writer,
+                proof,
+                host.taskId,
+              );
+              const result = await applyTaskRefAttachmentsInTransaction(writer, admission);
+              if (rollback) throw new Error("text did not commit");
+              return result;
+            });
+          });
+        const grants = () =>
+          db.select().from(taskAttachments).where(eq(taskAttachments.taskId, host.taskId));
+
+        await expect(attach(sourceRef, "independent", undefined, true)).rejects.toThrow(
+          "text did not commit",
+        );
+        expect(await grants()).toHaveLength(0);
+        if (independentFirst) await attach(sourceRef, "independent");
+        await attach(proposed, "setup", proposed);
+        const [initial] = await grants();
+        expect(initial).toMatchObject({ kind: "task", setup: true, independent: independentFirst });
+
+        await db.insert(todos).values({
+          id: "late-citation",
+          taskId: source.taskId,
+          seq: 3,
+          content: "Late todo",
+          kind: "todo",
+          targetType: "agent",
+          targetAgentId: source.coordinator.id,
+        });
+        // Only a new content field is accepted. A skipped brief citation is
+        // now resolvable but must not be admitted by retention reconciliation.
+        await attach("new content", "setup", `${proposed} new content`);
+        expect(await grants()).toEqual([initial]);
+        if (!independentFirst) await attach(sourceRef, "independent");
+        expect(await grants()).toMatchObject([{ id: initial?.id, setup: true, independent: true }]);
+        expect(await attach("", "setup", "")).toEqual({ releasedSourceTaskIds: [] });
+        expect(await grants()).toMatchObject([
+          { id: initial?.id, setup: false, independent: true },
+        ]);
+
+        await attach(lateRef, "setup", lateRef);
+        expect(await grants()).toHaveLength(2);
+        expect(await attach("", "setup", "")).toEqual({ releasedSourceTaskIds: [source.taskId] });
+        expect(await grants()).toMatchObject([
+          { id: initial?.id, setup: false, independent: true },
+        ]);
+        const [armed] = await db
+          .select({ dueAt: tasks.taskDataRetentionDueAt })
+          .from(tasks)
+          .where(eq(tasks.id, source.taskId));
+        expect(armed?.dueAt).toBeInstanceOf(Date);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it("promotes a resource-free physical owner prefix only after successful savepoint release", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const host = await scaffoldTask(db, { withWorker: false });
+      await db.transaction(async (tx) => {
+        const proof = await discoverTaskRefAttachmentsInTransaction(tx, {
+          accountId: host.accountId,
+          projectId: host.projectId,
+          taskId: host.taskId,
+          actor: { kind: "human", userId: host.userId },
+          origin: "independent",
+          refs: humanRefs(formatTaskRef(host.projectSlug, host.taskNumber)),
+        });
+        await lockNormalWorkAccounts(tx, { accountIds: [host.accountId] });
+        await lockTaskRefAttachmentAuthorityInTransaction(tx, proof);
+        await lockNormalWorkProjects(tx, proof.projectIds);
+        const abandoned: Tx[] = [];
+        await expect(
+          tx.transaction(async (sp) => {
+            abandoned.push(sp);
+            await lockTaskRefAttachmentOwnersInTransaction(sp, proof);
+            throw new Error("validator set grew");
+          }),
+        ).rejects.toThrow("validator set grew");
+        const [rolledBack] = abandoned;
+        if (!rolledBack) throw new Error("Missing rolled-back savepoint");
+        expect(() => promoteTaskRefAttachmentOwnersInTransaction(tx, rolledBack, proof)).toThrow(
+          "requires a released savepoint",
+        );
+        await expect(
+          validateTaskRefAttachmentsInTransaction(tx, proof, host.taskId),
+        ).rejects.toThrow("owner batch is required");
+
+        const released = await tx.transaction(async (sp) => {
+          await lockTaskRefAttachmentOwnersInTransaction(sp, proof);
+          return sp;
+        });
+        promoteTaskRefAttachmentOwnersInTransaction(tx, released, proof);
+        const admission = await validateTaskRefAttachmentsInTransaction(tx, proof, host.taskId);
+        await applyTaskRefAttachmentsInTransaction(tx, admission);
+      });
+      expect(await db.select().from(taskAttachments)).toMatchObject([
+        { taskId: host.taskId, retentionSourceTaskId: host.taskId, independent: true },
+      ]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("refuses an unreadable foreign delegation atomically and carries an exact destination-local skip", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { child, parent, session } = await scaffoldCollabChildAdmission(db);
+      const unavailable = await scaffoldTask(db, {
+        accountId: parent.accountId,
+        userId: parent.userId,
+        withWorker: false,
+      });
+      const sourceRef = formatTaskRef(parent.projectSlug, parent.taskNumber);
+      const unknownForeign = formatTaskRef(unavailable.projectSlug, unavailable.taskNumber);
+      const localSkip = formatWireframeRef(child.projectSlug, 999);
+      const delegate = (markdown: string) =>
+        db.transaction(async (tx) => {
+          const proof = await discoverTaskRefAttachmentsInTransaction(tx, {
+            accountId: child.accountId,
+            projectId: child.projectId,
+            taskId: child.taskId,
+            actor: { kind: "agent", session },
+            origin: "independent",
+            refs: extractAgentTaskRefs(markdown),
+          });
+          await prelockTaskRefAttachmentsInTransaction(tx, proof);
+          const admission = await validateTaskRefAttachmentsInTransaction(tx, proof, child.taskId);
+          await applyTaskRefAttachmentsInTransaction(tx, admission);
+          return admission.preparedWireframeCitations;
+        });
+      await expect(delegate(`${sourceRef} and ${unknownForeign}`)).rejects.toThrow("not readable");
+      expect(await db.select().from(taskAttachments)).toEqual([]);
+      expect(await delegate(`${sourceRef} and ${localSkip}`)).toEqual([
+        {
+          taskId: child.taskId,
+          accountId: child.accountId,
+          hostProjectId: child.projectId,
+          value: localSkip,
+          target: null,
+        },
+      ]);
+      const authority = await assertRefReadableInTransaction(
+        db,
+        buildMcpSession(child, "coordinator"),
+        sourceRef,
+      );
+      expect(authority).toMatchObject({
+        branch: "attachment",
+        target: { ownerTaskId: parent.taskId },
+      });
     } finally {
       await destroyTestDatabase(pglite);
     }
