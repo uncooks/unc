@@ -38,7 +38,9 @@ export async function checkPending(tx: Tx) {
  union all select 'forge CI',id::text from forge_ci_head_states
  where due_at is not null or claim_token is not null or pending_attempts <> '[]'::jsonb
  or runtime_unplaceable_since is not null or retry_gave_up_at is not null
- or covered_demand_revision is distinct from demand_revision or pending_since is not null
+ -- Match ci-settle's demandOutstanding; pending_since is a retained stall clock.
+ or terminal_demand or covered_demand_revision is distinct from demand_revision
+ or inventory_status is null or inventory_status in ('pending','unknown')
  union all select 'PR reconcile',id from pr_reconciles
  where generation<>reconciled_generation or due_at is not null or claim_token is not null or retry_gave_up_at is not null
  union all select 'provider receipt',id from provider_event_receipts

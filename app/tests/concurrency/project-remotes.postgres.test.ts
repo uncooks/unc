@@ -1,9 +1,13 @@
 import { offlineBackfill } from "@/server/git/offline-backfill";
 import { digest, originalPatAuthority, originalWebhookRemote } from "@/server/git/legacy-authority";
 import { rotateAppSecrets } from "@/server/app-secrets/rotate";
-import { insertTaskWithBaselineState } from "../helpers/postgres-task-state";
+import {
+  insertTaskWithBaselineState,
+  insertPendingEffect,
+  loadBaselineLifecycleEvent,
+} from "../helpers/postgres-task-state";
 import { resolveTargetConnection } from "@/server/git/connection";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { gitTokenBinding } from "@/lib/sealed-secret";
 import {
@@ -499,7 +503,7 @@ describePostgres("project remote storage", () => {
     forgeRepoId: "42",
   };
   const secondRoot = { ...root, repoUrl: other.repoUrl, forgeRepoId: "43" };
-  const verifiedAt = "2025-01-02T00:00:00.000Z";
+  const verifiedAt = new Date().toISOString();
   const empty = { ...owner, projectId: "two", current: null, code: [] };
   const dry = { mode: "preflight" } as const;
   async function populated() {
@@ -545,7 +549,11 @@ describePostgres("project remote storage", () => {
     await putSealedSecret(db, {
       accountId: owner.accountId,
       ...source,
-      ...(await sealTestSecret(db, owner.accountId, "legacy-pat")),
+      ...(await sealTestSecret(db, owner.accountId, "legacy-pat", {
+        purpose: "git-token",
+        target: "https://www.github.com",
+        label: "",
+      })),
     });
     await db.delete(projectHookReconciles);
     await first.query("update secrets set updated_at='2025-01-01 01:02:03.123456Z'");
@@ -574,7 +582,7 @@ describePostgres("project remote storage", () => {
       principalPush: true,
     };
     const proof = { ...owner, current: { ...root, webhookId: "17", verifiedAt, pat }, code: [] };
-    const manifest = { snapshotId: "backup", projects: [proof, empty] };
+    const manifest = { snapshotId: "backup", snapshotAt: verifiedAt, projects: [proof, empty] };
     return { proof, manifest, source, stored, ciphertext, forgeAutomation };
   }
 
@@ -592,6 +600,7 @@ describePostgres("project remote storage", () => {
       .where(eq(projects.id, "two"));
     const manifest = {
       snapshotId: "backup",
+      snapshotAt: verifiedAt,
       projects: [
         proof,
         { ...empty, current: { ...secondRoot, webhookId: null, verifiedAt, pat: null } },
@@ -599,6 +608,18 @@ describePostgres("project remote storage", () => {
     };
     const report = await offlineBackfill(db, manifest, dry);
     expect(report).toMatchObject({ projects: 2, remotes: 2, pats: 1 });
+    const restoreClock = vi.spyOn(Date, "now").mockReturnValue(Date.parse(verifiedAt) + 3600000);
+    try {
+      await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("stale");
+      expect(await offlineBackfill(db, manifest, { ...dry, baseline: report.baseline })).toEqual(
+        report,
+      );
+      await expect(offlineBackfill(db, manifest, { ...dry, baseline: "invalid" })).rejects.toThrow(
+        "baseline",
+      );
+    } finally {
+      restoreClock.mockRestore();
+    }
     expect(await db.select().from(projectGitRemotes)).toEqual([]);
     expect(await db.select().from(accountIntegrations)).toEqual([]);
     const legacy = await getEnvelopeWithIdentity(db, source);
@@ -611,6 +632,7 @@ describePostgres("project remote storage", () => {
       secretId: legacy.secretId,
       secretUpdatedAt: legacy.secretUpdatedAt,
     };
+    expect(legacy.envelope.bind.target).toBe("https://www.github.com");
     expect(witness.secretUpdatedAt).toBe("2025-01-01T01:02:03.123Z");
     const apply = { mode: "apply", baseline: report.baseline, cutoverReady: true } as const;
     const verify = { mode: "verify", baseline: report.baseline } as const;
@@ -635,7 +657,13 @@ describePostgres("project remote storage", () => {
       .set({ ciphertext: replacement.envelope.enc + "." + replacement.envelope.ct });
     await expect(offlineBackfill(db, manifest, apply)).rejects.toThrow("PAT proof");
     await db.update(secrets).set({ ciphertext: stored.secret.ciphertext });
-    expect(await offlineBackfill(db, manifest, apply)).toEqual(report);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse(verifiedAt) + 3600000);
+    try {
+      expect(await offlineBackfill(db, manifest, apply)).toEqual(report);
+      expect(await offlineBackfill(db, manifest, verify)).toEqual(report);
+    } finally {
+      clock.mockRestore();
+    }
     expect(await offlineBackfill(db, manifest, apply)).toEqual(report);
     expect(await offlineBackfill(db, manifest, verify)).toEqual(report);
     expect(await getEnvelopeWithIdentity(db, source)).toBeNull();
@@ -695,10 +723,17 @@ describePostgres("project remote storage", () => {
       webhookSecret: remote.webhookSecret,
     });
     expect(await originalWebhookRemote(db, { ...owner, accountId: "other" })).toBeNull();
-    expect(await originalPatAuthority(db, witness)).toEqual({
+    const slotReads: string[] = [];
+    const observer = await env.session("witness", {
+      onQuery(sql) {
+        if (sql.includes('"secrets"')) slotReads.push(sql);
+      },
+    });
+    expect(await originalPatAuthority(observer.db, witness)).toEqual({
       remoteId: remote.id,
       integrationId: integration.id,
     });
+    expect(slotReads).toHaveLength(1);
     for (const diff of [
       { accountId: "other" },
       { projectId: "two" },
@@ -716,14 +751,47 @@ describePostgres("project remote storage", () => {
     const rotated = await originalWebhookRemote(db, owner);
     expect(rotated?.webhookSecret).toMatch(/^as1\.rotated\./);
     expect(decryptAppSecret(ref, rotated?.webhookSecret ?? "")).toBe("hook-value");
-    await putSealedSecret(db, { accountId: owner.accountId, ...slot, ...replacement });
+    await db.transaction(async (tx) => {
+      await putSealedSecret(tx, { accountId: owner.accountId, ...slot, ...replacement });
+      await tx.execute(
+        sql`update account_integrations set config=jsonb_set(config,'{verifiedSecret,updatedAt}',to_jsonb(${patSecretTimestamp()})) from secrets where account_integrations.id=secrets.scope_id`,
+      );
+    });
+    expect(await verifiedPatCoverage(db, owner.accountId, integration.id)).toHaveLength(1);
     expect(await originalPatAuthority(db, witness)).toBeNull();
+  });
+
+  it("requires settled CI demand, not a cleared stall clock", async () => {
+    const { manifest } = await populated();
+    await first.query(`insert into forge_ci_head_states(account_id,provider,host,forge_repo_id,head_sha,authority,project_ids,inventory_status,covered_demand_revision,pending_since)
+      values('account','github','github.com','42',repeat('a',40),'{}','{one}','pending',1,now())`);
+    await expect(offlineBackfill(first.db, manifest, dry)).rejects.toThrow("forge CI");
+    await first.query(
+      "update forge_ci_head_states set last_outcome='passed',inventory_status='passed',terminal_demand=true",
+    );
+    await expect(offlineBackfill(first.db, manifest, dry)).rejects.toThrow("forge CI");
+    await first.query("update forge_ci_head_states set terminal_demand=false");
+    await expect(offlineBackfill(first.db, manifest, dry)).resolves.toMatchObject({ pats: 1 });
   });
 
   it("blocks old cleanup, stale or read-only PAT proof, cross-account changes and invalid clone roots", async () => {
     const { db } = first;
     const { manifest, proof } = await populated();
     const pat = proof.current.pat;
+    const stale = "2025-01-02T00:00:00.000Z";
+    await expect(offlineBackfill(db, { ...manifest, snapshotAt: stale }, dry)).rejects.toThrow(
+      "stale",
+    );
+    await expect(
+      offlineBackfill(
+        db,
+        {
+          ...manifest,
+          projects: [{ ...proof, current: { ...proof.current, verifiedAt: stale } }, empty],
+        },
+        dry,
+      ),
+    ).rejects.toThrow("outside snapshot");
     for (const diff of [
       { tokenWrite: false },
       { tokenRepository: false },
@@ -842,7 +910,24 @@ describePostgres("project remote storage", () => {
       { ...root, taskId: live, defaultBranch: "old-default", settled: false },
       { ...secondRoot, taskId: past, defaultBranch: "historical-default", settled: true },
     ];
-    const manifest = { snapshotId: "backup", projects: [{ ...owner, current, code }, empty] };
+    const manifest = {
+      snapshotId: "backup",
+      snapshotAt: verifiedAt,
+      projects: [{ ...owner, current, code }, empty],
+    };
+    await expect(
+      offlineBackfill(
+        db,
+        {
+          ...manifest,
+          projects: [
+            { ...owner, current: { ...current, verifiedAt: "2025-01-02T00:00:00.000Z" }, code },
+            empty,
+          ],
+        },
+        dry,
+      ),
+    ).rejects.toThrow("outside snapshot");
     await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("unsettled");
     await first.query(
       "update task_states set phase='closed', outcome='success',closure_cause='user',finished_at=now() where task_id=$1",
@@ -850,6 +935,20 @@ describePostgres("project remote storage", () => {
     );
     await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("reopenable");
     await first.query("update task_states set outcome='abandoned' where task_id=$1", [past]);
+    const effect = await insertPendingEffect(first, {
+      taskId: past,
+      lifecycleEventId: await loadBaselineLifecycleEvent(first, past),
+      kind: "runtime_wake",
+      target: "worker",
+    });
+    await first.query("update task_effects set state='dead' where id=$1", [effect]);
+    await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("unsettled");
+    await first.query(
+      "update task_effects set last_error='Task paused by user.',ambiguous_at=now() where id=$1",
+      [effect],
+    );
+    await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("unsettled");
+    await first.query("update task_effects set ambiguous_at=null where id=$1", [effect]);
     const reused = structuredClone(manifest);
     for (const p of reused.projects)
       for (const item of p.code) if (item.taskId === past) item.repoUrl = root.repoUrl;

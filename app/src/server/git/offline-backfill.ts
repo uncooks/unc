@@ -49,8 +49,7 @@ async function prepare(tx: Tx, evidence: Evidence) {
   requireEvidence(!p.webhookReplacementPendingAt, "unresolved hook replacement", projectId);
   if (root) {
     requireEvidence(
-      Date.parse(current.verifiedAt) <= Date.now() &&
-        p.repoUrl &&
+      p.repoUrl &&
         p.gitProvider &&
         matchesClone(root, p.repoUrl, p.gitProvider) &&
         (p.forgeRepoId === null || p.forgeRepoId === root.forgeRepoId),
@@ -194,7 +193,7 @@ async function checkpoint(tx: Tx, proof: Evidence) {
 }
 
 type Run =
-  | { mode: "preflight" }
+  | { mode: "preflight"; baseline?: string }
   | { mode: "verify"; baseline: string }
   | {
       mode: "apply";
@@ -262,10 +261,29 @@ export async function offlineBackfill(db: AppDb, input: unknown, run: Run) {
   const parsed = evidenceSchema.safeParse(input);
   requireEvidence(parsed.success, "invalid evidence format or write proof", "manifest");
   const manifest = parsed.data;
+  // The trusted snapshot starts the verification window. Only the initial
+  // preflight samples its age; the protected baseline freezes it for retries.
+  const snapshot = Date.parse(manifest.snapshotAt);
+  const windowMs = 15 * 60_000;
+  const now = Date.now();
+  requireEvidence(
+    snapshot <= now && (run.baseline !== undefined || now - snapshot <= windowMs),
+    "stale or future snapshot",
+    "manifest",
+  );
+  for (const proof of manifest.projects) {
+    if (!proof.current) continue;
+    const verified = Date.parse(proof.current.verifiedAt);
+    requireEvidence(
+      verified >= snapshot && verified <= snapshot + windowMs && verified <= now,
+      "verification outside snapshot window",
+      proof.projectId,
+    );
+  }
   const { checks, report } = await inspect(db, manifest, run.mode);
-  if (run.mode === "preflight") return report;
+  if (run.mode === "preflight" && run.baseline === undefined) return report;
   requireEvidence(run.baseline === report.baseline, "baseline mismatch", "database");
-  if (run.mode === "verify") return report;
+  if (run.mode !== "apply") return report;
   requireEvidence(run.cutoverReady, "cutover not acknowledged", "database");
   for (const check of checks) {
     if (check.moved || !check.needed) continue;

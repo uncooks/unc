@@ -1,3 +1,4 @@
+import { bindingMatches, gitTokenBinding } from "@/lib/sealed-secret";
 import { repositoryCoordinates } from "./repo-url";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, sql } from "drizzle-orm";
@@ -72,13 +73,11 @@ export async function planPat(
   const stored = await getEnvelopeWithIdentity(tx, slot);
   requireEvidence(
     sealedDigest === proof.sealedDigest &&
-      stored?.envelope.bind.purpose === "git-token" &&
-      bindTarget === current.origin &&
-      bindLabel === "" &&
+      stored &&
+      bindingMatches(stored.envelope.bind, gitTokenBinding(current.origin)) &&
       (login === null || proof.owner.login === login) &&
       (email === null || proof.owner.email === email) &&
       Date.parse(current.verifiedAt) >= Date.parse(row.stamp) &&
-      Date.parse(current.verifiedAt) <= Date.now() &&
       (!proof.expiresAt || Date.parse(proof.expiresAt) > Date.now()),
     "PAT proof mismatch or expired",
     projectId,

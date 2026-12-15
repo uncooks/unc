@@ -1,7 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, eq } from "drizzle-orm";
-import { accountIntegrations, secrets, type GitProvider } from "@/server/db/schema";
-import { SECRET_NAMES } from "@/server/kbs/secret-names";
+import type { GitProvider } from "@/server/db/schema";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { verifiedPatCoverage } from "./pat-storage";
 import { readProjectRemote } from "./project-remotes";
@@ -71,28 +69,7 @@ export async function originalPatAuthority(
   )
     return null;
   const integrationId = legacyPatId(witness, witness);
-  const [slot] = await db
-    .select({ updatedAt: secrets.updatedAt })
-    .from(secrets)
-    .innerJoin(
-      accountIntegrations,
-      and(
-        eq(accountIntegrations.id, secrets.scopeId),
-        eq(accountIntegrations.accountId, secrets.accountId),
-        eq(accountIntegrations.provider, "git_pat"),
-      ),
-    )
-    .where(
-      and(
-        eq(secrets.accountId, witness.accountId),
-        eq(secrets.scope, "account"),
-        eq(secrets.scopeId, integrationId),
-        eq(secrets.name, SECRET_NAMES.gitPatToken),
-        eq(secrets.id, witness.secretId),
-      ),
-    );
-  if (slot?.updatedAt.toISOString() !== witness.secretUpdatedAt) return null;
-  const coverage = await verifiedPatCoverage(db, witness.accountId, integrationId);
+  const coverage = await verifiedPatCoverage(db, witness.accountId, integrationId, witness);
   if (
     !coverage.some(
       (entry) =>

@@ -52,7 +52,11 @@ const project = z.strictObject({
     .nullable(),
   code: z.array(root.extend({ taskId: id, defaultBranch: id, settled: z.boolean() })),
 });
-export const evidenceSchema = z.strictObject({ snapshotId: id, projects: z.array(project) });
+export const evidenceSchema = z.strictObject({
+  snapshotId: id,
+  snapshotAt: z.iso.datetime({ precision: 3 }),
+  projects: z.array(project),
+});
 export type Evidence = z.infer<typeof project>;
 
 export function validateRoot(input: z.infer<typeof root>, defaultBranch: string, subject: string) {
@@ -88,7 +92,13 @@ export async function planPins(tx: Tx, evidence: Evidence, current: Root | null)
       archived: tasks.errorArchivedAt,
       phase: taskStates.phase,
       outcome: taskStates.outcome,
-      outstanding: sql<boolean>`exists(select from task_effects e where e.task_id = ${tasks.id} and e.state <> 'succeeded')
+      outstanding: sql<boolean>`exists(select from task_effects e where e.task_id = ${tasks.id} and e.state <> 'succeeded'
+     -- task-pause.cancelUnsent terminates pending or leased starts without a send.
+     and not (e.state='dead' and e.last_error is not distinct from 'Task paused by user.'
+       and e.effect_kind in ('runtime_spawn','runtime_wake','agent_spawn_request','runtime_input')
+       and e.dispatched_at is null and e.ambiguous_at is null and e.ambiguity_detail is null
+       and e.lease_token is null and e.lease_expires_at is null
+       and (e.attempt_state is null or e.attempt_state='claimed')))
    or exists(select from task_results r where r.task_id = ${tasks.id} and r.state='open')
    or exists(select from task_agent_resume_owners o where o.task_id = ${tasks.id})`,
     })

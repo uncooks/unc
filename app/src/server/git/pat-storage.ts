@@ -53,7 +53,12 @@ export function patSecretTimestamp() {
 }
 
 /** Validates the whole snapshot; not a grant or an operational credential selector. */
-export async function verifiedPatCoverage(db: AppDbOrTx, accountId: string, id: string) {
+export async function verifiedPatCoverage(
+  db: AppDbOrTx,
+  accountId: string,
+  id: string,
+  legacyWitness?: { secretId: string; secretUpdatedAt: string },
+) {
   const [row] = await db
     .select({
       config: integrations.config,
@@ -76,6 +81,13 @@ export async function verifiedPatCoverage(db: AppDbOrTx, accountId: string, id: 
     )
     .where(patOwner(accountId, id));
   if (!row) return [];
+  // A second read could pair a replaced generation with the original witness.
+  if (
+    legacyWitness &&
+    (legacyWitness.secretId !== row.secretId ||
+      legacyWitness.secretUpdatedAt !== new Date(row.updatedAt).toISOString())
+  )
+    return [];
   const config = parseConfig(row.config);
   if (
     !config?.verifiedSecret ||

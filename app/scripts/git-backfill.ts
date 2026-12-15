@@ -14,8 +14,8 @@ async function main() {
   const client = new Pool({ max: 1, connectionString, application_name: "unc-offline-git" });
   try {
     const db = drizzle({ client, relations: appRelations });
-    if (mode === "preflight" && baseline === undefined)
-      return await offlineBackfill(db, input, { mode });
+    if (mode === "preflight" && ack === undefined)
+      return await offlineBackfill(db, input, { mode, baseline });
     if (mode === "verify" && baseline && ack === undefined)
       return await offlineBackfill(db, input, { mode, baseline });
     if (mode === "apply" && baseline && ack === "--fenced-and-cutover-ready")
