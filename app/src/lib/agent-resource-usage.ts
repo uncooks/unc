@@ -11,19 +11,20 @@ export type AgentResourceUsage = z.infer<typeof agentResourceUsageSchema>;
 
 export interface AgentResourceUsageRow {
   hasProcess: boolean;
-  resourceUsage: AgentResourceUsage | null;
+  resourceUsage?: AgentResourceUsage | null;
 }
 
 export function shownResourceUsage(row: AgentResourceUsageRow): AgentResourceUsage | null {
-  return row.hasProcess ? row.resourceUsage : null;
+  // An open tab can read an agent slice from a control plane without this field.
+  return row.hasProcess ? (row.resourceUsage ?? null) : null;
 }
 
 export function sumResourceUsage(
-  samples: readonly (AgentResourceUsage | null)[],
+  samples: readonly (AgentResourceUsage | null | undefined)[],
 ): AgentResourceUsage | null {
   let total: AgentResourceUsage | null = null;
   for (const sample of samples) {
-    if (sample === null) continue;
+    if (sample == null) continue;
     total ??= { rssBytes: 0, cpuPercent: null };
     total.rssBytes += sample.rssBytes;
     if (sample.cpuPercent !== null) {

@@ -435,6 +435,27 @@ describe("Agents header tooltip", () => {
     expect(body).not.toMatch(/>(?:cpu|ram)</);
   });
 
+  it("renders both tooltips without resource rows for a live agent whose slice omits the field", () => {
+    const legacyRow = { hasProcess: true };
+    const resourceUsage = shownResourceUsage(legacyRow);
+    expect(resourceUsage).toBeNull();
+    const agentBody = renderToStaticMarkup(
+      createElement(TokenUsageTooltip, {
+        inputTokens: 1,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        resourceUsage: resourceUsage ?? undefined,
+      }),
+    );
+    const headerBody = renderBody([legacyRow], 1);
+    for (const body of [agentBody, headerBody]) {
+      expect(body).toContain("↓ input");
+      expect(body).not.toMatch(/>(?:cpu|ram)</);
+    }
+    expect(renderBody([legacyRow])).toBe("");
+  });
+
   it("only shows total ram when no live sample has cpu", () => {
     const body = renderBody([
       { hasProcess: false, resourceUsage: { rssBytes: 400, cpuPercent: 17 } },
@@ -460,9 +481,9 @@ describe("resource formatting and selection", () => {
 
   it("returns no total for an empty set and preserves missing cpu separately from zero", () => {
     expect(sumResourceUsage([])).toBeNull();
-    expect(sumResourceUsage([null])).toBeNull();
+    expect(sumResourceUsage([null, undefined])).toBeNull();
     const ramOnly = { rssBytes: 5, cpuPercent: null };
-    expect(sumResourceUsage([null, ramOnly])).toEqual(ramOnly);
+    expect(sumResourceUsage([null, undefined, ramOnly])).toEqual(ramOnly);
     expect(sumResourceUsage([ramOnly, { rssBytes: 4, cpuPercent: 0 }])).toEqual({
       rssBytes: 9,
       cpuPercent: 0,
