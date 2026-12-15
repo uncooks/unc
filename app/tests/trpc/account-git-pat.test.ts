@@ -1,4 +1,5 @@
 import { projectRemotesRouter } from "@/server/trpc/routers/project-remotes";
+import { remoteSurfaces } from "@/server/trpc/routers/remote-cutover";
 import { onboardingDraftSchema } from "@/lib/onboarding";
 import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
@@ -1745,6 +1746,55 @@ describe("account Git PAT administration", () => {
     expect(await setup()).toEqual([]);
     expect(await eligible(p1)).toEqual([]);
     expect(await caller.accountGitPat.listForProject({ projectId: p1 })).toEqual([]);
+  });
+
+  it("keeps the project remotes contract typed but unserved until the cutover", async () => {
+    expect(
+      Object.keys(appRouter._def.procedures).filter((path) => path.startsWith("projectRemotes.")),
+    ).toEqual([]);
+    expect(await caller.remoteCutover.surfaces()).toEqual({
+      remotes: false,
+      removal: false,
+      branchEditing: false,
+    });
+    // A fully mounted contract reports every group; a partial mount reports only whole groups.
+    const mounted = Object.fromEntries(
+      Object.keys(projectRemotesRouter._def.procedures).map((name) => [
+        `projectRemotes.${name}`,
+        {},
+      ]),
+    );
+    expect(remoteSurfaces(mounted)).toEqual({ remotes: true, removal: true, branchEditing: true });
+    const partial = Object.fromEntries(
+      Object.entries(mounted).filter(([path]) => path !== "projectRemotes.remove"),
+    );
+    expect(remoteSurfaces(partial)).toEqual({ remotes: true, removal: false, branchEditing: true });
+    const statuses: number[] = [];
+    const client = createTRPCClient<AppRouter>({
+      links: [
+        httpLink({
+          url: "http://test.local/trpc",
+          transformer: superjson,
+          fetch: async (url, init) => {
+            const response = await fetchRequestHandler({
+              endpoint: "/trpc",
+              req: new Request(url, init),
+              router: appRouter,
+              createContext: () => ctx,
+            });
+            statuses.push(response.status);
+            return response;
+          },
+        }),
+      ],
+    });
+    await expect(client.projectRemotes.list.query({ accountId })).rejects.toMatchObject({
+      data: { code: "NOT_FOUND" },
+    });
+    await expect(
+      client.projectRemotes.coverage.query({ accountId, repoUrl: alpha }),
+    ).rejects.toMatchObject({ data: { code: "NOT_FOUND" } });
+    expect(statuses).toEqual([404, 404]);
   });
 
   it("returns no secret or raw diagnostic through the HTTP error formatter", async () => {
