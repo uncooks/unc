@@ -2265,7 +2265,7 @@ describePostgres("account Git PAT authority races", () => {
     expect(await conflictRevision(ref.remoteId)).toBeNull();
   });
 
-  it("requires request-local current link evidence, with nonwaiting task confirmation", async () => {
+  it("requires request-local current link evidence and never waits on observation or confirmation locks", async () => {
     const ref = await attachRemote();
     const taskId = "historical";
     await writer.db.insert(tasks).values({
@@ -2294,18 +2294,36 @@ describePostgres("account Git PAT authority races", () => {
     await expect(read()).resolves.toBeNull(); // no current proof
     await create();
     await expect(read()).resolves.toEqual(frozen);
-    nextProof = {
-      repoUrl: REPO,
-      resolve: async (proof) => {
-        await holder.query("BEGIN");
-        await holder.query("SELECT id FROM tasks WHERE id=$1 FOR UPDATE", [taskId]);
-        return proof;
-      },
-    };
-    try {
-      await expect(read()).resolves.toBeNull();
-    } finally {
-      await holder.query("ROLLBACK");
+    for (const [sql, id] of [
+      ["SELECT id FROM tasks WHERE id=$1 FOR UPDATE", taskId],
+      ["SELECT id FROM project_git_remotes WHERE id=$1 FOR SHARE", ref.remoteId],
+      ["SELECT id FROM accounts WHERE id=$1 FOR UPDATE", accountId],
+    ] as const) {
+      let lockHeld = false;
+      nextProof = {
+        repoUrl: REPO,
+        resolve: async (proof) => {
+          await holder.query("BEGIN");
+          await holder.query(sql, [id]);
+          lockHeld = true;
+          return proof;
+        },
+      };
+      const operation = read();
+      try {
+        const outcome = await Promise.race([
+          operation,
+          env.waitUntilBlocked(reader, { operation }).then(
+            () => "blocked",
+            () => operation,
+          ),
+        ]);
+        expect(lockHeld).toBe(true);
+        expect(outcome).toBeNull();
+      } finally {
+        await holder.query("ROLLBACK");
+        await operation;
+      }
     }
     await expect(read()).resolves.toEqual(frozen);
     exactSetupMismatch();

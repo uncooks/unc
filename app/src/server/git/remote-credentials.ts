@@ -273,11 +273,16 @@ async function settleSetupObservation(
   appGeneration: string | null,
   deadline: number,
   started: number,
+  nonWaiting?: true,
 ) {
   const { accountId, integrationId, installationId, kind, slot } = anchor;
+  const lock = nonWaiting ? { noWait: true as const } : undefined;
   await db.transaction(async (tx) => {
-    assertAccountNotDeleting(await lockAccountDeletionAuthority(tx, accountId, "share"));
-    if (kind === "github_app" && (await lockGithubAppCredentialGeneration(tx)) !== appGeneration)
+    assertAccountNotDeleting(await lockAccountDeletionAuthority(tx, accountId, "share", lock));
+    if (
+      kind === "github_app" &&
+      (await lockGithubAppCredentialGeneration(tx, lock)) !== appGeneration
+    )
       throw new CoverageChangedError();
     const [key] = await tx
       .select({ id: accountKeys.id })
@@ -289,7 +294,7 @@ async function settleSetupObservation(
           sql`${accountKeys.status} IN ('active', 'retiring') AND ${accountKeys.retireRequestedAt} IS NULL`,
         ),
       )
-      .for("share");
+      .for("share", lock);
     if (!key) throw new CoverageChangedError();
     const [integration] = await tx
       .select({ externalId: accountIntegrations.externalId })
@@ -301,7 +306,7 @@ async function settleSetupObservation(
           eq(accountIntegrations.provider, kind === "pat" ? "git_pat" : kind),
         ),
       )
-      .for("share");
+      .for("share", lock);
     if (!integration || (kind === "github_app" && integration.externalId !== installationId))
       throw new CoverageChangedError();
     if (slot) {
@@ -325,7 +330,7 @@ async function settleSetupObservation(
             sql`to_char(${secrets.updatedAt} AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') = ${slot.updatedAt}`,
           ),
         )
-        .for("share");
+        .for("share", lock);
       if (!stored || envelope.kid !== slot.kid) throw new CoverageChangedError();
     } else if (kind !== "github_app") {
       throw new CoverageChangedError();
@@ -341,6 +346,7 @@ async function settleSetupObservation(
         )
           throw new CoverageChangedError();
       },
+      lock,
     );
   });
 }
@@ -352,7 +358,7 @@ async function wallClockMs(tx: Tx) {
   return rows[0]?.nowMs ?? Infinity;
 }
 
-async function prepareRemoteProbe(db: AppDb, request: SetupRequest) {
+async function prepareRemoteProbe(db: AppDb, request: SetupRequest, nonWaiting?: true) {
   assertRuntimeIoOutsideTransaction("ProviderOp");
   const started = performance.now();
   const { anchor, nowMs } = await requireRemoteSelection(db, request);
@@ -376,6 +382,7 @@ async function prepareRemoteProbe(db: AppDb, request: SetupRequest) {
       appGeneration,
       observationDeadline,
       started,
+      nonWaiting,
     );
   };
 
@@ -589,7 +596,9 @@ export async function currentHistoricalRepositorySource(
       projectId: target.projectId,
       repoUrl: remote.repoUrl,
     };
-    const handle = await prepareRemoteProbe(db, request);
+    // Attempt to persist authenticated facts even for a denied proof. The
+    // history read must not wait behind a credential or remote writer.
+    const handle = await prepareRemoteProbe(db, request, true);
     const proof = proofs.get(handle);
     if (!proof) return null;
     return await db.transaction(async (tx) => {
