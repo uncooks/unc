@@ -92,7 +92,7 @@ import {
   type GitCredentialOp,
 } from "@/server/git/credentials";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { gitTokenBinding, runtimeEnvBinding } from "@/lib/sealed-secret";
 import { projectRepoSelection, RepoNotReadyError, RepoRequiredError } from "@/server/engine/repo";
 import { selectRuntimeForProviderOp } from "@/server/engine/runtime-pinning";
@@ -5116,4 +5116,185 @@ describe("effect operation healthy SQL budgets", () => {
       expect(observed.rows[0]?.coarse, operation).toBe(true);
     }
   });
+});
+
+it("binds the selected branch provider to the repository ID and fences mutation by its effect lease", async () => {
+  const { insertProjectRemote } = await import("@/server/git/project-remotes");
+  const { createSelectedBranchProvider } = await import("@/server/git/remote-credentials");
+  const { commitSetupTaskEdit } = await import("@/server/task-state/setup-owner-mutation");
+  const { readTaskExecutionRepository } = await import("@/server/git/task-repository");
+  const { readSelectedBaseProvisionIntent } =
+    await import("@/server/task-state/goal-base-provision-intent");
+  const { members, taskStates, projectGitRemotes, events } = await import("@/server/db/schema");
+  const { REPOSITORY_BOUND_BRANCHES_CAPABILITY } = await import("@/server/runtime/protocol");
+  const appId = "bound-branch-app";
+  const memberId = "bound-branch-member";
+  const effectId = ulid();
+  const leaseToken = crypto.randomUUID();
+  const repoUrl = "https://github.com/o/selected";
+  const remote = await db.transaction((tx) =>
+    insertProjectRemote(tx, {
+      accountId: ACCOUNT,
+      projectId: PROJECT,
+      state: "attached",
+      repoUrl,
+      gitProvider: "github",
+      origin: "https://github.com",
+      defaultBranch: "main",
+      forgeRepoId: "19",
+    }),
+  );
+  const mint = vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockResolvedValue({
+    token: "scoped-branch-token",
+    expiresAt: new Date(Date.now() + 600_000),
+    permissions: { contents: "write", metadata: "read", administration: "read" },
+    repositoryIds: [19],
+    repositorySelection: "selected",
+  });
+  vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+  try {
+    await db.insert(members).values({
+      id: memberId,
+      organizationId: ACCOUNT,
+      userId: "provider-user",
+      role: "member",
+    });
+    await db.insert(accountIntegrations).values({
+      id: appId,
+      accountId: ACCOUNT,
+      provider: "github_app",
+      externalId: "1919",
+      displayName: "Bound branch",
+      config: {
+        targetLogin: "o",
+        targetType: "Organization",
+        repositorySelection: "selected",
+        suspendedAt: null,
+        boundByUserId: null,
+        coverageSyncedAt: null,
+        capabilities: {
+          events: null,
+          appPermissions: null,
+          checkedAt: new Date().toISOString(),
+          permissions: {
+            metadata: "read",
+            contents: "write",
+            workflows: "write",
+            administration: "read",
+          },
+        },
+      },
+      coverage: [{ repoId: "19", key: "o/selected", fullName: "o/selected" }],
+    });
+    const [set] = await db
+      .update(tasks)
+      .set({ kind: "goal", baseBranch: "topic", remoteId: remote.id })
+      .where(eq(tasks.id, TASK))
+      .returning();
+    const row = must(set, "bound goal");
+    const selected = await readTaskExecutionRepository(db, row);
+    if (selected.kind !== "pinned") throw new Error("Missing pinned repository");
+    await commitSetupTaskEdit(
+      db,
+      {
+        projectId: PROJECT,
+        taskId: TASK,
+        projectSupportsDeliverable: () => true,
+      },
+      {
+        goalBaseProvision: {
+          actor: { userId: "provider-user" },
+          request: {
+            kind: "create_if_missing",
+            expectedCardChangeSeq: row.cardChangeSeq,
+            branch: "topic",
+            repositoryOwner: selected.verifiedOwner,
+            sourceRef: "main",
+          },
+        },
+      },
+    );
+    const recipe = must(await readSelectedBaseProvisionIntent(db, row, selected), "frozen recipe");
+    await reconnectWith(FALLBACK, [
+      "repository-bound-reads-v1",
+      REPOSITORY_BOUND_BRANCHES_CAPABILITY,
+    ]);
+    const readOnly = await createSelectedBranchProvider(db, selected);
+    await expect(readOnly.checkBranch("topic")).resolves.toEqual({ exists: true });
+    expect(vi.mocked(sendRuntimeCommand).mock.lastCall?.[0]).toBe(FALLBACK);
+    expect(vi.mocked(sendRuntimeCommand).mock.lastCall?.[1]).toMatchObject({
+      repoUrl,
+      op: { type: "checkBranch", expectedRepositoryId: "19" },
+    });
+    const git = await createSelectedBranchProvider(db, selected, recipe);
+    const input = { branchName: "topic", baseShaOrRef: "main" };
+    vi.mocked(sendRuntimeCommand).mockClear();
+    await expect(git.pushBranch(input)).rejects.toMatchObject({ name: "CoverageChangedError" });
+    expect(sendRuntimeCommand).not.toHaveBeenCalled();
+    const [state] = await db
+      .select({ cycle: taskStates.cycle })
+      .from(taskStates)
+      .where(eq(taskStates.taskId, TASK));
+    const [stored] = await db
+      .insert(taskEffects)
+      .values({
+        id: effectId,
+        taskId: TASK,
+        effectKind: "base_branch_provision",
+        originCycle: must(state, "task state").cycle,
+        payload: recipe,
+        target: recipe.branch,
+        state: "leased",
+        leaseToken,
+        leaseExpiresAt: new Date(Date.now() + 60_000),
+        attemptState: "claimed",
+      })
+      .returning();
+    const effect = must(stored, "provision owner");
+    const write = () =>
+      effectProviderDispatch.withProviderEffectDispatch(db, { id: effectId, leaseToken }, () =>
+        withExternalEffect(db, effect, () => git.pushBranch(input)),
+      );
+    result = { ok: true, value: { branchName: "topic", tipSha: "a".repeat(40) } };
+    const physical = vi.fn();
+    vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+      const authority = must(args[3], "provider authority");
+      const policy = must(args[6]?.policy, "provider fence");
+      await db
+        .update(taskEffects)
+        .set({ leaseToken: crypto.randomUUID() })
+        .where(eq(taskEffects.id, effectId));
+      await executeDispatchPolicy({ db, authority }, policy, physical);
+      throw new Error("Lease loss unexpectedly reached the socket");
+    });
+    await expect(write()).rejects.toMatchObject({ name: "ProviderDispatchLeaseExpired" });
+    expect(physical).not.toHaveBeenCalled();
+    await db.update(taskEffects).set({ leaseToken }).where(eq(taskEffects.id, effectId));
+    await expect(write()).resolves.toEqual(result.value);
+    expect(vi.mocked(sendRuntimeCommand).mock.lastCall?.[1]).toMatchObject({
+      repoUrl,
+      op: { type: "pushBranch", ...input, expectedRepositoryId: "19" },
+    });
+    expect(mint).toHaveBeenLastCalledWith(
+      1919,
+      expect.objectContaining({
+        repositoryIds: [19],
+        permissions: { contents: "write", metadata: "read" },
+      }),
+    );
+  } finally {
+    mint.mockRestore();
+    vi.unstubAllEnvs();
+    await db.delete(taskEffects).where(eq(taskEffects.id, effectId));
+    await db
+      .delete(events)
+      .where(and(eq(events.taskId, TASK), eq(events.eventType, "GoalBaseProvisionIntent")));
+    await db
+      .update(tasks)
+      .set({ kind: "regular", remoteId: null, baseBranch: null })
+      .where(eq(tasks.id, TASK));
+    await db.delete(projectGitRemotes).where(eq(projectGitRemotes.id, remote.id));
+    await db.delete(accountIntegrations).where(eq(accountIntegrations.id, appId));
+    await db.delete(members).where(eq(members.id, memberId));
+  }
 });

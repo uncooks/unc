@@ -1057,6 +1057,7 @@ export type InternalDocumentEventPayload =
 
 /** Strict JSON payload stored in `events.payload`. */
 export type InternalBrowserCommandEventPayload =
+  | import("@/lib/task-state/first-start-provision").GoalBaseProvisionIntent
   | Readonly<{
       type: "TaskExecutionCommandAccepted";
       paused: boolean;
@@ -1603,10 +1604,11 @@ export type InstanceSettingValue =
   | UncCloudSettingValue
   | PrivateForgeHostsSettingValue;
 
-/** Credential-free expiry evidence, frozen for one dispatched command. */
+/** Expiry and sealed bound credential evidence, frozen for one dispatched command. */
 export interface SpawnRepoExpiry {
   repoUrl: string;
   expiresAt: string | null;
+  remote?: import("@/server/engine/spawn-repository-credentials").SpawnRemoteCredential;
 }
 
 /** Persisted policy axes; task provenance never selects lifecycle behavior. */

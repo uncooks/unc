@@ -1,4 +1,6 @@
 import type { FollowupBase } from "@/server/engine/followup-base";
+import { loadAgentManagerAuthority } from "@/server/engine/manager-authority";
+import { loadScratchManagerLinkedRepos } from "@/server/engine/linked-repos";
 import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { terminalTeardownBackfillKey } from "./terminal-teardown-backfill";
 import { isTerminalTeardownBackfillProjectionOrigin } from "@/server/task-state/effects/pre-execution";
@@ -3153,6 +3155,17 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
             .where(eq(users.id, task.createdBy))
         : [];
 
+    const linkedRepos =
+      executionTarget.snapshot.kind === "scratch" &&
+      (await loadAgentManagerAuthority(db, claimedAgent.id))
+        ? ((await loadScratchManagerLinkedRepos(db, {
+            agent: claimedAgent,
+            hostProject: project,
+            runtimeId: rt.id,
+            actor: { userId: task.createdBy },
+            prepareCredentials: true,
+          })) ?? [])
+        : [];
     await executeDurableSpawn({
       db,
       coordinatorRuntimeId: rt.id,
@@ -3165,6 +3178,7 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
       effort: resolveSpawnEffort(agent.agentConfig, rt.availableAdapters),
       sessionId: claimedAgent.sessionId ?? undefined,
       codeTargetLaunch,
+      linkedRepos,
       gitConfig: codeTargetLaunch
         ? await buildExecutionSpawnGitConfig(db, executionTarget, {
             worktree: (repo) => codeTargetWorktree(codeTargetLaunch, taskBaseBranch(task, repo)),

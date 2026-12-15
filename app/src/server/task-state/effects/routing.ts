@@ -1,3 +1,4 @@
+import { verifiedGitRepositorySchema } from "@/server/git/verified-repository-owner";
 import { handlePrCloseEffect } from "@/server/engine/results/pr-cleanup";
 import type { ChatFailureNotice, StoredFailureNotice } from "@/server/engine/chat-failure-events";
 import { deliverChildStatusNotice } from "@/server/engine/child-status-notice";
@@ -137,7 +138,6 @@ import type { Tx } from "@/server/task-state/tx";
 import {
   agents,
   plans,
-  projects,
   roles,
   taskEffects,
   taskStates,
@@ -288,6 +288,7 @@ async function handleWorktreeCleanup(
       runtimeId: z.string().min(1).nullable(),
       executionGeneration: z.number().int().nonnegative(),
       spawnIncarnationId: z.string().min(1).nullable(),
+      repository: verifiedGitRepositorySchema.optional(),
       purgeSessions: z.boolean().optional(),
       deleteAllUploads: z.boolean().optional(),
       archiveRetirement: archiveRetirementCleanupSchema.optional(),
@@ -316,13 +317,6 @@ async function handleWorktreeCleanup(
 
   const held = await holdTeardownForClosureReviewDream(context.db, effect);
   if (held !== null) return held;
-  const [project] = await context.db
-    .select({ repoUrl: projects.repoUrl })
-    .from(tasks)
-    .innerJoin(projects, eq(projects.id, tasks.projectId))
-    .where(eq(tasks.id, effect.taskId))
-    .limit(1);
-  if (project === undefined) return { outcome: "succeeded" };
   try {
     const cleanup = await cleanupTaskWorktreeEffect(context.db, {
       effectId: effect.id,
@@ -332,7 +326,7 @@ async function handleWorktreeCleanup(
       runtimeId: payload.runtimeId,
       executionGeneration: payload.executionGeneration,
       spawnIncarnationId: payload.spawnIncarnationId,
-      repoUrl: project.repoUrl,
+      repository: payload.repository,
       purgeSessions: payload.purgeSessions,
       deleteAllUploads: payload.deleteAllUploads,
       mustStop: payload.archiveRetirement?.mustStop,

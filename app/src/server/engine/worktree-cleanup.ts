@@ -1,4 +1,10 @@
 import {
+  executionCleanupRepository,
+  sameCleanupRepository,
+  verifiedGitRepositorySchema,
+  type VerifiedGitRepository,
+} from "@/server/git/verified-repository-owner";
+import {
   EXECUTION_REPO_INVALIDATED,
   readInvalidatedSessionOwner,
 } from "@/server/engine/agent-execution-repo";
@@ -27,6 +33,7 @@ import { wireCommandId } from "@/server/runtime/command-id";
 import { and, eq, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import {
   agents,
+  type AgentExecutionRepo,
   tasks,
   uploads,
   taskStates,
@@ -120,6 +127,7 @@ const worktreeStopPolicy = defineDispatchPolicy(
     executionGeneration: z.number().int(),
     spawnIncarnationId: z.string().nullable(),
     worktreePath: z.string(),
+    repository: verifiedGitRepositorySchema.nullable(),
     cleanupScope: cleanupScopeSchema.optional(),
     lease: effectDispatchWitnessSchema.optional(),
   }),
@@ -140,7 +148,7 @@ const worktreeStopPolicy = defineDispatchPolicy(
           throw new CleanupAuthorityLostError();
       }
       const [owner] = await tx
-        .select({ id: agents.id })
+        .select({ executionRepo: agents.executionRepo })
         .from(agents)
         .where(
           and(
@@ -156,7 +164,11 @@ const worktreeStopPolicy = defineDispatchPolicy(
         )
         .limit(1)
         .for("share");
-      if (!owner) throw new Error("Worktree cleanup owner changed before dispatch");
+      if (
+        !owner ||
+        !sameCleanupRepository(input.repository, executionCleanupRepository(owner.executionRepo))
+      )
+        throw new CleanupAuthorityLostError();
       if (
         effect &&
         input.lease &&
@@ -498,6 +510,8 @@ export async function cleanupTaskWorktrees(
 
   for (const agent of agentRows) {
     await opts.beforeCleanup?.();
+    // Invalidation owns the predecessor tuple, not the superseding row.
+    if (agent.errorType === EXECUTION_REPO_INVALIDATED) continue;
 
     // Stop the agent on its runtime whenever the runtime is connected and the
     // row isn't already marked down. We intentionally do NOT gate on
@@ -514,6 +528,11 @@ export async function cleanupTaskWorktrees(
         ? authorityForRuntime(agent.runtimeId)
         : null;
     const runtimeConnected = authority !== null;
+    const repository = executionCleanupRepository(agent.executionRepo);
+    if (repository === undefined) {
+      if (opts.beforeCleanup) throw new CleanupAuthorityLostError();
+      continue;
+    }
     const ownerFence = authority
       ? worktreeStopPolicy.fence(
           { db, authority },
@@ -524,6 +543,7 @@ export async function cleanupTaskWorktrees(
             executionGeneration: agent.executionGeneration,
             spawnIncarnationId: agent.turnIncarnationId,
             worktreePath: agent.worktreePath,
+            repository,
           },
         )
       : undefined;
@@ -572,7 +592,7 @@ export async function cleanupTaskWorktrees(
           stopAgentCommand(
             String(agent.id),
             "task terminal",
-            false,
+            repository !== null,
             agent.executionGeneration,
             agent.turnIncarnationId,
           ),
@@ -595,8 +615,9 @@ export async function cleanupTaskWorktrees(
         // never fall through to RemoveWorktree or an `unknown` projection.
         continue;
       }
-    } else if (agent.worktreePath) {
-      // Agent already down but a worktree may still exist. Send RemoveWorktree
+    }
+    if (agent.worktreePath && (!mayOwnLiveProcess || repository !== null)) {
+      // A stopped process can still own a worktree. Send RemoveWorktree
       // to the runtime that OWNS the path, not to any connected runtime: a
       // worktree lives on exactly one host, and a RemoveWorktree delivered to a
       // different one finds nothing at that path and silently succeeds — the
@@ -609,7 +630,7 @@ export async function cleanupTaskWorktrees(
         try {
           await sendRuntimeCommand(
             owner,
-            removeWorktreeCommand(undefined, agent.worktreePath, {
+            removeWorktreeCommand(repository ?? undefined, agent.worktreePath, {
               agentId: String(agent.id),
               executionGeneration: agent.executionGeneration,
               spawnIncarnationId: agent.turnIncarnationId,
@@ -634,14 +655,7 @@ export async function cleanupTaskWorktrees(
       }
     }
 
-    // Mark agent as down and clear its dream flags. Also blank `worktreePath`:
-    // the worktree has just been removed (StopAgent keepWorktree:false /
-    // RemoveWorktree above) — or handed to the retention sweeper, which
-    // enumerates disk by `agentId` and never consults this column. Either way
-    // the path string is now dangling, and leaving it populated is what lets
-    // `resolveManagerWorktreeForTask` hand a deleted directory to the /usage
-    // probe as a cwd. The RemoveWorktree above already read `agent.worktreePath`
-    // from the in-memory row, so clearing it here does not affect that command.
+    // Clear the exact projection only after the runtime settled teardown.
     await opts.beforeCleanup?.();
     await commitOptionalTaskCardMutation(
       db,
@@ -679,6 +693,9 @@ export async function cleanupTaskWorktrees(
               eq(agents.id, agent.id),
               eq(agents.taskId, taskId),
               eq(agents.worktreePath, agent.worktreePath),
+              agent.executionRepo === null
+                ? isNull(agents.executionRepo)
+                : eq(agents.executionRepo, agent.executionRepo),
               eq(agents.executionGeneration, agent.executionGeneration),
               agent.turnIncarnationId == null
                 ? isNull(agents.turnIncarnationId)
@@ -779,7 +796,7 @@ interface CleanupOwner {
   runtimeId: string | null;
   executionGeneration: number;
   spawnIncarnationId: string | null;
-  repoUrl: string | null;
+  repository?: VerifiedGitRepository;
   purgeSessions?: boolean;
   purgeAddress?: SessionPurgeAddress;
   beforeCleanup?: () => Promise<void>;
@@ -801,6 +818,7 @@ async function projectCleanupOwner(
   db: ReturnType<typeof getDb>,
   input: CleanupOwner,
   disposition: "removed" | "runtime_lost",
+  observedRepo?: AgentExecutionRepo | null,
 ) {
   const lost = disposition === "runtime_lost";
   return commitOptionalTaskCardMutation(
@@ -862,12 +880,31 @@ async function projectCleanupOwner(
               ? isNull(agents.turnIncarnationId)
               : eq(agents.turnIncarnationId, input.spawnIncarnationId),
             eq(agents.worktreePath, input.worktreePath),
+            observedRepo === undefined
+              ? undefined
+              : observedRepo === null
+                ? isNull(agents.executionRepo)
+                : eq(agents.executionRepo, observedRepo),
           ),
         )
         .returning({ id: agents.id });
       return { changed: updated.length > 0, value: updated.length === 1 };
     },
   );
+}
+
+function resolveCleanupRepository(input: CleanupOwner, executionRepo: AgentExecutionRepo | null) {
+  const repository = executionCleanupRepository(executionRepo);
+  if (repository === undefined) return undefined;
+  if (input.repository && !sameCleanupRepository(input.repository, repository)) return undefined;
+  if (input.purgeAddress?.verifiedOwner) {
+    const evidence = verifiedGitRepositorySchema.safeParse({
+      repoUrl: input.purgeAddress.repoUrl,
+      verifiedOwner: input.purgeAddress.verifiedOwner,
+    });
+    if (!evidence.success || !sameCleanupRepository(evidence.data, repository)) return undefined;
+  }
+  return repository;
 }
 
 export async function cleanupTaskWorktreeEffect(
@@ -924,6 +961,9 @@ export async function cleanupTaskWorktreeEffect(
       current.spawnIncarnationId === input.spawnIncarnationId &&
       current.worktreePath === ""
     ) {
+      const repository = resolveCleanupRepository(input, current.executionRepo);
+      if (repository === undefined)
+        return { outcome: "unrecoverable", code: "source_cleanup_owner_changed" };
       if (input.purgeSessions) {
         // A path-clear projection alone is not a purge receipt. Retry the
         // original purge under the same runtime and execution identity.
@@ -957,6 +997,7 @@ export async function cleanupTaskWorktreeEffect(
               executionGeneration: input.executionGeneration,
               spawnIncarnationId: input.spawnIncarnationId,
               worktreePath: "",
+              repository,
               cleanupScope: input.cleanupScope,
               lease: input.lease,
             },
@@ -988,6 +1029,11 @@ export async function cleanupTaskWorktreeEffect(
     return { outcome: "unrecoverable", code: "source_cleanup_owner_changed" };
   }
 
+  if (agent.errorType === EXECUTION_REPO_INVALIDATED && input.worktreePath !== "")
+    throw new CleanupAuthorityLostError();
+  const repository = resolveCleanupRepository(input, agent.executionRepo);
+  if (repository === undefined)
+    return { outcome: "unrecoverable", code: "source_cleanup_owner_changed" };
   const connected = input.runtimeId !== null && isRuntimeConnected(input.runtimeId);
 
   // A durable cleanup intent is the reconnect retry record for this exact
@@ -1017,6 +1063,7 @@ export async function cleanupTaskWorktreeEffect(
             executionGeneration: input.executionGeneration,
             spawnIncarnationId: input.spawnIncarnationId,
             worktreePath: input.worktreePath,
+            repository,
             cleanupScope: input.cleanupScope,
             lease: input.lease,
           },
@@ -1053,7 +1100,7 @@ export async function cleanupTaskWorktreeEffect(
     const stopCommand = stopAgentCommand(
       String(input.agentId),
       "task terminal",
-      false,
+      repository !== null,
       input.executionGeneration,
       input.spawnIncarnationId,
     );
@@ -1074,8 +1121,8 @@ export async function cleanupTaskWorktreeEffect(
         // it, so the path, row state, session and uploads stay as they are.
         return { outcome: "unrecoverable", code: "source_cleanup_owner_changed" };
       }
-      // An accepted `keepWorktree:false` stop deleted the tree itself.
-      removeWorktree = false;
+      // Qualified Git deletion requires its own store-bound receipt.
+      if (repository === null) removeWorktree = false;
     } catch (error) {
       // The runtime answers `unknown agent: <id>` only when it holds no live,
       // spawning, exited or superseded record of the agent at all (e.g. after a
@@ -1099,7 +1146,7 @@ export async function cleanupTaskWorktreeEffect(
     try {
       await sendRuntimeCommand(
         input.runtimeId ?? "",
-        removeWorktreeCommand(undefined, input.worktreePath, {
+        removeWorktreeCommand(repository ?? undefined, input.worktreePath, {
           agentId: String(input.agentId),
           executionGeneration: input.executionGeneration,
           spawnIncarnationId: input.spawnIncarnationId,
@@ -1146,11 +1193,12 @@ export async function cleanupTaskWorktreeEffect(
     // other unresolved owners reuse the same command ids and runtime receipts.
     return { outcome: "removed" };
   }
-  const committed = await projectCleanupOwner(db, input, "removed");
+  const committed = await projectCleanupOwner(db, input, "removed", agent.executionRepo);
   if (!committed.value) {
     const [current] = await db
       .select({
         runtimeId: agents.runtimeId,
+        executionRepo: agents.executionRepo,
         executionGeneration: agents.executionGeneration,
         spawnIncarnationId: agents.turnIncarnationId,
         worktreePath: agents.worktreePath,
@@ -1165,7 +1213,8 @@ export async function cleanupTaskWorktreeEffect(
       current.runtimeId === input.runtimeId &&
       current.executionGeneration === input.executionGeneration &&
       current.spawnIncarnationId === input.spawnIncarnationId &&
-      current.worktreePath === ""
+      current.worktreePath === "" &&
+      sameCleanupRepository(repository, resolveCleanupRepository(input, current.executionRepo))
     ) {
       if (input.deleteAllUploads) await deleteAllTaskUploads(db, input.taskId);
       return { outcome: "already_removed" };
@@ -1351,7 +1400,6 @@ async function cleanupPermanentTaskOwners(
         executionGeneration: agent.executionGeneration,
         spawnIncarnationId: agent.turnIncarnationId,
         worktreePath: agent.worktreePath,
-        repoUrl: address.repoUrl,
         purgeSessions: true,
         purgeAddress: address,
         cleanupScope,

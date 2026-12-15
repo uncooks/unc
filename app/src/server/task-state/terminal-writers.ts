@@ -1,3 +1,4 @@
+import { executionGitRepository } from "@/server/git/verified-repository-owner";
 import {
   EXECUTION_REPO_INVALIDATED,
   readInvalidatedSessionOwner,
@@ -973,6 +974,7 @@ async function runGuardedTerminalCommandInTransaction(
                     runtimeId: agent.runtimeId,
                     executionGeneration: agent.executionGeneration,
                     spawnIncarnationId: agent.spawnIncarnationId,
+                    repository: executionGitRepository(agent.executionRepo) ?? undefined,
                   },
                 },
               ],

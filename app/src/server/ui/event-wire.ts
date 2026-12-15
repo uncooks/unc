@@ -31,6 +31,7 @@ export * from "@/lib/ui-event-wire";
 // until it is listed here, so every replay query that filters on this list
 // follows.
 const internalDocumentEventTypes = {
+  GoalBaseProvisionIntent: true,
   UserQuestionDecisionAdmitted: true,
   UserSpawnCoordinator: true,
   ResultAcceptanceRefusalRecorded: true,
