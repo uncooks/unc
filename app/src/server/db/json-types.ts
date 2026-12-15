@@ -597,6 +597,8 @@ export type ControlEvent =
       command?: Readonly<{ actorId: string; requestHash: string }>;
       userId: string;
       text: string;
+      /** Durable replay receipt for an atomic browser Git sync. */
+      gitSync?: Readonly<{ requestHash: string; baseBranch: string }>;
       followupIntent?: Readonly<{ kind: "closed_success_followup"; cycle: number }>;
       attachedChannelIds?: string[];
       channelAttachmentNotice?: string;
