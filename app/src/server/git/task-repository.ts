@@ -61,14 +61,18 @@ export function taskRepositoryExecutionEnabled(): boolean {
 
 /** Keeps the legacy effect lane from claiming work that requires converted Git. */
 export function legacyTaskRepositoryLaunchAllowedSql(taskId: SQLWrapper) {
-  return sql<boolean>`NOT EXISTS (
-    SELECT 1 FROM tasks pin WHERE pin.id = ${taskId} AND (
-      pin.remote_id IS NOT NULL OR (
-        (pin.delivery_code = 'required' OR pin.code_target IS NOT NULL)
-        AND EXISTS (SELECT 1 FROM project_git_remotes r WHERE r.project_id = pin.project_id)
-      )
-    )
-  )`;
+  return sql<boolean>`NOT EXISTS (SELECT 1 FROM tasks pin WHERE pin.id = ${taskId} AND NOT (${legacyTaskRowLaunchAllowedSql(sql`pin`)}))`;
+}
+
+function legacyTaskRowLaunchAllowedSql(task: SQL) {
+  return sql<boolean>`${task}.remote_id IS NULL AND NOT ((${task}.delivery_code = 'required' OR ${task}.code_target IS NOT NULL) AND EXISTS (SELECT 1 FROM project_git_remotes WHERE project_id = ${task}.project_id))`;
+}
+
+/** Reuse the gate when the demand arm has already loaded the task row. */
+export function taskRowRepositoryLaunchAllowedSql(task: SQL) {
+  return taskRepositoryExecutionEnabled()
+    ? sql<boolean>`true`
+    : legacyTaskRowLaunchAllowedSql(task);
 }
 
 /** @public Shared claim/demand gate; validated selection still owns each converted send. */
