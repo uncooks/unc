@@ -637,6 +637,12 @@ impl PinnedRoot {
         })
     }
 
+    pub(crate) fn clear_children_except(&self, keep: &OsStr) -> io::Result<()> {
+        assisted(self, Path::new(""), Some(self.identity()?), || {
+            clear_dir_from_fd(&self.fd, Path::new(""), keep, runtime_uid(), || {})
+        })
+    }
+
     /// Whether `relative` is a directory, by the same permission-independent
     /// walk as [`Self::directory_identity`].
     pub fn is_directory(&self, relative: &Path) -> io::Result<bool> {
@@ -956,7 +962,7 @@ fn clear_dir_from_fd<F: FnOnce()>(
     repair_uid: Option<u32>,
     after_open: F,
 ) -> io::Result<()> {
-    let names = relative_components(relative, false)?;
+    let names = relative_components(relative, true)?;
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut dir = root.try_clone()?;
     for name in names {
