@@ -1,3 +1,4 @@
+import type { LinkedRepoOwner } from "./linked-repos";
 import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { resolveCommitEmail } from "@/server/engine/git-identity";
 import { insertChatFailureEvent } from "@/server/engine/chat-failure-events";
@@ -10,7 +11,11 @@ import { NORMAL_RUNTIME_EFFECT_KINDS } from "@/server/task-state/effects/lanes";
 import { armAgentAttentionNotice } from "@/server/integrations/outbound/agent-attention";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { endedSpawnReservationValues } from "@/server/engine/spawn-reservation";
-import { resolveGitCredential, type GitActor } from "@/server/git/credentials";
+import {
+  resolveGitCredential,
+  verifyGitTransportOwner,
+  type GitActor,
+} from "@/server/git/credentials";
 import { strandedRepairEpisodeValues } from "@/server/scheduler/stranded-retry";
 import { requestTaskDispatch } from "@/server/engine/scheduler-dispatch";
 import { requestDispatch } from "@/server/scheduler/wakeups";
@@ -39,6 +44,8 @@ import {
   requireReadyRepo,
   requireRepo,
   projectRepoSelection,
+  projectGitRoute,
+  gitOwnersMatch,
   type RepoProject,
   type RepoConfig,
 } from "@/server/engine/repo";
@@ -149,8 +156,13 @@ function snapshotFor(
   if ((!readOnly && deliveryCode === "not_required") || !hasRepo(project))
     return { kind: "scratch", projectId: project.id, readOnly };
   const repo = requireRepo(project);
+  const route = projectGitRoute(project);
+  if (!route)
+    throw new ExecutionRepoUnavailableError("Verified repository identity is unavailable");
   return {
     kind: "git",
+    verifiedOwner: route.verifiedOwner,
+    effectiveRepoUrl: route.repoUrl,
     projectId: project.id,
     repoUrl: repo.repoUrl,
     defaultBranch: repo.defaultBranch,
@@ -171,8 +183,43 @@ export function snapshotsMatch(left: AgentExecutionRepo, right: AgentExecutionRe
     (left.kind === "scratch" ||
       (right.kind === "git" &&
         left.repoUrl === right.repoUrl &&
-        left.gitProvider === right.gitProvider))
+        left.gitProvider === right.gitProvider &&
+        left.effectiveRepoUrl !== undefined &&
+        left.effectiveRepoUrl === right.effectiveRepoUrl &&
+        gitOwnersMatch(left.verifiedOwner, right.verifiedOwner)))
   );
+}
+
+/** An imported historical owner is independent proof. A current provider
+ * identity can corroborate it or veto it, but cannot fill a missing snapshot owner. */
+function snapshotMatchesProject(
+  snapshot: AgentExecutionRepo,
+  project: RepoProject,
+  deliveryCode: "required" | "not_required" = "required",
+): boolean {
+  if (project.id !== snapshot.projectId) return false;
+  const git = (snapshot.readOnly || deliveryCode === "required") && hasRepo(project);
+  if (snapshot.kind === "scratch") return !git;
+  if (!git || !snapshot.verifiedOwner || !snapshot.effectiveRepoUrl) return false;
+  const route = projectGitRoute(project, snapshot.verifiedOwner);
+  return (
+    route?.repoUrl === snapshot.effectiveRepoUrl &&
+    project.repoUrl === snapshot.repoUrl &&
+    project.gitProvider === snapshot.gitProvider
+  );
+}
+
+export function assertSpawnGitExecution(
+  repo: LinkedRepoOwner,
+  snapshot: AgentExecutionRepo | null,
+): void {
+  if (
+    snapshot?.kind !== "git" ||
+    snapshot.projectId !== repo.credentialProjectId ||
+    snapshot.effectiveRepoUrl !== repo.repoUrl ||
+    !gitOwnersMatch(snapshot.verifiedOwner, repo.verifiedOwner)
+  )
+    throw new ExecutionRepoUnavailableError();
 }
 
 /** Resolve current authoring configuration at an agent birth/fresh-reset boundary. */
@@ -238,7 +285,8 @@ export async function legacyAgentExecutionSnapshot(
     .innerJoin(tasks, eq(tasks.projectId, projects.id))
     .where(eq(tasks.id, taskId))
     .limit(1);
-  return host ? snapshotFor(host.project, false, host.deliveryCode) : null;
+  if (!host || (host.deliveryCode === "required" && hasRepo(host.project))) return null;
+  return { kind: "scratch", projectId: host.project.id, readOnly: false };
 }
 
 /** Load an agent's immutable target and current credentials; never consult role edits. */
@@ -273,7 +321,11 @@ export async function resolveStoredAgentExecutionTarget(
       .where(eq(projects.id, task.projectId))
       .limit(1);
     if (!host) throw new ExecutionRepoUnavailableError("Agent host project not found");
-    const hostSnapshot = snapshotFor(host, false, task.deliveryCode);
+    if (task.deliveryCode === "required" && hasRepo(host))
+      throw new ExecutionRepoUnavailableError(
+        "Historical Git execution has no frozen repository identity",
+      );
+    const hostSnapshot = { kind: "scratch", projectId: host.id, readOnly: false } as const;
     const legacyBoundary = productionTaskEntityMutationBoundary(db);
     const captured = await legacyBoundary.settle(
       db.transaction((tx) =>
@@ -327,8 +379,8 @@ export async function resolveStoredAgentExecutionTarget(
     .from(tasks)
     .where(eq(tasks.id, agent.taskId))
     .limit(1);
-  const current = snapshotFor(project, snapshot.readOnly, taskPolicy?.deliveryCode);
-  if (!snapshotsMatch(current, snapshot)) throw new ExecutionRepoUnavailableError();
+  if (!snapshotMatchesProject(snapshot, project, taskPolicy?.deliveryCode))
+    throw new ExecutionRepoUnavailableError();
   return { snapshot, project };
 }
 
@@ -358,6 +410,13 @@ export async function buildExecutionSpawnGitConfig(
   },
 ): Promise<GitConfigInput | null> {
   if (target.snapshot.kind === "scratch") return null;
+  const { effectiveRepoUrl, verifiedOwner } = target.snapshot;
+  if (
+    !effectiveRepoUrl ||
+    !verifiedOwner ||
+    !snapshotMatchesProject(target.snapshot, target.project)
+  )
+    throw new ExecutionRepoUnavailableError();
   const repo = await requireReadyRepo(db, target.project);
   const credential = await resolveGitCredential(db, {
     projectId: target.project.id,
@@ -365,8 +424,16 @@ export async function buildExecutionSpawnGitConfig(
     actor: args.actor ?? null,
     fresh: args.fresh,
   });
+  await verifyGitTransportOwner(db, {
+    accountId: target.project.accountId,
+    provider: verifiedOwner.provider,
+    repoUrl: effectiveRepoUrl,
+    forgeRepoId: verifiedOwner.repositoryId,
+    credential,
+  });
   return {
-    repoUrl: repo.repoUrl,
+    repoUrl: effectiveRepoUrl,
+    verifiedOwner,
     gitToken: credential.envelope,
     authScheme: credential.authScheme,
     coverageFence: credential.coverageFence,
@@ -1322,10 +1389,7 @@ export async function verifySpawnExecutionGeneration(
     currentLink = link != null;
   }
   const currentIdentity = current?.project
-    ? snapshotsMatch(
-        snapshotFor(current.project, input.snapshot.readOnly, current.deliveryCode),
-        input.snapshot,
-      )
+    ? snapshotMatchesProject(input.snapshot, current.project, current.deliveryCode)
     : false;
   const valid =
     current?.generation === input.generation &&

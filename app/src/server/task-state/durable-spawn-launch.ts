@@ -1,3 +1,7 @@
+import {
+  savedGitRepoUrlSchema,
+  verifiedRepositoryOwnerSchema,
+} from "@/server/git/verified-repository-owner";
 import { codeTargetLaunchSchema } from "@/server/db/json-types";
 import { z } from "zod";
 import {
@@ -20,7 +24,28 @@ const credentialMetadata = {
     .optional(),
 };
 
-export const durableLinkedRepoSchema = linkedRepoSchema.safeExtend(credentialMetadata);
+function retainedCredential(input: {
+  repoUrl: string;
+  verifiedOwner?: z.infer<typeof verifiedRepositoryOwnerSchema>;
+  gitToken?: unknown;
+  authScheme: string | null;
+}): boolean {
+  return (input.gitToken == null) === (input.authScheme === null);
+}
+
+// Preserve historical effect and receipt parsing without permitting a v35
+// repository envelope to cross the strict live command boundary.
+const retainedRepositoryFields = {
+  ...credentialMetadata,
+  repoUrl: savedGitRepoUrlSchema,
+  verifiedOwner: verifiedRepositoryOwnerSchema.optional(),
+};
+export const durableLinkedRepoSchema = z
+  .strictObject({ ...linkedRepoSchema.shape, ...retainedRepositoryFields })
+  .refine(retainedCredential);
+const durableGitConfigSchema = z
+  .strictObject({ ...gitConfigSchema.shape, ...retainedRepositoryFields })
+  .refine(retainedCredential);
 
 /** Durable launch inputs contain sealed repository envelopes and no MCP bearer. */
 export const durableSpawnLaunchSchema = z
@@ -31,7 +56,7 @@ export const durableSpawnLaunchSchema = z
     model: z.string().min(1),
     effort: z.string().optional(),
     jwtRole: z.enum(["manager", "coordinator", "worker"]),
-    gitConfig: gitConfigSchema.safeExtend(credentialMetadata).nullable(),
+    gitConfig: durableGitConfigSchema.nullable(),
     linkedRepos: z.array(durableLinkedRepoSchema).max(64),
   })
   .strict();

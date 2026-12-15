@@ -1,3 +1,4 @@
+import type { VerifiedRepositoryOwner } from "@/server/git/verified-repository-owner";
 import { z } from "zod";
 import { registerRuntimePolicyError } from "@/server/replica/runtime-policy-errors";
 import {
@@ -202,6 +203,8 @@ export function opencodeAuthCommand(
 export const OPENCODE_AUTH_TIMEOUT_MS = 60_000;
 
 export interface GitConfigInput {
+  /** Required at wire dispatch; retained inputs may predate ownership evidence. */
+  verifiedOwner?: VerifiedRepositoryOwner;
   repoUrl: string;
   gitToken?: SealedEnvelope | null;
   authScheme: GitAuthScheme | null;
@@ -237,6 +240,8 @@ export interface GitConfigInput {
  * of letting the runtime derive one from the URL.
  */
 export interface LinkedRepoInput {
+  /** Required at wire dispatch; retained inputs may predate ownership evidence. */
+  verifiedOwner?: VerifiedRepositoryOwner;
   dirName: string;
   repoUrl: string;
   gitToken?: SealedEnvelope | null;
@@ -344,16 +349,18 @@ export function spawnAgentCommand(opts: {
   };
 }
 
-function wireGitConfig(gitConfig: GitConfigInput): GitConfigInput {
-  const wire = { ...gitConfig };
+function wireGitConfig(gitConfig: GitConfigInput) {
+  if (!gitConfig.verifiedOwner) throw new Error("Spawn repository owner is missing");
+  const wire = { ...gitConfig, verifiedOwner: gitConfig.verifiedOwner };
   delete wire.coverageFence;
   delete wire.expiresAt;
   delete wire.credentialProjectId;
   return wire;
 }
 
-function wireLinkedRepo(repo: LinkedRepoInput): LinkedRepoInput {
-  const wire = { ...repo };
+function wireLinkedRepo(repo: LinkedRepoInput) {
+  if (!repo.verifiedOwner) throw new Error("Linked repository owner is missing");
+  const wire = { ...repo, verifiedOwner: repo.verifiedOwner };
   delete wire.coverageFence;
   delete wire.expiresAt;
   delete wire.credentialProjectId;
@@ -473,10 +480,12 @@ export function listBranchCommitsCommand(input: {
 export function prepareRepoCommand(
   repoUrl: string,
   credential: ResolvedGitCredential,
+  verifiedOwner: VerifiedRepositoryOwner,
 ): Extract<RuntimeCommandBody, { type: "PrepareRepo" }> {
   return {
     type: "PrepareRepo",
     repoUrl,
+    verifiedOwner,
     gitToken: credential.envelope,
     authScheme: credential.authScheme,
   };
