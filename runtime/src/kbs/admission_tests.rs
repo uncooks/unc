@@ -17,10 +17,22 @@ fn spawn() -> Value {
 #[test]
 fn every_secret_field_checks_all_binding_components_before_opening() {
     let mut cases: Vec<(Value, &str)> = vec![];
+    let owner =
+        json!({"provider":"gitlab","forgeOrigin":"https://forge.example","repositoryId":"17"});
     for kind in ["GitPush", "PrepareRepo", "FetchRepo", "RefreshWorktree"] {
-        cases.push((json!({"type":kind,"credentialExpiresAt":null,"agentId":"42","repoUrl":"https://forge.example/o/r","authScheme": "github_token", "gitToken":"token","branch":"main","pushId":"push","prePushHookTimeoutSecs":10,"parentBranch":"main","defaultBranch":"main"}), "/gitToken"));
+        cases.push((json!({"type":kind,"credentialExpiresAt":null,"agentId":"42","repoUrl":"https://forge.example/o/r","verifiedOwner":owner,"authScheme":"gitlab_private_token","gitToken":"token","branch":"main","pushId":"push","prePushHookTimeoutSecs":10,"defaultBranch":"main"}), "/gitToken"));
     }
-    cases.push((json!({"type":"GitPushSsh","agentId":"42","repoUrl":"https://forge.example/o/r","sshPrivateKey":"key","branch":"main","pushId":"push","prePushHookTimeoutSecs":10}), "/sshPrivateKey"));
+    let mut oauth_push = cases[0].0.clone();
+    oauth_push["authScheme"] = json!("gitlab_oauth");
+    oauth_push["probeCredential"] = json!({"authScheme":"gitlab_private_token","gitToken":"probe"});
+    let mut renewal = oauth_push.clone();
+    renewal["type"] = json!("RenewGitPushCredential");
+    renewal["renewalId"] = json!("550e8400-e29b-41d4-a716-446655440000");
+    for command in [oauth_push, renewal] {
+        cases.push((command.clone(), "/gitToken"));
+        cases.push((command, "/probeCredential/gitToken"));
+    }
+    cases.push((json!({"type":"GitPushSsh","agentId":"42","repoUrl":"https://forge.example/o/r","verifiedOwner":owner,"taskId":"1","expectedExecutionGeneration":0,"expectedSpawnIncarnationId":"550e8400-e29b-41d4-a716-446655440000","worktreePath":"/worktrees/owned/42","sshPrivateKey":"key","branch":"main","pushId":"push","prePushHookTimeoutSecs":10}), "/sshPrivateKey"));
     cases.push((json!({"type":"ProviderOp", "authScheme": "github_token","provider":"github","repoUrl":"https://forge.example/o/r","token":"token","deadlineMs":20000,"op":{"type":"probe"}}), "/token"));
     cases.push((json!({"type":"McpOAuthRefresh","integrationId":"integration","serverUrl":"https://mcp.example/api","clientId":"client","refreshToken":"refresh"}), "/refreshToken"));
     for name in ["key", "device_code"] {
@@ -55,8 +67,8 @@ fn every_secret_field_checks_all_binding_components_before_opening() {
     ));
     let mut command = spawn();
     command["config"]["sealedEnv"] = json!({"API_KEY":"env-secret"});
-    command["gitConfig"] = json!({"repoUrl":"https://forge.example/o/r","authScheme": "github_token", "gitToken":"git-secret","worktree":{"type":"Detached","parentBranch":"main"}});
-    command["linkedRepos"] = json!([{"dirName":"linked","repoUrl":"https://linked.example/o/r","authScheme": "github_token", "gitToken":"linked-token","defaultBranch":"main"}]);
+    command["gitConfig"] = json!({"repoUrl":"https://forge.example/o/r","verifiedOwner":owner,"authScheme":"gitlab_private_token","gitToken":"git-secret","worktree":{"type":"Detached","parentBranch":"main"}});
+    command["linkedRepos"] = json!([{"dirName":"linked","repoUrl":"https://linked.example/o/r","verifiedOwner":{"provider":"gitlab","forgeOrigin":"https://linked.example","repositoryId":"18"},"authScheme":"gitlab_private_token","gitToken":"linked-token","defaultBranch":"main"}]);
     command["mcpConfig"]["servers"]["custom"] = json!({"url":"https://mcp.example/api?project=one","integrationId":"integration","auth":{"bearer":"bearer","oauthAccess":"access","headers":{"X-Api-Key":"static"}}});
     for pointer in [
         "/config/sealedEnv/API_KEY",
@@ -351,17 +363,30 @@ fn provider_content_policy_redacts_nested_result_values() {
 }
 
 #[test]
-fn local_repositories_require_omitted_git_credentials() {
+fn fetch_admission_allows_omitted_https_credentials_and_rejects_local_wire_routes() {
+    let base = json!({
+        "type":"FetchRepo","agentId":"42","repoUrl":"https://forge.example/o/r","authScheme":null,
+        "verifiedOwner":{"provider":"gitlab","forgeOrigin":"https://forge.example","repositoryId":"17"},
+    });
     for token in [None, Some(Value::Null)] {
-        let mut command = json!({"type":"FetchRepo","agentId":"42","repoUrl":"/tmp/local-repo","authScheme":null,"defaultBranch":"main"});
+        let mut command = base.clone();
         if let Some(token) = token {
             command["gitToken"] = token;
         }
-        let mut command: WireCommand = serde_json::from_value(command).unwrap();
-        command.open_secrets(&AccountKeyStore::default()).unwrap();
+        let mut valid: WireCommand = serde_json::from_value(command.clone()).unwrap();
+        valid.open_secrets(&AccountKeyStore::default()).unwrap();
+        command["repoUrl"] = json!("/tmp/local-repo");
+        let mut invalid: WireCommand = serde_json::from_value(command).unwrap();
+        assert_eq!(
+            invalid
+                .open_secrets(&AccountKeyStore::default())
+                .unwrap_err(),
+            "invalid git repository route"
+        );
     }
-    let mut command = json!({"type":"FetchRepo","agentId":"42","repoUrl":"/tmp/local-repo","authScheme":null,"defaultBranch":"main"});
-    command["authScheme"] = json!("github_token");
+    let mut command = base;
+    command["repoUrl"] = json!("/tmp/local-repo");
+    command["authScheme"] = json!("gitlab_private_token");
     command["gitToken"] = fixtures::sealed_for(
         "",
         crate::kbs::envelope::SecretBinding::new("git-token", "", ""),
@@ -371,8 +396,15 @@ fn local_repositories_require_omitted_git_credentials() {
         command
             .open_secrets(&AccountKeyStore::default())
             .unwrap_err(),
-        "secret_binding_mismatch"
+        "invalid git repository route"
     );
+    assert!(matches!(
+        command,
+        WireCommand::FetchRepo {
+            git_token: Some(WireSecret::Sealed(_)),
+            ..
+        }
+    ));
 }
 
 #[test]
