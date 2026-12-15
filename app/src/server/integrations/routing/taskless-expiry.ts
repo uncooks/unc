@@ -13,6 +13,7 @@ import {
 } from "@/server/db/schema";
 import type { AppDb } from "@/server/db/client";
 import type { Tx } from "@/server/task-state/tx";
+import { FORGE_STAGED_FACT_CONNECTION_KEY } from "../forge/staged-fact-namespace";
 import { expireOutboxOps } from "../outbound/expiry";
 import { lockTaskBatch } from "@/server/task-state/task-batch-locks";
 import type {
@@ -48,7 +49,13 @@ const receiptUnreferenced = sql`NOT EXISTS (
 )`;
 
 function inboxUnleased(now: SQL) {
-  return sql`NOT EXISTS (
+  return sql`(CASE WHEN integration_inbox.connection_key = ${FORGE_STAGED_FACT_CONNECTION_KEY} THEN
+    CASE WHEN jsonb_typeof(integration_inbox.access_target#>'{frozen,completion,retainThroughMs}') = 'number'
+      THEN integration_inbox.access_target#>>'{frozen,completion,kind}' IN ('handed_off', 'deletion_cancelled')
+        AND (integration_inbox.access_target#>>'{frozen,completion,retainThroughMs}')::numeric
+          <= extract(epoch from ${now}::timestamptz) * 1000
+      ELSE false END
+    ELSE true END) AND NOT EXISTS (
     SELECT 1 FROM integration_inbox_deliveries d
     WHERE d.inbox_id = integration_inbox.id
       AND (d.claim_until >= ${now} OR d.decision_claim_until >= ${now} OR EXISTS (
