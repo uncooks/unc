@@ -300,7 +300,11 @@ describe("shared secret-operation protocol corpus", () => {
     const botCoverage = bot.find(
       (value) => "memberships" in value && Array.isArray(value.memberships),
     );
-    expect(botCoverage?.repositoryObservations).toEqual(directProjects);
+    expect(
+      botCoverage && "repositoryObservations" in botCoverage
+        ? botCoverage.repositoryObservations
+        : undefined,
+    ).toEqual(directProjects);
     expect(bot).toContainEqual({ denied: "transient", repositoryObservations: directProjects });
   });
 
