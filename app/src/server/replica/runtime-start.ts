@@ -17,6 +17,7 @@ import "@/server/engine/workspace-clean";
 import "@/server/engine/worktree-cleanup";
 import "@/server/engine/worktree-sweep";
 import "@/server/git/provider";
+import "@/server/git/remote-hook-dispatch";
 import "@/server/runtime/commands";
 import "@/server/preview";
 import "@/server/scheduler/admission";

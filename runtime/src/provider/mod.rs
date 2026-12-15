@@ -65,6 +65,22 @@ pub async fn execute(
         ProviderOperation::CreatePullRequest { .. }
             | ProviderOperation::UpdatePullRequest { state: Some(_), .. }
     );
+    let bound_hook_operation = matches!(
+        op,
+        ProviderOperation::RegisterWebhook {
+            expected_repository_id: Some(_),
+            ..
+        } | ProviderOperation::UpdateWebhookEvents {
+            expected_repository_id: Some(_),
+            ..
+        } | ProviderOperation::DeleteWebhook {
+            expected_repository_id: Some(_),
+            ..
+        } | ProviderOperation::FindWebhookRegistration {
+            expected_repository_id: Some(_),
+            ..
+        }
+    );
     let mut mutation_started = false;
     let result = async {
         if let ProviderOperation::VerifyGitPatRepository {
@@ -123,10 +139,14 @@ pub async fn execute(
             {
                 error.class = "ambiguous";
             }
+            if error.class == HOOK_CALLBACK_MISMATCH {
+                error = ProviderError::invalid(HOOK_CALLBACK_MISMATCH);
+            } else if error.message == HOOK_CALLBACK_MISMATCH {
+                error.message = "Provider operation failed".into();
+            }
             let mut value = error_result(error);
-            // A PR operation that failed before any mutating HTTP request is
-            // certified unsent, so the control plane can release its admission.
-            if (merge || pr_mutation) && !mutation_started {
+            // Only a failure before any mutating request can release admission as unsent.
+            if (merge || pr_mutation || bound_hook_operation) && !mutation_started {
                 value["error"]["unsent"] = json!(true);
             }
             value
@@ -200,6 +220,21 @@ async fn bind_operation(
             expected_repository_id: Some(expected),
             ..
         } => expected,
+        DeleteWebhook {
+            expected_repository_id: Some(expected),
+            url,
+            ..
+        } => {
+            if !url
+                .as_deref()
+                .is_some_and(|url| url::Url::parse(url).is_ok())
+            {
+                return Err(ProviderError::invalid(
+                    "invalid or missing bound hook callback",
+                ));
+            }
+            expected
+        }
         FindPullRequests {
             expected_repository_id,
             ..

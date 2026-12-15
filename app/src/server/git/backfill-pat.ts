@@ -13,6 +13,7 @@ import { getEnvelopeWithIdentity, SECRET_NAMES } from "@/server/kbs/secrets-stor
 import { digest, legacyPatId, originalPatAuthority } from "./legacy-authority";
 import { patSecretTimestamp, verifiedPatCoverage } from "./pat-storage";
 import { requireEvidence, type Evidence, type Tx } from "./backfill-evidence";
+import type { RemoteHookCredentialWitness } from "./remote-hook-contracts";
 
 export function patProofExpired(
   proof: NonNullable<NonNullable<Evidence["current"]>["pat"]>,
@@ -149,7 +150,15 @@ export async function planPat(
       projectId,
     );
   } else requireEvidence(!existing, "integration collision", projectId);
+  const hookWitness: RemoteHookCredentialWitness = {
+    kind: "git_pat",
+    integrationId: id,
+    lifecycleRevision: 0,
+    accessRevision: 0,
+    slot: { secretId: proof.secretId, updatedAt: row.stamp, kid },
+  };
   return {
+    hookWitness,
     inventory: digest([integration, grant, sealedDigest, row.created]),
     async write() {
       requireEvidence(!patProofExpired(proof, Date.now()), "PAT expired", projectId);

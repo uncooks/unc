@@ -32,6 +32,7 @@ const upgradeRetryCutoff = sql`clock_timestamp() - make_interval(secs => ${UPGRA
 export async function purgeRetiredWebhookRegistrations(db: AppDb | Tx, projectId: string) {
   await db.delete(projectWebhookRegistrations).where(
     and(
+      isNull(projectWebhookRegistrations.remoteId),
       eq(projectWebhookRegistrations.projectId, projectId),
       eq(projectWebhookRegistrations.state, "retired"),
       or(
@@ -52,7 +53,12 @@ export async function retireWebhookRegistration(db: AppDb | Tx, attemptId: strin
   await db
     .update(projectWebhookRegistrations)
     .set({ state: "retired", updatedAt: MILLISECOND_NOW })
-    .where(eq(projectWebhookRegistrations.id, attemptId));
+    .where(
+      and(
+        isNull(projectWebhookRegistrations.remoteId),
+        eq(projectWebhookRegistrations.id, attemptId),
+      ),
+    );
 }
 
 /** A GitHub attempt for the project's current hook. Its fence admits only `registerWebhook`. */
@@ -70,6 +76,7 @@ export async function beginGithubWebhookRegistration(
       .set({ state: "retired", updatedAt: MILLISECOND_NOW })
       .where(
         and(
+          isNull(projectWebhookRegistrations.remoteId),
           eq(projectWebhookRegistrations.projectId, project.id),
           eq(projectWebhookRegistrations.provider, "github"),
           eq(projectWebhookRegistrations.state, "unknown"),
@@ -113,6 +120,7 @@ export async function beginWebhookUpdate(
     .set({ state: "retired", updatedAt: MILLISECOND_NOW })
     .where(
       and(
+        isNull(projectWebhookRegistrations.remoteId),
         eq(projectWebhookRegistrations.projectId, project.id),
         eq(projectWebhookRegistrations.purpose, "update"),
         eq(projectWebhookRegistrations.state, "ready"),
@@ -147,6 +155,7 @@ export async function beginWebhookUpdate(
       .from(projectWebhookRegistrations)
       .where(
         and(
+          isNull(projectWebhookRegistrations.remoteId),
           eq(projectWebhookRegistrations.projectId, project.id),
           eq(projectWebhookRegistrations.purpose, "update"),
           eq(projectWebhookRegistrations.webhookId, webhookId),
@@ -221,6 +230,7 @@ export async function settleWebhookUpdate(
                 isNull(projects.webhookId),
                 sql`EXISTS (SELECT 1 FROM ${projectWebhookRegistrations}
                   WHERE ${projectWebhookRegistrations.projectId} = ${project.id}
+                    AND ${projectWebhookRegistrations.remoteId} IS NULL
                     AND ${projectWebhookRegistrations.repoUrl} = ${project.repoUrl}
                     AND ${projectWebhookRegistrations.webhookId} = ${webhookId}
                     AND ${projectWebhookRegistrations.state} = 'failed')`,
@@ -238,7 +248,12 @@ export async function failWebhookUpdate(db: AppDb | Tx, attemptId: string) {
   await db
     .update(projectWebhookRegistrations)
     .set({ state: "retired", failedAt: sql`clock_timestamp()`, updatedAt: MILLISECOND_NOW })
-    .where(eq(projectWebhookRegistrations.id, attemptId));
+    .where(
+      and(
+        isNull(projectWebhookRegistrations.remoteId),
+        eq(projectWebhookRegistrations.id, attemptId),
+      ),
+    );
 }
 
 export async function claimWebhookRegistration(db: AppDb, captured: typeof projects.$inferSelect) {
@@ -323,6 +338,7 @@ export async function recordCreatedWebhook(db: AppDb, attemptId: string, webhook
     .set({ webhookId, state: "ready", updatedAt: MILLISECOND_NOW })
     .where(
       and(
+        isNull(projectWebhookRegistrations.remoteId),
         eq(projectWebhookRegistrations.id, attemptId),
         eq(projectWebhookRegistrations.state, "creating"),
       ),
@@ -335,7 +351,12 @@ export async function failWebhookRegistration(db: AppDb, attemptId: string, unkn
   await db
     .update(projectWebhookRegistrations)
     .set({ state: unknown ? "unknown" : "failed", updatedAt: MILLISECOND_NOW })
-    .where(eq(projectWebhookRegistrations.id, attemptId));
+    .where(
+      and(
+        isNull(projectWebhookRegistrations.remoteId),
+        eq(projectWebhookRegistrations.id, attemptId),
+      ),
+    );
 }
 
 export async function unknownWebhookRegistrations(
@@ -348,6 +369,7 @@ export async function unknownWebhookRegistrations(
     .from(projectWebhookRegistrations)
     .where(
       and(
+        isNull(projectWebhookRegistrations.remoteId),
         eq(projectWebhookRegistrations.projectId, project.id),
         eq(projectWebhookRegistrations.repoUrl, project.repoUrl),
         eq(projectWebhookRegistrations.provider, "gitlab"),
@@ -364,6 +386,7 @@ export async function recordRecoveredWebhook(db: AppDb, attemptId: string, webho
     .set({ webhookId, state: "failed", updatedAt: MILLISECOND_NOW })
     .where(
       and(
+        isNull(projectWebhookRegistrations.remoteId),
         eq(projectWebhookRegistrations.id, attemptId),
         eq(projectWebhookRegistrations.state, "unknown"),
       ),
@@ -377,6 +400,7 @@ export async function failedWebhookRegistrations(db: AppDb, project: typeof proj
     .from(projectWebhookRegistrations)
     .where(
       and(
+        isNull(projectWebhookRegistrations.remoteId),
         eq(projectWebhookRegistrations.projectId, project.id),
         eq(projectWebhookRegistrations.repoUrl, project.repoUrl),
         eq(projectWebhookRegistrations.provider, "gitlab"),
@@ -420,7 +444,12 @@ export async function assertWebhookRegistrationFence(
   const [attempt] = await tx
     .select()
     .from(projectWebhookRegistrations)
-    .where(eq(projectWebhookRegistrations.id, fence.attemptId))
+    .where(
+      and(
+        isNull(projectWebhookRegistrations.remoteId),
+        eq(projectWebhookRegistrations.id, fence.attemptId),
+      ),
+    )
     .for("share");
   if (
     !project ||
@@ -493,6 +522,7 @@ export async function restoreDeniedWebhook(
       .from(projectWebhookRegistrations)
       .where(
         and(
+          isNull(projectWebhookRegistrations.remoteId),
           eq(projectWebhookRegistrations.projectId, captured.id),
           eq(projectWebhookRegistrations.repoUrl, repoUrl),
           eq(projectWebhookRegistrations.webhookId, webhookId),
@@ -527,6 +557,7 @@ export async function restoreDeniedWebhook(
       })
       .where(
         and(
+          isNull(projectHookCleanups.remoteId),
           eq(projectHookCleanups.projectId, captured.id),
           eq(projectHookCleanups.repoUrl, repoUrl),
           eq(projectHookCleanups.hookId, webhookId),

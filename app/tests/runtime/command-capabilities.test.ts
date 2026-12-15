@@ -25,6 +25,7 @@ import {
   authorityForRuntime,
   markRuntimeDraining,
   markRuntimeReady,
+  sendCommandWithAckLocal,
 } from "@/server/runtime/connection";
 import {
   MCP_STDIO_CAPABILITY,
@@ -41,7 +42,9 @@ import {
   configureToolchainsAckResultSchema,
   OPENCODE_AUTH_CAPABILITY,
   opencodeAuthListResultSchema,
+  REPOSITORY_BOUND_HOOKS_CAPABILITY,
 } from "@/server/runtime/protocol";
+import { TEST_SEALED_ENVELOPE } from "../fixtures/sealed-envelope";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import {
   activeAgentsSignal,

@@ -316,7 +316,7 @@ export const repositoryReachAccounts = {
   projectHookReconcile: projectAccount(sql`project_hook_reconciles.project_id`),
   forgeCiHead: sql`forge_ci_head_states.account_id`,
   forgeTagConfirmation: sql`forge_tag_confirmations.account_id`,
-  projectHookCleanup: sql`project_hook_cleanups.account_id`,
+  projectHookCleanup: sql`CASE WHEN project_hook_cleanups.remote_id IS NULL THEN project_hook_cleanups.account_id END`,
   integrationOutbox: sql`integration_outbox.account_id`,
 };
 
@@ -509,7 +509,8 @@ export function forgeCiHeadCheckedSql(now?: Date | SQL): SQL {
 
 /** Predicate shared by the ordinary hook-cleanup claim and its wake arm. */
 export function ordinaryHookCleanupPredicateSql(): SQL {
-  return sql`(project_hook_cleanups.completed_at IS NULL
+  return sql`(project_hook_cleanups.remote_id IS NULL
+    AND project_hook_cleanups.completed_at IS NULL
     AND project_hook_cleanups.deletion_request_id IS NULL
     AND project_hook_cleanups.registration_id IS NULL
     AND (SELECT true FROM projects p
@@ -523,7 +524,8 @@ export function ordinaryHookCleanupPredicateSql(): SQL {
 /** Deletion's claim and runtime demand share retry, completion and lease eligibility. */
 export function deletionHookCleanupReadySql(now?: Date | SQL): SQL {
   const clock = clockSql(now);
-  return sql`(project_hook_cleanups.completed_at IS NULL
+  return sql`(project_hook_cleanups.remote_id IS NULL
+    AND project_hook_cleanups.completed_at IS NULL
     AND project_hook_cleanups.deletion_request_id IS NOT NULL
     AND project_hook_cleanups.retry_gave_up_at IS NULL
     AND coalesce(project_hook_cleanups.retry_not_before, '-infinity'::timestamptz) <= ${clock}
@@ -654,7 +656,7 @@ export function runtimeRepositoryDemandSql(
   const cleanupRows = readyRowsSql("project_hook_cleanups", [
     ...dueRowRanges("project_hook_cleanups", STANDARD_DUE, clock).map(
       (ready) =>
-        sql`${ready} AND ${candidate ? sql`project_hook_cleanups.completed_at IS NULL AND project_hook_cleanups.deletion_request_id IS NULL` : ordinaryHookCleanupPredicateSql()}`,
+        sql`${ready} AND ${candidate ? sql`project_hook_cleanups.remote_id IS NULL AND project_hook_cleanups.completed_at IS NULL AND project_hook_cleanups.deletion_request_id IS NULL` : ordinaryHookCleanupPredicateSql()}`,
     ),
     sql`${deletionHookCleanupReadySql(now)} AND EXISTS (SELECT 1 FROM hard_deletion_requests reach_hd
       WHERE reach_hd.id = project_hook_cleanups.deletion_request_id AND reach_hd.blocked_reason IS NULL)`,

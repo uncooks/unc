@@ -30,12 +30,84 @@ import {
   requireRemoteSelection,
   type RemoteAnchor,
   type RemoteRef,
+  type RemoteSelection,
   type SetupRequest,
 } from "./remote-connection";
 import { effectiveGitRepoUrl, repositoryCoordinates, sameRepositoryUrl } from "./repo-url";
 import type { PinnedExecutionRepository } from "./task-repository";
 import type { SetupActor } from "./setup-actor";
 import { assertUserCredentialFence } from "./user-credential-fence";
+
+import type { AppDbOrTx } from "@/server/runtime/session-authority";
+import {
+  remoteHookCredentialWitnessSchema,
+  remoteHookTargetSchema,
+  type PreparedRemoteHookAdmin,
+  type RemoteHookCredentialWitness,
+} from "./remote-hook-contracts";
+
+export function remoteHookWitness(anchor: RemoteAnchor) {
+  if (!anchor.slot || anchor.kind === "github_app" || anchor.purpose !== "webhook_admin")
+    return null;
+  return remoteHookCredentialWitnessSchema.parse({
+    kind: anchor.kind === "pat" ? "git_pat" : "gitlab_bot",
+    integrationId: anchor.integrationId,
+    lifecycleRevision: anchor.lifecycleRevision,
+    accessRevision: anchor.accessRevision,
+    slot: anchor.slot,
+  });
+}
+
+export async function remoteHookCredential(
+  db: AppDbOrTx,
+  selection: RemoteSelection | null,
+): Promise<{ credential: ResolvedGitCredential; credentialWitness: RemoteHookCredentialWitness }> {
+  if (!selection) throw new CoverageChangedError();
+  const { anchor, envelope } = selection;
+  const credentialWitness = remoteHookWitness(anchor);
+  if (!envelope || !credentialWitness || anchor.kind === "github_app")
+    throw new CoverageChangedError();
+  const { integrationId, lifecycleRevision, accessRevision, slot } = credentialWitness;
+  const coverageFence = { integrationId, lifecycleRevision, accessRevision };
+  await validateGitCredentialEnvelope(db, {
+    accountId: anchor.accountId,
+    repoUrl: anchor.repoUrl,
+    envelope,
+  });
+  const identity = { secretId: slot.secretId, secretUpdatedAt: slot.updatedAt };
+  return {
+    credentialWitness,
+    credential: {
+      envelope,
+      principal: anchor.kind,
+      authScheme: anchor.provider === "github" ? "github_token" : "gitlab_private_token",
+      expiresAt: anchor.expiresAt ? new Date(anchor.expiresAt) : null,
+      coverageFence,
+      authority:
+        anchor.kind === "pat"
+          ? { kind: "pat", ...identity }
+          : { kind: "bot", integrationId, coverageFence, ...identity },
+    },
+  };
+}
+
+export async function prepareRemoteHookAdmin(
+  db: AppDb,
+  ref: RemoteRef,
+): Promise<PreparedRemoteHookAdmin> {
+  const selection = await requireRemoteSelection(db, ref, "webhook_admin");
+  const { anchor } = selection;
+  const target = remoteHookTargetSchema.parse({
+    accountId: anchor.accountId,
+    projectId: anchor.projectId,
+    remoteId: anchor.remoteId,
+    repoUrl: anchor.repoUrl,
+    provider: anchor.provider,
+    forgeRepoId: anchor.forgeRepoId,
+    origin: repositoryCoordinates(anchor.repoUrl).origin,
+  });
+  return { target, anchor, ...(await remoteHookCredential(db, selection)) };
+}
 
 async function issue(
   db: AppDb,
@@ -113,10 +185,11 @@ function provider(
   );
 }
 
-/** @public Only repository-bound reads are admitted, including on relay. */
+/** @public Only repository-bound reads are admitted, including on relay. An expected anchor prevents reselection. */
 export async function createRemoteProvider(
   db: AppDb,
   ref: RemoteRef,
+  expectedAnchor?: RemoteAnchor,
 ): Promise<
   Pick<
     RuntimeGitProvider,
@@ -129,6 +202,17 @@ export async function createRemoteProvider(
     | "repository"
   >
 > {
+  if (expectedAnchor) {
+    if (
+      expectedAnchor.accountId !== ref.accountId ||
+      expectedAnchor.projectId !== ref.projectId ||
+      expectedAnchor.remoteId !== ref.remoteId ||
+      expectedAnchor.purpose !== "automation"
+    )
+      throw new CoverageChangedError();
+    await currentRemoteSelection(db, expectedAnchor);
+    return provider(db, expectedAnchor);
+  }
   const { anchor } = await requireRemoteSelection(db, ref);
   return provider(db, anchor);
 }

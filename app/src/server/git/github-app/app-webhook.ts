@@ -19,12 +19,25 @@ import {
 import type { SyncInstallationInput } from "./installation-sync";
 import { bumpInstallationReconcile } from "./reconcile-pending";
 import { fanOutProjectWebhook, GITHUB_APP_ROUTED_EVENTS } from "./project-fanout";
+import type { RemoteHookInstallationEnvelope } from "../remote-hook-contracts";
+
+export type VerifiedGithubAppInstallationDelivery = RemoteHookInstallationEnvelope & {
+  deliveryId: string;
+};
+
+/** Server-side injection for a fenced installation receiver. Unbound lifecycle events return null. */
+export type VerifiedGithubAppInstallationReceiver = (
+  db: AppDb,
+  input: VerifiedGithubAppInstallationDelivery,
+  options: { lifecycleBumped: boolean },
+) => Promise<Response | null>;
 
 export interface GithubAppWebhookDeps {
   db: AppDb;
   github?: SyncInstallationInput["github"];
   loadCredentials?: () => Promise<GithubAppCredentials | null>;
   syncHooks?: SyncInstallationInput["hooks"];
+  receiveInstallation?: VerifiedGithubAppInstallationReceiver;
   /** Test seam for the 90 s sync budget. */
   deadlineMs?: number;
 }
@@ -65,8 +78,9 @@ function actionOf(payload: JsonValue): string | null {
 /**
  * `POST /api/webhooks/github-app`. Logs and spans carry event, action, scope,
  * delivery id, installation id and outcome; never the body, signature or tokens.
- * A signed delivery naming an installation bumps its pending generation in the
- * receipt claim transaction, duplicates and live claims included.
+ * A signed delivery naming an installation bumps its pending generation,
+ * duplicates and live claims included. The optional remote adapter owns the
+ * bump for deliveries it handles before a scalar claim.
  */
 export async function handleGithubAppWebhook(
   request: Request,
@@ -122,6 +136,27 @@ export async function handleGithubAppWebhook(
     },
     async (span) => {
       const inlineEvent = GITHUB_APP_LIFECYCLE_EVENTS.has(event);
+      const verified =
+        deps.receiveInstallation && installationId !== null && isJsonObject(payload)
+          ? {
+              version: 1 as const,
+              installationId: String(installationId),
+              deliveryId,
+              event,
+              action: incoming.action,
+              bodySha256: incoming.bodySha256,
+              payload,
+              receivedAt: new Date().toISOString(),
+              appSlug: credentials.slug,
+            }
+          : null;
+      if (verified) {
+        const remote = await deps.receiveInstallation?.(deps.db, verified, {
+          lifecycleBumped: false,
+        });
+        if (remote) return remote;
+        if (GITHUB_APP_ROUTED_EVENTS.has(event)) return reply(503, { status: "unavailable" });
+      }
       const claim = await claimWebhookDelivery(
         deps.db,
         incoming,
@@ -136,7 +171,17 @@ export async function handleGithubAppWebhook(
       );
       span.setAttribute("github.claim", claim.kind);
       if (claim.kind === "duplicate") return reply(200, { status: "duplicate" });
-      if (claim.kind === "in_progress") return reply(202, { status: "in_progress" });
+      if (claim.kind === "in_progress") {
+        // A remote first bind may commit between the receiver's probe and the
+        // scalar claim. The scalar claim cannot mutate a bound parent.
+        if (verified) {
+          const remote = await deps.receiveInstallation?.(deps.db, verified, {
+            lifecycleBumped: true,
+          });
+          if (remote) return remote;
+        }
+        return reply(202, { status: "in_progress" });
+      }
       let outcome: DeliveryOutcome;
       try {
         if (

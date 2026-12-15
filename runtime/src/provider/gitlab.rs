@@ -42,19 +42,22 @@ fn set_hook_secret(body: &mut Value, secret: &str) {
     body[field] = json!(secret);
 }
 
-async fn delete_registration_hook(t: &Transport, hook_id: &str) -> Result<()> {
+async fn delete_registration_hook(
+    t: &Transport,
+    hook_id: &str,
+    bound_callback: Option<&str>,
+) -> Result<()> {
+    let path = format!("/hooks/{}", segment(hook_id)?);
+    if let Some(callback) = bound_callback {
+        super::assert_hook_callback(t, &path, callback).await?;
+    }
     let reply = t
-        .request(
-            Method::DELETE,
-            &format!("/hooks/{}", segment(hook_id)?),
-            &[],
-            None,
-            false,
-            None,
-            false,
-        )
+        .request(Method::DELETE, &path, &[], None, false, None, false)
         .await?;
     if reply.status.as_u16() == 404 {
+        if bound_callback.is_some() {
+            return Err(reply.error("ambiguous", "Hook deletion is unconfirmed".into()));
+        }
         return Ok(());
     }
     reply.check()
@@ -62,13 +65,13 @@ async fn delete_registration_hook(t: &Transport, hook_id: &str) -> Result<()> {
 
 async fn cleanup_registration(
     t: &Transport,
-    _webhook_url: &str,
+    bound_callback: Option<&str>,
     hook_id: Option<&str>,
     mut error: ProviderError,
 ) -> ProviderError {
     let cleanup = t.webhook_cleanup();
     let result = match hook_id {
-        Some(id) => delete_registration_hook(&cleanup, id).await,
+        Some(id) => delete_registration_hook(&cleanup, id, bound_callback).await,
         None => {
             tracing::warn!(
                 "webhook create outcome unknown; no owned hook id available for cleanup"
@@ -80,11 +83,20 @@ async fn cleanup_registration(
         }
     };
     if let Err(cleanup_error) = result {
+        if cleanup_error.class == super::HOOK_CALLBACK_MISMATCH {
+            return cleanup_error;
+        }
         let identity = hook_id.unwrap_or("unknown");
         tracing::warn!(
             hook_id = identity,
             "webhook registration cleanup unconfirmed; owned hook requires reconciliation"
         );
+        if bound_callback.is_some() {
+            return ProviderError::class(
+                "ambiguous",
+                "Webhook registration cleanup is unconfirmed",
+            );
+        }
         error.message = format!(
             "{}; webhook cleanup unconfirmed for hook {identity}: {}",
             error.message, cleanup_error.message
@@ -938,6 +950,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             signing_secret,
             defer_activation,
             registration_id,
+            ..
         } => {
             register_hook_secret(&secret)?;
             if let Some(signing) = &signing_secret {
@@ -950,6 +963,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                 return Ok(json!({"id":id(&data, "id")?}));
             };
             let mut body = hook_body(webhook_url.clone());
+            let bound_callback = bound.is_some().then_some(webhook_url.as_str());
             for event in HOOK_EVENTS {
                 body[*event] = json!(false);
             }
@@ -960,11 +974,15 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             let created = t.json(Method::POST, "/hooks", &[], Some(body)).await;
             let data = match created {
                 Ok(data) => data,
-                Err(error) => return Err(cleanup_registration(t, &webhook_url, None, error).await),
+                Err(error) => {
+                    return Err(cleanup_registration(t, bound_callback, None, error).await)
+                }
             };
             let hook_id = match id(&data, "id") {
                 Ok(id) => id,
-                Err(error) => return Err(cleanup_registration(t, &webhook_url, None, error).await),
+                Err(error) => {
+                    return Err(cleanup_registration(t, bound_callback, None, error).await)
+                }
             };
             // A disabled candidate cannot emit events when a feature flag discards its key.
             let signed = data["signing_token_present"].as_bool() == Some(true);
@@ -972,7 +990,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                 return Ok(json!({"id":hook_id,"signed":signed,"pendingActivation":true}));
             }
             let selected_secret = if signed { &signing_secret } else { &secret };
-            let registration = async {
+            let registration: Result<Value> = async {
                 let path = format!("/hooks/{}", segment(&hook_id)?);
                 if !signed {
                     let mut body = hook_body(webhook_url.clone());
@@ -980,32 +998,44 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                         body[*event] = json!(false);
                     }
                     set_hook_secret(&mut body, selected_secret);
+                    if let Some(callback) = bound_callback {
+                        super::assert_hook_callback(t, &path, callback).await?;
+                    }
                     t.json(Method::PUT, &path, &[], Some(body)).await?;
                 }
                 let mut body = hook_body(webhook_url.clone());
                 set_hook_secret(&mut body, selected_secret);
+                if let Some(callback) = bound_callback {
+                    super::assert_hook_callback(t, &path, callback).await?;
+                }
                 t.json(Method::PUT, &path, &[], Some(body)).await?;
                 Ok(json!({"id":hook_id,"signed":signed}))
             }
             .await;
             match registration {
                 Ok(value) => Ok(value),
+                Err(error) if error.class == super::HOOK_CALLBACK_MISMATCH => Err(error),
                 Err(error) => {
-                    Err(cleanup_registration(t, &webhook_url, Some(&hook_id), error).await)
+                    Err(cleanup_registration(t, bound_callback, Some(&hook_id), error).await)
                 }
             }
         }
         FindWebhookRegistration {
             registration_id,
             webhook_url,
+            ..
         } => {
             let marker = format!("unc-registration:{registration_id}");
             let hooks = paged(t, "/hooks", &[("per_page", "100")], None, MAX_PAGES).await?;
             let mut owned = None;
             for hook in hooks {
-                if hook["name"].as_str() != Some(&marker)
-                    || hook["url"].as_str() != Some(&webhook_url)
-                {
+                if hook["name"].as_str() != Some(&marker) {
+                    continue;
+                }
+                if hook["url"].as_str() != Some(&webhook_url) {
+                    if bound.is_some() {
+                        return Err(super::hook_callback_mismatch());
+                    }
                     continue;
                 }
                 if owned.is_some() {
@@ -1019,6 +1049,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
         }
         UpdateWebhookEvents {
             webhook_id,
+            webhook_url,
             secret,
             disabled,
             ..
@@ -1028,8 +1059,13 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             }
             register_hook_secret(&secret)?;
             let path = format!("/hooks/{}", segment(&webhook_id)?);
-            let hook = t.get(&path, &[]).await?;
-            let mut body = hook_body(string(&hook, "url")?);
+            let mut body = if bound.is_some() {
+                super::assert_hook_callback(t, &path, &webhook_url).await?;
+                hook_body(webhook_url)
+            } else {
+                let hook = t.get(&path, &[]).await?;
+                hook_body(string(&hook, "url")?)
+            };
             if disabled == Some(true) {
                 for event in HOOK_EVENTS {
                     body[*event] = json!(false);
@@ -1039,17 +1075,15 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             t.json(Method::PUT, &path, &[], Some(body)).await?;
             Ok(Value::Null)
         }
-        DeleteWebhook { webhook_id } => {
+        DeleteWebhook {
+            webhook_id, url, ..
+        } => {
+            let path = format!("/hooks/{}", segment(&webhook_id)?);
+            if bound.is_some() {
+                super::assert_hook_callback(t, &path, url.as_deref().unwrap_or_default()).await?;
+            }
             let res = t
-                .request(
-                    Method::DELETE,
-                    &format!("/hooks/{}", segment(&webhook_id)?),
-                    &[],
-                    None,
-                    false,
-                    None,
-                    false,
-                )
+                .request(Method::DELETE, &path, &[], None, false, None, false)
                 .await?;
             if res.status.as_u16() == 404 {
                 return Err(res.error(

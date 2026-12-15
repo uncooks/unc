@@ -1,3 +1,4 @@
+import { createHash, createHmac } from "node:crypto";
 import { lockRemoteSettings, removalBlockers } from "@/server/git/remote-settings";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -8,6 +9,7 @@ import { ulid } from "ulid";
 import type { JsonValue } from "@/lib/json-value";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { importExecutionRepoOwner } from "@/server/engine/execution-repo-owner-import";
+import { requestHardDeletion } from "@/server/engine/hard-deletion";
 import { offlineBackfill } from "@/server/git/offline-backfill";
 import { digest, originalPatAuthority, originalWebhookRemote } from "@/server/git/legacy-authority";
 import { rotateAppSecrets } from "@/server/app-secrets/rotate";
@@ -27,13 +29,50 @@ import {
 import { resolveTargetConnection } from "@/server/git/connection";
 import { remoteConnections } from "@/server/git/remote-connection";
 import { assertRemoteCredential, prepareRemoteCredential } from "@/server/git/remote-credentials";
+import {
+  createGitPat,
+  removeGitPat,
+  replaceGitPat,
+  setGitPatAccess,
+} from "@/server/git/pat-lifecycle";
+import { consumeGithubAppCutovers } from "@/server/git/github-app/project-cutover";
+import { consumeGitlabBotChanges } from "@/server/git/project-webhook-reconcile";
+import { createRemoteHookCleanup } from "@/server/git/remote-hook-cleanup";
+import { recoverRemoteHookDeliveries, remoteHookDelivery } from "@/server/git/remote-hook-delivery";
+import {
+  remoteHookDispatch,
+  resolveRemoteHookCleanupWitness,
+} from "@/server/git/remote-hook-dispatch";
+import {
+  armRemoteHookReconcile,
+  consumeRemoteHookChanges,
+  createRemoteHookCleanupJob,
+  createRemoteHookReconcileJob,
+} from "@/server/git/remote-hook-jobs";
+import { createRemoteHookRegistration } from "@/server/git/remote-hook-registration";
+import {
+  receiveRemoteWebhook,
+  type RemoteWebhookReceiverDeps,
+} from "@/server/git/remote-webhook-receiver";
+import type { RemoteHookConsumer } from "@/server/git/remote-hook-contracts";
+import { authorityForRuntime, markRuntimeReady } from "@/server/runtime/connection";
+import {
+  controlPlaneToRuntimeMessageSchema,
+  REPOSITORY_BOUND_HOOKS_CAPABILITY,
+  RUNTIME_PROTOCOL_VERSION,
+  type ProviderOperation,
+} from "@/server/runtime/protocol";
+import { setTestDb } from "@/server/db/client";
 import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { gitTokenBinding } from "@/lib/sealed-secret";
 import {
   accounts,
+  hardDeletionRequests,
+  members,
   projectHookCleanups,
   projectHookReconciles,
+  projectBranchRules,
   projectWebhookRegistrations,
   agents,
   events,
@@ -44,11 +83,16 @@ import {
   gitPushRequests,
   accountIntegrations,
   accountIntegrationProjects,
+  integrationChangeEvents,
   projectGitRemotes,
   projects,
+  remoteBranchRules,
+  runtimes,
   secrets,
   tasks,
   users,
+  webhookDeliveries,
+  webhookInstallationTargets,
 } from "@/server/db/schema";
 import {
   defaultProjectRemote,
@@ -62,9 +106,11 @@ import { readEligibleAccountPats } from "@/server/git/pat-eligibility";
 import { verifiedPatCoverage, patSecretTimestamp } from "@/server/git/pat-storage";
 import { repositoryCoordinates, repositoryIdentityKey } from "@/server/git/repo-url";
 import { getEnvelopeWithIdentity, putSealedSecret, SECRET_NAMES } from "@/server/kbs/secrets-store";
+import { LocalKbsBroker } from "@/server/kbs/key-broker";
 import { APP_SECRET_COLUMNS, appSecretColumnRef } from "@/server/app-secrets/columns";
 import { decryptAppSecret, encryptAppSecret } from "@/server/app-secrets/aead";
 import {
+  barrier,
   createPostgresTestEnv,
   describePostgres,
   type PostgresTestEnv,
@@ -72,10 +118,40 @@ import {
 } from "../helpers/postgres";
 import { openTestSecret, sealTestSecret, seedAccount, unverifiedPat } from "../helpers/secrets";
 import { seedGitlabBot } from "../helpers/fake-gitlab-bot";
+import { must } from "../helpers/assert";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { signalEnvelope } from "../helpers/runtime-signal";
+import WebSocket from "../helpers/runtime-test-websocket";
+import { startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
 import { verifiedRepositoryOwnerSchema } from "@/server/git/verified-repository-owner";
 
 const owner = { accountId: "account", projectId: "one" };
+
+function signedPush(
+  provider: "github" | "gitlab",
+  url: string,
+  body: string,
+  key: string,
+  deliveryId: string,
+) {
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const headers =
+    provider === "github"
+      ? {
+          "x-github-event": "push",
+          "x-github-delivery": deliveryId,
+          "x-hub-signature-256": `sha256=${createHmac("sha256", key).update(body).digest("hex")}`,
+        }
+      : {
+          "x-gitlab-event": "Push Hook",
+          "webhook-id": deliveryId,
+          "webhook-timestamp": timestamp,
+          "webhook-signature": `v1,${createHmac("sha256", Buffer.from(key.slice(6), "base64"))
+            .update(`${deliveryId}.${timestamp}.${body}`)
+            .digest("base64")}`,
+        };
+  return new Request(url, { method: "POST", headers: new Headers(Object.entries(headers)), body });
+}
 const repo = {
   ...owner,
   gitProvider: "github" as const,
@@ -864,7 +940,7 @@ describePostgres("project remote storage", () => {
   const dry = { mode: "preflight" } as const;
   async function populated(
     expiresAt: string | null = null,
-    gitlab?: { membershipExpiresAt: string; origin: string },
+    gitlab?: { membershipExpiresAt: string; origin: string; hookSecret?: string },
   ) {
     const target = gitlab
       ? {
@@ -887,7 +963,7 @@ describePostgres("project remote storage", () => {
     };
     const ciphertext = encryptAppSecret(
       { table: "projects", column: "webhook_secret_ciphertext", rowId: "one" },
-      "hook-value",
+      gitlab?.hookSecret ?? "hook-value",
     );
     await db
       .update(projects)
@@ -949,10 +1025,500 @@ describePostgres("project remote storage", () => {
       tokenWrite: true,
       principalPush: true,
     };
-    const proof = { ...owner, current: { ...target, webhookId: "17", verifiedAt, pat }, code: [] };
+    const webhook = {
+      callback: { route: "legacy" as const, url: "https://hooks.example/api/webhooks/one" },
+      registrar: { kind: "git_pat" as const },
+      administersHook: true as const,
+    };
+    const proof = {
+      ...owner,
+      current: { ...target, webhookId: "17", webhook, verifiedAt, pat },
+      code: [],
+    };
     const manifest = { snapshotId: "backup", snapshotAt: verifiedAt, projects: [proof, empty] };
     return { proof, manifest, source, stored, ciphertext, forgeAutomation };
   }
+
+  it("audits hard deletion of a revoked hook registrar without waking a compatible runtime", async () => {
+    const { db } = first;
+    const { accountId, projectId } = owner;
+    const { manifest } = await populated();
+    const { baseline } = await offlineBackfill(db, manifest, dry);
+    await offlineBackfill(db, manifest, { mode: "apply", baseline, cutoverReady: true });
+    const remote = must(await originalWebhookRemote(db, owner), "installed original hook");
+    const ref = { ...owner, remoteId: remote.id };
+    const { credentialWitness } = await remoteHookDispatch.prepare(db, ref);
+    expect(remote).toMatchObject({ webhookId: "17", webhookCredentialWitness: credentialWitness });
+    await db.insert(runtimes).values({
+      id: "asleep",
+      accountId,
+      name: "asleep",
+      apiKeyHash: "fixture",
+      status: "idle",
+      type: "unc_cloud",
+      capabilities: [REPOSITORY_BOUND_HOOKS_CAPABILITY],
+    });
+    const actorUserId = "hook-admin";
+    await db
+      .insert(users)
+      .values({ id: actorUserId, name: "Hook admin", email: "hook-admin@example.test" });
+    await db.insert(members).values({
+      id: actorUserId,
+      organizationId: accountId,
+      userId: actorUserId,
+      role: "admin",
+      createdAt: new Date(),
+    });
+    const { integrationId, lifecycleRevision, accessRevision } = credentialWitness;
+    await setGitPatAccess(db, {
+      accountId,
+      actorUserId,
+      integrationId,
+      lifecycleRevision,
+      accessRevision,
+      access: { mode: "selected_projects", projectIds: ["two"] },
+    });
+    await expect(remoteHookDispatch.prepare(db, ref)).rejects.toThrow(
+      "Repository connection changed",
+    );
+    await requestHardDeletion(db, {
+      target: { kind: "project", ...owner },
+      actorUserId,
+      forceAbandonSlackCanvases: false,
+      forceAbandonSlackTokens: false,
+    });
+    const cleanup = createRemoteHookCleanup({
+      dispatch: remoteHookDispatch,
+      admission: remoteHookDelivery,
+    });
+    const teardown = () => cleanup.teardownForDeletion(db, { ...owner, requestId: projectId });
+    expect(await teardown()).toEqual({ settled: true, notBefore: null });
+    expect(await teardown()).toEqual({ settled: true, notBefore: null });
+
+    const [journal] = await db
+      .select()
+      .from(projectHookCleanups)
+      .where(eq(projectHookCleanups.remoteId, remote.id));
+    expect(journal).toMatchObject({
+      deletionRequestId: projectId,
+      credentialWitness,
+      forgeRepoId: remote.forgeRepoId,
+      hookId: "17",
+      providerDispatchStartedAt: null,
+      outcome: "gave_up",
+      retryLastError: "hook_credential_unavailable",
+    });
+    const [request] = await db
+      .select()
+      .from(hardDeletionRequests)
+      .where(eq(hardDeletionRequests.id, projectId));
+    expect(request?.abandonedHooks).toMatchObject([
+      {
+        projectId,
+        remoteId: remote.id,
+        repoUrl: remote.repoUrl,
+        hookId: "17",
+        reason: "hook_credential_unavailable",
+      },
+    ]);
+    expect(await db.transaction((tx) => cleanup.settledForDeletion(tx, [projectId]))).toBe(true);
+  });
+
+  it.each(["github", "gitlab"] as const)(
+    "composes migrated %s ingress, reconciliation, replay and retirement with repository-bound dispatch",
+    async (provider) => {
+      const { db } = first;
+      const isGitlab = provider === "gitlab";
+      const origin = isGitlab ? "https://gitlab.example" : "https://github.com";
+      const legacySecret = isGitlab
+        ? `whsec_${Buffer.alloc(32, 7).toString("base64")}`
+        : "hook-value";
+      const { manifest, proof } = await populated(
+        null,
+        isGitlab
+          ? {
+              origin,
+              hookSecret: legacySecret,
+              membershipExpiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+            }
+          : undefined,
+      );
+      await db
+        .update(projects)
+        .set({ webhookCutoverIntegrationId: null })
+        .where(eq(projects.id, owner.projectId));
+      const legacyUrl = proof.current.webhook.callback.url;
+      vi.stubEnv("UNC_PUBLIC_URL", new URL(legacyUrl).origin);
+      const siblingUrl = `${origin}/team/other`;
+      const push = (id: number, url: string) =>
+        JSON.stringify(
+          isGitlab
+            ? { project_id: id, project: { id, web_url: url } }
+            : { repository: { id, html_url: url } },
+        );
+      const originalBody = push(42, proof.current.repoUrl);
+      const siblingBody = push(43, siblingUrl);
+      const deliveryId = "overlapping-delivery";
+      await db.insert(webhookDeliveries).values({
+        id: "pre-cutover-receipt",
+        projectId: owner.projectId,
+        scope: "project",
+        deliveryId,
+        bodySha256: createHash("sha256").update(originalBody).digest("hex"),
+        event: isGitlab ? "Push Hook" : "push",
+        status: "done",
+        completedAt: new Date(),
+      });
+      const { baseline } = await offlineBackfill(db, manifest, dry);
+      await offlineBackfill(db, manifest, { mode: "apply", baseline, cutoverReady: true });
+      await offlineBackfill(db, manifest, { mode: "verify", baseline });
+      const a = must(await originalWebhookRemote(db, owner), "migrated original");
+      const refA = { ...owner, remoteId: a.id };
+      const integrationId = must(a.webhookIntegrationId, "migrated registrar");
+      const b = await db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          ...other,
+          origin,
+          repoUrl: siblingUrl,
+          gitProvider: provider,
+          defaultBranch: "main",
+        }),
+      );
+      const refB = { ...owner, remoteId: b.id };
+      await db.transaction((tx) => setDefaultProjectRemote(tx, b));
+      const readSibling = () => readProjectRemote(db, b);
+      await db.insert(users).values({ id: "admin", name: "Admin", email: "admin@example.test" });
+      await db.insert(members).values({
+        id: "hook-admin",
+        organizationId: owner.accountId,
+        userId: "admin",
+        role: "admin",
+        createdAt: new Date(),
+      });
+      const actor = { accountId: owner.accountId, actorUserId: "admin" };
+      const { runtimeId, apiKey } = await createTestRuntime(db, owner);
+      const runtime = await env.session("runtime socket");
+      setTestDb(runtime.db);
+      const server = await startRuntimeWsTestServer();
+      const operations: { repoUrl: string; op: ProviderOperation }[] = [];
+      let deleteCount = 0;
+      try {
+        const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws/runtime`);
+        await new Promise<void>((resolve, reject) => {
+          ws.once("open", resolve);
+          ws.once("error", reject);
+        });
+        ws.send(
+          JSON.stringify(
+            signalEnvelope({
+              type: "Handshake",
+              store: { encrypted: false, tokenKid: null },
+              connectionId: crypto.randomUUID(),
+              runtimeId,
+              apiKey,
+              version: "test",
+              availableAdapters: [],
+              capabilities: [REPOSITORY_BOUND_HOOKS_CAPABILITY, "repository-bound-reads-v1"],
+            }),
+          ),
+        );
+        await ws.waitForAdmission();
+        const authority = must(authorityForRuntime(runtimeId), "ready socket");
+        markRuntimeReady(runtimeId, authority.connectionId, authority.activeConnectionSeq);
+        ws.on("message", (data) => {
+          const bytes = Buffer.isBuffer(data)
+            ? data
+            : Array.isArray(data)
+              ? Buffer.concat(data)
+              : Buffer.from(data);
+          const frame = controlPlaneToRuntimeMessageSchema.safeParse(
+            JSON.parse(bytes.toString("utf8")),
+          );
+          if (!frame.success || frame.data.command.type !== "ProviderOp") return;
+          const { op, repoUrl } = frame.data.command;
+          operations.push({ repoUrl, op });
+          let result;
+          switch (op.type) {
+            case "verifyGitPatRepository":
+              result = {
+                ok: true,
+                value: {
+                  gitProvider: provider,
+                  repoId: repoUrl === siblingUrl ? "43" : "42",
+                  repoUrl,
+                  owner: { userId: "100", login: "member", email: null },
+                  expiresAt: null,
+                  membershipExpiresAt: null,
+                },
+              };
+              break;
+            case "registerWebhook":
+              result = {
+                ok: true,
+                value: { id: "17", signed: isGitlab, pendingActivation: isGitlab },
+              };
+              break;
+            case "updateWebhookEvents":
+              result = { ok: true, value: null };
+              break;
+            case "deleteWebhook":
+              result =
+                ++deleteCount === 1
+                  ? {
+                      ok: false,
+                      error: {
+                        class: "transient",
+                        message: "provider unavailable",
+                        httpStatus: 503,
+                      },
+                    }
+                  : { ok: true, value: null };
+              break;
+            default:
+              result = {
+                ok: false,
+                error: { class: "invalid", message: "unexpected fixture operation" },
+              };
+          }
+          ws.send(
+            JSON.stringify({
+              v: RUNTIME_PROTOCOL_VERSION,
+              kind: "commandAck",
+              commandId: frame.data.commandId,
+              accepted: true,
+              result,
+            }),
+          );
+        });
+
+        const { integrationId: siblingPat } = await createGitPat(db, {
+          ...actor,
+          gitProvider: provider,
+          repoUrls: [siblingUrl],
+          token: await sealTestSecret(db, owner.accountId, "sibling-pat", gitTokenBinding(origin)),
+          access: { mode: "selected_projects", projectIds: [owner.projectId] },
+        });
+        const cleanup = createRemoteHookCleanup({
+          dispatch: remoteHookDispatch,
+          admission: remoteHookDelivery,
+        });
+        const registration = createRemoteHookRegistration(remoteHookDispatch, cleanup);
+        const reconcile = createRemoteHookReconcileJob(db, { registration, cleanup });
+        const readClaims = async () => {
+          for (const claim of await reconcile.claim(db, { limit: 2 }))
+            await reconcile.complete(claim, await reconcile.run(claim));
+        };
+        expect(await db.transaction((tx) => armRemoteHookReconcile(tx, refB))).toBe(true);
+        await readClaims();
+        const sibling = must(await readSibling(), "registered sibling");
+        expect(sibling).toMatchObject({
+          webhookId: "17",
+          webhookIntegrationId: siblingPat,
+          isDefault: true,
+        });
+        const callback = must(sibling.webhookCallbackUrl, "registered callback");
+        const siblingSecret = decryptAppSecret(
+          { table: "project_git_remotes", column: "webhook_secret_ciphertext", rowId: b.id },
+          must(sibling.webhookSecret, "registered sibling secret"),
+        );
+        expect(callback).toBe(`${legacyUrl}/${b.id}`);
+        expect(operations.filter(({ op }) => op.type === "registerWebhook")).toMatchObject([
+          { repoUrl: b.repoUrl, op: { expectedRepositoryId: "43", webhookUrl: callback } },
+        ]);
+        await expect(
+          remoteHookDispatch.prepare(db, { ...refB, accountId: "other" }),
+        ).rejects.toThrow();
+        await expect(
+          remoteHookDispatch.prepare(db, { ...refB, projectId: "two" }),
+        ).rejects.toThrow();
+
+        vi.stubEnv(
+          "APP_SECRETS_KEYRING",
+          "crossflow:" + "36".repeat(32) + "," + process.env.APP_SECRETS_KEYRING,
+        );
+        await rotateAppSecrets(db);
+        const failed = vi
+          .fn<RemoteHookConsumer>()
+          .mockRejectedValue(new Error("consumer unavailable"));
+        const accept = vi.fn<RemoteHookConsumer>().mockResolvedValue("admitted");
+        const legacyRoute = { kind: "legacy" as const, projectId: owner.projectId };
+        const deps: Omit<RemoteWebhookReceiverDeps, "consumer"> = {
+          db,
+          delivery: remoteHookDelivery,
+          upgrade: (db, input) => registration.upgrade(db, input),
+        };
+        const receiveOriginal = (
+          consumer: RemoteHookConsumer,
+          body = originalBody,
+          key = legacySecret,
+        ) =>
+          receiveRemoteWebhook(
+            signedPush(provider, legacyUrl, body, key, deliveryId),
+            legacyRoute,
+            { ...deps, consumer },
+          );
+        const receiveSibling = () =>
+          receiveRemoteWebhook(
+            signedPush(provider, callback, siblingBody, siblingSecret, deliveryId),
+            { kind: "remote", projectId: owner.projectId, remoteId: b.id },
+            { ...deps, consumer: accept },
+          );
+        expect((await receiveOriginal(accept, siblingBody)).status).toBe(404);
+        expect((await receiveOriginal(accept, originalBody, siblingSecret)).status).toBe(401);
+        expect(accept).not.toHaveBeenCalled();
+        expect((await receiveOriginal(failed)).status).toBe(500);
+        expect(failed).toHaveBeenCalledOnce();
+        expect(failed.mock.calls[0]?.[1]).toMatchObject({
+          input: { target: { remoteId: a.id, forgeRepoId: "42" } },
+          automation: { integrationId, lifecycleRevision: 0 },
+        });
+        expect(
+          operations.filter(
+            ({ op }) => op.type === "updateWebhookEvents" && op.expectedRepositoryId === "42",
+          ),
+        ).toMatchObject([{ repoUrl: a.repoUrl, op: { webhookId: "17", webhookUrl: legacyUrl } }]);
+        expect(await (await receiveSibling()).json()).toEqual({ status: "admitted" });
+        expect(await db.transaction((tx) => cleanup.beginRetirement(tx, refA))).toEqual({
+          kind: "pending",
+          notBefore: null,
+        });
+        expect(await originalWebhookRemote(db, owner)).toMatchObject({ state: "attached" });
+
+        await replaceGitPat(db, {
+          ...actor,
+          integrationId,
+          lifecycleRevision: 0,
+          accessRevision: 0,
+          token: await sealTestSecret(db, owner.accountId, "rotated-pat", gitTokenBinding(origin)),
+        });
+        await consumeRemoteHookChanges(db, 20, {
+          resolveCleanupWitness: resolveRemoteHookCleanupWitness,
+        });
+        await readClaims();
+        expect(operations.filter(({ op }) => op.type === "registerWebhook")).toHaveLength(1);
+        expect(await originalWebhookRemote(db, owner)).toMatchObject({
+          webhookInstalledGeneration: a.webhookInstalledGeneration,
+          webhookId: "17",
+          webhookIntegrationId: integrationId,
+        });
+        const [receipt] = await db
+          .select()
+          .from(webhookDeliveries)
+          .where(eq(webhookDeliveries.remoteId, a.id));
+        expect(receipt).toMatchObject({ status: "failed", retryAttempts: 1 });
+        const entered = barrier();
+        const release = barrier();
+        const replay = recoverRemoteHookDeliveries(
+          db,
+          async (tx, delivery) => {
+            entered.release();
+            await release.wait;
+            return accept(tx, delivery);
+          },
+          { now: must(receipt?.nextAttemptAt, "replay due time") },
+        );
+        const remover = await env.session("retirement");
+        let retiring: ReturnType<typeof cleanup.beginRetirement> | undefined;
+        try {
+          await Promise.race([
+            entered.wait,
+            replay.then(() => {
+              throw new Error("Replay did not reach consumer");
+            }),
+          ]);
+          retiring = remover.db.transaction((tx) => cleanup.beginRetirement(tx, refA));
+          expect(await env.waitUntilBlocked(remover, { operation: retiring })).toContain(first.pid);
+        } finally {
+          release.release();
+          await Promise.allSettled([replay, retiring]);
+        }
+        expect(await replay).toEqual({ retried: 1, failed: 0 });
+        expect(await retiring).toMatchObject({ kind: "pending" });
+        expect(
+          accept.mock.calls.map(([, event]) => [
+            event.input.target.remoteId,
+            event.automation?.integrationId,
+            event.automation?.lifecycleRevision,
+          ]),
+        ).toEqual([
+          [b.id, siblingPat, 0],
+          [a.id, integrationId, 1],
+        ]);
+        expect(await (await receiveSibling()).json()).toEqual({ status: "duplicate" });
+        expect((await receiveOriginal(accept)).status).toBe(404);
+        expect(accept).toHaveBeenCalledTimes(2);
+        const receipts = await db
+          .select()
+          .from(webhookDeliveries)
+          .where(eq(webhookDeliveries.deliveryId, deliveryId));
+        expect(receipts).toHaveLength(3);
+        expect(receipts).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              id: "pre-cutover-receipt",
+              scope: "project",
+              remoteId: null,
+            }),
+            expect.objectContaining({ scope: "remote", remoteId: a.id, remoteOutcome: "admitted" }),
+            expect.objectContaining({ scope: "remote", remoteId: b.id, remoteOutcome: "admitted" }),
+          ]),
+        );
+
+        const cleanupJob = createRemoteHookCleanupJob(db, cleanup.worker, {
+          resolveCleanupWitness: resolveRemoteHookCleanupWitness,
+        });
+        const deleteDueHook = async (now?: Date) => {
+          const claims = await cleanupJob.claim(db, { limit: 2, now });
+          expect(claims.map(({ row }) => row.remoteId)).toEqual([a.id]);
+          const claim = must(claims[0], "original cleanup");
+          await cleanupJob.complete(claim, await cleanupJob.run(claim));
+        };
+        await deleteDueHook();
+        const [retry] = await db
+          .select()
+          .from(projectHookCleanups)
+          .where(eq(projectHookCleanups.remoteId, a.id));
+        expect(retry).toMatchObject({
+          outcome: null,
+          retryAttempts: 1,
+          forgeRepoId: "42",
+          credentialWitness: { integrationId, lifecycleRevision: 1 },
+        });
+        expect(await (await receiveSibling()).json()).toEqual({ status: "duplicate" });
+        expect(await cleanupJob.claim(remover.db, { limit: 1 })).toEqual([]);
+        // Advance only this acknowledged send's persisted time gates; no provider work is live.
+        must(retry?.retryNotBefore, "cleanup due time");
+        await db
+          .update(projectHookCleanups)
+          .set({
+            providerDispatchLeaseUntil: sql`clock_timestamp() - interval '1 second'`,
+            retryNotBefore: sql`clock_timestamp() - interval '1 second'`,
+            dueAt: sql`clock_timestamp() - interval '1 second'`,
+          })
+          .where(eq(projectHookCleanups.id, must(retry, "retry row").id));
+        await deleteDueHook();
+        expect(operations.filter(({ op }) => op.type === "deleteWebhook")).toMatchObject(
+          [0, 1].map(() => ({
+            repoUrl: a.repoUrl,
+            op: { expectedRepositoryId: "42", webhookId: "17", url: legacyUrl },
+          })),
+        );
+        expect(await originalWebhookRemote(db, owner)).toMatchObject({
+          state: "retiring",
+          webhookId: null,
+        });
+        expect(await readSibling()).toMatchObject({
+          state: "attached",
+          isDefault: true,
+          webhookId: "17",
+          webhookInstalledGeneration: sibling.webhookInstalledGeneration,
+        });
+      } finally {
+        await server.close();
+        setTestDb(null);
+      }
+    },
+  );
 
   // Cross-stack gate: build repo_store_preflight with Cargo, then invoke this
   // spec with UNC_REPO_STORE_PREFLIGHT_BIN set to the absolute binary path.
@@ -1277,6 +1843,8 @@ describePostgres("project remote storage", () => {
       webhookEventsVersion: 2,
       webhookCutoverIntegrationId: "app",
       forgeAutomation,
+      webhookCallbackUrl: proof.current.webhook.callback.url,
+      webhookRegistrarKind: "git_pat",
     });
     expect(remote.webhookSecret).not.toEqual(ciphertext);
     const ref = {
@@ -1289,6 +1857,15 @@ describePostgres("project remote storage", () => {
     const [integration] = await db.select().from(accountIntegrations);
     if (!integration) throw new Error("missing integration");
     const accountIntegrationId = integration.id;
+    expect(remote.webhookIntegrationId).toBe(accountIntegrationId);
+    expect(remote.webhookCredentialWitness).toEqual({
+      kind: "git_pat",
+      integrationId: accountIntegrationId,
+      lifecycleRevision: 0,
+      accessRevision: 0,
+      slot: { secretId: stored.secret.id, updatedAt: stored.stamp, kid: stored.secret.kid },
+    });
+    expect(remote.webhookInstalledGeneration).toMatch(/^[a-f0-9-]{36}$/);
     expect(integration.accessMode).toBe("selected_projects");
     expect(await db.select().from(accountIntegrationProjects)).toEqual([
       { ...owner, accountIntegrationId },
@@ -1363,6 +1940,8 @@ describePostgres("project remote storage", () => {
     const rotated = await originalWebhookRemote(db, owner);
     expect(rotated?.webhookSecret).toMatch(/^as1\.rotated\./);
     expect(decryptAppSecret(ref, rotated?.webhookSecret ?? "")).toBe("hook-value");
+    expect(rotated?.webhookInstalledGeneration).toBe(remote.webhookInstalledGeneration);
+    expect(rotated?.webhookCredentialWitness).toEqual(remote.webhookCredentialWitness);
     await db.transaction(async (tx) => {
       await putSealedSecret(tx, { accountId: owner.accountId, ...slot, ...replacement });
       await tx.execute(
@@ -1371,7 +1950,211 @@ describePostgres("project remote storage", () => {
     });
     expect(await verifiedPatCoverage(db, owner.accountId, integration.id)).toHaveLength(1);
     expect(await originalPatAuthority(db, witness)).toBeNull();
+    const active = await db.transaction((tx) =>
+      new LocalKbsBroker(tx).rotateAccountKey(tx, owner.accountId),
+    );
+    const { envelope } = await sealTestSecret(db, owner.accountId, "other-token");
+    expect(envelope.kid).toBe(active.kid);
+    await db
+      .update(secrets)
+      .set({ kid: envelope.kid, ciphertext: `${envelope.enc}.${envelope.ct}` })
+      .where(eq(secrets.id, stored.secret.id));
+    const rewrapped = await getEnvelopeWithIdentity(db, slot);
+    expect(rewrapped?.envelope.kid).not.toBe(remote.webhookCredentialWitness?.slot.kid);
+    expect(await openTestSecret(db, owner.accountId, envelope)).toBe("other-token");
+    expect((await originalWebhookRemote(db, owner))?.webhookCredentialWitness).toEqual(
+      remote.webhookCredentialWitness,
+    );
   });
+
+  it("blocks installed hooks with missing or mismatched callback and registrar proof", async () => {
+    const { db } = first;
+    const { manifest, proof } = await populated();
+    const check = (webhook: (typeof proof.current)["webhook"] | undefined) =>
+      offlineBackfill(
+        db,
+        { ...manifest, projects: [{ ...proof, current: { ...proof.current, webhook } }, empty] },
+        dry,
+      );
+    await expect(check(undefined)).rejects.toThrow(
+      "missing installed hook callback or registrar proof",
+    );
+    for (const url of [
+      "https://hooks.example/api/webhooks/two",
+      "https://hooks.example/api/webhooks/one/origin",
+      "https://hooks.example/api/webhooks/one?token=forbidden",
+      "https://credential@hooks.example/api/webhooks/one",
+    ])
+      await expect(
+        check({ ...proof.current.webhook, callback: { route: "legacy", url } }),
+      ).rejects.toThrow("legacy hook callback mismatch");
+    await db
+      .update(projects)
+      .set({ webhookIntegrationId: "bot-not-proven" })
+      .where(eq(projects.id, "one"));
+    await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("unproven hook PAT registrar");
+    expect(await db.select().from(projectGitRemotes)).toEqual([]);
+  });
+
+  async function installedBotHook(expiry?: {
+    kind: "token" | "membership";
+    deadline: string;
+    sooner: string;
+  }) {
+    const { db } = first;
+    const accountId = owner.accountId;
+    const integrationId = await seedGitlabBot(db, {
+      accountId,
+      memberships: [
+        {
+          kind: "project",
+          path: "team/app",
+          projectId: "77",
+          accessLevel: 40,
+          membershipExpiresAt: expiry?.kind === "membership" ? expiry.deadline : null,
+        },
+        ...(expiry?.kind === "membership"
+          ? [
+              {
+                kind: "group" as const,
+                path: "team",
+                accessLevel: 40,
+                membershipExpiresAt: expiry.sooner,
+              },
+              { kind: "project" as const, path: "team/app", projectId: "78", accessLevel: 40 },
+            ]
+          : []),
+      ],
+      tokenExpiresAt: expiry?.kind === "token" ? expiry.deadline : null,
+      grants: ["one"],
+    });
+    const slot = await getEnvelopeWithIdentity(
+      db,
+      {
+        scope: "account",
+        scopeId: integrationId,
+        name: SECRET_NAMES.gitlabBotToken,
+      },
+      { exactTimestamp: true },
+    );
+    if (!slot) throw new Error("Missing bot slot");
+    const repoUrl = "https://gitlab.example/team/app";
+    const stampedAt = new Date().toISOString();
+    const current = {
+      repoUrl,
+      gitProvider: "gitlab",
+      origin: "https://gitlab.example",
+      forgeRepoId: "77",
+      webhookId: "17",
+      verifiedAt: stampedAt,
+      webhook: {
+        callback: { route: "legacy", url: "https://hooks.example/api/webhooks/one" },
+        registrar: {
+          kind: "gitlab_bot",
+          integrationId,
+          lifecycleRevision: 0,
+          accessRevision: 0,
+          slot: {
+            secretId: slot.secretId,
+            updatedAt: slot.secretUpdatedAt,
+            kid: slot.envelope.kid,
+          },
+        },
+        administersHook: true,
+      },
+      pat: null,
+    };
+    const manifest = {
+      snapshotId: "bot-backup",
+      snapshotAt: stampedAt,
+      projects: [{ ...owner, current, code: [] }, empty],
+    };
+    await db
+      .update(projects)
+      .set({
+        repoUrl,
+        gitProvider: "gitlab",
+        forgeRepoId: "77",
+        defaultBranch: "main",
+        webhookId: "17",
+        webhookIntegrationId: integrationId,
+        webhookSecret: encryptAppSecret(
+          { table: "projects", column: "webhook_secret_ciphertext", rowId: "one" },
+          "hook-value",
+        ),
+      })
+      .where(eq(projects.id, "one"));
+    return { manifest, current, integrationId, slot };
+  }
+
+  it("binds a GitLab hook to its recorded bot and exact sealed generation", async () => {
+    const { db } = first;
+    const { accountId } = owner;
+    const { manifest, current, integrationId, slot } = await installedBotHook();
+    await db.update(secrets).set({ accountId: "other" }).where(eq(secrets.id, slot.secretId));
+    await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("unproven hook bot registrar");
+    await db.update(secrets).set({ accountId }).where(eq(secrets.id, slot.secretId));
+    await db.delete(accountIntegrationProjects);
+    await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("unproven hook bot registrar");
+    await db
+      .insert(accountIntegrationProjects)
+      .values({ ...owner, accountIntegrationId: integrationId });
+    const report = await offlineBackfill(db, manifest, dry);
+    expect(
+      await offlineBackfill(db, manifest, {
+        mode: "apply",
+        baseline: report.baseline,
+        cutoverReady: true,
+      }),
+    ).toEqual(report);
+    expect(await originalWebhookRemote(db, owner)).toMatchObject({
+      webhookIntegrationId: integrationId,
+      webhookRegistrarKind: "gitlab_bot",
+      webhookCredentialWitness: current.webhook.registrar,
+    });
+    expect(await db.select().from(accountIntegrations)).toHaveLength(1);
+  });
+
+  it.each(["token", "membership"] as const)(
+    "keeps frozen GitLab bot proof intact but blocks apply and verify after %s expiry",
+    async (kind) => {
+      const { db } = first;
+      const sooner = Date.now() + 5 * 60_000;
+      const deadline = sooner + 5 * 60_000;
+      const { manifest } = await installedBotHook({
+        kind,
+        deadline: new Date(deadline).toISOString(),
+        sooner: new Date(sooner).toISOString(),
+      });
+      const clock = vi.spyOn(Date, "now").mockReturnValue(sooner);
+      try {
+        const report = await offlineBackfill(db, manifest, dry);
+        expect(report.expiredBotProjects).toEqual([]);
+        const { baseline } = report;
+        const apply = { mode: "apply", baseline, cutoverReady: true } as const;
+        const verify = { mode: "verify", baseline } as const;
+        const failure = `hook bot registrar ${kind} expired`;
+
+        clock.mockReturnValue(deadline);
+        expect(await offlineBackfill(db, manifest, { ...dry, baseline })).toEqual({
+          ...report,
+          expiredBotProjects: ["one"],
+        });
+        await expect(offlineBackfill(db, manifest, apply)).rejects.toThrow(failure);
+        expect(await db.select().from(projectGitRemotes)).toEqual([]);
+
+        clock.mockReturnValue(sooner);
+        expect(await offlineBackfill(db, manifest, apply)).toEqual(report);
+        expect(await offlineBackfill(db, manifest, verify)).toEqual(report);
+        clock.mockReturnValue(deadline);
+        await expect(offlineBackfill(db, manifest, verify)).rejects.toThrow(failure);
+        await expect(offlineBackfill(db, manifest, apply)).rejects.toThrow(failure);
+        expect(await originalWebhookRemote(db, owner)).toMatchObject({ webhookId: "17" });
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
 
   it("rejects a PAT root incompatible with account refresh and replacement", async () => {
     const { manifest } = await populated(null, {
@@ -1546,6 +2329,185 @@ describePostgres("project remote storage", () => {
     await expect(offlineBackfill(db, manifest, { mode: "verify", baseline })).rejects.toThrow(
       "installation reconcile",
     );
+  });
+
+  it("defers actual account PAT changes until cutover without losing their baseline evidence", async () => {
+    const { db } = first;
+    const { manifest } = await populated();
+    const { accountId, projectId } = owner;
+    const actorUserId = "pat-admin";
+    await db
+      .insert(users)
+      .values({ id: actorUserId, name: "PAT administrator", email: "pat-admin@example.test" });
+    await db.insert(members).values({
+      id: "pat-admin-membership",
+      organizationId: accountId,
+      userId: actorUserId,
+      role: "admin",
+      createdAt: new Date(),
+    });
+    const pat = unverifiedPat(accountId);
+    await db.insert(accountIntegrations).values(pat);
+    await putSealedSecret(db, {
+      accountId,
+      scope: "account",
+      scopeId: pat.id,
+      name: SECRET_NAMES.gitPatToken,
+      ...(await sealTestSecret(db, accountId, "account-pat", gitTokenBinding(pat.config.origin))),
+    });
+    const input = {
+      actorUserId,
+      accountId,
+      integrationId: pat.id,
+      lifecycleRevision: 0,
+      accessRevision: 0,
+    };
+    await setGitPatAccess(db, {
+      ...input,
+      access: { mode: "selected_projects", projectIds: [projectId] },
+    });
+    // The account PAT itself is not a migrated legacy slot and still blocks preflight.
+    await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow(
+      "unexpected PAT slots or integrations",
+    );
+    await removeGitPat(db, { ...input, accessRevision: 1 });
+    expect(await consumeGithubAppCutovers(db)).toBe(0);
+    expect(await consumeGitlabBotChanges(db)).toBe(0);
+    const events = () =>
+      db
+        .select()
+        .from(integrationChangeEvents)
+        .where(eq(integrationChangeEvents.provider, "git_pat"))
+        .orderBy(integrationChangeEvents.id);
+    const deferred = await events();
+    expect(deferred).toMatchObject([
+      { integrationId: pat.id, kind: "access_changed", consumedAt: null },
+      { integrationId: pat.id, kind: "removed", consumedAt: null },
+    ]);
+
+    const report = await offlineBackfill(db, manifest, dry);
+    await expect(
+      offlineBackfill(db, manifest, {
+        mode: "apply",
+        baseline: report.baseline,
+        cutoverReady: true,
+      }),
+    ).resolves.toEqual(report);
+    const verify = { mode: "verify", baseline: report.baseline } as const;
+    await expect(offlineBackfill(db, manifest, verify)).resolves.toEqual(report);
+    expect(await events()).toEqual(deferred);
+    await db
+      .update(integrationChangeEvents)
+      .set({ consumedAt: new Date() })
+      .where(eq(integrationChangeEvents.provider, "git_pat"));
+    await expect(offlineBackfill(db, manifest, verify)).rejects.toThrow("baseline");
+  });
+
+  it("preserves historical receipt and branch namespaces and fences unfinished native fan-out", async () => {
+    const { db } = first;
+    const { manifest, proof } = await populated();
+    const projectId = owner.projectId;
+    const event = "push";
+    const [receipt] = await db
+      .insert(webhookDeliveries)
+      .values([
+        {
+          id: "installation",
+          scope: "installation",
+          installationId: "101",
+          deliveryId: "shared",
+          bodySha256: "a".repeat(64),
+          event,
+          status: "done",
+          completedAt: new Date(),
+        },
+        {
+          id: "project",
+          scope: "project",
+          projectId,
+          deliveryId: "shared",
+          bodySha256: "b".repeat(64),
+          event,
+          status: "done",
+          completedAt: new Date(),
+        },
+      ])
+      .returning();
+    if (!receipt) throw new Error("Missing installation receipt");
+    const historicalReceipts = await db
+      .select()
+      .from(webhookDeliveries)
+      .orderBy(webhookDeliveries.id);
+    await db.insert(projectBranchRules).values({
+      projectId,
+      repoUrl: other.repoUrl,
+      gitProvider: "github",
+      branch: "main",
+      requiresSignedCommits: true,
+      checkedAt: new Date(),
+    });
+    const { baseline, inventoryVersion } = await offlineBackfill(db, manifest, dry);
+    expect(inventoryVersion).toBe(2);
+    const apply = { mode: "apply", baseline, cutoverReady: true } as const;
+    await db.update(projectBranchRules).set({ requiresSignedCommits: false });
+    await expect(offlineBackfill(db, manifest, apply)).rejects.toThrow("baseline");
+    await db.update(projectBranchRules).set({ requiresSignedCommits: true });
+    // The branch source is part of the NOWAIT writer fence, not just the dry fingerprint.
+    const holder = await env.session("branch-observation-writer");
+    await holder.db.transaction(async (tx) => {
+      await tx.update(projectBranchRules).set({ requiresSignedCommits: false });
+      await expect(offlineBackfill(db, manifest, apply)).rejects.toMatchObject({
+        cause: { code: "55P03" },
+      });
+    });
+    await db.update(projectBranchRules).set({ requiresSignedCommits: true });
+    await offlineBackfill(db, manifest, apply);
+    expect(await db.select().from(webhookDeliveries).orderBy(webhookDeliveries.id)).toEqual(
+      historicalReceipts,
+    );
+    expect(await db.select().from(remoteBranchRules)).toEqual([]);
+    const migrated = await originalWebhookRemote(db, owner);
+    if (!migrated) throw new Error("Missing original remote");
+    await db.insert(webhookInstallationTargets).values({
+      receiptId: receipt.id,
+      installationId: "101",
+      remoteId: migrated.id,
+      ...owner,
+      target: {
+        ...owner,
+        remoteId: migrated.id,
+        provider: "github",
+        repoUrl: proof.current.repoUrl,
+        origin: proof.current.origin,
+        forgeRepoId: proof.current.forgeRepoId,
+      },
+      source: {
+        kind: "installation",
+        installationId: "101",
+        integrationId: "app",
+        lifecycleRevision: 0,
+        accessRevision: 0,
+      },
+      retryNotBefore: new Date(Date.now() + 3600000),
+    });
+    const verify = { mode: "verify", baseline } as const;
+    await expect(offlineBackfill(db, manifest, verify)).rejects.toThrow(
+      "installation target admission",
+    );
+    await db
+      .update(webhookInstallationTargets)
+      .set({ outcome: "exhausted", completedAt: new Date() });
+    await expect(offlineBackfill(db, manifest, verify)).rejects.toThrow("baseline");
+    await db.delete(webhookInstallationTargets);
+    await db.insert(remoteBranchRules).values({
+      projectId,
+      remoteId: migrated.id,
+      forgeRepoId: proof.current.forgeRepoId,
+      branch: "main",
+      requiresSignedCommits: false,
+      checkedAt: new Date(),
+    });
+    await expect(offlineBackfill(db, manifest, verify)).rejects.toThrow("baseline");
   });
 
   it("binds unchanged GitLab bot slots and GitHub App settings without exposing them", async () => {
