@@ -109,7 +109,7 @@ export const SPAWN_CONTINUE_INPUT_CAPABILITY = "spawn-continue-input-v1" as cons
 /** Provider branch lookup and create-only provisioning can bind an immutable repository ID. */
 export const REPOSITORY_EDITOR_READS_CAPABILITY = "repository-editor-reads-v1" as const;
 export const REPOSITORY_BOUND_BRANCHES_CAPABILITY = "repository-bound-branches-v1" as const;
-export const REPOSITORY_BOUND_READS_CAPABILITY = "repository-bound-reads-v1" as const;
+const REPOSITORY_BOUND_READS_CAPABILITY = "repository-bound-reads-v1" as const;
 /** Provision checks signing rules before checking or creating the branch. */
 export const REPOSITORY_BOUND_PROVISION_CAPABILITIES = [
   REPOSITORY_BOUND_BRANCHES_CAPABILITY,
