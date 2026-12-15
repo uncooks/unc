@@ -1287,7 +1287,6 @@ const taskCrudRouter = router({
                   prepared: preparedRefs,
                   taskId: input.taskId,
                   emitted,
-                  previousSetupText: editsText ? previousText : undefined,
                 });
               if (!editsText) return;
               await reconcileSetupTaskUploadsInTransaction(tx, {

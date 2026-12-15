@@ -380,6 +380,9 @@ describe("text search migration", () => {
             to_regclass('public.integration_receipts_action_uidx') IS NOT NULL AS receipt_action_index_retained,
             to_regclass('public.integration_inbox_deliveries') IS NOT NULL AS deliveries_retained,
             to_regclass('public.todos') IS NOT NULL AS todos_retained,
+            to_regclass('public.task_document_attachments') IS NULL AS legacy_document_attachments_removed,
+            to_regclass('public.task_wireframe_attachments') IS NULL AS legacy_wireframe_attachments_removed,
+            NOT EXISTS (SELECT 1 FROM public.task_attachments WHERE origin_pending) AS no_pending_attachment_origins,
             NOT EXISTS (
               SELECT 1 FROM pg_constraint
               WHERE conrelid = 'public.integration_receipts'::regclass
@@ -398,6 +401,9 @@ describe("text search migration", () => {
           receipt_action_index_retained: true,
           deliveries_retained: true,
           todos_retained: true,
+          legacy_document_attachments_removed: true,
+          legacy_wireframe_attachments_removed: true,
+          no_pending_attachment_origins: true,
           old_idempotency_check_removed: true,
         });
         const retiredColumns = await database.query(`

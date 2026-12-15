@@ -1,3 +1,4 @@
+import { discoverTaskRetentionComponent } from "@/server/db/task-retention-components";
 import { claimConversationRetentionForE2e } from "@/server/trpc/e2e-scheduler-drivers";
 import { randomBytes } from "node:crypto";
 import {
@@ -66,7 +67,9 @@ import {
   artifacts,
   pendingAgentInputs,
   taskEffects,
+  taskAttachments,
   taskRetentionClaims,
+  taskRetentionBlockedWitnesses,
   validations,
   events,
   providerEventReceipts,
@@ -118,6 +121,85 @@ describePostgres("task-owned retention concurrency", () => {
   afterEach(async () => {
     vi.restoreAllMocks();
     await env.destroy();
+  });
+
+  it("coalesces cold attachment discovery and publishes disk SCC witnesses across sessions", async () => {
+    const source = await scaffoldTask(seed.db, { withWorker: false });
+    const holder = await scaffoldTask(seed.db, {
+      accountId: source.accountId,
+      userId: source.userId,
+      withWorker: false,
+    });
+    const second = await scaffoldTask(seed.db, {
+      accountId: source.accountId,
+      userId: source.userId,
+      withWorker: false,
+    });
+    await seed.db.insert(taskAttachments).values([
+      {
+        id: "first-retention-edge",
+        accountId: source.accountId,
+        taskId: holder.taskId,
+        taskProjectId: holder.projectId,
+        sourceProjectId: source.projectId,
+        retentionSourceTaskId: source.taskId,
+        kind: "task",
+        independent: true,
+      },
+      {
+        id: "second-retention-edge",
+        accountId: source.accountId,
+        taskId: second.taskId,
+        taskProjectId: second.projectId,
+        sourceProjectId: holder.projectId,
+        retentionSourceTaskId: holder.taskId,
+        kind: "task",
+        independent: true,
+      },
+    ]);
+    const locked = await env.session("retention graph discovery already active");
+    const reader = await env.session("retention graph discovery contender");
+    await locked.query("SELECT pg_advisory_lock(hashtextextended($1, 63519681))", [
+      source.accountId,
+    ]);
+    try {
+      await expect(discoverTaskRetentionComponent(reader.db, source)).resolves.toMatchObject({
+        kind: "contended",
+      });
+      expect(await seed.db.select().from(taskRetentionBlockedWitnesses)).toEqual([]);
+    } finally {
+      await locked.query("SELECT pg_advisory_unlock(hashtextextended($1, 63519681))", [
+        source.accountId,
+      ]);
+    }
+    await expect(
+      discoverTaskRetentionComponent(reader.db, {
+        ...source,
+        memoryBudget: { nodes: 1, edges: 1 },
+      }),
+    ).resolves.toMatchObject({ kind: "blocked" });
+    expect(
+      await seed.db
+        .select({
+          taskId: taskRetentionBlockedWitnesses.taskId,
+          accountId: taskRetentionBlockedWitnesses.accountId,
+          attachmentId: taskRetentionBlockedWitnesses.attachmentId,
+        })
+        .from(taskRetentionBlockedWitnesses),
+    ).toEqual(
+      expect.arrayContaining([
+        {
+          taskId: source.taskId,
+          accountId: source.accountId,
+          attachmentId: "first-retention-edge",
+        },
+        {
+          taskId: holder.taskId,
+          accountId: source.accountId,
+          attachmentId: "second-retention-edge",
+        },
+      ]),
+    );
   });
 
   it("waits for a scheduler task-row holder before the exact E2E retention claim", async () => {

@@ -33,7 +33,12 @@ export function todoFileSelection(
 export async function prepareTodoFiles(
   db: AppDb,
   builder: RuntimeMaterializationBuilder,
-  opts: { todo: MaterializableTodo; force: boolean; includeContent?: boolean },
+  opts: {
+    todo: MaterializableTodo;
+    force: boolean;
+    includeContent?: boolean;
+    allowUploads?: boolean;
+  },
 ) {
   const [task] = await db
     .select({ number: tasks.number, projectSlug: projects.slug })
@@ -44,13 +49,16 @@ export async function prepareTodoFiles(
   if (!task) throw new Error("Cannot read todo: task not found");
   const includeContent = opts.includeContent ?? true;
   const selection = todoFileSelection(opts.todo, opts.force, includeContent);
-  const resolved = await resolveUploadRefs(db, {
-    taskId: opts.todo.taskId,
-    uploadIds: extractUploadIds(
-      `${includeContent ? opts.todo.content : ""}\n${opts.todo.resolution ?? ""}`,
-    ),
-    limit: 100 - builder.uploads.length,
-  });
+  const resolved =
+    opts.allowUploads === false
+      ? { uploads: [], unresolvedIds: [] }
+      : await resolveUploadRefs(db, {
+          taskId: opts.todo.taskId,
+          uploadIds: extractUploadIds(
+            `${includeContent ? opts.todo.content : ""}\n${opts.todo.resolution ?? ""}`,
+          ),
+          limit: 100 - builder.uploads.length,
+        });
   const paths = builder.uploadPaths(resolved.uploads);
   const content = includeContent ? builder.rewriteUploads(opts.todo.content, paths) : null;
   const resolution =

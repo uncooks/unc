@@ -1,4 +1,7 @@
-import { activeDocumentTaskAttachmentSql } from "@/server/db/task-attachment-rows";
+import {
+  activeDocumentTaskAttachmentSql,
+  activeTaskAttachmentSql,
+} from "@/server/db/task-attachment-rows";
 import { resetServerEnvCache } from "@/env/server";
 import { reclaimStoredFiles, storeTestBlob, storedBlobExists } from "../helpers/upload-storage";
 import os from "node:os";
@@ -9,6 +12,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 
+import { formatTaskRef } from "@/lib/unc-ref";
 import { GENERAL_DOCUMENT_KIND_NAME } from "@/lib/document-markdown";
 import { wireframeDocumentSchema } from "@/lib/wireframe/document-schema";
 import { getAuth } from "@/server/auth/auth";
@@ -199,6 +203,50 @@ describe("setup edits detach removed pills", () => {
     },
   );
 
+  it.each(["brief", "content"] as const)(
+    "does not admit an unsubmitted %s citation that becomes resolvable",
+    async (field) => {
+      const f = await setupFixture(db);
+      const source = await scaffoldTask(db, {
+        accountId: f.identity.organizationId,
+        userId: f.identity.userId,
+        withWorker: false,
+      });
+      const ref = formatTaskRef(source.projectSlug, 2);
+      const otherField = field === "brief" ? "content" : "brief";
+      const grants = () =>
+        db
+          .select({
+            kind: taskAttachments.kind,
+            setup: taskAttachments.setup,
+            independent: taskAttachments.independent,
+            source: taskAttachments.retentionSourceTaskId,
+          })
+          .from(taskAttachments)
+          .where(
+            and(
+              eq(taskAttachments.taskId, f.host.taskId),
+              activeTaskAttachmentSql(taskAttachments),
+            ),
+          );
+
+      await update(f, { [field]: ref });
+      expect(await grants()).toEqual([]);
+      // The exact task number is now resolvable, but this save submits only the other field.
+      await db.update(tasks).set({ number: 2 }).where(eq(tasks.id, source.taskId));
+      await update(f, { [otherField]: "Unrelated change" });
+      expect(await grants()).toEqual([]);
+
+      await update(f, { [field]: ref, [otherField]: ref });
+      const expected = [{ kind: "task", setup: true, independent: false, source: source.taskId }];
+      expect(await grants()).toEqual(expected);
+      await update(f, { [field]: "" });
+      expect(await grants()).toEqual(expected);
+      await update(f, { [otherField]: "" });
+      expect(await grants()).toEqual([]);
+    },
+  );
+
   it("deletes the wireframe attachment row when its pill leaves the text", async () => {
     const f = await setupFixture(db);
     const wireframe = await createWireframe({
@@ -331,9 +379,9 @@ describe("setup edits detach removed pills", () => {
     expect(await activeDocumentAttachments(db, f)).toHaveLength(0);
 
     // A concurrent edit adds the pill after this edit's prelock read the text.
-    const prepare = documentRefIngress.prepareNormalDirectHumanDocumentRefsInTransaction;
+    const prepare = documentRefIngress.discoverDirectHumanTaskRefsInTransaction;
     const spy = vi
-      .spyOn(documentRefIngress, "prepareNormalDirectHumanDocumentRefsInTransaction")
+      .spyOn(documentRefIngress, "discoverDirectHumanTaskRefsInTransaction")
       .mockImplementationOnce(async (tx, input) => {
         const prepared = await prepare(tx, input);
         await tx
