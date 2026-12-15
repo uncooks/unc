@@ -696,7 +696,12 @@ describe("task.exportAgentSession — relayed through a peer replica", () => {
       installRuntimeReplicaPort(callerRouter);
       expect(callerRouter.remote(runtimeId)).toBeDefined();
       // Each call is one export poll that found the runtime missing from A's view.
-      const polls = vi.spyOn(callerRouter, "presenceComplete");
+      const firstPoll = Promise.withResolvers<void>();
+      const presenceComplete = callerRouter.presenceComplete.bind(callerRouter);
+      const polls = vi.spyOn(callerRouter, "presenceComplete").mockImplementation(() => {
+        firstPoll.resolve();
+        return presenceComplete();
+      });
       sendMock.mockImplementation(async (rt, body, timeout, authority, _id, before, fence) => {
         assert(fence?.policy?.kind === "session-export");
         const ack = await sendCommandWithAck(
@@ -720,9 +725,12 @@ describe("task.exportAgentSession — relayed through a peer replica", () => {
       });
 
       // 1. A pending poll while A's link is down.
-      await vi.waitFor(() => {
-        expect(polls).toHaveBeenCalled();
-      });
+      await Promise.race([
+        firstPoll.promise,
+        exporting.then(() => {
+          throw new Error("Export settled before polling through the outage");
+        }),
+      ]);
       expect(a.isReady).toBe(false);
 
       // 2. B's re-advertisement is held; A reconnects and scans nothing.
