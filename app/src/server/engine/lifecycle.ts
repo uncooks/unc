@@ -1,3 +1,8 @@
+import {
+  spawnRepoOwnerSchema,
+  spawnRepoOwner,
+  type LinkedRepoOwner,
+} from "@/server/engine/spawn-repo-owner";
 import { executionGitRepository } from "@/server/git/verified-repository-owner";
 import { sameRepositoryUrl } from "@/server/git/repo-url";
 import { lockExecutionCredentialCoverage } from "@/server/git/remote-credentials";
@@ -194,12 +199,9 @@ import { formatOrgDirectoryBlock, loadOrgDirectory } from "@/server/engine/direc
 import {
   assertLinkedRepoWorkspaceOwners,
   assertSpawnGitProject,
-  spawnRepoOwner,
-  spawnRepoOwnerSchema,
   refreshFrozenLinkedRepoCredentials,
   loadScratchManagerLinkedRepos,
   resolveLinkedRepoWorkspaces,
-  type LinkedRepoOwner,
   type LinkedRepoWorkspace,
 } from "@/server/engine/linked-repos";
 import { loadAgentMcpConfig } from "@/server/engine/mcp-servers";

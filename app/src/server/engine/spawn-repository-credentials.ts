@@ -6,7 +6,7 @@ import { sealedEnvelopeSchema } from "@/lib/sealed-secret";
 import type { AppDb } from "@/server/db/client";
 import type { SpawnRepoExpiry } from "@/server/db/json-types";
 import type { AgentExecutionRepo } from "@/server/db/schema";
-import type { LinkedRepoOwner } from "./linked-repos";
+import type { LinkedRepoOwner } from "./spawn-repo-owner";
 import { gitOwnersMatch } from "./repo";
 import { projectLinks, spawnCredentialWitnesses } from "@/server/db/schema";
 import type { GitConfigInput, LinkedRepoInput } from "@/server/runtime/commands";

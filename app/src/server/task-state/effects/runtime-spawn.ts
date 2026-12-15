@@ -1,3 +1,4 @@
+import { spawnRepoOwnerSchema } from "@/server/engine/spawn-repo-owner";
 import { lockExecutionCredentialCoverage } from "@/server/git/remote-credentials";
 import {
   assertLegacyLinkedSpawnAllowed,
@@ -90,7 +91,6 @@ import { dispatchDurableSpawnLaunch } from "@/server/engine/durable-spawn";
 import {
   assertLinkedRepoWorkspaceOwners,
   assertSpawnGitProject,
-  spawnRepoOwnerSchema,
 } from "@/server/engine/linked-repos";
 import { replacementStartFailureReason } from "@/server/engine/goal-child-replacement-start-failure";
 import { respawnAgent } from "@/server/engine/lifecycle";

@@ -6,7 +6,7 @@ import {
 } from "./spawn-repository-credentials";
 import { automaticRestartBudget } from "@/server/engine/idle-agent-rest";
 import { NORMAL_RUNTIME_EFFECT_KINDS } from "@/server/task-state/effects/lanes";
-import { spawnRepoOwner } from "./linked-repos";
+import { spawnRepoOwner } from "./spawn-repo-owner";
 import { projectGitRoute, projectRepoSelection } from "./repo";
 import { isPatHost } from "@/lib/manager-task";
 import { z } from "zod";
