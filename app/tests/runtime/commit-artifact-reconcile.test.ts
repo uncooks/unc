@@ -2439,24 +2439,32 @@ describe("commit artifact reconcile after a base change at a standing head", () 
     ]);
   });
 
-  it("does not apply a pinned reply after the execution generation changes", async () => {
-    const ctx = await seedWithTwoCommits();
-    await pinSecondRepository(ctx);
-    await observeHead(ctx);
-    reply = fullReply;
-    beforeReply = async () => {
-      await ctx.db
-        .update(agents)
-        .set({ executionGeneration: sql`${agents.executionGeneration} + 1` })
-        .where(eq(agents.id, ctx.coordinatorAgentId));
-    };
-    expect(await runReconciles(ctx.db)).toEqual(["retry_scheduled"]);
-    expect(await rows(ctx.db, ctx.taskId)).toEqual([
-      expect.objectContaining({ sha: sha("a"), retired: false }),
-      expect.objectContaining({ sha: sha("b"), retired: false }),
-    ]);
-    expect(await runReconciles(ctx.db)).toEqual(["settled"]);
-  });
+  it.each(["execution generation", "saved base"] as const)(
+    "does not apply a pinned reply after the %s changes",
+    async (changed) => {
+      const ctx = await seedWithTwoCommits();
+      await pinSecondRepository(ctx);
+      await observeHead(ctx);
+      reply = fullReply;
+      beforeReply = async () => {
+        if (changed === "execution generation") {
+          await ctx.db
+            .update(agents)
+            .set({ executionGeneration: sql`${agents.executionGeneration} + 1` })
+            .where(eq(agents.id, ctx.coordinatorAgentId));
+        } else {
+          await ctx.db.update(tasks).set({ baseBranch: "release" }).where(eq(tasks.id, ctx.taskId));
+        }
+      };
+      expect(await runReconciles(ctx.db)).toEqual(["retry_scheduled"]);
+      expect(await rows(ctx.db, ctx.taskId)).toEqual([
+        expect.objectContaining({ sha: sha("a"), retired: false }),
+        expect.objectContaining({ sha: sha("b"), retired: false }),
+      ]);
+      expect(await runReconciles(ctx.db)).toEqual(["settled"]);
+      expect(sentBases()).toEqual(["main", changed === "saved base" ? "release" : "main"]);
+    },
+  );
 
   /** Arm at the head and settle on a baseless walk that leaves `old` unpaired. */
   async function settlePartial(ctx: Awaited<ReturnType<typeof seed>>) {

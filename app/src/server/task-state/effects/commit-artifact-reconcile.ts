@@ -216,7 +216,7 @@ async function readReconcileSelection(db: AppDbOrTx, task: ReconcileTask) {
 
 function credentialKeyForAnchor(anchor: RemoteAnchor | null) {
   if (!anchor) return "none";
-  if (anchor.kind === "pat") return `pat:${anchor.slot?.secretId ?? ""}`;
+  if (anchor.kind === "pat") return anchor.slot ? `pat:${anchor.slot.secretId}` : "none";
   return `${anchor.kind === "github_app" ? "app" : "gitlab_bot"}:${anchor.integrationId}`;
 }
 
@@ -1152,6 +1152,8 @@ async function handleCommitArtifactReconcileEffectInner(
           (!applySelection ||
             applySelection.kind !== "pinned" ||
             applySelection.ref.remoteId !== pinned.ref.remoteId ||
+            !sameVerifiedGitRepository(pinned, applySelection) ||
+            !isDeepStrictEqual(pinned.taskWitness, applySelection.taskWitness) ||
             !matchesPinnedReconcileAgent(applySelection, currentAgent, payload.branch) ||
             !isDeepStrictEqual(currentAgent, agent) ||
             applyTask?.runtimeId !== owner.task.runtimeId)
