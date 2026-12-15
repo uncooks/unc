@@ -8,3 +8,31 @@ export const agentResourceUsageSchema = z
   .strict();
 
 export type AgentResourceUsage = z.infer<typeof agentResourceUsageSchema>;
+
+export interface AgentResourceUsageRow {
+  hasProcess: boolean;
+  resourceUsage: AgentResourceUsage | null;
+}
+
+export function shownResourceUsage(row: AgentResourceUsageRow): AgentResourceUsage | null {
+  return row.hasProcess ? row.resourceUsage : null;
+}
+
+export function sumResourceUsage(
+  samples: readonly (AgentResourceUsage | null)[],
+): AgentResourceUsage | null {
+  let total: AgentResourceUsage | null = null;
+  for (const sample of samples) {
+    if (sample === null) continue;
+    total ??= { rssBytes: 0, cpuPercent: null };
+    total.rssBytes += sample.rssBytes;
+    if (sample.cpuPercent !== null) {
+      total.cpuPercent = (total.cpuPercent ?? 0) + sample.cpuPercent;
+    }
+  }
+  return total;
+}
+
+export function formatCpuPercent(n: number): string {
+  return `${String(Math.round(n))}%`;
+}

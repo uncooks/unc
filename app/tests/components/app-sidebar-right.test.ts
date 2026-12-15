@@ -12,6 +12,13 @@ import type { TaskAvailableAction } from "@/lib/task-state/presentation-dto";
 import { derivePrStatus } from "@/lib/pr-status";
 import { deriveCiProgress } from "@/lib/ci-status";
 import { createEntityUrls } from "@/lib/entity-urls";
+import { formatBytes } from "@/lib/format-bytes";
+import {
+  formatCpuPercent,
+  shownResourceUsage,
+  sumResourceUsage,
+  type AgentResourceUsageRow,
+} from "@/lib/agent-resource-usage";
 import type { ArtifactRefData } from "@/server/db/json-types";
 import type { ValidationRowSummary } from "@/lib/validation-row-summary";
 import { taskEntityFixture } from "../helpers/task-entity";
@@ -47,6 +54,7 @@ import {
   isAmbiguousSidebarTransportFailure,
   resolveSidebarTerminalActionAttempt,
   SidebarResultRow,
+  SidebarAgentsHeading,
   SidebarTaskProgress,
   SidebarWorkflowRuntimeSection,
   type SidebarWorkflowRuntimeData,
@@ -355,6 +363,124 @@ describe("TokenUsageTooltip", () => {
     expect(render({ ...base, compactions: 0 })).not.toContain("compactions");
     expect(render(base)).not.toContain("compactions");
   });
+
+  it("shows cpu followed by ram after execution", () => {
+    const markup = render({
+      ...base,
+      executionMs: 2000,
+      resourceUsage: { rssBytes: 412 * 1024 ** 2, cpuPercent: 36.8 },
+    });
+    expect(markup).toMatch(/>execution<.*>cpu<.*>37%<.*>ram<.*>412\.0 MB</);
+  });
+
+  it("shows measured zero for both resources", () => {
+    const markup = render({ ...base, resourceUsage: { rssBytes: 0, cpuPercent: 0 } });
+    expect(markup).toMatch(/>cpu<.*>0%<.*>ram<.*>0 B</);
+  });
+
+  it("shows ram without a cpu reading", () => {
+    const markup = render({ ...base, resourceUsage: { rssBytes: 1024 ** 3, cpuPercent: null } });
+    expect(markup).toMatch(/>ram<.*>1\.0 GB</);
+    expect(markup).not.toContain(">cpu<");
+  });
+});
+
+describe("Agents header tooltip", () => {
+  function findUsage(node: ReactNode): ReactElement | undefined {
+    if (!isValidElement<{ children?: ReactNode }>(node)) return undefined;
+    if (node.type === TokenUsageTooltip) return node;
+    for (const child of Children.toArray(node.props.children)) {
+      const found = findUsage(child);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
+  function renderBody(agents: readonly AgentResourceUsageRow[], usageTotal = 0) {
+    // Render the configured body alone; the tooltip portal is closed in SSR.
+    const body = findUsage(
+      SidebarAgentsHeading({
+        agents,
+        usageTotal,
+        inputTokens: usageTotal,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        executionMs: 0,
+      }),
+    );
+    return body ? renderToStaticMarkup(body) : "";
+  }
+
+  it("adds all live samples, including those past the visible head, before rounding", () => {
+    const mib = 1024 ** 2;
+    const rows = [
+      { hasProcess: true, resourceUsage: { rssBytes: 200 * mib, cpuPercent: 14.3 } },
+      { hasProcess: false, resourceUsage: { rssBytes: 200 * mib, cpuPercent: 100 } },
+      ...Array.from({ length: 10 }, () => ({ hasProcess: true, resourceUsage: null })),
+      { hasProcess: true, resourceUsage: { rssBytes: 300 * mib, cpuPercent: 22.3 } },
+      { hasProcess: true, resourceUsage: { rssBytes: 400 * mib, cpuPercent: null } },
+    ];
+    expect(renderBody(rows)).toMatch(/>cpu<.*>37%<.*>ram<.*>900\.0 MB</);
+  });
+
+  it("has no resource rows when no process has a sample", () => {
+    const rows = [
+      { hasProcess: true, resourceUsage: null },
+      { hasProcess: false, resourceUsage: { rssBytes: 700, cpuPercent: 10 } },
+    ];
+    expect(renderBody(rows)).toBe("");
+    const body = renderBody(rows, 1);
+    expect(body).toContain("↓ input");
+    expect(body).not.toMatch(/>(?:cpu|ram)</);
+  });
+
+  it("only shows total ram when no live sample has cpu", () => {
+    const body = renderBody([
+      { hasProcess: false, resourceUsage: { rssBytes: 400, cpuPercent: 17 } },
+      { hasProcess: true, resourceUsage: { rssBytes: 900, cpuPercent: null } },
+    ]);
+    expect(body).toMatch(/>ram<.*>900 B</);
+    expect(body).not.toContain(">cpu<");
+  });
+
+  it("shows 0% even when the only live agent is idle", () => {
+    const idle = { state: "idle", hasProcess: true, resourceUsage: { rssBytes: 0, cpuPercent: 0 } };
+    expect(renderBody([idle])).toMatch(/>cpu<.*>0%<.*>ram<.*>0 B</);
+  });
+});
+
+describe("resource formatting and selection", () => {
+  it("gates the sample on process presence", () => {
+    const resourceUsage = { rssBytes: 0, cpuPercent: 0 };
+    expect(shownResourceUsage({ hasProcess: true, resourceUsage })).toBe(resourceUsage);
+    expect(shownResourceUsage({ hasProcess: false, resourceUsage })).toBeNull();
+    expect(shownResourceUsage({ hasProcess: true, resourceUsage: null })).toBeNull();
+  });
+
+  it("returns no total for an empty set and preserves missing cpu separately from zero", () => {
+    expect(sumResourceUsage([])).toBeNull();
+    expect(sumResourceUsage([null])).toBeNull();
+    const ramOnly = { rssBytes: 5, cpuPercent: null };
+    expect(sumResourceUsage([null, ramOnly])).toEqual(ramOnly);
+    expect(sumResourceUsage([ramOnly, { rssBytes: 4, cpuPercent: 0 }])).toEqual({
+      rssBytes: 9,
+      cpuPercent: 0,
+    });
+  });
+
+  it("rounds cpu to an integer without capping it at one core", () => {
+    expect(formatCpuPercent(0)).toBe("0%");
+    expect(formatCpuPercent(36.5)).toBe("37%");
+    expect(formatCpuPercent(123.8)).toBe("124%");
+  });
+
+  it("starts the one-decimal GB tier at 1024 MB", () => {
+    const mib = 1024 ** 2;
+    expect(formatBytes(1023 * mib)).toBe("1023.0 MB");
+    expect(formatBytes(1024 * mib)).toBe("1.0 GB");
+    expect(formatBytes(1434 * mib)).toBe("1.4 GB");
+  });
 });
 
 describe("agentSlotWaitText", () => {
@@ -378,6 +504,10 @@ describe("agentSlotWaitText", () => {
 });
 
 describe("agentTooltipHasBody", () => {
+  it("counts a sample on its own as a body", () => {
+    expect(agentTooltipHasBody({ hasResourceUsage: true })).toBe(true);
+  });
+
   /** An agent that compacted before its first usage frame landed. */
   it("counts a compaction on its own as a body", () => {
     expect(
