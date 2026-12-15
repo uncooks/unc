@@ -598,6 +598,8 @@ export function normalizeTerminalFailureReason(value: string | null | undefined)
 }
 
 interface GuardedReopenCommandBase {
+  /** Repository owners are checked before any non-replay mutation. */
+  assertReopenOwners?: (tx: Tx, task: typeof tasks.$inferSelect) => Promise<void>;
   authenticatedHandoffReturn?: import("@/server/engine/handoff-return-contract").AuthenticatedHandoffReturn;
   beforeTaskLock?: (tx: Tx) => Promise<void>;
   /** The ingress transaction records this reservation after its source mutation. */
@@ -1619,6 +1621,7 @@ export async function runGuardedReopenCommand(
     if (!exactTerminal) {
       throw new Error("task is not eligible for the requested reopen");
     }
+    await input.assertReopenOwners?.(tx, task);
     if (input.authenticatedHandoffReturn) {
       if (input.proposal.type !== "success_followup")
         throw new Error("handoff return cannot authorize error retry");
