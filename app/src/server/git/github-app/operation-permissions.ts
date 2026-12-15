@@ -33,6 +33,7 @@ export const GITHUB_APP_OPERATION_PERMISSIONS = {
   push: { contents: "write", workflows: "write", metadata: "read" },
   probe: repoRead,
   validateCredentials: repoRead,
+  verifyGitPatRepository: null,
   checkBranch: repoRead,
   branch_rules: { metadata: "read", administration: "read" },
   listRepoFiles: repoRead,

@@ -1566,6 +1566,12 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
           ? input.authScheme === "github_token"
           : input.authScheme !== "github_token",
       "authScheme does not match provider",
+    )
+    .refine(
+      (input) =>
+        input.op.type !== "verifyGitPatRepository" ||
+        (input.repoUrl.startsWith("https://") && input.authScheme !== "gitlab_oauth"),
+      "Git PAT verification requires HTTPS and a PAT",
     ),
   z
     .object({
