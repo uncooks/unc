@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, sql, type SQLWrapper } from "drizzle-orm";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import type { Tx } from "@/server/task-state/tx";
 import { TASK_ROW_LOCK } from "./row-locks";
@@ -6,11 +6,16 @@ import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
 import { resultAttempts, resultItems, resultReviews, taskResults, tasks } from "./schema";
 
 /** Indexed outgoing and incoming edges for one frontier of a retention component. */
-export function taskRetentionNeighborsSql(projectId: string, taskIds: string[]) {
-  const ids = sql.join(
-    taskIds.map((id) => sql`${id}`),
-    sql`, `,
-  );
+export function taskRetentionNeighborsSql(
+  projectId: string | SQLWrapper,
+  taskIds: string[] | SQLWrapper,
+) {
+  const ids = Array.isArray(taskIds)
+    ? sql.join(
+        taskIds.map((id) => sql`${id}`),
+        sql`, `,
+      )
+    : taskIds;
   return sql`
     SELECT i.direct_task_id AS id FROM result_attempts a JOIN result_items i ON i.attempt_id = a.id
       WHERE a.project_id = ${projectId} AND a.task_id IN (${ids}) AND i.direct_task_id IS NOT NULL
