@@ -1959,7 +1959,6 @@ struct CleanReservation {
 }
 
 struct ExitedSessionMetadata {
-    worktree: Option<std::path::PathBuf>,
     facts: Option<agent_supervisor::SessionExportFacts>,
     execution: Option<crate::ws_client::SessionExecution>,
     unpaired_facts: bool,
@@ -4896,20 +4895,20 @@ impl RuntimeEngine {
             } else {
                 (None, None, None)
             };
-            let located = locator.and_then(|l| l.execution);
+            let located = locator.as_ref().and_then(|l| l.execution.as_ref());
             let execution = match (located, execution) {
                 (Some(l), Some(e)) if e.key.generation >= l.key.generation => Some(e),
-                (Some(l), _) => Some(l),
+                (Some(l), _) => Some(l.clone()),
                 (None, e) => e,
             };
-            let worktree = execution
-                .as_ref()
-                .and_then(|e| e.cwd.as_ref())
-                .map(std::path::PathBuf::from);
             let proven_fact_owner = fact_owner.filter(|&key| {
-                execution
-                    .as_ref()
-                    .is_none_or(|e| key == (Some(e.key.generation), Some(e.key.incarnation)))
+                if from_locator {
+                    located == execution.as_ref()
+                } else {
+                    execution
+                        .as_ref()
+                        .is_none_or(|e| key == (Some(e.key.generation), Some(e.key.incarnation)))
+                }
             });
             let unpaired_facts =
                 proven_fact_owner.is_none() && (fact_owner.is_some() || session_id.is_some());
@@ -4921,7 +4920,6 @@ impl RuntimeEngine {
                 http_base_url: None,
             });
             ExitedSessionMetadata {
-                worktree,
                 facts,
                 execution,
                 unpaired_facts,
@@ -10300,7 +10298,7 @@ impl RuntimeEngine {
                     )
                 });
                 let live_owner = live.is_some();
-                let (live_identity, facts, unpaired_facts) =
+                let (live_cwd, exited_execution, facts, unpaired_facts) =
                     if let Some((cwd, binding, live_adapter, facts)) = live {
                         if live_adapter != adapter {
                             return Err(RuntimeError::Other(
@@ -10308,26 +10306,29 @@ impl RuntimeEngine {
                             ));
                         }
                         hints.check_live(binding.as_ref(), cwd.as_deref())?;
-                        (cwd, Some(facts), false)
+                        (cwd, None, Some(facts), false)
                     } else {
                         let exited = self
                             .exited_export_metadata(&agent_id, cleanup_roots)
                             .await?;
-                        if let Some(e) = exited.execution.as_ref().filter(|e| e.cwd.is_some()) {
+                        if let Some(e) = exited.execution.as_ref() {
                             hints.check(e)?;
                         }
-                        (exited.worktree, exited.facts, exited.unpaired_facts)
+                        (None, exited.execution, exited.facts, exited.unpaired_facts)
                     };
                 let matches_session = facts
                     .as_ref()
                     .and_then(|facts| facts.session_id.as_ref())
                     .zip(session_id.as_ref())
-                    .is_some_and(|(actual, requested)| actual == requested);
+                    .is_some_and(|(actual, requested)| !actual.is_empty() && actual == requested);
                 let tagged = facts
                     .as_ref()
                     .is_some_and(|facts| facts.session_id.is_some());
                 let live_facts = facts.filter(|_| matches_session);
-                let cached = if repo_url.is_none() && self.signal_tx.durable_store().is_none() {
+                let cached = if hints.cwd.is_none()
+                    && repo_url.is_none()
+                    && self.signal_tx.durable_store().is_none()
+                {
                     let scratch = cleanup_roots
                         .agents
                         .path()
@@ -10342,16 +10343,20 @@ impl RuntimeEngine {
                 } else {
                     None
                 };
-                let worktree_path = if let Some(cwd) = live_identity.or(cached) {
-                    if hints
-                        .cwd
-                        .as_ref()
-                        .is_some_and(|p| std::path::Path::new(p).as_os_str() != cwd.as_os_str())
-                    {
-                        return Err(RuntimeError::Other(
-                            "session cwd does not match export address".into(),
-                        ));
-                    }
+                // A historical cwd locates only the exact session's transcript.
+                // A supplied cwd instead selects the physical checkout lane.
+                let historical_cwd = exited_execution
+                    .filter(|e| {
+                        hints.cwd.is_none()
+                            && matches_session
+                            && hints.repo == e.repo
+                            && e.key.agent_id == agent_id.0
+                    })
+                    .and_then(|e| e.cwd)
+                    .map(std::path::PathBuf::from)
+                    .filter(|cwd| cwd.is_absolute());
+                let transcript_only = historical_cwd.is_some();
+                let worktree_path = if let Some(cwd) = live_cwd.or(historical_cwd).or(cached) {
                     cwd
                 } else {
                     self.existing_export_cwd(
@@ -10386,7 +10391,8 @@ impl RuntimeEngine {
                         .existing_export_cwd(&agent_id, &hints, None, None)
                         .await
                         .is_ok();
-                let include_artifacts = matches_session || proven_untagged_scratch;
+                let include_artifacts =
+                    !transcript_only && (matches_session || proven_untagged_scratch);
                 let admission_roots = cleanup_roots.clone();
                 let admission_id = agent_id.clone();
                 let admission_workspace = worktree_path.clone();
@@ -21240,6 +21246,193 @@ esac
     }
 
     #[tokio::test]
+    async fn export_cleaned_git_checkout_requires_the_retained_session_address() {
+        let disk = tempfile::tempdir().unwrap();
+        let repos = disk.path().join("repos");
+        let claude = disk.path().join("claude");
+        let codex = disk.path().join("codex");
+        let agent = AgentId::new("749");
+        let generation = 4;
+        let incarnation = uuid::Uuid::new_v4();
+        let open_store = || {
+            crate::ws_client::DurableSignalStore::open(disk.path(), "01TEST00000000000000000000")
+        };
+        let engine = engine_with_test_cleanup_roots(&repos, &claude, &codex);
+        engine
+            .install_durable_signal_store(Arc::new(open_store().await.unwrap()))
+            .await
+            .unwrap();
+        let (url, owner, binding, cwd) = init_export_git_checkout(&engine, &agent);
+        let roots = engine.cleanup_roots.as_ref().unwrap();
+        let resolved = roots.repo_store.lookup(&binding).unwrap().unwrap();
+        let session_repo = crate::ws_client::SessionRepo {
+            endpoint_key: binding.endpoint_key().into(),
+            owner: binding.owner().clone(),
+        };
+        engine
+            .begin_session_attempt(&agent, "1", Some(generation), Some(incarnation))
+            .await
+            .unwrap();
+        engine
+            .record_session_cwd(
+                &agent,
+                "1",
+                Some(generation),
+                Some(incarnation),
+                Some(session_repo.clone()),
+                &cwd,
+            )
+            .await
+            .unwrap();
+        let mut handle = fake_supervisor_handle_for_identity(
+            &agent,
+            Some(resolved.layout().bare_path()),
+            Some(cwd.clone()),
+            Some(generation),
+            Some(incarnation),
+        );
+        handle.repo_binding = Some(binding);
+        handle.live_facts.set_session("sess-1", None);
+        engine.agents.write().await.insert(agent.clone(), handle);
+        let projects = roots.claude_projects.path();
+        let project_path = crate::adapter::claude_jsonl::project_dir_for_exact_cwd(&cwd);
+        let project = projects.join(project_path.file_name().unwrap());
+        std::fs::create_dir_all(project.join("sess-1/subagents")).unwrap();
+        std::fs::write(project.join("sess-1.jsonl"), "{\"type\":\"original\"}\n").unwrap();
+        std::fs::write(project.join("sess-1/subagents/child.jsonl"), "{}\n").unwrap();
+        std::fs::write(project.join("sess-2.jsonl"), "{}\n").unwrap();
+        engine
+            .retire_exact_agent(
+                &agent,
+                Some(generation),
+                Some(incarnation),
+                Signal::AgentExited {
+                    agent_id: agent.clone(),
+                    execution_generation: Some(generation),
+                    spawn_incarnation_id: Some(incarnation),
+                    exit_code: Some(0),
+                    signal: None,
+                    exit_reason: ExitReason::Clean,
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        engine
+            .handle_command(Command::RemoveWorktree {
+                repo_url: Some(url.clone()),
+                verified_owner: Some(owner.clone()),
+                worktree_path: cwd.to_str().unwrap().into(),
+                expected_agent_id: Some(agent.clone()),
+                expected_execution_generation: Some(generation),
+                expected_spawn_incarnation_id: Some(incarnation),
+            })
+            .await
+            .unwrap();
+        assert!(!cwd.exists());
+        drop(engine);
+
+        let engine = engine_with_test_cleanup_roots(&repos, &claude, &codex);
+        let store = Arc::new(open_store().await.unwrap());
+        engine
+            .install_durable_signal_store(store.clone())
+            .await
+            .unwrap();
+        let locator = store
+            .session_locator(agent.0.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(locator.session_id.as_deref(), Some("sess-1"));
+
+        let (server, events, mut uploaded) = export_test_server().await;
+        let command =
+            |owner, session_id: Option<&str>, worktree_path| Command::ExportAgentSession {
+                agent_id: agent.clone(),
+                adapter: "claude".into(),
+                session_id: session_id.map(str::to_owned),
+                repo_url: Some("https://www.github.com/ORG/EXPORT.git".into()),
+                verified_owner: owner,
+                worktree_path,
+                export_id: "cleaned".into(),
+                events_url: format!("{server}/events"),
+                upload_url: format!("{server}/upload"),
+                manifest: "{}".into(),
+            };
+        let mut wrong_owner = owner.clone();
+        wrong_owner.repository_id = "4243".into();
+        for refused in [
+            command(Some(wrong_owner), Some("sess-1"), None),
+            command(None, Some("sess-1"), None),
+            command(Some(owner.clone()), Some("sess-2"), None),
+            command(Some(owner.clone()), None, None),
+            command(
+                Some(owner.clone()),
+                Some("sess-1"),
+                Some(cwd.to_str().unwrap().into()),
+            ),
+        ] {
+            assert!(engine.handle_command(refused).await.is_err());
+        }
+
+        // A recreated directory and runtime cast are not proof for this session.
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(cwd.join("copied"), "unrelated checkout contents").unwrap();
+        let artifacts = engine
+            .cleanup_roots
+            .as_ref()
+            .unwrap()
+            .runtime_private
+            .path()
+            .join(&agent.0);
+        std::fs::create_dir_all(&artifacts).unwrap();
+        std::fs::write(
+            crate::pty::recorder::pty_recording_path_for(&artifacts),
+            "unrelated cast",
+        )
+        .unwrap();
+        assert!(engine
+            .handle_command(command(
+                Some(owner.clone()),
+                Some("sess-1"),
+                Some(cwd.to_str().unwrap().into()),
+            ))
+            .await
+            .is_err());
+        engine
+            .handle_command(command(Some(owner.clone()), Some("sess-1"), None))
+            .await
+            .unwrap();
+        events.add_permits(1);
+        let zip = read_export_test_zip(&mut uploaded).await;
+        assert!(zip["transcript/claude/sess-1.jsonl"].contains("original"));
+        assert!(zip.contains_key("transcript/claude/sess-1/subagents/child.jsonl"));
+        assert!(!zip.contains_key("transcript/claude/sess-2.jsonl"));
+        assert!(!zip.contains_key("pty/session.cast"));
+
+        let other_incarnation = uuid::Uuid::new_v4();
+        engine
+            .begin_session_attempt(&agent, "1", Some(generation), Some(other_incarnation))
+            .await
+            .unwrap();
+        engine
+            .record_session_cwd(
+                &agent,
+                "1",
+                Some(generation),
+                Some(other_incarnation),
+                Some(session_repo),
+                &cwd,
+            )
+            .await
+            .unwrap();
+        assert!(engine
+            .handle_command(command(Some(owner), Some("sess-1"), None))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
     async fn export_same_cwd_replacement_does_not_substitute_transcript_or_artifacts() {
         let disk = tempfile::tempdir().unwrap();
         let engine = engine_with_test_cleanup_roots(
@@ -21462,14 +21655,13 @@ esac
         );
         let roots = engine.cleanup_roots.as_ref().unwrap();
         let ExitedSessionMetadata {
-            worktree: captured_worktree,
-            facts,
-            ..
+            execution, facts, ..
         } = engine
             .exited_export_metadata(&agent_id, roots)
             .await
             .unwrap();
-        assert!(captured_worktree.unwrap().ends_with(relative_worktree));
+        let captured_worktree = execution.unwrap().cwd.unwrap();
+        assert!(std::path::Path::new(&captured_worktree).ends_with(relative_worktree));
         assert!(facts
             .unwrap()
             .codex_rollout_path
@@ -21855,7 +22047,10 @@ esac
             .unwrap()
             .expect("workspace retirement persisted a session locator");
         assert_eq!(metadata.execution, saved_locator.execution);
-        assert_eq!(metadata.worktree.as_deref(), Some(f.worktree.as_path()));
+        assert_eq!(
+            metadata.execution.unwrap().cwd.as_deref(),
+            f.worktree.to_str()
+        );
         assert!(f.store.pending_exited_agents().await.unwrap().is_empty());
         std::fs::create_dir(&f.worktree).unwrap();
         f.engine
