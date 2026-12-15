@@ -8562,7 +8562,9 @@ async fn fake_gitlab_pat(proof: Value) -> (Transport, tokio::task::JoinHandle<()
         } else {
             &proof[field]
         };
-        if reply.is_null() {
+        if let Some(status) = proof["statuses"][field].as_u64() {
+            response(status as u16, json!({"message":"provider diagnostic"}))
+        } else if reply.is_null() {
             response(404, json!({"message":"no member"}))
         } else {
             response(200, reply.clone())
@@ -8857,6 +8859,121 @@ async fn git_pat_gitlab_can_use_a_live_ancestor_instead_of_an_inactive_direct_gr
             .unwrap();
         assert_eq!(proof["membershipExpiresAt"], "2998-12-01T00:00:00Z");
         assert!(proof.get("denied").is_none());
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn git_pat_gitlab_prefers_the_longest_independently_sufficient_grant() {
+    for (direct_role, direct_date, ancestor_role, ancestor_date, deadline) in [
+        (30, Value::Null, 40, json!("2998-07-01"), Value::Null),
+        (40, json!("2998-07-01"), 30, Value::Null, Value::Null),
+        (40, json!("2020-07-01"), 30, Value::Null, Value::Null),
+        (
+            40,
+            json!("2998-07-01"),
+            30,
+            json!("2998-12-01"),
+            json!("2998-12-01T00:00:00Z"),
+        ),
+        (
+            30,
+            json!("2998-12-01"),
+            40,
+            json!("2998-07-01"),
+            json!("2998-12-01T00:00:00Z"),
+        ),
+    ] {
+        let mut responses = gitlab_pat_inherited_responses();
+        responses["membership"]["access_level"] = json!(40);
+        responses["direct"]["access_level"] = json!(direct_role);
+        responses["direct"]["expires_at"] = direct_date;
+        responses["parentMember"]["access_level"] = json!(ancestor_role);
+        responses["parentMember"]["expires_at"] = ancestor_date;
+        let (t, task) = fake_gitlab_pat(responses).await;
+        let proof = gl(&t, json!({"type":"verifyGitPatRepository"}))
+            .await
+            .unwrap();
+        assert_eq!(proof.get("membershipExpiresAt"), Some(&deadline), "{proof}");
+        assert!(proof.get("denied").is_none());
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn git_pat_gitlab_needs_no_positive_proof_for_a_higher_shared_role() {
+    for (direct_date, field, status, expected) in [
+        (
+            Value::Null,
+            "subgroupMember",
+            429,
+            json!({"membershipExpiresAt":null}),
+        ),
+        (
+            json!("2998-07-01"),
+            "parent",
+            403,
+            json!({"membershipExpiresAt":"2998-07-01T00:00:00Z"}),
+        ),
+        (
+            json!("2998-07-01"),
+            "parent",
+            404,
+            json!({"membershipExpiresAt":"2998-07-01T00:00:00Z"}),
+        ),
+        (
+            json!("2998-07-01"),
+            "parentMember",
+            403,
+            json!({"membershipExpiresAt":"2998-07-01T00:00:00Z"}),
+        ),
+        (
+            json!("2020-07-01"),
+            "parentMember",
+            403,
+            json!({"denied":"unverified"}),
+        ),
+        (
+            json!("2998-07-01"),
+            "parentMember",
+            429,
+            json!({"denied":"transient"}),
+        ),
+    ] {
+        let mut responses = gitlab_pat_inherited_responses();
+        responses["membership"]["access_level"] = json!(40);
+        responses["direct"]["access_level"] = json!(30);
+        responses["direct"]["expires_at"] = direct_date;
+        responses["statuses"][field] = json!(status);
+        let (t, task) = fake_gitlab_pat(responses).await;
+        let proof = gl(&t, json!({"type":"verifyGitPatRepository"}))
+            .await
+            .unwrap();
+        if let Some(deadline) = expected.get("membershipExpiresAt") {
+            assert_eq!(proof.get("membershipExpiresAt"), Some(deadline), "{proof}");
+            assert!(proof.get("denied").is_none());
+        } else {
+            assert_eq!(proof, expected);
+        }
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn git_pat_gitlab_rechecks_selected_raw_role_below_effective_role() {
+    for changed_role in [40, 50] {
+        let mut responses = gitlab_pat_inherited_responses();
+        responses["membership"]["access_level"] = json!(40);
+        responses["direct"]["access_level"] = json!(30);
+        responses["recheck"]["direct"] = responses["direct"].clone();
+        responses["recheck"]["direct"]["access_level"] = json!(changed_role);
+        let (t, task) = fake_gitlab_pat(responses).await;
+        assert_eq!(
+            gl(&t, json!({"type":"verifyGitPatRepository"}))
+                .await
+                .unwrap(),
+            json!({"denied":"unverified"}),
+        );
         task.abort();
     }
 }
