@@ -114,16 +114,6 @@ pnpm dev
 
 The control plane comes up on `http://localhost:3000`.
 
-To run a production build from source, install Playwright's headless Chromium first:
-
-```bash
-pnpm exec playwright install --only-shell chromium
-pnpm build
-pnpm start
-```
-
-If the host needs Chromium's system libraries, add `--with-deps` to the install command.
-
 ## Run the runtime without Docker
 
 Use this to run a runtime from source, or on your laptop against a remote control plane.
