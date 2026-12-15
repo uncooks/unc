@@ -1,12 +1,13 @@
 //! Bare-clone management for git repositories.
 //!
-//! Each repo URL is normalised to a folder name (e.g. `github.com-owner-repo.git`)
-//! inside the runtime's `--repos-dir`. Clones are created lazily on first
-//! `SpawnAgent` and reused on subsequent spawns. A per-URL mutex serialises
-//! clone/fetch/push operations to avoid races.
+//! Repository stores use an opaque physical bucket bound to a verified forge
+//! owner. Transport uses the exact verified URL, not the bucket's spelling.
 
 mod endpoint;
+mod ssh_host_pins;
 mod store;
+
+pub use ssh_host_pins::SshHostPins;
 
 pub use endpoint::{effective_git_endpoint, RepoBinding, RepoOwner};
 pub use store::{
@@ -253,30 +254,9 @@ pub fn repo_identity(url: &str) -> String {
     s
 }
 
-/// Strip credentials from a repo URL, returning a clean `https://` URL.
-///
-/// Used to persist a token-free URL in the bare clone config so that
-/// worktrees (which inherit the config) cannot push directly.
-/// Local paths (no `://` scheme) are returned as-is.
+// Compatibility URL parser for legacy helpers; invalid endpoints never reach Git.
 fn clean_url(repo_url: &str) -> String {
-    // Local paths should not be mangled.
-    if !repo_url.contains("://") {
-        return repo_url.to_string();
-    }
-
-    let mut url = repo_url.to_string();
-
-    // Strip scheme.
-    if let Some(idx) = url.find("://") {
-        url = url[idx + 3..].to_string();
-    }
-
-    // Strip userinfo (e.g. `x-access-token:tok@`).
-    if let Some(idx) = url.find('@') {
-        url = url[idx + 1..].to_string();
-    }
-
-    format!("https://{url}")
+    effective_git_endpoint(repo_url).unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -392,7 +372,8 @@ fn relocate_core_bare(bare_path: &Path) -> Result<(), WorktreeCliError> {
 /// Reset `remote.origin.url` to a credential-free URL and ensure the
 /// fetch refspec is the bare-clone form we rely on. Idempotent.
 fn normalize_bare_config(bare_path: &Path, repo_url: &str) -> Result<(), WorktreeCliError> {
-    let clean = clean_url(repo_url);
+    let clean = effective_git_endpoint(repo_url)
+        .map_err(|_| WorktreeCliError::CommandFailed("invalid Git repository endpoint".into()))?;
     if git_config_get(bare_path, "remote.origin.url").as_deref() != Some(clean.as_str()) {
         run_git_capturing(
             "git remote set-url (normalize)",
@@ -790,6 +771,122 @@ pub struct PushTarget {
     credential: git_transport::Credential,
 }
 
+/// A Git target authorized by the immutable repository binding.
+pub type RepoTransport = PushTarget;
+
+/// A synchronous check executed under the caller's workspace claim and store
+/// lock before every task-scoped SSH Git attempt.
+pub type VerifyPushStore = Arc<dyn Fn() -> Result<(), WorktreeCliError> + Send + Sync>;
+
+impl PushTarget {
+    pub fn from_binding(
+        binding: &RepoBinding,
+        token: &str,
+        auth: Option<crate::types::GitAuthScheme>,
+        probe: Option<&crate::types::RepoProbeCredential>,
+        ca: Option<&Path>,
+    ) -> Result<Self, WorktreeCliError> {
+        Ok(Self {
+            url: binding.endpoint().to_owned(),
+            credential: git_transport::Credential::for_repository(binding, token, auth, probe, ca)?,
+        })
+    }
+
+    pub fn ssh_verified(
+        binding: &RepoBinding,
+        key: &str,
+        pins: &SshHostPins,
+        verify_store: VerifyPushStore,
+    ) -> Result<Self, WorktreeCliError> {
+        let url = https_to_ssh_url(binding.endpoint())?;
+        Self::ssh_pinned_url(&url, key, pins, verify_store)
+    }
+
+    /// The non-wire integration harness can supply an ephemeral loopback SSH port.
+    #[doc(hidden)]
+    pub fn ssh_pinned_url(
+        url: &str,
+        key: &str,
+        pins: &SshHostPins,
+        verify_store: VerifyPushStore,
+    ) -> Result<Self, WorktreeCliError> {
+        Ok(Self {
+            url: url.to_owned(),
+            credential: git_transport::Credential::ssh_pinned(url, key, pins, verify_store)?,
+        })
+    }
+
+    pub fn clone_into(
+        &self,
+        staged: &crate::safe_remove::PinnedRoot,
+        policy: git_transport::RetryPolicy,
+        preparation: Option<&Preparation>,
+    ) -> Result<(), WorktreeCliError> {
+        let path = staged.descriptor_path();
+        let operation = preparation.map(|p| p.operation(SpawnProgressPhase::Cloning));
+        git_transport::clone_bare_controlled(
+            &path,
+            &self.url,
+            &self.credential,
+            policy,
+            operation.as_ref().map(|(control, _)| control),
+        )
+        .result?;
+        normalize_bare_config(&path, &self.url)
+    }
+
+    pub fn fetch_observed(
+        &self,
+        bare_path: &Path,
+        policy: git_transport::RetryPolicy,
+        preparation: &Preparation,
+    ) -> Result<(), WorktreeCliError> {
+        let (control, _guard) = preparation.operation(SpawnProgressPhase::Fetching);
+        git_transport::fetch_controlled(
+            bare_path,
+            &self.url,
+            &self.credential,
+            policy,
+            Some(&control),
+        )
+        .result
+    }
+
+    pub fn fetch_start_point_observed(
+        &self,
+        bare_path: &Path,
+        sha: &str,
+        preparation: &Preparation,
+    ) -> Result<String, WorktreeCliError> {
+        let (control, _guard) = preparation.operation(SpawnProgressPhase::Fetching);
+        git_transport::fetch_start_point_controlled(
+            bare_path,
+            &self.url,
+            &self.credential,
+            sha,
+            git_transport::SPAWN_NETWORK_RETRY,
+            Some(&control),
+        )
+    }
+
+    pub fn fetch(
+        &self,
+        bare_path: &Path,
+        branch: Option<&str>,
+        deadline: Option<git_transport::FetchDeadline>,
+    ) -> Result<Vec<git_transport::FetchWarning>, WorktreeCliError> {
+        git_transport::fetch_with_warnings(
+            bare_path,
+            &self.url,
+            &self.credential,
+            branch,
+            git_transport::NETWORK_RETRY,
+            deadline,
+        )
+        .result
+    }
+}
+
 impl PushTarget {
     /// A token push to the project's https (or local/public) remote.
     pub fn token(
@@ -919,44 +1016,32 @@ pub fn remote_branch_head(
 /// `git@HOST:PATH.git`. Returns an error for non-HTTPS URLs or URLs with an
 /// explicit port (scp form does not support ports).
 pub(crate) fn https_to_ssh_url(repo_url: &str) -> Result<String, WorktreeCliError> {
-    let lower = repo_url.to_ascii_lowercase();
-    if !lower.starts_with("https://") {
-        return Err(WorktreeCliError::CommandFailed(format!(
-            "SSH push requires an https:// repo URL, got: {repo_url}"
-        )));
-    }
-    // "https://" is 8 ASCII bytes — safe to slice on bytes.
-    let after_scheme = &repo_url[8..];
-    let no_userinfo = match after_scheme.find('@') {
-        Some(idx) => &after_scheme[idx + 1..],
-        None => after_scheme,
+    let invalid = || {
+        WorktreeCliError::CommandFailed("verified Git endpoint has no supported SSH mapping".into())
     };
-    let slash_idx = no_userinfo.find('/').ok_or_else(|| {
-        WorktreeCliError::CommandFailed(format!("repo URL has no path: {repo_url}"))
-    })?;
-    let host = &no_userinfo[..slash_idx];
-    if host.contains(':') {
-        return Err(WorktreeCliError::CommandFailed(format!(
-            "SSH push does not support explicit ports in the URL: {repo_url}"
-        )));
+    if !repo_url
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        return Err(invalid());
     }
-    if host.is_empty() {
-        return Err(WorktreeCliError::CommandFailed(format!(
-            "repo URL has empty host: {repo_url}"
-        )));
+    let tokenless = effective_git_endpoint(repo_url).map_err(|_| invalid())?;
+    let parsed = url::Url::parse(&tokenless).map_err(|_| invalid())?;
+    let host = parsed.host_str().ok_or_else(invalid)?;
+    let path = parsed.path().trim_matches('/');
+    // The scp form is a provider-relative path, not shell syntax or an
+    // ambiguous percent-encoded name. A custom HTTPS port does not name SSH.
+    if parsed.port().is_some()
+        || host.contains(':')
+        || path.split('/').count() < 2
+        || !path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'@'))
+    {
+        return Err(invalid());
     }
-    let mut path = no_userinfo[slash_idx + 1..]
-        .trim_end_matches('/')
-        .to_string();
-    if path.is_empty() {
-        return Err(WorktreeCliError::CommandFailed(format!(
-            "repo URL has empty path: {repo_url}"
-        )));
-    }
-    if !path.ends_with(".git") {
-        path.push_str(".git");
-    }
-    Ok(format!("git@{host}:{path}"))
+    let suffix = if path.ends_with(".git") { "" } else { ".git" };
+    Ok(format!("git@{host}:{path}{suffix}"))
 }
 
 /// Absolutise `repos_dir`, so a relative `--repos-dir` still yields paths that
