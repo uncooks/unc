@@ -3910,14 +3910,16 @@ describe("Git personal access tokens", () => {
       expect(text(html)).toContain("Membership until");
     });
 
-    it("shows a refused refresh inline", async () => {
+    it("shows a refused refresh inline until a later write commits", async () => {
       const refresh = vi.fn(() => Promise.reject(patRefusal("credential_rejected")));
-      const view = mount(GitPatDetailView, {
+      const props = {
         detail: patDetail(),
         projects: [],
         actions: actions({ refresh }),
         now,
-      });
+        busy: false,
+      };
+      const view = mount(GitPatDetailView, props);
       const section = view.find((props) => props.title === "Repositories");
       const button = jsxNodes<Props>(section.props.action).find(
         (node) => node.props["data-testid"] === "settings-git-pat-refresh",
@@ -3927,6 +3929,10 @@ describe("Git personal access tokens", () => {
         expect(text(view.html())).toContain("Refresh failed. GitLab rejected the token.");
       });
       expect(refresh).toHaveBeenCalledWith({ lifecycleRevision: 3, accessRevision: 5 });
+      props.busy = true;
+      view.html();
+      props.busy = false;
+      expect(text(view.html())).not.toContain("Refresh failed");
     });
 
     it("binds Remove to the opened snapshot and turns stale on a changed token", async () => {

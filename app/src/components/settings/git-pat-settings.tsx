@@ -965,6 +965,9 @@ export function GitPatDetailView({
   const now = fixedNow ?? liveNow;
   const [refreshing, setRefreshing] = useState(false);
   const [refreshError, setRefreshError] = useState<string | null>(null);
+  // A later committed write (access, repositories, token) supersedes the
+  // outcome of the last refresh; the status callout keeps any lasting problem.
+  if (busy && refreshError !== null) setRefreshError(null);
   const provider = detail.gitProvider;
   const manageable = detail.origin !== null && provider !== null && detail.status !== "disabled";
   const locked = busy || refreshing;
