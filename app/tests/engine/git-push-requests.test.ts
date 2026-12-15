@@ -39,7 +39,7 @@ import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 import { resolveGitCredential, setGitCredentialResolverForTests } from "@/server/git/credentials";
 import { handleRepoFetchDue } from "@/server/engine/repo-fetch-due";
 import { createGitProviderForProject } from "@/server/git/provider";
-import { buildSpawnGitConfig, projectRepoSelection } from "@/server/engine/repo";
+import { buildSpawnGitConfig, projectGitRoute, projectRepoSelection } from "@/server/engine/repo";
 import { sendTaskFetchRepo } from "@/server/engine/repo-fetch";
 import { resolveRepoRuntimeTarget } from "@/server/engine/repo-runtime";
 import { CONNECTION_CHANGED_MESSAGE } from "@/server/git/connection";
@@ -4708,17 +4708,24 @@ describe("trigger-head push ownership fences", () => {
           repository: { ...codeTarget.repository, repoUrl: webRepoSpelling(repoUrl) },
         },
       };
-      const execution = (url: string) => ({
-        project: { ...project, repoUrl: url },
-        snapshot: {
-          kind: "git" as const,
-          projectId: project.id,
-          repoUrl: url,
-          defaultBranch,
-          gitProvider,
-          readOnly: false,
-        },
-      });
+      const execution = (url: string) => {
+        const selected = { ...project, repoUrl: url };
+        const route = projectGitRoute(selected);
+        if (!route) throw new Error("Missing verified repository fixture");
+        return {
+          project: selected,
+          snapshot: {
+            kind: "git" as const,
+            projectId: project.id,
+            repoUrl: url,
+            effectiveRepoUrl: route.repoUrl,
+            verifiedOwner: route.verifiedOwner,
+            defaultBranch,
+            gitProvider,
+            readOnly: false,
+          },
+        };
+      };
       expect(() => {
         assertCodeTargetRepository(webTask, execution(repoUrl));
       }).not.toThrow();
