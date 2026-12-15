@@ -12259,15 +12259,79 @@ async fn setup_linked_repos(
             }
         }
     }
-    let stores = stores.clone();
-    let scratch = scratch.to_owned();
-    let repo_locks = repo_locks.clone();
-    spawn_filesystem_phase(filesystem_ops, filesystem_notify, move || {
-        let agents = stores.root().child(std::path::Path::new("agents"), false)?;
-        crate::linked_repos::verify_linked_subtree(&stores, &agents, &scratch, &repo_locks)?;
+    if cancel.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    verify_linked_launch(
+        reconciler,
+        repo_locks,
+        filesystem_ops,
+        filesystem_notify,
+        deadline,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+/// A healthy checkout can share its bare clone with ordinary fetches. Launch
+/// waits for one bucket at a time; teardown uses a separate nonwaiting check.
+async fn verify_linked_launch(
+    reconciler: crate::linked_repos::LinkedRepoReconciler,
+    repo_locks: &RepoLockMap,
+    filesystem_ops: &Arc<AtomicUsize>,
+    filesystem_notify: &Arc<tokio::sync::Notify>,
+    deadline: std::time::Instant,
+    #[cfg(test)] blocked: Option<&tokio::sync::Notify>,
+) -> Result<()> {
+    tokio::time::timeout_at(deadline.into(), async {
+        let mut reconciler = spawn_filesystem_phase(filesystem_ops, filesystem_notify, move || {
+            Ok(reconciler.reopen_for_launch()?)
+        })
+        .await?;
+        for dir in reconciler.claimed_dirs() {
+            let (returned, bucket) = spawn_filesystem_phase(filesystem_ops, filesystem_notify, {
+                let dir = dir.clone();
+                move || {
+                    let bucket = reconciler.existing_bucket(&dir)?;
+                    Ok((reconciler, bucket))
+                }
+            })
+            .await?;
+            let guard = if let Some(bucket) = &bucket {
+                let acquire = repo_locks.acquire_normalized(bucket);
+                #[cfg(test)]
+                let acquire = async {
+                    let mut acquire = std::pin::pin!(acquire);
+                    std::future::poll_fn(|cx| {
+                        let result = std::future::Future::poll(acquire.as_mut(), cx);
+                        if result.is_pending() {
+                            if let Some(blocked) = blocked {
+                                blocked.notify_one();
+                            }
+                        }
+                        result
+                    })
+                    .await
+                };
+                Some(acquire.await)
+            } else {
+                None
+            };
+            reconciler = spawn_filesystem_phase(filesystem_ops, filesystem_notify, move || {
+                let _guard = guard;
+                returned.verify_launch_claim(&dir, bucket.as_deref())?;
+                Ok(returned)
+            })
+            .await?;
+        }
         Ok(())
     })
     .await
+    .map_err(|_| crate::types::WorktreeCliError::Transport {
+        message: "linked repository launch verification timed out".into(),
+        transient: true,
+    })?
 }
 
 /// The slow part of an agent spawn, run asynchronously after the `SpawnAgent`
@@ -20722,6 +20786,63 @@ esac
             .unwrap();
         assert!(!scratch.exists());
         assert!(other.exists());
+    }
+
+    #[tokio::test]
+    async fn linked_launch_waits_for_a_busy_store_without_nesting_bucket_locks() {
+        use std::path::Path;
+        let volume = tempfile::tempdir().unwrap();
+        let root = crate::safe_remove::PinnedRoot::admit(volume.path(), false).unwrap();
+        let stores = repo::RepoStore::open(root.clone()).unwrap();
+        let agents = root.child(Path::new("agents"), true).unwrap();
+        let scratch = agents.child(Path::new("manager/scratch"), true).unwrap();
+        let binding = repo::RepoBinding::local(Path::new("/test/linked-contention")).unwrap();
+        let (resolved, _) = fork_capture::tests::fixture_store(&stores, &binding);
+        let mut reconciler = crate::linked_repos::LinkedRepoReconciler::new(
+            stores.clone(),
+            scratch.path(),
+            "manager",
+        )
+        .unwrap();
+        // Both claims use the same physical store. The second verification
+        // must not try to reacquire the first verification's held lock.
+        for dir in ["first", "second"] {
+            reconciler.claim(dir, &binding, &resolved).unwrap().unwrap();
+            worktree::add_detached_to_absent_path(
+                &resolved.bare().descriptor_path(),
+                &reconciler.checkout_destination(dir),
+                "HEAD",
+            )
+            .unwrap();
+        }
+        let locks = RepoLockMap::new();
+        let fetch_guard = locks.acquire_normalized(resolved.bucket()).await;
+        let err =
+            crate::linked_repos::verify_linked_subtree(&stores, &agents, scratch.path(), &locks)
+                .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+
+        let blocked = tokio::sync::Notify::new();
+        let operations = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(tokio::sync::Notify::new());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let verification = verify_linked_launch(
+            reconciler,
+            &locks,
+            &operations,
+            &done,
+            deadline,
+            Some(&blocked),
+        );
+        tokio::pin!(verification);
+        tokio::select! {
+            result = &mut verification => panic!("launch verification returned while the store was busy: {result:?}"),
+            () = blocked.notified() => {}
+        }
+        drop(fetch_guard);
+        verification
+            .await
+            .expect("a normal fetch releases the store before the launch deadline");
     }
 
     #[tokio::test]
