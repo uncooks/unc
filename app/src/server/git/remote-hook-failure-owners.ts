@@ -138,8 +138,7 @@ function cleanupMatches(row: typeof cleanups.$inferSelect, scope: Scope, cause: 
     row.accountId === scope.accountId &&
     new URL(row.repoUrl).origin === scope.origin &&
     row.credentialWitness &&
-    (scope.operation === "deleteWebhook" ||
-      (scope.operation === "findWebhookRegistration" && row.registrationId)) &&
+    scope.operation === (row.registrationId ? "findWebhookRegistration" : "deleteWebhook") &&
     matches(
       cause,
       { ...scope, provider: row.provider, repoUrl: row.repoUrl },

@@ -235,6 +235,18 @@ describe("remote hook jobs", () => {
         claimUntil: aged,
         retryFirstFailedAt: aged,
       });
+      await cleanup.recordTarget(tx, {
+        target: b,
+        callback: { route: "remote", url: "https://unc.example/api/webhooks/project/b" },
+        credentialWitness: current,
+        installedGeneration: null,
+        hookId: "registration:other",
+        registrationId: "other",
+      });
+      await tx
+        .update(projectHookCleanups)
+        .set({ dueAt: null, retryGaveUpAt: aged, retryLastError: "external_cause_blocked" })
+        .where(eq(projectHookCleanups.registrationId, "other"));
     });
     const expired = await realJob.claim(db, { limit: 2 });
     expect(expired.map(({ expired: isExpired }) => isExpired)).toEqual([true, true]);
@@ -244,11 +256,32 @@ describe("remote hook jobs", () => {
       retryLastError: "hook_cleanup_exhausted",
       manualBlock: { code: "cleanup_unconfirmed" },
     });
-    expect(agedRows.find((row) => row.remoteId === b.remoteId)).toMatchObject({
+    expect(
+      agedRows.find((row) => row.remoteId === b.remoteId && !row.registrationId),
+    ).toMatchObject({
       retryLastError: "external_cause_blocked",
       manualBlock: null,
       completedAt: null,
       dueAt: null,
+    });
+    await clearExternalFailureCause(
+      db,
+      await gateRemoteHookFailure(db, {
+        target: b,
+        credential: current,
+        operation: "deleteWebhook",
+      }),
+    );
+    const resetRows = await db.select().from(projectHookCleanups);
+    expect(
+      resetRows.find((row) => row.remoteId === b.remoteId && !row.registrationId),
+    ).toMatchObject({
+      dueAt: expect.any(Date),
+      retryGaveUpAt: null,
+    });
+    expect(resetRows.find((row) => row.registrationId === "other")).toMatchObject({
+      dueAt: null,
+      retryGaveUpAt: aged,
     });
   });
 
