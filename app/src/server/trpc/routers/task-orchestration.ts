@@ -1,3 +1,4 @@
+import type { GitActor } from "@/server/git/credentials";
 import { effectiveGitRepoUrl } from "@/server/git/repo-url";
 import { createRemoteProvider } from "@/server/git/remote-credentials";
 import { readTaskExecutionRepository } from "@/server/git/task-repository";
