@@ -3,7 +3,8 @@ import type { RawData as WsRawData } from "ws";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { drainPendingInputsForRuntime } from "@/server/engine/delivery";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
-import { afterEach, describe, expect, it } from "vitest";
+import { RuntimeGitProvider } from "@/server/git/provider";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { jsonValueSchema } from "@/lib/json-value";
 import { eq } from "drizzle-orm";
 import WebSocket from "../helpers/runtime-test-websocket";
@@ -32,7 +33,7 @@ import {
 } from "@/server/runtime/protocol";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { buildMcpSession } from "../helpers/fixtures";
-import { seedVerifiedGitTaskAgents } from "../helpers/verified-git-execution";
+import { FIXTURE_GIT_ROUTE, seedVerifiedGitTaskAgents } from "../helpers/verified-git-execution";
 import { seedIdleDreamTask, restDreamAgents, dreamAgent } from "../helpers/idle-dream-wake";
 import { startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
 import { signalEnvelope, activeAgentsSignal, TEST_STREAM_EPOCH } from "../helpers/runtime-signal";
@@ -44,7 +45,15 @@ function wsText(raw: WsRawData): string {
   return Buffer.concat(raw).toString("utf8");
 }
 type Spawn = Extract<RuntimeCommandBody, { type: "SpawnAgent" }>;
+beforeEach(() => {
+  vi.spyOn(RuntimeGitProvider.prototype, "probe").mockResolvedValue({
+    gitProvider: "github",
+    defaultBranch: "main",
+    repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+  });
+});
 afterEach(() => {
+  vi.restoreAllMocks();
   resetRuntimeConnectionsForTests();
 });
 

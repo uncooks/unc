@@ -18,6 +18,7 @@ import {
 } from "@/server/engine/fork-spawn-reissue";
 import { executeDueWorkItem } from "@/server/scheduler/due-work";
 import { resolveGitCredential, setGitCredentialResolverForTests } from "@/server/git/credentials";
+import { RuntimeGitProvider } from "@/server/git/provider";
 import type { RawData } from "ws";
 import { projectGitEnvelope as envelopeForProject } from "../helpers/secrets";
 import { seedProjectGitToken } from "../helpers/secrets";
@@ -80,7 +81,7 @@ import { REPO_NOT_READY } from "@/server/engine/agent-execution-repo";
 import { SessionSupersededError } from "@/server/runtime/session-authority";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { buildMcpSession, scaffoldTask, type ScaffoldOpts } from "../helpers/fixtures";
-import { seedVerifiedGitTaskAgents } from "../helpers/verified-git-execution";
+import { FIXTURE_GIT_ROUTE, seedVerifiedGitTaskAgents } from "../helpers/verified-git-execution";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
 import { must, waitFor } from "../helpers/assert";
@@ -99,6 +100,7 @@ vi.mock("@/server/engine/user-signals", { spy: true });
 const publishMock = vi.mocked(publishCommittedTaskMutationWithoutPreImage);
 
 afterEach(() => {
+  vi.restoreAllMocks();
   setGitCredentialResolverForTests(null);
 });
 
@@ -116,6 +118,25 @@ beforeEach(() => {
   resetRuntimeConnectionsForTests();
   publishMock.mockClear();
   publishMock.mockResolvedValue(undefined);
+  // The fake supervisor handles the real spawn/capture protocol, not forge reads.
+  vi.spyOn(RuntimeGitProvider.prototype, "probe").mockImplementation(function (
+    this: RuntimeGitProvider,
+  ) {
+    const { repoUrl } = this.repository;
+    if (repoUrl === FIXTURE_GIT_ROUTE.repoUrl)
+      return Promise.resolve({
+        gitProvider: "github",
+        defaultBranch: "main",
+        repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+      });
+    if (repoUrl === "https://github.com/target/fork-advisory")
+      return Promise.resolve({
+        gitProvider: "github",
+        defaultBranch: "target-main",
+        repoId: "124",
+      });
+    throw new Error("Unexpected repository in fork fixture");
+  });
 });
 
 function wsRawToUtf8(raw: RawData): string {
@@ -1580,7 +1601,12 @@ describe("fork_agent spawn settlement", () => {
         n: 3,
         assignments: ["assign1", "assign2", "assign3"],
       });
-      const third = await thirdSpawn.promise;
+      const third = await Promise.race([
+        thirdSpawn.promise,
+        forking.then(() => {
+          throw new Error("Forking settled before sending the third SpawnAgent");
+        }),
+      ]);
       const fork3Id = Number(third.agentId);
       const attemptOf = async () => {
         const [attempt] = await db
