@@ -1,3 +1,4 @@
+import { unverifiedPat } from "../helpers/secrets";
 import { seedTaskOwners } from "../helpers/fixtures";
 import {
   integrationInbox,
@@ -454,6 +455,33 @@ describe("directory router", () => {
       const accountRows = await caller.directory.listAccountIntegrations({
         accountId: organizationId,
       });
+      const pat = unverifiedPat(organizationId);
+      const projectBefore = await caller.directory.listProjectIntegrations({
+        projectId: first.projectId,
+      });
+      await db.insert(accountIntegrations).values(pat);
+      await db.insert(accountIntegrationProjects).values({
+        accountId: organizationId,
+        projectId: first.projectId,
+        accountIntegrationId: pat.id,
+      });
+      expect(await caller.directory.listAccountIntegrations({ accountId: organizationId })).toEqual(
+        accountRows,
+      );
+      expect(
+        await caller.directory.listProjectIntegrations({ projectId: first.projectId }),
+      ).toEqual(projectBefore);
+      await expect(caller.directory.getAccountIntegration({ id: pat.id })).rejects.toThrow(
+        "integration_not_found",
+      );
+      await expect(
+        caller.directory.setIntegrationAccess({
+          accountIntegrationId: pat.id,
+          mode: "all_projects",
+          projects: [],
+          accessRevision: 0,
+        }),
+      ).rejects.toThrow("integration_not_found");
       const accountRow = accountRows.find((row) => row.id === connected.accountIntegrationId);
       const detail = await caller.directory.getAccountIntegration({
         id: connected.accountIntegrationId,

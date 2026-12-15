@@ -1,3 +1,10 @@
+import { cp } from "node:fs/promises";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { runMigrations } from "../../scripts/db-migrate";
+import { appRelations, projects, accountIntegrations, users } from "@/server/db/schema";
+import { seedAccount, seedProjectGitToken } from "../helpers/secrets";
+import { encryptAppSecret, decryptAppSecret } from "@/server/app-secrets/aead";
+import { resolveGitCredential } from "@/server/git/credentials";
 import { LOOP_SEED_INVALIDATION_SQL } from "@/server/db/loop-seed-invalidation";
 import { TEST_APP_SECRETS_KEYRING } from "../fixtures/app-secrets";
 import { spawn } from "node:child_process";
@@ -199,6 +206,66 @@ describePostgres("migration runner", () => {
     },
     120_000,
   );
+
+  it("upgrades populated Git storage without changing legacy authority", async () => {
+    const prefix = join(directory, "before-remotes");
+    const pivot = migrations.indexOf("20261215125225_project_git_remotes");
+    expect(pivot).toBeGreaterThan(0);
+    for (const name of migrations.slice(0, pivot))
+      await cp(join(MIGRATIONS, name), join(prefix, name), { recursive: true });
+    await runMigrations({ databaseUrl, migrationsFolder: prefix });
+    const db = drizzle({ client: appPool, relations: appRelations });
+    const { id: accountId } = await seedAccount(db, { slug: "legacy" });
+    const projectId = "legacy-project";
+    const ref = { table: "projects", column: "webhook_secret_ciphertext", rowId: projectId };
+    const webhookSecret = encryptAppSecret(ref, "legacy-hook");
+    await db.insert(projects).values({
+      id: projectId,
+      accountId,
+      slug: "repo",
+      gitProvider: "github",
+      repoUrl: "https://github.com/team/repo",
+      defaultBranch: "main",
+      forgeRepoId: "42",
+      webhookId: "123",
+      webhookSecret,
+    });
+    await db.insert(users).values({ id: "owner", name: "Owner", email: "owner@example.test" });
+    await client.query(
+      "INSERT INTO tasks(id,project_id,slug,number,title,content,execution_policy,created_by) VALUES ('task',$1,'work',1,'Work','','{}','owner')",
+      [projectId],
+    );
+    await db
+      .insert(accountIntegrations)
+      .values({ id: "existing", accountId, provider: "slack", displayName: "Workspace" });
+    const token = await seedProjectGitToken(db, { accountId, projectId });
+    const snapshot = async () =>
+      (
+        await client.query<Record<string, object>>(`
+      SELECT to_jsonb(p) AS project,to_jsonb(i) AS integration,to_jsonb(s) AS secret,to_jsonb(t)-'remote_id' AS task
+      FROM projects p CROSS JOIN account_integrations i CROSS JOIN secrets s CROSS JOIN tasks t
+    `)
+      ).rows;
+    const before = await snapshot();
+    expect(before).toHaveLength(1);
+    await runMigrations({ databaseUrl });
+    expect(await snapshot()).toEqual(before);
+    const [saved] = await db.update(projects).set({ defaultBranch: "release/next" }).returning();
+    if (!saved) throw new Error("Missing legacy project");
+    expect(saved.defaultBranch).toBe("release/next");
+    expect(decryptAppSecret(ref, saved.webhookSecret ?? "")).toBe("legacy-hook");
+    expect(
+      await resolveGitCredential(db, { projectId, actor: null, op: "webhook_admin" }),
+    ).toMatchObject({ envelope: token.envelope, principal: "pat" });
+    expect((await client.query("SELECT remote_id FROM tasks")).rows).toEqual([{ remote_id: null }]);
+    expect(
+      (
+        await client.query(
+          "SELECT id FROM project_git_remotes UNION ALL SELECT id FROM account_integrations WHERE provider='git_pat'",
+        )
+      ).rows,
+    ).toEqual([]);
+  }, 120_000);
 
   it("migrates a bare fresh database with only the database URL and both root keys", async () => {
     const result = await cli(MASTER, {}, true).done;

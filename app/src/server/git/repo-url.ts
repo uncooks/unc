@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { GitProviderError } from "@/server/git/errors";
-import { normalizeGitHubRepoUrl } from "@/lib/sealed-secret";
+import { gitTokenBinding, normalizeGitHubRepoUrl } from "@/lib/sealed-secret";
 
 export type ParsedGitHubRepo = Readonly<{
   owner: string;
@@ -211,4 +211,26 @@ export function parseGitLabRepoUrl(repoUrl: string): ParsedGitLabRepo {
   }
   const apiBase = `${u.origin}/api/v4`;
   return { apiBase, projectPath: path };
+}
+
+/** Storage boundary for verified clone roots, not arbitrary forge web pages. */
+export function repositoryCoordinates(input: string) {
+  const repoUrl = canonicalRepoUrl(input);
+  const url = new URL(repoUrl);
+  const gitProvider = inferGitProvider(repoUrl);
+  const repoUrlKey = repositoryIdentityKey(repoUrl, gitProvider);
+  const segments = stripGitSuffix(url.pathname.slice(1).replace(/\/$/, "")).split("/");
+  if (
+    !repoUrlKey ||
+    repoUrl.length > 4096 ||
+    /[?#@]/.test(input) ||
+    segments.length < 2 ||
+    segments.some(
+      (part) =>
+        !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(part) || part.endsWith(".") || /\.git$/i.test(part),
+    ) ||
+    (gitProvider === "github" && (url.origin !== "https://github.com" || segments.length !== 2))
+  )
+    throw new GitProviderError("Expected a credential-free repository clone URL");
+  return { repoUrl, repoUrlKey, gitProvider, origin: gitTokenBinding(repoUrl).target };
 }

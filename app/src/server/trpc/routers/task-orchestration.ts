@@ -1955,6 +1955,14 @@ function taskExecutionCommand(paused: boolean) {
     });
 }
 
+/** Task selection is internal storage, not part of mutation responses. */
+export function taskMutationResponse<T extends { id: string; remoteId?: string | null }>({
+  remoteId: _remoteId,
+  ...row
+}: T) {
+  return row;
+}
+
 export const taskOrchestrationRouter = router({
   pauseTask: taskExecutionCommand(true),
   resumeTask: taskExecutionCommand(false),
@@ -2106,7 +2114,7 @@ export const taskOrchestrationRouter = router({
             message: `Command ${input.commandId} was already used for ${recordedLifecycle.eventType} (${recordedLifecycle.source})`,
           });
         }
-        return { ...task, outcome: "abandoned" as const };
+        return { ...taskMutationResponse(task), outcome: "abandoned" as const };
       }
       // A retry of an archive that completed the task through its merged
       // pull request replays through that receipt, not the abandon fact.
@@ -2136,7 +2144,7 @@ export const taskOrchestrationRouter = router({
             message: `Archive command ${input.commandId} was recorded as ${archiveReceipt.resolution} and did not close the task`,
           });
         }
-        return { ...task, outcome: "success" as const };
+        return { ...taskMutationResponse(task), outcome: "success" as const };
       }
 
       const state = await resolveTaskState(ctx.db, input.id);
@@ -2239,7 +2247,7 @@ export const taskOrchestrationRouter = router({
           .where(and(eq(tasks.id, input.id), taskVisibleToUserSql(ctx.session.user.id)))
           .limit(1);
         if (!completed) throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
-        return { ...completed, outcome: "success" as const };
+        return { ...taskMutationResponse(completed), outcome: "success" as const };
       }
 
       try {
@@ -2291,7 +2299,7 @@ export const taskOrchestrationRouter = router({
         .where(and(eq(tasks.id, input.id), taskVisibleToUserSql(ctx.session.user.id)))
         .limit(1);
       if (!updated) throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
-      return { ...updated, outcome: "abandoned" as const };
+      return { ...taskMutationResponse(updated), outcome: "abandoned" as const };
     }),
 
   /**

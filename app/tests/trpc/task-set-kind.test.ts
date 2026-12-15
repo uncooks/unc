@@ -199,6 +199,7 @@ describe("task.setTaskKind", () => {
       const caller = appRouter.createCaller(ctx);
 
       const updated = await caller.task.setTaskKind({ projectId, taskId, kind: "goal" });
+      expect(updated).not.toHaveProperty("remoteId");
       expect(updated.kind).toBe("goal");
       // First goal workflow by (position asc) is goalWorkflowIds[0].
       expect(updated.workflowId).toBe(goalWorkflowIds[0]);

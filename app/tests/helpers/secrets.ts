@@ -325,3 +325,22 @@ async function seedTestUserCredentialFenceImpl(
   if (!link) throw new Error("Missing fixture link");
   return userCredentialFence(link);
 }
+
+export function unverifiedPat(accountId: string) {
+  return {
+    id: randomUUID(),
+    accountId,
+    provider: "git_pat" as const,
+    accessMode: "selected_projects" as const,
+    displayName: "Private PAT",
+    coverage: [],
+    config: {
+      provider: "gitlab" as const,
+      origin: "https://gitlab.example",
+      owner: { login: "private-owner", email: null },
+      expiresAt: null,
+      refreshSeq: 0,
+      verifiedSecret: null,
+    },
+  };
+}

@@ -1,3 +1,4 @@
+import { unverifiedPat } from "../helpers/secrets";
 import { execFile } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:https";
@@ -912,6 +913,7 @@ describe("account collection", () => {
       );
       const accountId = primary.accountId;
       await db.insert(accountIntegrations).values([
+        unverifiedPat(accountId),
         { id: "active-slack", accountId, provider: "slack", displayName: "Connected" },
         {
           id: "disabled-slack",

@@ -121,7 +121,11 @@ import {
   taskDetailSelect,
   taskAcceptsFindingOwnerActions,
 } from "@/server/engine/task-views";
-import { requestGitRebase, taskOrchestrationRouter } from "./task-orchestration";
+import {
+  requestGitRebase,
+  taskMutationResponse,
+  taskOrchestrationRouter,
+} from "./task-orchestration";
 import { taskHeavySlicesRouter } from "./task-heavy-slices";
 import { taskLabelingRouter } from "./task-labeling";
 import { markTaskSeen } from "./task-seen";
@@ -1339,7 +1343,7 @@ const taskCrudRouter = router({
         await emitted.publish(ctx.db);
         await dispatchDocumentAttachmentNotices(ctx.db, attachmentNotices);
         await requestArmedChildStart(ctx.db, updated);
-        return { ...updated, seenSeq: marked.seenSeq };
+        return { ...taskMutationResponse(updated), seenSeq: marked.seenSeq };
       } catch (error) {
         if (error instanceof NormalWorkPreparationChangedError)
           throw new TRPCError({
@@ -1628,7 +1632,7 @@ const taskCrudRouter = router({
           return updatedRows[0] ?? task;
         },
       );
-      return updated;
+      return taskMutationResponse(updated);
     }),
 
   /**
@@ -1769,7 +1773,7 @@ const taskCrudRouter = router({
           return persisted;
         },
       );
-      return { ...updatedTask, rebaseRequested: true as const, baseBranch };
+      return { ...taskMutationResponse(updatedTask), rebaseRequested: true as const, baseBranch };
     }),
 
   getPendingPlan: protectedProcedure

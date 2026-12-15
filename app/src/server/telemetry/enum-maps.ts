@@ -21,6 +21,7 @@ export const INTEGRATION_PROVIDER_MAP_V1 = {
   gitlab_instance: "gitlab_instance",
   github_app: "github_app",
   gitlab_bot: "gitlab_bot",
+  git_pat: "other",
 } as const satisfies Record<IntegrationProvider, (typeof INTEGRATION_PROVIDERS_V1)[number]>;
 
 export const RUNTIME_OWNER_TYPE_MAP_V1 = {

@@ -1,3 +1,4 @@
+import { visibleIntegrationProvider } from "@/server/integrations/visible-provider";
 import {
   prelockCollabParentAcceptance,
   authorizeCollabParentPublication,
@@ -166,6 +167,7 @@ async function lockProviderSystemBindingContextPrefix(
         eq(accountIntegrations.lifecycleRevision, args.lifecycleRevision),
         eq(accountIntegrations.accessRevision, args.accessRevision),
         isNull(accountIntegrations.disabledAt),
+        visibleIntegrationProvider(),
         ne(accountIntegrations.provider, "gitlab_instance"),
         verifiedProviderHealthPredicate(),
       ),
@@ -520,6 +522,7 @@ export async function resolveAccessibleIntegration(
         eq(accountIntegrations.accountId, projects.accountId),
         eq(accountIntegrations.provider, args.provider),
         isNull(accountIntegrations.disabledAt),
+        visibleIntegrationProvider(),
         ne(accountIntegrations.provider, "gitlab_instance"),
         verifiedProviderHealthPredicate(),
         accessPredicate(),
@@ -555,6 +558,7 @@ export async function listAccessibleIntegrations(
       and(
         eq(accountIntegrations.accountId, projects.accountId),
         isNull(accountIntegrations.disabledAt),
+        visibleIntegrationProvider(),
         ne(accountIntegrations.provider, "gitlab_instance"),
         verifiedProviderHealthPredicate(),
         providerPredicate,
