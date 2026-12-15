@@ -548,7 +548,7 @@ pub(super) mod tests {
     use super::*;
     use std::fs;
 
-    pub(super) fn fixture_store(
+    pub(crate) fn fixture_store(
         stores: &repo::RepoStore,
         binding: &repo::RepoBinding,
     ) -> (repo::ResolvedRepo, git2::Oid) {
