@@ -1524,7 +1524,8 @@ export interface WebhookSetupFailure {
   at: string;
 }
 
-export type WebhookDeliveryScope = "installation" | "project" | "app";
+export type LegacyWebhookDeliveryScope = "installation" | "project" | "app";
+export type WebhookDeliveryScope = LegacyWebhookDeliveryScope | "remote";
 export type WebhookDeliveryStatus = "claimed" | "done" | "failed";
 export type WebhookRetryRoute = "project" | "app";
 

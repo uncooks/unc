@@ -1,0 +1,110 @@
+# Remote hook integration and cutover
+
+The repository-scoped services are server-only. Shipping them does not switch a route, worker, project setting, task, or Forge activation. Before cutover, scalar readers and workers remain authoritative. After cutover, use explicit `{accountId, projectId, remoteId}` references and the remote's immutable provider, origin and repository ID. The presence of a remote or a new column is not an activation flag. Outgoing Result webhooks are outside this change.
+
+## Compose the server services
+
+Imports below are from `app/src/server/git/`. The `admitForge` implementation is the caller's repository-aware `RemoteHookConsumer`; there is no production consumer in this layer.
+
+```ts
+const cleanup = createRemoteHookCleanup({
+  dispatch: remoteHookDispatch,
+  admission: {
+    hasPending: remoteHookDelivery.hasPending,
+    cancelForDeletion: remoteHookDelivery.cancelForDeletion,
+  },
+});
+const registration = createRemoteHookRegistration(remoteHookDispatch, cleanup);
+const receiveInstallation = createRemoteGithubAppInstallationReceiver({
+  fanout: remoteHookDelivery.fanout,
+  consumer: admitForge,
+});
+const directDeps = {
+  db,
+  delivery: remoteHookDelivery,
+  consumer: admitForge,
+  upgrade: registration.upgrade,
+};
+const cleanupWitness = { resolveCleanupWitness: resolveRemoteHookCleanupWitness };
+```
+
+- `createRemoteHookCleanup` is in `remote-hook-cleanup.ts`, `remoteHookDispatch` and `resolveRemoteHookCleanupWitness` in `remote-hook-dispatch.ts`, `createRemoteHookRegistration` in `remote-hook-registration.ts`, `remoteHookDelivery` in `remote-hook-delivery.ts`, and `createRemoteGithubAppInstallationReceiver` in `github-app/remote-webhook-fanout.ts`.
+- `remoteHookDispatch.prepare(db, ref)` selects hook-administration authority without authorizing a send. `send(db, {operation, fence})` is for the journal-owning services, not routes. It reserves the dispatch lease internally and rechecks the exact repository, operation, callback, attempt or cleanup claim, and credential at the owning socket. A cleanup resolver is a DB-only hint for reach and rearming, not permission to send. Cleanup never substitutes another integration. Renewal must reverify the same registrar and exact repository before changing the generation.
+
+## Settings and execution
+
+Authorize settings reads and mutations before invoking these services. Status and branch-rule values are safe projections; do not expose stored hook secrets, envelopes, or internal dispatch fences.
+
+- **Status and register:** call `registration.status(db, ref)` and `registration.register(db, ref)`; do not open a caller-owned transaction around registration or provider I/O. Only the reconcile worker supplies the optional restore claim. Show pending/denied/blocked results as such. A GitHub App delivering events is not a request to create a repository hook or enable Forge.
+- **Attach and update:** use `probeRemote` / `confirmRemoteProbe` as described in the [coverage handoff](remote-coverage.md). In the successful owner-write transaction, call `armRemoteHookReconcile(tx, ref)` from `remote-hook-jobs.ts` when the exact attached remote needs hook reconciliation. Choosing a new default must not rebind an installed hook, queued cleanup or verified delivery.
+- **Removal:** do not mount the staged settings router's `remove` mutation until it composes hook teardown. The settings caller owns default change, non-hook blockers and final retirement. In one transaction use the account deletion-authority lock, then project and exact remote locks; check tasks, publication, workspace cleanup and Forge disconnection (including suspended Forge) under the removal fence. Call the constructed `cleanup.beginRetirement(tx, ref)`, not a naked attached-state change. It checks pending admissions under the same owner locks, moves the row to retiring when allowed, and transfers installed and attempt evidence to cleanup. Poll `cleanup.retirementStatus(tx, ref)`. When the same locked transaction observes `settled` on a retiring row, finalize with `retireProjectRemote(tx, {...ref, id: ref.remoteId}, "retired")` from `project-remotes.ts`. If status is pending, leave the state and target intact and surface its retry time. If attached because ingress still owns work, do not finalize or clear the source.
+- **Manual resolution:** show the block code, owning attempt or cleanup ID, and its generation. For an exact account admin/owner call `registration.acknowledgeManualResolution(db, {...ref, actorUserId, generation, evidence, kind: "registration", attemptId})` or use `{kind: "cleanup", cleanupId}` in place of the registration fields. Require the operator to verify the result on the actual repository; supply bounded evidence without secrets. The acknowledgment settles only that blocker; it does not adopt a same-URL hook or ask the provider to delete it. For restored credentials, use `retryRemoteHookCleanupWithVerifiedRegistrar(tx, ref, {cleanupId, expectedManualGeneration}, resolveRemoteHookCleanupWitness)` from `remote-hook-jobs.ts` for the credential-unavailable blocker. A retargeted callback requires manual resolution, not repeated deletion.
+- **Branch policy:** use `remoteConnections(db, refs)` from `remote-connection.ts` for exact default-branch readiness. Settings refresh calls `refreshRemoteSettingsBranchRules(db, ref)` outside a transaction. Execution calls `assertRemoteBranchRules(db, pinnedRef, effectiveBranch, {transport})` before launch, or `refreshRemoteBranchRules(db, ref, branch?)` to obtain a nullable observation, from `remote-branch-rules.ts`. Preserve the exact branch (including slashes) and use the task's pinned remote, never the current project default. Unknown rules are advisory; stale authority is not a successful check. Do not copy scalar branch observations or use them to bypass a fresh check.
+
+## Receivers, admission and workers
+
+- Mount `receiveRemoteWebhook(request, {kind: "legacy", projectId}, directDeps)` from `remote-webhook-receiver.ts` at `/api/webhooks/{projectId}` only after the switch. It authenticates only the migrated original. Mount the same function with `{kind: "remote", projectId, remoteId}` at `/api/webhooks/{projectId}/{remoteId}` for new registrations. Neither path falls back to the default or to a scalar secret. A busy `202` is not a completed admission; the transport owns recovery.
+- Call `handleGithubAppWebhook(request, {...deps, receiveInstallation})` from `github-app/app-webhook.ts` for native deliveries. Keep the independent App installation lifecycle handling. Pass the fanout function directly: it invokes the lazy initial-recipient callback under the first receipt transaction only and keeps those recipients on retries. Do not enumerate again for a bound installation receipt or reroute it to scalar fanout; an unhandled, unbound lifecycle event can still use the lifecycle handler.
+- Implement `RemoteHookConsumer(tx, {input, automation})` from `remote-hook-contracts.ts` using the supplied transaction and exact remote. Transport verifies source and current authority; the consumer authorizes repository/remote designations, and applies Forge's shared repository occurrence rules across native and direct delivery. Preserve machine facts when Forge is not activated; a winning credential is provenance, not consent to start automation. A legacy project receipt by itself neither proves which repository accepted an event nor suppresses it. Do not open a separate transaction, call runtime/provider I/O, or return `admitted` before durable consumer work. A retry or missing consumer must not become a successful receipt.
+- Install `createRemoteHookChangeConsumerJob(cleanupWitness)`, `createRemoteHookReconcileJob(db, {registration, cleanup})`, `createRemoteHookCleanupJob(db, cleanup.worker, cleanupWitness)`, and `createRemoteHookCleanupExpiryJob()` from `remote-hook-jobs.ts`. Use the replacement integration-change consumer, not a second reader of the same App/bot/PAT cursor. Disable scalar hook cutover, registration, reconcile and cleanup jobs together. Seed initial per-remote demand with `seedRemoteHookReconciles(tx, accountId)` **after** verifying the offline baseline. Wire `remoteHookRuntimeDemand(db, ref, now, cleanupWitness)` into runtime wake/demand for relevant remotes. Add the exact `deletionRequestId` to those options when checking deletion-owned demand. Keep repository-only external failures scoped to the adapter's repo, operation and credential generation; retain separate installation-wide gates.
+- Schedule `recoverRemoteHookDeliveries(db, admitForge, {limit})` and `expireRemoteHookDeliveries(db, {limit})` from `remote-hook-delivery.ts`. Bounded internal recovery uses the stored verified input and original recipients, not a provider refetch or a fresh route selection. Preserve the installation parent and all progress through backoff. Exhaustion terminalizes only that delivery's pending targets before retention can expire the parent. Do not send tagged remote receipts or remote cleanup rows through scalar claims or expiry. Keep non-remote App/lifecycle ownership and historical terminal receipts separate.
+- Inject the constructed `cleanup` as the `RemoteHookHardDeletion` dependency of both `deleteOrAcceptHardDeletion(db, input, cleanup)` and `createHardDeletionCompletionJob(db, cleanup)` in `engine/hard-deletion.ts`; direct completion and row-deletion callers must use the same dependency. Teardown runs with the matching deletion request and live deletion clock, adopts installed and attempted hooks and cancels only the deleted remotes' pending admissions. The final transaction checks all outstanding leases, late compensation and delivery blockers before cascade. Never hold the owner transaction open across a provider call; persist claims first and let dispatch and settlement recheck them.
+
+## Offline evidence and joint switch
+
+The release that mounts these consumers must also finish settings authorization, pinned task execution and store fencing, repository-scoped Forge routing, and the joint writer/job switch. It must not enable multi-remote controls or Forge automation before these consumers are ready.
+
+1. **Rehearse on restored backups.** Use matching control-plane and runtime builds at protocol 36, including verified execution ownership. Bound hook administration requires `repository-bound-hooks-v1`, bound branch rules require `repository-bound-reads-v1`, and bound branch existence and repository file listing require `repository-editor-reads-v1`. The protocol number does not replace these per-operation capability checks. Verify selection and relay/socket-owner fencing. Before release, run disposable GitHub numeric-repository hook create, inspect/update and cleanup against a test repository, and verify a mismatched callback or repository fails without mutation. Rehearse GitLab signing and owned-marker recovery too. Do not use a production repository or an unrelated hook for the smoke test.
+2. **Pause ingress and drain.** Stop new Git work and pause webhook ingress for the outage (do not acknowledge unprocessed traffic). Let the running workers drain pending registrations, deliveries/recovery, installation changes and fan-out, cleanup and downstream provider work; settle ambiguous outcomes instead of dropping them. Stop app replicas, old sockets and Git-related writers/workers. Take compatible database and runtime-volume backups, retain the original app-secret keyring and account custody needed to read the snapshot, and apply the generated schema. The split hook-cleanup unique key changes legacy upsert predicates, so no old writer may run across that migration. Request provider redelivery for events missed during the outage and respect each forge's retry window. Forward the provider's fresh delivery unchanged, including its delivery ID, raw body and new signature headers. Never replay a captured GitLab signature or timestamp that can be stale.
+3. **Record evidence.** For each installed legacy hook verify the provider's immutable repo ID, hook ID, exact received callback and original registrar access in the same evidence window. The full manifest is defined in `backfill-evidence.ts`: snapshot ID/time, all projects with account and project IDs, their current repository proof (or null), and historical task evidence. In each installed repository's `current`, put the verified `webhookId` and `verifiedAt`, plus `webhook` (example below). Leave hookless `webhookId` null and omit `webhook`. The callback must name the original project endpoint; do not regenerate it using the current public origin or default remote. No plaintext token or hook secret belongs in the manifest. Missing proof blocks migration; resolve it at the provider before retrying.
+4. **Preflight, apply, verify.** Export the intended `DATABASE_URL` and set up the app-secret keyring and custody for that restored snapshot. From `app/`, use the same manifest and the returned inventory-version-2 baseline in these commands:
+
+   ```sh
+   pnpm exec tsx scripts/git-backfill.ts preflight manifest.json
+   pnpm exec tsx scripts/git-backfill.ts apply manifest.json "$baseline" --fenced-and-cutover-ready
+   pnpm exec tsx scripts/git-backfill.ts verify manifest.json "$baseline"
+   ```
+
+   Drain App and GitLab bot eligibility changes before apply. Pending account PAT change events have no legacy consumer: leave them queued and unchanged through verification for the remote consumer after the switch. Those events are part of the baseline. This does not relax credential inventory: a standalone account PAT integration or slot still blocks preflight. Resolve it through the account integration management flow before taking the baseline; the tool moves only proven legacy project slots and verifies their exact migrated destinations.
+
+   The apply acknowledgment is not an activation switch. Keep all legacy writers stopped across checkpoints. To resume an interrupted apply while still fenced, use the same manifest and baseline; the tool validates already committed checkpoints. A baseline mismatch, unverifiable origin/registrar, unresolved work or expired credential is a blocker. Do not clear rows or guess a replacement target. Verification must pass before any activation writes such as seeding reconcile demand or writing remote branch facts.
+
+5. **Switch together.** Mount both callback forms, the native adapter and the matching Forge consumer. Switch settings/register/retirement, pinned execution and branch admission, job/change-cursor ownership, hard-delete, retention, recovery and runtime reach as one deployment. Refresh App permission and bot membership/write evidence before starting the remote consumers. Keep recurring installation refreshes running independently of repository-hook jobs. Then seed remote hook demand, refresh exact branch rules, resume traffic and request outage resends. Verify a freshly signed provider resend reaches the original even after a default change; verify two remotes with equal branch, hook or delivery IDs never share authority or suppress each other's events. Keep multi-remote controls disabled until these checks pass. Preserve historical namespaces and only remove obsolete scalar authority after all consumers and retained work are safe.
+
+The repository tests cover offline rebind and key rotation, signed routing to the original after a default change, receipt/retirement races, registrar isolation, and per-remote retry behavior. The receiver tests inject the consumer; they do not prove a production Forge admission or a live provider exchange. Keep the composed migration-to-signed-resend rehearsal and disposable provider smoke checks as release gates.
+
+### Installed hook evidence examples
+
+Project PAT: include the existing exact `current.pat` proof in the same repository record. Its migrated integration ID is derived from the verified legacy secret generation.
+
+```json
+{
+  "callback": { "route": "legacy", "url": "https://git-hooks.example/api/webhooks/project-id" },
+  "registrar": { "kind": "git_pat" },
+  "administersHook": true
+}
+```
+
+GitLab bot: use the integration recorded on the project, the exact account slot and the full database timestamp. Replace the illustrative identifiers and revisions with verified values.
+
+```json
+{
+  "callback": { "route": "legacy", "url": "https://git-hooks.example/api/webhooks/project-id" },
+  "registrar": {
+    "kind": "gitlab_bot",
+    "integrationId": "integration-id",
+    "lifecycleRevision": 3,
+    "accessRevision": 2,
+    "slot": {
+      "secretId": "secret-slot-id",
+      "updatedAt": "2026-01-02T03:04:05.123456Z",
+      "kid": "account-key-id"
+    }
+  },
+  "administersHook": true
+}
+```
+
+### Rollback
+
+A rollback after any checkpoint that moves PATs or changes execution stores is a restore, not a flag flip. Re-fence ingress, app and runtimes; restore the compatible database, volumes and key material as one set; resume only compatible binaries. Do not restart the scalar stack over moved PAT slots or remote-only hook receipts. Provider-side changes and lost deliveries do not roll back with the database: inventory affected hook IDs and callbacks against the restored immutable repository, reconcile only proven ownership and request replay where supported before resuming. Keep the frozen callback, registrar and audit evidence for any unresolved orphan.

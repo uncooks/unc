@@ -37,6 +37,7 @@ import {
   LIST_WORKTREES_MAX_PAGE_SIZE,
   RETAINED_METADATA_CAPABILITY,
   SPAWN_CONTINUE_INPUT_CAPABILITY,
+  repositoryHookCapability,
   repositoryReadCapability,
   RUNTIME_PROTOCOL_VERSION,
   controlPlaneToRuntimeMessageSchema,
@@ -116,7 +117,9 @@ export async function sendRuntimeCommand(
       // reaches a faked connection still meets the real schema.
       controlPlaneToRuntimeMessageSchema.parse(envelope);
       const requiredCapabilities = [
-        command.type === "ProviderOp" ? repositoryReadCapability(command.op) : undefined,
+        command.type === "ProviderOp"
+          ? (repositoryHookCapability(command.op) ?? repositoryReadCapability(command.op))
+          : undefined,
         command.type === "OpencodeAuth" ? OPENCODE_AUTH_CAPABILITY : undefined,
         command.type === "ConfigureToolchains" ? TOOLCHAINS_CAPABILITY : undefined,
         (command.type === "SpawnAgent" &&

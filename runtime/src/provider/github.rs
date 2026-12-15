@@ -385,29 +385,38 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             let data=t.json(Method::POST,"/hooks",&[],Some(json!({"config":{"url":webhook_url,"content_type":"json","secret":secret},"events":HOOK_EVENTS,"active":true}))).await?;
             Ok(json!({"id":id(&data,"id")?}))
         }
-        UpdateWebhookEvents { webhook_id, .. } => {
+        UpdateWebhookEvents {
+            webhook_id,
+            webhook_url,
+            ..
+        } => {
+            let path = format!("/hooks/{}", segment(&webhook_id)?);
+            if bound.is_some() {
+                super::assert_hook_callback(t, &path, &webhook_url).await?;
+            }
             t.json(
                 Method::PATCH,
-                &format!("/hooks/{}", segment(&webhook_id)?),
+                &path,
                 &[],
                 Some(json!({"add_events":HOOK_EVENTS})),
             )
             .await?;
             Ok(Value::Null)
         }
-        DeleteWebhook { webhook_id } => {
+        DeleteWebhook {
+            webhook_id, url, ..
+        } => {
+            let path = format!("/hooks/{}", segment(&webhook_id)?);
+            if bound.is_some() {
+                super::assert_hook_callback(t, &path, url.as_deref().unwrap_or_default()).await?;
+            }
             let res = t
-                .request(
-                    Method::DELETE,
-                    &format!("/hooks/{}", segment(&webhook_id)?),
-                    &[],
-                    None,
-                    false,
-                    None,
-                    false,
-                )
+                .request(Method::DELETE, &path, &[], None, false, None, false)
                 .await?;
             if res.status.as_u16() == 404 {
+                if bound.is_some() {
+                    return Err(res.error("ambiguous", "Hook deletion is unconfirmed".into()));
+                }
                 return Ok(json!({"notFound":true}));
             }
             res.check()?;

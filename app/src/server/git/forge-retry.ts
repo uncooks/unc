@@ -35,6 +35,13 @@ import {
 } from "@/server/external-failure";
 import { ExternalAdmissionSupersededError } from "@/server/external-failure/types";
 import { registerExternalWorkKind } from "@/server/external-failure/registry";
+import {
+  isRemoteHookFailureCause,
+  isRemoteHookFailureLink,
+  lockRemoteHookFailureOwners,
+  settleOutstandingRemoteHookFailure,
+  unblockRemoteHookFailureOwners,
+} from "./remote-hook-failure-owners";
 import type { RepoProject } from "@/server/engine/repo";
 import { loadProjectHookMode } from "./github-app/project-hook-mode";
 import { sameRepositoryUrl } from "@/server/git/repo-url";
@@ -797,6 +804,7 @@ async function park(
 for (const kind of [...new Set(descriptors.map((d) => d.kind))])
   registerExternalWorkKind(kind, {
     settleOutstanding: async (tx, cause) => {
+      if (isRemoteHookFailureCause(cause)) return settleOutstandingRemoteHookFailure(tx, cause);
       for (const d of descriptors.filter(
         (d) =>
           d.kind === kind &&
@@ -852,9 +860,23 @@ for (const kind of [...new Set(descriptors.map((d) => d.kind))])
         }
       }
     },
-    lockUnblockOwners: lockLinks,
+    lockUnblockOwners: async (tx, links) => {
+      const scalar = await lockLinks(
+        tx,
+        links.filter((link) => !isRemoteHookFailureLink(link)),
+      );
+      const remote = await lockRemoteHookFailureOwners(tx, links.filter(isRemoteHookFailureLink));
+      return {
+        locked: [...scalar.locked, ...remote.locked],
+        skipped: [...scalar.skipped, ...remote.skipped],
+      };
+    },
     unblock: async (tx, links) => {
-      const { locked, skipped } = await lockLinks(tx, links);
+      await unblockRemoteHookFailureOwners(tx, links.filter(isRemoteHookFailureLink));
+      const { locked, skipped } = await lockLinks(
+        tx,
+        links.filter((link) => !isRemoteHookFailureLink(link)),
+      );
       await markUnblockPending(tx, skipped);
       for (const link of locked) {
         const d = descriptor(link.workKind),

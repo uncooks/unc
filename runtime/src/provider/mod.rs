@@ -21,6 +21,31 @@ use serde_json::{json, Value};
 use std::time::Instant;
 use transport::{ProviderError, Transport};
 
+pub(crate) const HOOK_CALLBACK_MISMATCH: &str = "HOOK_CALLBACK_MISMATCH";
+
+fn hook_callback_mismatch() -> ProviderError {
+    // Keep an internal discriminator so a provider error body cannot forge the marker.
+    ProviderError::class(HOOK_CALLBACK_MISMATCH, HOOK_CALLBACK_MISMATCH)
+}
+
+async fn assert_hook_callback(t: &Transport, path: &str, expected: &str) -> transport::Result<()> {
+    let hook = t.get(path, &[]).await.map_err(|mut error| {
+        if error.http_status == Some(404) {
+            error.class = "ambiguous";
+            error.message = "Hook visibility is unknown".into();
+        }
+        error
+    })?;
+    let actual = match t.provider {
+        GitProviderKind::Github => hook["config"]["url"].as_str(),
+        GitProviderKind::Gitlab => hook["url"].as_str(),
+    };
+    if actual != Some(expected) {
+        return Err(hook_callback_mismatch());
+    }
+    Ok(())
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "This boundary accepts the admitted provider command and its runtime transport policy."
@@ -42,6 +67,22 @@ pub async fn execute(
         op,
         ProviderOperation::CreatePullRequest { .. }
             | ProviderOperation::UpdatePullRequest { state: Some(_), .. }
+    );
+    let bound_hook_operation = matches!(
+        op,
+        ProviderOperation::RegisterWebhook {
+            expected_repository_id: Some(_),
+            ..
+        } | ProviderOperation::UpdateWebhookEvents {
+            expected_repository_id: Some(_),
+            ..
+        } | ProviderOperation::DeleteWebhook {
+            expected_repository_id: Some(_),
+            ..
+        } | ProviderOperation::FindWebhookRegistration {
+            expected_repository_id: Some(_),
+            ..
+        }
     );
     let mut mutation_started = false;
     let result = async {
@@ -101,10 +142,14 @@ pub async fn execute(
             {
                 error.class = "ambiguous";
             }
+            if error.class == HOOK_CALLBACK_MISMATCH {
+                error = ProviderError::invalid(HOOK_CALLBACK_MISMATCH);
+            } else if error.message == HOOK_CALLBACK_MISMATCH {
+                error.message = "Provider operation failed".into();
+            }
             let mut value = error_result(error);
-            // A PR operation that failed before any mutating HTTP request is
-            // certified unsent, so the control plane can release its admission.
-            if (merge || pr_mutation) && !mutation_started {
+            // Only a failure before any mutating request can release admission as unsent.
+            if (merge || pr_mutation || bound_hook_operation) && !mutation_started {
                 value["error"]["unsent"] = json!(true);
             }
             value
@@ -151,7 +196,7 @@ pub(crate) fn enforce_forge_item_result_caps(result: &mut Value) {
     }
 }
 
-/// Publication and CI operations require immutable repository authority.
+/// Pin operations with immutable repository authority before any target request.
 async fn bind_operation(
     t: &Transport,
     op: &ProviderOperation,
@@ -173,7 +218,34 @@ async fn bind_operation(
         | BranchRules {
             expected_repository_id: Some(expected),
             ..
+        }
+        | RegisterWebhook {
+            expected_repository_id: Some(expected),
+            ..
+        }
+        | FindWebhookRegistration {
+            expected_repository_id: Some(expected),
+            ..
+        }
+        | UpdateWebhookEvents {
+            expected_repository_id: Some(expected),
+            ..
         } => expected,
+        DeleteWebhook {
+            expected_repository_id: Some(expected),
+            url,
+            ..
+        } => {
+            if !url
+                .as_deref()
+                .is_some_and(|url| url::Url::parse(url).is_ok())
+            {
+                return Err(ProviderError::invalid(
+                    "invalid or missing bound hook callback",
+                ));
+            }
+            expected
+        }
         FindPullRequests {
             expected_repository_id,
             ..

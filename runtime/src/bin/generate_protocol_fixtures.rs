@@ -516,6 +516,7 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
             base_sha_or_ref: "main".into(),
         },
         RegisterWebhook {
+            expected_repository_id: Some("8".into()),
             webhook_url: "https://control.example/webhook".into(),
             secret: "unc-owned-webhook-secret".into(),
             signing_secret: Some("signing-secret-placeholder".into()),
@@ -523,11 +524,14 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
             registration_id: Some("00000000-0000-4000-8000-000000000001".into()),
         },
         FindWebhookRegistration {
+            expected_repository_id: Some("8".into()),
             registration_id: "00000000-0000-4000-8000-000000000001".into(),
             webhook_url: "https://control.example/webhook".into(),
         },
         DeleteWebhook {
+            expected_repository_id: Some("8".into()),
             webhook_id: "17".into(),
+            url: Some("https://control.example/webhook".into()),
         },
         ListRepoFiles {
             expected_repository_id: None,
@@ -588,6 +592,7 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
             max_bytes: 104_857_600,
         },
         UpdateWebhookEvents {
+            expected_repository_id: Some("8".into()),
             webhook_id: "17".into(),
             webhook_url: "https://control.example/webhook".into(),
             secret: "hook-secret".into(),
@@ -921,11 +926,15 @@ fn secret_operations() -> Value {
             ProviderOperation::GetCollaboratorPermission { .. }
                 | ProviderOperation::ListForgeItems { .. }
                 | ProviderOperation::ReadForgeItem { .. }
+                | ProviderOperation::RegisterWebhook { .. }
+                | ProviderOperation::DeleteWebhook { .. }
         ) {
             ("github", "github_token", "https://github.com/owner/repo")
         } else if matches!(
             op,
-            unc_runtime::types::ProviderOperation::GetMemberAccessLevel { .. }
+            ProviderOperation::GetMemberAccessLevel { .. }
+                | ProviderOperation::FindWebhookRegistration { .. }
+                | ProviderOperation::UpdateWebhookEvents { .. }
         ) {
             (
                 "gitlab",
@@ -990,6 +999,25 @@ fn secret_operations() -> Value {
                     json!({"ok":false,"error":error}),
                 ));
             }
+        }
+        let hook_error = match op {
+            ProviderOperation::RegisterWebhook {
+                expected_repository_id: Some(_),
+                ..
+            } => Some(
+                json!({"class":"deadline","message":"provider operation deadline exceeded","unsent":true}),
+            ),
+            ProviderOperation::DeleteWebhook {
+                expected_repository_id: Some(_),
+                ..
+            } => Some(json!({"class":"invalid","message":"HOOK_CALLBACK_MISMATCH","unsent":true})),
+            _ => None,
+        };
+        if let Some(error) = hook_error {
+            acks.push(CommandAckMessage::accepted_with_result(
+                id.clone(),
+                json!({"ok":false,"error":error}),
+            ));
         }
         if matches!(
             op,
