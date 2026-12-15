@@ -30,7 +30,7 @@ import {
   runtimeConnectedSql,
   runtimePlaceableSql,
 } from "@/server/runtime/presence";
-import { GitProviderError } from "@/server/git/errors";
+import { GitProviderError, GithubAppAdministrationReadRequiredError } from "@/server/git/errors";
 import { createGitProviderForProject } from "@/server/git/provider";
 import { skipE2EBranchOperations } from "@/server/git/e2e-branch-operations";
 import type { AppDbOrTx, SessionAuthority } from "@/server/runtime/session-authority";
@@ -163,7 +163,11 @@ async function checkSelectedBranch(
   const normalized = normalizeBranchName(branch);
   if (!normalized.ok || normalized.value !== branch)
     throw new GitProviderError("Invalid base branch.");
-  const { requiresSignedCommits } = await provider.branchRules(branch);
+  const { requiresSignedCommits } = await provider.branchRules(branch).catch((error: Error) => {
+    if (error instanceof GithubAppAdministrationReadRequiredError)
+      return { requiresSignedCommits: null };
+    throw error;
+  });
   if (requiresSignedCommits === true) throw new GitProviderError(signedCommitsBaseMessage(branch));
   return provider.checkBranch(branch);
 }
