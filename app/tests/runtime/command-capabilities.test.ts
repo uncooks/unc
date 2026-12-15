@@ -653,6 +653,11 @@ describe("runtime command dispatch", () => {
         type: "FetchRepo" as const,
         agentId: "42",
         repoUrl: "https://example.com/repo",
+        verifiedOwner: {
+          provider: "github" as const,
+          forgeOrigin: "https://example.com",
+          repositoryId: "42",
+        },
         gitToken: null,
         authScheme: null,
         branch: "main",

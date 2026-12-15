@@ -491,7 +491,7 @@ it.skipIf(!process.env.UNC_TEST_REDIS_URL)(
 
 describe("runtime replica relay", () => {
   it.each([true, false])(
-    "preserves each logical fetch ACK across the real socket relay: accepted=%s",
+    "coalesces only same-owner fetches and preserves each relay ACK: accepted=%s",
     async (accepted) => {
       const { db, pglite } = await createTestDatabase();
       const { port, close } = await startRuntimeWsTestServer();
@@ -545,6 +545,11 @@ describe("runtime replica relay", () => {
           type: "FetchRepo" as const,
           agentId: "42",
           repoUrl: "https://example.com/repo",
+          verifiedOwner: {
+            provider: "github" as const,
+            forgeOrigin: "https://example.com",
+            repositoryId: "42",
+          },
           gitToken: null,
           authScheme: null,
           branch: "main",
@@ -573,6 +578,37 @@ describe("runtime replica relay", () => {
           expect(pair.admitted.map((request) => request.message.commandId)).toEqual([joinedId]);
         });
         expect(pending).toEqual([firstId]);
+
+        const replacementId = newWireCommandId();
+        const replacement = pair.caller.send({
+          runtimeId,
+          timeoutMs: 60_000,
+          requiredCapabilities,
+          message: {
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "command",
+            commandId: replacementId,
+            command: {
+              ...command,
+              verifiedOwner: { ...command.verifiedOwner, repositoryId: "43" },
+            },
+          },
+        });
+        void replacement.catch(() => undefined);
+        await vi.waitFor(() => {
+          expect(pending).toEqual([firstId, replacementId]);
+        });
+        const replacementAck: CommandAckMessage = {
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck",
+          commandId: replacementId,
+          accepted: false,
+          error: "Repository ownership conflict",
+          errorClass: "permanent",
+        };
+        socket.send(JSON.stringify(replacementAck));
+        expect(await replacement).toEqual(replacementAck);
+
         const physicalAck: CommandAckMessage = {
           v: RUNTIME_PROTOCOL_VERSION,
           kind: "commandAck",
@@ -595,7 +631,7 @@ describe("runtime replica relay", () => {
         });
         void next.catch(() => undefined);
         await vi.waitFor(() => {
-          expect(pending).toEqual([firstId, nextId]);
+          expect(pending).toEqual([firstId, replacementId, nextId]);
         });
         socket.send(
           JSON.stringify({

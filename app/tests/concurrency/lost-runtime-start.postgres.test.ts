@@ -18,6 +18,7 @@ import {
  * the same process reuses it.
  */
 import { setTestDb } from "@/server/db/client";
+import type { JsonValue } from "@/lib/json-value";
 import {
   agents,
   pendingAgentInputs,
@@ -56,7 +57,6 @@ import { ulid } from "ulid";
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import type { RawData } from "ws";
 import { waitFor } from "../helpers/assert";
-import { scaffoldTask } from "../helpers/fixtures";
 import {
   barrier,
   createPostgresTestEnv,
@@ -67,6 +67,7 @@ import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { activeAgentsSignal, signalEnvelope } from "../helpers/runtime-signal";
 import WebSocket from "../helpers/runtime-test-websocket";
 import { startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
+import { FIXTURE_GIT_ROUTE, scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
 
 const ADAPTERS = [
   {
@@ -89,7 +90,7 @@ interface Peer {
   commands: { commandId: string; command: RuntimeCommandBody }[];
   autoAck: boolean;
   ackedCommands: string[];
-  ack: (commandId: string) => void;
+  ack: (commandId: string, result?: JsonValue) => void;
   signal: (signal: object) => void;
   /** Send an ordered state signal on this process's own stream. */
   ordered: (signal: object) => void;
@@ -127,8 +128,14 @@ async function connectPeer(
     commands: [],
     autoAck: opts.autoAck,
     ackedCommands: [],
-    ack: (commandId) => {
-      send({ v: RUNTIME_PROTOCOL_VERSION, kind: "commandAck", commandId, accepted: true });
+    ack: (commandId, result) => {
+      send({
+        v: RUNTIME_PROTOCOL_VERSION,
+        kind: "commandAck",
+        commandId,
+        accepted: true,
+        ...(result === undefined ? {} : { result }),
+      });
       peer.ackedCommands.push(commandId);
     },
     signal: (signal) => {
@@ -152,8 +159,25 @@ async function connectPeer(
   ws.on("message", (raw: RawData) => {
     const parsed = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(rawText(raw)));
     if (!parsed.success) return;
-    peer.commands.push({ commandId: parsed.data.commandId, command: parsed.data.command });
-    if (peer.autoAck) peer.ack(parsed.data.commandId);
+    const { commandId, command } = parsed.data;
+    peer.commands.push({ commandId, command });
+    // The test peer stands in for a provider at this exact route. Lifecycle ACKs
+    // can still be controlled independently to model an unacked spawn or wake.
+    if (
+      command.type === "ProviderOp" &&
+      command.op.type === "probe" &&
+      command.provider === FIXTURE_GIT_ROUTE.verifiedOwner.provider &&
+      command.repoUrl === FIXTURE_GIT_ROUTE.repoUrl
+    ) {
+      peer.ack(commandId, {
+        ok: true,
+        value: {
+          gitProvider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
+          defaultBranch: "main",
+          repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+        },
+      });
+    } else if (peer.autoAck) peer.ack(commandId);
   });
   peers.push(peer);
   const handshake = signalEnvelope({
@@ -244,7 +268,7 @@ async function startProcess(
 
 /** A dormant coordinator with a queued input. */
 async function seedDormantCoordinator(db: Db) {
-  const scaffold = await scaffoldTask(db, {
+  const scaffold = await scaffoldVerifiedGitTask(db, {
     taskStatus: "running",
     withWorker: false,
     coordinatorState: "unknown",
@@ -368,6 +392,7 @@ async function wakeForQueuedInput(
     );
     if (sent.command.type !== "SpawnAgent") throw new Error("not a spawn command");
     const command = sent.command;
+    expect(command.gitConfig).toMatchObject(FIXTURE_GIT_ROUTE);
     const start = await waitFor(
       async () => {
         const [row] = await db
@@ -407,7 +432,7 @@ async function wakeForQueuedInput(
 
 /** A created task whose coordinator has never started. */
 async function seedFirstStart(db: Db) {
-  const scaffold = await scaffoldTask(db, {
+  const scaffold = await scaffoldVerifiedGitTask(db, {
     taskStatus: "created",
     withWorker: false,
     coordinatorState: "unknown",
