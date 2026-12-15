@@ -133,10 +133,13 @@ pub(super) fn unlink_git_workspace(
     if resolved.bucket() != bucket {
         return Err(RuntimeError::Other("resolved Git store changed".into()));
     }
+    let mut have_bare_inode = false;
     if let Some(bare) = expected_bare {
+        let expected = (bare.target_device, bare.target_inode);
+        have_bare_inode = expected != (0, 0);
         if !RuntimeEngine::durable_root_matches(&roots.repos, bare)
             || resolved.layout().bare_relative() != Path::new(&bare.relative)
-            || resolved.bare().identity()? != (bare.target_device, bare.target_inode)
+            || (have_bare_inode && resolved.bare().identity()? != expected)
         {
             return Err(RuntimeError::Other(
                 "worktree cleanup bare identity changed".into(),
@@ -195,7 +198,7 @@ pub(super) fn unlink_git_workspace(
     }
     // Revalidate the store after unlink and use its pinned descriptor. Never
     // invoke Git on a same-name repository installed during the removal.
-    if (binding.is_some() || expected_bare.is_some())
+    if (binding.is_some() || have_bare_inode)
         && (current_workspace.is_some() || proof.is_some())
     {
         let current = store

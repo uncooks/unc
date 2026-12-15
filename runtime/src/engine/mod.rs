@@ -2570,7 +2570,12 @@ impl RuntimeEngine {
                 .map_err(|error| RuntimeError::Other(error.to_string()))?;
             let bare_repo = roots
                 .zip(bare_relative.as_deref())
-                .map(|(roots, relative)| Self::durable_relative_path(&roots.repos, relative, None))
+                .map(|(roots, relative)| {
+                    // Failure to observe a bare clone does not prevent exit
+                    // publication; it leaves no independent prune authority.
+                    let identity = roots.repos.directory_identity(relative).ok().flatten();
+                    Self::durable_relative_path(&roots.repos, relative, identity)
+                })
                 .transpose()
                 .map_err(|error| RuntimeError::Other(error.to_string()))?;
             let path_from_absolute =
@@ -17435,7 +17440,6 @@ esac
         let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
         let wt = repos.path().join("worktrees").join("repo").join("agent-1");
         std::fs::create_dir_all(wt.join("node_modules")).unwrap();
-        std::fs::write(wt.join(".git"), "gitdir: /gone/worktrees/agent-1").unwrap();
 
         let result = engine
             .handle_command(Command::RemoveWorktree {
@@ -18956,7 +18960,7 @@ esac
     /// directly. There is no bare repo to consult and nothing for git to
     /// prune, which is exactly why the field can be absent.
     #[tokio::test]
-    async fn remove_worktree_without_repo_url_unlinks_orphan() {
+    async fn remove_worktree_preserves_orphan_with_unexplained_git_pointer() {
         let repos = tempfile::tempdir().unwrap();
         let wt = make_wt(repos.path(), "77");
         std::fs::write(wt.join(".git"), "gitdir: /gone/bare.git/worktrees/77").unwrap();
@@ -18973,21 +18977,9 @@ esac
             })
             .await;
 
-        assert!(result.is_ok(), "orphan unlink should ack ok: {result:?}");
-        assert!(!wt.exists(), "orphan must be removed without a repoUrl");
-
-        // Idempotent, same as the repoUrl-present path.
-        let again = engine
-            .handle_command(Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: wt.to_str().unwrap().to_string(),
-                expected_agent_id: None,
-                expected_execution_generation: None,
-                expected_spawn_incarnation_id: None,
-            })
-            .await;
-        assert!(again.is_ok(), "already-gone path must still ack ok");
+        let error = result.expect_err("an unexplained Git pointer does not authorize removal");
+        assert!(error.to_string().contains("unverified Git metadata"));
+        assert!(wt.join(".git").exists());
     }
 
     #[tokio::test]
@@ -20495,6 +20487,10 @@ esac
             .unwrap()
             .status
             .success());
+        assert!(std::process::Command::new("git")
+            .current_dir(&bare)
+            .args(["remote", "add", "origin", "https://example.com/o/unrelated"])
+            .status().unwrap().success());
         // Git prunes a registration that has no gitdir file.
         let unrelated = bare.join("worktrees/unrelated");
         std::fs::create_dir_all(&unrelated).unwrap();
