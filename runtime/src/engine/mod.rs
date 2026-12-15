@@ -10816,6 +10816,7 @@ impl RuntimeEngine {
                                 return Err(RuntimeError::Other("RemoveWorktree agent root was replaced".into()));
                             }
                             workspace_removal::unlink_agent_subtree(&roots, relative, expected_parent, None)
+                                .map_err(|error| RuntimeError::Other(format!("agent cleanup failed: {error}")))
                         }
                     };
                     self.with_foreign_reclaim(&owner, &agent_targets, || {

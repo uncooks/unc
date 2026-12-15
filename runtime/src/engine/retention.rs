@@ -263,9 +263,25 @@ impl RuntimeEngine {
                                 return Ok(());
                             };
                             if witness.target.as_ref() != Some(&identity(target)) {
-                                return Err(RuntimeError::Other(
-                                    "retained agent target changed".into(),
-                                ));
+                                // A replacement without linked state cannot be
+                                // deleted, but it does not own the original
+                                // retirement's independent runtime artifacts.
+                                if root.directory_identity(&path.join("scratch"))?.is_some()
+                                    || !crate::linked_repos::read_manifest(
+                                        &roots.repos,
+                                        path.to_str().ok_or_else(|| {
+                                            RuntimeError::Other(
+                                                "invalid retained agent path".into(),
+                                            )
+                                        })?,
+                                    )?
+                                    .is_empty()
+                                {
+                                    return Err(RuntimeError::Other(
+                                        "retained agent target changed with linked state".into(),
+                                    ));
+                                }
+                                return Ok(());
                             }
                             workspace_removal::unlink_agent_subtree(
                                 &roots,
