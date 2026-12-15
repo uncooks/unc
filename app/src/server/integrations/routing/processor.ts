@@ -1,4 +1,12 @@
 import {
+  ForgeSemanticDuplicate,
+  lockRemoteRouting,
+  matchesFrozenForgeCandidate,
+  prepareForgeRoutingWinner,
+  readFrozenForgeOwner,
+  remoteRoutingEvidence,
+} from "../forge/remote-routing";
+import {
   forgeRuntimeWaitCode,
   isForgeRuntimeWaitCode,
   publicRoutingRetryReason,
@@ -266,7 +274,16 @@ export async function lockRoutingApplicationAuthority(
   application: RoutingApplication,
 ): Promise<void> {
   const { inbox, delivery } = context;
+  await lockRemoteRouting(tx, inbox);
   if (!plan.candidate) return;
+  const remote = remoteRoutingEvidence(inbox);
+  if (
+    remote &&
+    (!matchesFrozenForgeCandidate(inbox, plan.candidate) ||
+      (plan.decision === "created" && remote.routing.createProjectId !== plan.candidate.projectId))
+  )
+    throw new RoutingRefusal("destination_access_revoked");
+  await prepareForgeRoutingWinner(tx, inbox, delivery);
   delivery.destinationProjectId = plan.candidate.projectId;
   if (plan.decision === "created")
     await prepareRoutingHumanDocumentRefParticipants(tx, [
@@ -303,6 +320,7 @@ export async function applyRoutingInTransaction(
   options: { lockedDelivery?: InboxDelivery; reservedTaskId?: string } = {},
 ): Promise<string | null> {
   const { inbox, delivery } = context;
+  await lockRemoteRouting(tx, inbox);
   const live = options.lockedDelivery ?? (await lockRoutingDelivery(tx, delivery));
   if (plan.decision === "created" && plan.candidate && plan.revision && plan.renderedIntent) {
     const keys = await probeMaterializationHolder(tx, {
@@ -459,6 +477,7 @@ async function dispatch(db: AppDb, context: RoutingStageContext): Promise<void> 
     (context.inbox.eventClass === "fresh" || context.inbox.eventClass === "state_fact")
   ) {
     const unroutable = await db.transaction(async (tx) => {
+      await lockRemoteRouting(tx, context.inbox);
       const groupKey = type?.decisionGroup?.key(context.inbox);
       if (groupKey) await lockDecisionGroup(tx, groupKey);
       const noDemand = await readPreIdentityRoutingDecision(tx, delivery, context.inbox, "live", {
@@ -501,13 +520,14 @@ async function dispatch(db: AppDb, context: RoutingStageContext): Promise<void> 
   const plan = context.claimFilterMismatch
     ? undefined
     : (context.plan ??
-      (await db.transaction((tx) =>
-        planRouting(tx, delivery, {
+      (await db.transaction(async (tx) => {
+        await lockRemoteRouting(tx, inbox);
+        return planRouting(tx, delivery, {
           dryRun: false,
           inbox,
           senderLinkingUnavailable: context.senderLinkingUnavailable,
-        }),
-      )));
+        });
+      })));
   let unsupportedFollowUpMatch = false;
   if (!context.createOnly) {
     if (stages.followup) {
@@ -526,6 +546,20 @@ async function dispatch(db: AppDb, context: RoutingStageContext): Promise<void> 
       });
     });
     return;
+  }
+  const canonical = await db.transaction(async (tx) => {
+    await lockRemoteRouting(tx, inbox);
+    return readFrozenForgeOwner(tx, inbox);
+  });
+  if (canonical) {
+    if ("refused" in canonical) throw new RoutingRefusal(canonical.refused);
+    if (
+      !context.createOnly &&
+      !remoteRoutingEvidence(inbox)?.routing.owner &&
+      (await routeExistingClaims(db, context))
+    )
+      return;
+    throw new RoutingRefusal("owner_unauthorized");
   }
   const projectRefusal = delivery.routingTrace.find((entry) => entry.step === "project_selection");
   if (projectRefusal) throw new RoutingRefusal(projectRefusal.reason);
@@ -558,6 +592,7 @@ function effectiveFailureOwner(context: RoutingStageContext, delivery: InboxDeli
 }
 
 async function lockDeliveryWithFailureRecipients(tx: Tx, context: RoutingStageContext) {
+  await lockRemoteRouting(tx, context.inbox);
   const [candidate] = await tx
     .select()
     .from(integrationInboxDeliveries)
@@ -596,6 +631,7 @@ async function processClaimedIntegrationDeliveryInternal(
   const { inbox, externalObservation } = loaded;
   if (!delivery.receiptId) {
     await db.transaction(async (tx) => {
+      await lockRemoteRouting(tx, inbox);
       const live = await lockRoutingDelivery(tx, delivery, { allowMissingReceipt: true });
       await settleRoutingDelivery(tx, live, "refused", "receipt_expired");
     });
@@ -604,6 +640,7 @@ async function processClaimedIntegrationDeliveryInternal(
   if (
     inboundObservationNeedsSettlement(externalObservation) &&
     (await db.transaction(async (tx) => {
+      await lockRemoteRouting(tx, inbox);
       const live = await lockRoutingDelivery(tx, delivery, { allowMissingReceipt: true });
       if (!live.receiptId) {
         await settleRoutingDelivery(tx, live, "refused", "receipt_expired");
@@ -623,13 +660,19 @@ async function processClaimedIntegrationDeliveryInternal(
   async function settleUnavailable(inbox: InboxOccurrence, prepared: boolean): Promise<boolean> {
     if (!readinessProvider.routingAvailability) return false;
     return db.transaction(async (tx) => {
+      await lockRemoteRouting(tx, inbox);
       const reason = await readinessProvider.routingAvailability?.(tx, {
         inbox,
         delivery,
         prepared,
         senderLinkingUnavailable: context.senderLinkingUnavailable ?? false,
       });
-      if (!reason) return false;
+      if (!reason) {
+        const remote = remoteRoutingEvidence(inbox);
+        if (remote && !remote.routing.ownerRefusal)
+          await prepareForgeRoutingWinner(tx, inbox, delivery);
+        return false;
+      }
       const live = await lockRoutingDelivery(tx, delivery);
       await settleRoutingDelivery(tx, live, "ignored", reason);
       return true;
@@ -638,6 +681,7 @@ async function processClaimedIntegrationDeliveryInternal(
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const earlyIgnored = await db.transaction(async (tx) => {
+        await lockRemoteRouting(tx, inbox);
         const reason = await readEarlyIgnoredDisposition(tx, inbox);
         if (!reason) return false;
         const live = await lockRoutingDelivery(tx, delivery);
@@ -685,9 +729,12 @@ async function processClaimedIntegrationDeliveryInternal(
       }
       if (inbox.eventClass === "input_mutation") {
         const changed = await db.transaction(async (tx) => {
+          await lockRemoteRouting(tx, inbox);
           const origin = await readMutationOrigin(tx, inbox);
           if (!origin) return false;
           const live = await lockRoutingDelivery(tx, delivery);
+          if (remoteRoutingEvidence(inbox) && delivery.createProjectId !== origin)
+            throw new RoutingRefusal("owner_changed");
           const changed = delivery.createProjectId !== origin;
           const selection = {
             createProjectId: origin,
@@ -747,6 +794,14 @@ async function processClaimedIntegrationDeliveryInternal(
       routed.inbox = context.inbox;
       return;
     } catch (caught) {
+      if (caught instanceof ForgeSemanticDuplicate) {
+        await db.transaction(async (tx) => {
+          await lockRemoteRouting(tx, context.inbox);
+          const live = await lockRoutingDelivery(tx, delivery);
+          await settleRoutingDelivery(tx, live, "deduped", "forge_semantic_duplicate");
+        });
+        return;
+      }
       if (caught instanceof MessageTextAttachmentRequired) {
         await prepareMessageTextAttachment(db, context.delivery, caught.text);
         continue;
@@ -819,7 +874,9 @@ async function processClaimedIntegrationDeliveryInternal(
             ? "stale_head"
             : "dead_letter";
       await db.transaction(async (tx) => {
-        await notifyProjectSelectionRefusal(tx, context.inbox, delivery, reason);
+        await lockRemoteRouting(tx, context.inbox);
+        if (!remoteRoutingEvidence(context.inbox))
+          await notifyProjectSelectionRefusal(tx, context.inbox, delivery, reason);
         const { live, owners } =
           reason === "dead_letter"
             ? await lockDeliveryWithFailureRecipients(tx, context)

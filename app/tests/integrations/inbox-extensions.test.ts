@@ -3954,6 +3954,56 @@ describe("forge frozen ownership and enrichment seams", () => {
     if (!row) throw new Error("missing PR artifact");
     return row;
   }
+  it("resolves a sibling’s number-only PR and lagging head through the owner’s own pin", async () => {
+    const repoUrl = "https://github.com/acme/sibling";
+    const remote = await db.transaction((tx) =>
+      insertProjectRemote(tx, {
+        accountId: s.accountId,
+        projectId: s.projectId,
+        name: "sibling",
+        gitProvider: "github",
+        origin: "https://github.com",
+        forgeRepoId: "8",
+        defaultBranch: "main",
+        repoUrl,
+        state: "attached",
+      }),
+    );
+    await db.update(tasks).set({ remoteId: remote.id }).where(eq(tasks.id, s.taskId));
+    const artifact = await laggingPr();
+    await db
+      .update(artifacts)
+      .set({ prUrl: `${repoUrl}/pull/1` })
+      .where(eq(artifacts.id, artifact.id));
+    const h2 = "b".repeat(40);
+    const lookup = {
+      remoteMode: true as const,
+      repoUrl,
+      repoId: "8",
+      branch: undefined,
+      headSha: undefined,
+      pullRequestNumber: 1,
+    };
+    expect(await owner(lookup)).toMatchObject({ kind: "stale" });
+    await push({ repoUrl, forgeRepoId: "8", headSha: h2 });
+    expect(await owner(lookup)).toEqual({ kind: "owner", taskId: s.taskId });
+    expect(await owner({ ...lookup, repoUrl: frozen.repository.url, repoId: "7" })).toEqual({
+      kind: "none",
+    });
+    expect(await owner({ ...lookup, remoteMode: undefined })).toMatchObject({ kind: "none" });
+    const h2Lookup = { ...lookup, headSha: h2, branch: "feature/test", requireConfirmedPush: true };
+    expect(await owner(h2Lookup)).toMatchObject({ kind: "stale", reason: "stale_head" });
+    expect(
+      await owner({
+        ...h2Lookup,
+        livePullRequestHead: {
+          prNumber: 1,
+          headSha: h2,
+          artifactHeads: [{ artifactId: artifact.id, headSha: FORGE_SHA }],
+        },
+      }),
+    ).toEqual({ kind: "owner", taskId: s.taskId });
+  });
   it("routes a confirmed H2 before PR reconciliation despite the H1 projection's timestamp", async () => {
     await push();
     const h2 = "b".repeat(40);

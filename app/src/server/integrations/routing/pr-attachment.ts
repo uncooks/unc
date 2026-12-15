@@ -12,7 +12,10 @@ export async function attachTaskPullRequest(
   tx: Tx,
   input: {
     task: RoutingTask;
-    connection: Pick<CodeOwnershipInput, "accountId" | "provider" | "host" | "repoId" | "repoUrl">;
+    connection: Pick<
+      CodeOwnershipInput,
+      "accountId" | "provider" | "host" | "repoId" | "repoUrl" | "remoteMode"
+    >;
     prNumber: number;
     headSha: string;
     branch?: string;

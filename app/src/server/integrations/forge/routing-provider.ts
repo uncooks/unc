@@ -9,7 +9,8 @@ import { onCiObserved } from "./ci-demand";
 import { freezeForgeConnection, revalidateForgeConnection } from "./authority";
 import { forgeConnectionKey } from "./contracts";
 import { RoutingRetry } from "../routing/settlement";
-import { prepareForgeRuntimeProvider } from "@/server/git/provider";
+import { createForgeRoutingRuntimeClient } from "./runtime-client";
+import { remoteRoutingEvidence, checkFrozenForgeDestination } from "./remote-routing";
 import { createForgeOutbound } from "./outbox-handlers";
 import { createForgeChannelKinds } from "./channel-kinds";
 import { createForgePrivateAccess } from "./private-access";
@@ -40,7 +41,7 @@ import {
   createForgePermissionWitness,
   revalidateForgePermission,
   armForgeIdentityPending,
-  inboxForgeAuthority,
+  inboxForgeRoutingAuthority,
 } from "./sender";
 import { forgeSenderLinkingAvailable } from "./sender-linking";
 import { applyForgeStateFact, runForgeStateFactPostCommit } from "./state-facts";
@@ -119,7 +120,7 @@ export function createForgeRoutingProvider(
       return `${provider}.${payload.data.source === "review" ? "review.submitted" : "comment.created"}`;
     },
     async senderLinkingUnavailable(db, inbox) {
-      const authority = inboxForgeAuthority(inbox);
+      const authority = inboxForgeRoutingAuthority(inbox);
       return (
         authority !== null &&
         !(await forgeSenderLinkingAvailable(db, {
@@ -130,6 +131,18 @@ export function createForgeRoutingProvider(
       );
     },
     async routingAvailability(tx, { inbox, delivery, prepared, senderLinkingUnavailable }) {
+      const remote = remoteRoutingEvidence(inbox);
+      if (remote) {
+        const owner = remote.routing.owner;
+        if (remote.routing.ownerRefusal) return null;
+        for (const destination of remote.routing.destinations) {
+          const projectId = destination.anchor.projectId;
+          if (owner && owner.projectId !== projectId) continue;
+          if (!("refused" in (await checkFrozenForgeDestination(tx, remote, { projectId }))))
+            return null;
+        }
+        return "forge_automation_not_configured";
+      }
       const frozen = forgeFrozenAuthoritySchema.safeParse(inbox.accessTarget.frozen);
       if (!frozen.success) return null;
       const eligible = await eligibleForgeProjects(tx, frozen.data, false);
@@ -282,7 +295,7 @@ export async function prepareForgeNormalizationContext(
 
 /** A forwarding async boundary adapts the pinned synchronous runtime factory for inbound hooks. */
 export const defaultForgeRoutingClientFactory: ForgeRoutingClientFactory = (db, frozen, options) =>
-  Promise.resolve(prepareForgeRuntimeProvider(db, frozen, options));
+  createForgeRoutingRuntimeClient(db, frozen, options);
 
 export function defaultForgeRoutingComposition(provider: ForgeProvider): ForgeRoutingComposition {
   const { outbound, identityPrompt } = createForgeOutbound(provider);

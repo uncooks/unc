@@ -1,3 +1,4 @@
+import { routingSubjectNamespace } from "../forge/remote-routing";
 import { and, asc, eq, inArray, isNotNull, or } from "drizzle-orm";
 import {
   integrationInbox,
@@ -13,6 +14,7 @@ export async function readMutationOrigin(
   tx: Tx,
   inbox: Pick<NormalizedOccurrence, "accountId" | "provider" | "connectionKey" | "eventClass"> & {
     subjectKey?: string | null;
+    accessTarget?: import("./registry").InboxOccurrence["accessTarget"];
   },
 ): Promise<string | null> {
   if (inbox.eventClass !== "input_mutation" || !inbox.subjectKey) return null;
@@ -23,7 +25,7 @@ export async function readMutationOrigin(
       and(
         eq(integrationSubjects.accountId, inbox.accountId),
         eq(integrationSubjects.provider, inbox.provider),
-        eq(integrationSubjects.connectionKey, inbox.connectionKey),
+        eq(integrationSubjects.connectionKey, routingSubjectNamespace(inbox)),
         eq(integrationSubjects.subjectKey, inbox.subjectKey),
       ),
     );
@@ -42,6 +44,7 @@ export async function readMutationOrigin(
     const selected = original?.destinationProjectId ?? original?.createProjectId;
     if (selected) return selected;
   }
+  if (routingSubjectNamespace(inbox) !== inbox.connectionKey) return null;
   // Admission selects a destination before a worker reserves the canonical subject.
   const [admittedOriginal] = await tx
     .select({

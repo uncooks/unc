@@ -1,3 +1,8 @@
+import {
+  frozenForgeDestination,
+  remoteRoutingEvidence,
+  readFrozenForgeOwner,
+} from "../forge/remote-routing";
 import { TaskRepositoryUnavailable } from "@/server/git/task-repository";
 import {
   assessRuntimeDispatchability,
@@ -64,7 +69,7 @@ import { resolveTaskChannelDestinations } from "./channel-destinations";
 import type { PreparedTaskChannelDestinations } from "./channel-destinations";
 import { findRoutingHolder, lockRoutingKeys } from "./claims";
 import { linkDeliveryAttachments } from "./attachments";
-import { RoutingRefusal, settleRoutingDelivery } from "./settlement";
+import { RoutingRetry, RoutingRefusal, settleRoutingDelivery } from "./settlement";
 import { businessDedupeKey } from "./holder-keys";
 export type RoutingRevision = typeof projectLoopRevisions.$inferSelect;
 export class RoutingHolderHandoff extends Error {
@@ -115,6 +120,10 @@ export async function probeMaterializationHolder(
   tx: Tx,
   input: { inbox: InboxOccurrence; revision: RoutingRevision; intent: RenderedIntent },
 ): Promise<IntegrationScopedKey[]> {
+  const canonicalOwner = await readFrozenForgeOwner(tx, input.inbox);
+  if (canonicalOwner && "refused" in canonicalOwner)
+    throw new RoutingRefusal(canonicalOwner.refused);
+  if (canonicalOwner) throw new RoutingRetry("holder_changed");
   const keys = materializationKeys(input.inbox, input.revision, input.intent);
   await lockRoutingKeys(tx, keys);
   const holder = await findRoutingHolder(tx, keys, input.inbox.accountId, input.inbox);
@@ -313,6 +322,12 @@ export async function materializeIntegrationTask(
     product: config.product,
     planApproval: config.requirePlanApproval,
   });
+  const remote = remoteRoutingEvidence(inbox);
+  const destination = remote && frozenForgeDestination(remote, revision.projectId);
+  if (remote && (!destination || remote.routing.createProjectId !== revision.projectId))
+    throw new RoutingRefusal("destination_access_revoked");
+  const requiresRepository = policy.deliveryCode === "required" || codeTarget !== null;
+  const remoteId = destination && requiresRepository ? destination.anchor.remoteId : undefined;
   const number = await allocateProjectOwnedSerial(tx, revision.projectId, "task");
   const { channel: originChannel } = deriveDeclaredTriggerChannel(inbox);
   const initialContext = getIntegrationProvider(inbox.provider).initialTaskContext?.(inbox);
@@ -355,7 +370,12 @@ export async function materializeIntegrationTask(
       deliveryCode: policy.deliveryCode,
       resultRequirement: policy.resultRequirement,
       executionPolicy: policy,
-      baseBranch: codeTarget?.baseBranch ?? (config.product === "code" ? baseBranch : null),
+      ...(remoteId ? { remoteId } : {}),
+      baseBranch:
+        codeTarget?.baseBranch ??
+        (config.product === "code"
+          ? (baseBranch ?? destination?.anchor.defaultBranch ?? null)
+          : null),
       codeTarget,
       validationEffort: config.validationEffort,
       runDevServer: config.runDevServer,

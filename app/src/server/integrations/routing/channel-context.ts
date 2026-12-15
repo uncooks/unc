@@ -1,6 +1,12 @@
+import { routingSubjectNamespace } from "../forge/remote-routing";
 import { isJsonObject } from "@/lib/json-value";
 import { and, asc, desc, eq, gt, inArray, lte, sql } from "drizzle-orm";
-import { integrationChannelContext, integrationSubjects, taskChannels } from "@/server/db/schema";
+import {
+  integrationChannelContext,
+  integrationInbox,
+  integrationSubjects,
+  taskChannels,
+} from "@/server/db/schema";
 import type { PreviousChannelContext, PassiveChannelContextSubject } from "@/server/db/json-types";
 import type { Tx } from "@/server/task-state/tx";
 import { formatChannelContextBundle } from "@/server/engine/messages";
@@ -83,7 +89,11 @@ export async function appendChannelContext(
 ) {
   const { inbox, delivery } = context;
   if (inbox.subjectKey)
-    await lockIntegrationSubject(tx, { ...inbox, subjectKey: inbox.subjectKey });
+    await lockIntegrationSubject(tx, {
+      ...inbox,
+      connectionKey: routingSubjectNamespace(inbox),
+      subjectKey: inbox.subjectKey,
+    });
   const retiring = await tx
     .select()
     .from(integrationChannelContext)
@@ -91,7 +101,10 @@ export async function appendChannelContext(
     .orderBy(desc(integrationChannelContext.seq))
     .offset(CHANNEL_CONTEXT_MAX_ROWS - 1);
   for (const row of retiring)
-    if (row.subjectKey) await lockIntegrationSubject(tx, { ...row, subjectKey: row.subjectKey });
+    if (row.subjectKey) {
+      const connectionKey = await channelContextSubjectNamespace(tx, row);
+      await lockIntegrationSubject(tx, { ...row, connectionKey, subjectKey: row.subjectKey });
+    }
   const [channel] = await tx
     .select()
     .from(taskChannels)
@@ -160,7 +173,7 @@ export async function appendChannelContext(
       .values({
         accountId: inbox.accountId,
         provider: inbox.provider,
-        connectionKey: inbox.connectionKey,
+        connectionKey: routingSubjectNamespace(inbox),
         subjectKey: inbox.subjectKey,
         canonicalDeliveryId: delivery.id,
         taskId: task.id,
@@ -228,6 +241,18 @@ export async function appendChannelContext(
   }
 }
 
+async function channelContextSubjectNamespace(
+  tx: Tx,
+  row: typeof integrationChannelContext.$inferSelect,
+) {
+  if (!row.sourceInboxId) return row.connectionKey;
+  const [origin] = await tx
+    .select({ accessTarget: integrationInbox.accessTarget })
+    .from(integrationInbox)
+    .where(eq(integrationInbox.id, row.sourceInboxId));
+  return routingSubjectNamespace({ connectionKey: row.connectionKey, ...origin });
+}
+
 /** Passive metadata survives mutations; discarded prose must not escape the ledger's bound. */
 async function retireContextSubject(tx: Tx, row: typeof integrationChannelContext.$inferSelect) {
   if (!row.subjectKey) return;
@@ -240,7 +265,7 @@ async function retireContextSubject(tx: Tx, row: typeof integrationChannelContex
       and(
         eq(integrationSubjects.accountId, row.accountId),
         eq(integrationSubjects.provider, row.provider),
-        eq(integrationSubjects.connectionKey, row.connectionKey),
+        eq(integrationSubjects.connectionKey, await channelContextSubjectNamespace(tx, row)),
         eq(integrationSubjects.subjectKey, row.subjectKey),
       ),
     );

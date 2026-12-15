@@ -1,3 +1,9 @@
+import {
+  lockRemoteRouting,
+  readFrozenForgeOwner,
+  remoteRoutingEvidence,
+} from "../forge/remote-routing";
+import { readForgeConversationClaims } from "../forge/remote-routing-owner";
 import { routingKeyRank, deriveHolderKeys, type HolderKey } from "./holder-keys";
 import { RoutingRefusal, RoutingRetry } from "./settlement";
 import { tasks, projects, taskSubscriptions } from "@/server/db/schema";
@@ -106,19 +112,33 @@ export async function routeExistingClaims(
   db: import("@/server/db/client").AppDb,
   context: import("./processor").RoutingStageContext,
 ): Promise<boolean> {
-  const keys = await db.transaction((tx) => deriveHolderKeys(tx, context.inbox));
+  const evidence = remoteRoutingEvidence(context.inbox);
+  if (evidence) {
+    const claims = await db.transaction(async (tx) => {
+      await lockRemoteRouting(tx, context.inbox);
+      const owner = await readFrozenForgeOwner(tx, context.inbox);
+      if (owner && "refused" in owner) throw new RoutingRefusal(owner.refused);
+      return readForgeConversationClaims(tx, evidence.authority, context.inbox.conversationKey);
+    });
+    if (claims.length) return routeClaimProfiles(db, context, claims, true);
+  }
+  const keys = await db.transaction(async (tx) => {
+    await lockRemoteRouting(tx, context.inbox);
+    return deriveHolderKeys(tx, context.inbox);
+  });
   const ranks = [...new Set(keys.map((key) => routingKeyRank(context.inbox, key.scope)))].sort(
     (a, b) => a - b,
   );
   for (const rank of ranks) {
-    const claims = await db.transaction((tx) =>
-      findRoutingHolder(
+    const claims = await db.transaction(async (tx) => {
+      await lockRemoteRouting(tx, context.inbox);
+      return findRoutingHolder(
         tx,
         keys.filter((key) => routingKeyRank(context.inbox, key.scope) === rank),
         context.inbox.accountId,
         context.inbox,
-      ),
-    );
+      );
+    });
     if (claims.length && (await routeClaimProfiles(db, context, claims, false))) return true;
   }
   return false;

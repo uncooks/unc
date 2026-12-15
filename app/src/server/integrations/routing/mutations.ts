@@ -1,3 +1,10 @@
+import {
+  lockRemoteRouting,
+  prepareForgeRoutingWinner,
+  readFrozenForgeOwner,
+  remoteRoutingEvidence,
+  routingSubjectNamespace,
+} from "../forge/remote-routing";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { recordHumanTaskActionInEntityMutation } from "@/server/engine/human-task-action-boundary";
 import { readWakeBotPrincipal, withWakeBotDelivery, claimWakeBotDelivery } from "./wake-bots";
@@ -124,6 +131,7 @@ export async function lockOriginalDestination(
     additionalFences?: readonly RoutingAuthorityFence[];
   },
 ): Promise<DestinationAuthorityCheck> {
+  await lockRemoteRouting(tx, input.inbox);
   await lockRoutingAccountPrefix(tx, [input.inbox.accountId]);
   const staged = stagedRoutingSource(input.inbox);
   let refreshedFrozen: JsonValue | undefined;
@@ -206,7 +214,7 @@ export const subjectWhere = (inbox: InboxOccurrence) =>
   and(
     eq(integrationSubjects.accountId, inbox.accountId),
     eq(integrationSubjects.provider, inbox.provider),
-    eq(integrationSubjects.connectionKey, inbox.connectionKey),
+    eq(integrationSubjects.connectionKey, routingSubjectNamespace(inbox)),
     eq(integrationSubjects.subjectKey, inbox.subjectKey ?? ""),
   );
 const content = (inbox: InboxOccurrence): JsonObject => ({
@@ -275,7 +283,11 @@ export async function checkStagedMutationAuthority(
 }
 async function subjectLock(tx: Tx, inbox: InboxOccurrence) {
   if (!inbox.subjectKey) return;
-  await lockIntegrationSubject(tx, { ...inbox, subjectKey: inbox.subjectKey });
+  await lockIntegrationSubject(tx, {
+    ...inbox,
+    connectionKey: routingSubjectNamespace(inbox),
+    subjectKey: inbox.subjectKey,
+  });
 }
 
 /** Local original/subject arbitration shared by preview and the locked reservation. */
@@ -404,7 +416,7 @@ export async function prepareOriginalSubject(
         .values({
           accountId: context.inbox.accountId,
           provider: context.inbox.provider,
-          connectionKey: context.inbox.connectionKey,
+          connectionKey: routingSubjectNamespace(context.inbox),
           subjectKey: context.inbox.subjectKey ?? "",
           handoff: "awaiting_original",
         })
@@ -415,6 +427,7 @@ export async function prepareOriginalSubject(
   if (context.inbox.eventClass !== "fresh" && context.inbox.eventClass !== "state_fact")
     return false;
   const prepared = await db.transaction(async (tx) => {
+    await prepareForgeRoutingWinner(tx, context.inbox, context.delivery);
     const live = await lockRoutingDelivery(tx, context.delivery);
     const original = await loadEffectiveInboxByDeliveryId(tx, context.delivery.id);
     if (!original) throw new RoutingRetry("subject_changed");
@@ -426,7 +439,7 @@ export async function prepareOriginalSubject(
         .values({
           accountId: original.accountId,
           provider: original.provider,
-          connectionKey: original.connectionKey,
+          connectionKey: routingSubjectNamespace(original),
           subjectKey: original.subjectKey ?? "",
           canonicalDeliveryId: live.id,
           reopenAuthority: original.reopenAuthority,
@@ -601,7 +614,10 @@ export async function routeIdentityHeldDeletion(db: AppDb, context: RoutingStage
 }
 async function routeIdentityHeldMutation(db: AppDb, context: RoutingStageContext) {
   const { inbox, delivery } = context;
-  const snapshot = await db.transaction((tx) => readSubject(tx, inbox));
+  const snapshot = await db.transaction(async (tx) => {
+    await lockRemoteRouting(tx, inbox);
+    return readSubject(tx, inbox);
+  });
   if (snapshot?.handoff === "awaiting_identity" && snapshot.canonicalDeliveryId) {
     const originalId = snapshot.canonicalDeliveryId;
     const [originalSnapshot] = await db
@@ -610,6 +626,7 @@ async function routeIdentityHeldMutation(db: AppDb, context: RoutingStageContext
       .where(eq(integrationInboxDeliveries.id, originalId));
     if (originalSnapshot?.identityKey) {
       await db.transaction(async (tx) => {
+        await prepareForgeRoutingWinner(tx, inbox, delivery);
         const staging = inbox.isDelete
           ? undefined
           : getIntegrationProvider(inbox.provider).mutationStaging;
@@ -709,7 +726,10 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
     throw new RoutingRefusal("invalid_subject");
   if (await routeIdentityHeldMutation(db, context)) return true;
   if (await routePassiveContextMutation(db, context)) return true;
-  const snapshot = await db.transaction((tx) => readSubject(tx, inbox));
+  const snapshot = await db.transaction(async (tx) => {
+    await lockRemoteRouting(tx, inbox);
+    return readSubject(tx, inbox);
+  });
   const [decisionOriginal] = snapshot?.canonicalDeliveryId
     ? await db
         .select()
@@ -747,6 +767,14 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
   }
   let documentAttachments = emptyHumanTextAttachments();
   const result = await db.transaction(async (tx) => {
+    await prepareForgeRoutingWinner(tx, inbox, delivery);
+    const canonical = await readFrozenForgeOwner(tx, inbox);
+    if (
+      remoteRoutingEvidence(inbox) &&
+      canonical &&
+      ("refused" in canonical || canonical.taskId !== owner?.id)
+    )
+      throw new RoutingRefusal("refused" in canonical ? canonical.refused : "owner_changed");
     if (owner && !inbox.isDelete)
       await prepareRoutingHumanDocumentRefParticipants(tx, [
         {
@@ -890,7 +918,7 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
         .values({
           accountId: inbox.accountId,
           provider: inbox.provider,
-          connectionKey: inbox.connectionKey,
+          connectionKey: routingSubjectNamespace(inbox),
           subjectKey: inbox.subjectKey ?? "",
           handoff: "awaiting_original",
           reopenAuthority: inbox.reopenAuthority,

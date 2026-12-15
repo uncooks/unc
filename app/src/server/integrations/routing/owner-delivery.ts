@@ -1,3 +1,10 @@
+import {
+  lockRemoteRouting,
+  matchesFrozenForgeCandidate,
+  prepareForgeRoutingWinner,
+  readFrozenForgeOwner,
+  remoteRoutingEvidence,
+} from "../forge/remote-routing";
 import { recordHumanTaskActionInEntityMutation } from "@/server/engine/human-task-action-boundary";
 import { recordHumanTaskAction } from "@/server/engine/task-participants";
 import {
@@ -161,6 +168,15 @@ async function prepareRoutingOwner(
   profile: OwnerRoutingProfile,
   extraFences: readonly RoutingAuthorityFence[] = [],
 ) {
+  await lockRemoteRouting(tx, context.inbox);
+  if (profile.candidate && !matchesFrozenForgeCandidate(context.inbox, profile.candidate))
+    throw new RoutingRefusal("destination_access_revoked");
+  await prepareForgeRoutingWinner(tx, context.inbox, context.delivery);
+  const canonicalOwner = await readFrozenForgeOwner(tx, context.inbox);
+  if (canonicalOwner && "refused" in canonicalOwner)
+    throw new RoutingRefusal(canonicalOwner.refused);
+  if (canonicalOwner && canonicalOwner.taskId !== profile.task.id)
+    throw new RoutingRefusal("owner_changed");
   const machineUserId = ownerMachineUserId(context.inbox, profile);
   if (context.inbox.actor.isBot)
     context.inbox.wakeBotDestinationSponsor = {
@@ -584,6 +600,10 @@ export async function applyRoutingOwnerInTransaction(
     throw new RoutingRefusal("owner_unauthorized");
   // The locked row carries the current Repeats count for the cap check.
   profile = { ...profile, task: task.task };
+  if (remoteRoutingEvidence(context.inbox)) {
+    const reuse = await checkAuthorityTaskReuse(tx, context.inbox, profile.task);
+    if ("refused" in reuse) throw new RoutingRefusal(reuse.refused);
+  }
   await revalidateResolverOwner(tx, context, profile);
   const delivery = await lockRoutingDelivery(tx, context.delivery);
   const channel =
@@ -814,6 +834,7 @@ async function routeToOwnerInternal(
   if (await tryRecordOwnedSourceContext(db, context, profile)) return true;
   context.delivery.destinationProjectId = profile.task.projectId;
   const result = await db.transaction(async (tx) => {
+    await lockRemoteRouting(tx, context.inbox);
     const prepared = await prepareRoutingOwnerInput(tx, context, profile);
     const principal = await prepareRoutingOwner(tx, context, profile, prepared?.fences);
     if ("refused" in principal && !context.inbox.actor.machine) {
@@ -849,6 +870,22 @@ export async function revalidateResolverOwner(
   context: RoutingStageContext,
   profile: OwnerRoutingProfile,
 ): Promise<void> {
+  const frozen = remoteRoutingEvidence(context.inbox);
+  if (
+    frozen &&
+    frozen.routing.owner?.taskId !== undefined &&
+    frozen.routing.owner.taskId !== profile.task.id
+  )
+    throw new RoutingRefusal("owner_changed");
+  if (frozen?.routing.owner?.headPending) {
+    const type = getIntegrationProvider(context.inbox.provider).eventTypes[context.inbox.eventType];
+    const verified = await type?.resolveFollowUpOwner?.(tx, context.inbox);
+    if (!verified || "refused" in verified || verified.taskId !== profile.task.id)
+      throw new RoutingRefusal(
+        verified && "refused" in verified ? verified.refused : "owner_changed",
+      );
+    return;
+  }
   if (profile.claim || profile.channelId || profile.revision.config.action !== "follow_up") return;
   const type = getIntegrationProvider(context.inbox.provider).eventTypes[context.inbox.eventType];
   if (!type?.resolveFollowUpOwner) throw new RoutingRefusal("owner_unauthorized");

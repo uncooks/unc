@@ -26,6 +26,7 @@ import {
 } from "./contracts";
 import type { ForgeRoutingClient, ForgeRoutingClientFactory } from "./client";
 import { inboxForgeRoutingAuthority } from "./sender";
+import { frozenForgeReadAuthority, remoteRoutingEvidence } from "./remote-routing";
 import { FORGE_STAGED_FACT_CONNECTION_KEY } from "./staged-fact-namespace";
 
 function remoteOwnership(frozen: ForgeRoutingAuthority) {
@@ -280,6 +281,11 @@ export function createForgeOccurrenceEnricher(
         payload.kind !== "push"
       )
         return projection;
+      const evidence = remoteRoutingEvidence(inbox);
+      const readAuthority =
+        evidence && (payload.kind === "push" || payload.kind === "pr")
+          ? await db.transaction((tx) => frozenForgeReadAuthority(tx, evidence))
+          : frozen;
       if (payload.kind === "push") {
         if (!payload.branch || !payload.headSha) return projection;
         const hasCandidate =
@@ -294,11 +300,11 @@ export function createForgeOccurrenceEnricher(
               ).kind !== "none"
             : await hasPushBranchCandidate(db, frozen, payload.branch);
         if (!hasCandidate) return projection;
-        const artifactHeads = await observePullRequestHeads(db, frozen, {
+        const artifactHeads = await observePullRequestHeads(db, readAuthority, {
           branch: payload.branch,
         });
         ensureInboundFailureRegistry();
-        const client = inboundForgeClient(db, frozen, clientFactory, { signal });
+        const client = inboundForgeClient(db, readAuthority, clientFactory, { signal });
         const result = await client.listOpenPullRequestsByHead({ headBranch: payload.branch });
         if (result.truncated || result.pullRequests.length > 1)
           return { ...projection, payload: { ...payload, routingRefusal: "ambiguous_pr" } };
@@ -335,11 +341,11 @@ export function createForgeOccurrenceEnricher(
         };
       }
       if (payload.kind === "pr") {
-        const artifactHeads = await observePullRequestHeads(db, frozen, {
+        const artifactHeads = await observePullRequestHeads(db, readAuthority, {
           prNumber: payload.target.number,
         });
         ensureInboundFailureRegistry();
-        const client = inboundForgeClient(db, frozen, clientFactory, { signal });
+        const client = inboundForgeClient(db, readAuthority, clientFactory, { signal });
         const pr = await client.getPullRequestTarget({ number: payload.target.number });
         if (
           !pr.headRepository ||
@@ -366,7 +372,7 @@ export function createForgeOccurrenceEnricher(
       if ("mode" in frozen)
         return { ...projection, payload: { ...payload, routingRefusal: "tag_commit_unverified" } };
       ensureInboundFailureRegistry();
-      const client = inboundForgeClient(db, frozen, clientFactory, { signal });
+      const client = inboundForgeClient(db, readAuthority, clientFactory, { signal });
       const resolved = await releaseSha(db, payload, frozen, client);
       return {
         ...projection,

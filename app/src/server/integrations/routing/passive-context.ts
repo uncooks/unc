@@ -1,3 +1,8 @@
+import {
+  lockRemoteRouting,
+  readFrozenForgeOwner,
+  routingSubjectNamespace,
+} from "../forge/remote-routing";
 import { readWakeBotPrincipal, canWakeTask, hasWakeBotCandidate } from "./wake-bots";
 import { ownerMachineUserId } from "./owner-principal";
 import { readRoutingProfile } from "./claim-profile";
@@ -151,10 +156,15 @@ export async function tryRecordOwnedSourceContext(
   )
     return false;
   return db.transaction(async (tx) => {
+    await lockRemoteRouting(tx, inbox);
+    const canonical = await readFrozenForgeOwner(tx, inbox);
+    if (canonical && "refused" in canonical) throw new RoutingRefusal(canonical.refused);
     if ((await classifySelfActivity(tx, inbox)) || (await isRoutingRootEcho(tx, inbox)))
       return false;
     const profile = selected ?? (await findOwnedChannelContextProfile(tx, inbox));
     if (!profile?.claim?.channelId || profile.rejectAcceptance) return false;
+    if (canonical && canonical.taskId !== profile.task.id)
+      throw new RoutingRefusal("owner_changed");
     if (inbox.actor.isBot) {
       const active = await readWakeBotPrincipal(
         tx,
@@ -243,6 +253,9 @@ export async function routePassiveContextMutation(db: AppDb, context: RoutingSta
   )
     return false;
   return db.transaction(async (tx) => {
+    await lockRemoteRouting(tx, inbox);
+    const canonical = await readFrozenForgeOwner(tx, inbox);
+    if (canonical && "refused" in canonical) throw new RoutingRefusal(canonical.refused);
     const original = await passiveMutationOriginal(tx, inbox);
     if (!original || original.slot?.handoff === "awaiting_identity") return false;
     const effective: InboxOccurrence = {
@@ -282,6 +295,8 @@ export async function routePassiveContextMutation(db: AppDb, context: RoutingSta
       original.marker.taskChannelId !== (profile.claim?.channelId ?? profile.channelId)
     )
       throw new RoutingRetry("subject_changed");
+    if (canonical && canonical.taskId !== profile.task.id)
+      throw new RoutingRefusal("owner_changed");
     const owner = await fencePassiveOwner(
       tx,
       { ...context, inbox: effective },
@@ -296,7 +311,11 @@ export async function routePassiveContextMutation(db: AppDb, context: RoutingSta
       });
       return true;
     }
-    await lockIntegrationSubject(tx, { ...inbox, subjectKey: inbox.subjectKey ?? "" });
+    await lockIntegrationSubject(tx, {
+      ...inbox,
+      connectionKey: routingSubjectNamespace(inbox),
+      subjectKey: inbox.subjectKey ?? "",
+    });
     await tx
       .select({ id: taskChannels.id })
       .from(taskChannels)
@@ -351,7 +370,7 @@ export async function routePassiveContextMutation(db: AppDb, context: RoutingSta
       .values({
         accountId: inbox.accountId,
         provider: inbox.provider,
-        connectionKey: inbox.connectionKey,
+        connectionKey: routingSubjectNamespace(inbox),
         subjectKey: inbox.subjectKey ?? "",
         taskId: owner.task.id,
         winningRevision: inbox.subjectRevision,

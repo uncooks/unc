@@ -1,3 +1,4 @@
+import { routingSubjectNamespace } from "../forge/remote-routing";
 import { forgeRuntimeWaitCode, mailboxHeadSql } from "./runtime-wait";
 import { routingRuntimeNotHeldSql } from "@/server/runtime/repository-reach";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
@@ -454,7 +455,7 @@ async function moveMailboxSubject(
       and(
         eq(integrationSubjects.accountId, inbox.accountId),
         eq(integrationSubjects.provider, inbox.provider),
-        eq(integrationSubjects.connectionKey, inbox.connectionKey),
+        eq(integrationSubjects.connectionKey, routingSubjectNamespace(inbox)),
         eq(integrationSubjects.subjectKey, inbox.subjectKey),
         eq(integrationSubjects.mailboxEntryId, mailboxId),
       ),

@@ -1,3 +1,4 @@
+import { lockRemoteRouting, routingSubjectNamespace } from "../forge/remote-routing";
 import { tryRecordOwnedSourceContext } from "./passive-context";
 import { isAddressed } from "./address";
 import { and, asc, eq, sql } from "drizzle-orm";
@@ -359,6 +360,7 @@ export const routeIdentityHold: RoutingStageHook = async (db, context) => {
   }
   const key = identityHoldKey(inbox);
   const holdId = await db.transaction(async (tx) => {
+    await lockRemoteRouting(tx, inbox);
     const now = await dueWorkTime(tx);
     const defaultExpiry = new Date(now.getTime() + HOLD_TTL_MS);
     const observed = await tx
@@ -410,7 +412,11 @@ export const routeIdentityHold: RoutingStageHook = async (db, context) => {
         Math.min(defaultExpiry.getTime(), armed?.expiresAt?.getTime() ?? defaultExpiry.getTime()),
       );
     if (inbox.subjectKey) {
-      await lockIntegrationSubject(tx, { ...inbox, subjectKey: inbox.subjectKey });
+      await lockIntegrationSubject(tx, {
+        ...inbox,
+        connectionKey: routingSubjectNamespace(inbox),
+        subjectKey: inbox.subjectKey,
+      });
       const [slot] = await tx.select().from(integrationSubjects).where(subjectWhere(inbox));
       if (slot?.tombstone) {
         await settleRoutingDelivery(tx, live, "ignored", "tombstoned");
@@ -425,7 +431,7 @@ export const routeIdentityHold: RoutingStageHook = async (db, context) => {
         .values({
           accountId: inbox.accountId,
           provider: inbox.provider,
-          connectionKey: inbox.connectionKey,
+          connectionKey: routingSubjectNamespace(inbox),
           subjectKey: inbox.subjectKey,
           canonicalDeliveryId: live.id,
           handoff: "awaiting_identity",

@@ -1,3 +1,11 @@
+import {
+  checkFrozenForgeDestination,
+  forgeTaskPinMatches,
+  frozenForgeDestination,
+  remoteRoutingEvidence,
+} from "./remote-routing";
+import { forgeRoutingEvidenceSchema } from "./remote-ingress-contracts";
+import { tasks } from "@/server/db/schema";
 import { applicableForgeAutomation } from "@/lib/forge-automation";
 import { readNormalWorkProjectOwner } from "@/server/db/normal-work-authority";
 import { acquireRowLocks } from "@/server/db/row-lock-busy";
@@ -744,6 +752,12 @@ export function createForgeRepositoryAuthority(provider: ForgeProvider): Authori
         : { refused: "connection_changed" };
     },
     async lockForDestination(tx, input) {
+      const remote = forgeRoutingEvidenceSchema.safeParse(input.frozen).data;
+      if (remote)
+        return remote.authority.provider === provider &&
+          remote.authority.accountId === input.accountId
+          ? checkFrozenForgeDestination(tx, remote, input, true)
+          : { refused: "destination_access_revoked" };
       const parsed = forgeFrozenAuthoritySchema.safeParse(input.frozen);
       if (
         !parsed.success ||
@@ -763,6 +777,11 @@ export function createForgeRepositoryAuthority(provider: ForgeProvider): Authori
         : { refused: "forge_automation_not_configured" };
     },
     async checkDestinationAccess(tx, input) {
+      const remote = remoteRoutingEvidence(input);
+      if (remote)
+        return remote.authority.provider === provider && input.accessTarget.kind === kind
+          ? checkFrozenForgeDestination(tx, remote, input)
+          : { refused: "destination_access_revoked" };
       const parsed = forgeFrozenAuthoritySchema.safeParse(input.accessTarget.frozen);
       if (
         input.accessTarget.kind !== kind ||
@@ -780,6 +799,15 @@ export function createForgeRepositoryAuthority(provider: ForgeProvider): Authori
       return (await hasForgeDestinationActivation(tx, parsed.data, input.projectId))
         ? { ok: true }
         : { refused: "forge_automation_not_configured" };
+    },
+    async checkTaskReuse(tx, input) {
+      const remote = remoteRoutingEvidence(input);
+      if (!remote) return { ok: true };
+      const destination = frozenForgeDestination(remote, input.task.projectId);
+      const [task] = await tx.select().from(tasks).where(eq(tasks.id, input.task.id));
+      return task && destination && forgeTaskPinMatches(task, destination)
+        ? { ok: true }
+        : { refused: "destination_access_revoked" };
     },
     async validateSubscriptionConfig(tx, input) {
       const staged = checkForgeRemotePublication(tx, provider, input);
@@ -883,6 +911,8 @@ export function createForgeRepositoryAuthority(provider: ForgeProvider): Authori
       return authorizeForgeSend(tx, provider, input, evidence);
     },
     fenceIdentity({ frozen }) {
+      const remote = forgeRoutingEvidenceSchema.safeParse(frozen).data;
+      if (remote) return forgeConnectionKey(provider, remote.authority.config);
       const value = forgeFrozenAuthoritySchema.parse(frozen);
       return forgeConnectionKey(provider, value.config);
     },

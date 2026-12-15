@@ -5,6 +5,7 @@ import {
   artifacts,
   codeOwnershipRecords,
   gitPushRequests,
+  projectGitRemotes,
   projects,
   tasks,
   type GitProvider,
@@ -14,6 +15,7 @@ import {
   canonicalRepoUrl,
   pullRequestBelongsToRepository,
   repositoryIdentityKey,
+  repositoryCoordinates,
 } from "@/server/git/repo-url";
 import type { ForgeLivePullRequestHead } from "../forge/contracts";
 import { RoutingRetry } from "./settlement-errors";
@@ -43,6 +45,7 @@ export interface CodeOwnershipInput {
   /** Provider lookup evidence frozen by occurrence enrichment, never webhook head data. */
   livePullRequestHead?: ForgeLivePullRequestHead;
   requireConfirmedPush?: boolean;
+  remoteMode?: true;
 }
 export type CodeOwnershipStaleReason =
   | "stale_head"
@@ -64,6 +67,112 @@ function repositoryHost(url: string): string | null {
   }
 }
 
+const pinnedRepository = {
+  gitProvider: projectGitRemotes.gitProvider,
+  forgeRepoId: projectGitRemotes.forgeRepoId,
+  origin: projectGitRemotes.origin,
+  repoUrl: projectGitRemotes.repoUrl,
+};
+
+const taskPin = and(
+  eq(projectGitRemotes.projectId, tasks.projectId),
+  eq(projectGitRemotes.accountId, projects.accountId),
+  eq(projectGitRemotes.id, tasks.remoteId),
+  eq(projectGitRemotes.state, "attached"),
+);
+
+function repositoryOrigin(url: string): string | null {
+  try {
+    return repositoryCoordinates(url).origin;
+  } catch {
+    return null;
+  }
+}
+
+function matchesPin(
+  pin: { gitProvider: GitProvider; forgeRepoId: string | null; origin: string } | null,
+  input: RepositoryLookup,
+) {
+  return (
+    !!pin &&
+    pin.gitProvider === input.provider &&
+    pin.forgeRepoId === input.repoId &&
+    pin.origin === repositoryOrigin(input.repoUrl)
+  );
+}
+
+type RepositoryLookup = Pick<
+  CodeOwnershipInput,
+  "accountId" | "provider" | "repoUrl" | "host" | "repoId" | "remoteMode"
+>;
+
+/** Shared PR evidence at pre-I/O observation and locked owner settlement. */
+export async function readCodeOwnershipArtifacts(
+  db: AppDb | Tx,
+  input: RepositoryLookup,
+  repositoryUrlsByTask: ReadonlyMap<string, Set<string>> = new Map(),
+) {
+  const repository = repositoryIdentityKey(input.repoUrl, input.provider);
+  if (!repository) return [];
+  const artifactRows = await db
+    .select({ artifact: artifacts, task: tasks, project: projects, pin: pinnedRepository })
+    .from(artifacts)
+    .innerJoin(tasks, eq(tasks.id, artifacts.taskId))
+    .innerJoin(projects, eq(projects.id, tasks.projectId))
+    .leftJoin(projectGitRemotes, taskPin)
+    .where(
+      and(
+        eq(projects.accountId, input.accountId),
+        inArray(artifacts.type, ["pr", "branch-pushed"]),
+      ),
+    );
+  return artifactRows.filter(({ artifact, task, project, pin }) => {
+    if (input.remoteMode && !matchesPin(pin, input)) return false;
+    const repo = task.codeTarget?.repository;
+    if (
+      repo &&
+      (repo.provider !== input.provider ||
+        (repo.forgeRepoId !== null && repo.forgeRepoId !== input.repoId) ||
+        repositoryHost(repo.repoUrl) !== input.host ||
+        (input.remoteMode &&
+          !matchesPin(
+            {
+              gitProvider: repo.provider,
+              forgeRepoId: repo.forgeRepoId,
+              origin: repositoryOrigin(repo.repoUrl) ?? "",
+            },
+            input,
+          )) ||
+        (repo.forgeRepoId === null &&
+          repositoryIdentityKey(repo.repoUrl, input.provider) !== repository))
+    )
+      return false;
+    if (
+      !input.remoteMode &&
+      !repo &&
+      (project.gitProvider !== input.provider ||
+        (project.forgeRepoId !== null && project.forgeRepoId !== input.repoId) ||
+        repositoryHost(project.repoUrl ?? "") !== input.host ||
+        (project.forgeRepoId === null &&
+          repositoryIdentityKey(project.repoUrl ?? "", input.provider) !== repository))
+    )
+      return false;
+    if (artifact.type !== "pr") return true;
+    const repositoryUrls = [
+      input.repoUrl,
+      repo?.repoUrl,
+      input.remoteMode ? pin?.repoUrl : project.repoUrl,
+      ...(!input.remoteMode ? (repositoryUrlsByTask.get(task.id) ?? []) : []),
+    ];
+    return repositoryUrls.some(
+      (url) =>
+        url !== null &&
+        url !== undefined &&
+        pullRequestBelongsToRepository(artifact.prUrl, url, input.provider),
+    );
+  });
+}
+
 /** Read-only, including when called under an owner task lock; never picks a newest task. */
 export async function resolveCodeOwnership(
   tx: AppDb | Tx,
@@ -78,10 +187,11 @@ export async function resolveCodeOwnership(
   )
     return { kind: "none" };
   const pushRows = await tx
-    .select({ push: gitPushRequests, task: tasks })
+    .select({ push: gitPushRequests, task: tasks, pin: pinnedRepository })
     .from(gitPushRequests)
     .innerJoin(tasks, eq(tasks.id, gitPushRequests.taskId))
     .innerJoin(projects, eq(projects.id, tasks.projectId))
+    .leftJoin(projectGitRemotes, taskPin)
     .where(
       and(
         eq(projects.accountId, input.accountId),
@@ -91,7 +201,9 @@ export async function resolveCodeOwnership(
     )
     .orderBy(asc(gitPushRequests.createdAt), asc(gitPushRequests.id));
   const pushes = pushRows.filter(
-    ({ push }) =>
+    ({ push, pin }) =>
+      (!input.remoteMode ||
+        (matchesPin(pin, input) && repositoryOrigin(push.repoUrl) === pin?.origin)) &&
       repositoryHost(push.repoUrl) === input.host &&
       (push.forgeRepoId === input.repoId ||
         repositoryIdentityKey(push.repoUrl, input.provider) === repository) &&
@@ -104,51 +216,7 @@ export async function resolveCodeOwnership(
     urls.add(push.repoUrl);
     repositoryUrlsByTask.set(push.taskId, urls);
   }
-  const artifactRows = await tx
-    .select({ artifact: artifacts, task: tasks, project: projects })
-    .from(artifacts)
-    .innerJoin(tasks, eq(tasks.id, artifacts.taskId))
-    .innerJoin(projects, eq(projects.id, tasks.projectId))
-    .where(
-      and(
-        eq(projects.accountId, input.accountId),
-        inArray(artifacts.type, ["pr", "branch-pushed"]),
-      ),
-    );
-  const relevantArtifacts = artifactRows.filter(({ artifact, task, project }) => {
-    const repo = task.codeTarget?.repository;
-    if (
-      repo &&
-      (repo.provider !== input.provider ||
-        (repo.forgeRepoId !== null && repo.forgeRepoId !== input.repoId) ||
-        repositoryHost(repo.repoUrl) !== input.host ||
-        (repo.forgeRepoId === null &&
-          repositoryIdentityKey(repo.repoUrl, input.provider) !== repository))
-    )
-      return false;
-    if (
-      !repo &&
-      (project.gitProvider !== input.provider ||
-        (project.forgeRepoId !== null && project.forgeRepoId !== input.repoId) ||
-        repositoryHost(project.repoUrl ?? "") !== input.host ||
-        (project.forgeRepoId === null &&
-          repositoryIdentityKey(project.repoUrl ?? "", input.provider) !== repository))
-    )
-      return false;
-    if (artifact.type !== "pr") return true;
-    const repositoryUrls = [
-      input.repoUrl,
-      repo?.repoUrl,
-      project.repoUrl,
-      ...(repositoryUrlsByTask.get(task.id) ?? []),
-    ];
-    return repositoryUrls.some(
-      (url) =>
-        url !== null &&
-        url !== undefined &&
-        pullRequestBelongsToRepository(artifact.prUrl, url, input.provider),
-    );
-  });
+  const relevantArtifacts = await readCodeOwnershipArtifacts(tx, input, repositoryUrlsByTask);
   const latestByOwnerBranch = new Map<string, typeof gitPushRequests.$inferSelect>();
   for (const { push, task } of pushes)
     latestByOwnerBranch.set(JSON.stringify([task.id, push.branch]), push);
@@ -172,7 +240,10 @@ export async function resolveCodeOwnership(
       !sha &&
       !relevantArtifacts.some(
         ({ artifact }) =>
-          artifact.taskId === task.id && artifact.prNumber === input.pullRequestNumber,
+          artifact.taskId === task.id &&
+          artifact.prNumber === input.pullRequestNumber &&
+          (!input.remoteMode ||
+            (artifact.type === "pr" && artifact.refData.headBranch === push.branch)),
       )
     )
       continue;
@@ -262,10 +333,15 @@ export async function resolveCodeOwnership(
   }
   const recordOwners = input.headSha
     ? await tx
-        .selectDistinct({ taskId: codeOwnershipRecords.taskId, epoch: tasks.codeTargetEpoch })
+        .selectDistinct({
+          taskId: codeOwnershipRecords.taskId,
+          epoch: tasks.codeTargetEpoch,
+          pin: pinnedRepository,
+        })
         .from(codeOwnershipRecords)
         .innerJoin(tasks, eq(tasks.id, codeOwnershipRecords.taskId))
         .innerJoin(projects, eq(projects.id, tasks.projectId))
+        .leftJoin(projectGitRemotes, taskPin)
         .where(
           and(
             eq(codeOwnershipRecords.accountId, input.accountId),
@@ -282,8 +358,11 @@ export async function resolveCodeOwnership(
           ),
         )
     : [];
-  const recordTaskIds = new Set(recordOwners.map((owner) => owner.taskId));
-  for (const owner of recordOwners)
+  const verifiedRecords = input.remoteMode
+    ? recordOwners.filter(({ pin }) => matchesPin(pin, input))
+    : recordOwners;
+  const recordTaskIds = new Set(verifiedRecords.map((owner) => owner.taskId));
+  for (const owner of verifiedRecords)
     candidates.set(
       owner.taskId,
       input.codeTargetEpoch !== undefined && input.codeTargetEpoch !== owner.epoch
