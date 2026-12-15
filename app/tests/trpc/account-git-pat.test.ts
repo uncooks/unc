@@ -123,8 +123,8 @@ describe("account Git PAT administration", () => {
     await destroyTestDatabase(pglite);
   });
 
-  async function connect() {
-    const { runtimeId } = await createTestRuntime(db, { accountId });
+  async function connect(org = accountId) {
+    const { runtimeId } = await createTestRuntime(db, { accountId: org });
     const session = registerStubRuntimeSocket(runtimeId, []);
     await connectTestRuntime(db, runtimeId, { session });
     return runtimeId;
@@ -380,7 +380,9 @@ describe("account Git PAT administration", () => {
     await assertEmpty();
   });
 
-  it("fails safely without a serving runtime", async () => {
+  it("fails safely when only another account has a serving runtime", async () => {
+    await seedAccount(db, { id: foreignAccountId, slug: "foreign" });
+    await connect(foreignAccountId);
     await expect(caller.accountGitPat.create(await input())).rejects.toMatchObject({
       code: "PRECONDITION_FAILED",
       message: "git_pat_runtime_required",
