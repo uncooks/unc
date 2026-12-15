@@ -365,7 +365,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                     false,
                 )
                 .await?;
-            if response.status.as_u16() == 404 {
+            if super::branch_is_missing(&response, bound.is_some(), "Branch not found") {
                 return Ok(json!({"exists":false}));
             }
             response.check()?;
@@ -423,8 +423,12 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             res.check()?;
             Ok(Value::Null)
         }
-        ListRepoFiles { r#ref } => {
-            let sha = resolve(t, &r#ref, false).await?;
+        ListRepoFiles { r#ref, .. } => {
+            let sha = if bound.is_some() {
+                resolve(t, &format!("refs/heads/{}", r#ref), true).await?
+            } else {
+                resolve(t, &r#ref, false).await?
+            };
             let data = t
                 .get(
                     &format!("/git/trees/{}", segment(&sha)?),
