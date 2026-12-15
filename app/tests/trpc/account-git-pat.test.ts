@@ -1483,7 +1483,28 @@ describe("account Git PAT administration", () => {
         { hasPat: false },
       ),
     ).toMatchObject({ candidates: [], connection: { ready: false } });
-    expect(await db.select().from(integrationChangeEvents)).toEqual([]);
+    expect(
+      await db.select().from(integrationChangeEvents).orderBy(integrationChangeEvents.id),
+    ).toMatchObject([
+      {
+        accountId,
+        integrationId,
+        provider: "git_pat",
+        kind: "bound",
+        lifecycleRevision: 0,
+        accessRevision: 0,
+        consumedAt: null,
+      },
+      {
+        accountId,
+        integrationId,
+        provider: "git_pat",
+        kind: "access_changed",
+        lifecycleRevision: 0,
+        accessRevision: 1,
+        consumedAt: null,
+      },
+    ]);
     expect(await db.select().from(projectWebhookReconciles)).toEqual([]);
 
     await putSealedSecret(db, { accountId, ...slot(integrationId), ...(await token(secondToken)) });

@@ -68,9 +68,14 @@ const asleepSql = (): SQL =>
   )})`;
 
 /** Some serving runtime is connected or asleep: a wait for it can end. */
-export function repositoryRuntimeWaitableSql(account: SQL, now?: Date | SQL): SQL<boolean> {
+export function repositoryRuntimeWaitableSql(
+  account: SQL,
+  now?: Date | SQL,
+  requiredCapability?: string,
+): SQL<boolean> {
   return sql<boolean>`coalesce((SELECT true FROM runtimes reach_rt
     WHERE ${servesAccountSql(account)} AND (${connectedSql(now)} OR ${asleepSql()})
+    ${requiredCapability ? sql`AND ${requiredCapability} = ANY(reach_rt.capabilities)` : sql``}
     LIMIT 1), false)`;
 }
 
