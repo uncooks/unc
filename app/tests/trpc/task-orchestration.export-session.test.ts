@@ -696,10 +696,10 @@ describe("task.exportAgentSession — relayed through a peer replica", () => {
       installRuntimeReplicaPort(callerRouter);
       expect(callerRouter.remote(runtimeId)).toBeDefined();
       // Each call is one export poll that found the runtime missing from A's view.
-      const firstPoll = Promise.withResolvers<void>();
+      const firstPoll = Promise.withResolvers<null>();
       const presenceComplete = callerRouter.presenceComplete.bind(callerRouter);
       const polls = vi.spyOn(callerRouter, "presenceComplete").mockImplementation(() => {
-        firstPoll.resolve();
+        firstPoll.resolve(null);
         return presenceComplete();
       });
       sendMock.mockImplementation(async (rt, body, timeout, authority, _id, before, fence) => {
