@@ -221,7 +221,7 @@ describe("first-start durable admission", () => {
             deliveryCode: "required",
             resultRequirement: "required",
             remoteId: b.id,
-            baseBranch: "topic",
+            baseBranch: kind === "goal" ? "topic" : "main",
           }),
           ingress: "browser",
           commandId: ulid(),
@@ -289,7 +289,7 @@ describe("first-start durable admission", () => {
       expect(checkSelectedBaseBranch).toHaveBeenLastCalledWith(
         db,
         expect.objectContaining({
-          baseBranch: "topic",
+          baseBranch: "main",
           ref: { ...owned, remoteId: b.id },
         }),
       );
@@ -306,7 +306,7 @@ describe("first-start durable admission", () => {
                 projectId: s.projectId,
                 taskId: regularId,
                 remoteId: a.id,
-                baseBranch: "topic",
+                baseBranch: "main",
                 expectedCardChangeSeq: regularStart.task.cardChangeSeq ?? undefined,
                 projectSupportsDeliverable: () => true,
               });
