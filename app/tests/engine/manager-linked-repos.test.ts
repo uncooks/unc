@@ -708,16 +708,12 @@ describe("the manager spawn", () => {
         firstStart: true,
         firstStartLinkedRepos: frozenLinkedRoutes(s),
       });
-      expect(vi.mocked(respawnAgent)).toHaveBeenCalledWith(
-        expect.anything(),
-        started.agentId,
-        expect.objectContaining({
-          firstStart: true,
-          firstStartLinkedRepos: expect.arrayContaining(
-            frozenLinkedRoutes(s).map((repo) => expect.objectContaining(repo)),
-          ),
-        }),
-      );
+      const startCall = vi
+        .mocked(respawnAgent)
+        .mock.calls.find(
+          ([, agentId, opts]) => agentId === started.agentId && opts?.firstStart === true,
+        );
+      expect(startCall?.[2]?.firstStartLinkedRepos).toMatchObject(frozenLinkedRoutes(s));
 
       const spawn = vi
         .mocked(commands.sendRuntimeCommand)
