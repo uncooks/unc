@@ -71,7 +71,12 @@ import {
   tasks,
 } from "@/server/db/schema";
 import type { LinkedRepoInput } from "@/server/runtime/commands";
-import { hasRepo, requireRepo, type MaybeRepoProject } from "@/server/engine/repo";
+import {
+  hasRepo,
+  requireRepo,
+  type MaybeRepoProject,
+  type RepoProject,
+} from "@/server/engine/repo";
 
 /**
  * A resolved linked checkout. Identical to the wire payload on purpose:
@@ -280,11 +285,7 @@ function missingLinkedManifest() {
   );
 }
 
-async function readFrozenLinkedTarget(
-  db: AppDbOrTx,
-  target: LinkedRepoHostProject,
-  repo: LinkedRepoOwner,
-) {
+async function readFrozenLinkedTarget(db: AppDbOrTx, target: RepoProject, repo: LinkedRepoOwner) {
   if (!repo.verifiedOwner) return null;
   if (await projectHasRepositoryRows(db, target.id)) {
     if (!repo.defaultBranch) return null;
