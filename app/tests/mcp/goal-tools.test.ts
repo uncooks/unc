@@ -9591,17 +9591,12 @@ describe("collab child document references", () => {
             branch: "attachment",
           },
         );
-        expect(await childWireframeCitations(db, f.child.taskId)).toEqual(
-          expect.arrayContaining(
-            [wireframe, local].map((frame) =>
-              expect.objectContaining({
-                kind: "wireframeRevision",
-                wireframeRevisionId: frame.id,
-                independent: true,
-              }),
-            ),
-          ),
-        );
+        const pinned = await childWireframeCitations(db, f.child.taskId);
+        for (const frame of [wireframe, local])
+          expect(pinned.find((row) => row.wireframeRevisionId === frame.id)).toMatchObject({
+            kind: "wireframeRevision",
+            independent: true,
+          });
         expect(
           (await childAttachments(db, f.child.taskId))
             .filter((row) => row.kind === "document")
