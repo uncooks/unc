@@ -27,9 +27,11 @@ import { runSendBoundary } from "../helpers/runtime-command-mocks";
 import { TEST_CONNECTION_ID, testSignalContext } from "../helpers/runtime-signal";
 import { parseCommitRefData } from "@/lib/commit-artifact";
 import {
+  accountIntegrations,
   agents,
   artifacts,
   events,
+  externalFailureCauses,
   projects,
   runtimes,
   taskEffects,
@@ -179,6 +181,7 @@ async function openDb() {
 }
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   await destroyTestDatabase(pglite);
   pglite = undefined;
 });
@@ -2254,6 +2257,161 @@ describe("commit artifact reconcile after a base change at a standing head", () 
       fakeCtx(ctx.runtimeId),
     );
   }
+
+  async function pinSecondRepository(ctx: Awaited<ReturnType<typeof seed>>) {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const { insertProjectRemote } = await import("@/server/git/project-remotes");
+    const second = await ctx.db.transaction(async (tx) => {
+      const owner = {
+        accountId: ctx.accountId,
+        projectId: ctx.projectId,
+        origin: "https://github.com",
+        gitProvider: "github",
+        state: "attached",
+        defaultBranch: "main",
+      } as const;
+      await insertProjectRemote(tx, {
+        ...owner,
+        repoUrl: repository.repoUrl,
+        forgeRepoId: "1",
+      });
+      return insertProjectRemote(tx, {
+        ...owner,
+        name: "second",
+        repoUrl: "https://github.com/o/second",
+        forgeRepoId: "2",
+      });
+    });
+    const checkout = {
+      repoUrl: second.repoUrl,
+      verifiedOwner: { ...repository.verifiedOwner, repositoryId: "2" },
+    };
+    await ctx.db
+      .update(tasks)
+      .set({
+        remoteId: second.id,
+        deliveryCode: "required",
+        runtimeId: ctx.runtimeId,
+      })
+      .where(eq(tasks.id, ctx.taskId));
+    await ctx.db
+      .update(agents)
+      .set({
+        executionRepo: {
+          ...checkout,
+          kind: "git",
+          projectId: ctx.projectId,
+          effectiveRepoUrl: checkout.repoUrl,
+          gitProvider: "github",
+          defaultBranch: "main",
+          readOnly: false,
+        },
+      })
+      .where(eq(agents.id, ctx.coordinatorAgentId));
+    const appId = ulid();
+    const checkedAt = new Date().toISOString();
+    await ctx.db.insert(accountIntegrations).values({
+      id: appId,
+      accountId: ctx.accountId,
+      provider: "github_app",
+      externalId: "42",
+      displayName: "Second repository App",
+      accessMode: "all_projects",
+      config: {
+        targetLogin: "o",
+        targetType: "Organization",
+        repositorySelection: "selected",
+        suspendedAt: null,
+        boundByUserId: null,
+        coverageSyncedAt: checkedAt,
+        capabilities: {
+          events: null,
+          appPermissions: null,
+          permissions: { contents: "write" },
+          checkedAt,
+        },
+      },
+      coverage: [{ repoId: "2", fullName: "o/second", key: "o/second" }],
+    });
+    return { checkout, credentialKey: `app:${appId}` };
+  }
+
+  async function blockReconcile(
+    ctx: Awaited<ReturnType<typeof seed>>,
+    repoId: "1" | "2",
+    credentialKey: string,
+  ) {
+    await ctx.db.insert(externalFailureCauses).values({
+      id: ulid(),
+      accountId: ctx.accountId,
+      system: "git",
+      scopeKey: `repo:github:github.com:${repoId}`,
+      workKind: "commit_artifact_reconcile:ListBranchCommits",
+      credentialKey,
+      blockedAt: new Date(),
+      disposition: "access",
+    });
+  }
+
+  it("reconciles an amended stable head only on the task's pinned repository", async () => {
+    const ctx = await seedWithTwoCommits();
+    const { checkout, credentialKey } = await pinSecondRepository(ctx);
+    await blockReconcile(ctx, "1", credentialKey);
+    await ctx.db.update(projects).set({ repoUrl: null }).where(eq(projects.id, ctx.projectId));
+
+    await observeHead(ctx);
+    reply = fullReply;
+    expect(await runReconciles(ctx.db)).toEqual(["settled"]);
+
+    const { armCommitArtifactReconcileForBaseChange } =
+      await import("@/server/task-state/effects/commit-artifact-reconcile");
+    await ctx.db.transaction(async (tx) => {
+      await tx.update(tasks).set({ baseBranch: "release" }).where(eq(tasks.id, ctx.taskId));
+      expect(
+        await armCommitArtifactReconcileForBaseChange(tx, {
+          taskId: ctx.taskId,
+          baseBranch: "release",
+        }),
+      ).toBe(true);
+    });
+    expect(await runReconciles(ctx.db)).toEqual(["settled"]);
+    expect(sentCommands).toEqual(
+      ["main", "release"].map((baseBranch) =>
+        expect.objectContaining({ type: "ListBranchCommits", ...checkout, baseBranch }),
+      ),
+    );
+  });
+
+  it("blocks the pinned walk on its own credential's denial", async () => {
+    const ctx = await seedWithTwoCommits();
+    const { credentialKey } = await pinSecondRepository(ctx);
+    await observeHead(ctx);
+    await blockReconcile(ctx, "2", credentialKey);
+    await runEffectSweep(ctx.db, { kinds: ["commit_artifact_reconcile"] });
+    expect(sentCommands).toEqual([]);
+    expect(await effectRows(ctx.db, ctx.taskId)).toEqual([
+      expect.objectContaining({ state: "dead" }),
+    ]);
+  });
+
+  it("does not apply a pinned reply after the execution generation changes", async () => {
+    const ctx = await seedWithTwoCommits();
+    await pinSecondRepository(ctx);
+    await observeHead(ctx);
+    reply = fullReply;
+    beforeReply = async () => {
+      await ctx.db
+        .update(agents)
+        .set({ executionGeneration: sql`${agents.executionGeneration} + 1` })
+        .where(eq(agents.id, ctx.coordinatorAgentId));
+    };
+    expect(await runReconciles(ctx.db)).toEqual(["retry_scheduled"]);
+    expect(await rows(ctx.db, ctx.taskId)).toEqual([
+      expect.objectContaining({ sha: sha("a"), retired: false }),
+      expect.objectContaining({ sha: sha("b"), retired: false }),
+    ]);
+    expect(await runReconciles(ctx.db)).toEqual(["settled"]);
+  });
 
   /** Arm at the head and settle on a baseless walk that leaves `old` unpaired. */
   async function settlePartial(ctx: Awaited<ReturnType<typeof seed>>) {
