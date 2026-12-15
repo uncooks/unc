@@ -132,6 +132,7 @@ import {
   taskLifecycleStateFromRow,
 } from "@/server/engine/task-lifecycle-state";
 import {
+  findSuccessfulFollowupClosedOwner,
   readDeliverableReviewOwnerId,
   readLifecycleOwnerIds,
 } from "@/server/engine/task-owner-state";
@@ -319,42 +320,6 @@ function reopenedOwnerMatchesState(
     reopened.previousCycle === cycle - 1 &&
     reopened.reopenedAt.getTime() === state.phaseChangedAt.getTime()
   );
-}
-
-async function findSuccessfulFollowupClosedOwner(
-  db: AppDb | Tx,
-  taskId: string,
-  state: { cycle: number; closureCause: string; phaseChangedAt: Date },
-) {
-  const candidates = await db
-    .select({ id: events.id, createdAt: events.createdAt, payload: events.payload })
-    .from(events)
-    .where(
-      and(
-        eq(events.taskId, taskId),
-        eq(events.lifecycleSubjectKind, "task"),
-        eq(events.eventType, "TaskCompleted"),
-        sql`${events.payload}->>'cycle' = ${String(state.cycle)}`,
-      ),
-    );
-  const matches = candidates.flatMap((event) => {
-    const payload = taskLifecycleEventPayloadSchema.safeParse(event.payload);
-    return payload.success &&
-      payload.data.type === "TaskCompleted" &&
-      payload.data.cycle === state.cycle &&
-      payload.data.cause === state.closureCause &&
-      event.createdAt.getTime() === state.phaseChangedAt.getTime()
-      ? [
-          {
-            closedEventId: event.id,
-            closedAt: event.createdAt,
-            cycle: payload.data.cycle,
-            cause: payload.data.cause,
-          },
-        ]
-      : [];
-  });
-  return matches.length === 1 ? matches[0] : null;
 }
 
 async function findErrorRetryOwner(db: AppDb | Tx, taskId: string) {
