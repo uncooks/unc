@@ -8,11 +8,12 @@ import { freezeCodeTargetLaunch } from "@/server/engine/code-target-launch";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { setRuntimeStateStream } from "../helpers/runtime-fixtures";
 import { resolveGitCredential, setGitCredentialResolverForTests } from "@/server/git/credentials";
+import { RuntimeGitProvider } from "@/server/git/provider";
 import { spawnCredentialWitnesses } from "@/server/db/schema";
 import { effectRetryClock } from "../helpers/effect-retry-clock";
 import { connectTestRuntime } from "../helpers/runtime-fixtures";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
@@ -69,7 +70,7 @@ import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { releaseApprovedPlan } from "@/server/engine/plan";
 import { agentInputCapability } from "@/server/engine/agent-input-capability";
 import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
-import { scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
+import { FIXTURE_GIT_ROUTE, scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
 
 let db: TestDb;
 let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
@@ -85,12 +86,30 @@ afterAll(async () => {
 beforeEach(() => {
   runtimeMocks.authority = null;
   runtimeMocks.sendCommandWithAck.mockReset();
+  // Keep the forge result independent of the SpawnAgent socket send under test.
+  vi.spyOn(RuntimeGitProvider.prototype, "probe").mockImplementation(function (
+    this: RuntimeGitProvider,
+  ) {
+    const { provider, repoUrl } = this.repository;
+    if (
+      provider !== FIXTURE_GIT_ROUTE.verifiedOwner.provider ||
+      repoUrl !== FIXTURE_GIT_ROUTE.repoUrl
+    )
+      throw new Error("Unexpected repository in wake fixture");
+    return Promise.resolve({
+      gitProvider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
+      defaultBranch: "main",
+      repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+    });
+  });
 });
 
-async function insertWakeEffect(
-  options: { lifecycleOrigin?: boolean; verifiedGit?: boolean } = {},
-) {
-  const scaffold = await (options.verifiedGit ? scaffoldVerifiedGitTask : scaffoldTask)(db, {
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+async function insertWakeEffect(options: { lifecycleOrigin?: boolean } = {}) {
+  const scaffold = await scaffoldVerifiedGitTask(db, {
     withWorker: false,
     taskStatus: "running",
     coordinatorState: "unknown",
@@ -613,7 +632,6 @@ describe("runtime_wake SpawnAgent dispatch", () => {
     const other = await scaffoldTask(db, { withWorker: false });
     const [task] = await db.select().from(tasks).where(eq(tasks.id, fixture.taskId));
     if (!task) throw new Error("missing fixture");
-    const { projects } = await import("@/server/db/schema");
     const [scope] = await db.select().from(projects).where(eq(projects.id, task.projectId));
     if (!scope) throw new Error("missing account");
     await db.insert(members).values({
@@ -623,31 +641,28 @@ describe("runtime_wake SpawnAgent dispatch", () => {
       role: "member",
       createdAt: new Date(),
     });
-    let sends = 0;
-    runtimeMocks.sendCommandWithAck.mockImplementation(
-      async (_id, message, _timeout, _capability, _authority, before, fence) => {
-        await before?.();
-        await db
-          .update(runtimes)
-          .set({ accountId: scope.accountId, assigneeUserId: other.userId })
-          .where(eq(runtimes.id, fixture.runtimeId));
-        await fence?.(() => {
-          sends += 1;
-        });
-        return {
-          v: RUNTIME_PROTOCOL_VERSION,
-          kind: "commandAck",
-          commandId: message.commandId,
-          accepted: true,
-        };
-      },
-    );
-    await runEffectSweep(db, { effectIds: [fixture.effect.id], kinds: ["runtime_wake"], limit: 1 });
-    expect(sends).toBe(0);
+    const sends = countSends();
+    const changePlacement = vi.fn(async () => {
+      await db
+        .update(runtimes)
+        .set({ assigneeUserId: other.userId })
+        .where(eq(runtimes.id, fixture.runtimeId));
+    });
+    await runEffectSweep(db, {
+      effectIds: [fixture.effect.id],
+      kinds: ["runtime_wake"],
+      limit: 1,
+      afterRuntimeDispatchMarked: changePlacement,
+    });
+    expect(changePlacement).toHaveBeenCalledOnce();
+    const [runtime] = await db.select().from(runtimes).where(eq(runtimes.id, fixture.runtimeId));
+    expect(runtime?.assigneeUserId).toBe(other.userId);
+    expect(sends()).toBe(0);
   });
 
   it("sends the effect ULID unchanged in the real protocol envelope across a proven no-send retry", async () => {
-    const fixture = await insertWakeEffect({ verifiedGit: true });
+    vi.mocked(RuntimeGitProvider.prototype.probe).mockRestore();
+    const fixture = await insertWakeEffect();
     const outbound: ControlPlaneToRuntimeMessage[] = [];
     runtimeMocks.sendCommandWithAck.mockImplementation(
       async (_runtimeId, message, _timeout, _capability, _authority, before, fence) => {
@@ -887,7 +902,7 @@ describe("runtime_wake SpawnAgent dispatch", () => {
   });
 
   it("dispatches the approved-plan wake for a coordinator rested on idle TTL after a completed turn", async () => {
-    const scaffold = await scaffoldTask(db, {
+    const scaffold = await scaffoldVerifiedGitTask(db, {
       withWorker: false,
       taskStatus: "planning",
       coordinatorState: "unknown",
