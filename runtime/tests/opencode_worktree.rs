@@ -19,6 +19,9 @@
 //!     --test opencode_worktree -- --ignored --test-threads=1
 //! ```
 
+#[path = "support/repo_owner.rs"]
+mod repo_owner;
+
 use std::time::Duration;
 
 use unc_runtime::engine::RuntimeEngine;
@@ -141,6 +144,7 @@ async fn opencode_worktree_lifecycle() {
         mcp: McpConfig::default(),
         git: Some(GitConfig {
             repo_url: repo_url.clone(),
+            verified_owner: repo_owner::local(),
             git_token: Default::default(),
             auth_scheme: None,
             worktree: WorktreeKind::Branch {

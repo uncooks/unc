@@ -1,3 +1,6 @@
+#[path = "support/repo_owner.rs"]
+mod repo_owner;
+
 use std::fs;
 use std::process::Command as StdCommand;
 use std::time::Duration;
@@ -89,6 +92,7 @@ async fn worktree_monitoring_with_diffs() {
         mcp: McpConfig::default(),
         git: Some(GitConfig {
             repo_url: repo_url.clone(),
+            verified_owner: repo_owner::local(),
             git_token: Default::default(),
             auth_scheme: None,
             worktree: WorktreeKind::Branch {
@@ -270,6 +274,7 @@ async fn detached_worktree_still_reports_dirty_changes() {
         mcp: McpConfig::default(),
         git: Some(GitConfig {
             repo_url: repo_url.clone(),
+            verified_owner: repo_owner::local(),
             git_token: Default::default(),
             auth_scheme: None,
             worktree: WorktreeKind::Detached {
@@ -463,6 +468,7 @@ async fn spawn_detached_manager(
         mcp: McpConfig::default(),
         git: Some(GitConfig {
             repo_url: repo_url.to_string(),
+            verified_owner: repo_owner::local(),
             git_token: Default::default(),
             auth_scheme: None,
             worktree: WorktreeKind::Detached {
@@ -545,6 +551,7 @@ fn branch_spawn_command(
         mcp: McpConfig::default(),
         git: Some(GitConfig {
             repo_url: repo_url.into(),
+            verified_owner: repo_owner::local(),
             git_token: Default::default(),
             auth_scheme: None,
             worktree: WorktreeKind::Branch {
