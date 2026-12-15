@@ -634,6 +634,10 @@ pub type SshPushPermission<'a> =
     dyn Fn(Duration) -> Result<(), WorktreeCliError> + Send + Sync + 'a;
 
 impl PushTarget {
+    pub(crate) fn is_pinned_ssh(&self) -> bool {
+        self.credential.is_pinned_ssh()
+    }
+
     pub fn from_binding(
         binding: &RepoBinding,
         token: &str,
@@ -761,7 +765,8 @@ impl PushTarget {
 /// Push `refs/heads/<branch>` to origin with a lease.
 ///
 /// A best-effort pre-fetch (wildcard refspec + prune) brings tracking refs in
-/// sync first for HTTPS/local; SSH uses only a non-mutating ref advertisement.
+/// sync first for HTTPS/local; SSH requires [`push_branch_with_permission`]
+/// and uses only a non-mutating ref advertisement.
 /// Unpinned, the lease is the observed branch head. An absent SSH branch must
 /// stay absent up to negotiation so a concurrent creation is not overwritten. Pinned,
 /// the push sends exactly the commit a pre-push hook checked and leases on the

@@ -382,8 +382,28 @@ fn ssh_push_authenticates_from_memory_and_runs_no_repo_or_ssh_config_code() {
     let target = PushTarget::ssh_pinned_url(&url, &private, &pins, proof.clone()).unwrap();
     let bad_key = PushTarget::ssh_pinned_url(&url, &other_private, &pins, proof.clone()).unwrap();
 
-    // A key the forge does not know fails authentication.
-    let rejected = repo::push_branch(&bare, &bad_key, "feature", None, None, None, None);
+    // The transport cannot start a pinned SSH push without a final check.
+    services.lock().unwrap().clear();
+    let ungated = repo::push_branch(&bare, &target, "feature", None, None, None, None).unwrap_err();
+    assert_eq!(
+        ungated.error_class(),
+        unc_runtime::types::ErrorClass::PermissionDenied
+    );
+    assert!(services.lock().unwrap().is_empty());
+
+    // A key the forge does not know fails authentication before asking permission.
+    let unexpected =
+        |_| panic!("final permission requested without an authenticated advertisement");
+    let rejected = repo::push_branch_with_permission(
+        &bare,
+        &bad_key,
+        "feature",
+        None,
+        None,
+        None,
+        None,
+        Some(&unexpected),
+    );
     assert!(rejected.is_err(), "unknown key must not authenticate");
     assert_eq!(
         git(&forge_repo, &["rev-parse", "refs/heads/feature"]),
@@ -404,8 +424,17 @@ fn ssh_push_authenticates_from_memory_and_runs_no_repo_or_ssh_config_code() {
         ],
     );
     git(&forge_repo, &["update-ref", "refs/heads/feature", &moved]);
-    let error = repo::push_branch(&bare, &target, "feature", None, Some(&expected), None, None)
-        .unwrap_err();
+    let error = repo::push_branch_with_permission(
+        &bare,
+        &target,
+        "feature",
+        None,
+        Some(&expected),
+        None,
+        None,
+        Some(&|_| panic!("final permission requested for a failed lease")),
+    )
+    .unwrap_err();
     assert_eq!(
         error.error_class(),
         unc_runtime::types::ErrorClass::RemoteHeadMoved
@@ -627,7 +656,7 @@ fn ssh_push_authenticates_from_memory_and_runs_no_repo_or_ssh_config_code() {
         None,
     )
     .expect("passing hook");
-    let pushed = unc_runtime::repo::push_branch(
+    let pushed = repo::push_branch_with_permission(
         &bare,
         &target,
         "feature",
@@ -635,6 +664,7 @@ fn ssh_push_authenticates_from_memory_and_runs_no_repo_or_ssh_config_code() {
         None,
         None,
         None,
+        Some(&|_| Ok(())),
     )
     .expect("pinned ssh push");
     assert_eq!(pushed, next);

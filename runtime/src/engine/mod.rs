@@ -11252,8 +11252,8 @@ impl RuntimeEngine {
             PushWorkspace::admit(selected, path, evidence)
         })
         .await?;
-        let (target, auth_scheme, ssh) = match job.credential {
-            GitPushCredential::Token(target, auth_scheme) => (target, auth_scheme, false),
+        let (target, auth_scheme) = match job.credential {
+            GitPushCredential::Token(target, auth_scheme) => (target, auth_scheme),
             GitPushCredential::Ssh(_, key) => {
                 let witness = workspace.clone();
                 let target = repo::RepoTransport::ssh_verified(
@@ -11262,7 +11262,7 @@ impl RuntimeEngine {
                     self.ssh_host_pins()?,
                     Arc::new(move || witness.verify().map(|_| ())),
                 )?;
-                (target, None, true)
+                (target, None)
             }
         };
         let job = RunningGitPush {
@@ -11273,7 +11273,6 @@ impl RuntimeEngine {
             hook_timeout: job.hook_timeout,
             target,
             auth_scheme,
-            ssh,
             ca_bundle: self.upstream_transport().ca_bundle,
             merge_check_base: job.merge_check_base,
             credential_expires_at: job.credential_expires_at,
@@ -12911,7 +12910,6 @@ struct GitPushJob {
 
 /// A push that owns its branch reservation and active transport credential.
 struct RunningGitPush {
-    ssh: bool,
     repo_url: String,
     verified_owner: crate::types::VerifiedRepoOwner,
     branch: String,
@@ -12975,37 +12973,38 @@ async fn run_git_push_job(
 ) -> Result<String> {
     let mut target = Arc::new(job.target);
     let bucket = workspace.selected.bucket().to_owned();
-    let ssh_permission: Option<Arc<repo::SshPushPermission<'static>>> = job.ssh.then(|| {
-        let registry = ssh_permissions.clone();
-        let signals = signal_tx.clone();
-        let push_id = job.push_id.clone();
-        let witness = workspace.clone();
-        let runtime = tokio::runtime::Handle::current();
-        let consumed = AtomicBool::new(false);
-        Arc::new(move |remaining: Duration| {
-            let deadline = std::time::Instant::now() + remaining;
-            if consumed.swap(true, Ordering::SeqCst) {
-                return Err(crate::types::WorktreeCliError::PermissionDenied(
-                    "SSH push permission already consumed".into(),
-                ));
-            }
-            witness.verify()?;
-            runtime.block_on(registry.request(
-                &push_id,
-                &signals,
-                deadline.saturating_duration_since(std::time::Instant::now()),
-            ))?;
-            witness.verify()?;
-            registry.check_open()?;
-            if std::time::Instant::now() >= deadline {
-                return Err(crate::types::WorktreeCliError::Transport {
-                    message: "SSH push permission deadline elapsed".into(),
-                    transient: true,
-                });
-            }
-            Ok(())
-        }) as Arc<repo::SshPushPermission<'static>>
-    });
+    let ssh_permission: Option<Arc<repo::SshPushPermission<'static>>> =
+        target.is_pinned_ssh().then(|| {
+            let registry = ssh_permissions.clone();
+            let signals = signal_tx.clone();
+            let push_id = job.push_id.clone();
+            let witness = workspace.clone();
+            let runtime = tokio::runtime::Handle::current();
+            let consumed = AtomicBool::new(false);
+            Arc::new(move |remaining: Duration| {
+                let deadline = std::time::Instant::now() + remaining;
+                if consumed.swap(true, Ordering::SeqCst) {
+                    return Err(crate::types::WorktreeCliError::PermissionDenied(
+                        "SSH push permission already consumed".into(),
+                    ));
+                }
+                witness.verify()?;
+                runtime.block_on(registry.request(
+                    &push_id,
+                    &signals,
+                    deadline.saturating_duration_since(std::time::Instant::now()),
+                ))?;
+                witness.verify()?;
+                registry.check_open()?;
+                if std::time::Instant::now() >= deadline {
+                    return Err(crate::types::WorktreeCliError::Transport {
+                        message: "SSH push permission deadline elapsed".into(),
+                        transient: true,
+                    });
+                }
+                Ok(())
+            }) as Arc<repo::SshPushPermission<'static>>
+        });
     let landed = {
         let (witness, target, branch) = (workspace.clone(), target.clone(), job.branch.clone());
         let expected_remote_head_sha = job.expected_remote_head_sha.clone();
