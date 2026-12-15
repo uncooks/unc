@@ -3,7 +3,7 @@ import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import type { HardDeleteSettlement } from "@/server/engine/hard-delete";
 import { lockProjectRoutingLoopDeletion } from "@/server/integrations/routing/project-deletion";
 import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
-import { asc, eq, sql } from "drizzle-orm";
+import { asc, eq, inArray, or, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import {
   documentBindings,
@@ -57,9 +57,18 @@ export async function lockProjectArtifactDeletion(
   tx: Tx,
   projectIds: readonly string[],
   beforeCounters?: () => Promise<HardDeleteSettlement> | Promise<void>,
+  options: { releaseTaskIds?: readonly string[] } = {},
 ): Promise<HardDeleteSettlement> {
   const ordered = [...new Set(projectIds)].sort();
   await lockProjectDeletionGraph(tx, ordered);
+  if (options.releaseTaskIds?.length) {
+    await tx
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(or(inArray(tasks.projectId, ordered), inArray(tasks.id, options.releaseTaskIds)))
+      .orderBy(...parentFirstTaskOrder)
+      .for(TASK_ROW_LOCK, { noWait: true });
+  }
   for (const projectId of ordered) {
     await tx
       .select({ id: tasks.id })

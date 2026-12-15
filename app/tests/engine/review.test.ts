@@ -47,7 +47,7 @@ import {
   runtimes,
   taskEffects,
   taskFollowupCycleOwners,
-  taskDocumentAttachments,
+  taskAttachments,
   taskStates,
   tasks,
   todos,
@@ -1645,8 +1645,8 @@ describe("reopenCompletedTaskForAgent", () => {
       });
       const [attachment] = await db
         .select()
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.id, grant.attachment.id));
+        .from(taskAttachments)
+        .where(eq(taskAttachments.id, grant.attachment.id));
       expect(attachment?.consumedRevisionId).toBe(current.revision.id);
       const [input] = await db
         .select()

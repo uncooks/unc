@@ -1,3 +1,4 @@
+import { findWireframeCitationInTransaction } from "@/server/engine/wireframe-attachments";
 import { seedTaskOwners } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -8,7 +9,7 @@ import { createWireframe as createNeutralElements, wireframeCopy } from "@/lib/w
 import {
   projectLinks,
   tasks,
-  taskWireframeAttachments,
+  taskAttachments,
   validationFindings,
   validations,
 } from "@/server/db/schema";
@@ -144,6 +145,36 @@ describe("wireframe ref ingress authority", () => {
     );
   }
 
+  it("recognizes an exact foreign grant only for its recipient and revision", async () => {
+    const draft = await createDraft(target, "Exact foreign citation");
+    const id = ulid();
+    const grant = {
+      accountId: host.accountId,
+      taskProjectId: host.projectId,
+      taskId: host.taskId,
+      sourceProjectId: target.projectId,
+      wireframeId: draft.wireframeId,
+    };
+    await db.insert(taskAttachments).values({
+      ...grant,
+      id,
+      kind: "wireframeRevision",
+      wireframeRole: "citation",
+      wireframeRevisionId: draft.id,
+      independent: true,
+    });
+    const check = (taskId: string, requestedRevisionId: string | null) =>
+      db.transaction((tx) =>
+        findWireframeCitationInTransaction(tx, { ...grant, taskId, requestedRevisionId }),
+      );
+    await expect(check(host.taskId, draft.id)).resolves.toEqual({ id, taskId: host.taskId });
+    await expect(check(host.taskId, null)).resolves.toBeNull();
+    await expect(check(host.taskId, "different-revision")).resolves.toBeNull();
+    await expect(check(secondHostTaskId, draft.id)).resolves.toBeNull();
+    await db.delete(taskAttachments).where(eq(taskAttachments.id, id));
+    await expect(check(host.taskId, draft.id)).resolves.toBeNull();
+  });
+
   it("lets an account member attach an unassociated same-project draft", async () => {
     const draft = await createDraft(host, "Human draft");
     const results = await cite({
@@ -163,8 +194,8 @@ describe("wireframe ref ingress authority", () => {
     expect(
       await db
         .select()
-        .from(taskWireframeAttachments)
-        .where(eq(taskWireframeAttachments.wireframeId, draft.wireframeId)),
+        .from(taskAttachments)
+        .where(eq(taskAttachments.wireframeId, draft.wireframeId)),
     ).toHaveLength(1);
   });
 
@@ -188,8 +219,8 @@ describe("wireframe ref ingress authority", () => {
     expect(
       await db
         .select()
-        .from(taskWireframeAttachments)
-        .where(eq(taskWireframeAttachments.wireframeId, draft.wireframeId)),
+        .from(taskAttachments)
+        .where(eq(taskAttachments.wireframeId, draft.wireframeId)),
     ).toHaveLength(2);
   });
 
@@ -206,8 +237,8 @@ describe("wireframe ref ingress authority", () => {
     expect(
       await db
         .select()
-        .from(taskWireframeAttachments)
-        .where(eq(taskWireframeAttachments.wireframeId, draft.wireframeId)),
+        .from(taskAttachments)
+        .where(eq(taskAttachments.wireframeId, draft.wireframeId)),
     ).toHaveLength(2);
   });
 
@@ -248,8 +279,8 @@ describe("wireframe ref ingress authority", () => {
     expect(
       await db
         .select()
-        .from(taskWireframeAttachments)
-        .where(eq(taskWireframeAttachments.wireframeId, draft.wireframeId)),
+        .from(taskAttachments)
+        .where(eq(taskAttachments.wireframeId, draft.wireframeId)),
     ).toHaveLength(2);
   });
 
@@ -265,8 +296,8 @@ describe("wireframe ref ingress authority", () => {
     expect(
       await db
         .select()
-        .from(taskWireframeAttachments)
-        .where(eq(taskWireframeAttachments.wireframeId, draft.wireframeId)),
+        .from(taskAttachments)
+        .where(eq(taskAttachments.wireframeId, draft.wireframeId)),
     ).toHaveLength(0);
   });
 
@@ -297,9 +328,9 @@ describe("wireframe ref ingress authority", () => {
     expect(
       await db
         .select()
-        .from(taskWireframeAttachments)
-        .where(eq(taskWireframeAttachments.wireframeId, linked.wireframeId)),
-    ).toMatchObject([{ projectId: target.projectId, taskId: target.taskId }]);
+        .from(taskAttachments)
+        .where(eq(taskAttachments.wireframeId, linked.wireframeId)),
+    ).toMatchObject([{ taskProjectId: target.projectId, taskId: target.taskId }]);
     await expect(
       resolveWireframeReadAuthority(db, {
         hostProjectId: host.projectId,
@@ -371,11 +402,11 @@ describe("wireframe ref ingress authority", () => {
     expect(
       await db
         .select()
-        .from(taskWireframeAttachments)
+        .from(taskAttachments)
         .where(
           and(
-            eq(taskWireframeAttachments.taskId, host.taskId),
-            eq(taskWireframeAttachments.wireframeId, draft.wireframeId),
+            eq(taskAttachments.taskId, host.taskId),
+            eq(taskAttachments.wireframeId, draft.wireframeId),
           ),
         ),
     ).toHaveLength(0);

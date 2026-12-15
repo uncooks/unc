@@ -2,7 +2,12 @@ import { serverEnv } from "@/env/server";
 import { and, eq } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { agents, artifacts, projects, tasks } from "@/server/db/schema";
-import { resolveArtifactBlob, runtimeArtifactFileUrl } from "@/server/engine/artifact-file";
+import {
+  authorizeArtifactAttachmentRead,
+  resolveArtifactBlob,
+  runtimeArtifactFileUrl,
+} from "@/server/engine/artifact-file";
+import type { RefReadAuthority } from "@/server/engine/ref-read-scope";
 import { attachTaskRefCommand, sendRuntimeCommand } from "@/server/runtime/commands";
 import {
   attachTaskRefResultSchema,
@@ -36,6 +41,8 @@ interface CallingRuntimeOwner {
 
 export interface TaskRefSourceRuntimeAuthority extends CallingRuntimeOwner {
   spawnIncarnationId: string;
+  accountId: string;
+  hostProjectId: string;
 }
 
 interface MaterializeArtifactRefOptions extends CallingRuntimeOwner {
@@ -59,6 +66,8 @@ export interface AttachArtifactRefToRuntimeOptions {
   sourceProjectId: string;
   sourceProjectSlug: string;
   seq: number;
+  /** Pass the DB-only read proof for the originally requested artifact. */
+  readProof?: RefReadAuthority;
 }
 
 /** The exact POSIX suffix Rust derives for an AttachTaskRef source. */
@@ -82,6 +91,8 @@ async function materializeArtifactRefToRuntime(
       wireName: agents.wireName,
       taskNumber: tasks.number,
       taskProjectSlug: projects.slug,
+      hostProjectId: projects.id,
+      accountId: projects.accountId,
     })
     .from(agents)
     .innerJoin(tasks, and(eq(tasks.id, agents.taskId), eq(tasks.id, opts.taskId)))
@@ -113,6 +124,8 @@ async function materializeArtifactRefToRuntime(
     runtimeId: opts.runtimeId,
     expectedExecutionGeneration: opts.expectedExecutionGeneration,
     spawnIncarnationId: caller.spawnIncarnationId,
+    hostProjectId: caller.hostProjectId,
+    accountId: caller.accountId,
   });
 
   const ack = await sendRuntimeCommand(
@@ -147,6 +160,7 @@ export async function attachArtifactRefToRuntime(
   opts: AttachArtifactRefToRuntimeOptions,
 ): Promise<string> {
   const ref = formatArtifactRef(opts.sourceProjectSlug, opts.seq);
+  const proof = opts.readProof;
   return materializeArtifactRefToRuntime(db, {
     agentId: opts.callingAgentId,
     taskId: opts.callingTaskId,
@@ -166,7 +180,15 @@ export async function attachArtifactRefToRuntime(
         )
         .where(and(eq(artifacts.projectId, opts.sourceProjectId), eq(artifacts.seq, opts.seq)))
         .limit(1);
-      if (!selected) throw new TaskRefUnavailableError(ref, "missing_artifact");
+      if (
+        !selected ||
+        (proof &&
+          (proof.target.key?.kind !== "artifact" ||
+            proof.target.key.artifactId !== selected.artifact.id ||
+            proof.target.project.id !== opts.sourceProjectId ||
+            proof.target.ownerTaskId !== selected.artifact.taskId))
+      )
+        throw new TaskRefUnavailableError(ref, "missing_artifact");
 
       const stored = await resolveArtifactBlob(db, selected.artifact);
       if (!stored) throw new TaskRefUnavailableError(ref, "missing_file");
@@ -178,7 +200,30 @@ export async function attachArtifactRefToRuntime(
       return {
         source,
         sizeBytes: stored.size,
-        mintUrl: () => runtimeArtifactFileUrl(selected.artifact.id),
+        mintUrl: async (caller) => {
+          if (proof?.branch !== "attachment") return runtimeArtifactFileUrl(selected.artifact.id);
+          const scope = {
+            accountId: caller.accountId,
+            hostProjectId: caller.hostProjectId,
+            taskId: caller.taskId,
+            agentId: caller.agentId,
+            runtimeId: caller.runtimeId,
+            executionGeneration: caller.expectedExecutionGeneration,
+            spawnIncarnationId: caller.spawnIncarnationId,
+            sourceProjectId: opts.sourceProjectId,
+            sourceTaskId: selected.artifact.taskId,
+            sourceRef: ref,
+            attachmentId: proof.attachmentId,
+          };
+          const current = await authorizeArtifactAttachmentRead(db, selected.artifact.id, scope);
+          if (
+            !current ||
+            current.blobId !== selected.artifact.blobId ||
+            current.type !== selected.artifact.type
+          )
+            throw new TaskRefUnavailableError(ref, "missing_artifact");
+          return runtimeArtifactFileUrl(current.id, scope);
+        },
       };
     },
   });

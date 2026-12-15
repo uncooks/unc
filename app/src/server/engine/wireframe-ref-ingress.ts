@@ -1,3 +1,9 @@
+import { projectAccessSql } from "@/server/db/normal-work-authority";
+import {
+  releaseWireframeSetupParticipation,
+  upsertWireframeParticipation,
+  wireframeParticipationSql,
+} from "@/server/engine/wireframe-attachments";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { and, eq, inArray } from "drizzle-orm";
 import {
@@ -12,7 +18,7 @@ import {
   projectLinks,
   projects,
   tasks,
-  taskWireframeAttachments,
+  taskAttachments,
   wireframeRevisions,
   wireframes,
 } from "@/server/db/schema";
@@ -39,10 +45,14 @@ export interface AuthorizedWireframeReference {
 export interface AssociateWireframeReferencesInput extends AuthorControlledWireframeText {
   taskId: string;
   actor: WireframeCitationActor;
+  participationOrigin?: "setup" | "independent";
+  /** Prelock local identities removed by this setup edit together with new citations. */
+  previousSetupMarkdown?: string;
 }
 
 interface HostTaskAuthority {
   projectId: string;
+  projectSlug: string;
   accountId: string;
 }
 
@@ -62,6 +72,7 @@ async function lockHostTask(tx: Tx, taskId: string): Promise<HostTaskAuthority> 
   const [host] = await tx
     .select({
       projectId: tasks.projectId,
+      projectSlug: projects.slug,
       accountId: projects.accountId,
     })
     .from(tasks)
@@ -89,7 +100,7 @@ async function requireHumanMembership(
 
 async function lockDirectLink(
   tx: Tx,
-  host: HostTaskAuthority,
+  host: Pick<HostTaskAuthority, "accountId" | "projectId">,
   targetProjectId: string,
 ): Promise<void> {
   const [link] = await tx
@@ -115,7 +126,13 @@ async function resolveTargetProject(
   const [project] = await tx
     .select({ id: projects.id, slug: projects.slug })
     .from(projects)
-    .where(and(eq(projects.accountId, accountId), eq(projects.slug, projectSlug)))
+    .where(
+      and(
+        eq(projects.accountId, accountId),
+        eq(projects.slug, projectSlug),
+        projectAccessSql(projects.id),
+      ),
+    )
     .limit(1);
   if (!project) throw unavailable();
   return project;
@@ -125,7 +142,7 @@ async function resolveRevision(
   tx: Tx,
   target: { id: string; slug: string },
   ref: ParsedWireframeReference,
-  lock: "update" | "key share",
+  lock: "no key update" | "key share",
 ): Promise<ResolvedWireframeTarget> {
   const identityRows = await tx
     .select({
@@ -161,12 +178,12 @@ async function resolveRevision(
   };
 }
 
-async function requireAttached(tx: Tx, wireframeId: string): Promise<void> {
+async function requireParticipation(tx: Tx, wireframeId: string): Promise<void> {
   const [attachment] = await tx
-    .select({ taskId: taskWireframeAttachments.taskId })
-    .from(taskWireframeAttachments)
-    .where(eq(taskWireframeAttachments.wireframeId, wireframeId))
-    .for("key share", { of: taskWireframeAttachments })
+    .select({ taskId: taskAttachments.taskId })
+    .from(taskAttachments)
+    .where(and(eq(taskAttachments.wireframeId, wireframeId), wireframeParticipationSql()))
+    .for("key share", { of: taskAttachments })
     .limit(1);
   if (!attachment) throw unavailable();
 }
@@ -209,26 +226,57 @@ async function resolveWireframeReferencesInTransaction(
   const host = await lockHostTask(tx, input.taskId);
   await requireHumanMembership(tx, host.accountId, input.actor);
 
+  if (attach) {
+    const previousRefs =
+      input.previousSetupMarkdown === undefined
+        ? []
+        : extractWireframeReferences({
+            kind: "author_controlled_wireframe_text",
+            markdown: input.previousSetupMarkdown,
+          });
+    const localSequences = [
+      ...new Set(
+        [...refs, ...previousRefs]
+          .filter((ref) => ref.projectSlug === host.projectSlug)
+          .map((ref) => ref.wireframeSequence),
+      ),
+    ];
+    if (localSequences.length > 1) {
+      // Hold local create/remove participants in the same order as retention.
+      await tx
+        .select({ id: wireframes.id })
+        .from(wireframes)
+        .where(
+          and(eq(wireframes.projectId, host.projectId), inArray(wireframes.seq, localSequences)),
+        )
+        .orderBy(wireframes.id)
+        .for("no key update");
+    }
+  }
+
   const results: AuthorizedWireframeReference[] = [];
   const seen = new Set<string>();
   for (const ref of refs) {
     const targetProject = await resolveTargetProject(tx, host.accountId, ref.projectSlug);
     const linked = targetProject.id !== host.projectId;
     if (linked) await lockDirectLink(tx, host, targetProject.id);
-    const target = await resolveRevision(tx, targetProject, ref, linked ? "key share" : "update");
-    if (linked || input.actor.kind !== "human") await requireAttached(tx, target.identityId);
+    const target = await resolveRevision(
+      tx,
+      targetProject,
+      ref,
+      linked ? "key share" : "no key update",
+    );
+    if (linked || input.actor.kind !== "human") await requireParticipation(tx, target.identityId);
 
     if (!linked && attach) {
-      await tx
-        .insert(taskWireframeAttachments)
-        .values({
-          projectId: host.projectId,
-          taskId: input.taskId,
-          wireframeId: target.identityId,
-        })
-        .onConflictDoNothing({
-          target: [taskWireframeAttachments.taskId, taskWireframeAttachments.wireframeId],
-        });
+      await upsertWireframeParticipation(tx, {
+        accountId: host.accountId,
+        projectId: host.projectId,
+        taskId: input.taskId,
+        wireframeId: target.identityId,
+        origin: input.participationOrigin ?? "independent",
+        userId: input.actor.kind === "human" ? input.actor.userId : undefined,
+      });
     }
 
     const result = authorized(ref, target, linked);
@@ -241,11 +289,7 @@ async function resolveWireframeReferencesInTransaction(
   return results;
 }
 
-/**
- * Delete this task's attachment rows for same-project wireframes whose last
- * ref left the author text. Linked-project wireframes never had a row here.
- * The wireframe stays and shows in the project's unattached recovery list.
- */
+/** Release only setup participation; independent usage and citations are separate. */
 export async function detachRemovedWireframeReferencesInTransaction(
   tx: Tx,
   input: { taskId: string; previousMarkdown: string; nextMarkdown: string },
@@ -262,35 +306,21 @@ export async function detachRemovedWireframeReferencesInTransaction(
   if (removed.size === 0) return false;
 
   const host = await lockHostTask(tx, input.taskId);
-  const [hostProject] = await tx
-    .select({ slug: projects.slug })
-    .from(projects)
-    .where(eq(projects.id, host.projectId))
-    .limit(1);
-  if (!hostProject) return false;
   const sequences = [...removed.values()]
-    .filter((ref) => ref.projectSlug === hostProject.slug)
+    .filter((ref) => ref.projectSlug === host.projectSlug)
     .map((ref) => ref.wireframeSequence);
   if (sequences.length === 0) return false;
-  const deleted = await tx
-    .delete(taskWireframeAttachments)
-    .where(
-      and(
-        eq(taskWireframeAttachments.projectId, host.projectId),
-        eq(taskWireframeAttachments.taskId, input.taskId),
-        inArray(
-          taskWireframeAttachments.wireframeId,
-          tx
-            .select({ id: wireframes.id })
-            .from(wireframes)
-            .where(
-              and(eq(wireframes.projectId, host.projectId), inArray(wireframes.seq, sequences)),
-            ),
-        ),
-      ),
-    )
-    .returning();
-  return deleted.length > 0;
+  const identities = await tx
+    .select({ id: wireframes.id })
+    .from(wireframes)
+    .where(and(eq(wireframes.projectId, host.projectId), inArray(wireframes.seq, sequences)))
+    .orderBy(wireframes.id)
+    .for("no key update");
+  return releaseWireframeSetupParticipation(tx, {
+    projectId: host.projectId,
+    taskId: input.taskId,
+    wireframeIds: identities.map(({ id }) => id),
+  });
 }
 
 /** Resolve every ref without creating task attachment rows. */
@@ -328,7 +358,13 @@ async function resolveReadInTransaction(
   const [host] = await tx
     .select({ id: projects.id, accountId: projects.accountId })
     .from(projects)
-    .where(and(eq(projects.id, input.hostProjectId), eq(projects.accountId, input.accountId)))
+    .where(
+      and(
+        eq(projects.id, input.hostProjectId),
+        eq(projects.accountId, input.accountId),
+        projectAccessSql(projects.id),
+      ),
+    )
     .limit(1);
   if (!host) throw unavailable();
   const targetProject = await resolveTargetProject(tx, host.accountId, ref.projectSlug);
@@ -337,7 +373,7 @@ async function resolveReadInTransaction(
     await lockDirectLink(tx, { projectId: host.id, accountId: host.accountId }, targetProject.id);
   }
   const target = await resolveRevision(tx, targetProject, ref, "key share");
-  await requireAttached(tx, target.identityId);
+  await requireParticipation(tx, target.identityId);
   return authorized(ref, target, linked);
 }
 

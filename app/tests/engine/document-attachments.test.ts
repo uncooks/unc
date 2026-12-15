@@ -1,8 +1,9 @@
+import { activeDocumentTaskAttachmentSql } from "@/server/db/task-attachment-rows";
 import { createParticipationPeer } from "../helpers/task-participation";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { seedMcpSecrets } from "../helpers/secrets";
 import { afterEach, describe, expect, it } from "vitest";
-import { and, asc, desc, eq, isNull } from "drizzle-orm";
+import { and, asc, desc, eq } from "drizzle-orm";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { registerMcpTools } from "@/server/mcp/register-tools";
 import { ulid } from "ulid";
@@ -17,7 +18,7 @@ import {
   projectIntegrations,
   projects,
   tasks,
-  taskDocumentAttachments,
+  taskAttachments,
   documentProposals,
   documents,
 } from "@/server/db/schema";
@@ -286,8 +287,8 @@ describe("document-attachments", () => {
       });
       const [revoked] = await db
         .select()
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.id, initial.attachment.id));
+        .from(taskAttachments)
+        .where(eq(taskAttachments.id, initial.attachment.id));
       expect(revoked).toMatchObject({ firstConsumedRevisionId: first.revision.id });
       expect(revoked?.revokedAt).not.toBeNull();
     });
@@ -455,11 +456,11 @@ describe("document-attachments", () => {
       ).rejects.toThrow(/document not found|attachment task not found/i);
       const active = await db
         .select({
-          role: taskDocumentAttachments.role,
-          agentAccess: taskDocumentAttachments.agentAccess,
+          role: taskAttachments.role,
+          agentAccess: taskAttachments.agentAccess,
         })
-        .from(taskDocumentAttachments)
-        .where(isNull(taskDocumentAttachments.revokedAt));
+        .from(taskAttachments)
+        .where(activeDocumentTaskAttachmentSql(taskAttachments));
       expect(active).toEqual([{ role: "reference", agentAccess: "read" }]);
       const accessEvents = await db
         .select({ payload: events.payload })
@@ -597,7 +598,7 @@ describe("document-attachments", () => {
           },
         ),
       ).rejects.toThrow(/document not found|attachment task not found/i);
-      expect(await db.select().from(taskDocumentAttachments)).toEqual([]);
+      expect(await db.select().from(taskAttachments)).toEqual([]);
     });
 
     it("lists attachable documents only inside the task account and refuses non-members", async () => {
@@ -629,7 +630,7 @@ describe("document-attachments", () => {
         [first.id, second.id].sort(),
       );
       expect(listed.map((document) => document.documentId)).not.toContain(foreignDoc.id);
-      const beforeSearch = await db.select().from(taskDocumentAttachments);
+      const beforeSearch = await db.select().from(taskAttachments);
       const preTaskListed = await listAttachableDocuments(db, {
         userId: source.userId,
         projectId: host.projectId,
@@ -639,7 +640,7 @@ describe("document-attachments", () => {
         [first.id, second.id].sort(),
       );
       expect(preTaskListed.every((document) => document.attachmentId === null)).toBe(true);
-      expect(await db.select().from(taskDocumentAttachments)).toEqual(beforeSearch);
+      expect(await db.select().from(taskAttachments)).toEqual(beforeSearch);
       await expect(
         listAttachableDocuments(db, { userId: foreign.userId, taskId: host.taskId }),
       ).rejects.toThrow(/attachment task not found/i);
@@ -783,8 +784,8 @@ describe("document-attachments", () => {
       );
       const [stored] = await db
         .select()
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.id, granted.attachment.id));
+        .from(taskAttachments)
+        .where(eq(taskAttachments.id, granted.attachment.id));
       expect(stored?.consumedRevisionId).toBe(first.revision.id);
       expect(
         await db
@@ -1242,8 +1243,8 @@ describe("document-proposals", () => {
       });
       const [revoked] = await db
         .select()
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.documentId, library.id));
+        .from(taskAttachments)
+        .where(eq(taskAttachments.documentId, library.id));
       expect(revoked?.revokedAt).toBeInstanceOf(Date);
       await expect(updateDocumentProposal(db, session, input, replayCommand)).rejects.toThrow(
         /unavailable/i,

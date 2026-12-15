@@ -5,7 +5,7 @@ import {
   documentProposals,
   resultAttempts,
   resultItems,
-  taskDocumentAttachments,
+  taskAttachments,
 } from "@/server/db/schema";
 import {
   createDocumentAsHuman,
@@ -208,9 +208,9 @@ describe("Result revision item bases", () => {
     const { db, f } = await setup();
     await expect(collect(db, f, f.second.resultRef)).rejects.toThrow(/current|stale/i);
     await db
-      .update(taskDocumentAttachments)
+      .update(taskAttachments)
       .set({ revokedAt: new Date(), revokedByUserId: f.task.userId })
-      .where(eq(taskDocumentAttachments.id, f.grant.attachment.id));
+      .where(eq(taskAttachments.id, f.grant.attachment.id));
     await expect(submitRevisionResult(db, f)).rejects.toThrow(/related/i);
     expect(await db.select().from(resultAttempts)).toEqual([]);
     expect(await db.select().from(resultItems)).toEqual([]);
@@ -220,8 +220,8 @@ describe("Result revision item bases", () => {
     async function attachment(db: TestDb, f: Fixture) {
       const [row] = await db
         .select()
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.id, f.grant.attachment.id));
+        .from(taskAttachments)
+        .where(eq(taskAttachments.id, f.grant.attachment.id));
       return row;
     }
     function directUpdate(db: TestDb, f: Fixture, version: number, body: string) {

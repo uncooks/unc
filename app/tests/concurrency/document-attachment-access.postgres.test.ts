@@ -139,7 +139,7 @@ describePostgres("document attachment access update", () => {
       revoked: boolean;
     }>(
       `select role, agent_access, consumed_revision_id, revoked_at is not null as revoked
-       from task_document_attachments where id = $1`,
+       from task_attachments where id = $1`,
       [attachmentId],
     );
   }

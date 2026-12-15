@@ -1,10 +1,11 @@
+import { activeDocumentTaskAttachmentSql } from "@/server/db/task-attachment-rows";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import { createHash } from "node:crypto";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import { mintTaskEventId } from "@/server/engine/events";
-import { events, taskDocumentAttachments, taskEffects, todos } from "@/server/db/schema";
+import { events, taskAttachments, taskEffects, todos } from "@/server/db/schema";
 import { grantDocumentAttachmentAsHuman } from "@/server/engine/document-attachments";
 import { mcpAskUser, mcpRequestDocumentAccess } from "@/server/engine/todo-create";
 import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestration";
@@ -241,12 +242,12 @@ describe("document access request answers", () => {
     const attachment = async (documentId: string) => {
       const [row] = await db
         .select()
-        .from(taskDocumentAttachments)
+        .from(taskAttachments)
         .where(
           and(
-            eq(taskDocumentAttachments.taskId, s.taskId),
-            eq(taskDocumentAttachments.documentId, documentId),
-            isNull(taskDocumentAttachments.revokedAt),
+            eq(taskAttachments.taskId, s.taskId),
+            eq(taskAttachments.documentId, documentId),
+            activeDocumentTaskAttachmentSql(taskAttachments),
           ),
         );
       return row;

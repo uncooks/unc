@@ -7,7 +7,6 @@ import {
   documentRevisions,
   documents,
   taskAttachments,
-  taskDocumentAttachments,
   todos,
   wireframes,
 } from "@/server/db/schema";
@@ -79,7 +78,10 @@ describe("direct document expansion constraints", () => {
       retentionSourceTaskId: owner.taskId,
     };
     await expectConstraint(
-      db.insert(taskAttachments).values({ ...target, id: "origin-missing" }),
+      db.insert(taskAttachments).values({
+        ...target,
+        id: "origin-missing",
+      }),
       "task_attachments_origin_check",
     );
     await expectConstraint(
@@ -101,7 +103,11 @@ describe("direct document expansion constraints", () => {
       }),
       "task_attachments_target_check",
     );
-    await db.insert(taskAttachments).values({ ...target, id: "valid-todo-grant", setup: true });
+    await db.insert(taskAttachments).values({
+      ...target,
+      id: "valid-todo-grant",
+      setup: true,
+    });
     await db.delete(todos).where(eq(todos.id, target.todoId));
     expect(
       await db.select().from(taskAttachments).where(eq(taskAttachments.id, "valid-todo-grant")),
@@ -416,7 +422,10 @@ describe("direct document expansion constraints", () => {
       independent: true,
     };
     await expectConstraint(
-      db.insert(taskAttachments).values({ ...expandedDocument, id: "document-missing-access" }),
+      db.insert(taskAttachments).values({
+        ...expandedDocument,
+        id: "document-missing-access",
+      }),
       "task_attachments_document_fields_check",
     );
     const upgraded: DocumentTaskAttachmentRow[] = (
@@ -427,21 +436,11 @@ describe("direct document expansion constraints", () => {
     ).map(asDocumentTaskAttachment);
     expect(upgraded).toMatchObject([
       {
-        documentProjectId: owner.projectId,
+        sourceProjectId: owner.projectId,
         firstConsumedRevisionId: expandedDocument.firstConsumedRevisionId,
         agentAccess: "edit",
       },
     ]);
-    await insertTaskDocumentAttachmentFixture(db, {
-      id: "cross-project-active",
-      projectId: consumer.projectId,
-      documentId: "cross-project-document",
-      taskId: consumer.taskId,
-      role: "dependency",
-      consumedRevisionId: "cross-project-revision",
-      agentAccess: "edit",
-      grantedByUserId: owner.userId,
-    });
     await expectConstraint(
       insertTaskDocumentAttachmentFixture(db, {
         id: "cross-project-active-duplicate",
@@ -452,13 +451,13 @@ describe("direct document expansion constraints", () => {
         consumedRevisionId: "cross-project-revision",
         grantedByUserId: owner.userId,
       }),
-      "task_document_attachments_active_task_document_uidx",
+      "task_attachments_active_document_uidx",
     );
 
     await db
-      .update(taskDocumentAttachments)
+      .update(taskAttachments)
       .set({ revokedAt: new Date(), revokedByUserId: owner.userId })
-      .where(eq(taskDocumentAttachments.id, "cross-project-active"));
+      .where(eq(taskAttachments.id, "expanded-document"));
     await insertTaskDocumentAttachmentFixture(db, {
       id: "cross-project-regrant",
       projectId: consumer.projectId,
@@ -470,25 +469,32 @@ describe("direct document expansion constraints", () => {
     });
     expect(
       await db
-        .select({ id: taskDocumentAttachments.id, revokedAt: taskDocumentAttachments.revokedAt })
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.documentId, "cross-project-document")),
+        .select({ id: taskAttachments.id, revokedAt: taskAttachments.revokedAt })
+        .from(taskAttachments)
+        .where(eq(taskAttachments.documentId, "cross-project-document")),
     ).toHaveLength(2);
 
+    const outsider = await scaffoldTask(db, {
+      taskNumber: 18_303,
+      taskSlug: "direct-document-other-account",
+    });
     await expectConstraint(
-      db.insert(taskDocumentAttachments).values({
+      db.insert(taskAttachments).values({
+        kind: "document",
+        independent: true,
         id: "cross-project-wrong-account",
-        accountId: consumer.projectId,
-        documentProjectId: owner.projectId,
+        accountId: outsider.accountId,
+        sourceProjectId: owner.projectId,
         documentId: "cross-project-document",
-        taskProjectId: owner.projectId,
-        taskId: owner.taskId,
+        taskProjectId: outsider.projectId,
+        taskId: outsider.taskId,
         role: "reference",
         consumedRevisionId: "cross-project-revision",
         firstConsumedRevisionId: "cross-project-revision",
         grantedByUserId: owner.userId,
+        agentAccess: "read",
       }),
-      "task_document_attachments_account_document_project_fkey",
+      "task_attachments_account_source_fkey",
     );
   });
 
@@ -517,7 +523,7 @@ describe("direct document expansion constraints", () => {
       SELECT column_name, is_nullable
       FROM information_schema.columns
       WHERE table_schema = 'public'
-        AND table_name = 'task_document_attachments'
+        AND table_name = 'task_attachments'
         AND column_name IN ('account_id', 'task_project_id')
       ORDER BY column_name
     `);

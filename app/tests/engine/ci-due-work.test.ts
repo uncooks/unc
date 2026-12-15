@@ -281,6 +281,10 @@ import {
   mergeCiHeadDemand,
   onCiObserved,
 } from "@/server/integrations/forge/ci-demand";
+import {
+  ciGenerationFingerprint,
+  ciInventoryFingerprint,
+} from "@/server/integrations/forge/ci-aggregate";
 import { CI_PENDING_STALL_MS, createForgeCiHeadJob } from "@/server/integrations/forge/ci-settle";
 import {
   forgeCiPayloadSchema,
@@ -644,6 +648,74 @@ describe("forge per-head CI settlement journeys", () => {
       ).toBe(true);
       for (const { eventTypes } of subscriptions)
         for (const event of eventTypes) expect(produced.has(event), event).toBe(true);
+    },
+  );
+  /** The failed run plus another pipeline's passing run on the same head (a tag pipeline). */
+  function withPassingSibling(failed: CommitChecks): CommitChecks {
+    if (failed.status !== "ok") throw new Error("failed inventory expected");
+    return {
+      ...failed,
+      items: [
+        ...failed.items,
+        {
+          kind: "run",
+          id: "601",
+          attempt: 1,
+          name: "release",
+          status: "completed",
+          conclusion: "success",
+        },
+      ],
+    };
+  }
+  async function rereadWithBranches(observedBranches: string[]) {
+    await completedSuite();
+    await db.update(forgeCiHeadStates).set({ observedBranches });
+    await settle();
+    await deliver();
+  }
+  it("announces an unchanged failure once while other pipelines and branches join its head", async () => {
+    await setupForge();
+    await incoming();
+    await db.update(forgeCiHeadStates).set({ observedBranches: ["b1"] });
+    await settle();
+    await deliver();
+    expect(await outcomes()).toHaveLength(1);
+    expect(await wakes()).toHaveLength(1);
+    inventory = withPassingSibling(failedInventory());
+    await rereadWithBranches(["b1", "v1"]);
+    expect(await outcomes()).toHaveLength(1);
+    expect(await wakes()).toHaveLength(1);
+    expect(required(await db.select().from(forgeCiHeadStates)).generation).toBe(1);
+    // A retried job that fails again is a new failure.
+    inventory = withPassingSibling(failedInventory(2));
+    await rereadWithBranches(["b1", "v1"]);
+    expect(await outcomes()).toHaveLength(2);
+    expect(required(await db.select().from(forgeCiHeadStates)).generation).toBe(2);
+  });
+  it.each([
+    { reread: "identical", observedBranches: ["b1"] },
+    { reread: "branch-only", observedBranches: ["b1", "v1"] },
+  ])(
+    "keeps the generation of a failure stored with a full-inventory fingerprint on an $reread re-read",
+    async ({ observedBranches }) => {
+      await setupForge();
+      await incoming();
+      await db.update(forgeCiHeadStates).set({ observedBranches: ["b1"] });
+      await settle();
+      await deliver();
+      if (inventory.status !== "ok") throw new Error("failed inventory expected");
+      const items = inventory.items;
+      await db
+        .update(forgeCiHeadStates)
+        .set({ lastFingerprint: ciInventoryFingerprint(items, "b1") });
+      await rereadWithBranches(observedBranches);
+      expect(await outcomes()).toHaveLength(1);
+      expect(await wakes()).toHaveLength(1);
+      expect(required(await db.select().from(forgeCiHeadStates))).toMatchObject({
+        generation: 1,
+        lastFingerprint: ciGenerationFingerprint("failed", items),
+      });
     },
   );
   it.each(["total", "partial", "blocked"] as const)(

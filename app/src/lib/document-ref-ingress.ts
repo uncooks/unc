@@ -4,7 +4,14 @@ import type Token from "markdown-it/lib/token.mjs";
 import type { UrlPolicy } from "@/lib/tenant-host";
 import { parseAppEntityUrl } from "@/lib/app-url-ref";
 import { findCustomLinks } from "@/lib/custom-link";
-import { parseUncRef } from "@/lib/unc-ref";
+import {
+  formatDocumentRef,
+  formatTaskRef,
+  parseDocumentTaskRefSource,
+  parseUncRef,
+  type DocumentProposalUncRef,
+  type UncRef,
+} from "@/lib/unc-ref";
 
 export interface DirectHumanDocumentRefInput {
   /**
@@ -15,6 +22,7 @@ export interface DirectHumanDocumentRefInput {
   normalizedText: string;
   /** Canonical refs selected by a trusted picker, outside the Markdown body. */
   selectedDocumentRefs?: readonly string[];
+  selectedWireframeRefs?: readonly string[];
   /** External app URL policy. Without it, pasted browser links are inert. */
   urlPolicy: UrlPolicy | null;
 }
@@ -132,7 +140,7 @@ function inlineCandidates(
       flushVisible();
       if (options.agent) {
         const content = token.content.trim();
-        if (parseUncRef(content) !== null) found.push(content);
+        if (parseUncRef(content) ?? parseDocumentTaskRefSource(content)) found.push(content);
       }
       continue;
     }
@@ -247,4 +255,76 @@ export function extractAgentDocumentRefs(markdownSource: string): ParsedAgentDoc
     }
   }
   return results;
+}
+
+export interface ParsedAuthoredTaskRef {
+  ref: UncRef | DocumentProposalUncRef;
+  /** Exact spelling from the accepted text (or trusted picker). */
+  value: string;
+  /** Canonical address after URL normalization. */
+  canonicalRef: string;
+  accountSlug: string | null;
+  source: "selected" | "message";
+}
+
+function authoredRef(
+  value: string,
+  source: ParsedAuthoredTaskRef["source"],
+  policy: UrlPolicy | null,
+): ParsedAuthoredTaskRef | null {
+  const ref = parseUncRef(value) ?? parseDocumentTaskRefSource(value);
+  if (ref) return { ref, value, canonicalRef: value, accountSlug: null, source };
+  if (!policy || !value.startsWith("https://")) return null;
+  const parsed = parseAppEntityUrl(value, policy);
+  if (parsed?.kind !== "task" && parsed?.kind !== "document") return null;
+  try {
+    const canonicalRef =
+      parsed.kind === "task"
+        ? formatTaskRef(parsed.projectSlug, parsed.taskNumber)
+        : formatDocumentRef(parsed.projectSlug, parsed.documentSeq);
+    const canonical = parseUncRef(canonicalRef);
+    return (
+      canonical && { ref: canonical, value, canonicalRef, accountSlug: parsed.accountSlug, source }
+    );
+  } catch {
+    // App paths admit slugs that cannot be rendered as unc refs.
+    return null;
+  }
+}
+
+function deduplicateAuthoredRefs(refs: (ParsedAuthoredTaskRef | null)[]): ParsedAuthoredTaskRef[] {
+  const seen = new Set<string>();
+  return refs.filter((ref): ref is ParsedAuthoredTaskRef => {
+    if (!ref) return false;
+    const key = JSON.stringify([ref.accountSlug, ref.ref]);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+/** Human prose and trusted selections, without provider quotes or Markdown code. */
+export function extractDirectHumanTaskRefs(
+  input: DirectHumanDocumentRefInput,
+): ParsedAuthoredTaskRef[] {
+  return deduplicateAuthoredRefs([
+    ...(input.selectedDocumentRefs ?? []).map((value) =>
+      authoredRef(value, "selected", input.urlPolicy),
+    ),
+    ...(input.selectedWireframeRefs ?? []).map((value) => authoredRef(value, "selected", null)),
+    ...messageCandidates(input.normalizedText).map((value) =>
+      authoredRef(value, "message", input.urlPolicy),
+    ),
+  ]);
+}
+
+/** Authored collab Markdown only; the caller must never pass generated or relayed text. */
+export function extractAgentTaskRefs(markdownSource: string): ParsedAuthoredTaskRef[] {
+  return deduplicateAuthoredRefs(
+    markdown
+      .parse(withoutProviderQuotedContent(markdownSource), {})
+      .filter((token) => token.type === "inline")
+      .flatMap((token) => inlineCandidates(token.children ?? [], { agent: true }))
+      .map((value) => authoredRef(value, "message", null)),
+  );
 }

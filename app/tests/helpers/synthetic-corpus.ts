@@ -36,6 +36,7 @@ import { ulid } from "ulid";
 import type { AppDb } from "@/server/db/client";
 import { MEMORY_EMBEDDING_DIM, MEMORY_VISIBILITY_ALL } from "@/server/db/schema";
 import { buildChunkNeighborGraph } from "@/server/engine/memory/embedding/graph";
+import { CHUNK_NEIGHBOR_K_MAX } from "@/server/engine/memory/embedding/config";
 import {
   clearChunkGraphRefresh,
   readChunkGraphClaim,
@@ -295,7 +296,7 @@ export const MEMORY_GRAPH_REFRESH_BATCH32 = {
   memories: 512,
   chunksPerMemory: 8,
   clusters: 16,
-  /** Memories re-chunked, one per cluster; their orphaned sources join the dirty set. */
+  /** Memories re-chunked, one per cluster; the sources that lose edges to them go short. */
   rechunked: 8,
 } as const;
 
@@ -308,9 +309,11 @@ export interface MemoryGraphRefreshFixture {
 
 /**
  * Seed the prod-shaped corpus, build its full graph, settle that build's demand,
- * then re-chunk one memory per cluster through the writer path: orphan capture
- * before the old chunks go, fresh chunk ids with the same vectors, dirty rows
- * recorded in the same transaction. The caller arms the work row.
+ * then re-chunk one memory per cluster through the writer path: dirty rows for
+ * the re-chunked memories and fresh chunk ids with the same vectors, in one
+ * transaction. The delete cascades away every edge into the old chunks, so
+ * their sources are short until the refresh's project scan repairs them. The
+ * caller arms the work row.
  */
 export async function seedMemoryGraphRefreshFixture(
   db: AppDb,
@@ -345,4 +348,32 @@ export async function seedMemoryGraphRefreshFixture(
   });
   await db.execute(sql`ANALYZE memory_chunks`);
   return { corpus, rechunkedMemoryIds, freshChunkIds };
+}
+
+/**
+ * Test oracle for the refresh's project scan, independent of the product SQL:
+ * eligible chunks with fewer edges than `LEAST(K, total - own memory)` whose
+ * memory has no pending dirty row, sorted.
+ */
+export async function shortUndirtiedChunkIds(db: AppDb, projectId: string): Promise<string[]> {
+  const rows = await db.execute<{ id: string }>(sql`
+    WITH eligible AS (
+      SELECT c.id, c.memory_id FROM memory_chunks c JOIN memories m ON m.id = c.memory_id
+      WHERE m.project_id = ${projectId} AND m.migrated_to_rule_at IS NULL
+    ),
+    fan_out AS (
+      SELECT e.id, e.memory_id, count(n.neighbor_chunk_id) AS edges,
+             LEAST(${CHUNK_NEIGHBOR_K_MAX},
+                   (SELECT count(*) FROM eligible)
+                   - (SELECT count(*) FROM eligible o WHERE o.memory_id = e.memory_id)) AS expected
+      FROM eligible e LEFT JOIN memory_chunk_neighbors n ON n.chunk_id = e.id
+      GROUP BY e.id, e.memory_id
+    )
+    SELECT f.id FROM fan_out f
+    WHERE f.edges < f.expected
+      AND f.memory_id NOT IN (
+        SELECT d.memory_id FROM memory_graph_dirty d WHERE d.project_id = ${projectId}
+      )
+  `);
+  return rows.rows.map((row) => row.id).sort();
 }

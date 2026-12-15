@@ -150,13 +150,13 @@ Each job drains one item/batch to quiet, including its final empty poll. Run is 
 | retentionGroup1                                                   | 250 / 12 · 17              | 184 / 12 · 16    | 254 / 13 · 18              | 188 / 13 · 17    |
 | retentionGroup10                                                  | 3706 / 84 · 125            | 602 / 75 · 106   | 3710 / 85 · 126            | 606 / 76 · 107   |
 | retentionGroup50                                                  | extended fixture: see note | 2442 / 355 · 506 | extended fixture: see note | 2446 / 356 · 507 |
-| memoryGraphRefresh                                                | 53 / 6 · 15                | 26 / 4 · 9       | 60 / 7 · 17                | 33 / 5 · 11      |
-| memoryGraphRefreshBatch32                                         | extended fixture: see note | 286 / 69 · 74    | extended fixture: see note | 293 / 70 · 76    |
+| memoryGraphRefresh                                                | 53 / 6 · 15                | 27 / 4 · 10      | 60 / 7 · 17                | 34 / 5 · 12      |
+| memoryGraphRefreshBatch32                                         | extended fixture: see note | 224 / 53 · 60    | extended fixture: see note | 231 / 54 · 62    |
 | effectRuntimeAgentExit                                            | 36 / 4 · 19                | 16 / 1 · 3       | 38 / 4 · 21                | 17 / 1 · 4       |
 | agent_spawn_request (pending_input: queued input, no live socket) | 71 / 4 · 20                | 30 / 1 · 3       | 73 / 4 · 22                | 31 / 1 · 4       |
 | effectGoalResultReview                                            | 128 / 7 · 76               | 82 / 6 · 11      | 130 / 7 · 78               | 83 / 6 · 12      |
 
-Extended graph32 baseline (`dbfbb4aa3` measurement ledger) is 1,175/131 batch, 1,182/132 total; fresh-only reverse-first refresh measures 286/69/74 batch,293/70/76 total. Its two fresh-read batches add eight statements; this dense fixture saves no reverse writes. Budget limits retain two statements of lease-renewal headroom. Its 256 dirty memories /2,048 dirty chunks/2,048 expanded sources/64 batches are distinct from the one-dirty-memory fixture. The assignment records the extended retention50 baseline at 66,070 statements; original C1c captures only 1/10 groups. Final retention50 is 2,446/356/507 total with exactly three full inspections; no claim is made that this is an original C1c 50-group row.
+The graph32 fixture is 512 memories × 8 chunks in 16 clusters with one memory re-chunked in each of 8 clusters. Its per-statement reference writer measures 1,175/131 batch, 1,182/132 total; the refresh with writer-only dirty rows and a project scan for short chunks measures 224/53/60 batch, 231/54/62 total. Its two fresh-read batches add eight statements. Budget limits retain two statements of lease-renewal headroom. Its 8 dirty memories / 64 dirty chunks / 1,255 short chunks / 1,527 expanded sources / 48 batches are distinct from the one-dirty-memory fixture. The extended retention50 baseline is 66,070 statements; original C1c captures only 1/10 groups. Final retention50 is 2,446/356/507 total with exactly three full inspections; no claim is made that this is an original C1c 50-group row.
 
 ## N 100 workload, measurement boundaries and modes
 

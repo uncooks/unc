@@ -231,6 +231,154 @@ describePostgres("migration runner", () => {
     expect(await journal()).toEqual(ledger);
   }, 180_000);
 
+  it("rolls back pending origin updates on failure and retries them without SQL replay", async () => {
+    const env = {
+      NODE_ENV: "production",
+      UNC_PUBLIC_URL: "https://unc.example.test",
+      UNC_ACCOUNT_SUBDOMAINS: "true",
+    };
+    const initial = await cli(MASTER, env, true).done;
+    expect(initial.code, initial.output).toBe(0);
+    const ledger = await journal();
+
+    const brief = [
+      "[Setup](https://origin-account.unc.example.test/source/documents/doc_1)",
+      "https://unrelated.example.test/origin-account/source/documents/doc_2",
+      "https://other-account.unc.example.test/source/documents/doc_3",
+      "unc://source/document/4-1 unc://source/document/5-99 unc://source/document/6 unc://source/document/7",
+    ].join("\n\n");
+    const content = [
+      "[Layout](unc://holder/wireframe/1-1)",
+      "`unc://holder/wireframe/2`",
+      "> unc://holder/wireframe/3",
+      "```text\nunc://holder/wireframe/4\n```",
+      "<<<provider-context\nunc://holder/wireframe/5\nprovider-context>>>",
+      "unc://holder/wireframe/6",
+    ].join("\n\n");
+    await client.query(`
+      INSERT INTO accounts (id, slug, created_at) VALUES ('account', 'origin-account', now());
+      INSERT INTO projects (id, slug, account_id) VALUES
+        ('host', 'holder', 'account'), ('source', 'source', 'account');
+      INSERT INTO users (id, name, email) VALUES ('member', 'Member', 'member@example.test');
+      INSERT INTO document_kinds (id, project_id, name, description)
+        VALUES ('kind', 'source', 'test', 'Fixture');
+      INSERT INTO documents
+        (id, project_id, seq, kind, title, body, version, current_revision_id, placement)
+        SELECT 'doc-' || n, 'source', n, 'test', 'Document', '', 1, 'rev-' || n, 'library'
+        FROM generate_series(1,7) n;
+      INSERT INTO document_revisions
+        (id, project_id, document_id, version, canonical_markdown, content_hash, title, rationale, source_kind)
+        SELECT 'rev-' || n, 'source', 'doc-' || n, 1, '', 'hash', 'Document', 'Fixture', 'user'
+        FROM generate_series(1,7) n;
+    `);
+    await client.query(
+      `INSERT INTO tasks
+         (id, project_id, slug, number, title, brief, content, created_by, execution_policy)
+       VALUES ('task', 'host', 'task', 1, 'Task', $1, $2, 'member', '{}')`,
+      [brief, content],
+    );
+    await client.query(`
+      INSERT INTO task_attachments
+        (id, account_id, task_project_id, task_id, source_project_id, kind, origin_pending,
+         document_id, role, agent_access, consumed_revision_id, first_consumed_revision_id,
+         granted_by_user_id)
+        SELECT 'att-' || n, 'account', 'host', 'task', 'source', 'document', true,
+               'doc-' || n, 'reference', 'edit', 'rev-' || n, 'rev-' || n, 'member'
+        FROM generate_series(1,6) n;
+      INSERT INTO events (id, task_id, event_type, source, payload)
+        VALUES ('01AAAAAAAAAAAAAAAAAAAAAAAA', 'task', 'TaskDocumentAttachmentChanged', 'agent',
+         '{"type":"TaskDocumentAttachmentChanged","operation":"grant","attachmentId":"att-6",
+           "documentId":"doc-6","source":"parent_agent_reference"}');
+      INSERT INTO wireframes (id, project_id, seq, title, current_revision_id, current_version)
+        SELECT 'wire-' || n, 'host', n, 'Layout', 'wire-rev-' || n, 1
+        FROM generate_series(1,6) n;
+      INSERT INTO task_attachments
+        (id, account_id, task_project_id, task_id, source_project_id, kind, origin_pending,
+         wireframe_id, wireframe_role)
+        SELECT 'wire-' || n, 'account', 'host', 'task', 'host', 'wireframe', true,
+               'wire-' || n, 'participation'
+        FROM generate_series(1,6) n;
+      INSERT INTO wireframe_revisions
+        (id, project_id, wireframe_id, version, canonical_json, content_hash, appearance_state,
+         rationale, command_scope, command_id, command_request_hash, acting_task_id)
+        VALUES
+          ('wire-rev-1', 'host', 'wire-1', 1, '{}', repeat('0',64), 'neutral',
+           'Fixture', 'user:member', 'command-1', repeat('0',64), NULL),
+          ('wire-rev-6', 'host', 'wire-6', 1, '{}', repeat('0',64), 'styled',
+           'Fixture', 'agent:123', 'command-6', repeat('0',64), 'task');
+      INSERT INTO task_attachments
+        (id, account_id, task_project_id, task_id, source_project_id, kind,
+         document_id, role, agent_access, consumed_revision_id, first_consumed_revision_id,
+         granted_by_user_id, revoked_by_user_id, revoked_at)
+        VALUES ('revoked', 'account', 'host', 'task', 'source', 'document',
+                'doc-1', 'reference', 'edit', 'rev-1', 'rev-1', 'member', 'member', now());
+      CREATE FUNCTION fail_origin_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        RAISE EXCEPTION 'attachment origin fixture commit failure';
+      END;
+      $$;
+    `);
+    const installFailure = () =>
+      client.query(`CREATE CONSTRAINT TRIGGER fail_origin_fixture
+        AFTER UPDATE ON task_attachments DEFERRABLE INITIALLY DEFERRED
+        FOR EACH ROW EXECUTE FUNCTION fail_origin_fixture()`);
+    const origins = async () =>
+      (
+        await client.query<{
+          id: string;
+          origin_pending: boolean;
+          setup: boolean;
+          independent: boolean;
+        }>("SELECT id, origin_pending, setup, independent FROM task_attachments ORDER BY id")
+      ).rows;
+
+    await installFailure();
+    const before = await origins();
+    expect(before.filter((row) => row.origin_pending)).toHaveLength(12);
+    const missingPolicy = await cli(MASTER, { ...env, UNC_PUBLIC_URL: "" }, true).done;
+    expect(missingPolicy.code).toBe(1);
+    expect(missingPolicy.stderr).toContain("UNC_PUBLIC_URL and UNC_ACCOUNT_SUBDOMAINS");
+    expect(await origins()).toEqual(before);
+
+    const failure = await cli(MASTER, env, true).done;
+    expect(failure.code).toBe(1);
+    expect(failure.stderr).toContain("attachment origin fixture commit failure");
+    expect(await origins()).toEqual(before);
+    expect(await journal()).toEqual(ledger);
+
+    await client.query("DROP TRIGGER fail_origin_fixture ON task_attachments");
+    const retry = await cli(MASTER, env, true).done;
+    expect(retry.code, retry.output).toBe(0);
+    const after = await origins();
+    expect(after.filter((row) => row.origin_pending)).toEqual([]);
+    expect(after.filter((row) => row.setup).map((row) => row.id)).toEqual([
+      "att-1",
+      "att-4",
+      "att-6",
+      "wire-1",
+      "wire-6",
+    ]);
+    expect(after.filter((row) => row.independent).map((row) => row.id)).toEqual([
+      "att-2",
+      "att-3",
+      "att-5",
+      "att-6",
+      "wire-2",
+      "wire-3",
+      "wire-4",
+      "wire-5",
+      "wire-6",
+    ]);
+    expect(after.map((row) => row.id)).toEqual(before.map((row) => row.id));
+    expect(await journal()).toEqual(ledger);
+
+    await installFailure();
+    const repeat = await cli(MASTER, env, true).done;
+    expect(repeat.code, repeat.output).toBe(0);
+    expect(await origins()).toEqual(after);
+    expect(await journal()).toEqual(ledger);
+  }, 180_000);
+
   it("serializes two CLI runners on the advisory lock with file hold barriers", async () => {
     const firstBarrier = join(directory, `first-${database}`);
     const secondBarrier = join(directory, `second-${database}`);

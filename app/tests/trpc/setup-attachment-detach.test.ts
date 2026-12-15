@@ -1,3 +1,4 @@
+import { activeDocumentTaskAttachmentSql } from "@/server/db/task-attachment-rows";
 import { resetServerEnvCache } from "@/env/server";
 import { reclaimStoredFiles, storeTestBlob, storedBlobExists } from "../helpers/upload-storage";
 import os from "node:os";
@@ -5,19 +6,13 @@ import fs from "fs";
 import fsPromises from "fs/promises";
 import path from "path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 
 import { GENERAL_DOCUMENT_KIND_NAME } from "@/lib/document-markdown";
 import { wireframeDocumentSchema } from "@/lib/wireframe/document-schema";
 import { getAuth } from "@/server/auth/auth";
-import {
-  documentRevisions,
-  taskDocumentAttachments,
-  tasks,
-  taskWireframeAttachments,
-  uploads,
-} from "@/server/db/schema";
+import { documentRevisions, taskAttachments, tasks, uploads } from "@/server/db/schema";
 import { createDocumentAsHuman } from "@/server/engine/documents";
 import * as documentRefIngress from "@/server/engine/document-ref-ingress";
 import { purgeDetachedTaskUploads } from "@/server/engine/upload-detach";
@@ -71,12 +66,12 @@ function update(f: Fixture, fields: { brief?: string; content?: string; uploadId
 
 async function activeDocumentAttachments(db: TestDb, f: Fixture) {
   return db
-    .select({ documentId: taskDocumentAttachments.documentId })
-    .from(taskDocumentAttachments)
+    .select({ documentId: taskAttachments.documentId })
+    .from(taskAttachments)
     .where(
       and(
-        eq(taskDocumentAttachments.taskId, f.host.taskId),
-        isNull(taskDocumentAttachments.revokedAt),
+        eq(taskAttachments.taskId, f.host.taskId),
+        activeDocumentTaskAttachmentSql(taskAttachments),
       ),
     );
 }
@@ -154,6 +149,56 @@ describe("setup edits detach removed pills", () => {
     expect(await activeDocumentAttachments(db, f)).toEqual([{ documentId: f.document.id }]);
   });
 
+  it.each([true, false])(
+    "keeps a document after setup release when manual grant comes first: %s",
+    async (manualFirst) => {
+      const f = await setupFixture(db);
+      const pill = `[Doc](${f.document.wire})`;
+      const attach = () =>
+        f.caller.document.attach({
+          projectId: f.host.projectId,
+          taskId: f.host.taskId,
+          documentId: f.document.id,
+          revisionId: f.document.revision.id,
+          role: "dependency",
+          agentAccess: "read",
+        });
+      if (manualFirst) await attach();
+      await update(f, { brief: `See ${pill}` });
+      if (!manualFirst) await attach();
+
+      const [before] = await db
+        .select()
+        .from(taskAttachments)
+        .where(
+          and(
+            eq(taskAttachments.taskId, f.host.taskId),
+            eq(taskAttachments.documentId, f.document.id),
+            activeDocumentTaskAttachmentSql(taskAttachments),
+          ),
+        );
+      expect(before).toMatchObject({
+        setup: true,
+        independent: true,
+        agentAccess: manualFirst ? "read" : "edit",
+        role: manualFirst ? "dependency" : "reference",
+        consumedRevisionId: f.document.revision.id,
+      });
+      await update(f, { brief: "No document in setup" });
+      const [after] = await db
+        .select()
+        .from(taskAttachments)
+        .where(
+          and(
+            eq(taskAttachments.taskId, f.host.taskId),
+            eq(taskAttachments.documentId, f.document.id),
+            activeDocumentTaskAttachmentSql(taskAttachments),
+          ),
+        );
+      expect(after).toEqual({ ...before, setup: false });
+    },
+  );
+
   it("deletes the wireframe attachment row when its pill leaves the text", async () => {
     const f = await setupFixture(db);
     const wireframe = await createWireframe({
@@ -165,9 +210,9 @@ describe("setup edits detach removed pills", () => {
     });
     const rows = () =>
       db
-        .select({ wireframeId: taskWireframeAttachments.wireframeId })
-        .from(taskWireframeAttachments)
-        .where(eq(taskWireframeAttachments.taskId, f.host.taskId));
+        .select({ wireframeId: taskAttachments.wireframeId })
+        .from(taskAttachments)
+        .where(eq(taskAttachments.taskId, f.host.taskId));
 
     await update(f, { content: `Layout [Detach](${wireframe.ref})` });
     expect(await rows()).toEqual([{ wireframeId: wireframe.wireframeId }]);

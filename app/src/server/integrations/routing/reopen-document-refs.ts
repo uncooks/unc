@@ -1,5 +1,6 @@
-import { and, asc, eq, inArray, isNull } from "drizzle-orm";
-import { documents, taskDocumentAttachments } from "@/server/db/schema";
+import { activeDocumentTaskAttachmentSql } from "@/server/db/task-attachment-rows";
+import { and, asc, eq, inArray } from "drizzle-orm";
+import { documents, taskAttachments } from "@/server/db/schema";
 import {
   prepareDirectHumanDocumentRefsInTransaction,
   type PreparedDirectHumanDocumentRefs,
@@ -36,15 +37,15 @@ export function createReopenDocumentRefs(input: {
   const activeIds = async (tx: Tx) =>
     (
       await tx
-        .select({ id: taskDocumentAttachments.documentId })
-        .from(taskDocumentAttachments)
+        .select({ id: taskAttachments.documentId })
+        .from(taskAttachments)
         .where(
           and(
-            eq(taskDocumentAttachments.taskId, input.taskId),
-            isNull(taskDocumentAttachments.revokedAt),
+            eq(taskAttachments.taskId, input.taskId),
+            activeDocumentTaskAttachmentSql(taskAttachments),
           ),
         )
-    ).map((row) => row.id);
+    ).flatMap((row) => (row.id === null ? [] : [row.id]));
   const participant: ReopenParticipant = {
     key: "document-key-rows",
     prelock: async (tx) => {
