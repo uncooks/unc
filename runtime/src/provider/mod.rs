@@ -21,6 +21,15 @@ use serde_json::{json, Value};
 use std::time::Instant;
 use transport::{ProviderError, Transport};
 
+fn branch_is_missing(reply: &transport::Reply, bound: bool, message: &str) -> bool {
+    // Repository metadata may be visible even when the branch endpoint is not.
+    reply.status.as_u16() == 404
+        && (!bound
+            || (!reply.truncated
+                && serde_json::from_slice::<Value>(&reply.bytes)
+                    .is_ok_and(|body| body["message"] == message)))
+}
+
 fn branch_source_commit(value: &Value, field: &str) -> transport::Result<String> {
     let sha = transport::string(value, field)?;
     if !matches!(sha.len(), 40 | 64)
@@ -184,10 +193,6 @@ async fn bind_operation(
             ..
         }
         | BranchRules {
-            expected_repository_id: Some(expected),
-            ..
-        }
-        | CheckBranch {
             expected_repository_id: Some(expected),
             ..
         }

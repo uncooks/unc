@@ -1035,6 +1035,7 @@ impl WsClient {
                     GUARDED_FEEDBACK_CAPABILITY.to_owned(),
                     SPAWN_CONTINUE_INPUT_CAPABILITY.to_owned(),
                     REPOSITORY_BOUND_READS_CAPABILITY.to_owned(),
+                    REPOSITORY_EDITOR_READS_CAPABILITY.to_owned(),
                     REPOSITORY_BOUND_BRANCHES_CAPABILITY.to_owned(),
                 ])
                 .chain(
@@ -3355,6 +3356,7 @@ mod tests {
                     "guarded_feedback_v1",
                     SPAWN_CONTINUE_INPUT_CAPABILITY,
                     REPOSITORY_BOUND_READS_CAPABILITY,
+                    REPOSITORY_EDITOR_READS_CAPABILITY,
                     REPOSITORY_BOUND_BRANCHES_CAPABILITY
                 ])
             );

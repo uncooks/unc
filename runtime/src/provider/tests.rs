@@ -5895,7 +5895,10 @@ async fn bound_branch_uses_immutable_lookup_source_and_create_only_endpoints() {
                 // this matcher instead of operating on the original ID.
                 ("GET", path) if path == root => response(200, json!({"id":17})),
                 ("GET", path) if path == branch && previously_created => response(200, json!({})),
-                ("GET", path) if path == branch => response(404, json!({})),
+                ("GET", path) if path == branch => response(
+                    404,
+                    json!({"message": if github { "Branch not found" } else { "404 Branch Not Found" }}),
+                ),
                 ("GET", path) if path == source => response(
                     200,
                     if github {
@@ -9417,10 +9420,13 @@ async fn bound_editor_trees_resolve_sha_shaped_branch_names() {
                 return response(200, json!({"id":17}));
             }
             if e.uri == format!("/repositories/17/git/ref/heads/{name}") {
-                return response(200, json!({"object":{"type":"commit","sha":sha}}));
+                return response(
+                    200,
+                    json!({"ref":format!("refs/heads/{name}"),"object":{"type":"commit","sha":sha}}),
+                );
             }
             if e.uri == format!("/api/v4/projects/17/repository/branches/{name}") {
-                return response(200, json!({"commit":{"id":sha}}));
+                return response(200, json!({"name":name,"commit":{"id":sha}}));
             }
             if e.uri
                 .starts_with(&format!("/repositories/17/git/trees/{sha}?"))
@@ -9445,6 +9451,39 @@ async fn bound_editor_trees_resolve_sha_shaped_branch_names() {
         assert_eq!(data["files"], json!([]));
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn bound_github_branch_check_requires_branch_specific_absence() {
+    let (t, server) = fake(GitProviderKind::Github, |event| match event.uri.as_str() {
+        "/repos/o/r" => response(200, json!({"id":17})),
+        "/repositories/17/branches/missing" => response(404, json!({"message":"Branch not found"})),
+        "/repositories/17/branches/hidden" => response(404, json!({"message":"Not Found"})),
+        "/repositories/17/branches/forbidden" => response(403, json!({"message":"Forbidden"})),
+        "/repositories/17/branches/proxy" => raw(404, "Branch not found"),
+        "/repos/o/r/branches/legacy" => raw(404, ""),
+        path => panic!("unexpected endpoint: {path}"),
+    })
+    .await;
+    let check =
+        |branch: &str| json!({"type":"checkBranch","branch":branch,"expectedRepositoryId":"17"});
+    assert_eq!(
+        gh(&t, check("missing")).await.unwrap(),
+        json!({"exists":false})
+    );
+    for (branch, status) in [("hidden", 404), ("forbidden", 403), ("proxy", 404)] {
+        assert_eq!(
+            gh(&t, check(branch)).await.unwrap_err().http_status,
+            Some(status)
+        );
+    }
+    assert_eq!(
+        gh(&t, json!({"type":"checkBranch","branch":"legacy"}))
+            .await
+            .unwrap(),
+        json!({"exists":false})
+    );
+    server.abort();
 }
 
 #[tokio::test]
