@@ -196,6 +196,9 @@ blockers AS (
     AND canonical.effect_kind = 'runtime_spawn' AND canonical.payload->>'firstStart' = 'true'
   LEFT JOIN events original ON COALESCE(canonical.origin_key, o.origin_key) = 'lifecycle:' || original.id
     AND original.task_id = o.task_id AND original.lifecycle_subject_kind = 'task'
+    AND (o.recipe->>'firstStart' = 'true' OR canonical.id IS NOT NULL)
+    AND original.event_type IN ('TaskPlanningStarted','TaskExecutionStarted')
+    AND original.payload->>'cycle' = o.origin_cycle::text
     AND original.dedupe_key LIKE 'task-first-start:%'
   LEFT JOIN pending_agent_inputs assignment ON assignment.task_id = o.task_id
     AND assignment.target_agent_id::text = o.agent_id AND assignment.kind = 'task_assignment'
