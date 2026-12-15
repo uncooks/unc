@@ -9,7 +9,7 @@ import { storedObjectHeaders } from "@/server/storage/serve";
 import { decodeJwt, jwtVerify, SignJWT } from "jose";
 import { z } from "zod";
 import { serverEnv } from "@/env/server";
-import { agents, artifacts, fileBlobs, tasks, type ArtifactType } from "@/server/db/schema";
+import { agents, artifacts, fileBlobs, type ArtifactType } from "@/server/db/schema";
 import { isStoredFileArtifact } from "@/lib/artifact-view";
 import { parseUncRef } from "@/lib/unc-ref";
 import { McpToolError } from "@/server/engine/mcp-tool-error";
@@ -18,8 +18,7 @@ import {
   prelockExactRefHandoffAuthority,
   resolveExactRefTarget,
 } from "@/server/engine/ref-read-scope";
-import { McpSessionError, resolveMcpSession } from "@/server/mcp/session";
-import { formatTaskSessionClaim } from "@/server/mcp/session-claim";
+import { McpSessionError, resolveMcpSessionForRuntimeExecution } from "@/server/mcp/session";
 
 export const ARTIFACT_READ_AUDIENCE = "artifact-read" as const;
 const ARTIFACT_READ_TTL_SEC = 3_600;
@@ -128,21 +127,10 @@ export async function authorizeArtifactAttachmentRead(
     eq(agents.executionGeneration, scope.executionGeneration),
     eq(agents.turnIncarnationId, scope.spawnIncarnationId),
   );
-  const [identity] = await db
-    .select({ wire: agents.wireName, number: tasks.number })
-    .from(agents)
-    .innerJoin(tasks, and(eq(tasks.id, agents.taskId), eq(tasks.projectId, scope.hostProjectId)))
-    .where(callerPredicate)
-    .limit(1);
-  if (!identity) return undefined;
   try {
-    // The pinned attachment is the only permitted branch regardless of runtime role.
-    const session = await resolveMcpSession(db, {
-      sub: identity.wire,
-      task: formatTaskSessionClaim(identity.number),
+    const session = await resolveMcpSessionForRuntimeExecution(db, {
+      ...scope,
       projectId: scope.hostProjectId,
-      role: "worker",
-      executionGeneration: scope.executionGeneration,
     });
     if (
       session.accountId !== scope.accountId ||
