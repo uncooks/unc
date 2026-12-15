@@ -11657,10 +11657,11 @@ mod tests {
     impl EventCapture {
         fn install(&self) -> tracing::subscriber::DefaultGuard {
             use tracing_subscriber::prelude::*;
+            crate::telemetry::capture::retain_multi_dispatcher_interest();
             let guard =
                 tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()));
-            // Parallel tests hit the same callsites with no subscriber; a
-            // registration racing this scoped dispatcher caches `never`.
+            // A callsite another test registered before this dispatcher existed
+            // may already have cached `never`.
             tracing::callsite::rebuild_interest_cache();
             guard
         }
