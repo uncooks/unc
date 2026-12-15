@@ -1840,8 +1840,18 @@ impl DurableSignalStore {
         &self,
         signal: Signal,
     ) -> io::Result<Option<StampedSignal>> {
+        self.persist_emission_if_capacity(signal.into(), None).await
+    }
+
+    /// Cancel only admission when the producer stops. The accepted append
+    /// still owns its FIFO turn and publishes its fsync result.
+    pub(crate) async fn persist_emission_if_capacity(
+        &self,
+        emission: crate::types::SignalEmission,
+        stop: Option<&tokio_util::sync::CancellationToken>,
+    ) -> io::Result<Option<StampedSignal>> {
         Ok(self
-            .persist_emission_with_capacity(signal.into(), false)
+            .persist_emission_with_capacity(emission, false, stop)
             .await?
             .map(|persisted| persisted.stamped))
     }
@@ -1865,7 +1875,7 @@ impl DurableSignalStore {
         &self,
         emission: crate::types::SignalEmission,
     ) -> io::Result<PersistedSignal> {
-        self.persist_emission_with_capacity(emission, true)
+        self.persist_emission_with_capacity(emission, true, None)
             .await?
             .ok_or_else(|| redacted_error("durable signal outbox capacity exhausted"))
     }
@@ -1874,6 +1884,7 @@ impl DurableSignalStore {
         &self,
         emission: crate::types::SignalEmission,
         wait_for_capacity: bool,
+        stop: Option<&tokio_util::sync::CancellationToken>,
     ) -> io::Result<Option<PersistedSignal>> {
         let crate::types::SignalEmission { signal, emitted_at } = emission;
         if matches!(signal, Signal::AdapterCatalogUpdated { .. }) {
@@ -1903,18 +1914,25 @@ impl DurableSignalStore {
         let mut capacity_rx = self.capacity_tx.subscribe();
         loop {
             let (reply, persisted) = oneshot::channel();
-            self.writer
-                .submit(DiskRequest::Append(Box::new(AppendRequest {
-                    signal: signal.clone(),
-                    emitted_at,
-                    stream_class,
-                    estimate,
-                    span: tracing::Span::current(),
-                    #[cfg(feature = "test-support")]
-                    gate: self.persist_gate.clone(),
-                    reply,
-                })))
-                .await;
+            let request = DiskRequest::Append(Box::new(AppendRequest {
+                signal: signal.clone(),
+                emitted_at,
+                stream_class,
+                estimate,
+                span: tracing::Span::current(),
+                #[cfg(feature = "test-support")]
+                gate: self.persist_gate.clone(),
+                reply,
+            }));
+            if let Some(stop) = stop {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return Ok(None),
+                    _ = self.writer.tx.send(request) => {}
+                }
+            } else {
+                self.writer.submit(request).await;
+            }
             let persisted = persisted
                 .await
                 .map_err(|_| redacted_error("durable signal outbox writer failed"))??;
@@ -7871,6 +7889,38 @@ mod tests {
             .run(move |_| completed.load(Ordering::SeqCst))
             .await
             .unwrap());
+    }
+
+    #[tokio::test]
+    async fn stopped_capacity_optional_append_is_canceled_before_writer_admission() {
+        let root = tempfile::tempdir().unwrap();
+        let store = DurableSignalStore::open(root.path(), RUNTIME_ID)
+            .await
+            .unwrap();
+        let gate = Arc::new(crate::blocking::DelayGate::default());
+        let release = crate::blocking::ReleaseGateOnDrop(gate.clone());
+        let paused = store.writer.request({
+            let gate = gate.clone();
+            move |_| gate.wait()
+        });
+        gate.wait_for_entries(1).await;
+        for _ in 0..store.writer.tx.max_capacity() {
+            assert!(store
+                .writer
+                .tx
+                .try_send(DiskRequest::Job(Box::new(|_| {})))
+                .is_ok());
+        }
+
+        let stop = tokio_util::sync::CancellationToken::new();
+        let mut append =
+            Box::pin(store.persist_emission_if_capacity(exited("stopped").into(), Some(&stop)));
+        assert!(futures_util::poll!(append.as_mut()).is_pending());
+        stop.cancel();
+        assert!(append.await.unwrap().is_none());
+        drop(release);
+        paused.await.unwrap();
+        assert_eq!(store.publication_barrier().await.unwrap(), 0);
     }
 
     #[tokio::test(flavor = "current_thread")]
