@@ -1,3 +1,4 @@
+import { lockDocumentMemberProjects } from "@/server/engine/goal-document-staging";
 import { activeDocumentTaskAttachmentSql } from "@/server/db/task-attachment-rows";
 import { createParticipationPeer } from "../helpers/task-participation";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
@@ -105,6 +106,45 @@ describe("document-attachments", () => {
     let cleanup: (() => Promise<void>) | undefined;
 
     afterEach(async () => cleanup?.());
+
+    it("reuses member locks only for the same actor, projects and exact transaction", async () => {
+      const { db, pglite } = await createTestDatabase();
+      cleanup = () => destroyTestDatabase(pglite);
+      const { source, host } = await sameAccountFixture(db);
+      const other = await scaffoldTask(db, { withWorker: false });
+      await expect(
+        db.transaction(async (tx) => {
+          await expect(
+            tx.transaction(async (child) => {
+              await lockDocumentMemberProjects(child, [source.projectId], source.userId);
+              throw new Error("rollback member locks");
+            }),
+          ).rejects.toThrow("rollback member locks");
+
+          await tx.delete(members).where(eq(members.id, source.membershipId));
+          await lockDocumentMemberProjects(tx, [source.projectId], source.userId);
+        }),
+      ).rejects.toThrow("project membership is no longer active");
+
+      await db.transaction(async (tx) => {
+        await lockDocumentMemberProjects(tx, [source.projectId, host.projectId], source.userId);
+        await lockDocumentMemberProjects(tx, [host.projectId], source.userId, undefined, [
+          source.accountId,
+        ]);
+        await expect(
+          lockDocumentMemberProjects(tx, [source.projectId], other.userId),
+        ).rejects.toThrow("project membership is no longer active");
+        await expect(
+          lockDocumentMemberProjects(tx, [source.projectId, other.projectId], source.userId),
+        ).rejects.toThrow("project membership is no longer active");
+        await expect(
+          tx.transaction(async (child) => {
+            await child.delete(members).where(eq(members.id, source.membershipId));
+            await lockDocumentMemberProjects(child, [source.projectId], source.userId);
+          }),
+        ).rejects.toThrow("project membership is no longer active");
+      });
+    });
 
     it("keeps a repeated grant sticky and emits one exact event and notice per real change", async () => {
       const { db, pglite } = await createTestDatabase();
