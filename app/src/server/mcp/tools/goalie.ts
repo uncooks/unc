@@ -561,6 +561,7 @@ export function collabCreateChildInputSchema(source: ResolvedMcpSession["source"
 
 export function collabUpdateChildInputSchema(source: ResolvedMcpSession["source"]) {
   const shape = {
+    expected_card_change_seq: z.number().int().nonnegative().optional(),
     task_id: taskRefInputSchema,
     title: taskTitleSchema.optional(),
     content: taskContentSchema.optional(),

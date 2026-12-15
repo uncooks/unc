@@ -1,3 +1,4 @@
+import { selectTaskRepository } from "@/server/git/task-repository";
 import { historicalLoopScope } from "@/server/db/loop-history";
 import {
   invalidateChangedFrozenResultInputs,
@@ -51,6 +52,7 @@ export type TaskWithRequiredCreationPolicy = Omit<
 
 export interface CreateTaskWithLifecycleInput {
   task: TaskWithRequiredCreationPolicy;
+  requireRepositoryPin?: boolean;
   commandId: string;
   ingress: CommandIngress;
   receipt: { scope: CommandScope; scopeId: string };
@@ -204,29 +206,32 @@ async function createInsideTransaction(
 ): Promise<string> {
   const input = parseInput(rawInput);
   const replayIdentity = deriveCreateReplayIdentity(input);
-  // A historical scope is an existing immutable receipt, not an alternate
-  // public name. Check it before insertion into the new scope namespace.
+  // Check committed receipts before mutable target eligibility. Concurrent
+  // losers still roll back through the unique insert and compare the hash.
   const historicalScope =
     input.receipt.scope === "provider" ? historicalLoopScope(input.receipt.scopeId) : null;
-  if (historicalScope) {
-    const [historical] = await tx
-      .select({ id: tasks.id })
-      .from(tasks)
-      .where(
-        and(
-          eq(tasks.creationCommandScope, input.receipt.scope),
-          eq(tasks.creationCommandScopeId, historicalScope),
-          eq(tasks.creationCommandId, input.commandId),
+  const [receipt] = await tx
+    .select({ id: tasks.id })
+    .from(tasks)
+    .where(
+      and(
+        eq(tasks.creationCommandScope, input.receipt.scope),
+        or(
+          eq(tasks.creationCommandScopeId, input.receipt.scopeId),
+          historicalScope ? eq(tasks.creationCommandScopeId, historicalScope) : undefined,
         ),
-      )
-      .limit(1);
-    if (historical)
-      throw new DuplicateCreateClaim(input.receipt.scope, input.receipt.scopeId, input.commandId);
-  }
+        eq(tasks.creationCommandId, input.commandId),
+      ),
+    )
+    .limit(1);
+  if (receipt)
+    throw new DuplicateCreateClaim(input.receipt.scope, input.receipt.scopeId, input.commandId);
+  const selection = await selectTaskRepository(tx, input.task, input.requireRepositoryPin);
   const insertedTasks = await tx
     .insert(tasks)
     .values({
       ...input.task,
+      ...selection,
       creationCommandScope: input.receipt.scope,
       creationCommandScopeId: input.receipt.scopeId,
       creationCommandId: input.commandId,

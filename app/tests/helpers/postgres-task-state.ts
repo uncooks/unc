@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 /**
  * Seeding helpers shared by the real-Postgres task-state concurrency specs.
@@ -530,4 +531,34 @@ export async function contentionRetryTime(session: PostgresSession, effectId: st
   );
   if (!row) throw new Error("missing contention retry gate");
   return row.due;
+}
+
+export async function attachTestRemote(
+  session: PostgresSession,
+  { accountId, projectId }: { accountId: string; projectId: string },
+  name = "origin",
+  defaultBranch = "trunk",
+) {
+  const { insertProjectRemote } = await import("@/server/git/project-remotes");
+  return session.db.transaction((tx) =>
+    insertProjectRemote(tx, {
+      accountId,
+      projectId,
+      name,
+      defaultBranch,
+      state: "attached",
+      origin: "https://github.com",
+      gitProvider: "github",
+      repoUrl: "https://github.com/test/" + name,
+      forgeRepoId: name === "origin" ? "42" : "43",
+    }),
+  );
+}
+
+export async function repositoryPreflight(session: PostgresSession) {
+  const [counts] = await session.query<Record<string, number>>(
+    readFileSync("scripts/task-repository-preflight.sql", "utf8"),
+  );
+  if (!counts) throw new Error("Missing preflight counts");
+  return counts;
 }

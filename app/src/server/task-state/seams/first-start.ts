@@ -1215,6 +1215,12 @@ async function executeCanonicalFirstStartInOutboxBoundary(
   db: AppDb,
   input: CanonicalFirstStartInput,
 ): Promise<{ agentId: number; spawned: true; replayed: boolean }> {
+  if (input.task.remoteId != null) {
+    throw new TRPCError({
+      code: "PRECONDITION_FAILED",
+      message: "Pinned task repositories require upgraded Git consumers",
+    });
+  }
   // The legacy backfill is a writer, not an advisory read.
   const prepare = async (reader: AppDb, allowLegacyBackfill = false) => {
     return prepareFirstStart(reader, input, allowLegacyBackfill);
@@ -1593,6 +1599,18 @@ async function executeCanonicalFirstStartInOutboxBoundary(
           `Task ${task.id} no longer has routed start demand`,
         );
 
+      if (
+        task.remoteId !== null ||
+        task.remoteId !== input.task.remoteId ||
+        task.kind !== input.task.kind ||
+        task.deliveryCode !== input.task.deliveryCode ||
+        task.baseBranch !== input.task.baseBranch
+      ) {
+        throw new TRPCError({
+          code: "CONFLICT",
+          message: "Task repository or product changed before first start",
+        });
+      }
       assignmentPayload =
         replacementSource === null
           ? task.replacementSourceAttemptId !== null && persistedReplacementFirstAssignment(task)

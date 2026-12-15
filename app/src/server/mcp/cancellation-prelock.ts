@@ -1,3 +1,4 @@
+import { lockNormalTaskCreation } from "@/server/db/normal-work-authority";
 import { and, eq, inArray } from "drizzle-orm";
 import { parseUncRef } from "@/lib/unc-ref";
 import { projects, tasks } from "@/server/db/schema";
@@ -72,6 +73,7 @@ export function goalDraftPromotionPrelock(
   taskRef: string,
 ): RuntimeMcpMutationFenceOptions {
   return {
+    beforeTaskLock: (tx) => lockNormalTaskCreation(tx, session.projectId),
     prelock: { ownerTasks: rootCollabTargetsBeforeSession(session, projectTask(session, taskRef)) },
   };
 }

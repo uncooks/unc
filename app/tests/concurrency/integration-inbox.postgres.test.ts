@@ -1,3 +1,5 @@
+import { attachTestRemote, repositoryPreflight } from "../helpers/postgres-task-state";
+import { setDefaultProjectRemote } from "@/server/git/project-remotes";
 import { fixtureCredentials, insertFixtureCredential } from "../helpers/fixture-authority";
 import { seedAccount } from "../helpers/secrets";
 import { flushBackgroundWork } from "@/server/engine/background";
@@ -687,7 +689,10 @@ describePostgres("INB-05 integration inbox concurrency", () => {
     60_000,
   );
 
-  async function scheduleFixture(overlapPolicy: "skip" | "follow_up" = "skip") {
+  async function scheduleFixture(
+    overlapPolicy: "skip" | "follow_up" = "skip",
+    product: "code" | "other" = "other",
+  ) {
     const f = await fixture();
     const scheduleInput = {
       projectId: f.projectId,
@@ -703,6 +708,7 @@ describePostgres("INB-05 integration inbox concurrency", () => {
       },
       config: {
         title: "Weekly {payload.nominalFireAt}",
+        product,
         ...(overlapPolicy === "follow_up"
           ? {
               dedupeKeyTemplate: "weekly",
@@ -722,6 +728,35 @@ describePostgres("INB-05 integration inbox concurrency", () => {
     if (!subscription) throw new Error("Missing schedule subscription");
     return { ...f, schedule: subscription, scheduleInput };
   }
+
+  it("offline preflight counts pending schedules and the scheduled task retains its creation pair", async () => {
+    const { tickSchedule } = await import("@/server/integrations/schedule/due-work");
+    const f = await scheduleFixture("follow_up", "code");
+    const origin = await attachTestRemote(seed, f);
+    const other = await attachTestRemote(seed, f, "other", "different");
+    const before = await repositoryPreflight(seed);
+    const tick = await tickSchedule(seed.db, f.schedule.id, {
+      now: new Date("2030-01-07T09:00:00Z"),
+    });
+    if (!tick || "refused" in tick || !tick.deliveryId) throw new Error("No schedule tick");
+    expect((await repositoryPreflight(seed)).routing).toBeGreaterThan(before.routing ?? 0);
+    await processIntegrationDelivery(seed.db, tick.deliveryId);
+    await seed.db.transaction((tx) => setDefaultProjectRemote(tx, other));
+    const [row] = await seed.db
+      .select()
+      .from(tasks)
+      .where(eq(tasks.inboxDeliveryId, tick.deliveryId));
+    if (!row) throw new Error("Missing scheduled task");
+    expect(row).toMatchObject({ remoteId: origin.id, baseBranch: "trunk", source: "schedule" });
+    expect((await repositoryPreflight(seed)).routing).toBe(before.routing);
+    await seed.query(
+      "UPDATE task_subscriptions SET hard_expires_at=now()+interval '90 seconds' WHERE task_id=$1",
+      [row.id],
+    );
+    expect((await repositoryPreflight(seed)).expiring_holders).toBeGreaterThan(
+      before.expiring_holders ?? 0,
+    );
+  });
 
   it("ScheduleTick: racing ticks commit one occurrence and cursor together", async () => {
     const { tickSchedule } = await import("@/server/integrations/schedule/due-work");

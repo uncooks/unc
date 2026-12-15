@@ -1,3 +1,4 @@
+import { TaskRepositoryUnavailable } from "@/server/git/task-repository";
 import {
   assessRuntimeDispatchability,
   lockRuntimeForRouting,
@@ -489,6 +490,9 @@ export async function materializeIntegrationTask(
       for (const hook of getMaterializationHooks())
         await hook(ownerTx, { task, inbox, delivery, revision: config });
     },
+  }).catch((error: Error) => {
+    if (error instanceof TaskRepositoryUnavailable) throw new RoutingRefusal("invalid_code_target");
+    throw error;
   });
   await settleRoutingDelivery(tx, delivery, "created", null, {
     taskId: id,

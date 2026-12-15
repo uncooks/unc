@@ -1,3 +1,4 @@
+import { attachTestRemote } from "../helpers/postgres-task-state";
 import {
   updateTaskPolicy,
   buildMcpSession,
@@ -2289,6 +2290,7 @@ describePostgres("goal child lock order", () => {
     session: ResolvedMcpSession,
     name: string,
     args: object,
+    requestId = 1,
   ) {
     const token =
       registeredTokens.get(session) ??
@@ -2316,7 +2318,7 @@ describePostgres("goal child lock order", () => {
           },
           body: JSON.stringify({
             jsonrpc: "2.0",
-            id: 1,
+            id: requestId,
             method: "tools/call",
             params: { name, arguments: args },
           }),
@@ -3007,6 +3009,109 @@ describePostgres("goal child lock order", () => {
     }
   });
 
+  it("registered promotion waits on quota's project before taking its goal and resets the local base", async () => {
+    const goal = await createGoal();
+    const child = await createQueuedChild(goal);
+    const remote = await attachTestRemote(seeder, goal.fixture);
+    await seeder.query(
+      "UPDATE tasks SET remote_id=$2, base_branch=CASE WHEN id=$3 THEN 'trunk' ELSE $4 END WHERE project_id=$1",
+      [goal.fixture.projectId, remote.id, goal.goalTaskId, "goal-" + goal.goalTaskId],
+    );
+    const actor = await caseSession("registered promotion");
+    const writer = await caseSession("quota before promotion");
+    const gate = await caseSession("quota gate");
+    await gate.query("BEGIN");
+    await gate.query("SELECT id FROM tasks WHERE id=$1 FOR NO KEY UPDATE", [child.id]);
+    const [current] = await seeder.db
+      .select()
+      .from(projects)
+      .where(eq(projects.id, goal.fixture.projectId));
+    const next = !current?.autoResumeOnQuota;
+    const save = mutateProjectQuotaPolicy(writer.db, goal.fixture.projectId, next, (tx) =>
+      tx
+        .update(projects)
+        .set({ autoResumeOnQuota: next })
+        .where(eq(projects.id, goal.fixture.projectId)),
+    );
+    let promoted: ReturnType<typeof registeredCall> | undefined;
+    try {
+      expect(await env.waitUntilBlocked(writer, { operation: save })).toContain(gate.pid);
+      promoted = registeredCall(actor, goal.session, "promote_task_to_backlog", {
+        task_id: formatTaskRef(goal.session.projectSlug, child.number),
+      });
+      expect(await env.waitUntilBlocked(actor, { operation: promoted })).toContain(writer.pid);
+      const [waiting] = await seeder.query<{ query: string }>(
+        "SELECT query FROM pg_stat_activity WHERE pid=$1",
+        [actor.pid],
+      );
+      expect(waiting?.query).toMatch(/projects/i);
+    } finally {
+      await gate.query("ROLLBACK");
+      await Promise.allSettled([save, promoted]);
+    }
+    await save;
+    const response = await promoted;
+    expect(response.error).toBeUndefined();
+    expect(response.result?.isError, response.result?.content[0]?.text).not.toBe(true);
+    const [row] = await seeder.db.select().from(tasks).where(eq(tasks.id, child.id));
+    expect(row).toMatchObject({
+      remoteId: remote.id,
+      baseBranch: "trunk",
+      goalTaskId: null,
+      parentTaskId: null,
+    });
+  });
+
+  it("selects the linked repository and fences registered collab branch edits by revision", async () => {
+    const { source, target } = await scaffoldDevTaskHandoff(seeder.db);
+    const actor = await caseSession("linked repository");
+    const session = buildMcpSession(source, "coordinator", {
+      taskKind: "collab",
+      childParent: "collab",
+      scopeTaskId: source.taskId,
+    });
+    await attachTestRemote(seeder, source);
+    const remote = await attachTestRemote(seeder, target);
+    await seeder.query("DELETE FROM secrets WHERE scope_id=$1", [target.projectId]);
+    for (const branch of [undefined, "main"]) {
+      const title = branch ?? "Implicit";
+      const result = await registeredCall(
+        actor,
+        session,
+        "create_child",
+        {
+          title,
+          assignment: "Implement child",
+          workflow: "W",
+          project: target.projectSlug,
+          branch,
+        },
+        branch ? 2 : 1,
+      );
+      expect(result.result?.isError, result.result?.content[0]?.text).not.toBe(true);
+      const [child] = await seeder.db
+        .select()
+        .from(tasks)
+        .where(and(eq(tasks.title, title), eq(tasks.projectId, target.projectId)));
+      if (!child) throw new Error("Missing child");
+      expect(child).toMatchObject({ remoteId: remote.id, baseBranch: branch ?? "trunk" });
+      const args = {
+        task_id: formatTaskRef(target.projectSlug, child.number),
+        branch: "release/next",
+        expected_card_change_seq: child.cardChangeSeq,
+      };
+      const response = await registeredCall(actor, session, "update_child", args);
+      expect(response.result?.isError, response.result?.content[0]?.text).not.toBe(true);
+      const stale = await registeredCall(actor, session, "update_child", {
+        ...args,
+        branch: "stale",
+      });
+      expect(stale.result?.isError ?? Boolean(stale.error)).toBe(true);
+      const [saved] = await seeder.db.select().from(tasks).where(eq(tasks.id, child.id));
+      expect(saved).toMatchObject({ remoteId: remote.id, baseBranch: "release/next" });
+    }
+  });
+
   it("goalie promotion of a collab draft takes the draft before its goal, as quota publication does", async () => {
     const goal = await createGoal();
     const creator = await createQueuedChild(goal);
@@ -3471,7 +3576,7 @@ describePostgres("goal child lock order", () => {
             ).length,
             parentRows: trace.queries.filter(
               (q) =>
-                q.sql.startsWith('select "id", "review_notify_retry_attempts"') &&
+                q.sql.startsWith('select "id", "remote_id", "review_notify_retry_attempts"') &&
                 q.sql.endsWith("for no key update"),
             ).length,
             fullStateLocks: trace.queries.filter(

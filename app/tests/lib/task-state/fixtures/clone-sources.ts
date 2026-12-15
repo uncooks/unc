@@ -40,6 +40,8 @@ const BASE: TaskCloneSource = {
   runDevServer: false,
   validationEffort: "medium",
   goalChildValidationEffort: { role_worker: "light" },
+  remoteId: "repo-1",
+  goalTaskId: null,
   baseBranch: "release/1.x",
   coordinatorAgentOverride: { type: "claude", model: "sonnet" },
   workerAgentOverrides: { worker: { type: "claude", model: "opus" } },

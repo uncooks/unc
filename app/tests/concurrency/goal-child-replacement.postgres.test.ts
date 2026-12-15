@@ -1,3 +1,4 @@
+import { attachTestRemote } from "../helpers/postgres-task-state";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { and, eq } from "drizzle-orm";
@@ -386,6 +387,35 @@ describePostgres("goal-child replacement concurrency", () => {
       { commandId: `replacement:${title}:${ulid()}` },
     );
   }
+
+  it("uses the attached goal repository for children and capped replacements without a project PAT", async () => {
+    const source = await makeSource();
+    const f = source.scaffold;
+    const remote = await attachTestRemote(seeder, f);
+    await attachTestRemote(seeder, f, "another", "release");
+    await seeder.query("DELETE FROM secrets WHERE scope_id=$1", [f.projectId]);
+    await seeder.query(
+      "UPDATE tasks SET remote_id=$2,base_branch=CASE WHEN id=$3 THEN 'trunk' ELSE 'goal-branch' END WHERE project_id=$1",
+      [f.projectId, remote.id, f.taskId],
+    );
+    const child = await mcpCreateGoalChild(
+      seeder.db,
+      source.session,
+      {
+        user_managed: true,
+        title: "Direct",
+        assignment: "Use goal branch",
+        workflow: "W",
+      },
+      undefined,
+      { commandId: ulid() },
+    );
+    const replacement = await createReplacement(seeder, source, "Replacement");
+    for (const id of [child.taskDbId, replacement.taskDbId]) {
+      const [row] = await seeder.db.select().from(tasks).where(eq(tasks.id, id));
+      expect(row).toMatchObject({ remoteId: remote.id, baseBranch: "goal-branch" });
+    }
+  });
 
   async function makeReplacementStartFixture(label: string): Promise<ReplacementStartFixture> {
     const source = await makeSource();
