@@ -84,8 +84,7 @@ import {
   taskResults,
   roles,
   taskStates,
-  taskDocumentAttachments,
-  taskWireframeAttachments,
+  taskAttachments,
   tasks,
   taskRetentionClaims,
   taskCardChanges,
@@ -189,7 +188,7 @@ import {
   mcpPatchDocument,
   sweepReleasedDocuments,
 } from "@/server/engine/documents";
-import { associateWireframeWithTask, createWireframe } from "@/server/engine/wireframes";
+import { createWireframe } from "@/server/engine/wireframes";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { resolveTaskState } from "@/server/task-state/resolve";
@@ -203,10 +202,7 @@ import {
   registerSchedulerDueWorkJobs,
 } from "@/server/scheduler/due-work-jobs";
 import { registeredDueWorkJobs } from "@/server/scheduler/due-work";
-import {
-  insertDocumentFixtures,
-  insertTaskDocumentAttachmentFixture,
-} from "../helpers/document-fixtures";
+import { insertDocumentFixtures } from "../helpers/document-fixtures";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -702,16 +698,31 @@ describe("drainRetentionJobs", () => {
     ).toEqual([]);
   });
 
+  async function insertWireframeParticipation(
+    tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+    owner: ScaffoldResult,
+    taskId: string,
+    wireframeId: string,
+  ) {
+    await tx.insert(taskAttachments).values({
+      id: ulid(),
+      accountId: owner.accountId,
+      taskProjectId: owner.projectId,
+      sourceProjectId: owner.projectId,
+      taskId,
+      kind: "wireframe",
+      wireframeId,
+      wireframeRole: "participation",
+      independent: true,
+    });
+  }
+
   it("deletes wireframes whose last source and association belong to the expired task", async () => {
     const s = await scaffoldTask(db, { taskStatus: "completed", withWorker: false });
     await ageTask(db, s.taskId, 40);
     const wireframe = await createTaskWireframe(db, s, s.taskId);
     await db.transaction((tx) =>
-      associateWireframeWithTask(tx, {
-        projectId: s.projectId,
-        taskId: s.taskId,
-        ref: wireframe.ref,
-      }),
+      insertWireframeParticipation(tx, s, s.taskId, wireframe.wireframeId),
     );
 
     await expect(drainRetentionJobs(db)).resolves.toMatchObject({ tasksDeleted: 1 });
@@ -727,7 +738,7 @@ describe("drainRetentionJobs", () => {
     ).resolves.toHaveLength(0);
   });
 
-  it("preserves wireframes with a different live source or another task association", async () => {
+  it("preserves wireframes with a different live source or an exact revision citation from another project", async () => {
     const s = await scaffoldTask(db, { taskStatus: "completed", withWorker: false });
     await ageTask(db, s.taskId, 40);
     const otherTaskId = ulid();
@@ -749,25 +760,34 @@ describe("drainRetentionJobs", () => {
     });
 
     const associationSurvivor = await createTaskWireframe(db, s, s.taskId);
-    await db.transaction(async (tx) => {
-      await associateWireframeWithTask(tx, {
-        projectId: s.projectId,
-        taskId: s.taskId,
-        ref: associationSurvivor.ref,
-      });
-      await associateWireframeWithTask(tx, {
-        projectId: s.projectId,
-        taskId: otherTaskId,
-        ref: associationSurvivor.ref,
-      });
+    const foreign = await scaffoldTask(db, {
+      accountId: s.accountId,
+      userId: s.userId,
+      taskSlug: "foreign-wireframe-citation",
+    });
+    const [identity] = await db
+      .select({ currentRevisionId: wireframes.currentRevisionId })
+      .from(wireframes)
+      .where(eq(wireframes.id, associationSurvivor.wireframeId));
+    if (!identity) throw new Error("Missing wireframe identity");
+    await db.transaction((tx) =>
+      insertWireframeParticipation(tx, s, s.taskId, associationSurvivor.wireframeId),
+    );
+    await db.insert(taskAttachments).values({
+      id: ulid(),
+      accountId: s.accountId,
+      taskProjectId: foreign.projectId,
+      taskId: foreign.taskId,
+      sourceProjectId: s.projectId,
+      kind: "wireframeRevision",
+      wireframeId: associationSurvivor.wireframeId,
+      wireframeRevisionId: identity.currentRevisionId,
+      wireframeRole: "citation",
+      independent: true,
     });
     const sourceSurvivor = await createTaskWireframe(db, s, otherTaskId);
     await db.transaction((tx) =>
-      associateWireframeWithTask(tx, {
-        projectId: s.projectId,
-        taskId: s.taskId,
-        ref: sourceSurvivor.ref,
-      }),
+      insertWireframeParticipation(tx, s, s.taskId, sourceSurvivor.wireframeId),
     );
 
     await expect(drainRetentionJobs(db)).resolves.toMatchObject({ tasksDeleted: 1 });
@@ -788,14 +808,14 @@ describe("drainRetentionJobs", () => {
     expect(
       await db
         .select()
-        .from(taskWireframeAttachments)
-        .where(eq(taskWireframeAttachments.wireframeId, associationSurvivor.wireframeId)),
-    ).toMatchObject([{ taskId: otherTaskId }]);
+        .from(taskAttachments)
+        .where(eq(taskAttachments.wireframeId, associationSurvivor.wireframeId)),
+    ).toMatchObject([{ taskId: foreign.taskId, wireframeRevisionId: identity.currentRevisionId }]);
     expect(
       await db
         .select()
-        .from(taskWireframeAttachments)
-        .where(eq(taskWireframeAttachments.wireframeId, sourceSurvivor.wireframeId)),
+        .from(taskAttachments)
+        .where(eq(taskAttachments.wireframeId, sourceSurvivor.wireframeId)),
     ).toHaveLength(0);
   });
 
@@ -836,11 +856,7 @@ describe("drainRetentionJobs", () => {
     const wireframe = await createTaskWireframe(db, a, otherTaskId);
     await db.transaction(async (tx) => {
       for (const taskId of [a.taskId, otherTaskId])
-        await associateWireframeWithTask(tx, {
-          projectId: a.projectId,
-          taskId,
-          ref: wireframe.ref,
-        });
+        await insertWireframeParticipation(tx, a, taskId, wireframe.wireframeId);
     });
     await ageTask(db, a.taskId, 40);
     await ageTask(db, otherTaskId, 40);
@@ -851,7 +867,7 @@ describe("drainRetentionJobs", () => {
     expect(await taskExists(db, otherTaskId)).toBe(false);
     expect(await db.select().from(wireframes)).toEqual([]);
     expect(await db.select().from(wireframeRevisions)).toEqual([]);
-    expect(await db.select().from(taskWireframeAttachments)).toEqual([]);
+    expect(await db.select().from(taskAttachments)).toEqual([]);
   });
 
   it("releases its retention claim when final database preparation fails", async () => {
@@ -1518,6 +1534,42 @@ describe("drainRetentionJobs", () => {
     await expect(taskExists(db, goal.taskId)).resolves.toBe(false);
   });
 
+  async function insertRetentionDocumentAttachment(
+    tx: typeof db,
+    input: Pick<
+      typeof taskAttachments.$inferInsert,
+      | "id"
+      | "documentId"
+      | "taskId"
+      | "role"
+      | "consumedRevisionId"
+      | "grantedByUserId"
+      | "revokedAt"
+      | "revokedByUserId"
+    > & { projectId: string; documentId: string; consumedRevisionId: string },
+  ) {
+    const { projectId, ...attachment } = input;
+    const [project] = await tx
+      .select({ accountId: projects.accountId })
+      .from(projects)
+      .where(eq(projects.id, projectId));
+    const [document] = await tx
+      .select({ projectId: documents.projectId })
+      .from(documents)
+      .where(eq(documents.id, attachment.documentId));
+    if (!project || !document) throw new Error("Missing attachment fixture owners");
+    await tx.insert(taskAttachments).values({
+      ...attachment,
+      accountId: project.accountId,
+      kind: "document",
+      taskProjectId: projectId,
+      sourceProjectId: document.projectId,
+      agentAccess: "read",
+      firstConsumedRevisionId: attachment.consumedRevisionId,
+      independent: true,
+    });
+  }
+
   async function seedAttachedDocument(
     s: ScaffoldResult,
     input: { id: string; placement: "task" | "library"; attachedBy: string[] },
@@ -1547,7 +1599,7 @@ describe("drainRetentionJobs", () => {
       sourceKind: "backfill",
     });
     for (const [index, taskId] of input.attachedBy.entries()) {
-      await insertTaskDocumentAttachmentFixture(db, {
+      await insertRetentionDocumentAttachment(db, {
         id: `${input.id}-attachment-${String(index)}`,
         projectId: s.projectId,
         documentId: input.id,
@@ -1653,7 +1705,7 @@ describe("drainRetentionJobs", () => {
     expect(
       await db.select().from(documents).where(eq(documents.id, "retention-attached-document")),
     ).toEqual([]);
-    expect(await db.select().from(taskDocumentAttachments)).toEqual([]);
+    expect(await db.select().from(taskAttachments)).toEqual([]);
   });
 
   it("keeps an attached library document while deleting the closed task that attaches it", async () => {
@@ -1670,7 +1722,7 @@ describe("drainRetentionJobs", () => {
     expect(
       await db.select().from(documents).where(eq(documents.id, "retention-library-document")),
     ).toHaveLength(1);
-    expect(await db.select().from(taskDocumentAttachments)).toEqual([]);
+    expect(await db.select().from(taskAttachments)).toEqual([]);
   });
 
   async function seedOwnedMirror(s: ScaffoldResult, documentId: string) {
@@ -1767,7 +1819,7 @@ describe("drainRetentionJobs", () => {
     // Insert the attachment after discovery, before the deletion transaction rechecks pins.
     jitHook.skip = 0;
     jitHook.beforeNext = async () => {
-      await insertTaskDocumentAttachmentFixture(db, {
+      await insertRetentionDocumentAttachment(db, {
         id: `${documentId}-late-attachment`,
         projectId: s.projectId,
         documentId,
@@ -1998,7 +2050,7 @@ describe("drainRetentionJobs", () => {
       });
     }
     await seedProposal(s, { documentId: "orphan-b-live", number: 1, taskId: null });
-    await insertTaskDocumentAttachmentFixture(db, {
+    await insertRetentionDocumentAttachment(db, {
       id: "orphan-c-attachment",
       projectId: s.projectId,
       documentId: "orphan-c-attached",
@@ -2074,7 +2126,7 @@ describe("drainRetentionJobs", () => {
         rationale: "Retention fixture",
         sourceKind: "backfill",
       });
-      await insertTaskDocumentAttachmentFixture(db, {
+      await insertRetentionDocumentAttachment(db, {
         id: `${id}-attachment`,
         projectId: s.projectId,
         documentId: id,
@@ -2131,7 +2183,7 @@ describe("drainRetentionJobs", () => {
       .from(documents)
       .where(eq(documents.id, "retention-shared-document"));
     expect(kept).toMatchObject({ taskId: null, sourceTaskId: null });
-    expect((await db.select().from(taskDocumentAttachments)).map((row) => row.taskId)).toEqual([
+    expect((await db.select().from(taskAttachments)).map((row) => row.taskId)).toEqual([
       liveTaskId,
     ]);
   });
@@ -2316,7 +2368,7 @@ describe("drainRetentionJobs", () => {
       rationale: "Retention fixture.",
       sourceKind: "agent",
     });
-    await insertTaskDocumentAttachmentFixture(db, {
+    await insertRetentionDocumentAttachment(db, {
       id: "retention-revoked-attachment",
       projectId: owner.projectId,
       documentId: "retention-cross-task-document",
@@ -2486,7 +2538,7 @@ describe("drainRetentionJobs", () => {
       rationale: "Retention fixture.",
       sourceKind: "agent",
     });
-    await insertTaskDocumentAttachmentFixture(db, {
+    await insertRetentionDocumentAttachment(db, {
       id: "retention-revoked-only-attachment",
       projectId: s.projectId,
       documentId: "retention-revoked-only-document",
@@ -2508,8 +2560,8 @@ describe("drainRetentionJobs", () => {
     expect(
       await db
         .select()
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.id, "retention-revoked-only-attachment")),
+        .from(taskAttachments)
+        .where(eq(taskAttachments.id, "retention-revoked-only-attachment")),
     ).toEqual([]);
   });
 

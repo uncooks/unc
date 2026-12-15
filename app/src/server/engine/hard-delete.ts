@@ -4,7 +4,7 @@ import type { AppDb } from "@/server/db/client";
 import { runProjectDeletionTransaction } from "@/server/artifacts/project-serial";
 import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
 import type { Tx } from "@/server/task-state/tx";
-import { and, asc, eq, inArray, isNull, or, sql, type SQLWrapper } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, not, or, sql, type SQLWrapper } from "drizzle-orm";
 import {
   integrationActionReceipts,
   integrationActionReceiptSteps,
@@ -21,7 +21,7 @@ import {
   documentBindingWork,
   canvasImportRequests,
   documents,
-  taskDocumentAttachments,
+  taskAttachments,
   projectHookCleanups,
   projectWebhookRegistrations,
 } from "@/server/db/schema";
@@ -31,6 +31,8 @@ export interface HardDeleteScope {
   projectIds: readonly string[];
   /** Preparation-only owners from the authorized root; never part of deletion scope. */
   authorityTaskIds?: readonly string[];
+  /** Surviving project owners of resources affected by this deletion. */
+  authorityProjectIds?: readonly string[];
   /** Internal account deletion also owns credential-dependent work without a project/task. */
   accountIds?: readonly string[];
 }
@@ -80,6 +82,7 @@ async function completeScope(tx: Tx, scope: HardDeleteScope): Promise<HardDelete
       projectIds,
       accountIds,
       authorityTaskIds: scope.authorityTaskIds,
+      authorityProjectIds: scope.authorityProjectIds,
     };
   const actual = await tx
     .select({ id: tasks.id })
@@ -105,6 +108,7 @@ async function completeScope(tx: Tx, scope: HardDeleteScope): Promise<HardDelete
     projectIds,
     accountIds,
     authorityTaskIds: scope.authorityTaskIds,
+    authorityProjectIds: scope.authorityProjectIds,
   };
 }
 
@@ -180,9 +184,15 @@ export async function settleHardDelete(
     .orderBy(asc(taskEffects.id))
     .for("update", { noWait: true });
   const attachedDocuments = tx
-    .select({ id: taskDocumentAttachments.documentId })
-    .from(taskDocumentAttachments)
-    .where(taskScope(taskDocumentAttachments.taskId));
+    .select({ id: taskAttachments.documentId })
+    .from(taskAttachments)
+    .where(
+      and(
+        taskScope(taskAttachments.taskId),
+        eq(taskAttachments.kind, "document"),
+        not(taskAttachments.originPending),
+      ),
+    );
   const taskDocuments = tx
     .select({ id: documents.id })
     .from(documents)

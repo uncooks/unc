@@ -1,3 +1,5 @@
+import { activeTaskAttachmentSql } from "@/server/db/task-attachment-rows";
+import { deleteUnretainedWireframes } from "@/server/engine/retention/wireframes";
 import { createHash } from "node:crypto";
 import { goalPrivateDocumentProposalsSql } from "@/server/db/goal-document-provenance";
 import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
@@ -10,6 +12,7 @@ import {
   inArray,
   isNotNull,
   notInArray,
+  not,
   or,
   sql,
   type SQL,
@@ -48,7 +51,8 @@ import {
   providerEventReceipts,
   goalChildBranchHeads,
   resultValidationLinks,
-  taskDocumentAttachments,
+  taskAttachments,
+  wireframes,
   taskResults,
   taskEffects,
   validationFindings,
@@ -197,8 +201,162 @@ export async function clearProjectObservationPointers(tx: Tx, projectIds: string
   }
 }
 
+interface TaskAttachmentReleaseScope {
+  taskIds?: readonly string[];
+  projectIds?: readonly string[];
+}
+
+export interface TaskAttachmentRelease {
+  /** Surviving source projects and task projects which need normal authority fences. */
+  projectIds: string[];
+  /** Surviving tasks to lock before deletion starts and rearm when their references release. */
+  rearmTaskIds: string[];
+  /** Includes source-owned identities and targets of live outgoing citations. */
+  wireframeIds: string[];
+  /** Durable documents, including backing documents of released observations. */
+  documentIds: string[];
+  observationIds: string[];
+}
+
+const sortedIds = (ids: Iterable<string>) => [...new Set(ids)].sort();
+
+function outgoingAttachmentScope(scope: TaskAttachmentReleaseScope) {
+  return or(
+    inArray(taskAttachments.taskId, scope.taskIds ?? []),
+    inArray(taskAttachments.taskProjectId, scope.projectIds ?? []),
+  );
+}
+
+/** Root discovery: repeat under the deletion owner fence before applying the release. */
+export async function captureTaskAttachmentRelease(
+  tx: Tx,
+  scope: TaskAttachmentReleaseScope,
+): Promise<TaskAttachmentRelease> {
+  const deletingTasks = new Set(scope.taskIds ?? []);
+  const deletingProjects = new Set(scope.projectIds ?? []);
+  const projectIds = [...deletingProjects];
+  const outgoing = await tx
+    .selectDistinct({
+      projectId: taskAttachments.sourceProjectId,
+      sourceTaskId: taskAttachments.retentionSourceTaskId,
+      wireframeId: taskAttachments.wireframeId,
+      documentId: taskAttachments.documentId,
+      observationDocumentId: taskAttachments.observationDocumentId,
+      observationId: taskAttachments.observationId,
+    })
+    .from(taskAttachments)
+    .where(
+      and(
+        outgoingAttachmentScope(scope),
+        activeTaskAttachmentSql(taskAttachments),
+        notInArray(taskAttachments.sourceProjectId, projectIds),
+      ),
+    );
+  const ownedWireframes =
+    deletingTasks.size > 0
+      ? await tx
+          .select({ id: wireframes.id, projectId: wireframes.projectId })
+          .from(wireframes)
+          .where(
+            and(
+              inArray(wireframes.sourceTaskId, [...deletingTasks]),
+              notInArray(wireframes.projectId, projectIds),
+            ),
+          )
+      : [];
+  const releasedTaskIds = outgoing.flatMap(({ sourceTaskId }) =>
+    sourceTaskId !== null && !deletingTasks.has(sourceTaskId) ? [sourceTaskId] : [],
+  );
+  if (projectIds.length > 0) {
+    // Preserve wakes for foreign recipients of deleted documents and provider receipts.
+    const incoming = await tx
+      .selectDistinct({ id: taskAttachments.taskId })
+      .from(taskAttachments)
+      .where(
+        and(
+          eq(taskAttachments.kind, "document"),
+          activeTaskAttachmentSql(taskAttachments),
+          inArray(taskAttachments.sourceProjectId, projectIds),
+          notInArray(taskAttachments.taskProjectId, projectIds),
+        ),
+      );
+    const receipts = await tx
+      .selectDistinct({ id: integrationActionReceipts.taskId })
+      .from(integrationActionReceipts)
+      .where(
+        or(
+          inArray(integrationActionReceipts.projectId, projectIds),
+          inArray(integrationActionReceipts.actingTaskProjectId, projectIds),
+        ),
+      );
+    releasedTaskIds.push(...incoming.map(({ id }) => id));
+    for (const { id } of receipts) if (id !== null) releasedTaskIds.push(id);
+  }
+  const rearm =
+    releasedTaskIds.length > 0
+      ? await tx
+          .select({ id: tasks.id, projectId: tasks.projectId })
+          .from(tasks)
+          .where(
+            and(
+              inArray(tasks.id, sortedIds(releasedTaskIds)),
+              notInArray(tasks.id, [...deletingTasks]),
+              notInArray(tasks.projectId, projectIds),
+            ),
+          )
+      : [];
+  return {
+    projectIds: sortedIds([
+      ...outgoing.map(({ projectId }) => projectId),
+      ...ownedWireframes.map(({ projectId }) => projectId),
+      ...rearm.map(({ projectId }) => projectId),
+    ]),
+    rearmTaskIds: sortedIds(rearm.map(({ id }) => id)),
+    wireframeIds: sortedIds([
+      ...outgoing.flatMap(({ wireframeId }) => (wireframeId === null ? [] : [wireframeId])),
+      ...ownedWireframes.map(({ id }) => id),
+    ]),
+    documentIds: sortedIds(
+      outgoing.flatMap(({ documentId, observationDocumentId }) => {
+        const id = documentId ?? observationDocumentId;
+        return id === null ? [] : [id];
+      }),
+    ),
+    observationIds: sortedIds(
+      outgoing.flatMap(({ observationId }) => (observationId === null ? [] : [observationId])),
+    ),
+  };
+}
+
+/** After rechecking captured IDs under root fences, release before cascading exact targets. */
+export async function applyTaskAttachmentRelease(
+  tx: Tx,
+  scope: TaskAttachmentReleaseScope,
+  release: TaskAttachmentRelease,
+  now?: Date,
+): Promise<void> {
+  await tx
+    .delete(taskAttachments)
+    .where(
+      or(
+        outgoingAttachmentScope(scope),
+        inArray(taskAttachments.sourceProjectId, scope.projectIds ?? []),
+      ),
+    );
+  await deleteUnretainedWireframes(tx, {
+    wireframeIds: release.wireframeIds,
+    deletingTaskIds: scope.taskIds ?? [],
+  });
+  for (const id of release.rearmTaskIds)
+    await armTaskDataRetention(tx, id, { taskAlreadyLocked: true, now });
+}
+
 /** Remove the additive Result and document/provider graph before a project cascade. */
-export async function preDeleteWave1ProjectData(tx: Tx, projectIds: string[]): Promise<void> {
+export async function preDeleteWave1ProjectData(
+  tx: Tx,
+  projectIds: string[],
+  preparedRelease?: TaskAttachmentRelease,
+): Promise<void> {
   if (projectIds.length === 0) return;
   // Canvas sync requests have no foreign keys, so nothing cascades them.
   await tx.delete(canvasSyncRequests).where(inArray(canvasSyncRequests.projectId, projectIds));
@@ -217,6 +375,19 @@ export async function preDeleteWave1ProjectData(tx: Tx, projectIds: string[]): P
   );
 
   await lockProjectDeletionGraph(tx, projectIds);
+  const scope = { projectIds };
+  const release = preparedRelease ?? (await captureTaskAttachmentRelease(tx, scope));
+  if (!preparedRelease && release.wireframeIds.length > 0)
+    throw new Error("Foreign wireframe retention requires prepared project deletion owners");
+  if (!preparedRelease && release.rearmTaskIds.length > 0) {
+    await tx
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(inArray(tasks.id, release.rearmTaskIds))
+      .orderBy(...parentFirstTaskOrder)
+      .for(TASK_ROW_LOCK, { noWait: true });
+  }
+  await applyTaskAttachmentRelease(tx, scope, release);
 
   await tx
     .update(taskResults)
@@ -298,44 +469,12 @@ export async function preDeleteWave1ProjectData(tx: Tx, projectIds: string[]): P
   await tx
     .delete(integrationActionReceiptSteps)
     .where(inArray(integrationActionReceiptSteps.projectId, projectIds));
-  const deletedProjectIds = sql.join(
-    projectIds.map((id) => sql`${id}`),
-    sql`, `,
-  );
-  // Release pins and arm retention atomically without waiting on another project's task.
-  const releasedPins = await tx
-    .select({ id: tasks.id })
-    .from(tasks)
-    .where(
-      and(
-        notInArray(tasks.projectId, projectIds),
-        sql`${tasks.id} IN (
-          SELECT r.task_id FROM integration_action_receipts r
-          WHERE r.project_id IN (${deletedProjectIds}) OR r.acting_task_project_id IN (${deletedProjectIds})
-          UNION
-          SELECT a.task_id FROM task_document_attachments a
-          WHERE a.document_project_id IN (${deletedProjectIds})
-        )`,
-      ),
-    )
-    .orderBy(...parentFirstTaskOrder)
-    .for(TASK_ROW_LOCK, { noWait: true });
-  for (const task of releasedPins)
-    await armTaskDataRetention(tx, task.id, { taskAlreadyLocked: true });
   await tx
     .delete(integrationActionReceipts)
     .where(
       or(
         inArray(integrationActionReceipts.projectId, projectIds),
         inArray(integrationActionReceipts.actingTaskProjectId, projectIds),
-      ),
-    );
-  await tx
-    .delete(taskDocumentAttachments)
-    .where(
-      or(
-        inArray(taskDocumentAttachments.documentProjectId, projectIds),
-        inArray(taskDocumentAttachments.taskProjectId, projectIds),
       ),
     );
   await tx
@@ -589,13 +728,12 @@ export async function purgeUnownedDocumentRows(
   attachmentScope?: SQL,
 ): Promise<void> {
   await tx
-    .delete(taskDocumentAttachments)
+    .delete(taskAttachments)
     .where(
       and(
-        eq(taskDocumentAttachments.documentId, document.id),
-        attachmentScope === undefined
-          ? isNotNull(taskDocumentAttachments.revokedAt)
-          : or(isNotNull(taskDocumentAttachments.revokedAt), attachmentScope),
+        eq(taskAttachments.kind, "document"),
+        eq(taskAttachments.documentId, document.id),
+        or(not(activeTaskAttachmentSql(taskAttachments)), attachmentScope),
       ),
     );
   await deleteDocumentProposalHistory(tx, document.id);
@@ -621,7 +759,7 @@ export async function prepareTaskDocumentsForRetention(
   input: { projectId: string; taskId: string; deletingTaskIds?: readonly string[] },
 ): Promise<void> {
   const deletingTaskIds = [...new Set([input.taskId, ...(input.deletingTaskIds ?? [])])].sort();
-  const deletingAttachment = inArray(taskDocumentAttachments.taskId, deletingTaskIds);
+  const deletingAttachment = inArray(taskAttachments.taskId, deletingTaskIds);
   const proposalRows = await tx
     .select({
       id: documentProposals.id,
@@ -698,9 +836,12 @@ export async function prepareTaskDocumentsForRetention(
     const pins = await tx.execute<{ pinned: boolean }>(sql`
       SELECT (
         EXISTS (
-          SELECT 1 FROM ${taskDocumentAttachments}
-          WHERE ${taskDocumentAttachments.documentId} = ${document.id}
-            AND ${taskDocumentAttachments.revokedAt} IS NULL
+          SELECT 1 FROM ${taskAttachments}
+          WHERE (
+            ${taskAttachments.documentId} = ${document.id}
+            OR ${taskAttachments.observationDocumentId} = ${document.id}
+          )
+            AND ${activeTaskAttachmentSql(taskAttachments)}
             AND NOT ${deletingAttachment}
         )
         OR EXISTS (
