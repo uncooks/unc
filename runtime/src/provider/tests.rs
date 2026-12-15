@@ -8659,11 +8659,7 @@ async fn git_pat_gitlab_rejects_missing_or_denied_identity_scope_expiry_and_role
         ("/membership/state", json!("blocked"), "write_denied"),
         ("/membership/state", json!("unknown"), "unverified"),
         ("/membership/state", Value::Null, "unverified"),
-        (
-            "/membership/expires_at",
-            json!("2000-01-01"),
-            "write_denied",
-        ),
+        ("/membership/expires_at", json!("2999-02-31"), "unverified"),
     ] {
         let mut responses = gitlab_pat_responses();
         *responses.pointer_mut(field).unwrap() = value;
@@ -8677,6 +8673,38 @@ async fn git_pat_gitlab_rejects_missing_or_denied_identity_scope_expiry_and_role
             .unwrap(),
             json!({"denied":denied}),
             "{field}",
+        );
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn git_pat_gitlab_scopes_expired_membership_to_verified_repository() {
+    for (expected_id, member_state, expected) in [
+        (
+            "17",
+            "active",
+            json!({"denied":"membership_expired","repoId":"17","membershipExpiresAt":"2020-12-01T00:00:00Z"}),
+        ),
+        (
+            "18",
+            "active",
+            json!({"denied":"repository_identity_mismatch"}),
+        ),
+        ("17", "awaiting", json!({"denied":"write_denied"})),
+    ] {
+        let mut responses = gitlab_pat_responses();
+        responses["membership"]["expires_at"] = json!("2020-12-01");
+        responses["membership"]["membership_state"] = json!(member_state);
+        let (t, task) = fake_gitlab_pat(responses).await;
+        assert_eq!(
+            gl(
+                &t,
+                json!({"type":"verifyGitPatRepository","expectedRepositoryId":expected_id})
+            )
+            .await
+            .unwrap(),
+            expected,
         );
         task.abort();
     }

@@ -846,6 +846,15 @@ fn verification_provider_cases() -> impl Iterator<Item = Value> {
                 json!({"ok":true,"value":{"denied":denied}}),
             ));
         }
+        if provider == "gitlab" {
+            acks.push(CommandAckMessage::accepted_with_result(
+                id.clone(),
+                json!({"ok":true,"value":{
+                    "denied":"membership_expired","repoId":"17",
+                    "membershipExpiresAt":"2020-12-01T00:00:00Z"
+                }}),
+            ));
+        }
         acks.push(CommandAckMessage::accepted_with_result(
             id,
             json!({"ok":false,"error":{"class":"invalid","message":"Provider operation failed"}}),

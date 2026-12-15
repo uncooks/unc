@@ -10,13 +10,21 @@ use url::Url;
 // push-gated numeric collaborator endpoint on the deployed GitHub API.
 pub(super) const GITHUB_PUBLIC_PROOF_ENABLED: bool = false;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "denied",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub(super) enum Denial {
     CredentialRejected,
     RepositoryIdentityMismatch,
     WriteDenied,
     PublicWriteUnverified,
+    MembershipExpired {
+        repo_id: String,
+        membership_expires_at: DateTime<Utc>,
+    },
     Unverified,
     Transient,
 }
@@ -30,7 +38,7 @@ impl Denial {
     }
 
     pub(super) fn value(self) -> Value {
-        json!({"denied":self})
+        json!(self)
     }
 }
 
@@ -389,8 +397,11 @@ pub(super) async fn gitlab(t: &Transport, expected: Option<&str>) -> Proof<Value
         },
     }
     let member_expiry = gitlab_date(membership.get("expires_at"))?;
-    if member_expiry.is_some_and(|date| date <= Utc::now()) {
-        return Err(Denial::WriteDenied);
+    if let Some(membership_expires_at) = member_expiry.filter(|date| *date <= Utc::now()) {
+        return Err(Denial::MembershipExpired {
+            repo_id,
+            membership_expires_at,
+        });
     }
     Ok(success(
         t,
