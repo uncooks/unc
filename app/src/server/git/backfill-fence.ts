@@ -18,8 +18,8 @@ export async function fence(tx: Tx) {
  in share row exclusive mode nowait`);
 }
 
-// These changes arm project hook reconciliation even after installation sync.
-const hookChange = sql`provider in ('github_app','gitlab_bot','git_pat')`;
+// Only these changes have a pre-cutover hook consumer. PAT changes wait for the remote switch.
+const legacyHookChange = sql`provider in ('github_app','gitlab_bot')`;
 
 // Unresolved work is an empty-set invariant, not permission to rebind a queue entry.
 export async function checkPending(tx: Tx) {
@@ -30,7 +30,7 @@ export async function checkPending(tx: Tx) {
  where generation<>reconciled_generation or due_at is not null or claim_token is not null
  or claim_until is not null or retry_gave_up_at is not null
  union all select 'hook eligibility change',id::text from integration_change_events
- where ${hookChange} and consumed_at is null
+ where ${legacyHookChange} and consumed_at is null
  union all select 'hook reconcile',project_id from project_hook_reconciles
  where due_at is not null or claim_token is not null or retry_gave_up_at is not null
  union all select 'webhook reconcile',project_id from project_webhook_reconciles
@@ -116,7 +116,8 @@ const scopedRows = {
   users: sql`select id,git_email from users where git_email is not null`,
   account_integrations: sql`select * from account_integrations where ${gitIntegration}`,
   account_integration_projects: sql`select g.* from account_integration_projects g join account_integrations i on i.id=g.account_integration_id where ${gitIntegration}`,
-  integration_change_events: sql`select * from integration_change_events where ${hookChange}`,
+  // Keep deferred PAT events in the baseline without treating them as legacy work.
+  integration_change_events: sql`select * from integration_change_events where ${legacyHookChange} or provider='git_pat'`,
   instance_settings: sql`select * from instance_settings where key in ('github_app','private_forge_hosts')`,
   credential_accounts: sql`select * from credential_accounts where provider_id in ('github','gitlab') or gitlab_instance_id is not null`,
   // Only PAT slots move. Their key references remain stable across checkpoints.

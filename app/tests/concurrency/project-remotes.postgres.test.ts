@@ -18,7 +18,14 @@ import {
 import { resolveTargetConnection } from "@/server/git/connection";
 import { remoteConnections } from "@/server/git/remote-connection";
 import { assertRemoteCredential, prepareRemoteCredential } from "@/server/git/remote-credentials";
-import { createGitPat, replaceGitPat } from "@/server/git/pat-lifecycle";
+import {
+  createGitPat,
+  removeGitPat,
+  replaceGitPat,
+  setGitPatAccess,
+} from "@/server/git/pat-lifecycle";
+import { consumeGithubAppCutovers } from "@/server/git/github-app/project-cutover";
+import { consumeGitlabBotChanges } from "@/server/git/project-webhook-reconcile";
 import { createRemoteHookCleanup } from "@/server/git/remote-hook-cleanup";
 import { recoverRemoteHookDeliveries, remoteHookDelivery } from "@/server/git/remote-hook-delivery";
 import {
@@ -58,6 +65,7 @@ import {
   agents,
   accountIntegrations,
   accountIntegrationProjects,
+  integrationChangeEvents,
   projectGitRemotes,
   projects,
   remoteBranchRules,
@@ -1584,6 +1592,78 @@ describePostgres("project remote storage", () => {
     await expect(offlineBackfill(db, manifest, { mode: "verify", baseline })).rejects.toThrow(
       "installation reconcile",
     );
+  });
+
+  it("defers actual account PAT changes until cutover without losing their baseline evidence", async () => {
+    const { db } = first;
+    const { manifest } = await populated();
+    const { accountId, projectId } = owner;
+    const actorUserId = "pat-admin";
+    await db
+      .insert(users)
+      .values({ id: actorUserId, name: "PAT administrator", email: "pat-admin@example.test" });
+    await db.insert(members).values({
+      id: "pat-admin-membership",
+      organizationId: accountId,
+      userId: actorUserId,
+      role: "admin",
+      createdAt: new Date(),
+    });
+    const pat = unverifiedPat(accountId);
+    await db.insert(accountIntegrations).values(pat);
+    await putSealedSecret(db, {
+      accountId,
+      scope: "account",
+      scopeId: pat.id,
+      name: SECRET_NAMES.gitPatToken,
+      ...(await sealTestSecret(db, accountId, "account-pat", gitTokenBinding(pat.config.origin))),
+    });
+    const input = {
+      actorUserId,
+      accountId,
+      integrationId: pat.id,
+      lifecycleRevision: 0,
+      accessRevision: 0,
+    };
+    await setGitPatAccess(db, {
+      ...input,
+      access: { mode: "selected_projects", projectIds: [projectId] },
+    });
+    // The account PAT itself is not a migrated legacy slot and still blocks preflight.
+    await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow(
+      "unexpected PAT slots or integrations",
+    );
+    await removeGitPat(db, { ...input, accessRevision: 1 });
+    expect(await consumeGithubAppCutovers(db)).toBe(0);
+    expect(await consumeGitlabBotChanges(db)).toBe(0);
+    const events = () =>
+      db
+        .select()
+        .from(integrationChangeEvents)
+        .where(eq(integrationChangeEvents.provider, "git_pat"))
+        .orderBy(integrationChangeEvents.id);
+    const deferred = await events();
+    expect(deferred).toMatchObject([
+      { integrationId: pat.id, kind: "access_changed", consumedAt: null },
+      { integrationId: pat.id, kind: "removed", consumedAt: null },
+    ]);
+
+    const report = await offlineBackfill(db, manifest, dry);
+    await expect(
+      offlineBackfill(db, manifest, {
+        mode: "apply",
+        baseline: report.baseline,
+        cutoverReady: true,
+      }),
+    ).resolves.toEqual(report);
+    const verify = { mode: "verify", baseline: report.baseline } as const;
+    await expect(offlineBackfill(db, manifest, verify)).resolves.toEqual(report);
+    expect(await events()).toEqual(deferred);
+    await db
+      .update(integrationChangeEvents)
+      .set({ consumedAt: new Date() })
+      .where(eq(integrationChangeEvents.provider, "git_pat"));
+    await expect(offlineBackfill(db, manifest, verify)).rejects.toThrow("baseline");
   });
 
   it("preserves historical receipt and branch namespaces and fences unfinished native fan-out", async () => {
