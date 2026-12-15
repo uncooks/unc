@@ -26644,7 +26644,7 @@ esac
         );
     }
 
-    fn test_command_owner(repo_url: &str) -> crate::types::VerifiedRepoOwner {
+    pub(super) fn test_command_owner(repo_url: &str) -> crate::types::VerifiedRepoOwner {
         crate::types::VerifiedRepoOwner {
             provider: crate::types::GitProviderKind::Gitlab,
             forge_origin: url::Url::parse(repo_url)
@@ -26654,7 +26654,7 @@ esac
         }
     }
 
-    fn initialize_command_test_store(
+    pub(super) fn initialize_command_test_store(
         engine: &RuntimeEngine,
         url: &str,
         source: &std::path::Path,
@@ -26865,7 +26865,7 @@ esac
     /// parked or retired coordinator leaves behind.
     /// Wait for `GitPushFinished` of `push_id`, after the `PrePushHookStarted`
     /// it may have sent. Returns `(hook_started, head_sha, error)`.
-    async fn await_push_finished(
+    pub(super) async fn await_push_finished(
         signals: &mut broadcast::Receiver<Signal>,
         push_id: &str,
     ) -> (bool, Option<String>, Option<String>) {
@@ -27783,6 +27783,9 @@ mod cleanup_root_tests {
         .await;
     }
     mod classified_spawn_tests {
+        use super::super::tests::{
+            await_push_finished, initialize_command_test_store, test_command_owner,
+        };
         use super::*;
         use crate::git_transport::test_forge::{
             seed_repo, Event, Fault, ForgeOptions, TestForge, TOKEN,
