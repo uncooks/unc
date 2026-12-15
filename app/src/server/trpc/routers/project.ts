@@ -54,8 +54,8 @@ import type { WebhookBotDenied } from "@/server/db/json-types";
 import { GITLAB_BOT_WEBHOOK_DENIED_MESSAGE } from "@/lib/gitlab-bot";
 import { repoUrlHost } from "@/server/git/gitlab-bot/coverage";
 import {
-  gitTokenBinding,
-  sameGitTokenOrigin,
+  gitTransportTokenBinding,
+  sameGitTransportTokenOrigin,
   sealedSecretInputSchema,
   type SealedSecretInput,
 } from "@/lib/sealed-secret";
@@ -422,7 +422,8 @@ export async function createProjectInAccount(
   let tokenOwner: GitTokenOwner | null = null;
   let forgeRepoId: string | null = null;
   if (repo) {
-    if (repo.gitToken) requireSecretBinding(repo.gitToken.envelope, gitTokenBinding(repo.repoUrl));
+    if (repo.gitToken)
+      requireSecretBinding(repo.gitToken.envelope, gitTransportTokenBinding(repo.repoUrl));
     try {
       const selection = await selectValidationCredential(
         db,
@@ -701,7 +702,7 @@ async function storedPatFor(
   repoUrl: string,
 ): Promise<SealedSecretInput["envelope"] | null> {
   if (!project?.repoUrl) return null;
-  if (!sameGitTokenOrigin(project.repoUrl, repoUrl)) return null;
+  if (!sameGitTransportTokenOrigin(project.repoUrl, repoUrl)) return null;
   return (await readProjectPat(db, project.id, project))?.envelope ?? null;
 }
 
@@ -1305,7 +1306,7 @@ export const projectRouter = router({
         input.projectId,
       );
       if (input.gitToken)
-        requireSecretBinding(input.gitToken.envelope, gitTokenBinding(input.repoUrl));
+        requireSecretBinding(input.gitToken.envelope, gitTransportTokenBinding(input.repoUrl));
       const actor = { userId: ctx.session.user.id };
       const gitProvider = repositoryUrlProvider(input.repoUrl);
       try {
@@ -1545,8 +1546,9 @@ export const projectRouter = router({
         }
         validatedRepoUrl = repoUrl;
         const crossOrigin =
-          existing.repoUrl !== null && !sameGitTokenOrigin(existing.repoUrl, repoUrl);
-        if (input.gitToken) requireSecretBinding(input.gitToken.envelope, gitTokenBinding(repoUrl));
+          existing.repoUrl !== null && !sameGitTransportTokenOrigin(existing.repoUrl, repoUrl);
+        if (input.gitToken)
+          requireSecretBinding(input.gitToken.envelope, gitTransportTokenBinding(repoUrl));
         const actor = { userId: ctx.session.user.id };
         try {
           const selection = await selectValidationCredential(
@@ -1733,7 +1735,7 @@ export const projectRouter = router({
                 if (input.gitToken)
                   requireSecretBinding(
                     input.gitToken.envelope,
-                    gitTokenBinding(owner.repoUrl ?? ""),
+                    gitTransportTokenBinding(owner.repoUrl ?? ""),
                   );
               }
               if (Object.keys(patch).length > 0)

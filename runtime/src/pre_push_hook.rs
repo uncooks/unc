@@ -23,6 +23,7 @@
 //! that remote value, so a branch or remote that moves while the hook runs
 //! fails the push.
 
+use crate::safe_remove::PassPinnedRoots;
 use crate::timing::{DeadlineCommand, LOCAL_GIT_TIMEOUT};
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -87,6 +88,7 @@ pub fn resolve_hook(worktree: &Path) -> Result<Option<PathBuf>, WorktreeCliError
         cmd.env_remove(key);
     }
     let output = cmd
+        .pass_pinned_roots()
         .deadline_output(LOCAL_GIT_TIMEOUT)
         .map_err(|error| fail(format!("pre-push hook lookup: git rev-parse: {error}")))?;
     if !output.status.success() {
@@ -257,6 +259,9 @@ pub fn run(
             let out = writer.try_clone()?;
             let err = writer.try_clone()?;
             cmd.stdout(Stdio::from(out)).stderr(Stdio::from(err));
+            // An executable relative to a pinned worktree may need this
+            // descriptor after the hook interpreter or sandbox helper execs.
+            cmd.pass_pinned_roots();
             cmd.spawn()
         };
         // git falls back to `sh <hook>` for a hook without a `#!` line.

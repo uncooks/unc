@@ -27,7 +27,15 @@ import type {
 
 import { and, eq } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
-import { agents, tasks } from "@/server/db/schema";
+import { agents, projects, tasks } from "@/server/db/schema";
+import {
+  executionGitRepository,
+  sameVerifiedGitRepository,
+  verifiedGitRepositorySchema,
+} from "@/server/git/verified-repository-owner";
+import { effectiveGitRepoUrl } from "@/server/git/repo-url";
+import { ProjectRepositoryMismatchError } from "@/server/git/errors";
+import { projectRepoSelection } from "./repo";
 import {
   authorityForRuntime,
   CommandAckLostError,
@@ -126,6 +134,78 @@ type RepoRuntimeCommand = Extract<
   }
 >;
 
+const repoAccessSchema = verifiedGitRepositorySchema.safeExtend({ agentId: z.string() });
+type RepoAccess = z.infer<typeof repoAccessSchema>;
+
+function commandRepositoryAccess(command: RepoRuntimeCommand): RepoAccess | undefined {
+  switch (command.type) {
+    case "FetchRepo":
+    case "RefreshWorktree":
+    case "InspectGitMerge":
+    case "InspectGitMergeability":
+    case "ListBranchCommits":
+      return {
+        repoUrl: command.repoUrl,
+        verifiedOwner: command.verifiedOwner,
+        agentId: command.agentId,
+      };
+    default:
+      return undefined;
+  }
+}
+
+async function assertRepositoryAccess(
+  tx: AppDbOrTx,
+  target: Omit<RepoRuntimeTarget, "authority">,
+  access: RepoAccess,
+) {
+  // The host project is already share-locked by the dispatch fence.
+  const [project] = await tx
+    .select(projectRepoSelection())
+    .from(projects)
+    .where(eq(projects.id, target.projectId))
+    .limit(1);
+  if (
+    !project?.repoUrl ||
+    project.gitProvider !== access.verifiedOwner.provider ||
+    (project.effectiveForgeRepoId !== null &&
+      project.effectiveForgeRepoId !== access.verifiedOwner.repositoryId) ||
+    effectiveGitRepoUrl(project.repoUrl) !== access.repoUrl
+  )
+    throw new ProjectRepositoryMismatchError();
+  if (access.agentId === "repository") return;
+  const agentPredicate = and(
+    eq(agents.id, Number(access.agentId)),
+    eq(agents.taskId, target.taskId),
+  );
+  const [agent] = await acquireRowLocks(tx, {
+    site: "repository execution binding",
+    ids: [access.agentId],
+    lock: (db) =>
+      db
+        .select({
+          executionRepo: agents.executionRepo,
+        })
+        .from(agents)
+        .where(agentPredicate)
+        .for("share", { skipLocked: true })
+        .limit(1),
+    idOf: () => access.agentId,
+    existing: async (_, db) =>
+      (await db.select({ id: agents.id }).from(agents).where(agentPredicate)).map((row) =>
+        String(row.id),
+      ),
+  });
+  const snapshot = agent?.executionRepo ?? null;
+  const repository = executionGitRepository(snapshot);
+  if (
+    snapshot?.projectId !== target.projectId ||
+    !repository ||
+    !sameVerifiedGitRepository(access, repository)
+  )
+    throw new ProjectRepositoryMismatchError();
+}
+
 export interface RepoRuntimeDispatchOptions {
   timeoutMs?: number;
   commandId?: WireCommandId;
@@ -149,6 +229,7 @@ export async function sendRepoRuntimeCommand(
   command: RepoRuntimeCommand,
   options: RepoRuntimeDispatchOptions = {},
 ) {
+  const repositoryAccess = commandRepositoryAccess(command);
   try {
     return await sendRuntimeCommand(
       target.runtimeId,
@@ -166,6 +247,7 @@ export async function sendRepoRuntimeCommand(
             options.coverageFence,
             options.userCredential,
             options.lockOwners,
+            repositoryAccess,
             dispatch,
             options.nonWaiting,
           ),
@@ -177,6 +259,7 @@ export async function sendRepoRuntimeCommand(
                   coverageFence: options.coverageFence,
                   userCredential: options.userCredential,
                   owners: options.lockOwners?.policy,
+                  repositoryAccess,
                   nonWaiting: options.nonWaiting,
                 })
               : undefined,
@@ -200,6 +283,10 @@ export async function sendRepoRuntimeCommand(
 registerRuntimePolicyError("RepoRuntimeTargetError", RepoRuntimeTargetError.prototype);
 registerRuntimePolicyError("UserCredentialChangedError", UserCredentialChangedError.prototype);
 registerRuntimePolicyError("CoverageChangedError", CoverageChangedError.prototype);
+registerRuntimePolicyError(
+  "ProjectRepositoryMismatchError",
+  ProjectRepositoryMismatchError.prototype,
+);
 const repoDispatchPolicy = defineDispatchPolicy(
   "repo-runtime",
   z.object({
@@ -231,11 +318,12 @@ const repoDispatchPolicy = defineDispatchPolicy(
       })
       .optional(),
     owners: dispatchPolicySchema.optional(),
+    repositoryAccess: repoAccessSchema.optional(),
     nonWaiting: z.literal(true).optional(),
   }),
   async (
     { db, authority },
-    { target, coverageFence, userCredential, owners, nonWaiting },
+    { target, coverageFence, userCredential, owners, repositoryAccess, nonWaiting },
     dispatch,
   ) => {
     if (!dispatch) return;
@@ -249,6 +337,7 @@ const repoDispatchPolicy = defineDispatchPolicy(
       owners
         ? (tx) => executeDispatchPolicy({ db, authority, writer: tx }, owners).then(() => undefined)
         : undefined,
+      repositoryAccess,
       dispatch,
       nonWaiting,
     );
@@ -262,6 +351,7 @@ async function runRepoRuntimeDispatchFence(
   coverageFence: RepoRuntimeDispatchOptions["coverageFence"],
   userCredential: RepoRuntimeDispatchOptions["userCredential"],
   lockOwners: RepoRuntimeDispatchOptions["lockOwners"],
+  repositoryAccess: RepoAccess | undefined,
   dispatch: () => void,
   nonWaiting?: true,
 ): Promise<void> {
@@ -330,6 +420,7 @@ async function runRepoRuntimeDispatchFence(
           throw new RepoRuntimeTargetError("unavailable", "Repository agent host changed");
         }
       }
+      if (repositoryAccess) await assertRepositoryAccess(tx, target, repositoryAccess);
       await lockOwners?.(tx);
       send?.();
       return true;

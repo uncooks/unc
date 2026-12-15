@@ -2,7 +2,7 @@ import { publishForRuntime } from "@/server/engine/user-signals";
 import { recordToolchainsPreparing } from "./toolchains-install-status";
 import { setTimeout as sleepTimer } from "node:timers/promises";
 import { and, asc, eq, sql } from "drizzle-orm";
-import { normalizeRepoName } from "@/lib/repo-name";
+import { verifiedGitRepositorySchema } from "@/server/git/verified-repository-owner";
 import { TOOLCHAINS_RETENTION_KEYS_MAX } from "@/lib/runtime-toolchains";
 import { getDb, type AppDb } from "@/server/db/client";
 import { agents, projects, runtimeToolchains, tasks } from "@/server/db/schema";
@@ -24,12 +24,7 @@ const TOOLCHAINS_SYNC_BACKOFF_INITIAL = 1_000;
 
 type ConfigureCommand = Extract<RuntimeCommandBody, { type: "ConfigureToolchains" }>;
 
-class RetentionScopeTooLargeError extends Error {
-  constructor() {
-    super(`Retention scope exceeds ${String(TOOLCHAINS_RETENTION_KEYS_MAX)} repository keys`);
-    this.name = "RetentionScopeTooLargeError";
-  }
-}
+class RetentionScopeError extends Error {}
 
 /** Worktree ownership follows every Git agent row, including those awaiting the sweeper. */
 export async function readToolchainsConfiguration(
@@ -47,17 +42,22 @@ export async function readToolchainsConfiguration(
         .where(eq(runtimeToolchains.runtimeId, runtimeId))
         .orderBy(asc(runtimeToolchains.tool), asc(runtimeToolchains.version));
 
-      const url = sql<string | null>`case when ${agents.executionRepo} is null
-      then ${projects.repoUrl} else ${agents.executionRepo}->>'repoUrl' end`;
+      const url = sql<string | null>`${agents.executionRepo}->>'effectiveRepoUrl'`;
+      const owner = sql`${agents.executionRepo}->'verifiedOwner'`;
       const rows = await tx
         .select({
           url,
+          owner,
+          unsafe: sql<boolean>`bool_or(
+            coalesce(length(${agents.executionRepo}->>'repoUrl') > 4096
+            or (${agents.executionRepo}->>'repoUrl') !~* '^https?://[^@/?#]+/[^?#]+$', true)
+          )`,
           days: sql<number | null>`case when bool_or(${projects.taskDataRetentionDays} is null)
           then null else max(${projects.taskDataRetentionDays}) end`,
         })
         .from(agents)
         .innerJoin(tasks, eq(tasks.id, agents.taskId))
-        .innerJoin(
+        .leftJoin(
           projects,
           sql`${projects.id} = case when ${agents.executionRepo} is null
         then ${tasks.projectId} else ${agents.executionRepo}->>'projectId' end`,
@@ -65,29 +65,40 @@ export async function readToolchainsConfiguration(
         .where(
           and(
             eq(agents.runtimeId, runtimeId),
-            sql`(${agents.executionRepo} is null or ${agents.executionRepo}->>'kind' = 'git')`,
-            sql`${url} is not null and ${url} <> ''`,
+            sql`(${agents.executionRepo}->>'kind' = 'git' or
+                 (${agents.executionRepo} is null and ${projects.repoUrl} is not null))`,
           ),
         )
-        .groupBy(url);
+        .groupBy(url, owner)
+        .limit(TOOLCHAINS_RETENTION_KEYS_MAX + 1);
 
-      const daysByRepo = new Map<string, number | null>();
-      for (const { url, days } of rows) {
-        if (!url) continue;
-        const repo = normalizeRepoName(url);
-        if (!repo) continue;
-        const current = daysByRepo.get(repo);
-        daysByRepo.set(
-          repo,
-          current === null || days === null ? null : Math.max(current ?? days, days),
+      if (rows.length > TOOLCHAINS_RETENTION_KEYS_MAX) {
+        throw new RetentionScopeError(
+          `Retention scope exceeds ${String(TOOLCHAINS_RETENTION_KEYS_MAX)} repository keys`,
         );
-        if (daysByRepo.size > TOOLCHAINS_RETENTION_KEYS_MAX)
-          throw new RetentionScopeTooLargeError();
       }
-      const repoRetentionDays = [...daysByRepo.keys()].sort().map((repo) => ({
-        repo,
-        days: daysByRepo.get(repo) ?? null,
-      }));
+      const byRepository = new Map<string, ConfigureCommand["repoRetentionDays"][number]>();
+      for (const { url, owner, unsafe, days } of rows) {
+        const repository = verifiedGitRepositorySchema.safeParse({
+          repoUrl: url,
+          verifiedOwner: owner,
+        });
+        if (unsafe || !repository.success) {
+          throw new RetentionScopeError("Retention scope has an unsafe or unverified repository");
+        }
+        const { repoUrl, verifiedOwner } = repository.data;
+        const { provider, forgeOrigin, repositoryId } = verifiedOwner;
+        const key = JSON.stringify([repoUrl, provider, forgeOrigin, repositoryId]);
+        const prior = byRepository.get(key)?.days;
+        byRepository.set(key, {
+          repoUrl,
+          verifiedOwner,
+          days: prior === null || days === null ? null : Math.max(prior ?? days, days),
+        });
+      }
+      const repoRetentionDays = [...byRepository]
+        .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+        .map(([, repository]) => repository);
       return { type: "ConfigureToolchains", toolchains, repoRetentionDays };
     },
     { isolationLevel: "repeatable read", accessMode: "read only" },
@@ -169,7 +180,7 @@ export async function sendConfigureToolchains(
             (error.name === "SessionSupersededError" || isRuntimeDrainingError(error)))
         )
           return;
-        if (error instanceof RetentionScopeTooLargeError) {
+        if (error instanceof RetentionScopeError) {
           console.error(`${prefix}: ${error.message}; not sending ConfigureToolchains`);
           return;
         }
