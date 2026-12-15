@@ -48,7 +48,6 @@ export const remoteHookOwnerClaimSchema = z.strictObject({
   claimToken: z.uuid(),
   demandGeneration: revision,
 });
-export type RemoteHookOwnerClaim = z.infer<typeof remoteHookOwnerClaimSchema>;
 
 export const remoteHookRegistrationFenceSchema = z.strictObject({
   kind: z.literal("registration"),
@@ -225,7 +224,6 @@ export const remoteHookDeliverySourceSchema = z.discriminatedUnion("kind", [
   }),
   remoteHookInstallationSourceSchema,
 ]);
-export type RemoteHookDeliverySource = z.infer<typeof remoteHookDeliverySourceSchema>;
 
 const fanoutInput = z.strictObject({
   version: z.literal(1),
