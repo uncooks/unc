@@ -732,10 +732,7 @@ fn read_retention_snapshot(private: &PinnedRoot) -> Result<RetentionMap, Snapsho
 /// aliases only share retention when the resolver proves they reach this store.
 fn physical_key(marker: &StoreOwnerMarker) -> String {
     let payload = serde_json::to_vec(marker).expect("serializable Git store owner marker");
-    format!(
-        "{VERIFIED_KEY_PREFIX}{}",
-        hex::encode(Sha256::digest(payload))
-    )
+    format!("{VERIFIED_KEY_PREFIX}{:x}", Sha256::digest(payload))
 }
 
 fn effective_policies(mut repos: RetentionMap) -> RetentionMap {
