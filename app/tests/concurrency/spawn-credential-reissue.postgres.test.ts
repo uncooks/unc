@@ -1,19 +1,30 @@
 import { projects } from "@/server/db/schema";
-import { afterEach, beforeEach, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import {
   agents,
+  events,
   forkSpawnAttempts,
+  runtimes,
   spawnCredentialWitnesses,
   taskEffects,
+  taskStates,
+  tasks,
 } from "@/server/db/schema";
-import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
+import {
+  appendAndProjectAgentLifecycle,
+  appendAndProjectTaskLifecycle,
+} from "@/server/lifecycle/projector";
 import { rearmSpawnAfterCredentialExpiry } from "@/server/runtime/signals/spawn-failure";
 import { rearmForkAfterCredentialExpiry } from "@/server/engine/fork-spawn-reissue";
 import { derivedWireCommandId } from "@/server/runtime/derived-command-id";
 import { scaffoldTask } from "../helpers/fixtures";
-import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
+import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
+import { installTestCodeTarget } from "../helpers/code-target";
+import { attachTestRemote } from "../helpers/postgres-task-state";
+import { expectRowLockWait } from "../helpers/postgres-lock-probes";
 import {
   barrier,
   createPostgresTestEnv,
@@ -34,6 +45,7 @@ describePostgres("spawn credential reissue CAS", () => {
     second = await env.session("duplicate failure receipt");
   }, 120_000);
   afterEach(async () => {
+    vi.unstubAllEnvs();
     await env.destroy();
   });
 
@@ -229,4 +241,145 @@ describePostgres("spawn credential reissue CAS", () => {
       seed.db.transaction((tx) => assertSpawnGitProject(tx, project.id, owner)),
     ).rejects.toThrow("Spawn project repository owner changed");
   });
+
+  it.each(["same owner", "replaced owner"] as const)(
+    "rechecks the frozen checkout after closed PR follow-up preflight: %s",
+    async (change) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const { reopenCompletedTaskForAgent } = await import("@/server/engine/review");
+      const { CodeTargetRepositoryMismatchError } =
+        await import("@/server/engine/code-target-launch");
+      const { registerStubRuntimeSocket } = await import("@/server/runtime/connection");
+      const { HOST_RUNTIME_CAPABILITIES } = await import("@/server/runtime/protocol");
+      const f = await scaffoldTask(seed.db, {
+        taskStatus: "running",
+        coordinatorState: "unknown",
+        withWorker: false,
+      });
+      const remote = await attachTestRemote(seed, f, "origin", "main");
+      const verifiedOwner = {
+        provider: "github",
+        forgeOrigin: remote.origin,
+        repositoryId: "42",
+      } as const;
+      await seedVerifiedGitCoordinator(seed.db, f, { repoUrl: remote.repoUrl, verifiedOwner });
+      const { runtimeId } = await createTestRuntime(seed.db, { accountId: f.accountId });
+      await seed.db
+        .update(runtimes)
+        .set({
+          availableAdapters: [
+            { id: "claude", name: "Claude", models: [{ id: "sonnet", efforts: [] }] },
+          ],
+        })
+        .where(eq(runtimes.id, runtimeId));
+      const session = registerStubRuntimeSocket(runtimeId, HOST_RUNTIME_CAPABILITIES);
+      await connectTestRuntime(seed.db, runtimeId, { session });
+      const { target } = await installTestCodeTarget(seed.db, f.taskId);
+      await seed.db
+        .update(tasks)
+        .set({
+          runtimeId,
+          remoteId: remote.id,
+          codeTarget: { ...target, repository: { ...target.repository, forgeRepoId: "42" } },
+        })
+        .where(eq(tasks.id, f.taskId));
+      const [coordinator] = await seed.db
+        .update(agents)
+        .set({
+          runtimeId: null,
+          pid: null,
+          worktreePath: "",
+          branchName: target.branch,
+          sessionId: "saved-session",
+          agentConfig: { type: "claude", model: "sonnet" },
+        })
+        .where(eq(agents.id, f.coordinator.id))
+        .returning();
+      const snapshot = coordinator?.executionRepo;
+      if (!coordinator || snapshot?.kind !== "git") throw new Error("Missing frozen checkout");
+      const [state] = await seed.db
+        .select()
+        .from(taskStates)
+        .where(eq(taskStates.taskId, f.taskId));
+      if (!state) throw new Error("Missing task lifecycle");
+      await seed.db.transaction((tx) =>
+        appendAndProjectTaskLifecycle(tx, {
+          taskId: f.taskId,
+          previousLifecycleEventId: state.lastLifecycleEventId,
+          dedupeKey: `test-close:${f.taskId}`,
+          source: "system",
+          payload: { type: "TaskCompleted", cycle: state.cycle, cause: "user" },
+        }),
+      );
+      const replacement = {
+        ...snapshot,
+        verifiedOwner: { ...verifiedOwner, repositoryId: change === "same owner" ? "42" : "456" },
+      };
+      let witnessed = false;
+      await first.query("BEGIN");
+      let reopen: ReturnType<typeof reopenCompletedTaskForAgent> | undefined;
+      let settled:
+        | Promise<PromiseSettledResult<Awaited<ReturnType<typeof reopenCompletedTaskForAgent>>>[]>
+        | undefined;
+      try {
+        // The preliminary SELECT sees the committed checkout. The locked
+        // agent read must wait and re-read after the competing owner commits.
+        await first.db
+          .update(agents)
+          .set({ executionRepo: replacement })
+          .where(eq(agents.id, coordinator.id));
+        reopen = reopenCompletedTaskForAgent(second.db, f.taskId, coordinator, {
+          source: "user",
+          userId: f.userId,
+        });
+        settled = Promise.allSettled([reopen]);
+        await expectRowLockWait(
+          env,
+          second,
+          first,
+          { table: "agents", ids: [coordinator.id] },
+          {
+            operation: reopen,
+          },
+        );
+        expect(
+          await env.readCommitted("SELECT phase, cycle FROM task_states WHERE task_id=$1", [
+            f.taskId,
+          ]),
+        ).toEqual([{ phase: "closed", cycle: state.cycle }]);
+        witnessed = true;
+      } finally {
+        try {
+          await first.query(witnessed ? "COMMIT" : "ROLLBACK");
+        } finally {
+          await settled;
+        }
+      }
+      if (change === "same owner")
+        await expect(reopen).resolves.toMatchObject({ outcome: "reopened" });
+      else await expect(reopen).rejects.toThrow(CodeTargetRepositoryMismatchError);
+      const [after] = await seed.db.select().from(tasks).where(eq(tasks.id, f.taskId));
+      const [ownerAfter] = await seed.db.select().from(agents).where(eq(agents.id, coordinator.id));
+      const count = change === "same owner" ? 1 : 0;
+      expect(after).toMatchObject({
+        remoteId: remote.id,
+        codeTargetEpoch: 3 + count,
+        codeTargetAdoptFromSha: count ? target.initialHeadSha : null,
+      });
+      expect(ownerAfter?.executionGeneration).toBe(coordinator.executionGeneration + count);
+      if (!count) expect(ownerAfter?.turnIncarnationId).toBe(coordinator.turnIncarnationId);
+      expect(
+        await seed.db
+          .select()
+          .from(events)
+          .where(and(eq(events.taskId, f.taskId), eq(events.eventType, "TaskReopened"))),
+      ).toHaveLength(count);
+      expect(
+        await seed.db
+          .select()
+          .from(taskEffects)
+          .where(and(eq(taskEffects.taskId, f.taskId), eq(taskEffects.effectKind, "runtime_wake"))),
+      ).toHaveLength(count);
+    },
+  );
 });

@@ -1505,10 +1505,9 @@ describe("trigger-head recovery Archive and human follow-up", () => {
         if (evidence === "missing proof") {
           const snapshot = coordinator.executionRepo;
           if (snapshot?.kind !== "git") throw new Error("Missing fixture checkout");
-          const { verifiedOwner: _, ...unverified } = snapshot;
           await db
             .update(agents)
-            .set({ executionRepo: unverified })
+            .set({ executionRepo: { ...snapshot, verifiedOwner: undefined } })
             .where(eq(agents.id, coordinator.id));
         }
         await db
