@@ -21,6 +21,31 @@ use serde_json::{json, Value};
 use std::time::Instant;
 use transport::{ProviderError, Transport};
 
+pub(crate) const HOOK_CALLBACK_MISMATCH: &str = "HOOK_CALLBACK_MISMATCH";
+
+fn hook_callback_mismatch() -> ProviderError {
+    // Keep an internal discriminator so a provider error body cannot forge the marker.
+    ProviderError::class(HOOK_CALLBACK_MISMATCH, HOOK_CALLBACK_MISMATCH)
+}
+
+async fn assert_hook_callback(t: &Transport, path: &str, expected: &str) -> transport::Result<()> {
+    let hook = t.get(path, &[]).await.map_err(|mut error| {
+        if error.http_status == Some(404) {
+            error.class = "ambiguous";
+            error.message = "Hook visibility is unknown".into();
+        }
+        error
+    })?;
+    let actual = match t.provider {
+        GitProviderKind::Github => hook["config"]["url"].as_str(),
+        GitProviderKind::Gitlab => hook["url"].as_str(),
+    };
+    if actual != Some(expected) {
+        return Err(hook_callback_mismatch());
+    }
+    Ok(())
+}
+
 fn branch_is_missing(reply: &transport::Reply, bound: bool, message: &str) -> bool {
     // Repository metadata may be visible even when the branch endpoint is not.
     reply.status.as_u16() == 404
@@ -217,6 +242,18 @@ async fn bind_operation(
             ..
         }
         | PushBranch {
+            expected_repository_id: Some(expected),
+            ..
+        }
+        | RegisterWebhook {
+            expected_repository_id: Some(expected),
+            ..
+        }
+        | FindWebhookRegistration {
+            expected_repository_id: Some(expected),
+            ..
+        }
+        | UpdateWebhookEvents {
             expected_repository_id: Some(expected),
             ..
         } => expected,

@@ -1107,6 +1107,30 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
                 }
                 if matches!(
                     name,
+                    "registerWebhook"
+                        | "findWebhookRegistration"
+                        | "updateWebhookEvents"
+                        | "deleteWebhook"
+                ) {
+                    let wire = &case["message"]["command"]["op"];
+                    assert_eq!(wire["expectedRepositoryId"], "8");
+                    if name == "registerWebhook" {
+                        assert!(acks.iter().any(|ack| {
+                            let error = &ack["result"]["error"];
+                            error["class"] == "deadline" && error["unsent"] == true
+                        }));
+                    } else if name == "deleteWebhook" {
+                        assert_eq!(wire["url"], "https://control.example/webhook");
+                        assert!(acks.iter().any(|ack| {
+                            let error = &ack["result"]["error"];
+                            error["class"] == "invalid"
+                                && error["message"] == "HOOK_CALLBACK_MISMATCH"
+                                && error["unsent"] == true
+                        }));
+                    }
+                }
+                if matches!(
+                    name,
                     "findPullRequests"
                         | "createPullRequest"
                         | "updatePullRequest"
