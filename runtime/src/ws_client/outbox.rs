@@ -191,6 +191,8 @@ pub(crate) struct DurableRelativePath {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct DurableLiveSessionFacts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     pub codex_rollout: Option<DurableRelativePath>,
 }
 
@@ -558,6 +560,9 @@ pub(crate) struct WorktreeCleanupRecord {
     pub root_inode: u64,
     pub workspace_device: u64,
     pub workspace_inode: u64,
+    /// Fingerprint of the verified endpoint key and immutable store owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_fingerprint: Option<[u8; 32]>,
     pub phase: WorktreeCleanupPhase,
 }
 
@@ -878,16 +883,19 @@ fn valid_worktree_cleanup_record(record: &WorktreeCleanupRecord) -> bool {
     let mut components = relative.components();
     let first = components.next();
     let leaf = components.next().and_then(|part| part.as_os_str().to_str());
-    record.version == 2
-        && !record.agent_id.is_empty()
+    (match record.version {
+        2 => record.repo_fingerprint.is_none(),
+        3 => record.repo_fingerprint.is_some() && !record.agent_scratch,
+        _ => false,
+    }) && !record.agent_id.is_empty()
         && valid_relative_path(&record.agent_root, 1)
         && valid_relative_path(&record.runtime_root, 1)
         && record.agent_root.relative == record.agent_id
         && record.runtime_root.relative == record.agent_id
         && record.root_device != 0
         && record.root_inode != 0
-        && record.workspace_device != 0
-        && record.workspace_inode != 0
+        && ((record.workspace_device != 0 && record.workspace_inode != 0)
+            || (record.version == 3 && record.workspace_device == 0 && record.workspace_inode == 0))
         && !relative.is_absolute()
         && first.is_some_and(|part| matches!(part, std::path::Component::Normal(_)))
         && (if record.agent_scratch {
@@ -6281,6 +6289,7 @@ mod tests {
                 target_inode: 0,
             }),
             live_session_facts: DurableLiveSessionFacts {
+                session_id: None,
                 codex_rollout: Some(DurableRelativePath {
                     relative: "sessions/2026/rollout.jsonl".into(),
                     root_device: 11,

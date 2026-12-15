@@ -84,12 +84,8 @@ pub struct PtyRecorder {
 }
 
 impl PtyRecorder {
-    /// Create (truncating any previous file) the recording at `path` and write
-    /// the cast header.
-    ///
-    /// A respawn of the same agent id overwrites the previous incarnation's
-    /// recording — the recording tracks the currently/most recently running
-    /// process, matching how the artifacts dir is provisioned per process.
+    /// Publish this incarnation's cast with an initialized header. Replacing
+    /// the inode keeps an export's open descriptor tied to its admitted cast.
     pub fn create(
         path: &Path,
         cols: u16,
@@ -97,11 +93,12 @@ impl PtyRecorder {
         term: &str,
         max_bytes: u64,
     ) -> std::io::Result<Self> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let file = File::create(path)?;
-        let mut writer = BufWriter::new(file);
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
         let header = serde_json::json!({
             "version": 2,
             "width": cols,
@@ -113,10 +110,9 @@ impl PtyRecorder {
             "env": { "TERM": term },
         });
         let line = format!("{header}\n");
-        writer.write_all(line.as_bytes())?;
-        // Flush the header immediately: a session that produces no output for a
-        // while would otherwise leave a zero-byte file that no player accepts.
-        writer.flush()?;
+        temporary.write_all(line.as_bytes())?;
+        let file = temporary.persist(path).map_err(|error| error.error)?;
+        let writer = BufWriter::new(file);
         let now = Instant::now();
         Ok(Self {
             writer: Some(writer),
