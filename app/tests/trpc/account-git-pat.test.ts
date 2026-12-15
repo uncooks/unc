@@ -738,6 +738,15 @@ describe("account Git PAT administration", () => {
     expect(await eligible(p1)).toMatchObject([{ integrationId, envelope: request.token.envelope }]);
     expect(await eligible(p2)).toEqual([]);
     expect(await eligible(p1, "222")).toEqual([]);
+    expect(
+      await readEligibleAccountPats(db, {
+        accountId,
+        projectId: p1,
+        provider: "github",
+        origin,
+        repoUrlKey: "github.com/team/alpha",
+      } as never),
+    ).toEqual([]);
     expect(await eligible(p1, "42", gitlabOrigin)).toEqual([]);
     for (const id of [p3, p4, "missing-project"]) expect(await eligible(id)).toEqual([]);
     await caller.accountGitPat.setAccess({
