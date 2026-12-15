@@ -408,6 +408,21 @@ fn normalize_bare_config(bare_path: &Path, repo_url: &str) -> Result<(), Worktre
     Ok(())
 }
 
+/// Configure a fresh private clone with no child writer that can outlive
+/// the process holding its allocation flock.
+fn configure_staged_clone(path: &Path, endpoint: &str) -> Result<(), git2::Error> {
+    let mut shared = git2::Config::open(&path.join("config"))?;
+    let is_bare = shared.get_bool("core.bare")?;
+    let mut worktree = git2::Config::open(&path.join("config.worktree"))?;
+    worktree.set_bool("core.bare", is_bare)?;
+    shared.set_str("remote.origin.url", endpoint)?;
+    shared.set_str("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")?;
+    shared.set_bool("extensions.worktreeConfig", true)?;
+    shared.set_str("core.fsync", GIT_FSYNC_COMPONENTS)?;
+    shared.set_bool("core.logAllRefUpdates", true)?;
+    shared.remove("core.bare")
+}
+
 /// `core.fsync` for runtime bare clones: refs, every object and the index.
 pub(crate) const GIT_FSYNC_COMPONENTS: &str = "committed,index";
 
@@ -666,7 +681,8 @@ impl PushTarget {
             operation.as_ref().map(|(control, _)| control),
         )
         .result?;
-        normalize_bare_config(&path, &self.url)
+        configure_staged_clone(&path, &self.url)
+            .map_err(|error| WorktreeCliError::CommandFailed(format!("staged Git config: {error}")))
     }
 
     pub fn fetch_observed(

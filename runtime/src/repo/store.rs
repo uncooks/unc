@@ -22,6 +22,16 @@ type Inode = (u64, u64);
 
 struct StoreLock(File);
 
+impl StoreLock {
+    fn identity(&self) -> io::Result<Inode> {
+        let metadata = self.0.metadata()?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(invalid("Git store lock is not a private regular file"));
+        }
+        Ok((metadata.dev(), metadata.ino()))
+    }
+}
+
 impl Drop for StoreLock {
     fn drop(&mut self) {
         // Release the open-file-description lock even if a concurrent fork
@@ -32,6 +42,15 @@ impl Drop for StoreLock {
 
 fn key_leaf(endpoint_key: &str) -> String {
     format!("{KEY_PREFIX}{}", sha256_hex(endpoint_key.as_bytes()))
+}
+
+fn is_key_leaf(bucket: &str) -> bool {
+    bucket.strip_prefix(KEY_PREFIX).is_some_and(|digest| {
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
 }
 
 fn validate_bucket(name: &str) -> io::Result<()> {
@@ -217,15 +236,26 @@ pub struct RepoStore {
 impl RepoStore {
     pub fn open(root: PinnedRoot) -> io::Result<Self> {
         let store = Self::open_metadata(root)?;
-        let _lock = store.lock("volume.lock")?;
-        store.refresh()?;
+        {
+            let _lock = store.lock("volume.lock")?;
+            // Publication wins over a transfer claim for the same stage.
+            store.refresh()?;
+        }
+        store.recover_transfers()?;
         Ok(store)
     }
 
     fn open_metadata(root: PinnedRoot) -> io::Result<Self> {
         let private = root.child(Path::new(PRIVATE), true)?;
         fs::set_permissions(private.descriptor_path(), fs::Permissions::from_mode(0o700))?;
-        for dir in ["owners", "quarantine", "partial", "staging", "allocations"] {
+        for dir in [
+            "owners",
+            "quarantine",
+            "partial",
+            "staging",
+            "allocations",
+            "transfers",
+        ] {
             private.child(Path::new(dir), true)?;
         }
         Ok(Self {
@@ -310,21 +340,112 @@ impl RepoStore {
         Ok(owners)
     }
 
-    fn lock(&self, relative: &str) -> io::Result<StoreLock> {
+    fn lock_file(&self, relative: &str, create: bool) -> io::Result<File> {
         // Only a private path composed from fixed strings or a validated bucket.
+        let relative = Path::new(relative);
+        let parent = match relative
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+        {
+            Some(path) => self.private.child(path, false)?,
+            None => self.private.clone(),
+        };
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
+            .create(create)
             .truncate(false)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(self.private.descriptor_path().join(relative))?;
+            .open(parent.descriptor_path().join(relative.file_name().unwrap()))?;
         if !file.metadata()?.is_file() || file.metadata()?.nlink() != 1 {
             return Err(invalid("Git store lock is not a private regular file"));
         }
+        Ok(file)
+    }
+
+    fn lock(&self, relative: &str) -> io::Result<StoreLock> {
+        let file = self.lock_file(relative, true)?;
         FileExt::lock_exclusive(&file)?;
         Ok(StoreLock(file))
+    }
+
+    fn recover_transfers(&self) -> io::Result<()> {
+        let transfers = self.private.child(Path::new("transfers"), false)?;
+        for entry in fs::read_dir(transfers.descriptor_path())? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(bucket) = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".json"))
+                .filter(|bucket| is_key_leaf(bucket))
+            else {
+                tracing::warn!("Leaving unrecognized Git transfer metadata untouched");
+                continue;
+            };
+            let result = (|| {
+                let file = self.lock_file(&allocation_lock(bucket), false)?;
+                match FileExt::try_lock_exclusive(&file) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                    Err(error) => return Err(error),
+                }
+                self.reclaim_transfer(bucket, &StoreLock(file))
+            })();
+            if let Err(error) = result {
+                tracing::warn!(bucket, %error, "Leaving unproven Git transfer untouched");
+            }
+        }
+        Ok(())
+    }
+
+    /// Caller holds this bucket's exclusive allocation flock, not the volume
+    /// lock. Only this metadata can authorize deleting a private stage.
+    fn reclaim_transfer(&self, bucket: &str, lock: &StoreLock) -> io::Result<()> {
+        let Some(intent) = read_json::<TransferIntent>(&self.private, &transfer_path(bucket))?
+        else {
+            return Ok(());
+        };
+        let volume_id = self.root.identity()?;
+        if intent.version != 1
+            || intent.bucket != bucket
+            || bucket != key_leaf(&intent.endpoint_key)
+            || intent.volume_identity != volume_id
+            || intent.stage_identity.0 != volume_id.0
+            || lock.identity()? != intent.allocation_identity
+            || PinnedRoot::open_absolute_no_follow(self.root.path())?.identity()? != volume_id
+        {
+            return Err(invalid("Git transfer ownership proof changed"));
+        }
+        // A publisher may have acquired the bucket after startup's volume
+        // scan. Only publication recovery may act on its completed stage.
+        if read_json::<PendingPublish>(&self.private, &pending_path(bucket))?.is_some() {
+            return Err(invalid("Git transfer awaits durable publication recovery"));
+        }
+        let stage = intent.stage_path();
+        if let Some(identity) = self.private.directory_identity(&stage)? {
+            if identity != intent.stage_identity
+                || self
+                    .root
+                    .directory_identity(&self.layout(bucket).bare_relative())?
+                    == Some(identity)
+            {
+                return Err(invalid("Git transfer stage inode changed"));
+            }
+            self.private
+                .remove_private_dir_if_identity(&stage, identity)?;
+        }
+        // Make an absent stage durable before dropping its deletion authority.
+        self.private
+            .child(Path::new("staging"), false)?
+            .sync_directory()?;
+        self.retire_transfer(bucket)
+    }
+
+    fn retire_transfer(&self, bucket: &str) -> io::Result<()> {
+        let parent = self.private.child(Path::new("transfers"), false)?;
+        parent.remove_regular(Path::new(&format!("{bucket}.json")))?;
+        parent.sync_directory()
     }
 
     fn layout(&self, bucket: &str) -> RepoLayout {
@@ -450,9 +571,9 @@ impl RepoStore {
     }
 
     /// Staged publication. `initialize` must only clone into the provided
-    /// empty directory, with this binding's exact route and credential. The
-    /// per-bucket allocation flock survives the clone; unrelated volumes and
-    /// buckets can still resolve while network I/O runs.
+    /// empty directory in-process, with this binding's exact route and
+    /// credential. The per-bucket allocation flock is the exclusive writer
+    /// lease; unrelated buckets can still resolve while network I/O runs.
     pub fn initialize(
         &self,
         expected: &RepoLayout,
@@ -472,10 +593,9 @@ impl RepoStore {
             WorktreeCliError::CommandFailed(format!("Git store admission: {e}"))
         }
         validate_bucket(expected.bucket()).map_err(fs_error)?;
-        let _bucket_lock = self
-            .lock(&format!("allocations/{}.lock", expected.bucket()))
-            .map_err(fs_error)?;
-        {
+        let bucket = expected.bucket();
+        let bucket_lock = self.lock(&allocation_lock(bucket)).map_err(fs_error)?;
+        let existing = {
             let _lock = self.lock("volume.lock").map_err(fs_error)?;
             let index = self.refresh().map_err(fs_error)?;
             if self.select_layout(&index, binding).map_err(fs_error)? != *expected {
@@ -483,25 +603,64 @@ impl RepoStore {
                     "Git store path changed since reservation",
                 )));
             }
-            if let Some(store) = self.lookup_layout(expected, binding).map_err(fs_error)? {
-                return Ok(store);
-            }
-            if expected.bucket() != key_leaf(binding.endpoint_key()) {
-                return Err(fs_error(invalid(
-                    "legacy Git store cannot be created or replaced",
-                )));
-            }
+            self.lookup_layout(expected, binding).map_err(fs_error)?
+        };
+        if is_key_leaf(bucket) {
+            self.reclaim_transfer(bucket, &bucket_lock)
+                .map_err(fs_error)?;
         }
-        let stage_relative =
-            Path::new("staging").join(format!("{}-{}", expected.bucket(), uuid::Uuid::new_v4()));
-        let staged = self
+        if let Some(store) = existing {
+            return Ok(store);
+        }
+        if bucket != key_leaf(binding.endpoint_key()) {
+            return Err(fs_error(invalid(
+                "legacy Git store cannot be created or replaced",
+            )));
+        }
+        let nonce = uuid::Uuid::new_v4();
+        let staging = self
             .private
-            .child(&stage_relative, true)
+            .child(Path::new("staging"), false)
+            .map_err(fs_error)?;
+        let stage_name = format!("{bucket}-{nonce}");
+        fs::create_dir(staging.descriptor_path().join(&stage_name)).map_err(fs_error)?;
+        let staged = staging
+            .child(Path::new(&stage_name), false)
             .map_err(fs_error)?;
         let stage_inode = staged.identity().map_err(fs_error)?;
+        let volume_id = self.root.identity().map_err(fs_error)?;
+        if stage_inode.0 != volume_id.0 {
+            return Err(fs_error(invalid(
+                "Git transfer stage is outside its volume device",
+            )));
+        }
+        let transfer = TransferIntent {
+            version: 1,
+            bucket: bucket.into(),
+            endpoint_key: binding.endpoint_key().into(),
+            nonce,
+            volume_identity: volume_id,
+            stage_identity: stage_inode,
+            allocation_identity: bucket_lock.identity().map_err(fs_error)?,
+        };
+        let stage_relative = transfer.stage_path();
+        // A crash before this durable intent leaves at most an empty stage.
+        // Do not invoke the transfer until both names and the proof are synced.
+        bucket_lock.0.sync_all().map_err(fs_error)?;
+        staging.sync_directory().map_err(fs_error)?;
+        write_json(&self.private, &transfer_path(bucket), &transfer).map_err(fs_error)?;
+        self.private
+            .child(Path::new("transfers"), false)
+            .and_then(|parent| parent.sync_directory())
+            .map_err(fs_error)?;
+        self.private
+            .child(Path::new("allocations"), false)
+            .and_then(|parent| parent.sync_directory())
+            .map_err(fs_error)?;
+        self.private.sync_directory().map_err(fs_error)?;
+        self.root.sync_directory().map_err(fs_error)?;
         if let Err(error) = initialize(&staged) {
-            self.private
-                .remove_dir_all_if_identity(&stage_relative, stage_inode.0, stage_inode.1)
+            self.reclaim_transfer(bucket, &bucket_lock)
                 .map_err(fs_error)?;
             return Err(error);
         }
@@ -518,7 +677,7 @@ impl RepoStore {
             endpoint_key: binding.endpoint_key().into(),
             origin_url,
             owner: binding.owner().clone(),
-            volume_identity: self.root.identity().map_err(fs_error)?,
+            volume_identity: volume_id,
             bare_identity: stage_inode,
         };
         let _lock = self.lock("volume.lock").map_err(fs_error)?;
@@ -539,7 +698,7 @@ impl RepoStore {
         // Persist an exact, recoverable rename intent before either namespace
         // changes. Startup can finish only this inode, never initialize a
         // substitute for a partially published directory.
-        let pending_path = Path::new("staging").join(format!("{}.json", marker.bucket));
+        let pending_path = pending_path(bucket);
         write_json(
             &self.private,
             &pending_path,
@@ -549,8 +708,10 @@ impl RepoStore {
             },
         )
         .map_err(fs_error)?;
+        staging.sync_directory().map_err(fs_error)?;
         self.finish_publish(&pending_path, &marker.bucket)
             .map_err(fs_error)?;
+        self.retire_transfer(bucket).map_err(fs_error)?;
         self.refresh().map_err(fs_error)?;
         self.lookup_layout(expected, binding)
             .map_err(fs_error)?
@@ -615,6 +776,9 @@ impl RepoStore {
             ));
         }
         write_json(&self.private, &owner_path(bucket), &marker)?;
+        self.private
+            .child(Path::new("owners"), false)?
+            .sync_directory()?;
         self.private.remove_regular(pending_path)?;
         File::open(self.private.descriptor_path().join("staging"))?.sync_all()
     }
@@ -628,10 +792,7 @@ impl RepoStore {
         for bucket in pending {
             // Refuse the entire volume if an interrupted publication cannot be
             // resolved; it may reserve an otherwise unknown alias.
-            self.finish_publish(
-                &Path::new("staging").join(format!("{bucket}.json")),
-                &bucket,
-            )?;
+            self.finish_publish(&pending_path(&bucket), &bucket)?;
         }
         for bucket in metadata_buckets(&self.private, "quarantine", false)? {
             let marker = self
@@ -872,6 +1033,36 @@ impl RepoStore {
 struct PendingPublish {
     staged: PathBuf,
     marker: StoreOwnerMarker,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct TransferIntent {
+    version: u8,
+    bucket: String,
+    endpoint_key: String,
+    nonce: uuid::Uuid,
+    volume_identity: Inode,
+    stage_identity: Inode,
+    allocation_identity: Inode,
+}
+
+impl TransferIntent {
+    fn stage_path(&self) -> PathBuf {
+        Path::new("staging").join(format!("{}-{}", self.bucket, self.nonce))
+    }
+}
+
+fn allocation_lock(bucket: &str) -> String {
+    format!("allocations/{bucket}.lock")
+}
+
+fn transfer_path(bucket: &str) -> PathBuf {
+    Path::new("transfers").join(format!("{bucket}.json"))
+}
+
+fn pending_path(bucket: &str) -> PathBuf {
+    Path::new("staging").join(format!("{bucket}.json"))
 }
 
 fn owner_path(bucket: &str) -> PathBuf {
@@ -2003,7 +2194,8 @@ mod tests {
         let binding = gitlab("https://forge.example.test/org/repo", "11");
         let layout = store.provisional(&binding).unwrap();
         let bucket = layout.bucket();
-        let staged = Path::new("staging").join(format!("{bucket}-fixture"));
+        let nonce = uuid::Uuid::new_v4();
+        let staged = Path::new("staging").join(format!("{bucket}-{nonce}"));
         let bare = store.private.child(&staged, true).unwrap();
         init_empty(&bare, &binding).unwrap();
         let marker = StoreOwnerMarker {
@@ -2017,6 +2209,25 @@ mod tests {
             bare_identity: bare.identity().unwrap(),
         };
         let pending = Path::new("staging").join(format!("{bucket}.json"));
+        let allocation_identity = store
+            .lock(&allocation_lock(bucket))
+            .unwrap()
+            .identity()
+            .unwrap();
+        write_json(
+            &store.private,
+            &transfer_path(bucket),
+            &TransferIntent {
+                version: 1,
+                bucket: bucket.into(),
+                endpoint_key: binding.endpoint_key().into(),
+                nonce,
+                volume_identity: marker.volume_identity,
+                stage_identity: marker.bare_identity,
+                allocation_identity,
+            },
+        )
+        .unwrap();
         write_json(
             &store.private,
             &pending,
@@ -2031,6 +2242,162 @@ mod tests {
         let store = open(&root);
         assert_eq!(store.lookup(&binding).unwrap().unwrap().marker(), &marker);
         assert!(!store.private.path().join(pending).exists());
+        assert!(!store.private.path().join(transfer_path(bucket)).exists());
+    }
+
+    fn interrupted_transfer(
+        store: &RepoStore,
+        binding: &RepoBinding,
+        write: impl FnOnce(&PinnedRoot),
+    ) -> PathBuf {
+        let layout = store.provisional(binding).unwrap();
+        let mut stage = None;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = store.initialize(&layout, binding, |pinned| {
+                let intent =
+                    read_json::<TransferIntent>(&store.private, &transfer_path(layout.bucket()))
+                        .unwrap()
+                        .expect("transfer must have a durable stage claim before writing");
+                assert_eq!(intent.stage_identity, pinned.identity().unwrap());
+                assert_eq!(intent.volume_identity, store.root.identity().unwrap());
+                assert_eq!(
+                    store.private.path().join(intent.stage_path()),
+                    pinned.path()
+                );
+                stage = Some(pinned.path().to_owned());
+                write(pinned);
+                std::panic::panic_any("simulated transfer interruption");
+            });
+        }));
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<&str>(),
+            Some(&"simulated transfer interruption"),
+        );
+        stage.unwrap()
+    }
+
+    #[test]
+    fn restart_reclaims_only_abandoned_proven_stage_and_retry_reclaims_skipped_writer() {
+        let root = tempfile::tempdir().unwrap();
+        let store = open(&root);
+        let active = gitlab("https://forge.example.test/org/active", "1");
+        let abandoned = gitlab("https://forge.example.test/org/abandoned", "2");
+        let swapped = gitlab("https://forge.example.test/org/swapped", "3");
+        let partial =
+            |stage: &PinnedRoot| fs::write(stage.path().join("partial.pack"), b"keep").unwrap();
+        let active_stage = interrupted_transfer(&store, &active, partial);
+        let abandoned_stage = interrupted_transfer(&store, &abandoned, partial);
+        let swapped_stage = interrupted_transfer(&store, &swapped, partial);
+        let active_layout = store.provisional(&active).unwrap();
+        let writer = store
+            .lock(&allocation_lock(active_layout.bucket()))
+            .unwrap();
+        let untracked = store.private.path().join("staging/unknown-clone");
+        fs::create_dir(&untracked).unwrap();
+        fs::write(untracked.join("unproven"), b"keep").unwrap();
+        let displaced = swapped_stage.with_extension("displaced");
+        fs::rename(&swapped_stage, &displaced).unwrap();
+        fs::create_dir(&swapped_stage).unwrap();
+        fs::write(swapped_stage.join("replacement"), b"keep").unwrap();
+
+        assert!(store.verified_retention_scope().unwrap().is_empty());
+        assert!(
+            abandoned_stage.exists(),
+            "inspection must not reclaim a stage"
+        );
+        let restarted = open(&root);
+        assert!(!abandoned_stage.exists());
+        assert_eq!(
+            fs::read(active_stage.join("partial.pack")).unwrap(),
+            b"keep"
+        );
+        assert_eq!(fs::read(displaced.join("partial.pack")).unwrap(), b"keep");
+        assert_eq!(
+            fs::read(swapped_stage.join("replacement")).unwrap(),
+            b"keep"
+        );
+        assert_eq!(fs::read(untracked.join("unproven")).unwrap(), b"keep");
+        assert!(restarted
+            .initialize(&restarted.provisional(&swapped).unwrap(), &swapped, |_| {
+                panic!("an unproven replacement stage must not be overwritten")
+            })
+            .is_err());
+        let lock_path = store
+            .private
+            .path()
+            .join(allocation_lock(active_layout.bucket()));
+        let original_lock = lock_path.with_extension("displaced");
+        fs::rename(&lock_path, &original_lock).unwrap();
+        File::create(&lock_path).unwrap();
+        // The replacement lock is acquirable, but it does not exclude
+        // a writer that opened the original allocation inode.
+        drop(open(&root));
+        assert_eq!(
+            fs::read(active_stage.join("partial.pack")).unwrap(),
+            b"keep"
+        );
+        fs::rename(&original_lock, &lock_path).unwrap();
+        drop(writer);
+        restarted
+            .initialize(&active_layout, &active, |new_stage| {
+                assert!(!active_stage.exists(), "must reclaim before retry clone");
+                init_empty(new_stage, &active)
+            })
+            .unwrap();
+        assert!(!store
+            .private
+            .path()
+            .join(transfer_path(active_layout.bucket()))
+            .exists());
+    }
+
+    #[test]
+    fn restart_reclaims_completed_clone_before_publication_and_retries_with_usable_worktree() {
+        let upstream = tempfile::tempdir().unwrap();
+        let source = bare_legacy(&upstream, "source", "/unused");
+        let binding = RepoBinding::local(&source).unwrap();
+        let transport =
+            crate::repo::RepoTransport::from_binding(&binding, "", None, None, None).unwrap();
+        let clone = |pinned: &PinnedRoot| {
+            transport.clone_into(pinned, crate::git_transport::SPAWN_NETWORK_RETRY, None)
+        };
+        let volume = tempfile::tempdir().unwrap();
+        let store = open(&volume);
+        let completed = interrupted_transfer(&store, &binding, |pinned| clone(pinned).unwrap());
+        assert!(completed.join("config.worktree").is_file());
+        assert_eq!(
+            git(&completed, &["rev-parse", "HEAD"]),
+            git(&source, &["rev-parse", "HEAD"])
+        );
+        let layout = store.provisional(&binding).unwrap();
+        assert!(!layout.bare_path().exists());
+        drop(store);
+
+        let restarted = open(&volume);
+        assert!(!completed.exists());
+        assert!(!restarted
+            .private
+            .path()
+            .join(transfer_path(layout.bucket()))
+            .exists());
+        let resolved = restarted.initialize(&layout, &binding, clone).unwrap();
+        let bare = resolved.bare().path();
+        for (key, value) in [
+            ("remote.origin.url", binding.endpoint()),
+            ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"),
+            ("extensions.worktreeConfig", "true"),
+            ("core.fsync", "committed,index"),
+            ("core.logAllRefUpdates", "true"),
+            ("core.bare", "true"),
+        ] {
+            assert_eq!(git(bare, &["config", "--get", key]), value);
+        }
+        let cwd = add_checkout(&volume, bare, layout.bucket(), "17", "agent");
+        assert_eq!(git(&cwd, &["status", "--porcelain"]), "");
+        assert_eq!(
+            git(&cwd, &["rev-parse", "HEAD"]),
+            git(&source, &["rev-parse", "HEAD"])
+        );
     }
 
     #[test]
@@ -2045,11 +2412,18 @@ mod tests {
             "https://forge.example.test:443/org/a-b/c.git",
         );
         let cwd = add_checkout(&root, &bare, old_bucket, "17", "agent");
-        let dangling = add_checkout(&root, &bare, old_bucket, "18", "stale");
+        let sibling = add_checkout(&root, &bare, old_bucket, "18", "sibling");
+        let dangling = add_checkout(&root, &bare, old_bucket, "19", "stale");
         fs::remove_dir_all(dangling).unwrap();
         git(&cwd, &["commit", "--allow-empty", "-m", "unpublished"]);
         let head = git(&cwd, &["rev-parse", "HEAD"]);
         fs::write(cwd.join("tracked"), "dirty").unwrap();
+        git(
+            &sibling,
+            &["commit", "--allow-empty", "-m", "sibling unpublished"],
+        );
+        let sibling_head = git(&sibling, &["rev-parse", "HEAD"]);
+        fs::write(sibling.join("untracked"), "sibling dirty").unwrap();
         let binding = gitlab(http, "11");
         let first = open(&root);
         assert!(first.lookup(&gitlab(https, "11")).is_err());
@@ -2060,23 +2434,28 @@ mod tests {
         let receipt = first
             .record_legacy_offline(old_bucket, &binding, http)
             .unwrap();
-        assert_eq!(receipt.worktree_paths, vec![cwd.clone()]);
+        assert_eq!(receipt.worktree_paths, vec![cwd.clone(), sibling.clone()]);
         drop(first);
 
         let next = open(&root);
-        for spelling in [https, http] {
+        for (spelling, id, path) in [(http, "17", &cwd), (https, "18", &sibling)] {
             let alias = gitlab(spelling, "11");
             let result = next
                 .initialize(&next.provisional(&alias).unwrap(), &alias, |_| {
                     panic!("an alias cannot allocate its own store")
                 })
                 .unwrap();
-            assert_eq!(result.layout().worktree_path("17").unwrap(), cwd);
-            next.verify_workspace(&result, &cwd).unwrap();
+            assert_eq!(&result.layout().worktree_path(id).unwrap(), path);
+            next.verify_workspace(&result, path).unwrap();
         }
         assert!(next.lookup(&gitlab(https, "12")).is_err());
         assert_eq!(git(&cwd, &["rev-parse", "HEAD"]), head);
         assert_eq!(fs::read_to_string(cwd.join("tracked")).unwrap(), "dirty");
+        assert_eq!(git(&sibling, &["rev-parse", "HEAD"]), sibling_head);
+        assert_eq!(
+            fs::read_to_string(sibling.join("untracked")).unwrap(),
+            "sibling dirty"
+        );
     }
 
     #[test]

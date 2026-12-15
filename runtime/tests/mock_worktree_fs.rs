@@ -532,6 +532,101 @@ fn git_output(dir: &std::path::Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_string()
 }
 
+#[test]
+fn legacy_preflight_accepts_historical_origin_without_a_checkout_using_that_spelling() {
+    use std::io::Write;
+    use std::process::Stdio;
+    use unc_runtime::repo::{LegacyPreflightResult, RepoBinding, RepoStore};
+    use unc_runtime::safe_remove::PinnedRoot;
+    use unc_runtime::types::GitProviderKind;
+
+    let source = tempfile::tempdir().unwrap();
+    init_repo(source.path());
+    let volume = tempfile::tempdir().unwrap();
+    let bucket = "forge.example.test-group-repo";
+    let origin = "https://forge.example.test/group/repo";
+    let saved = "https://forge.example.test/group/repo.git";
+    let bare = volume.path().join(format!("{bucket}.git"));
+    git_output(
+        volume.path(),
+        &[
+            "clone",
+            "--bare",
+            source.path().to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    git_output(&bare, &["remote", "set-url", "origin", origin]);
+    let parked = volume.path().join("worktrees").join(bucket).join("17");
+    fs::create_dir_all(parked.parent().unwrap()).unwrap();
+    git_output(
+        &bare,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "parked",
+            parked.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    git_output(&parked, &["commit", "--allow-empty", "-m", "Unpublished"]);
+    let head = git_output(&parked, &["rev-parse", "HEAD"]);
+    fs::write(parked.join("seed.txt"), "dirty").unwrap();
+
+    let preflight = |historical_route: &str| {
+        let mut child = StdCommand::new(env!("CARGO_BIN_EXE_repo_store_preflight"))
+            .arg(volume.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write!(
+            child.stdin.take().unwrap(),
+            "{}",
+            serde_json::json!({
+                "action": "recordLegacy", "bucket": bucket, "repoUrl": historical_route,
+                "provider": "gitlab", "forgeOrigin": "https://forge.example.test",
+                "repositoryId": "123",
+            })
+        )
+        .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    assert!(
+        !preflight(saved).status.success(),
+        "a saved alias is not historical origin evidence"
+    );
+    let result = preflight(origin);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let receipt: LegacyPreflightResult = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(receipt.marker.origin_url, origin);
+    assert_eq!(receipt.worktree_paths, vec![parked.clone()]);
+    let store = RepoStore::open(PinnedRoot::admit(volume.path(), false).unwrap()).unwrap();
+    let survivor = RepoBinding::new(
+        saved,
+        GitProviderKind::Gitlab,
+        "https://forge.example.test",
+        "123",
+    )
+    .unwrap();
+    let resolved = store.lookup(&survivor).unwrap().unwrap();
+    assert_eq!(resolved.marker(), &receipt.marker);
+    assert_eq!(survivor.endpoint(), saved);
+    assert_eq!(resolved.layout().worktree_path("17").unwrap(), parked);
+    store.verify_workspace(&resolved, &parked).unwrap();
+    assert_eq!(git_output(&parked, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        fs::read_to_string(parked.join("seed.txt")).unwrap(),
+        "dirty"
+    );
+}
+
 fn branch_spawn_command(
     id: &AgentId,
     repo_url: &str,

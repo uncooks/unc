@@ -642,6 +642,16 @@ impl PinnedRoot {
         })
     }
 
+    /// Remove runtime-private scratch without handing the path to a separate
+    /// cleanup process that could outlive the caller's allocation lock.
+    pub(crate) fn remove_private_dir_if_identity(
+        &self,
+        relative: &Path,
+        (device, inode): (u64, u64),
+    ) -> io::Result<()> {
+        remove_dir_all_from_fd_if_identity(&self.fd, relative, device, inode, runtime_uid())
+    }
+
     /// Finish an already-cleared directory without moving it to a temporary
     /// name. A crash or failed rmdir leaves the journal's exact path intact.
     pub(crate) fn remove_empty_child_if_identity(
