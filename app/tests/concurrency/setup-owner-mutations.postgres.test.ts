@@ -511,7 +511,9 @@ describePostgres("setup task owner mutation authority", () => {
       async (...args) => {
         const [runtimeId, command] = args;
         if (command.type !== "ProviderOp") return acceptRuntimeCommand(...args);
-        await runSendBoundary(args, () => sent(runtimeId, command));
+        await runSendBoundary(args, () => {
+          sent(runtimeId, command);
+        });
         const ack = await acceptRuntimeCommand(runtimeId, command);
         if (command.op.type === "branch_rules")
           return { ...ack, result: { ok: true, value: { requiresSignedCommits: false } } };
@@ -1084,7 +1086,7 @@ describePostgres("setup task owner mutation authority", () => {
     const draft = await browser.createQuick(input);
     const before = await repositoryPreflight(seeder);
     await seeder.query("UPDATE tasks SET base_branch=NULL WHERE id=$1", [draft.id]);
-    expect((await repositoryPreflight(seeder)).missing_bases).toBe((before.missing_bases ?? 0) + 1);
+    expect((await repositoryPreflight(seeder)).missing_bases).toBe(before.missing_bases + 1);
     await seeder.query("UPDATE project_git_remotes SET default_branch='changed' WHERE id=$1", [
       remote.id,
     ]);
