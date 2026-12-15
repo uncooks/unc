@@ -649,28 +649,34 @@ describe("runtime_wake SpawnAgent dispatch", () => {
   it("sends the effect ULID unchanged in the real protocol envelope across a proven no-send retry", async () => {
     const fixture = await insertWakeEffect({ verifiedGit: true });
     const outbound: ControlPlaneToRuntimeMessage[] = [];
-    runtimeMocks.sendCommandWithAck
-      .mockImplementationOnce(
-        async (_runtimeId, message, _timeout, _capability, _authority, before) => {
-          await before?.();
-          outbound.push(controlPlaneToRuntimeMessageSchema.parse(message));
-          throw new SessionSupersededError("socket replaced before ws.send");
-        },
-      )
-      .mockImplementationOnce(
-        async (_runtimeId, message, _timeout, _capability, _authority, before, fence) => {
-          await before?.();
+    runtimeMocks.sendCommandWithAck.mockImplementation(
+      async (_runtimeId, message, _timeout, _capability, _authority, before, fence) => {
+        await before?.();
+        const parsed = controlPlaneToRuntimeMessageSchema.parse(message);
+        const ack = {
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck",
+          commandId: parsed.commandId,
+          accepted: true,
+        } as const;
+        if (parsed.command.type === "ProviderOp" && parsed.command.op.type === "probe") {
           await fence?.(() => undefined);
-          const parsed = controlPlaneToRuntimeMessageSchema.parse(message);
-          outbound.push(parsed);
           return {
-            v: RUNTIME_PROTOCOL_VERSION,
-            kind: "commandAck",
-            commandId: parsed.commandId,
-            accepted: true,
+            ...ack,
+            result: {
+              ok: true,
+              value: { gitProvider: "github", defaultBranch: "main", repoId: "123" },
+            },
           };
-        },
-      );
+        }
+        expect(parsed.command.type).toBe("SpawnAgent");
+        outbound.push(parsed);
+        if (outbound.length === 1)
+          throw new SessionSupersededError("socket replaced before ws.send");
+        await fence?.(() => undefined);
+        return ack;
+      },
+    );
 
     const first = await runEffectSweep(db, {
       effectIds: [fixture.effect.id],
@@ -682,7 +688,11 @@ describe("runtime_wake SpawnAgent dispatch", () => {
       .select()
       .from(taskEffects)
       .where(eq(taskEffects.id, fixture.effect.id));
-    expect(pending).toMatchObject({ state: "pending", attemptState: "claimed", attempts: 1 });
+    expect(pending, pending?.lastError ?? undefined).toMatchObject({
+      state: "pending",
+      attemptState: "claimed",
+      attempts: 1,
+    });
     expect(pending?.dispatchedAt).toBeNull();
 
     await db
