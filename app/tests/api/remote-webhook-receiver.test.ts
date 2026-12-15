@@ -516,7 +516,7 @@ describe("first-bound Forge routing snapshots", () => {
         .where(eq(projectGitRemotes.id, "sibling"));
       await tx
         .update(accountIntegrations)
-        .set({ disabledAt: new Date() })
+        .set({ disabledAt: new Date(), disabledReason: "uninstalled" })
         .where(eq(accountIntegrations.id, "github-installation"));
     });
     await recoverRemoteHookDeliveries(db, bound, { now: new Date(Date.now() + 60 * 60_000) });
