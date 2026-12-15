@@ -20,7 +20,11 @@ import {
   externalFailureFromError,
 } from "@/server/external-failure";
 import { retryAfterFailure, RETRY_GIVE_UP_MS } from "@/server/retry-policy";
-import { HOOK_CALLBACK_MISMATCH } from "@/server/runtime/protocol";
+import {
+  HOOK_CALLBACK_MISMATCH,
+  REPOSITORY_BOUND_HOOKS_CAPABILITY,
+} from "@/server/runtime/protocol";
+import { repositoryRuntimeWaitableSql } from "@/server/runtime/repository-reach";
 import type { DueWorkOutcome } from "@/server/scheduler/due-work";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import type { Tx } from "@/server/task-state/tx";
@@ -85,6 +89,7 @@ export type RemoteHookRetirementStatus =
 const CLEANUP_LEASE_MS = 180_000;
 const WAIT_RUNTIME_MS = 5000;
 const MARKER_UNCONFIRMED = "hook_registration_unconfirmed";
+const RUNTIME_UNAVAILABLE = "hook_runtime_unavailable";
 const clock = sql`date_trunc('milliseconds', clock_timestamp())`;
 const expired = (until: typeof cleanups.claimUntil) =>
   or(isNull(until), lte(until, sql`clock_timestamp()`));
@@ -643,6 +648,11 @@ function accessError(error: Error) {
 }
 
 function failureOf(error: Error, row: RemoteHookCleanupRow) {
+  if (
+    error instanceof GitProviderError &&
+    (error.errorClass === "rate_limited" || error.wireDetail?.providerClass === "rate_limited")
+  )
+    return { reason: "hook_rate_limited", manual: null } as const;
   if (error instanceof GitProviderError && error.message === HOOK_CALLBACK_MISMATCH)
     return { reason: "hook_callback_changed", manual: "callback_changed" } as const;
   if (
@@ -712,7 +722,12 @@ export function createRemoteHookCleanup(deps: {
           now,
         });
         if (admission.blocked) throw new ExternalCauseBlockedError(admission);
-        return { retryable: "hook_cleanup_exhausted" };
+        return {
+          retryable:
+            row.retryLastError === RUNTIME_UNAVAILABLE
+              ? RUNTIME_UNAVAILABLE
+              : "hook_cleanup_exhausted",
+        };
       }
       if (operation.type === "findWebhookRegistration") {
         const result = await deps.dispatch.send(db, { fence, operation });
@@ -727,8 +742,22 @@ export function createRemoteHookCleanup(deps: {
     } catch (caught) {
       const error = asError(caught);
       const external = externalFailureFromError(error);
-      if (isRuntimeAbsentError(error) || error.name === "ExternalAdmissionSupersededError")
+      if (error.name === "ExternalAdmissionSupersededError")
         return { next: new Date(now.getTime() + WAIT_RUNTIME_MS), preserveRetry: true };
+      if (isRuntimeAbsentError(error) || external?.failure.disposition === "wait") {
+        if (row.deletionRequestId) {
+          const result = await db.execute<{ waitable: boolean }>(
+            sql`SELECT ${repositoryRuntimeWaitableSql(
+              sql`${ref.accountId}`,
+              undefined,
+              REPOSITORY_BOUND_HOOKS_CAPABILITY,
+            )} AS waitable`,
+          );
+          // Without a compatible runtime to wake, bound the wait by a local retry episode.
+          if (!result.rows[0]?.waitable) return { retryable: RUNTIME_UNAVAILABLE };
+        }
+        return { next: new Date(now.getTime() + WAIT_RUNTIME_MS), preserveRetry: true };
+      }
       return { retryable: failureOf(error, row).reason, error, ...(external ? { external } : {}) };
     }
   }
@@ -791,6 +820,7 @@ export function createRemoteHookCleanup(deps: {
               claimToken: null,
               claimUntil: null,
               dueAt: outcome.next,
+              ...(deletion ? { retryNotBefore: outcome.next } : {}),
               updatedAt: clock,
             })
             .where(live);
