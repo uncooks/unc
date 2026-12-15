@@ -3,7 +3,7 @@ import {
   verifiedRepositoryOwnerSchema,
 } from "@/server/git/verified-repository-owner";
 import { codeTargetLaunchSchema } from "@/server/db/json-types";
-import { executionFetchCredentialWitnessSchema } from "@/server/git/remote-credentials";
+import { executionFetchCredentialWitnessSchema } from "@/server/git/remote-credential-contract";
 import { z } from "zod";
 import {
   gitConfigSchema,

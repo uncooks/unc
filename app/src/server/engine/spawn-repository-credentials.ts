@@ -1,3 +1,4 @@
+import { executionFetchCredentialWitnessSchema } from "@/server/git/remote-credential-contract";
 import type { RuntimeSpawnAttempt } from "@/server/task-state/effects/runtime-spawn-contract";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
@@ -12,7 +13,6 @@ import type { GitConfigInput, LinkedRepoInput } from "@/server/runtime/commands"
 import { SessionSupersededError } from "@/server/runtime/session-authority";
 import {
   assertExecutionCredentialFences,
-  executionFetchCredentialWitnessSchema,
   renewExecutionFetchCredential,
   restoreExecutionFetchCredential,
 } from "@/server/git/remote-credentials";

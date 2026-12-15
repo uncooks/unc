@@ -1,7 +1,7 @@
+import { executionFetchCredentialWitnessSchema } from "@/server/git/remote-credential-contract";
 import { sealedEnvelopeSchema } from "@/lib/sealed-secret";
 import {
   assertExecutionCredentialFences,
-  executionFetchCredentialWitnessSchema,
   restoreExecutionFetchCredential,
   type ExecutionFetchCredential,
 } from "@/server/git/remote-credentials";
