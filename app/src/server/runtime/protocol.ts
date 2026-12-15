@@ -54,7 +54,7 @@ export const wireSecretSchema = sealedEnvelopeSchema;
 export type WireSecret = z.infer<typeof wireSecretSchema>;
 
 /** Wire protocol version; bump when breaking JSON shape. */
-export const RUNTIME_PROTOCOL_VERSION = 35 as const;
+export const RUNTIME_PROTOCOL_VERSION = 36 as const;
 
 /**
  * WebSocket close code for a Handshake refused because another runtime process
