@@ -106,6 +106,7 @@ import {
   UnconfirmedIntegrationAccessError,
 } from "@/components/settings/integration-settings-views";
 import { SettingsFormActions } from "@/components/ui/settings";
+import { clearSessionFlags } from "@/lib/session-flags";
 import { isNonPersistedQuery } from "@/lib/client-cache/policy";
 import { repositoryCoordinates } from "@/server/git/repo-url";
 
@@ -225,8 +226,6 @@ const mocks = vi.hoisted(() => ({
     confirmList: vi.fn(),
     confirmProjects: vi.fn(),
     getData: vi.fn(),
-    /** `accountGitPat.get.fetch`: a fresh read of one token. */
-    fetchGet: vi.fn(),
     listData: vi.fn(),
     projectsData: vi.fn(),
     invalidateGet: vi.fn(),
@@ -235,6 +234,7 @@ const mocks = vi.hoisted(() => ({
     invalidateForProject: vi.fn(),
     removeQueries: vi.fn(),
   },
+  viewer: null as null | { id: string; name: string; email: string; image: null },
   externalFailures: null as null | {
     canRetry: boolean;
     failures: {
@@ -248,6 +248,7 @@ const mocks = vi.hoisted(() => ({
   },
 }));
 vi.mock("@/hooks/use-debounced-value", () => ({ useDebouncedValue: <T>(value: T) => value }));
+vi.mock("@/contexts/viewer", () => ({ useViewer: () => mocks.viewer }));
 vi.mock("@/hooks/use-setting-source", () => ({
   useSettingSource: <T>(queryKey: readonly object[], read: () => T | undefined) => {
     const path = Array.isArray(queryKey[0]) ? (queryKey[0] as string[]).join(".") : "";
@@ -424,11 +425,7 @@ vi.mock("@/components/providers", () => ({
           setData: mocks.pat.setListData,
           getData: mocks.pat.listData,
         },
-        get: {
-          invalidate: mocks.pat.invalidateGet,
-          getData: mocks.pat.getData,
-          fetch: mocks.pat.fetchGet,
-        },
+        get: { invalidate: mocks.pat.invalidateGet, getData: mocks.pat.getData },
         previewImpact: { fetch: mocks.pat.previewImpact },
         listForProject: { invalidate: mocks.pat.invalidateForProject },
       },
@@ -3586,7 +3583,7 @@ describe("Git personal access tokens", () => {
     return text(html).replaceAll("&#x27;", "'").replaceAll("&quot;", '"').replaceAll("&amp;", "&");
   }
 
-  /** A session storage for one test: a stored create fence outlives a reload in it. */
+  /** A session storage for one test: a lost create's flag outlives a reload in it. */
   function memoryStorage(): Storage {
     const items = new Map<string, string>();
     return {
@@ -3663,7 +3660,10 @@ describe("Git personal access tokens", () => {
     cancelDisabled?: boolean;
     checking?: boolean;
     retrying?: boolean;
-    fence?: { check: () => Promise<void>; addAnyway: () => void };
+    fence?: { addAnyway: () => void };
+    onCheck?: () => void;
+    onReturn?: () => void;
+    repairOutcome?: string | null;
     projectsFailed?: { retrying: boolean; onRetry: () => void } | null;
     projectsRetry?: { retrying: boolean; onRetry: () => void };
     label?: string;
@@ -3723,6 +3723,7 @@ describe("Git personal access tokens", () => {
   beforeEach(() => {
     resetGitPatFences();
     mocks.liveStores = true;
+    mocks.viewer = { id: "admin-1", name: "Admin", email: "admin@example.test", image: null };
     mocks.pat.subview = {
       entryId: 7,
       open: vi.fn(),
@@ -3745,7 +3746,6 @@ describe("Git personal access tokens", () => {
       mocks.pat.replace,
       mocks.pat.previewImpact,
       mocks.pat.getData,
-      mocks.pat.fetchGet,
       mocks.pat.listData,
       mocks.pat.projectsData,
       mocks.pat.setListData,
@@ -3764,6 +3764,7 @@ describe("Git personal access tokens", () => {
   afterEach(() => {
     mocks.stateValues = null;
     mocks.liveStores = false;
+    mocks.viewer = null;
     mocks.pat.subview = null;
     mocks.pat.projects = null;
     resetGitPatFences();
@@ -3865,10 +3866,6 @@ describe("Git personal access tokens", () => {
         },
       ],
     };
-
-    function listRow(id: string) {
-      return { id, gitProvider: "github" as const, status: "verified" };
-    }
 
     function mountAdd() {
       const view = mount(GitPatAddSubview, { accountId, onDone: vi.fn() });
@@ -4097,37 +4094,12 @@ describe("Git personal access tokens", () => {
       if (!button?.props.onClick) throw new Error(`Missing ${id}`);
       button.props.onClick();
     }
-    const createFenceKey = `unc.gitPat.createFence:create:${accountId}`;
-    /** The verified identity of `proof`, as a create fence stores it. */
-    const identity = {
-      provider: "github",
-      origin: "https://github.com",
-      owner: "alice",
-      repoIds: ["1"],
-    };
-    const storedFence = (knownIds: string[]) => JSON.stringify({ knownIds, identity });
-    /** A stored token as `accountGitPat.get` reads it: by default the one `proof` verified. */
-    function tokenFor(id: string, overrides: Partial<GitPatDetail> = {}): GitPatDetail {
-      const [entry] = proof.coverage;
-      return patDetail({
-        id,
-        gitProvider: "github",
-        origin: proof.origin,
-        owner: proof.owner,
-        coverage: entry ? [{ ...entry, membershipExpiresAt: null, membershipExpired: false }] : [],
-        ...overrides,
-      });
-    }
-    /** Fresh reads of single tokens, by ID. */
-    function tokensRead(tokens: readonly GitPatDetail[]) {
-      mocks.pat.fetchGet.mockImplementation(({ integrationId: id }: { integrationId: string }) => {
-        const token = tokens.find((candidate) => candidate.id === id);
-        return token
-          ? Promise.resolve(token)
-          : Promise.reject(
-              Object.assign(new Error("integration_not_found"), { data: { code: "NOT_FOUND" } }),
-            );
-      });
+    /** The opaque session flag a lost create leaves for the signed-in admin. */
+    const createFlag = (viewerId = "admin-1") =>
+      `unc.sessionFlag:${viewerId}:gitPatCreate:${accountId}`;
+    /** Clicks a button of the Integrations list's create notice. */
+    function clickNotice(view: ReturnType<typeof mount>, id: string) {
+      view.testId(id).onClick?.();
     }
 
     it.each([
@@ -4213,16 +4185,8 @@ describe("Git personal access tokens", () => {
         await verifyDraft(form);
         expect(saveActions(form).cancelDisabled).toBe(false);
         expect(tokenField(form).disabled).toBe(false);
-        const listRead = deferred<undefined>();
-        mocks.pat.confirmList.mockReturnValueOnce(listRead.promise);
         form.submit();
-        // Reading the token list first: nothing is sent, so Cancel still drops the draft.
-        expect(saveActions(form)).toMatchObject({ pending: true, cancelDisabled: false });
-        expect(tokenField(form).disabled).toBe(true);
-        expect(form.html()).toContain('data-testid="settings-git-pat-preparing"');
-        expect(mocks.pat.create).not.toHaveBeenCalled();
-        listRead.resolve(undefined);
-        await drain();
+        expect(mocks.pat.create).toHaveBeenCalledOnce();
         expect(saveActions(form)).toMatchObject({ pending: true, cancelDisabled: true });
         expect(tokenField(form).disabled).toBe(true);
         expect(form.html()).toContain('data-testid="settings-git-pat-dispatched"');
@@ -4278,7 +4242,6 @@ describe("Git personal access tokens", () => {
         const verifiedEarlier = mountAdd();
         await verifyDraft(verifiedEarlier);
         first.submit();
-        await drain();
         expect(mocks.pat.create).toHaveBeenCalledOnce();
         first.unmount();
         const reopened = mountAdd();
@@ -4319,12 +4282,10 @@ describe("Git personal access tokens", () => {
       expect(mountAdd().html()).not.toContain("settings-git-pat-create-");
     });
 
-    it("fences a lost create until a reload settles it, and Add anyway lifts it once", async () => {
+    it("fences a lost create behind a duplicate warning that only Add anyway lifts", async () => {
       mocks.pat.probe.mockResolvedValue(proof);
       mocks.pat.create.mockRejectedValueOnce(transportFailure());
-      const known = [{ id: "old" }];
-      mocks.pat.list = { ...mocks.pat.list, data: [listRow("old")] };
-      mocks.pat.listData.mockReturnValue(known);
+      mocks.pat.listData.mockReturnValue([{ id: "old" }]);
       const success = vi.spyOn(toast, "success").mockImplementation(() => "");
       try {
         const form = mountAdd();
@@ -4332,46 +4293,45 @@ describe("Git personal access tokens", () => {
         form.submit();
         await drain();
         expect(mocks.pat.create).toHaveBeenCalledOnce();
+        const warning =
+          "A token may have been added, but its response was lost. Check the token list for it before adding another: adding again may create a duplicate token that you'd need to remove.";
         let html = form.html();
         expect(html).toContain('data-testid="settings-git-pat-create-unconfirmed"');
+        expect(plain(html)).toContain(warning);
         expect(html).not.toContain('data-testid="settings-git-pat-error"');
         expect(form.saveDisabled()).toBe(true);
-        expect(mount(GitPatCreateFenceNotice, { accountId }).html()).toContain(
-          'data-testid="settings-git-pat-create-unconfirmed"',
-        );
+
+        // The list shows the same warning and can reload, but a listed token
+        // with this owner and repositories may be another admin's: nothing settles.
+        const notice = mount(GitPatCreateFenceNotice, { accountId });
+        expect(plain(notice.html())).toContain(warning);
+        expect(notice.html()).not.toContain("settings-git-pat-add-anyway");
+        mocks.pat.listData.mockReturnValue([{ id: "old" }, { id: integrationId }]);
+        clickNotice(notice, "settings-git-pat-check-list");
+        await drain();
+        expect(mocks.pat.confirmList).toHaveBeenCalledOnce();
+        expect(notice.html()).toContain('data-testid="settings-git-pat-create-unconfirmed"');
+        mocks.pat.confirmList.mockRejectedValueOnce(new Error("offline"));
+        clickNotice(notice, "settings-git-pat-check-list");
+        await drain();
+        expect(text(notice.html())).toContain("The token list could not be loaded.");
+        expect(success).not.toHaveBeenCalled();
+        expect(mocks.pat.subview?.close).not.toHaveBeenCalled();
 
         const reopened = mountAdd();
         expect(reopened.html()).toContain('data-testid="settings-git-pat-create-unconfirmed"');
         expect(reopened.saveDisabled()).toBe(true);
-
-        // A failed reload proves nothing, even with a cached list showing a new row.
-        mocks.pat.listData.mockReturnValue([...known, { id: "cached-new" }]);
-        mocks.pat.confirmList.mockRejectedValueOnce(new Error("offline"));
-        clickFence(reopened, "settings-git-pat-check-list");
-        await drain();
-        html = reopened.html();
-        expect(html).toContain('data-testid="settings-git-pat-create-unconfirmed"');
-        expect(text(html)).toContain("The token list could not be loaded.");
-        expect(reopened.saveDisabled()).toBe(true);
-
-        // A fresh list without a new token leaves the outcome open.
-        mocks.pat.listData.mockReturnValue(known);
-        clickFence(reopened, "settings-git-pat-check-list");
-        await drain();
-        // Once at Save for the baseline, then once per check.
-        expect(mocks.pat.confirmList).toHaveBeenCalledTimes(3);
-        expect(reopened.html()).toContain('data-testid="settings-git-pat-create-unresolved"');
-        expect(form.html()).toContain('data-testid="settings-git-pat-create-unresolved"');
-        expect(form.saveDisabled()).toBe(true);
+        reopened.submit();
         form.submit();
         await drain();
         expect(mocks.pat.create).toHaveBeenCalledOnce();
-        expect(success).not.toHaveBeenCalled();
 
         mocks.pat.create.mockResolvedValue({ integrationId });
         clickFence(form, "settings-git-pat-add-anyway");
-        expect(form.html()).not.toContain("settings-git-pat-create-");
+        html = form.html();
+        expect(html).not.toContain("settings-git-pat-create-");
         expect(form.saveDisabled()).toBe(false);
+        expect(notice.html()).toBe("");
         form.submit();
         form.submit();
         await drain();
@@ -4383,213 +4343,50 @@ describe("Git personal access tokens", () => {
       }
     });
 
-    it("closes Add once a reload lists a new token with the draft's verified identity", async () => {
-      mocks.pat.probe.mockResolvedValue(proof);
-      mocks.pat.create.mockRejectedValueOnce(transportFailure());
-      mocks.pat.listData.mockReturnValue([{ id: "old" }]);
-      tokensRead([tokenFor(integrationId)]);
-      const success = vi.spyOn(toast, "success").mockImplementation(() => "");
-      try {
-        const form = mountAdd();
-        await verifyDraft(form);
-        form.submit();
-        await drain();
-        expect(form.html()).toContain('data-testid="settings-git-pat-create-unconfirmed"');
-        mocks.pat.listData.mockReturnValue([{ id: "old" }, { id: integrationId }]);
-        clickFence(form, "settings-git-pat-check-list");
-        await drain();
-        expect(mocks.pat.fetchGet).toHaveBeenCalledExactlyOnceWith(
-          { accountId, integrationId },
-          { staleTime: 0 },
-        );
-        expect(success).toHaveBeenCalledWith(
-          "The token was added. Check the list before adding another.",
-        );
-        expect(mocks.pat.subview?.close).toHaveBeenCalledWith(7);
-        expect(form.html()).not.toContain("settings-git-pat-create-");
-        expect(mount(GitPatCreateFenceNotice, { accountId }).html()).toBe("");
-        expect(mocks.pat.create).toHaveBeenCalledOnce();
-      } finally {
-        success.mockRestore();
-      }
-    });
-
-    it.each<[string, Partial<GitPatDetail>]>([
-      ["another owner", { owner: { login: "bob", email: null } }],
-      ["another host", { origin: "https://github.example.test" }],
-      ["other repositories", { coverage: [] }],
-    ])("keeps a lost create open when the only new token has %s", async (_case, other) => {
-      mocks.pat.probe.mockResolvedValue(proof);
-      mocks.pat.create.mockRejectedValueOnce(transportFailure());
-      mocks.pat.listData.mockReturnValue([{ id: "old" }]);
-      tokensRead([tokenFor("someone-else", other)]);
-      const success = vi.spyOn(toast, "success").mockImplementation(() => "");
-      try {
-        const form = mountAdd();
-        await verifyDraft(form);
-        form.submit();
-        await drain();
-        mocks.pat.listData.mockReturnValue([{ id: "old" }, { id: "someone-else" }]);
-        clickFence(form, "settings-git-pat-check-list");
-        await drain();
-        expect(form.html()).toContain('data-testid="settings-git-pat-create-unresolved"');
-        expect(text(form.html())).toContain("No matching token is listed yet.");
-        expect(form.saveDisabled()).toBe(true);
-        expect(success).not.toHaveBeenCalled();
-        expect(mocks.pat.subview?.close).not.toHaveBeenCalled();
-      } finally {
-        success.mockRestore();
-      }
-    });
-
-    it("takes the baseline from a confirmed read, so a token the cache missed settles nothing", async () => {
-      mocks.pat.probe.mockResolvedValue(proof);
-      mocks.pat.create.mockRejectedValueOnce(transportFailure());
-      // The cache lags: an earlier add with this same identity landed after it loaded.
-      let rows = [{ id: "old" }];
-      mocks.pat.list = { ...mocks.pat.list, data: [listRow("old")] };
-      mocks.pat.listData.mockImplementation(() => rows);
-      mocks.pat.confirmList.mockImplementationOnce(() => {
-        rows = [{ id: "old" }, { id: "earlier" }];
-        return Promise.resolve();
-      });
-      tokensRead([tokenFor("earlier")]);
-      const success = vi.spyOn(toast, "success").mockImplementation(() => "");
-      try {
-        const form = mountAdd();
-        await verifyDraft(form);
-        form.submit();
-        await drain();
-        expect(mocks.pat.create).toHaveBeenCalledOnce();
-        expect(form.html()).toContain('data-testid="settings-git-pat-create-unconfirmed"');
-        // The reload holds only what the confirmed baseline held.
-        clickFence(form, "settings-git-pat-check-list");
-        await drain();
-        expect(mocks.pat.fetchGet).not.toHaveBeenCalled();
-        expect(form.html()).toContain('data-testid="settings-git-pat-create-unresolved"');
-        expect(success).not.toHaveBeenCalled();
-      } finally {
-        success.mockRestore();
-      }
-    });
-
-    it("keeps a lost create open while a new token cannot be read, and skips one removed since", async () => {
-      mocks.pat.probe.mockResolvedValue(proof);
-      mocks.pat.create.mockRejectedValueOnce(transportFailure());
-      mocks.pat.listData.mockReturnValue([]);
-      const form = mountAdd();
-      await verifyDraft(form);
-      form.submit();
-      await drain();
-      mocks.pat.listData.mockReturnValue([{ id: "new" }]);
-      mocks.pat.fetchGet.mockRejectedValueOnce(new Error("offline"));
-      clickFence(form, "settings-git-pat-check-list");
-      await drain();
-      expect(form.html()).toContain('data-testid="settings-git-pat-create-unconfirmed"');
-      expect(text(form.html())).toContain("The new tokens in the list could not be checked.");
-      // Gone by the time it is read: nothing matched, so the outcome stays open.
-      tokensRead([]);
-      clickFence(form, "settings-git-pat-check-list");
-      await drain();
-      expect(form.html()).toContain('data-testid="settings-git-pat-create-unresolved"');
-    });
-
-    it("restores a create fence from session storage as unconfirmed", async () => {
+    it("keeps only an opaque flag for the admin who lost a create, across a reload", async () => {
       const storage = memoryStorage();
       vi.stubGlobal("window", { sessionStorage: storage });
-      // A reload: nothing in memory, the stored fence still there.
-      resetGitPatFences();
-      storage.setItem(createFenceKey, storedFence(["old"]));
-      storage.setItem("unc.gitPat.createFence:create:other", "not json");
-      const form = mountAdd();
-      expect(form.html()).toContain('data-testid="settings-git-pat-create-unconfirmed"');
-      expect(form.saveDisabled()).toBe(true);
-      expect(mount(GitPatCreateFenceNotice, { accountId }).html()).toContain(
-        'data-testid="settings-git-pat-create-unconfirmed"',
-      );
-      expect(storage.getItem("unc.gitPat.createFence:create:other")).toBeNull();
-      // The stored known IDs still decide: a list of only those leaves it open.
-      mocks.pat.listData.mockReturnValue([{ id: "old" }]);
-      clickFence(form, "settings-git-pat-check-list");
-      await drain();
-      expect(form.html()).toContain('data-testid="settings-git-pat-create-unresolved"');
-      expect(storage.getItem(createFenceKey)).toBe(storedFence(["old"]));
-      clickFence(form, "settings-git-pat-add-anyway");
-      expect(storage.getItem(createFenceKey)).toBeNull();
-      expect(form.html()).not.toContain("settings-git-pat-create-");
-    });
-
-    it("reads the token list before sending, and sends nothing when that read fails", async () => {
       mocks.pat.probe.mockResolvedValue(proof);
-      mocks.pat.create.mockResolvedValue({ integrationId });
-      const success = vi.spyOn(toast, "success").mockImplementation(() => "");
-      try {
-        // A cached list does not stand in for the read.
-        mocks.pat.list = { ...mocks.pat.list, data: [listRow("old")] };
-        mocks.pat.confirmList.mockRejectedValueOnce(new Error("offline"));
-        const form = mountAdd();
-        await verifyDraft(form);
-        form.submit();
-        await drain();
-        expect(mocks.pat.confirmList).toHaveBeenCalledOnce();
-        expect(mocks.pat.create).not.toHaveBeenCalled();
-        expect(form.testId("settings-git-pat-error").children).toContain(
-          "The token list could not be loaded. Nothing was sent; try again.",
-        );
-        expect(mount(GitPatCreateFenceNotice, { accountId }).html()).toBe("");
-        expect(form.saveDisabled()).toBe(false);
-        expect(tokenField(form).disabled).toBe(false);
-
-        form.submit();
-        await drain();
-        expect(mocks.pat.confirmList).toHaveBeenCalledTimes(2);
-        expect(mocks.pat.create).toHaveBeenCalledOnce();
-      } finally {
-        success.mockRestore();
-      }
-    });
-
-    it("sends nothing when the project list fails during the token list read", async () => {
-      mocks.pat.probe.mockResolvedValue(proof);
-      const listRead = deferred<undefined>();
-      mocks.pat.confirmList.mockReturnValueOnce(listRead.promise);
+      mocks.pat.create.mockRejectedValueOnce(transportFailure());
       const form = mountAdd();
       await verifyDraft(form);
       form.submit();
-      mocks.pat.projects = {
-        data: [{ id: "p1", slug: "api", repoUrl: null }],
-        isLoading: false,
-        isError: true,
-        isFetching: false,
-        refetch: vi.fn(),
-      };
-      listRead.resolve(undefined);
       await drain();
-      expect(mocks.pat.create).not.toHaveBeenCalled();
-      expect(form.html()).toContain('data-testid="settings-git-pat-projects-error"');
+      // Presence only: no host, owner, repository or token ID leaves the page.
+      expect(storage.length).toBe(1);
+      expect(storage.key(0)).toBe(createFlag());
+      expect(storage.getItem(createFlag())).toBe("1");
+
+      // A reload of the tab: nothing in memory, the flag still there.
+      resetGitPatFences();
+      const reloaded = mountAdd();
+      expect(reloaded.html()).toContain('data-testid="settings-git-pat-create-unconfirmed"');
+      expect(reloaded.saveDisabled()).toBe(true);
+
+      // Another viewer in the same tab sees nothing of it.
+      mocks.viewer = { id: "member-2", name: "Member", email: "m@example.test", image: null };
+      expect(mountAdd().html()).not.toContain("settings-git-pat-create-");
       expect(mount(GitPatCreateFenceNotice, { accountId }).html()).toBe("");
+
+      mocks.viewer = { id: "admin-1", name: "Admin", email: "admin@example.test", image: null };
+      clickFence(reloaded, "settings-git-pat-add-anyway");
+      expect(storage.getItem(createFlag())).toBeNull();
     });
 
-    it("restores every valid stored create fence past a malformed entry", () => {
+    it("drops a viewer's lost create once the session changes", () => {
       const storage = memoryStorage();
-      storage.setItem("unc.gitPat.createFence:create:other", "{not json");
-      // Known IDs without the identity that settles them cannot be checked.
-      storage.setItem("unc.gitPat.createFence:create:bare", JSON.stringify(["old"]));
-      storage.setItem(createFenceKey, storedFence(["old"]));
       vi.stubGlobal("window", { sessionStorage: storage });
-      resetGitPatFences();
+      storage.setItem(createFlag(), "1");
       expect(mountAdd().html()).toContain('data-testid="settings-git-pat-create-unconfirmed"');
-      expect(storage.getItem("unc.gitPat.createFence:create:other")).toBeNull();
-      expect(storage.getItem("unc.gitPat.createFence:create:bare")).toBeNull();
+      clearSessionFlags();
+      resetGitPatFences();
+      expect(mountAdd().html()).not.toContain("settings-git-pat-create-");
     });
 
     it("mirrors a pending create to session storage and clears it once it lands", async () => {
       const storage = memoryStorage();
       vi.stubGlobal("window", { sessionStorage: storage });
-      resetGitPatFences();
       mocks.pat.probe.mockResolvedValue(proof);
-      mocks.pat.list = { ...mocks.pat.list, data: [listRow("old")] };
-      mocks.pat.listData.mockReturnValue([{ id: "old" }]);
       const created = deferred<{ integrationId: string }>();
       mocks.pat.create.mockReturnValue(created.promise);
       const success = vi.spyOn(toast, "success").mockImplementation(() => "");
@@ -4597,11 +4394,10 @@ describe("Git personal access tokens", () => {
         const form = mountAdd();
         await verifyDraft(form);
         form.submit();
-        await drain();
-        expect(storage.getItem(createFenceKey)).toBe(storedFence(["old"]));
+        expect(storage.getItem(createFlag())).toBe("1");
         created.resolve({ integrationId });
         await drain();
-        expect(storage.getItem(createFenceKey)).toBeNull();
+        expect(storage.getItem(createFlag())).toBeNull();
       } finally {
         success.mockRestore();
       }
@@ -4973,68 +4769,6 @@ describe("Git personal access tokens", () => {
         expect(markup).toContain('data-testid="settings-impact-list"');
         expect(markup).toMatch(/max-h-\[50dvh\][^"]*overflow-y-auto/u);
         expect(markup).toContain('tabindex="0"');
-      });
-
-      it("reports a lost removal from a current read, never as unchanged", async () => {
-        const fresh = patDetail({ grantedProjectIds: ["p1"], unavailableGrants: [] });
-        const confirmLatest = vi
-          .fn<() => Promise<GitPatDetail>>()
-          .mockResolvedValueOnce(patDetail({ unavailableGrants: [gone] }));
-        const repair = mountRepair(
-          {},
-          {
-            confirmLatest,
-            repairAccess: vi.fn(() => Promise.reject(transportFailure())),
-          },
-        );
-        const lostRead = deferred<GitPatDetail>();
-        confirmLatest.mockReturnValueOnce(lostRead.promise);
-        repair.open();
-        repair.confirm();
-        await drain();
-        expect(repair.actions.repairAccess).toHaveBeenCalledOnce();
-        expect(repair.dialog().props.open).toBe(false);
-        let report = repair.said("settings-git-pat-repair-outcome");
-        expect(report).toContain("The removal's response was lost. Checking the current access");
-        expect(repair.said("settings-git-pat-unavailable-grants")).not.toContain(
-          "Nothing has changed",
-        );
-        expect(repair.grants.testId("settings-git-pat-remove-unavailable").disabled).toBe(true);
-
-        lostRead.reject(new Error("offline"));
-        await drain();
-        report = repair.said("settings-git-pat-repair-outcome");
-        expect(report).toContain(
-          "The removal's response was lost and the current access could not be read, so it may or may not have been saved.",
-        );
-        expect(report).not.toContain("Nothing has changed");
-
-        confirmLatest.mockResolvedValueOnce(fresh);
-        repair.grants.testId("settings-git-pat-repair-check").onClick?.();
-        await drain();
-        expect(confirmLatest).toHaveBeenCalledTimes(3);
-        expect(repair.said("settings-git-pat-repair-outcome")).toBe(
-          "The removal's response was lost. The current access no longer includes projects being deleted.",
-        );
-        expect(repair.actions.repairAccess).toHaveBeenCalledOnce();
-      });
-
-      it("says a lost removal left the grants when the current read still shows them", async () => {
-        const confirmLatest = vi.fn(() =>
-          Promise.resolve(patDetail({ unavailableGrants: [gone] })),
-        );
-        const repair = mountRepair(
-          {},
-          { confirmLatest, repairAccess: vi.fn(() => Promise.reject(transportFailure())) },
-        );
-        repair.open();
-        repair.confirm();
-        await drain();
-        expect(confirmLatest).toHaveBeenCalledTimes(2);
-        expect(repair.said("settings-git-pat-repair-outcome")).toBe(
-          "The removal's response was lost. The current access still includes projects being deleted; remove them again.",
-        );
-        expect(repair.grants.testId("settings-git-pat-remove-unavailable").disabled).toBe(false);
       });
 
       it("says nothing changed only when the server refused the removal", async () => {
@@ -5544,6 +5278,85 @@ describe("Git personal access tokens", () => {
       expect(mocks.pat.confirm).toHaveBeenCalledOnce();
     });
 
+    it("keeps a lost repair's status and Check again above a failed token read", async () => {
+      mocks.pat.setAccess.mockRejectedValueOnce(transportFailure());
+      const read = deferred<undefined>();
+      mocks.pat.confirm.mockReturnValueOnce(read.promise);
+      const view = mountDetail();
+      // A lost response resolves, so the repair dialog can close.
+      await view.root().props.actions?.repairAccess(pair, ["p1"]);
+      expect(view.root().props.checking).toBe(true);
+      expect(plain(view.html())).toContain(
+        "The removal's response was lost. Checking the current access",
+      );
+      expect(buttonDisabled(view.html(), "settings-git-pat-repair-check")).toBe(true);
+
+      // The read fails and the token query errors: the generic reload must not replace the report.
+      mocks.pat.get = {
+        ...mocks.pat.get,
+        isError: true,
+        error: { message: "boom", data: { code: "INTERNAL_SERVER_ERROR" } },
+      };
+      read.reject(new Error("offline"));
+      await drain();
+      let html = view.html();
+      expect(html).toContain('data-testid="settings-git-pat-repair-unconfirmed"');
+      expect(plain(html)).toContain(
+        "The removal's response was lost and the current access could not be read, so it may or may not have been saved.",
+      );
+      expect(html).not.toContain('data-testid="settings-git-pat-reload"');
+      expect(html).not.toContain("settings-git-pat-detail");
+      expect(buttonDisabled(html, "settings-git-pat-repair-check")).toBe(false);
+
+      mocks.pat.getData.mockReturnValue(patDetail({ unavailableGrants: [] }));
+      mocks.pat.confirm.mockImplementationOnce(() => {
+        mocks.pat.get = { data: patDetail({ unavailableGrants: [] }), ...ok };
+        return Promise.resolve();
+      });
+      view.root().props.onCheck?.();
+      await drain();
+      html = view.html();
+      expect(view.root().props.repairOutcome).toBe(
+        "The removal's response was lost. The current access no longer includes projects being deleted.",
+      );
+      expect(html).toContain('data-testid="settings-git-pat-repair-lost"');
+      expect(html).toContain('data-testid="settings-git-pat-detail"');
+      expect(mocks.pat.setAccess).toHaveBeenCalledOnce();
+    });
+
+    it("says a lost repair left the grants when the current read still shows them", async () => {
+      const stillGranted = patDetail({
+        unavailableGrants: [{ projectId: "p9", projectSlug: "old-docs" }],
+      });
+      mocks.pat.setAccess.mockRejectedValueOnce(transportFailure());
+      mocks.pat.getData.mockReturnValue(stillGranted);
+      mocks.pat.get = { data: stillGranted, ...ok };
+      const view = mountDetail();
+      await view.root().props.actions?.repairAccess(pair, ["p1"]);
+      await drain();
+      expect(view.root().props.repairOutcome).toBe(
+        "The removal's response was lost. The current access still includes projects being deleted; remove them again.",
+      );
+      expect(view.html()).toContain('data-testid="settings-git-pat-repair-lost"');
+    });
+
+    it("hands a lost repair to the unavailable view once the token read is denied", async () => {
+      mocks.pat.setAccess.mockRejectedValueOnce(transportFailure());
+      mocks.pat.confirm.mockImplementationOnce(() => {
+        const error = { message: "denied", data: { code: "FORBIDDEN" } };
+        mocks.pat.get = { ...mocks.pat.get, isError: true, error };
+        return Promise.reject(Object.assign(new Error("denied"), { data: error.data }));
+      });
+      const view = mountDetail();
+      await view.root().props.actions?.repairAccess(pair, ["p1"]);
+      await drain();
+      const html = view.html();
+      expect(html).not.toContain("settings-git-pat-repair-unconfirmed");
+      expect(html).not.toContain("settings-git-pat-detail");
+      expect(view.root().props.onReturn).toBeTypeOf("function");
+      expect(view.root().props.onCheck).toBeUndefined();
+    });
+
     describe("access precheck", () => {
       const save = (view: ReturnType<typeof mountDetail>) =>
         view.root().props.actions?.saveAccess({
@@ -5620,6 +5433,43 @@ describe("Git personal access tokens", () => {
         await expect(outcome).rejects.toThrow(message);
         await expect(outcome).rejects.not.toBeInstanceOf(StaleIntegrationAccessError);
         expect(mocks.pat.setAccess).not.toHaveBeenCalled();
+      });
+
+      it("narrows All to Selected only when it keeps every project the admin reviewed", async () => {
+        const all = patDetail({ accessMode: "all_projects", grantedProjectIds: [] });
+        mocks.pat.getData.mockReturnValue(all);
+        mocks.pat.get = { data: all, ...ok };
+        // A project became visible while the token was read: Selected would drop it unreviewed.
+        mocks.pat.confirm.mockImplementationOnce(() => {
+          mocks.pat.projects = {
+            data: [
+              { id: "p1", slug: "api", repoUrl: null },
+              { id: "p2", slug: "web", repoUrl: null },
+            ],
+            isLoading: false,
+          };
+          return Promise.resolve();
+        });
+        const view = mountDetail();
+        const outcome = save(view);
+        await expect(outcome).rejects.toThrow(/project list changed while saving/u);
+        await expect(outcome).rejects.not.toBeInstanceOf(StaleIntegrationAccessError);
+        expect(mocks.pat.setAccess).not.toHaveBeenCalled();
+
+        // The same reviewed set: the write goes out.
+        mocks.pat.projects = { data: [{ id: "p1", slug: "api", repoUrl: null }], isLoading: false };
+        mocks.pat.setAccess.mockResolvedValue({ integrationId });
+        const success = vi.spyOn(toast, "success").mockImplementation(() => "");
+        try {
+          await save(mountDetail());
+          expect(mocks.pat.setAccess).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({
+              access: { mode: "selected_projects", projectIds: ["p1"] },
+            }),
+          );
+        } finally {
+          success.mockRestore();
+        }
       });
 
       it("never writes once the picker the choice came from is gone", async () => {

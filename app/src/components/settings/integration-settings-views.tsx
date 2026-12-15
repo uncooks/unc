@@ -2771,7 +2771,11 @@ export function IntegrationProjectAccessSection({
   useEffect(() => {
     disabledRef.current = disabled;
   }, [disabled]);
-  const stillShown = strictReview ? (): boolean => live.current && !disabledRef.current : undefined;
+  /** Strict review hands the source a guard on the picker; other sources take the input alone. */
+  const save = (input: Parameters<IntegrationAccessActions["saveAccess"]>[0]): Promise<void> =>
+    strictReview
+      ? actions.saveAccess(input, () => live.current && !disabledRef.current)
+      : actions.saveAccess(input);
 
   useEffect(() => {
     live.current = true;
@@ -2814,7 +2818,7 @@ export function IntegrationProjectAccessSection({
     if (request?.stage !== "ready") return;
     showConfirmation({ ...request, stage: "saving" });
     try {
-      await actions.saveAccess(request.input, stillShown);
+      await save(request.input);
       finishConfirmation(request);
     } catch (error) {
       if (confirmationRef.current?.resolve !== request.resolve) return;
@@ -2885,7 +2889,7 @@ export function IntegrationProjectAccessSection({
           });
         }
         try {
-          await actions.saveAccess(input, stillShown);
+          await save(input);
           return;
         } catch (error) {
           if (error instanceof UnconfirmedIntegrationAccessError) throw error;
