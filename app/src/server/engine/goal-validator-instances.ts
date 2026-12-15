@@ -1,4 +1,3 @@
-import { readTaskExecutionRepository } from "@/server/git/task-repository";
 import { bestEffortInSavepoint } from "@/server/db/best-effort-savepoint";
 import { taskExecutionUnpausedSql } from "@/server/task-state/pause-policy";
 import { and, eq, exists, inArray, isNull, max, or, sql } from "drizzle-orm";
@@ -21,7 +20,6 @@ import {
   ExecutionRepoUnavailableError,
   legacyAgentExecutionSnapshot,
   resolveNewAgentExecutionTarget,
-  resolveStoredReadOnlyExecutionTarget,
   snapshotsMatch,
 } from "@/server/engine/agent-execution-repo";
 import { McpToolError } from "@/server/engine/delivery";
@@ -384,20 +382,20 @@ export async function acquireValidatorInstance(
   // assignment brings it online.
   const [owner] = await tx.select().from(tasks).where(eq(tasks.id, input.ownerTaskId)).limit(1);
   if (!owner) throw new McpToolError("validator owner task not found");
-  if (input.prepared.executionRepo.readOnly) {
-    await readTaskExecutionRepository(tx, owner);
-    await resolveStoredReadOnlyExecutionTarget(tx, owner.projectId, input.prepared.executionRepo);
-  } else {
-    const current = await resolveNewAgentExecutionTarget(
-      tx,
-      owner.projectId,
-      input.prepared.role.id,
-      owner.codeTarget ? "required" : owner.deliveryCode,
-      owner,
-    );
-    if (!snapshotsMatch(current.snapshot, input.prepared.executionRepo))
-      throw new ExecutionRepoUnavailableError("Validator execution repository changed");
-  }
+  const current = await resolveNewAgentExecutionTarget(
+    tx,
+    owner.projectId,
+    input.prepared.role.id,
+    owner.codeTarget ? "required" : owner.deliveryCode,
+    owner,
+  );
+  if (
+    !snapshotsMatch(current.snapshot, input.prepared.executionRepo) ||
+    (current.pinnedRepository &&
+      (input.prepared.executionRepo.kind !== "git" ||
+        input.prepared.executionRepo.defaultBranch !== current.pinnedRepository.baseBranch))
+  )
+    throw new ExecutionRepoUnavailableError("Validator execution repository changed");
   await assertForkConfigAvailable(tx, owner, input.prepared.agentConfig);
   const [last] = await tx
     .select({ value: max(agents.instanceIndex) })
