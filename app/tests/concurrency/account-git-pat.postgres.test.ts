@@ -12,6 +12,7 @@ import {
   secrets,
   users,
 } from "@/server/db/schema";
+import { readEligibleAccountPats } from "@/server/git/pat-eligibility";
 import {
   createGitPat,
   editGitPatRepositories,
@@ -377,9 +378,7 @@ describePostgres("account Git PAT authority races", () => {
     },
   );
 
-  it("checks expiry after acquiring the settlement lock, not before waiting for it", async () => {
-    const now = Date.now();
-    const expiry = now + 60 * 60_000;
+  async function installReadClock(now: number) {
     await writer.query("CREATE SCHEMA pat_test_clock");
     await writer.query("CREATE SEQUENCE pat_test_clock.millis");
     // Sequence state is observable even by an already-started transaction.
@@ -393,31 +392,71 @@ describePostgres("account Git PAT authority races", () => {
     await reader.query("SET search_path TO pat_test_clock, public, pg_catalog");
     const [clock] = await reader.query<{ at: Date }>("SELECT clock_timestamp() AS at");
     expect(clock?.at.getTime()).toBe(now);
-    expiresAt = new Date(expiry).toISOString();
-    const baseline = await create();
-    const before = await snapshot(baseline.integrationId);
-    // A provider reply without an expiry cannot erase the prior known expiry.
-    expiresAt = null;
-    await withPendingRefresh(baseline, async (finishProof, refresh) => {
-      await holder.query("BEGIN");
-      try {
-        await holder.query("SELECT id FROM account_integrations WHERE id = $1 FOR UPDATE", [
-          baseline.integrationId,
-        ]);
-        finishProof();
-        expect(await env.waitUntilBlocked(reader, { operation: refresh })).toContain(holder.pid);
-        await moveClock(expiry + 1);
-        await holder.query("COMMIT");
-        await expect(refresh).rejects.toMatchObject({
-          code: "PRECONDITION_FAILED",
-          message: "git_pat_expired",
+    return moveClock;
+  }
+
+  it.each(["stored", "learned"] as const)(
+    "settles %s expiry against the database clock after waiting for the publication lock",
+    async (source) => {
+      const now = Date.now();
+      const expiry = now + 60 * 60_000;
+      const expiryIso = new Date(expiry).toISOString();
+      const moveClock = await installReadClock(now);
+      expiresAt = source === "stored" ? expiryIso : null;
+      const baseline = await create();
+      const before = await snapshot(baseline.integrationId);
+      expect(gitPatConfigSchema.parse(before.row?.config).expiresAt).toBe(expiresAt);
+      const eligibility = () =>
+        readEligibleAccountPats(writer.db, {
+          accountId,
+          projectId: PROJECT,
+          provider: "github",
+          origin: ORIGIN,
+          forgeRepoId: "41",
         });
-        expect(await snapshot(baseline.integrationId)).toEqual(before);
-      } finally {
-        await holder.query("ROLLBACK");
-      }
-    });
-  });
+      expect(await eligibility()).toEqual([
+        expect.objectContaining({ integrationId: baseline.integrationId }),
+      ]);
+      // The refresh learns an expiry for the first time, or cannot erase one it already knows.
+      expiresAt = source === "learned" ? expiryIso : null;
+      await withPendingRefresh(baseline, async (finishProof, refresh) => {
+        await holder.query("BEGIN");
+        try {
+          await holder.query("SELECT id FROM account_integrations WHERE id = $1 FOR UPDATE", [
+            baseline.integrationId,
+          ]);
+          finishProof();
+          expect(await env.waitUntilBlocked(reader, { operation: refresh })).toContain(holder.pid);
+          await moveClock(expiry + 1);
+          await holder.query("COMMIT");
+          await expect(refresh).rejects.toMatchObject({
+            code: "PRECONDITION_FAILED",
+            message: "git_pat_expired",
+          });
+          const current = await snapshot(baseline.integrationId);
+          if (source === "stored") {
+            expect(current).toEqual(before);
+          } else {
+            expect(current.row).toMatchObject({
+              config: {
+                expiresAt: expiryIso,
+                refreshSeq: gitPatConfigSchema.parse(before.row?.config).refreshSeq + 1,
+              },
+              lifecycleRevision: baseline.lifecycleRevision + 1,
+              accessRevision: baseline.accessRevision,
+              healthError: "git_pat_expired",
+              coverage: before.row?.coverage,
+            });
+            expect(current.secret).toEqual(before.secret);
+            expect(current.grants).toEqual(before.grants);
+            expect(await eligibility()).toEqual([]);
+          }
+        } finally {
+          await holder.query("ROLLBACK");
+        }
+      });
+    },
+  );
 
   it("does not resurrect a removed integration, slot or grant after a late success", async () => {
     const baseline = await create();
