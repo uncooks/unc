@@ -64,7 +64,7 @@ import {
 } from "@/server/git/webhook-registration";
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
-import { bindingMatches, gitTokenBinding, type SealedEnvelope } from "@/lib/sealed-secret";
+import { bindingMatches, gitTransportTokenBinding, type SealedEnvelope } from "@/lib/sealed-secret";
 import {
   accounts,
   projects,
@@ -117,7 +117,12 @@ import {
   CommandPayloadTooLargeError,
 } from "@/server/runtime/connection";
 import { SessionSupersededError } from "@/server/runtime/session-authority";
-import { parseGitHubRepoUrl, parseGitLabRepoUrl, sameRepositoryUrl } from "@/server/git/repo-url";
+import {
+  effectiveGitRepoUrl,
+  parseGitHubRepoUrl,
+  parseGitLabRepoUrl,
+  sameRepositoryUrl,
+} from "@/server/git/repo-url";
 import { isRuntimeConnectedDb } from "@/server/runtime/presence";
 import {
   providerOpResultSchemas,
@@ -383,6 +388,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       const credential =
         (attempt === 0 ? initialCredential : undefined) ??
         (await this.resolveOperationCredential(op, attempt > 0));
+      const repoUrl = effectiveGitRepoUrl(this.snapshot.repoUrl);
       const sendAttempt = async (): Promise<T> => {
         const matchesProvider =
           this.snapshot.provider === "github"
@@ -392,7 +398,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         if (
           !matchesProvider ||
           (credential.envelope.bind.purpose === "git-token" &&
-            !bindingMatches(credential.envelope.bind, gitTokenBinding(this.snapshot.repoUrl)))
+            !bindingMatches(credential.envelope.bind, gitTransportTokenBinding(repoUrl)))
         )
           throw new ProviderCredentialBindingError();
         await validateGitCredentialEnvelope(this.db, {
@@ -418,7 +424,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
           {
             type: "ProviderOp",
             provider: this.snapshot.provider,
-            repoUrl: this.snapshot.repoUrl,
+            repoUrl,
             token: credential.envelope,
             authScheme: credential.authScheme,
             deadlineMs,

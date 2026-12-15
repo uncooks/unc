@@ -1,3 +1,4 @@
+import { effectiveGitEndpoint } from "./git-endpoint";
 import { CipherSuite, DhkemX25519HkdfSha256, HkdfSha256 } from "@hpke/core";
 import { Chacha20Poly1305 } from "@hpke/chacha20poly1305";
 import { z } from "zod";
@@ -95,6 +96,20 @@ export function normalizeGitHubRepoUrl(input: string): string {
 export function gitTokenBinding(repoUrl: string): SecretBinding {
   return { purpose: "git-token", target: secretOrigin(normalizeGitHubRepoUrl(repoUrl)), label: "" };
 }
+/** New repository credentials authenticate the actual HTTPS origin. */
+export function gitTransportTokenBinding(repoUrl: string): SecretBinding {
+  return gitTokenBinding(effectiveGitEndpoint(repoUrl).origin);
+}
+
+/** Whether the same repository PAT may be presented at both HTTPS endpoints. */
+export function sameGitTransportTokenOrigin(a: string, b: string): boolean {
+  try {
+    return gitTransportTokenBinding(a).target === gitTransportTokenBinding(b).target;
+  } catch {
+    return false;
+  }
+}
+
 /** Both URLs bind a git token to the same origin. An unparseable URL matches nothing. */
 export function sameGitTokenOrigin(a: string, b: string): boolean {
   try {
