@@ -207,7 +207,11 @@ export interface RemoteHookRegistrationApi {
 }
 
 export interface RemoteHookCleanupApi {
-  recordTarget(tx: Tx, input: RemoteHookCleanupTarget, deletionRequestId?: string): Promise<void>;
+  recordTarget(
+    tx: Tx,
+    input: RemoteHookCleanupTarget & { disabledCandidateAttemptId?: string },
+    deletionRequestId?: string,
+  ): Promise<void>;
   retirementStatus(tx: Tx, ref: RemoteRef): Promise<RemoteHookDrainStatus>;
 }
 

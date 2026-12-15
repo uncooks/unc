@@ -17,6 +17,8 @@ import {
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import { GitProviderError, GitProviderRateLimitedError } from "@/server/git/errors";
 import { readProjectRemote } from "@/server/git/project-remotes";
+import { providerError } from "@/server/git/provider";
+import { createRemoteHookCleanup, remoteHookCleanup } from "@/server/git/remote-hook-cleanup";
 import type {
   PreparedRemoteHookAdmin,
   RemoteHookCleanupApi,
@@ -29,18 +31,33 @@ import type {
   RemoteHookTarget,
 } from "@/server/git/remote-hook-contracts";
 import { createRemoteHookRegistration } from "@/server/git/remote-hook-registration";
-import { currentRemoteSelection, remoteConnections } from "@/server/git/remote-connection";
+import {
+  armRemoteHookReconcile,
+  createRemoteHookCleanupJob,
+  createRemoteHookReconcileJob,
+} from "@/server/git/remote-hook-jobs";
+import {
+  currentRemoteSelection,
+  remoteConnections,
+  requireRemoteSelection,
+} from "@/server/git/remote-connection";
+import { purgeRetiredWebhookRegistrations } from "@/server/git/webhook-registration";
 import { WEBHOOK_EVENTS_VERSION } from "@/server/git/webhook-setup";
 import { HOOK_CALLBACK_MISMATCH } from "@/server/runtime/protocol";
+import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { sealTestSecret, seedAccount } from "../helpers/secrets";
 import { must as assertPresent } from "../helpers/assert";
 
-vi.mock("@/server/git/remote-connection", async (actual) => ({
-  ...(await actual<typeof import("@/server/git/remote-connection")>()),
-  currentRemoteSelection: vi.fn(),
-  remoteConnections: vi.fn(),
-}));
+vi.mock("@/server/git/remote-connection", async (actual) => {
+  const connection = await actual<typeof import("@/server/git/remote-connection")>();
+  return {
+    ...connection,
+    currentRemoteSelection: vi.fn(),
+    remoteConnections: vi.fn(),
+    requireRemoteSelection: vi.fn(connection.requireRemoteSelection),
+  };
+});
 
 function must<T>(value: T | null | undefined): T {
   return assertPresent(value, "Missing hook fixture evidence");
@@ -122,6 +139,19 @@ describe("remote hook registration", () => {
     },
   };
   const registration = createRemoteHookRegistration(dispatch, cleanup);
+
+  function cleanupJob() {
+    const worker = createRemoteHookCleanup({
+      dispatch,
+      admission: {
+        hasPending: () => Promise.resolve(false),
+        cancelForDeletion: () => Promise.resolve(),
+      },
+    });
+    return createRemoteHookCleanupJob(db, worker.worker, {
+      resolveCleanupWitness: () => Promise.resolve(null),
+    });
+  }
 
   async function attach(ref: RemoteHookTarget, credentialWitness = witness("git_pat")) {
     await db.insert(projectGitRemotes).values({
@@ -316,16 +346,27 @@ describe("remote hook registration", () => {
     });
   });
 
-  it("falls back after definitive GitLab bot activation denial, only after bot-owned cleanup", async () => {
+  it.each([
+    "exact disabled candidate",
+    "ambiguous activation",
+    "throttled activation",
+    "already enabled",
+    "ambiguous cleanup",
+    "locally refused cleanup",
+    "another blocking candidate",
+    "rearmed cleanup episode",
+  ])("reconciles a PAT only after proven bot refusals: %s", async (scenario) => {
     const first = repo("one", "gitlab"),
       sibling = repo("two", "gitlab");
-    await attach(first, witness("gitlab_bot", 2));
+    const bot = witness("gitlab_bot", 2);
+    await attach(first, bot);
     await attach(sibling, witness("gitlab_bot", 2));
     const original = must(prepared.get(first.remoteId));
     const pat = witness("git_pat", 3);
-    const spy = vi.spyOn(dispatch, "prepare").mockImplementation(async (_db, ref) => {
-      const row = await installed({ ...first, ...ref });
-      return row.webhookBotDenied
+    let preferPat = false;
+    async function selectCredential(connection: AppDbOrTx): Promise<PreparedRemoteHookAdmin> {
+      const current = must(await readProjectRemote(connection, { ...first, id: first.remoteId }));
+      return preferPat || current.webhookBotDenied
         ? {
             ...original,
             credentialWitness: pat,
@@ -339,45 +380,169 @@ describe("remote hook registration", () => {
             },
           }
         : original;
+    }
+    const select = vi
+      .spyOn(dispatch, "prepare")
+      .mockImplementation((connection) => selectCredential(connection));
+    const requireSelection = vi.mocked(requireRemoteSelection);
+    const previousSelection = must(requireSelection.getMockImplementation());
+    requireSelection.mockImplementation(async (connection) => ({
+      anchor: (await selectCredential(connection)).anchor,
+      candidate: null,
+      envelope: null,
+      nowMs: Date.now(),
+    }));
+    const actual = createRemoteHookRegistration(dispatch, remoteHookCleanup);
+    const reconcile = createRemoteHookReconcileJob(db, {
+      registration: actual,
+      cleanup: remoteHookCleanup,
     });
+    const cleanupWorker = cleanupJob();
+    const forbidden = (op: RemoteHookOperation, unsent = false) =>
+      providerError(
+        {
+          class: "forbidden",
+          message: "GitLab refused the hook operation",
+          httpStatus: 403,
+          ...(unsent ? { unsent: true } : {}),
+        },
+        "gitlab",
+        op,
+      );
+    const denyCleanup = () =>
+      send.mockImplementationOnce(
+        ({ operation }) => Promise.reject(forbidden(operation, true)), // Bound callback GET, before DELETE.
+      );
+    async function runCleanup() {
+      const [claimed] = await cleanupWorker.claim(db, { limit: 1 });
+      const item = must(claimed);
+      await cleanupWorker.complete(item, await cleanupWorker.run(item));
+    }
+
     try {
       send
         .mockResolvedValueOnce({ id: "disabled-bot-hook", pendingActivation: true })
         .mockResolvedValueOnce(null)
-        .mockRejectedValueOnce(new GitProviderError("Activation forbidden", 403, "forbidden"));
-      await expect(registration.register(db, first)).rejects.toHaveProperty(
-        "name",
-        "RemoteHookRegistrationPendingError",
-      );
-      expect(await installed(first)).toMatchObject({
-        webhookId: null,
-        webhookBotDenied: { integrationId: "bot", lifecycleRevision: 2 },
-      });
+        .mockImplementationOnce(({ operation }) => {
+          if (scenario === "ambiguous activation")
+            throw new GitProviderError("Activation response was lost", 403, "ambiguous");
+          if (scenario === "throttled activation")
+            throw new GitProviderRateLimitedError("Activation throttled", 403);
+          if (scenario === "already enabled") {
+            vi.mocked(currentRemoteSelection).mockRejectedValueOnce(new CoverageChangedError());
+            return Promise.resolve(null);
+          }
+          throw forbidden(operation);
+        });
+      await db.transaction((tx) => armRemoteHookReconcile(tx, first));
+      const [firstClaim] = await reconcile.claim(db, { limit: 1 });
+      const begin = must(firstClaim);
+      await reconcile.complete(begin, await reconcile.run(begin));
+
       const [candidate] = await db.select().from(projectHookCleanups);
       expect(candidate).toMatchObject({
         remoteId: first.remoteId,
         hookId: "disabled-bot-hook",
-        credentialWitness: original.credentialWitness,
+        credentialWitness: bot,
+        installedGeneration: null,
       });
       expect(send.mock.calls.map(([call]) => call.operation.type)).toEqual([
         "registerWebhook",
         "updateWebhookEvents",
         "updateWebhookEvents",
       ]);
-      await db
-        .update(projectHookCleanups)
-        .set({ outcome: "deleted", completedAt: new Date() })
-        .where(eq(projectHookCleanups.id, must(candidate).id));
-      send.mockResolvedValueOnce({ id: "pat-hook" });
-      await expect(registration.register(db, first)).resolves.toBe("registered");
-      expect(send.mock.calls.at(-1)?.[0].fence.credentialWitness).toEqual(pat);
-      expect(await installed(first)).toMatchObject({
-        webhookId: "pat-hook",
-        webhookRegistrarKind: "git_pat",
+      const [journal] = await db.select().from(projectWebhookRegistrations);
+      const exact = must(journal);
+      const activationDenied = ![
+        "ambiguous activation",
+        "throttled activation",
+        "already enabled",
+      ].includes(scenario);
+      expect(exact.state).toBe("retired");
+      expect(exact.failedAt !== null).toBe(activationDenied);
+      if (activationDenied) expect(candidate?.id).toBe(exact.id);
+      expect((await installed(first)).webhookBotDenied).toEqual(
+        activationDenied ? { integrationId: "bot", lifecycleRevision: 2 } : null,
+      );
+      if (scenario === "ambiguous cleanup")
+        send.mockRejectedValueOnce(new GitProviderError("Cleanup response lost", 403, "ambiguous"));
+      else if (scenario === "locally refused cleanup")
+        send.mockRejectedValueOnce(
+          new GitProviderError("Local refusal", 403, "forbidden", {
+            mutationUnsent: true,
+          }),
+        );
+      else if (scenario === "rearmed cleanup episode") send.mockResolvedValueOnce(null);
+      else denyCleanup();
+      await runCleanup();
+      expect(send.mock.calls.at(-1)?.[0]).toMatchObject({
+        fence: { kind: "cleanup", credentialWitness: bot },
+        operation: { type: "deleteWebhook", webhookId: "disabled-bot-hook" },
       });
+
+      const exactCleanup = {
+        target: first,
+        hookId: "disabled-bot-hook",
+        callback: { route: "remote" as const, url: must(must(candidate).callbackUrl) },
+        credentialWitness: bot,
+        installedGeneration: null,
+      };
+      if (scenario === "another blocking candidate" || scenario === "rearmed cleanup episode") {
+        await db.transaction((tx) =>
+          remoteHookCleanup.recordTarget(tx, {
+            ...exactCleanup,
+            hookId:
+              scenario === "rearmed cleanup episode" ? exactCleanup.hookId : "another-candidate",
+          }),
+        );
+        denyCleanup();
+        await runCleanup();
+      }
+
+      await purgeRetiredWebhookRegistrations(db, PROJECT);
+      const [retainedProof] = await db.select().from(projectWebhookRegistrations);
+      expect(retainedProof?.id).toBe(exact.id);
+      if (scenario === "rearmed cleanup episode") expect(retainedProof?.failedAt).toBeNull();
+      const [settled] = await db
+        .select()
+        .from(projectHookCleanups)
+        .where(eq(projectHookCleanups.id, must(candidate).id));
+      expect(settled).toMatchObject({
+        outcome: null,
+        credentialWitness: bot,
+        retryLastError: ["ambiguous cleanup", "locally refused cleanup"].includes(scenario)
+          ? "hook_credential_unavailable"
+          : "hook_admin_denied",
+        manualBlock: { code: "credential_unavailable" },
+      });
+
+      preferPat = true; // Negative cases can also acquire an eligible PAT independently.
+      const [demand] = await db.select().from(remoteHookReconciles);
+      const next = new Date(Math.max(must(must(demand).dueAt).getTime(), Date.now()) + 1);
+      const [retry] = await reconcile.claim(db, { now: next, limit: 1 });
+      const second = must(retry);
+      const calls = send.mock.calls.length;
+      if (scenario === "exact disabled candidate") send.mockResolvedValueOnce({ id: "pat-hook" });
+      await reconcile.complete(second, await reconcile.run(second));
+      if (scenario === "exact disabled candidate") {
+        expect(send.mock.calls.slice(calls)).toMatchObject([
+          [{ fence: { credentialWitness: pat }, operation: { type: "registerWebhook" } }],
+        ]);
+        expect(await installed(first)).toMatchObject({
+          webhookId: "pat-hook",
+          webhookRegistrarKind: "git_pat",
+        });
+        await expect(actual.status(db, first)).resolves.toMatchObject({
+          manualBlock: { owner: { kind: "cleanup", cleanupId: must(candidate).id } },
+        });
+      } else {
+        expect(send).toHaveBeenCalledTimes(calls);
+        expect(await installed(first)).toMatchObject({ webhookId: null });
+      }
       expect(await installed(sibling)).toMatchObject({ webhookId: null, webhookBotDenied: null });
     } finally {
-      spy.mockRestore();
+      select.mockRestore();
+      requireSelection.mockImplementation(previousSelection);
     }
   });
 
@@ -385,6 +550,7 @@ describe("remote hook registration", () => {
     const first = repo("one", "gitlab");
     const bot = witness("gitlab_bot");
     await attach(first, bot);
+    const registration = createRemoteHookRegistration(dispatch, remoteHookCleanup);
     const throttled = new GitProviderRateLimitedError("Retry after delay", 403);
     send.mockRejectedValueOnce(throttled);
     await expect(registration.register(db, first)).rejects.toBe(throttled);
@@ -397,12 +563,12 @@ describe("remote hook registration", () => {
       .mockRejectedValueOnce(throttled);
     await expect(registration.register(db, first)).rejects.toBe(throttled);
     expect(await installed(first)).toMatchObject({ webhookId: null, webhookBotDenied: null });
-    const [candidate] = await db.select().from(projectHookCleanups);
-    expect(candidate).toMatchObject({ hookId: "disabled", credentialWitness: bot });
-    await db
-      .update(projectHookCleanups)
-      .set({ outcome: "deleted", completedAt: new Date() })
-      .where(eq(projectHookCleanups.id, must(candidate).id));
+    const cleanupWorker = cleanupJob();
+    const [claim] = await cleanupWorker.claim(db, { limit: 1 });
+    const candidate = must(claim);
+    expect(candidate.row).toMatchObject({ hookId: "disabled", credentialWitness: bot });
+    send.mockResolvedValueOnce(null);
+    await cleanupWorker.complete(candidate, await cleanupWorker.run(candidate));
     send.mockResolvedValueOnce({ id: "live" });
     await expect(registration.register(db, first)).resolves.toBe("registered");
     const row = await installed(first);

@@ -26,6 +26,7 @@ import {
   requireRemoteSelection,
   type RemoteRef,
 } from "./remote-connection";
+import { definitiveGitlabHookDenial } from "./remote-hook-cleanup";
 import {
   remoteHookCallbackSchema,
   remoteHookCredentialWitnessSchema,
@@ -54,6 +55,7 @@ import { classifyWebhookSetupFailure } from "./webhook-setup-failure";
 
 type Remote = typeof remotes.$inferSelect;
 type Attempt = typeof attempts.$inferSelect;
+type Cleanup = typeof cleanups.$inferSelect;
 type Restore = RemoteHookRegistrationFence["restore"];
 type InstalledPatch = Pick<
   typeof remotes.$inferInsert,
@@ -293,10 +295,14 @@ async function lockAttempt(tx: Tx, ref: RemoteRef, id: string) {
   return row;
 }
 
-async function retireAttempt(tx: Tx, ref: RemoteRef, id: string) {
+async function retireAttempt(tx: Tx, ref: RemoteRef, id: string, disabledCandidate = false) {
   await tx
     .update(attempts)
-    .set({ state: "retired", updatedAt: sql`clock_timestamp()` })
+    .set({
+      state: "retired",
+      updatedAt: sql`clock_timestamp()`,
+      ...(disabledCandidate ? { failedAt: sql`clock_timestamp()` } : {}),
+    })
     .where(remoteAttempt(ref, id));
 }
 
@@ -375,6 +381,54 @@ function matchingInstallation(row: Remote, journal: Attempt) {
   return (
     row.webhookId === journal.expectedWebhookId &&
     row.webhookInstalledGeneration === journal.expectedInstalledGeneration
+  );
+}
+
+function deniedDisabledCandidate(
+  row: Remote,
+  work: Cleanup,
+  proof: Attempt | null,
+  replacement: RemoteHookCredentialWitness,
+) {
+  if (
+    row.gitProvider !== "gitlab" ||
+    replacement.kind !== "git_pat" ||
+    !proof ||
+    proof.id !== work.id ||
+    proof.state !== "retired" ||
+    proof.purpose !== "register" ||
+    !proof.failedAt ||
+    proof.manualBlock ||
+    proof.manualResolution ||
+    proof.projectId !== row.projectId ||
+    proof.remoteId !== row.id ||
+    proof.provider !== row.gitProvider ||
+    proof.repoUrl !== row.repoUrl ||
+    proof.forgeRepoId !== row.forgeRepoId ||
+    proof.webhookId !== work.hookId ||
+    proof.callbackUrl !== work.callbackUrl ||
+    work.projectId !== row.projectId ||
+    work.provider !== row.gitProvider ||
+    work.repoUrl !== row.repoUrl ||
+    work.forgeRepoId !== row.forgeRepoId ||
+    work.registrationId ||
+    work.completedAt ||
+    work.deletionRequestId ||
+    work.retryLastError !== "hook_admin_denied" ||
+    work.manualBlock?.code !== "credential_unavailable" ||
+    work.manualResolution ||
+    !matchingInstallation(row, proof)
+  )
+    return false;
+  const saved = storedWitnessSchema.safeParse(proof.credentialWitness);
+  if (!saved.success) return false;
+  const bot = { ...saved.data };
+  delete bot.restore;
+  return (
+    bot.kind === "gitlab_bot" &&
+    isDeepStrictEqual(bot, work.credentialWitness) &&
+    row.webhookBotDenied?.integrationId === bot.integrationId &&
+    row.webhookBotDenied.lifecycleRevision === bot.lifecycleRevision
   );
 }
 
@@ -682,9 +736,10 @@ export function createRemoteHookRegistration(
         }
       }
 
-      const [compensation] = await tx
-        .select({ until: cleanups.retryNotBefore, block: cleanups.manualBlock })
+      const compensations = await tx
+        .select({ work: cleanups, proof: attempts })
         .from(cleanups)
+        .leftJoin(attempts, eq(attempts.id, cleanups.id))
         .where(
           and(
             eq(cleanups.remoteId, row.id),
@@ -694,11 +749,24 @@ export function createRemoteHookRegistration(
             sql`(${cleanups.completedAt} IS NULL OR (${cleanups.manualBlock} IS NOT NULL AND ${cleanups.manualResolution} IS NULL))`,
           ),
         )
-        .limit(1);
-      if (compensation)
-        return compensation.block
+        .orderBy(cleanups.createdAt, cleanups.id)
+        .for("update", { of: cleanups });
+      for (const { work, proof } of compensations) {
+        if (proof && deniedDisabledCandidate(row, work, proof, prepared.credentialWitness)) {
+          const leaseUntil = new Date(
+            Math.max(
+              work.claimUntil?.getTime() ?? 0,
+              work.providerDispatchLeaseUntil?.getTime() ?? 0,
+              proof.providerDispatchLeaseUntil?.getTime() ?? 0,
+            ),
+          );
+          if (leaseUntil > at) return { kind: "pending", notBefore: leaseUntil };
+          continue;
+        }
+        return work.manualBlock
           ? { kind: "skip", outcome: "manual" }
-          : { kind: "pending", notBefore: compensation.until };
+          : { kind: "pending", notBefore: work.retryNotBefore };
+      }
 
       const journal = await createAttempt(tx, row, prepared, webhookUrl, restore);
       return { kind: "ready", row, journal };
@@ -828,6 +896,7 @@ export function createRemoteHookRegistration(
     hookId: string,
     error: Error,
     deniedMarker?: string | null,
+    disabledCandidate = false,
   ) {
     const ref = fence.target;
     return db.transaction(async (tx) => {
@@ -867,18 +936,13 @@ export function createRemoteHookRegistration(
           .where(remoteAttempt(ref, fence.attemptId));
         return false;
       }
-      await cleanup.recordTarget(tx, {
-        target: ref,
-        callback: fence.callback,
-        credentialWitness: fence.credentialWitness,
-        installedGeneration: null,
-        hookId,
-      });
-      if (current) await retireAttempt(tx, ref, fence.attemptId);
-      if (
+      const denied =
         denialCurrent &&
         current?.attempt.state === "ready" &&
         current.attempt.purpose === "register" &&
+        current.attempt.provider === ref.provider &&
+        current.attempt.repoUrl === ref.repoUrl &&
+        current.attempt.forgeRepoId === ref.forgeRepoId &&
         current.attempt.webhookId === hookId &&
         current.attempt.callbackUrl === fence.callback.url &&
         current.attempt.expectedWebhookId === fence.expectedHookId &&
@@ -886,8 +950,18 @@ export function createRemoteHookRegistration(
         isDeepStrictEqual(witnessOf(current.attempt), {
           credentialWitness: fence.credentialWitness,
           restore: fence.restore,
-        })
-      ) {
+        });
+      const provenDisabled = denied && disabledCandidate;
+      await cleanup.recordTarget(tx, {
+        target: ref,
+        callback: fence.callback,
+        credentialWitness: fence.credentialWitness,
+        installedGeneration: null,
+        hookId,
+        ...(provenDisabled ? { disabledCandidateAttemptId: fence.attemptId } : {}),
+      });
+      if (current) await retireAttempt(tx, ref, fence.attemptId, provenDisabled);
+      if (denied) {
         const { integrationId, lifecycleRevision } = fence.credentialWitness;
         await tx
           .update(remotes)
@@ -911,7 +985,7 @@ export function createRemoteHookRegistration(
     const tokenSecret = randomBytes(32).toString("hex");
     const signingSecret = `whsec_${randomBytes(32).toString("base64")}`;
     let hookId: string | null = null;
-    let activating = false;
+    let activation: "disable" | "enable" | null = null;
     try {
       const created = await dispatch.send(db, {
         fence,
@@ -946,7 +1020,7 @@ export function createRemoteHookRegistration(
       });
       if (ref.provider === "gitlab" && created.pendingActivation) {
         for (const disabled of [true, false]) {
-          activating = true;
+          activation = disabled ? "disable" : "enable";
           await dispatch.send(db, {
             fence,
             operation: {
@@ -958,7 +1032,7 @@ export function createRemoteHookRegistration(
               ...(disabled ? { disabled } : {}),
             },
           });
-          activating = false;
+          activation = null;
           if (disabled)
             await db.transaction(async (tx) => {
               const live = await currentPrepared(tx, prepared, restore);
@@ -1011,12 +1085,21 @@ export function createRemoteHookRegistration(
     } catch (error) {
       if (!(error instanceof Error)) throw error;
       if (hookId !== null) {
+        // The enable request is reached only after the disabled update succeeded
+        // and its exact attempt and owner were rechecked under lock.
+        const provenDisabled =
+          activation === "enable" &&
+          prepared.credentialWitness.kind === "gitlab_bot" &&
+          definitiveGitlabHookDenial(error);
         const denied = await compensate(
           db,
           fence,
           hookId,
           error,
-          activating && botDenied(error, prepared) ? row.webhookCutoverIntegrationId : undefined,
+          provenDisabled || (activation && botDenied(error, prepared))
+            ? row.webhookCutoverIntegrationId
+            : undefined,
+          provenDisabled,
         );
         if (denied) return "bot_denied" as const;
         if (callbackChanged(error)) return "manual" as const;
