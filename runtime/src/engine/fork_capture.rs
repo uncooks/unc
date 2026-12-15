@@ -142,6 +142,18 @@ impl Store {
         }
         self.root
             .write_regular_atomic(&Self::filename(capture.capture_id), &bytes)?;
+        // A legacy lift keeps its original age, including for the mtime scan.
+        if let Ok(seconds) = u64::try_from(capture.created_at) {
+            if let Some(timestamp) =
+                std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(seconds))
+            {
+                let file = self
+                    .root
+                    .open_regular(&Self::filename(capture.capture_id))?;
+                file.set_modified(timestamp)?;
+                file.sync_all()?;
+            }
+        }
         std::fs::File::open(self.entries()?.descriptor_path())?.sync_all()?;
         std::fs::File::open(self.root.descriptor_path())?.sync_all()?;
         std::fs::File::open(self.repos.descriptor_path())?.sync_all()?;
@@ -196,6 +208,13 @@ impl Store {
             }
         }
         Ok(found)
+    }
+
+    fn require_capacity(&self) -> Result<()> {
+        if self.ids(None)?.len() >= MAX_CAPTURES {
+            return Err(RuntimeError::Other("fork capture capacity exceeded".into()));
+        }
+        Ok(())
     }
 
     fn validate_and_lift(
@@ -298,7 +317,7 @@ pub(super) fn source_commit(
     let checkout = git2::Repository::open(working.descriptor_path())?;
     let head = checkout.head()?;
     let reference = format!("refs/heads/{branch}");
-    if head.name() != Some(&reference) {
+    if head.name()? != reference {
         return Err(invalid());
     }
     let repository = git2::Repository::open_bare(resolved.bare().descriptor_path())?;
@@ -342,7 +361,7 @@ impl RuntimeEngine {
         if !matches!(&git.worktree, WorktreeKind::Branch { .. }) {
             return Err(invalid());
         }
-        let binding = crate::linked_repos::binding(&git.repo_url, &git.verified_owner)?;
+        let binding = repo_binding_for_command(&git.repo_url, &git.verified_owner)?;
         let stores = self.repo_store()?.clone();
         let layout = stores.provisional(&binding)?;
         let source = source.clone();
@@ -392,9 +411,7 @@ impl RuntimeEngine {
             if source_bare != resolved.layout().bare_path() {
                 return Err(invalid());
             }
-            if store.ids(None)?.len() >= MAX_CAPTURES {
-                return Err(RuntimeError::Other("fork capture capacity exceeded".into()));
-            }
+            store.require_capacity()?;
             let commit = source_commit(&stores, &resolved, &source_cwd, &source.agent_id, &branch)?;
             let snapshot = read_transcript(&source_cwd, &source.session_id)?;
             let capture = ForkCapture {
@@ -587,6 +604,15 @@ pub(super) mod tests {
         capture
     }
 
+    pub(crate) fn seed_expired_capture(
+        stores: &repo::RepoStore,
+        resolved: &repo::ResolvedRepo,
+        commit: git2::Oid,
+    ) -> uuid::Uuid {
+        let store = Store::open(stores.root().clone()).unwrap();
+        fixture_capture(&store, resolved, commit, true).capture_id
+    }
+
     #[tokio::test]
     async fn fork_capture_sweep_isolates_blocked_store_and_replays_absent_ref() {
         let root = tempfile::tempdir().unwrap();
@@ -703,5 +729,6 @@ pub(super) mod tests {
                 .unwrap();
         }
         assert_eq!(store.ids(None).unwrap().len(), MAX_CAPTURES);
+        assert!(store.require_capacity().is_err());
     }
 }
