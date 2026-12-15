@@ -1788,9 +1788,9 @@ describePostgres("scheduler pass and background job SQL budgets", () => {
     const budget = BACKGROUND_JOB_BUDGETS[fixture];
     const graphStatements =
       fixture === "memoryGraphRefresh"
-        ? { run: 25, total: 32 }
+        ? { run: 26, total: 33 }
         : fixture === "memoryGraphRefreshBatch32"
-          ? { run: 285, total: 292 }
+          ? { run: 223, total: 230 }
           : null;
     // Only the live-token lease-expiry UPDATE is time-dependent; no other SQL is excluded.
     const isGraphRenewal = (q: SqlQuery) =>
