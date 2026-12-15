@@ -33,7 +33,7 @@ import {
   type ResolvedGitCredential,
 } from "@/server/git/credentials";
 import { gitPushCommand, sendRuntimeCommand } from "@/server/runtime/commands";
-import { RUNTIME_PROTOCOL_VERSION, serializeControlPlaneMessage } from "@/server/runtime/protocol";
+import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { requestGitFetch } from "@/server/trpc/routers/task-orchestration";
 import { must } from "../helpers/assert";
 import { useFakeContentionClock } from "../helpers/contention-clock";
@@ -44,7 +44,7 @@ import {
   seedTestUserCredentialFence,
   TEST_USER_CREDENTIAL_CLIENT_ID,
 } from "../helpers/secrets";
-import { runSendBoundary, wireEnvelopeOf } from "../helpers/runtime-command-mocks";
+import { runSendBoundary } from "../helpers/runtime-command-mocks";
 import {
   barrier,
   createPostgresTestEnv,
