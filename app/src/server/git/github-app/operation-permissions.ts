@@ -2,6 +2,15 @@ import type { GitCredentialOperation } from "@/server/git/credentials";
 import type { InstallationTokenOptions } from "./client";
 
 export type GithubAppPermissions = NonNullable<InstallationTokenOptions["permissions"]>;
+export function hasPushPermissions(
+  permissions: Record<string, string> | null | undefined,
+): boolean {
+  return Object.entries(GITHUB_APP_OPERATION_PERMISSIONS.push).every(([name, level]) => {
+    const actual = permissions?.[name];
+    return actual === level || actual === "write" || actual === "admin";
+  });
+}
+
 const repoRead = { contents: "read", metadata: "read" } as const;
 const prRead = { pull_requests: "read", metadata: "read" } as const;
 const commentRead = { issues: "read", metadata: "read" } as const;

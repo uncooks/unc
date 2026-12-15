@@ -173,12 +173,14 @@ export async function putSealedSecret(
 export async function getEnvelopeWithIdentity(
   db: AppDbOrTx,
   identity: SecretIdentity,
+  options?: { exactTimestamp: true },
 ): Promise<{ envelope: SealedEnvelope; secretId: string; secretUpdatedAt: string } | null> {
   const [row] = await db
     .select({
       secretId: secrets.id,
       updatedAt:
-        identity.scope === "account" && identity.name === SECRET_NAMES.gitPatToken
+        options?.exactTimestamp ||
+        (identity.scope === "account" && identity.name === SECRET_NAMES.gitPatToken)
           ? patSecretTimestamp()
           : secrets.updatedAt,
       kid: secrets.kid,

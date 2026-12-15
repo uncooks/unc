@@ -115,6 +115,10 @@ export function patMembershipExpired(coverage: readonly MembershipObservation[],
   return coverage.some((entry) => patExpired(entry.membershipExpiresAt ?? null, now));
 }
 
+export function narrowsPatMembership(stored: string | null | undefined, observed: string): boolean {
+  return stored == null || Date.parse(observed) < Date.parse(stored);
+}
+
 /** Incomplete proof may narrow retained deadlines but cannot grant or renew coverage. */
 export function narrowPatMembershipDeadlines(
   prior: Coverage,
@@ -127,8 +131,7 @@ export function narrowPatMembershipDeadlines(
     if (
       observation?.forgeRepoId !== entry.forgeRepoId ||
       deadline == null ||
-      (entry.membershipExpiresAt != null &&
-        Date.parse(deadline) >= Date.parse(entry.membershipExpiresAt))
+      !narrowsPatMembership(entry.membershipExpiresAt, deadline)
     )
       return entry;
     return { ...entry, membershipExpiresAt: deadline };

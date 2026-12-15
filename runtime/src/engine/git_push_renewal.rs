@@ -8,7 +8,10 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::kbs::SecretString;
-use crate::types::{GitAuthScheme, Result, RuntimeError, Signal, WorktreeCliError};
+use crate::types::{
+    GitAuthScheme, RepoProbeCredential, Result, RuntimeError, Signal, VerifiedRepoOwner,
+    WorktreeCliError,
+};
 
 use super::SignalSender;
 
@@ -22,10 +25,13 @@ pub(super) struct RenewedCredential {
     pub token: SecretString,
     pub auth_scheme: GitAuthScheme,
     pub expires_at: Option<String>,
+    pub probe_credential: Option<RepoProbeCredential>,
 }
 
 struct Pending {
-    origin: String,
+    repo_url: String,
+    verified_owner: VerifiedRepoOwner,
+    auth_scheme: GitAuthScheme,
     reply: oneshot::Sender<Result<RenewedCredential>>,
 }
 
@@ -67,9 +73,12 @@ impl PushCredentialRenewals {
         &self,
         push_id: &str,
         repo_url: &str,
+        verified_owner: &VerifiedRepoOwner,
+        auth_scheme: GitAuthScheme,
     ) -> Result<(Reservation, oneshot::Receiver<Result<RenewedCredential>>)> {
-        let origin =
-            crate::kbs::envelope::canonical_origin(repo_url).map_err(RuntimeError::Other)?;
+        if !auth_scheme.matches_provider(verified_owner.provider) {
+            return Err(transient("git credential renewal has invalid authority"));
+        }
         let key = (push_id.to_owned(), Uuid::new_v4());
         let (reply, receive) = oneshot::channel();
         let mut state = self
@@ -79,7 +88,15 @@ impl PushCredentialRenewals {
         if state.closed {
             return Err(transient("git credential renewal cancelled"));
         }
-        state.entries.insert(key.clone(), Pending { origin, reply });
+        state.entries.insert(
+            key.clone(),
+            Pending {
+                repo_url: repo_url.to_owned(),
+                verified_owner: verified_owner.clone(),
+                auth_scheme,
+                reply,
+            },
+        );
         Ok((
             Reservation {
                 registry: self.clone(),
@@ -95,9 +112,16 @@ impl PushCredentialRenewals {
         push_id: &str,
         renewal_id: Uuid,
         repo_url: &str,
+        verified_owner: &VerifiedRepoOwner,
         credential: RenewedCredential,
     ) -> Result<()> {
-        self.complete(push_id, renewal_id, repo_url, Ok(credential))
+        self.complete(
+            push_id,
+            renewal_id,
+            repo_url,
+            Some(verified_owner),
+            Ok(credential),
+        )
     }
 
     pub fn refuse(&self, push_id: &str, renewal_id: Uuid, repo_url: &str) -> Result<()> {
@@ -105,6 +129,7 @@ impl PushCredentialRenewals {
             push_id,
             renewal_id,
             repo_url,
+            None,
             Err(transient("git credential renewal refused")),
         )
     }
@@ -114,20 +139,28 @@ impl PushCredentialRenewals {
         push_id: &str,
         renewal_id: Uuid,
         repo_url: &str,
+        verified_owner: Option<&VerifiedRepoOwner>,
         reply: Result<RenewedCredential>,
     ) -> Result<()> {
-        let origin = crate::kbs::envelope::canonical_origin(repo_url)
-            .map_err(|_| RuntimeError::Other(NO_WAITER.into()))?;
         let key = (push_id.to_owned(), renewal_id);
         let mut state = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !state
-            .entries
-            .get(&key)
-            .is_some_and(|pending| pending.origin == origin)
-        {
+        if !state.entries.get(&key).is_some_and(|pending| {
+            pending.repo_url == repo_url
+                && reply.as_ref().map_or(true, |credential| {
+                    verified_owner == Some(&pending.verified_owner)
+                        && pending.auth_scheme == credential.auth_scheme
+                        && (pending.auth_scheme == GitAuthScheme::GitlabOauth)
+                            == credential.probe_credential.is_some()
+                        && credential.probe_credential.as_ref().is_none_or(|probe| {
+                            probe
+                                .auth_scheme
+                                .matches_provider(pending.verified_owner.provider)
+                        })
+                })
+        }) {
             return Err(RuntimeError::Other(NO_WAITER.into()));
         }
         let pending = state.entries.remove(&key).expect("matched renewal");
@@ -150,21 +183,31 @@ impl PushCredentialRenewals {
         &self,
         push_id: &str,
         repo_url: &str,
+        verified_owner: &VerifiedRepoOwner,
+        auth_scheme: GitAuthScheme,
         signals: &SignalSender,
     ) -> Result<RenewedCredential> {
-        self.renew_with_timeout(push_id, repo_url, signals, RENEWAL_TIMEOUT, RENEWAL_REEMIT)
-            .await
+        self.renew_with_timeout(
+            push_id,
+            (repo_url, verified_owner, auth_scheme),
+            signals,
+            RENEWAL_TIMEOUT,
+            RENEWAL_REEMIT,
+        )
+        .await
     }
 
     async fn renew_with_timeout(
         &self,
         push_id: &str,
-        repo_url: &str,
+        authority: (&str, &VerifiedRepoOwner, GitAuthScheme),
         signals: &SignalSender,
         timeout: Duration,
         reemit: Duration,
     ) -> Result<RenewedCredential> {
-        let (reservation, mut reply) = self.reserve(push_id, repo_url)?;
+        let (repo_url, verified_owner, auth_scheme) = authority;
+        let (reservation, mut reply) =
+            self.reserve(push_id, repo_url, verified_owner, auth_scheme)?;
         let request = Signal::GitPushCredentialRenewalRequested {
             push_id: reservation.key.0.clone(),
             renewal_id: reservation.key.1,
@@ -205,11 +248,22 @@ impl PushCredentialRenewals {
 mod tests {
     use super::*;
 
+    const ROUTE: &str = "https://github.com/org/repo.git";
+
+    fn owner() -> VerifiedRepoOwner {
+        VerifiedRepoOwner {
+            provider: crate::types::GitProviderKind::Github,
+            forge_origin: "https://github.com".into(),
+            repository_id: "17".into(),
+        }
+    }
+
     fn credential(expires_at: Option<String>) -> RenewedCredential {
         RenewedCredential {
             token: "new-token".into(),
             auth_scheme: GitAuthScheme::GithubToken,
             expires_at,
+            probe_credential: None,
         }
     }
 
@@ -217,7 +271,7 @@ mod tests {
     async fn renewal_mismatches_keep_the_waiter_and_the_matching_reply_consumes_it() {
         let registry = PushCredentialRenewals::default();
         let (reservation, receive) = registry
-            .reserve("push", "https://github.com/org/repo.git")
+            .reserve("push", ROUTE, &owner(), GitAuthScheme::GithubToken)
             .unwrap();
         for (push, id, url) in [
             (
@@ -232,20 +286,34 @@ mod tests {
                 "https://other.example/org/repo.git",
             ),
             ("push", reservation.key.1, "http://github.com/org/repo.git"),
+            (
+                "push",
+                reservation.key.1,
+                "https://github.com/other/path.git",
+            ),
         ] {
             let error = registry
-                .deliver(push, id, url, credential(None))
+                .deliver(push, id, url, &owner(), credential(None))
                 .unwrap_err();
             assert_eq!(error.to_string(), NO_WAITER);
             assert_eq!(registry.0.lock().unwrap().entries.len(), 1);
         }
-        registry
+        let wrong_owner = VerifiedRepoOwner {
+            repository_id: "99".into(),
+            ..owner()
+        };
+        assert!(registry
             .deliver(
                 "push",
                 reservation.key.1,
-                "https://github.com/other/path.git",
-                credential(None),
+                ROUTE,
+                &wrong_owner,
+                credential(None)
             )
+            .is_err());
+        assert_eq!(registry.0.lock().unwrap().entries.len(), 1);
+        registry
+            .deliver("push", reservation.key.1, ROUTE, &owner(), credential(None))
             .unwrap();
         assert_eq!(receive.await.unwrap().unwrap().token.as_str(), "new-token");
         assert!(registry.0.lock().unwrap().entries.is_empty());
@@ -254,9 +322,49 @@ mod tests {
                 "push",
                 reservation.key.1,
                 "https://github.com/org/repo.git",
+                &owner(),
                 credential(None)
             )
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn gitlab_oauth_renewal_requires_both_credentials_without_write_fallback() {
+        let registry = PushCredentialRenewals::default();
+        let route = "https://gitlab.example/team/repo.git";
+        let owner = VerifiedRepoOwner {
+            provider: crate::types::GitProviderKind::Gitlab,
+            forge_origin: "https://gitlab.example".into(),
+            repository_id: "17".into(),
+        };
+        let (reservation, receive) = registry
+            .reserve("push", route, &owner, GitAuthScheme::GitlabOauth)
+            .unwrap();
+        let credential = |auth_scheme, probe_credential| RenewedCredential {
+            token: "linked-user".into(),
+            auth_scheme,
+            expires_at: None,
+            probe_credential,
+        };
+        let deliver =
+            |credential| registry.deliver("push", reservation.key.1, route, &owner, credential);
+        assert!(deliver(credential(GitAuthScheme::GitlabPrivateToken, None)).is_err());
+        assert!(deliver(credential(GitAuthScheme::GitlabOauth, None)).is_err());
+        deliver(credential(
+            GitAuthScheme::GitlabOauth,
+            Some(RepoProbeCredential {
+                git_token: "project-read".into(),
+                auth_scheme: GitAuthScheme::GitlabPrivateToken,
+            }),
+        ))
+        .unwrap();
+        let renewed = receive.await.unwrap().unwrap();
+        assert_eq!(renewed.auth_scheme, GitAuthScheme::GitlabOauth);
+        assert_eq!(renewed.token.as_str(), "linked-user");
+        assert_eq!(
+            renewed.probe_credential.unwrap().git_token.as_str(),
+            "project-read"
+        );
     }
 
     #[tokio::test]
@@ -268,7 +376,7 @@ mod tests {
         let sender = engine.signal_tx.clone();
         let task = tokio::spawn(async move {
             waiting
-                .renew("push", "https://github.com/org/repo.git", &sender)
+                .renew("push", ROUTE, &owner(), GitAuthScheme::GithubToken, &sender)
                 .await
         });
         let Signal::GitPushCredentialRenewalRequested { renewal_id, .. } =
@@ -303,7 +411,7 @@ mod tests {
         let result = registry
             .renew_with_timeout(
                 "push",
-                "https://github.com/org/repo.git",
+                (ROUTE, &owner(), GitAuthScheme::GithubToken),
                 &engine.signal_tx,
                 Duration::from_millis(50),
                 Duration::from_millis(10),
@@ -349,7 +457,7 @@ mod tests {
             waiting
                 .renew_with_timeout(
                     "push",
-                    "https://github.com/org/repo.git",
+                    (ROUTE, &owner(), GitAuthScheme::GithubToken),
                     &sender,
                     Duration::from_secs(5),
                     Duration::from_millis(50),
@@ -383,6 +491,7 @@ mod tests {
                 "push",
                 renewal_id,
                 "https://github.com/org/repo.git",
+                &owner(),
                 credential(None),
             )
             .unwrap();
@@ -408,7 +517,7 @@ mod tests {
         let error = registry
             .renew_with_timeout(
                 "push",
-                "https://github.com/org/repo.git",
+                (ROUTE, &owner(), GitAuthScheme::GithubToken),
                 &engine.signal_tx,
                 Duration::from_millis(50),
                 Duration::from_millis(10),
@@ -444,7 +553,7 @@ mod tests {
             let sender = engine.signal_tx.clone();
             let task = tokio::spawn(async move {
                 waiting
-                    .renew("push", "https://github.com/org/repo.git", &sender)
+                    .renew("push", ROUTE, &owner(), GitAuthScheme::GithubToken, &sender)
                     .await
             });
             let Signal::GitPushCredentialRenewalRequested { renewal_id, .. } =
@@ -457,6 +566,7 @@ mod tests {
                     "push",
                     renewal_id,
                     "https://github.com/org/repo.git",
+                    &owner(),
                     credential(expiry),
                 )
                 .unwrap();
@@ -475,7 +585,7 @@ mod tests {
             let sender = engine.signal_tx.clone();
             let task = tokio::spawn(async move {
                 waiting
-                    .renew("push", "https://github.com/org/repo.git", &sender)
+                    .renew("push", ROUTE, &owner(), GitAuthScheme::GithubToken, &sender)
                     .await
             });
             let _ = signals.recv().await.unwrap();
@@ -484,7 +594,7 @@ mod tests {
                 registry.shutdown();
                 assert!(task.await.unwrap().is_err());
                 assert!(registry
-                    .reserve("push", "https://github.com/org/repo.git")
+                    .reserve("push", ROUTE, &owner(), GitAuthScheme::GithubToken)
                     .is_err());
             } else {
                 task.abort();

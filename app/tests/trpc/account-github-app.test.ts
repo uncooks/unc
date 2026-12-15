@@ -1,6 +1,7 @@
 import type { JsonValue } from "@/lib/json-value";
 import { clearGithubAppMetadataCache, githubAppPublicView } from "@/server/git/github-app/view";
 import { githubAppEventAvailability } from "@/server/git/github-app/capabilities";
+import { remoteConnections } from "@/server/git/remote-connection";
 import { syncInstallation } from "@/server/git/github-app/installation-sync";
 import { reconcilePendingInstallation } from "@/server/git/github-app/installation-lifecycle";
 import { credentialAccountTokenRef } from "@/server/app-secrets/credential-accounts";
@@ -1513,6 +1514,33 @@ describe("GitHub App capability snapshots across replicas", () => {
     expect(await availability("repository")).toMatchObject({ state: "available" });
     const config = (await installation()).config as { capabilities?: { permissions?: JsonValue } };
     expect(config.capabilities?.permissions).toEqual({ checks: "read" });
+  });
+
+  it("refreshes remote push eligibility without renewing expired App metadata when /app fails", async () => {
+    events = ["repository"];
+    await bind();
+    const row = await installation();
+    const stale = "2001-01-01T00:00:00Z";
+    await db
+      .update(accountIntegrations)
+      .set({
+        config: sql`jsonb_set(${accountIntegrations.config}, '{capabilities,checkedAt}', to_jsonb(${stale}::text))`,
+      })
+      .where(eq(accountIntegrations.id, row.id));
+    const target = { accountId, projectId: null, repoUrl: "https://github.com/acme/api" };
+    expect(await remoteConnections(db, [target])).toMatchObject([{ ready: false }]);
+    appFails = true;
+    permissions = { metadata: "read", contents: "write", workflows: "write" };
+    expect(await sync()).toMatchObject({ kind: "synced" });
+    expect((await installation()).config).toMatchObject({
+      capabilities: { checkedAt: stale, permissions },
+    });
+    expect(await availability("repository")).toMatchObject({
+      reasonCode: "capabilities_unchecked",
+    });
+    expect(await remoteConnections(db, [target])).toMatchObject([
+      { ready: true, kind: "github_app", integrationId: row.id },
+    ]);
   });
 
   it("shows cached App metadata after a failed fresh read without writing it", async () => {

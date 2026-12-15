@@ -785,7 +785,7 @@ fn provider_operation_name(op: &unc_runtime::types::ProviderOperation) -> &'stat
         ListOpenPullRequestsByHead { .. } => "listOpenPullRequestsByHead",
         GetPullRequestTarget { .. } => "getPullRequestTarget",
         BranchRules { .. } => "branch_rules",
-        Probe => "probe",
+        Probe { .. } => "probe",
         ValidateCredentials { .. } => "validateCredentials",
         VerifyGitPatRepository { .. } => "verifyGitPatRepository",
         CheckBranch { .. } => "checkBranch",
@@ -846,6 +846,31 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
     let mut operations = std::collections::BTreeSet::new();
     let mut verification_providers = std::collections::BTreeSet::new();
     let mut error_classes = std::collections::BTreeSet::new();
+    let plaintext = |name| {
+        vectors["envelopes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|vector| vector["name"] == name)
+            .unwrap()["plaintext"]
+            .as_str()
+            .unwrap()
+    };
+    let assert_gitlab_credentials =
+        |owner: unc_runtime::types::VerifiedRepoOwner,
+         token: unc_runtime::kbs::SecretString,
+         probe: Option<unc_runtime::types::RepoProbeCredential>| {
+            assert_eq!(owner.provider, unc_runtime::types::GitProviderKind::Gitlab);
+            assert_eq!(owner.forge_origin, "https://gitlab.example");
+            assert_eq!(owner.repository_id, "91");
+            assert_eq!(token.as_str(), plaintext("gitlab-user-write"));
+            let probe = probe.expect("separate project read credential");
+            assert_eq!(
+                probe.auth_scheme,
+                unc_runtime::types::GitAuthScheme::GitlabPrivateToken
+            );
+            assert_eq!(probe.git_token.as_str(), plaintext("gitlab-project-probe"));
+        };
     let mut renewal_count = 0;
     let mut refusal_count = 0;
     let mut refresh_count = 0;
@@ -881,10 +906,12 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
         match command {
             Command::PrepareRepo {
                 repo_url,
+                verified_owner,
                 git_token,
                 auth_scheme,
             } => {
                 assert_eq!(repo_url, "https://github.com/owner/repo");
+                assert_eq!(verified_owner.repository_id, "17");
                 assert!(!git_token.is_empty());
                 assert_eq!(
                     auth_scheme,
@@ -895,15 +922,43 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
             Command::GitPush {
                 agent_id,
                 repo_url,
+                verified_owner,
+                git_token,
+                auth_scheme,
+                probe_credential,
                 branch,
                 push_id,
                 expected_remote_head_sha,
                 already_landed_proof_sha,
                 ..
+            } => {
+                assert_eq!(agent_id.to_string(), "1");
+                assert_eq!(branch, "feature/x");
+                assert_eq!(push_id, "explicit-lease");
+                assert_eq!(expected_remote_head_sha, Some("a".repeat(40)));
+                assert_eq!(already_landed_proof_sha, None);
+                assert_eq!(acks[0]["result"]["started"], true);
+                if case["name"] == "gitlab-oauth-push" {
+                    assert_eq!(repo_url, "https://gitlab.example/team/repo");
+                    assert_eq!(
+                        auth_scheme,
+                        Some(unc_runtime::types::GitAuthScheme::GitlabOauth)
+                    );
+                    assert_gitlab_credentials(verified_owner, git_token, probe_credential);
+                } else {
+                    assert_eq!(repo_url, "https://github.com/owner/repo");
+                    assert_eq!(verified_owner.repository_id, "17");
+                    assert!(probe_credential.is_none());
+                }
             }
-            | Command::GitPushSsh {
+            Command::GitPushSsh {
                 agent_id,
                 repo_url,
+                verified_owner,
+                task_id,
+                worktree_path,
+                expected_execution_generation,
+                expected_spawn_incarnation_id,
                 branch,
                 push_id,
                 expected_remote_head_sha,
@@ -912,6 +967,14 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
             } => {
                 assert_eq!(agent_id.to_string(), "1");
                 assert_eq!(repo_url, "https://github.com/owner/repo");
+                assert_eq!(verified_owner.repository_id, "17");
+                assert_eq!(task_id, "9");
+                assert_eq!(worktree_path, "/runtime/repos/worktrees/opaque-bucket/1");
+                assert_eq!(expected_execution_generation, 7);
+                assert_eq!(
+                    expected_spawn_incarnation_id.to_string(),
+                    "00000000-0000-4000-8000-00000000c005"
+                );
                 assert_eq!(branch, "feature/x");
                 assert_eq!(push_id, "explicit-lease");
                 assert_eq!(expected_remote_head_sha, Some("a".repeat(40)));
@@ -942,7 +1005,9 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
                 push_id,
                 renewal_id,
                 repo_url,
+                verified_owner,
                 git_token,
+                probe_credential,
                 auth_scheme,
                 credential_expires_at,
             } => {
@@ -952,9 +1017,17 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
                     renewal_id.to_string(),
                     "00000000-0000-4000-8000-00000000c004"
                 );
-                assert_eq!(repo_url, "https://github.com/owner/repo");
-                assert!(!git_token.is_empty());
-                assert_eq!(auth_scheme, unc_runtime::types::GitAuthScheme::GithubToken);
+                if case["name"] == "renew-gitlab-oauth-credential" {
+                    assert_eq!(repo_url, "https://gitlab.example/team/repo");
+                    assert_eq!(auth_scheme, unc_runtime::types::GitAuthScheme::GitlabOauth);
+                    assert_gitlab_credentials(verified_owner, git_token, probe_credential);
+                } else {
+                    assert_eq!(repo_url, "https://github.com/owner/repo");
+                    assert_eq!(verified_owner.repository_id, "17");
+                    assert!(!git_token.is_empty());
+                    assert!(probe_credential.is_none());
+                    assert_eq!(auth_scheme, unc_runtime::types::GitAuthScheme::GithubToken);
+                }
                 assert_eq!(credential_expires_at, None);
                 assert!(acks[0].get("result").is_none());
             }
@@ -1264,7 +1337,7 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
             .map(str::to_string)
         )
     );
-    assert_eq!(renewal_count, 1);
+    assert_eq!(renewal_count, 2);
     assert_eq!(refusal_count, 1);
     assert_eq!(refresh_count, 1);
     assert_eq!(update_count, 2);

@@ -30,6 +30,7 @@ import { publishForgeAttachmentLoop, seedForgePublicationPush } from "../helpers
 import { rollbackBeforeCommit } from "../helpers/rollback-before-commit";
 import { ulid } from "ulid";
 import {
+  agents,
   artifacts,
   forgeSelfOperations,
   providerEventReceipts,
@@ -62,6 +63,7 @@ import { scaffoldTask as scaffoldTaskBase, updateTaskPolicy } from "../helpers/f
 import type { AppDb } from "@/server/db/client";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
+import { FIXTURE_GIT_ROUTE, seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 
 vi.mock("@/server/runtime/connection", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/server/runtime/connection")>();
@@ -145,6 +147,20 @@ async function scaffoldTask(db: AppDb, opts: Parameters<typeof scaffoldTaskBase>
   const seeded = await scaffoldTaskBase(db, opts);
   await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, seeded.projectId));
   return seeded;
+}
+
+async function scaffoldSshTask(db: AppDb) {
+  const task = await scaffoldTaskBase(db, { coordinatorState: "idle" });
+  await seedVerifiedGitCoordinator(db, task, {
+    ...FIXTURE_GIT_ROUTE,
+    verifiedOwner: { ...FIXTURE_GIT_ROUTE.verifiedOwner, repositoryId: "7" },
+  });
+  const { runtimeId } = await createTestRuntime(db, { accountId: task.accountId });
+  await db
+    .update(agents)
+    .set({ runtimeId, turnIncarnationId: crypto.randomUUID() })
+    .where(eq(agents.id, task.coordinator.id));
+  return { ...task, runtimeId };
 }
 
 function providerPr(number: number, state: PullRequestStatus["state"]): PullRequestStatus {
@@ -1092,13 +1108,7 @@ describe("autoCreatePullRequest — follow-up branch", () => {
   it("creates a new PR when an existing PR artifact covers a different branch", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { coordinatorState: "idle" });
-      const rt = await createTestRuntime(db, { accountId: s.accountId });
-      const schema = await import("@/server/db/schema");
-      await db
-        .update(schema.agents)
-        .set({ runtimeId: rt.runtimeId })
-        .where(eq(schema.agents.id, s.coordinator.id));
+      const s = await scaffoldSshTask(db);
 
       // Seed a PR artifact from the previous (now-merged) branch
       await db.insert(artifacts).values({
@@ -1143,13 +1153,7 @@ describe("autoCreatePullRequest — follow-up branch", () => {
   it("does NOT create a duplicate PR when an existing PR artifact already covers the current branch", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { coordinatorState: "idle" });
-      const rt = await createTestRuntime(db, { accountId: s.accountId });
-      const schema = await import("@/server/db/schema");
-      await db
-        .update(schema.agents)
-        .set({ runtimeId: rt.runtimeId })
-        .where(eq(schema.agents.id, s.coordinator.id));
+      const s = await scaffoldSshTask(db);
 
       // Seed a PR artifact that already matches the coordinator's current branch ("b1")
       await db.insert(artifacts).values({
@@ -1187,13 +1191,8 @@ describe("autoCreatePullRequest — follow-up branch", () => {
   it("opens a new PR on the same branch when that branch's PR was already merged (merge-while-running)", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { coordinatorState: "idle" });
-      const rt = await createTestRuntime(db, { accountId: s.accountId });
+      const s = await scaffoldSshTask(db);
       const schema = await import("@/server/db/schema");
-      await db
-        .update(schema.agents)
-        .set({ runtimeId: rt.runtimeId })
-        .where(eq(schema.agents.id, s.coordinator.id));
 
       // Seed a PR artifact for the coordinator's current branch ("b1")
       await db.insert(artifacts).values({
@@ -1281,13 +1280,8 @@ describe("autoCreatePullRequest — PR base branch", () => {
   it("opens the PR against the task's custom baseBranch when set", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { coordinatorState: "idle" });
-      const rt = await createTestRuntime(db, { accountId: s.accountId });
+      const s = await scaffoldSshTask(db);
       const schema = await import("@/server/db/schema");
-      await db
-        .update(schema.agents)
-        .set({ runtimeId: rt.runtimeId })
-        .where(eq(schema.agents.id, s.coordinator.id));
       await db
         .update(schema.tasks)
         .set({ baseBranch: "feature-base" })
@@ -1311,13 +1305,7 @@ describe("autoCreatePullRequest — PR base branch", () => {
   it("opens the PR against the project's defaultBranch when task.baseBranch is unset", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { coordinatorState: "idle" });
-      const rt = await createTestRuntime(db, { accountId: s.accountId });
-      const schema = await import("@/server/db/schema");
-      await db
-        .update(schema.agents)
-        .set({ runtimeId: rt.runtimeId })
-        .where(eq(schema.agents.id, s.coordinator.id));
+      const s = await scaffoldSshTask(db);
 
       await pushCoordinatorWithSshKey(
         db,
@@ -1334,17 +1322,6 @@ describe("autoCreatePullRequest — PR base branch", () => {
 });
 
 describe("autoCreatePullRequest — provider failures and reconciliation", () => {
-  async function scaffoldPushable(db: Awaited<ReturnType<typeof createTestDatabase>>["db"]) {
-    const s = await scaffoldTask(db, { coordinatorState: "idle" });
-    const rt = await createTestRuntime(db, { accountId: s.accountId });
-    const schema = await import("@/server/db/schema");
-    await db
-      .update(schema.agents)
-      .set({ runtimeId: rt.runtimeId })
-      .where(eq(schema.agents.id, s.coordinator.id));
-    return { ...s, runtimeId: rt.runtimeId };
-  }
-
   async function artifactsOf(
     db: Awaited<ReturnType<typeof createTestDatabase>>["db"],
     taskId: string,
@@ -1388,7 +1365,7 @@ describe("autoCreatePullRequest — provider failures and reconciliation", () =>
     async (error) => {
       const { db, pglite } = await createTestDatabase();
       try {
-        const s = await scaffoldPushable(db);
+        const s = await scaffoldSshTask(db);
         if (error instanceof CommandAckRejectedError) {
           await connectTestRuntime(db, s.runtimeId);
           const actual =
@@ -1474,7 +1451,7 @@ describe("autoCreatePullRequest — provider failures and reconciliation", () =>
   it("retries the push's PR follow-up when the provider lookup fails, without creating", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldPushable(db);
+      const s = await scaffoldSshTask(db);
       mockFindPullRequests.mockRejectedValueOnce(
         new GitProviderError("GitHub API error: Bad Gateway", 502),
       );
@@ -1498,7 +1475,7 @@ describe("autoCreatePullRequest — provider failures and reconciliation", () =>
     async (terminal) => {
       const { db, pglite } = await createTestDatabase();
       try {
-        const s = await scaffoldPushable(db);
+        const s = await scaffoldSshTask(db);
         mockCreatePullRequest.mockRejectedValueOnce(
           new GitProviderError("unselected provider body", 422, "invalid", {
             publicCode: "pr_no_commits",
@@ -1599,7 +1576,7 @@ describe("autoCreatePullRequest — provider failures and reconciliation", () =>
   it("adopts an open provider PR for the branch instead of creating another", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldPushable(db);
+      const s = await scaffoldSshTask(db);
       mockFindPullRequests.mockResolvedValue([
         providerPr(12, "closed"),
         providerPr(57, "open"),

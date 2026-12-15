@@ -1,3 +1,5 @@
+import { setupRepositoryPatch } from "@/server/git/task-repository";
+import { lockNormalTaskCreation } from "@/server/db/normal-work-authority";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { and, eq, sql } from "drizzle-orm";
 
@@ -24,6 +26,7 @@ type SetupTaskPatch = Partial<
     | "brief"
     | "content"
     | "baseBranch"
+    | "remoteId"
     | "executionPolicy"
     | "requirePlanApproval"
     | "deliveryCode"
@@ -81,6 +84,8 @@ export interface SetupTaskEditInput {
   content?: string;
   deliverable?: TaskDeliverable;
   baseBranch?: string;
+  remoteId?: string;
+  expectedCardChangeSeq?: number;
   requireSetup?: boolean;
   requireBrief?: boolean;
   projectSupportsDeliverable: (deliverable: TaskDeliverable) => boolean;
@@ -97,6 +102,8 @@ function exactPatchConditions(task: TaskRow, patch: SetupTaskPatch) {
   if (patch.content !== undefined) {
     conditions.push(sql`${tasks.content} IS NOT DISTINCT FROM ${task.content}`);
   }
+  if (patch.remoteId !== undefined)
+    conditions.push(sql`${tasks.remoteId} IS NOT DISTINCT FROM ${task.remoteId}`);
   if (patch.baseBranch !== undefined) {
     conditions.push(sql`${tasks.baseBranch} IS NOT DISTINCT FROM ${task.baseBranch}`);
   }
@@ -168,20 +175,22 @@ export async function commitSetupTaskEdit(
   input: SetupTaskEditInput,
   hooks: SetupTaskMutationHooks = {},
 ): Promise<TaskRow> {
-  const editsSetupOnlyFields =
-    input.brief !== undefined ||
-    input.content !== undefined ||
+  const editsRepository =
     input.baseBranch !== undefined ||
+    input.remoteId !== undefined ||
     input.deliverable !== undefined;
+  const editsSetupOnlyFields =
+    input.brief !== undefined || input.content !== undefined || editsRepository;
   const boundary = productionTaskEntityMutationBoundary(db);
   const settlement = await boundary.settleForPublication(
     db.transaction(async (tx) => {
       await hooks.rootPrelock?.(tx);
+      if (editsRepository) await lockNormalTaskCreation(tx, input.projectId);
       return boundary.mutateInTransaction(tx, input.taskId, async (ownerTx) => {
         const task = await lockAuthoritativeTask(ownerTx, {
           projectId: input.projectId,
           taskId: input.taskId,
-          requireSetup: input.requireSetup ?? editsSetupOnlyFields,
+          requireSetup: editsRepository || (input.requireSetup ?? editsSetupOnlyFields),
         });
         if (input.requireBrief && !task.brief) {
           throw new SetupTaskMutationRejectedError(
@@ -206,7 +215,20 @@ export async function commitSetupTaskEdit(
             "Can only edit the product of ordinary regular tasks",
           );
         }
+        const pair = editsRepository
+          ? await setupRepositoryPatch(
+              ownerTx,
+              task,
+              input,
+              input.deliverable === undefined
+                ? task.deliveryCode
+                : input.deliverable === "code"
+                  ? "required"
+                  : "not_required",
+            )
+          : null;
         if (
+          !pair &&
           input.deliverable !== undefined &&
           !input.projectSupportsDeliverable(input.deliverable)
         ) {
@@ -253,6 +275,7 @@ export async function commitSetupTaskEdit(
             patch.baseBranch = null;
           }
         }
+        if (pair) Object.assign(patch, pair);
         Object.assign(patch, childStartDemandPatch(task, patch.userManaged));
         if (task.codeTarget) {
           if (

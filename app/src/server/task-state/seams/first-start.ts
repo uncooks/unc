@@ -807,7 +807,10 @@ async function runFirstStartPostlude(
     if (sweep.claimed > 1) {
       throw new Error("First-start exact spawn sweep claimed more than its committed effect");
     }
-    await assertRuntimeSpawnRecoveryOwnership(db, input.committed.spawnAttempt);
+    const owner = await assertRuntimeSpawnRecoveryOwnership(db, input.committed.spawnAttempt);
+    // The replacement launch owns recovery. Its process evidence drains the
+    // single assignment row already committed for this agent.
+    if (owner === "credential_reissue") return;
 
     if (input.committed.assignmentPending) {
       await deliverOrQueueToAgent(db, {
@@ -1033,26 +1036,29 @@ async function prepareFirstStart(
     throw new FirstStartLegacySnapshotRequired();
   }
   const executionTarget = await resolveCodeTargetExecutionTarget(input.task, async () =>
-    recordedLaunchOwner
-      ? await resolveStoredAgentExecutionTarget(db, recordedLaunchOwner.agent)
-      : input.existingAgent
-        ? await resolveStoredAgentExecutionTarget(db, input.existingAgent)
-        : preparation?.coordinatorRole?.id === input.coordinatorRoleId &&
-            preparation.coordinatorRole.scopeProjectId === null
-          ? resolvePreparedNewAgentExecutionTarget({
-              project,
-              scopeProjectId: null,
-              linkId: null,
-              deliveryCode: input.task.codeTarget ? "required" : input.task.deliveryCode,
-            })
-          : await resolveNewAgentExecutionTarget(
-              db,
-              input.task.projectId,
-              input.coordinatorRoleId,
-              input.task.codeTarget ? "required" : input.task.deliveryCode,
-            ),
+    recordedLaunchOwner?.agent.executionRepo
+      ? // Receipt replay compares retained inputs. It cannot grant dispatch authority.
+        { snapshot: recordedLaunchOwner.agent.executionRepo, project }
+      : recordedLaunchOwner
+        ? await resolveStoredAgentExecutionTarget(db, recordedLaunchOwner.agent)
+        : input.existingAgent
+          ? await resolveStoredAgentExecutionTarget(db, input.existingAgent)
+          : preparation?.coordinatorRole?.id === input.coordinatorRoleId &&
+              preparation.coordinatorRole.scopeProjectId === null
+            ? resolvePreparedNewAgentExecutionTarget({
+                project,
+                scopeProjectId: null,
+                linkId: null,
+                deliveryCode: input.task.codeTarget ? "required" : input.task.deliveryCode,
+              })
+            : await resolveNewAgentExecutionTarget(
+                db,
+                input.task.projectId,
+                input.coordinatorRoleId,
+                input.task.codeTarget ? "required" : input.task.deliveryCode,
+              ),
   );
-  assertCodeTargetRepository(input.task, executionTarget);
+  if (!recordedLaunchOwner) assertCodeTargetRepository(input.task, executionTarget);
   const codeTargetLaunch = recordedPayload?.success
     ? recordedPayload.data.codeTargetLaunch
     : freezeCodeTargetLaunch(input.task);
@@ -1215,6 +1221,12 @@ async function executeCanonicalFirstStartInOutboxBoundary(
   db: AppDb,
   input: CanonicalFirstStartInput,
 ): Promise<{ agentId: number; spawned: true; replayed: boolean }> {
+  if (input.task.remoteId != null) {
+    throw new TRPCError({
+      code: "PRECONDITION_FAILED",
+      message: "Pinned task repositories require upgraded Git consumers",
+    });
+  }
   // The legacy backfill is a writer, not an advisory read.
   const prepare = async (reader: AppDb, allowLegacyBackfill = false) => {
     return prepareFirstStart(reader, input, allowLegacyBackfill);
@@ -1246,6 +1258,19 @@ async function executeCanonicalFirstStartInOutboxBoundary(
   } = prepared;
   let { assignmentPayload, firstStartParentBranch, firstStartExpectedParentSha, effectiveLaunch } =
     prepared;
+  const legacyExecutionProjection = effectiveLaunch.runtimeProtocolVersion <= 35;
+  const snapshot = executionTarget.snapshot;
+  const hashedExecutionRepo =
+    legacyExecutionProjection && snapshot.kind === "git"
+      ? {
+          kind: snapshot.kind,
+          projectId: snapshot.projectId,
+          repoUrl: snapshot.repoUrl,
+          defaultBranch: snapshot.defaultBranch,
+          gitProvider: snapshot.gitProvider,
+          readOnly: snapshot.readOnly,
+        }
+      : snapshot;
   const hashStartConfiguration = (launchTask: typeof tasks.$inferSelect) =>
     canonicalSha256({
       action,
@@ -1256,6 +1281,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
               dirName: repo.dirName,
               repoUrl: repo.repoUrl,
               credentialProjectId: repo.credentialProjectId ?? null,
+              ...(legacyExecutionProjection ? {} : { verifiedOwner: repo.verifiedOwner ?? null }),
             })),
           }),
       ingress: input.ingress,
@@ -1267,7 +1293,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
       branchName,
       initialPrompt,
       promptFingerprint,
-      executionRepo: executionTarget.snapshot,
+      executionRepo: hashedExecutionRepo,
       codeTarget: launchTask.codeTarget,
       ...(launchTask.startPointRequestSha
         ? { startPointRequestSha: launchTask.startPointRequestSha }
@@ -1593,6 +1619,18 @@ async function executeCanonicalFirstStartInOutboxBoundary(
           `Task ${task.id} no longer has routed start demand`,
         );
 
+      if (
+        task.remoteId !== null ||
+        task.remoteId !== input.task.remoteId ||
+        task.kind !== input.task.kind ||
+        task.deliveryCode !== input.task.deliveryCode ||
+        task.baseBranch !== input.task.baseBranch
+      ) {
+        throw new TRPCError({
+          code: "CONFLICT",
+          message: "Task repository or product changed before first start",
+        });
+      }
       assignmentPayload =
         replacementSource === null
           ? task.replacementSourceAttemptId !== null && persistedReplacementFirstAssignment(task)

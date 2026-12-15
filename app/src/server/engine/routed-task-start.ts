@@ -252,6 +252,8 @@ export async function startRoutedTask(db: AppDb, taskId: string): Promise<Routed
         return null;
       }
       if (state.phase !== "setup") return null;
+      if (task.remoteId !== null)
+        return { task, cycle: state.cycle, assessment: { kind: "waiting" as const } };
       // Every orchestration parent must be executing; only a goal child is
       // bound to its goal's project and its goalie's runtime.
       if (

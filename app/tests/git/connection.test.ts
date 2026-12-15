@@ -450,6 +450,14 @@ describe("GitHub App coverage", () => {
       });
     },
   );
+  it.each(["", ":443"])("selects GitHub App coverage for HTTP alias port %j", async (port) => {
+    await install();
+    await db
+      .update(projects)
+      .set({ repoUrl: `http://github.com${port}/acme/platform` })
+      .where(eq(projects.id, PROJECT));
+    expect(await outcome()).toMatchObject({ kind: "github_app", ready: true });
+  });
   it("matches the numeric identity before the name", async () => {
     await install();
     await db
@@ -464,7 +472,7 @@ describe("GitHub App coverage", () => {
     expect(await outcome()).toMatchObject({ ready: false, candidate: null });
   });
   it.each([
-    "http://github.com/acme/platform",
+    "http://github.com:80/acme/platform",
     "https://github.com:8443/acme/platform",
     "https://github.com/acme/platform/tree/main",
     "https://github.com/acme/platform?x=1",
@@ -624,6 +632,22 @@ describe("GitLab bot coverage source", () => {
       await isAccountGitlabBotUser(db, { accountId: ACCOUNT, host: host ?? "", userId: "917" }),
     ).toBe(true);
     expect(canonicalRepoUrl(`https://${HOST}:443/team/app`)).toBe(`https://${HOST}/team/app`);
+  });
+
+  it("selects GitLab bot coverage on the explicit TLS endpoint, not the HTTP default", async () => {
+    const bot = await seedGitlabBot(db, {
+      accountId: ACCOUNT,
+      host: `${HOST}:80`,
+      memberships: [group("team")],
+    });
+    const repoUrl = canonicalRepoUrl(`http://${HOST}:80/team/app`);
+    await db.update(projects).set({ repoUrl }).where(eq(projects.id, PROJECT));
+    expect(await outcome()).toMatchObject({ kind: "gitlab_bot", integrationId: bot });
+    await db
+      .update(projects)
+      .set({ repoUrl: `http://${HOST}/team/app` })
+      .where(eq(projects.id, PROJECT));
+    expect(await outcome()).toMatchObject({ candidate: null });
   });
 
   it("an IPv6 literal host covers like any other host", async () => {

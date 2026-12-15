@@ -7,7 +7,7 @@ import { useSealGitToken } from "@/hooks/use-seal-git-token";
 import { useRequestErrorMessage } from "@/hooks/use-request-error-message";
 import { errorText } from "@/lib/error-text";
 import type { OnboardingDraft, OnboardingDraftPatch } from "@/lib/onboarding";
-import { gitTokenBinding, type SealedSecretInput } from "@/lib/sealed-secret";
+import { gitTransportTokenBinding, type SealedSecretInput } from "@/lib/sealed-secret";
 import type { ConnectionInput } from "@/server/git/select-validation-credential";
 
 import {
@@ -349,7 +349,7 @@ export function ProjectCreateForm({
       // Sealing binds the token to the repository's origin; a URL it cannot bind
       // (another scheme, embedded credentials, a fragment) is the URL's error.
       try {
-        gitTokenBinding(safeRepoUrl);
+        gitTransportTokenBinding(safeRepoUrl);
       } catch (error) {
         setFieldErrors({ repoUrl: errorText(error, "Invalid repository URL") });
         return;

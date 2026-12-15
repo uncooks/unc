@@ -49,6 +49,7 @@ import {
   accountIntegrations,
   accountIntegrationProjects,
   projects,
+  agents,
   projectHookCleanups,
   projectHookReconciles,
   credentialAccounts,
@@ -2830,7 +2831,32 @@ describe("GitHub App project fan-out", () => {
       const target = await project();
       const f = fixtures.get(target.id);
       if (!f) throw new Error("fetch task missing");
+      const repository = {
+        repoUrl: "https://github.com/acme/api",
+        verifiedOwner: {
+          provider: "github" as const,
+          forgeOrigin: "https://github.com",
+          repositoryId: String(A.id),
+        },
+      };
       await db.update(tasks).set({ runtimeId: "fanout-runtime" }).where(eq(tasks.id, f.taskId));
+      await db
+        .update(agents)
+        .set({
+          runtimeId: "fanout-runtime",
+          executionProjectId: target.id,
+          executionRepo: {
+            kind: "git",
+            projectId: target.id,
+            repoUrl: repository.repoUrl,
+            effectiveRepoUrl: repository.repoUrl,
+            verifiedOwner: repository.verifiedOwner,
+            gitProvider: "github",
+            defaultBranch: "main",
+            readOnly: false,
+          },
+        })
+        .where(eq(agents.id, f.coordinator.id));
       const [task] = await db.select().from(tasks).where(eq(tasks.id, f.taskId));
       if (!task) throw new Error("fetch task missing");
       const host = await resolveRepoRuntimeTarget(db, task);
@@ -2849,6 +2875,7 @@ describe("GitHub App project fan-out", () => {
       vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
         const command = args[1];
         if (command.type !== "FetchRepo") return backend.send(...args);
+        expect(command).toMatchObject(repository);
         const ack = await acceptRuntimeCommand(...args);
         if (!command.gitToken) throw new Error("App fetch credential missing");
         const token = await openTestSecret(db, accountId, command.gitToken);
@@ -2875,7 +2902,7 @@ describe("GitHub App project fan-out", () => {
       });
       const fetch = sendTaskFetchRepo(db, host.target, {
         agentId: String(f.coordinator.id),
-        repoUrl: "https://github.com/acme/api",
+        repository,
         credential,
       });
       if (secondRejection) await expect(fetch).rejects.toBeInstanceOf(CommandAckRejectedError);
@@ -2883,6 +2910,7 @@ describe("GitHub App project fan-out", () => {
       expect(tokens).toHaveLength(2);
       expect(new Set(tokens).size).toBe(2);
       expect(new Set(commandIds).size).toBe(2);
+      expect(backend.calls.filter((call) => call.operation === "probe")).toHaveLength(2);
       expect(github.mintBodies.slice(before)).toEqual([
         {
           installationId: 42,

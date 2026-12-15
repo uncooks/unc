@@ -1,3 +1,5 @@
+import { attachTestRemote } from "../helpers/postgres-task-state";
+import { retireProjectRemote } from "@/server/git/project-remotes";
 import { readCoordinationText, readWorkflowText } from "../helpers/mcp-text";
 import { observeCreation } from "../helpers/creation-publication";
 import { updateTaskPolicy } from "../helpers/fixtures";
@@ -239,7 +241,7 @@ describe("coordinator create_task / list_workflows — goal pairing", () => {
     }
   });
 
-  it("replays coordinator create_task under one MCP invocation identity", async () => {
+  it("replays coordinator create_task under one MCP invocation identity after remote retirement", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, { withWorker: false });
@@ -250,8 +252,12 @@ describe("coordinator create_task / list_workflows — goal pairing", () => {
         content: "Create this once",
       };
       const callId = "coordinator-create-replay";
-
+      const remote = await attachTestRemote({ db }, s);
       const first = await callTool(token, "create_task", input, callId);
+      await db.transaction(async (tx) => {
+        await retireProjectRemote(tx, remote, "retiring");
+        await retireProjectRemote(tx, remote, "retired");
+      });
       const replay = await callTool(token, "create_task", input, callId);
 
       expect(toolText(first)).toBe(toolText(replay));
@@ -262,6 +268,8 @@ describe("coordinator create_task / list_workflows — goal pairing", () => {
       expect(created).toHaveLength(1);
       expect(created[0]).toMatchObject({
         relatedTaskId: s.taskId,
+        remoteId: remote.id,
+        deliveryCode: "required",
         creationCommandScope: "task",
       });
       expect(typeof created[0]?.creationCommandId).toBe("string");

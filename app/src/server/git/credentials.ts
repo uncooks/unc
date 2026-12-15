@@ -1,8 +1,7 @@
-import { CredentialKeyRetiredError } from "./errors";
 import { withReadConnection } from "@/server/db/read-connection";
 import { resolveLinkedUserPushCredential } from "./linked-user";
 import { and, eq, sql } from "drizzle-orm";
-import { gitTokenBinding, type SealedEnvelope } from "@/lib/sealed-secret";
+import { gitTransportTokenBinding, type SealedEnvelope } from "@/lib/sealed-secret";
 import { accountKeys, projects, secrets } from "@/server/db/schema";
 import {
   connectionProblemText,
@@ -27,9 +26,21 @@ import {
   resolveTargetConnection,
   type CoverageCandidate,
 } from "@/server/git/connection";
-import { GitProviderError, WebhookAdminUnavailableError } from "@/server/git/errors";
+import {
+  CredentialKeyRetiredError,
+  GitProviderError,
+  ProjectRepositoryMismatchError,
+  RepositoryIdLookupUnavailableError,
+  WebhookAdminUnavailableError,
+} from "@/server/git/errors";
 import { requireSecretBinding } from "@/server/kbs/bindings";
 import { getEnvelopeWithIdentity, SECRET_NAMES } from "@/server/kbs/secrets-store";
+import { assertGitTransportProvider, effectiveGitRepoUrl } from "./repo-url";
+import {
+  canonicalVerifiedForgeOrigin,
+  type VerifiedRepositoryOwner,
+} from "./verified-repository-owner";
+import { forgeWireIdSchema } from "./forge-schemas";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 
 export type GitCredentialOp =
@@ -49,6 +60,7 @@ export interface GitCredentialIssueInput {
   operation?: GitCredentialOperation;
   fresh?: boolean;
   rejectedUserCredential?: UserCredentialFence;
+  requirePush?: boolean;
 }
 export type GitActor = { userId: string } | null;
 export type { GitCredentialPrincipal } from "@/lib/connection-label";
@@ -134,8 +146,13 @@ export async function validateGitCredentialEnvelope(
     throw new GitProviderError(message);
   }
   if (key.status === "retired" || key.retireRequestedAt) throw new CredentialKeyRetiredError();
-  const binding = gitTokenBinding(input.repoUrl);
+  const binding = gitTransportTokenBinding(input.repoUrl);
   try {
+    if (
+      input.envelope.bind.purpose === "git-token" &&
+      input.envelope.bind.target.startsWith("http://")
+    )
+      throw new GitProviderError("Re-enter the repository token to bind it to its HTTPS endpoint");
     requireSecretBinding(input.envelope, binding);
   } catch (error) {
     if (!input.pushPreparation) throw error;
@@ -144,6 +161,51 @@ export async function validateGitCredentialEnvelope(
       { cause: error },
     );
   }
+}
+
+/**
+ * Verify the pinned identity at the actual transport route using the already
+ * selected credential. This is not a discovery/repair API. Runtime Git must
+ * recheck the same route after waits, immediately before network access.
+ */
+export async function verifyGitTransportOwner(
+  db: AppDbOrTx,
+  input: {
+    accountId: string;
+    provider: "github" | "gitlab";
+    repoUrl: string;
+    forgeRepoId: string | null;
+    credential: ResolvedGitCredential;
+    taskId?: string;
+  },
+): Promise<VerifiedRepositoryOwner> {
+  const repositoryId = forgeWireIdSchema.safeParse(input.forgeRepoId);
+  if (!repositoryId.success) throw new RepositoryIdLookupUnavailableError();
+  const repoUrl = effectiveGitRepoUrl(input.repoUrl);
+  assertGitTransportProvider(repoUrl, input.provider);
+  const forgeOrigin = canonicalVerifiedForgeOrigin(repoUrl, input.provider);
+  if (!forgeOrigin) throw new RepositoryIdLookupUnavailableError();
+  const { RuntimeGitProvider } = await import("./provider");
+  const proof = await new RuntimeGitProvider(
+    db,
+    {
+      accountId: input.accountId,
+      provider: input.provider,
+      repoUrl,
+      forgeRepoId: repositoryId.data,
+      taskId: input.taskId,
+      // Never resolve a replacement source during a proof attempt.
+      resolve: () => Promise.resolve(input.credential),
+    },
+    { readOnly: true },
+  ).probe();
+  if (proof.gitProvider !== input.provider || proof.repoId !== repositoryId.data)
+    throw new ProjectRepositoryMismatchError();
+  return {
+    provider: input.provider,
+    forgeOrigin,
+    repositoryId: repositoryId.data,
+  };
 }
 
 function pat(

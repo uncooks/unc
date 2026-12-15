@@ -65,6 +65,7 @@ fn log_delivery_stats(
 }
 
 pub use config::{StdioMcpLaunchers, WsClientConfig};
+pub(crate) use outbox::read_agent_tasks;
 pub(crate) use outbox::{CodexCandidateReadiness, CodexSessionCandidate, FlushWaitSnapshot};
 #[doc(hidden)]
 pub use outbox_bench::{run_outbox_bench, OutboxBenchReport};
@@ -90,6 +91,7 @@ pub(crate) use outbox::MAX_SUPERSEDED_KEYS;
 pub(crate) use outbox::{
     DurableLiveSessionFacts, DurableRelativePath, DurableSignalStore, ExitedAgentDisposition,
     ExitedAgentKey, ExitedAgentPhase, ExitedAgentRecord, ExitedAgentTerminalKind, RetainedItem,
+    SessionExecution, SessionExecutionKey, SessionPurgeReceipt, SessionPurgeTargets, SessionRepo,
     SpawnCleanupRecord, WorktreeCleanupPhase, WorktreeCleanupRecord,
 };
 
@@ -101,6 +103,7 @@ const DRAINING_ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Host-dependent support for opencode credential operations.
 pub const OPENCODE_AUTH_CAPABILITY: &str = "opencode-auth-v1";
 const GUARDED_FEEDBACK_CAPABILITY: &str = "guarded_feedback_v1";
+pub const REPOSITORY_BOUND_READS_CAPABILITY: &str = "repository-bound-reads-v1";
 pub const TOOLCHAINS_CAPABILITY: &str = "toolchains-v1";
 /// `SpawnAgent.continueInput` is honoured. A runtime without it ignores the
 /// field, so the control plane never sends it there.
@@ -1029,6 +1032,7 @@ impl WsClient {
                 .chain([
                     GUARDED_FEEDBACK_CAPABILITY.to_owned(),
                     SPAWN_CONTINUE_INPUT_CAPABILITY.to_owned(),
+                    REPOSITORY_BOUND_READS_CAPABILITY.to_owned(),
                 ])
                 .chain(
                     self.config
@@ -1918,6 +1922,9 @@ impl WsClient {
             } => {
                 let lane_wait = admitted_at.elapsed();
                 let replay_identity = command_replay_identity(&text);
+                let purge = opened.as_ref().is_some_and(|msg| {
+                    matches!(&msg.command, WireCommand::PurgeAgentSession { .. })
+                });
                 if let Some((command_id, fingerprint)) = replay_identity.as_ref() {
                     let cached = {
                         self.completed_commands
@@ -1950,7 +1957,9 @@ impl WsClient {
                                 .unwrap_or_default();
                             // Busy proves admission had no side effects. A stable command id
                             // must be eligible for admission after cleanup completes.
-                            if ack.error_code.as_deref() != Some("workspace_cleanup_in_progress") {
+                            if ack.error_code.as_deref() != Some("workspace_cleanup_in_progress")
+                                && !(purge && !ack.accepted)
+                            {
                                 completed.insert(command_id, fingerprint, ack.clone());
                             }
                             waiters
@@ -3339,7 +3348,11 @@ mod tests {
             assert_eq!(handshake["signal"]["type"], "Handshake");
             assert_eq!(
                 handshake["signal"]["capabilities"],
-                serde_json::json!(["guarded_feedback_v1", SPAWN_CONTINUE_INPUT_CAPABILITY])
+                serde_json::json!([
+                    "guarded_feedback_v1",
+                    SPAWN_CONTINUE_INPUT_CAPABILITY,
+                    REPOSITORY_BOUND_READS_CAPABILITY
+                ])
             );
             shutdown_tx.send_replace(true);
             socket
@@ -3668,6 +3681,22 @@ mod tests {
         let workdir = tempfile::tempdir().unwrap();
         let engine =
             Arc::new(RuntimeEngine::new().with_repos_dir(Some(workdir.path().to_path_buf())));
+        let store = Arc::new(
+            DurableSignalStore::open(workdir.path(), "01TEST00000000000000000000")
+                .await
+                .unwrap(),
+        );
+        engine
+            .install_durable_signal_store(store.clone())
+            .await
+            .unwrap();
+        let incarnation = Uuid::new_v4();
+        let execution_key = crate::ws_client::SessionExecutionKey {
+            agent_id: "busy-agent".into(),
+            task_id: "1".into(),
+            generation: 1,
+            incarnation,
+        };
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let client = WsClient::new(
             WsClientConfig {
@@ -3697,12 +3726,13 @@ mod tests {
         let tunnels = Arc::new(std::sync::Mutex::new(TunnelMap::new()));
         let text = serde_json::json!({
             "v": crate::wire::PROTOCOL_VERSION, "kind": "command", "commandId": "busy-retry",
-            "command": {"type": "PurgeAgentSession", "agentId": "busy-agent", "repoUrl": null}
+            "command": {"type": "PurgeAgentSession", "agentId": "busy-agent", "repoUrl": null,
+                "taskId": "1", "expectedExecutionGeneration": 1, "expectedSpawnIncarnationId": incarnation}
         })
         .to_string();
         let run = |text: String| SessionWork::Command {
+            opened: Some(Box::new(serde_json::from_str(&text).unwrap())),
             text,
-            opened: None,
             ack_tx: ack_tx.clone(),
             tunnels: tunnels.clone(),
             admitted_at: std::time::Instant::now(),
@@ -3742,6 +3772,29 @@ mod tests {
             .is_empty());
         drop(lease);
         client.clone().run_session_work(run(text.clone())).await;
+        assert!(
+            !ack_rx.recv().await.unwrap().accepted,
+            "missing proof is retryable"
+        );
+        assert!(client.completed_commands.lock().unwrap().entries.is_empty());
+        store
+            .begin_session_execution(execution_key.clone())
+            .await
+            .unwrap();
+        let cwd = workdir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("agents/busy-agent/scratch");
+        store
+            .record_session_execution(crate::ws_client::SessionExecution {
+                key: execution_key,
+                cwd: Some(cwd.to_str().unwrap().into()),
+                repo: None,
+            })
+            .await
+            .unwrap();
+        client.clone().run_session_work(run(text.clone())).await;
         assert!(ack_rx.recv().await.unwrap().accepted);
         let artifact = workdir.path().join("agents/busy-agent/retained");
         std::fs::create_dir_all(artifact.parent().unwrap()).unwrap();
@@ -3777,6 +3830,12 @@ mod tests {
     async fn export_session_command_ack_is_prompt_in_session_worker() {
         let _executors = crate::blocking::isolate_test_executors(4, 4);
         let workdir = tempfile::tempdir().unwrap();
+        let cwd = workdir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("agents/42/scratch");
+        std::fs::create_dir_all(&cwd).unwrap();
         let engine =
             Arc::new(RuntimeEngine::new().with_repos_dir(Some(workdir.path().to_path_buf())));
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -3822,6 +3881,7 @@ mod tests {
                         "adapter": "claude",
                         "sessionId": null,
                         "repoUrl": null,
+                        "worktreePath": cwd.to_str().unwrap(),
                         "exportId": "01JEXPORTOFFLOOP",
                         "eventsUrl": "http://127.0.0.1:1/events",
                         "uploadUrl": "http://127.0.0.1:1/upload",
@@ -5957,9 +6017,19 @@ mod tests {
         );
         let mut signals = engine.subscribe_signals();
         let waiting_engine = engine.clone();
+        let verified_owner = crate::types::VerifiedRepoOwner {
+            provider: crate::types::GitProviderKind::Github,
+            forge_origin: "https://github.com".into(),
+            repository_id: "42".into(),
+        };
+        let waiting_owner = verified_owner.clone();
         let waiting = tokio::spawn(async move {
             waiting_engine
-                .await_push_credential_for_test("push", "https://github.com/org/repo.git")
+                .await_push_credential_for_test(
+                    "push",
+                    "https://github.com/org/repo.git",
+                    &waiting_owner,
+                )
                 .await
         });
         let Signal::GitPushCredentialRenewalRequested { renewal_id, .. } =
@@ -5969,7 +6039,7 @@ mod tests {
         };
         let text = serde_json::json!({"v":wire::PROTOCOL_VERSION,"kind":"command","commandId":"renew-push","command":{
             "type":"RenewGitPushCredential", "pushId":"push", "renewalId":renewal_id,
-            "repoUrl":"https://github.com/org/repo.git", "authScheme":"github_token", "credentialExpiresAt":null,
+            "repoUrl":"https://github.com/org/repo.git", "verifiedOwner":verified_owner, "authScheme":"github_token", "credentialExpiresAt":null,
             "gitToken":test_kbs::sealed_for("renewed-token", crate::kbs::envelope::SecretBinding::new("git-token", "https://github.com", "")),
         }}).to_string();
         let mut keys = AccountKeyStore::default();

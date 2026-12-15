@@ -5,13 +5,19 @@ import type { AppDb } from "@/server/db/client";
 import { agents, projects, roles, tasks } from "@/server/db/schema";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import type { RuntimeSignal } from "@/server/runtime/protocol";
-import { resolveGitCredential, validateGitCredentialEnvelope } from "@/server/git/credentials";
+import { resolveGitCredential } from "@/server/git/credentials";
+import {
+  executionGitRepository,
+  sameVerifiedGitRepository,
+  verifiedGitRepositorySchema,
+} from "@/server/git/verified-repository-owner";
 import { EXECUTION_REPO_INVALIDATED } from "@/server/engine/agent-execution-repo";
 import { projectRepoSelection, hasRepo } from "@/server/engine/repo";
 import { lockRuntimeReachabilityForProject } from "@/server/engine/runtime-pinning";
 import { fetchRepoCommand } from "@/server/runtime/commands";
 import { resolveRepoRuntimeTarget, sendRepoRuntimeCommand } from "@/server/engine/repo-runtime";
 import { withRepoFetchThrottle } from "@/server/engine/repo-fetch-throttle";
+import { verifyFetchRepository } from "@/server/engine/repo-fetch";
 
 const FETCH_INTERVAL_MS = 55_000;
 type FetchHint = Extract<RuntimeSignal, { type: "RepoFetchDue" }>;
@@ -54,7 +60,9 @@ async function eligibleExecution(db: AppDbOrTx, runtimeId: string, hint: FetchHi
     .limit(1);
   const [project] = lock ? await projectQuery.for("share") : await projectQuery;
   const snapshot = agent.executionRepo;
+  const repository = executionGitRepository(snapshot);
   if (
+    !repository ||
     !project ||
     !hasRepo(project) ||
     !project.connectionReady ||
@@ -65,7 +73,7 @@ async function eligibleExecution(db: AppDbOrTx, runtimeId: string, hint: FetchHi
     return null;
   const [task] = await db.select().from(tasks).where(eq(tasks.id, agent.taskId)).limit(1);
   if (!task || !(task.baseBranch ?? project.defaultBranch)) return null;
-  return { agent, project, task, repoUrl: snapshot.repoUrl };
+  return { agent, project, task, repository };
 }
 
 /** Best-effort supervisor fetch with no task publication or reconcile side effects. */
@@ -78,29 +86,34 @@ export async function handleRepoFetchDue(
   if (!owner) return;
   const target = await resolveRepoRuntimeTarget(db, owner.task, owner.agent);
   if (target.outcome !== "available" || target.target.runtimeId !== runtimeId) return;
-  const key = JSON.stringify(["supervisor", runtimeId, owner.project.id]);
+  const { verifiedOwner, repoUrl } = owner.repository;
+  const key = JSON.stringify([
+    "supervisor",
+    runtimeId,
+    owner.project.id,
+    repoUrl,
+    verifiedOwner.provider,
+    verifiedOwner.forgeOrigin,
+    verifiedOwner.repositoryId,
+  ]);
   await withRepoFetchThrottle(key, FETCH_INTERVAL_MS, async () => {
     const credential = await resolveGitCredential(db, {
       projectId: owner.project.id,
       op: "fetch",
       actor: null,
     });
-    await validateGitCredentialEnvelope(db, {
-      accountId: owner.project.accountId,
-      repoUrl: owner.repoUrl,
-      envelope: credential.envelope,
-    });
+    await verifyFetchRepository(db, target.target, owner.repository, credential);
     await sendRepoRuntimeCommand(
       db,
       target.target,
-      fetchRepoCommand(hint.agentId, owner.repoUrl, credential),
+      fetchRepoCommand(hint.agentId, owner.repository, credential),
       {
         coverageFence: credential.coverageFence,
         lockOwners: repoFetchOwnerPolicy.bind({
           runtimeId,
           hint,
           projectId: owner.project.id,
-          repoUrl: owner.repoUrl,
+          repository: owner.repository,
         }),
       },
     );
@@ -112,7 +125,7 @@ const repoFetchOwnerPolicy = defineDispatchOwnerPolicy(
   z.object({
     runtimeId: z.string(),
     projectId: z.string(),
-    repoUrl: z.string(),
+    repository: verifiedGitRepositorySchema,
     hint: z.object({
       type: z.literal("RepoFetchDue"),
       agentId: z.string(),
@@ -120,11 +133,15 @@ const repoFetchOwnerPolicy = defineDispatchOwnerPolicy(
       spawnIncarnationId: z.uuid(),
     }),
   }),
-  async (tx, { runtimeId, hint, projectId, repoUrl }) => {
+  async (tx, { runtimeId, hint, projectId, repository }) => {
     if (!(await lockRuntimeReachabilityForProject(tx, runtimeId, projectId)))
       throw new Error("Repository fetch project is no longer reachable");
     const current = await eligibleExecution(tx, runtimeId, hint, true);
-    if (!current || current.project.id !== projectId || current.repoUrl !== repoUrl)
+    if (
+      !current ||
+      current.project.id !== projectId ||
+      !sameVerifiedGitRepository(repository, current.repository)
+    )
       throw new Error("Repository fetch execution changed before dispatch");
   },
 );

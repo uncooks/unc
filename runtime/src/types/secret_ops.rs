@@ -5,11 +5,32 @@ use serde::{Deserialize, Serialize};
 
 use crate::kbs::SecretString;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum GitProviderKind {
     Github,
     Gitlab,
+}
+
+/// Verified forge identity of the repository, independent of the selected Git URL.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VerifiedRepoOwner {
+    pub provider: GitProviderKind,
+    pub forge_origin: String,
+    pub repository_id: String,
+}
+
+/// Retention decisions are keyed by both the URL and the verified repository
+/// identity until the runtime resolves them against its physical stores.
+pub type RepoRetentionPolicies =
+    std::collections::BTreeMap<(String, VerifiedRepoOwner), Option<u32>>;
+
+/// A read credential used only to probe the immutable repository ID.
+#[derive(Clone)]
+pub struct RepoProbeCredential {
+    pub git_token: SecretString,
+    pub auth_scheme: GitAuthScheme,
 }
 
 /// Authentication selected by the control plane for one forge credential.
@@ -198,18 +219,39 @@ pub enum ProviderOperation {
         login: String,
     },
     CheckUserPushAccess {
+        #[serde(
+            default,
+            deserialize_with = "present_repository_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expected_repository_id: Option<String>,
         user_id: String,
         login: String,
     },
     #[serde(rename = "branch_rules")]
     BranchRules {
+        #[serde(
+            default,
+            deserialize_with = "present_repository_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expected_repository_id: Option<String>,
         branch: String,
     },
-    Probe,
+    Probe {
+        #[serde(
+            default,
+            deserialize_with = "present_repository_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expected_repository_id: Option<String>,
+    },
     ValidateCredentials {
         default_branch: String,
     },
     VerifyGitPatRepository {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot: Option<ExpectedBotGrant>,
         #[serde(
             default,
             deserialize_with = "present_repository_id",
@@ -328,6 +370,8 @@ pub enum ProviderOperation {
     GitlabBotIdentity,
     /// Host-scoped: the bot's direct group and project memberships.
     GitlabBotCoverage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_evidence: Option<bool>,
         user_id: String,
     },
     /// Host-scoped: Developer+ projects inside `coverage`, filtered before paginating.
@@ -357,6 +401,14 @@ fn present_repository_id<'de, D: serde::Deserializer<'de>>(
         return Err(serde::de::Error::custom("invalid expected repository id"));
     }
     Ok(Some(id))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExpectedBotGrant {
+    pub user_id: String,
+    pub kind: GitlabNamespaceKind,
+    pub path: String,
 }
 
 impl ProviderOperation {

@@ -380,6 +380,11 @@ it("renews a linked-user push after commit through production send and transacti
         command: gitPushCommand(String(f.coordinator.id), project.repoUrl, user, "b1", {
           pushId,
           prePushHookTimeoutSecs: 600,
+          verifiedOwner: {
+            provider: "github",
+            forgeOrigin: new URL(project.repoUrl).origin,
+            repositoryId: "7",
+          },
         }),
       })
       .where(eq(gitPushRequests.id, pushId));

@@ -32,12 +32,12 @@ export const GITLAB_BOT_TOKEN_INVALID = "token_invalid";
  * `canonicalizeGitlabHost` and `canonicalRepoUrl` for every stored row.
  */
 function repoHostSql(repoUrl: SQL): SQL {
-  return sql`regexp_replace(lower(substring(${repoUrl} from '^https://([^/?#]+)')), ':443$', '')`;
+  return sql`regexp_replace(lower(substring(${repoUrl} from '^https?://([^/?#@]+)/')), ':443$', '')`;
 }
 
 /** Lowercase project path of a repository URL: no leading slash, `.git` or trailing slash. */
 function repoPathSql(repoUrl: SQL): SQL {
-  return sql`lower(regexp_replace(regexp_replace(${repoUrl}, '^https://[^/]+/+', ''), '(\\.git)?/*$', ''))`;
+  return sql`lower(regexp_replace(regexp_replace(${repoUrl}, '^https?://[^/]+/+', ''), '(\\.git)?/*$', '', 'i'))`;
 }
 
 /**
@@ -80,8 +80,8 @@ export function gitlabBotCoverageEligibleSql(alias = sql.raw("ai")): SQL {
  * `account_integrations_coverage_gin`; the stored coverage arrays are never
  * expanded. The deepest match per bot is its candidate.
  */
-export function gitlabBotCandidatesSql(target: ConnectionTargetSql): SQL {
-  return sql`SELECT DISTINCT ON (bot.id) bot.id AS integration_id, m.rank AS specificity,
+export function gitlabBotCandidatesSql(target: ConnectionTargetSql, allMatches = false): SQL {
+  return sql`SELECT ${allMatches ? sql`` : sql`DISTINCT ON (bot.id)`} bot.id AS integration_id, m.rank AS specificity,
       NULL::text AS forge_repo_id,
       jsonb_build_object('kind', 'gitlab_bot', 'login', bot.config->>'botLogin',
         'namespaceKind', m.kind, 'path', m.path) AS label_parts,
@@ -107,7 +107,7 @@ export function gitlabBotCandidatesSql(target: ConnectionTargetSql): SQL {
 export function githubAppCandidatesSql(target: ConnectionTargetSql): SQL {
   // Containment uses the GIN index before extracting the single matched entry.
   const repoKey = sql`lower(regexp_replace(regexp_replace(
-      ${target.repoUrl}, '^https://(www[.])?github[.]com/', '', 'i'), '[.]git/?$|/$', '', 'i'))`;
+      ${target.repoUrl}, '^https?://(www[.])?github[.]com(:443)?/', '', 'i'), '[.]git/?$|/$', '', 'i'))`;
   const match = sql`(
       (${target.forgeRepoId} IS NOT NULL AND ${accountIntegrations.coverage} @> jsonb_build_array(jsonb_build_object('repoId', ${target.forgeRepoId})))
       OR (${target.forgeRepoId} IS NULL AND ${accountIntegrations.coverage} @> jsonb_build_array(jsonb_build_object('key', ${repoKey})))
@@ -123,7 +123,7 @@ export function githubAppCandidatesSql(target: ConnectionTargetSql): SQL {
       ${accountIntegrations.accessRevision} AS access_revision
       FROM ${accountIntegrations}
       WHERE ${target.provider} = 'github'
-        AND ${target.repoUrl} ~* '^https://(www[.])?github[.]com/[a-z0-9_.-]+/[a-z0-9_.-]+/?$'
+        AND ${target.repoUrl} ~* '^https?://(www[.])?github[.]com(:443)?/[a-z0-9_.-]+/[a-z0-9_.-]+/?$'
         AND ${githubAppCoverageEligibleSql()}
         AND ${coverageIntegrationEligibleSql(accountIntegrations, target)}
         AND ${match}`;

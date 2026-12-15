@@ -1,3 +1,4 @@
+import { taskRepositoryMode } from "@/server/git/task-repository";
 import { runAfterCommit } from "@/server/task-state/effects/deferred-dispatch";
 import { goalOwnedDescendantsSql } from "./goal-ownership";
 import { hasExactTerminalCommandReplay } from "@/server/task-state/terminal-writers";
@@ -1033,8 +1034,12 @@ export async function mcpCreateCollabChild(
     );
     const childWorkerOverrides = Object.keys(pinnedWorkers).length > 0 ? pinnedWorkers : null;
     const childCoordinatorOverride = pinned?.[wf.coordinatorRoleId] ?? null;
-    let product = input.product ?? (project.repoUrl ? "code" : "other");
-    let baseBranch = input.branch ?? project.defaultBranch;
+    const mode = await taskRepositoryMode(tx, prepared.project.id);
+    const legacy = mode === "legacy";
+    let product =
+      input.product ?? ((legacy ? project.repoUrl : mode === "attached") ? "code" : "other");
+    let baseBranch = input.branch ?? (legacy ? project.defaultBranch : null);
+    let remoteId: string | null = null;
     let startPointRequestSha: string | null = null;
     let replacementSourceAttemptId: string | null = null;
     let carried: (typeof validationFindings.$inferSelect)[] = [];
@@ -1100,8 +1105,9 @@ export async function mcpCreateCollabChild(
         )
         .limit(1);
       if (live.length) throw new McpToolError("from_result already has a live replacement");
-      product = source.deliveryCode === "required" ? "code" : "other";
-      baseBranch = source.baseBranch;
+      product = lockedSource.deliveryCode === "required" ? "code" : "other";
+      baseBranch = lockedSource.baseBranch;
+      remoteId = lockedSource.remoteId;
       replacementSourceAttemptId = result.attempt.id;
       if (input.project && input.project !== ref.projectSlug)
         throw new McpToolError("replacement project must match source");
@@ -1158,9 +1164,9 @@ export async function mcpCreateCollabChild(
     if (product === "other" && (input.branch || kind === "goal"))
       throw new McpToolError("Other children cannot specify a branch or use a goal workflow");
     const deliverable = product === "code" ? "code" : "answer";
-    if (!supportsTaskDeliverable(project, deliverable))
+    if (legacy && !supportsTaskDeliverable(project, deliverable))
       throw new McpToolError("Code children require a project with a repository");
-    const notReady = await codeDeliverableNotReady(tx, project, deliverable);
+    const notReady = legacy && (await codeDeliverableNotReady(tx, project, deliverable));
     if (notReady) throw new McpToolError(notReady.message);
     const admissionId = prepared.project.id !== session.projectId ? ulid() : null;
     let artifactReservation: Awaited<ReturnType<typeof reserveArtifactInsert>> | undefined;
@@ -1212,6 +1218,7 @@ export async function mcpCreateCollabChild(
       goalTaskId: null,
       userManaged: product === "code",
       createdBy: prepared.principalUserId,
+      remoteId,
       baseBranch: product === "code" ? baseBranch : null,
       requirePlanApproval: input.require_plan_approval ?? true,
       workerAgentOverrides: childWorkerOverrides,
@@ -1414,12 +1421,14 @@ export function updateCollabChildPrelock(
             storedSetupText(input.content, input.brief),
           ),
         );
+      if (target) await lockNormalTaskCreation(tx, target.projectId);
       await resolveDirectChild(tx, session, input.task_id, { authorityOnly: true });
     },
   };
 }
 
 export interface UpdateCollabChildInput {
+  expected_card_change_seq?: number;
   task_id: string;
   title?: string;
   content?: string;
@@ -1463,6 +1472,7 @@ export async function mcpUpdateCollabChild(
       deliverable:
         input.product === undefined ? undefined : input.product === "code" ? "code" : "answer",
       baseBranch: input.branch,
+      expectedCardChangeSeq: input.expected_card_change_seq,
       requireSetup: true,
       projectSupportsDeliverable: (deliverable) => supportsTaskDeliverable(project, deliverable),
     },
@@ -1470,6 +1480,7 @@ export async function mcpUpdateCollabChild(
       rootPrelock: async (tx) => {
         documentGrants = null;
         await prepareParentAgentDocumentRefsInTransaction(tx, documentRefs, db);
+        await lockNormalTaskCreation(tx, child.projectId);
         await resolveDirectChild(tx, session, input.task_id, { authorityOnly: true });
         await lockParentCommandAuthority(tx, session, session.taskId, child.id);
       },
