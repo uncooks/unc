@@ -50,7 +50,7 @@ pub struct OperationControl {
 }
 
 impl OperationControl {
-    fn active(&self) -> bool {
+    pub(crate) fn active(&self) -> bool {
         !self
             .cancelled
             .iter()
@@ -233,6 +233,7 @@ impl Credential {
                     ca.as_deref(),
                     budget,
                     *shared_write_token,
+                    control,
                 )?;
             }
             AttemptCheck::Ssh { verify_store, .. } => {

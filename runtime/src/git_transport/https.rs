@@ -57,7 +57,7 @@ pub(super) fn run<T>(
     let Credential::Verified(verified) = credential else {
         return op(url);
     };
-    let AttemptCheck::Provider { ca, .. } = &verified.check else {
+    let AttemptCheck::Provider { .. } = &verified.check else {
         return op(url);
     };
     let Credential::Token { token, auth_scheme } = verified.credential.as_ref() else {
@@ -73,7 +73,7 @@ pub(super) fn run<T>(
     let attempt = Attempt {
         virtual_url: virtual_url.clone(),
         endpoint,
-        client: client(url, ca.as_deref())?,
+        client: client(url)?,
         token: token.clone(),
         username: auth_scheme.git_username(),
         handle: Handle::try_current()
@@ -104,7 +104,7 @@ pub(super) fn run<T>(
     op(&virtual_url)
 }
 
-fn client(url: &str, ca: Option<&Path>) -> Result<reqwest::Client, git2::Error> {
+fn client(url: &str) -> Result<reqwest::Client, git2::Error> {
     let socket_timeout = Duration::from_millis(super::SOCKET_TIMEOUT_MS as u64);
     let mut builder = reqwest::Client::builder()
         .https_only(true)
@@ -134,9 +134,6 @@ fn client(url: &str, ca: Option<&Path>) -> Result<reqwest::Client, git2::Error> 
             .into_iter()
             .fold(builder, |builder, root| builder.add_root_certificate(root)))
     };
-    if let Some(ca) = ca {
-        builder = add_bundle(builder, ca)?;
-    }
     if let Some(file) = super::env_first(&["GIT_SSL_CAINFO"]) {
         builder = add_bundle(builder, Path::new(&file))?;
     }
@@ -147,9 +144,21 @@ fn client(url: &str, ca: Option<&Path>) -> Result<reqwest::Client, git2::Error> 
             let path = entry
                 .map_err(|_| policy_error("cannot read Git HTTPS CA directory entry"))?
                 .path();
-            // OpenSSL's hashed CA dir may contain cert.l-extension symlinks,
-            // CRLs and unmanaged files. Only PEM certificate bundles add roots.
-            if path.is_file() {
+            // Match OpenSSL's subject-hash entry naming. Unmanaged files and
+            // revocation lists are not CA roots.
+            let hashed_ca_entry = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.split_once('.'))
+                .is_some_and(|(hash, index)| {
+                    hash.len() == 8
+                        && hash
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                        && !index.is_empty()
+                        && index.bytes().all(|b| b.is_ascii_digit())
+                });
+            if hashed_ca_entry && path.is_file() {
                 if let Ok(pem) = std::fs::read(&path) {
                     if let Ok(roots) = reqwest::Certificate::from_pem_bundle(&pem) {
                         for root in roots {
