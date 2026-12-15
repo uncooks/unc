@@ -2349,11 +2349,14 @@ describePostgres("task-owned retention concurrency", () => {
         (q) => q.label === "cleanup" && !q.sql.startsWith("set transaction"),
       );
       expect(gates).toBe(3 * count);
-      expect(checks).toHaveLength(4 * gates);
+      expect(checks).toHaveLength(3 * gates);
       expect(gateRows).toBeGreaterThanOrEqual(4);
       expect(gateRows).toBeLessThanOrEqual(8);
       expect(checks.every((q) => q.rowCount === 1)).toBe(true);
       expect(checks.filter((q) => q.sql.includes("FOR SHARE NOWAIT"))).toHaveLength(2 * gates);
+      expect(checks.filter((q) => q.sql.includes("WITH owner_lease AS MATERIALIZED"))).toHaveLength(
+        gates,
+      );
       expect(checks.map((q) => q.sql).join("\n")).not.toMatch(
         /task_attachments|task_results|result_attempts|task_states|provider_event_receipts|integration_outbox/,
       );
