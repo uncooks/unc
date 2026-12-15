@@ -6,13 +6,16 @@ import {
   SIGNED_COMMITS_REQUIRED,
   BRANCH_RULES_UNCHECKED,
   BRANCH_RULES_UNCHECKED_SUFFIX,
+  type ConnectionProblem,
 } from "@/lib/connection-label";
 import type { ProjectProblemSource } from "./connection";
+import type { ConnectionTargetSql } from "./connection-target";
+import type { AppDbOrTx } from "@/server/runtime/session-authority";
 
-export const signedCommitProblemSource: ProjectProblemSource = {
-  code: SIGNED_COMMITS_REQUIRED,
-  problemsSql(target) {
-    return sql`SELECT ${SIGNED_COMMITS_REQUIRED}::text AS code,
+function signedCommitProblemsSql(
+  target: Pick<ConnectionTargetSql, "projectId" | "repoUrl" | "provider">,
+) {
+  return sql`SELECT ${SIGNED_COMMITS_REQUIRED}::text AS code,
         concat('Branch ', owner.default_branch, ${SIGNED_COMMITS_SETTINGS_SUFFIX}::text) AS message
       FROM project_branch_rules rules
       JOIN projects owner ON owner.id = rules.project_id
@@ -21,7 +24,29 @@ export const signedCommitProblemSource: ProjectProblemSource = {
         AND rules.git_provider = ${target.provider}
         AND rules.branch = owner.default_branch
         AND rules.requires_signed_commits = true`;
-  },
+}
+
+/** Read affirmative repository policy independently of automation credentials. */
+export async function readSignedCommitProblem(
+  db: AppDbOrTx,
+  projectId: string,
+): Promise<ConnectionProblem | undefined> {
+  const { rows } = await db.execute<{ code: string; message: string }>(sql`
+    SELECT problem.code, problem.message
+    FROM projects AS current_project
+    CROSS JOIN LATERAL (${signedCommitProblemsSql({
+      projectId: sql`current_project.id`,
+      repoUrl: sql`current_project.repo_url`,
+      provider: sql`current_project.git_provider`,
+    })}) AS problem
+    WHERE current_project.id = ${projectId}
+  `);
+  return rows[0];
+}
+
+export const signedCommitProblemSource: ProjectProblemSource = {
+  code: SIGNED_COMMITS_REQUIRED,
+  problemsSql: signedCommitProblemsSql,
   warningsSql(target) {
     return sql`SELECT ${BRANCH_RULES_UNCHECKED}::text AS code,
         CASE WHEN rules.read_error = ${GITHUB_APP_ADMINISTRATION_READ_REQUIRED}::text
