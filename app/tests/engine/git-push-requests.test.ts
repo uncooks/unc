@@ -4761,8 +4761,9 @@ describe("trigger-head push ownership fences", () => {
         .update(projects)
         .set({ repoUrl: "https://github.com/other/repointed" })
         .where(eq(projects.id, s.projectId));
-      for (const origin of ["manual", "auto", "ssh"] as const)
-        expect(await startCoordinatorPush(db, { taskId: s.taskId, origin })).toEqual({
+      const owners = [{ origin: "manual" }, { origin: "auto" }, { origin: "ssh" }] as const;
+      for (const owner of owners)
+        expect(await startCoordinatorPush(db, { taskId: s.taskId, ...owner })).toEqual({
           started: false,
           reason: "code_target_repository_mismatch",
         });

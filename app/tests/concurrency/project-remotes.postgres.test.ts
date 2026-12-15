@@ -208,11 +208,16 @@ describePostgres("project remote storage", () => {
     });
     expect(await recordRepositoryObservations(db, owner.accountId, [replacement])).toBe(2);
     const marked = await readTaskPinnedRepository(second.db, target);
-    expect(marked).toEqual({ ...pin, repositoryConflictRevision: expect.any(String) });
+    expect(marked?.repositoryConflictRevision).toEqual(expect.any(String));
+    expect(marked).toEqual({
+      ...pin,
+      repositoryConflictRevision: marked?.repositoryConflictRevision,
+    });
     expect(historicalRepositoryCoordinates(marked, frozen, observation)).toBeNull();
     expect(
-      await readProjectRemote(db, { ...owner, projectId: "two", id: siblingProject.id }),
-    ).toMatchObject({ repositoryConflictRevision: expect.any(String) });
+      (await readProjectRemote(db, { ...owner, projectId: "two", id: siblingProject.id }))
+        ?.repositoryConflictRevision,
+    ).toEqual(expect.any(String));
     expect(
       await readProjectRemote(db, { accountId: "other", projectId: "foreign", id: foreign.id }),
     ).toEqual(foreign);
@@ -236,10 +241,9 @@ describePostgres("project remote storage", () => {
         },
       ]),
     ).toBe(2);
-    expect(await readProjectRemote(db, { ...owner, id: legacyGitlab.id })).toMatchObject({
-      repoUrl: "http://forge.example:80/Team/legacy",
-      repositoryConflictRevision: expect.any(String),
-    });
+    const markedLegacy = await readProjectRemote(db, { ...owner, id: legacyGitlab.id });
+    expect(markedLegacy?.repoUrl).toBe("http://forge.example:80/Team/legacy");
+    expect(markedLegacy?.repositoryConflictRevision).toEqual(expect.any(String));
   });
 
   it("serializes first attachments, default switch and retirement while retaining pinned history", async () => {
