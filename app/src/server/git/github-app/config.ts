@@ -108,7 +108,7 @@ export async function readStoredGithubApp(db: AppDbOrTx): Promise<GithubAppSetti
 /** In-memory identity of the installation-token issuer; never expose or store it. */
 async function githubAppCredentialGeneration(db: AppDbOrTx, lock: boolean) {
   const env = readGithubAppEnv();
-  const hash = (identity: readonly unknown[]) =>
+  const hash = (identity: readonly [GithubAppCredentials["source"], number, string]) =>
     createHash("sha256").update(JSON.stringify(identity)).digest("hex");
   if (env) return hash(["env", env.appId, env.privateKey]);
   const query = db

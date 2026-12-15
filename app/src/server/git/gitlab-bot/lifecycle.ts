@@ -288,7 +288,7 @@ async function readSnapshot(db: AppDb, integrationId: string): Promise<RefreshSn
   return { ...row, config };
 }
 
-type Fetched = ({ ok: true; probe: GitlabBotProbe } | { ok: false } | { failure: unknown }) & {
+type Fetched = ({ ok: true; probe: GitlabBotProbe } | { ok: false } | { failure: Error }) & {
   slot: { secretId: string; updatedAt: string };
   envelope: SealedEnvelope;
   observations: readonly RepositoryObservation[];
@@ -335,7 +335,8 @@ async function fetchState(
     if (error instanceof CoverageChangedError) return "stale";
     if (error instanceof Error && isGitlabTokenRejected(error))
       return { ok: false, slot, envelope, observations };
-    if (observations.length) return { failure: error, slot, envelope, observations };
+    if (observations.length && error instanceof Error)
+      return { failure: error, slot, envelope, observations };
     throw error;
   }
 }
