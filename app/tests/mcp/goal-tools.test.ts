@@ -7,7 +7,10 @@ import {
 import { mcpAskChild } from "@/server/engine/ask-child";
 import * as findingPacket from "@/server/engine/goal-child-finding-packet";
 import { assertRefReadableInTransaction } from "@/server/engine/ref-read-scope";
-import { activeDocumentTaskAttachmentSql } from "@/server/db/task-attachment-rows";
+import {
+  activeDocumentTaskAttachmentSql,
+  activeTaskAttachmentSql,
+} from "@/server/db/task-attachment-rows";
 import { createWireframe as createNeutralElements, wireframeCopy } from "@/lib/wireframe/model";
 import { associateWireframeWithTask, createWireframe } from "@/server/engine/wireframes";
 import { AUTO_START_MAX } from "@/server/engine/auto-start-budget";
@@ -8886,6 +8889,18 @@ describe("collab child document references", () => {
     return wireframe;
   }
 
+  async function childWireframeCitations(db: TestDb, taskId: string) {
+    return db
+      .select()
+      .from(taskAttachments)
+      .where(
+        and(
+          eq(taskAttachments.taskId, taskId),
+          eq(taskAttachments.kind, "wireframeRevision"),
+          activeTaskAttachmentSql(taskAttachments),
+        ),
+      );
+  }
   async function childAttachments(db: TestDb, taskId: string) {
     return db
       .select()
@@ -9483,7 +9498,7 @@ describe("collab child document references", () => {
           .map((row) => row.documentId)
           .sort(),
       ).toEqual([spec.id, note.id].sort());
-      expect(await childAttachments(db, replacement.child.taskId)).toEqual(
+      expect(await childWireframeCitations(db, replacement.child.taskId)).toEqual(
         expect.arrayContaining([
           expect.objectContaining({
             kind: "wireframeRevision",
@@ -9547,6 +9562,7 @@ describe("collab child document references", () => {
         const missing = `unc://${f.child.projectSlug}/wireframe/99999`;
         const assignment = `Align with ${bareDocumentRef(spec)}, ${wireframe.ref}, and ${local.ref}. Replace ${missing}.`;
         const before = await childAttachments(db, f.child.taskId);
+        const wireframesBefore = await childWireframeCitations(db, f.child.taskId);
         await expect(
           mcpRequestCollabChildChanges(
             db,
@@ -9559,6 +9575,7 @@ describe("collab child document references", () => {
           ),
         ).rejects.toThrow("not readable");
         expect(await childAttachments(db, f.child.taskId)).toEqual(before);
+        expect(await childWireframeCitations(db, f.child.taskId)).toEqual(wireframesBefore);
 
         const token = await coordinatorToken(f.parent.projectId, f.parent.taskNumber);
         const response = await callTool(
@@ -9574,7 +9591,7 @@ describe("collab child document references", () => {
             branch: "attachment",
           },
         );
-        expect(await childAttachments(db, f.child.taskId)).toEqual(
+        expect(await childWireframeCitations(db, f.child.taskId)).toEqual(
           expect.arrayContaining(
             [wireframe, local].map((frame) =>
               expect.objectContaining({
