@@ -396,7 +396,12 @@ type AdmitRemoteSetup = (
 async function prepareRemoteProbe(
   db: AppDb,
   request: SetupRequest,
-  options: { historicalRepoId?: string; admit?: AdmitRemoteSetup; setupActor?: SetupActor } = {},
+  options: {
+    historicalRepoId?: string;
+    recoveryRepoId?: string;
+    admit?: AdmitRemoteSetup;
+    setupActor?: SetupActor;
+  } = {},
 ) {
   assertRuntimeIoOutsideTransaction("ProviderOp");
   const started = performance.now();
@@ -456,6 +461,10 @@ async function prepareRemoteProbe(
     }
   };
 
+  // A group grant can authorize the exact verification without naming a
+  // repository ID. Existing-remote callers can supply their immutable pin
+  // without trusting branch metadata or changing the selected credential.
+  const expectedRepoId = anchor.forgeRepoId ?? options.recoveryRepoId ?? options.historicalRepoId;
   let metadata: Awaited<ReturnType<RuntimeGitProvider["probeRepositoryIdentity"]>> | undefined;
   let metadataError: Error | undefined;
   try {
@@ -463,7 +472,7 @@ async function prepareRemoteProbe(
   } catch (error) {
     // When the admitted credential is already pinned, a failed branch probe
     // must not suppress a separately authenticated exact repository fact.
-    if (anchor.kind === "github_app" || !anchor.forgeRepoId) throw error;
+    if (anchor.kind === "github_app" || !expectedRepoId) throw error;
     metadataError = error instanceof Error ? error : new ProjectRepositoryMismatchError();
   }
   let observation: RepositoryObservation | null;
@@ -477,7 +486,7 @@ async function prepareRemoteProbe(
     await settle(observation);
   } else {
     const expected =
-      anchor.forgeRepoId ?? (metadata && !("denied" in metadata) ? metadata.repoId : null);
+      expectedRepoId ?? (metadata && !("denied" in metadata) ? metadata.repoId : null);
     if (!expected || !/^[1-9][0-9]{0,19}$/.test(expected))
       throw new ProjectRepositoryMismatchError();
     if (admit) await db.transaction((tx) => admit(tx, anchor));
@@ -625,7 +634,7 @@ export async function recoverRemoteRepository(db: AppDb, ref: RemoteRef & { acto
   if (!start?.forgeRepoId || !start.repositoryConflictRevision) throw new CoverageChangedError();
   const revision = start.repositoryConflictRevision;
   const request = { accountId, projectId, repoUrl: start.repoUrl };
-  const handle = await prepareRemoteProbe(db, request);
+  const handle = await prepareRemoteProbe(db, request, { recoveryRepoId: start.forgeRepoId });
   const proof = proofs.get(handle);
   if (
     !proof ||

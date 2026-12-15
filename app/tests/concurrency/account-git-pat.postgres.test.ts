@@ -2747,7 +2747,7 @@ describePostgres("account Git PAT authority races", () => {
     }
   });
 
-  it("recovers a bot-only route with exact live membership evidence", async () => {
+  async function seedRecoveryGroupBot() {
     const bot = await seedGitlabBot(writer.db, {
       accountId,
       botUserId: "100",
@@ -2759,15 +2759,114 @@ describePostgres("account Git PAT authority races", () => {
  FROM secrets s WHERE i.id=$1 AND s.scope_id=i.id`,
       [bot],
     );
-    const ref = await attachRemote(GITLAB_REPO);
-    await setConflict(ref.remoteId);
     const { runtimeId } = await createTestRuntime(writer.db, { accountId });
     await connectTestRuntime(writer.db, runtimeId, {
       session: registerStubRuntimeSocket(runtimeId, ["repository-bound-reads-v1"]),
     });
-    await recoverRemoteRepository(reader.db, { ...ref, actorUserId });
-    expect(await conflictRevision(ref.remoteId)).toBeNull();
-  });
+  }
+
+  it.each(["history", "recovery"] as const)(
+    "uses the frozen repository ID for group-only GitLab verification on %s",
+    async (entry) => {
+      await seedRecoveryGroupBot();
+      const repoUrl = `${GITLAB_REPO}.git`;
+      const ref = await attachRemote(repoUrl);
+      const taskId = "historical-group-bot";
+      if (entry === "history")
+        await writer.db.insert(tasks).values({
+          id: taskId,
+          slug: taskId,
+          number: 1,
+          projectId: PROJECT,
+          remoteId: ref.remoteId,
+          baseBranch: "main",
+          createdBy: actorUserId,
+          title: taskId,
+          content: "",
+          executionPolicy: {
+            version: 1,
+            startMode: "direct",
+            planApproval: false,
+            autonomous: false,
+            deliveryCode: "required",
+            resultRequirement: "required",
+            retention: "standard",
+            dormancy: "disabled",
+          },
+        });
+      const frozen = { gitProvider: "gitlab" as const, repoUrl: GITLAB_REPO, repoId: "41" };
+      const invoke = () =>
+        entry === "history"
+          ? currentHistoricalRepositorySource(reader.db, { ...ref, taskId }, frozen)
+          : recoverRemoteRepository(reader.db, { ...ref, actorUserId });
+
+      expect((await requireRemoteSelection(reader.db, { ...setup, repoUrl })).anchor).toMatchObject(
+        {
+          kind: "gitlab_bot",
+          forgeRepoId: null,
+          grant: { kind: "group", path: "team", userId: "100" },
+        },
+      );
+
+      function mockSetup(branchlessReplacement: boolean) {
+        vi.mocked(sendRuntimeCommand)
+          .mockImplementationOnce(async (...args) => {
+            expect(args[1]).toMatchObject({ repoUrl, op: { type: "probe" } });
+            return {
+              ...(await acceptRuntimeCommand(...args)),
+              // GitLab's generic metadata probe cannot decode an empty
+              // repository's null default branch and returns no ID.
+              result: branchlessReplacement
+                ? { ok: false, error: { class: "invalid", message: "Invalid default branch" } }
+                : {
+                    ok: true,
+                    value: { gitProvider: "gitlab", defaultBranch: "main", repoId: "41" },
+                  },
+            };
+          })
+          .mockImplementationOnce(async (...args) => {
+            expect(args[1]).toMatchObject({
+              repoUrl,
+              op: {
+                type: "verifyGitPatRepository",
+                expectedRepositoryId: "41",
+                bot: { kind: "group", path: "team", userId: "100" },
+              },
+            });
+            return {
+              ...(await acceptRuntimeCommand(...args)),
+              result: {
+                ok: true,
+                value: branchlessReplacement
+                  ? {
+                      denied: "repository_identity_mismatch",
+                      repositoryObservation: { ...frozen, repoId: "42" },
+                    }
+                  : {
+                      ...frozen,
+                      owner: { userId: "100", login: "group_100_bot", email: null },
+                      expiresAt: null,
+                      membershipExpiresAt: null,
+                    },
+              },
+            };
+          });
+      }
+
+      if (entry === "recovery") await setConflict(ref.remoteId);
+      mockSetup(false);
+      await expect(invoke()).resolves.toEqual(entry === "history" ? frozen : undefined);
+      expect(await conflictRevision(ref.remoteId)).toBeNull();
+
+      const previous = entry === "recovery" ? await setConflict(ref.remoteId) : null;
+      mockSetup(true);
+      if (entry === "history") await expect(invoke()).resolves.toBeNull();
+      else await expect(invoke()).rejects.toThrow();
+      const revision = await conflictRevision(ref.remoteId);
+      expect(revision).toEqual(expect.any(String));
+      expect(revision).not.toBe(previous);
+    },
+  );
 
   it("requires request-local current link evidence and waits only to settle a contrary observation", async () => {
     const ref = await attachRemote();
