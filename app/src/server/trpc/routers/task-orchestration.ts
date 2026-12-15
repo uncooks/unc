@@ -150,10 +150,7 @@ import {
 } from "@/server/replica/publication-gate";
 import { declareTaskEntitySources } from "@/server/task-state/entity-source-declarations";
 import { prepareAndDeliverPayloadWithUploads } from "@/server/engine/uploads";
-import {
-  associateWireframeReferencesInTransaction,
-  validateWireframeReferencesInTransaction,
-} from "@/server/engine/wireframe-ref-ingress";
+import { validateWireframeReferencesInTransaction } from "@/server/engine/wireframe-ref-ingress";
 import {
   insertTaskEventRow,
   insertTaskEventRowIfAbsent,
@@ -231,7 +228,7 @@ import {
   requestResultChangesAsMember,
 } from "@/server/engine/results/member-decision";
 import { retryResultPublication } from "@/server/engine/results/publication";
-import { withDbRetry, withLifecyclePolicyRetry } from "@/server/db/retry";
+import { retryWhileBusy, withDbRetry, withLifecyclePolicyRetry } from "@/server/db/retry";
 import { resolveGoalStartWitness } from "@/server/task-state/goal-start-witness";
 import { requestValidation, wakeDormantValidationTarget } from "@/server/engine/validation";
 import {
@@ -242,7 +239,6 @@ import {
   routeMentionsAfterCommit,
 } from "@/server/engine/chat-mentions";
 import { readMentionTask } from "@/server/engine/mention-owners";
-import { extractWireframeReferences } from "@/lib/wireframe-ref-ingress";
 import {
   heldOrLockAgentForInput,
   lockTaskOwner,
@@ -372,9 +368,20 @@ import type { AgentConfig } from "@/server/db/json-types";
 import { jsonValueSchema, type JsonValue } from "@/lib/json-value";
 import { getExternalDocumentUrlPolicy } from "@/server/routing/document-url-policy";
 import {
-  attachDirectHumanDocumentRefsInTransaction,
-  prepareNormalDirectHumanDocumentRefsInTransaction,
+  applyDirectHumanTaskRefsInTransaction,
+  discoverDirectHumanTaskRefsInTransaction,
+  prelockDirectHumanTaskRefsInTransaction,
+  validateDirectHumanTaskRefsInTransaction,
 } from "@/server/engine/document-ref-ingress";
+import {
+  lockTaskRefAttachmentAuthorityInTransaction,
+  lockTaskRefAttachmentOwnersInTransaction,
+} from "@/server/engine/task-ref-attachments";
+import {
+  NormalWorkPreparationChangedError,
+  prepareNormalWorkProjectParticipants,
+  withNormalWorkProviderPrefix,
+} from "@/server/db/normal-work-authority";
 import {
   attachHumanTextReferencesInTransaction,
   prepareHumanTextReferencesInTransaction,
@@ -1344,20 +1351,10 @@ async function sendTaskChat(ctx: TaskChatContext, input: TaskChatInput): Promise
         ),
       );
       const foldInTaskId = input.foldInTaskId;
-      const foldInTarget =
-        foldInTaskId === undefined
-          ? null
-          : await assertFoldInTarget(ctx.db, {
-              projectId: input.projectId,
-              parentTaskId: input.taskId,
-              followUpTaskId: foldInTaskId,
-            });
       const text = normalizeMarkdown(input.text);
       const composerDedupeKey = `composer-input:${ctx.session.user.id}:${input.commandId}`;
       const urlPolicy = getExternalDocumentUrlPolicy();
       const userWire = formatUserWire(ctx.session.user.name);
-      const emitted = new EmittedSystemInputs();
-      let attachmentNotices: DocumentAttachmentNoticeTrigger[] = [];
       const mentionsWritten = parseAgentMentionTargets(text).length > 0;
       // A message that pills another person and names no agent is between people:
       // recorded and notified, never delivered to an agent. A fold-in hands work
@@ -1366,9 +1363,6 @@ async function sendTaskChat(ctx: TaskChatContext, input: TaskChatInput): Promise
         !mentionsWritten &&
         foldInTaskId === undefined &&
         isPeopleAddressed(text, ctx.session.user.id);
-      const wireframesWritten =
-        extractWireframeReferences({ kind: "author_controlled_wireframe_text", markdown: text })
-          .length > 0;
       const factsInput = {
         taskId: input.taskId,
         userId: ctx.session.user.id,
@@ -1384,14 +1378,17 @@ async function sendTaskChat(ctx: TaskChatContext, input: TaskChatInput): Promise
         return row;
       };
       const commit = async (tx: Tx) => {
-        // Opened per attempt, so a lifecycle-policy retry starts from fresh reads.
-        const forgeProofs = await acquireForgeAttachmentAuthorities(
-          tx,
-          forgeAttachments,
-          ctx.session.user.id,
-        );
         const owners = OwnerContext.open(tx);
-        const preparedRefs = await prepareNormalDirectHumanDocumentRefsInTransaction(tx, {
+        const emitted = new EmittedSystemInputs();
+        const foldInTarget =
+          foldInTaskId === undefined
+            ? null
+            : await assertFoldInTarget(tx, {
+                projectId: project.id,
+                parentTaskId: input.taskId,
+                followUpTaskId: foldInTaskId,
+              });
+        const prepared = await discoverDirectHumanTaskRefsInTransaction(tx, {
           kind: "direct_human_message",
           taskId: input.taskId,
           userId: ctx.session.user.id,
@@ -1400,19 +1397,25 @@ async function sendTaskChat(ctx: TaskChatContext, input: TaskChatInput): Promise
           urlPolicy,
           unresolvable: "throw",
           host: { projectId: project.id, accountId: project.accountId },
+          extraTaskIds:
+            foldInTarget && foldInTaskId
+              ? [foldInTaskId, ...foldInTarget.validatorTaskIds]
+              : undefined,
         });
-        // The fold-in locks the parent and the follow-up before its close
-        // takes the project card counter, and the close rolls back with
-        // this admission if anything below refuses.
-        const foldIn =
-          foldInTaskId === undefined
-            ? null
-            : await closeFoldedFollowUpInTransaction(tx, {
-                parentTaskId: input.taskId,
-                followUpTaskId: foldInTaskId,
-                goalTaskId: foldInTarget?.goalTaskId ?? null,
-                commandId: input.commandId,
-              });
+        // Forge authority participates in the same project batch as the cited sources.
+        const forgeProofs = await (async () => {
+          if (!forgeAttachments.length && !foldInTarget) {
+            await prelockDirectHumanTaskRefsInTransaction(tx, prepared);
+            return [];
+          }
+          await prepareNormalWorkProjectParticipants(tx, prepared.projectIds, [project.accountId]);
+          const proofs = await withNormalWorkProviderPrefix(tx, async () => {
+            if (prepared.refs) await lockTaskRefAttachmentAuthorityInTransaction(tx, prepared.refs);
+            return acquireForgeAttachmentAuthorities(tx, forgeAttachments, ctx.session.user.id);
+          });
+          if (prepared.refs) await lockTaskRefAttachmentOwnersInTransaction(tx, prepared.refs);
+          return proofs;
+        })();
         const lockedTask = await lockTaskOwner(tx, owners, input.taskId, "no_key_update");
         if (lockedTask?.projectId !== input.projectId)
           throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
@@ -1421,6 +1424,28 @@ async function sendTaskChat(ctx: TaskChatContext, input: TaskChatInput): Promise
             throw new TRPCError({ code: "CONFLICT", message: "task_terminal" });
           throw archivedTaskInputRefusal();
         }
+
+        // A replay cannot acquire an attachment, including a reference that resolved later.
+        const [recordedChat] = prepared.refs
+          ? await tx
+              .select({ id: events.id })
+              .from(events)
+              .where(and(eq(events.taskId, input.taskId), eq(events.dedupeKey, composerDedupeKey)))
+              .limit(1)
+          : [];
+        const admission = recordedChat
+          ? null
+          : await validateDirectHumanTaskRefsInTransaction(tx, prepared, input.taskId);
+        // The close can take the card counter only after the joint owner/resource batch.
+        const foldIn =
+          foldInTarget && foldInTaskId
+            ? await closeFoldedFollowUpInTransaction(tx, {
+                parentTaskId: input.taskId,
+                followUpTaskId: foldInTaskId,
+                target: foldInTarget,
+                commandId: input.commandId,
+              })
+            : null;
 
         const card = await lockTaskCardMutation(
           tx,
@@ -1484,21 +1509,6 @@ async function sendTaskChat(ctx: TaskChatContext, input: TaskChatInput): Promise
           });
         }
         const dedupeKey = composerDedupeKey;
-        if (wireframesWritten) {
-          const [existingEvent] = await tx
-            .select({ id: events.id })
-            .from(events)
-            .where(and(eq(events.taskId, input.taskId), eq(events.dedupeKey, dedupeKey)))
-            .limit(1);
-          if (!existingEvent) {
-            await associateWireframeReferencesInTransaction(tx, {
-              kind: "author_controlled_wireframe_text",
-              markdown: text,
-              taskId: input.taskId,
-              actor: { kind: "human", userId: ctx.session.user.id },
-            });
-          }
-        }
         // A chat in Result review leaves the review in place; the coordinator is told so.
         const resultReview =
           !peopleOnly &&
@@ -1640,34 +1650,20 @@ async function sendTaskChat(ctx: TaskChatContext, input: TaskChatInput): Promise
             ? undefined
             : (existing?.id ??
               (closedSuccessFollowup && !followupAlreadyEnqueued ? notificationId : undefined));
-        if (routeMentions || peopleOnly) {
-          if (insertedEvent.inserted) {
-            attachmentNotices = await attachDirectHumanDocumentRefsInTransaction(tx, {
-              prepared: preparedRefs,
+        const deferNotices = !routeMentions && !peopleOnly && !rowId;
+        const attachmentNotices: DocumentAttachmentNoticeTrigger[] = insertedEvent.inserted
+          ? await applyDirectHumanTaskRefsInTransaction(tx, {
+              prepared,
+              admission,
               emitted,
-              kind: "direct_human_message",
-              normalizedText: text,
-              selectedDocumentRefs: input.documentRefs,
-              urlPolicy,
-              userId: ctx.session.user.id,
               taskId: input.taskId,
-            });
-            await demandTaskCardUpsert(tx, card);
-          } else {
-            await cancelTaskCardMutation(tx, card);
-          }
-        } else if (!rowId && insertedEvent.inserted) {
-          attachmentNotices = await attachDirectHumanDocumentRefsInTransaction(tx, {
-            prepared: preparedRefs,
-            emitted,
-            kind: "direct_human_message",
-            normalizedText: text,
-            selectedDocumentRefs: input.documentRefs,
-            urlPolicy,
-            userId: ctx.session.user.id,
-            taskId: input.taskId,
-            deferNotices: true,
-          });
+              deferNotices,
+            })
+          : [];
+        if (routeMentions || peopleOnly) {
+          if (insertedEvent.inserted) await demandTaskCardUpsert(tx, card);
+          else await cancelTaskCardMutation(tx, card);
+        } else if (deferNotices && insertedEvent.inserted) {
           const agentPayload = formatUserChatInput(event, userWire, {
             resultReview,
           });
@@ -1720,16 +1716,6 @@ async function sendTaskChat(ctx: TaskChatContext, input: TaskChatInput): Promise
           });
           await demandTaskCardUpsert(tx, card);
         } else if (closedSuccessFollowup && insertedEvent.inserted) {
-          attachmentNotices = await attachDirectHumanDocumentRefsInTransaction(tx, {
-            prepared: preparedRefs,
-            emitted,
-            kind: "direct_human_message",
-            normalizedText: text,
-            selectedDocumentRefs: input.documentRefs,
-            urlPolicy,
-            userId: ctx.session.user.id,
-            taskId: input.taskId,
-          });
           await demandTaskCardUpsert(tx, card);
         } else {
           await cancelTaskCardMutation(tx, card);
@@ -1737,6 +1723,8 @@ async function sendTaskChat(ctx: TaskChatContext, input: TaskChatInput): Promise
         // System inputs this commit emitted publish in its publication group.
         emitted.collectIn(tx);
         return {
+          emitted,
+          attachmentNotices,
           mentions,
           routeMentions,
           coordId,
@@ -1756,9 +1744,11 @@ async function sendTaskChat(ctx: TaskChatContext, input: TaskChatInput): Promise
         };
       };
       const committed = await channelAttachmentBoundary(() =>
-        withLifecyclePolicyRetry(ctx.db, () => ctx.db.transaction(commit)),
+        retryWhileBusy(() => withLifecyclePolicyRetry(ctx.db, () => ctx.db.transaction(commit)), {
+          isBusy: (error) => error instanceof NormalWorkPreparationChangedError,
+        }),
       );
-      const { mentions, routeMentions } = committed;
+      const { emitted, attachmentNotices, mentions, routeMentions } = committed;
       const foldInClose = committed.foldIn;
       if (foldInClose) {
         runAfterCommit(ctx.db, "fold-in follow-up close", async (db) => {

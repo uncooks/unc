@@ -3043,16 +3043,8 @@ export interface ValidationRoundSettlement {
   cancelled: boolean;
 }
 
-/** Match the MCP fence's task and task-state prefix before agent or round locks. */
-/**
- * Lock the tasks owning validators that run live passes of `taskId`'s running
- * rounds from another task: a goal-requested reviewer lives in the goal. Rows
- * are task rows by id, then their `task_states`. `cancelRound` arms those
- * validators' stops on the owner task, and every owner of a goal child locks
- * the goal before the child, so callers run this before taking the child task.
- * Returns the locked owner task ids; none are locked when no such pass exists.
- */
-export async function prelockCancelRoundOwnerTasks(tx: Tx, taskId: string): Promise<string[]> {
+/** Discover validator task owners for callers including them in a larger root batch. */
+export async function readCancelRoundOwnerTaskIds(tx: Tx, taskId: string): Promise<string[]> {
   const owners = await tx
     .selectDistinct({ taskId: agents.taskId })
     .from(validations)
@@ -3066,7 +3058,12 @@ export async function prelockCancelRoundOwnerTasks(tx: Tx, taskId: string): Prom
         ne(agents.taskId, taskId),
       ),
     );
-  const ownerTaskIds = [...new Set(owners.map((owner) => owner.taskId))].sort();
+  return [...new Set(owners.map((owner) => owner.taskId))].sort();
+}
+
+/** Lock cross-task validator owners and states before the task whose rounds may close. */
+export async function prelockCancelRoundOwnerTasks(tx: Tx, taskId: string): Promise<string[]> {
+  const ownerTaskIds = await readCancelRoundOwnerTaskIds(tx, taskId);
   await lockCancelRoundOwnerTasks(tx, ownerTaskIds);
   return ownerTaskIds;
 }
