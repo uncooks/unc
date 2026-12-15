@@ -183,6 +183,16 @@ const samples = {
     { type: "validateCredentials", defaultBranch: "main" },
     { login: null, email: null },
   ],
+  verifyGitPatRepository: [
+    { type: "verifyGitPatRepository", expectedRepositoryId: "7" },
+    {
+      gitProvider: "github",
+      repoId: "7",
+      repoUrl: "https://github.com/o/r",
+      owner: { userId: "42", login: "octocat", email: null },
+      expiresAt: null,
+    },
+  ],
   checkBranch: [{ type: "checkBranch", branch: "main" }, { exists: true }],
   pushBranch: [
     { type: "pushBranch", branchName: "topic", baseShaOrRef: "main" },
@@ -426,6 +436,40 @@ describe("secret-consuming runtime operation schemas", () => {
       expect(
         providerOpResultSchemas[op.type].safeParse({ ok: true, value, unexpected: true }).success,
       ).toBe(false);
+    }
+  });
+
+  it("requires exact PAT verification discriminants and sealed operation inputs", () => {
+    const [op, value] = samples.verifyGitPatRepository;
+    const result = providerOpResultSchemas.verifyGitPatRepository;
+    expect(providerOperationSchema.parse({ type: op.type })).toEqual({ type: op.type });
+    for (const id of [null, 7, "0", "7".repeat(21)])
+      expect(providerOperationSchema.safeParse({ ...op, expectedRepositoryId: id }).success).toBe(
+        false,
+      );
+    for (const denied of [
+      "credential_rejected",
+      "repository_identity_mismatch",
+      "write_denied",
+      "public_write_unverified",
+      "unverified",
+      "transient",
+    ]) {
+      expect(result.parse({ ok: true, value: { denied } })).toEqual({
+        ok: true,
+        value: { denied },
+      });
+      expect(result.safeParse({ ok: true, value: { denied, ...value } }).success).toBe(false);
+    }
+    for (const invalid of [
+      { denied: "forbidden" },
+      { ...value, repoId: 7 },
+      { ...value, owner: { ...value.owner, userId: "0" } },
+      { ...value, owner: { ...value.owner, token: "unexpected" } },
+      { ...value, expiresAt: "2026-12-17" },
+      { ...value, expiresAt: undefined },
+    ]) {
+      expect(result.safeParse({ ok: true, value: invalid }).success).toBe(false);
     }
   });
 
@@ -725,7 +769,7 @@ describe("secret-consuming runtime operation schemas", () => {
       expect(RUNTIME_SIGNAL_EXECUTION_IDENTITY[type]).toBe("process");
       expect(RUNTIME_SIGNAL_PROJECTION_STREAM[type]).toBe("signal_id_only");
     }
-    expect(RUNTIME_PROTOCOL_VERSION).toBe(35);
+    expect(RUNTIME_PROTOCOL_VERSION).toBe(36);
   });
 });
 
