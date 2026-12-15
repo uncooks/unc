@@ -70,6 +70,8 @@ const NON_PERSISTED_QUERY_PATHS = new Set<string>([
   "memory.getBySeq",
   // Unpublished staged bodies: neither durable nor stable under one stage id.
   "memory.getStage",
+  "task.repositorySetup",
+  "project.checkBranchExists",
   "project.listRepoFiles",
   "upload.list",
 ]);

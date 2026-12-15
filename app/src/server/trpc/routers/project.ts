@@ -1,3 +1,7 @@
+import { editorRepository, repositoryScope } from "@/server/trpc/task-repository-read";
+import { createRemoteProvider } from "@/server/git/remote-credentials";
+import { TaskRepositoryUnavailable } from "@/server/git/task-repository";
+import { signedCommitsBaseMessage } from "@/lib/connection-label";
 import { InputFieldsError } from "@/server/trpc/input-fields-error";
 import {
   BRANCH_NAME_TEMPLATE_MAX_LENGTH,
@@ -1205,20 +1209,40 @@ export const projectRouter = router({
 
   listRepoFiles: protectedProcedure
     .input(
-      z.object({
+      z.strictObject({
+        scope: repositoryScope.optional(),
         projectId: z.string().min(1),
         ref: z.string().min(1).optional(),
       }),
     )
     .query(async ({ ctx, input }) => {
-      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const target = await editorRepository(
+        ctx.db,
+        ctx.session.user.id,
+        input.projectId,
+        input.scope,
+        input.ref,
+      );
+      if (target.kind === "empty") return { files: [] };
+      if (target.kind === "remote") {
+        try {
+          const provider = await createRemoteProvider(ctx.db, target.owner);
+          const result = await withRuntimeMutationRetry(() =>
+            provider.listFiles({ ref: target.identity.baseBranch }),
+          );
+          return { ...result, ...target.identity };
+        } catch (e) {
+          rethrowListFilesError(e as Error, target.repoUrl);
+        }
+      }
+      const { project } = target;
       // MUST NOT throw: this query runs on every composer/@-mention mount
       // (`mention-popover.tsx`), so an error here
       // is an error on every mention surface in a repo-less project. A project
       // with no repository genuinely has no files — an empty listing is the
       // truthful answer, not a degraded one.
       if (!hasRepo(project)) return { files: [] };
-      const ref = input.ref ?? project.defaultBranch ?? "";
+      const ref = target.baseBranch ?? input.ref ?? project.defaultBranch ?? "";
       const key = `${input.projectId}::${ref}`;
       const now = Date.now();
       const hit = listFilesCache.get(key);
@@ -1248,13 +1272,42 @@ export const projectRouter = router({
    */
   checkBranchExists: protectedProcedure
     .input(
-      z.object({
+      z.strictObject({
+        scope: repositoryScope.optional(),
         projectId: z.string().min(1),
         branch: z.string().min(1).max(256),
       }),
     )
     .query(async ({ ctx, input }) => {
-      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const target = await editorRepository(
+        ctx.db,
+        ctx.session.user.id,
+        input.projectId,
+        input.scope,
+        input.branch,
+      );
+      if (target.kind === "empty") throw new TaskRepositoryUnavailable();
+      if (target.kind === "remote") {
+        const { baseBranch } = target.identity;
+        try {
+          const provider = await createRemoteProvider(ctx.db, target.owner);
+          // Rule visibility can require more permission than reading the branch.
+          const rules = await withRuntimeMutationRetry(() =>
+            provider.branchRules(baseBranch),
+          ).catch(() => null);
+          if (rules?.requiresSignedCommits)
+            throw new GitProviderError(signedCommitsBaseMessage(baseBranch));
+          const result = await withRuntimeMutationRetry(() => provider.checkBranch(baseBranch));
+          return {
+            ...result,
+            ...target.identity,
+            requiresSignedCommits: rules?.requiresSignedCommits ?? null,
+          };
+        } catch (e) {
+          rethrowListFilesError(e as Error, target.repoUrl, `checking branch ${baseBranch}`);
+        }
+      }
+      const { project } = target;
       try {
         // Repo-required: there is no origin to check a branch against. The
         // clients that call this gate on the project having a repo, so this is

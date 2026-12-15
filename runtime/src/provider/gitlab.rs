@@ -878,7 +878,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                 json!({"repoId":id(&repo,"id")?,"login":user.as_ref().and_then(|v|v["username"].as_str()),"email":user.as_ref().and_then(|v|v["email"].as_str())}),
             )
         }
-        CheckBranch { branch } => {
+        CheckBranch { branch, .. } => {
             let res = t
                 .request(
                     Method::GET,
@@ -890,7 +890,13 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                     false,
                 )
                 .await?;
-            if res.status.as_u16() == 404 {
+            // Project metadata can be visible even when the Repository feature is hidden.
+            if res.status.as_u16() == 404
+                && (bound.is_none()
+                    || (!res.truncated
+                        && serde_json::from_slice::<Value>(&res.bytes)
+                            .is_ok_and(|body| body["message"] == "404 Branch Not Found")))
+            {
                 return Ok(json!({"exists":false}));
             }
             res.check()?;
@@ -1038,7 +1044,15 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             res.check()?;
             Ok(Value::Null)
         }
-        ListRepoFiles { r#ref } => {
+        ListRepoFiles { r#ref, .. } => {
+            let r#ref = if bound.is_some() {
+                let branch = t
+                    .get(&format!("/repository/branches/{}", segment(&r#ref)?), &[])
+                    .await?;
+                super::routing::sha(&branch["commit"]["id"])?
+            } else {
+                r#ref
+            };
             let (mut files, mut next, total) = tree_page(t, &r#ref, 1).await?;
             if let Some(total) = total {
                 if total > MAX_PAGES {
