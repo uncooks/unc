@@ -202,12 +202,13 @@ describePostgres("entity serial writers against project deletion", () => {
           .where(eq(documents.id, document.id));
         if (!stored?.currentRevisionId) throw new Error("Document revision missing");
         await seeder.db.insert(taskAttachments).values({
-          kind: "document",
-          independent: true,
           id: referenceId,
           accountId: doomed.accountId,
           sourceProjectId: doomed.projectId,
           documentId: document.id,
+          kind: "document",
+          independent: true,
+          agentAccess: "read",
           taskProjectId: survivor.projectId,
           taskId: survivor.taskId,
           role: "reference",

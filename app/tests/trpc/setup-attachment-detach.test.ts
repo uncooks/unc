@@ -12,13 +12,7 @@ import { ulid } from "ulid";
 import { GENERAL_DOCUMENT_KIND_NAME } from "@/lib/document-markdown";
 import { wireframeDocumentSchema } from "@/lib/wireframe/document-schema";
 import { getAuth } from "@/server/auth/auth";
-import {
-  documentRevisions,
-  taskAttachments,
-  tasks,
-  taskAttachments,
-  uploads,
-} from "@/server/db/schema";
+import { documentRevisions, taskAttachments, tasks, uploads } from "@/server/db/schema";
 import { createDocumentAsHuman } from "@/server/engine/documents";
 import * as documentRefIngress from "@/server/engine/document-ref-ingress";
 import { purgeDetachedTaskUploads } from "@/server/engine/upload-detach";

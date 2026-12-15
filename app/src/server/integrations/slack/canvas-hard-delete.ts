@@ -5,7 +5,7 @@ import {
 } from "@/server/engine/retention/aggregate-authority";
 import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
 import { isDeepStrictEqual } from "node:util";
-import { and, asc, eq, inArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, not, or, sql } from "drizzle-orm";
 import {
   accountIntegrations,
   canvasImportRequests,
@@ -85,7 +85,11 @@ async function discover(db: SyncDb, scope: HardDeleteScope) {
     .select({ documentId: taskAttachments.documentId })
     .from(taskAttachments)
     .where(
-      and(eq(taskAttachments.kind, "document"), idsMatch(deletingTaskIds, taskAttachments.taskId)),
+      and(
+        idsMatch(deletingTaskIds, taskAttachments.taskId),
+        eq(taskAttachments.kind, "document"),
+        not(taskAttachments.originPending),
+      ),
     );
   const scopedDocuments = await db
     .select()
@@ -251,6 +255,7 @@ async function discover(db: SyncDb, scope: HardDeleteScope) {
   const projectIds = unique(
     [
       ...scope.projectIds,
+      ...(scope.authorityProjectIds ?? []),
       ...scopedTasks.map((row) => row.projectId),
       ...scopedDocuments.map((row) => row.projectId),
       ...bindings.map((row) => row.projectId),

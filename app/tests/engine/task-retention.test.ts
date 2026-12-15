@@ -85,7 +85,6 @@ import {
   roles,
   taskStates,
   taskAttachments,
-  taskWireframeAttachments,
   tasks,
   taskRetentionClaims,
   taskCardChanges,
@@ -189,7 +188,7 @@ import {
   mcpPatchDocument,
   sweepReleasedDocuments,
 } from "@/server/engine/documents";
-import { associateWireframeWithTask, createWireframe } from "@/server/engine/wireframes";
+import { createWireframe } from "@/server/engine/wireframes";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { resolveTaskState } from "@/server/task-state/resolve";
@@ -702,16 +701,31 @@ describe("drainRetentionJobs", () => {
     ).toEqual([]);
   });
 
+  async function insertWireframeParticipation(
+    tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+    owner: ScaffoldResult,
+    taskId: string,
+    wireframeId: string,
+  ) {
+    await tx.insert(taskAttachments).values({
+      id: ulid(),
+      accountId: owner.accountId,
+      taskProjectId: owner.projectId,
+      sourceProjectId: owner.projectId,
+      taskId,
+      kind: "wireframe",
+      wireframeId,
+      wireframeRole: "participation",
+      independent: true,
+    });
+  }
+
   it("deletes wireframes whose last source and association belong to the expired task", async () => {
     const s = await scaffoldTask(db, { taskStatus: "completed", withWorker: false });
     await ageTask(db, s.taskId, 40);
     const wireframe = await createTaskWireframe(db, s, s.taskId);
     await db.transaction((tx) =>
-      associateWireframeWithTask(tx, {
-        projectId: s.projectId,
-        taskId: s.taskId,
-        ref: wireframe.ref,
-      }),
+      insertWireframeParticipation(tx, s, s.taskId, wireframe.wireframeId),
     );
 
     await expect(drainRetentionJobs(db)).resolves.toMatchObject({ tasksDeleted: 1 });
@@ -727,7 +741,7 @@ describe("drainRetentionJobs", () => {
     ).resolves.toHaveLength(0);
   });
 
-  it("preserves wireframes with a different live source or another task association", async () => {
+  it("preserves wireframes with a different live source or an exact revision citation from another project", async () => {
     const s = await scaffoldTask(db, { taskStatus: "completed", withWorker: false });
     await ageTask(db, s.taskId, 40);
     const otherTaskId = ulid();
@@ -749,25 +763,34 @@ describe("drainRetentionJobs", () => {
     });
 
     const associationSurvivor = await createTaskWireframe(db, s, s.taskId);
-    await db.transaction(async (tx) => {
-      await associateWireframeWithTask(tx, {
-        projectId: s.projectId,
-        taskId: s.taskId,
-        ref: associationSurvivor.ref,
-      });
-      await associateWireframeWithTask(tx, {
-        projectId: s.projectId,
-        taskId: otherTaskId,
-        ref: associationSurvivor.ref,
-      });
+    const foreign = await scaffoldTask(db, {
+      accountId: s.accountId,
+      userId: s.userId,
+      taskSlug: "foreign-wireframe-citation",
+    });
+    const [identity] = await db
+      .select({ currentRevisionId: wireframes.currentRevisionId })
+      .from(wireframes)
+      .where(eq(wireframes.id, associationSurvivor.wireframeId));
+    if (!identity) throw new Error("Missing wireframe identity");
+    await db.transaction((tx) =>
+      insertWireframeParticipation(tx, s, s.taskId, associationSurvivor.wireframeId),
+    );
+    await db.insert(taskAttachments).values({
+      id: ulid(),
+      accountId: s.accountId,
+      taskProjectId: foreign.projectId,
+      taskId: foreign.taskId,
+      sourceProjectId: s.projectId,
+      kind: "wireframeRevision",
+      wireframeId: associationSurvivor.wireframeId,
+      wireframeRevisionId: identity.currentRevisionId,
+      wireframeRole: "citation",
+      independent: true,
     });
     const sourceSurvivor = await createTaskWireframe(db, s, otherTaskId);
     await db.transaction((tx) =>
-      associateWireframeWithTask(tx, {
-        projectId: s.projectId,
-        taskId: s.taskId,
-        ref: sourceSurvivor.ref,
-      }),
+      insertWireframeParticipation(tx, s, s.taskId, sourceSurvivor.wireframeId),
     );
 
     await expect(drainRetentionJobs(db)).resolves.toMatchObject({ tasksDeleted: 1 });
@@ -788,14 +811,14 @@ describe("drainRetentionJobs", () => {
     expect(
       await db
         .select()
-        .from(taskWireframeAttachments)
-        .where(eq(taskWireframeAttachments.wireframeId, associationSurvivor.wireframeId)),
-    ).toMatchObject([{ taskId: otherTaskId }]);
+        .from(taskAttachments)
+        .where(eq(taskAttachments.wireframeId, associationSurvivor.wireframeId)),
+    ).toMatchObject([{ taskId: foreign.taskId, wireframeRevisionId: identity.currentRevisionId }]);
     expect(
       await db
         .select()
-        .from(taskWireframeAttachments)
-        .where(eq(taskWireframeAttachments.wireframeId, sourceSurvivor.wireframeId)),
+        .from(taskAttachments)
+        .where(eq(taskAttachments.wireframeId, sourceSurvivor.wireframeId)),
     ).toHaveLength(0);
   });
 
@@ -836,11 +859,7 @@ describe("drainRetentionJobs", () => {
     const wireframe = await createTaskWireframe(db, a, otherTaskId);
     await db.transaction(async (tx) => {
       for (const taskId of [a.taskId, otherTaskId])
-        await associateWireframeWithTask(tx, {
-          projectId: a.projectId,
-          taskId,
-          ref: wireframe.ref,
-        });
+        await insertWireframeParticipation(tx, a, taskId, wireframe.wireframeId);
     });
     await ageTask(db, a.taskId, 40);
     await ageTask(db, otherTaskId, 40);
@@ -851,7 +870,7 @@ describe("drainRetentionJobs", () => {
     expect(await taskExists(db, otherTaskId)).toBe(false);
     expect(await db.select().from(wireframes)).toEqual([]);
     expect(await db.select().from(wireframeRevisions)).toEqual([]);
-    expect(await db.select().from(taskWireframeAttachments)).toEqual([]);
+    expect(await db.select().from(taskAttachments)).toEqual([]);
   });
 
   it("releases its retention claim when final database preparation fails", async () => {
