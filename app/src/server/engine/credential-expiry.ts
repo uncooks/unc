@@ -23,7 +23,8 @@ export function attributedCredentialExpired(
   return (
     matches.length === 1 &&
     matches.every((repo) => {
-      if (repo.expiresAt === null) return false;
+      if (repo.expiresAt === null || (repo.remote && repo.remote.witness.anchor.kind !== "github_app"))
+        return false;
       const expiry = Date.parse(repo.expiresAt);
       return Number.isFinite(expiry) && expiry <= now.getTime() + 60_000;
     })

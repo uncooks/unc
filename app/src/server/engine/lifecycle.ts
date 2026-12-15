@@ -1,3 +1,17 @@
+import { lockExecutionCredentialCoverage } from "@/server/git/remote-credentials";
+import {
+  assertLegacyLinkedSpawnAllowed,
+  assertSpawnRepositoryCredentials,
+  hasBoundMainCredential,
+  isBoundLinkedCredential,
+  readSpawnReissueExpiries,
+  restoreLinkedSpawnCredentials,
+  restoreSpawnRepoCredential,
+  spawnCredentialAccounts,
+  spawnRepoExpiriesSchema,
+  spawnRepoExpiry,
+} from "@/server/engine/spawn-repository-credentials";
+import type { SpawnRepoExpiry } from "@/server/db/json-types";
 import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { armValidatorRestartLoss } from "./manual-agent-replacement";
 import { projectGitEmailSql } from "@/server/engine/git-identity";
@@ -257,6 +271,8 @@ import {
   assertRuntimeLive,
   isRuntimeEligibleForTask,
   isRuntimeOfflineError,
+  lockRuntimeEligibilityForTask,
+  lockRuntimeReachabilityForProject,
   pinTaskRuntime,
   resolveLiveTaskRuntime,
   resolveTaskRuntime,
@@ -1803,6 +1819,7 @@ const spawnOwnerSchema = z.object({
   expectedManagerAuthority: z.boolean().optional(),
   gitRepoOwner: spawnRepoOwnerSchema.optional(),
   linkedRepoOwners: z.array(spawnRepoOwnerSchema).max(64).optional(),
+  repoExpiries: spawnRepoExpiriesSchema.optional(),
 });
 const spawnOwnerPolicy = defineDispatchPolicy(
   "spawn-owner",
@@ -1815,9 +1832,10 @@ const forkDispatchSchema = spawnOwnerSchema.extend({
   expectedSpawnIncarnationId: z.string(),
   expectedRuntimeId: z.string(),
   attemptId: z.string(),
+  sourceSessionId: z.string(),
   reuseCapture: z.boolean(),
   claimToken: z.string().nullable(),
-  repoExpiries: z.array(z.object({ repoUrl: z.string(), expiresAt: z.string().nullable() })),
+  repoExpiries: spawnRepoExpiriesSchema,
 });
 async function assertForkDispatchUnpaused(
   tx: AppDbOrTx,
@@ -1830,9 +1848,17 @@ async function assertForkDispatchUnpaused(
     .for("update");
   if (!attempt || attempt.state === "cancelled") throw new TaskExecutionPausedBeforeDispatchError();
   const [source] = await tx
-    .select({ id: agents.id, taskId: agents.taskId })
+    .select({
+      id: agents.id, taskId: agents.taskId, runtimeId: agents.runtimeId,
+      sessionId: agents.sessionId, sessionProvisional: agents.sessionProvisional,
+    })
     .from(agents)
-    .where(eq(agents.id, attempt.sourceAgentId));
+    .where(eq(agents.id, attempt.sourceAgentId))
+    .for("share");
+  if (attempt.sourceSessionId !== args.sourceSessionId ||
+      (!args.reuseCapture && (!source || source.sessionId !== args.sourceSessionId ||
+        source.sessionProvisional || source.runtimeId !== args.expectedRuntimeId)))
+    throw new SessionSupersededError("Fork source session changed before dispatch");
   const batch = attempt.batchId ? await readForkBatch(tx, attempt.batchId) : undefined;
   if (
     batch?.batch.sourceAssignmentCancelled ||
@@ -1864,6 +1890,7 @@ async function runForkDispatch(
       authority: authority,
       coverageFences: args.coverageFences,
       gitRepoOwner: args.gitRepoOwner,
+      repoExpiries: args.repoExpiries,
       expectedSpawnIncarnationId: args.expectedSpawnIncarnationId,
       expectedRuntimeId: args.expectedRuntimeId,
       lockOwners: async (tx) => {
@@ -1919,6 +1946,7 @@ async function runForkDispatch(
       authority: authority,
       coverageFences: args.coverageFences,
       gitRepoOwner: args.gitRepoOwner,
+      repoExpiries: args.repoExpiries,
       expectedSpawnIncarnationId: args.expectedSpawnIncarnationId,
       expectedRuntimeId: args.expectedRuntimeId,
       lockOwners: async (tx) => {
@@ -1931,6 +1959,12 @@ async function runForkDispatch(
               eq(forkSpawnAttempts.attemptId, args.attemptId),
               eq(forkSpawnAttempts.state, "dispatching"),
               eq(forkSpawnAttempts.incarnation, args.expectedSpawnIncarnationId),
+              ...(args.claimToken !== null
+                ? [
+                    sql`${forkSpawnAttempts.claimUntil} > now()`,
+                    eq(forkSpawnAttempts.claimToken, args.claimToken),
+                  ]
+                : []),
             ),
           )
           .for("update");
@@ -2005,10 +2039,7 @@ export async function executeSpawnWorker(
   const repoExpiries = [
     ...(opts.gitConfig ? [opts.gitConfig] : []),
     ...(opts.linkedRepos ?? []),
-  ].map((repo) => ({
-    repoUrl: credentialRepoIdentity(repo.repoUrl),
-    expiresAt: repo.expiresAt?.toISOString() ?? null,
-  }));
+  ].map(spawnRepoExpiry);
   const base = resolvePublicOrigin();
   const mcpUrl = `${base}/mcp`;
   const { sealedEnv, modelPolicy, harnessSettings, projectRow } = await withReadConnection(
@@ -2148,6 +2179,8 @@ export async function executeSpawnWorker(
                     taskId: projectRow.taskId,
                     executionGeneration: opts.executionGeneration,
                     expectedRuntimeId: opts.coordinatorRuntimeId,
+                    expectedSpawnIncarnationId: spawnCredentialAccounts(repoExpiries).length ? launch.spawnIncarnationId : undefined,
+                    repoExpiries,
                     expectedManagerAuthority: launch.fingerprint.audience === "manager",
                     gitRepoOwner,
                     linkedRepoOwners,
@@ -2162,6 +2195,8 @@ export async function executeSpawnWorker(
                   taskId: projectRow.taskId,
                   executionGeneration: opts.executionGeneration,
                   expectedRuntimeId: opts.coordinatorRuntimeId,
+                  expectedSpawnIncarnationId: spawnCredentialAccounts(repoExpiries).length ? launch.spawnIncarnationId : undefined,
+                  repoExpiries,
                   expectedManagerAuthority: launch.fingerprint.audience === "manager",
                   gitRepoOwner,
                   linkedRepoOwners,
@@ -2309,6 +2344,7 @@ export interface ForkAgentSpawnClaim {
   sourceAgentId: number;
   sourceSessionId: string;
   attemptId: string;
+  rootAttemptId: string;
   runtimeCommandId: WireCommandId;
   spawnIncarnationId: string;
   captureId: string | null;
@@ -2583,6 +2619,7 @@ export async function claimForkAgentSpawn(
     sourceAgentId: reissue?.sourceAgentId ?? source?.id ?? -1,
     sourceSessionId: currentSource.sessionId,
     attemptId,
+    rootAttemptId: existing?.rootAttemptId ?? attemptId,
     runtimeCommandId,
     spawnIncarnationId,
     captureId,
@@ -2672,6 +2709,26 @@ export async function dispatchForkAgentSpawn(
       executionTarget,
     });
 
+    let renew;
+    if (claim.reuseCapture && executionTarget.pinnedRepository) {
+      const [original] = await db.select().from(forkSpawnAttempts).where(and(
+        eq(forkSpawnAttempts.attemptId, claim.rootAttemptId),
+        eq(forkSpawnAttempts.rootAttemptId, claim.rootAttemptId),
+        eq(forkSpawnAttempts.taskId, task.id),
+        eq(forkSpawnAttempts.agentId, fork.id),
+        eq(forkSpawnAttempts.runtimeId, rt.id),
+        eq(forkSpawnAttempts.generation, fork.executionGeneration),
+        eq(forkSpawnAttempts.sourceSessionId, claim.sourceSessionId),
+        eq(forkSpawnAttempts.state, "superseded"),
+        eq(forkSpawnAttempts.reissued, true),
+      ));
+      const [expiry] = original?.repoExpiries ?? [];
+      if (original?.repoExpiries.length !== 1 || !expiry || original.captureId !== claim.captureId ||
+          original.incarnation === claim.spawnIncarnationId)
+        throw new SessionSupersededError("Original fork credential evidence is missing");
+      renew = restoreSpawnRepoCredential(executionTarget, expiry);
+    }
+
     await executeSpawnWorker({
       db,
       coordinatorRuntimeId: rt.id,
@@ -2704,6 +2761,7 @@ export async function dispatchForkAgentSpawn(
         actor: { userId: task.createdBy },
         wireName: fork.wireName,
         fresh: claim.reuseCapture,
+        renew,
       }),
       autoResumeOnQuota: project.autoResumeOnQuota,
       authority: claim.authority ?? undefined,
@@ -2718,6 +2776,7 @@ export async function dispatchForkAgentSpawn(
           repoExpiries: launch.repoExpiries ?? [],
           gitRepoOwner: launch.gitRepoOwner,
           attemptId,
+          sourceSessionId: claim.sourceSessionId,
           reuseCapture: claim.reuseCapture,
           claimToken: claim.claimToken,
         }),
@@ -2735,6 +2794,7 @@ export async function dispatchForkAgentSpawn(
             repoExpiries: launch.repoExpiries ?? [],
             gitRepoOwner: launch.gitRepoOwner,
             attemptId,
+            sourceSessionId: claim.sourceSessionId,
             reuseCapture: claim.reuseCapture,
             claimToken: claim.claimToken,
           },
@@ -2745,6 +2805,7 @@ export async function dispatchForkAgentSpawn(
       agentId: fork.id,
       runtimeId: rt.id,
       generation: fork.executionGeneration,
+      spawnIncarnationId: claim.spawnIncarnationId,
       snapshot: executionTarget.snapshot,
       worktreePath: fork.worktreePath,
     });
@@ -4680,37 +4741,44 @@ export async function dispatchSpawnFenced(
     expectedManagerAuthority?: boolean;
     linkedRepoOwners?: readonly LinkedRepoOwner[];
     gitRepoOwner?: LinkedRepoOwner;
+    repoExpiries?: readonly SpawnRepoExpiry[];
   },
   dispatch: () => void,
 ): Promise<void> {
   await db.transaction(async (tx) => {
-    // Session gate, account, credential integrations, project, then entity owners.
-    await opts.authority?.assertHeld(tx);
     const [scope] = await tx
-      .select({ projectId: tasks.projectId })
+      .select({ projectId: tasks.projectId, accountId: projects.accountId })
       .from(tasks)
+      .innerJoin(projects, eq(projects.id, tasks.projectId))
       .where(eq(tasks.id, opts.taskId))
       .limit(1);
     if (!scope) throw new SessionSupersededError("Task disappeared before spawn dispatch");
-    await lockNormalWorkAccounts(tx, { projectIds: [scope.projectId] });
+    const expiries = opts.repoExpiries ?? [];
+    const remoteAccounts = spawnCredentialAccounts(expiries);
+    await lockExecutionCredentialCoverage(tx, scope.accountId, remoteAccounts, async () => {
+      if (opts.authority) await opts.authority.assertHeld(tx);
+      else if (remoteAccounts.length) throw new SessionSupersededError("Spawn runtime session is missing");
+    });
+    await lockNormalWorkAccounts(tx, { accountIds: [scope.accountId] });
     await assertCoverageFences(tx, opts.coverageFences ?? []);
-    await lockNormalWorkProjects(tx, [scope.projectId]);
-    if (opts.gitRepoOwner) await assertSpawnGitProject(tx, scope.projectId, opts.gitRepoOwner);
-    if (opts.linkedRepoOwners?.length) {
-      if (!opts.expectedRuntimeId)
-        throw new SessionSupersededError("Linked repository runtime owner is missing");
-      await assertLinkedRepoWorkspaceOwners(tx, {
-        taskId: opts.taskId,
-        runtimeId: opts.expectedRuntimeId,
-        repos: opts.linkedRepoOwners,
-      });
+    const runtimeId = opts.expectedRuntimeId;
+    if (remoteAccounts.length && (!runtimeId || !(await lockRuntimeReachabilityForProject(
+      tx, runtimeId, scope.projectId, { accountId: scope.accountId },
+    )))) throw new SessionSupersededError("Runtime is no longer reachable by the task project");
+    await lockNormalWorkProjects(tx, [
+      scope.projectId,
+      ...expiries.flatMap(({ remote }) => remote ? [remote.witness.anchor.projectId] : []),
+    ]);
+    if (opts.gitRepoOwner && !hasBoundMainCredential(expiries))
+      await assertSpawnGitProject(tx, scope.projectId, opts.gitRepoOwner);
+    const legacyLinked = (opts.linkedRepoOwners ?? []).filter((repo) => !isBoundLinkedCredential(expiries, repo));
+    if (legacyLinked.length) {
+      if (!runtimeId) throw new SessionSupersededError("Linked repository runtime owner is missing");
+      for (const repo of legacyLinked) await assertLegacyLinkedSpawnAllowed(tx, repo.credentialProjectId);
+      await assertLinkedRepoWorkspaceOwners(tx, { taskId: opts.taskId, runtimeId, repos: legacyLinked });
     }
     const [task] = await tx
-      .select({
-        errorArchivedAt: tasks.errorArchivedAt,
-        kind: tasks.kind,
-        workflowId: tasks.workflowId,
-      })
+      .select()
       .from(tasks)
       .where(eq(tasks.id, opts.taskId))
       .for(TASK_ROW_LOCK)
@@ -4718,6 +4786,11 @@ export async function dispatchSpawnFenced(
     if (task === undefined) {
       throw new SessionSupersededError("Task disappeared before spawn dispatch");
     }
+    if (task.projectId !== scope.projectId)
+      throw new SessionSupersededError("Task project changed before spawn dispatch");
+    if (remoteAccounts.length && runtimeId && !(await lockRuntimeEligibilityForTask(
+      tx, runtimeId, { ...task, accountId: scope.accountId },
+    ))) throw new SessionSupersededError("Runtime placement changed before spawn dispatch");
     if (isPatHost(task)) throw new SessionSupersededError("PAT hosts cannot run agents");
     if (task.errorArchivedAt !== null) {
       throw new SessionSupersededError("Task was archived after it failed; spawn refused");
@@ -4733,7 +4806,7 @@ export async function dispatchSpawnFenced(
         intentionalStopAt: agents.intentionalStopAt,
       })
       .from(agents)
-      .where(eq(agents.id, opts.agentId))
+      .where(and(eq(agents.id, opts.agentId), eq(agents.taskId, opts.taskId)))
       .for("update")
       .limit(1);
     if (!row || row.executionGeneration !== opts.executionGeneration) {
@@ -4756,6 +4829,7 @@ export async function dispatchSpawnFenced(
     if (await readTaskExecutionPaused(tx, { taskId: opts.taskId, agentId: opts.agentId }))
       throw new TaskExecutionPausedBeforeDispatchError();
     await opts.lockOwners?.(tx);
+    await assertSpawnRepositoryCredentials(tx, task, row.executionRepo, expiries);
     dispatch();
   });
 }
@@ -5105,19 +5179,30 @@ export async function respawnAgent(
         });
   }
 
-  if (
-    opts?.firstStartLinkedRepos &&
-    opts.spawnAttempt?.credentialReissueRepo !== undefined &&
-    linkedRepos.some(
-      (repo) => credentialRepoIdentity(repo.repoUrl) === opts.spawnAttempt?.credentialReissueRepo,
-    )
-  ) {
-    linkedRepos = await refreshFrozenLinkedRepoCredentials(
-      db,
-      linkedRepos,
-      opts.spawnAttempt.credentialReissueRepo,
+  const reissueAttempt = opts?.spawnAttempt;
+  const reissueRepo = reissueAttempt?.credentialReissueRepo;
+  const reissueExpiries = reissueAttempt?.credentialReissueRoot
+    ? await readSpawnReissueExpiries(db, reissueAttempt)
+    : undefined;
+  const boundLinkedReissue = reissueExpiries?.filter(({ remote }) => remote?.linkedBranch !== undefined);
+  if (reissueRepo && boundLinkedReissue?.length) {
+    if (boundLinkedReissue.length !== linkedRepos.length)
+      throw new SessionSupersededError("Original linked spawn manifest changed");
+    linkedRepos = await restoreLinkedSpawnCredentials(
+      db, task.projectId, linkedRepos, boundLinkedReissue, reissueRepo,
     );
+  } else if (reissueRepo && linkedRepos.some(
+    (repo) => credentialRepoIdentity(repo.repoUrl) === reissueRepo,
+  )) {
+    linkedRepos = await refreshFrozenLinkedRepoCredentials(db, linkedRepos, reissueRepo);
   }
+  const mainExpiries = reissueExpiries?.filter(({ remote }) => remote && remote.linkedBranch === undefined);
+  const mainExpiry = mainExpiries?.[0];
+  const mainReissue = executionTarget.pinnedRepository && reissueExpiries
+    ? mainExpiries?.length === 1 && mainExpiry
+      ? restoreSpawnRepoCredential(executionTarget, mainExpiry)
+      : (() => { throw new SessionSupersededError("Original bound spawn credential is missing"); })()
+    : undefined;
 
   if (task.workflowId) {
     if (jwtRole === "coordinator") {
@@ -5447,7 +5532,9 @@ export async function respawnAgent(
           : undefined,
         actor: { userId: task.createdBy },
         wireName: agent.wireName,
-        fresh: opts?.spawnAttempt?.credentialReissueRoot !== undefined,
+        fresh: reissueExpiries !== undefined && !mainReissue,
+        renew: mainExpiry?.repoUrl === reissueRepo ? mainReissue : undefined,
+        retained: mainExpiry?.repoUrl !== reissueRepo ? mainReissue : undefined,
       }),
       linkedRepos,
       autoResumeOnQuota: opts?.autoResumeOnQuota ?? project.autoResumeOnQuota,
@@ -5478,6 +5565,7 @@ export async function respawnAgent(
                   gitRepoOwner: launch.gitRepoOwner,
                   authority: spawnAuthority ?? undefined,
                   coverageFences: launch.coverageFences,
+                  repoExpiries: launch.repoExpiries,
                 },
                 dispatch,
               )),
@@ -5495,6 +5583,7 @@ export async function respawnAgent(
                 linkedRepoOwners: launch.linkedRepoOwners,
                 gitRepoOwner: launch.gitRepoOwner,
                 coverageFences: [...(launch.coverageFences ?? [])],
+                repoExpiries: launch.repoExpiries,
               })
           : undefined),
     });
@@ -5503,6 +5592,7 @@ export async function respawnAgent(
       agentId: agent.id,
       runtimeId: rt.id,
       generation: spawnGeneration,
+      spawnIncarnationId: preparedSpawnIncarnationId ?? undefined,
       snapshot: executionTarget.snapshot,
       worktreePath: agent.worktreePath,
       authority: spawnAuthority ?? undefined,

@@ -1,3 +1,12 @@
+import { lockExecutionCredentialCoverage } from "@/server/git/remote-credentials";
+import {
+  assertLegacyLinkedSpawnAllowed,
+  assertSpawnRepositoryCredentials,
+  hasBoundMainCredential,
+  isBoundLinkedCredential,
+  spawnCredentialAccounts,
+  spawnRepoExpiriesSchema,
+} from "@/server/engine/spawn-repository-credentials";
 import {
   FIRST_START_PROVISION_FAILURE,
   FIRST_START_PROVISION_UNVERIFIED,
@@ -842,7 +851,6 @@ async function lockRuntimeStartDispatchOwners(
   },
 ): Promise<{ effect: TaskEffectRow; autoStartChargedAt?: SQL }> {
   return withLockSite("runtime start dispatch owners", async () => {
-    await input.authority.assertHeld(tx);
     const [scope] = await tx
       .select({
         projectId: tasks.projectId,
@@ -854,6 +862,10 @@ async function lockRuntimeStartDispatchOwners(
       .where(eq(tasks.id, input.attempt.taskId))
       .limit(1);
     if (!scope) throw new SessionSupersededError("Task disappeared before spawn dispatch");
+    const expiries = input.launch.repoExpiries ?? [];
+    await lockExecutionCredentialCoverage(tx, scope.accountId, spawnCredentialAccounts(expiries), () =>
+      input.authority.assertHeld(tx),
+    );
     await lockNormalWorkAccounts(tx, { accountIds: [scope.accountId] });
     await assertCoverageFences(tx, input.launch.coverageFences ?? []);
     // assertHeld above retains the authority gate; capacity still gets its own fresh row lock.
@@ -888,15 +900,21 @@ async function lockRuntimeStartDispatchOwners(
     )
       throw new SessionSupersededError("Runtime is no longer reachable by the task project");
     // Runtime capacity precedes project readers, including queued project writers.
-    await lockNormalWorkProjects(tx, [scope.projectId]);
-    // Credential integrations and project precede task/agent owners.
-    if (input.launch.gitRepoOwner)
+    await lockNormalWorkProjects(tx, [
+      scope.projectId,
+      ...expiries.flatMap(({ remote }) => remote ? [remote.witness.anchor.projectId] : []),
+    ]);
+    if (input.launch.gitRepoOwner && !hasBoundMainCredential(expiries))
       await assertSpawnGitProject(tx, scope.projectId, input.launch.gitRepoOwner);
-    if (input.launch.linkedRepoOwners?.length) {
+    const legacyLinked = (input.launch.linkedRepoOwners ?? []).filter((repo) =>
+      !isBoundLinkedCredential(expiries, repo),
+    );
+    if (legacyLinked.length) {
+      for (const repo of legacyLinked) await assertLegacyLinkedSpawnAllowed(tx, repo.credentialProjectId);
       await assertLinkedRepoWorkspaceOwners(tx, {
         taskId: input.attempt.taskId,
         runtimeId: input.attempt.runtimeId,
-        repos: input.launch.linkedRepoOwners,
+        repos: legacyLinked,
       });
     }
     if (input.attempt.goalStartWitness !== undefined) {
@@ -1028,6 +1046,7 @@ async function lockRuntimeStartDispatchOwners(
         throw new FirstStartSpawnOwnerStaleError(ownerFence.field);
       }
     }
+    await assertSpawnRepositoryCredentials(tx, task, agent.executionRepo, expiries);
     const committedLaunch = input.attempt.effectiveLaunch;
     if (committedLaunch !== undefined) {
       if (committedLaunch.runtimeId !== runtime.id)
@@ -1236,9 +1255,7 @@ const runtimeStartLaunchSchema = z.object({
   coverageFences: spawnCoverageSchema.optional(),
   gitRepoOwner: spawnRepoOwnerSchema.optional(),
   linkedRepoOwners: z.array(spawnRepoOwnerSchema).max(64).optional(),
-  repoExpiries: z
-    .array(z.object({ repoUrl: z.string(), expiresAt: z.string().nullable() }))
-    .optional(),
+  repoExpiries: spawnRepoExpiriesSchema.optional(),
 });
 type RuntimeStartLaunch = Pick<
   PreparedAgentLaunch,

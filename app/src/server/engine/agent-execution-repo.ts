@@ -421,7 +421,7 @@ function effectiveDelivery(task: TaskExecutionRepositoryInput) {
   return task.codeTarget === null ? task.deliveryCode : "required";
 }
 
-async function resolveAgentSnapshotTarget(
+export async function resolveAgentSnapshotTarget(
   db: AppDbOrTx,
   task: TaskExecutionRepositoryInput,
   snapshot: AgentExecutionRepo,
@@ -568,6 +568,7 @@ export async function buildExecutionSpawnGitConfig(
     actor?: GitActor;
     fresh?: boolean;
     renew?: ExecutionFetchCredential;
+    retained?: ExecutionFetchCredential;
   },
 ): Promise<GitConfigInput | null> {
   if (target.snapshot.kind === "scratch") return null;
@@ -583,13 +584,14 @@ export async function buildExecutionSpawnGitConfig(
     if (
       !pinnedRepositoryMatchesSnapshot(pinned, target.snapshot) ||
       (args.fresh && !args.renew) ||
-      (args.renew && args.renew.witness.transportUrl !== effectiveRepoUrl)
+      (args.renew && args.renew.witness.transportUrl !== effectiveRepoUrl) ||
+      (args.retained && args.retained.witness.transportUrl !== effectiveRepoUrl)
     )
       throw new ExecutionRepoUnavailableError();
     await assertPinnedRepositoryReady(db, pinned);
     const credential = args.renew
       ? await renewExecutionFetchCredential(db, pinned, args.renew)
-      : await prepareExecutionFetchCredential(db, pinned, args.actor, effectiveRepoUrl);
+      : args.retained ?? await prepareExecutionFetchCredential(db, pinned, args.actor, effectiveRepoUrl);
     repo = {
       repoUrl: effectiveRepoUrl,
       gitProvider: verifiedOwner.provider,
@@ -603,7 +605,7 @@ export async function buildExecutionSpawnGitConfig(
     };
   } else {
     if (
-      args.renew ||
+      args.renew || args.retained ||
       !snapshotMatchesProject(target.snapshot, target.project) ||
       taskRepositoryExecutionEnabled() ||
       (await projectHasRepositoryRows(db, target.project.id))
