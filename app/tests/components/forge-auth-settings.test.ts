@@ -106,6 +106,7 @@ import {
   UnconfirmedIntegrationAccessError,
 } from "@/components/settings/integration-settings-views";
 import { SettingsFormActions } from "@/components/ui/settings";
+import { resetClientCacheGeneration } from "@/lib/client-cache/generation";
 import { clearSessionFlags } from "@/lib/session-flags";
 import { isNonPersistedQuery } from "@/lib/client-cache/policy";
 import { repositoryCoordinates } from "@/server/git/repo-url";
@@ -4282,76 +4283,144 @@ describe("Git personal access tokens", () => {
       expect(mountAdd().html()).not.toContain("settings-git-pat-create-");
     });
 
-    it("fences a lost create behind a duplicate warning that only Add anyway lifts", async () => {
-      mocks.pat.probe.mockResolvedValue(proof);
-      mocks.pat.create.mockRejectedValueOnce(transportFailure());
-      mocks.pat.listData.mockReturnValue([{ id: "old" }]);
-      const success = vi.spyOn(toast, "success").mockImplementation(() => "");
-      try {
-        const form = mountAdd();
-        await verifyDraft(form);
-        form.submit();
-        await drain();
-        expect(mocks.pat.create).toHaveBeenCalledOnce();
-        const warning =
-          "A token may have been added, but its response was lost. Check the token list for it before adding another: adding again may create a duplicate token that you'd need to remove.";
-        let html = form.html();
-        expect(html).toContain('data-testid="settings-git-pat-create-unconfirmed"');
-        expect(plain(html)).toContain(warning);
-        expect(html).not.toContain('data-testid="settings-git-pat-error"');
-        expect(form.saveDisabled()).toBe(true);
-
-        // The list shows the same warning and can reload, but a listed token
-        // with this owner and repositories may be another admin's: nothing settles.
-        const notice = mount(GitPatCreateFenceNotice, { accountId });
-        expect(plain(notice.html())).toContain(warning);
-        expect(notice.html()).not.toContain("settings-git-pat-add-anyway");
-        mocks.pat.listData.mockReturnValue([{ id: "old" }, { id: integrationId }]);
-        clickNotice(notice, "settings-git-pat-check-list");
-        await drain();
-        expect(mocks.pat.confirmList).toHaveBeenCalledOnce();
-        expect(notice.html()).toContain('data-testid="settings-git-pat-create-unconfirmed"');
-        mocks.pat.confirmList.mockRejectedValueOnce(new Error("offline"));
-        clickNotice(notice, "settings-git-pat-check-list");
-        await drain();
-        expect(text(notice.html())).toContain("The token list could not be loaded.");
-        expect(success).not.toHaveBeenCalled();
-        expect(mocks.pat.subview?.close).not.toHaveBeenCalled();
-
-        const reopened = mountAdd();
-        expect(reopened.html()).toContain('data-testid="settings-git-pat-create-unconfirmed"');
-        expect(reopened.saveDisabled()).toBe(true);
-        reopened.submit();
-        form.submit();
-        await drain();
-        expect(mocks.pat.create).toHaveBeenCalledOnce();
-
-        mocks.pat.create.mockResolvedValue({ integrationId });
-        clickFence(form, "settings-git-pat-add-anyway");
-        html = form.html();
-        expect(html).not.toContain("settings-git-pat-create-");
-        expect(form.saveDisabled()).toBe(false);
-        expect(notice.html()).toBe("");
-        form.submit();
-        form.submit();
-        await drain();
-        expect(mocks.pat.create).toHaveBeenCalledTimes(2);
-        expect(success).toHaveBeenCalledWith("Personal access token added");
-        expect(mocks.pat.subview?.close).toHaveBeenCalledWith(7);
-      } finally {
-        success.mockRestore();
-      }
-    });
-
-    it("keeps only an opaque flag for the admin who lost a create, across a reload", async () => {
-      const storage = memoryStorage();
-      vi.stubGlobal("window", { sessionStorage: storage });
+    const lostWarning =
+      "A token may have been added, but its response was lost. Reload the token list and look for it before adding another: adding again may create a duplicate token that you'd need to remove.";
+    /** Loses the response of a verified draft's create, leaving that form open. */
+    async function loseCreate() {
       mocks.pat.probe.mockResolvedValue(proof);
       mocks.pat.create.mockRejectedValueOnce(transportFailure());
       const form = mountAdd();
       await verifyDraft(form);
       form.submit();
       await drain();
+      return form;
+    }
+    const anywayDisabled = (view: { html: () => string }) =>
+      buttonDisabled(view.html(), "settings-git-pat-add-anyway");
+
+    it("unlocks Add anyway only after this form's confirmed reload shows the token list", async () => {
+      mocks.pat.listData.mockReturnValue([
+        { id: "old", gitProvider: "gitlab", status: "verified" },
+        { id: integrationId, gitProvider: "github", status: "verified" },
+      ]);
+      const success = vi.spyOn(toast, "success").mockImplementation(() => "");
+      try {
+        const form = await loseCreate();
+        expect(mocks.pat.create).toHaveBeenCalledOnce();
+        let html = form.html();
+        expect(html).toContain('data-testid="settings-git-pat-create-unconfirmed"');
+        expect(plain(html)).toContain(lostWarning);
+        expect(html).not.toContain('data-testid="settings-git-pat-error"');
+        expect(form.saveDisabled()).toBe(true);
+        // Nothing reviewed yet: the override is locked and pressing it does nothing.
+        expect(anywayDisabled(form)).toBe(true);
+        clickFence(form, "settings-git-pat-add-anyway");
+        expect(form.saveDisabled()).toBe(true);
+
+        // The list's own reload refreshes the list, but this form saw nothing of it.
+        const notice = mount(GitPatCreateFenceNotice, { accountId });
+        expect(plain(notice.html())).toContain(lostWarning);
+        expect(notice.html()).not.toContain("settings-git-pat-add-anyway");
+        clickNotice(notice, "settings-git-pat-check-list");
+        await drain();
+        expect(mocks.pat.confirmList).toHaveBeenCalledOnce();
+        expect(anywayDisabled(form)).toBe(true);
+
+        // A failed reload in the form keeps it locked and says so.
+        mocks.pat.confirmList.mockRejectedValueOnce(new Error("offline"));
+        clickFence(form, "settings-git-pat-check-list");
+        await drain();
+        html = form.html();
+        expect(text(html)).toContain("The token list could not be loaded.");
+        expect(html).not.toContain("settings-git-pat-reviewed-list");
+        expect(anywayDisabled(form)).toBe(true);
+        expect(form.saveDisabled()).toBe(true);
+
+        // A confirmed reload lists every token for review; no row settles anything.
+        clickFence(form, "settings-git-pat-check-list");
+        await drain();
+        expect(mocks.pat.confirmList).toHaveBeenCalledTimes(3);
+        html = form.html();
+        expect(html).toContain('data-testid="settings-impact-list"');
+        expect(plain(html)).toContain("2 tokens on this account");
+        expect(plain(html)).toContain("GitLab PAT · old");
+        expect(plain(html)).toContain("GitHub PAT · 0a1b2c3d");
+        expect(html).toContain('data-testid="settings-git-pat-create-unconfirmed"');
+        expect(form.saveDisabled()).toBe(true);
+        expect(anywayDisabled(form)).toBe(false);
+
+        clickFence(form, "settings-git-pat-add-anyway");
+        html = form.html();
+        // The shared warning stays until the send: the list still shows it.
+        expect(html).toContain('data-testid="settings-git-pat-create-unconfirmed"');
+        expect(html).toContain('data-testid="settings-git-pat-override"');
+        expect(plain(notice.html())).toContain(lostWarning);
+        expect(form.saveDisabled()).toBe(false);
+
+        mocks.pat.create.mockResolvedValue({ integrationId });
+        form.submit();
+        form.submit();
+        await drain();
+        expect(mocks.pat.create).toHaveBeenCalledTimes(2);
+        expect(success).toHaveBeenCalledWith("Personal access token added");
+        expect(mocks.pat.subview?.close).toHaveBeenCalledWith(7);
+        expect(notice.html()).toBe("");
+      } finally {
+        success.mockRestore();
+      }
+    });
+
+    it("keeps the warning when Add anyway is abandoned before a send, across Cancel and a reload", async () => {
+      const storage = memoryStorage();
+      vi.stubGlobal("window", { sessionStorage: storage });
+      const form = await loseCreate();
+      clickFence(form, "settings-git-pat-check-list");
+      await drain();
+      clickFence(form, "settings-git-pat-add-anyway");
+      expect(form.saveDisabled()).toBe(false);
+      // Cancel: the form goes, its choice with it.
+      form.unmount();
+      const reopened = mountAdd();
+      expect(plain(reopened.html())).toContain(lostWarning);
+      expect(reopened.saveDisabled()).toBe(true);
+      expect(anywayDisabled(reopened)).toBe(true);
+      expect(storage.getItem(createFlag())).toBe("1");
+
+      // A reload of the tab: only the flag is left, and it still locks Add.
+      clickFence(reopened, "settings-git-pat-check-list");
+      await drain();
+      clickFence(reopened, "settings-git-pat-add-anyway");
+      resetGitPatFences();
+      reopened.unmount();
+      const reloaded = mountAdd();
+      expect(plain(reloaded.html())).toContain(lostWarning);
+      expect(anywayDisabled(reloaded)).toBe(true);
+      reloaded.submit();
+      await drain();
+      expect(mocks.pat.create).toHaveBeenCalledOnce();
+    });
+
+    it("keeps the earlier lost create when the add-anyway send is refused", async () => {
+      const form = await loseCreate();
+      clickFence(form, "settings-git-pat-check-list");
+      await drain();
+      clickFence(form, "settings-git-pat-add-anyway");
+      mocks.pat.create.mockRejectedValueOnce(patRefusal("credential_rejected"));
+      form.submit();
+      await drain();
+      expect(mocks.pat.create).toHaveBeenCalledTimes(2);
+      const html = form.html();
+      expect(plain(html)).toContain(lostWarning);
+      expect(html).not.toContain("settings-git-pat-override");
+      // The choice was spent on that send: another needs a new review.
+      expect(anywayDisabled(form)).toBe(true);
+      expect(form.saveDisabled()).toBe(true);
+    });
+
+    it("keeps only an opaque flag for the admin who lost a create, across a reload", async () => {
+      const storage = memoryStorage();
+      vi.stubGlobal("window", { sessionStorage: storage });
+      await loseCreate();
       // Presence only: no host, owner, repository or token ID leaves the page.
       expect(storage.length).toBe(1);
       expect(storage.key(0)).toBe(createFlag());
@@ -4367,10 +4436,6 @@ describe("Git personal access tokens", () => {
       mocks.viewer = { id: "member-2", name: "Member", email: "m@example.test", image: null };
       expect(mountAdd().html()).not.toContain("settings-git-pat-create-");
       expect(mount(GitPatCreateFenceNotice, { accountId }).html()).toBe("");
-
-      mocks.viewer = { id: "admin-1", name: "Admin", email: "admin@example.test", image: null };
-      clickFence(reloaded, "settings-git-pat-add-anyway");
-      expect(storage.getItem(createFlag())).toBeNull();
     });
 
     it("drops a viewer's lost create once the session changes", () => {
@@ -4378,9 +4443,31 @@ describe("Git personal access tokens", () => {
       vi.stubGlobal("window", { sessionStorage: storage });
       storage.setItem(createFlag(), "1");
       expect(mountAdd().html()).toContain('data-testid="settings-git-pat-create-unconfirmed"');
+      // What the client cache purge does on sign-in and sign-out.
+      resetClientCacheGeneration();
       clearSessionFlags();
-      resetGitPatFences();
       expect(mountAdd().html()).not.toContain("settings-git-pat-create-");
+    });
+
+    it("records nothing for a create that ends after the session changed", async () => {
+      const storage = memoryStorage();
+      vi.stubGlobal("window", { sessionStorage: storage });
+      mocks.pat.probe.mockResolvedValue(proof);
+      const created = deferred<{ integrationId: string }>();
+      mocks.pat.create.mockReturnValue(created.promise);
+      const form = mountAdd();
+      await verifyDraft(form);
+      form.submit();
+      expect(storage.getItem(createFlag())).toBe("1");
+      // Back, then sign out while the create is still on its way.
+      form.unmount();
+      resetClientCacheGeneration();
+      clearSessionFlags();
+      created.reject(transportFailure());
+      await drain();
+      expect(storage.length).toBe(0);
+      expect(mountAdd().html()).not.toContain("settings-git-pat-create-");
+      expect(mount(GitPatCreateFenceNotice, { accountId }).html()).toBe("");
     });
 
     it("mirrors a pending create to session storage and clears it once it lands", async () => {
@@ -5322,6 +5409,15 @@ describe("Git personal access tokens", () => {
       expect(html).toContain('data-testid="settings-git-pat-repair-lost"');
       expect(html).toContain('data-testid="settings-git-pat-detail"');
       expect(mocks.pat.setAccess).toHaveBeenCalledOnce();
+
+      // Deletion starts on a kept project elsewhere and a later read shows it:
+      // the outcome described the earlier access, so it goes.
+      mocks.pat.get = {
+        data: patDetail({ unavailableGrants: [{ projectId: "p1", projectSlug: "api" }] }),
+        ...ok,
+      };
+      expect(view.root().props.repairOutcome).toBeNull();
+      expect(view.html()).not.toContain("settings-git-pat-repair-lost");
     });
 
     it("says a lost repair left the grants when the current read still shows them", async () => {

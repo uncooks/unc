@@ -8,6 +8,11 @@ import { toast } from "sonner";
 import superjson from "superjson";
 import { trpc } from "@/components/providers";
 import { useViewer } from "@/contexts/viewer";
+import {
+  clientCacheGeneration,
+  isClientCacheGeneration,
+  onClientCacheReset,
+} from "@/lib/client-cache/generation";
 import { readSessionFlag, writeSessionFlag } from "@/lib/session-flags";
 import {
   KbsKeyPendingNotice,
@@ -263,12 +268,14 @@ function sameIds(left: readonly string[], right: readonly string[]): boolean {
  * - create `pending`: the create is on its way from this page.
  * - create `unknown`: its response was lost; the server may or may not have
  *   it. No read settles that: a listed token with the same owner and
- *   repositories can be another admin's, so only an explicit "Add anyway",
- *   after the duplicate warning, lifts it.
+ *   repositories can be another admin's. An Add form lets one more create
+ *   replace it only after its own confirmed reload of the token list and an
+ *   explicit "Add anyway"; until that create is sent, the warning stays.
  * - remove `unknown`: a confirmed read of the token settles it.
  *
- * Fences belong to the viewer that wrote them. A create fence also survives a
- * reload of its tab as an opaque session flag, cleared on any session change.
+ * Fences belong to the viewer and the client session that wrote them: a
+ * session change drops them, and a write that ends after it records nothing.
+ * A create fence also survives a reload of its tab as an opaque session flag.
  */
 type GitPatFence =
   | { kind: "create"; state: "pending" | "unknown" }
@@ -279,12 +286,15 @@ interface FenceSlot {
   viewerId: string;
   /** The session flag mirroring this fence across a reload, if it has one. */
   flag: string | null;
+  /** The client cache generation the slot was taken in; a later one ignores its writes. */
+  generation: number;
 }
 
 const createFenceSlot = (viewerId: string, accountId: string): FenceSlot => ({
   key: `create:${viewerId}:${accountId}`,
   viewerId,
   flag: `gitPatCreate:${accountId}`,
+  generation: clientCacheGeneration(),
 });
 const removeFenceSlot = (
   viewerId: string,
@@ -294,10 +304,22 @@ const removeFenceSlot = (
   key: `remove:${viewerId}:${accountId}:${integrationId}`,
   viewerId,
   flag: null,
+  generation: clientCacheGeneration(),
 });
 
 const fences = new Map<string, GitPatFence>();
 const fenceListeners = new Set<() => void>();
+
+function notifyFences(): void {
+  for (const listener of fenceListeners) listener();
+}
+
+// Sign-in and sign-out purge the client cache: the outgoing viewer's fences go
+// with it (their session flags are cleared by the purge itself).
+onClientCacheReset(() => {
+  fences.clear();
+  notifyFences();
+});
 
 function readFence(slot: FenceSlot): GitPatFence | undefined {
   const held = fences.get(slot.key);
@@ -308,16 +330,23 @@ function readFence(slot: FenceSlot): GitPatFence | undefined {
   return restored;
 }
 
+/** Records nothing once the session the slot was taken in has ended. */
 function writeFence(slot: FenceSlot, fence: GitPatFence | null): void {
+  if (!isClientCacheGeneration(slot.generation)) return;
   if (fence) fences.set(slot.key, fence);
   else fences.delete(slot.key);
   if (slot.flag) writeSessionFlag(slot.viewerId, slot.flag, fence !== null);
-  for (const listener of fenceListeners) listener();
+  notifyFences();
 }
 
-/** Takes the fence only when none is held; false means another write is open. */
-function acquireFence(slot: FenceSlot, fence: GitPatFence): boolean {
-  if (readFence(slot)) return false;
+/**
+ * Takes the fence when none is held, or when `replaces` names the one held;
+ * false means another write is open or the session has ended.
+ */
+function acquireFence(slot: FenceSlot, fence: GitPatFence, replaces?: GitPatFence): boolean {
+  if (!isClientCacheGeneration(slot.generation)) return false;
+  const held = readFence(slot);
+  if (held && (held.kind !== replaces?.kind || held.state !== replaces.state)) return false;
   writeFence(slot, fence);
   return true;
 }
@@ -340,7 +369,7 @@ function useFence(slot: FenceSlot): GitPatFence | undefined {
 /** Test seam: forget every fence held in memory, as a page reload does. */
 export function resetGitPatFences(): void {
   fences.clear();
-  for (const listener of fenceListeners) listener();
+  notifyFences();
 }
 
 /** What a token needs before verification can succeed, per provider. */
@@ -758,7 +787,13 @@ function GitPatProjectsFailed({
   );
 }
 
-/** The viewer's open or lost create on this account, and a reload of the token list. */
+type GitPatListRow = GitPatOutputs["list"][number];
+
+/**
+ * The viewer's open or lost create on this account, and the reload that lets
+ * an admin look for it. The reloaded list is shown, never matched: only after
+ * a confirmed reload can "Add anyway" allow one more create from this form.
+ */
 function useCreateFence(accountId: string) {
   const utils = trpc.useUtils();
   const slot = createFenceSlot(useViewer()?.id ?? "", accountId);
@@ -769,6 +804,9 @@ function useCreateFence(accountId: string) {
   );
   const [checking, setChecking] = useState(false);
   const [checkError, setCheckError] = useState<string | null>(null);
+  // The token list as this form's own confirmed reload returned it.
+  const [reviewed, setReviewed] = useState<readonly GitPatListRow[] | null>(null);
+  const [override, setOverride] = useState(false);
   const live = useRef(true);
   useEffect(() => {
     live.current = true;
@@ -776,19 +814,26 @@ function useCreateFence(accountId: string) {
       live.current = false;
     };
   }, []);
+  const lost = fence?.kind === "create" && fence.state === "unknown";
 
   return {
     slot,
     fence: fence?.kind === "create" ? fence : undefined,
     checking,
     checkError,
-    /** Reloads the token list for the admin to look through; it settles nothing. */
+    reviewed: lost ? reviewed : null,
+    /** The admin chose to add anyway after reviewing; spent by the next send. */
+    overriding: lost && reviewed !== null && override,
     reloadList: async (): Promise<void> => {
       if (checking) return;
       setChecking(true);
       setCheckError(null);
+      // A failed reload leaves nothing reviewed: Add anyway locks again.
+      setReviewed(null);
+      setOverride(false);
       try {
         await confirm();
+        if (live.current) setReviewed(utils.accountGitPat.list.getData(input) ?? []);
       } catch {
         if (live.current) setCheckError("The token list could not be loaded.");
       } finally {
@@ -796,15 +841,23 @@ function useCreateFence(accountId: string) {
       }
     },
     addAnyway: () => {
-      writeFence(slot, null);
+      if (reviewed !== null) setOverride(true);
+    },
+    spendOverride: () => {
+      setOverride(false);
+      setReviewed(null);
     },
   };
 }
 
 const CREATE_UNKNOWN_TEXT =
-  "A token may have been added, but its response was lost. Check the token list for it before adding another: adding again may create a duplicate token that you'd need to remove.";
+  "A token may have been added, but its response was lost. Reload the token list and look for it before adding another: adding again may create a duplicate token that you'd need to remove.";
 
-/** The Add form's view of an open or lost create: another one needs an explicit "Add anyway". */
+/**
+ * The Add form's view of an open or lost create. A lost one keeps Save locked
+ * until this form reloads the token list, shows it, and the admin picks
+ * "Add anyway"; the warning stays until that create is sent.
+ */
 function GitPatCreateFenceCallout({ fence }: { fence: ReturnType<typeof useCreateFence> }) {
   const state = fence.fence?.state;
   if (!state) return null;
@@ -819,6 +872,7 @@ function GitPatCreateFenceCallout({ fence }: { fence: ReturnType<typeof useCreat
         adding another.
       </p>
     );
+  const { reviewed } = fence;
   return (
     <SettingsAttentionCallout
       className={PAT_CALLOUT}
@@ -826,10 +880,50 @@ function GitPatCreateFenceCallout({ fence }: { fence: ReturnType<typeof useCreat
     >
       <span className="flex flex-col gap-2">
         <span>{CREATE_UNKNOWN_TEXT}</span>
-        <span>
+        {fence.checkError ? <span role="alert">{fence.checkError}</span> : null}
+        {reviewed ? (
+          <ImpactList label="Tokens on this account">
+            <span className="flex flex-col gap-1.5" data-testid="settings-git-pat-reviewed-list">
+              <span className="font-semibold">
+                {reviewed.length === 1
+                  ? "1 token on this account"
+                  : `${reviewed.length} tokens on this account`}
+              </span>
+              {reviewed.length > 0 ? (
+                <ul className="list-disc space-y-1 pl-5">
+                  {reviewed.map((row) => (
+                    <li key={row.id}>
+                      {gitPatName(row.gitProvider)} · {gitPatShortId(row.id)}
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+            </span>
+          </ImpactList>
+        ) : null}
+        {fence.overriding ? (
+          <span role="status" data-testid="settings-git-pat-override">
+            Save adds another token, even if the first one was added.
+          </span>
+        ) : null}
+        <span className="flex flex-wrap gap-2">
           <button
             type="button"
             className="btn btn-ghost"
+            disabled={fence.checking}
+            onClick={() => {
+              void fence.reloadList();
+            }}
+            data-testid="settings-git-pat-check-list"
+          >
+            <PendingIcon pending={fence.checking} icon={RefreshCw} />
+            Reload the token list
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            disabled={!reviewed || fence.checking || fence.overriding}
+            aria-pressed={fence.overriding}
             onClick={fence.addAnyway}
             data-testid="settings-git-pat-add-anyway"
           >
@@ -935,7 +1029,8 @@ export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onD
     else onDone();
   };
   const createFence = useCreateFence(accountId);
-  const fenced = createFence.fence !== undefined;
+  // A lost create locks this form until the admin reviewed the list and chose to add anyway.
+  const fenced = createFence.fence !== undefined && !createFence.overriding;
   const frozen = pending || fenced;
   const projectsReady = projectsStatus === "ready" && recheck === "idle";
 
@@ -1011,9 +1106,14 @@ export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onD
     const draft = verified;
     if (!draft || pending || probing || fenced || !projectsReady) return;
     const slot = createFence.slot;
+    const lost: GitPatFence = { kind: "create", state: "unknown" };
     // Taken before the request leaves: a second Add, even a reopened one,
-    // cannot send while this outcome is open.
-    if (!acquireFence(slot, { kind: "create", state: "pending" })) return;
+    // cannot send while this outcome is open. Adding anyway replaces the lost
+    // create's fence, and spends the choice on this one send.
+    const overriding = createFence.overriding;
+    if (!acquireFence(slot, { kind: "create", state: "pending" }, overriding ? lost : undefined))
+      return;
+    if (overriding) createFence.spendOverride();
     setError(null);
     setDropped([]);
     const projectIds = [...selected.keys()].filter((id) => liveIds.has(id));
@@ -1028,6 +1128,8 @@ export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onD
       })
       .then(
         () => {
+          // Signed out or in since: that session's create is not this page's to report.
+          if (!isClientCacheGeneration(slot.generation)) return;
           writeFence(slot, null);
           toast.success("Personal access token added");
           void utils.accountGitPat.list.invalidate({ accountId });
@@ -1035,8 +1137,10 @@ export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onD
         },
         // eslint-disable-next-line @typescript-eslint/no-restricted-types -- reads caught values.
         (failure: unknown) => {
-          // No structured answer: the server may still add it.
-          writeFence(slot, isTransportError(failure) ? { kind: "create", state: "unknown" } : null);
+          if (!isClientCacheGeneration(slot.generation)) throw failure;
+          // No structured answer: the server may still add it. A refused
+          // add-anyway leaves the earlier lost create as unknown as it was.
+          writeFence(slot, isTransportError(failure) || overriding ? lost : null);
           void utils.accountGitPat.list.invalidate({ accountId });
           throw failure;
         },
@@ -1564,6 +1668,8 @@ function GitPatUnavailableGrants({
             </AlertDialogCancel>
             <AlertDialogAction
               variant="destructive"
+              // The raw destructive tone is a fill colour; as label text on its wash it fails contrast.
+              className="text-tone-error-text"
               disabled={stage !== "confirming"}
               data-testid="settings-git-pat-remove-unavailable-confirm"
               onClick={(event) => {
@@ -1682,6 +1788,7 @@ function GitPatRemoveControl({
             {stage === "stale" ? null : (
               <AlertDialogAction
                 variant="destructive"
+                className="text-tone-error-text"
                 disabled={stage !== "ready"}
                 data-testid="settings-git-pat-remove-confirm"
                 onClick={(event) => {
@@ -2100,6 +2207,19 @@ function GitPatRemoveUnconfirmed({
   );
 }
 
+/**
+ * The access a lost repair's outcome describes. Deletion can start on a kept
+ * project without moving either revision, so the grants are part of it.
+ */
+function repairBasis(detail: GitPatDetail): string {
+  return JSON.stringify([
+    detail.lifecycleRevision,
+    detail.accessRevision,
+    [...detail.grantedProjectIds].sort(),
+    detail.unavailableGrants.map((grant) => grant.projectId).sort(),
+  ]);
+}
+
 function isDenied(error: { data?: { code?: string } | null } | null): boolean {
   const code = error?.data?.code;
   return code === "FORBIDDEN" || code === "NOT_FOUND";
@@ -2167,7 +2287,11 @@ export function GitPatDetailSubview({
   // A grant repair whose response was lost. Held here, not in the repair
   // control: a failed read replaces the token view, and the report must stay.
   const [lostRepair, setLostRepair] = useState<
-    { stage: "checking" } | { stage: "failed" } | { stage: "read"; outcome: string } | null
+    | { stage: "checking" }
+    | { stage: "failed" }
+    // `basis` is the access the outcome was read from: it is shown only while that is current.
+    | { stage: "read"; outcome: string; basis: string }
+    | null
   >(null);
   const live = useRef(true);
   useEffect(() => {
@@ -2292,6 +2416,7 @@ export function GitPatDetailSubview({
     if (!live.current) return;
     setLostRepair({
       stage: "read",
+      basis: repairBasis(fresh),
       outcome:
         fresh.unavailableGrants.length === 0
           ? "The removal's response was lost. The current access no longer includes projects being deleted."
@@ -2558,7 +2683,11 @@ export function GitPatDetailSubview({
       actions={actions}
       busy={committed !== null}
       notice={review === "notice" ? REVIEW_NOTICE : null}
-      repairOutcome={lostRepair?.stage === "read" ? lostRepair.outcome : null}
+      repairOutcome={
+        lostRepair?.stage === "read" && lostRepair.basis === repairBasis(query.data)
+          ? lostRepair.outcome
+          : null
+      }
     />
   );
 }
