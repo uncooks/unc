@@ -13,6 +13,8 @@ pub(crate) struct SessionLocator {
     pub git: bool,
     pub cwd: Option<DurableRelativePath>,
     pub rollout: Option<DurableRelativePath>,
+    #[serde(default)]
+    pub execution: Option<SessionExecution>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -60,7 +62,8 @@ pub(crate) fn eligible(r: &ExitedAgentRecord) -> bool {
 
 #[derive(Default, Debug)]
 pub(super) struct Sidecars {
-    sessions: BTreeMap<String, SessionLocator>,
+    pub(super) sessions: BTreeMap<String, SessionLocator>,
+    pub(super) session_journal: session::SessionJournal,
     cleanups: HashMap<Uuid, Reconciliation>,
 }
 impl Sidecars {
@@ -75,6 +78,9 @@ impl Sidecars {
         }
     }
     pub(super) fn load(&mut self, dir: &OwnedFd, name: &str) -> io::Result<bool> {
+        if self.session_journal.load(dir, name)? {
+            return Ok(true);
+        }
         if !name.starts_with(PREFIX) {
             return Ok(false);
         }
@@ -148,6 +154,10 @@ impl DurableSignalOutbox {
                 git: r.bare_repo.is_some(),
                 cwd: r.worktree.clone(),
                 rollout: r.live_session_facts.codex_rollout.clone(),
+                execution: self.exited.sidecars.session_journal.execution(&r.agent_id)
+                    .filter(|e| Some(e.key.generation) == r.execution_generation
+                        && Some(e.key.incarnation) == r.spawn_incarnation_id)
+                    .cloned(),
             }))?;
         }
         Ok(())
@@ -158,6 +168,15 @@ impl DurableSignalOutbox {
         self.exited.sidecars.insert(c);
         Ok(())
     }
+    pub(super) fn retire_session_locator(&mut self, agent: &str, expected: Uuid) -> io::Result<()> {
+        if let Some(l) = self.exited.sidecars.sessions.get(agent)
+            .filter(|l| l.revision == expected).cloned()
+        {
+            self.unlink_sidecar(Sidecar::Session(l))?;
+        }
+        Ok(())
+    }
+
     fn unlink_sidecar(&mut self, c: Sidecar) -> io::Result<()> {
         match unlink_name(&self.dir, c.name()) {
             Ok(()) => {}
@@ -375,6 +394,36 @@ impl DurableSignalStore {
             .await
             .map_err(|_| redacted_error("retained retirement failed"))?
     }
+    pub(crate) async fn persist_exact_session_locator(
+        &self,
+        record: Option<ExitedAgentRecord>,
+        execution: SessionExecution,
+    ) -> io::Result<()> {
+        self.writer.run(move |o| {
+            let rank = (execution.key.generation, record.as_ref().and_then(|r| r.ordinal).unwrap_or(0));
+            let revision = record.as_ref().and_then(|r| r.signal_id).unwrap_or(execution.key.incarnation);
+            if let Some(old) = o.exited.sidecars.sessions.get(&execution.key.agent_id) {
+                if (old.generation, old.ordinal) > rank {
+                    return Err(redacted_error("newer session locator already exists"));
+                }
+                if (old.generation, old.ordinal) == rank && old.execution.is_some() {
+                    return if old.execution.as_ref() == Some(&execution) { Ok(()) }
+                        else { Err(redacted_error("conflicting exact session locator")) };
+                }
+            }
+            o.write_sidecar(Sidecar::Session(SessionLocator {
+                agent_id: execution.key.agent_id.clone(),
+                revision,
+                generation: rank.0,
+                ordinal: rank.1,
+                git: execution.repo.is_some(),
+                cwd: record.as_ref().and_then(|r| r.worktree.clone()),
+                rollout: record.and_then(|r| r.live_session_facts.codex_rollout),
+                execution: Some(execution),
+            }))
+        }).await.map_err(|_| redacted_error("exact session locator persistence failed"))?
+    }
+
     pub(crate) async fn session_locator(&self, id: String) -> io::Result<Option<SessionLocator>> {
         self.writer
             .run(move |o| o.exited.sidecars.sessions.get(&id).cloned())
@@ -383,19 +432,7 @@ impl DurableSignalStore {
     }
     pub(crate) async fn retire_locator(&self, id: String, expected: Uuid) -> io::Result<()> {
         self.writer
-            .run(move |o| {
-                if let Some(l) = o
-                    .exited
-                    .sidecars
-                    .sessions
-                    .get(&id)
-                    .filter(|l| l.revision == expected)
-                    .cloned()
-                {
-                    o.unlink_sidecar(Sidecar::Session(l))?
-                }
-                Ok(())
-            })
+            .run(move |o| o.retire_session_locator(&id, expected))
             .await
             .map_err(|_| redacted_error("session locator retirement failed"))?
     }

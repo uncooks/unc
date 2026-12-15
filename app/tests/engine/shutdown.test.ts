@@ -415,6 +415,11 @@ describe("replica relays across a simultaneous restart", () => {
             type: "FetchRepo",
             agentId: "42",
             repoUrl: "https://example.com/repo",
+            verifiedOwner: {
+              provider: "github",
+              forgeOrigin: "https://example.com",
+              repositoryId: "42",
+            },
             gitToken: null,
             authScheme: null,
             branch: "main",

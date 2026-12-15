@@ -1466,3 +1466,384 @@ async fn review_checkout_detaches_validator_worktree_across_spawn_live_and_resum
     assert_eq!(git_head(&path), first);
     assert_eq!(fs::read_to_string(path.join("notes.txt")).unwrap(), "kept");
 }
+
+/// Seed the compacted on-disk record of an acknowledged v35 park. v35 kept a
+/// relative checkout and inode witness, but no repository ID or absolute cwd.
+fn write_v35_parked_exit(
+    root: &std::path::Path,
+    runtime_id: &str,
+    repos: &std::path::Path,
+    cwd: &std::path::Path,
+    bare: &std::path::Path,
+    agent: &AgentId,
+    incarnation: uuid::Uuid,
+) {
+    use serde_json::json;
+    use unc_runtime::safe_remove::PinnedRoot;
+
+    let recorded_path = |parent: &std::path::Path, relative: &std::path::Path, pin_leaf| {
+        let root = PinnedRoot::admit(parent, true).unwrap();
+        let (root_device, root_inode) = root.identity().unwrap();
+        let (target_device, target_inode) = if pin_leaf {
+            root.directory_identity(relative).unwrap().unwrap()
+        } else {
+            (0, 0)
+        };
+        json!({
+            "relative": relative,
+            "rootDevice": root_device, "rootInode": root_inode,
+            "targetDevice": target_device, "targetInode": target_inode,
+        })
+    };
+    let worktrees = repos.join("worktrees");
+    let agent_path = std::path::Path::new(&agent.0);
+    let record = json!({
+        "version": 2,
+        "agentId": agent.0,
+        "executionGeneration": 1,
+        "spawnIncarnationId": incarnation,
+        "terminalKind": "agent-exited",
+        "phase": "retained",
+        "signalId": uuid::Uuid::new_v4(),
+        "streamEpoch": uuid::Uuid::new_v4(),
+        "stateSequence": 1,
+        "ordinal": 0,
+        "envelopeJson": null,
+        "keepWorktree": true,
+        "serviceDisposition": "cleaned",
+        "worktreeDisposition": "retained",
+        "worktree": recorded_path(&worktrees, cwd.strip_prefix(&worktrees).unwrap(), true),
+        "bareRepo": recorded_path(repos, bare.strip_prefix(repos).unwrap(), false),
+        "runtimePrivate": recorded_path(&repos.join("runtime"), agent_path, false),
+        "agentDir": recorded_path(&repos.join("agents"), agent_path, false),
+        "liveSessionFacts": { "codexRollout": null }
+    });
+    let outbox = root.join(".unc/runtime-signal-outbox-v6").join(runtime_id);
+    let pin = PinnedRoot::admit(&outbox, true).unwrap();
+    let name = format!(
+        "metadata.exited-agent.v1.{}.1.{}.json",
+        agent.0,
+        incarnation.simple()
+    );
+    pin.write_regular_atomic(
+        std::path::Path::new(&name),
+        &serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn v35_parked_worktree_survives_upgrade_and_isolated_collision() {
+    use serde_json::{json, Value};
+    use std::os::unix::fs::PermissionsExt;
+    use unc_runtime::adapter::claude_jsonl::jsonl_path_for;
+    use unc_runtime::repo::{self, RepoBinding, RepoStore};
+    use unc_runtime::safe_remove::PinnedRoot;
+    use unc_runtime::types::{ForkSource, RetainedEntry};
+
+    // Isolate the process-wide transcript lookup from parallel test runtimes.
+    const CHILD: &str = "UNC_V35_UPGRADE_TEST_CHILD";
+    const NAME: &str = "v35_parked_worktree_survives_upgrade_and_isolated_collision";
+    let config = tempfile::tempdir().unwrap();
+    if std::env::var_os(CHILD).is_none() {
+        let status = StdCommand::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env(CHILD, "1")
+            .env("CLAUDE_CONFIG_DIR", config.path().join("claude"))
+            .env("CODEX_HOME", config.path().join("codex"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated v35 upgrade fixture failed");
+        return;
+    }
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let repos = root.join("repos");
+    let origin_a = root.join("org/a-b/c");
+    let origin_b = root.join("org/a/b-c");
+    for origin in [&origin_a, &origin_b] {
+        fs::create_dir_all(origin).unwrap();
+        init_repo(origin);
+        git_output(origin, &["checkout", "-qb", "release"]);
+    }
+    fs::write(origin_b.join("seed.txt"), b"origin B").unwrap();
+    git_output(&origin_b, &["commit", "-qam", "B only"]);
+    let a_base = git_head(&origin_a);
+    let b_base = git_head(&origin_b);
+    assert_ne!(a_base, b_base);
+
+    let url_a = origin_a.to_str().unwrap();
+    let url_b = origin_b.to_str().unwrap();
+    let bucket = repo::normalize_repo_name(url_a);
+    assert_eq!(bucket, repo::normalize_repo_name(url_b));
+    let source = AgentId::new("4701");
+    let other = AgentId::new("4702");
+    let fork = AgentId::new("4703");
+    let legacy_incarnation = uuid::Uuid::new_v4();
+    let resumed_incarnation = uuid::Uuid::new_v4();
+    let source_session = uuid::Uuid::new_v4().to_string();
+    let fork_session = uuid::Uuid::new_v4().to_string();
+    let runtime_id = "01TEST00000000000000000000";
+    let branch = "task/shared-name";
+
+    let legacy_bare = repo::ensure_bare_clone(&repos, url_a, "", None).unwrap();
+    let legacy_cwd = repo::worktree_dir_for(&repos, url_a, &source.0);
+    fs::create_dir_all(legacy_cwd.parent().unwrap()).unwrap();
+    git_output(
+        &legacy_bare,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            branch,
+            legacy_cwd.to_str().unwrap(),
+            &a_base,
+        ],
+    );
+    fs::write(legacy_cwd.join("published-later.txt"), b"A local commit").unwrap();
+    git_output(&legacy_cwd, &["add", "published-later.txt"]);
+    git_output(&legacy_cwd, &["commit", "-m", "A local commit"]);
+    let unpublished = git_head(&legacy_cwd);
+    fs::write(legacy_cwd.join("seed.txt"), b"A dirty tracked").unwrap();
+    fs::write(legacy_cwd.join("notes.txt"), b"A dirty untracked").unwrap();
+
+    let identity = PinnedRoot::admit(&legacy_cwd, false)
+        .unwrap()
+        .identity()
+        .unwrap();
+    let source_jsonl = jsonl_path_for(&legacy_cwd, &source_session);
+    fs::create_dir_all(source_jsonl.parent().unwrap()).unwrap();
+    let original_turn = json!({
+        "type": "user", "sessionId": source_session, "cwd": legacy_cwd,
+        "message": { "role": "user", "content": "parked transcript" },
+    });
+    fs::write(&source_jsonl, format!("{original_turn}\n")).unwrap();
+    write_v35_parked_exit(
+        fixture.path(),
+        runtime_id,
+        &repos,
+        &legacy_cwd,
+        &legacy_bare,
+        &source,
+        legacy_incarnation,
+    );
+
+    // Independent historical ownership is established in the fixture by
+    // constructing the v35 bare and checkout from A alone before cutover.
+    let store = RepoStore::open(PinnedRoot::admit(&repos, false).unwrap()).unwrap();
+    let preflight = store
+        .record_legacy_offline(&bucket, &RepoBinding::local(&origin_a).unwrap(), url_a)
+        .unwrap();
+    assert_eq!(preflight.worktree_paths, [legacy_cwd.clone()]);
+    drop(store);
+
+    let engine = RuntimeEngine::new()
+        .with_runtime_id(Some(runtime_id.into()))
+        .with_repos_dir(Some(repos.clone()));
+    engine
+        .install_durable_signal_store_at(
+            fixture.path(),
+            runtime_id,
+            config.path().join("outbox-codex"),
+        )
+        .await
+        .unwrap();
+    let page = engine
+        .handle_command(Command::ListRetainedMetadata {
+            page_size: 16,
+            cursor: None,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let retained: Vec<RetainedEntry> = serde_json::from_value(page["entries"].clone()).unwrap();
+    assert!(retained.iter().any(|entry| matches!(entry,
+        RetainedEntry::Workspace { agent_id, execution_generation: Some(1), spawn_incarnation_id: Some(incarnation), path, .. }
+        if agent_id == &source.0 && *incarnation == legacy_incarnation
+            && std::path::Path::new(path) == legacy_cwd.as_path()
+    )), "the upgraded runtime must load the exact parked v35 execution: {retained:?}");
+
+    // Start the collider first, at the same branch name, so it cannot depend
+    // on a live handle to protect the recovered store.
+    let mut signals = engine.subscribe_signals();
+    let other_path = match remote_spawn_outcome(
+        &engine,
+        &mut signals,
+        branch_spawn_command(&other, url_b, branch, false, false, None),
+    )
+    .await
+    {
+        Signal::AgentSpawned {
+            worktree_path: Some(path),
+            ..
+        } => path,
+        outcome => panic!("colliding checkout failed: {outcome:?}"),
+    };
+    assert_ne!(other_path.parent(), legacy_cwd.parent());
+    assert_eq!(git_head(&other_path), b_base);
+    assert_eq!(
+        git_output(&other_path, &["remote", "get-url", "origin"]),
+        url_b
+    );
+
+    // Exercise the real Claude snapshot/rewrite path without provider access.
+    // The local PTY peer only keeps the process alive; Git and JSONL are real.
+    let bin = fixture.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let claude = bin.join("claude");
+    fs::write(
+        &claude,
+        "#!/bin/bash\nwhile IFS= read -r line; do :; done\n",
+    )
+    .unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o700)).unwrap();
+    let claude_spawn =
+        |id: &AgentId, branch: &str, session: &str, generation, incarnation, fork_source| {
+            let mut command =
+                branch_spawn_command(id, url_a, branch, false, false, Some(session.into()));
+            if let Command::SpawnAgent {
+                adapter,
+                spawn,
+                fork_from,
+                ..
+            } = &mut command
+            {
+                *adapter = "claude".into();
+                spawn.env.insert(
+                    "PATH".into(),
+                    format!("{}:/usr/bin:/bin", bin.display()).into(),
+                );
+                spawn.execution_generation = Some(generation);
+                spawn.spawn_incarnation_id = Some(incarnation);
+                *fork_from = fork_source;
+            }
+            command
+        };
+    let resumed = remote_spawn_outcome(
+        &engine,
+        &mut signals,
+        claude_spawn(
+            &source,
+            branch,
+            &source_session,
+            2,
+            resumed_incarnation,
+            None,
+        ),
+    )
+    .await;
+    assert!(
+        matches!(resumed, Signal::AgentSpawned { worktree_path: Some(ref path), .. } if path == &legacy_cwd),
+        "resume must use the exact legacy cwd: {resumed:?}"
+    );
+    assert_eq!(
+        PinnedRoot::admit(&legacy_cwd, false)
+            .unwrap()
+            .identity()
+            .unwrap(),
+        identity
+    );
+    assert_eq!(git_head(&legacy_cwd), unpublished);
+    assert_eq!(
+        fs::read(legacy_cwd.join("seed.txt")).unwrap(),
+        b"A dirty tracked"
+    );
+    assert_eq!(
+        fs::read(legacy_cwd.join("notes.txt")).unwrap(),
+        b"A dirty untracked"
+    );
+
+    let forked = remote_spawn_outcome(
+        &engine,
+        &mut signals,
+        claude_spawn(
+            &fork,
+            "task/fork",
+            &fork_session,
+            1,
+            uuid::Uuid::new_v4(),
+            Some(ForkSource {
+                agent_id: source.clone(),
+                session_id: source_session.clone(),
+                attempt_id: uuid::Uuid::new_v4().to_string(),
+                capture_id: Some(uuid::Uuid::new_v4()),
+                reuse_capture: false,
+            }),
+        ),
+    )
+    .await;
+    let fork_path = match forked {
+        Signal::AgentSpawned {
+            worktree_path: Some(path),
+            ..
+        } => path,
+        outcome => panic!("fork failed: {outcome:?}"),
+    };
+    assert_eq!(fork_path.parent(), legacy_cwd.parent());
+    assert_eq!(git_head(&fork_path), unpublished);
+    assert_eq!(
+        fs::read(fork_path.join("published-later.txt")).unwrap(),
+        b"A local commit"
+    );
+    assert!(!fork_path.join("notes.txt").exists());
+    let fork_turn: Value =
+        serde_json::from_slice(&fs::read(jsonl_path_for(&fork_path, &fork_session)).unwrap())
+            .unwrap();
+    assert_eq!(fork_turn["sessionId"], fork_session);
+    assert_eq!(fork_turn["cwd"], json!(fork_path));
+    assert_eq!(fork_turn["message"], original_turn["message"]);
+
+    engine
+        .handle_command(Command::StopAgent {
+            agent_id: source.clone(),
+            reason: None,
+            keep_worktree: true,
+            expected_execution_generation: Some(2),
+            expected_spawn_incarnation_id: Some(resumed_incarnation),
+        })
+        .await
+        .unwrap();
+    wait_for(&mut signals, Duration::from_secs(10), |signal| {
+        matches!(signal,
+        Signal::AgentExited { agent_id, execution_generation: Some(2), .. } if agent_id == &source)
+    })
+    .await
+    .expect("resumed source parked");
+    let remove = |url: &str| Command::RemoveWorktree {
+        repo_url: Some(url.into()),
+        verified_owner: Some(repo_owner::local()),
+        worktree_path: legacy_cwd.to_str().unwrap().into(),
+        expected_agent_id: Some(source.clone()),
+        expected_execution_generation: Some(2),
+        expected_spawn_incarnation_id: Some(resumed_incarnation),
+    };
+    assert!(
+        engine.handle_command(remove(url_b)).await.is_err(),
+        "colliding store must not authorize deletion"
+    );
+    assert_eq!(git_head(&legacy_cwd), unpublished);
+    engine
+        .handle_command(remove(url_a))
+        .await
+        .expect("exact legacy checkout cleanup");
+    assert!(!legacy_cwd.exists());
+    assert!(
+        source_jsonl.is_file(),
+        "workspace retirement is not session purge"
+    );
+    assert_eq!(
+        git_output(&legacy_bare, &["remote", "get-url", "origin"]),
+        url_a
+    );
+    let registrations = git_output(&legacy_bare, &["worktree", "list", "--porcelain"]);
+    assert!(!registrations.contains(legacy_cwd.to_str().unwrap()));
+    assert!(registrations.contains(fork_path.to_str().unwrap()));
+    assert_eq!(git_head(&fork_path), unpublished);
+    assert_eq!(git_head(&other_path), b_base);
+    assert_eq!(
+        git_output(&other_path, &["remote", "get-url", "origin"]),
+        url_b
+    );
+    engine.stop_all_agents().await;
+}

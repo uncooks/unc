@@ -15,12 +15,9 @@ use russh::keys::ssh_key;
 use russh::server::{Auth, Msg, Server as _, Session};
 use russh::{Channel, ChannelId};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use unc_runtime::git_transport::{self, RetryPolicy};
-
-const FAST: RetryPolicy = RetryPolicy {
-    attempts: 1,
-    backoffs: &[],
-};
+use unc_runtime::git_transport;
+use unc_runtime::repo::{self, PushTarget, SshHostPins};
+use unc_runtime::safe_remove::PinnedRoot;
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = std::process::Command::new("git")
@@ -315,10 +312,12 @@ fn ssh_push_authenticates_from_memory_and_runs_no_repo_or_ssh_config_code() {
         .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
         .unwrap();
     let port = listener.local_addr().unwrap().port();
+    let host_key = russh::keys::PrivateKey::from_openssh(&host_private).unwrap();
+    let fingerprint = host_key.public_key().fingerprint(ssh_key::HashAlg::Sha256);
     let config = Arc::new(russh::server::Config {
         auth_rejection_time: Duration::from_millis(1),
         auth_rejection_time_initial: Some(Duration::ZERO),
-        keys: vec![russh::keys::PrivateKey::from_openssh(&host_private).unwrap()],
+        keys: vec![host_key],
         ..Default::default()
     });
     runtime.spawn(async move {
@@ -326,21 +325,54 @@ fn ssh_push_authenticates_from_memory_and_runs_no_repo_or_ssh_config_code() {
     });
     let url = format!("ssh://git@127.0.0.1:{port}/repo.git");
 
-    // A key the forge does not know fails authentication.
-    let rejected = git_transport::push_branch_ssh_url(
-        &bare,
-        &url,
-        &other_private,
-        "feature",
-        None,
-        None,
-        None,
-        FAST,
+    let authority = format!("127.0.0.1:{port}");
+    let root = PinnedRoot::admit(runtime_dir.path(), false).unwrap();
+    let proof: repo::VerifyPushStore = Arc::new(|| Ok(()));
+    let missing = SshHostPins::load(&root).unwrap();
+    assert!(PushTarget::ssh_pinned_url(&url, &private, &missing, proof.clone()).is_err());
+    let pins_path = runtime_dir
+        .path()
+        .join(".unc-repo-stores/ssh-host-keys.json");
+    std::fs::create_dir(pins_path.parent().unwrap()).unwrap();
+    let set_pins = |pins: serde_json::Value| {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&pins_path)
+            .unwrap()
+            .write_all(pins.to_string().as_bytes())
+            .unwrap();
+        SshHostPins::load(&root).unwrap()
+    };
+    let other_port = if port == 22 { 23 } else { 22 };
+    let wrong_port = set_pins(
+        serde_json::json!({ format!("127.0.0.1:{other_port}"): [fingerprint.to_string()] }),
+    );
+    assert!(PushTarget::ssh_pinned_url(&url, &private, &wrong_port, proof.clone()).is_err());
+    let mismatched = set_pins(
+        serde_json::json!({ &authority: ["SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"] }),
+    );
+    let target = PushTarget::ssh_pinned_url(&url, &private, &mismatched, proof.clone()).unwrap();
+    let refused = repo::remote_branch_head(&bare, &target, "feature").unwrap_err();
+    assert!(
+        refused.to_string().contains("host key") || refused.to_string().contains("hostkey"),
+        "{refused}"
     );
     assert!(
-        rejected.result.is_err(),
-        "unknown key must not authenticate"
+        auth_log.lock().unwrap().is_empty(),
+        "host pin must precede auth"
     );
+    let pins = set_pins(serde_json::json!({ &authority: [fingerprint.to_string()] }));
+    let target = PushTarget::ssh_pinned_url(&url, &private, &pins, proof.clone()).unwrap();
+    let bad_key = PushTarget::ssh_pinned_url(&url, &other_private, &pins, proof.clone()).unwrap();
+
+    // A key the forge does not know fails authentication.
+    let rejected = repo::push_branch(&bare, &bad_key, "feature", None, None, None, None);
+    assert!(rejected.is_err(), "unknown key must not authenticate");
     assert_eq!(
         git(&forge_repo, &["rev-parse", "refs/heads/feature"]),
         git(&forge_repo, &["rev-parse", "refs/heads/main"])
@@ -360,18 +392,8 @@ fn ssh_push_authenticates_from_memory_and_runs_no_repo_or_ssh_config_code() {
         ],
     );
     git(&forge_repo, &["update-ref", "refs/heads/feature", &moved]);
-    let error = git_transport::push_branch_ssh_url(
-        &bare,
-        &url,
-        &private,
-        "feature",
-        None,
-        Some(&expected),
-        None,
-        FAST,
-    )
-    .result
-    .unwrap_err();
+    let error = repo::push_branch(&bare, &target, "feature", None, Some(&expected), None, None)
+        .unwrap_err();
     assert_eq!(
         error.error_class(),
         unc_runtime::types::ErrorClass::RemoteHeadMoved
@@ -382,17 +404,8 @@ fn ssh_push_authenticates_from_memory_and_runs_no_repo_or_ssh_config_code() {
         moved
     );
     // Publishing is allowed only after the caller explicitly supplies the new lease.
-    let pushed = git_transport::push_branch_ssh_url(
-        &bare,
-        &url,
-        &private,
-        "feature",
-        None,
-        Some(&moved),
-        None,
-        FAST,
-    );
-    let pushed_head = pushed.result.expect("ssh push");
+    let pushed_head = repo::push_branch(&bare, &target, "feature", None, Some(&moved), None, None)
+        .expect("ssh push");
     assert_eq!(pushed_head, head);
     assert_eq!(git(&forge_repo, &["rev-parse", "refs/heads/feature"]), head);
     assert_eq!(
@@ -468,7 +481,6 @@ fn ssh_push_authenticates_from_memory_and_runs_no_repo_or_ssh_config_code() {
             checked_hooks.path().to_str().unwrap(),
         ],
     );
-    let target = unc_runtime::repo::PushTarget::ssh_url(&url, &private);
     write_hook(1);
     let check = unc_runtime::pre_push_hook::prepare(&worktree, &bare, &target, "feature")
         .expect("prepare over ssh")

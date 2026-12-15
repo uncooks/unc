@@ -215,11 +215,6 @@ const productionCreateGitProvider = vi.hoisted(() =>
 );
 // Keep cyclic engine consumers on the same spy without mutating the actual factory.
 vi.mock("@/server/git/provider", { spy: true });
-vi.mock("@/server/git/credentials", async (original) => ({
-  ...(await original<typeof import("@/server/git/credentials")>()),
-  verifyGitTransportOwner: () =>
-    Promise.resolve({ provider: "github", forgeOrigin: "https://github.com", repositoryId: "7" }),
-}));
 // Passthrough, so a test can hold the webhook's inline sweep and run the
 // reconcile effect itself.
 vi.mock("@/server/task-state/effects/dispatcher", { spy: true });
@@ -1498,6 +1493,12 @@ async function seedPublishedResultWithProviderKindProposal(db: AppDb, n: number)
 beforeEach(async () => {
   const provider =
     await vi.importActual<typeof import("@/server/git/provider")>("@/server/git/provider");
+  const { RuntimeGitProvider } = await import("@/server/git/provider");
+  vi.spyOn(RuntimeGitProvider.prototype, "probe").mockResolvedValue({
+    gitProvider: "github",
+    defaultBranch: "main",
+    repoId: "7",
+  });
   productionCreateGitProvider.mockImplementation(provider.createGitProviderForProject);
   const productionDispatcher = await vi.importActual<
     typeof import("@/server/task-state/effects/dispatcher")

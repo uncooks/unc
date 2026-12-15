@@ -75,12 +75,7 @@ fn snapshot(
     })
 }
 
-fn remove_observed(
-    root: &PinnedRoot,
-    path: &Path,
-    expected: &RetainedDirectory,
-    bare: Option<&PinnedRoot>,
-) -> Result<()> {
+fn remove_observed(root: &PinnedRoot, path: &Path, expected: &RetainedDirectory) -> Result<()> {
     if identity(root.identity()?) != expected.root {
         return Err(RuntimeError::Other(
             "retained filesystem root changed".into(),
