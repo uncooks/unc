@@ -197,7 +197,7 @@ impl Credential {
         }))
     }
 
-    fn is_pinned_ssh(&self) -> bool {
+    pub(crate) fn is_pinned_ssh(&self) -> bool {
         matches!(
             self,
             Self::Verified(VerifiedCredential {
@@ -1849,6 +1849,14 @@ pub(crate) fn push_branch_with_permission(
 ) -> Attempted<String> {
     init_tls_roots();
     let ssh = credential.is_pinned_ssh();
+    if ssh && permission.is_none() {
+        return Attempted {
+            result: Err(WorktreeCliError::PermissionDenied(
+                "pinned SSH push requires a final permission check".into(),
+            )),
+            attempts: 0,
+        };
+    }
     if permission.is_some() && !ssh {
         return Attempted {
             result: Err(WorktreeCliError::CommandFailed(
