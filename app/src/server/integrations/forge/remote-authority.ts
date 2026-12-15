@@ -117,29 +117,6 @@ function consistentRepository(repository: ForgeRepository, provider: ForgeProvid
   }
 }
 
-/** Resolve a destination explicitly within one project, by immutable repository identity. */
-export async function readForgeRemoteDestination(
-  db: AppDbOrTx,
-  input: Omit<RemoteRef, "remoteId"> & { provider: ForgeProvider; repository: ForgeRepository },
-) {
-  const { accountId, projectId, provider, repository } = input;
-  const origin = consistentRepository(repository, provider);
-  if (!origin) return null;
-  const [row] = await availableRemotes(db)
-    .where(
-      and(
-        eq(remotes.accountId, accountId),
-        eq(remotes.projectId, projectId),
-        eq(remotes.state, "attached"),
-        eq(remotes.gitProvider, provider),
-        eq(remotes.origin, origin),
-        eq(remotes.forgeRepoId, repository.id),
-      ),
-    )
-    .limit(1);
-  return row ?? null;
-}
-
 async function connectionConfig(
   db: AppDbOrTx,
   ref: RemoteRef,

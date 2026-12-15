@@ -203,8 +203,8 @@ export async function hasPendingForgeRepositoryFacts(tx: Tx, ref: RemoteRef): Pr
   return !!row;
 }
 
-/** @public Lock the intended task and validate its pin before applying a fact. */
-export async function stagedForgeFactMatchesTaskPin(
+/** Lock the intended task and validate its pin before applying a fact. */
+async function stagedForgeFactMatchesTaskPin(
   tx: Tx,
   target: RemoteHookTarget,
   taskId: string,

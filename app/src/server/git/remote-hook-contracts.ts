@@ -238,8 +238,6 @@ export const remoteHookDeliverySourceSchema = z.discriminatedUnion("kind", [
   }),
   remoteHookInstallationSourceSchema,
 ]);
-export type RemoteHookDeliverySource = z.infer<typeof remoteHookDeliverySourceSchema>;
-
 const fanoutInput = z.strictObject({
   version: z.literal(1),
   event: z.string().min(1).max(128),

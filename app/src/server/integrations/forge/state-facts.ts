@@ -348,9 +348,7 @@ async function applyStateCore(
 
 // Staged repository observations do not use the scalar state worker above.
 export {
-  cancelStagedForgeRepositoryFactsForDeletion,
   handoffStagedForgeRepositoryFact,
   hasPendingForgeRepositoryFacts,
-  stagedForgeFactMatchesTaskPin,
   stageForgeRepositoryFact,
 } from "./staged-repository-facts";
