@@ -1,0 +1,419 @@
+import { randomUUID } from "node:crypto";
+import { and, eq, ne, sql } from "drizzle-orm";
+import { afterEach, beforeEach, expect, it } from "vitest";
+import { dbNow, dbNowMinus, dbNowPlus } from "@/server/db/sql-clock";
+import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
+import {
+  accounts,
+  hardDeletionRequests,
+  projectGitRemotes,
+  projectHookCleanups,
+  projectWebhookRegistrations,
+  projects,
+  webhookDeliveries,
+} from "@/server/db/schema";
+import { GitProviderError } from "@/server/git/errors";
+import {
+  cancelRestoredRemoteHookCleanup,
+  createRemoteHookCleanup,
+  remoteHooksSettledForDeletion,
+  retryRemoteHookCleanup,
+} from "@/server/git/remote-hook-cleanup";
+import type {
+  RemoteHookCleanupTarget,
+  RemoteHookDispatchApi,
+  RemoteHookDispatchInput,
+  RemoteHookOperation,
+  RemoteHookOperationResults,
+} from "@/server/git/remote-hook-contracts";
+import { HOOK_CALLBACK_MISMATCH } from "@/server/runtime/protocol";
+import { dueWorkTime } from "@/server/scheduler/due-work-time";
+import {
+  barrier,
+  createPostgresTestEnv,
+  describePostgres,
+  type PostgresSession,
+  type PostgresTestEnv,
+} from "../helpers/postgres";
+
+describePostgres("remote hook cleanup and retirement", () => {
+  let env: PostgresTestEnv;
+  let owner: PostgresSession;
+  let actor: PostgresSession;
+  let attempts: RemoteHookDispatchInput[];
+  let deleteError: Error | null;
+  let recovered: string | null;
+  const accountId = "account";
+  const projectId = "project";
+  const credentialWitness = {
+    kind: "gitlab_bot" as const,
+    integrationId: "bot-original",
+    lifecycleRevision: 7,
+    accessRevision: 4,
+    slot: { secretId: "slot", updatedAt: "2026-01-01T00:00:00.000000Z", kid: "key" },
+  };
+  const makeTarget = (remoteId: string, forgeRepoId: string): RemoteHookCleanupTarget => ({
+    target: {
+      accountId,
+      projectId,
+      remoteId,
+      forgeRepoId,
+      provider: "gitlab",
+      origin: "https://gitlab.com",
+      repoUrl: `https://gitlab.com/group/${remoteId}`,
+    },
+    callback: { route: "remote", url: `https://unc.test/api/webhooks/${projectId}/${remoteId}` },
+    credentialWitness,
+    installedGeneration: randomUUID(),
+    hookId: "17",
+  });
+  const a = makeTarget("a", "71");
+  const b = makeTarget("b", "72");
+
+  const dispatch: RemoteHookDispatchApi = {
+    prepare() {
+      return Promise.reject(new Error("Cleanup must not select a registrar"));
+    },
+    // The test transport handles only the two operations the cleanup worker can send.
+    send<Op extends RemoteHookOperation>(
+      _db: Parameters<RemoteHookDispatchApi["send"]>[0],
+      input: RemoteHookDispatchInput & { operation: Op },
+    ) {
+      attempts.push(input);
+      if (input.operation.type === "deleteWebhook" && deleteError)
+        return Promise.reject(deleteError);
+      const result = input.operation.type === "findWebhookRegistration" ? { id: recovered } : null;
+      return Promise.resolve(result as RemoteHookOperationResults[Op["type"]]);
+    },
+  };
+  const service = createRemoteHookCleanup({
+    dispatch,
+    admission: {
+      async hasPending(tx, ref) {
+        const [row] = await tx
+          .select({ id: webhookDeliveries.id })
+          .from(webhookDeliveries)
+          .where(
+            and(
+              eq(webhookDeliveries.scope, "remote"),
+              eq(webhookDeliveries.projectId, ref.projectId),
+              eq(webhookDeliveries.remoteId, ref.remoteId),
+              ne(webhookDeliveries.status, "done"),
+            ),
+          );
+        return row !== undefined;
+      },
+      async cancelForDeletion(tx, ref) {
+        await tx
+          .update(webhookDeliveries)
+          .set({
+            status: "done",
+            remoteOutcome: "deletion_cancelled",
+            completedAt: dbNow(),
+          })
+          .where(
+            and(
+              eq(webhookDeliveries.scope, "remote"),
+              eq(webhookDeliveries.projectId, ref.projectId),
+              eq(webhookDeliveries.remoteId, ref.remoteId),
+              ne(webhookDeliveries.status, "done"),
+            ),
+          );
+      },
+    },
+  });
+
+  async function seedHook(input: RemoteHookCleanupTarget) {
+    await owner.db.insert(projectGitRemotes).values({
+      id: input.target.remoteId,
+      accountId,
+      projectId,
+      name: input.target.remoteId,
+      repoUrl: input.target.repoUrl,
+      repoUrlKey: input.target.repoUrl,
+      defaultBranch: "main",
+      gitProvider: "gitlab",
+      origin: input.target.origin,
+      forgeRepoId: input.target.forgeRepoId,
+      state: "attached",
+      webhookId: input.hookId,
+      webhookSecret: "opaque-test-cipher",
+      webhookCallbackUrl: input.callback.url,
+      webhookIntegrationId: credentialWitness.integrationId,
+      webhookRegistrarKind: credentialWitness.kind,
+      webhookCredentialWitness: credentialWitness,
+      webhookInstalledGeneration: input.installedGeneration,
+    });
+  }
+
+  async function tick(remoteId: string) {
+    const now = await dueWorkTime(owner.db);
+    const [claimed] = await owner.db
+      .update(projectHookCleanups)
+      .set({
+        claimToken: randomUUID(),
+        claimUntil: new Date(now.getTime() + 180_000),
+      })
+      .where(eq(projectHookCleanups.remoteId, remoteId))
+      .returning();
+    if (!claimed) throw new Error("Expected cleanup claim");
+    const result = await service.worker.run(owner.db, claimed, now);
+    await service.worker.complete(owner.db, claimed, result, now);
+  }
+
+  beforeEach(async () => {
+    env = await createPostgresTestEnv({ label: "remote_hook_cleanup", schema: { kind: "app" } });
+    owner = await env.session("cleanup actor");
+    actor = await env.session("ingress actor");
+    attempts = [];
+    deleteError = null;
+    recovered = null;
+    await owner.db
+      .insert(accounts)
+      .values({ id: accountId, slug: accountId, createdAt: new Date() });
+    await owner.db.insert(projects).values({ id: projectId, slug: projectId, accountId });
+    await seedHook(a);
+    await seedHook(b);
+  }, 180_000);
+  afterEach(async () => env.destroy());
+
+  it("keeps a denied bot hook installed while a sibling with the same hook ID remains runnable", async () => {
+    await owner.db.transaction((tx) => service.beginRetirement(tx, a.target));
+    await owner.db.transaction((tx) => service.beginRetirement(tx, b.target));
+    deleteError = new GitProviderError("denied", 403, "forbidden");
+    await tick("a");
+    const [failed] = await owner.db
+      .select()
+      .from(projectHookCleanups)
+      .where(eq(projectHookCleanups.remoteId, "a"));
+    expect(failed).toMatchObject({
+      completedAt: null,
+      retryLastError: "hook_admin_denied",
+      manualBlock: { code: "credential_unavailable" },
+      credentialWitness,
+    });
+    const [pointer] = await owner.db
+      .select()
+      .from(projectGitRemotes)
+      .where(eq(projectGitRemotes.id, "a"));
+    expect(pointer?.webhookId).toBe("17");
+
+    deleteError = null;
+    await tick("b");
+    expect(attempts.map(({ operation }) => operation.expectedRepositoryId)).toEqual(["71", "72"]);
+    const id = failed?.id ?? "";
+    expect(await owner.db.transaction((tx) => retryRemoteHookCleanup(tx, b.target, id))).toBe(
+      false,
+    );
+    expect(await owner.db.transaction((tx) => retryRemoteHookCleanup(tx, a.target, id))).toBe(true);
+    await tick("a");
+    expect(await owner.db.transaction((tx) => service.beginRetirement(tx, a.target))).toEqual({
+      kind: "settled",
+    });
+    expect(attempts.map(({ fence }) => fence.credentialWitness.integrationId)).toEqual([
+      "bot-original",
+      "bot-original",
+      "bot-original",
+    ]);
+  });
+
+  it("uses the same project/remote owner locks to arbitrate failed receipt enqueue and retirement", async () => {
+    const entered = barrier();
+    const release = barrier();
+    const producer = actor.db.transaction(async (tx) => {
+      await lockAccountDeletionAuthority(tx, accountId);
+      await tx
+        .select({ id: projects.id })
+        .from(projects)
+        .where(eq(projects.id, projectId))
+        .for("no key update");
+      await tx
+        .select({ id: projectGitRemotes.id })
+        .from(projectGitRemotes)
+        .where(eq(projectGitRemotes.id, "a"))
+        .for("no key update");
+      await tx.insert(webhookDeliveries).values({
+        id: "failed",
+        scope: "remote",
+        remoteId: "a",
+        projectId,
+        event: "push",
+        deliveryId: "same",
+        status: "failed",
+        bodySha256: "1".repeat(64),
+      });
+      entered.release();
+      await release.wait;
+    });
+    await entered.wait;
+    const retire = owner.db.transaction((tx) => service.beginRetirement(tx, a.target));
+    const drain = Promise.allSettled([producer, retire]);
+    try {
+      expect(await env.waitUntilBlocked(owner, { operation: retire })).toContain(actor.pid);
+    } finally {
+      release.release();
+      await drain;
+    }
+    expect(await retire).toEqual({ kind: "pending", notBefore: null });
+    const [unchanged] = await owner.db
+      .select()
+      .from(projectGitRemotes)
+      .where(eq(projectGitRemotes.id, "a"));
+    expect(unchanged?.state).toBe("attached");
+    await owner.db.transaction((tx) => service.beginRetirement(tx, b.target));
+    const [independent] = await owner.db
+      .select()
+      .from(projectGitRemotes)
+      .where(eq(projectGitRemotes.id, "b"));
+    expect(independent?.state).toBe("retiring");
+
+    const replayEntered = barrier();
+    const replayRelease = barrier();
+    const replay = actor.db.transaction(async (tx) => {
+      await lockAccountDeletionAuthority(tx, accountId);
+      await tx
+        .select({ id: projects.id })
+        .from(projects)
+        .where(eq(projects.id, projectId))
+        .for("no key update");
+      const [remote] = await tx
+        .select({ state: projectGitRemotes.state })
+        .from(projectGitRemotes)
+        .where(eq(projectGitRemotes.id, "a"))
+        .for("no key update");
+      expect(remote?.state).toBe("attached");
+      await tx
+        .update(webhookDeliveries)
+        .set({
+          status: "done",
+          remoteOutcome: "admitted",
+          completedAt: dbNow(),
+        })
+        .where(eq(webhookDeliveries.id, "failed"));
+      replayEntered.release();
+      await replayRelease.wait;
+    });
+    await replayEntered.wait;
+    const afterReplay = owner.db.transaction((tx) => service.beginRetirement(tx, a.target));
+    const replayDrain = Promise.allSettled([replay, afterReplay]);
+    try {
+      expect(await env.waitUntilBlocked(owner, { operation: afterReplay })).toContain(actor.pid);
+    } finally {
+      replayRelease.release();
+      await replayDrain;
+    }
+    await replay;
+    expect(await afterReplay).toEqual({ kind: "pending", notBefore: null });
+    const [retiring] = await owner.db
+      .select()
+      .from(projectGitRemotes)
+      .where(eq(projectGitRemotes.id, "a"));
+    expect(retiring?.state).toBe("retiring");
+  });
+
+  it("refuses a retargeted physical hook and holds restoration until dispatch drains", async () => {
+    await owner.db.transaction(async (tx) => {
+      await lockAccountDeletionAuthority(tx, accountId);
+      await service.recordTarget(tx, a);
+    });
+    await owner.db
+      .update(projectHookCleanups)
+      .set({
+        providerDispatchStartedAt: dbNow(),
+        providerDispatchLeaseUntil: dbNowPlus(sql`interval '10 seconds'`),
+      })
+      .where(eq(projectHookCleanups.remoteId, "a"));
+    expect(await owner.db.transaction((tx) => cancelRestoredRemoteHookCleanup(tx, a))).toBe(false);
+    await owner.db
+      .update(projectHookCleanups)
+      .set({ providerDispatchLeaseUntil: dbNowMinus(sql`interval '1 second'`) })
+      .where(eq(projectHookCleanups.remoteId, "a"));
+    deleteError = new GitProviderError(HOOK_CALLBACK_MISMATCH, null, "invalid", {
+      mutationUnsent: true,
+    });
+    await tick("a");
+    const [row] = await owner.db
+      .select()
+      .from(projectHookCleanups)
+      .where(eq(projectHookCleanups.remoteId, "a"));
+    expect(row?.manualBlock?.code).toBe("callback_changed");
+    expect(
+      await owner.db.transaction((tx) => retryRemoteHookCleanup(tx, a.target, row?.id ?? "")),
+    ).toBe(false);
+  });
+
+  it("hard deletion requires the exact live request and journals GitLab recovery before bound delete", async () => {
+    const attemptId = randomUUID();
+    await owner.db.insert(projectWebhookRegistrations).values({
+      id: attemptId,
+      projectId,
+      remoteId: "a",
+      forgeRepoId: "71",
+      repoUrl: a.target.repoUrl,
+      provider: "gitlab",
+      callbackUrl: a.callback.url,
+      credentialWitness,
+      state: "unknown",
+      providerDispatchLeaseUntil: dbNowPlus(sql`interval '1 minute'`),
+    });
+    await owner.db
+      .insert(hardDeletionRequests)
+      .values({ id: projectId, kind: "project", projectId, accountId });
+    await expect(
+      service.teardownForDeletion(owner.db, { accountId, projectId, requestId: projectId }),
+    ).rejects.toThrow("exact live request");
+    await owner.db
+      .update(projects)
+      .set({ canvasDeletionStartedAt: dbNow() })
+      .where(eq(projects.id, projectId));
+    await owner.db.insert(webhookDeliveries).values({
+      id: "pending",
+      scope: "remote",
+      projectId,
+      remoteId: "a",
+      event: "push",
+      deliveryId: "owned",
+      status: "failed",
+      bodySha256: "0".repeat(64),
+    });
+    const input = { accountId, projectId, requestId: projectId };
+    expect((await service.teardownForDeletion(owner.db, input)).settled).toBe(false);
+    expect(await owner.db.transaction((tx) => remoteHooksSettledForDeletion(tx, [projectId]))).toBe(
+      false,
+    );
+    const [delivery] = await owner.db
+      .select()
+      .from(webhookDeliveries)
+      .where(eq(webhookDeliveries.id, "pending"));
+    expect(delivery?.remoteOutcome).toBe("deletion_cancelled");
+    await owner.db
+      .update(projectWebhookRegistrations)
+      .set({ providerDispatchLeaseUntil: dbNowMinus(sql`interval '1 second'`) })
+      .where(eq(projectWebhookRegistrations.id, attemptId));
+    recovered = "39";
+    expect((await service.teardownForDeletion(owner.db, input)).settled).toBe(false);
+    expect(attempts.at(-1)?.operation).toMatchObject({
+      type: "findWebhookRegistration",
+      registrationId: attemptId,
+      expectedRepositoryId: "71",
+    });
+    const [known] = await owner.db
+      .select()
+      .from(projectHookCleanups)
+      .where(eq(projectHookCleanups.hookId, "39"));
+    expect(known).toMatchObject({
+      registrationId: null,
+      deletionRequestId: projectId,
+      callbackUrl: a.callback.url,
+    });
+    expect((await service.teardownForDeletion(owner.db, input)).settled).toBe(true);
+    expect(attempts.at(-1)?.operation).toMatchObject({
+      type: "deleteWebhook",
+      webhookId: "39",
+      expectedRepositoryId: "71",
+    });
+    expect(await owner.db.transaction((tx) => service.settledForDeletion(tx, [projectId]))).toBe(
+      true,
+    );
+  });
+});
