@@ -1707,7 +1707,7 @@ async function sendTaskChat(ctx: TaskChatContext, input: TaskChatInput): Promise
           // transaction of its own.
           for (const notice of attachmentNotices)
             if (notice.publicationOwner !== "creation")
-              await declareTaskEntitySources(tx, notice.taskId, ["task_document_attachments"]);
+              await declareTaskEntitySources(tx, notice.taskId, ["task_attachments"]);
           // This commit's browser publications wait for the row's SendInput frame.
           if (inserted.row)
             collectPublicationGate(tx, { agentId: coordId, triggeringEventId: event.id });

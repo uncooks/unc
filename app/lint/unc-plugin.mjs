@@ -619,6 +619,7 @@ export const TASK_ENTITY_OWNER_TABLES = [
   "task_agent_pause_scopes",
   "task_agent_resume_owners",
   "task_document_attachments",
+  "task_attachments",
   "task_effects",
   "task_followup_cycle_owners",
   "task_results",
@@ -677,6 +678,10 @@ export const TASK_ENTITY_OWNER_WRITE_ALLOWLIST = [
     file: "src/server/db/wave1-deletion.ts",
     reason:
       "Direct writes to document_observations, result_attempts, result_items, result_reviews, result_validation_links, task_results await boundary migration.",
+  },
+  {
+    file: "src/server/engine/wireframe-attachments.ts",
+    reason: "Wireframe participation changes are committed by the enclosing task interaction.",
   },
   {
     file: "src/server/engine/agent-launch.ts",

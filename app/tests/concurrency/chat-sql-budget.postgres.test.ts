@@ -1818,7 +1818,7 @@ describePostgres("chat delivery SQL budgets", () => {
   }, 120_000);
 
   /**
-   * The chat transaction declares `task_document_attachments`, so its owner
+   * The chat transaction declares `task_attachments`, so its owner
    * card refill already carries what a separate attachment refill would
    * publish. Proof on the browser messages: running that refill afterwards
    * tells the user socket nothing new (entity fields, lazy slices incl. the
@@ -1849,7 +1849,7 @@ describePostgres("chat delivery SQL budgets", () => {
 
     await publishDocumentTaskChanges(h.db, {
       taskIds: [taskId],
-      sources: ["task_document_attachments"],
+      sources: ["task_attachments"],
     });
     await h.settle([fixture.ui, fixture.user]);
     const refill = signals.splice(0);

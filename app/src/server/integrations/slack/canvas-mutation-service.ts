@@ -1,3 +1,4 @@
+import { activeDocumentTaskAttachmentSql } from "@/server/db/task-attachment-rows";
 import { assertDocumentBodyHasNoAttachments } from "@/server/engine/documents";
 import { canvasProviderAttempt } from "./canvas-dispatch";
 import { SLACK_PROVIDER_CALL_MAX_MS } from "@/server/db/provider-dispatch-lease";
@@ -9,7 +10,7 @@ import { SLACK_AUTHORITY } from "./routing-types";
 import { lockProjectRow } from "@/server/engine/project-row-lock";
 import type { RoutingAuthorityFence } from "@/server/integrations/routing/access-fence";
 import { createHash } from "node:crypto";
-import { and, eq, gt, isNull, lte, sql } from "drizzle-orm";
+import { and, eq, gt, lte, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { isJsonObject, type JsonValue } from "@/lib/json-value";
 import {
@@ -44,7 +45,7 @@ import {
   slackInstallationSecrets,
   projectIntegrations,
   projects,
-  taskDocumentAttachments,
+  taskAttachments,
   tasks,
 } from "@/server/db/schema";
 import { McpToolError } from "@/server/engine/delivery";
@@ -292,17 +293,17 @@ async function lockMutationAuthority(
   if (actor.resultDocumentEffect?.goalDocumentHeadId) return true;
   if (row.document.placement === "task" && row.document.sourceTaskId === actor.taskId) return true;
   const [grant] = await tx
-    .select({ id: taskDocumentAttachments.id })
-    .from(taskDocumentAttachments)
+    .select({ id: taskAttachments.id })
+    .from(taskAttachments)
     .where(
       and(
-        eq(taskDocumentAttachments.documentProjectId, row.document.projectId),
-        eq(taskDocumentAttachments.documentId, row.document.id),
-        eq(taskDocumentAttachments.accountId, row.integration.accountId),
-        eq(taskDocumentAttachments.taskProjectId, actor.taskProjectId ?? row.document.projectId),
-        eq(taskDocumentAttachments.taskId, actor.taskId),
-        eq(taskDocumentAttachments.agentAccess, "edit"),
-        isNull(taskDocumentAttachments.revokedAt),
+        eq(taskAttachments.sourceProjectId, row.document.projectId),
+        eq(taskAttachments.documentId, row.document.id),
+        eq(taskAttachments.accountId, row.integration.accountId),
+        eq(taskAttachments.taskProjectId, actor.taskProjectId ?? row.document.projectId),
+        eq(taskAttachments.taskId, actor.taskId),
+        eq(taskAttachments.agentAccess, "edit"),
+        activeDocumentTaskAttachmentSql(taskAttachments),
       ),
     )
     .limit(1);
@@ -1887,7 +1888,7 @@ async function executeEditableSlackCanvasMutation(
         if (advanced) {
           await publishDocumentTaskChanges(db, {
             taskIds: [advanced.taskId],
-            sources: ["task_document_attachments"],
+            sources: ["task_attachments"],
           });
         }
         return confirmedOutcome(db, confirmed, row.document.id, appliedSteps);

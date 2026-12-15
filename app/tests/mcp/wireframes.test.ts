@@ -9,7 +9,7 @@ import { scaffoldTask } from "../helpers/fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { getMcpJwtSecret, signMcpJwt } from "@/server/mcp/auth";
 import { handleMcpRequest } from "@/server/mcp/handler";
-import { agents, taskWireframeAttachments, wireframeRevisions } from "@/server/db/schema";
+import { agents, taskAttachments, wireframeRevisions } from "@/server/db/schema";
 import { CommandAckRejectedError, sendRuntimeCommand } from "@/server/runtime/commands";
 import {
   CommandAckLostError,
@@ -353,7 +353,7 @@ describe("present_wireframe MCP tool", () => {
       expect(commands.filter((type) => type === "AttachWireframeBundle")).toHaveLength(2);
 
       const [revisionCount] = await db.select({ value: count() }).from(wireframeRevisions);
-      const [attachmentCount] = await db.select({ value: count() }).from(taskWireframeAttachments);
+      const [attachmentCount] = await db.select({ value: count() }).from(taskAttachments);
       expect(revisionCount?.value).toBe(1);
       expect(attachmentCount?.value).toBe(1);
       const next = result(

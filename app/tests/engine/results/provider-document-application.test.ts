@@ -71,7 +71,7 @@ import {
   resultInputInvalidationIntents,
   resultItems,
   resultReviews,
-  taskDocumentAttachments,
+  taskAttachments,
   taskEffects,
   taskResults,
   taskStates,
@@ -1632,9 +1632,9 @@ describe("provider Result document application service", () => {
           .where(eq(documentProposals.id, proposal.proposal.id));
       } else if (fence === "grant") {
         await fixture.db
-          .update(taskDocumentAttachments)
+          .update(taskAttachments)
           .set({ revokedAt: new Date(), revokedByUserId: fixture.task.userId })
-          .where(eq(taskDocumentAttachments.documentId, proposal.document.id));
+          .where(eq(taskAttachments.documentId, proposal.document.id));
       } else {
         const requireCapability = providerRegistry.require.bind(providerRegistry);
         vi.spyOn(providerRegistry, "require").mockImplementation((provider, capability) => {
@@ -3255,10 +3255,12 @@ describe("provider Result document application service", () => {
     });
     // The second scaffold owns a different project. Give it exact read authority to
     // the provider document, then freeze the current provider observation in its Result.
-    await fixture.db.insert(taskDocumentAttachments).values({
+    await fixture.db.insert(taskAttachments).values({
+      kind: "document",
+      independent: true,
       id: ulid(),
       accountId: fixture.task.accountId,
-      documentProjectId: fixture.documentOwner.projectId,
+      sourceProjectId: fixture.documentOwner.projectId,
       documentId: proposal.document.id,
       taskProjectId: otherTask.projectId,
       taskId: otherTask.taskId,

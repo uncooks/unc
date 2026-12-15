@@ -70,7 +70,7 @@ import {
   taskResults,
   taskPlanCycleClaims,
   tasks,
-  taskDocumentAttachments,
+  taskAttachments,
   todos,
   uploads,
   validationFindings,
@@ -1943,9 +1943,9 @@ describe("read(ref)", () => {
       expect(JSON.stringify(readToolRow?.payload)).not.toContain(RUNTIME_MATERIALIZATION_KEY);
       expect(
         await db
-          .select({ consumedRevisionId: taskDocumentAttachments.consumedRevisionId })
-          .from(taskDocumentAttachments)
-          .where(eq(taskDocumentAttachments.id, grant.attachment.id)),
+          .select({ consumedRevisionId: taskAttachments.consumedRevisionId })
+          .from(taskAttachments)
+          .where(eq(taskAttachments.id, grant.attachment.id)),
       ).toEqual([{ consumedRevisionId: current.revision.id }]);
       const [notice] = await db
         .select({

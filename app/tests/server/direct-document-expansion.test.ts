@@ -6,8 +6,18 @@ import {
   documentProposals,
   documentRevisions,
   documents,
-  taskDocumentAttachments,
+  taskAttachments,
+  todos,
+  wireframes,
 } from "@/server/db/schema";
+import {
+  activeTaskAttachmentSql,
+  asDocumentTaskAttachment,
+  asWireframeTaskAttachment,
+  taskAttachmentConflictWhereSql,
+  type DocumentTaskAttachmentRow,
+  type WireframeTaskAttachmentRow,
+} from "@/server/db/task-attachment-rows";
 import { describeDbError } from "@/server/db/error";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
@@ -46,6 +56,158 @@ describe("direct document expansion constraints", () => {
   });
 
   afterAll(async () => destroyTestDatabase(pglite));
+
+  it("requires a real source owner and cascades an exact target grant on forced deletion", async () => {
+    await db.insert(todos).values({
+      id: "attached-exact-todo",
+      taskId: owner.taskId,
+      seq: 1,
+      content: "Check the grant source",
+      kind: "question",
+      targetType: "user",
+      targetUser: "reader",
+      targetUserId: owner.userId,
+    });
+    const target = {
+      accountId: owner.accountId,
+      taskProjectId: consumer.projectId,
+      taskId: consumer.taskId,
+      sourceProjectId: owner.projectId,
+      kind: "todo" as const,
+      todoId: "attached-exact-todo",
+      retentionSourceTaskId: owner.taskId,
+    };
+    await expectConstraint(
+      db.insert(taskAttachments).values({
+        ...target,
+        id: "origin-missing",
+      }),
+      "task_attachments_origin_check",
+    );
+    await expectConstraint(
+      db.insert(taskAttachments).values({
+        ...target,
+        id: "wrong-source-owner",
+        sourceProjectId: consumer.projectId,
+        retentionSourceTaskId: consumer.taskId,
+        setup: true,
+      }),
+      "task_attachments_todo_target_fkey",
+    );
+    await expectConstraint(
+      db.insert(taskAttachments).values({
+        ...target,
+        id: "target-ambiguous",
+        artifactId: "not-an-artifact",
+        setup: true,
+      }),
+      "task_attachments_target_check",
+    );
+    await db.insert(taskAttachments).values({
+      ...target,
+      id: "valid-todo-grant",
+      setup: true,
+    });
+    await db.delete(todos).where(eq(todos.id, target.todoId));
+    expect(
+      await db.select().from(taskAttachments).where(eq(taskAttachments.id, "valid-todo-grant")),
+    ).toEqual([]);
+  });
+
+  it("separates wireframe participation from citations and treats pending copies as inert", async () => {
+    await db.insert(wireframes).values({
+      id: "expanded-wireframe",
+      projectId: owner.projectId,
+      seq: 1,
+      title: "Expanded wireframe",
+      currentRevisionId: "expanded-wireframe-revision",
+      currentVersion: 1,
+    });
+    const target = {
+      accountId: owner.accountId,
+      taskProjectId: owner.projectId,
+      taskId: owner.taskId,
+      sourceProjectId: owner.projectId,
+      kind: "wireframe" as const,
+      wireframeId: "expanded-wireframe",
+    };
+    await db.insert(taskAttachments).values({
+      ...target,
+      id: "pending-wireframe",
+      originPending: true,
+      wireframeRole: "participation",
+    });
+    await db.insert(taskAttachments).values({
+      ...target,
+      id: "wireframe-citation",
+      independent: true,
+      wireframeRole: "citation",
+    });
+    await db
+      .insert(taskAttachments)
+      .values({
+        ...target,
+        id: "wireframe-repeated-citation",
+        setup: true,
+        wireframeRole: "citation",
+      })
+      .onConflictDoUpdate({
+        target: [
+          taskAttachments.taskId,
+          taskAttachments.wireframeId,
+          taskAttachments.wireframeRole,
+        ],
+        targetWhere: taskAttachmentConflictWhereSql(taskAttachments, "wireframe"),
+        set: { setup: true },
+      });
+    const active: WireframeTaskAttachmentRow[] = (
+      await db
+        .select()
+        .from(taskAttachments)
+        .where(
+          and(
+            eq(taskAttachments.wireframeId, target.wireframeId),
+            activeTaskAttachmentSql(taskAttachments),
+          ),
+        )
+    ).map(asWireframeTaskAttachment);
+    expect(active).toMatchObject([
+      { id: "wireframe-citation", wireframeRole: "citation", setup: true, independent: true },
+    ]);
+    await expectConstraint(
+      db.insert(taskAttachments).values({
+        ...target,
+        id: "cross-project-participation",
+        taskProjectId: consumer.projectId,
+        taskId: consumer.taskId,
+        independent: true,
+        wireframeRole: "participation",
+      }),
+      "task_attachments_wireframe_role_check",
+    );
+  });
+
+  it("indexes all attachment foreign keys for purge, including revoked rows", async () => {
+    const missingIndexes = await pglite.query<{ conname: string }>(`
+      SELECT fk.conname
+      FROM pg_constraint fk
+      WHERE fk.conrelid = 'task_attachments'::regclass
+        AND fk.contype = 'f'
+        AND NOT EXISTS (
+          SELECT 1
+          FROM pg_index i
+          WHERE i.indrelid = fk.conrelid
+            AND i.indpred IS NULL
+            AND i.indisvalid
+            AND ARRAY(
+              SELECT col FROM unnest(i.indkey) WITH ORDINALITY AS k(col, ord)
+              ORDER BY ord LIMIT cardinality(fk.conkey)
+            ) = fk.conkey
+        )
+      ORDER BY fk.conname
+    `);
+    expect(missingIndexes.rows).toEqual([]);
+  });
 
   it("accepts only empty reserved projections and complete positive live projections", async () => {
     await db.insert(documents).values({
@@ -246,16 +408,39 @@ describe("direct document expansion constraints", () => {
       rationale: "Approved snapshot.",
       sourceKind: "agent",
     });
-    await insertTaskDocumentAttachmentFixture(db, {
-      id: "cross-project-active",
-      projectId: consumer.projectId,
-      documentId: "cross-project-document",
+    const expandedDocument = {
+      accountId: owner.accountId,
+      taskProjectId: consumer.projectId,
       taskId: consumer.taskId,
-      role: "dependency",
+      sourceProjectId: owner.projectId,
+      kind: "document" as const,
+      documentId: "cross-project-document",
+      role: "dependency" as const,
       consumedRevisionId: "cross-project-revision",
-      agentAccess: "edit",
+      firstConsumedRevisionId: "cross-project-revision",
       grantedByUserId: owner.userId,
-    });
+      independent: true,
+    };
+    await expectConstraint(
+      db.insert(taskAttachments).values({
+        ...expandedDocument,
+        id: "document-missing-access",
+      }),
+      "task_attachments_document_fields_check",
+    );
+    const upgraded: DocumentTaskAttachmentRow[] = (
+      await db
+        .insert(taskAttachments)
+        .values({ ...expandedDocument, id: "expanded-document", agentAccess: "edit" })
+        .returning()
+    ).map(asDocumentTaskAttachment);
+    expect(upgraded).toMatchObject([
+      {
+        sourceProjectId: owner.projectId,
+        firstConsumedRevisionId: expandedDocument.firstConsumedRevisionId,
+        agentAccess: "edit",
+      },
+    ]);
     await expectConstraint(
       insertTaskDocumentAttachmentFixture(db, {
         id: "cross-project-active-duplicate",
@@ -266,13 +451,13 @@ describe("direct document expansion constraints", () => {
         consumedRevisionId: "cross-project-revision",
         grantedByUserId: owner.userId,
       }),
-      "task_document_attachments_active_task_document_uidx",
+      "task_attachments_active_document_uidx",
     );
 
     await db
-      .update(taskDocumentAttachments)
+      .update(taskAttachments)
       .set({ revokedAt: new Date(), revokedByUserId: owner.userId })
-      .where(eq(taskDocumentAttachments.id, "cross-project-active"));
+      .where(eq(taskAttachments.id, "expanded-document"));
     await insertTaskDocumentAttachmentFixture(db, {
       id: "cross-project-regrant",
       projectId: consumer.projectId,
@@ -284,25 +469,32 @@ describe("direct document expansion constraints", () => {
     });
     expect(
       await db
-        .select({ id: taskDocumentAttachments.id, revokedAt: taskDocumentAttachments.revokedAt })
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.documentId, "cross-project-document")),
+        .select({ id: taskAttachments.id, revokedAt: taskAttachments.revokedAt })
+        .from(taskAttachments)
+        .where(eq(taskAttachments.documentId, "cross-project-document")),
     ).toHaveLength(2);
 
+    const outsider = await scaffoldTask(db, {
+      taskNumber: 18_303,
+      taskSlug: "direct-document-other-account",
+    });
     await expectConstraint(
-      db.insert(taskDocumentAttachments).values({
+      db.insert(taskAttachments).values({
+        kind: "document",
+        independent: true,
         id: "cross-project-wrong-account",
-        accountId: consumer.projectId,
-        documentProjectId: owner.projectId,
+        accountId: outsider.accountId,
+        sourceProjectId: owner.projectId,
         documentId: "cross-project-document",
-        taskProjectId: owner.projectId,
-        taskId: owner.taskId,
+        taskProjectId: outsider.projectId,
+        taskId: outsider.taskId,
         role: "reference",
         consumedRevisionId: "cross-project-revision",
         firstConsumedRevisionId: "cross-project-revision",
         grantedByUserId: owner.userId,
+        agentAccess: "read",
       }),
-      "task_document_attachments_account_document_project_fkey",
+      "task_attachments_account_source_fkey",
     );
   });
 
@@ -331,7 +523,7 @@ describe("direct document expansion constraints", () => {
       SELECT column_name, is_nullable
       FROM information_schema.columns
       WHERE table_schema = 'public'
-        AND table_name = 'task_document_attachments'
+        AND table_name = 'task_attachments'
         AND column_name IN ('account_id', 'task_project_id')
       ORDER BY column_name
     `);

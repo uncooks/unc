@@ -20,6 +20,7 @@ import {
   revokeDocumentAttachmentAsHumanInTransaction,
   updateDocumentAttachmentAccessAsHumanInTransaction,
   type DocumentAttachmentNoticeTrigger,
+  type DocumentAttachmentOrigin,
 } from "@/server/engine/document-attachments";
 import { McpToolError } from "@/server/engine/delivery";
 import type { EmittedSystemInputs } from "@/server/engine/pending-input-insert";
@@ -50,6 +51,7 @@ export interface PreparedDirectHumanDocumentRefs {
 export interface AttachDirectHumanDocumentRefsInput extends DirectHumanDocumentRefInput {
   userId: string;
   taskId: string;
+  origin?: DocumentAttachmentOrigin;
   exactNoticeTarget?: { agentId: number; executionGeneration: number };
   /**
    * Collects the attachment notices' `SystemInput` rows. Publish it once this
@@ -298,8 +300,7 @@ export async function prepareNormalDirectHumanDocumentRefsInTransaction(
 export interface ReconcileDirectHumanDocumentRefsInput extends AttachDirectHumanDocumentRefsInput {
   /**
    * Full author text before and after the edit. A document referenced in
-   * `previousText`, absent from `nextText` and not selected loses its active
-   * attachment on this task.
+   * `previousText`, absent from `nextText` and not selected loses only its setup contribution.
    */
   previousText: string;
   nextText: string;
@@ -421,7 +422,7 @@ async function reconcileTargets(
           revokeDocumentAttachmentAsHumanInTransaction(
             sp,
             actor,
-            { taskId: input.taskId, documentId: target.documentId },
+            { taskId: input.taskId, documentId: target.documentId, setupOnly: true },
             "ignore",
           ),
         { isExpected: isAttachmentIngressRefusal },
@@ -440,7 +441,10 @@ async function reconcileTargets(
           role: "reference",
           agentAccess: "edit",
         },
-        { providerSynchronization: input.providerSynchronization },
+        {
+          providerSynchronization: input.providerSynchronization,
+          origin: removal ? "setup" : input.origin,
+        },
       );
       if (
         !result.changed &&

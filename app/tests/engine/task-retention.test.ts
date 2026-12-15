@@ -84,7 +84,7 @@ import {
   taskResults,
   roles,
   taskStates,
-  taskDocumentAttachments,
+  taskAttachments,
   taskWireframeAttachments,
   tasks,
   taskRetentionClaims,
@@ -1653,7 +1653,7 @@ describe("drainRetentionJobs", () => {
     expect(
       await db.select().from(documents).where(eq(documents.id, "retention-attached-document")),
     ).toEqual([]);
-    expect(await db.select().from(taskDocumentAttachments)).toEqual([]);
+    expect(await db.select().from(taskAttachments)).toEqual([]);
   });
 
   it("keeps an attached library document while deleting the closed task that attaches it", async () => {
@@ -1670,7 +1670,7 @@ describe("drainRetentionJobs", () => {
     expect(
       await db.select().from(documents).where(eq(documents.id, "retention-library-document")),
     ).toHaveLength(1);
-    expect(await db.select().from(taskDocumentAttachments)).toEqual([]);
+    expect(await db.select().from(taskAttachments)).toEqual([]);
   });
 
   async function seedOwnedMirror(s: ScaffoldResult, documentId: string) {
@@ -2131,7 +2131,7 @@ describe("drainRetentionJobs", () => {
       .from(documents)
       .where(eq(documents.id, "retention-shared-document"));
     expect(kept).toMatchObject({ taskId: null, sourceTaskId: null });
-    expect((await db.select().from(taskDocumentAttachments)).map((row) => row.taskId)).toEqual([
+    expect((await db.select().from(taskAttachments)).map((row) => row.taskId)).toEqual([
       liveTaskId,
     ]);
   });
@@ -2508,8 +2508,8 @@ describe("drainRetentionJobs", () => {
     expect(
       await db
         .select()
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.id, "retention-revoked-only-attachment")),
+        .from(taskAttachments)
+        .where(eq(taskAttachments.id, "retention-revoked-only-attachment")),
     ).toEqual([]);
   });
 

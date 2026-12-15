@@ -17,7 +17,7 @@ import {
   completeWireframePresentation,
   waitForWireframePresentation,
 } from "@/server/runtime/wireframe-waiter";
-import { wireframeRevisions, agents, taskWireframeAttachments } from "@/server/db/schema";
+import { wireframeRevisions, agents, taskAttachments } from "@/server/db/schema";
 import { eq } from "drizzle-orm";
 import {
   associateWireframeWithTask,
@@ -314,9 +314,7 @@ describe("transient wireframe presentation", () => {
         expect(await db.select().from(wireframeRevisions)).toHaveLength(
           outcome === "success" ? 1 : 0,
         );
-        expect(await db.select().from(taskWireframeAttachments)).toHaveLength(
-          outcome === "success" ? 1 : 0,
-        );
+        expect(await db.select().from(taskAttachments)).toHaveLength(outcome === "success" ? 1 : 0);
         hint.release();
         expect(a.count()).toBe(0);
       } finally {

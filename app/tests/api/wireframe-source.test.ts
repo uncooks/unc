@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { GET as getJson } from "@/app/api/wireframe-source/json/route";
 import { GET as getPng } from "@/app/api/wireframe-source/png/route";
 import { eq } from "drizzle-orm";
-import { agents, projectLinks } from "@/server/db/schema";
+import { agents, projectLinks, projects } from "@/server/db/schema";
 import { associateWireframeWithTask, createWireframe } from "@/server/engine/wireframes";
 import { createWireframe as neutralElements, wireframeCopy } from "@/lib/wireframe/model";
 import {
@@ -230,6 +230,15 @@ describe("wireframe private source routes", () => {
         );
       expect((await getJson(request())).status).toBe(200);
 
+      await db
+        .update(projects)
+        .set({ canvasDeletionStartedAt: new Date() })
+        .where(eq(projects.id, target.projectId));
+      expect((await getJson(request())).status).toBe(404);
+      await db
+        .update(projects)
+        .set({ canvasDeletionStartedAt: null })
+        .where(eq(projects.id, target.projectId));
       await db.delete(projectLinks).where(eq(projectLinks.id, linkId));
       const denied = await getJson(request());
       expect(denied.status).toBe(404);

@@ -30,6 +30,7 @@ const OWNER_WRITE_ALLOWLIST_CEILING = new Set([
   "src/server/db/wave1-deletion.ts",
   "src/server/engine/agent-launch.ts",
   "src/server/engine/artifacts.ts",
+  "src/server/engine/wireframe-attachments.ts",
   "src/server/engine/conversation-containers.ts",
   "src/server/engine/delivery.ts",
   "src/server/engine/document-attachment-producers.ts",
@@ -751,7 +752,7 @@ function stringArrayFromPlugin(exportName: string): string[] {
 
 describe("unc/no-owner-write-outside-task-boundary", () => {
   it("lints every fixture and reports the complete diagnostic set", () => {
-    expect(markerLines(MARKER)).toHaveLength(115);
+    expect(markerLines(MARKER)).toHaveLength(116);
     expect(report.number_of_files).toBe(Object.keys(FIXTURES).length);
     expect(reported).toEqual(markerLines(MARKER));
     expect(reported.filter((hit) => hit.startsWith("negative-"))).toEqual([]);

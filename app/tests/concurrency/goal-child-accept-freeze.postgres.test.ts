@@ -1156,9 +1156,7 @@ describePostgres("goal child document acceptance freeze", () => {
       return true;
     };
     await holder.query("BEGIN");
-    await holder.query("SELECT id FROM task_document_attachments WHERE id=$1 FOR UPDATE", [
-      f.attachmentId,
-    ]);
+    await holder.query("SELECT id FROM task_attachments WHERE id=$1 FOR UPDATE", [f.attachmentId]);
     const first = settled(firstOperation === "read" ? read() : revoke());
     let second: typeof first | undefined;
     try {
@@ -1179,7 +1177,7 @@ describePostgres("goal child document acceptance freeze", () => {
     if (!readResult.ok) expect(readResult.error.message).toMatch(/not found|unavailable|attached/i);
     expect(
       await env.readCommitted(
-        "SELECT id FROM task_document_attachments WHERE id=$1 AND revoked_at IS NOT NULL",
+        "SELECT id FROM task_attachments WHERE id=$1 AND revoked_at IS NOT NULL",
         [f.attachmentId],
       ),
     ).toHaveLength(1);

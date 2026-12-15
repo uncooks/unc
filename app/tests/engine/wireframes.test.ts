@@ -2,7 +2,7 @@ import { createParticipationPeer, expectTaskParticipation } from "../helpers/tas
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { count, eq } from "drizzle-orm";
 import { getAuth } from "@/server/auth/auth";
-import { taskWireframeAttachments, wireframeRevisions, wireframes } from "@/server/db/schema";
+import { taskAttachments, wireframeRevisions, wireframes } from "@/server/db/schema";
 import {
   associateWireframeWithTask,
   commitPresentedWireframe,
@@ -181,6 +181,33 @@ describe("wireframe revision engine", () => {
     ).rejects.toBeInstanceOf(WireframeValidationError);
   });
 
+  it("keeps a cited draft recoverable but refuses to discard it", async () => {
+    const draft = await create("pinned-draft", "Pinned draft");
+    await db.insert(taskAttachments).values({
+      id: "wireframe-draft-citation",
+      accountId: project.accountId,
+      taskId: project.taskId,
+      taskProjectId: project.projectId,
+      sourceProjectId: project.projectId,
+      kind: "wireframeRevision",
+      wireframeId: draft.wireframeId,
+      wireframeRevisionId: draft.id,
+      wireframeRole: "citation",
+      setup: true,
+    });
+    const recovered = await listUnattachedWireframes(db, {
+      projectId: project.projectId,
+      limit: 50,
+    });
+    expect(recovered.items.some(({ id }) => id === draft.wireframeId)).toBe(true);
+    await expect(
+      discardUnattachedWireframe(db, {
+        projectId: project.projectId,
+        currentRef: draft.ref,
+      }),
+    ).rejects.toBeInstanceOf(WireframeConflictError);
+  });
+
   it("requires a complete first agent appearance and preserves it across human revisions", async () => {
     const base = await create("appearance-base", "Appearance");
     await db.transaction((tx) =>
@@ -316,7 +343,7 @@ describe("wireframe revision engine", () => {
       END;
       $$ LANGUAGE plpgsql;
       CREATE TRIGGER refuse_wireframe_attachment
-      BEFORE INSERT ON task_wireframe_attachments
+      BEFORE INSERT ON task_attachments
       FOR EACH ROW EXECUTE FUNCTION refuse_wireframe_attachment();
     `);
     try {
@@ -334,7 +361,7 @@ describe("wireframe revision engine", () => {
       expect(await db.select({ value: count() }).from(wireframeRevisions)).toEqual(beforeRevisions);
     } finally {
       await pglite.exec(`
-        DROP TRIGGER IF EXISTS refuse_wireframe_attachment ON task_wireframe_attachments;
+        DROP TRIGGER IF EXISTS refuse_wireframe_attachment ON task_attachments;
         DROP FUNCTION IF EXISTS refuse_wireframe_attachment();
       `);
     }
@@ -349,8 +376,8 @@ describe("wireframe revision engine", () => {
     expect(
       await db
         .select()
-        .from(taskWireframeAttachments)
-        .where(eq(taskWireframeAttachments.wireframeId, committed.wireframeId)),
+        .from(taskAttachments)
+        .where(eq(taskAttachments.wireframeId, committed.wireframeId)),
     ).toHaveLength(1);
   });
 
@@ -382,8 +409,8 @@ describe("wireframe revision engine", () => {
     expect(
       await db
         .select()
-        .from(taskWireframeAttachments)
-        .where(eq(taskWireframeAttachments.wireframeId, first.wireframeId)),
+        .from(taskAttachments)
+        .where(eq(taskAttachments.wireframeId, first.wireframeId)),
     ).toHaveLength(1);
     await expect(
       discardUnattachedWireframe(db, { projectId: project.projectId, currentRef: first.ref }),
