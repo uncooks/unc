@@ -1,3 +1,4 @@
+import type { FollowupBase } from "@/server/engine/followup-base";
 import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { terminalTeardownBackfillKey } from "./terminal-teardown-backfill";
 import { isTerminalTeardownBackfillProjectionOrigin } from "@/server/task-state/effects/pre-execution";
@@ -3303,12 +3304,11 @@ export async function maybeReopenCoordinatorForFollowup(
   opts: {
     userId: string;
     source: EventSource;
-    pendingUserChat?: {
+    pendingUserChat?: FollowupBase & {
       id: string;
       notificationId: string;
       triggeringEventId: string;
       userText: string;
-      defaultBranch: string | null;
     };
     atomicInput?: AtomicFollowupInput;
   },
@@ -3349,6 +3349,8 @@ export async function maybeReopenCoordinatorForFollowup(
               prUrl: prArt?.prUrl ?? undefined,
               newBranch: owner.branchName,
               defaultBranch: pendingUserChat.defaultBranch,
+              projectRemoteName: pendingUserChat.projectRemoteName,
+              localBase: pendingUserChat.localBase,
               userText: pendingUserChat.userText,
             });
       if (pendingUserChat !== undefined) {
@@ -3501,6 +3503,8 @@ export async function maybeReopenCoordinatorForFollowup(
                 prUrl: prArt?.prUrl ?? undefined,
                 newBranch: branch,
                 defaultBranch: opts.pendingUserChat?.defaultBranch ?? null,
+                projectRemoteName: opts.pendingUserChat?.projectRemoteName,
+                localBase: opts.pendingUserChat?.localBase,
                 userText: opts.pendingUserChat?.userText ?? "",
               }),
           },
@@ -3534,6 +3538,8 @@ export async function maybeReopenCoordinatorForFollowup(
               prUrl: prArt?.prUrl ?? undefined,
               newBranch: reopenResult.newBranch,
               defaultBranch: pendingUserChat.defaultBranch,
+              projectRemoteName: pendingUserChat.projectRemoteName,
+              localBase: pendingUserChat.localBase,
               userText: pendingUserChat.userText,
             });
       if (pendingUserChat !== undefined) {

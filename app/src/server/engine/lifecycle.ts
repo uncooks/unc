@@ -244,6 +244,7 @@ import {
   loadZeroResultQueries,
 } from "@/server/engine/memory/dream-metrics";
 import { buildCoordinatorReviewPrompt, buildWorkerReviewPrompt } from "@/server/engine/messages";
+import { readPinnedRepositoryReadiness } from "@/server/git/task-repository";
 import {
   isForgeBrowsable,
   projectRepoSelection,
@@ -981,7 +982,6 @@ async function buildSharedContext(
   directoryBlock: string;
   taskCreatorHandle: string | null;
   coordinatorBranchName: string | null;
-  defaultBranch: string | null;
   task: typeof tasks.$inferSelect | undefined;
   agentList: string;
   agentRows: { wireName: string; role: string; description: string }[];
@@ -1025,10 +1025,7 @@ async function buildSharedContext(
       : await db
           .select({
             description: projects.description,
-            defaultBranch: projects.defaultBranch,
             accountId: projects.accountId,
-            repoUrl: projects.repoUrl,
-            gitProvider: projects.gitProvider,
             memoryEnabled: projects.memoryEnabled,
             harnessSettings: projects.harnessSettings,
           })
@@ -1091,10 +1088,6 @@ async function buildSharedContext(
   // does not know what the project even is, which breaks routing — deciding who
   // should do what — not just orientation. Empty when unset, so a project that
   // never sets one pays nothing.
-  // One SELECT for every project-scoped prompt input: the description block,
-  // the coordinator's rebase-target line, and the account the org directory is
-  // scoped to. `defaultBranch` is null for a repo-less project, which is how the
-  // caller knows to omit the git block.
   const readProjectRows = projectContext.map((row) => row.project);
   const primaryContext = projectContext.find((row) => row.project.id === readProject.id);
   const descriptionById = new Map(readProjectRows.map((project) => [project.id, project]));
@@ -1143,10 +1136,6 @@ async function buildSharedContext(
     coordinatorBranchName: task?.workflowId
       ? (agentRows.find((agent) => agent.wireName === COORDINATOR_WIRE_NAME)?.branchName ?? null)
       : null,
-    defaultBranch:
-      opts.executionTarget.snapshot.kind === "git"
-        ? opts.executionTarget.project.defaultBranch
-        : hostProject.defaultBranch,
     task,
     agentList,
     agentRows,
@@ -1174,6 +1163,8 @@ interface PromptContextInput {
   roster: string;
   adapterType: RuntimeAdapterType;
   workspaceMode: WorkspaceMode;
+  projectRemoteName?: string;
+  localBase?: boolean;
   executionReadOnly: boolean;
   /** `slackDocumentsRule` output. */
   slackDocuments: string;
@@ -1197,6 +1188,17 @@ interface PromptContextInput {
   memoryGuideId: string;
   /** `formatOrgDirectoryBlock` output. */
   directoryBlock: string;
+}
+
+function projectRemotePromptLine(name?: string): string {
+  return name ? `Project remote: ${name}. In this checkout it is named origin.` : "";
+}
+
+async function executionTargetForgeBrowsable(db: AppDbOrTx, target: AgentExecutionTarget) {
+  if (target.snapshot.kind === "scratch") return false;
+  return target.pinnedRepository
+    ? (await readPinnedRepositoryReadiness(db, target.pinnedRepository))?.ready === true
+    : isForgeBrowsable(target.project);
 }
 
 export interface CoordinatorPromptInput extends PromptContextInput {
@@ -1403,9 +1405,22 @@ export function coordinatorPromptParts(
       id: "gitStatus",
       text:
         input.workspaceMode !== "scratch" && input.executionReadOnly
-          ? ADVISORY_CHECKOUT_CONTEXT.coordinator
+          ? [
+              ADVISORY_CHECKOUT_CONTEXT.coordinator,
+              projectRemotePromptLine(input.projectRemoteName),
+            ]
+              .filter(Boolean)
+              .join("\n")
           : input.workspaceMode === "git-writable" && input.baseBranch
-            ? `gitStatus: Current branch: ${input.coordinatorBranch}\n\nMain branch (rebase target): origin/${input.baseBranch}`
+            ? [
+                `gitStatus: Current branch: ${input.coordinatorBranch}`,
+                projectRemotePromptLine(input.projectRemoteName),
+                input.localBase
+                  ? `Main branch (local rebase target): ${input.baseBranch}`
+                  : `Main branch (rebase target): origin/${input.baseBranch}`,
+              ]
+                .filter(Boolean)
+                .join("\n\n")
             : "",
     },
     {
@@ -1473,8 +1488,12 @@ export function agentPromptParts(input: AgentPromptInput): PromptPart<AgentPromp
       id: "advisoryCheckout",
       text:
         input.workspaceMode !== "scratch" && input.executionReadOnly
-          ? ADVISORY_CHECKOUT_CONTEXT.agent
-          : "",
+          ? [ADVISORY_CHECKOUT_CONTEXT.agent, projectRemotePromptLine(input.projectRemoteName)]
+              .filter(Boolean)
+              .join("\n")
+          : input.workspaceMode === "git-writable"
+            ? projectRemotePromptLine(input.projectRemoteName)
+            : "",
     },
     {
       id: "systemReminder",
@@ -1556,7 +1575,6 @@ export async function buildCoordinatorInitialPrompt(
     directoryBlock,
     taskCreatorHandle,
     coordinatorBranchName: storedCoordinatorBranchName,
-    defaultBranch,
     agentRows,
     executionReadOnly,
     workspaceMode,
@@ -1592,11 +1610,11 @@ export async function buildCoordinatorInitialPrompt(
     }
   }
 
-  // The project's default branch (loaded by `buildSharedContext`) backs the
-  // rebase-target line when the task has no custom base-branch override. Null
-  // for a repo-less project — the `gitStatus` part is then omitted rather than
-  // printing a branch the agent does not have.
-  const baseBranch = defaultBranch ? taskBaseBranch(task, { defaultBranch }) : null;
+  const target = opts.executionTarget;
+  const baseBranch =
+    target.snapshot.kind === "git"
+      ? (target.pinnedRepository?.baseBranch ?? taskBaseBranch(task, target.snapshot))
+      : null;
 
   const coordinatorBranch =
     opts.branchName ??
@@ -1627,12 +1645,16 @@ export async function buildCoordinatorInitialPrompt(
       executionReadOnly,
       coordinatorBranch,
       baseBranch,
+      projectRemoteName: target.pinnedRepository?.remoteName,
+      localBase: task.goalTaskId !== null,
       workerRoles: wfCtx.workerRoles,
       managerContext,
       channels:
         opts.promptChannels?.descriptions ?? (await listTaskChannelDescriptions(db, opts.taskId)),
       forgeBrowsable:
-        !managerAuthority && !promptRole?.isValidator && !!project && isForgeBrowsable(project),
+        !managerAuthority &&
+        !promptRole?.isValidator &&
+        (await executionTargetForgeBrowsable(db, target)),
       slackDocuments: await slackDocumentsGuidance(db, task, opts.promptChannels),
       uncoverMode: await resolveTaskUncoverMode(db, task, promptRole?.isValidator ?? true),
       descriptionBlock,
@@ -1710,6 +1732,7 @@ export async function buildInitialPrompt(
       adapterType: opts.adapterType,
       workspaceMode,
       executionReadOnly,
+      projectRemoteName: opts.executionTarget.pinnedRepository?.remoteName,
       slackDocuments: await slackDocumentsGuidance(db, task),
       uncoverMode: task ? await resolveTaskUncoverMode(db, task, thisRole.isValidator) : "off",
       descriptionBlock,
@@ -4932,6 +4955,7 @@ export async function respawnAgent(
         project.id,
         agent.roleId,
         task.codeTarget ? "required" : task.deliveryCode,
+        task,
       );
       freshExecutionReset = true;
     }
