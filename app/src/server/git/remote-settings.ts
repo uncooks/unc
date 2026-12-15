@@ -2,12 +2,11 @@ import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { TRPCError } from "@trpc/server";
 import { and, eq, isNull, sql, or, inArray, isNotNull } from "drizzle-orm";
-import { lockAccountNotDeleting } from "@/server/db/account-deletion-authority";
+
 import {
   agents,
   tasks,
   taskStates,
-  members,
   projects,
   projectGitRemotes as remotes,
 } from "@/server/db/schema";
@@ -25,16 +24,6 @@ export function stale(): never {
     code: "CONFLICT",
     message: "Repository setup changed. Reload and verify again.",
   });
-}
-
-export async function lockRemoteActor(tx: Tx, accountId: string, userId: string, owner = false) {
-  await lockAccountNotDeleting(tx, accountId);
-  const [actor] = await tx
-    .select({ role: members.role })
-    .from(members)
-    .where(and(eq(members.organizationId, accountId), eq(members.userId, userId)))
-    .for("share");
-  if (!actor || (owner && actor.role !== "owner")) throw new TRPCError({ code: "FORBIDDEN" });
 }
 
 export async function lockRemoteSettings(
@@ -202,7 +191,8 @@ async function executionClaims(tx: Tx, remote: Remote) {
     .select({
       taskId: agents.taskId,
       snapshot: agents.executionRepo,
-      cleaned: agents.workspaceCleanedAt,
+      worktree: agents.worktreePath,
+      pid: agents.pid,
       pending: agents.workspaceCleanClaimId,
       unconfirmed: agents.processUnconfirmedAt,
     })
@@ -282,7 +272,11 @@ async function taskBlocker(tx: Tx, remote: Remote) {
     )
       return "Close live, queued or resumable tasks using this repository, including linked work.";
   }
-  if (claims.some((c) => !c.cleaned || c.pending !== null || c.unconfirmed !== null))
+  if (
+    claims.some(
+      (c) => c.worktree !== "" || c.pid !== null || c.pending !== null || c.unconfirmed !== null,
+    )
+  )
     return "Finish workspace cleanup for this repository, including linked agents.";
   return null;
 }

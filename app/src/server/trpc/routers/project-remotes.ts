@@ -1,3 +1,4 @@
+import { lockRemoteActor, type SetupActor } from "@/server/git/setup-actor";
 import { eq } from "drizzle-orm";
 import { dbNow } from "@/server/db/sql-clock";
 import { TRPCError } from "@trpc/server";
@@ -15,6 +16,7 @@ import {
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import { GitProviderError } from "@/server/git/errors";
 import {
+  confirmOnboardingPat,
   insertVerifiedPat,
   prepareVerifiedPat,
   onboardingRepository,
@@ -35,7 +37,6 @@ import { confirmRemoteProbe, probeRemote } from "@/server/git/remote-credentials
 import {
   remoteViews,
   removalBlockers,
-  lockRemoteActor,
   lockRemoteSettings,
   stale,
 } from "@/server/git/remote-settings";
@@ -180,6 +181,10 @@ async function prepare(
 ) {
   const { accountId, repoUrl, projectId } = request;
   const repo = repositoryCoordinates(repoUrl);
+  const actor: SetupActor = {
+    userId,
+    onboarding: first ? { revision: first.revision, step: first.step } : undefined,
+  };
   const admit = async (winner?: Winner) => {
     const choice = await db.transaction(async (tx) => {
       const saved = await guard(tx, userId, accountId, repoUrl, first);
@@ -197,9 +202,17 @@ async function prepare(
     if (first?.gitToken) {
       await admit();
       const token = requirePatToken(first.gitToken, repo.origin);
-      const probe = await probeProjectRepository(accountId, repoUrl, token.envelope, db, {
-        userId,
-      });
+      const probe = await probeProjectRepository(
+        accountId,
+        repoUrl,
+        token.envelope,
+        db,
+        {
+          userId,
+        },
+        undefined,
+        actor,
+      );
       const branch = normalizeBranchName(probe.defaultBranch);
       if (!branch.ok || !branch.value || probe.gitProvider !== repo.gitProvider || !probe.repoId)
         stale();
@@ -208,6 +221,7 @@ async function prepare(
         {
           accountId,
           actorUserId: userId,
+          setupActor: actor,
           gitProvider: repo.gitProvider,
           repoUrls: [repoUrl],
           token,
@@ -216,7 +230,10 @@ async function prepare(
       );
       const identity = onboardingRepository(witness, { ...repo, forgeRepoId: probe.repoId });
       const result = { ...identity, defaultBranch: branch.value };
-      await admit();
+      await db.transaction(async (tx) => {
+        await guard(tx, userId, accountId, repoUrl, first);
+        await confirmOnboardingPat(tx, witness);
+      });
       compare(result, expected);
       return { preview: result, witness, accountId };
     }
@@ -227,11 +244,16 @@ async function prepare(
         message: connection.problems[0]?.message ?? "Check repository coverage in Integrations.",
       });
     await admit(connection);
-    const handle = await probeRemote(db, request, async (winner) => {
-      if (winner.kind !== connection.kind || winner.integrationId !== connection.integrationId)
-        stale();
-      await admit(winner);
-    });
+    const handle = await probeRemote(
+      db,
+      request,
+      async (winner) => {
+        if (winner.kind !== connection.kind || winner.integrationId !== connection.integrationId)
+          stale();
+        await admit(winner);
+      },
+      actor,
+    );
     await admit(connection);
     const result = { ...handle, origin: repo.origin };
     compare(result, expected);

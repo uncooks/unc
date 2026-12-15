@@ -1,3 +1,4 @@
+import type { SetupActor } from "./setup-actor";
 import { and, eq } from "drizzle-orm";
 import { normalizeBranchName } from "@/lib/git-ref";
 import type { AppDb } from "@/server/db/client";
@@ -68,11 +69,13 @@ function provider(
   db: AppDb,
   anchor: RemoteAnchor,
   onUsed?: (credential: ResolvedGitCredential) => void,
+  setupActor?: SetupActor,
 ) {
   return new RuntimeGitProvider(
     db,
     {
       remote: anchor,
+      setupActor,
       accountId: anchor.accountId,
       projectId: anchor.projectId ?? undefined,
       provider: anchor.provider,
@@ -218,14 +221,20 @@ export async function probeRemote(
   db: AppDb,
   request: SetupRequest,
   admit?: (winner: Pick<RemoteAnchor, "kind" | "integrationId">) => Promise<void>,
+  setupActor?: SetupActor,
 ) {
   const { anchor, nowMs } = await requireRemoteSelection(db, request);
   let deadline = nowMs + 120_000;
   let kid = "";
-  const runtime = provider(db, anchor, (credential) => {
-    kid = credential.envelope.kid;
-    if (credential.expiresAt) deadline = Math.min(deadline, credential.expiresAt.getTime());
-  });
+  const runtime = provider(
+    db,
+    anchor,
+    (credential) => {
+      kid = credential.envelope.kid;
+      if (credential.expiresAt) deadline = Math.min(deadline, credential.expiresAt.getTime());
+    },
+    setupActor,
+  );
   await admit?.(anchor);
   const { repoId, gitProvider, defaultBranch } = await runtime.probe();
   const branch = normalizeBranchName(defaultBranch);

@@ -100,6 +100,7 @@ describePostgres("account Git PAT authority races", () => {
   let reader: PostgresSession;
   let writer: PostgresSession;
   let holder: PostgresSession;
+  let probesSent: number;
   let nextProof:
     | { repoUrl: string; resolve(reply: Verification): Promise<Verification> }
     | undefined;
@@ -136,6 +137,7 @@ describePostgres("account Git PAT authority races", () => {
 
     const { runtimeId } = await createTestRuntime(writer.db, { accountId });
     await connectTestRuntime(writer.db, runtimeId);
+    probesSent = 0;
     nextProof = undefined;
     expiresAt = null;
     membershipExpiresAt = null;
@@ -144,6 +146,7 @@ describePostgres("account Git PAT authority races", () => {
       const command = args[1];
       if (command.type === "ProviderOp" && command.op.type === "probe") {
         const ack = await acceptRuntimeCommand(...args);
+        probesSent++;
         return {
           ...ack,
           result: {
@@ -922,6 +925,109 @@ describePostgres("account Git PAT authority races", () => {
     expect(await writer.query("select id from projects where slug='expiring'")).toEqual([]);
     expect(await writer.query("select id from project_git_remotes")).toEqual([]);
     await expect(api.probe({ accountId, repoUrl: REPO })).rejects.toThrow(/Integrations/);
+  });
+
+  it.each(["member", "progress"] as const)(
+    "refuses socket dispatch when %s changes during App mint",
+    async (fence) => {
+      await writer.db.update(members).set({ role: "owner" });
+      await app("82");
+      await writer.db.insert(onboardingProgress).values({
+        accountId,
+        userId: actorUserId,
+        step: "git",
+        revision: 2,
+        draft: onboardingDraftSchema.parse({
+          source: "github",
+          integrationId: "82",
+          repoUrl: REPO,
+        }),
+        sources: { github: true, gitlab: false, pat: false },
+      });
+      const { runtimeId } = await createTestRuntime(writer.db, { accountId });
+      await connectTestRuntime(writer.db, runtimeId, {
+        session: registerStubRuntimeSocket(runtimeId, ["repository-bound-reads-v1"]),
+      });
+      const mint = vi
+        .spyOn(getForgeTokenMinter(), "mintInstallationToken")
+        .mockImplementation(async () => {
+          if (fence === "member")
+            await writer.db.delete(members).where(eq(members.userId, actorUserId));
+          else await writer.db.update(onboardingProgress).set({ revision: 3 });
+          return {
+            token: "installation-test",
+            expiresAt: new Date(Date.now() + 3600000),
+            permissions: { metadata: "read", contents: "write", workflows: "write" },
+            repositoryIds: [41],
+            repositorySelection: "selected" as const,
+          };
+        });
+      try {
+        const api = remoteApi();
+        const request = { accountId, repoUrl: REPO };
+        await expect(
+          fence === "member"
+            ? api.probe(request)
+            : api.probeOnboarding({ ...request, revision: 2, step: "git" }),
+        ).rejects.toThrow();
+        expect(mint).toHaveBeenCalled();
+        expect(probesSent).toBe(0);
+      } finally {
+        mint.mockRestore();
+      }
+    },
+  );
+
+  it("refuses a first-run GitLab PAT preview when membership expires waiting on final progress admission", async () => {
+    vi.stubEnv("UNC_E2E_REAL_GIT", "1");
+    await writer.db.update(members).set({ role: "owner" });
+    await writer.db.insert(onboardingProgress).values({
+      accountId,
+      userId: actorUserId,
+      step: "git",
+      revision: 2,
+      draft: onboardingDraftSchema.parse({ source: "pat", repoUrl: GITLAB_REPO }),
+      sources: { github: false, gitlab: false, pat: true },
+    });
+    const now = Date.now();
+    const advance = await installReadClock(now);
+    membershipExpiresAt = new Date(now + 60000).toISOString();
+    const gate = makeGate();
+    nextProof = {
+      repoUrl: GITLAB_REPO,
+      async resolve(reply) {
+        gate.arrive();
+        await gate.released;
+        return reply;
+      },
+    };
+    const operation = remoteApi().probeOnboarding({
+      accountId,
+      repoUrl: GITLAB_REPO,
+      revision: 2,
+      step: "git",
+      gitToken: await sign(TOKEN, GITLAB_ORIGIN),
+    });
+    try {
+      await awaitGateBeforeSettle(gate, operation, "PAT evidence");
+      await holder.query("BEGIN");
+      await holder.query("select id from onboarding_progress for update");
+      gate.release();
+      expect(await env.waitUntilBlocked(reader, { operation })).toContain(holder.pid);
+      await advance(now + 60001);
+    } finally {
+      gate.release();
+      await holder.query("ROLLBACK");
+      vi.unstubAllEnvs();
+    }
+    await expect(operation).rejects.toMatchObject({
+      code: "BAD_REQUEST",
+      message: "git_pat_membership_expired",
+    });
+    expect((await writer.db.select().from(onboardingProgress))[0]).toMatchObject({
+      step: "git",
+      revision: 2,
+    });
   });
 
   it("advertises only the writable App, refuses a PAT substitution and completes the saved App choice", async () => {

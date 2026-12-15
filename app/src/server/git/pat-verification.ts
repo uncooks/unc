@@ -1,3 +1,4 @@
+import type { SetupActor } from "./setup-actor";
 import { TRPCError } from "@trpc/server";
 import {
   bindingMatches,
@@ -164,7 +165,7 @@ function attestationDenial(
 
 async function verifyRepository(
   db: AppDb,
-  input: { accountId: string; token: SealedSecretInput },
+  input: { accountId: string; token: SealedSecretInput; setupActor?: SetupActor },
   repo: Repository,
   expectedRepositoryId: string | undefined,
 ) {
@@ -175,6 +176,7 @@ async function verifyRepository(
       repoUrl: repo.repoUrl,
       envelope: input.token.envelope,
       actor: null,
+      setupActor: input.setupActor,
     });
     const result = await provider.verifyGitPatRepository(expectedRepositoryId);
     // Do not turn malformed replies or outer command failures into evidence
@@ -202,6 +204,7 @@ export async function verifyPatRepositories(
   input: {
     accountId: string;
     token: SealedSecretInput;
+    setupActor?: SetupActor;
     gitProvider: GitProvider;
     origin: string;
     repositories: readonly Repository[];

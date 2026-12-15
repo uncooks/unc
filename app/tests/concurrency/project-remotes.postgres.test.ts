@@ -124,6 +124,43 @@ describePostgres("project remote storage", () => {
     await env.destroy();
   });
 
+  it("releases abandoned history after actual worktree cleanup without a user cleanup command", async () => {
+    const fixture = await seedProjectFixture(first);
+    const { db } = first;
+    const remote = await db.transaction((tx) => insertProjectRemote(tx, { ...repo, ...fixture }));
+    const taskId = await insertTaskWithBaselineState(first, fixture, { number: 1 });
+    await first.query("update tasks set remote_id=$2 where id=$1", [taskId, remote.id]);
+    await first.query(
+      "update task_states set phase='closed', outcome='abandoned',closure_cause='user',finished_at=now() where task_id=$1",
+      [taskId],
+    );
+    await db.insert(agents).values({
+      taskId,
+      roleId: fixture.roleId,
+      state: "unknown",
+      agentConfig: { type: "claude", model: "sonnet" },
+      worktreePath: "/worktree",
+      branchName: "local",
+      wireName: "worker",
+      executionProjectId: fixture.projectId,
+      executionRepo: {
+        kind: "git",
+        projectId: fixture.projectId,
+        repoUrl: remote.repoUrl,
+        gitProvider: "github",
+        defaultBranch: "trunk",
+        readOnly: false,
+      },
+    });
+    const blockers = () =>
+      db.transaction(async (tx) =>
+        removalBlockers(tx, await lockRemoteSettings(tx, fixture), remote),
+      );
+    expect(await blockers()).toContainEqual(expect.stringMatching(/workspace cleanup/));
+    await db.update(agents).set({ worktreePath: "", pid: null }).where(eq(agents.taskId, taskId));
+    expect(await blockers()).toEqual([]);
+  });
+
   it("blocks only matching linked work, pending effects, hook ownership and suspended Forge", async () => {
     const { db } = first;
     const a = await db.transaction((tx) => insertProjectRemote(tx, repo));

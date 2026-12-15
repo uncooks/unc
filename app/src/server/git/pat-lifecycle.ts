@@ -1,3 +1,4 @@
+import type { SetupActor } from "./setup-actor";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { TRPCError } from "@trpc/server";
@@ -46,6 +47,7 @@ interface PatActor {
 }
 
 interface NewPatInput extends PatActor {
+  setupActor?: SetupActor;
   gitProvider: GitProvider;
   repoUrls: readonly string[];
   token: SealedSecretInput;
@@ -112,6 +114,14 @@ export function onboardingRepository(
     origin: proof.origin,
     forgeRepoId: entry.forgeRepoId,
   };
+}
+
+/** Sample database time after the caller locks the exact onboarding revision. */
+export async function confirmOnboardingPat(tx: Tx, witness: VerifiedPatWitness) {
+  const prepared = preparedPats.get(witness);
+  if (!prepared) throw changed();
+  await lockPreparedActor(tx, prepared, true);
+  requirePublishableProof(prepared.start, prepared.proof, await wallClock(tx));
 }
 
 function changed() {
@@ -230,6 +240,7 @@ async function preparePat(db: AppDb, input: NewPatInput, admit?: () => Promise<v
     gitProvider,
     origin,
     repositories,
+    setupActor: input.setupActor,
     token,
     start,
     verifiedAt,

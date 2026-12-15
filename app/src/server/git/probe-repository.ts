@@ -1,3 +1,4 @@
+import type { SetupActor } from "./setup-actor";
 import { externalMutationTransaction } from "@/server/external-failure/mutation-fence";
 import "./repository-failure-hooks";
 import { gitlabProjectId } from "./select-validation-credential";
@@ -50,6 +51,7 @@ export async function probeProjectRepository(
   actor: GitActor = null,
   /** A coverage-issued credential, used when `envelope` is null. */
   credential?: ResolvedGitCredential,
+  setupActor?: SetupActor,
 ): Promise<{ gitProvider: "github" | "gitlab"; defaultBranch: string; repoId?: string | null }> {
   const provider = inferGitProvider(repoUrl);
   if (skipE2EBranchOperations()) return { gitProvider: provider, defaultBranch: "main" };
@@ -63,6 +65,7 @@ export async function probeProjectRepository(
       ...(envelope ? { envelope } : {}),
       ...(credential ? { credential } : {}),
       actor,
+      setupActor,
     })
   ).probe();
   if (proof.gitProvider !== provider) throw new ProjectRepositoryMismatchError();
