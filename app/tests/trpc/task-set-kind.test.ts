@@ -885,6 +885,12 @@ describe("task repository editor", () => {
       expect(initial.remotes).toEqual([
         { id: a.id, name: "origin", isDefault: true, defaultBranch: "main", ready: false },
       ]);
+      expect(
+        await caller.project.checkBranchExists({ projectId, branch: " release/next " }),
+      ).toMatchObject({ baseBranch: "release/next", remoteId: a.id, exists: true });
+      expect(rules).toHaveBeenCalledWith("release/next");
+      expect(check).toHaveBeenCalledWith("release/next");
+      check.mockClear();
       const b = await attach("another", "18");
       const scope = { taskId, expectedCardChangeSeq: initial.cardChangeSeq, remoteId: a.id };
       const draft = { deliverable: "code" as const, remoteId: b.id };

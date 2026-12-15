@@ -73,7 +73,8 @@ async function projectContext(tx: Tx, userId: string, projectId: string) {
 
 type Task = typeof tasks.$inferSelect;
 function localBase(task: Task) {
-  return task.goalTaskId !== null || task.replacementSourceAttemptId !== null;
+  // A Collab replacement starts from a frozen SHA but keeps its origin base.
+  return task.goalTaskId !== null;
 }
 
 export function repositorySetup(
@@ -150,7 +151,7 @@ async function taskPair(tx: Tx, task: Task, scope: z.infer<typeof repositoryScop
   );
 }
 
-/** Only draft fields select a new target. Outer remote and ref are assertions for task reads. */
+/** Only draft fields select a new target. scope.remoteId and the top-level ref/branch are assertions for task reads. */
 export function editorRepository(
   db: AppDb,
   userId: string,
@@ -198,8 +199,9 @@ export function editorRepository(
         if (pair.remoteId || attached.length) throw new TaskRepositoryUnavailable();
         return { kind: "empty" as const };
       }
-      const baseBranch = scope ? pair.baseBranch : (ref ?? pair.baseBranch);
-      if (!baseBranch || !normalizeBranchName(baseBranch).ok) throw new TaskRepositoryUnavailable();
+      const normalized = normalizeBranchName(scope ? pair.baseBranch : (ref ?? pair.baseBranch));
+      if (!normalized.ok || !normalized.value) throw new TaskRepositoryUnavailable();
+      const baseBranch = normalized.value;
       return {
         kind: "remote" as const,
         owner: { accountId: project.accountId, projectId, remoteId: remote.id },
