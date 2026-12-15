@@ -490,12 +490,19 @@ async function readDrain(tx: Tx, remote: Remote, now: Date): Promise<RemoteHookR
   return { kind: "pending", notBefore };
 }
 
-/** Hook-only snapshot. Settings uses begin/continueRetirement to include admission blockers. */
+/** Resume hook transfer on a retiring remote; attached status cannot start retirement. */
 async function retirementStatus(tx: Tx, ref: RemoteRef): Promise<RemoteHookRetirementStatus> {
-  await lockAccountDeletionAuthority(tx, ref.accountId);
+  const account = await lockAccountDeletionAuthority(tx, ref.accountId);
   const owner = await lockRemote(tx, ref);
   if (!owner) throw new Error("Remote not found");
-  return readDrain(tx, owner.remote, await dueWorkTime(tx));
+  const now = await dueWorkTime(tx);
+  if (
+    owner.remote.state === "retiring" &&
+    !owner.projectDeleting &&
+    account.deletionStartedAt === null
+  )
+    await transferHooks(tx, owner.remote, now);
+  return readDrain(tx, owner.remote, now);
 }
 
 export const remoteHookCleanup: RemoteHookCleanupApi = {

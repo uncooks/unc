@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, ne, sql } from "drizzle-orm";
+import { and, eq, isNull, ne, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { dbNow, dbNowMinus, dbNowPlus } from "@/server/db/sql-clock";
 import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
@@ -13,6 +13,7 @@ import {
   webhookDeliveries,
 } from "@/server/db/schema";
 import { GitProviderError } from "@/server/git/errors";
+import { retireProjectRemote } from "@/server/git/project-remotes";
 import {
   cancelRestoredRemoteHookCleanup,
   createRemoteHookCleanup,
@@ -154,7 +155,9 @@ describePostgres("remote hook cleanup and retirement", () => {
         claimToken: randomUUID(),
         claimUntil: new Date(now.getTime() + 180_000),
       })
-      .where(eq(projectHookCleanups.remoteId, remoteId))
+      .where(
+        and(eq(projectHookCleanups.remoteId, remoteId), isNull(projectHookCleanups.completedAt)),
+      )
       .returning();
     if (!claimed) throw new Error("Expected cleanup claim");
     const result = await service.worker.run(owner.db, claimed, now);
@@ -340,6 +343,71 @@ describePostgres("remote hook cleanup and retirement", () => {
     expect(
       await owner.db.transaction((tx) => retryRemoteHookCleanup(tx, a.target, row?.id ?? "")),
     ).toBe(false);
+  });
+
+  it("resumes retirement by polling after an interrupted registration lease expires", async () => {
+    const attemptId = randomUUID();
+    const ref = a.target;
+    const [lease] = await owner.db
+      .insert(projectWebhookRegistrations)
+      .values({
+        id: attemptId,
+        projectId,
+        remoteId: ref.remoteId,
+        forgeRepoId: ref.forgeRepoId,
+        repoUrl: ref.repoUrl,
+        provider: ref.provider,
+        callbackUrl: a.callback.url,
+        credentialWitness,
+        state: "creating",
+        providerDispatchStartedAt: dbNow(),
+        providerDispatchLeaseUntil: dbNowPlus(sql`interval '1 minute'`),
+      })
+      .returning({ until: projectWebhookRegistrations.providerDispatchLeaseUntil });
+    const cleanupRows = () =>
+      owner.db
+        .select()
+        .from(projectHookCleanups)
+        .where(eq(projectHookCleanups.remoteId, ref.remoteId));
+
+    await owner.db.transaction((tx) => service.retirementStatus(tx, ref));
+    expect(await cleanupRows()).toEqual([]);
+    await owner.db.transaction((tx) => service.beginRetirement(tx, ref));
+    await tick(ref.remoteId);
+    expect(await owner.db.transaction((tx) => service.retirementStatus(tx, ref))).toEqual({
+      kind: "pending",
+      notBefore: lease?.until,
+    });
+    expect((await cleanupRows()).map((row) => row.hookId)).toEqual([a.hookId]);
+
+    // The dispatcher disappears without settling the registration; only its lease expires.
+    await owner.db
+      .update(projectWebhookRegistrations)
+      .set({ providerDispatchLeaseUntil: dbNowMinus(sql`interval '1 second'`) })
+      .where(eq(projectWebhookRegistrations.id, attemptId));
+    expect(await owner.db.transaction((tx) => service.retirementStatus(tx, ref))).toEqual({
+      kind: "pending",
+      notBefore: null,
+    });
+    await owner.db.transaction((tx) => service.retirementStatus(tx, ref));
+    expect((await cleanupRows()).filter((row) => !row.completedAt)).toMatchObject([
+      { registrationId: attemptId, hookId: `registration:${attemptId}` },
+    ]);
+
+    await tick(ref.remoteId);
+    expect(attempts.at(-1)?.operation).toMatchObject({
+      type: "findWebhookRegistration",
+      registrationId: attemptId,
+    });
+    await owner.db.transaction(async (tx) => {
+      expect(await service.retirementStatus(tx, ref)).toEqual({ kind: "settled" });
+      await retireProjectRemote(tx, { ...ref, id: ref.remoteId }, "retired");
+    });
+    const [remote] = await owner.db
+      .select({ state: projectGitRemotes.state })
+      .from(projectGitRemotes)
+      .where(eq(projectGitRemotes.id, ref.remoteId));
+    expect(remote?.state).toBe("retired");
   });
 
   it("transfers a reconcile restore attempt without granting restore authority to cleanup", async () => {
