@@ -367,37 +367,50 @@ describe("task.amendGoalBase", () => {
     }
   });
 
-  it.each(["fetch", "input refusal"])("retains the old base on %s", async (stage) => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const { headers, organizationId, userId } = await setup("agbf@example.com", "agbf");
-      const { projectId, taskId, agentId } = await seedTask(db, {
-        accountId: organizationId,
-        userId,
-        kind: "goal",
-        baseBranch: "keep-me",
-      });
-      const caller = appRouter.createCaller(await createTRPCContext(headers));
-      if (stage === "fetch") fetch.mockRejectedValueOnce(new Error("fetch failed"));
-      else
-        await db
-          .update(agents)
-          .set({ stopReason: "retired", intentionalStopAt: new Date() })
-          .where(eq(agents.id, agentId));
-      await expect(
-        caller.task.amendGoalBase({ projectId, taskId, baseBranch: "new-base" }),
-      ).rejects.toThrow(stage === "fetch" ? "fetch failed" : "Coordinator input refused");
-      expect((await loadTask(db, taskId)).baseBranch).toBe("keep-me");
-      expect(
-        await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.taskId, taskId)),
-      ).toEqual([]);
-      expect(await db.select().from(events).where(eq(events.taskId, taskId))).not.toContainEqual(
-        expect.objectContaining({ eventType: "UserChat" }),
-      );
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
+  it.each(["fetch", "input refusal", "new generation"])(
+    "retains the old base on %s",
+    async (stage) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const { headers, organizationId, userId } = await setup("agbf@example.com", "agbf");
+        const { projectId, taskId, agentId } = await seedTask(db, {
+          accountId: organizationId,
+          userId,
+          kind: "goal",
+          baseBranch: "keep-me",
+        });
+        const caller = appRouter.createCaller(await createTRPCContext(headers));
+        if (stage === "fetch") fetch.mockRejectedValueOnce(new Error("fetch failed"));
+        else if (stage === "new generation") {
+          fetch.mockImplementationOnce(async () => {
+            await db.update(agents).set({ executionGeneration: 1 }).where(eq(agents.id, agentId));
+            return ack;
+          });
+        } else {
+          await db
+            .update(agents)
+            .set({ stopReason: "retired", intentionalStopAt: new Date() })
+            .where(eq(agents.id, agentId));
+        }
+        const request = caller.task.amendGoalBase({ projectId, taskId, baseBranch: "new-base" });
+        if (stage === "new generation")
+          await expect(request).rejects.toMatchObject({ code: "CONFLICT" });
+        else
+          await expect(request).rejects.toThrow(
+            stage === "fetch" ? "fetch failed" : "Coordinator input refused",
+          );
+        expect((await loadTask(db, taskId)).baseBranch).toBe("keep-me");
+        expect(
+          await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.taskId, taskId)),
+        ).toEqual([]);
+        expect(await db.select().from(events).where(eq(events.taskId, taskId))).not.toContainEqual(
+          expect.objectContaining({ eventType: "UserChat" }),
+        );
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
 
   it("uses the selected repository's default and exact fetch despite a project default switch", async () => {
     const { db, pglite } = await createTestDatabase();
