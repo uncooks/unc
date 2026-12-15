@@ -29,7 +29,7 @@ import {
   wireframeRevisions,
   wireframes,
 } from "@/server/db/schema";
-import { McpToolError } from "@/server/engine/delivery";
+import { McpToolError } from "@/server/engine/mcp-tool-error";
 import type { ResolvedMcpSession } from "@/server/mcp/session";
 import type { Tx } from "@/server/task-state/tx";
 

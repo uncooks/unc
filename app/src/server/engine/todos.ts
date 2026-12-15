@@ -334,7 +334,7 @@ export async function runBrowserQuestionAction<T>(
   questionActionLocks.set(opts.taskId, tail);
   await prior;
   try {
-    const guard = await withReadConnection(db, async (reader) => {
+    const readGuard = async (reader: AppDb) => {
       const command =
         typeof opts.command === "function" ? await opts.command(reader) : opts.command;
       const { action, commandId } = command;
@@ -389,7 +389,12 @@ export async function runBrowserQuestionAction<T>(
         replay: unavailable !== null,
         command,
       };
-    });
+    };
+    // Group scope verification and the advisory reads only when binding the command requires it.
+    const guard =
+      typeof opts.command === "function"
+        ? await withReadConnection(db, readGuard)
+        : await readGuard(db);
     // The advisory connection is released before any prelock or write begins.
     if (!guard.replay) await opts.afterValidationBeforeClaim?.();
     return await operation(guard);
