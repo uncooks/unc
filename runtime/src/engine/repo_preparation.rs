@@ -28,7 +28,11 @@ pub(super) fn clone_or_resolve(
     preparation: &Preparation,
 ) -> std::result::Result<repo::ResolvedRepo, crate::types::WorktreeCliError> {
     stores.initialize(layout, binding, |staged| {
-        transport.clone_into(staged, crate::git_transport::SPAWN_NETWORK_RETRY, Some(preparation))
+        transport.clone_into(
+            staged,
+            crate::git_transport::SPAWN_NETWORK_RETRY,
+            Some(preparation),
+        )
     })
 }
 
@@ -239,7 +243,9 @@ mod tests {
         let url = "https://example.com/owner/repo";
         let owner = owner("https://example.com");
         let store = engine.repo_store().unwrap();
-        let layout = store.provisional(&repo_binding_for_command(url, &owner).unwrap()).unwrap();
+        let layout = store
+            .provisional(&repo_binding_for_command(url, &owner).unwrap())
+            .unwrap();
         let _lock = engine.repo_locks.acquire_normalized(layout.bucket()).await;
         for command_id in ["warm-original", "warm-duplicate"] {
             engine
@@ -441,10 +447,24 @@ mod tests {
             progress: progress.clone(),
         };
         let transport = repo::RepoTransport::from_binding(&binding, "", None, None, None).unwrap();
-        let _lock = engine.repo_locks.acquire_normalized(resolved.bucket()).await;
-        let reused = clone_or_resolve(stores, resolved.layout(), &binding, &transport, &preparation).unwrap();
+        let _lock = engine
+            .repo_locks
+            .acquire_normalized(resolved.bucket())
+            .await;
+        let reused = clone_or_resolve(
+            stores,
+            resolved.layout(),
+            &binding,
+            &transport,
+            &preparation,
+        )
+        .unwrap();
         assert_eq!(reused.marker(), resolved.marker());
-        assert_eq!(progress.borrow().epoch, previous_epoch, "reuse emits no cloning phase");
+        assert_eq!(
+            progress.borrow().epoch,
+            previous_epoch,
+            "reuse emits no cloning phase"
+        );
         assert!(!progress.borrow().active);
         assert!(engine.active_agents().await.is_empty());
     }

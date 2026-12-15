@@ -71,7 +71,10 @@ pub(crate) fn repo_binding_for_command(
         return Ok(repo::RepoBinding::local(std::path::Path::new(&endpoint))?);
     }
     Ok(repo::RepoBinding::new(
-        url, owner.provider, &owner.forge_origin, &owner.repository_id,
+        url,
+        owner.provider,
+        &owner.forge_origin,
+        &owner.repository_id,
     )?)
 }
 
@@ -1018,7 +1021,6 @@ struct SpawnParams {
     created_runtime_root: bool,
     spawning: Arc<RwLock<HashMap<AgentId, SpawnReservation>>>,
     repos_dir: Option<std::path::PathBuf>,
-    repos_root: Option<crate::safe_remove::PinnedRoot>,
     codex_root: Option<crate::safe_remove::PinnedRoot>,
     workspace_identities: Arc<RwLock<HashMap<AgentId, WorkspaceIdentity>>>,
     repo_locks: Arc<RepoLockMap>,
@@ -2040,8 +2042,16 @@ impl CleanupRoots {
             codex_path,
             crate::safe_remove::PinnedRoot::admit(codex_path, true),
         )?;
-        let repo_store = Arc::new(Self::tag("git store", path, repo::RepoStore::open(repos.clone()))?);
-        let ssh_host_pins = Arc::new(Self::tag("git SSH pins", path, repo::SshHostPins::load(&repos))?);
+        let repo_store = Arc::new(Self::tag(
+            "git store",
+            path,
+            repo::RepoStore::open(repos.clone()),
+        )?);
+        let ssh_host_pins = Arc::new(Self::tag(
+            "git SSH pins",
+            path,
+            repo::SshHostPins::load(&repos),
+        )?);
         Ok(Self {
             worktrees_identity: worktrees.identity()?,
             repos,
@@ -6281,8 +6291,11 @@ impl RuntimeEngine {
         adapter: &str,
         worktree_path: Option<std::path::PathBuf>,
     ) -> AgentRecord {
-        let worktree_path = worktree_path.or_else(|| self.repos_dir.as_ref()
-            .map(|rd| repo::scratch_workspace_dir_for(rd, &agent_id.0)));
+        let worktree_path = worktree_path.or_else(|| {
+            self.repos_dir
+                .as_ref()
+                .map(|rd| repo::scratch_workspace_dir_for(rd, &agent_id.0))
+        });
         AgentRecord {
             id: agent_id.clone(),
             execution_generation,
@@ -6418,7 +6431,8 @@ impl RuntimeEngine {
         let matches = |record: &AgentRecord| {
             record.execution_generation == generation && record.spawn_incarnation_id == incarnation
         };
-        live.get(id).is_some_and(|handle| matches(&handle.status_rx.borrow()))
+        live.get(id)
+            .is_some_and(|handle| matches(&handle.status_rx.borrow()))
             || spawning.get(id).is_some_and(|entry| matches(&entry.record))
             || deferred.get(id).is_some_and(|entry| matches(&entry.record))
     }
@@ -6953,7 +6967,8 @@ impl RuntimeEngine {
         source: AdmissionSource,
         prepared_fork: Option<PreparedFork>,
     ) -> Result<SpawnAdmitted> {
-        self.spawn_agent_bound(cmd, source, prepared_fork, None).await
+        self.spawn_agent_bound(cmd, source, prepared_fork, None)
+            .await
     }
 
     async fn spawn_agent_bound(
@@ -6987,7 +7002,9 @@ impl RuntimeEngine {
         let spawn = *spawn;
         let execution_generation = spawn.execution_generation;
         if source == AdmissionSource::External
-            && self.is_exact_spawn_resend(&agent_id, execution_generation, spawn.spawn_incarnation_id).await
+            && self
+                .is_exact_spawn_resend(&agent_id, execution_generation, spawn.spawn_incarnation_id)
+                .await
         {
             return Ok(SpawnAdmitted::Accepted);
         }
@@ -7081,9 +7098,10 @@ impl RuntimeEngine {
                 }
             }
         }
-        let roots = self.cleanup_roots.as_ref().ok_or_else(|| {
-            RuntimeError::Other("--repos-dir required for SpawnAgent".into())
-        })?;
+        let roots = self
+            .cleanup_roots
+            .as_ref()
+            .ok_or_else(|| RuntimeError::Other("--repos-dir required for SpawnAgent".into()))?;
         let repo_selection = match (git.as_ref(), repo_selection) {
             (Some(gc), None) => {
                 let binding = repo_binding_for_command(&gc.repo_url, &gc.verified_owner)?;
@@ -7092,23 +7110,31 @@ impl RuntimeEngine {
             }
             (_, selected) => selected,
         };
-        let (path, worktree_relative, reserved_bare_relative, keys) = if let Some(selected) = &repo_selection {
-            let path = selected.layout.worktree_path(&agent_id.0)?;
-            let relative = selected.layout.worktree_relative(&agent_id.0)?;
-            let keys = WorkspaceClaimKeys {
-                agent_id: Some(agent_id.clone()),
-                workspace: Some(WorkspaceKey {
-                    root_identity: roots.worktrees_identity,
-                    relative_path: relative.clone(),
-                }),
+        let (path, worktree_relative, reserved_bare_relative, keys) =
+            if let Some(selected) = &repo_selection {
+                let path = selected.layout.worktree_path(&agent_id.0)?;
+                let relative = selected.layout.worktree_relative(&agent_id.0)?;
+                let keys = WorkspaceClaimKeys {
+                    agent_id: Some(agent_id.clone()),
+                    workspace: Some(WorkspaceKey {
+                        root_identity: roots.worktrees_identity,
+                        relative_path: relative.clone(),
+                    }),
+                };
+                (
+                    path,
+                    Some(relative),
+                    Some(selected.layout.bare_relative()),
+                    keys,
+                )
+            } else {
+                let path = repo::scratch_workspace_dir_for(roots.repos.path(), &agent_id.0);
+                let relative = std::path::PathBuf::from(&agent_id.0).join("scratch");
+                let keys = self
+                    .workspace_claim_keys(Some(agent_id.clone()), &path, false)
+                    .await?;
+                (path, Some(relative), None, keys)
             };
-            (path, Some(relative), Some(selected.layout.bare_relative()), keys)
-        } else {
-            let path = repo::scratch_workspace_dir_for(roots.repos.path(), &agent_id.0);
-            let relative = std::path::PathBuf::from(&agent_id.0).join("scratch");
-            let keys = self.workspace_claim_keys(Some(agent_id.clone()), &path, false).await?;
-            (path, Some(relative), None, keys)
-        };
         let admission_lease = loop {
             let changed = self.workspace_claims.changed.notified();
             tokio::pin!(changed);
@@ -7125,10 +7151,16 @@ impl RuntimeEngine {
             };
             match admission {
                 Ok(lease) => break lease,
-                Err(_) if source == AdmissionSource::Deferred => return Ok(SpawnAdmitted::NotReady),
-                Err(WorkspaceClaimKind::Removing) => return Err(RuntimeError::WorkspaceCleanupInProgress),
+                Err(_) if source == AdmissionSource::Deferred => {
+                    return Ok(SpawnAdmitted::NotReady)
+                }
+                Err(WorkspaceClaimKind::Removing) => {
+                    return Err(RuntimeError::WorkspaceCleanupInProgress)
+                }
                 Err(_) if repo_selection.is_some() => {
-                    return Err(RuntimeError::Other("Git workspace admission is busy".into()));
+                    return Err(RuntimeError::Other(
+                        "Git workspace admission is busy".into(),
+                    ));
                 }
                 Err(_) => changed.await,
             }
@@ -7545,7 +7577,6 @@ impl RuntimeEngine {
                             .cleanup_roots
                             .as_ref()
                             .map(|roots| roots.repos.descriptor_path()),
-                        repos_root: engine.cleanup_roots.as_ref().map(|roots| roots.repos.clone()),
                         codex_root: engine
                             .cleanup_roots
                             .as_ref()
@@ -12813,7 +12844,6 @@ async fn perform_spawn_inner(
         created_runtime_root,
         spawning,
         repos_dir,
-        repos_root,
         codex_root,
         workspace_identities,
         repo_locks,
@@ -12856,7 +12886,7 @@ async fn perform_spawn_inner(
     let root_files = files.clone();
     let root_ops = filesystem_ops.clone();
     let root_notify = filesystem_notify.clone();
-    let (mut fresh_roots, runtime_root, scratch_root, created_scratch) =
+    let (mut fresh_roots, runtime_root, scratch_root, created_scratch, created_runtime) =
         blocking_phase(move || {
             let _root_phase_op = _agent_root_op;
             let agent_relative = std::path::Path::new(&root_agent_id);
@@ -12888,7 +12918,13 @@ async fn perform_spawn_inner(
                 )
                 .map_err(|e| RuntimeError::Other(format!("SpawnAgent file {}: {e}", file.path)))?;
             }
-            Ok((fresh_roots, runtime_root, scratch_root, created_scratch))
+            Ok((
+                fresh_roots,
+                runtime_root,
+                scratch_root,
+                created_scratch,
+                created_runtime,
+            ))
         })
         .await?;
     let agent_dir = agent_root.path().to_path_buf();
@@ -12913,8 +12949,11 @@ async fn perform_spawn_inner(
         Some(selected) => selected.layout.worktree_relative(&agent_id.0)?,
         None => std::path::PathBuf::from(&agent_id.0).join("scratch"),
     });
-    let repo_binding = repo_selection.as_ref().map(|selected| selected.binding.clone());
+    let repo_binding = repo_selection
+        .as_ref()
+        .map(|selected| selected.binding.clone());
     let mut workspace_root = None;
+    let mut store_marker = None;
 
     // Set when *this* spawn created the scratch workspace (as opposed to
     // reusing a woken agent's existing one) — the cancel path below may only
@@ -12935,20 +12974,39 @@ async fn perform_spawn_inner(
         let replacement_path = selection.layout.worktree_path(&agent_id.0)?;
         let replacement_relative = std::path::Path::new("worktrees")
             .join(selection.layout.worktree_relative(&agent_id.0)?);
-        let replacement_branch = match &gc.worktree {
-            WorktreeKind::Branch { branch, .. } => Some(branch.clone()),
-            WorktreeKind::Detached { .. } => None,
-        };
-        let reviewing = matches!(
-            &gc.worktree,
-            WorktreeKind::Branch { review_head_sha: Some(_), .. }
-        );
-        let preserving = match &gc.worktree {
-            WorktreeKind::Branch { preserve_existing_branch, .. } => {
-                (fork_from.is_none() && session_id.is_some()) || *preserve_existing_branch
+        let is_resume = fork_from.is_none() && session_id.is_some();
+        let healthy_to_reuse = move |path: &std::path::Path, kind: &WorktreeKind| match kind {
+            WorktreeKind::Branch {
+                branch,
+                review_head_sha,
+                preserve_existing_branch,
+                expected_remote_head_sha,
+                adopt_remote_head,
+                ..
+            } => {
+                !adopt_remote_head
+                    && expected_remote_head_sha.is_none()
+                    && (is_resume || *preserve_existing_branch)
+                    && if let Some(sha) = review_head_sha.as_deref() {
+                        worktree::review_head_matches(path, sha)
+                    } else {
+                        worktree::worktree_is_healthy_on_branch(path, branch)
+                    }
             }
-            WorktreeKind::Detached { .. } => false,
+            WorktreeKind::Detached { .. } => {
+                is_resume
+                    && git2::Repository::open(path)
+                        .and_then(|checkout| checkout.head_detached())
+                        .unwrap_or(false)
+            }
         };
+        let first_clone_candidate = execution_generation == Some(0)
+            && !is_resume
+            && fork_from.is_none()
+            && created_agent_root
+            && created_runtime;
+        let clone_failed = Arc::new(AtomicBool::new(false));
+        let record_git = first_clone_candidate.then(|| gc.clone());
         let bucket = selection.layout.bucket().to_owned();
         let operation_progress = repo_locks.progress(&bucket).await;
         let operation_rx = operation_progress.subscribe();
@@ -12967,42 +13025,49 @@ async fn perform_spawn_inner(
             let wt_path = replacement_path;
             // Snapshot only verified checkouts. Hold the same physical lock
             // over snapshot and checkout; the worker rechecks after the wait.
-            let snapshot_source = {
+            let (prior_workspace, prior_store, healthy) = {
                 let stores = stores.clone();
                 let selection = selection.clone();
                 let relative = replacement_relative.clone();
                 let path = wt_path.clone();
-                let branch = replacement_branch.clone();
+                let worktree_kind = gc.worktree.clone();
                 let guard = repo_guard.clone();
                 blocking_phase(move || {
                     let _guard = guard;
                     if stores.provisional(&selection.binding)? != selection.layout {
-                        return Err(RuntimeError::Other("Git store path changed since reservation".into()));
+                        return Err(RuntimeError::Other(
+                            "Git store path changed since reservation".into(),
+                        ));
                     }
                     let resolved = stores.lookup(&selection.binding)?;
-                    let present = stores.root().directory_identity(&relative)?.is_some();
-                    if present {
+                    let prior = if stores.root().directory_identity(&relative)?.is_some() {
                         let found = resolved.as_ref().ok_or_else(|| {
                             RuntimeError::Other("workspace has no verified Git store".into())
                         })?;
-                        stores.verify_workspace(found, &path)?;
-                    }
-                    let healthy = present && branch.as_deref().is_some_and(|branch| {
-                        if reviewing {
-                            worktree::worktree_is_healthy_for_review(&path, branch)
-                        } else {
-                            worktree::worktree_is_healthy_on_branch(&path, branch)
-                        }
-                    });
-                    Ok(if preserving && healthy { None } else { resolved })
-                }).await?
+                        Some(stores.verify_workspace(found, &path)?)
+                    } else {
+                        None
+                    };
+                    let healthy = prior.is_some() && healthy_to_reuse(&path, &worktree_kind);
+                    Ok((prior, resolved, healthy))
+                })
+                .await?
             };
-            if let Some(resolved) = snapshot_source.as_ref() {
-                signal_tx.snapshots.capture_replaced_checkout(
-                    &wt_path, &stores, resolved, replacement_branch.as_deref(),
-                ).await;
+            if let (Some(resolved), Some(_)) =
+                (prior_store.as_ref().filter(|_| !healthy), &prior_workspace)
+            {
+                crate::blocking::with_operation_lifetime(repo_guard.clone(), async {
+                    engine
+                        .persist_owned_session_before_removal(&agent_id, None, &wt_path)
+                        .await?;
+                    signal_tx
+                        .snapshots
+                        .capture_replaced_checkout(&wt_path, &stores, resolved, None)
+                        .await;
+                    Ok::<_, RuntimeError>(())
+                })
+                .await?;
             }
-            let is_resume = fork_from.is_none() && session_id.is_some();
             let job_cancel = cancel.clone();
             filesystem_ops.fetch_add(1, Ordering::SeqCst);
             let filesystem_op = FilesystemOpGuard {
@@ -13012,6 +13077,8 @@ async fn perform_spawn_inner(
             #[cfg(test)]
             let git_gate = engine.spawn_git_gate.lock().unwrap().clone();
             let spawn_repo_url = gc.repo_url.clone();
+            let capture_id = fork_from.as_ref().and_then(|source| source.capture_id);
+            let clone_failed = clone_failed.clone();
             let result = git_blocking_phase(move || {
             let mut warnings = Vec::new();
             let _repo_guard = repo_guard;
@@ -13022,18 +13089,31 @@ async fn perform_spawn_inner(
             if cancelled() { return Ok(None); }
             SpawnPhase::Clone.set(&git_phase);
             let transport = repo::RepoTransport::from_binding(&selection.binding, &gc.git_token, gc.auth_scheme, None, ca.as_deref())?;
-            let resolved = repo_preparation::clone_or_resolve(
-                &stores, &selection.layout, &selection.binding, &transport, &preparation,
-            )?;
+            let resolved = stores.initialize(&selection.layout, &selection.binding, |staged| {
+                let clone = transport.clone_into(
+                    staged, crate::git_transport::SPAWN_NETWORK_RETRY, Some(&preparation),
+                );
+                if clone.is_err() {
+                    clone_failed.store(true, Ordering::SeqCst);
+                }
+                clone
+            })?;
             let bare_path = resolved.bare().descriptor_path();
-            let existing = if stores.root().directory_identity(&replacement_relative)?.is_some() {
-                Some(stores.verify_workspace(&resolved, &wt_path)?)
-            } else {
-                None
-            };
-            if let Some(capture_id) = fork_from.as_ref().and_then(|source| source.capture_id) {
-                if capture_store.as_ref() != Some(resolved.marker()) {
-                    return Err(RuntimeError::Other("fork capture belongs to a different Git store".into()));
+            if prior_store.as_ref().is_some_and(|prior| prior.marker() != resolved.marker())
+                || stores.root().directory_identity(&replacement_relative)?
+                != prior_workspace.as_ref().map(|root| root.identity()).transpose()?
+            {
+                return Err(RuntimeError::Other("Git workspace changed after replacement proof".into()));
+            }
+            if prior_workspace.is_some() {
+                stores.verify_workspace(&resolved, &wt_path)?;
+            }
+            if capture_store.as_ref().is_some_and(|source| source != resolved.marker()) {
+                return Err(RuntimeError::Other("fork capture belongs to a different Git store".into()));
+            }
+            if let Some(capture_id) = capture_id {
+                if capture_store.is_none() {
+                    return Err(RuntimeError::Other("fork capture has no Git store proof".into()));
                 }
                 let commit = fork_commit.as_deref().ok_or_else(|| {
                     RuntimeError::Other("fork capture has no commit proof".into())
@@ -13046,16 +13126,11 @@ async fn perform_spawn_inner(
                 let WorktreeKind::Branch { branch, .. } = &gc.worktree else { unreachable!() };
                 worktree::resolve_local_branch_commit(&bare_path, branch).map_err(|error| crate::types::WorktreeCliError::ExpectedRemoteRefResolveFailed(error.to_string()))?
             } else { None };
-            let healthy_resume = !remote_mode && is_resume && match &gc.worktree {
-                WorktreeKind::Branch { branch, review_head_sha: Some(_), .. } => worktree::worktree_is_healthy_for_review(&wt_path, branch),
-                WorktreeKind::Branch { branch, .. } => worktree::worktree_is_healthy_on_branch(&wt_path, branch),
-                WorktreeKind::Detached { .. } => false,
-            };
             if let WorktreeKind::Branch { start_point_sha: Some(sha), .. } = &gc.worktree {
                 SpawnPhase::Fetch.set(&git_phase);
                 transport.fetch_start_point_observed(&bare_path, sha, &preparation)?;
             }
-            if !healthy_resume {
+            if !healthy {
                 SpawnPhase::Fetch.set(&git_phase);
                 transport.fetch_observed(&bare_path, crate::git_transport::SPAWN_NETWORK_RETRY, &preparation)?;
             }
@@ -13067,11 +13142,11 @@ async fn perform_spawn_inner(
             })?;
             if checked.marker() != resolved.marker()
                 || stores.root().directory_identity(&replacement_relative)?
-                    != existing.as_ref().map(|root| root.identity()).transpose()?
+                    != prior_workspace.as_ref().map(|root| root.identity()).transpose()?
             {
                 return Err(RuntimeError::Other("Git workspace changed before checkout".into()));
             }
-            if existing.is_some() {
+            if prior_workspace.is_some() {
                 stores.verify_workspace(&checked, &wt_path)?;
             }
             SpawnPhase::Worktree.set(&git_phase);
@@ -13086,10 +13161,12 @@ async fn perform_spawn_inner(
                 let remote_ref = format!("origin/{parent_branch}");
                 // Force-clean any stale worktree at this path, then create
                 // fresh. Simpler and more reliable than resetting in-place.
-                warnings.extend(worktree::force_clean_worktree(&bare_path, &wt_path));
+                created_git_worktree = !healthy;
+                if !healthy {
+                    warnings.extend(worktree::force_clean_worktree(&bare_path, &wt_path));
                     if cancelled() { return Ok(None); }
-                worktree::worktree_add_detached(&bare_path, &wt_path, &remote_ref)?;
-                created_git_worktree = true;
+                    worktree::worktree_add_detached(&bare_path, &wt_path, &remote_ref)?;
+                }
                 if cancelled() { return Ok(None); }
                     crate::playwright::ensure_playwright_gitexclude(&bare_path);
                     if cancelled() { return Ok(None); }
@@ -13106,7 +13183,7 @@ async fn perform_spawn_inner(
                 expected_remote_head_sha,
                 adopt_remote_head,
                 adopt_local_expected_sha,
-                refuse_eviction,
+                refuse_eviction: _,
                 review_head_sha,
             } => {
                 if remote_mode {
@@ -13128,7 +13205,9 @@ async fn perform_spawn_inner(
                     (Some(bare_path), Some(wt_path), Some(branch), Some(parent_branch))
                 } else {
                 debug_assert!(!adopt_remote_head);
-                if refuse_eviction { worktree::require_branch_available(&bare_path, &wt_path, &branch)?; }
+                // A spawn owns its own workspace claim, never a sibling's.
+                // Displacing another checkout would lose its saved cwd and files.
+                worktree::require_branch_available(&bare_path, &wt_path, &branch)?;
                 // Preservation verifies the destination before any cleanup and
                 // retains the configured parent for branch-status monitoring.
                 let start_point = if preserve_existing_branch {
@@ -13144,16 +13223,17 @@ async fn perform_spawn_inner(
                     // Local starts require their parent even on session resume.
                     match (fork_commit.as_deref(), fork_source_branch.as_deref()) {
                         (Some(commit), _) => commit.to_owned(),
-                        (None, Some(sb)) => format!("refs/heads/{sb}"),
+                        (None, Some(sb)) => worktree::resolve_local_branch_commit(&bare_path, sb)?
+                            .ok_or_else(|| RuntimeError::Other("fork source commit is absent from its verified store".into()))?,
                         (None, None) if local_start_point => {
-                            if expected_parent_sha.is_none()
-                                && !worktree::branch_ref_exists(&bare_path, &parent_branch)
-                            {
-                                return Err(RuntimeError::Other(format!(
-                                    "local_start_point requested but local branch 'refs/heads/{parent_branch}' does not exist in the bare repo"
-                                )));
+                            if let Some(expected) = expected_parent_sha.as_deref() {
+                                verify_expected_parent_sha(&bare_path, &parent_branch, expected)?
+                            } else {
+                                worktree::resolve_local_branch_commit(&bare_path, &parent_branch)?
+                                    .ok_or_else(|| RuntimeError::Other(format!(
+                                        "local_start_point requested but local branch 'refs/heads/{parent_branch}' does not exist in the verified store"
+                                    )))?
                             }
-                            format!("refs/heads/{parent_branch}")
                         }
                         (None, None) => format!("origin/{parent_branch}"),
                     }
@@ -13161,17 +13241,7 @@ async fn perform_spawn_inner(
                 // Session resumes and explicit preservation reuse healthy
                 // worktrees, including their uncommitted and untracked files.
                 let preserve_branch = is_resume || preserve_existing_branch;
-                let reuse = preserve_branch && if review_head_sha.is_some() {
-                    worktree::worktree_is_healthy_for_review(&wt_path, &branch)
-                } else {
-                    worktree::worktree_is_healthy_on_branch(&wt_path, &branch)
-                };
-                let start_point = match expected_parent_sha.as_deref() {
-                    Some(expected) => {
-                        verify_expected_parent_sha(&bare_path, &parent_branch, expected)?
-                    }
-                    None => start_point,
-                };
+                let reuse = healthy;
                 created_git_worktree = !reuse;
                 if !reuse {
                     warnings.extend(worktree::force_clean_worktree(&bare_path, &wt_path));
@@ -13183,12 +13253,14 @@ async fn perform_spawn_inner(
                         &start_point,
                         preserve_branch,
                         local_start_point,
-                        refuse_eviction,
+                        true,
                     )?;
                 }
                 if cancelled() { return Ok(None); }
                 if let Some(sha) = review_head_sha.as_deref() {
-                    worktree::checkout_review_commit(&wt_path, sha)?;
+                    if !worktree::review_head_matches(&wt_path, sha) {
+                        worktree::checkout_review_commit(&wt_path, sha)?;
+                    }
                     if cancelled() { return Ok(None); }
                 }
                     crate::playwright::ensure_playwright_gitexclude(&bare_path);
@@ -13208,20 +13280,49 @@ async fn perform_spawn_inner(
             // Keep the pinned root for exact-workspace evidence and publish
             // a persistent display path rather than a process-local fd name.
             let checkout = (Some(selection.layout.bare_path()), checkout.1, checkout.2, checkout.3);
-            Ok(Some((checkout, created_git_worktree, checked_out_head, warnings, checkout_root)))
+            Ok(Some((checkout, created_git_worktree, checked_out_head, warnings, checkout_root, resolved.marker().clone())))
         }).await.map_err(|error| error.with_failed_repo(&spawn_repo_url));
             result
         };
-        let result =
-            repo_preparation::observe_repo(preparation_future, operation_rx, &progress_tx).await?;
+        let result = match repo_preparation::observe_repo(
+            preparation_future,
+            operation_rx,
+            &progress_tx,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                if let Some(git) = record_git
+                    .as_ref()
+                    .filter(|_| clone_failed.load(Ordering::SeqCst))
+                {
+                    if let Err(persist_error) = engine
+                        .record_prelaunch_no_session(
+                            &agent_id,
+                            &task_id,
+                            execution_generation,
+                            spawn.spawn_incarnation_id,
+                            git,
+                        )
+                        .await
+                    {
+                        tracing::warn!(agent = %agent_id, %persist_error, "initial clone failure could not be recorded as no-session");
+                    }
+                }
+                return Err(error);
+            }
+        };
         tracing::info!(agent = %agent_id, elapsed_ms = preparation_started.elapsed().as_millis() as u64,
             "spawn repository preparation completed");
-        let Some((checkout, created, checked_head, warnings, checkout_root)) = result else {
+        let Some((checkout, created, checked_head, warnings, checkout_root, marker)) = result
+        else {
             return Ok(SpawnOutcome::Cancelled);
         };
         created_git_worktree = created;
         checked_out_head_sha = checked_head;
         workspace_root = Some(checkout_root);
+        store_marker = Some(marker);
         if !cancel.load(Ordering::SeqCst) {
             for warning in warnings {
                 signal_tx.report_operation_failure_detached(
@@ -13643,6 +13744,37 @@ async fn perform_spawn_inner(
     SpawnPhase::Launch.set(&phase);
     #[cfg(test)]
     wait_spawn_phase_gate(&engine, SpawnPhase::Launch).await;
+    if let (Some(binding), Some(marker), Some(expected), Some(path)) = (
+        &repo_binding,
+        &store_marker,
+        &workspace_root,
+        &worktree_path,
+    ) {
+        let stores = engine.repo_store()?.clone();
+        let binding = binding.clone();
+        let marker = marker.clone();
+        let expected = expected.clone();
+        let path = path.clone();
+        let guard = repo_locks.acquire_normalized(&marker.bucket).await;
+        blocking_phase(move || {
+            let _guard = guard;
+            let resolved = stores.lookup(&binding)?.ok_or_else(|| {
+                RuntimeError::Other("Git store disappeared before adapter launch".into())
+            })?;
+            if resolved.marker() != &marker
+                || stores.verify_workspace(&resolved, &path)?.identity()? != expected.identity()?
+            {
+                return Err(RuntimeError::Other(
+                    "Git checkout changed before adapter launch".into(),
+                ));
+            }
+            Ok(())
+        })
+        .await?;
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return Ok(SpawnOutcome::Cancelled);
+    }
     let sandbox = {
         let id = agent_id.0.clone();
         crate::blocking::run_blocking(move || crate::sandbox::agent(&id))
@@ -15923,7 +16055,12 @@ esac
                                 Some(initial.clone())
                             );
                             let binding = repo::RepoBinding::local(origin.path()).unwrap();
-                            let resolved = engine.repo_store().unwrap().lookup(&binding).unwrap().unwrap();
+                            let resolved = engine
+                                .repo_store()
+                                .unwrap()
+                                .lookup(&binding)
+                                .unwrap()
+                                .unwrap();
                             let bare = resolved.bare().descriptor_path();
                             let repository = git2::Repository::open_bare(bare).unwrap();
                             let config = repository.config().unwrap();
@@ -27574,6 +27711,96 @@ mod cleanup_root_tests {
         assert_eq!(engine.repos_dir.as_deref(), Some(real.as_path()));
         assert_ne!(engine.repos_dir.as_deref(), Some(outside.as_path()));
     }
+    #[tokio::test]
+    async fn git_spawn_acks_and_dedupes_before_first_clone() {
+        let _executors = crate::blocking::isolate_test_executors(4, 4);
+        let (origin, _) = init_expected_parent_repo();
+        let repos = tempfile::tempdir().unwrap();
+        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_owned()));
+        let mut signals = engine.subscribe_signals();
+        let binding = repo::RepoBinding::local(origin.path()).unwrap();
+        let layout = engine.repo_store().unwrap().provisional(&binding).unwrap();
+        let agent = AgentId::new("held-first-clone");
+        let incarnation = uuid::Uuid::new_v4();
+        let mut cmd = mock_spawn_command(&agent, 0, incarnation);
+        let Command::SpawnAgent { git, .. } = &mut cmd else {
+            unreachable!()
+        };
+        let mut config = git_for_expected_parent(false, None);
+        config.repo_url = binding.endpoint().into();
+        config.verified_owner = spawn_test_owner("local");
+        config.worktree = WorktreeKind::Detached {
+            parent_branch: "goal/source".into(),
+        };
+        *git = Some(config);
+
+        let warmup_lock = engine.repo_locks.acquire_normalized(layout.bucket()).await;
+        let gate = Arc::new(crate::blocking::DelayGate::default());
+        let _release = crate::blocking::ReleaseGateOnDrop(gate.clone());
+        *engine.spawn_git_gate.lock().unwrap() = Some(gate.clone());
+        let send =
+            || tokio::time::timeout(Duration::from_secs(2), engine.handle_command(cmd.clone()));
+        send()
+            .await
+            .expect("admission waited on repository mutex")
+            .unwrap();
+        send()
+            .await
+            .expect("resend waited on repository mutex")
+            .unwrap();
+        let starting = engine.active_agents().await;
+        assert_eq!(starting.len(), 1);
+        assert_eq!(starting[0].state, AgentState::Starting);
+        assert_eq!(
+            starting[0].worktree_path,
+            Some(layout.worktree_path(&agent.0).unwrap())
+        );
+        assert!(!layout.bare_path().exists());
+        drop(warmup_lock);
+
+        tokio::time::timeout(Duration::from_secs(5), gate.wait_for_entries(1))
+            .await
+            .unwrap();
+        send().await.expect("resend waited on first clone").unwrap();
+        assert_eq!(gate.entered(), 1);
+        assert!(!layout.bare_path().exists());
+        gate.release();
+
+        let launched_path = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match signals.recv().await.unwrap() {
+                    Signal::AgentSpawned {
+                        spawn_incarnation_id,
+                        worktree_path,
+                        ..
+                    } => {
+                        assert_eq!(spawn_incarnation_id, Some(incarnation));
+                        break worktree_path.unwrap();
+                    }
+                    Signal::SpawnFailed { error, .. } => panic!("{error}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(launched_path, layout.worktree_path(&agent.0).unwrap());
+        send().await.unwrap().unwrap();
+        let resolved = engine
+            .repo_store()
+            .unwrap()
+            .lookup(&binding)
+            .unwrap()
+            .unwrap();
+        engine
+            .repo_store()
+            .unwrap()
+            .verify_workspace(&resolved, &launched_path)
+            .unwrap();
+        assert_eq!(gate.entered(), 1);
+        engine.stop_all_agents().await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn aborted_spawn_retains_repo_lock_until_git_job_exits() {
         let _executors = crate::blocking::isolate_test_executors(4, 4);
@@ -27640,7 +27867,11 @@ mod cleanup_root_tests {
         .unwrap();
         // Probe before the second job can acquire a guard of its own.
         assert!(
-            engine.repo_locks.try_acquire_for_test(layout.bucket()).await.is_none(),
+            engine
+                .repo_locks
+                .try_acquire_for_test(layout.bucket())
+                .await
+                .is_none(),
             "aborted spawn released the repo mutex while its git job was held"
         );
         let entered = Arc::new(AtomicBool::new(false));
@@ -27778,28 +28009,194 @@ mod cleanup_root_tests {
             seed_repo, Event, Fault, ForgeOptions, TestForge, TOKEN,
         };
 
-        async fn fixture() -> (RuntimeEngine, tempfile::TempDir, TestForge) {
+        async fn unwarmed_fixture() -> (RuntimeEngine, tempfile::TempDir, TestForge) {
             let (repos, forge) = crate::blocking::run_blocking(|| {
                 let forge = TestForge::start(ForgeOptions::default());
-                seed_repo(&forge, "repo");
-                let repos = tempfile::tempdir().unwrap();
-                repo::ensure_bare_clone_with_retry(
-                    repos.path(),
-                    &forge.url("repo"),
-                    TOKEN,
-                    Some(crate::types::GitAuthScheme::GithubToken),
-                    crate::git_transport::RetryPolicy {
-                        attempts: 1,
-                        backoffs: &[],
-                    },
-                )
-                .unwrap();
-                (repos, forge)
+                seed_repo(&forge, "team/repo");
+                forge.set_repository_identity(1, "team/repo");
+                (tempfile::tempdir().unwrap(), forge)
             })
             .await
             .unwrap();
             let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
+            engine.set_upstream_transport(
+                crate::mcp_proxy::public_transport::PublicTransportOptions {
+                    allow_private_upstreams: true,
+                    ca_bundle: Some(forge.ca_path()),
+                    ..Default::default()
+                },
+            );
             (engine, repos, forge)
+        }
+
+        async fn fixture() -> (RuntimeEngine, tempfile::TempDir, TestForge) {
+            let (engine, repos, forge) = unwarmed_fixture().await;
+            let url = forge.url("team/repo");
+            let owner = owner(&url);
+            engine
+                .prepare_repo(
+                    url.clone(),
+                    owner.clone(),
+                    TOKEN.into(),
+                    Some(crate::types::GitAuthScheme::GitlabPrivateToken),
+                    None,
+                )
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !engine.warm_repos.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let binding = repo_binding_for_command(&url, &owner).unwrap();
+            assert!(engine
+                .repo_store()
+                .unwrap()
+                .lookup(&binding)
+                .unwrap()
+                .is_some());
+            (engine, repos, forge)
+        }
+
+        fn owner(url: &str) -> crate::types::VerifiedRepoOwner {
+            spawn_test_owner(&url::Url::parse(url).unwrap().origin().ascii_serialization())
+        }
+
+        #[tokio::test]
+        async fn spawn_and_resend_ack_while_warmup_holds_first_clone() {
+            let _executors = crate::blocking::isolate_test_executors(4, 4);
+            let (engine, _repos, forge) = unwarmed_fixture().await;
+            let url = forge.url("team/repo");
+            let owner = owner(&url);
+            let binding = repo_binding_for_command(&url, &owner).unwrap();
+            let layout = engine.repo_store().unwrap().provisional(&binding).unwrap();
+
+            let hold = crate::blocking::ReleaseGateOnDrop(forge.hold_gate.clone());
+            forge.set_faults([Fault::Hold]);
+            engine
+                .prepare_repo(
+                    url.clone(),
+                    owner,
+                    TOKEN.into(),
+                    Some(crate::types::GitAuthScheme::GitlabPrivateToken),
+                    Some("held-warmup".into()),
+                )
+                .await
+                .unwrap();
+            wait_gate(&forge.hold_gate).await;
+
+            let spawn = command(Some(url), TOKEN);
+            let mut signals = engine.subscribe_signals();
+            for _ in 0..2 {
+                tokio::time::timeout(Duration::from_secs(2), engine.handle_command(spawn.clone()))
+                    .await
+                    .expect("spawn ACK waited on warmup")
+                    .unwrap();
+            }
+            assert_eq!(engine.spawning.read().await.len(), 1);
+            assert!(!layout.bare_path().exists());
+            drop(hold);
+
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    match signals.recv().await.unwrap() {
+                        Signal::AgentSpawned { worktree_path, .. } => {
+                            assert_eq!(
+                                worktree_path,
+                                Some(layout.worktree_path("classified-spawn").unwrap())
+                            );
+                            break;
+                        }
+                        Signal::SpawnFailed { error, .. } => panic!("{error}"),
+                        Signal::RuntimeOperationFailed(failure) => panic!("{failure:?}"),
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            engine.handle_command(spawn).await.unwrap();
+            assert_eq!(engine.active_agents().await.len(), 1);
+            engine.stop_all_agents().await;
+        }
+
+        #[tokio::test]
+        async fn queued_warmup_refuses_reassigned_forge_path_without_git() {
+            let _executors = crate::blocking::isolate_test_executors(4, 4);
+            let (engine, _repos, forge) = fixture().await;
+            let url = forge.url("team/repo");
+            let owner = owner(&url);
+            let binding = repo_binding_for_command(&url, &owner).unwrap();
+            let resolved = engine
+                .repo_store()
+                .unwrap()
+                .lookup(&binding)
+                .unwrap()
+                .unwrap();
+            let original_main = git2::Repository::open_bare(resolved.bare().descriptor_path())
+                .unwrap()
+                .refname_to_id("refs/remotes/origin/main")
+                .unwrap();
+            let lock = engine
+                .repo_locks
+                .acquire_normalized(resolved.bucket())
+                .await;
+            let mut signals = engine.subscribe_signals();
+            let before = forge.events().len();
+            engine
+                .prepare_repo(
+                    url,
+                    owner,
+                    TOKEN.into(),
+                    Some(crate::types::GitAuthScheme::GitlabPrivateToken),
+                    Some("queued-warmup".into()),
+                )
+                .await
+                .unwrap();
+            let reassigned = git2::Repository::open_bare(forge.repo_path("team/repo")).unwrap();
+            let parent = reassigned.find_commit(original_main).unwrap();
+            let signature = git2::Signature::now("test", "test@example.com").unwrap();
+            let new_main = reassigned
+                .commit(
+                    Some("refs/heads/main"),
+                    &signature,
+                    &signature,
+                    "different repository",
+                    &parent.tree().unwrap(),
+                    &[&parent],
+                )
+                .unwrap();
+            assert_ne!(original_main, new_main);
+            forge.set_repository_identity(2, "team/repo");
+            drop(lock);
+            let Signal::RuntimeOperationFailed(failure) =
+                tokio::time::timeout(Duration::from_secs(5), signals.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            else {
+                panic!("warmup should fail closed")
+            };
+            assert_eq!(failure.operation, RuntimeOperation::PrepareRepo);
+            assert!(matches!(failure.scope,
+                RuntimeFailureScope::Command { command_id } if command_id == "queued-warmup"));
+            let events = forge.events();
+            assert!(!events[before..].is_empty());
+            assert!(
+                events[before..]
+                    .iter()
+                    .all(|event| matches!(event, Event::Probe { .. })),
+                "unexpected Git request after reassignment"
+            );
+            assert_eq!(
+                git2::Repository::open_bare(resolved.bare().descriptor_path())
+                    .unwrap()
+                    .refname_to_id("refs/remotes/origin/main")
+                    .unwrap(),
+                original_main
+            );
         }
 
         fn command(url: Option<String>, token: &str) -> Command {
@@ -27814,9 +28211,10 @@ mod cleanup_root_tests {
                 }),
                 mcp: McpConfig::default(),
                 git: url.map(|repo_url| GitConfig {
+                    verified_owner: owner(&repo_url),
                     repo_url,
                     git_token: token.into(),
-                    auth_scheme: Some(crate::types::GitAuthScheme::GithubToken),
+                    auth_scheme: Some(crate::types::GitAuthScheme::GitlabPrivateToken),
                     worktree: WorktreeKind::Detached {
                         parent_branch: "main".into(),
                     },
@@ -27866,9 +28264,10 @@ mod cleanup_root_tests {
                 if let Command::SpawnAgent { linked_repos, .. } = &mut cmd {
                     linked_repos.push(LinkedRepo {
                         dir_name: "linked".into(),
-                        repo_url: forge.url("repo"),
+                        repo_url: forge.url("team/repo"),
+                        verified_owner: owner(&forge.url("team/repo")),
                         git_token: TOKEN.into(),
-                        auth_scheme: Some(crate::types::GitAuthScheme::GithubToken),
+                        auth_scheme: Some(crate::types::GitAuthScheme::GitlabPrivateToken),
                         default_branch: "main".into(),
                     });
                 }
@@ -27888,7 +28287,7 @@ mod cleanup_root_tests {
                                 assert_eq!(error_class, Some(ErrorClass::AuthRejected));
                                 assert_eq!(
                                     failed_repo_url.as_deref(),
-                                    Some(forge.url("repo").as_str())
+                                    Some(forge.url("team/repo").as_str())
                                 );
                                 assert!(engine.agents.read().await.is_empty());
                                 assert!(!reported);
@@ -27932,7 +28331,7 @@ mod cleanup_root_tests {
             forge.set_faults([Fault::Status(503); 3]);
             let mut signals = engine.subscribe_signals();
             assert!(engine
-                .handle_command(command(Some(forge.url("repo")), TOKEN))
+                .handle_command(command(Some(forge.url("team/repo")), TOKEN))
                 .await
                 .unwrap()
                 .is_none());
@@ -27966,7 +28365,7 @@ mod cleanup_root_tests {
                 forge.set_faults(vec![Fault::Status(status); 4]);
                 let mut signals = engine.subscribe_signals();
                 engine
-                    .handle_command(command(Some(forge.url("repo")), TOKEN))
+                    .handle_command(command(Some(forge.url("team/repo")), TOKEN))
                     .await
                     .unwrap();
                 assert_eq!(
@@ -28009,7 +28408,7 @@ mod cleanup_root_tests {
             let release = crate::blocking::ReleaseGateOnDrop(forge.hold_gate.clone());
             let mut signals = engine.subscribe_signals();
             engine
-                .handle_command(command(Some(forge.url("repo")), TOKEN))
+                .handle_command(command(Some(forge.url("team/repo")), TOKEN))
                 .await
                 .unwrap();
             wait_gate(&forge.hold_gate).await;
