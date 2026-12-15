@@ -1,7 +1,6 @@
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { gitTokenBinding } from "@/lib/sealed-secret";
-import { getAuth, resetAuthForTests } from "@/server/auth/auth";
 import { setTestDb } from "@/server/db/client";
 import { gitPatConfigSchema } from "@/server/db/json-types";
 import {
@@ -11,6 +10,7 @@ import {
   members,
   projects,
   secrets,
+  users,
 } from "@/server/db/schema";
 import {
   createGitPat,
@@ -20,16 +20,14 @@ import {
   replaceGitPat,
   setGitPatAccess,
 } from "@/server/git/pat-lifecycle";
+import { getAccountGitPat, previewAccountGitPatImpact } from "@/server/git/pat-projections";
 import { verifiedPatCoverage } from "@/server/git/pat-storage";
 import { insertProjectRemote } from "@/server/git/project-remotes";
 import { LocalKbsBroker } from "@/server/kbs/key-broker";
 import { getEnvelopeWithIdentity, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
-import { createTRPCContext } from "@/server/trpc/context";
-import { appRouter } from "@/server/trpc/router";
 import { awaitGateBeforeSettle, makeGate } from "../helpers/db-gate";
-import { signUpAndCreateOrganization } from "../helpers/fixtures";
 import {
   assertSessionConnectionFree,
   createPostgresTestEnv,
@@ -39,7 +37,7 @@ import {
 } from "../helpers/postgres";
 import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
-import { openTestSecret, sealTestSecret } from "../helpers/secrets";
+import { openTestSecret, sealTestSecret, seedAccount } from "../helpers/secrets";
 
 vi.mock("@/server/runtime/commands", async (original) => {
   const actual = await original<typeof import("@/server/runtime/commands")>();
@@ -54,6 +52,8 @@ const PROJECT = "pat-project";
 const OTHER_PROJECT = "pat-other-project";
 const TOKEN = "synthetic-pat-first";
 const REPLACEMENT = "synthetic-pat-second";
+const accountId = "pat-org";
+const actorUserId = "pat-admin";
 const conflict = { code: "CONFLICT", message: "git_pat_changed" };
 const forbidden = { code: "FORBIDDEN", message: "git_pat_admin_required" };
 
@@ -65,9 +65,6 @@ describePostgres("account Git PAT authority races", () => {
   let reader: PostgresSession;
   let writer: PostgresSession;
   let holder: PostgresSession;
-  let accountId: string;
-  let actorUserId: string;
-  let caller: ReturnType<typeof appRouter.createCaller>["accountGitPat"];
   let nextProof: ((reply: Verification) => Promise<Verification>) | undefined;
   let expiresAt: string | null;
 
@@ -76,29 +73,28 @@ describePostgres("account Git PAT authority races", () => {
   }
 
   beforeEach(async () => {
-    resetAuthForTests();
     resetRuntimeConnectionsForTests();
     env = await createPostgresTestEnv({ label: "git_pat_races", schema: { kind: "app" } });
     reader = await env.session("PAT verifier / reader");
     writer = await env.session("concurrent PAT writer");
     holder = await env.session("lock holder");
     setTestDb(writer.db);
-    const fixture = await signUpAndCreateOrganization({
-      auth: await getAuth(),
+    await seedAccount(writer.db, { id: accountId, slug: accountId });
+    await writer.db.insert(users).values({
+      id: actorUserId,
       email: "pat-admin@fixtures.test",
-      password: "fixture-password-123",
-      handle: "pat-admin",
-      organizationHandle: "pat-org",
+      name: "PAT administrator",
     });
-    ({ organizationId: accountId, userId: actorUserId } = fixture);
-    await writer.db.update(members).set({ role: "admin" }).where(eq(members.userId, actorUserId));
+    await writer.db.insert(members).values({
+      id: "pat-admin-membership",
+      organizationId: accountId,
+      userId: actorUserId,
+      role: "admin",
+      createdAt: new Date(),
+    });
     await writer.db
       .insert(projects)
       .values([PROJECT, OTHER_PROJECT].map((id) => ({ id, slug: id, accountId })));
-    caller = appRouter.createCaller({
-      ...(await createTRPCContext(fixture.headers)),
-      db: reader.db,
-    }).accountGitPat;
 
     const { runtimeId } = await createTestRuntime(writer.db, { accountId });
     await connectTestRuntime(writer.db, runtimeId);
@@ -140,7 +136,6 @@ describePostgres("account Git PAT authority races", () => {
   afterEach(async () => {
     vi.useRealTimers();
     nextProof = undefined;
-    resetAuthForTests();
     resetRuntimeConnectionsForTests();
     setTestDb(null);
     await env.destroy();
@@ -457,7 +452,7 @@ describePostgres("account Git PAT authority races", () => {
     const { integrationId } = baseline;
     await attach(PROJECT);
     const detail = await raceSnapshotRead(
-      () => caller.get({ accountId, integrationId }),
+      () => getAccountGitPat(reader.db, { accountId, actorUserId, integrationId }),
       async () => {
         await holder.query(
           "DELETE FROM account_integration_projects WHERE account_integration_id = $1",
@@ -477,15 +472,18 @@ describePostgres("account Git PAT authority races", () => {
       impact: [expect.objectContaining({ projectId: PROJECT })],
     });
     await expect(
-      caller.setAccess({
+      setGitPatAccess(reader.db, {
         accountId,
+        actorUserId,
         integrationId,
         lifecycleRevision: detail.lifecycleRevision,
         accessRevision: detail.accessRevision,
         access: { mode: "selected_projects", projectIds: detail.grantedProjectIds },
       }),
     ).rejects.toMatchObject(conflict);
-    expect(await caller.get({ accountId, integrationId })).toMatchObject({
+    expect(
+      await getAccountGitPat(reader.db, { accountId, actorUserId, integrationId }),
+    ).toMatchObject({
       grantedProjectIds: [],
       impact: [],
       accessRevision: baseline.accessRevision + 1,
@@ -498,11 +496,11 @@ describePostgres("account Git PAT authority races", () => {
       const { integrationId } = await create();
       await attach(PROJECT);
       await attach(OTHER_PROJECT);
-      const input = { accountId, integrationId };
+      const input = { accountId, actorUserId, integrationId };
       const read =
         projection === "detail"
-          ? async () => (await caller.get(input)).impact
-          : async () => (await caller.previewImpact(input)).current;
+          ? async () => (await getAccountGitPat(reader.db, input)).impact
+          : async () => (await previewAccountGitPatImpact(reader.db, input)).current;
       const impact = await raceSnapshotRead(read, async () => {
         await holder.query("UPDATE members SET role = 'member' WHERE user_id = $1", [actorUserId]);
         await holder.query(
