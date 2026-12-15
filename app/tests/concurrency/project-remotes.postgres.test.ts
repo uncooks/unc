@@ -15,6 +15,8 @@ import {
   seedProjectFixture,
 } from "../helpers/postgres-task-state";
 import { resolveTargetConnection } from "@/server/git/connection";
+import { remoteConnections } from "@/server/git/remote-connection";
+import { assertRemoteCredential, prepareRemoteCredential } from "@/server/git/remote-credentials";
 import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { gitTokenBinding } from "@/lib/sealed-secret";
@@ -726,6 +728,16 @@ describePostgres("project remote storage", () => {
       ...legacy,
       secretUpdatedAt: stored.stamp,
     });
+    const migrated = { ...owner, remoteId: remote.id };
+    expect(await remoteConnections(db, [migrated])).toMatchObject([
+      { ready: true, kind: "pat", integrationId: accountIntegrationId },
+    ]);
+    const prepared = await prepareRemoteCredential(db, migrated, "fetch");
+    expect(prepared.credential.envelope).toEqual(legacy.envelope);
+    expect(await openTestSecret(db, owner.accountId, prepared.credential.envelope)).toBe(
+      "legacy-pat",
+    );
+    await db.transaction((tx) => assertRemoteCredential(tx, prepared));
     await db
       .insert(accountIntegrationProjects)
       .values({ ...owner, projectId: "two", accountIntegrationId });

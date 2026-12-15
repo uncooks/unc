@@ -291,7 +291,7 @@ export async function confirmRemoteProbe(
     !key ||
     key.status === "retired" ||
     key.retire ||
-    (await finishRemoteFence(tx, anchor, repoId)) >= deadline
+    (await finishRemoteFence(tx, anchor, repoId, "attach")) >= deadline
   )
     throw new CoverageChangedError();
   return { ...repo, defaultBranch, forgeRepoId: repoId };

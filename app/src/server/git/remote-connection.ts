@@ -8,7 +8,12 @@ import {
   type ConnectionLabelParts,
   type ProjectConnectionView,
 } from "@/lib/connection-label";
-import { sealedEnvelopeSchema, type SealedEnvelope } from "@/lib/sealed-secret";
+import {
+  bindingMatches,
+  gitTokenBinding,
+  sealedEnvelopeSchema,
+  type SealedEnvelope,
+} from "@/lib/sealed-secret";
 import {
   lockAccountDeletionAuthority,
   assertAccountNotDeleting,
@@ -225,7 +230,6 @@ function eligible(
       !updatedAt ||
       !kid ||
       !row.ciphertext ||
-      row.target !== row.origin ||
       row.retireRequestedAt ||
       !["active", "retiring"].includes(row.keyStatus ?? "")
     )
@@ -238,7 +242,12 @@ function eligible(
       ct,
       bind: { purpose: "git-token", target: row.target, label: "" },
     });
-    if (extra !== undefined || !parsed.success) return null;
+    if (
+      extra !== undefined ||
+      !parsed.success ||
+      !bindingMatches(parsed.data.bind, gitTokenBinding(row.repoUrl))
+    )
+      return null;
     envelope = parsed.data;
     anchor.slot = { secretId, updatedAt, kid };
     if (kind === "pat") {
@@ -486,12 +495,20 @@ export async function lockRemoteCoverage(
 }
 
 /** Call after lockRemoteCoverage, immediately before the synchronous send or commit. */
-export async function finishRemoteFence(tx: Tx, anchor: RemoteAnchor, pinnedId?: string) {
+export async function finishRemoteFence(
+  tx: Tx,
+  anchor: RemoteAnchor,
+  pinnedId?: string,
+  mode: "read" | "attach" = "read",
+) {
   const { accountId, projectId, remoteId, repoUrl } = anchor;
-  if (projectId !== null)
+  if (projectId !== null) {
+    // Match insertProjectRemote up front: a later SHARE → UPDATE upgrade can wait past expiry.
+    const lock = mode === "attach" ? sql`FOR UPDATE` : sql`FOR SHARE`;
     await tx.execute(
-      sql`SELECT id FROM projects WHERE account_id=${accountId} AND id=${projectId} FOR SHARE NOWAIT`,
+      sql`SELECT id FROM projects WHERE account_id=${accountId} AND id=${projectId} ${lock} NOWAIT`,
     );
+  }
   if (remoteId !== null)
     await tx.execute(
       sql`SELECT id FROM project_git_remotes WHERE account_id=${accountId} AND project_id=${projectId} AND id=${remoteId} FOR SHARE NOWAIT`,

@@ -949,6 +949,40 @@ describePostgres("account Git PAT authority races", () => {
     expect(sent).toHaveBeenCalledOnce();
   });
 
+  it("takes the attachment lock before accepting a proof and keeps read dispatch compatible with KEY SHARE", async () => {
+    await create();
+    const now = Date.now();
+    const advance = await installReadClock(now);
+    const handle = await probeRemote(reader.db, setup);
+    const { ctx, descriptor } = lastRemoteDispatch();
+    const attach = (proof: typeof handle) =>
+      reader.db.transaction(async (tx) => {
+        const verified = await confirmRemoteProbe(tx, setup, proof);
+        return insertProjectRemote(tx, { ...setup, ...verified, state: "attached" });
+      });
+
+    await holder.query("BEGIN");
+    try {
+      await holder.query("SELECT id FROM projects WHERE id=$1 FOR KEY SHARE", [PROJECT]);
+      const send = vi.fn();
+      await executeDispatchPolicy(ctx, descriptor, send);
+      expect(send).toHaveBeenCalledOnce();
+      await expect(attach(handle)).rejects.toMatchObject({ cause: { code: "55P03" } });
+      await advance(now + 120_000);
+    } finally {
+      await holder.query("ROLLBACK");
+    }
+    await expect(attach(handle)).rejects.toMatchObject({ name: "CoverageChangedError" });
+    expect(
+      await writer.query("SELECT id FROM project_git_remotes WHERE project_id=$1", [PROJECT]),
+    ).toEqual([]);
+    await expect(attach(await probeRemote(reader.db, setup))).resolves.toMatchObject({
+      projectId: PROJECT,
+      forgeRepoId: "41",
+      isDefault: true,
+    });
+  });
+
   it("rejects mismatched setup IDs and freshly denied PAT proofs", async () => {
     await create();
     vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => ({
