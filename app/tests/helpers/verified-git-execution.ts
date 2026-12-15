@@ -77,6 +77,7 @@ export async function seedPinnedGithubCredential(
       displayName: "Fixture GitHub PAT",
       accessMode: "all_projects",
       config: initialConfig,
+      coverage: [],
     });
     await putSealedSecret(tx, {
       ...sealed,

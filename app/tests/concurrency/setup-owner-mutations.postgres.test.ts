@@ -56,7 +56,10 @@ import {
 } from "../helpers/postgres";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
-import { seedPinnedGithubCredential } from "../helpers/verified-git-execution";
+import {
+  scaffoldVerifiedGitTask,
+  seedPinnedGithubCredential,
+} from "../helpers/verified-git-execution";
 import { expectRowLockWait } from "../helpers/postgres-lock-probes";
 import {
   acceptRuntimeCommand,
@@ -103,7 +106,7 @@ describePostgres("setup task owner mutation authority", () => {
   });
 
   async function seedRaceFixture(label: string): Promise<RaceFixture> {
-    const scaffold = await scaffoldTask(seeder.db, {
+    const scaffold = await scaffoldVerifiedGitTask(seeder.db, {
       withWorker: false,
       taskStatus: "created",
       coordinatorState: "unknown",
@@ -407,7 +410,12 @@ describePostgres("setup task owner mutation authority", () => {
       await seeder.query("COMMIT");
     }
     await expect(pending).rejects.toThrow("fixed");
-    await seeder.query("UPDATE tasks SET source='schedule' WHERE id=$1", [row.id]);
+    const { runtimeId } = await createTestRuntime(seeder.db, { accountId: fixture.accountId });
+    await connectTestRuntime(seeder.db, runtimeId, { localReady: false });
+    await seeder.query("UPDATE tasks SET source='schedule', runtime_id=$2 WHERE id=$1", [
+      row.id,
+      runtimeId,
+    ]);
     await seeder.db.transaction((tx) => setDefaultProjectRemote(tx, second));
     await expect(caller.update({ ...(await edit()), remoteId: second.id })).rejects.toThrow(
       "fixed",
@@ -1115,7 +1123,7 @@ describePostgres("setup task owner mutation authority", () => {
       baseBranch: null,
       deliveryCode: "not_required",
     });
-    const linked = await scaffoldTask(seeder.db, {
+    const linked = await scaffoldVerifiedGitTask(seeder.db, {
       accountId: fixture.accountId,
       userId,
       taskStatus: "created",
