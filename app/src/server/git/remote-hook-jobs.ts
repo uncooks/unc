@@ -29,6 +29,7 @@ import {
 } from "@/server/scheduler/taskless-expiry";
 import { repositoryRuntimeWaitableSql } from "@/server/runtime/repository-reach";
 import { githubAppCandidatesSql, gitlabBotCandidatesSql } from "./connection-candidates";
+import { expireRemoteHookCleanup, type RemoteHookCleanupWorker } from "./remote-hook-cleanup";
 import { CoverageChangedError } from "./coverage-changed-error";
 import { isRuntimeAbsentError } from "./runtime-required";
 import { lockRemoteCoverage, requireRemoteSelection, type RemoteRef } from "./remote-connection";
@@ -749,11 +750,6 @@ export function createRemoteHookReconcileJob(
   };
 }
 
-export interface RemoteHookCleanupWorker {
-  run(db: AppDb, row: Cleanup, now: Date): Promise<DueWorkOutcome>;
-  complete(db: AppDb, row: Cleanup, outcome: DueWorkOutcome, now: Date): Promise<void>;
-}
-
 function cleanupTarget(row: Cleanup): RemoteHookTarget | null {
   return row.remoteId && row.remoteProjectId && row.forgeRepoId
     ? {
@@ -780,15 +776,7 @@ export function createRemoteHookCleanupJob(
     concurrency: 2,
     planCases: () => [],
     claim: (connection, { limit, now }) => claimCleanup(connection, limit, now),
-    async run({ row, now, expired }) {
-      if (expired) return { retryable: "lease_expired" };
-      if (
-        row.retryFirstFailedAt &&
-        row.retryFirstFailedAt.getTime() + RETRY_GIVE_UP_MS <= now.getTime()
-      )
-        return { retryable: "retry_exhausted_24h" };
-      return worker.run(db, row, now);
-    },
+    run: ({ row, now, expired }) => worker.run(db, row, now, expired),
     async complete({ row, now }, outcome) {
       await worker.complete(db, row, outcome, now);
       // A token can rotate after dispatch but before the old failure parks its row.
@@ -1086,9 +1074,18 @@ const remoteHookCleanupExpiry: TasklessExpiryEntry = {
   // Unresolved/manual evidence remains retained. Terminal known deletes/cancellations
   // have no retry authority once both claim and dispatch leases are gone.
   ownerFree: sql`${cleanups.remoteId} IS NOT NULL AND ${cleanups.outcome} IN ('deleted', 'cancelled')
-    AND ${cleanups.manualBlock} IS NULL AND ${cleanups.manualResolution} IS NULL`,
+    AND ${cleanups.manualBlock} IS NULL AND ${cleanups.manualResolution} IS NULL
+    AND ${cleanups.deletionRequestId} IS NULL`,
   discoveryPredicate: (now) => sql`${cleanups.completedAt} <= ${now} - ${TASKLESS_EXPIRY_CUTOFF}`,
   leaseColumns: [cleanups.claimUntil, cleanups.providerDispatchLeaseUntil],
+  async handler(tx, candidate, guards) {
+    const id = candidate.keys[0];
+    return (
+      !!id &&
+      (await guards.lock()) &&
+      expireRemoteHookCleanup(tx, id, sql`${guards.now} - ${TASKLESS_EXPIRY_CUTOFF}`)
+    );
+  },
 };
 
 /** @public Remote-only retention is installed with the post-cutover worker set. */

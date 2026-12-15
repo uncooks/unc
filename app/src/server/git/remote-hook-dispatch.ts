@@ -546,8 +546,7 @@ async function sendHook<Operation extends RemoteHookOperation>(
     credential: admitted.credentialWitness,
     operation: operation.type,
     owner: {
-      workKind:
-        fence.kind === "cleanup" ? "project_hook_cleanups" : "project_webhook_registrations",
+      workKind: fence.kind === "cleanup" ? "remote_hook_cleanups" : "project_webhook_registrations",
       workId: owner.id,
       projectId: admitted.projectId,
     },
