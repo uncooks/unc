@@ -36,6 +36,13 @@ import {
   readRemoteAuthoritativeCiReadiness,
 } from "@/server/integrations/forge/ci-readiness";
 import { runTasklessExpiry } from "@/server/scheduler/taskless-expiry";
+import { ingestProjectWebhook } from "@/server/git/webhook-ingest";
+import {
+  connectForgeAutomation,
+  currentForgeConnection,
+} from "@/server/integrations/forge/automation";
+import { processIntegrationDelivery } from "@/server/integrations/routing/processor";
+import { ensureRoutingProviders } from "@/server/integrations/routing/providers";
 import { assertRemoteCredential, prepareRemoteCredential } from "@/server/git/remote-credentials";
 import {
   createGitPat,
@@ -71,7 +78,7 @@ import {
   type ProviderOperation,
 } from "@/server/runtime/protocol";
 import { setTestDb } from "@/server/db/client";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { gitTokenBinding } from "@/lib/sealed-secret";
 import {
@@ -86,16 +93,25 @@ import {
   gitPushRequests,
   accountIntegrations,
   accountIntegrationProjects,
+  credentialAccounts,
   integrationChangeEvents,
+  integrationInbox,
+  integrationInboxDeliveries,
+  integrationReceipts,
   projectGitRemotes,
+  projectLoops,
+  projectLoopRevisions,
   projects,
+  projectSubscriptions,
   remoteBranchRules,
+  roles,
   runtimes,
   secrets,
   tasks,
   users,
   webhookDeliveries,
   webhookInstallationTargets,
+  workflows,
 } from "@/server/db/schema";
 import {
   defaultProjectRemote,
@@ -120,6 +136,7 @@ import {
   type PostgresSession,
 } from "../helpers/postgres";
 import { openTestSecret, sealTestSecret, seedAccount, unverifiedPat } from "../helpers/secrets";
+import { stubFakeGithubAppEnv } from "../helpers/fake-github-app";
 import { seedGitlabBot } from "../helpers/fake-gitlab-bot";
 import { must } from "../helpers/assert";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
@@ -1037,6 +1054,377 @@ describePostgres("project remote storage", () => {
     const manifest = { snapshotId: "backup", snapshotAt: verifiedAt, projects: [proof, empty] };
     return { proof, manifest, source, stored, ciphertext, forgeAutomation };
   }
+
+  /** Seed the scalar stack through Connect so retained revisions and subscriptions are real. */
+  async function publishLegacyForgeBindings(runtimeId: string) {
+    const { db } = first;
+    const { proof, source, stored } = await populated();
+    const nativeProjectId = empty.projectId;
+    const nativeIntegrationId = "legacy-native-app";
+    const userId = "forge-owner";
+    const actor = { id: 77, login: "forge-owner", type: "User" };
+    await db
+      .update(projects)
+      .set({ forgeAutomation: null, webhookCutoverIntegrationId: null })
+      .where(eq(projects.id, owner.projectId));
+    await db
+      .update(projects)
+      .set({
+        repoUrl: secondRoot.repoUrl,
+        gitProvider: secondRoot.gitProvider,
+        forgeRepoId: secondRoot.forgeRepoId,
+        defaultBranch: "main",
+      })
+      .where(eq(projects.id, nativeProjectId));
+    await db.insert(users).values({ id: userId, name: "Forge owner", email: "owner@example.test" });
+    await db.insert(members).values({
+      id: "forge-membership",
+      organizationId: owner.accountId,
+      userId,
+      role: "admin",
+      createdAt: new Date(),
+    });
+    await db.insert(credentialAccounts).values({
+      id: "linked-forge-owner",
+      providerId: "github",
+      accountId: String(actor.id),
+      userId,
+      forgeLogin: actor.login,
+    });
+    await db.insert(accountIntegrations).values({
+      id: nativeIntegrationId,
+      accountId: owner.accountId,
+      provider: "github_app",
+      displayName: "Legacy GitHub App",
+      externalId: "99",
+      accessMode: "selected_projects",
+      config: {
+        targetLogin: "team",
+        targetType: "Organization",
+        repositorySelection: "selected",
+        suspendedAt: null,
+        boundByUserId: userId,
+        coverageSyncedAt: verifiedAt,
+        capabilities: {
+          checkedAt: verifiedAt,
+          events: ["issues", "pull_request"],
+          permissions: { contents: "write", workflows: "write", metadata: "read" },
+          appPermissions: null,
+        },
+      },
+      coverage: [{ fullName: "team/other", key: "team/other", repoId: secondRoot.forgeRepoId }],
+    });
+    await db.insert(accountIntegrationProjects).values({
+      accountIntegrationId: nativeIntegrationId,
+      accountId: owner.accountId,
+      projectId: nativeProjectId,
+    });
+
+    ensureRoutingProviders();
+    const bindings = [];
+    for (const [projectId, connectionKey] of [
+      [owner.projectId, `pat:${owner.projectId}`],
+      [nativeProjectId, `github_app:${nativeIntegrationId}`],
+    ] as const) {
+      const roleId = `${projectId}-forge-coordinator`;
+      const implementWorkflowId = `${projectId}-forge-code`;
+      const converseWorkflowId = `${projectId}-forge-converse`;
+      await db.insert(roles).values({
+        id: roleId,
+        projectId,
+        name: "Coordinator",
+        description: "",
+        systemPrompt: "",
+        agent: { type: "claude", model: "sonnet" },
+      });
+      await db.insert(workflows).values([
+        { id: implementWorkflowId, name: "Implement", projectId, coordinatorRoleId: roleId },
+        {
+          id: converseWorkflowId,
+          name: "Converse",
+          projectId,
+          coordinatorRoleId: roleId,
+          isCollabWorkflow: true,
+        },
+      ]);
+      const current = must(await currentForgeConnection(db, projectId), "legacy connection");
+      expect(current.connectionKey).toBe(connectionKey);
+      const choices = {
+        projectId,
+        connectionKey,
+        host: current.host,
+        repositoryId: must(current.repositoryId, "legacy repository ID"),
+        runtimeId,
+        implementWorkflowId,
+        converseWorkflowId,
+        runAsUserId: userId,
+      };
+      await expect(connectForgeAutomation(db, choices, userId)).resolves.toEqual({
+        configured: true,
+      });
+      const saved = must(await currentForgeConnection(db, projectId), "published binding");
+      bindings.push({
+        ...choices,
+        provider: current.provider,
+        epoch: saved.project.forgeAutomationEpoch,
+      });
+    }
+
+    const legacy = must(await getEnvelopeWithIdentity(db, source), "original PAT slot");
+    const witness = {
+      ...owner,
+      provider: root.gitProvider,
+      repoUrl: root.repoUrl,
+      forgeRepoId: root.forgeRepoId,
+      secretId: legacy.secretId,
+      secretUpdatedAt: legacy.secretUpdatedAt,
+    };
+    expect(witness.secretUpdatedAt).toBe(new Date(stored.stamp).toISOString());
+    expect(proof.current.pat.updatedAt).toBe("2025-01-01T01:02:03.123456Z");
+
+    const priorUrl = root.repoUrl.replace(/\.git$/, "");
+    const priorPayload = {
+      action: "opened",
+      repository: { id: Number(root.forgeRepoId), html_url: priorUrl },
+      sender: actor,
+      issue: {
+        number: 17,
+        html_url: `${priorUrl}/issues/17`,
+        title: "Discuss migration readiness",
+        body: "@unc discuss the readiness checklist",
+        user: actor,
+        updated_at: verifiedAt,
+      },
+    };
+    const delivery = (deliveryId: string, payload: typeof priorPayload) => {
+      const body = JSON.stringify(payload);
+      return {
+        body,
+        deliveryId,
+        payload,
+        payloadHash: createHash("sha256").update(body).digest("hex"),
+      };
+    };
+    const priorDelivery = delivery("pre-cutover-issue", priorPayload);
+    const bareDelivery = delivery("pre-cutover-transport-only", {
+      ...priorPayload,
+      issue: { ...priorPayload.issue, number: 18, html_url: `${priorUrl}/issues/18` },
+    });
+    expect(
+      await ingestProjectWebhook(db, {
+        project: {
+          id: owner.projectId,
+          accountId: owner.accountId,
+          gitProvider: root.gitProvider,
+          repoUrl: root.repoUrl,
+          forgeRepoId: root.forgeRepoId,
+        },
+        route: "project",
+        event: "issues",
+        payload: priorDelivery.payload,
+        payloadHash: priorDelivery.payloadHash,
+        deliveryId: priorDelivery.deliveryId,
+      }),
+    ).toMatchObject({ outcome: "done" });
+    const [prior] = await db
+      .select({
+        inbox: integrationInbox,
+        delivery: integrationInboxDeliveries,
+      })
+      .from(integrationInbox)
+      .innerJoin(
+        integrationInboxDeliveries,
+        eq(integrationInboxDeliveries.inboxId, integrationInbox.id),
+      )
+      .where(
+        and(
+          eq(integrationInbox.connectionKey, `pat:${owner.projectId}`),
+          eq(integrationInbox.eventType, "github.issue.updated"),
+        ),
+      );
+    const legacyPrior = must(prior, "admitted scalar issue");
+    await processIntegrationDelivery(db, legacyPrior.delivery.id);
+    const [settled] = await db
+      .select()
+      .from(integrationInboxDeliveries)
+      .where(eq(integrationInboxDeliveries.id, legacyPrior.delivery.id));
+    expect(settled).toMatchObject({ status: "settled", decision: "created" });
+    const taskId = must(settled?.taskId, "task created by scalar occurrence");
+    const [receipt] = await db
+      .select()
+      .from(integrationReceipts)
+      .where(
+        and(
+          eq(integrationReceipts.connectionKey, legacyPrior.inbox.connectionKey),
+          eq(integrationReceipts.occurrenceId, legacyPrior.inbox.occurrenceId),
+        ),
+      );
+    expect(receipt).toMatchObject({ taskId, decision: "created" });
+
+    // Both have transport receipts; only the first has a semantic winner.
+    await db.insert(webhookDeliveries).values(
+      [priorDelivery, bareDelivery].map(({ deliveryId, payloadHash }) => ({
+        id: `legacy-transport:${deliveryId}`,
+        projectId: owner.projectId,
+        scope: "project" as const,
+        deliveryId,
+        bodySha256: payloadHash,
+        event: "issues",
+        status: "done" as const,
+        completedAt: new Date(),
+      })),
+    );
+    const manifest = {
+      snapshotId: "published-forge-backup",
+      snapshotAt: verifiedAt,
+      projects: [
+        proof,
+        {
+          ...empty,
+          current: { ...secondRoot, webhookId: null, verifiedAt, pat: null },
+        },
+      ],
+    };
+    const readPublished = () =>
+      db
+        .select({
+          loop: projectLoops,
+          revision: projectLoopRevisions,
+          subscription: projectSubscriptions,
+        })
+        .from(projectLoops)
+        .innerJoin(
+          projectLoopRevisions,
+          eq(projectLoopRevisions.id, projectLoops.currentRevisionId),
+        )
+        .innerJoin(projectSubscriptions, eq(projectSubscriptions.loopId, projectLoops.id))
+        .orderBy(projectLoops.id, projectSubscriptions.id);
+    return {
+      manifest,
+      bindings,
+      witness,
+      patStamp: stored.stamp,
+      prior: {
+        ...priorDelivery,
+        taskId,
+        receipt: must(receipt, "scalar semantic receipt"),
+      },
+      bareDelivery,
+      readPublished,
+    };
+  }
+
+  it("migrates published PAT and App bindings with a settled scalar Forge winner", async () => {
+    stubFakeGithubAppEnv(vi.stubEnv);
+    const { db } = first;
+    const { runtimeId, apiKey } = await createTestRuntime(db, owner);
+    const runtime = await env.session("legacy Forge owning socket");
+    setTestDb(runtime.db);
+    const server = await startRuntimeWsTestServer();
+    const operations: ProviderOperation[] = [];
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws/runtime`);
+      await new Promise<void>((resolve, reject) => {
+        ws.once("open", resolve);
+        ws.once("error", reject);
+      });
+      ws.on("message", (data) => {
+        const bytes = Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data as ArrayBuffer);
+        const frame = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(bytes.toString()));
+        if (!frame.success || frame.data.command.type !== "ProviderOp") return;
+        const { op } = frame.data.command;
+        operations.push(op);
+        const result =
+          op.type === "getCollaboratorPermission"
+            ? { ok: true, value: { permission: "write", userId: "77" } }
+            : {
+                ok: false,
+                error: { class: "invalid", message: `Unexpected fixture operation: ${op.type}` },
+              };
+        ws.send(
+          JSON.stringify({
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "commandAck",
+            commandId: frame.data.commandId,
+            accepted: true,
+            result,
+          }),
+        );
+      });
+      ws.send(
+        JSON.stringify(
+          signalEnvelope({
+            type: "Handshake",
+            store: { encrypted: false, tokenKid: null },
+            connectionId: crypto.randomUUID(),
+            runtimeId,
+            apiKey,
+            version: "test",
+            availableAdapters: [
+              { id: "claude", name: "Claude", models: [{ id: "sonnet", efforts: [] }] },
+            ],
+          }),
+        ),
+      );
+      await ws.waitForAdmission();
+      const authority = must(authorityForRuntime(runtimeId), "legacy runtime session");
+      markRuntimeReady(runtimeId, authority.connectionId, authority.activeConnectionSeq);
+      const fixture = await publishLegacyForgeBindings(runtimeId);
+      expect(operations).toContainEqual(
+        expect.objectContaining({
+          type: "getCollaboratorPermission",
+          expectedRepositoryId: "42",
+          userId: "77",
+        }),
+      );
+      const published = await fixture.readPublished();
+      for (const { projectId } of fixture.bindings)
+        expect(published.filter(({ loop }) => loop.projectId === projectId).length).toBeGreaterThan(
+          0,
+        );
+      expect(await originalPatAuthority(db, fixture.witness)).toBeNull();
+      const { baseline } = await offlineBackfill(db, fixture.manifest, dry);
+      await offlineBackfill(db, fixture.manifest, { mode: "apply", baseline, cutoverReady: true });
+      await offlineBackfill(db, fixture.manifest, { mode: "verify", baseline });
+      for (const { projectId, epoch, ...binding } of fixture.bindings)
+        expect(await originalWebhookRemote(db, { ...owner, projectId })).toMatchObject({
+          forgeAutomation: binding,
+          forgeAutomationEpoch: epoch,
+        });
+      const migrated = must(await originalPatAuthority(db, fixture.witness), "migrated PAT slot");
+      expect(migrated.remoteId).toBe((await originalWebhookRemote(db, owner))?.id);
+      expect(
+        await originalPatAuthority(db, {
+          ...fixture.witness,
+          repoUrl: secondRoot.repoUrl,
+          forgeRepoId: secondRoot.forgeRepoId,
+        }),
+      ).toBeNull();
+      const [moved] = await db
+        .select({ secret: secrets, stamp: patSecretTimestamp() })
+        .from(secrets)
+        .where(eq(secrets.id, fixture.witness.secretId));
+      expect(moved).toMatchObject({
+        stamp: fixture.patStamp,
+        secret: { scope: "account", scopeId: migrated.integrationId },
+      });
+      expect(await fixture.readPublished()).toEqual(published);
+      const [retained] = await db
+        .select()
+        .from(integrationReceipts)
+        .where(eq(integrationReceipts.id, fixture.prior.receipt.id));
+      expect(retained).toEqual(fixture.prior.receipt);
+      const [priorTask] = await db.select().from(tasks).where(eq(tasks.id, fixture.prior.taskId));
+      expect(priorTask).toMatchObject({
+        projectId: owner.projectId,
+        deliveryCode: "not_required",
+        remoteId: null,
+      });
+    } finally {
+      await server.close();
+      setTestDb(null);
+    }
+  });
 
   it("audits hard deletion of a revoked hook registrar without waking a compatible runtime", async () => {
     const { db } = first;

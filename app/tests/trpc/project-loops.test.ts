@@ -32,7 +32,11 @@ import { registerForgeRoutingProvider } from "@/server/integrations/forge/routin
 import {
   FORGE_SEED_CATALOG_VERSION,
   createForgeSeedTargetLister,
+  listRemoteForgeSeedTargets,
 } from "@/server/integrations/forge/loop-seeds";
+import { lockRemoteCoverage } from "@/server/git/remote-connection";
+import { insertProjectRemote } from "@/server/git/project-remotes";
+import { repositoryCoordinates } from "@/server/git/repo-url";
 import { createForgeOutbound } from "@/server/integrations/forge/outbox-handlers";
 import { createForgeChannelKinds } from "@/server/integrations/forge/channel-kinds";
 import { createForgePrivateAccess } from "@/server/integrations/forge/private-access";
@@ -103,6 +107,7 @@ import {
   members,
   users,
   projects,
+  projectGitRemotes,
   artifacts,
   runtimes,
   roles,
@@ -5382,6 +5387,139 @@ describe("Slack transport binding loop seeds", () => {
     ).toHaveLength(0);
   });
 });
+describe("staged repository-scoped Forge seed recovery", () => {
+  it("isolates sibling demand, settlement and routing defaults under one native connection", async () => {
+    registerForgeRoutingProvider("github");
+    stubFakeGithubAppEnv(vi.stubEnv);
+    const now = new Date().toISOString();
+    const integrationId = randomUUID();
+    const connection = {
+      accountId: s.accountId,
+      provider: "github",
+      connectionKey: `github_app:${integrationId}`,
+    };
+    const coverage = [
+      { repoId: "7", fullName: "acme/alpha", key: "acme/alpha" },
+      { repoId: "8", fullName: "acme/beta", key: "acme/beta" },
+    ];
+    await db.insert(accountIntegrations).values({
+      id: integrationId,
+      accountId: s.accountId,
+      provider: "github_app",
+      displayName: "Shared Forge connection",
+      externalId: "42",
+      accessMode: "all_projects",
+      config: {
+        targetLogin: "acme",
+        targetType: "Organization",
+        repositorySelection: "selected",
+        suspendedAt: null,
+        boundByUserId: s.userId,
+        coverageSyncedAt: now,
+        capabilities: {
+          checkedAt: now,
+          events: null,
+          appPermissions: null,
+          permissions: { contents: "write", workflows: "write", metadata: "read" },
+        },
+      },
+      coverage,
+      createdBy: s.userId,
+    });
+    const remotes = await db.transaction(async (tx) => {
+      const result = [];
+      for (const repo of coverage)
+        result.push(
+          await insertProjectRemote(tx, {
+            projectId: s.projectId,
+            accountId: s.accountId,
+            name: repo.key.split("/")[1],
+            state: "attached",
+            defaultBranch: "main",
+            forgeRepoId: repo.repoId,
+            ...repositoryCoordinates(`https://github.com/${repo.fullName}`),
+          }),
+        );
+      return result;
+    });
+    const [a, b] = [required(remotes[0]), required(remotes[1])];
+    expect(await listRemoteForgeSeedTargets(db, "github", { limit: 5 })).toEqual({
+      targets: [],
+      nextCursor: null,
+    });
+    expect(await db.select().from(integrationLoopSeedDemands)).toEqual([]);
+    const collab = required(
+      (await db.select().from(workflows).where(eq(workflows.id, s.workflowId)))[0],
+    );
+    const collabId = randomUUID();
+    await db.insert(workflows).values({
+      ...collab,
+      id: collabId,
+      name: "Repository seed conversation",
+      isCollabWorkflow: true,
+    });
+    for (const remote of remotes)
+      await db
+        .update(projectGitRemotes)
+        .set({
+          forgeAutomation: {
+            host: "github.com",
+            provider: "github",
+            repositoryId: required(remote.forgeRepoId),
+            connectionKey: connection.connectionKey,
+            implementWorkflowId: s.workflowId,
+            converseWorkflowId: collabId,
+            runtimeId,
+            runAsUserId: s.userId,
+          },
+        })
+        .where(eq(projectGitRemotes.id, remote.id));
+
+    const staged = { mode: "remote-forge", pageSize: 1, maxMs: 60_000 } as const;
+    const scopedKey = (remoteId: string) =>
+      JSON.stringify(["forge-remote-seed-v1", connection.connectionKey, remoteId]);
+    const aKey = scopedKey(a.id);
+    const bKey = scopedKey(b.id);
+    expect(
+      (await db.select().from(integrationLoopSeedDemands)).map((row) => row.connectionKey),
+    ).toEqual(expect.arrayContaining([aKey, bKey]));
+    expect(await reconcileIntegrationLoopSeeds(db)).toEqual({ attempted: 0, failed: 0 });
+    expect(await reconcileIntegrationLoopSeeds(db, staged)).toEqual({ attempted: 2, failed: 0 });
+    expect(await db.select().from(integrationLoopSeedDemands)).toEqual([]);
+    const states = await db.select().from(integrationLoopSeedStates);
+    expect(states.map((row) => row.connectionKey).sort()).toEqual([aKey, bKey].sort());
+    const heads = await db.select().from(projectLoops);
+    expect(heads.length).toBeGreaterThan(2);
+    expect(await reconcileIntegrationLoopSeeds(db, staged)).toEqual({ attempted: 0, failed: 0 });
+
+    const alpha = { origin: a.origin, id: required(a.forgeRepoId) };
+    const beta = { origin: b.origin, id: required(b.forgeRepoId) };
+    await db.transaction(async (tx) => {
+      await lockRemoteCoverage(tx, s.accountId);
+      await routingAdmission.setForgeRepositoryDefaultProject(tx, connection, alpha, s.projectId);
+      expect(await routingAdmission.readForgeRepositoryDefaultProject(tx, connection, alpha)).toBe(
+        s.projectId,
+      );
+      expect(
+        await routingAdmission.readForgeRepositoryDefaultProject(tx, connection, beta),
+      ).toBeNull();
+    });
+    expect(
+      (await db.select().from(integrationLoopSeedDemands)).map((row) => row.connectionKey),
+    ).toEqual([aKey]);
+    expect(await reconcileIntegrationLoopSeeds(db, staged)).toEqual({ attempted: 1, failed: 0 });
+    expect(await db.select().from(projectLoops)).toEqual(heads);
+    await db
+      .update(accountIntegrations)
+      .set({ coverage: [required(coverage[0])] })
+      .where(eq(accountIntegrations.id, integrationId));
+    expect(
+      (await db.select().from(integrationLoopSeedDemands)).map((row) => row.connectionKey),
+    ).toEqual([bKey]);
+    expect(await reconcileIntegrationLoopSeeds(db, staged)).toEqual({ attempted: 0, failed: 0 });
+  });
+});
+
 describe("change-driven loop seed recovery", () => {
   async function targets() {
     const { seedSlackIntegration } = await import("../helpers/slack");
@@ -9360,6 +9498,160 @@ describe("explicit forge automation Connect", () => {
       });
     return { ...input, connectionKey: `github_app:${integrationId}`, integrationId };
   }
+  it("isolates staged Forge activation, seed edits and suspended disconnect per exact remote", async () => {
+    const input = await appFixture("7");
+    const { projectRemotesRouter } = await import("@/server/trpc/routers/project-remotes");
+    const { insertProjectRemote } = await import("@/server/git/project-remotes");
+    const { projectGitRemotes } = await import("@/server/db/schema");
+    const { githubAppInstallationConfigSchema } = await import("@/server/db/json-types");
+    const installed = required(
+      (
+        await db
+          .select()
+          .from(accountIntegrations)
+          .where(eq(accountIntegrations.id, input.integrationId))
+      )[0],
+    );
+    const now = new Date().toISOString();
+    await db
+      .update(accountIntegrations)
+      .set({
+        config: {
+          ...githubAppInstallationConfigSchema.parse(installed.config),
+          capabilities: {
+            events: null,
+            permissions: { contents: "write", workflows: "write", metadata: "read" },
+            appPermissions: null,
+            checkedAt: now,
+          },
+        },
+        coverage: [
+          { repoId: "7", fullName: "acme/api", key: "acme/api" },
+          { repoId: "8", fullName: "acme/second", key: "acme/second" },
+        ],
+      })
+      .where(eq(accountIntegrations.id, input.integrationId));
+    const owner = { accountId: s.accountId, projectId: s.projectId };
+    const [a, b] = await db.transaction(async (tx) => {
+      const repository = {
+        ...owner,
+        gitProvider: "github" as const,
+        origin: "https://github.com",
+        defaultBranch: "main",
+        state: "attached" as const,
+      };
+      return [
+        await insertProjectRemote(tx, {
+          ...repository,
+          repoUrl: "https://github.com/acme/api",
+          forgeRepoId: "7",
+        }),
+        await insertProjectRemote(tx, {
+          ...repository,
+          repoUrl: "https://github.com/acme/second",
+          forgeRepoId: "8",
+          name: "second",
+        }),
+      ] as const;
+    });
+    const first = { ...owner, remoteId: a.id };
+    const second = { ...owner, remoteId: b.id };
+    const staged = projectRemotesRouter.createCaller(context(db, s.userId, s.accountId));
+    const choices = {
+      runtimeId: input.runtimeId,
+      implementWorkflowId: input.implementWorkflowId,
+      converseWorkflowId: input.converseWorkflowId,
+      runAsUserId: input.runAsUserId,
+    };
+    async function form(ref: typeof first) {
+      const { status } = await staged.forgeAutomation(ref);
+      return {
+        ...ref,
+        ...choices,
+        expectedEpoch: status.epoch,
+        expectedAuthorityVersion: required(status.authorityVersion),
+      };
+    }
+    const rows = () =>
+      db.select().from(projectLoops).where(eq(projectLoops.projectId, s.projectId));
+    expect(await rows()).toHaveLength(0);
+    const firstForm = await form(first);
+    await db.update(members).set({ role: "member" }).where(eq(members.userId, s.userId));
+    await expect(staged.connectForgeAutomation(firstForm)).rejects.toMatchObject({
+      code: "FORBIDDEN",
+    });
+    expect(await rows()).toHaveLength(0);
+    await db.update(members).set({ role: "owner" }).where(eq(members.userId, s.userId));
+    await staged.connectForgeAutomation(firstForm);
+    await expect(staged.forgeAutomation(second)).resolves.toMatchObject({
+      status: { state: "unconfigured", epoch: b.forgeAutomationEpoch },
+    });
+    const firstRows = await rows();
+    expect(firstRows).toHaveLength(15);
+    const edited = required(firstRows.find((loop) => loop.systemKey?.endsWith(":issue-label")));
+    await db
+      .update(projectLoops)
+      .set({ name: "Authored issue loop", enabled: false, seedEnabledOverride: false })
+      .where(eq(projectLoops.id, edited.id));
+    await db
+      .update(projectSubscriptions)
+      .set({ enabled: false })
+      .where(eq(projectSubscriptions.loopId, edited.id));
+
+    const secondForm = await form(second);
+    await staged.connectForgeAutomation(secondForm);
+    await expect(staged.connectForgeAutomation(secondForm)).rejects.toMatchObject({
+      code: "CONFLICT",
+    });
+    const otherRuntime = (await createTestRuntime(db, { accountId: s.accountId })).runtimeId;
+    await staged.connectForgeAutomation({
+      ...(await form(first)),
+      expectedChoices: choices,
+      runtimeId: otherRuntime,
+    });
+    const live = await rows();
+    expect(live).toHaveLength(30);
+    expect(live.find((loop) => loop.id === edited.id)).toMatchObject({
+      name: "Authored issue loop",
+      enabled: false,
+      seedEnabledOverride: false,
+      currentRevisionId: edited.currentRevisionId,
+    });
+    const subscriptions = await db
+      .select()
+      .from(projectSubscriptions)
+      .where(eq(projectSubscriptions.projectId, s.projectId));
+    for (const id of ["7", "8"])
+      expect(
+        subscriptions.filter(
+          (subscription) =>
+            subscription.connectionKey === input.connectionKey &&
+            subscription.authorityConfig.repository &&
+            isJsonObject(subscription.authorityConfig.repository) &&
+            subscription.authorityConfig.repository.id === id,
+        ),
+      ).toHaveLength(15);
+
+    await db
+      .update(accountIntegrations)
+      .set({ disabledAt: new Date() })
+      .where(eq(accountIntegrations.id, input.integrationId));
+    const { status } = await staged.forgeAutomation(second);
+    expect(status).toMatchObject({ state: "suspended", authorityVersion: null });
+    await staged.disconnectForgeAutomation({ ...second, expectedEpoch: status.epoch });
+    await expect(
+      staged.disconnectForgeAutomation({ ...second, expectedEpoch: status.epoch }),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    const [savedSecond] = await db
+      .select()
+      .from(projectGitRemotes)
+      .where(eq(projectGitRemotes.id, b.id));
+    expect(savedSecond?.forgeAutomation).toBeNull();
+    await expect(staged.forgeAutomation(first)).resolves.toMatchObject({
+      status: { state: "suspended", choices: { runtimeId: otherRuntime } },
+    });
+    expect(await rows()).toHaveLength(30);
+  });
   it("reports unsupported sender linking without changing seed intent and creates human loops disabled", async () => {
     for (const key of GITHUB_APP_ENV_KEYS) vi.stubEnv(key, undefined);
     try {

@@ -11,6 +11,7 @@ import { projectGitRemotes, PROJECT_DESCRIPTION_MAX } from "@/server/db/schema";
 import {
   publishProjectChanged,
   publishProjectListChanged,
+  publishLoopChanged,
   publishNoticesToConnectedMembers,
 } from "@/server/engine/user-signals";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
@@ -49,6 +50,14 @@ import { remoteHookDelivery } from "@/server/git/remote-hook-delivery";
 import { remoteHookDispatch } from "@/server/git/remote-hook-dispatch";
 import { lockForgeRemoteMember } from "@/server/integrations/forge/remote-authority";
 import { isRuntimeAbsentError } from "@/server/git/runtime-required";
+import {
+  connectRemoteForgeAutomation,
+  connectRemoteForgeAutomationInput,
+  disconnectRemoteForgeAutomation,
+  disconnectRemoteForgeAutomationInput,
+  getRemoteForgeAutomationStatus,
+  remoteForgeAutomationRefInput,
+} from "@/server/integrations/forge/automation";
 import { lockOnboarding, writeOnboarding } from "@/server/onboarding/progress";
 import type { Tx } from "@/server/task-state/tx";
 import { getProjectForAccount } from "@/server/trpc/access";
@@ -428,6 +437,24 @@ async function change(
 
 /** @public Offline cutover only. See remote-coverage.md before mounting. */
 export const projectRemotesRouter = router({
+  forgeAutomation: protectedProcedure
+    .input(remoteForgeAutomationRefInput)
+    .query(({ ctx, input }) => getRemoteForgeAutomationStatus(ctx.db, input, ctx.session.user.id)),
+  connectForgeAutomation: protectedProcedure
+    .input(connectRemoteForgeAutomationInput)
+    .mutation(async ({ ctx, input }) => {
+      const result = await connectRemoteForgeAutomation(ctx.db, input, ctx.session.user.id);
+      await publishLoopChanged(ctx.db, input.projectId);
+      await publishProjectChanged(ctx.db, input.projectId);
+      return result;
+    }),
+  disconnectForgeAutomation: protectedProcedure
+    .input(disconnectRemoteForgeAutomationInput)
+    .mutation(async ({ ctx, input }) => {
+      const result = await disconnectRemoteForgeAutomation(ctx.db, input, ctx.session.user.id);
+      await publishProjectChanged(ctx.db, input.projectId);
+      return result;
+    }),
   list: protectedProcedure
     .input(z.strictObject({ accountId: id }))
     .query(({ ctx, input }) => readViews(ctx.db, ctx.session.user.id, input.accountId)),

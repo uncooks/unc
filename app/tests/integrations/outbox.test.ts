@@ -81,7 +81,9 @@ import {
   forgeChannelComments,
   forgePostingIdentities,
   accounts,
+  accountIntegrations,
   projects,
+  projectGitRemotes,
   secrets,
   users,
   integrationInbox,
@@ -106,7 +108,9 @@ import {
 } from "@/server/db/schema";
 import { RETRY_GIVE_UP_MS } from "@/server/retry-policy";
 import type { ForgeCoordinates, ForgeFrozenAuthority } from "@/server/integrations/forge/contracts";
-import { forgeCoordinatesSchema } from "@/server/integrations/forge/contracts";
+import { forgeConnectionKey, forgeCoordinatesSchema } from "@/server/integrations/forge/contracts";
+import { prepareForgeRemoteAuthority } from "@/server/integrations/forge/remote-authority";
+import { insertProjectRemote } from "@/server/git/project-remotes";
 import {
   fakeForgeClient,
   FORGE_TIME,
@@ -5251,6 +5255,117 @@ describe("forge receipt-bearing outbound handlers", () => {
       providerCheckpoint: checkpoint,
     });
   }
+
+  it("does not dispatch or reconcile staged remote sends through scalar Forge on activation or disconnect", async () => {
+    const repoUrl = coordinates.authority.repository.url;
+    const origin = new URL(repoUrl).origin;
+    const remote = await db.transaction((tx) =>
+      insertProjectRemote(tx, {
+        accountId: s.accountId,
+        projectId: s.projectId,
+        repoUrl,
+        name: "staged",
+        gitProvider: "github",
+        origin,
+        state: "attached",
+        forgeRepoId: coordinates.repoId,
+        defaultBranch: "main",
+      }),
+    );
+    const integrationId = crypto.randomUUID();
+    await db.insert(accountIntegrations).values({
+      id: integrationId,
+      accountId: s.accountId,
+      provider: "github_app",
+      externalId: "424242",
+      displayName: "Staged Forge",
+      accessMode: "all_projects",
+      coverage: [
+        { repoId: coordinates.repoId, fullName: coordinates.repoPath, key: coordinates.repoPath },
+      ],
+      config: {
+        targetLogin: "acme",
+        targetType: "Organization",
+        repositorySelection: "all",
+        boundByUserId: null,
+        suspendedAt: null,
+        coverageSyncedAt: null,
+        capabilities: {
+          checkedAt: new Date().toISOString(),
+          events: null,
+          appPermissions: null,
+          permissions: { contents: "write", workflows: "write", metadata: "read" },
+        },
+      },
+    });
+    const authority = required(
+      await prepareForgeRemoteAuthority(db, {
+        accountId: s.accountId,
+        projectId: s.projectId,
+        remoteId: remote.id,
+      }),
+    );
+    const connectionKey = forgeConnectionKey("github", authority.config);
+    await db
+      .update(projectGitRemotes)
+      .set({
+        forgeAutomation: {
+          provider: "github",
+          host: coordinates.host,
+          repositoryId: coordinates.repoId,
+          connectionKey,
+          runtimeId: null,
+          implementWorkflowId: "code",
+          converseWorkflowId: "conversation",
+          runAsUserId: "member",
+        },
+      })
+      .where(eq(projectGitRemotes.id, remote.id));
+    const stagedCoordinates = { ...coordinates, connectionKey, authority };
+    const value = await operation();
+    if (value.input.subject !== "task_channel") throw new Error("Missing task channel");
+    const op = {
+      ...value.op,
+      destination: {
+        ...value.op.destination,
+        coordinates: stagedCoordinates,
+        connection: { ...value.op.destination.connection, connectionKey },
+      },
+    };
+    const staged = {
+      op,
+      input: {
+        ...value.input,
+        outboxRow: op,
+        channelRow: { ...value.input.channelRow, coordinates: stagedCoordinates },
+      },
+    };
+    await expect(
+      createForgeSendPreparer(factory)(db, staged.input, { signal }),
+    ).resolves.toMatchObject({
+      refused: "remote_forge_send_unsupported",
+    });
+    await expect(send(staged)).resolves.toMatchObject({
+      rejected: true,
+      code: "remote_forge_send_unsupported",
+    });
+    expect(checkpoint).toBeNull();
+    await db
+      .update(projectGitRemotes)
+      .set({
+        forgeAutomation: null,
+        forgeAutomationEpoch: crypto.randomUUID(),
+      })
+      .where(eq(projectGitRemotes.id, remote.id));
+    await expect(send(staged)).resolves.toMatchObject({
+      rejected: true,
+      code: "destination_access_revoked",
+    });
+    checkpoint = { original: "evidence" };
+    await expect(reconcile(staged)).resolves.toEqual({ unknown: true });
+    expect(checkpoint).toEqual({ original: "evidence" });
+    expect(factory).not.toHaveBeenCalled();
+  });
 
   it.each([
     [false, false, false],

@@ -5,7 +5,7 @@ import { ownerMachineUserId } from "../routing/owner-principal";
 import { readWakeBotPrincipal, canWakeTask, hasWakeBotCandidate } from "../routing/wake-bots";
 import { readSenderLinkingUnavailable } from "../routing/sender-linking";
 import { GitProviderError } from "@/server/git/errors";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import {
   artifacts,
@@ -16,18 +16,50 @@ import {
   tasks,
 } from "@/server/db/schema";
 import { canonicalRepoUrl, sameRepositoryUrl } from "@/server/git/repo-url";
-import { resolveCodeOwnership } from "../routing/code-ownership";
+import { readCodeOwnershipArtifacts, resolveCodeOwnership } from "../routing/code-ownership";
 import type { IntegrationProvider } from "../routing/registry";
-import { forgePayloadSchema, type ForgePayload, type ForgeFrozenAuthority } from "./contracts";
+import {
+  forgePayloadSchema,
+  type ForgePayload,
+  type ForgeFrozenAuthority,
+  type ForgeRoutingAuthority,
+} from "./contracts";
 import type { ForgeRoutingClient, ForgeRoutingClientFactory } from "./client";
-import { inboxForgeAuthority } from "./sender";
+import { inboxForgeRoutingAuthority } from "./sender";
+import { FORGE_STAGED_FACT_CONNECTION_KEY } from "./staged-fact-namespace";
+
+function remoteOwnership(frozen: ForgeRoutingAuthority) {
+  return {
+    accountId: frozen.accountId,
+    provider: frozen.provider,
+    host: frozen.repository.host,
+    repoId: frozen.repository.id,
+    repoUrl: frozen.repository.url,
+    ...("mode" in frozen ? { remoteMode: true as const } : {}),
+  };
+}
 
 /** Capture before provider I/O so a concurrent reconciliation cannot renew an older proof. */
 async function observePullRequestHeads(
   db: AppDb,
-  frozen: ForgeFrozenAuthority,
+  frozen: ForgeRoutingAuthority,
   target: { branch: string } | { prNumber: number },
 ) {
+  if ("mode" in frozen) {
+    const rows = await readCodeOwnershipArtifacts(db, remoteOwnership(frozen));
+    return rows
+      .filter(
+        ({ artifact }) =>
+          artifact.type === "pr" &&
+          ("prNumber" in target
+            ? artifact.prNumber === target.prNumber
+            : artifact.refData.headBranch === target.branch),
+      )
+      .map(({ artifact }) => ({
+        artifactId: artifact.id,
+        headSha: typeof artifact.refData.headSha === "string" ? artifact.refData.headSha : null,
+      }));
+  }
   const rows = await db
     .select({
       artifactId: artifacts.id,
@@ -162,6 +194,7 @@ async function releaseSha(
         and(
           eq(integrationInbox.accountId, frozen.accountId),
           eq(integrationInbox.provider, frozen.provider),
+          ne(integrationInbox.connectionKey, FORGE_STAGED_FACT_CONNECTION_KEY),
           eq(integrationInbox.eventType, `${frozen.provider}.tag`),
           sql`${integrationInbox.payload}->'repository'->>'host' = ${frozen.repository.host}`,
           sql`${integrationInbox.payload}->'repository'->>'id' = ${frozen.repository.id}`,
@@ -200,7 +233,7 @@ export function createForgeOccurrenceEnricher(
   return async (db, { inbox, signal, senderLinkingUnavailable }) => {
     const payload = forgePayloadSchema.parse(inbox.payload);
     const projection = { envelope: inbox.envelope, payload };
-    const frozen = inboxForgeAuthority(inbox);
+    const frozen = inboxForgeRoutingAuthority(inbox);
     if (!frozen) throw new Error("forge_authority_missing");
     try {
       if (
@@ -249,7 +282,18 @@ export function createForgeOccurrenceEnricher(
         return projection;
       if (payload.kind === "push") {
         if (!payload.branch || !payload.headSha) return projection;
-        if (!(await hasPushBranchCandidate(db, frozen, payload.branch))) return projection;
+        const hasCandidate =
+          "mode" in frozen
+            ? (
+                await resolveCodeOwnership(db, {
+                  ...remoteOwnership(frozen),
+                  branch: payload.branch,
+                  headSha: payload.headSha,
+                  requireConfirmedPush: true,
+                })
+              ).kind !== "none"
+            : await hasPushBranchCandidate(db, frozen, payload.branch);
+        if (!hasCandidate) return projection;
         const artifactHeads = await observePullRequestHeads(db, frozen, {
           branch: payload.branch,
         });
@@ -266,11 +310,7 @@ export function createForgeOccurrenceEnricher(
           : undefined;
         const owner = await db.transaction((tx) =>
           resolveCodeOwnership(tx, {
-            accountId: inbox.accountId,
-            provider: frozen.provider,
-            host: frozen.repository.host,
-            repoId: frozen.repository.id,
-            repoUrl: frozen.repository.url,
+            ...remoteOwnership(frozen),
             branch: payload.branch ?? undefined,
             headSha: payload.headSha ?? undefined,
             livePullRequestHead,
@@ -305,7 +345,9 @@ export function createForgeOccurrenceEnricher(
           !pr.headRepository ||
           pr.headRepository.id !== frozen.repository.id ||
           pr.headSha !== payload.headSha ||
-          pr.headBranch !== payload.headBranch
+          pr.headBranch !== payload.headBranch ||
+          ("mode" in frozen &&
+            (pr.number !== payload.target.number || pr.targetBranch !== payload.baseBranch))
         )
           return { ...projection, payload: { ...payload, routingRefusal: "stale_head" } };
         return {
@@ -321,6 +363,8 @@ export function createForgeOccurrenceEnricher(
           },
         };
       }
+      if ("mode" in frozen)
+        return { ...projection, payload: { ...payload, routingRefusal: "tag_commit_unverified" } };
       ensureInboundFailureRegistry();
       const client = inboundForgeClient(db, frozen, clientFactory, { signal });
       const resolved = await releaseSha(db, payload, frozen, client);

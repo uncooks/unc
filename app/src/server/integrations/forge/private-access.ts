@@ -5,7 +5,12 @@ import { isDeepStrictEqual } from "node:util";
 import { credentialAccounts, tasks, projects } from "@/server/db/schema";
 import { forgeIdentityProviderId } from "@/server/git/forge-identity";
 import type { PrivateChannelAccessInput, PrivateChannelAccessSpec } from "../routing/registry";
-import { forgeCoordinatesSchema, forgeConnectionKey } from "./contracts";
+import { z } from "zod";
+import {
+  forgeCoordinatesSchema,
+  forgeRemoteCoordinatesSchema,
+  forgeConnectionKey,
+} from "./contracts";
 import {
   forgePermissionWitnessSchema,
   prepareForgeWriteWitness,
@@ -13,8 +18,10 @@ import {
 } from "./sender";
 import type { ForgeRoutingClientFactory } from "./client";
 
+const privateCoordinatesSchema = z.union([forgeCoordinatesSchema, forgeRemoteCoordinatesSchema]);
+
 function coordinates(input: PrivateChannelAccessInput) {
-  return forgeCoordinatesSchema.safeParse(
+  return privateCoordinatesSchema.safeParse(
     "channel" in input ? input.channel.coordinates : input.origin.destination,
   );
 }
@@ -87,12 +94,26 @@ export function createForgePrivateAccess(
       if ("channel" in input) {
         if (input.channel.provider !== parsed.data.authority.provider) return false;
         const [task] = await tx
-          .select({ projectId: tasks.projectId, accountId: projects.accountId })
+          .select({
+            projectId: tasks.projectId,
+            accountId: projects.accountId,
+            remoteId: tasks.remoteId,
+            deliveryCode: tasks.deliveryCode,
+            codeTarget: tasks.codeTarget,
+          })
           .from(tasks)
           .innerJoin(projects, eq(projects.id, tasks.projectId))
           .where(eq(tasks.id, input.channel.taskId))
           .limit(1);
         if (!task || task.accountId !== parsed.data.authority.accountId) return false;
+        const authority = parsed.data.authority;
+        if (
+          "mode" in authority &&
+          (task.projectId !== authority.anchor.projectId ||
+            ((task.remoteId !== null || task.deliveryCode === "required" || task.codeTarget) &&
+              task.remoteId !== authority.anchor.remoteId))
+        )
+          return false;
         projectId = task.projectId;
       } else if (
         input.inbox.accountId !== parsed.data.authority.accountId ||

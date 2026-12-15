@@ -1,8 +1,21 @@
 import { sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { integrationLoopSeedDemands, integrationLoopSeedStates } from "@/server/db/schema";
+import type { SeedTarget } from "./registry";
 
 /** Advance when shared seed semantics change; providers separately version their authored catalog. */
 export const LOOP_SEED_SCHEMA_VERSION = 1;
+
+/** Match unc_forge_seed_storage_key in the migration. Logical connection keys never change. */
+export function seedTargetStorageKey(target: SeedTarget): string {
+  const key = target.connection.connectionKey;
+  return target.remoteAuthority
+    ? JSON.stringify(["forge-remote-seed-v1", key, target.remoteAuthority.anchor.remoteId])
+    : key;
+}
+
+export function forgeSeedStorageKeySql(connectionKey: SQLWrapper, remoteId: SQLWrapper): SQL {
+  return sql`unc_forge_seed_storage_key(${connectionKey}, ${remoteId})`;
+}
 
 /** Source discovery applies this before provider connection/authority resolution. */
 export function seedTargetPendingSql(
