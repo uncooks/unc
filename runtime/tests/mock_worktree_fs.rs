@@ -1667,13 +1667,13 @@ async fn v35_parked_worktree_survives_upgrade_and_isolated_collision() {
     // Start the collider first, at the same branch name, so it cannot depend
     // on a live handle to protect the recovered store.
     let mut signals = engine.subscribe_signals();
-    let other_path = match remote_spawn_outcome(
-        &engine,
-        &mut signals,
-        branch_spawn_command(&other, url_b, branch, false, false, None),
-    )
-    .await
-    {
+    let mut other_spawn = branch_spawn_command(&other, url_b, branch, false, false, None);
+    if let Command::SpawnAgent { spawn, .. } = &mut other_spawn {
+        // Durable signals are only admitted for an exact execution.
+        spawn.execution_generation = Some(1);
+        spawn.spawn_incarnation_id = Some(uuid::Uuid::new_v4());
+    }
+    let other_path = match remote_spawn_outcome(&engine, &mut signals, other_spawn).await {
         Signal::AgentSpawned {
             worktree_path: Some(path),
             ..
@@ -1818,9 +1818,32 @@ async fn v35_parked_worktree_survives_upgrade_and_isolated_collision() {
         expected_execution_generation: Some(2),
         expected_spawn_incarnation_id: Some(resumed_incarnation),
     };
+    let raw = serde_json::from_value(json!({
+        "type": "RemoveWorktree",
+        "repoUrl": url_a,
+        "verifiedOwner": repo_owner::local(),
+        "worktreePath": legacy_cwd,
+        "expectedAgentId": source.0,
+        "expectedExecutionGeneration": 2,
+        "expectedSpawnIncarnationId": resumed_incarnation,
+    }))
+    .unwrap();
+    let rejection = unc_runtime::wire::wire_command_to_command(raw)
+        .expect_err("the local fixture binding must never be accepted on the wire");
     assert!(
-        engine.handle_command(remove(url_b)).await.is_err(),
-        "colliding store must not authorize deletion"
+        rejection.contains("invalid git repository route"),
+        "{rejection}"
+    );
+
+    let wrong_store = engine
+        .handle_command(remove(url_b))
+        .await
+        .expect_err("colliding store must not authorize deletion");
+    assert!(
+        wrong_store
+            .to_string()
+            .contains("worktree path belongs to a different Git store"),
+        "{wrong_store}"
     );
     assert_eq!(git_head(&legacy_cwd), unpublished);
     engine
