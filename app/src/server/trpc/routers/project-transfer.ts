@@ -49,6 +49,7 @@ import { writeAndSyncConnections } from "@/server/engine/memory/references";
 import { resolveMemorySettings } from "@/server/engine/memory/embedding/settings";
 import {
   applyMemoryIndexes,
+  lockMemoriesForIndex,
   computeMemoryIndexSafe,
 } from "@/server/engine/memory/embedding/incremental";
 import { armMemoryGraphWork } from "@/server/scheduler/due-work-producers";
@@ -1319,13 +1320,21 @@ export const projectTransferRouter = router({
         }
         if (computed.length > 0) {
           try {
-            await ctx.db.transaction((tx) =>
-              applyMemoryIndexes(
+            await ctx.db.transaction(async (tx) => {
+              // Memory rows before edges, as every other memory writer locks them.
+              const held = await lockMemoriesForIndex(
                 tx,
                 input.projectId,
-                computed.map(({ id, index }) => ({ memoryId: id, index, existing: true })),
-              ),
-            );
+                computed.map(({ id }) => id),
+              );
+              await applyMemoryIndexes(
+                tx,
+                input.projectId,
+                computed.flatMap(({ id, index }) =>
+                  held.has(id) ? [{ memoryId: id, index, existing: true }] : [],
+                ),
+              );
+            });
             await armMemoryGraphWork(ctx.db, input.projectId);
             summary.memories.indexed = computed.length;
           } catch (err) {

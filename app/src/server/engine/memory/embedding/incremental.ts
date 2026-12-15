@@ -199,10 +199,34 @@ export async function applyMemoryIndex(
 const MEMORY_INDEX_WRITE_ROWS = 4096;
 
 /**
+ * Locks the rows of the given memories of one project in id order and returns
+ * the ids still present. Writers hold a memory's row before its edges: edits and
+ * deletes update or lock it first, stage units lock theirs in id order. A writer
+ * that indexes memories it has not locked calls this before `applyMemoryIndexes`
+ * so its edge prelock never waits on a row held by a writer waiting on its edges.
+ */
+export async function lockMemoriesForIndex(
+  tx: Tx,
+  projectId: string,
+  memoryIds: readonly string[],
+): Promise<Set<string>> {
+  if (memoryIds.length === 0) return new Set();
+  const locked = await tx.execute<{ id: string }>(sql`
+    SELECT id FROM memories
+    WHERE project_id = ${projectId}
+      AND id IN (SELECT jsonb_array_elements_text(${JSON.stringify(memoryIds)}::jsonb))
+    ORDER BY id
+    FOR NO KEY UPDATE
+  `);
+  return new Set(locked.rows.map((row) => row.id));
+}
+
+/**
  * Set-based `applyMemoryIndex` for memories of one project, any number of them
  * in one transaction: one edge prelock and graph-dirty upsert, one chunk delete
  * for pre-existing memories, then chunk inserts and description-embedding
- * updates of at most `MEMORY_INDEX_WRITE_ROWS` rows each.
+ * updates of at most `MEMORY_INDEX_WRITE_ROWS` rows each. The caller already
+ * holds every memory row (see `lockMemoriesForIndex`).
  */
 export async function applyMemoryIndexes(
   tx: Tx,
