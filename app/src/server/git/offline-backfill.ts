@@ -202,11 +202,8 @@ type Run =
       onCommit?: (projectId: string) => void;
     };
 
-async function inspect(
-  db: AppDb,
-  manifest: ReturnType<typeof evidenceSchema.parse>,
-  mode: Run["mode"],
-) {
+async function inspect(db: AppDb, manifest: ReturnType<typeof evidenceSchema.parse>, run: Run) {
+  const { mode } = run;
   return db.transaction(async (tx) => {
     await tx.execute(sql`set transaction isolation level repeatable read, read only`);
     await tx.execute(sql`set local time zone 'UTC'`);
@@ -242,7 +239,17 @@ async function inspect(
       "unexpected PAT slots or integrations",
       "database",
     );
+    // Current health is not part of the immutable backup inventory.
+    const now = Date.now();
+    const expiredPatProjects = pats.flatMap(({ proof, projectId }) => {
+      const expiry = proof.current?.pat?.expiresAt;
+      return expiry && Date.parse(expiry) <= now ? [projectId] : [];
+    });
+    const [expired] = expiredPatProjects;
+    if (expired !== undefined && !(mode === "preflight" && run.baseline !== undefined))
+      throw new BackfillBlock(JSON.stringify({ reason: "PAT expired", id: expired }));
     const report = {
+      expiredPatProjects,
       baseline: digest([manifest, checks.map((c) => c.hash)]),
       projects: checks.length,
       pats: pats.length,
@@ -280,7 +287,7 @@ export async function offlineBackfill(db: AppDb, input: unknown, run: Run) {
       proof.projectId,
     );
   }
-  const { checks, report } = await inspect(db, manifest, run.mode);
+  const { checks, report } = await inspect(db, manifest, run);
   if (run.mode === "preflight" && run.baseline === undefined) return report;
   requireEvidence(run.baseline === report.baseline, "baseline mismatch", "database");
   if (run.mode !== "apply") return report;
@@ -311,7 +318,7 @@ export async function offlineBackfill(db: AppDb, input: unknown, run: Run) {
     });
     run.onCommit?.(check.projectId);
   }
-  const final = await inspect(db, manifest, "verify");
+  const final = await inspect(db, manifest, { mode: "verify", baseline: run.baseline });
   requireEvidence(final.report.baseline === run.baseline, "verification mismatch", "database");
   return final.report;
 }

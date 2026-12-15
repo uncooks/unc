@@ -78,7 +78,7 @@ export async function planPat(
       (login === null || proof.owner.login === login) &&
       (email === null || proof.owner.email === email) &&
       Date.parse(current.verifiedAt) >= Date.parse(row.stamp) &&
-      (!proof.expiresAt || Date.parse(proof.expiresAt) > Date.now()),
+      (!proof.expiresAt || Date.parse(proof.expiresAt) > Date.parse(current.verifiedAt)),
     "PAT proof mismatch or expired",
     projectId,
   );
@@ -139,6 +139,11 @@ export async function planPat(
   return {
     inventory: digest([integration, grant, sealedDigest, row.created]),
     async write() {
+      requireEvidence(
+        !proof.expiresAt || Date.parse(proof.expiresAt) > Date.now(),
+        "PAT expired",
+        projectId,
+      );
       await tx.insert(accountIntegrations).values(integration);
       await tx.insert(accountIntegrationProjects).values(grant);
       await tx.update(secrets).set(destination).where(eq(secrets.id, proof.secretId));

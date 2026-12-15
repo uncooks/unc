@@ -506,7 +506,7 @@ describePostgres("project remote storage", () => {
   const verifiedAt = new Date().toISOString();
   const empty = { ...owner, projectId: "two", current: null, code: [] };
   const dry = { mode: "preflight" } as const;
-  async function populated() {
+  async function populated(expiresAt: string | null = null) {
     const { db } = first;
     const forgeAutomation = {
       runtimeId: null,
@@ -576,7 +576,7 @@ describePostgres("project remote storage", () => {
       updatedAt: stored.stamp,
       sealedDigest: digest([kid, bindPurpose, bindTarget, bindLabel, sealed, last4]),
       owner: { login: "member", email: null },
-      expiresAt: null,
+      expiresAt,
       tokenRepository: true,
       tokenWrite: true,
       principalPush: true,
@@ -759,6 +759,39 @@ describePostgres("project remote storage", () => {
     });
     expect(await verifiedPatCoverage(db, owner.accountId, integration.id)).toHaveLength(1);
     expect(await originalPatAuthority(db, witness)).toBeNull();
+  });
+
+  it("reports outage expiry separately from restored integrity but refuses live use", async () => {
+    const { db } = first;
+    const start = Date.parse(verifiedAt);
+    const expiry = start + 60_000;
+    const { manifest } = await populated(new Date(expiry).toISOString());
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    try {
+      const report = await offlineBackfill(db, manifest, dry);
+      expect(report.expiredPatProjects).toEqual([]);
+      const apply = { mode: "apply", baseline: report.baseline, cutoverReady: true } as const;
+      const restore = { ...dry, baseline: report.baseline };
+      clock.mockReturnValue(expiry);
+      expect(await offlineBackfill(db, manifest, restore)).toEqual({
+        ...report,
+        expiredPatProjects: ["one"],
+      });
+      await expect(
+        offlineBackfill(db, manifest, { ...restore, baseline: "invalid" }),
+      ).rejects.toThrow("baseline");
+      await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("PAT expired");
+      await expect(offlineBackfill(db, manifest, apply)).rejects.toThrow("PAT expired");
+      expect(await db.select().from(projectGitRemotes)).toEqual([]);
+      clock.mockReturnValue(start);
+      await offlineBackfill(db, manifest, apply);
+      clock.mockReturnValue(expiry);
+      await expect(
+        offlineBackfill(db, manifest, { mode: "verify", baseline: report.baseline }),
+      ).rejects.toThrow("PAT expired");
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("requires settled CI demand, not a cleared stall clock", async () => {
