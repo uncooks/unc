@@ -29708,9 +29708,10 @@ while [ ! -f '{}' ]; do sleep 0.01; done",
             let selected = initialize_command_test_store(&engine, &url, &bare);
             let bare = selected.layout.bare_path();
             let wt = selected.worktree_path(&AgentId::new("owner")).unwrap();
+            git(&bare, &["update-ref", "refs/heads/feature", &lease]);
             git(
                 &bare,
-                &["worktree", "add", "--detach", wt.to_str().unwrap(), "feature"],
+                &["worktree", "add", "--detach", wt.to_str().unwrap(), &lease],
             );
             let job = |proof: Option<String>| GitPushJob {
                 agent_id: AgentId::new("owner"),
