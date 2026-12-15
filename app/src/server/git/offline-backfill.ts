@@ -23,6 +23,9 @@ import {
 import { checkPending, fence, frozenInventory } from "./backfill-fence";
 import { patProofExpired, planPat } from "./backfill-pat";
 import { digest, legacyOriginId, matchesClone } from "./legacy-authority";
+import { planLegacyHook } from "./backfill-hook";
+
+const INVENTORY_VERSION = 2;
 
 function aad(table: "projects" | "project_git_remotes", rowId: string) {
   return { table, column: "webhook_secret_ciphertext", rowId };
@@ -79,12 +82,17 @@ async function prepare(tx: Tx, evidence: Evidence) {
     p.webhookSecret === null ? null : decryptAppSecret(aad("projects", projectId), p.webhookSecret);
   const { inventory, history, pins, rows } = await planPins(tx, evidence, root);
   const owner = { projectId, accountId };
+  const existing = await tx.select().from(remotes).where(eq(remotes.projectId, projectId));
+  const moved = existing.length > 0;
+  const pat = await planPat(tx, evidence, moved, p.gitTokenLogin, p.gitTokenEmail);
+  const hookMetadata = await planLegacyHook(tx, owner, root, current, p, pat?.hookWitness ?? null);
   const expected: (typeof remotes.$inferInsert)[] = [];
   if (root)
     expected.push({
       ...owner,
       ...root,
       ...settings,
+      ...hookMetadata,
       id: legacyOriginId(owner),
       name: "origin",
       state: "attached",
@@ -103,14 +111,16 @@ async function prepare(tx: Tx, evidence: Evidence) {
       webhookCutoverIntegrationId: null,
       webhookEventsVersion: 0,
       webhookIntegrationId: null,
+      webhookCallbackUrl: null,
+      webhookRegistrarKind: null,
+      webhookCredentialWitness: null,
+      webhookInstalledGeneration: null,
       webhookReplacementPendingAt: null,
       webhookBotDenied: null,
       webhookSetupFailure: null,
       forgeAutomation: null,
       forgeAutomationEpoch: id,
     });
-  const existing = await tx.select().from(remotes).where(eq(remotes.projectId, projectId));
-  const moved = existing.length > 0;
   requireEvidence(!moved || existing.length === expected.length, "partial remote set", projectId);
   for (const row of existing) {
     const wanted = expected.find((r) => r.id === row.id);
@@ -133,7 +143,6 @@ async function prepare(tx: Tx, evidence: Evidence) {
       "pin mismatch",
       row.id,
     );
-  const pat = await planPat(tx, evidence, moved, p.gitTokenLogin, p.gitTokenEmail);
   return {
     info: {
       projectId,
@@ -256,7 +265,8 @@ async function inspect(db: AppDb, manifest: ReturnType<typeof evidenceSchema.par
       throw new BackfillBlock(JSON.stringify({ reason: "PAT expired", id: expired }));
     const report = {
       expiredPatProjects,
-      baseline: digest([manifest, checks.map((c) => c.hash), frozen]),
+      baseline: digest([INVENTORY_VERSION, manifest, checks.map((c) => c.hash), frozen]),
+      inventoryVersion: INVENTORY_VERSION,
       projects: checks.length,
       pats: pats.length,
       tasks: checks.reduce((n, c) => n + c.tasks, 0),
