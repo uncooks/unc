@@ -5,7 +5,6 @@ import {
   boundBaseProvisionSource,
   type BaseBranchProvisionPayload,
 } from "@/lib/task-state/first-start-provision";
-import { assertSelectedBaseProvisionRecipe } from "@/server/task-state/goal-base-provision-intent";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import {
   createSendWitness,
@@ -66,11 +65,7 @@ import { registerRuntimePolicyError } from "@/server/replica/runtime-policy-erro
 import { resolveProjectRepositoryId } from "@/server/git/connection";
 import { CoverageChangedError } from "@/server/git/connection";
 import { WebhookRegistrationChangedError } from "@/server/git/errors";
-import {
-  lockRemoteCoverage,
-  finishRemoteFence,
-  type RemoteAnchor,
-} from "./remote-connection";
+import { lockRemoteCoverage, finishRemoteFence, type RemoteAnchor } from "./remote-connection";
 import { lockRuntimeAuthorityGates } from "@/server/runtime/authority-gate";
 import { accountKeys } from "@/server/db/schema";
 import { providerOperationSchema, providerOperationCapability } from "@/server/runtime/protocol";
@@ -1899,6 +1894,8 @@ const remoteProvisionDispatchPolicy = defineDispatchPolicy(
     )
       throw new CoverageChangedError();
     const effectId = lease.owner.id;
+    const { assertSelectedBaseProvisionRecipe } =
+      await import("@/server/task-state/goal-base-provision-intent");
     return withUnsentDispatchContentionRetry(
       "base branch provision dispatch",
       (send) =>

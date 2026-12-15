@@ -20,6 +20,8 @@ import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import {
   readTaskExecutionRepository,
   pinnedRepositoryMatchesSnapshot,
+  TaskRepositoryExecutionHeld,
+  TaskRepositoryUnavailable,
 } from "@/server/git/task-repository";
 import { assertBranchRules } from "@/server/git/branch-rules";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
@@ -46,7 +48,13 @@ import {
 } from "./repo-fetch";
 import { insertTaskEventRowIfAbsent, publishInsertedTaskEvent } from "./events";
 import { insertChatFailureEvent } from "./chat-failure-events";
-import { publicFailureReason, type PublicFailureCause } from "./chat-failure-copy";
+import {
+  forgeFailureDetail,
+  forgeFailureReason,
+  providerErrorCause,
+  publicFailureReason,
+  type PublicFailureCause,
+} from "./chat-failure-copy";
 import { insertPendingAgentInput } from "./pending-input-insert";
 import { dispatchQueuedInputAfterCommit } from "./spawn-repair";
 import { formatBrowserGitSyncInstruction } from "./messages";
@@ -127,7 +135,11 @@ async function readLockedOwner(tx: AppDbOrTx, witness: OwnerWitness, updateAgent
       legacyProjectIdentity(project) !== witness.legacyProjectIdentity)
   )
     throw new ProjectRepositoryMismatchError();
-  const selected = await readTaskExecutionRepository(tx, task, project);
+  const selected = await readTaskExecutionRepository(tx, task, project).catch((error) => {
+    if (error instanceof TaskRepositoryUnavailable || error instanceof TaskRepositoryExecutionHeld)
+      throw new ProjectRepositoryMismatchError();
+    throw error;
+  });
   if (hashTaskStatePayload(selected) !== witness.repositoryIdentity)
     throw new ProjectRepositoryMismatchError();
   const [coord] = await tx
@@ -226,29 +238,28 @@ async function recordFetchNotice(
   cause: PublicFailureCause,
 ) {
   const { witness } = target;
-  const row = await db.transaction(async (tx) => {
-    if (!(await lockProjectRow(tx, witness.projectId, "share"))) return null;
-    await tx
-      .select({ id: tasks.id })
-      .from(tasks)
-      .where(eq(tasks.id, witness.taskId))
-      .for(TASK_ROW_LOCK);
-    try {
+  const row = await db
+    .transaction(async (tx) => {
+      if (!(await lockProjectRow(tx, witness.projectId, "share"))) return null;
+      await tx
+        .select({ id: tasks.id })
+        .from(tasks)
+        .where(eq(tasks.id, witness.taskId))
+        .for(TASK_ROW_LOCK);
       await readLockedOwner(tx, witness, false);
-    } catch (error) {
-      if (error instanceof ProjectRepositoryMismatchError || error instanceof TRPCError)
-        return null;
+      const result = await insertChatFailureEvent(tx, {
+        taskId: witness.taskId,
+        agentId: witness.agentId,
+        payload: { type: "SystemExternalFailed", operation, reason: publicFailureReason(cause) },
+        dedupeKey: `fetch-${operation === "fetch" ? "failed" : "warning"}:${witness.taskId}:${requestId}`,
+        publication: "caller",
+      });
+      return result.inserted ? result.row : null;
+    })
+    .catch((error) => {
+      if (error instanceof ProjectRepositoryMismatchError) return null;
       throw error;
-    }
-    const result = await insertChatFailureEvent(tx, {
-      taskId: witness.taskId,
-      agentId: witness.agentId,
-      payload: { type: "SystemExternalFailed", operation, reason: publicFailureReason(cause) },
-      dedupeKey: `fetch-${operation === "fetch" ? "failed" : "warning"}:${witness.taskId}:${requestId}`,
-      publication: "caller",
     });
-    return result.inserted ? result.row : null;
-  });
   if (row) await publishInsertedTaskEvent(db, row);
 }
 
@@ -410,7 +421,17 @@ export async function commitGitSync(db: AppDb, opts: GitSyncOptions) {
       await assertBranchRules(db, project.id, normalized.value, { userId });
     }
   } catch (error) {
-    if (error instanceof GitProviderError) throw precondition(error.message, error);
+    if (error instanceof GitProviderError)
+      throw precondition(
+        error.wireDetail
+          ? forgeFailureReason({
+              ...forgeFailureDetail(error),
+              cause: providerErrorCause(error),
+              operation: "check branch rules",
+            })
+          : error.message,
+        error,
+      );
     throw error;
   }
   const warning = localGoal
@@ -450,8 +471,11 @@ export async function commitGitSync(db: AppDb, opts: GitSyncOptions) {
           const parentRepository = goalie && executionGitRepository(goalie.executionRepo);
           if (
             !goal ||
+            goal.kind !== "goal" ||
             goal.projectId !== project.id ||
+            goal.remoteId !== task.remoteId ||
             !goalie ||
+            isRetiredAgent(goalie) ||
             (goal.runtimeId ?? goalie.runtimeId) !== target.runtime.runtimeId ||
             goalie.runtimeId !== target.runtime.runtimeId ||
             goalie.branchName !== normalized.value ||

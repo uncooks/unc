@@ -2,7 +2,21 @@ import { updateTaskPolicy } from "../helpers/fixtures";
 import { projectRepoSelection } from "@/server/engine/repo";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { agents, events, pendingAgentInputs, projects, tasks } from "@/server/db/schema";
+import {
+  accountIntegrations,
+  agents,
+  events,
+  pendingAgentInputs,
+  projects,
+  tasks,
+} from "@/server/db/schema";
+import { checkSelectedBaseBranch } from "@/server/engine/runtime-pinning";
+import { insertProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
+import { repositoryCoordinates } from "@/server/git/repo-url";
+import { FIXTURE_GIT_ROUTE, scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
+import { sealTestSecret, unverifiedPat } from "../helpers/secrets";
+import { getEnvelopeWithIdentity, putSealedSecret } from "@/server/kbs/secrets-store";
+import { SECRET_NAMES } from "@/server/kbs/secret-names";
 import { requestGitRebase } from "@/server/trpc/routers/task-orchestration";
 import { taskRouter } from "@/server/trpc/routers/task";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
@@ -19,19 +33,42 @@ vi.mock("@/server/runtime/commands", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/server/runtime/commands")>();
   const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
     await import("../helpers/runtime-command-mocks");
-  return { ...actual, sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand) };
+  return {
+    ...actual,
+    sendRuntimeCommand: checkedRuntimeCommandMock(async (...args) => {
+      const ack = await acceptRuntimeCommand(...args);
+      const command = args[1];
+      if (command.type !== "ProviderOp" || command.op.type !== "probe") return ack;
+      return {
+        ...ack,
+        result: {
+          ok: true,
+          value: {
+            gitProvider: "github",
+            repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+            defaultBranch: "main",
+          },
+        },
+      };
+    }),
+  };
 });
+vi.mock("@/server/engine/runtime-pinning", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/server/engine/runtime-pinning")>()),
+  checkSelectedBaseBranch: vi.fn(),
+}));
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { isRuntimeConnected } from "@/server/runtime/connection";
 
 beforeEach(() => {
   process.env.VITEST = "true";
   vi.mocked(sendRuntimeCommand).mockClear();
+  vi.mocked(checkSelectedBaseBranch).mockReset().mockResolvedValue({ exists: true });
   vi.mocked(isRuntimeConnected).mockReturnValue(true);
 });
 
 async function parked(db: AppDb, kind: "regular" | "goal" = "regular") {
-  const s = await scaffoldTask(db, { withWorker: false, taskStatus: "running" });
+  const s = await scaffoldVerifiedGitTask(db, { withWorker: false, taskStatus: "running" });
   const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
   await updateTaskPolicy(db, s.taskId, { runtimeId, kind, baseBranch: "old-base" });
   await db
@@ -52,6 +89,73 @@ async function parked(db: AppDb, kind: "regular" | "goal" = "regular") {
     .where(eq(projects.id, s.projectId));
   if (!task || !project) throw new Error("missing git action owner");
   return { s, task, project };
+}
+
+async function pinRepository(db: AppDb, s: ScaffoldResult) {
+  const { projectId, accountId } = s;
+  const { repoUrl, verifiedOwner } = FIXTURE_GIT_ROUTE;
+  const repo = {
+    projectId,
+    accountId,
+    repoUrl,
+    gitProvider: verifiedOwner.provider,
+    forgeRepoId: verifiedOwner.repositoryId,
+    origin: verifiedOwner.forgeOrigin,
+  };
+  const remote = await db.transaction(async (tx) => {
+    const pinned = await insertProjectRemote(tx, {
+      ...repo,
+      defaultBranch: "main",
+      state: "attached",
+    });
+    const newlyDefault = await insertProjectRemote(tx, {
+      ...repo,
+      name: "replacement",
+      repoUrl: "https://github.com/o/replacement",
+      forgeRepoId: "456",
+      defaultBranch: "replacement",
+      state: "attached",
+    });
+    await setDefaultProjectRemote(tx, { accountId, projectId, id: newlyDefault.id });
+    return pinned;
+  });
+  const pat = { ...unverifiedPat(accountId), accessMode: "all_projects" as const };
+  const config = { ...pat.config, provider: repo.gitProvider, origin: repo.origin };
+  await db.insert(accountIntegrations).values({ ...pat, config });
+  const slot = {
+    accountId,
+    scope: "account" as const,
+    scopeId: pat.id,
+    name: SECRET_NAMES.gitPatToken,
+  };
+  const sealed = await sealTestSecret(db, accountId, "pinned-token");
+  await putSealedSecret(db, { ...slot, ...sealed });
+  const stored = await getEnvelopeWithIdentity(db, slot);
+  if (!stored) throw new Error("Missing GitHub PAT");
+  await db
+    .update(accountIntegrations)
+    .set({
+      config: {
+        ...config,
+        verifiedSecret: { id: stored.secretId, updatedAt: stored.secretUpdatedAt },
+      },
+      coverage: [
+        {
+          repoUrl,
+          forgeRepoId: repo.forgeRepoId,
+          repoUrlKey: repositoryCoordinates(repoUrl).repoUrlKey,
+          verifiedAt: new Date().toISOString(),
+        },
+      ],
+    })
+    .where(eq(accountIntegrations.id, pat.id));
+  const [task] = await db
+    .update(tasks)
+    .set({ remoteId: remote.id })
+    .where(eq(tasks.id, s.taskId))
+    .returning();
+  if (!task) throw new Error("Missing pinned task");
+  return { task, remote, gitToken: sealed.envelope };
 }
 
 function ctx(db: AppDb, s: ScaffoldResult) {
@@ -95,26 +199,43 @@ async function queuedChat(db: AppDb, s: ScaffoldResult) {
     interruptAfterInput: true,
     dispatchClaimedAt: null,
   });
-  expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, command]) => command.type)).toEqual([
-    "FetchRepo",
-  ]);
   return input;
 }
 
 describe("git actions for a parked coordinator", () => {
   it("prefetches the pinned repo and durably queues interrupting UserChat without addressing the missing process", async () => {
     const { db, pglite } = await createTestDatabase();
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     try {
-      const { s, task, project } = await parked(db);
+      const { s, project } = await parked(db);
+      const { task, remote, gitToken } = await pinRepository(db, s);
       await expect(requestGitRebase(db, { project, task, userId: s.userId })).resolves.toEqual({
         baseBranch: "old-base",
       });
+      expect(vi.mocked(checkSelectedBaseBranch)).toHaveBeenCalledExactlyOnceWith(
+        db,
+        expect.objectContaining({
+          ref: { accountId: s.accountId, projectId: s.projectId, remoteId: remote.id },
+        }),
+        { branch: "old-base" },
+      );
+      expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, command]) => command)).toEqual([
+        expect.objectContaining({
+          type: "FetchRepo",
+          agentId: String(s.coordinator.id),
+          branch: "old-base",
+          gitToken,
+          authScheme: "github_token",
+          ...FIXTURE_GIT_ROUTE,
+        }),
+      ]);
       const input = await queuedChat(db, s);
       expect(input?.payload).toContain("origin/old-base");
       expect(
         (await db.select().from(agents).where(eq(agents.id, s.coordinator.id)))[0]?.state,
       ).toBe("unknown");
     } finally {
+      vi.unstubAllEnvs();
       await destroyTestDatabase(pglite);
     }
   });
@@ -133,6 +254,10 @@ describe("git actions for a parked coordinator", () => {
       ).resolves.toMatchObject({ baseBranch: "new-base" });
       const input = await queuedChat(db, s);
       expect(input?.payload).toContain("origin/new-base");
+      expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, command]) => command.type)).toEqual([
+        "ProviderOp",
+        "FetchRepo",
+      ]);
       expect((await db.select().from(tasks).where(eq(tasks.id, s.taskId)))[0]?.baseBranch).toBe(
         "new-base",
       );
@@ -154,6 +279,7 @@ describe("git actions for a parked coordinator", () => {
         "old-base",
       );
       expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, command]) => command.type)).toEqual([
+        "ProviderOp",
         "FetchRepo",
       ]);
     } finally {

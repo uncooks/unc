@@ -221,7 +221,7 @@ describe("first-start durable admission", () => {
             deliveryCode: "required",
             resultRequirement: "required",
             remoteId: b.id,
-            baseBranch: "topic",
+            baseBranch: kind === "goal" ? "topic" : "main",
           }),
           ingress: "browser",
           commandId: ulid(),
@@ -289,7 +289,7 @@ describe("first-start durable admission", () => {
       expect(checkSelectedBaseBranch).toHaveBeenLastCalledWith(
         db,
         expect.objectContaining({
-          baseBranch: "topic",
+          baseBranch: "main",
           ref: { ...owned, remoteId: b.id },
         }),
       );
@@ -306,7 +306,7 @@ describe("first-start durable admission", () => {
                 projectId: s.projectId,
                 taskId: regularId,
                 remoteId: a.id,
-                baseBranch: "topic",
+                baseBranch: "main",
                 expectedCardChangeSeq: regularStart.task.cardChangeSeq ?? undefined,
                 projectSupportsDeliverable: () => true,
               });
@@ -335,15 +335,17 @@ describe("first-start durable admission", () => {
       expect(effects.find((e) => e.effectKind === "runtime_spawn")?.payload).toMatchObject({
         firstStartProvisionEffectId: provision?.id,
       });
-      expect(await db.select().from(agents).where(eq(agents.taskId, goalId))).toMatchObject([
-        {
+      const workspaceOwners = await db.select().from(agents).where(eq(agents.taskId, goalId));
+      expect(workspaceOwners).toHaveLength(2);
+      for (const owner of workspaceOwners) {
+        expect(owner).toMatchObject({
           executionRepo: {
             repoUrl: "https://github.com/o/b",
             defaultBranch: "topic",
             verifiedOwner: { repositoryId: "19" },
           },
-        },
-      ]);
+        });
+      }
       expect(
         await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.taskId, goalId)),
       ).toHaveLength(1);

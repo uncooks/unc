@@ -84,7 +84,9 @@ import {
   assertLockedTaskExecutionRepository,
   assertPinnedRepositoryReady,
   pinnedRepositoryMatchesSnapshot,
+  readPinnedRepositoryReadiness,
   readTaskExecutionRepository,
+  taskRepositoryExecutionEnabled,
   TaskRepositoryUnavailable,
 } from "@/server/git/task-repository";
 import { readSelectedBaseProvisionIntent } from "@/server/task-state/goal-base-provision-intent";
@@ -993,11 +995,6 @@ async function prepareFirstStart(
     workflowId: input.task.workflowId,
   });
   const canBrowseForge = !managerAuthority && !preparation?.coordinatorRole?.isValidator;
-  const firstStartForgeAvailable =
-    canBrowseForge &&
-    (taskRepository?.kind === "pinned" ||
-      (input.task.remoteId !== null && recordedLaunchOwner?.agent.executionRepo?.kind === "git") ||
-      isForgeBrowsable(project));
   const taskRef = formatTaskRef(project.slug, input.task.number);
   const resultPolicy = await resolveResultPolicy(
     db,
@@ -1017,12 +1014,6 @@ async function prepareFirstStart(
     preparation?.task.integrationOriginChannelKey ?? null,
     preparation?.promptChannelRows ?? [],
   );
-  let assignmentPayload = buildTaskAssignment({
-    ...input.task,
-    ref: taskRef,
-    channelSection: renderChannelSection(promptChannels.descriptions, firstStartForgeAvailable),
-    resultContract,
-  });
   const assignmentNotificationId = `first-start-assignment:${input.task.id}:${action.commandId}`;
   // A replay must use the immutable launch snapshot owned by the committed
   // first-start effect/agent. Building the prompt again after the winning
@@ -1079,15 +1070,23 @@ async function prepareFirstStart(
                 input.task,
               ),
   );
-  if (taskRepository?.kind === "pinned") {
-    if (
-      input.task.codeTarget &&
-      (executionTarget.snapshot.readOnly ||
-        !pinnedRepositoryMatchesSnapshot(taskRepository, executionTarget.snapshot))
-    )
-      throw new TaskRepositoryUnavailable();
-  }
   if (!recordedLaunchOwner) assertCodeTargetRepository(input.task, executionTarget);
+  const firstStartForgeAvailable =
+    canBrowseForge &&
+    (recordedLaunchOwner || !taskRepositoryExecutionEnabled()
+      ? (input.task.remoteId !== null && executionTarget.snapshot.kind === "git") ||
+        isForgeBrowsable(project)
+      : executionTarget.snapshot.kind === "git" &&
+        (executionTarget.pinnedRepository
+          ? (await readPinnedRepositoryReadiness(db, executionTarget.pinnedRepository))?.ready ===
+            true
+          : isForgeBrowsable(executionTarget.project)));
+  let assignmentPayload = buildTaskAssignment({
+    ...input.task,
+    ref: taskRef,
+    channelSection: renderChannelSection(promptChannels.descriptions, firstStartForgeAvailable),
+    resultContract,
+  });
   const codeTargetLaunch = recordedPayload?.success
     ? recordedPayload.data.codeTargetLaunch
     : freezeCodeTargetLaunch(input.task);
@@ -1461,14 +1460,6 @@ async function executeCanonicalFirstStartInOutboxBoundary(
       const task = await lockTaskOwnerRow(tx, owners, input.task.id, "no_key_update");
       if (!task) throw new Error("Task first-start owner is missing");
 
-      if (task.codeTarget) {
-        await assertCodeTargetExecutionBinding(
-          tx,
-          task,
-          executionTarget.snapshot,
-          codeTargetLaunch,
-        );
-      }
       if (
         JSON.stringify(canonicalJson(task.codeTarget)) !==
           JSON.stringify(canonicalJson(input.task.codeTarget)) ||
@@ -1700,8 +1691,34 @@ async function executeCanonicalFirstStartInOutboxBoundary(
       }
       if (taskRepository === null) throw new TaskRepositoryUnavailable();
       const lockedRepository = await assertLockedTaskExecutionRepository(tx, task, taskRepository);
+      if (task.codeTarget) {
+        await assertCodeTargetExecutionBinding(
+          tx,
+          task,
+          executionTarget.snapshot,
+          codeTargetLaunch,
+        );
+      }
       if (lockedRepository.kind === "pinned") {
         await assertPinnedRepositoryReady(tx, lockedRepository);
+        if (replacementSource !== null) {
+          const [source] = await tx
+            .select({ snapshot: agents.executionRepo })
+            .from(agents)
+            .where(
+              and(
+                eq(agents.taskId, replacementSource.sourceTaskId),
+                eq(agents.wireName, COORDINATOR_WIRE_NAME),
+              ),
+            )
+            .limit(1);
+          if (
+            !source?.snapshot ||
+            source.snapshot.readOnly ||
+            !pinnedRepositoryMatchesSnapshot(lockedRepository, source.snapshot)
+          )
+            throw new TaskRepositoryUnavailable();
+        }
         if (boundProvision) {
           const current = await readSelectedBaseProvisionIntent(tx, task, lockedRepository);
           if (!isDeepStrictEqual(current, boundProvision))

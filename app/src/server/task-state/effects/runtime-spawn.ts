@@ -1,11 +1,15 @@
 import { lockExecutionCredentialCoverage } from "@/server/git/remote-credentials";
 import {
+  spawnCoverageSchema,
+  spawnRepoExpiriesSchema,
+  spawnRepoOwnerSchema,
+} from "@/server/task-state/spawn-dispatch-contract";
+import {
   assertLegacyLinkedSpawnAllowed,
   assertSpawnRepositoryCredentials,
   hasBoundMainCredential,
   isBoundLinkedCredential,
   spawnCredentialAccounts,
-  spawnRepoExpiriesSchema,
 } from "@/server/engine/spawn-repository-credentials";
 import {
   FIRST_START_PROVISION_FAILURE,
@@ -90,7 +94,6 @@ import { dispatchDurableSpawnLaunch } from "@/server/engine/durable-spawn";
 import {
   assertLinkedRepoWorkspaceOwners,
   assertSpawnGitProject,
-  spawnRepoOwnerSchema,
 } from "@/server/engine/linked-repos";
 import { replacementStartFailureReason } from "@/server/engine/goal-child-replacement-start-failure";
 import { respawnAgent } from "@/server/engine/lifecycle";
@@ -129,7 +132,7 @@ import {
   localReadySessions,
 } from "@/server/runtime/connection";
 import { derivedWireCommandId } from "@/server/runtime/derived-command-id";
-import { defineDispatchPolicy, spawnCoverageSchema } from "@/server/runtime/dispatch-policy";
+import { defineDispatchPolicy } from "@/server/runtime/dispatch-policy";
 import {
   isRuntimeAsleep,
   isRuntimeConnectedDb,

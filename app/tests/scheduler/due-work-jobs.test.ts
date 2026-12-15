@@ -3315,7 +3315,7 @@ describe("repository reach claim gates", () => {
   });
 
   it("holds bound provision for a capable host even when an older peer is live", async () => {
-    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "0");
     try {
       const { f, runtimeId: sleeper } = await servedTask();
       const { runtimeId: incumbent } = await createTestRuntime(db, { accountId: f.accountId });
@@ -3361,6 +3361,8 @@ describe("repository reach claim gates", () => {
           now,
           limit: 1,
         });
+      expect(await hasRuntimeDueWork(db, sleeper, now)).toBe(false);
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       expect(await isRepositoryRuntimeWaitable(db, f.accountId, capability)).toBe(true);
       expect(await demand(incumbent)).toBe(false);
       expect(await demand(sleeper)).toBe(true);
@@ -3377,6 +3379,7 @@ describe("repository reach claim gates", () => {
       await connect(sleeper);
       await db.update(runtimes).set({ capabilities: [] }).where(eq(runtimes.id, sleeper));
       expect(await isRepositoryRuntimeWaitable(db, f.accountId, capability)).toBe(false);
+      expect(await hasRuntimeDueWork(db, sleeper, now)).toBe(false);
       expect(await claim()).toEqual([]);
       expect((await db.select().from(taskEffects).where(eq(taskEffects.id, id)))[0]).toMatchObject({
         attempts: 0,

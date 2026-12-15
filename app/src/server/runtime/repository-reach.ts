@@ -72,12 +72,12 @@ const asleepSql = (): SQL =>
     sql`, `,
   )})`;
 
-function capabilitySql(alias: string, required?: string | SQL): SQL {
-  if (required === undefined) return sql`true`;
+function capabilityFilterSql(alias: string, required?: string | SQL): SQL {
+  if (required === undefined) return sql``;
   const advertised = sql`${sql.identifier(alias)}.capabilities`;
   return typeof required === "string"
-    ? sql`${required} = ANY(${advertised})`
-    : sql`(${required} IS NULL OR ${required} = ANY(${advertised}))`;
+    ? sql`AND ${required} = ANY(${advertised})`
+    : sql`AND (${required} IS NULL OR ${required} = ANY(${advertised}))`;
 }
 
 function provisionCapabilitySql(): SQL | undefined {
@@ -94,7 +94,7 @@ export function repositoryRuntimeWaitableSql(
   requiredCapability?: string,
 ): SQL<boolean> {
   return sql<boolean>`coalesce((SELECT true FROM runtimes reach_rt
-    WHERE ${servesAccountSql(account)} AND ${capabilitySql("reach_rt", requiredCapability)}
+    WHERE ${servesAccountSql(account)} ${capabilityFilterSql("reach_rt", requiredCapability)}
       AND (${connectedSql(now)} OR ${asleepSql()})
     LIMIT 1), false)`;
 }
@@ -123,7 +123,7 @@ export function repositoryRuntimeNotHeldSql(
           ELSE COALESCE(bool_or(${connectedSql(now)}), false) END`;
   return sql<boolean>`(${alreadyAdmitted ? sql`false` : repositoryAccountWorkSuppressedSql(account, now)} OR (SELECT ${available}
     FROM runtimes reach_rt WHERE ${servesAccountSql(account)}
-      AND ${capabilitySql("reach_rt", requiredCapability)}))`;
+      ${capabilityFilterSql("reach_rt", requiredCapability)}))`;
 }
 
 /** No serving runtime is connected, and one is asleep: the work waits for its wake. */
@@ -148,7 +148,7 @@ export function repositoryServingRuntimeSql(
   requiredCapability?: string,
 ): SQL {
   return sql`(SELECT reach_rt.id FROM runtimes reach_rt
-    WHERE ${servesAccountSql(account)} AND ${capabilitySql("reach_rt", requiredCapability)}
+    WHERE ${servesAccountSql(account)} ${capabilityFilterSql("reach_rt", requiredCapability)}
       AND (${connectedSql(now)} OR ${asleepSql()})
     ORDER BY ${servingOrder("reach_rt", connectedSql(now), pin)}
     LIMIT 1)`;
@@ -586,9 +586,11 @@ export function runtimeRepositoryDemandSql(
 ): SQL {
   const candidate = mode === "candidate";
   const clock = clockSql(now);
+  const provisionCapability = provisionCapabilitySql();
   // All demand arms choose from the same account and presence snapshot.
   const servingCandidates = sql`serving AS MATERIALIZED (
-    SELECT r.* FROM (SELECT reach_rt.id, reach_rt.account_id, reach_rt.assignee_user_id, reach_rt.capabilities,
+    SELECT r.* FROM (SELECT reach_rt.id, reach_rt.account_id, reach_rt.assignee_user_id,
+      ${provisionCapability ? sql`reach_rt.capabilities,` : sql``}
       ${connectedSql(now)} AS live, ${asleepSql()} AS asleep FROM runtimes reach_rt
       WHERE reach_rt.account_id = (SELECT account_id FROM runtimes WHERE id = ${runtimeId})) r
     WHERE live OR asleep)`;
@@ -596,7 +598,7 @@ export function runtimeRepositoryDemandSql(
     candidate
       ? sql`true`
       : sql`(SELECT s.id FROM serving s WHERE s.account_id = ${account}
-      AND ${capabilitySql("s", requiredCapability)}
+      ${capabilityFilterSql("s", requiredCapability)}
       ORDER BY ${servingOrder("s", sql`s.live`, pin)} LIMIT 1) = ${runtimeId}`;
   const accounts = repositoryReachAccounts;
   const rowArm = (
@@ -691,7 +693,7 @@ export function runtimeRepositoryDemandSql(
       }
       AND task_effects.retry_gave_up_at IS NULL
       AND greatest(task_effects.available_at, task_effects.retry_not_before) <= ${clock}
-      AND ${serves(accounts.taskEffect, taskPin(sql`task_effects.task_id`), provisionCapabilitySql())})
+      AND ${serves(accounts.taskEffect, taskPin(sql`task_effects.task_id`), provisionCapability)})
     OR ${prDemand}
     OR ${rowArm(
       "artifacts",

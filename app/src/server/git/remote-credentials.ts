@@ -227,7 +227,6 @@ export async function assertRemoteCredential(tx: Tx, { anchor, credential }: Pre
 
 const branchIndependent = { branchIndependent: true } as const;
 
-
 export interface ExecutionFetchCredential {
   anchor: RemoteAnchor;
   witness: ExecutionFetchCredentialWitness;

@@ -1610,7 +1610,7 @@ export type InstanceSettingValue =
 export interface SpawnRepoExpiry {
   repoUrl: string;
   expiresAt: string | null;
-  remote?: import("@/server/engine/spawn-repository-credentials").SpawnRemoteCredential;
+  remote?: import("@/server/task-state/spawn-dispatch-contract").SpawnRemoteCredential;
 }
 
 /** Persisted policy axes; task provenance never selects lifecycle behavior. */

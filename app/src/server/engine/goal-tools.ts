@@ -1678,6 +1678,7 @@ export async function mcpCancelGoalChild(
       for (const agent of childAgents) {
         const mustStop = agent.state !== "unknown" || agent.pid !== null;
         if (agent.worktreePath === "" && !mustStop) continue;
+        const repository = executionGitRepository(agent.executionRepo);
         const armed = await armOriginKeyEffects(
           tx,
           {
@@ -1697,7 +1698,7 @@ export async function mcpCancelGoalChild(
                 runtimeId: agent.runtimeId,
                 executionGeneration: agent.executionGeneration,
                 spawnIncarnationId: agent.turnIncarnationId,
-                repository: executionGitRepository(agent.executionRepo) ?? undefined,
+                ...(repository === null ? {} : { repository }),
                 archiveRetirement: {
                   goalTaskId,
                   commandId,
