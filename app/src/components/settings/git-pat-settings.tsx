@@ -984,7 +984,7 @@ function GitPatRemoveControl({
                     {providerLabel(provider)}.
                   </span>
                   {impact.length > 0 ? (
-                    <ImpactList>
+                    <ImpactList label="Affected remotes">
                       {impact.map((entry) => (
                         <GitPatRemovalEffects key={entry.projectId} impact={entry} />
                       ))}
@@ -1742,7 +1742,7 @@ export function GitPatEditRepositoriesSubview({
           <AlertDialogHeader>
             <AlertDialogTitle>Remove repositories from {gitPatName(provider)}?</AlertDialogTitle>
             <AlertDialogDescription render={<div />}>
-              <ImpactList>
+              <ImpactList label="Affected remotes">
                 {lost?.impact.map((entry) => (
                   <GitPatRemovalEffects key={entry.projectId} impact={entry} />
                 ))}

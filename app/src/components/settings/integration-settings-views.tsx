@@ -2225,11 +2225,17 @@ function SlackBindingRow({
  * dialog, so its title and actions stay on screen at any viewport height; long
  * URLs wrap anywhere so the list never widens the dialog.
  */
-export function ImpactList({ children }: { children: React.ReactNode }) {
+export function ImpactList({
+  label,
+  children,
+}: React.PropsWithChildren<{
+  /** Names what the region lists, for assistive technology. */
+  label: string;
+}>) {
   return (
     <span
       role="region"
-      aria-label="Affected remotes"
+      aria-label={label}
       tabIndex={0}
       className="-mx-1 flex max-h-[50dvh] min-w-0 flex-col gap-4 overflow-y-auto px-1 text-left wrap-anywhere outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
       data-testid="settings-impact-list"
@@ -2904,7 +2910,9 @@ export function IntegrationProjectAccessSection({
                   review the current access, and try again.
                 </SettingsAttentionCallout>
               ) : (
-                <ImpactList>
+                <ImpactList
+                  label={provider === "git_pat" ? "Affected remotes" : "Project access impact"}
+                >
                   {confirmation?.affected.map((affected) =>
                     "kind" in affected ? (
                       <GitPatRemovalEffects key={affected.projectId} impact={affected} />

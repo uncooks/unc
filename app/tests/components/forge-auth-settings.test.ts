@@ -3530,6 +3530,7 @@ describe("Git personal access tokens", () => {
     onRetry?: () => void;
     onCancel?: () => void;
     projectsFailed?: { retrying: boolean; onRetry: () => void } | null;
+    label?: string;
     notice?: string | null;
     actions?: GitPatDetailActions;
     busy?: boolean;
@@ -4328,13 +4329,13 @@ describe("Git personal access tokens", () => {
       { id: "p1", slug: "api" },
       { id: "p2", slug: "web" },
     ];
-    function mountAccess(strictReview: boolean) {
+    function mountAccess(strictReview: boolean, provider: "git_pat" | "mcp" = "git_pat") {
       const refresh = vi.fn(() => Promise.resolve());
       const previewAccess = vi.fn();
       const saveAccess = vi.fn(() => Promise.resolve());
       const view = mount(IntegrationProjectAccessSection, {
         integrationName: "GitLab PAT",
-        provider: "git_pat" as const,
+        provider,
         accessMode: "selected_projects" as const,
         selectedProjectIds: ["p1"],
         accessRevision: 5,
@@ -4409,6 +4410,36 @@ describe("Git personal access tokens", () => {
       });
     });
 
+    it("labels a native confirmation by its access impact, not by remotes", async () => {
+      const access = mountAccess(false, "mcp");
+      access.previewAccess.mockResolvedValue({
+        accessRevision: 5,
+        lifecycleRevision: 3,
+        affected: [
+          {
+            accountIntegrationId: "i1",
+            projectId: "p1",
+            projectSlug: "api",
+            provider: "mcp",
+            accessRevision: 5,
+            openSlackConversationCount: 0,
+            willDisableBinding: false,
+            losesSlackTools: false,
+            losesMcpTools: true,
+            losesGithubAppTokens: false,
+            stopsNewSlackConversations: false,
+          },
+        ],
+      });
+      access.controls().onProjectChange?.("p1", false);
+      await vi.waitFor(() => {
+        expect(access.find((_, node) => node.type === AlertDialog).props.open).toBe(true);
+      });
+      expect(access.find((_, node) => node.type === ImpactList).props.label).toBe(
+        "Project access impact",
+      );
+    });
+
     it("shows the lost remotes of a narrowing before saving", async () => {
       const access = mountAccess(true);
       access.previewAccess.mockResolvedValue({
@@ -4430,6 +4461,9 @@ describe("Git personal access tokens", () => {
       expect(
         access.find((_, node) => node.type === GitPatRemovalEffects).props.impact,
       ).toMatchObject({ projectSlug: "api" });
+      expect(access.find((_, node) => node.type === ImpactList).props.label).toBe(
+        "Affected remotes",
+      );
       expect(access.saveAccess).not.toHaveBeenCalled();
       expect(
         text(
@@ -4679,7 +4713,7 @@ describe("Git personal access tokens", () => {
     const html = renderToStaticMarkup(
       createElement(
         ImpactList,
-        null,
+        { label: "Affected remotes" },
         createElement(GitPatRemovalEffects, {
           impact: {
             kind: "git_pat",
