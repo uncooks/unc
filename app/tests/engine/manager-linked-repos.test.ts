@@ -1106,6 +1106,9 @@ describe("manager start on an idle runtime", () => {
 
   it.each([
     "legacy",
+    "legacy_cutover",
+    "legacy_cutover_conflicting_proof",
+    "legacy_cutover_attempted",
     "switched_default",
     "revoked_after_mark",
     "explicit_empty",
@@ -1116,7 +1119,22 @@ describe("manager start on an idle runtime", () => {
       const { db, pglite } = await createTestDatabase();
       try {
         const s = await scaffold(db);
-        const converted =
+        const migrating = variant.startsWith("legacy_cutover");
+        if (migrating) {
+          await db
+            .delete(projectLinks)
+            .where(
+              and(
+                eq(projectLinks.sourceProjectId, s.hostId),
+                eq(projectLinks.targetProjectId, s.linkedIds.fe ?? ""),
+              ),
+            );
+          await db
+            .update(projects)
+            .set({ defaultBranch: "frozen-main" })
+            .where(eq(projects.id, s.linkedIds.be ?? ""));
+        }
+        let converted =
           variant === "switched_default" || variant === "revoked_after_mark"
             ? await convertLinkedFixture(db, s)
             : null;
@@ -1129,6 +1147,27 @@ describe("manager start on an idle runtime", () => {
         if (!firstOwner) throw new Error("First spawn missing");
         const [originalAgent] = await db.select().from(agents).where(eq(agents.id, first.agentId));
         expect(firstOwner.state).toBe("succeeded");
+        if (migrating) {
+          const [oldWitness] = await db
+            .select()
+            .from(spawnCredentialWitnesses)
+            .where(eq(spawnCredentialWitnesses.effectId, firstOwner.id));
+          expect(oldWitness?.repoExpiries).toEqual([
+            { repoUrl: fixtureRoute("be").repoUrl, expiresAt: null },
+          ]);
+          if (variant === "legacy_cutover_conflicting_proof" && oldWitness) {
+            await db
+              .update(spawnCredentialWitnesses)
+              .set({
+                repoExpiries: [
+                  ...oldWitness.repoExpiries,
+                  { repoUrl: fixtureRoute("be").repoUrl, expiresAt: new Date().toISOString() },
+                ],
+              })
+              .where(eq(spawnCredentialWitnesses.commandId, oldWitness.commandId));
+          }
+          converted = await convertLinkedFixture(db, s);
+        }
         const wakeWinner = await converted?.switch();
         if (variant === "explicit_empty") {
           await db.insert(projectLinks).values({
@@ -1188,6 +1227,23 @@ describe("manager start on an idle runtime", () => {
         );
         const { runEffectSweep } = await import("@/server/task-state/effects/dispatcher");
         if (!owner) throw new Error("Ordinary respawn repair missing");
+        if (variant === "legacy_cutover_attempted") {
+          const { runtimeSpawnAttemptFromEffect } =
+            await import("@/server/task-state/effects/runtime-spawn");
+          const attempt = runtimeSpawnAttemptFromEffect(owner);
+          await db.insert(spawnCredentialWitnesses).values({
+            commandId: attempt.commandId,
+            rootCommandId: attempt.commandId,
+            effectId: attempt.effectId,
+            taskId: attempt.taskId,
+            agentId: attempt.agentId,
+            runtimeId: attempt.runtimeId,
+            generation: attempt.executionGeneration,
+            incarnation: attempt.spawnIncarnationId,
+            kind: "start",
+            repoExpiries: [{ repoUrl: fixtureRoute("be").repoUrl, expiresAt: null }],
+          });
+        }
         const revoke = vi.fn(async () => {
           await db
             .delete(projectLinks)
@@ -1207,10 +1263,16 @@ describe("manager start on an idle runtime", () => {
         const spawns = vi
           .mocked(sendRuntimeCommand)
           .mock.calls.filter(([, command]) => command.type === "SpawnAgent");
-        if (variant === "revoked_after_mark" || variant === "missing") {
+        if (
+          variant === "revoked_after_mark" ||
+          variant === "missing" ||
+          variant === "legacy_cutover_conflicting_proof" ||
+          variant === "legacy_cutover_attempted"
+        ) {
           expect(revoke).toHaveBeenCalledTimes(variant === "revoked_after_mark" ? 1 : 0);
           expect(spawns).toHaveLength(variant === "revoked_after_mark" ? 1 : 0);
           expect(acceptedSpawns).toBe(0);
+          if (migrating) expect(converted?.fake.issued).toEqual([]);
           return;
         }
         expect(spawns).toHaveLength(1);
@@ -1225,10 +1287,7 @@ describe("manager start on an idle runtime", () => {
         if (converted) {
           expect(
             converted.fake.issued.map((issue) => [issue.integrationId, issue.forgeRepoId]),
-          ).toEqual([
-            [converted.oldWinner, "101"],
-            [wakeWinner, "101"],
-          ]);
+          ).toEqual([...(migrating ? [] : [[converted.oldWinner, "101"]]), [wakeWinner, "101"]]);
         }
         expect(command.initialPrompt).toBe(originalAgent?.promptSnapshot);
         expect(
@@ -1633,9 +1692,62 @@ describe("manager first-start credential reissue", () => {
           expect(commands[1]?.linkedRepos?.[1]).toEqual(commands[0]?.linkedRepos?.[1]);
         }
       }
-      if (outcome === "restart_second_expiry") {
-        const [dead] = await db.select().from(taskEffects).where(eq(taskEffects.state, "dead"));
-        if (!dead) throw new Error("Terminal launch missing");
+      if (outcome === "success" || outcome === "restart_second_expiry") {
+        const canonical = await readSpawnEffect();
+        if (!canonical) throw new Error("Canonical launch missing");
+        const canonicalState = outcome === "success" ? "succeeded" : "dead";
+        const [manager] = await db
+          .select()
+          .from(agents)
+          .where(eq(agents.id, Number(canonical.agentId)));
+        if (!manager) throw new Error("Manager missing");
+        if (outcome === "success") {
+          expect(canonical.state).toBe("succeeded");
+          const replacementWitness = (
+            await db
+              .select()
+              .from(spawnCredentialWitnesses)
+              .where(eq(spawnCredentialWitnesses.effectId, canonical.id))
+          ).find((w) => w.incarnation === canonical.spawnIncarnationId);
+          if (!replacementWitness) throw new Error("Replacement credential witness missing");
+          // A consumed successor on the same effect is not the consumed root.
+          await db
+            .update(taskEffects)
+            .set({
+              payload: sql`jsonb_set(${taskEffects.payload}, '{credentialReissueRoot}', to_jsonb(${replacementWitness.commandId}::text))`,
+            })
+            .where(eq(taskEffects.id, canonical.id));
+          const { loadScratchManagerLinkedRepos } = await import("@/server/engine/linked-repos");
+          await expect(
+            loadScratchManagerLinkedRepos(db, {
+              agent: manager,
+              hostProject: await hostProject(db, s.hostId),
+              runtimeId: s.runtimeId,
+              prepareCredentials: false,
+            }),
+          ).rejects.toThrow("requires reconciliation");
+          await db
+            .update(taskEffects)
+            .set({ payload: canonical.payload })
+            .where(eq(taskEffects.id, canonical.id));
+          await db
+            .update(agents)
+            .set({
+              state: "unknown",
+              pid: null,
+              runtimeSpawnTerminalIncarnationId: sql`${agents.turnIncarnationId}`,
+            })
+            .where(eq(agents.id, manager.id));
+        }
+        setGitCredentialResolverForTests((_db, request) => {
+          const base = byProject.get(request.projectId ?? "");
+          if (!base) throw new Error("Missing manager credential fixture");
+          return Promise.resolve(
+            request.projectId === failedProjectId
+              ? { ...base, envelope: replacementToken, expiresAt: new Date(Date.now() + 60_000) }
+              : base,
+          );
+        });
         vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
           const ack = await acceptRuntimeCommand(...args);
           if (args[1].type === "SpawnAgent") {
@@ -1643,23 +1755,28 @@ describe("manager first-start credential reissue", () => {
             const [retired] = await db
               .select()
               .from(taskEffects)
-              .where(eq(taskEffects.id, dead.id));
-            expect(retired?.state).toBe("dead");
+              .where(eq(taskEffects.id, canonical.id));
+            expect(retired?.state).toBe(canonicalState);
+            expect(args[1].spawnIncarnationId).not.toBe(canonical.spawnIncarnationId);
+            expect(args[1].linkedRepos).toMatchObject(linkedRouteFixtures);
+            expect(failedCheckout(args[1])?.gitToken).toEqual(replacementToken);
             await reportSpawn(db, args[1], true);
           }
           return ack;
         });
-        await caller.sendCoordinatorInput({
-          taskId: await managerTaskId(db, s.hostId),
-          projectId: s.hostId,
-          commandId: crypto.randomUUID(),
-          text: "retry after checkout credentials are restored",
-        });
-        await flushBackgroundWork();
+        if (outcome === "restart_second_expiry") {
+          await caller.sendCoordinatorInput({
+            taskId: await managerTaskId(db, s.hostId),
+            projectId: s.hostId,
+            commandId: crypto.randomUUID(),
+            text: "retry after checkout credentials are restored",
+          });
+          await flushBackgroundWork();
+        }
         await caller.respawnAgent({
           projectId: s.hostId,
-          taskId: dead.taskId,
-          agentId: Number(dead.agentId),
+          taskId: canonical.taskId,
+          agentId: manager.id,
           commandId: crypto.randomUUID(),
         });
         await flushBackgroundWork();
@@ -1686,13 +1803,14 @@ describe("manager first-start credential reissue", () => {
         const [newOwner] = (await db.select().from(taskEffects)).filter(
           (e) =>
             (e.effectKind === "runtime_spawn" || e.effectKind === "runtime_wake") &&
-            e.id !== dead.id,
+            e.id !== canonical.id,
         );
         if (!newOwner) throw new Error("Replacement launch missing");
         expect(newOwner.state).toBe("succeeded");
         expect(
-          (await db.select().from(taskEffects).where(eq(taskEffects.id, dead.id)))[0]?.state,
-        ).toBe("dead");
+          (await db.select().from(taskEffects).where(eq(taskEffects.id, canonical.id)))[0]?.state,
+        ).toBe(canonicalState);
+        if (outcome === "success") expect(assignmentSends()).toHaveLength(1);
         const [state] = await db.select().from(taskStates);
         expect(state?.phase).toBe("execute");
       }
