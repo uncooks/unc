@@ -141,6 +141,13 @@ export class ExecutionRepoUnavailableError extends Error {
   }
 }
 
+export class ExecutionRepoSupersededError extends ExecutionRepoUnavailableError {
+  constructor() {
+    super("Agent execution was superseded while resolving its repository");
+    this.name = "ExecutionRepoSupersededError";
+  }
+}
+
 /**
  * The invalidated execution cannot be cleaned up with exact incarnation
  * authority, so no retry can succeed until a person removes it by hand.
@@ -496,7 +503,7 @@ export async function resolveStoredAgentExecutionTarget(
       );
     const hostSnapshot = { kind: "scratch", projectId: host.id, readOnly: false } as const;
     const legacyBoundary = productionTaskEntityMutationBoundary(db);
-    const captured = await legacyBoundary.settle(
+    await legacyBoundary.settle(
       db.transaction(async (tx) => {
         await lockNormalTaskCreation(tx, task.projectId);
         const [locked] = await tx
@@ -521,24 +528,45 @@ export async function resolveStoredAgentExecutionTarget(
             .where(
               and(
                 eq(agents.id, agent.id),
+                eq(agents.taskId, agent.taskId),
                 eq(agents.executionGeneration, agent.executionGeneration),
                 isNull(agents.executionRepo),
+                or(isNull(agents.errorType), ne(agents.errorType, EXECUTION_REPO_INVALIDATED)),
               ),
             )
-            .returning();
+            .returning({ id: agents.id });
+          if (rows.length === 0) {
+            const [current] = await ownerTx
+              .select({
+                executionGeneration: agents.executionGeneration,
+                executionProjectId: agents.executionProjectId,
+                executionRepo: agents.executionRepo,
+                errorType: agents.errorType,
+              })
+              .from(agents)
+              .where(and(eq(agents.id, agent.id), eq(agents.taskId, agent.taskId)))
+              .for("share");
+            if (current?.errorType === EXECUTION_REPO_INVALIDATED)
+              throw new ExecutionRepoUnavailableError();
+            if (!current || current.executionGeneration !== agent.executionGeneration)
+              throw new ExecutionRepoSupersededError();
+            // Concurrent recovery may capture the identical scratch binding.
+            if (
+              current.executionProjectId !== host.id ||
+              current.executionRepo?.kind !== "scratch" ||
+              current.executionRepo.projectId !== host.id ||
+              current.executionRepo.readOnly !== hostSnapshot.readOnly
+            )
+              throw new ExecutionRepoUnavailableError("The recovered scratch repository changed");
+          }
           // Backfilling a pre-snapshot row writes the value every reader already
           // derives for it (the task's writable host), so nothing observable
           // changes and this declares no source.
-          return { value: rows, sources: [] };
+          return { value: undefined, sources: [] };
         });
       }),
       [agent.taskId],
     );
-    if (captured.length === 0) {
-      throw new ExecutionRepoUnavailableError(
-        "Agent execution was superseded while resolving its repository",
-      );
-    }
     return { snapshot: hostSnapshot, project: host };
   }
   return resolveAgentSnapshotTarget(db, task, snapshot, projectSnapshot);
