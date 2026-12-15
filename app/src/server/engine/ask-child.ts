@@ -18,9 +18,10 @@
  * the question.
  */
 import {
-  attachParentAgentDocumentRefsInTransaction,
-  collabParentDocumentRefs,
-  prepareParentAgentDocumentRefsInTransaction,
+  applyParentAgentTaskRefsInTransaction,
+  discoverParentAgentTaskRefsInTransaction,
+  validateParentAgentTaskRefsInTransaction,
+  type PreparedParentAgentTaskRefs,
   publishParentAgentDocumentGrants,
   type ParentAgentDocumentGrants,
 } from "@/server/engine/parent-agent-document-refs";
@@ -29,6 +30,11 @@ import { ulid } from "ulid";
 import type { AppDb } from "@/server/db/client";
 import { agents, projects, taskStates, tasks, todos } from "@/server/db/schema";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import { lockNormalWorkAccounts, lockNormalWorkProjects } from "@/server/db/normal-work-authority";
+import {
+  lockTaskRefAttachmentAuthorityInTransaction,
+  lockTaskRefAttachmentOwnersInTransaction,
+} from "./task-ref-attachments";
 import type { ResolvedMcpSession } from "@/server/mcp/session";
 import type { Tx } from "@/server/task-state/tx";
 import { formatTaskRef } from "@/lib/unc-ref";
@@ -49,19 +55,51 @@ import { lockParentCommandAuthority, resolveDirectChild } from "./parent-authori
 import { readTaskLifecycleState } from "./task-lifecycle-state";
 import { productionTaskEntityMutationBoundary, publishCommittedTaskMutation } from "./user-signals";
 
-/** MCP `beforeTaskLock`: linked-child authority prefixes, then the parent entry. */
-export function askChildPrelock(session: ResolvedMcpSession, ref: string, content: string) {
+interface AskChildInput {
+  ref: string;
+  content: string;
+}
+
+interface AskChildPrefix {
+  input: AskChildInput;
+  child: typeof tasks.$inferSelect;
+  refs: PreparedParentAgentTaskRefs | undefined;
+}
+
+const askChildPrefixes = new WeakMap<object, AskChildPrefix>();
+
+async function prepareAskChild(
+  tx: Tx,
+  session: ResolvedMcpSession,
+  input: AskChildInput,
+): Promise<AskChildPrefix> {
+  const child = await resolveDirectChild(tx, session, input.ref, { discoveryOnly: true });
+  const refs = await discoverParentAgentTaskRefsInTransaction(tx, {
+    session,
+    destinationProjectId: child.projectId,
+    taskId: child.id,
+    markdown: [input.content],
+  });
+  if (session.childParent === "collab")
+    await lockNormalWorkAccounts(tx, { accountIds: [session.accountId] });
+  if (refs) await lockTaskRefAttachmentAuthorityInTransaction(tx, refs.attachmentRefs);
+  const admitted = await resolveDirectChild(tx, session, input.ref, { authorityOnly: true });
+  if (admitted.id !== child.id) throw new McpToolError("child parent relation changed");
+  if (session.childParent === "collab")
+    await lockNormalWorkProjects(
+      tx,
+      refs?.attachmentRefs.projectIds ?? [session.projectId, child.projectId],
+    );
+  if (refs) await lockTaskRefAttachmentOwnersInTransaction(tx, refs.attachmentRefs);
+  await lockParentCommandAuthority(tx, session, session.taskId, child.id);
+  return { input, child, refs };
+}
+
+/** MCP `beforeTaskLock`: linked-child and citation authority before the owner batch. */
+export function askChildPrelock(session: ResolvedMcpSession, input: AskChildInput) {
   return {
     beforeTaskLock: async (tx: Tx) => {
-      if (session.childParent === "collab") {
-        const discovered = await resolveDirectChild(tx, session, ref, { discoveryOnly: true });
-        await prepareParentAgentDocumentRefsInTransaction(
-          tx,
-          collabParentDocumentRefs(session, discovered.projectId, [content]),
-        );
-      }
-      const child = await resolveDirectChild(tx, session, ref, { authorityOnly: true });
-      await lockParentCommandAuthority(tx, session, session.taskId, child.id);
+      askChildPrefixes.set(tx, await prepareAskChild(tx, session, input));
     },
   };
 }
@@ -69,19 +107,21 @@ export function askChildPrelock(session: ResolvedMcpSession, ref: string, conten
 export async function mcpAskChild(
   db: AppDb,
   session: ResolvedMcpSession,
-  input: { ref: string; content: string },
+  input: AskChildInput,
 ): Promise<{ id: number; todoId: string }> {
-  const target = await resolveDirectChild(db, session, input.ref, { authorityOnly: true });
-  const documentRefs = collabParentDocumentRefs(session, target.projectId, [input.content]);
+  const prefix = askChildPrefixes.get(db);
+  if (!("$client" in db) && prefix?.input !== input)
+    throw new McpToolError("cited refs changed; retry");
+  const target =
+    prefix?.child ?? (await resolveDirectChild(db, session, input.ref, { discoveryOnly: true }));
   let documentGrants: ParentAgentDocumentGrants | null = null;
   const boundary = productionTaskEntityMutationBoundary(db);
   const run = async (tx: Tx) => {
     documentGrants = null;
-    await prepareParentAgentDocumentRefsInTransaction(tx, documentRefs, db);
-    // Under the parent entry: the full linked-child authority recheck.
+    const prepared = prefix ?? (await prepareAskChild(tx, session, input));
     const child = await resolveDirectChild(tx, session, input.ref);
-    if (child.id !== target.id) throw new McpToolError("child parent relation changed");
-    await lockParentCommandAuthority(tx, session, session.taskId, child.id);
+    if (child.id !== target.id || prepared.child.id !== target.id)
+      throw new McpToolError("child parent relation changed");
     await tx.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, child.id)).for(TASK_ROW_LOCK);
     await tx.select().from(taskStates).where(eq(taskStates.taskId, child.id)).for("update");
     const state = await readTaskLifecycleState(tx, child.id);
@@ -104,6 +144,12 @@ export async function mcpAskChild(
     const parentRef = formatTaskRef(session.projectSlug, session.taskNumber);
 
     return boundary.mutateBatchInTransaction(tx, [session.taskId, child.id], async (ownerTx) => {
+      const refAdmission = await validateParentAgentTaskRefsInTransaction(
+        ownerTx,
+        prepared.refs,
+        child.id,
+      );
+      documentGrants = await applyParentAgentTaskRefsInTransaction(ownerTx, refAdmission);
       const sourceId = ulid();
       const mirrorId = ulid();
       const [parentSeq] = await ownerTx
@@ -169,11 +215,6 @@ export async function mcpAskChild(
           childAdmissionId: admission?.id ?? null,
         },
       ]);
-      documentGrants = await attachParentAgentDocumentRefsInTransaction(
-        ownerTx,
-        documentRefs,
-        child.id,
-      );
       const agentSources = reservation.agentChanged
         ? (["agents", "agents.live", "agents.detail"] as const)
         : [];
