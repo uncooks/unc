@@ -33,7 +33,11 @@ import type { SealedEnvelope } from "@/lib/sealed-secret";
 import type { GitActor, ResolvedGitCredential } from "@/server/git/credentials";
 import { getDb } from "@/server/db/client";
 import { createGitProviderForSnapshot } from "@/server/git/provider";
-import { inferGitProvider } from "@/server/git/repo-url";
+import {
+  assertGitTransportProvider,
+  effectiveGitRepoUrl,
+  inferGitProvider,
+} from "@/server/git/repo-url";
 import { skipE2EBranchOperations } from "@/server/git/e2e-branch-operations";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 
@@ -49,7 +53,9 @@ export async function probeProjectRepository(
 ): Promise<{ gitProvider: "github" | "gitlab"; defaultBranch: string; repoId?: string | null }> {
   const provider = inferGitProvider(repoUrl);
   if (skipE2EBranchOperations()) return { gitProvider: provider, defaultBranch: "main" };
-  return (
+  const endpoint = effectiveGitRepoUrl(repoUrl);
+  assertGitTransportProvider(endpoint, provider);
+  const proof = await (
     await createGitProviderForSnapshot(db, {
       accountId,
       provider,
@@ -59,6 +65,10 @@ export async function probeProjectRepository(
       actor,
     })
   ).probe();
+  if (proof.gitProvider !== provider) throw new ProjectRepositoryMismatchError();
+  if (!proof.repoId && new URL(repoUrl).protocol === "http:")
+    throw new RepositoryIdLookupUnavailableError();
+  return proof;
 }
 
 /** Lazy immutable-id repair is a root-only preparation, never a dispatch-fence side effect. */

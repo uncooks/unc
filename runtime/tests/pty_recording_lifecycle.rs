@@ -125,6 +125,7 @@ async fn recording_is_written_outside_the_worktree_and_outlives_the_process() {
     // Reclaiming the workspace takes the recording with it.
     eng.handle_command(Command::RemoveWorktree {
         repo_url: None,
+        verified_owner: None,
         worktree_path: workspace.to_string_lossy().into_owned(),
         expected_agent_id: None,
         expected_execution_generation: None,

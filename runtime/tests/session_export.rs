@@ -113,8 +113,7 @@ async fn exports_a_dead_agents_session_as_one_zip() {
     // Process-global, but this binary's other test never reads it.
     std::env::set_var("CLAUDE_CONFIG_DIR", claude_home.path());
 
-    // The agent's cwd must exist: Claude hashes the CANONICAL path, and so does
-    // the runtime when it reconstructs the project dir.
+    // Pass the exact existing cwd spelling Claude used for its transcript hash.
     let workspace = unc_runtime::repo::scratch_workspace_dir_for(
         &std::fs::canonicalize(repos.path()).unwrap(),
         "55",
@@ -149,6 +148,8 @@ async fn exports_a_dead_agents_session_as_one_zip() {
             adapter: "claude".into(),
             session_id: Some("sess-1".into()),
             repo_url: None,
+            verified_owner: None,
+            worktree_path: Some(workspace.to_str().unwrap().into()),
             export_id: "01JEXPORTONE".into(),
             events_url: format!("{base}/events"),
             upload_url: format!("{base}/upload"),
@@ -218,7 +219,9 @@ async fn a_failed_event_download_reports_through_the_upload_url() {
             agent_id: AgentId::new("56"),
             adapter: "codex".into(),
             session_id: None,
-            repo_url: Some(String::new()),
+            repo_url: None,
+            verified_owner: None,
+            worktree_path: None,
             export_id: "01JEXPORTTWO".into(),
             events_url: format!("{base}/events"),
             upload_url: format!("{base}/upload"),
@@ -246,6 +249,8 @@ async fn a_traversing_export_id_is_rejected() {
             adapter: "claude".into(),
             session_id: None,
             repo_url: None,
+            verified_owner: None,
+            worktree_path: None,
             export_id: "../../etc".into(),
             events_url: "http://127.0.0.1:1/events".into(),
             upload_url: "http://127.0.0.1:1/upload".into(),
