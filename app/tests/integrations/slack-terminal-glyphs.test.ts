@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, desc, eq, sql } from "drizzle-orm";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ChannelStatusPresentation, ChannelStatusSnapshot } from "@/server/db/json-types";
 import {
   agents,
@@ -1556,6 +1556,45 @@ describe("status reaction presentation", () => {
     }
   });
 
+  it("keeps the sent outcome and the composer call when the final record write fails", async () => {
+    const f = await fixture();
+    try {
+      await f.refresh();
+      const op = await f.latest();
+      const original = f.db.transaction.bind(f.db);
+      const transaction = vi
+        .spyOn(f.db, "transaction")
+        .mockImplementation((...args) =>
+          f.client.callsTo("reactions.add").length === 2
+            ? Promise.reject(new Error("connection reset"))
+            : original(...args),
+        );
+      try {
+        const outcome = await withClaimedOutboxRow(f.db, op, (claimed) =>
+          createSlackOutbound(() => f.client).handlers.status.dispatch(
+            claimed,
+            {
+              subject: "task_channel",
+              accountId: f.s.accountId,
+              projectId: f.s.projectId,
+              channelRow: { ...f.channel, kind: "dm" },
+              outboxRow: claimed,
+            },
+            { db: f.db, signal: new AbortController().signal, checkpoint: () => Promise.resolve() },
+          ),
+        );
+        expect(outcome).toMatchObject({ sent: true });
+      } finally {
+        transaction.mockRestore();
+      }
+      expect(f.client.callsTo("assistant.threads.setStatus")).toHaveLength(1);
+      expect(physical(f)).toEqual(painted);
+      expect(await presentation(f)).toEqual({ scope: scope(f), reactions: {} });
+    } finally {
+      await destroyTestDatabase(f.pglite);
+    }
+  });
+
   it("sweeps every target when the recorded scope is another destination", async () => {
     const f = await fixture();
     try {
@@ -1575,22 +1614,32 @@ describe("status reaction presentation", () => {
     }
   });
 
-  it("repairs drift after an ambiguous outcome once the repair is due", async () => {
+  it("repairs a timed-out add that lands after a newer glyph was confirmed", async () => {
     const f = await fixture({ reactionsAddErrors: ["timeout"] });
+    const activity = async (phase: "setup" | "execute", state: "idle" | "working") => {
+      await f.db.update(taskStates).set({ phase }).where(eq(taskStates.taskId, f.s.taskId));
+      await f.db.update(agents).set({ state }).where(eq(agents.taskId, f.s.taskId));
+      await f.refresh();
+    };
     try {
       await ready(f);
-      await f.refresh();
-      const ambiguous = await f.latest();
+      await activity("setup", "idle");
+      const queued = await f.latest();
       await pass(f);
-      expect((await outboxRow(f, ambiguous.id)).status).toBe("unconfirmed");
+      expect((await outboxRow(f, queued.id)).status).toBe("unconfirmed");
+      const attempted = reactionCalls(f).filter((call) => call.startsWith("reactions.add"));
+      expect(attempted).toEqual(["reactions.add 1.1 hourglass_flowing_sand"]);
       const repair = await pendingConverge(f);
       expect(repair.payload).toEqual({ converge: true });
-      await f.refresh();
+      await activity("execute", "working");
       await pass(f);
       expect(physical(f)).toEqual(painted);
-      // The timed-out add lands after the transition recorded its outcome.
-      f.client.reactions.get("C1:1.1")?.delete("eyes");
-      f.client.reactions.get("C1:1.2")?.add("x");
+      expect(await presentation(f)).toEqual({
+        scope: scope(f),
+        reactions: { "1.1": "eyes", "1.2": "hourglass_flowing_sand" },
+      });
+      // The timed-out add lands after the working glyph was confirmed.
+      f.client.reactions.get("C1:1.1")?.add("hourglass_flowing_sand");
       let from = f.client.calls.length;
       await f.refresh();
       await pass(f);
@@ -1603,7 +1652,7 @@ describe("status reaction presentation", () => {
         status: "sent",
         payload: { converge: true, trustPresentation: true },
       });
-      expect(reactionCalls(f, from)).toHaveLength(6);
+      expect(reactionCalls(f, from)).toContain("reactions.remove 1.1 hourglass_flowing_sand");
       expect(physical(f)).toEqual(painted);
     } finally {
       setSlackRoutingClientFactory();

@@ -187,7 +187,9 @@ export async function applySlackStatusSnapshot(
         const previous = known.get(step.messageId);
         if (previous !== undefined) settled.set(step.messageId, previous);
       }
-      await writePresentation(db, row, channel.id, presentation());
+      // A missed write leaves the planned targets unknown, which costs only a sweep;
+      // it must not replace the provider outcome or skip the composer.
+      await writePresentation(db, row, channel.id, presentation()).catch(() => false);
     }
   }
   if (destination.channelRow.kind === "dm" && coordinates.thread_ts) {
