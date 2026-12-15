@@ -5151,7 +5151,8 @@ it("binds the selected branch provider to the repository ID and fences mutation 
   const { readSelectedBaseProvisionIntent } =
     await import("@/server/task-state/goal-base-provision-intent");
   const { members, taskStates, projectGitRemotes, events } = await import("@/server/db/schema");
-  const { REPOSITORY_BOUND_BRANCHES_CAPABILITY } = await import("@/server/runtime/protocol");
+  const { REPOSITORY_BOUND_BRANCHES_CAPABILITY, REPOSITORY_BOUND_PROVISION_CAPABILITIES } =
+    await import("@/server/runtime/protocol");
   const appId = "bound-branch-app";
   const memberId = "bound-branch-member";
   const effectId = ulid();
@@ -5241,10 +5242,7 @@ it("binds the selected branch provider to the repository ID and fences mutation 
       },
     );
     const recipe = must(await readSelectedBaseProvisionIntent(db, row, selected), "frozen recipe");
-    await reconnectWith(FALLBACK, [
-      "repository-bound-reads-v1",
-      REPOSITORY_BOUND_BRANCHES_CAPABILITY,
-    ]);
+    await reconnectWith(FALLBACK, [...REPOSITORY_BOUND_PROVISION_CAPABILITIES]);
     const readOnly = await createSelectedBranchProvider(db, selected);
     await expect(readOnly.checkBranch("topic")).resolves.toEqual({ exists: true });
     expect(vi.mocked(sendRuntimeCommand).mock.lastCall?.[0]).toBe(FALLBACK);
@@ -5253,6 +5251,7 @@ it("binds the selected branch provider to the repository ID and fences mutation 
       op: { type: "checkBranch", expectedRepositoryId: "19" },
     });
     const git = await createSelectedBranchProvider(db, selected, recipe);
+    await reconnectWith(PIN, [REPOSITORY_BOUND_BRANCHES_CAPABILITY]);
     await db
       .update(projectGitRemotes)
       .set({ defaultBranch: "different-source" })
@@ -5312,6 +5311,7 @@ it("binds the selected branch provider to the repository ID and fences mutation 
     expect(physical).not.toHaveBeenCalled();
     await db.update(taskEffects).set({ leaseToken }).where(eq(taskEffects.id, effectId));
     await expect(write()).resolves.toEqual(result.value);
+    expect(vi.mocked(sendRuntimeCommand).mock.lastCall?.[0]).toBe(FALLBACK);
     expect(vi.mocked(sendRuntimeCommand).mock.lastCall?.[1]).toMatchObject({
       repoUrl,
       op: { type: "pushBranch", ...input, expectedRepositoryId: "19" },

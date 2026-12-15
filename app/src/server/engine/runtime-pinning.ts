@@ -859,13 +859,22 @@ export async function pinTaskRuntime(
  */
 export async function selectRuntimeForProviderOp(
   db: AppDbOrTx,
-  opts: { accountId: string; taskId?: string; requiredCapability?: string },
+  opts: {
+    accountId: string;
+    taskId?: string;
+    requiredCapability?: string;
+    requiredCapabilities?: readonly string[];
+  },
 ): Promise<typeof runtimes.$inferSelect> {
   const ready = readyRuntimeSessions();
   const connected = await accountScopedRuntimes(db, opts.accountId, runtimeConnectedSql());
   const candidates = connected.filter(
     (runtime) =>
       (!opts.requiredCapability || runtimeHasCapability(runtime.id, opts.requiredCapability)) &&
+      (opts.requiredCapabilities?.every((capability) =>
+        runtimeHasCapability(runtime.id, capability),
+      ) ??
+        true) &&
       ready.some(
         (session) =>
           session.runtimeId === runtime.id &&

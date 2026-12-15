@@ -69,7 +69,11 @@ import { WebhookRegistrationChangedError } from "@/server/git/errors";
 import { lockRemoteCoverage, finishRemoteFence, type RemoteAnchor } from "./remote-connection";
 import { lockRuntimeAuthorityGates } from "@/server/runtime/authority-gate";
 import { accountKeys } from "@/server/db/schema";
-import { providerOperationSchema, providerOperationCapability } from "@/server/runtime/protocol";
+import {
+  providerOperationSchema,
+  providerOperationCapability,
+  REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+} from "@/server/runtime/protocol";
 import {
   assertWebhookRegistrationFence,
   type WebhookRegistrationFence,
@@ -127,6 +131,7 @@ import { CommandAckRejectedError, sendRuntimeCommand } from "@/server/runtime/co
 import {
   authorityForRuntime,
   localReadySessions,
+  localRuntimePresence,
   CommandAckLostError,
   CommandNotDispatchedError,
   CommandPayloadTooLargeError,
@@ -421,11 +426,16 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         : leaseSignal;
     }
     const deadlineAt = Math.min(options.deadlineAt ?? Infinity, Date.now() + budgetMs);
+    const operationCapability = providerOperationCapability(op);
+    const provisionCapabilities = this.snapshot.baseProvision
+      ? REPOSITORY_BOUND_PROVISION_CAPABILITIES
+      : undefined;
     for (let attempt = 0; ; attempt += 1) {
       if (options.signal?.aborted) throw unsentProviderDeadline("Repository operation cancelled");
       const runtime = await selectRuntimeForProviderOp(this.db, {
         ...this.snapshot,
-        requiredCapability: providerOperationCapability(op),
+        requiredCapability: operationCapability,
+        requiredCapabilities: provisionCapabilities,
       });
       const authority = authorityForRuntime(runtime.id);
       if (
@@ -532,6 +542,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
               }),
             { policy: fence.policy },
           ),
+          provisionCapabilities?.find((capability) => capability !== operationCapability),
         ).catch((error: Error) => {
           if (op.type === "verifyGitPatRepository") {
             if (error instanceof RuntimeRequiredError || error instanceof CommandNotDispatchedError)
@@ -1980,6 +1991,19 @@ const remoteProvisionDispatchPolicy = defineDispatchPolicy(
               throw new CoverageChangedError();
             if (Date.now() >= deadlineAt)
               throw unsentProviderDeadline("Repository operation deadline elapsed");
+            const session = localRuntimePresence().find(
+              (candidate) =>
+                candidate.runtimeId === runtime.id &&
+                candidate.connectionId === authority.connectionId &&
+                candidate.activeConnectionSeq === authority.activeConnectionSeq,
+            );
+            if (
+              !session?.ready ||
+              !REPOSITORY_BOUND_PROVISION_CAPABILITIES.every((capability) =>
+                session.capabilities.includes(capability),
+              )
+            )
+              throw new RuntimeRequiredError(undefined, { mutationUnsent: true });
             send?.();
           }),
         ),

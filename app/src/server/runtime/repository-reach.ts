@@ -15,7 +15,7 @@ import {
   descriptors,
 } from "@/server/git/forge-due-sql";
 import { projectHookRestoreSql } from "@/server/git/github-app/project-hook-mode";
-import { getTableName, sql, type SQL } from "drizzle-orm";
+import { getTableName, sql, SQL } from "drizzle-orm";
 import type { TaskEffectKind } from "@/lib/task-state/effects";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import {
@@ -37,7 +37,7 @@ import {
   taskRepositoryExecutionEnabled,
   taskRepositoryLaunchAllowedSql,
 } from "@/server/git/task-repository";
-import { REPOSITORY_BOUND_BRANCHES_CAPABILITY } from "@/server/runtime/protocol";
+import { REPOSITORY_BOUND_PROVISION_CAPABILITIES } from "@/server/runtime/protocol";
 
 /**
  * Repository reach: socket-free work that reaches the forge picks its runtime
@@ -72,26 +72,37 @@ const asleepSql = (): SQL =>
     sql`, `,
   )})`;
 
-function capabilityFilterSql(alias: string, required?: string | SQL): SQL {
+type RuntimeCapabilities = string | readonly string[];
+
+function capabilityArraySql(required: readonly string[]) {
+  return sql`ARRAY[${sql.join(
+    required.map((capability) => sql`${capability}`),
+    sql`,`,
+  )}]::text[]`;
+}
+
+function capabilityFilterSql(alias: string, required?: RuntimeCapabilities | SQL): SQL {
   if (required === undefined) return sql``;
   const advertised = sql`${sql.identifier(alias)}.capabilities`;
   return typeof required === "string"
     ? sql`AND ${required} = ANY(${advertised})`
-    : sql`AND (${required} IS NULL OR ${required} = ANY(${advertised}))`;
+    : required instanceof SQL
+      ? sql`AND (${required} IS NULL OR ${advertised} @> ${required})`
+      : sql`AND ${advertised} @> ${capabilityArraySql(required)}`;
 }
 
 function provisionCapabilitySql(): SQL | undefined {
   if (!taskRepositoryExecutionEnabled()) return undefined;
   return sql`(CASE WHEN task_effects.effect_kind = 'base_branch_provision'
     AND task_effects.payload ? 'bound'
-    THEN ${REPOSITORY_BOUND_BRANCHES_CAPABILITY}::text END)`;
+    THEN ${capabilityArraySql(REPOSITORY_BOUND_PROVISION_CAPABILITIES)} END)`;
 }
 
 /** Some serving runtime is connected or asleep: a wait for it can end. */
 export function repositoryRuntimeWaitableSql(
   account: SQL,
   now?: Date | SQL,
-  requiredCapability?: string,
+  requiredCapability?: RuntimeCapabilities,
 ): SQL<boolean> {
   return sql<boolean>`coalesce((SELECT true FROM runtimes reach_rt
     WHERE ${servesAccountSql(account)} ${capabilityFilterSql("reach_rt", requiredCapability)}
@@ -109,7 +120,7 @@ export function repositoryRuntimeNotHeldSql(
   account: SQL,
   now?: Date | SQL,
   alreadyAdmitted = false,
-  requiredCapability?: string | SQL,
+  requiredCapability?: RuntimeCapabilities | SQL,
 ): SQL<boolean> {
   const liveOrUnplaceable = sql`bool_or(${connectedSql(now)}) OR NOT bool_or(${asleepSql()})`;
   // A bound recipe may outlive a reconnect to an older binary. Leave it
@@ -117,10 +128,10 @@ export function repositoryRuntimeNotHeldSql(
   const available =
     requiredCapability === undefined
       ? sql`COALESCE(${liveOrUnplaceable}, true)`
-      : typeof requiredCapability === "string"
-        ? sql`COALESCE(bool_or(${connectedSql(now)}), false)`
-        : sql`CASE WHEN ${requiredCapability} IS NULL THEN COALESCE(${liveOrUnplaceable}, true)
-          ELSE COALESCE(bool_or(${connectedSql(now)}), false) END`;
+      : requiredCapability instanceof SQL
+        ? sql`CASE WHEN ${requiredCapability} IS NULL THEN COALESCE(${liveOrUnplaceable}, true)
+          ELSE COALESCE(bool_or(${connectedSql(now)}), false) END`
+        : sql`COALESCE(bool_or(${connectedSql(now)}), false)`;
   return sql<boolean>`(${alreadyAdmitted ? sql`false` : repositoryAccountWorkSuppressedSql(account, now)} OR (SELECT ${available}
     FROM runtimes reach_rt WHERE ${servesAccountSql(account)}
       ${capabilityFilterSql("reach_rt", requiredCapability)}))`;
@@ -145,7 +156,7 @@ export function repositoryServingRuntimeSql(
   account: SQL,
   pin: SQL | null,
   now?: Date | SQL,
-  requiredCapability?: string,
+  requiredCapability?: RuntimeCapabilities,
 ): SQL {
   return sql`(SELECT reach_rt.id FROM runtimes reach_rt
     WHERE ${servesAccountSql(account)} ${capabilityFilterSql("reach_rt", requiredCapability)}
@@ -158,7 +169,7 @@ export function repositoryServingRuntimeSql(
 export async function isRepositoryRuntimeWaitable(
   db: AppDbOrTx,
   accountId: string,
-  requiredCapability?: string,
+  requiredCapability?: RuntimeCapabilities,
 ): Promise<boolean> {
   const result = await db.execute<{ waitable: boolean }>(
     sql`SELECT ${repositoryRuntimeWaitableSql(sql`${accountId}`, undefined, requiredCapability)} AS waitable`,
