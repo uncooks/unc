@@ -1175,8 +1175,30 @@ describePostgres("project remote storage", () => {
       await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("writable execution");
     }
     await db.update(agents).set({ executionRepo: snap }).where(eq(agents.taskId, live));
+    const lease = {
+      codeTargetRemoteHeadSha: "b".repeat(40),
+      codeTargetAdoptFromSha: null,
+      codeTargetPushRefusedAt: null,
+      codeTargetEpoch: 2,
+    };
+    await db.update(tasks).set(lease).where(eq(tasks.id, live));
     const report = await offlineBackfill(db, manifest, dry);
     expect(report).toMatchObject({ projects: 2, remotes: 2, pats: 0, tasks: 3, pins: 2 });
+    const restore = { ...dry, baseline: report.baseline };
+    for (const drift of [
+      { codeTargetRemoteHeadSha: null },
+      { codeTargetAdoptFromSha: target.initialHeadSha },
+      { codeTargetPushRefusedAt: new Date(verifiedAt) },
+      { codeTargetEpoch: 3 },
+    ]) {
+      await db
+        .update(tasks)
+        .set({ ...lease, ...drift })
+        .where(eq(tasks.id, live));
+      await expect(offlineBackfill(db, manifest, restore)).rejects.toThrow("baseline");
+    }
+    await db.update(tasks).set(lease).where(eq(tasks.id, live));
+    expect(await offlineBackfill(db, manifest, restore)).toEqual(report);
     await db.update(tasks).set({ baseBranch: "drift" }).where(eq(tasks.id, live));
     const apply = { mode: "apply", baseline: report.baseline, cutoverReady: true } as const;
     await expect(offlineBackfill(db, manifest, apply)).rejects.toThrow("baseline");
@@ -1201,5 +1223,9 @@ describePostgres("project remote storage", () => {
       })),
     );
     expect(await originalWebhookRemote(db, empty)).toBeNull();
+    await db.update(tasks).set({ codeTargetRemoteHeadSha: null }).where(eq(tasks.id, live));
+    await expect(
+      offlineBackfill(db, manifest, { mode: "verify", baseline: report.baseline }),
+    ).rejects.toThrow("baseline");
   });
 });
