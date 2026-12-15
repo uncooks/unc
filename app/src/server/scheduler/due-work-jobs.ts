@@ -823,11 +823,9 @@ export function runtimeDueWorkArmsSql(
         AND a.error_type IS DISTINCT FROM 'nudge_loop'
         AND (a.stop_reason IS DISTINCT FROM 'retired' OR a.intentional_stop_at IS NULL)
         AND (a.validator_recycle_token IS NULL OR a.validator_recycle_stop_confirmed_at IS NOT NULL)
-        AND (SELECT s.phase IN ('plan','execute','assess')
-          FROM task_states s WHERE s.task_id = a.task_id) IS TRUE
-        AND (SELECT ${taskRowRepositoryLaunchAllowedSql(sql`t`)}
+        AND (SELECT s.phase IN ('plan','execute','assess') AND ${taskRowRepositoryLaunchAllowedSql(sql`t`)}
           AND ${isRetryEnabledSql("a", quotaAutoResumeForProjectSql(sql`t.project_id`))}
-          FROM tasks t WHERE t.id = a.task_id) IS TRUE
+          FROM task_states s JOIN tasks t ON t.id = s.task_id WHERE s.task_id = a.task_id) IS TRUE
       ORDER BY a.retry_not_before LIMIT 1
     ), false)
 `,

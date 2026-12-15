@@ -1,5 +1,5 @@
 import { TRPCError } from "@trpc/server";
-import { eq, desc, sql, and, type SQLWrapper } from "drizzle-orm";
+import { eq, desc, sql, and, type SQL, type SQLWrapper } from "drizzle-orm";
 import { isDeepStrictEqual } from "node:util";
 import { normalizeBranchName } from "@/lib/git-ref";
 import {
