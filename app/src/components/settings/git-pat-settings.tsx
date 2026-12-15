@@ -1538,9 +1538,14 @@ function GitPatUnavailableGrants({
     };
   }, []);
   const slugs = new Map(projects.map((project) => [project.id, project.slug]));
-  const kept = (frozen?.grantedProjectIds ?? []).map(
-    (id) => slugs.get(id) ?? `project ${gitPatShortId(id)}`,
-  );
+  const byName = (left: { name: string }, right: { name: string }): number =>
+    left.name.localeCompare(right.name);
+  const kept = (frozen?.grantedProjectIds ?? [])
+    .map((id) => ({ id, name: slugs.get(id) ?? `project ${gitPatShortId(id)}` }))
+    .toSorted(byName);
+  const removed = (frozen?.unavailable ?? [])
+    .map((grant) => ({ id: grant.projectId, name: grant.projectSlug }))
+    .toSorted(byName);
 
   const dismiss = (): void => {
     attempt.current += 1;
@@ -1705,7 +1710,8 @@ function GitPatUnavailableGrants({
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Remove projects being deleted from this token?</AlertDialogTitle>
-            <AlertDialogDescription render={<div />}>
+            {/* Full width: the mobile header centres and shrinks its items, and a list of short names would narrow to a column. */}
+            <AlertDialogDescription render={<div />} className="w-full">
               <span className="flex flex-col gap-3 text-left">
                 <ImpactList label="Project access changes">
                   <span
@@ -1714,8 +1720,8 @@ function GitPatUnavailableGrants({
                   >
                     <span className="font-semibold text-[var(--t1)]">Removed from access</span>
                     <ul className="list-disc space-y-1 pl-5">
-                      {(frozen?.unavailable ?? []).map((grant) => (
-                        <li key={grant.projectId}>{grant.projectSlug}</li>
+                      {removed.map((project) => (
+                        <li key={project.id}>{project.name}</li>
                       ))}
                     </ul>
                   </span>
@@ -1726,8 +1732,8 @@ function GitPatUnavailableGrants({
                     <span className="font-semibold text-[var(--t1)]">Keeps access</span>
                     {kept.length > 0 ? (
                       <ul className="list-disc space-y-1 pl-5">
-                        {kept.map((name, index) => (
-                          <li key={frozen?.grantedProjectIds[index]}>{name}</li>
+                        {kept.map((project) => (
+                          <li key={project.id}>{project.name}</li>
                         ))}
                       </ul>
                     ) : (

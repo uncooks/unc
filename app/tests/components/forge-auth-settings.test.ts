@@ -4953,9 +4953,13 @@ describe("Git personal access tokens", () => {
             "settings-git-pat-repair-kept",
           ]),
         );
-        expect(repair.listed("settings-git-pat-repair-removed")).toHaveLength(30);
+        // Sorted by name, so a long list can be scanned.
+        const byName = (left: string, right: string) => left.localeCompare(right);
+        expect(repair.listed("settings-git-pat-repair-removed")).toEqual(
+          doomed.map((grant) => grant.projectSlug).toSorted(byName),
+        );
         expect(repair.listed("settings-git-pat-repair-kept")).toEqual(
-          keptIds.map((id) => `project ${id}`),
+          keptIds.map((id) => `project ${id}`).toSorted(byName),
         );
         // The actions sit in the footer, outside the scrolling list.
         for (const id of [
