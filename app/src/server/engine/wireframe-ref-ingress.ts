@@ -88,8 +88,10 @@ interface ResolvedWireframeTarget {
   version: number;
 }
 
-function unavailable(): McpToolError {
-  return new McpToolError("wireframe is unavailable");
+class WireframeCitationUnavailableError extends McpToolError {}
+
+function unavailable(): WireframeCitationUnavailableError {
+  return new WireframeCitationUnavailableError("wireframe is unavailable");
 }
 
 async function lockHostTask(tx: Tx, taskId: string): Promise<HostTaskAuthority> {
@@ -275,13 +277,13 @@ export async function associateWireframeReferencesInTransaction(
   tx: Tx,
   input: AssociateWireframeReferencesInput,
 ): Promise<AuthorizedWireframeReference[]> {
-  return resolveWireframeReferencesInTransaction(tx, input, true);
+  return resolveWireframeReferencesInTransaction(tx, input, { attach: true });
 }
 
 async function resolveWireframeReferencesInTransaction(
   tx: Tx,
   input: AssociateWireframeReferencesInput,
-  attach: boolean,
+  mode: { attach: true } | { attach: false; unavailableRefs?: Set<string> },
 ): Promise<AuthorizedWireframeReference[]> {
   const refs = extractWireframeReferences(input);
   if (refs.length === 0) return [];
@@ -296,7 +298,7 @@ async function resolveWireframeReferencesInTransaction(
   }
   const prepared = new Map(input.preparedWireframeCitations?.map((proof) => [proof.value, proof]));
 
-  if (attach && !input.preparedWireframeCitationsOnly) {
+  if (mode.attach && !input.preparedWireframeCitationsOnly) {
     const previousRefs =
       input.previousSetupMarkdown === undefined
         ? []
@@ -324,13 +326,9 @@ async function resolveWireframeReferencesInTransaction(
     }
   }
 
-  const results: AuthorizedWireframeReference[] = [];
-  const seen = new Set<string>();
-  for (const ref of refs) {
-    if (seen.has(ref.value)) continue;
-    seen.add(ref.value);
+  const resolveReference = async (ref: ParsedWireframeReference) => {
     const proof = prepared.get(ref.value);
-    if (!proof && input.preparedWireframeCitationsOnly) continue;
+    if (!proof && input.preparedWireframeCitationsOnly) return;
     if (
       proof &&
       (proof.taskId !== input.taskId ||
@@ -340,7 +338,7 @@ async function resolveWireframeReferencesInTransaction(
       throw unavailable();
     if (proof?.target === null) {
       if (ref.projectSlug !== host.projectSlug) throw unavailable();
-      continue;
+      return;
     }
     const linked = ref.projectSlug !== host.projectSlug;
     let target: ResolvedWireframeTarget;
@@ -384,7 +382,7 @@ async function resolveWireframeReferencesInTransaction(
       if (linked || input.actor.kind !== "human") await requireParticipation(tx, target.identityId);
     }
 
-    if (!linked && attach && !held && (!proof || input.actor.kind === "human")) {
+    if (!linked && mode.attach && !held && (!proof || input.actor.kind === "human")) {
       await upsertWireframeParticipation(tx, {
         accountId: host.accountId,
         projectId: host.projectId,
@@ -395,7 +393,26 @@ async function resolveWireframeReferencesInTransaction(
       });
     }
 
-    results.push(authorized(ref, target, linked));
+    return authorized(ref, target, linked);
+  };
+
+  const results: AuthorizedWireframeReference[] = [];
+  const seen = new Set<string>();
+  for (const ref of refs) {
+    if (seen.has(ref.value)) continue;
+    seen.add(ref.value);
+    try {
+      const result = await resolveReference(ref);
+      if (result) results.push(result);
+    } catch (error) {
+      if (
+        mode.attach ||
+        !mode.unavailableRefs ||
+        !(error instanceof WireframeCitationUnavailableError)
+      )
+        throw error;
+      mode.unavailableRefs.add(ref.value);
+    }
   }
   return results;
 }
@@ -439,7 +456,26 @@ export async function validateWireframeReferencesInTransaction(
   tx: Tx,
   input: AssociateWireframeReferencesInput,
 ): Promise<AuthorizedWireframeReference[]> {
-  return resolveWireframeReferencesInTransaction(tx, input, false);
+  return resolveWireframeReferencesInTransaction(tx, input, { attach: false });
+}
+
+/** Recheck forwarded citations as the recipient without admitting new attachments. */
+export async function unavailableForwardedWireframeRefsInTransaction(
+  tx: Tx,
+  input: Pick<AssociateWireframeReferencesInput, "taskId" | "markdown" | "selectedWireframeRefs">,
+): Promise<ReadonlySet<string>> {
+  const unavailableRefs = new Set<string>();
+  await resolveWireframeReferencesInTransaction(
+    tx,
+    {
+      ...input,
+      kind: "author_controlled_wireframe_text",
+      actor: { kind: "agent" },
+      acceptHeldWireframeCitations: true,
+    },
+    { attach: false, unavailableRefs },
+  );
+  return unavailableRefs;
 }
 
 async function resolveReadInTransaction(

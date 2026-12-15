@@ -58,9 +58,7 @@ export async function renewThroughCleanupGate(
 ): Promise<boolean> {
   const { ownerId, memberId, token } = input;
   const at = timestampAt(input.now);
-  // The correlated row-locking subquery can run only after the materialized
-  // lease supplies its owner, so these two probes share a round trip, not a
-  // lock tier. Any lost member claim still fails closed.
+  // The materialized CTE locks the initiating lease before the lateral probe locks the member claim.
   const ownership = await tx.execute<{ live: boolean; member_id: string | null }>(sql`
     WITH owner_lease AS MATERIALIZED (
       SELECT id, coalesce(task_data_retention_claim_until > ${at}, false) AS live

@@ -145,7 +145,10 @@ import {
   reserveRuntimeSlotsAllOrNothing,
 } from "@/server/task-state/runtime-capacity";
 import type { Tx } from "@/server/task-state/tx";
-import { associateWireframeReferencesInTransaction } from "@/server/engine/wireframe-ref-ingress";
+import {
+  associateWireframeReferencesInTransaction,
+  unavailableForwardedWireframeRefsInTransaction,
+} from "@/server/engine/wireframe-ref-ingress";
 /* oxlint-disable unc/no-owner-write-outside-task-boundary */
 import type { TaskState } from "@/lib/task-state/state";
 import type { TaskOwnerMutation } from "@/server/task-state/owner-mutations";
@@ -3532,35 +3535,51 @@ async function materializeValidationSettlement(
   ) {
     return { event: undefined, companion: undefined, goalPlanReview: null, notice: undefined };
   }
-  for (const pass of payload.passes) {
-    for (const finding of pass.findings) {
-      if (
-        !(await bridge.forwardedWireframesReadableInTransaction(tx, {
-          taskId: target.taskId,
-          markdown: [finding.title, finding.detail, finding.path, finding.proposal]
-            .filter(Boolean)
-            .join("\n\n"),
-          selectedWireframeRefs: finding.refs.flatMap((ref) => (ref.ref ? [ref.ref] : [])),
-        }))
-      ) {
-        return { event: undefined, companion: undefined, goalPlanReview: null, notice: undefined };
-      }
-    }
-  }
+  const unavailableRefs = await unavailableForwardedWireframeRefsInTransaction(tx, {
+    taskId: target.taskId,
+    markdown: payload.passes.flatMap((pass) =>
+      pass.findings.flatMap((finding) => [finding.title, finding.detail ?? "", finding.path ?? ""]),
+    ),
+    selectedWireframeRefs: payload.passes.flatMap((pass) =>
+      pass.findings.flatMap((finding) => finding.refs.flatMap((ref) => (ref.ref ? [ref.ref] : []))),
+    ),
+  });
+  // Keep the findings and authored prose. Remove stale citations from the
+  // actionable refs list and identify them in case they also appear in prose.
+  const reportPayload =
+    unavailableRefs.size === 0
+      ? payload
+      : {
+          ...payload,
+          passes: payload.passes.map((pass) => ({
+            ...pass,
+            findings: pass.findings.map((finding) => ({
+              ...finding,
+              refs: finding.refs.filter((ref) => !ref.ref || !unavailableRefs.has(ref.ref)),
+            })),
+          })),
+        };
 
   // A goal's own round reports to its goalie in goalie format, whichever
   // origin requested it.
   const report =
     goaliePass !== undefined || targetTask?.kind === "goal"
-      ? await bridge.composeGoalieValidationSettlementNotice(tx, payload, target.taskId)
+      ? await bridge.composeGoalieValidationSettlementNotice(tx, reportPayload, target.taskId)
       : bridge.composeChildValidationSettlementNotice(
-          payload,
+          reportPayload,
           await loadSubmissionOutlook(tx, { taskId: payload.taskId, kind: payload.targetKind }),
         );
-  const body =
-    outcome.cancellationReason === undefined
-      ? report
-      : `${await validationCancellationHeader(tx, round, outcome.cancellationReason)}\n\n${report}`;
+  const body = [
+    ...(outcome.cancellationReason === undefined
+      ? []
+      : [await validationCancellationHeader(tx, round, outcome.cancellationReason)]),
+    report,
+    ...(unavailableRefs.size === 0
+      ? []
+      : [
+          `Wireframe citations unavailable to this recipient: ${[...unavailableRefs].map((ref) => `\`${ref}\``).join(", ")}.`,
+        ]),
+  ].join("\n\n");
   const event = await insertTaskEventRow(tx, {
     taskId: target.taskId,
     agentId: target.id,
