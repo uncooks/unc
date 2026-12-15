@@ -376,6 +376,16 @@ pub(super) async fn gitlab(t: &Transport, expected: Option<&str>) -> Proof<Value
         }
         _ => return Err(Denial::Unverified),
     }
+    // GitLab's user state does not establish that the membership has a seat.
+    // The base member response can omit the separate membership state.
+    match membership.get("membership_state") {
+        None => {}
+        Some(state) => match state.as_str() {
+            Some("active") => {}
+            Some("awaiting") => return Err(Denial::WriteDenied),
+            _ => return Err(Denial::Unverified),
+        },
+    }
     let member_expiry = gitlab_date(membership.get("expires_at"))?;
     if member_expiry.is_some_and(|date| date <= Utc::now()) {
         return Err(Denial::WriteDenied);
