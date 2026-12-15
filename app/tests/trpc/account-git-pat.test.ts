@@ -41,7 +41,7 @@ type Verification = Extract<
   z.infer<typeof providerOpResultSchemas.verifyGitPatRepository>,
   { ok: true }
 >["value"];
-type Denial = Extract<Verification, { denied: string }>["denied"];
+type Denial = Exclude<Extract<Verification, { denied: string }>["denied"], "membership_expired">;
 type Proof = Exclude<Verification, { denied: string }>;
 type Provider = Proof["gitProvider"];
 
