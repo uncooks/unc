@@ -2,8 +2,13 @@ import { afterEach, describe, expect, it } from "vitest";
 import { GET as getJson } from "@/app/api/wireframe-source/json/route";
 import { GET as getPng } from "@/app/api/wireframe-source/png/route";
 import { eq } from "drizzle-orm";
-import { agents, projectLinks, projects } from "@/server/db/schema";
-import { associateWireframeWithTask, createWireframe } from "@/server/engine/wireframes";
+import { agents, members, projectLinks, projects, taskAttachments } from "@/server/db/schema";
+import {
+  associateWireframeWithTask,
+  createWireframe,
+  reviseWireframe,
+} from "@/server/engine/wireframes";
+import { resolveMcpWireframeReadAuthority } from "@/server/engine/wireframe-ref-ingress";
 import { createWireframe as neutralElements, wireframeCopy } from "@/lib/wireframe/model";
 import {
   signWireframeSourceToken,
@@ -15,7 +20,7 @@ import {
   WireframeCaptureError,
 } from "@/server/wireframes/capture";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
-import { scaffoldTask } from "../helpers/fixtures";
+import { buildMcpSession, scaffoldTask } from "../helpers/fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 
 afterEach(async () => {
@@ -76,6 +81,7 @@ describe("wireframe private source routes", () => {
         rendererBuild: WIREFRAME_RENDERER_BUILD,
         taskId: scaffold.taskId,
         agentId: scaffold.coordinator.id,
+        readScope: { branch: "host" as const, managerAuthority: false, userId: scaffold.userId },
       };
       const runtimeJson = await signWireframeSourceToken({
         ...common,
@@ -133,9 +139,30 @@ describe("wireframe private source routes", () => {
 
       await resetWireframeCaptureForTests();
       setWireframeCaptureRendererForTests(() => Promise.resolve(pngBytes));
+      const [client] = await db
+        .insert(agents)
+        .values({
+          taskId: scaffold.taskId,
+          roleId: scaffold.coordinatorRoleId,
+          instanceIndex: 2,
+          source: "client_mcp",
+          wireName: "client",
+          worktreePath: "",
+          branchName: "",
+          state: "working",
+          agentConfig: { type: "claude", model: "sonnet" },
+        })
+        .returning({ id: agents.id });
+      if (!client) throw new Error("missing client agent");
       for (const authority of [
         runtimePngAuthority,
-        { ...common, family: "client" as const, representation: "png" as const },
+        {
+          ...common,
+          agentId: client.id,
+          readScope: { ...common.readScope, managerAuthority: true },
+          family: "client" as const,
+          representation: "png" as const,
+        },
       ]) {
         const pngToken = await signWireframeSourceToken(authority);
         const pngResponse = await getPng(
@@ -223,6 +250,7 @@ describe("wireframe private source routes", () => {
         runtimeId: runtime.runtimeId,
         executionGeneration: 0,
         spawnIncarnationId: incarnation,
+        readScope: { branch: "link", managerAuthority: false, userId: host.userId },
       });
       const request = () =>
         new Request(
@@ -243,6 +271,157 @@ describe("wireframe private source routes", () => {
       const denied = await getJson(request());
       expect(denied.status).toBe(404);
       expect(denied.headers.get("cache-control")).toBe("private, no-store");
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("binds an unlinked Manager PNG to the exact attachment, revision and recipient", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const target = await scaffoldTask(db, { taskNumber: 92, withWorker: false });
+      const host = await scaffoldTask(db, {
+        accountId: target.accountId,
+        userId: target.userId,
+        taskNumber: 93,
+      });
+      await db
+        .update(agents)
+        .set({ source: "client_mcp" })
+        .where(eq(agents.id, host.coordinator.id));
+      const actor = { kind: "human" as const, projectId: target.projectId, userId: target.userId };
+      const revision = await createWireframe({
+        db,
+        actor,
+        document: wireframeCopy(neutralElements()),
+        command: { id: "manager-source-create", requestHash: "e".repeat(64) },
+        rationale: "Create attachment source",
+      });
+      const [participation] = await db.transaction(async (tx) => {
+        await associateWireframeWithTask(tx, {
+          projectId: target.projectId,
+          taskId: target.taskId,
+          ref: revision.ref,
+        });
+        return tx
+          .select({ id: taskAttachments.id })
+          .from(taskAttachments)
+          .where(eq(taskAttachments.wireframeId, revision.wireframeId));
+      });
+      if (!participation) throw new Error("missing target participation");
+      const revisedElements = neutralElements();
+      const root = revisedElements[0];
+      if (!root) throw new Error("missing root element");
+      root.name = "Different revision";
+      const advanced = await reviseWireframe({
+        db,
+        actor,
+        baseRef: revision.ref,
+        document: wireframeCopy(revisedElements),
+        command: { id: "manager-source-revise", requestHash: "f".repeat(64) },
+        rationale: "Advance attachment source",
+      });
+      const grantId = crypto.randomUUID();
+      const grant = {
+        id: grantId,
+        taskId: host.taskId,
+        accountId: host.accountId,
+        taskProjectId: host.projectId,
+        sourceProjectId: target.projectId,
+        wireframeId: revision.wireframeId,
+        wireframeRevisionId: revision.id,
+        kind: "wireframeRevision" as const,
+        wireframeRole: "citation" as const,
+        independent: true,
+      };
+      await db.insert(taskAttachments).values(grant);
+      const session = buildMcpSession(host, "coordinator", { source: "client_mcp" });
+      const resolved = await resolveMcpWireframeReadAuthority(db, session, revision.ref);
+      expect(resolved.readScope).toEqual({
+        branch: "attachment",
+        attachmentId: grantId,
+        managerAuthority: true,
+        userId: host.userId,
+      });
+      await expect(resolveMcpWireframeReadAuthority(db, session, revision.wire)).rejects.toThrow();
+      await expect(resolveMcpWireframeReadAuthority(db, session, advanced.ref)).rejects.toThrow();
+      const authority = {
+        family: "client" as const,
+        representation: "png" as const,
+        readScope: resolved.readScope,
+        capabilityId: "manager-capability",
+        accountId: host.accountId,
+        hostProjectId: host.projectId,
+        targetProjectId: target.projectId,
+        revisionId: revision.id,
+        contentHash: revision.contentHash,
+        rendererBuild: WIREFRAME_RENDERER_BUILD,
+        taskId: host.taskId,
+        agentId: host.coordinator.id,
+      };
+      async function png(claims = authority) {
+        const signed = await signWireframeSourceToken(claims);
+        return getPng(
+          new Request(
+            `http://localhost/api/wireframe-source/png?token=${encodeURIComponent(signed)}`,
+          ),
+        );
+      }
+      setWireframeCaptureRendererForTests(() => Promise.resolve(Buffer.from("png")));
+      expect((await png()).status).toBe(200);
+      expect((await png({ ...authority, agentId: target.coordinator.id })).status).toBe(404);
+      expect((await png({ ...authority, taskId: target.taskId })).status).toBe(404);
+      expect(
+        (
+          await png({
+            ...authority,
+            revisionId: advanced.id,
+            contentHash: advanced.contentHash,
+          })
+        ).status,
+      ).toBe(404);
+      await db.delete(taskAttachments).where(eq(taskAttachments.id, participation.id));
+      expect((await png()).status).toBe(200);
+      await db.insert(taskAttachments).values({
+        ...grant,
+        id: participation.id,
+        taskId: target.taskId,
+        taskProjectId: target.projectId,
+        kind: "wireframe",
+        wireframeRole: "participation",
+        wireframeRevisionId: null,
+      });
+      await db.insert(projectLinks).values({
+        id: crypto.randomUUID(),
+        accountId: host.accountId,
+        sourceProjectId: host.projectId,
+        targetProjectId: target.projectId,
+      });
+      await db
+        .update(projects)
+        .set({ canvasDeletionStartedAt: new Date() })
+        .where(eq(projects.id, target.projectId));
+      expect((await png()).status).toBe(404);
+      await db
+        .update(projects)
+        .set({ canvasDeletionStartedAt: null })
+        .where(eq(projects.id, target.projectId));
+      await db.delete(taskAttachments).where(eq(taskAttachments.id, grantId));
+      const replacementId = crypto.randomUUID();
+      await db.insert(taskAttachments).values({ ...grant, id: replacementId });
+      await expect(
+        resolveMcpWireframeReadAuthority(db, session, revision.ref, resolved.readAuthority),
+      ).rejects.toThrow();
+      expect((await png()).status).toBe(404);
+      const replacement = await resolveMcpWireframeReadAuthority(db, session, revision.ref);
+      const newAuthority = {
+        ...authority,
+        capabilityId: "replacement-manager-capability",
+        readScope: replacement.readScope,
+      };
+      expect((await png(newAuthority)).status).toBe(200);
+      await db.delete(members).where(eq(members.id, host.membershipId));
+      expect((await png(newAuthority)).status).toBe(404);
     } finally {
       await destroyTestDatabase(pglite);
     }

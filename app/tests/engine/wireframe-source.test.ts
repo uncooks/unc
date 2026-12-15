@@ -139,8 +139,12 @@ describe("wireframe source capabilities", () => {
         rationale: "Advance",
       });
       expect(advanced.id).not.toBe(frozen.id);
+      await expect(
+        resolveMcpWireframeReadAuthority(db, session, base.wire, frozenAuthority.readAuthority),
+      ).rejects.toThrow();
 
       const pair = await mintRuntimeWireframeSourcePair({
+        readScope: frozenAuthority.readScope,
         accountId: scaffold.accountId,
         hostProjectId: scaffold.projectId,
         targetProjectId: scaffold.projectId,

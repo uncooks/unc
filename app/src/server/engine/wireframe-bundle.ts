@@ -5,6 +5,7 @@ import type { WireframeRevisionView } from "@/server/engine/wireframes";
 import {
   mintRuntimeWireframeSourcePair,
   WIREFRAME_PNG_MAX_BYTES,
+  type WireframeReadScope,
 } from "@/server/engine/wireframe-source";
 import { formatTaskRef, parseUncRef } from "@/lib/unc-ref";
 import { attachWireframeBundleCommand, sendRuntimeCommand } from "@/server/runtime/commands";
@@ -16,6 +17,7 @@ export const ATTACH_WIREFRAME_BUNDLE_ACK_TIMEOUT_MS = 150_000;
 export async function materializeWireframeBundleToRuntime(
   db: AppDb,
   input: {
+    readScope?: WireframeReadScope;
     accountId: string;
     hostProjectId: string;
     targetProjectId: string;
@@ -54,6 +56,7 @@ export async function materializeWireframeBundleToRuntime(
   }
 
   const urls = await mintRuntimeWireframeSourcePair({
+    readScope: input.readScope,
     accountId: input.accountId,
     hostProjectId: input.hostProjectId,
     targetProjectId: input.targetProjectId,

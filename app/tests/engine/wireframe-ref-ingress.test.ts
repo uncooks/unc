@@ -19,6 +19,7 @@ import {
   associateWireframeReferencesInTransaction,
   resolveMcpWireframeReadAuthority,
   resolveWireframeReadAuthority,
+  type PreparedWireframeCitation,
 } from "@/server/engine/wireframe-ref-ingress";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import {
@@ -126,6 +127,8 @@ describe("wireframe ref ingress authority", () => {
     actor: { kind: "human"; userId: string } | { kind: "agent" } | { kind: "provider" };
     markdown: string;
     selectedWireframeRefs?: readonly string[];
+    preparedWireframeCitations?: readonly PreparedWireframeCitation[];
+    acceptHeldWireframeCitations?: boolean;
   }) {
     return db.transaction((tx) =>
       associateWireframeReferencesInTransaction(tx, {
@@ -171,8 +174,57 @@ describe("wireframe ref ingress authority", () => {
     await expect(check(host.taskId, null)).resolves.toBeNull();
     await expect(check(host.taskId, "different-revision")).resolves.toBeNull();
     await expect(check(secondHostTaskId, draft.id)).resolves.toBeNull();
+    const mirrored = {
+      taskId: host.taskId,
+      actor: { kind: "provider" as const },
+      markdown: draft.ref,
+      acceptHeldWireframeCitations: true,
+    };
+    await expect(cite(mirrored)).resolves.toMatchObject([{ revisionId: draft.id }]);
+    await expect(cite({ ...mirrored, markdown: draft.wire })).rejects.toThrow("unavailable");
+    await expect(cite({ ...mirrored, taskId: secondHostTaskId })).rejects.toThrow("unavailable");
     await db.delete(taskAttachments).where(eq(taskAttachments.id, id));
     await expect(check(host.taskId, draft.id)).resolves.toBeNull();
+    await expect(cite(mirrored)).rejects.toThrow("unavailable");
+  });
+
+  it("validates only the prepared destination, spelling and frozen revision without participation", async () => {
+    const draft = await createDraft(target, "Prepared foreign citation");
+    const localSkip = `unc://${host.projectSlug}/wireframe/999999`;
+    const proof = {
+      taskId: host.taskId,
+      accountId: host.accountId,
+      hostProjectId: host.projectId,
+      value: draft.wire,
+      target: {
+        wireframeId: draft.wireframeId,
+        wireframeProjectId: target.projectId,
+        revisionId: draft.id,
+      },
+    };
+    const input = {
+      taskId: host.taskId,
+      actor: { kind: "agent" as const },
+      markdown: draft.wire,
+      preparedWireframeCitations: [proof, { ...proof, value: localSkip, target: null }],
+    };
+    await expect(cite({ ...input, markdown: `${draft.wire} ${localSkip}` })).resolves.toMatchObject(
+      [{ revisionId: draft.id, exactRef: draft.ref, linked: true }],
+    );
+    await expect(cite({ ...input, taskId: secondHostTaskId })).rejects.toThrow("unavailable");
+    await expect(cite({ ...input, markdown: draft.ref })).rejects.toThrow("unavailable");
+    await expect(
+      cite({
+        ...input,
+        preparedWireframeCitations: [{ ...proof, target: { ...proof.target, revisionId: ulid() } }],
+      }),
+    ).rejects.toThrow("unavailable");
+    expect(
+      await db
+        .select()
+        .from(taskAttachments)
+        .where(eq(taskAttachments.wireframeId, draft.wireframeId)),
+    ).toHaveLength(0);
   });
 
   it("lets an account member attach an unassociated same-project draft", async () => {
