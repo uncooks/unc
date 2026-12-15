@@ -174,7 +174,12 @@ const mocks = vi.hoisted(() => ({
   publicOrigin: "https://unc.example.test" as string | null,
   pat: {
     projects: null as null | {
-      data?: { id: string; slug: string; repoUrl: string | null }[];
+      data?: {
+        id: string;
+        slug: string;
+        repoUrl: string | null;
+        deletion?: { state: "deleting" | "blocked" } | null;
+      }[];
       isLoading: boolean;
       isError?: boolean;
       isFetching?: boolean;
@@ -3531,6 +3536,7 @@ describe("Git personal access tokens", () => {
     onCancel?: () => void;
     projectsFailed?: { retrying: boolean; onRetry: () => void } | null;
     label?: string;
+    projects?: readonly { id: string; slug: string }[];
     notice?: string | null;
     actions?: GitPatDetailActions;
     busy?: boolean;
@@ -3840,6 +3846,21 @@ describe("Git personal access tokens", () => {
       expect(form.saveDisabled()).toBe(true);
     });
 
+    it("never offers a project pending deletion as a grant", () => {
+      mocks.pat.projects = {
+        data: [
+          { id: "p1", slug: "api", repoUrl: null, deletion: null },
+          { id: "p2", slug: "old", repoUrl: null, deletion: { state: "blocked" } },
+        ],
+        isLoading: false,
+      };
+      const form = mountAdd();
+      const controls = form.find((_, node) => node.type === ProjectAccessControls)
+        .props as Props & { projects: { id: string }[] };
+      expect(controls.projects.map((project) => project.id)).toEqual(["p1"]);
+      expect(text(form.html())).toContain("0 of 1 selected");
+    });
+
     it("waits for the account's projects instead of freezing an empty picker", () => {
       mocks.pat.projects = { data: undefined, isLoading: true };
       const form = mountAdd();
@@ -4072,6 +4093,51 @@ describe("Git personal access tokens", () => {
       };
       throw new Error("boom");
     };
+
+    it("keeps projects pending deletion out of the picker, so All → Selected proposes only live ones", async () => {
+      mocks.pat.get = {
+        data: patDetail({ accessMode: "all_projects", grantedProjectIds: [] }),
+        ...ok,
+      };
+      mocks.pat.projects = {
+        data: [
+          { id: "p1", slug: "api", repoUrl: null, deletion: null },
+          { id: "p2", slug: "old", repoUrl: null, deletion: { state: "deleting" } },
+          { id: "p3", slug: "stuck", repoUrl: null, deletion: { state: "blocked" } },
+        ],
+        isLoading: false,
+      };
+      const pair = { lifecycleRevision: 3, accessRevision: 5 };
+      mocks.pat.previewImpact.mockResolvedValue({ current: [], proposed: [], lost: [], ...pair });
+      const view = mountDetail();
+      const { projects: shown, actions } = view.root().props;
+      expect(shown?.map((project) => project.id)).toEqual(["p1"]);
+      if (!actions) throw new Error("detail actions missing");
+      const access = mount(IntegrationProjectAccessSection, {
+        integrationName: "GitLab PAT",
+        provider: "git_pat" as const,
+        accessMode: "all_projects" as const,
+        selectedProjectIds: [],
+        ...pair,
+        projects: shown ?? [],
+        strictReview: true,
+        actions: {
+          ...actions,
+          accessSource: {
+            read: () => ({ accessMode: "all_projects" as const, grantedProjectIds: [], ...pair }),
+            refresh: vi.fn(() => Promise.resolve()),
+          },
+        },
+      });
+      access
+        .find((_, node) => node.type === ProjectAccessControls)
+        .props.onModeChange?.("selected_projects");
+      await vi.waitFor(() => {
+        expect(mocks.pat.previewImpact).toHaveBeenCalled();
+      });
+      for (const [input] of mocks.pat.previewImpact.mock.calls)
+        expect(input).toMatchObject({ access: { mode: "selected_projects", projectIds: ["p1"] } });
+    });
 
     it("passes a failed project read to the view and retries it", () => {
       const refetch = vi.fn();

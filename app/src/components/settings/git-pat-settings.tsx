@@ -543,10 +543,11 @@ interface ProjectsRetry {
 }
 
 /**
- * The account's projects, read live: a subview element is stored when it
- * opens, so a list passed in then would stay whatever had loaded by that time.
- * A read that failed before any data arrived is `failed`, never an empty
- * organization.
+ * The account's grantable projects, read live: a subview element is stored
+ * when it opens, so a list passed in then would stay whatever had loaded by
+ * that time. A project pending or blocked in deletion is listed by the read but
+ * cannot be granted, so it never reaches the picker. A read that failed before
+ * any data arrived is `failed`, never an empty organization.
  */
 function useAccountProjects(accountId: string): {
   projects: readonly IntegrationProjectOption[];
@@ -556,11 +557,13 @@ function useAccountProjects(accountId: string): {
   const query = trpc.project.listForAccount.useQuery({ accountId });
   const projects = useMemo(
     () =>
-      (query.data ?? []).map((project) => ({
-        id: project.id,
-        slug: project.slug,
-        repoUrl: project.repoUrl,
-      })),
+      (query.data ?? [])
+        .filter((project) => !project.deletion)
+        .map((project) => ({
+          id: project.id,
+          slug: project.slug,
+          repoUrl: project.repoUrl,
+        })),
     [query.data],
   );
   const status = query.data ? "ready" : query.isError ? "failed" : "loading";
