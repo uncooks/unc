@@ -200,8 +200,8 @@ describe("signalEnvelopeSchema — receipt identity", () => {
     ).toBe(true);
   });
 
-  it("pins the protocol version constant at 35", () => {
-    expect(RUNTIME_PROTOCOL_VERSION).toBe(35);
+  it("pins the protocol version constant at 36", () => {
+    expect(RUNTIME_PROTOCOL_VERSION).toBe(36);
   });
 
   it("validates scoped operation failures and UTF-8 byte limits", () => {
@@ -333,9 +333,9 @@ describe("signalEnvelopeSchema — receipt identity", () => {
     ).toBe(false);
   });
 
-  it("rejects the previous protocol version (v: 12) even when otherwise well formed", () => {
+  it("rejects protocol v35 even when otherwise well formed", () => {
     expect(
-      signalEnvelopeSchema.safeParse({ v: 12, kind: "signal", signalId: TEST_SIGNAL_ID, signal })
+      signalEnvelopeSchema.safeParse({ v: 35, kind: "signal", signalId: TEST_SIGNAL_ID, signal })
         .success,
     ).toBe(false);
   });

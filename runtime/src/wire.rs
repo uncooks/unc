@@ -20,12 +20,12 @@ use crate::kbs::{key_store::AccountKeyStore, SecretMap, WireSecret};
 use crate::types::{
     AgentErrorKind, AgentFile, AgentId, AgentRecord, AgentState, Command, ExitReason, ForkSource,
     GitConfig, GuardrailPolicy, LinkedRepo, McpConfig, McpServerEntry, OpencodeAuthOp,
-    QuestionAnswer, Signal, SpawnConfig, StateStreamOrder, TaskRefSource, UploadEntry,
-    WorkingActivity, WorktreeKind,
+    QuestionAnswer, RepoProbeCredential, RepoRetentionPolicies, Signal, SpawnConfig,
+    StateStreamOrder, TaskRefSource, UploadEntry, VerifiedRepoOwner, WorkingActivity, WorktreeKind,
 };
 
 /// Protocol version — must match `RUNTIME_PROTOCOL_VERSION` in protocol.ts.
-pub const PROTOCOL_VERSION: u8 = 35;
+pub const PROTOCOL_VERSION: u8 = 36;
 
 pub const REWRAP_BATCH_CT_BUDGET: usize = 512 * 1024;
 pub const REWRAP_ENVELOPE_CT_MAX: usize = 262_156;
@@ -915,11 +915,29 @@ pub struct WireConfigureToolchains {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WireRepoRetention {
-    repo: String,
+    repo_url: String,
+    verified_owner: VerifiedRepoOwner,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     days: Option<u32>,
+}
+
+/// Separately authorized GitLab credential consumed only by the repository probe.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WireRepoProbeCredential {
+    git_token: WireSecret,
+    auth_scheme: crate::types::GitAuthScheme,
+}
+
+impl WireRepoProbeCredential {
+    fn into_opened(self) -> Result<RepoProbeCredential, String> {
+        Ok(RepoProbeCredential {
+            git_token: self.git_token.into_opened()?,
+            auth_scheme: self.auth_scheme,
+        })
+    }
 }
 
 // SpawnAgent carries substantially more data than other variants by design.
@@ -1041,6 +1059,10 @@ pub enum WireCommand {
         renewal_id: uuid::Uuid,
         #[serde(rename = "repoUrl")]
         repo_url: String,
+        #[serde(rename = "verifiedOwner")]
+        verified_owner: VerifiedRepoOwner,
+        #[serde(rename = "probeCredential")]
+        probe_credential: Option<WireRepoProbeCredential>,
         #[serde(rename = "gitToken")]
         git_token: WireSecret,
         #[serde(rename = "authScheme")]
@@ -1056,6 +1078,10 @@ pub enum WireCommand {
         agent_id: String,
         #[serde(rename = "repoUrl")]
         repo_url: String,
+        #[serde(rename = "verifiedOwner")]
+        verified_owner: VerifiedRepoOwner,
+        #[serde(rename = "probeCredential")]
+        probe_credential: Option<WireRepoProbeCredential>,
         #[serde(rename = "gitToken")]
         git_token: Option<WireSecret>,
         #[serde(
@@ -1086,6 +1112,19 @@ pub enum WireCommand {
         agent_id: String,
         #[serde(rename = "repoUrl")]
         repo_url: String,
+        #[serde(rename = "verifiedOwner")]
+        verified_owner: VerifiedRepoOwner,
+        #[serde(rename = "taskId")]
+        task_id: String,
+        #[serde(rename = "expectedExecutionGeneration")]
+        expected_execution_generation: u64,
+        #[serde(
+            rename = "expectedSpawnIncarnationId",
+            deserialize_with = "canonical_uuid"
+        )]
+        expected_spawn_incarnation_id: uuid::Uuid,
+        #[serde(rename = "worktreePath")]
+        worktree_path: String,
         #[serde(rename = "sshPrivateKey")]
         ssh_private_key: WireSecret,
         branch: String,
@@ -1115,6 +1154,8 @@ pub enum WireCommand {
         /// gone, so there is no repo URL to send.
         #[serde(rename = "repoUrl", default)]
         repo_url: Option<String>,
+        #[serde(rename = "verifiedOwner", default)]
+        verified_owner: Option<VerifiedRepoOwner>,
         #[serde(rename = "worktreePath")]
         worktree_path: String,
         #[serde(rename = "expectedAgentId", default)]
@@ -1163,6 +1204,8 @@ pub enum WireCommand {
     ListWorktrees {
         #[serde(rename = "repoUrl", default)]
         repo_url: Option<String>,
+        #[serde(rename = "verifiedOwner", default)]
+        verified_owner: Option<VerifiedRepoOwner>,
         /// Opt in to the full per-worktree size walk. Defaults to false for
         /// the fast path.
         #[serde(rename = "includeSizes", default)]
@@ -1191,6 +1234,8 @@ pub enum WireCommand {
         agent_id: String,
         #[serde(rename = "repoUrl")]
         repo_url: String,
+        #[serde(rename = "verifiedOwner")]
+        verified_owner: VerifiedRepoOwner,
         branch: String,
         #[serde(rename = "baseBranch")]
         base_branch: String,
@@ -1202,6 +1247,8 @@ pub enum WireCommand {
         agent_id: String,
         #[serde(rename = "repoUrl")]
         repo_url: String,
+        #[serde(rename = "verifiedOwner")]
+        verified_owner: VerifiedRepoOwner,
         #[serde(rename = "submittedSha")]
         submitted_sha: String,
         #[serde(rename = "acceptedHeadSha", default)]
@@ -1216,6 +1263,8 @@ pub enum WireCommand {
         agent_id: String,
         #[serde(rename = "repoUrl")]
         repo_url: String,
+        #[serde(rename = "verifiedOwner")]
+        verified_owner: VerifiedRepoOwner,
         branch: String,
         #[serde(rename = "baseBranch", default)]
         base_branch: Option<String>,
@@ -1227,6 +1276,8 @@ pub enum WireCommand {
         agent_id: String,
         #[serde(rename = "repoUrl")]
         repo_url: String,
+        #[serde(rename = "verifiedOwner")]
+        verified_owner: VerifiedRepoOwner,
         #[serde(rename = "gitToken")]
         git_token: Option<WireSecret>,
         #[serde(
@@ -1240,6 +1291,8 @@ pub enum WireCommand {
     PrepareRepo {
         #[serde(rename = "repoUrl")]
         repo_url: String,
+        #[serde(rename = "verifiedOwner")]
+        verified_owner: VerifiedRepoOwner,
         #[serde(rename = "gitToken")]
         git_token: Option<WireSecret>,
         #[serde(
@@ -1257,6 +1310,8 @@ pub enum WireCommand {
         agent_id: String,
         #[serde(rename = "repoUrl")]
         repo_url: String,
+        #[serde(rename = "verifiedOwner")]
+        verified_owner: VerifiedRepoOwner,
         #[serde(rename = "gitToken")]
         git_token: Option<WireSecret>,
         #[serde(
@@ -1542,6 +1597,10 @@ pub enum WireCommand {
         session_id: Option<String>,
         #[serde(rename = "repoUrl")]
         repo_url: Option<String>,
+        #[serde(rename = "verifiedOwner", default)]
+        verified_owner: Option<VerifiedRepoOwner>,
+        #[serde(rename = "worktreePath")]
+        worktree_path: Option<String>,
         #[serde(rename = "exportId")]
         export_id: String,
         #[serde(rename = "eventsUrl")]
@@ -1570,13 +1629,23 @@ pub enum WireCommand {
         expected_execution_generation: Option<u64>,
     },
     PurgeAgentSession {
-        /// Absent/null for a repo-less agent, whose transcript cwd was its
-        /// scratch workspace rather than a repo worktree. Unlike
-        /// `RemoveWorktree`, where an absent `repoUrl` marks an orphaned *git*
-        /// worktree, here it selects the scratch layout — the path is derived
-        /// here, not supplied.
+        /// Historical Git URL or absent for scratch. Neither the URL nor a
+        /// path hint authorizes purging without exact execution evidence.
         #[serde(rename = "repoUrl", default)]
         repo_url: Option<String>,
+        #[serde(rename = "verifiedOwner", default)]
+        verified_owner: Option<VerifiedRepoOwner>,
+        #[serde(rename = "taskId")]
+        task_id: String,
+        #[serde(rename = "expectedExecutionGeneration")]
+        expected_execution_generation: u64,
+        #[serde(
+            rename = "expectedSpawnIncarnationId",
+            deserialize_with = "canonical_uuid"
+        )]
+        expected_spawn_incarnation_id: uuid::Uuid,
+        #[serde(rename = "worktreePath")]
+        worktree_path: Option<String>,
         #[serde(rename = "agentId")]
         agent_id: String,
     },
@@ -1895,6 +1964,7 @@ impl WireMcpServerEntry {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WireGitConfig {
     pub repo_url: String,
+    pub verified_owner: VerifiedRepoOwner,
     pub git_token: Option<WireSecret>,
     #[serde(deserialize_with = "required_optional_auth_scheme")]
     pub auth_scheme: Option<crate::types::GitAuthScheme>,
@@ -1909,10 +1979,11 @@ pub struct WireGitConfig {
 /// `dirName` is the linked project's slug; it is validated as a single safe
 /// path component on the ack path before it becomes a directory.
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WireLinkedRepo {
     pub dir_name: String,
     pub repo_url: String,
+    pub verified_owner: VerifiedRepoOwner,
     pub git_token: Option<WireSecret>,
     #[serde(deserialize_with = "required_optional_auth_scheme")]
     pub auth_scheme: Option<crate::types::GitAuthScheme>,
@@ -4133,7 +4204,259 @@ fn validate_git_auth(
     Ok(())
 }
 
+const MAX_REPO_URL: usize = 4096;
+const MAX_EXECUTION_GENERATION: u64 = 9_007_199_254_740_991;
+
+fn validate_repo_url(route: &str, allow_historical_http: bool) -> Result<(), String> {
+    let authority = route
+        .strip_prefix("https://")
+        .or_else(|| {
+            allow_historical_http
+                .then(|| route.strip_prefix("http://"))
+                .flatten()
+        })
+        .and_then(|route| route.split_once('/'))
+        .filter(|(authority, path)| !authority.is_empty() && !path.trim_matches('/').is_empty());
+    if route.encode_utf16().count() > MAX_REPO_URL
+        || route
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\\' | '?' | '#'))
+        || !authority
+            .is_some_and(|(authority, _)| !authority.contains('@') && !authority.ends_with(':'))
+        || crate::kbs::envelope::canonical_origin(route).is_err()
+    {
+        return Err("invalid git repository route".into());
+    }
+    Ok(())
+}
+
+fn validate_repo_owner(route: &str, owner: &VerifiedRepoOwner) -> Result<(), String> {
+    validate_repo_url(route, false)?;
+    let actual_origin = crate::kbs::envelope::canonical_origin(route)?;
+    let owner_origin = match (owner.provider, actual_origin.as_str()) {
+        (crate::types::GitProviderKind::Github, "https://www.github.com") => "https://github.com",
+        _ => actual_origin.as_str(),
+    };
+    let id = &owner.repository_id;
+    if id.is_empty()
+        || id.len() > 20
+        || id.starts_with('0')
+        || !id.bytes().all(|byte| byte.is_ascii_digit())
+        || owner.forge_origin.len() > 1024
+        || owner_origin != owner.forge_origin
+    {
+        return Err("invalid verified git repository owner".into());
+    }
+    Ok(())
+}
+
+fn validate_paired_repo_owner(
+    route: Option<&str>,
+    owner: Option<&VerifiedRepoOwner>,
+    allow_historical_url: bool,
+) -> Result<(), String> {
+    match (route, owner) {
+        (Some(route), Some(owner)) => validate_repo_owner(route, owner),
+        (Some(route), None) if allow_historical_url => validate_repo_url(route, true),
+        (None, None) => Ok(()),
+        _ => Err("repoUrl and verifiedOwner must be paired".into()),
+    }
+}
+
+fn validate_exact_execution(
+    task_id: &str,
+    generation: u64,
+    worktree_path: Option<&str>,
+) -> Result<(), String> {
+    if task_id.is_empty() || task_id.len() > 256 || generation > MAX_EXECUTION_GENERATION {
+        return Err("invalid git execution identity".into());
+    }
+    validate_path_hint(worktree_path)
+}
+
+fn validate_path_hint(worktree_path: Option<&str>) -> Result<(), String> {
+    if worktree_path.is_some_and(|path| {
+        path.is_empty() || path.contains('\0') || path.encode_utf16().count() > 4096
+    }) {
+        return Err("invalid worktreePath".into());
+    }
+    Ok(())
+}
+
+fn validate_probe_credential(
+    owner: &VerifiedRepoOwner,
+    push_scheme: Option<crate::types::GitAuthScheme>,
+    probe: Option<&WireRepoProbeCredential>,
+) -> Result<(), String> {
+    let requires_probe = push_scheme == Some(crate::types::GitAuthScheme::GitlabOauth);
+    if requires_probe != probe.is_some() {
+        return Err("GitLab OAuth push requires a separate probe credential".into());
+    }
+    if push_scheme.is_some_and(|scheme| !scheme.matches_provider(owner.provider))
+        || probe.is_some_and(|probe| !probe.auth_scheme.matches_provider(owner.provider))
+    {
+        return Err("authScheme does not match verifiedOwner provider".into());
+    }
+    Ok(())
+}
+
 impl WireCommand {
+    /// Check the route and owner before opening any Git credential.
+    fn validate_git_contract(&self) -> Result<(), String> {
+        fn validate_access(
+            route: &str,
+            owner: &VerifiedRepoOwner,
+            token: &Option<WireSecret>,
+            scheme: Option<crate::types::GitAuthScheme>,
+        ) -> Result<(), String> {
+            validate_repo_owner(route, owner)?;
+            validate_git_auth(token, scheme)?;
+            if scheme.is_some_and(|scheme| !scheme.matches_provider(owner.provider)) {
+                return Err("authScheme does not match verifiedOwner provider".into());
+            }
+            Ok(())
+        }
+
+        match self {
+            Self::GitPush {
+                repo_url,
+                verified_owner,
+                git_token,
+                auth_scheme,
+                probe_credential,
+                ..
+            } => {
+                validate_access(repo_url, verified_owner, git_token, *auth_scheme)?;
+                validate_probe_credential(verified_owner, *auth_scheme, probe_credential.as_ref())
+            }
+            Self::RenewGitPushCredential {
+                repo_url,
+                verified_owner,
+                auth_scheme,
+                probe_credential,
+                ..
+            } => {
+                validate_repo_owner(repo_url, verified_owner)?;
+                validate_probe_credential(
+                    verified_owner,
+                    Some(*auth_scheme),
+                    probe_credential.as_ref(),
+                )
+            }
+            Self::RefuseGitPushCredentialRenewal { repo_url, .. } => {
+                validate_repo_url(repo_url, false)
+            }
+            Self::GitPushSsh {
+                repo_url,
+                verified_owner,
+                task_id,
+                expected_execution_generation,
+                worktree_path,
+                ..
+            } => {
+                validate_repo_owner(repo_url, verified_owner)?;
+                validate_exact_execution(
+                    task_id,
+                    *expected_execution_generation,
+                    Some(worktree_path),
+                )
+            }
+            Self::PrepareRepo {
+                repo_url,
+                verified_owner,
+                git_token,
+                auth_scheme,
+            }
+            | Self::FetchRepo {
+                repo_url,
+                verified_owner,
+                git_token,
+                auth_scheme,
+                ..
+            }
+            | Self::RefreshWorktree {
+                repo_url,
+                verified_owner,
+                git_token,
+                auth_scheme,
+                ..
+            } => validate_access(repo_url, verified_owner, git_token, *auth_scheme),
+            Self::InspectGitMergeability {
+                repo_url,
+                verified_owner,
+                ..
+            }
+            | Self::InspectGitMerge {
+                repo_url,
+                verified_owner,
+                ..
+            }
+            | Self::ListBranchCommits {
+                repo_url,
+                verified_owner,
+                ..
+            } => validate_repo_owner(repo_url, verified_owner),
+            Self::SpawnAgent {
+                git_config,
+                linked_repos,
+                ..
+            } => {
+                if let Some(git) = git_config {
+                    validate_access(
+                        &git.repo_url,
+                        &git.verified_owner,
+                        &git.git_token,
+                        git.auth_scheme,
+                    )?;
+                }
+                for repo in linked_repos {
+                    validate_access(
+                        &repo.repo_url,
+                        &repo.verified_owner,
+                        &repo.git_token,
+                        repo.auth_scheme,
+                    )?;
+                }
+                Ok(())
+            }
+            Self::RemoveWorktree {
+                repo_url,
+                verified_owner,
+                ..
+            }
+            | Self::ListWorktrees {
+                repo_url,
+                verified_owner,
+                ..
+            } => validate_paired_repo_owner(repo_url.as_deref(), verified_owner.as_ref(), false),
+            Self::ExportAgentSession {
+                repo_url,
+                verified_owner,
+                worktree_path,
+                ..
+            } => {
+                validate_paired_repo_owner(repo_url.as_deref(), verified_owner.as_ref(), true)?;
+                validate_path_hint(worktree_path.as_deref())
+            }
+            Self::PurgeAgentSession {
+                repo_url,
+                verified_owner,
+                task_id,
+                expected_execution_generation,
+                worktree_path,
+                ..
+            } => {
+                validate_paired_repo_owner(repo_url.as_deref(), verified_owner.as_ref(), true)?;
+                validate_exact_execution(
+                    task_id,
+                    *expected_execution_generation,
+                    worktree_path.as_deref(),
+                )
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Visit every credential with its expected authenticated purpose and destination.
     pub fn visit_secrets(
         &self,
@@ -4142,6 +4465,7 @@ impl WireCommand {
         use crate::kbs::envelope::{
             canonical_origin, canonical_server_url, ssh_origin, SecretBinding,
         };
+        self.validate_git_contract()?;
         let env =
             |values: &HashMap<String, WireSecret>,
              visit: &mut dyn FnMut(&WireSecret, SecretBinding) -> Result<(), String>| {
@@ -4154,35 +4478,44 @@ impl WireCommand {
             Self::RenewGitPushCredential {
                 repo_url,
                 git_token,
+                probe_credential,
                 ..
-            } => visit(
-                git_token,
-                SecretBinding::new("git-token", &canonical_origin(repo_url)?, ""),
-            )?,
+            } => {
+                let binding = SecretBinding::new("git-token", &canonical_origin(repo_url)?, "");
+                visit(git_token, binding.clone())?;
+                if let Some(probe) = probe_credential {
+                    visit(&probe.git_token, binding)?;
+                }
+            }
             Self::GitPush {
                 repo_url,
                 git_token,
-                auth_scheme,
+                probe_credential,
                 ..
+            } => {
+                let binding = SecretBinding::new("git-token", &canonical_origin(repo_url)?, "");
+                if let Some(token) = git_token {
+                    visit(token, binding.clone())?;
+                }
+                if let Some(probe) = probe_credential {
+                    visit(&probe.git_token, binding)?;
+                }
             }
-            | Self::PrepareRepo {
+            Self::PrepareRepo {
                 repo_url,
                 git_token,
-                auth_scheme,
+                ..
             }
             | Self::FetchRepo {
                 repo_url,
                 git_token,
-                auth_scheme,
                 ..
             }
             | Self::RefreshWorktree {
                 repo_url,
                 git_token,
-                auth_scheme,
                 ..
             } => {
-                validate_git_auth(git_token, *auth_scheme)?;
                 if let Some(token) = git_token {
                     visit(
                         token,
@@ -4222,7 +4555,6 @@ impl WireCommand {
             } => {
                 env(&config.sealed_env, &mut visit)?;
                 if let Some(git) = git_config {
-                    validate_git_auth(&git.git_token, git.auth_scheme)?;
                     if let Some(token) = &git.git_token {
                         visit(
                             token,
@@ -4231,7 +4563,6 @@ impl WireCommand {
                     }
                 }
                 for repo in linked_repos {
-                    validate_git_auth(&repo.git_token, repo.auth_scheme)?;
                     if let Some(token) = &repo.git_token {
                         visit(
                             token,
@@ -4417,9 +4748,29 @@ impl WireCommand {
                     entry.open_secrets(keys)?;
                 }
             }
-            Self::RenewGitPushCredential { git_token, .. } => git_token.open(keys)?,
-            Self::GitPush { git_token, .. }
-            | Self::RefreshWorktree { git_token, .. }
+            Self::RenewGitPushCredential {
+                git_token,
+                probe_credential,
+                ..
+            } => {
+                git_token.open(keys)?;
+                if let Some(probe) = probe_credential {
+                    probe.git_token.open(keys)?;
+                }
+            }
+            Self::GitPush {
+                git_token,
+                probe_credential,
+                ..
+            } => {
+                if let Some(token) = git_token {
+                    token.open(keys)?;
+                }
+                if let Some(probe) = probe_credential {
+                    probe.git_token.open(keys)?;
+                }
+            }
+            Self::RefreshWorktree { git_token, .. }
             | Self::PrepareRepo { git_token, .. }
             | Self::FetchRepo { git_token, .. } => {
                 if let Some(token) = git_token {
@@ -4479,6 +4830,7 @@ impl WireCommand {
 }
 
 pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
+    cmd.validate_git_contract()?;
     match cmd {
         WireCommand::ConfigureToolchains(payload) => {
             if payload.toolchains.len() > crate::toolchain::MAX_TOOLCHAINS
@@ -4487,13 +4839,19 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
             {
                 return Err("invalid toolchain selection".into());
             }
-            let mut repo_retention_days = crate::toolchain::RetentionMap::new();
-            for WireRepoRetention { repo, days } in payload.repo_retention_days {
-                if repo.is_empty() || days.is_some_and(|days| !(1..=3650).contains(&days)) {
+            let mut repo_retention_days = RepoRetentionPolicies::new();
+            for WireRepoRetention {
+                repo_url,
+                verified_owner,
+                days,
+            } in payload.repo_retention_days
+            {
+                validate_repo_owner(&repo_url, &verified_owner)?;
+                if days.is_some_and(|days| !(1..=3650).contains(&days)) {
                     return Err("invalid toolchain repo retention".into());
                 }
                 repo_retention_days
-                    .entry(repo)
+                    .entry((repo_url, verified_owner))
                     .and_modify(|prior| {
                         *prior = prior.zip(days).map(|(a, b)| a.max(b));
                     })
@@ -4670,6 +5028,7 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
                     };
                     Ok(GitConfig {
                         repo_url: gc.repo_url,
+                        verified_owner: gc.verified_owner,
                         auth_scheme: gc.auth_scheme,
                         git_token: gc.git_token.map(WireSecret::into_opened).transpose()?.unwrap_or_default(),
                         worktree,
@@ -4701,6 +5060,7 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
                         Ok(LinkedRepo {
                             dir_name: r.dir_name,
                             repo_url: r.repo_url,
+                            verified_owner: r.verified_owner,
                             auth_scheme: r.auth_scheme,
                             git_token: r
                                 .git_token
@@ -4749,6 +5109,8 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
             push_id,
             renewal_id,
             repo_url,
+            verified_owner,
+            probe_credential,
             git_token,
             auth_scheme,
             credential_expires_at,
@@ -4756,6 +5118,10 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
             push_id: validate_push_id(push_id)?,
             renewal_id,
             repo_url,
+            verified_owner,
+            probe_credential: probe_credential
+                .map(WireRepoProbeCredential::into_opened)
+                .transpose()?,
             git_token: git_token.into_opened()?,
             auth_scheme,
             credential_expires_at,
@@ -4763,6 +5129,8 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
         WireCommand::GitPush {
             agent_id,
             repo_url,
+            verified_owner,
+            probe_credential,
             git_token,
             auth_scheme,
             credential_expires_at,
@@ -4775,6 +5143,10 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
         } => Ok(Command::GitPush {
             agent_id: AgentId::new(agent_id),
             repo_url,
+            verified_owner,
+            probe_credential: probe_credential
+                .map(WireRepoProbeCredential::into_opened)
+                .transpose()?,
             git_token: git_token
                 .map(WireSecret::into_opened)
                 .transpose()?
@@ -4805,6 +5177,11 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
         WireCommand::GitPushSsh {
             agent_id,
             repo_url,
+            verified_owner,
+            task_id,
+            expected_execution_generation,
+            expected_spawn_incarnation_id,
+            worktree_path,
             ssh_private_key,
             branch,
             push_id,
@@ -4814,6 +5191,11 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
         } => Ok(Command::GitPushSsh {
             agent_id: AgentId::new(agent_id),
             repo_url,
+            verified_owner,
+            task_id,
+            expected_execution_generation,
+            expected_spawn_incarnation_id,
+            worktree_path,
             ssh_private_key: ssh_private_key.into_opened()?,
             branch,
             push_id: validate_push_id(push_id)?,
@@ -4848,12 +5230,14 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
         }),
         WireCommand::RemoveWorktree {
             repo_url,
+            verified_owner,
             worktree_path,
             expected_agent_id,
             expected_execution_generation,
             expected_spawn_incarnation_id,
         } => Ok(Command::RemoveWorktree {
             repo_url,
+            verified_owner,
             worktree_path,
             expected_agent_id: expected_agent_id.map(AgentId::new),
             expected_execution_generation,
@@ -4900,6 +5284,7 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
         }
         WireCommand::ListWorktrees {
             repo_url,
+            verified_owner,
             include_sizes,
             page_size,
             cursor,
@@ -4921,6 +5306,7 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
             }
             Ok(Command::ListWorktrees {
                 repo_url,
+                verified_owner,
                 include_sizes,
                 page_size,
                 cursor,
@@ -4951,6 +5337,7 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
         WireCommand::InspectGitMergeability {
             agent_id,
             repo_url,
+            verified_owner,
             branch,
             base_branch,
             expected_head_sha,
@@ -4965,6 +5352,7 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
             Ok(Command::InspectGitMergeability {
                 agent_id: AgentId::new(agent_id),
                 repo_url,
+                verified_owner,
                 branch,
                 base_branch,
                 expected_head_sha,
@@ -4973,6 +5361,7 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
         WireCommand::InspectGitMerge {
             agent_id,
             repo_url,
+            verified_owner,
             submitted_sha,
             accepted_head_sha,
             merge_sha,
@@ -5000,6 +5389,7 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
             Ok(Command::InspectGitMerge {
                 agent_id: AgentId::new(agent_id),
                 repo_url,
+                verified_owner,
                 submitted_sha,
                 accepted_head_sha,
                 merge_sha,
@@ -5009,6 +5399,7 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
         WireCommand::ListBranchCommits {
             agent_id,
             repo_url,
+            verified_owner,
             branch,
             base_branch,
             known_shas,
@@ -5031,6 +5422,7 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
             Ok(Command::ListBranchCommits {
                 agent_id: AgentId::new(agent_id),
                 repo_url,
+                verified_owner,
                 branch,
                 base_branch,
                 known_shas,
@@ -5039,12 +5431,14 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
         WireCommand::RefreshWorktree {
             agent_id,
             repo_url,
+            verified_owner,
             git_token,
             auth_scheme,
             default_branch,
         } => Ok(Command::RefreshWorktree {
             agent_id: AgentId::new(agent_id),
             repo_url,
+            verified_owner,
             git_token: git_token
                 .map(WireSecret::into_opened)
                 .transpose()?
@@ -5054,24 +5448,22 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
         }),
         WireCommand::PrepareRepo {
             repo_url,
+            verified_owner,
             git_token,
             auth_scheme,
-        } => {
-            if crate::repo::repo_dir_name(&repo_url).is_none() {
-                return Err("PrepareRepo: invalid repository URL".into());
-            }
-            Ok(Command::PrepareRepo {
-                repo_url,
-                git_token: git_token
-                    .map(WireSecret::into_opened)
-                    .transpose()?
-                    .unwrap_or_default(),
-                auth_scheme,
-            })
-        }
+        } => Ok(Command::PrepareRepo {
+            repo_url,
+            verified_owner,
+            git_token: git_token
+                .map(WireSecret::into_opened)
+                .transpose()?
+                .unwrap_or_default(),
+            auth_scheme,
+        }),
         WireCommand::FetchRepo {
             agent_id,
             repo_url,
+            verified_owner,
             git_token,
             auth_scheme,
             branch,
@@ -5089,6 +5481,7 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
             Ok(Command::FetchRepo {
                 agent_id: AgentId::new(agent_id),
                 repo_url,
+                verified_owner,
                 git_token: git_token
                     .map(WireSecret::into_opened)
                     .transpose()?
@@ -5475,6 +5868,8 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
             adapter,
             session_id,
             repo_url,
+            verified_owner,
+            worktree_path,
             export_id,
             events_url,
             upload_url,
@@ -5484,6 +5879,8 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
             adapter,
             session_id,
             repo_url,
+            verified_owner,
+            worktree_path,
             export_id,
             events_url,
             upload_url,
@@ -5511,8 +5908,21 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
             service,
             expected_execution_generation,
         }),
-        WireCommand::PurgeAgentSession { repo_url, agent_id } => Ok(Command::PurgeAgentSession {
+        WireCommand::PurgeAgentSession {
             repo_url,
+            verified_owner,
+            task_id,
+            expected_execution_generation,
+            expected_spawn_incarnation_id,
+            worktree_path,
+            agent_id,
+        } => Ok(Command::PurgeAgentSession {
+            repo_url,
+            verified_owner,
+            task_id,
+            expected_execution_generation,
+            expected_spawn_incarnation_id,
+            worktree_path,
             agent_id: AgentId::new(agent_id),
         }),
     }
@@ -6204,7 +6614,7 @@ mod tests {
     #[test]
     fn deserialize_spawn_agent_command() {
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -6710,7 +7120,7 @@ mod tests {
     #[test]
     fn pty_stream_stop_all_decodes_with_its_execution_fence() {
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -6743,7 +7153,7 @@ mod tests {
     #[test]
     fn spawn_config_without_effort_field_decodes_to_none() {
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -6778,7 +7188,7 @@ mod tests {
     #[test]
     fn spawn_guardrail_policy_and_incarnation_round_trip_contract() {
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "cmd-policy",
             "command": {
@@ -6876,7 +7286,7 @@ mod tests {
             r#"{"commandPrefixes":[["git"],["git"]]}"#.to_string(),
         ] {
             let raw = format!(
-                r#"{{"v":35,"kind":"command","commandId":"bad","command":{{
+                r#"{{"v":{PROTOCOL_VERSION},"kind":"command","commandId":"bad","command":{{
                     "type":"SpawnAgent", "taskId": "1", "executionGeneration": 0,"agentId":"42","adapterType":"claude",
                     "config":{{"model":"haiku","extraArgs":[],"env":{{}},"sealedEnv":{{}},"inactivityIdleSecs":1,"autoCompactTokens":300000,"guardrailPolicy":{policy}}},
                     "mcpConfig":{{"mcpConfigRevision":1,"servers":{{}}}}
@@ -6939,7 +7349,7 @@ mod tests {
     fn deserialize_send_input_command() {
         // Without triggeringEventId — field should default to None.
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "cmd-1",
             "command": {
@@ -6978,7 +7388,7 @@ mod tests {
 
         // With triggeringEventId — field should round-trip correctly.
         let raw_with_id = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "cmd-1b",
             "command": {
@@ -7021,7 +7431,7 @@ mod tests {
         // The generation fence is optional on the wire — an omitted field must
         // deserialize as "unfenced", not fail.
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "cmd-c1",
             "command": {
@@ -7042,7 +7452,7 @@ mod tests {
         }
 
         let raw_fenced = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "cmd-c2",
             "command": {
@@ -7067,7 +7477,7 @@ mod tests {
     #[test]
     fn deserialize_stop_agent_command() {
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "cmd-2",
             "command": {
@@ -7102,7 +7512,7 @@ mod tests {
     #[test]
     fn stop_agent_requires_exact_identity_on_the_wire() {
         let valid = serde_json::json!({
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "cmd-stop-identity",
             "command": {
@@ -7125,7 +7535,7 @@ mod tests {
     #[test]
     fn deserialize_authenticate_cli_command() {
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "cmd-3",
             "command": {
@@ -8318,7 +8728,7 @@ mod tests {
     #[test]
     fn deserialize_interrupt_agent_command() {
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "cmd-5",
             "command": {
@@ -8372,14 +8782,14 @@ mod tests {
         }
 
         let missing_epoch: ControlPlaneMessage = serde_json::from_str(
-            r#"{"v":35,"kind":"command","commandId":"interrupt","command":{"type":"InterruptAgent","agentId":"42","expectedSpawnIncarnationId":"550e8400-e29b-41d4-a716-446655440000"}}"#,
+            r#"{"v":36,"kind":"command","commandId":"interrupt","command":{"type":"InterruptAgent","agentId":"42","expectedSpawnIncarnationId":"550e8400-e29b-41d4-a716-446655440000"}}"#,
         )
         .unwrap();
         assert!(validate_protocol_compatibility(&missing_epoch).is_err());
         assert!(wire_command_to_command(missing_epoch.command).is_err());
 
         let noncanonical: ControlPlaneMessage = serde_json::from_str(
-            r#"{"v":35,"kind":"command","commandId":"interrupt","command":{"type":"InterruptAgent","agentId":"42","expectedSpawnIncarnationId":"550E8400-E29B-41D4-A716-446655440000","expectedTurnEpoch":9}}"#,
+            r#"{"v":36,"kind":"command","commandId":"interrupt","command":{"type":"InterruptAgent","agentId":"42","expectedSpawnIncarnationId":"550E8400-E29B-41D4-A716-446655440000","expectedTurnEpoch":9}}"#,
         )
         .unwrap();
         assert!(validate_protocol_compatibility(&noncanonical)
@@ -8490,7 +8900,7 @@ mod tests {
     #[test]
     fn deserialize_spawn_agent_without_session_id() {
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -8531,7 +8941,7 @@ mod tests {
             "main.lock",
         ] {
             let raw = serde_json::json!({
-                "v": 35, "kind": "command", "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "v": PROTOCOL_VERSION, "kind": "command", "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
                 "command": {"type": "FetchRepo", "agentId": "42", "repoUrl": "https://example.com/repo",
                     "gitToken": null, "authScheme": null, "branch": branch}
             });
@@ -8550,7 +8960,7 @@ mod tests {
     #[test]
     fn bounded_fetch_validates_deadline() {
         for deadline in [0_u64, 1_800_000_000_000, 9_007_199_254_740_992] {
-            let raw = serde_json::json!({"v":35,"kind":"command","commandId":"fetch",
+            let raw = serde_json::json!({"v":PROTOCOL_VERSION,"kind":"command","commandId":"fetch",
                 "command":{"type":"FetchRepo","agentId":"1","repoUrl":"https://forge/repo",
                     "gitToken":null,"authScheme":null,"deadlineMs":deadline}});
             let msg: ControlPlaneMessage = decode_message(&raw.to_string()).unwrap();
@@ -8562,7 +8972,7 @@ mod tests {
     #[test]
     fn deserialize_fetch_repo_command() {
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -8597,7 +9007,7 @@ mod tests {
     #[test]
     fn deserialize_git_push_ssh_command() {
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -8636,7 +9046,7 @@ mod tests {
     #[test]
     fn deserialize_git_push_command() {
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -8882,7 +9292,7 @@ mod tests {
     #[test]
     fn start_preview_tunnel_service_playwright_parses() {
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "cmd-pt-2",
             "command": {
@@ -8911,7 +9321,7 @@ mod tests {
     #[test]
     fn start_preview_tunnel_service_dev_server_explicit_parses() {
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "cmd-pt-3",
             "command": {
@@ -8936,7 +9346,7 @@ mod tests {
     #[test]
     fn stop_preview_tunnel_service_dev_server_parses() {
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "cmd-pt-4",
             "command": {

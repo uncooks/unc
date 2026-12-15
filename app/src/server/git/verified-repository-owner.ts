@@ -1,0 +1,73 @@
+import { z } from "zod";
+import { assertCanonicalRepoPath } from "./repo-url";
+import { forgeWireIdSchema } from "./schemas";
+
+type ForgeProvider = "github" | "gitlab";
+
+/** GitHub's default-port host alias shares an owner, not a transport route. */
+export function canonicalVerifiedForgeOrigin(
+  repoUrl: string,
+  provider: ForgeProvider,
+): string | null {
+  const url = URL.parse(repoUrl);
+  if (url?.protocol !== "https:") return null;
+  return provider === "github" && url.origin === "https://www.github.com"
+    ? "https://github.com"
+    : url.origin;
+}
+
+/** A repository id is only meaningful on the forge that issued it. */
+export const verifiedRepositoryOwnerSchema = z
+  .strictObject({
+    provider: z.enum(["github", "gitlab"]),
+    forgeOrigin: z.string().max(1024),
+    repositoryId: forgeWireIdSchema,
+  })
+  .refine(
+    ({ forgeOrigin, provider }) =>
+      forgeOrigin === canonicalVerifiedForgeOrigin(forgeOrigin, provider),
+    {
+      path: ["forgeOrigin"],
+      message: "Expected a canonical HTTPS forge origin",
+    },
+  );
+export type VerifiedRepositoryOwner = z.infer<typeof verifiedRepositoryOwnerSchema>;
+
+/** Check the raw route without changing path spelling or dropping explicit ports. */
+export const savedGitRepoUrlSchema = z
+  .string()
+  .max(4096)
+  .refine((value) => {
+    // Reject even empty userinfo, query and fragment; '@' in the path is literal.
+    if (!/^https?:\/\/[^@/?#]+\/.+$/i.test(value) || /[?#]/.test(value)) return false;
+    const url = URL.parse(value);
+    if (!url?.hostname || url.username || url.password) return false;
+    try {
+      assertCanonicalRepoPath(value);
+      return true;
+    } catch {
+      return false;
+    }
+  }, "Expected a credential-free Git repository URL");
+
+export const effectiveGitRepoUrlSchema = savedGitRepoUrlSchema.refine(
+  (value) => URL.parse(value)?.protocol === "https:",
+  "Expected an effective HTTPS repository URL",
+);
+
+export function repositoryOwnerMatchesEndpoint(input: {
+  repoUrl: string;
+  verifiedOwner: VerifiedRepositoryOwner;
+}): boolean {
+  return (
+    canonicalVerifiedForgeOrigin(input.repoUrl, input.verifiedOwner.provider) ===
+    input.verifiedOwner.forgeOrigin
+  );
+}
+
+export const verifiedGitRepositorySchema = z
+  .strictObject({
+    repoUrl: effectiveGitRepoUrlSchema,
+    verifiedOwner: verifiedRepositoryOwnerSchema,
+  })
+  .refine(repositoryOwnerMatchesEndpoint, "Repository endpoint and forge origin do not match");
