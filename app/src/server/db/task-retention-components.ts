@@ -302,7 +302,10 @@ export async function proveTaskRetentionComponent(
 ): Promise<"complete" | "changed" | "pinned"> {
   if (input.taskIds.length === 0) return "changed";
   const memberIds = new Set(input.taskIds);
-  const legacyNeighbors = taskRetentionNeighborsSql(sql.raw("r.project_id"), sql.raw("r.id"));
+  const legacyNeighbors = taskRetentionNeighborsSql(
+    sql.raw("retention_member.project_id"),
+    sql.raw("retention_member.id"),
+  );
   const active = activeTaskAttachmentSql({
     revokedAt: sql.raw("a.revoked_at"),
     originPending: sql.raw("a.origin_pending"),
@@ -315,11 +318,11 @@ export async function proveTaskRetentionComponent(
         AND t.id = ANY(ARRAY(SELECT jsonb_array_elements_text(${JSON.stringify(input.taskIds)}::jsonb)))
         AND ${projectAccessSql(sql.raw("p.id"))}
     )
-    SELECT r.id AS holder, neighbor.id AS source, NULL::text AS attachment
-    FROM members r CROSS JOIN LATERAL (${legacyNeighbors}) neighbor
+    SELECT retention_member.id AS holder, neighbor.id AS source, NULL::text AS attachment
+    FROM members retention_member CROSS JOIN LATERAL (${legacyNeighbors}) neighbor
     UNION ALL
     SELECT a.task_id, a.retention_source_task_id, a.id
-    FROM members r JOIN task_attachments a ON a.retention_source_task_id = r.id
+    FROM members retention_member JOIN task_attachments a ON a.retention_source_task_id = retention_member.id
     WHERE a.account_id = ${input.accountId} AND ${active}
       AND ${projectAccessSql(sql.raw("a.task_project_id"))}
       AND ${projectAccessSql(sql.raw("a.source_project_id"))}

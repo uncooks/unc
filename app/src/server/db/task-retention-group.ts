@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql, type SQLWrapper } from "drizzle-orm";
+import { inArray, sql, type SQLWrapper } from "drizzle-orm";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import type { Tx } from "@/server/task-state/tx";
 import { TASK_ROW_LOCK } from "./row-locks";
@@ -101,19 +101,20 @@ export class RetentionGroupChanged extends Error {
  */
 export async function lockTaskRetentionGroup(
   tx: Tx,
-  projectId: string,
   taskIds: string[],
-  options: { fenceReferences?: boolean } = {},
+  options: { authorityTaskIds?: readonly string[]; fenceReferences?: boolean } = {},
 ) {
-  const scope = and(eq(tasks.projectId, projectId), inArray(tasks.id, taskIds));
-  const members = await tx
+  const memberIds = new Set(taskIds);
+  const scope = inArray(tasks.id, taskIds);
+  const owners = await tx
     .select()
     .from(tasks)
-    .where(scope)
+    .where(inArray(tasks.id, [...new Set([...taskIds, ...(options.authorityTaskIds ?? [])])]))
     // A goal MCP fence holds the goal and then reads a child; id order would
     // put a UUID goal after its ULID children and close that cycle.
     .orderBy(...parentFirstTaskOrder)
     .for(TASK_ROW_LOCK);
+  const members = owners.filter((task) => memberIds.has(task.id));
   if (members.length !== taskIds.length) throw new RetentionGroupChanged();
   if (options.fenceReferences)
     await tx
@@ -155,13 +156,5 @@ export async function lockTaskRetentionGroup(
     .where(inArray(resultReviews.taskId, taskIds))
     .orderBy(resultReviews.id)
     .for("update");
-  // Callers may pass members in lock order; discovery is id-sorted.
-  const canonical = [...taskIds].sort();
-  const first = canonical[0];
-  if (
-    !first ||
-    (await discoverTaskRetentionGroup(tx, projectId, first)).join() !== canonical.join()
-  )
-    throw new RetentionGroupChanged();
   return members;
 }

@@ -42,37 +42,3 @@ export async function deleteUnretainedWireframes(
     ),
   );
 }
-
-/** Task-only callers fence their own project. Group callers capture all projects as one batch. */
-export async function deleteUnretainedWireframesForTask(
-  tx: Tx,
-  input: { projectId: string; taskId: string; deletingTaskIds?: string[] },
-): Promise<void> {
-  const candidates = await tx
-    .select({ id: wireframes.id })
-    .from(wireframes)
-    .where(
-      and(
-        eq(wireframes.projectId, input.projectId),
-        or(
-          eq(wireframes.sourceTaskId, input.taskId),
-          exists(
-            tx
-              .select({ id: taskAttachments.id })
-              .from(taskAttachments)
-              .where(
-                and(
-                  eq(taskAttachments.taskId, input.taskId),
-                  eq(taskAttachments.wireframeId, wireframes.id),
-                  activeTaskAttachmentSql(taskAttachments),
-                ),
-              ),
-          ),
-        ),
-      ),
-    );
-  await deleteUnretainedWireframes(tx, {
-    wireframeIds: candidates.map(({ id }) => id),
-    deletingTaskIds: input.deletingTaskIds ?? [input.taskId],
-  });
-}
