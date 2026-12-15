@@ -47,7 +47,7 @@ import {
   type RemoteHookStatus,
   type RemoteHookTarget,
 } from "./remote-hook-contracts";
-import { armRemoteHookReconcile } from "./remote-hook-jobs";
+import { armRemoteHookReconcile, retainPatHook } from "./remote-hook-jobs";
 import { UPGRADE_RETRY_MS } from "./webhook-registration";
 import { WEBHOOK_EVENTS_VERSION } from "./webhook-setup";
 import { classifyWebhookSetupFailure } from "./webhook-setup-failure";
@@ -610,6 +610,12 @@ export function createRemoteHookRegistration(
         !row.webhookCutoverIntegrationId
       )
         return { kind: "skip", outcome: "registered" };
+
+      if (row.gitProvider === "github") {
+        const retention = await retainPatHook(tx, row, ref, prepared.credentialWitness);
+        if (retention.kind === "retained") return { kind: "skip", outcome: "registered" };
+        if (retention.kind === "pending") return retention;
+      }
 
       if (row.webhookId) {
         const previous = installedTarget(row);
