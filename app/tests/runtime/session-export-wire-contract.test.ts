@@ -16,8 +16,8 @@
  *     the builder and the test in one edit; a literal string will not.
  *  2. **Agreement with the Rust struct**, read from the actual source. Every
  *     field the TS side emits must appear as a `#[serde(rename = "...")]` (or
- *     as an already-camelCase field name) in the Rust variant, and the two
- *     nullable fields must be `Option<...>` there.
+ *     as an already-camelCase field name) in the Rust variant. Nullable fields
+ *     and optional execution hints must map to `Option<...>`.
  *
  * The Rust half is asserted by inspection of the source rather than by running
  * cargo: this suite is `pnpm test`, and the runtime's own decoder tests already
@@ -34,7 +34,7 @@ const ARGS = {
   agentId: "42",
   adapter: "codex" as const,
   sessionId: "0198f4b2-1234-7000-8000-000000000000",
-  repoUrl: "git@example.com:acme/app.git",
+  repoUrl: "https://github.com/acme/app.git",
   exportId: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
   eventsUrl: "http://127.0.0.1:3000/api/session-export/01ARZ3NDEKTSV4RRFFQ69G5FAV/events?token=t",
   uploadUrl: "http://127.0.0.1:3000/api/session-export/01ARZ3NDEKTSV4RRFFQ69G5FAV?token=t",
@@ -60,7 +60,7 @@ describe("ExportAgentSession — serialized wire shape", () => {
         '"agentId":"42",' +
         '"adapter":"codex",' +
         '"sessionId":"0198f4b2-1234-7000-8000-000000000000",' +
-        '"repoUrl":"git@example.com:acme/app.git",' +
+        '"repoUrl":"https://github.com/acme/app.git",' +
         '"exportId":"01ARZ3NDEKTSV4RRFFQ69G5FAV",' +
         '"eventsUrl":"http://127.0.0.1:3000/api/session-export/01ARZ3NDEKTSV4RRFFQ69G5FAV/events?token=t",' +
         '"uploadUrl":"http://127.0.0.1:3000/api/session-export/01ARZ3NDEKTSV4RRFFQ69G5FAV?token=t",' +
@@ -69,11 +69,8 @@ describe("ExportAgentSession — serialized wire shape", () => {
   });
 
   it("sends explicit nulls, never omits the nullable fields", () => {
-    // Load-bearing. The Rust `session_id` / `repo_url` are `Option<String>`
-    // WITHOUT `#[serde(default)]`, so serde requires the keys to be present
-    // even when they are null. A builder that dropped them (or a JSON layer
-    // that stripped nulls) would make every session-less or repo-less export
-    // fail to decode on the runtime.
+    // The control-plane schema requires these two keys even for scratch
+    // sessions, independently of serde's handling of missing Option fields.
     const json = JSON.stringify(
       exportAgentSessionCommand({ ...ARGS, sessionId: null, repoUrl: null }),
     );
@@ -90,6 +87,16 @@ describe("ExportAgentSession — serialized wire shape", () => {
       "uploadUrl",
       "manifest",
     ]);
+    expect(
+      runtimeCommandBodySchema.safeParse({
+        ...exportAgentSessionCommand(ARGS),
+        sessionId: undefined,
+      }).success,
+    ).toBe(false);
+    expect(
+      runtimeCommandBodySchema.safeParse({ ...exportAgentSessionCommand(ARGS), repoUrl: undefined })
+        .success,
+    ).toBe(false);
   });
 
   it("round-trips through the control plane's own strict schema", () => {
@@ -97,6 +104,25 @@ describe("ExportAgentSession — serialized wire shape", () => {
       JSON.parse(JSON.stringify(exportAgentSessionCommand(ARGS))),
     );
     expect(parsed.success).toBe(true);
+  });
+
+  it("preserves v36 execution hints and refuses an owner for the wrong endpoint", () => {
+    const command = exportAgentSessionCommand(ARGS);
+    const hints = {
+      verifiedOwner: { provider: "github", forgeOrigin: "https://github.com", repositoryId: "7" },
+      worktreePath: "/repos/worktrees/github.com-acme-app/42",
+    };
+    const wire = { ...command, ...hints };
+    expect(runtimeCommandBodySchema.parse(wire)).toEqual(wire);
+    expect(
+      runtimeCommandBodySchema.safeParse({ ...wire, repoUrl: "https://gitlab.example/acme/app" })
+        .success,
+    ).toBe(false);
+    expect(runtimeCommandBodySchema.safeParse({ ...wire, repoUrl: null }).success).toBe(false);
+    expect(
+      runtimeCommandBodySchema.safeParse({ ...command, repoUrl: "git@example.com:acme/app.git" })
+        .success,
+    ).toBe(false);
   });
 });
 
@@ -109,6 +135,8 @@ describe("ExportAgentSession — TS zod schema vs the Rust decoder", () => {
       "adapter",
       "sessionId",
       "repoUrl",
+      "verifiedOwner",
+      "worktreePath",
       "exportId",
       "eventsUrl",
       "uploadUrl",
@@ -116,25 +144,23 @@ describe("ExportAgentSession — TS zod schema vs the Rust decoder", () => {
     ]) {
       // Either an explicit serde rename, or a Rust field name that is already
       // the wire name (`adapter`, `manifest`).
-      const renamed = variant.includes(`#[serde(rename = "${field}")]`);
+      const renamed = new RegExp(`#\\[serde\\(rename = "${field}"(?:, default)?\\)\\]`).test(
+        variant,
+      );
       const bare = new RegExp(`^\\s{8}${field}: `, "m").test(variant);
       expect(renamed || bare, `Rust wire.rs is missing field "${field}"`).toBe(true);
     }
   });
 
-  it("agrees on which two fields are nullable", () => {
-    // TS: `.nullable()` on sessionId and repoUrl only. Rust must match, or a
-    // legitimately session-less export becomes an undecodable command.
+  it("uses Option for nullable values and optional execution hints only", () => {
     expect(variant).toMatch(/session_id: Option<String>/);
     expect(variant).toMatch(/repo_url: Option<String>/);
-    // …and nothing else is optional, so a missing required field is a decode
-    // error rather than a silent `None` the runtime would misread as "scratch
-    // workspace" or "no session".
-    expect(variant.match(/Option</g)).toHaveLength(2);
-    expect(variant).not.toContain("serde(default)");
+    expect(variant).toMatch(/verified_owner: Option<VerifiedRepoOwner>/);
+    expect(variant).toMatch(/worktree_path: Option<String>/);
+    expect(variant.match(/Option</g)).toHaveLength(4);
   });
 
-  it("carries the eight fields through to the engine-facing Command enum", () => {
+  it("carries all fields through to the engine-facing Command enum", () => {
     // `wire.rs` decoding correctly is not enough — the mapping into
     // `types::command::Command` is a second, hand-written field list, and a
     // field dropped there is silently ignored rather than rejected.
@@ -150,6 +176,8 @@ describe("ExportAgentSession — TS zod schema vs the Rust decoder", () => {
       "adapter",
       "session_id",
       "repo_url",
+      "verified_owner",
+      "worktree_path",
       "export_id",
       "events_url",
       "upload_url",

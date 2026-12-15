@@ -73,6 +73,9 @@ describe("isNonPersistedQuery", () => {
       "task.documentsSlice",
       "task.getValidationTarget",
       "task.projectSetupSlice",
+      "task.repositorySetup",
+      "project.listRepoFiles",
+      "project.checkBranchExists",
       "task.childrenSlice",
     ]) {
       expect(isNonPersistedQuery(key(path, { taskId: "t-1" }))).toBe(true);

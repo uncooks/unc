@@ -1,3 +1,4 @@
+import { setupActorSchema, lockSetupDispatch, type SetupActor } from "./setup-actor";
 import {
   createSendWitness,
   withUnsentDispatchContention,
@@ -76,7 +77,7 @@ import {
 } from "@/server/git/webhook-registration";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
-import { bindingMatches, gitTokenBinding, type SealedEnvelope } from "@/lib/sealed-secret";
+import { bindingMatches, gitTransportTokenBinding, type SealedEnvelope } from "@/lib/sealed-secret";
 import {
   accounts,
   projects,
@@ -129,7 +130,12 @@ import {
   CommandPayloadTooLargeError,
 } from "@/server/runtime/connection";
 import { SessionSupersededError } from "@/server/runtime/session-authority";
-import { parseGitHubRepoUrl, parseGitLabRepoUrl, sameRepositoryUrl } from "@/server/git/repo-url";
+import {
+  effectiveGitRepoUrl,
+  parseGitHubRepoUrl,
+  parseGitLabRepoUrl,
+  sameRepositoryUrl,
+} from "@/server/git/repo-url";
 import { isRuntimeConnectedDb } from "@/server/runtime/presence";
 import {
   providerOpResultSchemas,
@@ -159,6 +165,7 @@ export interface HookCleanupLeaseOwner {
 }
 interface ProviderSnapshot {
   remote?: RemoteAnchor;
+  setupActor?: SetupActor;
   frozenForgeAuthority?: ForgeFrozenAuthority;
   webhookFence?: WebhookRegistrationFence;
   hookCleanup?: HookCleanupLeaseOwner;
@@ -425,6 +432,10 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       const credential =
         (attempt === 0 ? initialCredential : undefined) ??
         (await this.resolveOperationCredential(op, attempt > 0));
+      const endpoint = new URL(effectiveGitRepoUrl(this.snapshot.repoUrl));
+      // Host-scoped operations carry a bare origin; repository operations
+      // carry the full effective route.
+      const repoUrl = endpoint.pathname === "/" ? endpoint.origin : endpoint.href;
       const sendAttempt = async (): Promise<T> => {
         const matchesProvider =
           this.snapshot.provider === "github"
@@ -434,7 +445,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         if (
           !matchesProvider ||
           (credential.envelope.bind.purpose === "git-token" &&
-            !bindingMatches(credential.envelope.bind, gitTokenBinding(this.snapshot.repoUrl)))
+            !bindingMatches(credential.envelope.bind, gitTransportTokenBinding(repoUrl)))
         )
           throw new ProviderCredentialBindingError();
         await validateGitCredentialEnvelope(this.db, {
@@ -460,6 +471,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
           ? remoteDispatchPolicy.fence(context, {
               ...common,
               anchor: remote,
+              setupActor: this.snapshot.setupActor,
               kid: credential.envelope.kid,
               expiresAt: credential.expiresAt?.getTime() ?? null,
             })
@@ -479,7 +491,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
           {
             type: "ProviderOp",
             provider: this.snapshot.provider,
-            repoUrl: this.snapshot.repoUrl,
+            repoUrl,
             token: credential.envelope,
             authScheme: credential.authScheme,
             deadlineMs,
@@ -716,7 +728,10 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
     );
   }
   checkBranch(branch: string) {
-    return this.run({ type: "checkBranch", branch }, providerOpResultSchemas.checkBranch);
+    return this.run(
+      { type: "checkBranch", branch, ...this.frozenPermissionIdentity() },
+      providerOpResultSchemas.checkBranch,
+    );
   }
   pushBranch(input: Types.PushBranchInput) {
     return this.run({ type: "pushBranch", ...input }, providerOpResultSchemas.pushBranch);
@@ -1033,7 +1048,10 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
     );
   }
   listFiles(input: Types.ListFilesInput) {
-    return this.run({ type: "listRepoFiles", ...input }, providerOpResultSchemas.listRepoFiles);
+    return this.run(
+      { type: "listRepoFiles", ...input, ...this.frozenPermissionIdentity() },
+      providerOpResultSchemas.listRepoFiles,
+    );
   }
   listOpenMergeRequests(input: { targetBranch: string }) {
     return this.run(
@@ -1132,6 +1150,7 @@ interface SnapshotProviderInput {
   forgeRepoId?: string | null;
   taskId?: string;
   actor: GitActor;
+  setupActor?: SetupActor;
   credential?: ResolvedGitCredential;
 }
 
@@ -1152,6 +1171,7 @@ export async function createGitProviderForSnapshot(
     webhookFence: snapshot.webhookFence,
     hookCleanup: snapshot.hookCleanup,
     verificationEnvelope: snapshot.envelope,
+    setupActor: snapshot.setupActor,
     resolve: (op, operation, fresh, targetKind) => {
       if (
         snapshot.provider === "github" &&
@@ -1447,6 +1467,7 @@ const providerDispatchPolicy = defineDispatchPolicy(
       id: z.string(),
     }),
     snapshot: z.object({
+      setupActor: setupActorSchema.optional(),
       frozenForgeAuthority: forgeFrozenAuthoritySchema.optional(),
       accountId: z.string(),
       provider: z.enum(["github", "gitlab"]),
@@ -1510,6 +1531,8 @@ const providerDispatchPolicy = defineDispatchPolicy(
         withLockSite("provider dispatch fence", () =>
           db.transaction(async (tx) => {
             await prepareProviderDispatchAccount(tx, snapshot.accountId);
+            if (snapshot.setupActor)
+              await lockSetupDispatch(tx, snapshot.accountId, snapshot.setupActor);
             await authority.assertHeld(tx);
             // Only installation/grant authority precedes runtime ownership. Frozen
             // project and credential locks belong after runtime admission.
@@ -1715,7 +1738,9 @@ function checkRemoteOperation(anchor: RemoteAnchor, op: ProviderOperation) {
         return;
     }
   } else if (
-    (op.type === "checkUserPushAccess" ||
+    (op.type === "checkBranch" ||
+      op.type === "listRepoFiles" ||
+      op.type === "checkUserPushAccess" ||
       op.type === "branch_rules" ||
       op.type === "getPullRequest" ||
       op.type === "findPullRequests") &&
@@ -1732,6 +1757,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
   z.strictObject({
     runtime: z.strictObject({ id: z.string() }),
     anchor: z.lazy(() => remoteAnchorSchema),
+    setupActor: setupActorSchema.optional(),
     kid: z.string(),
     expiresAt: z.number().nullable(),
     op: providerOperationSchema,
@@ -1740,7 +1766,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
   }),
   async (
     { db, authority },
-    { runtime, anchor, kid, expiresAt, op, deadlineAt, nonWaiting },
+    { runtime, anchor, setupActor, kid, expiresAt, op, deadlineAt, nonWaiting },
     dispatch,
   ) => {
     if (!dispatch) return;
@@ -1753,6 +1779,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
         withLockSite("remote provider dispatch", () =>
           db.transaction(async (tx) => {
             await lockRemoteCoverage(tx, anchor.accountId, async () => {
+              if (setupActor) await lockSetupDispatch(tx, anchor.accountId, setupActor);
               await lockRuntimeAuthorityGates(tx, [runtime.id], "share", { noWait: true });
               await authority.assertHeld(tx);
             });

@@ -1,3 +1,8 @@
+import {
+  EXECUTION_REPO_INVALIDATED,
+  readInvalidatedSessionOwner,
+} from "@/server/engine/agent-execution-repo";
+import { purgeRepository, type SessionPurgeOwner } from "@/server/engine/session-purge-owner";
 import { isDeepStrictEqual } from "node:util";
 import {
   runtimeProcessingFailurePayloadSchema,
@@ -714,7 +719,6 @@ async function runGuardedTerminalCommandInTransaction(
   const [lockedTask] = await tx
     .select({
       task: tasks,
-      repoUrl: projects.repoUrl,
       ...goalChildInputPresence(tx, input.taskId, sql`"tasks"."parent_task_id"`),
     })
     .from(tasks)
@@ -723,7 +727,6 @@ async function runGuardedTerminalCommandInTransaction(
     .for(TASK_ROW_LOCK, { of: tasks })
     .limit(1);
   if (lockedTask === undefined) throw new Error("task not found");
-  const projectRef = { repoUrl: lockedTask.repoUrl };
   const task = lockedTask.task;
   assertGoalChildEntry(tx, task.id, task.parentTaskId);
   const [stateRow] = await tx
@@ -849,7 +852,9 @@ async function runGuardedTerminalCommandInTransaction(
   const needsCleanup = sql<boolean>`(${or(
     isNotNull(agents.runtimeId),
     ne(agents.worktreePath, ""),
-    ...(input.cleanup?.purgeSessions ? [isNotNull(agents.sessionId)] : []),
+    ...(input.cleanup?.purgeSessions
+      ? [isNotNull(agents.sessionId), isNotNull(agents.turnIncarnationId)]
+      : []),
     sql`(${agents.pid} IS NOT NULL OR ${agents.state} NOT IN ('unknown', 'errored'))`,
   )})`;
   const hasRetryMarker = sql<boolean>`(${or(
@@ -868,6 +873,7 @@ async function runGuardedTerminalCommandInTransaction(
       wireName: agents.wireName,
       executionRepo: agents.executionRepo,
       sessionId: agents.sessionId,
+      errorType: agents.errorType,
       needsCleanup,
       hasRetryMarker,
     })
@@ -1062,6 +1068,38 @@ async function runGuardedTerminalCommandInTransaction(
     ...retentionStopIntents,
   ];
   if (input.cleanup?.purgeSessions || input.cleanup?.deleteAllUploads) {
+    const sessionOwners: SessionPurgeOwner[] = [];
+    if (input.cleanup.purgeSessions) {
+      for (const agent of cleanupOwners) {
+        if (
+          agent.runtimeId === null &&
+          agent.worktreePath === "" &&
+          agent.sessionId === null &&
+          agent.spawnIncarnationId === null
+        )
+          continue;
+        const address = {
+          agentId: agent.id,
+          runtimeId: agent.runtimeId,
+          worktreePath: agent.worktreePath,
+          ...purgeRepository(agent.executionRepo),
+        };
+        if (agent.errorType === EXECUTION_REPO_INVALIDATED) {
+          const invalidated = await readInvalidatedSessionOwner(tx, {
+            ...agent,
+            taskId: task.id,
+            turnIncarnationId: agent.spawnIncarnationId,
+          });
+          sessionOwners.push(invalidated?.owner ?? address);
+        } else {
+          sessionOwners.push({
+            ...address,
+            executionGeneration: agent.executionGeneration,
+            spawnIncarnationId: agent.spawnIncarnationId,
+          });
+        }
+      }
+    }
     effects = [
       ...effects,
       {
@@ -1069,22 +1107,12 @@ async function runGuardedTerminalCommandInTransaction(
         target: input.taskId,
         payload: {
           ...(input.cleanup.deleteAllUploads ? { deleteAllUploads: true } : {}),
-          sessionOwners: input.cleanup.purgeSessions
-            ? cleanupOwners.flatMap((agent) => {
-                if (agent.runtimeId === null) return [];
-                const repoUrl =
-                  agent.executionRepo?.kind === "git"
-                    ? agent.executionRepo.repoUrl
-                    : agent.executionRepo?.kind === "scratch"
-                      ? null
-                      : projectRef.repoUrl;
-                return [{ agentId: agent.id, runtimeId: agent.runtimeId, repoUrl }];
-              })
-            : [],
+          sessionOwners,
         },
       },
     ];
   }
+
   if (
     retainedScratchOwnerIds.size === 0 &&
     !reclaimFailedWorktrees &&

@@ -106,6 +106,24 @@ function mkWirePath(repo: string, agentId: number): string {
   return `/data/repos/worktrees/${repo}/${String(agentId)}`;
 }
 
+async function assignSweepOwner(
+  db: TestDb,
+  taskId: string,
+  runtimeId: string,
+  bucket: string | null = "r",
+): Promise<void> {
+  await db
+    .update(agents)
+    .set({
+      runtimeId,
+      worktreePath:
+        bucket === null
+          ? ""
+          : sql`'/data/repos/worktrees/' || ${bucket} || '/' || ${agents.id}::text`,
+    })
+    .where(eq(agents.taskId, taskId));
+}
+
 function tally(measuredBytes: number, measured: number, unmeasured: number): ByteTally {
   return { measuredBytes, measured, unmeasured };
 }
@@ -331,7 +349,9 @@ describe("sweepWorktrees: sizeBytes:null end-to-end — never lies as '0 bytes r
       });
       await setClosedTaskState(db, s.taskId, AGED_FINISHED_AT());
 
-      vi.mocked(getConnectedRuntimeIds).mockReturnValue(["rt-null-size"]);
+      const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
+      await assignSweepOwner(db, s.taskId, runtimeId);
+      vi.mocked(getConnectedRuntimeIds).mockReturnValue([runtimeId]);
       const entry: WorktreeEntry = {
         repo: "r",
         agentId: s.coordinator.id,
@@ -475,7 +495,7 @@ describe("sweepWorktrees: orphan deletion — repoUrl entirely absent from the w
         expect(command !== undefined && "expectedExecutionGeneration" in command).toBe(false);
       }
 
-      // --- sub-case: a non-orphan (surviving agents row) still sends repoUrl on the wire ---
+      // An owned workspace supplies exact execution identity alongside the opaque path.
       {
         const s = await scaffoldTask(db, {
           withWorker: false,
@@ -484,7 +504,9 @@ describe("sweepWorktrees: orphan deletion — repoUrl entirely absent from the w
         });
         await setClosedTaskState(db, s.taskId, AGED_FINISHED_AT());
 
-        vi.mocked(getConnectedRuntimeIds).mockReset().mockReturnValue(["rt-owned"]);
+        const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
+        await assignSweepOwner(db, s.taskId, runtimeId);
+        vi.mocked(getConnectedRuntimeIds).mockReset().mockReturnValue([runtimeId]);
         const entry: WorktreeEntry = {
           repo: "r",
           agentId: s.coordinator.id,
@@ -505,11 +527,12 @@ describe("sweepWorktrees: orphan deletion — repoUrl entirely absent from the w
         expect(calls).toHaveLength(1);
         expect(calls[0]?.command).toMatchObject({
           type: "RemoveWorktree",
-          repoUrl: "https://github.com/o/r",
           worktreePath: entry.path,
           expectedAgentId: String(s.coordinator.id),
           expectedExecutionGeneration: 0,
+          expectedSpawnIncarnationId: TEST_SPAWN_INCARNATION,
         });
+        expect(calls[0]?.command).not.toHaveProperty("repoUrl");
       }
     } finally {
       await destroyTestDatabase(pglite);
@@ -518,6 +541,75 @@ describe("sweepWorktrees: orphan deletion — repoUrl entirely absent from the w
 });
 
 describe("sweepWorktrees: owner rechecked at the send", () => {
+  it("only sends the exact reported path on the owning runtime across split pages", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, {
+        withWorker: false,
+        taskStatus: "completed",
+        coordinatorState: "unknown",
+      });
+      const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
+      const { runtimeId: otherRuntimeId } = await createTestRuntime(db, { accountId: s.accountId });
+      const bucket = `repo-v1-${"a".repeat(64)}`;
+      await setClosedTaskState(db, s.taskId, AGED_FINISHED_AT());
+      await assignSweepOwner(db, s.taskId, runtimeId, bucket);
+      const entry: WorktreeEntry = {
+        repo: bucket,
+        agentId: s.coordinator.id,
+        sizeBytes: null,
+        hasGitdir: true,
+        path: mkWirePath(bucket, s.coordinator.id),
+      };
+      const conflicting = {
+        ...entry,
+        repo: "legacy-bucket",
+        path: mkWirePath("legacy-bucket", s.coordinator.id),
+      };
+      expect(pathMatchesEntry(conflicting.path, conflicting)).toBe(true);
+
+      vi.mocked(getConnectedRuntimeIds).mockReturnValue([otherRuntimeId, runtimeId]);
+      vi.mocked(sendRuntimeCommand).mockImplementation((target, command) => {
+        if (command.type === "ListWorktrees" && command.checkPaths)
+          return Promise.resolve(
+            ack({
+              entries: [],
+              unparsed: [],
+              nextCursor: null,
+              missingPaths: [],
+              artifactFreePaths: [],
+            }),
+          );
+        if (command.type !== "ListWorktrees") return Promise.resolve(ack({}));
+        if (target === otherRuntimeId) return Promise.resolve(listWorktreesAck([entry]));
+        return Promise.resolve(
+          command.cursor === undefined
+            ? listWorktreesAck([conflicting], [], "exact")
+            : listWorktreesAck([entry]),
+        );
+      });
+
+      const summary = await sweepWorktrees(db);
+
+      expect(summary.entriesSeen).toBe(3);
+      expect(summary.deleted).toBe(1);
+      expect(removeWorktreeCalls()).toEqual([
+        {
+          runtimeId,
+          command: {
+            type: "RemoveWorktree",
+            worktreePath: entry.path,
+            expectedAgentId: String(entry.agentId),
+            expectedExecutionGeneration: 0,
+            expectedSpawnIncarnationId: TEST_SPAWN_INCARNATION,
+          },
+        },
+      ]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   // The runtime deletes whatever exact owner the control plane names once
   // nothing runs in the tree, so a verdict taken during the scan must still hold
   // when the RemoveWorktree goes out. The second runtime's scan is the window:
@@ -543,6 +635,10 @@ describe("sweepWorktrees: owner rechecked at the send", () => {
         coordinatorState: "unknown",
       });
       await setClosedTaskState(db, untouched.taskId, AGED_FINISHED_AT());
+      const { runtimeId } = await createTestRuntime(db, { accountId: replaced.accountId });
+      for (const owner of [replaced, reopened, untouched]) {
+        await assignSweepOwner(db, owner.taskId, runtimeId);
+      }
 
       const entries: WorktreeEntry[] = [replaced, reopened, untouched].map((s) => ({
         repo: "r",
@@ -551,10 +647,10 @@ describe("sweepWorktrees: owner rechecked at the send", () => {
         hasGitdir: true,
         path: mkWirePath("r", s.coordinator.id),
       }));
-      vi.mocked(getConnectedRuntimeIds).mockReturnValue(["rt-owner", "rt-later"]);
-      vi.mocked(sendRuntimeCommand).mockImplementation(async (runtimeId, command) => {
+      vi.mocked(getConnectedRuntimeIds).mockReturnValue([runtimeId, "rt-later"]);
+      vi.mocked(sendRuntimeCommand).mockImplementation(async (target, command) => {
         if (command.type !== "ListWorktrees") return ack({});
-        if (runtimeId === "rt-owner") return listWorktreesAck(entries);
+        if (target === runtimeId) return listWorktreesAck(entries);
         // A follow-up respawns one agent into its kept tree under a new
         // incarnation and reopens the other task, while the pass still scans.
         await db
@@ -589,8 +685,8 @@ describe("sweepWorktrees: owner rechecked at the send", () => {
   });
 });
 
-describe("sweepWorktrees: immutable execution repository", () => {
-  it("prunes an aged scoped agent from its target bare repo even after host metadata differs", async () => {
+describe("sweepWorktrees: scoped agent workspace", () => {
+  it("passes the exact reported workspace without deriving a repository from host metadata", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, {
@@ -629,7 +725,9 @@ describe("sweepWorktrees: immutable execution repository", () => {
         where id = ${s.coordinator.id}
       `);
 
-      vi.mocked(getConnectedRuntimeIds).mockReturnValue(["rt-scoped-sweep"]);
+      const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
+      await assignSweepOwner(db, s.taskId, runtimeId, "sweep");
+      vi.mocked(getConnectedRuntimeIds).mockReturnValue([runtimeId]);
       const entry: WorktreeEntry = {
         repo: "sweep",
         agentId: s.coordinator.id,
@@ -646,12 +744,13 @@ describe("sweepWorktrees: immutable execution repository", () => {
 
       const removes = removeWorktreeCalls();
       expect(removes).toHaveLength(1);
-      expect(removes[0]?.runtimeId).toBe("rt-scoped-sweep");
+      expect(removes[0]?.runtimeId).toBe(runtimeId);
       expect(removes[0]?.command).toMatchObject({
         type: "RemoveWorktree",
-        repoUrl: "https://github.com/target/sweep",
         worktreePath: entry.path,
+        expectedAgentId: String(entry.agentId),
       });
+      expect(removes[0]?.command).not.toHaveProperty("repoUrl");
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -930,9 +1029,9 @@ describe("sweepWorktrees: blanked worktreePath (review.ts follow-up reopen)", ()
       await setClosedTaskState(db, s.taskId, AGED_FINISHED_AT());
       // Mirrors reopenCompletedTaskForAgent (review.ts:482): worktreePath blanked
       // to "" while the DB row otherwise stays live/valid.
-      await db.update(agents).set({ worktreePath: "" }).where(eq(agents.id, s.coordinator.id));
-
-      vi.mocked(getConnectedRuntimeIds).mockReturnValue(["rt-blank"]);
+      const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
+      await assignSweepOwner(db, s.taskId, runtimeId, null);
+      vi.mocked(getConnectedRuntimeIds).mockReturnValue([runtimeId]);
       const runtimePath = mkWirePath("r", s.coordinator.id);
       const entry: WorktreeEntry = {
         repo: "r",
@@ -960,9 +1059,11 @@ describe("sweepWorktrees: blanked worktreePath (review.ts follow-up reopen)", ()
       // never from the (blanked) DB column.
       expect(calls[0]?.command).toMatchObject({
         type: "RemoveWorktree",
-        repoUrl: "https://github.com/o/r",
         worktreePath: runtimePath,
+        expectedAgentId: String(s.coordinator.id),
+        expectedSpawnIncarnationId: TEST_SPAWN_INCARNATION,
       });
+      expect(calls[0]?.command).not.toHaveProperty("repoUrl");
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -1024,6 +1125,8 @@ describe("sweepWorktrees: per-run delete cap — fully measured (largest-first)"
       }));
       const inserted = await db.insert(agents).values(rows).returning({ id: agents.id });
       expect(inserted).toHaveLength(total);
+      const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
+      await assignSweepOwner(db, s.taskId, runtimeId);
 
       const entries: WorktreeEntry[] = inserted.map((row, i) => ({
         repo: "r",
@@ -1033,7 +1136,7 @@ describe("sweepWorktrees: per-run delete cap — fully measured (largest-first)"
         path: mkWirePath("r", row.id),
       }));
 
-      vi.mocked(getConnectedRuntimeIds).mockReturnValue(["rt-cap"]);
+      vi.mocked(getConnectedRuntimeIds).mockReturnValue([runtimeId]);
       vi.mocked(sendRuntimeCommand).mockImplementation((_runtimeId, command) => {
         if (command.type === "ListWorktrees") return Promise.resolve(listWorktreesAck(entries));
         return Promise.resolve(ack({}));
@@ -1097,6 +1200,8 @@ describe("sweepWorktrees: per-run delete cap — unmeasured (production default)
         turnIncarnationId: TEST_SPAWN_INCARNATION,
       }));
       const inserted = await db.insert(agents).values(rows).returning({ id: agents.id });
+      const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
+      await assignSweepOwner(db, s.taskId, runtimeId);
 
       // Deliberately give the non-orphans the SMALLEST agentIds (they were
       // inserted first) and the orphans much LARGER, made-up agentIds — if the
@@ -1119,7 +1224,7 @@ describe("sweepWorktrees: per-run delete cap — unmeasured (production default)
       }));
       const allEntries = [...nonOrphanEntries, ...orphanEntries];
 
-      vi.mocked(getConnectedRuntimeIds).mockReturnValue(["rt-cap-proxy"]);
+      vi.mocked(getConnectedRuntimeIds).mockReturnValue([runtimeId]);
       vi.mocked(sendRuntimeCommand).mockImplementation((_runtimeId, command) => {
         if (command.type === "ListWorktrees") return Promise.resolve(listWorktreesAck(allEntries));
         return Promise.resolve(ack({}));
@@ -1301,7 +1406,15 @@ describe("sweepWorktrees: runtime enumeration failures don't abort the sweep", (
       });
       await setClosedTaskState(db, s.taskId, AGED_FINISHED_AT());
 
-      vi.mocked(getConnectedRuntimeIds).mockReturnValue(["rt-throw", "rt-malformed", "rt-healthy"]);
+      const { runtimeId: healthyRuntimeId } = await createTestRuntime(db, {
+        accountId: s.accountId,
+      });
+      await assignSweepOwner(db, s.taskId, healthyRuntimeId);
+      vi.mocked(getConnectedRuntimeIds).mockReturnValue([
+        "rt-throw",
+        "rt-malformed",
+        healthyRuntimeId,
+      ]);
       const healthyEntry: WorktreeEntry = {
         repo: "r",
         agentId: s.coordinator.id,
@@ -1813,6 +1926,7 @@ describe("sweepWorktrees: worktreePath clearing", () => {
           taskStatus: "completed",
         });
         await setClosedTaskState(db, s.taskId, AGED_FINISHED_AT());
+        await assignSweepOwner(db, s.taskId, runtimeId);
 
         vi.mocked(getConnectedRuntimeIds).mockReset().mockReturnValue([runtimeId]);
         // The tree is still on disk and corroborates its entry, so the classifier

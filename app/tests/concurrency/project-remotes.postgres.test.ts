@@ -1,5 +1,13 @@
 import { createHash, createHmac } from "node:crypto";
+import { lockRemoteSettings, removalBlockers } from "@/server/git/remote-settings";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute, join } from "node:path";
+import { z } from "zod";
+import type { JsonValue } from "@/lib/json-value";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
+import { importExecutionRepoOwner } from "@/server/engine/execution-repo-owner-import";
 import { offlineBackfill } from "@/server/git/offline-backfill";
 import { digest, originalPatAuthority, originalWebhookRemote } from "@/server/git/legacy-authority";
 import { rotateAppSecrets } from "@/server/app-secrets/rotate";
@@ -63,6 +71,7 @@ import {
   projectBranchRules,
   projectWebhookRegistrations,
   agents,
+  gitPushRequests,
   accountIntegrations,
   accountIntegrationProjects,
   integrationChangeEvents,
@@ -104,6 +113,7 @@ import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { signalEnvelope } from "../helpers/runtime-signal";
 import WebSocket from "../helpers/runtime-test-websocket";
 import { startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
+import { verifiedRepositoryOwnerSchema } from "@/server/git/verified-repository-owner";
 
 const owner = { accountId: "account", projectId: "one" };
 
@@ -187,6 +197,114 @@ describePostgres("project remote storage", () => {
     await env.destroy();
   });
 
+  it("releases abandoned history after actual worktree cleanup without a user cleanup command", async () => {
+    const fixture = await seedProjectFixture(first);
+    const { db } = first;
+    const remote = await db.transaction((tx) => insertProjectRemote(tx, { ...repo, ...fixture }));
+    const taskId = await insertTaskWithBaselineState(first, fixture, { number: 1 });
+    await first.query("update tasks set remote_id=$2 where id=$1", [taskId, remote.id]);
+    await first.query(
+      "update task_states set phase='closed', outcome='abandoned',closure_cause='user',finished_at=now() where task_id=$1",
+      [taskId],
+    );
+    await db.insert(agents).values({
+      taskId,
+      roleId: fixture.roleId,
+      state: "unknown",
+      agentConfig: { type: "claude", model: "sonnet" },
+      worktreePath: "/worktree",
+      branchName: "local",
+      wireName: "worker",
+      executionProjectId: fixture.projectId,
+      executionRepo: {
+        kind: "git",
+        projectId: fixture.projectId,
+        repoUrl: remote.repoUrl,
+        gitProvider: "github",
+        defaultBranch: "trunk",
+        readOnly: false,
+      },
+    });
+    const blockers = () =>
+      db.transaction(async (tx) =>
+        removalBlockers(tx, await lockRemoteSettings(tx, fixture), remote),
+      );
+    expect(await blockers()).toContainEqual(expect.stringMatching(/workspace cleanup/));
+    await db.update(agents).set({ worktreePath: "", pid: null }).where(eq(agents.taskId, taskId));
+    expect(await blockers()).toEqual([]);
+  });
+
+  it("blocks only matching linked work, pending effects, hook ownership and suspended Forge", async () => {
+    const { db } = first;
+    const a = await db.transaction((tx) => insertProjectRemote(tx, repo));
+    const b = await db.transaction((tx) => insertProjectRemote(tx, other));
+    const check = (id: string) =>
+      db.transaction(async (tx) => {
+        const settings = await lockRemoteSettings(tx, owner);
+        const row = settings.rows.find((r) => r.id === id);
+        if (!row) throw new Error("Missing test remote");
+        return removalBlockers(tx, settings, row);
+      });
+    const fixture = await seedProjectFixture(first);
+    const taskId = await insertTaskWithBaselineState(first, fixture, { number: 1 });
+    await db.insert(agents).values({
+      taskId,
+      roleId: fixture.roleId,
+      state: "idle",
+      agentConfig: { type: "claude", model: "sonnet" },
+      worktreePath: "",
+      branchName: "local",
+      wireName: "reader",
+      executionProjectId: owner.projectId,
+      executionRepo: {
+        kind: "git",
+        projectId: owner.projectId,
+        repoUrl: a.repoUrl,
+        gitProvider: "github",
+        defaultBranch: "trunk",
+        readOnly: true,
+      },
+    });
+    expect(await check(a.id)).toContainEqual(expect.stringMatching(/linked/));
+    expect(await check(b.id)).toEqual([]);
+    // A linked workspace retains its immutable owner even across a rename.
+    await first.query(
+      "update agents set execution_repo=execution_repo || $1::jsonb where task_id=$2",
+      [
+        JSON.stringify({
+          repoUrl: b.repoUrl,
+          effectiveRepoUrl: b.repoUrl,
+          verifiedOwner: { provider: "github", forgeOrigin: a.origin, repositoryId: a.forgeRepoId },
+        }),
+        taskId,
+      ],
+    );
+    expect(await check(a.id)).toContainEqual(expect.stringMatching(/linked/));
+    expect(await check(b.id)).toEqual([]);
+    await insertPendingEffect(first, {
+      taskId,
+      lifecycleEventId: await loadBaselineLifecycleEvent(first, taskId),
+      kind: "runtime_wake",
+      target: "reader",
+    });
+    expect(await check(a.id)).toContainEqual(expect.stringMatching(/pending task/));
+    await first.query(
+      "update project_git_remotes set webhook_id='99', forge_automation='{}' where id=$1",
+      [b.id],
+    );
+    expect(await check(b.id)).toEqual([
+      expect.stringMatching(/Disconnect Forge/),
+      expect.stringMatching(/webhook/),
+    ]);
+    await first.query(
+      "update project_git_remotes set webhook_id=null, forge_automation=null where id=$1",
+      [b.id],
+    );
+    await first.query(
+      "insert into project_hook_reconciles(project_id,due_at) values ('one',now())",
+    );
+    expect(await check(b.id)).toEqual([expect.stringMatching(/hook reconcile/)]);
+  });
   it("serializes first attachments, default switch and retirement while retaining pinned history", async () => {
     const { db } = first;
     const second = await env.session("second");
@@ -1087,6 +1205,240 @@ describePostgres("project remote storage", () => {
         setTestDb(null);
       }
     },
+  );
+
+  // Cross-stack gate: build repo_store_preflight with Cargo, then invoke this
+  // spec with UNC_REPO_STORE_PREFLIGHT_BIN set to the absolute binary path.
+  const preflightBin = process.env.UNC_REPO_STORE_PREFLIGHT_BIN;
+  it.skipIf(preflightBin === undefined)(
+    "cuts over counted v35 SSH and a surviving parked alias before fencing the PAT baseline",
+    async () => {
+      if (!preflightBin || !isAbsolute(preflightBin))
+        throw new Error(
+          "UNC_REPO_STORE_PREFLIGHT_BIN must be the absolute path to the built binary",
+        );
+      const { db } = first;
+      const { manifest, proof } = await populated();
+      const fixture = { ...owner, userId: "member", roleId: "role", workflowId: "workflow" };
+      await first.query(
+        "insert into users(id,name,email) values ('member','member','owner@example.org')",
+      );
+      await first.query(
+        "insert into roles(id,project_id,name,description,system_prompt,agent) values ('role','one','role','','','{}')",
+      );
+      await first.query(
+        "insert into workflows(id,project_id,name,coordinator_role_id) values ('workflow','one','workflow','role')",
+      );
+      const taskId = await insertTaskWithBaselineState(first, fixture, { number: 1 });
+      const { runtimeId } = await createTestRuntime(db, { accountId: owner.accountId });
+      const bucket = "github.com-team-repo";
+      const historicalOrigin = "https://github.com/team/repo";
+      const repoOwner = {
+        provider: "github",
+        forgeOrigin: "https://github.com",
+        repositoryId: "42",
+      } as const;
+      const snap = {
+        kind: "git",
+        projectId: owner.projectId,
+        repoUrl: root.repoUrl,
+        gitProvider: repoOwner.provider,
+        readOnly: false,
+        defaultBranch: "main",
+      } as const;
+      const temp = realpathSync(mkdtempSync(join(tmpdir(), "unc-alias-cutover-")));
+      try {
+        const volumeRoot = join(temp, "repos");
+        const bare = join(volumeRoot, bucket + ".git");
+        const worktrees = join(volumeRoot, "worktrees", bucket);
+        mkdirSync(worktrees, { recursive: true });
+        const spawnIncarnationId = crypto.randomUUID();
+        const [agent] = await db
+          .insert(agents)
+          .values({
+            taskId,
+            runtimeId,
+            roleId: fixture.roleId,
+            source: "runtime",
+            wireName: "coordinator",
+            state: "unknown",
+            agentConfig: { type: "claude", model: "sonnet" },
+            worktreePath: "",
+            branchName: "work",
+            executionProjectId: owner.projectId,
+            executionRepo: snap,
+            executionGeneration: 3,
+            turnIncarnationId: spawnIncarnationId,
+          })
+          .returning();
+        if (!agent) throw new Error("Missing parked execution");
+        const worktreePath = join(worktrees, String(agent.id));
+        await db.update(agents).set({ worktreePath }).where(eq(agents.id, agent.id));
+        await db.insert(gitPushRequests).values({
+          id: "counted-v35-ssh",
+          taskId,
+          projectId: owner.projectId,
+          runtimeId,
+          coordinatorAgentId: agent.id,
+          repoUrl: snap.repoUrl,
+          forgeRepoId: repoOwner.repositoryId,
+          gitProvider: snap.gitProvider,
+          defaultBranch: snap.defaultBranch,
+          branch: agent.branchName,
+          origin: "ssh",
+          state: "awaiting_result",
+          sendAttempts: 1,
+          dispatchInstanceId: "drained-v35-instance",
+          timeoutSeconds: 30,
+          deadlineAt: new Date(),
+        });
+        const backfillManifest = {
+          ...manifest,
+          projects: [
+            {
+              ...proof,
+              code: [{ ...root, taskId, defaultBranch: "main", settled: false }],
+            },
+            empty,
+          ],
+        };
+        // Negative control: an inventory captured before the two repair writes
+        // must never authorize the migration.
+        const early = await offlineBackfill(db, backfillManifest, dry);
+
+        const v35 = (...args: string[]) =>
+          execFileSync(
+            process.execPath,
+            ["--import", "tsx", "scripts/git-push-v35-cutover.ts", ...args],
+            {
+              env: { ...process.env, DATABASE_URL: env.url },
+              encoding: "utf8",
+              timeout: 30_000,
+            },
+          );
+        const counted = JSON.parse(v35("inventory")) as JsonValue;
+        expect(counted).toMatchObject({
+          counted: [{ id: "counted-v35-ssh", sendAttempts: 1 }],
+          classifiedUnknown: [],
+        });
+        const classification = join(temp, "classification.json");
+        writeFileSync(
+          classification,
+          JSON.stringify({
+            allOldAppRuntimeRelayWritersAndHooksStopped: true,
+            originalQueuesAndVolumesDrainedAndExactReceiptsReconciled: true,
+            inventory: counted,
+          }),
+        );
+        expect(JSON.parse(v35("apply", classification))).toMatchObject({
+          counted: [],
+          classifiedUnknown: [
+            { id: "counted-v35-ssh", state: "failed", failureCause: "runtime_no_report" },
+          ],
+        });
+
+        // Make a network-free v35 store with a reciprocal Git registration.
+        // The only surviving DB row points at .git, but separate historical
+        // proof describes the sole origin without that suffix.
+        const git = (...args: string[]) =>
+          execFileSync("git", args, { cwd: temp, encoding: "utf8", timeout: 10_000 });
+        const source = join(temp, "source");
+        git("init", "-b", "main", source);
+        writeFileSync(join(source, "tracked"), "committed");
+        git("-C", source, "add", "tracked");
+        git(
+          "-C",
+          source,
+          "-c",
+          "user.name=Cutover",
+          "-c",
+          "user.email=cutover@example.org",
+          "-c",
+          "commit.gpgSign=false",
+          "commit",
+          "-m",
+          "origin commit",
+        );
+        git("clone", "--bare", source, bare);
+        git("-C", bare, "remote", "set-url", "origin", historicalOrigin);
+        git("-C", bare, "worktree", "add", "-b", "work", worktreePath, "main");
+        writeFileSync(join(worktreePath, "tracked"), "parked change");
+        const preflightInput = { action: "recordLegacy", ...repoOwner, bucket };
+        const runPreflight = (repoUrl: string) =>
+          spawnSync(preflightBin, [volumeRoot], {
+            input: JSON.stringify({ ...preflightInput, repoUrl }),
+            encoding: "utf8",
+            timeout: 10_000,
+          });
+        const wrongSpelling = runPreflight(snap.repoUrl);
+        expect(wrongSpelling.status).toBe(1);
+        expect(wrongSpelling.stderr).toContain("exact frozen spelling");
+        const recorded = runPreflight(historicalOrigin);
+        expect(recorded.status, recorded.stderr).toBe(0);
+        const result = z
+          .object({
+            marker: z.object({
+              bucket: z.string(),
+              originUrl: z.string(),
+              owner: verifiedRepositoryOwnerSchema,
+            }),
+            worktreePaths: z.array(z.string()),
+          })
+          .parse(JSON.parse(recorded.stdout));
+        expect(result).toMatchObject({
+          marker: { bucket, originUrl: historicalOrigin, owner: repoOwner },
+          worktreePaths: [worktreePath],
+        });
+        const evidence = {
+          agentId: agent.id,
+          taskId,
+          runtimeId,
+          spawnIncarnationId,
+          worktreePath,
+          executionGeneration: agent.executionGeneration,
+          volume: {
+            ...result.marker.owner,
+            bucket: result.marker.bucket,
+            originUrl: result.marker.originUrl,
+            repoUrl: snap.repoUrl,
+            worktreePaths: result.worktreePaths,
+          },
+        };
+        await expect(importExecutionRepoOwner(db, evidence)).resolves.toBe("imported");
+        await expect(importExecutionRepoOwner(db, evidence, true)).resolves.toBe("verified");
+        expect(
+          await env.readCommitted(
+            "select worktree_path, execution_repo from agents where id = $1",
+            [agent.id],
+          ),
+        ).toEqual([
+          {
+            worktree_path: worktreePath,
+            execution_repo: { ...snap, effectiveRepoUrl: snap.repoUrl, verifiedOwner: repoOwner },
+          },
+        ]);
+        expect(git("-C", worktreePath, "status", "--short").trim()).toBe("M tracked");
+
+        const apply = { mode: "apply", cutoverReady: true } as const;
+        await expect(
+          offlineBackfill(db, backfillManifest, { ...apply, baseline: early.baseline }),
+        ).rejects.toThrow("baseline");
+        const report = await offlineBackfill(db, backfillManifest, dry);
+        expect(report).toMatchObject({ projects: 2, remotes: 1, pats: 1 });
+        expect(
+          await offlineBackfill(db, backfillManifest, { ...apply, baseline: report.baseline }),
+        ).toEqual(report);
+        expect(
+          await offlineBackfill(db, backfillManifest, {
+            mode: "verify",
+            baseline: report.baseline,
+          }),
+        ).toEqual(report);
+      } finally {
+        rmSync(temp, { recursive: true, force: true });
+      }
+    },
+    120_000,
   );
 
   it("resumes only intact checkpoints, rebinds hooks and preserves the exact original authority", async () => {

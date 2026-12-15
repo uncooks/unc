@@ -23,7 +23,13 @@ const legacyHookChange = sql`provider in ('github_app','gitlab_bot')`;
 
 // Unresolved work is an empty-set invariant, not permission to rebind a queue entry.
 export async function checkPending(tx: Tx) {
-  const pending = await tx.execute<{ kind: string; id: string }>(sql`
+  const pending = await pendingWork(tx);
+  for (const row of pending.rows) requireEvidence(false, "unresolved " + row.kind, row.id);
+}
+
+export function pendingWork(tx: Tx, scope = sql.empty()) {
+  return tx.execute<{ kind: string; id: string }>(sql`${scope}
+
  select 'hook cleanup' kind,id from project_hook_cleanups
  where completed_at is null or outcome='gave_up' or provider_dispatch_lease_until>now() or claim_until>now()
  union all select 'installation reconcile',installation_id from github_app_installation_reconciles
@@ -70,7 +76,6 @@ export async function checkPending(tx: Tx) {
  union all select 'PR operation',id::text from forge_self_operations
  where pr_evidence is not null and pr_evidence->>'completedAt' is null and pr_evidence->>'knownUnsent' is distinct from 'true'
  limit 1`);
-  for (const row of pending.rows) requireEvidence(false, "unresolved " + row.kind, row.id);
 }
 
 // A drained queue still owns receipts, dispatch fences and recovery witnesses.

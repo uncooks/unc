@@ -10,6 +10,7 @@ import type { SealedEnvelope } from "@/lib/sealed-secret";
 import { gitlabBotConfigSchema } from "@/server/db/json-types";
 import { accountIntegrations } from "@/server/db/schema";
 import type { CoverageSource, ProjectProblemSource } from "@/server/git/connection";
+import { effectiveGitRepoUrl } from "@/server/git/repo-url";
 import { GitProviderError } from "@/server/git/errors";
 import { getEnvelope, getEnvelopeWithIdentity, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
@@ -65,12 +66,12 @@ export const gitlabBotCoverageSource: CoverageSource = {
 };
 
 /**
- * Canonical host of an `https://` repository URL, as the bot config stores it
+ * Canonical host of an effective HTTPS endpoint, as the bot config stores it
  * (lowercase, default port dropped, IPv6 compressed); null for any other form.
  */
 export function repoUrlHost(repoUrl: string): string | null {
   try {
-    const url = new URL(repoUrl);
+    const url = new URL(effectiveGitRepoUrl(repoUrl));
     return url.protocol === "https:" && url.host ? url.host.toLowerCase() : null;
   } catch {
     return null;
