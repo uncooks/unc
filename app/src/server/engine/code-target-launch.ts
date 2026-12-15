@@ -4,16 +4,26 @@ import {
   tasks as tasksTable,
   taskStates,
   events,
-  projects,
   type AgentExecutionRepo,
 } from "@/server/db/schema";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { isCodeTargetRecoveryCancel } from "@/lib/task-state/code-target";
 import type { CodeTargetLaunch } from "@/server/db/json-types";
 import type { tasks } from "@/server/db/schema";
-import { ExecutionRepoUnavailableError, type AgentExecutionTarget } from "./agent-execution-repo";
-import { hasRepo, requireRepo, projectRepoSelection } from "./repo";
-import { repositoryIdentityKey, sameRepositoryUrl } from "@/server/git/repo-url";
+import {
+  ExecutionRepoUnavailableError,
+  resolveAgentSnapshotTarget,
+  type AgentExecutionTarget,
+} from "./agent-execution-repo";
+import { gitOwnersMatch, projectGitRoute } from "./repo";
+import { effectiveGitRepoUrl, repositoryIdentityKey, sameRepositoryUrl } from "@/server/git/repo-url";
+import {
+  pinnedRepositoryMatchesSnapshot,
+  TaskRepositoryExecutionHeld,
+  TaskRepositoryUnavailable,
+  type TaskExecutionRepositoryInput,
+} from "@/server/git/task-repository";
+import { canonicalVerifiedForgeOrigin, executionGitRepository } from "@/server/git/verified-repository-owner";
 import { McpToolError } from "./mcp-tool-error";
 import type { GitConfigInput } from "@/server/runtime/commands";
 
@@ -36,6 +46,8 @@ export function freezeCodeTargetLaunch(task: TargetTask): CodeTargetLaunch | und
   const common = {
     branch: target.branch,
     repositoryUrl: target.repository.repoUrl,
+    repositoryProvider: target.repository.provider,
+    ...(target.repository.forgeRepoId === null ? {} : { expectedRepositoryId: target.repository.forgeRepoId }),
     epoch: task.codeTargetEpoch,
   };
   if (task.codeTargetAdoptFromSha !== null)
@@ -66,27 +78,45 @@ export function assertCodeTargetRepository(
     throw new CodeTargetRepositoryMismatchError(
       `Code target ${targetRepo} needs a writable checkout; the agent's checkout is read-only`,
     );
-  if (!hasRepo(target.project))
+  const checkout = executionGitRepository(target.snapshot);
+  const selected = target.pinnedRepository;
+  const route = selected ?? projectGitRoute(target.project, checkout?.verifiedOwner);
+  if (!checkout || !route || target.snapshot.projectId !== target.project.id ||
+      (selected && !pinnedRepositoryMatchesSnapshot(selected, target.snapshot))) {
     throw new CodeTargetRepositoryMismatchError(
-      `Code target ${targetRepo} needs a project repository; project ${target.project.id} has none`,
+      `Code target ${targetRepo} requires a verified writable checkout of the selected repository`,
     );
-  const repo = requireRepo(target.project);
+  }
+  const owner = checkout.verifiedOwner;
+  let targetOrigin;
+  try {
+    targetOrigin = canonicalVerifiedForgeOrigin(
+      effectiveGitRepoUrl(repository.repoUrl), repository.provider,
+    );
+  } catch {
+    throw new CodeTargetRepositoryMismatchError("Code target repository route is invalid");
+  }
   if (
-    target.snapshot.gitProvider !== repository.provider ||
-    !sameRepositoryUrl(target.snapshot.repoUrl, repository.repoUrl, repository.provider)
-  )
+    owner.provider !== repository.provider ||
+    owner.forgeOrigin !== targetOrigin ||
+    (repository.forgeRepoId !== null && repository.forgeRepoId !== owner.repositoryId) ||
+    !gitOwnersMatch(route.verifiedOwner, owner) ||
+    !sameRepositoryUrl(checkout.repoUrl, repository.repoUrl, repository.provider) ||
+    !sameRepositoryUrl(target.snapshot.repoUrl, repository.repoUrl, repository.provider) ||
+    !sameRepositoryUrl(route.repoUrl, repository.repoUrl, repository.provider)
+  ) {
     throw new CodeTargetRepositoryMismatchError(
-      `Code target ${targetRepo} (${repository.provider}) does not match the agent's checkout ${displayRepository(target.snapshot.repoUrl, target.snapshot.gitProvider)} (${target.snapshot.gitProvider})`,
+      `Code target ${targetRepo} does not match the verified checkout and selected repository owner`,
     );
-  if (
-    repo.gitProvider !== repository.provider ||
-    !sameRepositoryUrl(repo.repoUrl, repository.repoUrl, repository.provider)
-  )
-    throw new CodeTargetRepositoryMismatchError(
-      `Code target ${targetRepo} (${repository.provider}) does not match project repository ${displayRepository(repo.repoUrl, repo.gitProvider)} (${repo.gitProvider})`,
-    );
+  }
   if (!launch) return;
-  if (launch.repositoryUrl !== repository.repoUrl)
+  if ((launch.repositoryProvider !== undefined && launch.repositoryProvider !== owner.provider) ||
+      (launch.expectedRepositoryId !== undefined &&
+        (launch.expectedRepositoryId !== owner.repositoryId ||
+          launch.expectedRepositoryId !== repository.forgeRepoId))) {
+    throw new CodeTargetRepositoryMismatchError("The frozen launch repository identity changed");
+  }
+  if (!sameRepositoryUrl(launch.repositoryUrl, repository.repoUrl, repository.provider))
     throw new CodeTargetRepositoryMismatchError(
       `The frozen launch targets ${displayRepository(launch.repositoryUrl, repository.provider)}, not code target ${targetRepo}`,
     );
@@ -160,23 +190,17 @@ export async function readCodeTargetRecoveryClosedOwner(db: AppDbOrTx, taskId: s
 
 export async function assertCodeTargetExecutionBinding(
   db: AppDbOrTx,
-  task: Pick<TargetTask, "codeTarget" | "codeTargetEpoch">,
+  task: TaskExecutionRepositoryInput & Pick<TargetTask, "codeTargetEpoch">,
   snapshot: AgentExecutionRepo | null,
   launch?: CodeTargetLaunch,
 ): Promise<void> {
   if (!task.codeTarget && !launch) return;
   if (!snapshot)
     throw new CodeTargetRepositoryMismatchError("The coordinator has no execution checkout");
-  const [project] = await db
-    .select(projectRepoSelection())
-    .from(projects)
-    .where(eq(projects.id, snapshot.projectId))
-    .limit(1);
-  if (!project)
-    throw new CodeTargetRepositoryMismatchError(
-      `The coordinator's checkout project ${snapshot.projectId} no longer exists`,
-    );
-  assertCodeTargetRepository(task, { snapshot, project }, launch);
+  const target = await resolveCodeTargetExecutionTarget(task, () =>
+    resolveAgentSnapshotTarget(db, task, snapshot),
+  );
+  assertCodeTargetRepository(task, target, launch);
 }
 
 export async function resolveCodeTargetExecutionTarget(
@@ -186,7 +210,11 @@ export async function resolveCodeTargetExecutionTarget(
   try {
     return await resolve();
   } catch (error) {
-    if (task.codeTarget && error instanceof ExecutionRepoUnavailableError)
+    if (task.codeTarget && (
+      error instanceof ExecutionRepoUnavailableError ||
+      error instanceof TaskRepositoryUnavailable ||
+      error instanceof TaskRepositoryExecutionHeld
+    ))
       throw new CodeTargetRepositoryMismatchError(
         `The code target checkout is unavailable: ${error.message}`,
       );

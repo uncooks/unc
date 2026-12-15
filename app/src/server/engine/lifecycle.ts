@@ -5180,7 +5180,8 @@ export async function respawnAgent(
         prepareCredentials: reissueAttempt?.credentialReissueRoot === undefined,
       });
       if (frozen !== null) linkedRepos = frozen;
-      else linkedRepos = await resolveLinkedRepoWorkspaces(db, { hostProject: project, runtimeId: rt.id, actor });
+      else if (opts?.firstStart === true)
+        linkedRepos = await resolveLinkedRepoWorkspaces(db, { hostProject: project, runtimeId: rt.id, actor });
     }
   }
 

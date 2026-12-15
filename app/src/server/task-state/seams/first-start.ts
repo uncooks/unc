@@ -1086,9 +1086,8 @@ async function prepareFirstStart(
         !pinnedRepositoryMatchesSnapshot(taskRepository, executionTarget.snapshot))
     )
       throw new TaskRepositoryUnavailable();
-  } else if (!recordedLaunchOwner) {
-    assertCodeTargetRepository(input.task, executionTarget);
   }
+  if (!recordedLaunchOwner) assertCodeTargetRepository(input.task, executionTarget);
   const codeTargetLaunch = recordedPayload?.success
     ? recordedPayload.data.codeTargetLaunch
     : freezeCodeTargetLaunch(input.task);
@@ -1462,9 +1461,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
       const task = await lockTaskOwnerRow(tx, owners, input.task.id, "no_key_update");
       if (!task) throw new Error("Task first-start owner is missing");
 
-      if (taskRepository?.kind !== "pinned" && input.task.remoteId === null)
-        assertCodeTargetRepository(task, executionTarget, codeTargetLaunch);
-      if (task.codeTarget && taskRepository?.kind !== "pinned" && input.task.remoteId === null) {
+      if (task.codeTarget) {
         await assertCodeTargetExecutionBinding(
           tx,
           task,
