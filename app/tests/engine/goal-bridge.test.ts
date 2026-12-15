@@ -3775,11 +3775,32 @@ describe("collab linked child content transport", () => {
             .set({ completed: true, resolution: "Answered elsewhere" })
             .where(eq(todos.id, mirror.linkedTodoId));
         const text = `Use ${spec.resultRef.replace(/-\d+$/, "")}, ${foreign.ref}, and ${local.ref}. Replace ${missing}.`;
-        await mcpAnswerQuestion(
-          db,
-          buildMcpSession(parent, "coordinator", { taskKind: "collab", childParent: "collab" }),
-          { id: mirror.seq, answer: text },
-        );
+        const session = buildMcpSession(parent, "coordinator", {
+          taskKind: "collab",
+          childParent: "collab",
+        });
+        if (!stale) {
+          await expect(
+            mcpAnswerQuestion(db, session, {
+              id: mirror.seq,
+              answer: `${text} Also use unc://${parent.projectSlug}/wireframe/99999.`,
+            }),
+          ).rejects.toThrow("not readable");
+          const [open] = await db.select().from(todos).where(eq(todos.id, mirror.id));
+          expect(open?.completed).toBe(false);
+          expect(
+            await db
+              .select()
+              .from(taskAttachments)
+              .where(
+                and(
+                  eq(taskAttachments.taskId, child.taskId),
+                  eq(taskAttachments.kind, "wireframeRevision"),
+                ),
+              ),
+          ).toEqual([]);
+        }
+        await mcpAnswerQuestion(db, session, { id: mirror.seq, answer: text });
         await flushBackgroundWork();
         await dispatchGoalAnswerPropagation(db, parent.taskId, mirror.id);
         const attached = await db

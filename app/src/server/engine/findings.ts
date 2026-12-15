@@ -604,6 +604,7 @@ async function optionalLiveCarryForLineage(
         isNotNull(validationFindings.carriedToTaskId),
       ),
     )
+    .orderBy(asc(validationFindings.id))
     .limit(1);
   return carry?.carriedToTaskId ? { carriedToTaskId: carry.carriedToTaskId } : null;
 }
