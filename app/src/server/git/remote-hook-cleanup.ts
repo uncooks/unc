@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, inArray, isNotNull, isNull, lte, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, lte, ne, or, sql, type SQL } from "drizzle-orm";
 import {
   assertAccountNotDeleting,
   lockAccountDeletionAuthority,
@@ -13,7 +13,12 @@ import {
   projects,
   remoteHookReconciles,
 } from "@/server/db/schema";
-import { clearExternalFailureCause, externalFailureFromError } from "@/server/external-failure";
+import {
+  clearExternalFailureCause,
+  ExternalCauseBlockedError,
+  externalCauseKeyIdentity,
+  externalFailureFromError,
+} from "@/server/external-failure";
 import { retryAfterFailure, RETRY_GIVE_UP_MS } from "@/server/retry-policy";
 import { HOOK_CALLBACK_MISMATCH } from "@/server/runtime/protocol";
 import type { DueWorkOutcome } from "@/server/scheduler/due-work";
@@ -35,7 +40,11 @@ import {
   type RemoteHookManualBlock,
   type RemoteHookOperation,
 } from "./remote-hook-contracts";
-import { remoteHookFailureKey, settleRemoteHookFailure } from "./remote-hook-failure";
+import {
+  gateRemoteHookFailure,
+  remoteHookFailureKey,
+  settleRemoteHookFailure,
+} from "./remote-hook-failure";
 import { isRuntimeAbsentError } from "./runtime-required";
 
 export type RemoteHookCleanupRow = typeof cleanups.$inferSelect;
@@ -61,7 +70,7 @@ export interface RemoteHookHardDeletion {
 }
 
 export interface RemoteHookCleanupWorker {
-  run(db: AppDb, row: RemoteHookCleanupRow, now: Date): Promise<DueWorkOutcome>;
+  run(db: AppDb, row: RemoteHookCleanupRow, now: Date, expired?: boolean): Promise<DueWorkOutcome>;
   complete(db: AppDb, row: RemoteHookCleanupRow, outcome: DueWorkOutcome, now: Date): Promise<void>;
 }
 
@@ -588,7 +597,7 @@ function refFromRow(row: RemoteHookCleanupRow): RemoteRef {
 }
 
 function cleanupWorkOwner(row: RemoteHookCleanupRow) {
-  return { workKind: "project_hook_cleanups", workId: row.id, projectId: row.projectId };
+  return { workKind: "remote_hook_cleanups", workId: row.id, projectId: row.projectId };
 }
 
 function frozenTarget(remote: Remote, row: RemoteHookCleanupRow): RemoteHookCleanupTarget {
@@ -650,13 +659,17 @@ export function createRemoteHookCleanup(deps: {
 }) {
   const failure = deps.failure ?? { settle: settleRemoteHookFailure };
 
-  async function run(db: AppDb, row: RemoteHookCleanupRow, now: Date): Promise<CleanupOutcome> {
+  async function run(
+    db: AppDb,
+    row: RemoteHookCleanupRow,
+    now: Date,
+    expired = false,
+  ): Promise<CleanupOutcome> {
     if (!row.claimToken) throw new Error("Cleanup claim required");
-    if (
+    const exhausted =
       row.retryFirstFailedAt &&
-      now.getTime() >= row.retryFirstFailedAt.getTime() + RETRY_GIVE_UP_MS
-    )
-      return { retryable: "hook_cleanup_exhausted" };
+      now.getTime() >= row.retryFirstFailedAt.getTime() + RETRY_GIVE_UP_MS;
+    if (expired && !exhausted) return { retryable: "lease_expired" };
     const ref = refFromRow(row);
     const [remote] = await db.select().from(remotes).where(remoteOwner(ref));
     if (!remote) return { retryable: "hook_owner_missing" };
@@ -680,6 +693,18 @@ export function createRemoteHookCleanup(deps: {
     // Let dispatch reverify the original registrar before gating its actual generation.
     // A gate for the frozen generation would let stale failure state obstruct renewal.
     try {
+      if (exhausted) {
+        // A local lease deadline alone is not evidence that the registrar was refused.
+        const admission = await gateRemoteHookFailure(db, {
+          target: input.target,
+          credential: input.credentialWitness,
+          operation: operation.type,
+          owner: cleanupWorkOwner(row),
+          now,
+        });
+        if (admission.blocked) throw new ExternalCauseBlockedError(admission);
+        return { retryable: "hook_cleanup_exhausted" };
+      }
       if (operation.type === "findWebhookRegistration") {
         const result = await deps.dispatch.send(db, { fence, operation });
         return { next: null, recoveredHookId: result.id };
@@ -690,7 +715,7 @@ export function createRemoteHookCleanup(deps: {
     } catch (caught) {
       const error = asError(caught);
       const external = externalFailureFromError(error);
-      if (isRuntimeAbsentError(error))
+      if (isRuntimeAbsentError(error) || error.name === "ExternalAdmissionSupersededError")
         return { next: new Date(now.getTime() + WAIT_RUNTIME_MS), preserveRetry: true };
       return { retryable: failureOf(error, row).reason, error, ...(external ? { external } : {}) };
     }
@@ -779,12 +804,7 @@ export function createRemoteHookCleanup(deps: {
           await clearInstalled(tx, ref, current);
         }
         const success = outcome.externalSuccess;
-        if (
-          success &&
-          success.key.credentialKey === key.credentialKey &&
-          success.key.scopeKey === key.scopeKey &&
-          success.key.workKind === key.workKind
-        )
+        if (success && externalCauseKeyIdentity(success.key) === externalCauseKeyIdentity(key))
           await clearExternalFailureCause(tx, success, at);
         await tx
           .update(cleanups)
@@ -802,21 +822,33 @@ export function createRemoteHookCleanup(deps: {
           .where(live);
         return;
       }
-      const report = outcome.external;
+      const reported = outcome.external;
+      const report =
+        reported &&
+        externalCauseKeyIdentity(reported.admission.key) === externalCauseKeyIdentity(key)
+          ? reported
+          : null;
       const state = { attempts: current.retryAttempts, firstFailedAt: current.retryFirstFailedAt };
-      const decision =
-        report &&
-        report.admission.key.credentialKey === key.credentialKey &&
-        report.admission.key.scopeKey === key.scopeKey &&
-        report.admission.key.workKind === key.workKind
-          ? await failure.settle(tx, report, cleanupWorkOwner(current), state, at)
-          : retryAfterFailure(state, at);
+      const decision = report
+        ? await failure.settle(tx, report, cleanupWorkOwner(current), state, at)
+        : retryAfterFailure(state, at);
       const refusal = outcome.error ? failureOf(outcome.error, current).manual : null;
+      // Preserve unfinished ownership without demanding a runtime. Exact credential
+      // changes or an explicit cause reset can rearm this row; manual refusals cannot.
+      const externallyParked =
+        !refusal &&
+        !deletion &&
+        !!decision.gaveUpAt &&
+        !!report &&
+        (report.admission.blocked ||
+          report.failure.disposition === "access" ||
+          report.failure.disposition === "transient");
       const manual =
         refusal ??
-        (decision.gaveUpAt || outcome.retryable === "hook_cleanup_exhausted"
+        (!externallyParked && (decision.gaveUpAt || outcome.retryable === "hook_cleanup_exhausted")
           ? "cleanup_unconfirmed"
           : null);
+      const stopped = externallyParked || !!manual;
       if (manual && deletion) {
         await abandon(
           tx,
@@ -836,10 +868,10 @@ export function createRemoteHookCleanup(deps: {
           claimUntil: null,
           retryAttempts: decision.attempts,
           retryFirstFailedAt: decision.firstFailedAt,
-          retryLastError: outcome.retryable,
-          retryNotBefore: manual ? null : decision.notBefore,
-          retryGaveUpAt: manual ? at : null,
-          dueAt: manual ? null : decision.notBefore,
+          retryLastError: externallyParked ? "external_cause_blocked" : outcome.retryable,
+          retryNotBefore: stopped ? null : decision.notBefore,
+          retryGaveUpAt: stopped ? at : null,
+          dueAt: stopped ? null : decision.notBefore,
           manualBlock: manual && !deletion ? block(manual) : null,
           ...(manual && deletion
             ? { completedAt: at, outcome: "gave_up", orphanReportedAt: at }
@@ -1052,7 +1084,11 @@ export async function remoteHooksSettledForDeletion(
 }
 
 /** Only settled history expires. Unresolved/manual evidence remains an owner. */
-export async function expireRemoteHookCleanup(tx: Tx, id: string, before: Date): Promise<boolean> {
+export async function expireRemoteHookCleanup(
+  tx: Tx,
+  id: string,
+  before: Date | SQL,
+): Promise<boolean> {
   const rows = await tx
     .delete(cleanups)
     .where(
@@ -1060,6 +1096,8 @@ export async function expireRemoteHookCleanup(tx: Tx, id: string, before: Date):
         eq(cleanups.id, id),
         isNotNull(cleanups.remoteId),
         lte(cleanups.completedAt, before),
+        inArray(cleanups.outcome, ["deleted", "cancelled"]),
+        isNull(cleanups.manualResolution),
         expired(cleanups.claimUntil),
         expired(cleanups.providerDispatchLeaseUntil),
         isNull(cleanups.manualBlock),
