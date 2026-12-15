@@ -33,11 +33,7 @@ import {
   buildChunkNeighborGraph,
   refreshChunkNeighborGraph,
 } from "@/server/engine/memory/embedding/graph";
-import {
-  armMemoryGraphWork,
-  recordMemoryGraphDirty,
-  recordMemoryGraphChunkRemoval,
-} from "@/server/scheduler/due-work-producers";
+import { armMemoryGraphWork, recordMemoryGraphDirty } from "@/server/scheduler/due-work-producers";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 
 async function markGraphDirty(
@@ -460,7 +456,7 @@ it("keeps transactional dirty records independent of work rows, and recovers a m
   expect(await readChunkGraphClaim(db, projectId)).toEqual([]);
 });
 
-it("refreshes orphaned incoming sources after replacing or deleting chunks", async () => {
+it("records only a deleted memory and leaves its incoming sources filled", async () => {
   const kindId = ulid();
   await db
     .insert(memoryKinds)
@@ -484,14 +480,15 @@ it("refreshes orphaned incoming sources after replacing or deleting chunks", asy
   await clearChunkGraphRefresh(db, projectId, { claim: await readChunkGraphClaim(db, projectId) });
   const deleted = must(ids[0], "deleted source");
   await db.transaction(async (tx) => {
-    await recordMemoryGraphChunkRemoval(tx, projectId, [deleted]);
+    await recordMemoryGraphDirty(tx, projectId, [deleted]);
     await tx.delete(memories).where(eq(memories.id, deleted));
   });
   const dirty = await readChunkGraphClaim(db, projectId);
-  expect(dirty.map((r) => r.memoryId).sort()).toEqual([...ids].sort());
+  expect(dirty.map((r) => r.memoryId)).toEqual([deleted]);
   await refreshChunkNeighborGraph(db, projectId, { memoryIds: dirty.map((r) => r.memoryId) });
+  // Two survivors, one edge each: the delete also lowered their expected fan-out to 1.
   expect(await db.select().from(memoryChunkNeighbors)).toHaveLength(2);
-  expect(await db.select().from(memoryGraphDirty)).toHaveLength(3);
+  expect(await db.select().from(memoryGraphDirty)).toHaveLength(1);
 });
 
 it("uses a CPU-scaled configurable FIFO budget and releases permits after failure", async () => {

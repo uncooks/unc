@@ -20,7 +20,7 @@ import {
   readChunkGraphClaim,
 } from "@/server/engine/memory/embedding/graph-refresh";
 import { stageWriteHooks } from "@/server/engine/memory/stage-store";
-import { recordMemoryGraphChunkRemoval } from "@/server/scheduler/due-work-producers";
+import { recordMemoryGraphDirty } from "@/server/scheduler/due-work-producers";
 import { memoryRouter } from "@/server/trpc/routers/memory";
 import { projectTransferRouter } from "@/server/trpc/routers/project-transfer";
 import { registerMemoryTools } from "@/server/mcp/tools/memory";
@@ -40,13 +40,13 @@ vi.mock("@/server/engine/memory/embedding/embed", () => {
 });
 vi.mock("@/server/scheduler/due-work-producers", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/server/scheduler/due-work-producers")>();
-  return { ...actual, recordMemoryGraphChunkRemoval: vi.fn(actual.recordMemoryGraphChunkRemoval) };
+  return { ...actual, recordMemoryGraphDirty: vi.fn(actual.recordMemoryGraphDirty) };
 });
 vi.mock("@/server/ui/user-hub", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/server/ui/user-hub")>();
   return { ...actual, publishUserSignal: vi.fn(actual.publishUserSignal) };
 });
-const { recordMemoryGraphChunkRemoval: actualArm } = await vi.importActual<
+const { recordMemoryGraphDirty: actualArm } = await vi.importActual<
   typeof import("@/server/scheduler/due-work-producers")
 >("@/server/scheduler/due-work-producers");
 
@@ -56,7 +56,7 @@ let scaffold: ScaffoldResult;
 let kindId: string;
 
 beforeEach(async () => {
-  vi.mocked(recordMemoryGraphChunkRemoval).mockReset().mockImplementation(actualArm);
+  vi.mocked(recordMemoryGraphDirty).mockReset().mockImplementation(actualArm);
   ({ db, pglite } = await createTestDatabase());
   scaffold = await scaffoldTask(db, { withWorker: false });
   kindId = ulid();
@@ -102,7 +102,7 @@ const content = "The staging ledger reconciles drift against the runtime cache o
 const failure = new Error("graph producer transaction rollback");
 
 function failAfterArming() {
-  vi.mocked(recordMemoryGraphChunkRemoval)
+  vi.mocked(recordMemoryGraphDirty)
     .mockClear()
     .mockImplementationOnce(async (tx, projectId, options) => {
       await actualArm(tx, projectId, options);
@@ -230,7 +230,7 @@ describe("memory writers commit graph demand with chunk changes", () => {
               })
             : caller.delete({ projectId: scaffold.projectId, id: must(initial, "original").id });
       await expect(writing).rejects.toThrow(failure.message);
-      expect(recordMemoryGraphChunkRemoval).toHaveBeenCalledTimes(1);
+      expect(recordMemoryGraphDirty).toHaveBeenCalledTimes(1);
       expect(await snapshot()).toEqual(before);
     },
   );
@@ -272,9 +272,9 @@ describe("memory writers commit graph demand with chunk changes", () => {
         await expect(writing).rejects.toThrow(failure.message);
         if (staged) {
           expect(stageWriteHooks.beforeCommit).toHaveBeenCalledTimes(1);
-          expect(recordMemoryGraphChunkRemoval).not.toHaveBeenCalled();
+          expect(recordMemoryGraphDirty).not.toHaveBeenCalled();
         } else {
-          expect(recordMemoryGraphChunkRemoval).toHaveBeenCalledTimes(1);
+          expect(recordMemoryGraphDirty).toHaveBeenCalledTimes(1);
         }
         expect(await snapshot()).toEqual(before);
       },
@@ -298,7 +298,7 @@ describe("memory writers commit graph demand with chunk changes", () => {
     });
     failAfterArming();
     const summary = await caller.import({ projectId: targetId, zipBase64 });
-    expect(recordMemoryGraphChunkRemoval).toHaveBeenCalledTimes(1);
+    expect(recordMemoryGraphDirty).toHaveBeenCalledTimes(1);
     expect(summary.memories).toMatchObject({ created: 1, indexed: 0, indexFailed: 1 });
     const imported = await db.select().from(memories).where(eq(memories.projectId, targetId));
     expect(imported).toHaveLength(1);
@@ -326,7 +326,7 @@ describe("memory writers commit graph demand with chunk changes", () => {
       .createCaller(context())
       .create({ projectId: scaffold.projectId, kindId, description: "Unindexed", content });
     expect(created.content).toBe(content);
-    expect(recordMemoryGraphChunkRemoval).not.toHaveBeenCalled();
+    expect(recordMemoryGraphDirty).not.toHaveBeenCalled();
     expect(await db.select().from(memoryGraphWork)).toEqual([]);
     expect(await db.select().from(memoryChunks)).toEqual([]);
   });

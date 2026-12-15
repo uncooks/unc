@@ -19,7 +19,6 @@ import {
   userNotifications,
   validationRounds,
   memoryGraphWork,
-  memoryGraphDirty,
   memories,
 } from "@/server/db/schema";
 import { type DueRowColumns } from "./due-work";
@@ -681,46 +680,26 @@ const CHUNK_GRAPH_MAX_WAIT_MS = graphRefreshMs("MEMORY_GRAPH_REFRESH_MAX_WAIT_MS
 /**
  * Writer-side invalidation touches only per-memory rows, never the project work
  * row. Sequence versions are exact dirty-row CAS identities.
+ *
+ * Writers record only the memories they change or delete. Sources whose edges
+ * the chunk delete cascades away are not recorded: the refresh finds every
+ * short chunk in the project itself. The ids bind as one `jsonb` parameter, so
+ * any number of memories fits one statement, and upsert in ascending id order.
  */
 export async function recordMemoryGraphDirty(
   tx: AppDbOrTx,
   projectId: string,
   memoryIds: readonly string[],
 ): Promise<void> {
-  const ids = [...new Set(memoryIds)].sort();
+  const ids = [...new Set(memoryIds)];
   if (ids.length === 0) return;
-  await tx
-    .insert(memoryGraphDirty)
-    .values(ids.map((memoryId) => ({ projectId, memoryId })))
-    .onConflictDoUpdate({
-      target: [memoryGraphDirty.projectId, memoryGraphDirty.memoryId],
-      set: { revision: sql`nextval('memory_graph_dirty_revision_seq')` },
-    });
-}
-
-/** Capture orphaned sources BEFORE cascades remove the old incoming edges. */
-export async function recordMemoryGraphChunkRemoval(
-  tx: AppDbOrTx,
-  projectId: string,
-  memoryIds: readonly string[],
-): Promise<void> {
-  if (memoryIds.length === 0) return;
-  const rows = await tx.execute<{ memory_id: string }>(sql`
-    SELECT DISTINCT source.memory_id
-    FROM memory_chunks target
-    JOIN memory_chunk_neighbors n ON n.neighbor_chunk_id = target.id
-    JOIN memory_chunks source ON source.id = n.chunk_id
-    JOIN memories m ON m.id = source.memory_id
-    WHERE target.memory_id IN (${sql.join(
-      memoryIds.map((id) => sql`${id}`),
-      sql`, `,
-    )})
-      AND m.project_id = ${projectId}
+  await tx.execute(sql`
+    INSERT INTO memory_graph_dirty (project_id, memory_id)
+    SELECT ${projectId}, t.id FROM jsonb_array_elements_text(${JSON.stringify(ids)}::jsonb) AS t(id)
+    ORDER BY t.id
+    ON CONFLICT (project_id, memory_id)
+    DO UPDATE SET revision = nextval('memory_graph_dirty_revision_seq')
   `);
-  await recordMemoryGraphDirty(tx, projectId, [
-    ...memoryIds,
-    ...rows.rows.map((row) => row.memory_id),
-  ]);
 }
 
 /**

@@ -4751,7 +4751,7 @@ export const projectQuotaPolicyWork = pgTable(
 /** Commit-order-independent versions of per-memory graph invalidation. */
 export const memoryGraphDirtyRevisionSequence = pgSequence("memory_graph_dirty_revision_seq");
 
-/** No memory FK: deletion tombstones and their orphaned sources must survive. */
+/** No memory FK: a deleted memory's tombstone must survive until a refresh settles it. */
 export const memoryGraphDirty = pgTable(
   "memory_graph_dirty",
   {

@@ -7,7 +7,7 @@
 // readOnly = false`. Embedding runs BEFORE the caller's transaction (same
 // convention as reindex.ts — never hold DB locks across model inference); the
 // cheap row writes happen inside it via `applyMemoryIndex`.
-import { recordMemoryGraphChunkRemoval } from "@/server/scheduler/due-work-producers";
+import { recordMemoryGraphDirty } from "@/server/scheduler/due-work-producers";
 import { eq, inArray, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import type { AppDb } from "@/server/db/client";
@@ -168,7 +168,7 @@ export async function applyMemoryIndex(
     .from(memories)
     .where(eq(memories.id, memoryId));
   if (!memory) throw new Error(`cannot index missing memory ${memoryId}`);
-  await recordMemoryGraphChunkRemoval(tx, memory.projectId, [memoryId]);
+  await recordMemoryGraphDirty(tx, memory.projectId, [memoryId]);
   await tx.delete(memoryChunks).where(eq(memoryChunks.memoryId, memoryId));
   if (index.chunks.length > 0) {
     await tx.insert(memoryChunks).values(
@@ -191,8 +191,8 @@ export async function applyMemoryIndex(
 }
 
 /**
- * Set-based `applyMemoryIndex` for memories of one project: one graph-removal
- * capture, one chunk delete for pre-existing memories, one chunk insert and
+ * Set-based `applyMemoryIndex` for memories of one project: one graph-dirty
+ * upsert, one chunk delete for pre-existing memories, one chunk insert and
  * one description-embedding update.
  */
 export async function applyMemoryIndexes(
@@ -201,7 +201,7 @@ export async function applyMemoryIndexes(
   entries: readonly { memoryId: string; index: ComputedIndex; existing: boolean }[],
 ): Promise<void> {
   if (entries.length === 0) return;
-  await recordMemoryGraphChunkRemoval(
+  await recordMemoryGraphDirty(
     tx,
     projectId,
     entries.map((e) => e.memoryId),

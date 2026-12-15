@@ -12,7 +12,7 @@
 // per-batch transaction. A short claim rolls back and retries without a driver
 // error. Real backends are needed to prove which writer waits and that the
 // rebuilt graph converges after the conflict.
-import { eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { afterAll, beforeAll, expect, it } from "vitest";
 
@@ -36,11 +36,7 @@ import {
 } from "@/server/engine/memory/embedding/graph";
 import { applyMemoryIndex, type ComputedIndex } from "@/server/engine/memory/embedding/incremental";
 import { readChunkGraphClaim } from "@/server/engine/memory/embedding/graph-refresh";
-import {
-  armMemoryGraphWork,
-  recordMemoryGraphDirty,
-  recordMemoryGraphChunkRemoval,
-} from "@/server/scheduler/due-work-producers";
+import { armMemoryGraphWork, recordMemoryGraphDirty } from "@/server/scheduler/due-work-producers";
 import { createMemoryGraphRefreshJob } from "@/server/scheduler/due-work-jobs";
 import { dueWorkOutcome } from "@/server/scheduler/due-work";
 import type { AppDb } from "@/server/db/client";
@@ -60,6 +56,7 @@ import {
   seedSyntheticCorpus,
   MEMORY_GRAPH_REFRESH_BATCH32,
   seedMemoryGraphRefreshFixture,
+  shortUndirtiedChunkIds,
 } from "../helpers/synthetic-corpus";
 
 /** Memories per seeded project, and chunks per memory. */
@@ -108,7 +105,8 @@ function computedIndex(kindName: string, count: number, seed: number): ComputedI
 
 /**
  * Per-statement reference refresh: a separate expansion pass (one transaction
- * per 32 fresh chunks), then one transaction per 32 sorted sources with
+ * per 32 fresh chunks), the given short chunks joining the sources, then one
+ * transaction per 32 sorted sources with
  * `SET TRANSACTION`, three `SET LOCAL`s, the ANN select, two `NOWAIT` prelocks,
  * a delete and an insert, each its own statement. The batched writer must
  * produce the same graph, byte for byte.
@@ -117,6 +115,7 @@ async function referenceRefresh(
   db: AppDb,
   projectId: string,
   memoryIds: string[],
+  shortChunkIds: readonly string[],
 ): Promise<number> {
   const list = (ids: readonly string[]) =>
     sql.join(
@@ -127,7 +126,7 @@ async function referenceRefresh(
     SELECT c.id, NOT EXISTS (SELECT 1 FROM memory_chunk_neighbors n WHERE n.chunk_id=c.id) AS fresh FROM memory_chunks c JOIN memories m ON m.id = c.memory_id
     WHERE m.project_id = ${projectId} AND m.id IN (${list(memoryIds)}) ORDER BY c.id`);
   const dirtyIds = dirty.rows.map((row) => row.id);
-  const sources = new Set(dirtyIds);
+  const sources = new Set([...dirtyIds, ...shortChunkIds]);
   const freshIds = dirty.rows.filter((row) => row.fresh).map((row) => row.id);
   for (let start = 0; start < freshIds.length; start += 32) {
     const edges = await db.transaction(async (tx) => {
@@ -670,7 +669,7 @@ describePostgres("memory chunk-graph rebuild vs incremental reindex", () => {
   }, 240_000);
 
   it.each(["replace", "delete"] as const)(
-    "incremental refresh vs chunk %s keeps re-dirtied orphan sources and converges without deadlock",
+    "incremental refresh vs chunk %s keeps the writer's dirty row and converges without deadlock",
     async (operation) => {
       const corpus = await seedCorpus(`incremental-${operation}`);
       await buildChunkNeighborGraph(seeder.db, corpus.projectId);
@@ -721,7 +720,7 @@ describePostgres("memory chunk-graph rebuild vs incremental reindex", () => {
               computedIndex(corpus.kindName, CHUNKS_PER_MEMORY, 42),
             );
           } else {
-            await recordMemoryGraphChunkRemoval(tx, corpus.projectId, [victim.id]);
+            await recordMemoryGraphDirty(tx, corpus.projectId, [victim.id]);
             await tx.delete(memories).where(eq(memories.id, victim.id));
           }
         });
@@ -736,9 +735,10 @@ describePostgres("memory chunk-graph rebuild vs incremental reindex", () => {
       await refreshSettled;
       await running;
       await job.complete(item, dueWorkOutcome(null));
+      // Only the writer's own memory: the sources it cascaded edges away from are
+      // found by the next pass's project scan.
       const pending = await readChunkGraphClaim(seeder.db, corpus.projectId);
-      expect(pending.map((row) => row.memoryId)).toContain(victim.id);
-      expect(pending.map((row) => row.memoryId)).toContain(dirtySource.id);
+      expect(pending.map((row) => row.memoryId)).toEqual([victim.id]);
       const next = must((await job.claim(rebuilder.db, { now, limit: 1 }))[0], "re-dirtied claim");
       await job.run(next);
       await job.complete(next, dueWorkOutcome(null));
@@ -751,6 +751,153 @@ describePostgres("memory chunk-graph rebuild vs incremental reindex", () => {
     },
     120000,
   );
+
+  it("repairs a source whose edge into a replaced memory committed after the writer looked", async () => {
+    const corpus = await seedCorpus("capture-gap", { memoryCount: 16 });
+    await buildChunkNeighborGraph(seeder.db, corpus.projectId);
+    await seeder.db.delete(memoryGraphWork);
+    await seeder.db.delete(memoryGraphDirty);
+    const fanOut = Math.min(CHUNK_NEIGHBOR_K_MAX, (16 - 1) * CHUNKS_PER_MEMORY);
+    expect(await deficientChunks(corpus.projectId, fanOut)).toBe(0);
+    const source = must(corpus.memories[0], "source memory");
+    const sourceEdges = async () =>
+      seeder.db
+        .select({ chunkId: memoryChunkNeighbors.chunkId, id: memoryChunkNeighbors.neighborChunkId })
+        .from(memoryChunkNeighbors)
+        .where(inArray(memoryChunkNeighbors.chunkId, source.chunkIds));
+    const stored = await sourceEdges();
+    // V: every chunk is in every one of S's stored top-K lists.
+    const victim = must(
+      corpus.memories
+        .slice(1)
+        .find((memory) =>
+          source.chunkIds.every((chunkId) =>
+            memory.chunkIds.every((id) =>
+              stored.some((edge) => edge.chunkId === chunkId && edge.id === id),
+            ),
+          ),
+        ),
+      "victim in S's top-K",
+    );
+    // No committed S→V edge is left for a writer to discover S through.
+    await seeder.db
+      .delete(memoryChunkNeighbors)
+      .where(
+        and(
+          inArray(memoryChunkNeighbors.chunkId, source.chunkIds),
+          inArray(memoryChunkNeighbors.neighborChunkId, victim.chunkIds),
+        ),
+      );
+    expect((await sourceEdges()).filter((edge) => victim.chunkIds.includes(edge.id))).toEqual([]);
+    expect((await sourceEdges()).length).toBe(CHUNKS_PER_MEMORY * (fanOut - CHUNKS_PER_MEMORY));
+    await recordMemoryGraphDirty(seeder.db, corpus.projectId, [source.id]);
+    const now = new Date(Date.now() + 60000);
+    await armMemoryGraphWork(seeder.db, corpus.projectId, { now: new Date(now.getTime() - 3000) });
+
+    const refresher = await env.session("capture-gap-refresh");
+    const writer = await env.session("capture-gap-writer");
+    const parked = barrier();
+    const release = barrier();
+    const written = barrier();
+    const commit = barrier();
+    let parkedOnce = false;
+    let uncommittedSourceEdges = -1;
+    const job = createMemoryGraphRefreshJob(refresher.db, {
+      now: () => now,
+      rebuild: (db, projectId, opts) =>
+        refreshChunkNeighborGraph(db, projectId, {
+          ...opts,
+          hooks: {
+            afterBatchWrite: async (sources, tx) => {
+              if (parkedOnce || !sources.includes(source.chunkIds[0] ?? "")) return;
+              parkedOnce = true;
+              const rows = await tx.execute<{ edges: number }>(sql`
+                SELECT count(*)::int AS edges FROM memory_chunk_neighbors
+                WHERE chunk_id IN (${sql.join(
+                  source.chunkIds.map((id) => sql`${id}`),
+                  sql`, `,
+                )})
+                  AND neighbor_chunk_id IN (${sql.join(
+                    victim.chunkIds.map((id) => sql`${id}`),
+                    sql`, `,
+                  )})`);
+              uncommittedSourceEdges = rows.rows[0]?.edges ?? -1;
+              parked.release();
+              await release.wait;
+            },
+          },
+        }),
+    });
+    const item = must((await job.claim(refresher.db, { now, limit: 1 }))[0], "first claim");
+    expect(item.dirty.map((row) => row.memoryId)).toEqual([source.id]);
+    const deadlocksBefore = await deadlockCount();
+    const running = job.run(item);
+    const runSettled = Promise.allSettled([running]);
+    let writing: Promise<void> | undefined;
+    let writerSettled: Promise<PromiseSettledResult<void>[]> | undefined;
+    try {
+      try {
+        await parked.wait;
+        expect(uncommittedSourceEdges).toBe(CHUNKS_PER_MEMORY * CHUNKS_PER_MEMORY);
+        writing = writer.db.transaction(async (tx) => {
+          // Opposite S on the circle: S is outside the replacement's top-K.
+          await applyMemoryIndex(
+            tx,
+            victim.id,
+            computedIndex(corpus.kindName, CHUNKS_PER_MEMORY, Math.PI),
+          );
+          written.release();
+          await commit.wait;
+        });
+        writerSettled = Promise.allSettled([writing]);
+        expect(await env.waitUntilBlocked(writer, { operation: writing })).toContain(refresher.pid);
+        await env.assertNotBlocked(refresher);
+      } finally {
+        release.release();
+      }
+      // The cascade stays uncommitted until the first pass, its checks and its
+      // settlement have all finished.
+      await written.wait;
+      await runSettled;
+      await running;
+      await job.complete(item, dueWorkOutcome(null));
+    } finally {
+      commit.release();
+    }
+    await writerSettled;
+    await writing;
+    await armMemoryGraphWork(seeder.db, corpus.projectId, { now: new Date(now.getTime() - 3000) });
+
+    const pending = (await readChunkGraphClaim(seeder.db, corpus.projectId)).map(
+      (row) => row.memoryId,
+    );
+    expect(pending).toContain(victim.id);
+    expect(pending).not.toContain(source.id);
+    expect(
+      (await sourceEdges()).filter((edge) => source.chunkIds.includes(edge.chunkId)).length,
+    ).toBe(CHUNKS_PER_MEMORY * (fanOut - CHUNKS_PER_MEMORY));
+    const replacement = (
+      await seeder.db
+        .select({ id: memoryChunks.id })
+        .from(memoryChunks)
+        .where(eq(memoryChunks.memoryId, victim.id))
+    ).map((row) => row.id);
+    const replacementNeighbors = (
+      await seeder.db.execute<{ neighbor_chunk_id: string }>(
+        referenceNeighborEdgesSql(corpus.projectId, replacement),
+      )
+    ).rows.map((row) => row.neighbor_chunk_id);
+    expect(replacementNeighbors).toHaveLength(CHUNKS_PER_MEMORY * fanOut);
+    expect(replacementNeighbors.filter((id) => source.chunkIds.includes(id))).toEqual([]);
+
+    const next = must((await job.claim(refresher.db, { now, limit: 1 }))[0], "second claim");
+    await job.run(next);
+    await job.complete(next, dueWorkOutcome(null));
+    expect(await readChunkGraphClaim(seeder.db, corpus.projectId)).toEqual([]);
+    expect(await deficientChunks(corpus.projectId, fanOut)).toBe(0);
+    expect(await deadlockCount()).toBe(deadlocksBefore);
+    await Promise.all([refresher.end(), writer.end()]);
+  }, 120_000);
 
   it("coalesces five writers across 30 memories and accounts for every refresh pass", async () => {
     const corpus = await seedCorpus("burst", { memoryCount: 30 });
@@ -877,7 +1024,10 @@ describePostgres("memory chunk-graph rebuild vs incremental reindex", () => {
     const projectId = scaffold.projectId;
     const fixture = await seedMemoryGraphRefreshFixture(seeder.db, projectId);
     const memoryIds = (await readChunkGraphClaim(seeder.db, projectId)).map((row) => row.memoryId);
-    expect(memoryIds.length).toBeGreaterThan(fixture.rechunkedMemoryIds.length);
+    expect([...memoryIds].sort()).toEqual([...fixture.rechunkedMemoryIds].sort());
+    // The re-chunk cascaded edges away from sources it did not dirty.
+    const short = await shortUndirtiedChunkIds(seeder.db, projectId);
+    expect(short.length).toBeGreaterThan(0);
 
     // Every edge of the project as exact float4 text, in key order.
     const graph = async () =>
@@ -922,7 +1072,7 @@ describePostgres("memory chunk-graph rebuild vs incremental reindex", () => {
     console.log("prod-shaped direct refresh SQL", { statements: trace.queries.length });
     const batchedGraph = await graph();
     await restore();
-    const legacySources = await referenceRefresh(seeder.db, projectId, memoryIds);
+    const legacySources = await referenceRefresh(seeder.db, projectId, memoryIds, short);
     const legacyGraph = await graph();
 
     expect(batched.chunks).toBe(legacySources);

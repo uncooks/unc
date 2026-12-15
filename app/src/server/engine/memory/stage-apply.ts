@@ -33,10 +33,7 @@ import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { lockGoalOwnerPrefix } from "@/server/engine/goal-child-locks";
 import { isGoalOwnedDescendant } from "@/server/engine/goal-ownership";
 import { withMemoryWorkPermit } from "@/server/scheduler/memory-work-budget";
-import {
-  armMemoryGraphWork,
-  recordMemoryGraphChunkRemoval,
-} from "@/server/scheduler/due-work-producers";
+import { armMemoryGraphWork, recordMemoryGraphDirty } from "@/server/scheduler/due-work-producers";
 import { applyMemoryIndexes, computeMemoryIndex } from "./embedding/incremental";
 import type { ComputedIndex } from "./embedding/incremental";
 import { resolveMemorySettings, memoryWriteSettingsDigest } from "./embedding/settings";
@@ -1242,7 +1239,7 @@ async function publishUnit(
         p.proposal === null && p.current.memory ? [p.current.memory.id] : [],
       );
       if (deleted.length) {
-        await recordMemoryGraphChunkRemoval(tx, first.projectId, deleted);
+        await recordMemoryGraphDirty(tx, first.projectId, deleted);
         await tx.delete(memories).where(inArray(memories.id, deleted));
       }
     }

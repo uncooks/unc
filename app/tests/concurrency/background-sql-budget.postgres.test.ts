@@ -112,7 +112,11 @@ import {
   type SqlQuery,
   type SqlSlice,
 } from "../helpers/sql-budget";
-import { seedMemoryGraphRefreshFixture, seedSyntheticCorpus } from "../helpers/synthetic-corpus";
+import {
+  seedMemoryGraphRefreshFixture,
+  seedSyntheticCorpus,
+  shortUndirtiedChunkIds,
+} from "../helpers/synthetic-corpus";
 import { seedArchivedRetentionTask } from "../helpers/task-retention-due-work";
 import {
   BACKGROUND_JOB_BUDGETS,
@@ -2028,6 +2032,9 @@ describePostgres("scheduler pass and background job SQL budgets", () => {
           dirty.map((row) => row.memoryId),
         ),
       );
+    // The re-chunk cascaded edges away from sources it did not dirty.
+    const short = await shortUndirtiedChunkIds(rig.db, f.projectId);
+    expect(short.length).toBeGreaterThan(0);
     const now = await dbNow();
     await armMemoryGraphWork(rig.db, f.projectId, { now });
     const refresh = graph.refreshChunkNeighborGraph;
@@ -2047,10 +2054,10 @@ describePostgres("scheduler pass and background job SQL budgets", () => {
     expect(await readChunkGraphClaim(rig.db, f.projectId)).toEqual([]);
     const run = batches.filter((b) => b.label === "refresh");
     const statements = run.reduce((n, b) => n + b.queries.length, 0);
-    const freshOnly = await freshOnlyExpansion(
-      fixture.freshChunkIds,
-      dirtyChunks.map((c) => c.id),
-    );
+    const freshOnly = await freshOnlyExpansion(fixture.freshChunkIds, [
+      ...dirtyChunks.map((c) => c.id),
+      ...short,
+    ]);
     expect(result.chunks).toBe(freshOnly);
     recordJob(
       "memoryGraphRefreshBatch32",
@@ -2065,22 +2072,23 @@ describePostgres("scheduler pass and background job SQL budgets", () => {
         edges: result.edges,
         corpusChunks: fixture.corpus.chunkCount,
       },
-      `re-chunked ${String(fixture.rechunkedMemoryIds.length)} memories (one per cluster) pull ${String(dirty.length)} dirty memories through orphan capture; SQL per 32-source batch ${(statements / Math.ceil(result.chunks / 32)).toFixed(2)}, per dirty memory ${(statements / dirty.length).toFixed(2)}; fresh-chunk-only expansion rewrites ${String(freshOnly)} sources`,
+      `re-chunked ${String(fixture.rechunkedMemoryIds.length)} memories (one per cluster) leave ${String(short.length)} short chunks for the project scan; SQL per 32-source batch ${(statements / Math.ceil(result.chunks / 32)).toFixed(2)}, per dirty memory ${(statements / dirty.length).toFixed(2)}; fresh-chunk-only expansion rewrites ${String(freshOnly)} sources`,
     );
   }, 600_000);
 
   /**
-   * Sources a fresh-chunk-only expansion would rewrite: every dirty chunk, plus
-   * the stored out-neighbours of the fresh chunks only. Read off the refreshed
-   * graph, so it is exactly what the ANN expansion of those chunks returned.
+   * Sources a fresh-chunk-only expansion would rewrite: the given chunks (dirty
+   * and initially short), plus the stored out-neighbours of the fresh chunks
+   * only. Read off the refreshed graph, so it is exactly what the ANN expansion
+   * of those chunks returned.
    */
-  async function freshOnlyExpansion(fresh: string[], dirtyChunkIds: string[]): Promise<number> {
-    if (fresh.length === 0) return dirtyChunkIds.length;
+  async function freshOnlyExpansion(fresh: string[], sourceIds: string[]): Promise<number> {
+    if (fresh.length === 0) return new Set(sourceIds).size;
     const rows = await rig.db
       .selectDistinct({ id: memoryChunkNeighbors.neighborChunkId })
       .from(memoryChunkNeighbors)
       .where(inArray(memoryChunkNeighbors.chunkId, fresh));
-    return new Set([...dirtyChunkIds, ...rows.map((row) => row.id)]).size;
+    return new Set([...sourceIds, ...rows.map((row) => row.id)]).size;
   }
 
   /** Drain socket-free effects to completion; `target` names the pinned effect's batch. */

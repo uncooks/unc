@@ -31,10 +31,7 @@ import {
   memoryVersionSchema,
   sharedMemoryVersion,
 } from "@/server/engine/memory/write-guards";
-import {
-  armMemoryGraphWork,
-  recordMemoryGraphChunkRemoval,
-} from "@/server/scheduler/due-work-producers";
+import { armMemoryGraphWork, recordMemoryGraphDirty } from "@/server/scheduler/due-work-producers";
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { insertArtifact, reserveArtifactInsert } from "@/server/engine/artifacts";
@@ -2423,7 +2420,7 @@ export function registerMemoryTools(
                 });
                 collectMemoryChangesPublication(tx, session.projectId, [session.taskId]);
 
-                await recordMemoryGraphChunkRemoval(tx, session.projectId, [row.id]);
+                await recordMemoryGraphDirty(tx, session.projectId, [row.id]);
                 await tx.delete(memories).where(eq(memories.id, row.id));
                 collectPostcommitPublication(tx, `memory-graph:${session.projectId}`, (rootDb) =>
                   armMemoryGraphWork(rootDb, session.projectId),
