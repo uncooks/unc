@@ -202,7 +202,7 @@ import {
 } from "@/server/engine/wireframe-ref-ingress";
 import {
   attachHumanTextReferencesInTransaction,
-  prepareHumanTextReferenceParticipantsInTransaction,
+  prevalidateHumanTextReferencesInTransaction,
   emptyHumanTextAttachments,
   publishHumanTextAttachments,
   reserveHumanTextAttachmentNoticesInTransaction,
@@ -1075,6 +1075,7 @@ interface RequestResultChangesInput {
    * `authorControlledFeedback` cites, as chat does.
    */
   grantsDocuments?: boolean;
+  externalBestEffort?: true;
   /** A collab coordinator's feedback attaches the cross-project documents it cites. */
   parentDocumentRefs?: ParentAgentDocumentRefs;
   /** Browser feedback routes agent mentions like task chat; validators only join. */
@@ -1218,14 +1219,23 @@ export async function prevalidateResultChanges(
   if (replay) return;
   if (input.actor.kind === "user" && input.authorControlledFeedback !== undefined) {
     const actor = input.actor;
-    await db.transaction((tx) =>
-      validateWireframeReferencesInTransaction(tx, {
-        kind: "author_controlled_wireframe_text",
-        markdown: input.authorControlledFeedback ?? "",
-        taskId: input.taskId,
-        actor: { kind: "human", userId: actor.id },
-      }),
-    );
+    await db.transaction(async (tx) => {
+      if (input.grantsDocuments) {
+        await prevalidateHumanTextReferencesInTransaction(tx, {
+          markdown: input.authorControlledFeedback ?? "",
+          taskId: input.taskId,
+          userId: actor.id,
+          externalBestEffort: input.externalBestEffort,
+        });
+      } else {
+        await validateWireframeReferencesInTransaction(tx, {
+          kind: "author_controlled_wireframe_text",
+          markdown: input.authorControlledFeedback ?? "",
+          taskId: input.taskId,
+          actor: { kind: "human", userId: actor.id },
+        });
+      }
+    });
   }
 }
 
@@ -1234,15 +1244,11 @@ export async function requestResultChangesAs(
   input: RequestResultChangesAsInput,
   options: Readonly<RequestResultChangesOptions> = {},
 ): Promise<ResultReviewCommandResult> {
-  await prevalidateResultChanges(db, input, options);
+  if (!input.grantsDocuments) await prevalidateResultChanges(db, input, options);
   const committed = await retryResultReviewPreparation(() =>
     withResultInputInvalidationDrain(db, () =>
       withNotificationPublicationTransaction(db, async (tx) => {
-        const grantsHumanText =
-          input.actor.kind === "user" &&
-          input.grantsDocuments === true &&
-          input.authorControlledFeedback !== undefined;
-        if (grantsHumanText || input.parentDocumentRefs) {
+        if (input.parentDocumentRefs) {
           const replay = await findReviewReplay(
             tx,
             reviewCommandIdentity({
@@ -1260,12 +1266,6 @@ export async function requestResultChangesAs(
               }),
             }),
           );
-          if (!replay && grantsHumanText && input.actor.kind === "user")
-            await prepareHumanTextReferenceParticipantsInTransaction(tx, {
-              userId: input.actor.id,
-              taskId: input.taskId,
-              markdown: input.authorControlledFeedback ?? "",
-            });
           if (!replay)
             await prepareParentAgentDocumentRefParticipantsInTransaction(
               tx,
@@ -1344,7 +1344,21 @@ async function requestResultChangesAsInTransactionBody(
     if (!owner) throw new McpToolError("task not found");
     await lockNormalTaskCreation(rawTx, owner.projectId);
   }
-  const prelockInput = { ...input, decision: "changes_requested" as const };
+  const prelockInput = {
+    ...input,
+    decision: "changes_requested" as const,
+    ...(actor.kind === "user" &&
+    input.grantsDocuments &&
+    input.authorControlledFeedback !== undefined
+      ? {
+          humanFeedback: {
+            userId: actor.id,
+            markdown: input.authorControlledFeedback,
+            externalBestEffort: input.externalBestEffort,
+          },
+        }
+      : {}),
+  };
   if (!resultReviewTransactionPrelocks(rawTx, prelockInput)) {
     if (options.requireHeldPrelock)
       throw new ResultReviewPreparationStaleError("Result review prelock is required; retry");
@@ -1594,6 +1608,7 @@ async function requestResultChangesAsInTransactionBody(
               userId: actor.id,
               taskId: input.taskId,
               markdown: input.authorControlledFeedback,
+              externalBestEffort: input.externalBestEffort,
             },
             { deferNotices: true },
           );

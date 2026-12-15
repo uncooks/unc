@@ -189,6 +189,10 @@ import {
   cancelRound,
   prelockCancelRoundOwnerTasks,
   discoverPlanDecisionValidationCancellation,
+  discoverAndLockValidationCancellation,
+  prelockValidationCancellationOwners,
+  readValidationCancellationOwnerHints,
+  type ValidationCancellationRequest,
   openRound,
   ValidationCancellationConflictError,
   type LockedValidationCancellation,
@@ -2460,7 +2464,11 @@ export async function recordPlanRejection(
       and(eq(events.taskId, opts.taskId), eq(events.dedupeKey, `plan-reject:${opts.commandId}`)),
     )
     .limit(1);
-  if (existingCommand === undefined && opts.authorControlledMarkdown !== undefined) {
+  const humanText =
+    opts.grantsDocuments && humanUserId && opts.authorControlledMarkdown !== undefined
+      ? { userId: humanUserId, taskId: opts.taskId, markdown: opts.authorControlledMarkdown }
+      : null;
+  if (existingCommand === undefined && opts.authorControlledMarkdown !== undefined && !humanText) {
     await withNotificationPublicationTransaction(db, (tx) =>
       validateWireframeReferencesInTransaction(tx, {
         kind: "author_controlled_wireframe_text",
@@ -2520,18 +2528,30 @@ export async function recordPlanRejection(
     beforeTaskLock: async (tx) => {
       await prepareParentAgentDocumentRefsInTransaction(tx, opts.parentDocumentRefs, db);
       await opts.beforeTaskLock?.(tx);
-      if (opts.authorControlledMarkdown !== undefined && opts.grantsDocuments && opts.userId)
-        await prepareHumanTextReferencesInTransaction(tx, {
-          userId: opts.userId,
-          taskId: opts.taskId,
-          markdown: opts.authorControlledMarkdown,
+      const request: ValidationCancellationRequest | null =
+        validationRoundId === null
+          ? null
+          : {
+              roundId: validationRoundId,
+              target: { kind: "plan", taskId: opts.taskId, planId: opts.planId },
+              reason: "Validation cancelled because the current plan was rejected explicitly.",
+              policy: "plan_decision_exact_round",
+            };
+      const hints =
+        humanText && request
+          ? { request, owners: await readValidationCancellationOwnerHints(tx, request) }
+          : undefined;
+      if (humanText)
+        await prepareHumanTextReferencesInTransaction(tx, humanText, {
+          extraTaskIds: hints?.owners.prefixTaskIds,
         });
-      if (validationRoundId === null) return;
-      rejectionCancellation = await discoverPlanDecisionValidationCancellation(tx, {
-        roundId: validationRoundId,
-        target: { kind: "plan", taskId: opts.taskId, planId: opts.planId },
-        reason: "Validation cancelled because the current plan was rejected explicitly.",
-      });
+      rejectionCancellation = request
+        ? await discoverAndLockValidationCancellation(
+            tx,
+            request,
+            hints ? await prelockValidationCancellationOwners(tx, request, { hints }) : undefined,
+          )
+        : null;
     },
     lockOwners: async (tx, context) => {
       await opts.afterTaskLock?.(tx);
