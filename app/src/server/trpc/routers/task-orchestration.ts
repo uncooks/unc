@@ -5330,7 +5330,15 @@ export const taskOrchestrationRouter = router({
             goalStartWitness,
           });
         } catch (err) {
-          if (err instanceof TRPCError && err.code === "FORBIDDEN") throw err;
+          if (
+            err instanceof TRPCError &&
+            (err.code === "FORBIDDEN" ||
+              err.code === "PRECONDITION_FAILED" ||
+              err.code === "CONFLICT")
+          )
+            throw err;
+          if (err instanceof Error && isRepoNotReadyError(err))
+            throw new TRPCError({ code: "PRECONDITION_FAILED", message: err.message, cause: err });
           if (
             err instanceof Error &&
             (err instanceof CodeTargetRepositoryMismatchError ||
@@ -5527,7 +5535,19 @@ export const taskOrchestrationRouter = router({
             });
             return result;
           } catch (err) {
-            if (err instanceof TRPCError && err.code === "FORBIDDEN") throw err;
+            if (
+              err instanceof TRPCError &&
+              (err.code === "FORBIDDEN" ||
+                err.code === "PRECONDITION_FAILED" ||
+                err.code === "CONFLICT")
+            )
+              throw err;
+            if (err instanceof Error && isRepoNotReadyError(err))
+              throw new TRPCError({
+                code: "PRECONDITION_FAILED",
+                message: err.message,
+                cause: err,
+              });
             if (
               err instanceof Error &&
               (err instanceof CodeTargetRepositoryMismatchError ||

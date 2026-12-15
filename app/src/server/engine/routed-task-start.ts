@@ -27,6 +27,13 @@ import { getCoordinatorAgentForTask } from "./coordinator";
 import { markTaskOwnerAcquisition } from "@/server/task-state/entry-lock-order";
 import { withDispatchCollection } from "@/server/scheduler/dispatch-collection";
 import { resolveNewAgentExecutionTarget } from "./agent-execution-repo";
+import {
+  assertPinnedRepositoryReady,
+  pinnedRepositoryMatchesSnapshot,
+  readTaskExecutionRepository,
+  taskRepositoryLaunchAllowedSql,
+  TaskRepositoryUnavailable,
+} from "@/server/git/task-repository";
 
 export type RoutedTaskStartOutcome = "skipped" | "started" | "waiting" | "failed";
 type Task = typeof tasks.$inferSelect;
@@ -69,6 +76,8 @@ async function assessPinnedRuntime(
   if (assessment.kind === "blocked") return assessment;
   if (!(await isRuntimePlaceableDb(tx, locked.runtime.id))) return { kind: "waiting" };
   try {
+    const repository = await readTaskExecutionRepository(tx, task);
+    if (repository.kind === "pinned") await assertPinnedRepositoryReady(tx, repository);
     if (task.codeTarget && task.workflowId) {
       const [workflow] = await tx
         .select()
@@ -82,9 +91,18 @@ async function assessPinnedRuntime(
             task.projectId,
             workflow.coordinatorRoleId,
             "required",
+            task,
           ),
         );
-        assertCodeTargetRepository(task, target);
+        if (repository.kind === "pinned") {
+          if (
+            target.snapshot.readOnly ||
+            !pinnedRepositoryMatchesSnapshot(repository, target.snapshot)
+          )
+            throw new TaskRepositoryUnavailable();
+        } else {
+          assertCodeTargetRepository(task, target);
+        }
       }
     }
   } catch (error) {
@@ -201,6 +219,7 @@ export async function startRoutedTask(db: AppDb, taskId: string): Promise<Routed
       const [discovered] = await tx
         .select({
           goalTaskId: tasks.goalTaskId,
+          projectId: tasks.projectId,
           parentTaskId: tasks.parentTaskId,
           runtimeId: tasks.runtimeId,
           autoStartRequestedAt: tasks.autoStartRequestedAt,
@@ -211,6 +230,14 @@ export async function startRoutedTask(db: AppDb, taskId: string): Promise<Routed
       // Runtime-first prefix (`lockChildRuntime`) before any parent/child owner.
       if (!discovered || discovered.autoStartRequestedAt === null) return null;
       const lockedRuntime = await lockChildRuntime(tx, discovered);
+      // Serialize the selected pair with setup edits and remote changes.
+      const [project] = await tx
+        .select({ id: projects.id })
+        .from(projects)
+        .where(eq(projects.id, discovered.projectId))
+        .for("share")
+        .limit(1);
+      if (!project) return null;
       const goalie = discovered.parentTaskId
         ? await getCoordinatorAgentForTask(tx, discovered.parentTaskId)
         : null;
@@ -232,6 +259,7 @@ export async function startRoutedTask(db: AppDb, taskId: string): Promise<Routed
         return null;
       }
       if (
+        task.projectId !== discovered.projectId ||
         task.parentTaskId !== discovered.parentTaskId ||
         task.goalTaskId !== discovered.goalTaskId ||
         task.runtimeId !== discovered.runtimeId
@@ -252,8 +280,6 @@ export async function startRoutedTask(db: AppDb, taskId: string): Promise<Routed
         return null;
       }
       if (state.phase !== "setup") return null;
-      if (task.remoteId !== null)
-        return { task, cycle: state.cycle, assessment: { kind: "waiting" as const } };
       // Every orchestration parent must be executing; only a goal child is
       // bound to its goal's project and its goalie's runtime.
       if (
@@ -351,6 +377,7 @@ export function routedStartCandidatesQuery(
     .where(
       and(
         isNotNull(tasks.autoStartRequestedAt),
+        taskRepositoryLaunchAllowedSql(tasks.id),
         lt(tasks.autoStartRequestedAt, new Date(now.getTime() - 10_000)),
         cursor.afterTaskId === null
           ? undefined
