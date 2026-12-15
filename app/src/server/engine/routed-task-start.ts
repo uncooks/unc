@@ -29,10 +29,8 @@ import { withDispatchCollection } from "@/server/scheduler/dispatch-collection";
 import { resolveNewAgentExecutionTarget } from "./agent-execution-repo";
 import {
   assertPinnedRepositoryReady,
-  pinnedRepositoryMatchesSnapshot,
   readTaskExecutionRepository,
   taskRepositoryLaunchAllowedSql,
-  TaskRepositoryUnavailable,
 } from "@/server/git/task-repository";
 
 export type RoutedTaskStartOutcome = "skipped" | "started" | "waiting" | "failed";
@@ -94,15 +92,7 @@ async function assessPinnedRuntime(
             task,
           ),
         );
-        if (repository.kind === "pinned") {
-          if (
-            target.snapshot.readOnly ||
-            !pinnedRepositoryMatchesSnapshot(repository, target.snapshot)
-          )
-            throw new TaskRepositoryUnavailable();
-        } else {
-          assertCodeTargetRepository(task, target);
-        }
+        assertCodeTargetRepository(task, target);
       }
     }
   } catch (error) {
@@ -157,6 +147,16 @@ async function lockChildRuntime(
   return runtime ?? null;
 }
 
+async function lockRoutedProject(tx: AppDbOrTx, projectId: string) {
+  const [project] = await tx
+    .select({ id: projects.id })
+    .from(projects)
+    .where(eq(projects.id, projectId))
+    .for("share")
+    .limit(1);
+  return project !== undefined;
+}
+
 /** Permanent diagnoses are repeated under the terminal writer's locked owners. */
 async function failRoutedTask(
   db: AppDb,
@@ -167,6 +167,7 @@ async function failRoutedTask(
   // The recheck reuses a runtime row locked before the terminal owners, the
   // same runtime-first order as pause and the initial assessment.
   let lockedRuntime: typeof runtimes.$inferSelect | null | undefined;
+  let projectLocked = false;
   try {
     const closed = await claimTaskCloseTransition(db, task.id, {
       status: "failed",
@@ -176,9 +177,12 @@ async function failRoutedTask(
       failureReason: failure.detail ?? failure.reason,
       beforeTaskLock: async (tx) => {
         lockedRuntime = await lockChildRuntime(tx, task);
+        projectLocked = await lockRoutedProject(tx, task.projectId);
       },
       precondition: async (tx, locked) => {
         if (
+          !projectLocked ||
+          locked.task.projectId !== task.projectId ||
           locked.state.phase !== "setup" ||
           locked.state.cycle !== cycle ||
           locked.task.runtimeId !== task.runtimeId ||
@@ -231,13 +235,7 @@ export async function startRoutedTask(db: AppDb, taskId: string): Promise<Routed
       if (!discovered || discovered.autoStartRequestedAt === null) return null;
       const lockedRuntime = await lockChildRuntime(tx, discovered);
       // Serialize the selected pair with setup edits and remote changes.
-      const [project] = await tx
-        .select({ id: projects.id })
-        .from(projects)
-        .where(eq(projects.id, discovered.projectId))
-        .for("share")
-        .limit(1);
-      if (!project) return null;
+      if (!(await lockRoutedProject(tx, discovered.projectId))) return null;
       const goalie = discovered.parentTaskId
         ? await getCoordinatorAgentForTask(tx, discovered.parentTaskId)
         : null;
