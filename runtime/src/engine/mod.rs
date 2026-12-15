@@ -4896,7 +4896,6 @@ impl RuntimeEngine {
             } else {
                 (None, None, None)
             };
-            let owner_seen = locator.is_some() || record.is_some() || execution.is_some();
             let located = locator.and_then(|l| l.execution);
             let execution = match (located, execution) {
                 (Some(l), Some(e)) if e.key.generation >= l.key.generation => Some(e),
