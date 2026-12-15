@@ -33,18 +33,6 @@ import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { GitProviderError } from "@/server/git/errors";
 
 const mockRules = vi.fn<(branch: string) => Promise<{ requiresSignedCommits: boolean | null }>>();
-vi.mock("@/server/git/remote-credentials", () => {
-  return {
-    createSelectedBranchProvider: vi.fn(() =>
-      Promise.resolve({
-        branchRules: mockRules,
-        checkBranch: mockCheckBranch,
-        pushBranch: mockPushBranch,
-      }),
-    ),
-  };
-});
-
 const mockCheckBranch = vi.fn<(branch: string) => Promise<{ exists: boolean }>>();
 
 const mockPushBranch = vi.fn((_opts: { branchName: string; baseShaOrRef: string }) =>
@@ -93,6 +81,14 @@ beforeEach(async () => {
     gitProvider: project.gitProvider,
   });
   await seedProjectGitToken(db, { accountId: project.accountId, projectId: project.id });
+  const remoteCredentials = await import("@/server/git/remote-credentials");
+  vi.spyOn(remoteCredentials, "createSelectedBranchProvider").mockImplementation(() =>
+    Promise.resolve({
+      branchRules: mockRules,
+      checkBranch: mockCheckBranch,
+      pushBranch: mockPushBranch,
+    }),
+  );
   mockRules.mockReset();
   mockRules.mockResolvedValue({ requiresSignedCommits: null });
   mockCheckBranch.mockReset();
@@ -101,7 +97,10 @@ beforeEach(async () => {
   delete process.env.E2E_DB;
 });
 
-afterEach(async () => destroyTestDatabase(pglite));
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await destroyTestDatabase(pglite);
+});
 
 describe("ensureBaseBranchAvailable", () => {
   it("bypassOriginCheck skips validation entirely — no checkBranchExists, no provisioning", async () => {

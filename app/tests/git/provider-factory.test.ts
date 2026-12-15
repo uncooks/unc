@@ -5158,6 +5158,7 @@ it("binds the selected branch provider to the repository ID and fences mutation 
       organizationId: ACCOUNT,
       userId: "provider-user",
       role: "member",
+      createdAt: new Date(),
     });
     await db.insert(accountIntegrations).values({
       id: appId,
@@ -5227,6 +5228,10 @@ it("binds the selected branch provider to the repository ID and fences mutation 
       op: { type: "checkBranch", expectedRepositoryId: "19" },
     });
     const git = await createSelectedBranchProvider(db, selected, recipe);
+    await db
+      .update(projectGitRemotes)
+      .set({ defaultBranch: "different-source" })
+      .where(eq(projectGitRemotes.id, remote.id));
     const input = { branchName: "topic", baseShaOrRef: "refs/heads/main" };
     vi.mocked(sendRuntimeCommand).mockClear();
     await expect(git.pushBranch(input)).rejects.toMatchObject({ name: "CoverageChangedError" });
@@ -5251,6 +5256,17 @@ it("binds the selected branch provider to the repository ID and fences mutation 
       })
       .returning();
     const effect = must(stored, "provision owner");
+    const { externalEffectRecordedKeySql } =
+      await import("@/server/task-state/effects/external-selection");
+    const cause = await db.execute(
+      externalEffectRecordedKeySql(sql`${effect.id}`, "pushBranch", `app:${appId}`),
+    );
+    expect(cause.rows).toMatchObject([
+      {
+        scope_key: repositoryScopeKey({ provider: "github", repoUrl, repoId: "19" }),
+        credential_key: `app:${appId}`,
+      },
+    ]);
     const write = () =>
       effectProviderDispatch.withProviderEffectDispatch(db, { id: effectId, leaseToken }, () =>
         withExternalEffect(db, effect, () => git.pushBranch(input)),
