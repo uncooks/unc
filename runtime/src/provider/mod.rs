@@ -47,6 +47,7 @@ pub async fn execute(
     let result = async {
         if let ProviderOperation::VerifyGitPatRepository {
             expected_repository_id,
+            ..
         } = &op
         {
             if let Err(denial) = pat::validate_target(
@@ -157,6 +158,14 @@ async fn bind_operation(
 ) -> transport::Result<Option<Transport>> {
     use ProviderOperation::*;
     let expected = match op {
+        CheckUserPushAccess {
+            expected_repository_id: Some(expected),
+            ..
+        }
+        | BranchRules {
+            expected_repository_id: Some(expected),
+            ..
+        } => expected,
         FindPullRequests {
             expected_repository_id,
             ..

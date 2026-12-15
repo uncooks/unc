@@ -785,7 +785,7 @@ fn provider_operation_name(op: &unc_runtime::types::ProviderOperation) -> &'stat
         ListOpenPullRequestsByHead { .. } => "listOpenPullRequestsByHead",
         GetPullRequestTarget { .. } => "getPullRequestTarget",
         BranchRules { .. } => "branch_rules",
-        Probe => "probe",
+        Probe { .. } => "probe",
         ValidateCredentials { .. } => "validateCredentials",
         VerifyGitPatRepository { .. } => "verifyGitPatRepository",
         CheckBranch { .. } => "checkBranch",

@@ -56,6 +56,7 @@ export function nextCapabilitySnapshot(
     events: stored.events,
     appPermissions: stored.appPermissions,
     permissions: candidate.permissions,
+    permissionsCheckedAt: candidate.permissionsCheckedAt ?? candidate.checkedAt,
     ...(stored.app !== undefined ? { app: stored.app } : {}),
     checkedAt: stored.checkedAt,
   };
@@ -133,6 +134,15 @@ export function githubAppEventAvailability(
   return { state: "available", reasonCode: null, message: null, checkedAt };
 }
 
+export function freshInstallationPermissions(
+  capabilities: GithubAppCapabilities | undefined,
+  nowMs: number,
+): Record<string, string> | null {
+  if (!capabilities?.permissions) return null;
+  const age = nowMs - Date.parse(capabilities.permissionsCheckedAt ?? capabilities.checkedAt);
+  return age >= 0 && age <= GITHUB_APP_CAPABILITY_TTL_MS ? capabilities.permissions : null;
+}
+
 /**
  * Installation permissions `required` lacks, from a fresh snapshot only. Null when
  * the snapshot is missing, unchecked or older than `GITHUB_APP_CAPABILITY_TTL_MS`.
@@ -144,10 +154,8 @@ export function missingInstallationPermissions(
 ): string[] | null {
   const parsed = githubAppInstallationConfigSchema.safeParse(config);
   const capabilities = parsed.success ? parsed.data.capabilities : undefined;
-  if (!capabilities?.permissions) return null;
-  const age = now.getTime() - Date.parse(capabilities.checkedAt);
-  if (!(age >= 0 && age <= GITHUB_APP_CAPABILITY_TTL_MS)) return null;
-  const granted = capabilities.permissions;
+  const granted = freshInstallationPermissions(capabilities, now.getTime());
+  if (!granted) return null;
   return Object.entries(required)
     .filter(([permission, level]) => {
       const have = granted[permission];

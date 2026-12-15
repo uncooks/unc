@@ -163,7 +163,7 @@ fn matches_path(provider: GitProviderKind, left: &str, right: &str) -> bool {
     }
 }
 
-fn verified_repository(
+pub(super) fn verified_repository(
     t: &Transport,
     repo: &Value,
     expected: Option<&str>,
@@ -292,7 +292,7 @@ pub(super) async fn github(
     Ok(success(t, repo_id, repo_url, owner, expires_at, None))
 }
 
-fn gitlab_date(value: Option<&Value>) -> Proof<Option<DateTime<Utc>>> {
+pub(super) fn gitlab_date(value: Option<&Value>) -> Proof<Option<DateTime<Utc>>> {
     match value {
         Some(Value::Null) => Ok(None),
         Some(Value::String(raw)) => NaiveDate::parse_from_str(raw, "%Y-%m-%d")
@@ -535,21 +535,36 @@ async fn gitlab_select_grant(
     project: &GitlabProject,
     user_id: &str,
     role: u64,
+    bot: Option<&crate::types::ExpectedBotGrant>,
 ) -> Proof<GitlabGrant> {
     let now = Utc::now();
     let mut choices = GitlabGrantChoices::default();
-    let direct = gitlab_grant(t, "projects", &project.id, &[], user_id, role).await?;
-    if let Some(grant) = choices.observe(direct, now) {
-        return Ok(grant);
+    if bot.is_none_or(|b| matches!(b.kind, crate::types::GitlabNamespaceKind::Project)) {
+        if bot.is_some_and(|b| b.path != project.url.path().trim_matches('/').to_lowercase()) {
+            return Err(Denial::Unverified);
+        }
+        let direct = gitlab_grant(t, "projects", &project.id, &[], user_id, role).await?;
+        if let Some(grant) = choices.observe(direct, now) {
+            return Ok(grant);
+        }
+        if bot.is_some() {
+            return choices.select();
+        }
     }
     if let GitlabNamespace::Group(group) = &project.namespace {
         const MAX_GROUPS: usize = 20;
         let mut ancestors = vec![group.clone()];
         loop {
             let group = ancestors.last().ok_or(Denial::Unverified)?;
-            let lookup = gitlab_grant(t, "groups", &group.id, &ancestors, user_id, role).await?;
-            if let Some(grant) = choices.observe(lookup, now) {
-                return Ok(grant);
+            if bot.is_none_or(|b| b.path == group.path.to_lowercase()) {
+                let lookup =
+                    gitlab_grant(t, "groups", &group.id, &ancestors, user_id, role).await?;
+                if let Some(grant) = choices.observe(lookup, now) {
+                    return Ok(grant);
+                }
+                if bot.is_some() {
+                    return choices.select();
+                }
             }
             let Some(parent_id) = &group.parent_id else {
                 break;
@@ -579,12 +594,10 @@ async fn gitlab_select_grant(
     choices.select()
 }
 
-pub(super) async fn gitlab(t: &Transport, expected: Option<&str>) -> Proof<Value> {
-    let user = get(t, "/user", true, PatRequest::Identity).await?;
-    if user["bot"] != false {
-        return Err(Denial::Unverified);
-    }
-    let owner = owner(&user, "username")?;
+pub(super) async fn gitlab_token(
+    t: &Transport,
+    user_id: &str,
+) -> Proof<(Option<DateTime<Utc>>, bool)> {
     let token = get(
         t,
         "/personal_access_tokens/self",
@@ -592,7 +605,7 @@ pub(super) async fn gitlab(t: &Transport, expected: Option<&str>) -> Proof<Value
         PatRequest::Identity,
     )
     .await?;
-    if positive_id(&token, "user_id")? != owner.user_id {
+    if positive_id(&token, "user_id")? != user_id {
         return Err(Denial::Unverified);
     }
     if token["revoked"] == true || token["active"] == false {
@@ -610,7 +623,28 @@ pub(super) async fn gitlab(t: &Transport, expected: Option<&str>) -> Proof<Value
         return Err(Denial::Unverified);
     }
     let has = |wanted| scopes.iter().any(|scope| scope.as_str() == Some(wanted));
-    if !(has("api") || has("read_api") && has("write_repository")) {
+    Ok((
+        expires_at,
+        has("api") || has("read_api") && has("write_repository"),
+    ))
+}
+
+pub(super) async fn gitlab(
+    t: &Transport,
+    expected: Option<&str>,
+    bot: Option<&crate::types::ExpectedBotGrant>,
+) -> Proof<Value> {
+    let user = get(t, "/user", true, PatRequest::Identity).await?;
+    if user["bot"] != bot.is_some()
+        || bot.is_some_and(|b| {
+            expected.is_none() || positive_id(&user, "id").ok().as_ref() != Some(&b.user_id)
+        })
+    {
+        return Err(Denial::Unverified);
+    }
+    let owner = owner(&user, "username")?;
+    let (expires_at, can_push) = gitlab_token(t, &owner.user_id).await?;
+    if !can_push {
         return Err(Denial::WriteDenied);
     }
     let project = gitlab_project(t, expected).await?;
@@ -620,10 +654,11 @@ pub(super) async fn gitlab(t: &Transport, expected: Option<&str>) -> Proof<Value
     }
     // /members/all can combine effective access_level with another row's
     // state and expiry. Only direct project/ancestor rows attest a grant.
-    let grant = gitlab_select_grant(t, &project, &owner.user_id, role).await?;
+    let select = || gitlab_select_grant(t, &project, &owner.user_id, role, bot);
+    let grant = select().await?;
     if gitlab_project(t, Some(&project.id)).await? != project
         || gitlab_effective_role(t, &project.id, &owner.user_id).await? != role
-        || gitlab_select_grant(t, &project, &owner.user_id, role).await? != grant
+        || select().await? != grant
     {
         return Err(Denial::Unverified);
     }

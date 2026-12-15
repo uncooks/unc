@@ -12,18 +12,28 @@ import {
   type GitlabBotMembership,
   type IntegrationChangeKind,
 } from "@/server/db/json-types";
-import { accountIntegrationProjects, accountIntegrations, projects } from "@/server/db/schema";
+import {
+  accountIntegrationProjects,
+  accountIntegrations,
+  projects,
+  secrets,
+} from "@/server/db/schema";
 import { CoverageChangedError } from "@/server/git/connection";
 import { emitIntegrationChange } from "@/server/integrations/change-events";
 import { requireSecretBinding } from "@/server/kbs/bindings";
-import { deleteSecrets, putSealedSecret, SECRET_NAMES } from "@/server/kbs/secrets-store";
+import {
+  deleteSecrets,
+  getEnvelopeWithIdentity,
+  putSealedSecret,
+  SECRET_NAMES,
+} from "@/server/kbs/secrets-store";
 import {
   coverageFromMemberships,
   gitlabBotExternalId,
   parseGitlabBotConfig,
   sameMemberships,
 } from "./config";
-import { GITLAB_BOT_TOKEN_INVALID, loadGitlabBotEnvelope } from "./coverage";
+import { GITLAB_BOT_TOKEN_INVALID } from "./coverage";
 import {
   gitlabHostOps,
   isGitlabTokenRejected,
@@ -33,8 +43,27 @@ import {
 } from "./host-ops";
 import { armProjectWebhookReconciles, armUnresolvedGitlabProjects } from "./webhook-reconcile";
 
+import { patSecretTimestamp } from "../pat-storage";
+import { isDeepStrictEqual } from "node:util";
+
 type Tx = Parameters<Parameters<AppDb["transaction"]>[0]>[0];
 
+async function lockBotSlot(tx: Tx, accountId: string, id: string) {
+  const [slot] = await tx
+    .select({ secretId: secrets.id, updatedAt: patSecretTimestamp() })
+    .from(secrets)
+    .where(
+      and(
+        eq(secrets.accountId, accountId),
+        eq(secrets.scope, "account"),
+        eq(secrets.scopeId, id),
+        eq(secrets.name, SECRET_NAMES.gitlabBotToken),
+      ),
+    )
+    .for("share");
+  if (!slot) throw new GitlabBotError("not_found");
+  return slot;
+}
 export const GITLAB_BOT_REFRESH_ATTEMPTS = 3;
 
 export type GitlabBotErrorReason =
@@ -146,6 +175,13 @@ export async function createGitlabBot(
         envelope: input.token.envelope,
         last4: input.token.last4,
       });
+      if (probe.canPush !== undefined) {
+        config.writeEvidence = {
+          ...(await lockBotSlot(tx, input.accountId, id)),
+          canPush: probe.canPush,
+        };
+        await tx.update(accountIntegrations).set({ config }).where(eq(accountIntegrations.id, id));
+      }
       if (projectIds.length > 0)
         await tx.insert(accountIntegrationProjects).values(
           projectIds.map((projectId) => ({
@@ -215,15 +251,23 @@ async function readSnapshot(db: AppDb, integrationId: string): Promise<RefreshSn
   return { ...row, config };
 }
 
-type Fetched = { ok: true; probe: GitlabBotProbe } | { ok: false };
+type Fetched = ({ ok: true; probe: GitlabBotProbe } | { ok: false }) & {
+  slot: { secretId: string; updatedAt: string };
+};
 
 async function fetchState(
   db: AppDb,
   integrationId: string,
   snapshot: RefreshSnapshot,
 ): Promise<Fetched | "stale"> {
-  const envelope = await loadGitlabBotEnvelope(db, integrationId);
-  if (!envelope) throw new GitlabBotError("not_found");
+  const stored = await getEnvelopeWithIdentity(
+    db,
+    { scope: "account", scopeId: integrationId, name: SECRET_NAMES.gitlabBotToken },
+    { exactTimestamp: true },
+  );
+  if (!stored) throw new GitlabBotError("not_found");
+  const { envelope } = stored;
+  const slot = { secretId: stored.secretId, updatedAt: stored.secretUpdatedAt };
   const ops = gitlabHostOps(db, {
     accountId: snapshot.accountId,
     host: snapshot.config.host,
@@ -241,10 +285,10 @@ async function fetchState(
     if (identity.userId !== snapshot.config.botUserId || !identity.bot)
       throw new GitlabBotError("bot_identity_changed");
     const probe = await probeGitlabBot({ ...ops, identity: () => Promise.resolve(identity) });
-    return { ok: true, probe };
+    return { ok: true, probe, slot };
   } catch (error) {
     if (error instanceof CoverageChangedError) return "stale";
-    if (error instanceof Error && isGitlabTokenRejected(error)) return { ok: false };
+    if (error instanceof Error && isGitlabTokenRejected(error)) return { ok: false, slot };
     throw error;
   }
 }
@@ -275,14 +319,21 @@ export async function refreshGitlabBot(
       if (!row || !current) throw new GitlabBotError("not_found");
       if (current.refreshSeq !== snapshot.config.refreshSeq) return null;
       const now = new Date();
+      if (!isDeepStrictEqual(fetched.slot, await lockBotSlot(tx, row.accountId, row.id)))
+        return null;
       const currentCoverage = gitlabBotCoverageEntries(row.coverage);
       let config: GitlabBotConfig;
       let coverage = currentCoverage;
       let healthError: string | null;
       if (fetched.ok) {
         const { probe } = fetched;
+        if (current.writeEvidence && probe.canPush === undefined)
+          throw new GitlabBotError("conflict");
         config = {
           ...current,
+          ...(probe.canPush === undefined
+            ? {}
+            : { writeEvidence: { ...fetched.slot, canPush: probe.canPush } }),
           botLogin: probe.botLogin,
           tokenKind: probe.tokenKind,
           tokenExpiresAt: probe.tokenExpiresAt,
@@ -297,6 +348,7 @@ export async function refreshGitlabBot(
         healthError = GITLAB_BOT_TOKEN_INVALID;
       }
       const changed =
+        !isDeepStrictEqual(current.writeEvidence, config.writeEvidence) ||
         !sameMemberships(current.namespaces, config.namespaces) ||
         !sameMemberships(currentCoverage, coverage) ||
         current.botLogin !== config.botLogin ||

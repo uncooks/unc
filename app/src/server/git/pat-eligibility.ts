@@ -146,7 +146,21 @@ function effectiveExpiry(tokenExpiresAt: string | null, entry: PatCoverageEntry)
     : membershipExpiresAt;
 }
 
-export function readPatSnapshot(row: PatRow) {
+export type PatSnapshotRow = Pick<
+  PatRow,
+  | "config"
+  | "coverage"
+  | "secretId"
+  | "updatedAt"
+  | "target"
+  | "nowMs"
+  | "disabledAt"
+  | "teardownPendingAt"
+  | "keyStatus"
+  | "retireRequestedAt"
+  | "unhealthy"
+>;
+export function readPatSnapshot(row: PatSnapshotRow) {
   const config = parsePatConfig(row.config);
   const coverage = parseVerifiedPatCoverage(row);
   const currentMemberships = coverage.filter((entry) => !patMembershipExpired(entry, row.nowMs));

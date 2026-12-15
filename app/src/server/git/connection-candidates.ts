@@ -37,7 +37,7 @@ function repoHostSql(repoUrl: SQL): SQL {
 
 /** Lowercase project path of a repository URL: no leading slash, `.git` or trailing slash. */
 function repoPathSql(repoUrl: SQL): SQL {
-  return sql`lower(regexp_replace(regexp_replace(${repoUrl}, '^https://[^/]+/+', ''), '(\\.git)?/*$', ''))`;
+  return sql`lower(regexp_replace(regexp_replace(${repoUrl}, '^https://[^/]+/+', ''), '(\\.git)?/*$', '', 'i'))`;
 }
 
 /**
@@ -80,8 +80,8 @@ export function gitlabBotCoverageEligibleSql(alias = sql.raw("ai")): SQL {
  * `account_integrations_coverage_gin`; the stored coverage arrays are never
  * expanded. The deepest match per bot is its candidate.
  */
-export function gitlabBotCandidatesSql(target: ConnectionTargetSql): SQL {
-  return sql`SELECT DISTINCT ON (bot.id) bot.id AS integration_id, m.rank AS specificity,
+export function gitlabBotCandidatesSql(target: ConnectionTargetSql, allMatches = false): SQL {
+  return sql`SELECT ${allMatches ? sql`` : sql`DISTINCT ON (bot.id)`} bot.id AS integration_id, m.rank AS specificity,
       NULL::text AS forge_repo_id,
       jsonb_build_object('kind', 'gitlab_bot', 'login', bot.config->>'botLogin',
         'namespaceKind', m.kind, 'path', m.path) AS label_parts,

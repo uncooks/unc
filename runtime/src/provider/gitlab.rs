@@ -453,8 +453,39 @@ fn access_level(value: &Value) -> Result<u64> {
 
 /// Direct memberships only. Inherited and shared access is dropped: the
 /// direct-members lookup returns 404 for it, and `project_access` is null.
-async fn bot_coverage(t: &Transport, user_id: &str) -> Result<Value> {
+fn evidenced_member(member: &Value, user_id: &str, mut entry: Value) -> Result<Option<Value>> {
+    if id(member, "id")? != user_id {
+        return Err(ProviderError::invalid("unexpected bot membership"));
+    }
+    if member["state"] != "active"
+        || member
+            .get("membership_state")
+            .is_some_and(|s| s != "active")
+    {
+        return Ok(None);
+    }
+    let expiry = super::pat::gitlab_date(member.get("expires_at"))
+        .map_err(|_| ProviderError::invalid("missing membership deadline"))?;
+    entry["membershipExpiresAt"] = json!(expiry);
+    entry["accessLevel"] = json!(access_level(member)?);
+    Ok(Some(entry))
+}
+
+async fn bot_coverage(t: &Transport, user_id: &str, evidence: bool) -> Result<Value> {
     let user = numeric(user_id)?;
+    let proof = if evidence {
+        let (expiry, can_push) = super::pat::gitlab_token(t, user_id)
+            .await
+            .map_err(|denial| match denial {
+                super::pat::Denial::CredentialRejected => {
+                    ProviderError::class("unauthorized", "bot token rejected")
+                }
+                _ => ProviderError::invalid("cannot verify bot token"),
+            })?;
+        Some(json!({"canPush":can_push,"tokenExpiresAt":expiry.map(|d|d.date_naive().to_string())}))
+    } else {
+        None
+    };
     let groups = root_listing(
         t,
         "/groups",
@@ -489,6 +520,9 @@ async fn bot_coverage(t: &Transport, user_id: &str) -> Result<Value> {
                 return Ok(None);
             }
             let member = reply.json()?;
+            if evidence {
+                return evidenced_member(&member, user_id, json!({"kind":"group","path":path}));
+            }
             Ok(Some(
                 json!({"kind":"group","path":path,"accessLevel":access_level(&member)?}),
             ))
@@ -513,18 +547,32 @@ async fn bot_coverage(t: &Transport, user_id: &str) -> Result<Value> {
         "the bot can see more than 10000 projects",
     )
     .await?;
-    for project in &projects {
-        let direct = &project["permissions"]["project_access"];
-        if direct.is_null() {
-            continue;
-        }
-        entries.push(json!({
-            "kind":"project",
-            "path":string(project, "path_with_namespace")?.to_lowercase(),
-            "accessLevel":access_level(direct)?,
-            "projectId":id(project, "id")?,
-        }));
-    }
+    let projects = projects
+        .into_iter()
+        .filter(|p| !p["permissions"]["project_access"].is_null());
+    let direct = stream::iter(projects)
+        .map(|project| async move {
+            let pid = id(&project, "id")?;
+            let path = string(&project, "path_with_namespace")?.to_lowercase();
+            let mut entry = json!({"kind":"project","projectId":pid,"path":path});
+            if !evidence {
+                let direct = &project["permissions"]["project_access"];
+                entry["accessLevel"] = json!(access_level(direct)?);
+                return Ok(Some(entry));
+            }
+            let route = format!("/projects/{}/members/{user}", segment(&pid)?);
+            let reply = t
+                .request(Method::GET, &route, &[], None, true, None, false)
+                .await?;
+            if reply.status.as_u16() == 404 {
+                return Ok(None);
+            }
+            evidenced_member(&reply.json()?, user_id, entry)
+        })
+        .buffered(8)
+        .try_collect::<Vec<Option<Value>>>()
+        .await?;
+    entries.extend(direct.into_iter().flatten());
     if entries.len() > 2000 {
         return Err(ProviderError::invalid(
             "the bot has more than 2000 direct memberships",
@@ -533,7 +581,11 @@ async fn bot_coverage(t: &Transport, user_id: &str) -> Result<Value> {
     entries.sort_by(|a, b| {
         (a["path"].as_str(), a["kind"].as_str()).cmp(&(b["path"].as_str(), b["kind"].as_str()))
     });
-    Ok(json!({ "memberships": entries }))
+    let mut result = json!({"memberships":entries});
+    if let Some(proof) = proof {
+        result["writeEvidence"] = proof;
+    }
+    Ok(result)
 }
 
 fn covered(entries: &[crate::types::GitlabCoverageEntry], path: &str) -> bool {
@@ -689,7 +741,10 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                 "tokenExpiresAt":token.as_ref().and_then(|v| v["expires_at"].as_str()),
             }))
         }
-        GitlabBotCoverage { user_id } => bot_coverage(t, &user_id).await,
+        GitlabBotCoverage {
+            user_id,
+            include_evidence,
+        } => bot_coverage(t, &user_id, include_evidence == Some(true)).await,
         GitlabBotProjects {
             coverage,
             cursor,
@@ -773,7 +828,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             .await?;
             Ok(Value::Null)
         }
-        BranchRules { branch } => {
+        BranchRules { branch, .. } => {
             segment(&branch)?;
             let requirement = t.get("/push_rule", &[]).await.ok().and_then(|v| {
                 if v.is_null() {
@@ -790,10 +845,18 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
         }
         VerifyGitPatRepository {
             expected_repository_id,
-        } => Ok(super::pat::gitlab(t, expected_repository_id.as_deref())
-            .await
-            .unwrap_or_else(super::pat::Denial::value)),
-        Probe => {
+            bot,
+        } => Ok(
+            super::pat::gitlab(t, expected_repository_id.as_deref(), bot.as_ref())
+                .await
+                .unwrap_or_else(super::pat::Denial::value),
+        ),
+        Probe {
+            expected_repository_id: Some(_),
+        } => Err(ProviderError::invalid("unsupported probe")),
+        Probe {
+            expected_repository_id: None,
+        } => {
             let data = t.get("", &[]).await?;
             Ok(
                 json!({"gitProvider":"gitlab","defaultBranch":string(&data,"default_branch")?,"repoId":id(&data,"id")?}),
