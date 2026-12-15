@@ -1,8 +1,10 @@
+import { formatTaskRef } from "@/lib/unc-ref";
+import { scaffoldTask } from "../helpers/fixtures";
 import { loadResultTaskViewById } from "@/server/engine/results/task-view";
 import { getCapabilityHandler } from "@/server/integrations/routing/registry";
 
 import { createHash } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   accounts,
@@ -24,6 +26,7 @@ import {
   resultAttempts,
   resultItems,
   resultReviews,
+  taskAttachments,
   slackResultCardProjections,
   slackReviewCapabilities,
 } from "@/server/db/schema";
@@ -660,10 +663,16 @@ describe("Slack review capability decisions", () => {
   it("requests changes with the note in one transaction and replays a lost response", async () => {
     const { db, fixture } = await setup();
     const token = await mintReviewToken(db, fixture);
+    const source = await scaffoldTask(db, {
+      accountId: fixture.task.accountId,
+      userId: fixture.task.userId,
+    });
+    const ref = formatTaskRef(source.projectSlug, source.taskNumber);
+    const feedback = `Tighten both documents using ${ref}.`;
     const request = slackReviewDecisionRequestSchema.parse({
       decision: "request_changes",
       commandId: "slack-changes-1",
-      feedback: "  Tighten both documents.  ",
+      feedback: `  ${feedback}  `,
     });
     await expect(decideWithSlackReviewCapability(db, token, request)).resolves.toEqual({
       outcome: "changes_requested",
@@ -677,8 +686,17 @@ describe("Slack review capability decisions", () => {
     const reviews = await reviewsOf(db, fixture.submitted.attemptId);
     expect(reviews).toHaveLength(1);
     expect(reviews[0]?.feedback).toMatch(
-      /^The user requested changes on unc:\/\/\S+\.\n\nAdditional feedback:\n\nTighten both documents\.$/,
+      /^The user requested changes on unc:\/\/\S+\.\n\nAdditional feedback:\n\nTighten both documents using unc:\/\/\S+\.$/,
     );
+    // The generated exact Result attempt in the delivery wrapper is not authored feedback.
+    expect(
+      await db
+        .select()
+        .from(taskAttachments)
+        .where(
+          and(eq(taskAttachments.taskId, fixture.task.taskId), isNull(taskAttachments.documentId)),
+        ),
+    ).toEqual([expect.objectContaining({ kind: "task", retentionSourceTaskId: source.taskId })]);
   });
 
   function changesRequest(commandId: string) {
