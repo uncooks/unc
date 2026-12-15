@@ -1,3 +1,22 @@
+import { isDeepStrictEqual } from "node:util";
+import { normalizeBranchName } from "@/lib/git-ref";
+import { SLUG_REGEX } from "@/lib/slug-regex";
+import { effectiveGitRepoUrlSchema } from "@/server/git/verified-repository-owner";
+import {
+  prepareExecutionFetchCredential,
+  renewExecutionFetchCredential,
+  restoreExecutionFetchCredential,
+} from "@/server/git/remote-credentials";
+import {
+  projectHasRepositoryRows,
+  readPinnedRepositoryReadiness,
+  readProjectDefaultExecutionRepository,
+  readFrozenProjectExecutionRepository,
+} from "@/server/git/task-repository";
+import {
+  durableLinkedRepoSchema,
+  durableSpawnLaunchSchema,
+} from "@/server/task-state/durable-spawn-launch";
 import { z } from "zod";
 import { verifiedRepositoryOwnerSchema } from "@/server/git/verified-repository-owner";
 import { credentialRepoIdentity } from "./credential-expiry";
@@ -39,10 +58,18 @@ import { projectGitRoute, projectRepoSelection } from "@/server/engine/repo";
  * credential-free `remote.origin.url` and injects the token per fetch, so the
  * agent's shell has nothing to push with.
  */
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { SessionSupersededError, type AppDbOrTx } from "@/server/runtime/session-authority";
-import { projectLinks, projects, tasks } from "@/server/db/schema";
+import {
+  agents,
+  events,
+  projectLinks,
+  projects,
+  taskAgentResumeOwners,
+  taskEffects,
+  tasks,
+} from "@/server/db/schema";
 import type { LinkedRepoInput } from "@/server/runtime/commands";
 import { hasRepo, requireRepo, type MaybeRepoProject } from "@/server/engine/repo";
 
@@ -80,7 +107,7 @@ export async function resolveLinkedRepoWorkspaces(
   },
 ): Promise<LinkedRepoWorkspace[]> {
   const { hostProject } = opts;
-  if (hasRepo(hostProject)) return [];
+  if (hasRepo(hostProject) || (await projectHasRepositoryRows(db, hostProject.id))) return [];
   const rows = await db
     .select({
       ...projectRepoSelection(),
@@ -102,8 +129,25 @@ export async function resolveLinkedRepoWorkspaces(
 
   const result: LinkedRepoWorkspace[] = [];
   for (const row of rows) {
-    // A linked collab project has nothing to check out — it is context, not code.
-    // A repository without a ready connection cannot be cloned; skip it.
+    const selected = await readProjectDefaultExecutionRepository(db, row);
+    if (selected.kind === "scratch") continue;
+    if (selected.kind === "pinned") {
+      if (!(await readPinnedRepositoryReadiness(db, selected))?.ready) continue;
+      const credential = await prepareExecutionFetchCredential(db, selected, opts.actor);
+      result.push({
+        dirName: row.slug,
+        repoUrl: selected.repoUrl,
+        verifiedOwner: selected.verifiedOwner,
+        defaultBranch: selected.baseBranch,
+        credentialProjectId: row.id,
+        gitToken: credential.envelope,
+        authScheme: credential.authScheme,
+        expiresAt: credential.expiresAt,
+        remoteCredential: credential.witness,
+      });
+      continue;
+    }
+    // A linked collab project or an unready legacy repository is context only.
     if (!hasRepo(row) || !row.connectionReady) continue;
     const repo = requireRepo(row);
     const route = projectGitRoute(row);
@@ -139,6 +183,8 @@ export async function resolveLinkedRepoWorkspaces(
 /** Token-free frozen identities retained by a final dispatch policy. */
 export const spawnRepoOwnerSchema = z.strictObject({
   credentialProjectId: z.string().optional(),
+  dirName: z.string().optional(),
+  defaultBranch: z.string().optional(),
   repoUrl: z.string().min(1).max(4096),
   verifiedOwner: verifiedRepositoryOwnerSchema.optional(),
 });
@@ -149,6 +195,8 @@ export function spawnRepoOwner(repo: LinkedRepoOwner): LinkedRepoOwner {
     credentialProjectId: repo.credentialProjectId,
     repoUrl: repo.repoUrl,
     verifiedOwner: repo.verifiedOwner,
+    ...(repo.dirName === undefined ? {} : { dirName: repo.dirName }),
+    ...(repo.defaultBranch === undefined ? {} : { defaultBranch: repo.defaultBranch }),
   };
 }
 
@@ -189,12 +237,12 @@ export async function assertLinkedRepoWorkspaceOwners(
 ): Promise<void> {
   if (opts.repos.length === 0) return;
   const [host] = await tx
-    .select({ id: projects.id, accountId: projects.accountId, repoUrl: projects.repoUrl })
+    .select({ id: projects.id, accountId: projects.accountId })
     .from(tasks)
     .innerJoin(projects, eq(projects.id, tasks.projectId))
     .where(eq(tasks.id, opts.taskId));
-  if (host?.repoUrl !== null)
-    throw new SessionSupersededError("Linked repository host no longer has a scratch workspace");
+  if (!host) throw new SessionSupersededError("Linked repository host disappeared");
+  // A captured scratch workspace does not gain Git when the host's default changes.
   for (const repo of [...opts.repos].sort((a, b) =>
     (a.credentialProjectId ?? "").localeCompare(b.credentialProjectId ?? ""),
   )) {
@@ -207,8 +255,8 @@ export async function assertLinkedRepoWorkspaceOwners(
       .for("share");
     if (
       target?.accountId !== host.accountId ||
-      !repo.verifiedOwner ||
-      projectGitRoute(target, repo.verifiedOwner)?.repoUrl !== repo.repoUrl
+      (repo.dirName !== undefined && target.slug !== repo.dirName) ||
+      !(await readFrozenLinkedTarget(tx, target, repo))
     )
       throw new SessionSupersededError("Linked repository identity changed");
     const [link] = await tx
@@ -224,6 +272,313 @@ export async function assertLinkedRepoWorkspaceOwners(
       .for("share");
     if (!link) throw new SessionSupersededError("Linked repository access changed");
   }
+}
+
+function missingLinkedManifest() {
+  return new SessionSupersededError(
+    "Scratch manager linked repository manifest requires reconciliation",
+  );
+}
+
+async function readFrozenLinkedTarget(
+  db: AppDbOrTx,
+  target: LinkedRepoHostProject,
+  repo: LinkedRepoOwner,
+) {
+  if (!repo.verifiedOwner) return null;
+  if (await projectHasRepositoryRows(db, target.id)) {
+    if (!repo.defaultBranch) return null;
+    const selection = await readFrozenProjectExecutionRepository(db, target, {
+      kind: "git",
+      projectId: target.id,
+      repoUrl: repo.repoUrl,
+      effectiveRepoUrl: repo.repoUrl,
+      verifiedOwner: repo.verifiedOwner,
+      gitProvider: repo.verifiedOwner.provider,
+      defaultBranch: repo.defaultBranch,
+      readOnly: true,
+    });
+    return selection.kind === "pinned" ? selection : null;
+  }
+  return projectGitRoute(target, repo.verifiedOwner)?.repoUrl === repo.repoUrl
+    ? { kind: "legacy" as const }
+    : null;
+}
+
+const manifestPayloadSchema = z.object({
+  requestId: z.string().min(1),
+  firstStart: z.literal(true).optional(),
+  firstStartLinkedRepos: z.array(durableLinkedRepoSchema).max(64).optional(),
+  launch: durableSpawnLaunchSchema.optional(),
+});
+type CapturedPayload = z.infer<typeof manifestPayloadSchema>;
+type CapturedRepo = z.infer<typeof durableLinkedRepoSchema>;
+
+function manifestCoordinates(repos: readonly CapturedRepo[]) {
+  return repos.map((repo) => ({
+    ...spawnRepoOwner(repo),
+    defaultBranch: repo.defaultBranch,
+  }));
+}
+
+function linkedManifestParts(payload: CapturedPayload, physical: boolean): CapturedRepo[][] {
+  // A generic launch with an empty list and no committed scratch-manager launch
+  // is not a manifest. A real durable manager launch can prove explicit [].
+  const launch = payload.launch;
+  const durable =
+    physical && launch?.jwtRole === "manager" && launch.gitConfig === null
+      ? launch.linkedRepos
+      : undefined;
+  return [payload.firstStartLinkedRepos, durable].filter((part) => part !== undefined);
+}
+
+interface ScratchManagerLinkedRepoInput {
+  agent: Pick<
+    typeof agents.$inferSelect,
+    "id" | "taskId" | "lastLifecycleEventId" | "executionGeneration"
+  >;
+  hostProject: LinkedRepoHostProject;
+  runtimeId: string;
+  actor?: GitActor;
+  prepareCredentials: boolean;
+}
+
+/** Read the first-start manifest of this exact agent lineage, never a current project default. */
+export async function loadScratchManagerLinkedRepos(
+  db: AppDb,
+  { agent, hostProject, actor, prepareCredentials }: ScratchManagerLinkedRepoInput,
+): Promise<LinkedRepoWorkspace[] | null> {
+  const agentId = String(agent.id);
+  if (!agent.lastLifecycleEventId) return null;
+  const ancestry = sql`WITH RECURSIVE ancestry AS (
+        SELECT id, previous_lifecycle_event_id, dedupe_key, event_type, payload
+        FROM events WHERE id = ${agent.lastLifecycleEventId}
+          AND lifecycle_subject_kind = 'agent'
+          AND lifecycle_task_id = ${agent.taskId} AND lifecycle_agent_id = ${agent.id}
+        UNION
+        SELECT e.id, e.previous_lifecycle_event_id, e.dedupe_key, e.event_type, e.payload
+        FROM events e JOIN ancestry a ON e.id = a.previous_lifecycle_event_id
+        WHERE e.lifecycle_subject_kind = 'agent'
+          AND e.lifecycle_task_id = ${agent.taskId} AND e.lifecycle_agent_id = ${agent.id}
+      )
+`;
+  // The canonical effect is keyed by the task lifecycle event. Its counterpart
+  // in the agent chain shares the exact first-start command key.
+  // The canonical effect is keyed by the task lifecycle event. Its counterpart
+  // in the agent chain shares the exact first-start command key.
+  const effects = await db
+    .select()
+    .from(taskEffects)
+    .where(
+      and(
+        eq(taskEffects.taskId, agent.taskId),
+        eq(taskEffects.agentId, agentId),
+        eq(taskEffects.target, agentId),
+        eq(taskEffects.effectKind, "runtime_spawn"),
+        sql`EXISTS (
+      ${ancestry}
+      SELECT 1 FROM events origin JOIN ancestry requested ON
+        requested.event_type = 'AgentLifecycleSpawnRequested'
+        AND requested.dedupe_key =
+          'first-start-agent-spawn:' || substr(origin.dedupe_key, length('task-first-start:') + 1)
+          || ':' || ${agentId}
+      WHERE ${taskEffects.originKey} = 'lifecycle:' || origin.id
+        AND origin.lifecycle_task_id = ${agent.taskId} AND origin.lifecycle_subject_kind = 'task'
+        AND origin.event_type IN ('TaskExecutionStarted', 'TaskPlanningStarted')
+        AND origin.dedupe_key LIKE 'task-first-start:%'
+        AND origin.payload->>'cycle' = ${taskEffects.originCycle}::text
+        AND requested.payload->>'runtimeId' = ${taskEffects.runtimeId}
+        AND requested.payload->>'executionGeneration' = ${taskEffects.executionGeneration}::text
+        AND (
+          requested.payload->>'spawnIncarnationId' = ${taskEffects.spawnIncarnationId}
+          OR EXISTS (
+            SELECT 1 FROM spawn_credential_witnesses w
+            WHERE w.effect_id = ${taskEffects.id} AND w.task_id = ${agent.taskId}
+              AND w.agent_id = ${agent.id} AND w.runtime_id = ${taskEffects.runtimeId}
+              AND w.generation = ${taskEffects.executionGeneration}
+              AND w.incarnation = requested.payload->>'spawnIncarnationId'
+              AND NOT w.reissued
+          )
+        )
+    )`,
+      ),
+    );
+  if (effects.length === 0) {
+    const [head] = await db
+      .select({
+        canonicalBirth: sql<boolean>`EXISTS (
+        ${ancestry}
+        SELECT 1 FROM ancestry WHERE event_type = 'AgentLifecycleSpawnRequested'
+          AND dedupe_key LIKE 'first-start-agent-spawn:%'
+      )`,
+      })
+      .from(events)
+      .where(eq(events.id, agent.lastLifecycleEventId));
+    if (head?.canonicalBirth) throw missingLinkedManifest();
+    return null;
+  }
+  const [birth] = effects;
+  if (
+    effects.length !== 1 ||
+    !birth ||
+    birth.executionGeneration === null ||
+    birth.executionGeneration > agent.executionGeneration
+  )
+    throw missingLinkedManifest();
+  const payload = manifestPayloadSchema.safeParse(birth.payload);
+  if (!payload.success || payload.data.firstStart !== true) throw missingLinkedManifest();
+  const parts = linkedManifestParts(
+    payload.data,
+    birth.state === "succeeded" && birth.dispatchedAt !== null,
+  );
+  const copies = await db
+    .select({
+      payload: taskEffects.payload,
+      physical: sql<boolean>`${taskEffects.dispatchedAt} IS NOT NULL`,
+    })
+    .from(taskEffects)
+    .where(
+      and(
+        eq(taskEffects.taskId, birth.taskId),
+        eq(taskEffects.agentId, agentId),
+        eq(taskEffects.target, agentId),
+        eq(taskEffects.originCycle, birth.originCycle),
+        eq(taskEffects.effectKind, "runtime_spawn"),
+        eq(taskEffects.state, "succeeded"),
+        sql`${taskEffects.payload}->'firstStartRecovery'->>'canonicalSpawnEffectId' = ${birth.id}`,
+        sql`EXISTS (
+        ${ancestry}
+        SELECT 1 FROM ancestry e WHERE ${taskEffects.originKey} = 'lifecycle:' || e.id
+          AND e.event_type = 'AgentLifecycleSpawnRequested'
+          AND e.payload->>'spawnIncarnationId' = ${taskEffects.spawnIncarnationId}
+          AND e.payload->>'executionGeneration' = ${taskEffects.executionGeneration}::text
+          AND e.payload->>'runtimeId' = ${taskEffects.runtimeId}
+      )`,
+      ),
+    );
+  const [resume] = await db
+    .select()
+    .from(taskAgentResumeOwners)
+    .where(
+      and(
+        eq(taskAgentResumeOwners.taskId, birth.taskId),
+        eq(taskAgentResumeOwners.agentId, agent.id),
+        eq(taskAgentResumeOwners.runtimeId, birth.runtimeId ?? ""),
+        eq(taskAgentResumeOwners.predecessorExecutionGeneration, birth.executionGeneration),
+        eq(taskAgentResumeOwners.predecessorSpawnIncarnationId, birth.spawnIncarnationId ?? ""),
+      ),
+    );
+  for (const copy of [
+    ...copies,
+    ...(resume?.acceptedLaunch?.requestId === payload.data.requestId
+      ? [{ payload: resume.acceptedLaunch, physical: birth.dispatchedAt !== null }]
+      : []),
+  ]) {
+    const parsed = manifestPayloadSchema.safeParse(copy.payload);
+    if (!parsed.success || parsed.data.firstStart !== true) throw missingLinkedManifest();
+    parts.push(...linkedManifestParts(parsed.data, copy.physical));
+  }
+  const [manifest] = parts;
+  if (
+    !manifest ||
+    parts.some(
+      (copy) => !isDeepStrictEqual(manifestCoordinates(copy), manifestCoordinates(manifest)),
+    )
+  )
+    throw missingLinkedManifest();
+  if (
+    new Set(manifest.map((repo) => repo.dirName)).size !== manifest.length ||
+    new Set(manifest.map((repo) => repo.credentialProjectId)).size !== manifest.length
+  )
+    throw missingLinkedManifest();
+  return Promise.all(
+    manifest.map(async (repo) => {
+      const branch = normalizeBranchName(repo.defaultBranch);
+      if (
+        !SLUG_REGEX.test(repo.dirName) ||
+        !branch.ok ||
+        branch.value !== repo.defaultBranch ||
+        !repo.verifiedOwner ||
+        !repo.credentialProjectId ||
+        !repo.gitToken ||
+        !repo.authScheme ||
+        !effectiveGitRepoUrlSchema.safeParse(repo.repoUrl).success
+      )
+        throw missingLinkedManifest();
+      const [target] = await db
+        .select(projectRepoSelection())
+        .from(projects)
+        .innerJoin(
+          projectLinks,
+          and(
+            eq(projectLinks.targetProjectId, projects.id),
+            eq(projectLinks.sourceProjectId, hostProject.id),
+            eq(projectLinks.accountId, projects.accountId),
+          ),
+        )
+        .where(
+          and(
+            eq(projects.id, repo.credentialProjectId),
+            eq(projects.accountId, hostProject.accountId),
+          ),
+        );
+      if (!target || target.slug !== repo.dirName) throw missingLinkedManifest();
+      const selection = await readFrozenLinkedTarget(db, target, repo);
+      if (!selection) throw missingLinkedManifest();
+      const captured = { ...repo, expiresAt: repo.expiresAt ? new Date(repo.expiresAt) : null };
+      if (selection.kind === "pinned") {
+        if (!repo.remoteCredential) throw missingLinkedManifest();
+        // Prove the original launch binding without requiring its credential to
+        // still be eligible. A new wake is allowed to select a new winner.
+        const original = restoreExecutionFetchCredential(
+          selection,
+          repo.remoteCredential,
+          repo.gitToken,
+          repo.repoUrl,
+        );
+        if (
+          original.authScheme !== repo.authScheme ||
+          original.expiresAt?.toISOString() !== captured.expiresAt?.toISOString()
+        )
+          throw missingLinkedManifest();
+        if (!prepareCredentials) return captured;
+        const credential = await prepareExecutionFetchCredential(
+          db,
+          selection,
+          actor,
+          repo.repoUrl,
+        );
+        return {
+          ...captured,
+          gitToken: credential.envelope,
+          authScheme: credential.authScheme,
+          expiresAt: credential.expiresAt,
+          remoteCredential: credential.witness,
+        };
+      }
+      if (repo.remoteCredential) throw missingLinkedManifest();
+      if (!prepareCredentials) return captured;
+      const credential = await resolveGitCredential(db, {
+        projectId: target.id,
+        op: "fetch",
+        actor: actor ?? null,
+      });
+      await verifyGitTransportOwner(db, {
+        accountId: target.accountId,
+        provider: repo.verifiedOwner.provider,
+        repoUrl: repo.repoUrl,
+        forgeRepoId: repo.verifiedOwner.repositoryId,
+        credential,
+      });
+      return {
+        ...captured,
+        gitToken: credential.envelope,
+        authScheme: credential.authScheme,
+        expiresAt: credential.expiresAt,
+        coverageFence: credential.coverageFence,
+      };
+    }),
+  );
 }
 
 /** Refresh one attributed expired envelope without changing frozen checkout identities. */
@@ -246,8 +601,26 @@ export async function refreshFrozenLinkedRepoCredentials(
       .select(projectRepoSelection())
       .from(projects)
       .where(eq(projects.id, repo.credentialProjectId));
-    if (!target || projectGitRoute(target, repo.verifiedOwner)?.repoUrl !== repo.repoUrl)
-      throw new Error("Frozen checkout repository changed");
+    const selection = target && (await readFrozenLinkedTarget(db, target, repo));
+    if (!target || !selection) throw new Error("Frozen checkout repository changed");
+    if (selection.kind === "pinned") {
+      if (!repo.remoteCredential || !repo.gitToken) throw missingLinkedManifest();
+      const original = restoreExecutionFetchCredential(
+        selection,
+        repo.remoteCredential,
+        repo.gitToken,
+        repo.repoUrl,
+      );
+      const refreshedCredential = await renewExecutionFetchCredential(db, selection, original);
+      refreshed.push({
+        ...repo,
+        gitToken: refreshedCredential.envelope,
+        authScheme: refreshedCredential.authScheme,
+        expiresAt: refreshedCredential.expiresAt,
+        remoteCredential: refreshedCredential.witness,
+      });
+      continue;
+    }
     const credential = await resolveGitCredential(db, {
       projectId: repo.credentialProjectId,
       op: "fetch",
