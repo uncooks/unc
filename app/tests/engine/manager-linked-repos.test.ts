@@ -881,28 +881,29 @@ describe("the manager spawn", () => {
   });
 });
 
-async function convertLinkedFixture(db: TestDb, fixture: Scaffold) {
+async function convertLinkedFixture(db: TestDb, fixture: Scaffold, shared = false) {
   vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
   const be = fixture.linkedIds.be;
   if (!be) throw new Error("Linked project missing");
   // Keep the focus on one repository-bearing link. The other linked project
   // has no converted repository; it is not part of this checkout.
-  await db
-    .delete(projectLinks)
-    .where(
-      and(
-        eq(projectLinks.sourceProjectId, fixture.hostId),
-        eq(projectLinks.targetProjectId, fixture.linkedIds.fe ?? ""),
-      ),
-    );
+  if (!shared)
+    await db
+      .delete(projectLinks)
+      .where(
+        and(
+          eq(projectLinks.sourceProjectId, fixture.hostId),
+          eq(projectLinks.targetProjectId, fixture.linkedIds.fe ?? ""),
+        ),
+      );
   const fake = await installFakeCoverage(db);
   const old = fixtureRoute("be");
   const next = fixtureRoute("other");
-  const attach = (route: typeof old, name: string, branch: string) =>
+  const attach = (route: typeof old, name: string, branch: string, projectId = be) =>
     db.transaction((tx) =>
       insertProjectRemote(tx, {
         accountId: fixture.accountId,
-        projectId: be,
+        projectId,
         name,
         defaultBranch: branch,
         state: "attached",
@@ -914,6 +915,7 @@ async function convertLinkedFixture(db: TestDb, fixture: Scaffold) {
     );
   const original = await attach(old, "origin", "frozen-main");
   const alternate = await attach(next, "alternate", "another-main");
+  if (shared) await attach(old, "origin", "frozen-release", fixture.linkedIds.fe ?? "");
   const install = async (label: string, externalId: string) => {
     const id = ulid();
     await db.insert(accountIntegrations).values({
@@ -969,7 +971,10 @@ async function convertLinkedFixture(db: TestDb, fixture: Scaffold) {
         .where(eq(accountIntegrations.id, oldWinner));
       return install("wake authority", "2020");
     },
-    expected: [{ dirName: "be", ...old, defaultBranch: original.defaultBranch }],
+    expected: [
+      { dirName: "be", ...old, defaultBranch: original.defaultBranch },
+      ...(shared ? [{ dirName: "fe", ...old, defaultBranch: "frozen-release" }] : []),
+    ],
   };
 }
 
@@ -1109,6 +1114,14 @@ describe("manager start on an idle runtime", () => {
     "legacy_cutover",
     "legacy_cutover_conflicting_proof",
     "legacy_cutover_attempted",
+    "legacy_cutover_missing_witness",
+    "legacy_cutover_shared_repo",
+    "legacy_cutover_ambiguous_expiry",
+    "legacy_cutover_cleanup_busy",
+    "legacy_cutover_reissue_cleanup_busy",
+    "legacy_cutover_renamed_before_wake",
+    "legacy_cutover_renamed_after_mark",
+    "legacy_cutover_witness_drift",
     "switched_default",
     "revoked_after_mark",
     "explicit_empty",
@@ -1120,19 +1133,34 @@ describe("manager start on an idle runtime", () => {
       try {
         const s = await scaffold(db);
         const migrating = variant.startsWith("legacy_cutover");
+        const shared =
+          variant === "legacy_cutover_shared_repo" || variant === "legacy_cutover_ambiguous_expiry";
+        const reissuing = variant === "legacy_cutover_reissue_cleanup_busy";
         if (migrating) {
-          await db
-            .delete(projectLinks)
-            .where(
-              and(
-                eq(projectLinks.sourceProjectId, s.hostId),
-                eq(projectLinks.targetProjectId, s.linkedIds.fe ?? ""),
-              ),
-            );
+          if (!shared)
+            await db
+              .delete(projectLinks)
+              .where(
+                and(
+                  eq(projectLinks.sourceProjectId, s.hostId),
+                  eq(projectLinks.targetProjectId, s.linkedIds.fe ?? ""),
+                ),
+              );
           await db
             .update(projects)
             .set({ defaultBranch: "frozen-main" })
             .where(eq(projects.id, s.linkedIds.be ?? ""));
+          if (shared) {
+            const route = fixtureRoute("be");
+            await db
+              .update(projects)
+              .set({
+                repoUrl: route.repoUrl,
+                forgeRepoId: route.verifiedOwner.repositoryId,
+                defaultBranch: "frozen-release",
+              })
+              .where(eq(projects.id, s.linkedIds.fe ?? ""));
+          }
         }
         let converted =
           variant === "switched_default" || variant === "revoked_after_mark"
@@ -1154,6 +1182,7 @@ describe("manager start on an idle runtime", () => {
             .where(eq(spawnCredentialWitnesses.effectId, firstOwner.id));
           expect(oldWitness?.repoExpiries).toEqual([
             { repoUrl: fixtureRoute("be").repoUrl, expiresAt: null },
+            ...(shared ? [{ repoUrl: fixtureRoute("be").repoUrl, expiresAt: null }] : []),
           ]);
           if (variant === "legacy_cutover_conflicting_proof" && oldWitness) {
             await db
@@ -1166,9 +1195,21 @@ describe("manager start on an idle runtime", () => {
               })
               .where(eq(spawnCredentialWitnesses.commandId, oldWitness.commandId));
           }
-          converted = await convertLinkedFixture(db, s);
+          if (variant === "legacy_cutover_missing_witness")
+            await db
+              .delete(spawnCredentialWitnesses)
+              .where(eq(spawnCredentialWitnesses.effectId, firstOwner.id));
+          converted = await convertLinkedFixture(db, s, shared);
+          if (reissuing || variant === "legacy_cutover_ambiguous_expiry")
+            converted.fake.credentialLifetimeMs = 30_000;
         }
         const wakeWinner = await converted?.switch();
+        const rename = () =>
+          db
+            .update(projects)
+            .set({ slug: "backend-renamed" })
+            .where(eq(projects.id, s.linkedIds.be ?? ""));
+        if (variant === "legacy_cutover_renamed_before_wake") await rename();
         if (variant === "explicit_empty") {
           await db.insert(projectLinks).values({
             id: ulid(),
@@ -1198,9 +1239,35 @@ describe("manager start on an idle runtime", () => {
         vi.mocked(sendRuntimeCommand).mockClear();
         const { acceptRuntimeCommand } = await import("../helpers/runtime-command-mocks");
         let acceptedSpawns = 0;
+        const transmitted: { id: string; incarnation: string; linked: unknown }[] = [];
         vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
           const ack = await acceptRuntimeCommand(...args);
           if (args[1].type === "SpawnAgent") {
+            const id = args[4];
+            if (!id || !args[1].spawnIncarnationId)
+              throw new Error("Missing durable command identity");
+            transmitted.push({
+              id,
+              incarnation: args[1].spawnIncarnationId,
+              linked: args[1].linkedRepos,
+            });
+            if (
+              transmitted.length === 1 &&
+              (reissuing || variant === "legacy_cutover_ambiguous_expiry")
+            ) {
+              await reportSpawn(db, args[1], false, fixtureRoute("be").repoUrl);
+              return ack;
+            }
+            if (
+              (variant === "legacy_cutover_cleanup_busy" && transmitted.length === 1) ||
+              (reissuing && transmitted.length === 2)
+            ) {
+              throw new commands.CommandAckRejectedError(
+                id,
+                "workspace cleanup is in progress",
+                "workspace_cleanup_in_progress",
+              );
+            }
             acceptedSpawns++;
             await reportSpawn(db, args[1], true);
           }
@@ -1254,12 +1321,75 @@ describe("manager start on an idle runtime", () => {
               ),
             );
         });
+        const afterMark =
+          variant === "revoked_after_mark"
+            ? revoke
+            : variant === "legacy_cutover_renamed_after_mark"
+              ? async () => {
+                  await rename();
+                }
+              : variant === "legacy_cutover_witness_drift"
+                ? async () => {
+                    await db
+                      .update(spawnCredentialWitnesses)
+                      .set({
+                        repoExpiries: sql`jsonb_set(${spawnCredentialWitnesses.repoExpiries}, '{0,remote,linkedDirectory}', '"other-directory"')`,
+                      })
+                      .where(eq(spawnCredentialWitnesses.effectId, owner.id));
+                  }
+                : undefined;
         await runEffectSweep(db, {
           effectIds: [owner.id],
           limit: 1,
-          ...(variant === "revoked_after_mark" ? { afterRuntimeDispatchMarked: revoke } : {}),
+          afterRuntimeDispatchMarked: afterMark,
         });
         await flushBackgroundWork();
+        const readWake = async () =>
+          (await db.select().from(taskEffects).where(eq(taskEffects.id, owner.id)))[0];
+        const retryWake = async () => {
+          const pending = await readWake();
+          expect(pending).toMatchObject({ state: "pending", dispatchedAt: null });
+          if (!pending) throw new Error("Missing pending wake");
+          await runEffectSweep(db, {
+            effectIds: [owner.id],
+            limit: 1,
+            now: new Date(
+              Math.max(
+                Date.now(),
+                pending.availableAt.getTime(),
+                pending.retryNotBefore?.getTime() ?? 0,
+              ),
+            ),
+          });
+          await flushBackgroundWork();
+        };
+        if (reissuing) {
+          const rotated = await readWake();
+          expect(
+            (rotated?.payload as { credentialReissueRoot?: string }).credentialReissueRoot,
+          ).toBe(transmitted[0]?.id);
+          await retryWake();
+          expect(transmitted[1]?.incarnation).not.toBe(transmitted[0]?.incarnation);
+          expect(transmitted[1]?.linked).not.toEqual(transmitted[0]?.linked);
+        }
+        if (variant === "legacy_cutover_cleanup_busy" || reissuing) {
+          const rejected = transmitted.at(-1);
+          await retryWake();
+          expect(transmitted.at(-1)).toEqual(rejected);
+        }
+        if (variant === "legacy_cutover_ambiguous_expiry") {
+          expect(transmitted).toHaveLength(1);
+          expect(acceptedSpawns).toBe(0);
+          expect((await readWake())?.payload).not.toHaveProperty("credentialReissueRoot");
+          const witnesses = await db
+            .select()
+            .from(spawnCredentialWitnesses)
+            .where(eq(spawnCredentialWitnesses.effectId, owner.id));
+          expect(witnesses).toHaveLength(1);
+          expect(witnesses[0]?.reissued).toBe(false);
+          expect(converted?.fake.issued).toHaveLength(2);
+          return;
+        }
         const spawns = vi
           .mocked(sendRuntimeCommand)
           .mock.calls.filter(([, command]) => command.type === "SpawnAgent");
@@ -1267,18 +1397,22 @@ describe("manager start on an idle runtime", () => {
           variant === "revoked_after_mark" ||
           variant === "missing" ||
           variant === "legacy_cutover_conflicting_proof" ||
-          variant === "legacy_cutover_attempted"
+          variant === "legacy_cutover_attempted" ||
+          variant === "legacy_cutover_missing_witness" ||
+          variant === "legacy_cutover_witness_drift"
         ) {
           expect(revoke).toHaveBeenCalledTimes(variant === "revoked_after_mark" ? 1 : 0);
-          expect(spawns).toHaveLength(variant === "revoked_after_mark" ? 1 : 0);
+          expect(spawns).toHaveLength(afterMark ? 1 : 0);
           expect(acceptedSpawns).toBe(0);
-          if (migrating) expect(converted?.fake.issued).toEqual([]);
+          if (migrating) expect(converted?.fake.issued).toHaveLength(afterMark ? 1 : 0);
           return;
         }
-        expect(spawns).toHaveLength(1);
+        expect(spawns).toHaveLength(
+          reissuing ? 3 : variant === "legacy_cutover_cleanup_busy" ? 2 : 1,
+        );
         expect(acceptedSpawns).toBe(1);
         expect(spawns[0]?.[0]).toBe(s.runtimeId);
-        const command = spawns[0]?.[1];
+        const command = spawns.at(-1)?.[1];
         if (command?.type !== "SpawnAgent") throw new Error("Respawn command missing");
         expect(command.gitConfig ?? null).toBeNull();
         expect(command.linkedRepos ?? []).toMatchObject(
@@ -1287,7 +1421,11 @@ describe("manager start on an idle runtime", () => {
         if (converted) {
           expect(
             converted.fake.issued.map((issue) => [issue.integrationId, issue.forgeRepoId]),
-          ).toEqual([...(migrating ? [] : [[converted.oldWinner, "101"]]), [wakeWinner, "101"]]);
+          ).toEqual([
+            ...(migrating ? [] : [[converted.oldWinner, "101"]]),
+            [wakeWinner, "101"],
+            ...(shared || reissuing ? [[wakeWinner, "101"]] : []),
+          ]);
         }
         expect(command.initialPrompt).toBe(originalAgent?.promptSnapshot);
         expect(

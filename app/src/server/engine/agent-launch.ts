@@ -48,6 +48,7 @@ export interface PreparedAgentLaunch {
   repoExpiries?: SpawnRepoExpiry[];
   gitRepoOwner?: LinkedRepoOwner;
   linkedRepoOwners?: LinkedRepoOwner[];
+  requireCurrentLinkedSlug?: boolean;
 }
 
 /**

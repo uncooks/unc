@@ -38,6 +38,7 @@ export interface FakeCoverage {
   failIssue: Error | null;
   /** Runs after a credential is issued, before the caller dispatches it. */
   afterIssue: (() => Promise<void>) | null;
+  credentialLifetimeMs: number;
 }
 
 const FAKE_TOKEN = "fake-coverage-installation-token";
@@ -104,7 +105,7 @@ function fakeSource(kind: CoverageSourceKind, state: FakeCoverage): CoverageSour
         envelope: sealed.envelope,
         authScheme: row.auth_scheme,
         principal: kind,
-        expiresAt: new Date(Date.now() + 60 * 60_000),
+        expiresAt: new Date(Date.now() + state.credentialLifetimeMs),
         coverageFence: candidateFence(candidate),
         authority:
           kind === "github_app"
@@ -122,7 +123,12 @@ function fakeSource(kind: CoverageSourceKind, state: FakeCoverage): CoverageSour
 /** Register the fake for both source kinds. Call `uninstallFakeCoverage` after. */
 export async function installFakeCoverage(db: AppDbOrTx): Promise<FakeCoverage> {
   await createFakeCoverageTable(db);
-  const state: FakeCoverage = { issued: [], failIssue: null, afterIssue: null };
+  const state: FakeCoverage = {
+    issued: [],
+    failIssue: null,
+    afterIssue: null,
+    credentialLifetimeMs: 60 * 60_000,
+  };
   setCoverageSourcesForTests([fakeSource("github_app", state), fakeSource("gitlab_bot", state)]);
   return state;
 }

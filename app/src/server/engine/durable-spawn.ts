@@ -1,8 +1,9 @@
 import type { GitConfigInput, LinkedRepoInput } from "@/server/runtime/commands";
 import {
-  readSpawnReissueExpiries,
+  readSpawnCredentialUse,
   renewSpawnRepoCredential,
   restoreLinkedSpawnCredentials,
+  restoreSpawnRepoCredential,
 } from "./spawn-repository-credentials";
 import { automaticRestartBudget } from "@/server/engine/idle-agent-rest";
 import { NORMAL_RUNTIME_EFFECT_KINDS } from "@/server/task-state/effects/lanes";
@@ -311,14 +312,23 @@ export async function dispatchDurableSpawnLaunch(
       worktree: codeTargetWorktree(codeTargetLaunch, task.codeTarget.baseBranch),
     };
   }
-  if (attempt.credentialReissueRoot !== undefined && attempt.credentialReissueRepo !== undefined) {
-    const identity = attempt.credentialReissueRepo;
-    const original = await readSpawnReissueExpiries(db, attempt);
-    if (gitConfig?.remoteCredential && credentialRepoIdentity(gitConfig.repoUrl) === identity) {
-      const entry = original.find((expiry) => expiry.repoUrl === identity);
-      if (!entry?.remote || entry.remote.envelope.ct !== gitConfig.gitToken?.ct)
+  const credentialUse = await readSpawnCredentialUse(db, attempt);
+  if (credentialUse) {
+    const identity = credentialUse.renewRepo;
+    const original = credentialUse.expiries;
+    const main = original.filter(({ remote }) => remote && remote.linkedBranch === undefined);
+    if (gitConfig?.remoteCredential) {
+      const entry = main[0];
+      if (
+        main.length !== 1 ||
+        !entry?.remote ||
+        (identity !== undefined && entry.remote.envelope.ct !== gitConfig.gitToken?.ct)
+      )
         throw new Error("Durable spawn credential evidence changed");
-      const credential = await renewSpawnRepoCredential(db, executionTarget, entry);
+      const credential =
+        entry.repoUrl === identity
+          ? await renewSpawnRepoCredential(db, executionTarget, entry)
+          : restoreSpawnRepoCredential(executionTarget, entry);
       gitConfig = {
         ...gitConfig,
         gitToken: credential.envelope,
@@ -326,10 +336,12 @@ export async function dispatchDurableSpawnLaunch(
         authScheme: credential.authScheme,
         expiresAt: credential.expiresAt,
       };
-    } else if (
-      linkedRepos.some(
-        (repo) => repo.remoteCredential && credentialRepoIdentity(repo.repoUrl) === identity,
-      )
+    } else if (main.length) {
+      throw new Error("Durable spawn repository credential owner changed");
+    }
+    if (
+      linkedRepos.some((repo) => repo.remoteCredential) ||
+      original.some(({ remote }) => remote?.linkedBranch !== undefined)
     ) {
       linkedRepos = await restoreLinkedSpawnCredentials(
         db,
@@ -338,7 +350,11 @@ export async function dispatchDurableSpawnLaunch(
         original,
         identity,
       );
-    } else {
+    }
+    if (
+      identity !== undefined &&
+      !original.some((entry) => entry.repoUrl === identity && entry.remote)
+    ) {
       const matches = [...(gitConfig ? [gitConfig] : []), ...linkedRepos].filter(
         (repo) => credentialRepoIdentity(repo.repoUrl) === identity,
       );
@@ -406,6 +422,7 @@ export async function dispatchDurableSpawnLaunch(
     gitConfig,
     codeTargetLaunch,
     linkedRepos,
+    requireCurrentLinkedSlug: attempt.firstStart === true && credentialUse === null,
     autoResumeOnQuota: attempt.autoResumeOnQuota ?? false,
     authority,
     spawnAttempt: attempt,

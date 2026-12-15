@@ -870,6 +870,8 @@ async function lockRuntimeStartDispatchOwners(
       .limit(1);
     if (!scope) throw new SessionSupersededError("Task disappeared before spawn dispatch");
     const expiries = input.launch.repoExpiries ?? [];
+    const requireCurrentLinkedSlug =
+      input.launch.requireCurrentLinkedSlug ?? input.attempt.firstStart === true;
     await lockExecutionCredentialCoverage(
       tx,
       scope.accountId,
@@ -928,6 +930,7 @@ async function lockRuntimeStartDispatchOwners(
         taskId: input.attempt.taskId,
         runtimeId: input.attempt.runtimeId,
         repos: legacyLinked,
+        requireCurrentSlug: requireCurrentLinkedSlug,
       });
     }
     if (input.attempt.goalStartWitness !== undefined) {
@@ -1060,7 +1063,14 @@ async function lockRuntimeStartDispatchOwners(
       }
     }
     const assertBoundCredentials = () =>
-      assertSpawnRepositoryCredentials(tx, task, agent.executionRepo, expiries);
+      assertSpawnRepositoryCredentials(
+        tx,
+        task,
+        agent.executionRepo,
+        expiries,
+        input.launch.linkedRepoOwners,
+        requireCurrentLinkedSlug,
+      );
     const committedLaunch = input.attempt.effectiveLaunch;
     if (committedLaunch !== undefined) {
       if (committedLaunch.runtimeId !== runtime.id)
@@ -1150,6 +1160,41 @@ async function lockRuntimeStartDispatchOwners(
   });
 }
 
+async function assertExactBoundWitness(
+  tx: Tx,
+  {
+    attempt,
+    effect,
+    launch,
+  }: { attempt: RuntimeSpawnAttempt; effect: TaskEffectRow; launch: RuntimeStartLaunch },
+) {
+  if (!launch.repoExpiries?.some(({ remote }) => remote !== undefined)) return;
+  const [original] = await tx
+    .select({ commandId: spawnCredentialWitnesses.commandId })
+    .from(spawnCredentialWitnesses)
+    .where(
+      and(
+        eq(spawnCredentialWitnesses.commandId, attempt.commandId),
+        eq(
+          spawnCredentialWitnesses.rootCommandId,
+          attempt.credentialReissueRoot ?? attempt.commandId,
+        ),
+        eq(spawnCredentialWitnesses.reissued, attempt.credentialReissueRoot !== undefined),
+        eq(spawnCredentialWitnesses.kind, effect.effectKind === "runtime_wake" ? "wake" : "start"),
+        eq(spawnCredentialWitnesses.effectId, attempt.effectId),
+        eq(spawnCredentialWitnesses.taskId, attempt.taskId),
+        eq(spawnCredentialWitnesses.agentId, attempt.agentId),
+        eq(spawnCredentialWitnesses.runtimeId, attempt.runtimeId),
+        eq(spawnCredentialWitnesses.generation, attempt.executionGeneration),
+        eq(spawnCredentialWitnesses.incarnation, attempt.spawnIncarnationId),
+        sql`${spawnCredentialWitnesses.repoExpiries} = ${JSON.stringify(launch.repoExpiries)}::jsonb`,
+      ),
+    )
+    .for("share");
+  if (!original)
+    throw new SessionSupersededError("Spawn credential witness changed for this command");
+}
+
 async function dispatchRuntimeStartFenced(
   db: AppDb,
   input: {
@@ -1190,21 +1235,7 @@ async function dispatchRuntimeStartFenced(
             reissued: input.attempt.credentialReissueRoot !== undefined,
           })
           .onConflictDoNothing();
-        if (input.launch.repoExpiries?.some(({ remote }) => remote !== undefined)) {
-          const [original] = await tx
-            .select({ commandId: spawnCredentialWitnesses.commandId })
-            .from(spawnCredentialWitnesses)
-            .where(
-              and(
-                eq(spawnCredentialWitnesses.commandId, input.attempt.commandId),
-                eq(spawnCredentialWitnesses.effectId, input.effect.id),
-                eq(spawnCredentialWitnesses.incarnation, input.attempt.spawnIncarnationId),
-                sql`${spawnCredentialWitnesses.repoExpiries} = ${JSON.stringify(input.launch.repoExpiries)}::jsonb`,
-              ),
-            );
-          if (!original)
-            throw new SessionSupersededError("Spawn credential witness changed for this command");
-        }
+        await assertExactBoundWitness(tx, input);
         if (
           (
             await lockActiveEffectLeaseForCommit(
@@ -1258,6 +1289,7 @@ async function dispatchRuntimeStartFenced(
               ).outcome !== "applied"
             )
               throw new RuntimeSpawnLeaseLostError();
+            await assertExactBoundWitness(tx, input);
             await lock.assertBoundCredentials();
             send?.();
           });
@@ -1288,6 +1320,7 @@ const runtimeStartLaunchSchema = z.object({
   coverageFences: spawnCoverageSchema.optional(),
   gitRepoOwner: spawnRepoOwnerSchema.optional(),
   linkedRepoOwners: z.array(spawnRepoOwnerSchema).max(64).optional(),
+  requireCurrentLinkedSlug: z.boolean().optional(),
   repoExpiries: spawnRepoExpiriesSchema.optional(),
 });
 type RuntimeStartLaunch = Pick<
@@ -1299,6 +1332,7 @@ type RuntimeStartLaunch = Pick<
   | "coverageFences"
   | "gitRepoOwner"
   | "linkedRepoOwners"
+  | "requireCurrentLinkedSlug"
   | "repoExpiries"
 >;
 const runtimeStartPlacementPolicy = defineDispatchPolicy(

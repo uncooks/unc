@@ -23,7 +23,11 @@ import {
   spawnRepoExpiriesSchema,
   type LinkedRepoOwner,
 } from "@/server/task-state/spawn-dispatch-contract";
-import type { RuntimeSpawnAttempt } from "@/server/task-state/effects/runtime-spawn-contract";
+import {
+  isBoundLinkedCredential,
+  restoreLinkedSpawnCredentials,
+  type SpawnCredentialUse,
+} from "./spawn-repository-credentials";
 import { derivedWireCommandIdSql } from "@/server/task-state/effects/current-push";
 import { credentialRepoIdentity } from "./credential-expiry";
 import {
@@ -141,6 +145,7 @@ export async function resolveLinkedRepoWorkspaces(
 
   const result: LinkedRepoWorkspace[] = [];
   for (const row of rows) {
+    if (!SLUG_REGEX.test(row.slug)) throw missingLinkedManifest();
     const selected = await readProjectDefaultExecutionRepository(db, row);
     if (selected.kind === "scratch") continue;
     if (selected.kind === "pinned") {
@@ -235,7 +240,12 @@ export async function assertSpawnGitProject(
 /** Hold direct link and repository ownership through the synchronous socket send. */
 export async function assertLinkedRepoWorkspaceOwners(
   tx: AppDbOrTx,
-  opts: { taskId: string; runtimeId: string; repos: readonly LinkedRepoOwner[] },
+  opts: {
+    taskId: string;
+    runtimeId: string;
+    repos: readonly LinkedRepoOwner[];
+    requireCurrentSlug?: boolean;
+  },
 ): Promise<void> {
   if (opts.repos.length === 0) return;
   const [host] = await tx
@@ -257,7 +267,9 @@ export async function assertLinkedRepoWorkspaceOwners(
       .for("share");
     if (
       target?.accountId !== host.accountId ||
-      (repo.dirName !== undefined && target.slug !== repo.dirName) ||
+      (repo.dirName !== undefined &&
+        (!SLUG_REGEX.test(repo.dirName) ||
+          (opts.requireCurrentSlug !== false && target.slug !== repo.dirName))) ||
       !(await readFrozenLinkedTarget(tx, target, repo))
     )
       throw new SessionSupersededError("Linked repository identity changed");
@@ -339,42 +351,17 @@ interface ScratchManagerLinkedRepoInput {
   runtimeId: string;
   actor?: GitActor;
   prepareCredentials: boolean;
-  spawnAttempt?: RuntimeSpawnAttempt;
+  credentialUse?: SpawnCredentialUse | null;
 }
 
-/** Only an unattempted launch may acquire authority for a migrated legacy checkout. */
-async function migratedLegacyRoutes(
+/** Legacy dispatch records describe route and expiry, not a unique checkout. */
+async function assertAcceptedLegacyLinkedManifest(
   db: AppDb,
   acceptedEffectIds: string[],
-  attempt: RuntimeSpawnAttempt | undefined,
-): Promise<Set<string>> {
-  if (!acceptedEffectIds.length || attempt?.credentialReissueRoot || attempt?.firstStart)
-    return new Set();
-  if (attempt) {
-    const [unsent] = await db
-      .select({ id: taskEffects.id })
-      .from(taskEffects)
-      .where(
-        and(
-          eq(taskEffects.id, attempt.effectId),
-          eq(taskEffects.taskId, attempt.taskId),
-          eq(taskEffects.agentId, String(attempt.agentId)),
-          eq(taskEffects.runtimeId, attempt.runtimeId),
-          eq(taskEffects.executionGeneration, attempt.executionGeneration),
-          eq(taskEffects.spawnIncarnationId, attempt.spawnIncarnationId),
-          sql`${taskEffects.dispatchedAt} IS NULL
-          AND ${taskEffects.dispatchConnectionSeq} IS NULL
-          AND ${taskEffects.dispatchInstanceId} IS NULL
-          AND ${taskEffects.attemptState} IS DISTINCT FROM 'dispatched'
-          AND NOT EXISTS (
-            SELECT 1 FROM spawn_credential_witnesses w
-            WHERE w.agent_id = ${attempt.agentId} AND w.generation = ${attempt.executionGeneration}
-              AND w.incarnation = ${attempt.spawnIncarnationId}
-          )`,
-        ),
-      );
-    if (!unsent) return new Set();
-  }
+  manifest: readonly CapturedRepo[],
+) {
+  const effects = [...new Set(acceptedEffectIds)];
+  if (!effects.length) throw missingLinkedManifest();
   const rows = await db
     .select({ expiries: spawnCredentialWitnesses.repoExpiries })
     .from(spawnCredentialWitnesses)
@@ -386,32 +373,46 @@ async function migratedLegacyRoutes(
         sql`${taskEffects.agentId} = ${spawnCredentialWitnesses.agentId}::text`,
         eq(taskEffects.runtimeId, spawnCredentialWitnesses.runtimeId),
         eq(taskEffects.executionGeneration, spawnCredentialWitnesses.generation),
-        eq(taskEffects.spawnIncarnationId, spawnCredentialWitnesses.incarnation),
+        sql`${spawnCredentialWitnesses.rootCommandId} = ${spawnCredentialWitnesses.commandId}
+          AND CASE WHEN ${taskEffects.payload}->>'credentialReissueRoot' IS NULL
+            THEN ${taskEffects.spawnIncarnationId} = ${spawnCredentialWitnesses.incarnation}
+              AND NOT ${spawnCredentialWitnesses.reissued}
+            ELSE ${taskEffects.payload}->>'credentialReissueRoot' = ${spawnCredentialWitnesses.commandId}
+              AND ${spawnCredentialWitnesses.reissued}
+          END`,
       ),
     )
-    .where(
-      and(inArray(taskEffects.id, acceptedEffectIds), eq(spawnCredentialWitnesses.kind, "start")),
-    );
-  const legacy = new Set<string>();
-  const conflicting = new Set<string>();
+    .where(and(inArray(taskEffects.id, effects), eq(spawnCredentialWitnesses.kind, "start")));
+  if (rows.length !== effects.length) throw missingLinkedManifest();
+  const legacyKeys = (entries: readonly { repoUrl: string; expiresAt?: string | null }[]) =>
+    entries
+      .map(({ repoUrl, expiresAt }) =>
+        JSON.stringify([credentialRepoIdentity(repoUrl), expiresAt ?? null]),
+      )
+      .sort();
+  const legacy = legacyKeys(manifest.filter((repo) => repo.remoteCredential === undefined));
+  const bound = manifest.filter((repo) => repo.remoteCredential !== undefined);
   for (const { expiries } of rows) {
     const parsed = spawnRepoExpiriesSchema.safeParse(expiries);
-    if (!parsed.success) throw missingLinkedManifest();
-    const seen = new Set<string>();
-    for (const expiry of parsed.data) {
-      if (expiry.remote || seen.has(expiry.repoUrl)) conflicting.add(expiry.repoUrl);
-      else legacy.add(expiry.repoUrl);
-      seen.add(expiry.repoUrl);
-    }
+    if (!parsed.success || parsed.data.length !== manifest.length) throw missingLinkedManifest();
+    if (
+      !isDeepStrictEqual(
+        legacyKeys(parsed.data.filter((entry) => entry.remote === undefined)),
+        legacy,
+      ) ||
+      bound.some(
+        (repo) =>
+          parsed.data.filter((entry) => isBoundLinkedCredential([entry], repo)).length !== 1,
+      )
+    )
+      throw missingLinkedManifest();
   }
-  for (const route of conflicting) legacy.delete(route);
-  return legacy;
 }
 
 /** Read the first-start manifest of this exact agent lineage, never a current project default. */
 export async function loadScratchManagerLinkedRepos(
   db: AppDb,
-  { agent, hostProject, actor, prepareCredentials, spawnAttempt }: ScratchManagerLinkedRepoInput,
+  { agent, hostProject, actor, prepareCredentials, credentialUse }: ScratchManagerLinkedRepoInput,
 ): Promise<LinkedRepoWorkspace[] | null> {
   const agentId = String(agent.id);
   // A historical prompt identifies affected sessions only. Its text never
@@ -645,8 +646,7 @@ export async function loadScratchManagerLinkedRepos(
     new Set(manifest.map((repo) => repo.credentialProjectId)).size !== manifest.length
   )
     throw missingLinkedManifest();
-  let legacyRoutes: Promise<Set<string>> | undefined;
-  return Promise.all(
+  const resolved = await Promise.all(
     manifest.map(async (repo) => {
       const branch = normalizeBranchName(repo.defaultBranch);
       if (
@@ -678,41 +678,60 @@ export async function loadScratchManagerLinkedRepos(
             eq(projects.accountId, hostProject.accountId),
           ),
         );
-      if (!target || target.slug !== repo.dirName) throw missingLinkedManifest();
+      if (!target) throw missingLinkedManifest();
       const selection = await readFrozenLinkedTarget(db, target, repo);
       if (!selection) throw missingLinkedManifest();
       const captured = { ...repo, expiresAt: repo.expiresAt ? new Date(repo.expiresAt) : null };
+      if (repo.remoteCredential) {
+        if (selection.kind !== "pinned") throw missingLinkedManifest();
+        const original = restoreExecutionFetchCredential(
+          selection,
+          repo.remoteCredential,
+          repo.gitToken,
+          repo.repoUrl,
+        );
+        if (
+          original.authScheme !== repo.authScheme ||
+          original.expiresAt?.toISOString() !== captured.expiresAt?.toISOString()
+        )
+          throw missingLinkedManifest();
+      } else if (
+        selection.kind === "pinned" &&
+        !bindingMatches(repo.gitToken.bind, gitTokenBinding(repo.repoUrl))
+      ) {
+        throw missingLinkedManifest();
+      }
+      return { captured, target, selection, owner: repo.verifiedOwner };
+    }),
+  );
+  if (
+    resolved.some(
+      ({ captured, selection }) => selection.kind === "pinned" && !captured.remoteCredential,
+    )
+  )
+    await assertAcceptedLegacyLinkedManifest(db, acceptedEffectIds, manifest);
+  if (
+    credentialUse &&
+    (resolved.some(({ selection }) => selection.kind === "pinned") ||
+      credentialUse.expiries.some(({ remote }) => remote?.linkedBranch !== undefined))
+  ) {
+    return restoreLinkedSpawnCredentials(
+      db,
+      hostProject.id,
+      resolved.map(({ captured }) => captured),
+      credentialUse.expiries,
+      credentialUse.renewRepo,
+    );
+  }
+  if (!prepareCredentials) return resolved.map(({ captured }) => captured);
+  return Promise.all(
+    resolved.map(async ({ captured, target, selection, owner }) => {
       if (selection.kind === "pinned") {
-        if (repo.remoteCredential) {
-          // Validate the captured binding without requiring its winner to
-          // still be eligible for a new launch.
-          const original = restoreExecutionFetchCredential(
-            selection,
-            repo.remoteCredential,
-            repo.gitToken,
-            repo.repoUrl,
-          );
-          if (
-            original.authScheme !== repo.authScheme ||
-            original.expiresAt?.toISOString() !== captured.expiresAt?.toISOString()
-          )
-            throw missingLinkedManifest();
-        } else {
-          if (
-            !prepareCredentials ||
-            !bindingMatches(repo.gitToken.bind, gitTokenBinding(repo.repoUrl))
-          )
-            throw missingLinkedManifest();
-          legacyRoutes ??= migratedLegacyRoutes(db, acceptedEffectIds, spawnAttempt);
-          if (!(await legacyRoutes).has(credentialRepoIdentity(repo.repoUrl)))
-            throw missingLinkedManifest();
-        }
-        if (!prepareCredentials) return captured;
         const credential = await prepareExecutionFetchCredential(
           db,
           selection,
           actor,
-          repo.repoUrl,
+          captured.repoUrl,
         );
         return {
           ...captured,
@@ -723,8 +742,6 @@ export async function loadScratchManagerLinkedRepos(
           remoteCredential: credential.witness,
         };
       }
-      if (repo.remoteCredential) throw missingLinkedManifest();
-      if (!prepareCredentials) return captured;
       const credential = await resolveGitCredential(db, {
         projectId: target.id,
         op: "fetch",
@@ -732,9 +749,9 @@ export async function loadScratchManagerLinkedRepos(
       });
       await verifyGitTransportOwner(db, {
         accountId: target.accountId,
-        provider: repo.verifiedOwner.provider,
-        repoUrl: repo.repoUrl,
-        forgeRepoId: repo.verifiedOwner.repositoryId,
+        provider: owner.provider,
+        repoUrl: captured.repoUrl,
+        forgeRepoId: owner.repositoryId,
         credential,
       });
       return {

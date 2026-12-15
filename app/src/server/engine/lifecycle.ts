@@ -12,7 +12,7 @@ import {
   assertSpawnRepositoryCredentials,
   hasBoundMainCredential,
   isBoundLinkedCredential,
-  readSpawnReissueExpiries,
+  readSpawnCredentialUse,
   restoreLinkedSpawnCredentials,
   restoreSpawnRepoCredential,
   spawnCredentialAccounts,
@@ -1809,6 +1809,7 @@ export interface ExecuteSpawnWorkerOptions {
    * Manager spawns only — see `engine/linked-repos.ts`.
    */
   linkedRepos?: readonly LinkedRepoInput[];
+  requireCurrentLinkedSlug?: boolean;
   autoResumeOnQuota: boolean;
   authority?: SessionAuthority;
   /** Durable incarnation supplied by the first-start owner. */
@@ -1859,6 +1860,7 @@ const spawnOwnerSchema = z.object({
   expectedManagerAuthority: z.boolean().optional(),
   gitRepoOwner: spawnRepoOwnerSchema.optional(),
   linkedRepoOwners: z.array(spawnRepoOwnerSchema).max(64).optional(),
+  requireCurrentLinkedSlug: z.boolean().optional(),
   repoExpiries: spawnRepoExpiriesSchema.optional(),
 });
 const spawnOwnerPolicy = defineDispatchPolicy(
@@ -2102,6 +2104,7 @@ export async function executeSpawnWorker(
   const coverageFences = spawnCoverageFences(opts.gitConfig, opts.linkedRepos);
   const gitRepoOwner = opts.gitConfig ? spawnRepoOwner(opts.gitConfig) : undefined;
   const linkedRepoOwners = opts.linkedRepos?.map(spawnRepoOwner);
+  const requireCurrentLinkedSlug = opts.requireCurrentLinkedSlug ?? true;
   const repoExpiries = [
     ...(opts.gitConfig ? [opts.gitConfig] : []),
     ...(opts.linkedRepos ?? []),
@@ -2211,6 +2214,7 @@ export async function executeSpawnWorker(
                 repoExpiries,
                 gitRepoOwner,
                 linkedRepoOwners,
+                requireCurrentLinkedSlug,
               }) ?? Promise.resolve(),
             {
               policy: opts.spawnDispatchPolicyForLaunch?.({
@@ -2219,6 +2223,7 @@ export async function executeSpawnWorker(
                 repoExpiries,
                 gitRepoOwner,
                 linkedRepoOwners,
+                requireCurrentLinkedSlug,
               }),
             },
           )
@@ -2233,6 +2238,7 @@ export async function executeSpawnWorker(
                   repoExpiries,
                   gitRepoOwner,
                   linkedRepoOwners,
+                  requireCurrentLinkedSlug,
                 }),
               },
             )
@@ -2252,6 +2258,7 @@ export async function executeSpawnWorker(
                     expectedManagerAuthority: launch.fingerprint.audience === "manager",
                     gitRepoOwner,
                     linkedRepoOwners,
+                    requireCurrentLinkedSlug,
                     authority,
                     coverageFences,
                   },
@@ -2270,6 +2277,7 @@ export async function executeSpawnWorker(
                   expectedManagerAuthority: launch.fingerprint.audience === "manager",
                   gitRepoOwner,
                   linkedRepoOwners,
+                  requireCurrentLinkedSlug,
                   coverageFences,
                 }),
               },
@@ -4819,6 +4827,7 @@ export async function dispatchSpawnFenced(
     expectedRuntimeId?: string;
     expectedManagerAuthority?: boolean;
     linkedRepoOwners?: readonly LinkedRepoOwner[];
+    requireCurrentLinkedSlug?: boolean;
     gitRepoOwner?: LinkedRepoOwner;
     repoExpiries?: readonly SpawnRepoExpiry[];
   },
@@ -4868,6 +4877,7 @@ export async function dispatchSpawnFenced(
         taskId: opts.taskId,
         runtimeId,
         repos: legacyLinked,
+        requireCurrentSlug: opts.requireCurrentLinkedSlug,
       });
     }
     const [task] = await tx
@@ -4925,7 +4935,14 @@ export async function dispatchSpawnFenced(
     if (await readTaskExecutionPaused(tx, { taskId: opts.taskId, agentId: opts.agentId }))
       throw new TaskExecutionPausedBeforeDispatchError();
     await opts.lockOwners?.(tx);
-    await assertSpawnRepositoryCredentials(tx, task, row.executionRepo, expiries);
+    await assertSpawnRepositoryCredentials(
+      tx,
+      task,
+      row.executionRepo,
+      expiries,
+      opts.linkedRepoOwners,
+      opts.requireCurrentLinkedSlug,
+    );
     dispatch();
   });
 }
@@ -5265,21 +5282,38 @@ export async function respawnAgent(
   let linkedRepos: LinkedRepoWorkspace[] = [];
 
   const managerAuthority = snapshot.managerAuthority;
-  const reissueAttempt = opts?.spawnAttempt;
+  const attempt = opts?.spawnAttempt;
+  const credentialUse = attempt ? await readSpawnCredentialUse(db, attempt) : null;
+  const reissueRepo = credentialUse?.renewRepo;
+  const boundLinked = credentialUse?.expiries.filter(
+    ({ remote }) => remote?.linkedBranch !== undefined,
+  );
+  const requireCurrentLinkedSlug = opts?.firstStart === true && credentialUse === null;
   if (managerAuthority && executionTarget.snapshot.kind === "scratch") {
     const actor = { userId: task.createdBy };
-    if (opts?.firstStartLinkedRepos !== undefined) linkedRepos = [...opts.firstStartLinkedRepos];
-    else {
+    if (opts?.firstStartLinkedRepos !== undefined) {
+      linkedRepos = boundLinked?.length
+        ? await restoreLinkedSpawnCredentials(
+            db,
+            task.projectId,
+            opts.firstStartLinkedRepos,
+            boundLinked,
+            reissueRepo,
+          )
+        : [...opts.firstStartLinkedRepos];
+    } else {
       const frozen = await loadScratchManagerLinkedRepos(db, {
         agent,
         hostProject: project,
         runtimeId: rt.id,
         actor,
-        prepareCredentials: reissueAttempt?.credentialReissueRoot === undefined,
-        spawnAttempt: reissueAttempt,
+        prepareCredentials: credentialUse === null,
+        credentialUse,
       });
       if (frozen !== null) linkedRepos = frozen;
-      else if (opts?.firstStart === true)
+      else if (boundLinked?.length)
+        throw new SessionSupersededError("Original linked spawn manifest changed");
+      else if (opts?.firstStart === true && credentialUse === null)
         linkedRepos = await resolveLinkedRepoWorkspaces(db, {
           hostProject: project,
           runtimeId: rt.id,
@@ -5288,35 +5322,19 @@ export async function respawnAgent(
     }
   }
 
-  const reissueRepo = reissueAttempt?.credentialReissueRepo;
-  const reissueExpiries = reissueAttempt?.credentialReissueRoot
-    ? await readSpawnReissueExpiries(db, reissueAttempt)
-    : undefined;
-  const boundLinkedReissue = reissueExpiries?.filter(
-    ({ remote }) => remote?.linkedBranch !== undefined,
-  );
-  if (reissueRepo && boundLinkedReissue?.length) {
-    if (boundLinkedReissue.length !== linkedRepos.length)
-      throw new SessionSupersededError("Original linked spawn manifest changed");
-    linkedRepos = await restoreLinkedSpawnCredentials(
-      db,
-      task.projectId,
-      linkedRepos,
-      boundLinkedReissue,
-      reissueRepo,
-    );
-  } else if (
+  if (
     reissueRepo &&
+    !boundLinked?.length &&
     linkedRepos.some((repo) => credentialRepoIdentity(repo.repoUrl) === reissueRepo)
   ) {
     linkedRepos = await refreshFrozenLinkedRepoCredentials(db, linkedRepos, reissueRepo);
   }
-  const mainExpiries = reissueExpiries?.filter(
+  const mainExpiries = credentialUse?.expiries.filter(
     ({ remote }) => remote && remote.linkedBranch === undefined,
   );
   const mainExpiry = mainExpiries?.[0];
   const mainReissue =
-    executionTarget.pinnedRepository && reissueExpiries
+    executionTarget.pinnedRepository && credentialUse
       ? mainExpiries?.length === 1 && mainExpiry
         ? restoreSpawnRepoCredential(executionTarget, mainExpiry)
         : (() => {
@@ -5652,11 +5670,12 @@ export async function respawnAgent(
           : undefined,
         actor: { userId: task.createdBy },
         wireName: agent.wireName,
-        fresh: reissueExpiries !== undefined && !mainReissue,
+        fresh: reissueRepo !== undefined && !mainReissue,
         renew: mainExpiry?.repoUrl === reissueRepo ? mainReissue : undefined,
         retained: mainExpiry?.repoUrl !== reissueRepo ? mainReissue : undefined,
       }),
       linkedRepos,
+      requireCurrentLinkedSlug,
       autoResumeOnQuota: opts?.autoResumeOnQuota ?? project.autoResumeOnQuota,
       authority: spawnAuthority ?? undefined,
       spawnIncarnationId: opts?.spawnIncarnationId,
@@ -5682,6 +5701,7 @@ export async function respawnAgent(
                   expectedRuntimeId: rt.id,
                   expectedManagerAuthority: managerAuthority,
                   linkedRepoOwners: launch.linkedRepoOwners,
+                  requireCurrentLinkedSlug,
                   gitRepoOwner: launch.gitRepoOwner,
                   authority: spawnAuthority ?? undefined,
                   coverageFences: launch.coverageFences,
@@ -5701,6 +5721,7 @@ export async function respawnAgent(
                 expectedRuntimeId: rt.id,
                 expectedManagerAuthority: launch.fingerprint.audience === "manager",
                 linkedRepoOwners: launch.linkedRepoOwners,
+                requireCurrentLinkedSlug,
                 gitRepoOwner: launch.gitRepoOwner,
                 coverageFences: [...(launch.coverageFences ?? [])],
                 repoExpiries: launch.repoExpiries,
