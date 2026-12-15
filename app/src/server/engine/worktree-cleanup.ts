@@ -303,15 +303,14 @@ export class CleanupAuthorityLostError extends WorktreeCleanupPendingError {
   }
 }
 
-function cleanupAuthorityLost(error: unknown): boolean {
+function cleanupAuthorityLost(error: Error): boolean {
   return (
-    error instanceof Error &&
-    (error instanceof SessionSupersededError ||
-      error.name === "SessionSupersededError" ||
-      error.name === "CommandAckLostError" ||
-      error.name === "CleanupAuthorityLostError" ||
-      error.name === "CommandNotDispatchedError" ||
-      isRuntimeDrainingError(error))
+    error instanceof SessionSupersededError ||
+    error.name === "SessionSupersededError" ||
+    error.name === "CommandAckLostError" ||
+    error.name === "CleanupAuthorityLostError" ||
+    error.name === "CommandNotDispatchedError" ||
+    isRuntimeDrainingError(error)
   );
 }
 
@@ -372,7 +371,7 @@ export async function purgeAgentSessionsEffect(
         sessionPurgePolicy.fence({ db, authority }, { ...effectDispatchWitness(effect), session }),
       );
     } catch (error) {
-      if (cleanupAuthorityLost(error))
+      if (error instanceof Error && cleanupAuthorityLost(error))
         return {
           outcome: "retryable",
           error: "Session purge authority changed during dispatch",
@@ -1332,7 +1331,7 @@ async function cleanupPermanentTaskOwners(
       });
       if (result.outcome === "unrecoverable") throw new Error(result.code);
     } catch (error) {
-      if (cleanupAuthorityLost(error)) throw error;
+      if (error instanceof Error && cleanupAuthorityLost(error)) throw error;
       failures.push(agent.id);
     }
   }
@@ -1367,7 +1366,8 @@ export async function cleanupProjectWorktrees(
         purgeSessions: true,
       });
     } catch (error) {
-      if (cleanupAuthorityLost(error)) throw new CleanupAuthorityLostError();
+      if (error instanceof Error && cleanupAuthorityLost(error))
+        throw new CleanupAuthorityLostError();
       unresolved += 1;
     }
   }

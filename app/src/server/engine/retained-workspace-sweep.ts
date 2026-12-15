@@ -202,7 +202,6 @@ function isWorkspacePath(path: string, id: string): boolean {
     (root === "agents" && bucket === id && leaf === "scratch") ||
     (root === "worktrees" && Boolean(bucket) && leaf === id)
   );
-  return undefined;
 }
 async function fenced(
   db: AppDb,

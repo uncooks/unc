@@ -2,7 +2,7 @@ import {
   EXECUTION_REPO_INVALIDATED,
   readInvalidatedSessionOwner,
 } from "@/server/engine/agent-execution-repo";
-import { purgeRepository } from "@/server/engine/session-purge-owner";
+import { purgeRepository, type SessionPurgeOwner } from "@/server/engine/session-purge-owner";
 import { isDeepStrictEqual } from "node:util";
 import {
   runtimeProcessingFailurePayloadSchema,
@@ -1068,6 +1068,38 @@ async function runGuardedTerminalCommandInTransaction(
     ...retentionStopIntents,
   ];
   if (input.cleanup?.purgeSessions || input.cleanup?.deleteAllUploads) {
+    const sessionOwners: SessionPurgeOwner[] = [];
+    if (input.cleanup.purgeSessions) {
+      for (const agent of cleanupOwners) {
+        if (
+          agent.runtimeId === null &&
+          agent.worktreePath === "" &&
+          agent.sessionId === null &&
+          agent.spawnIncarnationId === null
+        )
+          continue;
+        const address = {
+          agentId: agent.id,
+          runtimeId: agent.runtimeId,
+          worktreePath: agent.worktreePath,
+          ...purgeRepository(agent.executionRepo),
+        };
+        if (agent.errorType === EXECUTION_REPO_INVALIDATED) {
+          const invalidated = await readInvalidatedSessionOwner(tx, {
+            ...agent,
+            taskId: task.id,
+            turnIncarnationId: agent.spawnIncarnationId,
+          });
+          sessionOwners.push(invalidated?.owner ?? address);
+        } else {
+          sessionOwners.push({
+            ...address,
+            executionGeneration: agent.executionGeneration,
+            spawnIncarnationId: agent.spawnIncarnationId,
+          });
+        }
+      }
+    }
     effects = [
       ...effects,
       {
@@ -1075,44 +1107,12 @@ async function runGuardedTerminalCommandInTransaction(
         target: input.taskId,
         payload: {
           ...(input.cleanup.deleteAllUploads ? { deleteAllUploads: true } : {}),
-          sessionOwners: input.cleanup.purgeSessions
-            ? await Promise.all(
-                cleanupOwners
-                  .filter(
-                    (agent) =>
-                      agent.runtimeId !== null ||
-                      agent.worktreePath !== "" ||
-                      agent.sessionId !== null ||
-                      agent.spawnIncarnationId !== null,
-                  )
-                  .map(async (agent) => {
-                    const repo = purgeRepository(agent.executionRepo);
-                    const address = {
-                      agentId: agent.id,
-                      runtimeId: agent.runtimeId,
-                      worktreePath: agent.worktreePath,
-                      ...repo,
-                    };
-                    if (agent.errorType === EXECUTION_REPO_INVALIDATED) {
-                      const invalidated = await readInvalidatedSessionOwner(tx, {
-                        ...agent,
-                        taskId: task.id,
-                        turnIncarnationId: agent.spawnIncarnationId,
-                      });
-                      return invalidated?.owner ?? address;
-                    }
-                    return {
-                      ...address,
-                      executionGeneration: agent.executionGeneration,
-                      spawnIncarnationId: agent.spawnIncarnationId,
-                    };
-                  }),
-              )
-            : [],
+          sessionOwners,
         },
       },
     ];
   }
+
   if (
     retainedScratchOwnerIds.size === 0 &&
     !reclaimFailedWorktrees &&

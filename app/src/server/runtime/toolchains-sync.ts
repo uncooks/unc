@@ -43,7 +43,7 @@ export async function readToolchainsConfiguration(
         .orderBy(asc(runtimeToolchains.tool), asc(runtimeToolchains.version));
 
       const url = sql<string | null>`${agents.executionRepo}->>'effectiveRepoUrl'`;
-      const owner = sql<unknown>`${agents.executionRepo}->'verifiedOwner'`;
+      const owner = sql`${agents.executionRepo}->'verifiedOwner'`;
       const rows = await tx
         .select({
           url,
@@ -96,9 +96,9 @@ export async function readToolchainsConfiguration(
           days: prior === null || days === null ? null : Math.max(prior ?? days, days),
         });
       }
-      const repoRetentionDays = [...byRepository.keys()]
-        .sort()
-        .map((key) => byRepository.get(key)!);
+      const repoRetentionDays = [...byRepository]
+        .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+        .map(([, repository]) => repository);
       return { type: "ConfigureToolchains", toolchains, repoRetentionDays };
     },
     { isolationLevel: "repeatable read", accessMode: "read only" },
