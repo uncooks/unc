@@ -470,9 +470,16 @@ export function requestFor(anchor: RemoteAnchor): Request {
   return { accountId, projectId, remoteId };
 }
 
-export async function currentRemoteSelection(db: AppDbOrTx, anchor: RemoteAnchor) {
+export async function currentRemoteSelection(
+  db: AppDbOrTx,
+  anchor: RemoteAnchor,
+  options?: { branchIndependent?: true },
+) {
   const current = await requireRemoteSelection(db, requestFor(anchor), anchor.purpose);
-  if (!isDeepStrictEqual(current.anchor, anchor)) throw new CoverageChangedError();
+  const expected = options?.branchIndependent
+    ? { ...anchor, defaultBranch: current.anchor.defaultBranch }
+    : anchor;
+  if (!isDeepStrictEqual(current.anchor, expected)) throw new CoverageChangedError();
   return current;
 }
 
@@ -500,6 +507,7 @@ export async function finishRemoteFence(
   anchor: RemoteAnchor,
   pinnedId?: string,
   mode: "read" | "attach" = "read",
+  options?: { branchIndependent?: true },
 ) {
   const { accountId, projectId, remoteId, repoUrl } = anchor;
   if (projectId !== null) {
@@ -513,7 +521,7 @@ export async function finishRemoteFence(
     await tx.execute(
       sql`SELECT id FROM project_git_remotes WHERE account_id=${accountId} AND project_id=${projectId} AND id=${remoteId} FOR SHARE NOWAIT`,
     );
-  const current = await currentRemoteSelection(tx, anchor);
+  const current = await currentRemoteSelection(tx, anchor, options);
   if (pinnedId === undefined) return current.nowMs;
   const pinned = await requireRemoteSelection(tx, {
     accountId,
