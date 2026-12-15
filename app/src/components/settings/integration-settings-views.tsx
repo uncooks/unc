@@ -288,12 +288,75 @@ export interface GitlabBotIntegrationView extends IntegrationBaseView {
   selectedProjectIds: readonly string[];
 }
 
+/** `accountGitPat` status: credential health first, then per-repository GitLab membership. */
+export type GitPatStatus =
+  | "verified"
+  | "partially_verified"
+  | "membership_expired"
+  | "expired"
+  | "unhealthy"
+  | "unverified"
+  | "disabled";
+
+/**
+ * A row of the member-safe `accountGitPat.list`: provider and health only.
+ * Owner, host, suffix and grants come from the admin detail on open.
+ */
+export interface GitPatIntegrationView {
+  id: string;
+  provider: "git_pat";
+  gitProvider: "github" | "gitlab" | null;
+  status: GitPatStatus;
+}
+
 export type AccountIntegrationView =
   | SlackAccountIntegrationView
   | McpAccountIntegrationView
   | GitlabInstanceIntegrationView
   | GithubAppIntegrationView
-  | GitlabBotIntegrationView;
+  | GitlabBotIntegrationView
+  | GitPatIntegrationView;
+
+/** "GitHub PAT", "GitLab PAT", or "Git PAT" when the stored provider is unreadable. */
+export function gitPatName(gitProvider: "github" | "gitlab" | null): string {
+  return gitProvider === "github"
+    ? "GitHub PAT"
+    : gitProvider === "gitlab"
+      ? "GitLab PAT"
+      : "Git PAT";
+}
+
+/** A short non-secret handle that tells same-provider tokens apart. */
+export function gitPatShortId(id: string): string {
+  return id.replace(/-/g, "").slice(0, 8);
+}
+
+export function gitPatStatusPresentation(status: GitPatStatus): {
+  label: string;
+  tone: "active" | "attention" | "error" | "inactive";
+} {
+  switch (status) {
+    case "verified":
+      return { label: "Verified", tone: "active" };
+    case "partially_verified":
+      return { label: "Partly verified", tone: "attention" };
+    case "membership_expired":
+      return { label: "Membership expired", tone: "error" };
+    case "expired":
+      return { label: "Token expired", tone: "error" };
+    case "unhealthy":
+      return { label: "Check failed", tone: "error" };
+    case "unverified":
+      return { label: "Not verified", tone: "inactive" };
+    case "disabled":
+      return { label: "Disabled", tone: "inactive" };
+  }
+}
+
+export function GitPatStatusChip({ status }: { status: GitPatStatus }) {
+  const view = gitPatStatusPresentation(status);
+  return <span className={`chip ${view.tone}`}>{view.label}</span>;
+}
 
 export interface AccessRemovalPreview {
   accountIntegrationId: string;
@@ -308,6 +371,19 @@ export interface AccessRemovalPreview {
   losesGithubAppTokens: boolean;
   stopsNewSlackConversations: boolean;
 }
+
+/**
+ * A project whose attached remotes would stop matching a Git PAT. Potential
+ * coverage only: another integration can still cover the same remotes.
+ */
+export interface GitPatAccessImpact {
+  kind: "git_pat";
+  projectId: string;
+  projectSlug: string;
+  remotes: readonly { remoteId: string; remoteName: string; repoUrl: string }[];
+}
+
+export type AccessImpact = AccessRemovalPreview | GitPatAccessImpact;
 
 export interface SlackBindingInput {
   projectId: string;
@@ -389,11 +465,17 @@ export interface McpDetailActions {
   previewAccess: (input: {
     mode: IntegrationAccessMode;
     projectIds: readonly string[];
-  }) => Promise<{ accessRevision: number; affected: readonly AccessRemovalPreview[] }>;
+  }) => Promise<{
+    accessRevision: number;
+    /** Set by sources whose writes also fence on a lifecycle revision (Git PATs). */
+    lifecycleRevision?: number;
+    affected: readonly AccessImpact[];
+  }>;
   saveAccess: (input: {
     mode: IntegrationAccessMode;
     projectIds: readonly string[];
     accessRevision: number;
+    lifecycleRevision?: number;
   }) => Promise<void>;
   connectOAuth: () => Promise<void>;
   revokeOAuth: () => Promise<void>;
@@ -416,6 +498,8 @@ const ACCOUNT_COLUMNS = [
 /** What activating a row does, for a screen reader that cannot see the chip
  *  saying the install never finished. */
 function integrationRowActionLabel(integration: AccountIntegrationView): string {
+  if (integration.provider === "git_pat")
+    return `Manage ${gitPatName(integration.gitProvider)} ${gitPatShortId(integration.id)}`;
   const name =
     integration.provider === "slack"
       ? `Slack ${integration.workspaceName ?? integration.workspaceId}`
@@ -697,7 +781,41 @@ export function GithubAppCapabilityWarning({
   );
 }
 
+export function GitPatIcon({
+  gitProvider,
+  className,
+}: {
+  gitProvider: "github" | "gitlab" | null;
+  className: string;
+}) {
+  if (gitProvider === "github") return <GithubIcon className={className} />;
+  if (gitProvider === "gitlab") return <GitlabIcon className={className} />;
+  return (
+    <span
+      className={cn(
+        "grid shrink-0 place-items-center rounded-6 bg-zinc-700 text-11 font-semibold text-white",
+        className,
+      )}
+    >
+      G
+    </span>
+  );
+}
+
 function ProviderIdentity({ integration }: { integration: AccountIntegrationView }) {
+  if (integration.provider === "git_pat")
+    return (
+      <div className="flex min-w-0 items-center gap-2.5">
+        <GitPatIcon gitProvider={integration.gitProvider} className="size-6 shrink-0" />
+        <span className="flex min-w-0 flex-col">
+          <span className="name truncate">{gitPatName(integration.gitProvider)}</span>
+          <span className="truncate text-12 text-[var(--t3)]">
+            <span className="hidden sm:inline">Personal access token · </span>
+            ID <span className="mono">{gitPatShortId(integration.id)}</span>
+          </span>
+        </span>
+      </div>
+    );
   if (integration.provider === "github_app") {
     const target = `${integration.targetLogin} (${integration.targetType === "Organization" ? "org" : "user"})`;
     return (
@@ -844,6 +962,9 @@ export function AccountIntegrationListView({
   onAddGithubApp,
   onAddGitlabInstance,
   onAddGitlabBot,
+  onAddGitPat,
+  patListStatus,
+  suppressEmpty = false,
   highlightedIntegrationId = null,
   renderFailureStatus,
 }: {
@@ -860,7 +981,14 @@ export function AccountIntegrationListView({
   onAddGithubApp?: () => void;
   onAddGitlabInstance?: () => void;
   onAddGitlabBot?: () => void;
+  onAddGitPat?: () => void;
+  /** Loading or failure of the separate PAT list, shown without hiding native rows. */
+  patListStatus?: React.ReactNode;
+  /** The visible rows may be incomplete (PAT list loading or failed): no empty state. */
+  suppressEmpty?: boolean;
 }) {
+  const opens = (integration: AccountIntegrationView): boolean =>
+    canManage && !(integration.provider === "gitlab_instance" && integration.readOnly);
   return (
     <SettingsSection
       title="Integrations"
@@ -907,6 +1035,12 @@ export function AccountIntegrationListView({
                   GitLab bot
                 </DropdownMenuItem>
               ) : null}
+              {onAddGitPat ? (
+                <DropdownMenuItem onClick={onAddGitPat} data-testid="settings-add-git-pat">
+                  <GitPatIcon gitProvider={null} className="size-4 shrink-0 rounded text-11" />
+                  Git personal access token
+                </DropdownMenuItem>
+              ) : null}
             </DropdownMenuContent>
           </DropdownMenu>
         ) : undefined
@@ -916,14 +1050,16 @@ export function AccountIntegrationListView({
       {isLoading ? (
         <SettingsLoading />
       ) : integrations.length === 0 ? (
-        <SettingsEmpty
-          title="No integrations connected"
-          description={
-            canManage
-              ? "Connect Slack, an MCP server, the GitHub App, a GitLab instance or a GitLab bot for this organization."
-              : "An owner or admin can add integrations for this organization."
-          }
-        />
+        suppressEmpty ? null : (
+          <SettingsEmpty
+            title="No integrations connected"
+            description={
+              canManage
+                ? "Connect Slack, an MCP server, the GitHub App, a GitLab instance, a GitLab bot or a Git personal access token for this organization."
+                : "An owner or admin can add integrations for this organization."
+            }
+          />
+        )
       ) : (
         <SettingsTable columns={ACCOUNT_COLUMNS} data-testid="settings-account-integrations-table">
           {/* The row IS the control. A trailing button column cost the table
@@ -937,32 +1073,22 @@ export function AccountIntegrationListView({
               data-integration-id={integration.id}
               data-highlighted={highlightedIntegrationId === integration.id || undefined}
               className={cn(
-                canManage &&
-                  !(integration.provider === "gitlab_instance" && integration.readOnly) &&
-                  "cursor-pointer",
+                opens(integration) && "cursor-pointer",
                 highlightedIntegrationId === integration.id && "bg-[var(--bubble)]",
               )}
-              tabIndex={
-                canManage && !(integration.provider === "gitlab_instance" && integration.readOnly)
-                  ? 0
-                  : undefined
-              }
+              tabIndex={opens(integration) ? 0 : undefined}
               // `<tr role="button">` would cost the row its cell semantics, so
               // it stays a row and announces its one action instead.
-              aria-label={
-                canManage && !(integration.provider === "gitlab_instance" && integration.readOnly)
-                  ? integrationRowActionLabel(integration)
-                  : undefined
-              }
+              aria-label={opens(integration) ? integrationRowActionLabel(integration) : undefined}
               onClick={
-                canManage && !(integration.provider === "gitlab_instance" && integration.readOnly)
+                opens(integration)
                   ? () => {
                       onManage(integration);
                     }
                   : undefined
               }
               onKeyDown={
-                canManage && !(integration.provider === "gitlab_instance" && integration.readOnly)
+                opens(integration)
                   ? (event) => {
                       if (event.key !== "Enter" && event.key !== " ") return;
                       event.preventDefault();
@@ -981,6 +1107,9 @@ export function AccountIntegrationListView({
               <TableCell className="w-px whitespace-nowrap">
                 {integration.provider === "gitlab_instance" ? (
                   <span className="chip active">Configured</span>
+                ) : integration.provider === "git_pat" ? (
+                  // No per-row failure query: the list stays one member-safe read.
+                  <GitPatStatusChip status={integration.status} />
                 ) : (
                   <IntegrationStatus
                     status={integration.status}
@@ -994,21 +1123,25 @@ export function AccountIntegrationListView({
                 )}
               </TableCell>
               <TableCell className="w-px whitespace-nowrap">
-                <span className="chip inactive pill whitespace-nowrap">
-                  {integration.provider === "gitlab_instance"
-                    ? "Sign-in only"
-                    : (integration.provider === "mcp" ||
-                          integration.provider === "github_app" ||
-                          integration.provider === "gitlab_bot") &&
-                        integration.accessMode === "all_projects"
-                      ? "All projects"
-                      : `${String(integration.selectedProjectCount)} of ${String(integration.totalProjectCount)} projects`}
-                </span>
+                {/* The member-safe PAT list carries no grants; they are on Manage. */}
+                {integration.provider === "git_pat" ? null : (
+                  <span className="chip inactive pill whitespace-nowrap">
+                    {integration.provider === "gitlab_instance"
+                      ? "Sign-in only"
+                      : (integration.provider === "mcp" ||
+                            integration.provider === "github_app" ||
+                            integration.provider === "gitlab_bot") &&
+                          integration.accessMode === "all_projects"
+                        ? "All projects"
+                        : `${String(integration.selectedProjectCount)} of ${String(integration.totalProjectCount)} projects`}
+                  </span>
+                )}
               </TableCell>
             </TableRow>
           ))}
         </SettingsTable>
       )}
+      {isLoading ? null : patListStatus}
     </SettingsSection>
   );
 }
@@ -2087,6 +2220,31 @@ function SlackBindingRow({
   );
 }
 
+/**
+ * A project whose remotes would stop matching a Git PAT. Matching is potential
+ * coverage, so the copy never says that work stops.
+ */
+export function GitPatRemovalEffects({ impact }: { impact: GitPatAccessImpact }) {
+  return (
+    <span className="flex flex-col gap-1.5 text-left" data-testid="settings-git-pat-lost-project">
+      <span>
+        <span className="font-semibold text-[var(--t1)]">{impact.projectSlug}</span> no longer
+        matches this token for:
+      </span>
+      <ul className="list-disc space-y-1 pl-5">
+        {impact.remotes.map((remote) => (
+          <li key={remote.remoteId} className="min-w-0 break-words">
+            {remote.remoteName} <span className="font-mono text-12">{remote.repoUrl}</span>
+          </li>
+        ))}
+      </ul>
+      <span>
+        Another integration may still cover these remotes. Existing tasks and history stay.
+      </span>
+    </span>
+  );
+}
+
 function RemovalEffects({ preview, stale }: { preview: AccessRemovalPreview; stale: boolean }) {
   if (stale) {
     return (
@@ -2377,6 +2535,8 @@ interface IntegrationAccessSnapshot {
   accessMode: IntegrationAccessMode;
   grantedProjectIds: readonly string[];
   accessRevision: number;
+  /** Git PATs fence access writes on both revisions; natives leave it unset. */
+  lifecycleRevision?: number;
 }
 
 interface IntegrationAccessSource {
@@ -2476,8 +2636,8 @@ interface AccessProposal {
 }
 
 interface AccessConfirmation {
-  input: AccessProposal & { accessRevision: number };
-  affected: readonly AccessRemovalPreview[];
+  input: AccessProposal & { accessRevision: number; lifecycleRevision?: number };
+  affected: readonly AccessImpact[];
   stage: "ready" | "saving" | "stale";
   resolve: () => void;
   reject: (error: Error) => void;
@@ -2509,17 +2669,27 @@ export function IntegrationProjectAccessSection({
   accessMode,
   selectedProjectIds,
   accessRevision,
+  lifecycleRevision,
   projects,
   actions,
+  strictReview = false,
+  disabled = false,
 }: {
   /** Names the integration in the confirmation title. */
   integrationName: string;
-  provider: IntegrationProvider;
+  provider: IntegrationProvider | "git_pat";
   accessMode: IntegrationAccessMode;
   selectedProjectIds: readonly string[];
   accessRevision: number;
+  lifecycleRevision?: number;
   projects: readonly IntegrationProjectOption[];
   actions: IntegrationAccessActions;
+  /**
+   * One decision at a time: controls lock while any access job runs, and a
+   * revision mismatch drops the click for review instead of replaying it.
+   */
+  strictReview?: boolean;
+  disabled?: boolean;
 }) {
   const [queue] = useState(() => new AsyncWriteQueue());
   const sequence = useRef(0);
@@ -2552,6 +2722,7 @@ export function IntegrationProjectAccessSection({
     accessMode,
     grantedProjectIds: selectedProjectIds,
     accessRevision,
+    lifecycleRevision,
   };
   const shown = pendingEdits.reduce((base, edit) => applyAccessEdit(base, edit, projects), {
     mode: displayBase.accessMode,
@@ -2599,7 +2770,7 @@ export function IntegrationProjectAccessSection({
   }
 
   async function applyEdit(edit: AccessEdit): Promise<void> {
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < (strictReview ? 1 : 2); attempt++) {
       const baseline = actions.accessSource.read();
       if (!baseline) throw new Error("Could not read the current project access.");
       const base = { mode: baseline.accessMode, projectIds: baseline.grantedProjectIds };
@@ -2615,8 +2786,18 @@ export function IntegrationProjectAccessSection({
           { cause: error },
         );
       });
-      if (preview.accessRevision === baseline.accessRevision) {
-        const input = { ...proposed, accessRevision: preview.accessRevision };
+      if (
+        preview.accessRevision === baseline.accessRevision &&
+        preview.lifecycleRevision === baseline.lifecycleRevision
+      ) {
+        const input =
+          preview.lifecycleRevision === undefined
+            ? { ...proposed, accessRevision: preview.accessRevision }
+            : {
+                ...proposed,
+                accessRevision: preview.accessRevision,
+                lifecycleRevision: preview.lifecycleRevision,
+              };
         if (preview.affected.length > 0) {
           if (!live.current) return;
           // Keep this job in the lane until the frozen proposal is either
@@ -2645,7 +2826,9 @@ export function IntegrationProjectAccessSection({
       }
       // The preview and base must describe the same access revision. The
       // mutation can also race a later write, even after a matching preview.
-      if (attempt === 0) await actions.accessSource.refresh();
+      // Strict review only reloads: the click was decided against old state.
+      if (strictReview) await actions.accessSource.refresh().catch(() => undefined);
+      else if (attempt === 0) await actions.accessSource.refresh();
     }
     throw new Error("Project access changed elsewhere. Review the current access and try again.");
   }
@@ -2662,10 +2845,12 @@ export function IntegrationProjectAccessSection({
   }
 
   const confirming = confirmation?.stage === "saving";
+  const locked = disabled || (strictReview && (pendingEdits.length > 0 || confirmation != null));
   return (
     <>
       <SettingsSection title="Project access" data-testid={`settings-${provider}-project-access`}>
         <ProjectAccessControls
+          disabled={locked}
           mode={shown.mode}
           onModeChange={(mode) => {
             submit({ kind: "mode", mode });
@@ -2701,9 +2886,13 @@ export function IntegrationProjectAccessSection({
                 </SettingsAttentionCallout>
               ) : (
                 <span className="flex flex-col gap-4 text-left">
-                  {confirmation?.affected.map((affected) => (
-                    <RemovalEffects key={affected.projectId} preview={affected} stale={false} />
-                  ))}
+                  {confirmation?.affected.map((affected) =>
+                    "kind" in affected ? (
+                      <GitPatRemovalEffects key={affected.projectId} impact={affected} />
+                    ) : (
+                      <RemovalEffects key={affected.projectId} preview={affected} stale={false} />
+                    ),
+                  )}
                 </span>
               )}
             </AlertDialogDescription>

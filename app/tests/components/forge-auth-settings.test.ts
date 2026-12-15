@@ -15,6 +15,7 @@ import { ProjectCreateForm } from "@/components/project-create-form";
 import {
   createElement,
   isValidElement,
+  type ReactElement,
   type ReactNode,
   type SetStateAction,
   type EffectCallback,
@@ -79,6 +80,29 @@ import { ExternalFailureStatus } from "@/components/settings/external-failure-st
 import { githubAppPermissionsUrl } from "@/lib/github-app-urls";
 import { GithubAppVisibility } from "@/components/github-app-visibility";
 import { InstanceGithubAppSettings } from "@/components/settings/instance-github-app-settings";
+import {
+  encodedQueryInputLength,
+  GIT_PAT_PREVIEW_INPUT_BUDGET,
+  GitPatAddSubview,
+  GitPatDetailSubview,
+  GitPatDetailView,
+  GitPatEditRepositoriesSubview,
+  GitPatReplaceSubview,
+  gitPatErrorMessage,
+  validateRepoUrls,
+  type GitPatDetail,
+  type GitPatDetailActions,
+} from "@/components/settings/git-pat-settings";
+import { AccountIntegrationsSettings } from "@/components/settings/account-integrations-settings";
+import {
+  GitPatRemovalEffects,
+  IntegrationProjectAccessSection,
+  ProjectAccessControls,
+  StaleIntegrationAccessError,
+} from "@/components/settings/integration-settings-views";
+import { SettingsFormActions } from "@/components/ui/settings";
+import { isNonPersistedQuery } from "@/lib/client-cache/policy";
+import { repositoryCoordinates } from "@/server/git/repo-url";
 
 const mocks = vi.hoisted(() => ({
   appConfigured: false,
@@ -146,6 +170,45 @@ const mocks = vi.hoisted(() => ({
   tenant: { policy: { canonicalOrigin: "", subdomains: false }, tenantSlug: null } as TenantHost,
   rememberedHost: null as string | null,
   publicOrigin: "https://unc.example.test" as string | null,
+  pat: {
+    subview: null as null | {
+      entryId?: number;
+      open: ReturnType<typeof vi.fn>;
+      push: ReturnType<typeof vi.fn>;
+      pop: ReturnType<typeof vi.fn>;
+      close: ReturnType<typeof vi.fn>;
+      updateHeader: ReturnType<typeof vi.fn>;
+      isOpen: boolean;
+    },
+    get: {
+      data: undefined as object | undefined,
+      isError: false,
+      error: null as { message: string; data?: { code?: string } } | null,
+      isFetchedAfterMount: true,
+    },
+    list: {} as {
+      data?: { id: string; gitProvider: "github" | "gitlab" | null; status: string }[];
+      isLoading?: boolean;
+      isError?: boolean;
+      isFetching?: boolean;
+      refetch: ReturnType<typeof vi.fn>;
+    },
+    probe: vi.fn(),
+    create: vi.fn(),
+    refresh: vi.fn(),
+    setAccess: vi.fn(),
+    remove: vi.fn(),
+    editRepositories: vi.fn(),
+    replace: vi.fn(),
+    previewImpact: vi.fn(),
+    confirm: vi.fn(),
+    getData: vi.fn(),
+    invalidateGet: vi.fn(),
+    invalidateList: vi.fn(),
+    setListData: vi.fn(),
+    invalidateForProject: vi.fn(),
+    removeQueries: vi.fn(),
+  },
   externalFailures: null as null | {
     canRetry: boolean;
     failures: {
@@ -159,6 +222,16 @@ const mocks = vi.hoisted(() => ({
   },
 }));
 vi.mock("@/hooks/use-debounced-value", () => ({ useDebouncedValue: <T>(value: T) => value }));
+vi.mock("@/hooks/use-setting-source", () => ({
+  useSettingSource: <T>(queryKey: readonly object[], read: () => T | undefined) => ({
+    confirm: mocks.pat.confirm,
+    source: { queryClient: { removeQueries: mocks.pat.removeQueries }, queryKey, read },
+  }),
+}));
+vi.mock("@/components/settings/settings-modal-shell", async (original) => ({
+  ...(await original<typeof import("@/components/settings/settings-modal-shell")>()),
+  useSettingsSubview: () => mocks.pat.subview,
+}));
 vi.mock("@/components/settings/use-server-health", async (original) => {
   const actual = await original<typeof import("@/components/settings/use-server-health")>();
   return {
@@ -274,6 +347,12 @@ vi.mock("@/components/providers", () => ({
         },
       },
       project: { repositoryCoverage: { invalidate: () => Promise.resolve() } },
+      accountGitPat: {
+        list: { invalidate: mocks.pat.invalidateList, setData: mocks.pat.setListData },
+        get: { invalidate: mocks.pat.invalidateGet, getData: mocks.pat.getData },
+        previewImpact: { fetch: mocks.pat.previewImpact },
+        listForProject: { invalidate: mocks.pat.invalidateForProject },
+      },
       account: {
         publicKey: {
           fetch: () =>
@@ -358,6 +437,20 @@ vi.mock("@/components/providers", () => ({
       probe: { useMutation: () => ({ mutateAsync: mocks.probeBot }) },
       create: { useMutation: () => ({ mutateAsync: mocks.createBot }) },
     },
+    accountGitPat: {
+      probe: { useMutation: () => ({ mutateAsync: mocks.pat.probe }) },
+      create: { useMutation: () => ({ mutateAsync: mocks.pat.create }) },
+      refresh: { useMutation: () => ({ mutateAsync: mocks.pat.refresh }) },
+      setAccess: { useMutation: () => ({ mutateAsync: mocks.pat.setAccess }) },
+      remove: { useMutation: () => ({ mutateAsync: mocks.pat.remove }) },
+      editRepositories: { useMutation: () => ({ mutateAsync: mocks.pat.editRepositories }) },
+      replace: { useMutation: () => ({ mutateAsync: mocks.pat.replace }) },
+      list: { useQuery: () => mocks.pat.list },
+      get: {
+        useQuery: () => mocks.pat.get,
+        _def: () => ({ path: ["accountGitPat", "get"] }),
+      },
+    },
     accountGithubApp: {
       listAvailableInstallations: {
         useQuery: () => ({ data: mocks.availableInstallations, error: mocks.installationError }),
@@ -408,6 +501,7 @@ vi.mock("@/components/providers", () => ({
     project: {
       probeRepository: { useMutation: () => ({ isPending: false, mutateAsync: vi.fn() }) },
       createForAccount: { useMutation: () => ({ isPending: false, mutateAsync: vi.fn() }) },
+      listForAccount: { useQuery: () => ({ data: [], isLoading: false }) },
       repositoryCoverage: {
         useQuery: () => ({
           data: mocks.coverage,
@@ -3338,5 +3432,1267 @@ describe("onboarding repository choice", () => {
     await expect(second).resolves.toBe(false);
     expect(mocks.saveProgress).toHaveBeenCalledOnce();
     mocks.captureEffects = false;
+  });
+});
+
+describe("Git personal access tokens", () => {
+  const accountId = "a";
+  const integrationId = "0a1b2c3d-4e5f-4000-8000-000000000001";
+  const origin = "https://gitlab.example.test";
+  const ok = { isError: false, error: null, isFetchedAfterMount: true };
+  const plaintext = "ghp_plaintextSecret0001";
+
+  function repo(path: string) {
+    const coordinates = repositoryCoordinates(`${origin}/${path}`);
+    return {
+      forgeRepoId: String(100 + path.length),
+      repoUrl: coordinates.repoUrl,
+      repoUrlKey: coordinates.repoUrlKey,
+      verifiedAt: "2026-12-15T09:00:00.000Z",
+      membershipExpiresAt: null,
+      membershipExpired: false,
+    };
+  }
+
+  function patDetail(overrides: Partial<GitPatDetail> = {}): GitPatDetail {
+    return {
+      id: integrationId,
+      gitProvider: "gitlab",
+      origin,
+      owner: { login: "alice", email: null },
+      secretLast4: "wxyz",
+      expiresAt: "2027-06-01T00:00:00.000Z",
+      status: "verified",
+      healthCheckedAt: new Date("2026-12-15T09:00:00.000Z"),
+      accessMode: "selected_projects",
+      grantedProjectIds: ["p1"],
+      coverage: [repo("acme/api")],
+      lifecycleRevision: 3,
+      accessRevision: 5,
+      impact: [
+        {
+          projectId: "p1",
+          projectSlug: "api",
+          remoteId: "r1",
+          remoteName: "origin",
+          repoUrl: `${origin}/acme/api`,
+        },
+      ],
+      ...overrides,
+    };
+  }
+
+  function patRefusal(message: string, code = "PRECONDITION_FAILED") {
+    return new TRPCClientError(message, {
+      result: { error: { code: -32600, message, data: { code, httpStatus: 412 } } },
+    });
+  }
+
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (error: Error) => void;
+    const promise = new Promise<T>((done, fail) => {
+      resolve = done;
+      reject = fail;
+    });
+    return { promise, resolve, reject };
+  }
+
+  interface Props {
+    children?: ReactNode;
+    id?: string;
+    value?: string;
+    error?: string | null;
+    disabled?: boolean;
+    open?: boolean;
+    title?: ReactNode;
+    action?: ReactNode;
+    "data-testid"?: string;
+    rows?: { id: number; value: string }[];
+    errors?: (string | null)[];
+    onChange?: (value: never) => void;
+    onClick?: (event?: { preventDefault: () => void }) => void;
+    onSubmit?: (event: { preventDefault: () => void }) => void;
+    onModeChange?: (mode: "all_projects" | "selected_projects") => void;
+    onProjectChange?: (projectId: string, checked: boolean) => void;
+    onRetry?: () => void;
+    notice?: string | null;
+    actions?: GitPatDetailActions;
+    busy?: boolean;
+    impact?: object;
+  }
+
+  function mount<P extends object>(component: (props: P) => ReactNode, props: P) {
+    mocks.stateValues = new Map();
+    let tree: ReactNode = null;
+    function Capture() {
+      mocks.stateCursor = 0;
+      tree = component(props);
+      return tree;
+    }
+    const html = () => renderToStaticMarkup(createElement(Capture));
+    const root = () => {
+      html();
+      return tree as ReactElement<Props>;
+    };
+    const nodes = () => jsxNodes<Props>(root());
+    const find = (predicate: (props: Props, node: ReactElement<Props>) => boolean) => {
+      const node = nodes().find((entry) => predicate(entry.props, entry));
+      if (!node) throw new Error("Missing node");
+      return node;
+    };
+    const testId = (id: string) => find((props) => props["data-testid"] === id).props;
+    return { html, root, nodes, find, testId };
+  }
+
+  beforeEach(() => {
+    mocks.pat.subview = {
+      entryId: 7,
+      open: vi.fn(),
+      push: vi.fn(),
+      pop: vi.fn(),
+      close: vi.fn(),
+      updateHeader: vi.fn(),
+      isOpen: true,
+    };
+    mocks.pat.get = { data: patDetail(), ...ok };
+    mocks.pat.list = { data: [], isLoading: false, isError: false, refetch: vi.fn() };
+    for (const fn of [
+      mocks.pat.probe,
+      mocks.pat.create,
+      mocks.pat.refresh,
+      mocks.pat.setAccess,
+      mocks.pat.remove,
+      mocks.pat.editRepositories,
+      mocks.pat.replace,
+      mocks.pat.previewImpact,
+      mocks.pat.getData,
+      mocks.pat.setListData,
+      mocks.pat.removeQueries,
+    ])
+      fn.mockReset();
+    mocks.pat.confirm.mockReset().mockResolvedValue(undefined);
+    for (const fn of [
+      mocks.pat.invalidateGet,
+      mocks.pat.invalidateList,
+      mocks.pat.invalidateForProject,
+    ])
+      fn.mockReset().mockResolvedValue(undefined);
+  });
+  afterEach(() => {
+    mocks.stateValues = null;
+    mocks.pat.subview = null;
+  });
+
+  it("keeps admin detail and impact out of the persisted cache, but not the member list", () => {
+    expect(isNonPersistedQuery([["accountGitPat", "get"], { input: {}, type: "query" }])).toBe(
+      true,
+    );
+    expect(
+      isNonPersistedQuery([["accountGitPat", "previewImpact"], { input: {}, type: "query" }]),
+    ).toBe(true);
+    expect(isNonPersistedQuery([["accountGitPat", "list"], { input: {}, type: "query" }])).toBe(
+      false,
+    );
+  });
+
+  it.each([
+    "git_pat_invalid_token",
+    "git_pat_invalid_repositories",
+    "git_pat_invalid_grants",
+    "git_pat_changed",
+    "git_pat_admin_required",
+    "git_pat_member_required",
+    "integration_not_found",
+    "transient",
+    "git_pat_runtime_required",
+    "unverified",
+    "git_pat_membership_expired",
+    "public_write_unverified",
+    "write_denied",
+    "repository_identity_mismatch",
+    "credential_rejected",
+    "git_pat_expired",
+    "git_pat_disabled",
+  ])("maps %s to copy for both providers", (code) => {
+    for (const provider of ["github", "gitlab"] as const) {
+      const message = gitPatErrorMessage(code, provider);
+      expect(message).not.toContain(code);
+      expect(message).toMatch(/\.$/u);
+    }
+  });
+
+  it("phrases verification refusals as provider requirements", () => {
+    expect(gitPatErrorMessage("unverified", "github")).toContain("classic token (ghp_…)");
+    expect(gitPatErrorMessage("unverified", "github")).toContain("fine-grained tokens");
+    expect(gitPatErrorMessage("unverified", "gitlab")).toContain("not a service account bot");
+    expect(gitPatErrorMessage("unverified", "gitlab")).toContain("Developer or higher");
+    expect(gitPatErrorMessage("unverified", "gitlab")).toContain("shared group");
+    expect(gitPatErrorMessage("public_write_unverified", "github")).toContain(
+      "public GitHub repositories cannot be verified yet",
+    );
+    expect(gitPatErrorMessage("git_pat_runtime_required", "github")).toContain("connected runtime");
+    expect(gitPatErrorMessage("transient", "gitlab")).toContain("Try again");
+    expect(gitPatErrorMessage("credential_rejected", "gitlab")).toContain("GitLab rejected");
+  });
+
+  it("validates repository URLs before any request", () => {
+    const check = validateRepoUrls("gitlab", [
+      "http://gitlab.example.test/acme/api",
+      "https://gitlab.example.test/acme/web",
+      "https://gitlab.other.test/acme/web",
+      "https://github.com/acme/api",
+      "https://gitlab.example.test/acme/WEB",
+      "",
+    ]);
+    expect(check.ok).toBe(false);
+    expect(check.errors).toEqual([
+      "Use an HTTPS URL.",
+      null,
+      "All repositories must be on https://gitlab.example.test. Add a separate token for another host.",
+      "This is a GitHub repository. Choose GitHub as the provider.",
+      "This repository is already listed.",
+      "Enter a repository URL.",
+    ]);
+    expect(validateRepoUrls("github", ["https://gitlab.com/acme/api"]).errors[0]).toContain(
+      "Not a github.com repository",
+    );
+    expect(validateRepoUrls("gitlab", ["https://gitlab.com/acme/api"], origin).errors[0]).toBe(
+      `This token is for ${origin}. Add a separate token for another host.`,
+    );
+    const many = Array.from({ length: 51 }, (_, index) => `${origin}/acme/r${String(index)}`);
+    expect(validateRepoUrls("gitlab", many).formError).toContain("at most 50");
+    expect(validateRepoUrls("gitlab", many.slice(0, 50))).toMatchObject({ ok: true, origin });
+  });
+
+  describe("add form", () => {
+    const proof = {
+      gitProvider: "github" as const,
+      origin: "https://github.com",
+      owner: { login: "alice", email: null },
+      expiresAt: null,
+      coverage: [
+        {
+          forgeRepoId: "1",
+          repoUrl: "https://github.com/acme/api",
+          repoUrlKey: "github.com/acme/api",
+          verifiedAt: "2026-12-15T09:00:00.000Z",
+        },
+      ],
+    };
+
+    function mountAdd() {
+      const view = mount(GitPatAddSubview, {
+        accountId,
+        projects: [{ id: "p1", slug: "api" }],
+        onDone: vi.fn(),
+      });
+      const fill = () => {
+        (view.find((props) => props.id === "git-pat-token").props.onChange as (v: string) => void)(
+          plaintext,
+        );
+        (
+          view.find((props) => props.rows !== undefined).props.onChange as (
+            rows: { id: number; value: string }[],
+          ) => void
+        )([{ id: 0, value: "https://github.com/acme/api" }]);
+      };
+      const verify = () => {
+        view.testId("settings-git-pat-verify").onClick?.();
+      };
+      const saveDisabled = () =>
+        view.find((_, node) => node.type === SettingsFormActions).props.disabled;
+      const submit = () => {
+        view
+          .find((props) => props.onSubmit !== undefined)
+          .props.onSubmit?.({
+            preventDefault: vi.fn(),
+          });
+      };
+      return { ...view, fill, verify, saveDisabled, submit };
+    }
+
+    it("verifies with a sealed token and never sends the plaintext", async () => {
+      mocks.pat.probe.mockResolvedValue(proof);
+      const form = mountAdd();
+      expect(form.saveDisabled()).toBe(true);
+      form.fill();
+      form.verify();
+      await vi.waitFor(() => {
+        expect(text(form.html())).toContain("@alice");
+      });
+      const sent = mocks.pat.probe.mock.calls[0]?.[0] as object;
+      expect(sent).toMatchObject({
+        accountId,
+        gitProvider: "github",
+        repoUrls: ["https://github.com/acme/api"],
+        token: { envelope: TEST_SEALED_ENVELOPE, last4: "0001" },
+      });
+      expect(JSON.stringify(sent)).not.toContain(plaintext);
+      expect(text(form.html())).toContain("Not reported");
+      expect(form.saveDisabled()).toBe(false);
+    });
+
+    it("drops a verification that resolves after the draft changed", async () => {
+      const late = deferred<typeof proof>();
+      mocks.pat.probe.mockReturnValue(late.promise);
+      const form = mountAdd();
+      form.fill();
+      form.verify();
+      await vi.waitFor(() => {
+        expect(mocks.pat.probe).toHaveBeenCalledOnce();
+      });
+      (form.find((props) => props.id === "git-pat-token").props.onChange as (v: string) => void)(
+        "ghp_another",
+      );
+      late.resolve(proof);
+      await late.promise;
+      await Promise.resolve();
+      expect(text(form.html())).not.toContain("@alice");
+      expect(form.saveDisabled()).toBe(true);
+    });
+
+    it.each([
+      ["selected_projects", { mode: "selected_projects", projectIds: [] }],
+      ["all_projects", { mode: "all_projects" }],
+    ] as const)("creates with %s access and closes its own entry", async (mode, access) => {
+      mocks.pat.probe.mockResolvedValue(proof);
+      mocks.pat.create.mockResolvedValue({ integrationId });
+      const success = vi.spyOn(toast, "success").mockImplementation(() => "");
+      try {
+        const form = mountAdd();
+        form.fill();
+        form.verify();
+        await vi.waitFor(() => {
+          expect(form.saveDisabled()).toBe(false);
+        });
+        if (mode === "all_projects")
+          form.find((_, node) => node.type === ProjectAccessControls).props.onModeChange?.(mode);
+        form.submit();
+        await vi.waitFor(() => {
+          expect(mocks.pat.subview?.close).toHaveBeenCalledWith(7);
+        });
+        expect(mocks.pat.create.mock.calls[0]?.[0]).toStrictEqual({
+          accountId,
+          gitProvider: "github",
+          repoUrls: ["https://github.com/acme/api"],
+          token: { envelope: TEST_SEALED_ENVELOPE, last4: "0001" },
+          access,
+        });
+        expect(success).toHaveBeenCalledWith("Personal access token added");
+        expect(mocks.pat.invalidateList).toHaveBeenCalledWith({ accountId });
+        expect(form.find((props) => props.id === "git-pat-token").props.value).toBe("");
+      } finally {
+        success.mockRestore();
+      }
+    });
+
+    it("keeps the draft and shows the refusal when create fails", async () => {
+      mocks.pat.probe.mockResolvedValue(proof);
+      mocks.pat.create.mockRejectedValue(patRefusal("credential_rejected"));
+      const form = mountAdd();
+      form.fill();
+      form.verify();
+      await vi.waitFor(() => {
+        expect(form.saveDisabled()).toBe(false);
+      });
+      form.submit();
+      await vi.waitFor(() => {
+        expect(text(form.html())).toContain("GitHub rejected the token.");
+      });
+      expect(form.find((props) => props.id === "git-pat-token").props.value).toBe(plaintext);
+      expect(form.saveDisabled()).toBe(false);
+      expect(mocks.pat.subview?.close).not.toHaveBeenCalled();
+    });
+
+    it("shows the probe refusal with its requirement hint", async () => {
+      mocks.pat.probe.mockRejectedValue(patRefusal("public_write_unverified"));
+      const form = mountAdd();
+      form.fill();
+      form.verify();
+      await vi.waitFor(() => {
+        expect(text(form.html())).toContain("public GitHub repositories cannot be verified yet");
+      });
+      expect(form.saveDisabled()).toBe(true);
+    });
+  });
+
+  describe("detail view", () => {
+    function actions(overrides: Partial<GitPatDetailActions> = {}): GitPatDetailActions {
+      return {
+        accessSource: { read: () => undefined, refresh: vi.fn(() => Promise.resolve()) },
+        previewAccess: vi.fn(),
+        saveAccess: vi.fn(),
+        refresh: vi.fn(() => Promise.resolve()),
+        remove: vi.fn(() => Promise.resolve()),
+        editRepositories: vi.fn(),
+        replaceToken: vi.fn(),
+        ...overrides,
+      };
+    }
+    const now = new Date("2026-12-15T10:00:00.000Z");
+
+    it("shows the masked suffix, owner, host and coverage without secrets", () => {
+      const html = renderToStaticMarkup(
+        createElement(GitPatDetailView, {
+          detail: patDetail(),
+          projects: [],
+          actions: actions(),
+          now,
+        }),
+      );
+      expect(text(html)).toContain("••••wxyz");
+      expect(text(html)).toContain("@alice");
+      expect(text(html)).toContain(origin);
+      expect(text(html)).toContain("1h ago");
+      expect(text(html)).toContain("api· origin");
+      expect(html).toContain('data-testid="settings-git-pat-refresh"');
+      expect(html).toContain('data-testid="settings-git-pat-replace"');
+      expect(html).not.toContain("settings-git-pat-status-callout");
+    });
+
+    it("renders unknown fields and hides token actions without a stored origin", () => {
+      const html = renderToStaticMarkup(
+        createElement(GitPatDetailView, {
+          detail: patDetail({
+            gitProvider: null,
+            origin: null,
+            owner: null,
+            secretLast4: null,
+            expiresAt: null,
+            healthCheckedAt: null,
+            status: "unverified",
+            coverage: [],
+            impact: [],
+          }),
+          projects: [],
+          actions: actions(),
+          now,
+        }),
+      );
+      expect(text(html)).toContain("Not reported");
+      expect(text(html)).toContain("Never");
+      expect(text(html)).toMatch(/Host.*Unknown/u);
+      expect(text(html)).toMatch(/Owner.*Unknown/u);
+      expect(text(html)).toContain("No verified repositories.");
+      for (const id of ["refresh", "edit", "replace"])
+        expect(html).not.toContain(`data-testid="settings-git-pat-${id}"`);
+      expect(html).toContain('data-testid="settings-git-pat-remove"');
+    });
+
+    it.each([
+      ["expired", "The token expired on", "Replace it"],
+      ["membership_expired", "The token is still valid", "Renew the memberships on GitLab"],
+      ["partially_verified", "1 of 2 repositories have an expired GitLab membership", "refresh"],
+    ] as const)("tells %s apart with its recovery path", (status, cause, recovery) => {
+      const html = renderToStaticMarkup(
+        createElement(GitPatDetailView, {
+          detail: patDetail({
+            status,
+            coverage: [
+              { ...repo("acme/api"), membershipExpired: true },
+              {
+                ...repo("acme/web-app"),
+                membershipExpiresAt: "2027-02-01T00:00:00.000Z",
+                membershipExpired: false,
+              },
+            ],
+          }),
+          projects: [],
+          actions: actions(),
+          now,
+        }),
+      );
+      const callout = /data-testid="settings-git-pat-status-callout">(.*?)<\//u.exec(html)?.[1];
+      expect(callout).toContain(cause);
+      expect(callout).toContain(recovery);
+      expect(text(html)).toContain("Membership expired");
+      expect(text(html)).toContain("Membership until");
+    });
+
+    it("shows a refused refresh inline", async () => {
+      const refresh = vi.fn(() => Promise.reject(patRefusal("credential_rejected")));
+      const view = mount(GitPatDetailView, {
+        detail: patDetail(),
+        projects: [],
+        actions: actions({ refresh }),
+        now,
+      });
+      const section = view.find((props) => props.title === "Repositories");
+      const button = jsxNodes<Props>(section.props.action).find(
+        (node) => node.props["data-testid"] === "settings-git-pat-refresh",
+      );
+      button?.props.onClick?.();
+      await vi.waitFor(() => {
+        expect(text(view.html())).toContain("Refresh failed. GitLab rejected the token.");
+      });
+      expect(refresh).toHaveBeenCalledWith({ lifecycleRevision: 3, accessRevision: 5 });
+    });
+
+    it("binds Remove to the opened snapshot and turns stale on a changed token", async () => {
+      const remove = vi.fn(() => Promise.reject(new StaleIntegrationAccessError()));
+      const detail = mount(GitPatDetailView, {
+        detail: patDetail(),
+        projects: [],
+        actions: actions({ remove }),
+        now,
+      });
+      const section = detail.find((props) => props.title === "Remove token");
+      const control = section.props.action as ReactElement<Props>;
+      const view = mount(() => callChild(control), {});
+      view.testId("settings-git-pat-remove").onClick?.();
+      expect(view.find((_, node) => node.type === AlertDialog).props.open).toBe(true);
+      expect(view.find((_, node) => node.type === GitPatRemovalEffects).props.impact).toMatchObject(
+        { projectSlug: "api", remotes: [{ remoteName: "origin" }] },
+      );
+      view.testId("settings-git-pat-remove-confirm").onClick?.({ preventDefault: vi.fn() });
+      await vi.waitFor(() => {
+        expect(
+          view
+            .nodes()
+            .some((node) => node.props["data-testid"] === "settings-git-pat-remove-stale"),
+        ).toBe(true);
+      });
+      expect(remove).toHaveBeenCalledWith({ lifecycleRevision: 3, accessRevision: 5 });
+    });
+  });
+
+  describe("detail container", () => {
+    function mountDetail() {
+      return mount(GitPatDetailSubview, { accountId, integrationId, projects: [] });
+    }
+    const failedRead = () => {
+      mocks.pat.get = {
+        ...mocks.pat.get,
+        isError: true,
+        error: { message: "boom", data: { code: "INTERNAL_SERVER_ERROR" } },
+      };
+      throw new Error("boom");
+    };
+
+    it("never paints cached detail before this open's read, and hides it when access is denied", () => {
+      mocks.pat.get = { data: patDetail(), ...ok, isFetchedAfterMount: false };
+      expect(mountDetail().html()).not.toContain("settings-git-pat-detail");
+      mocks.pat.get = {
+        data: patDetail(),
+        isError: true,
+        error: { message: "git_pat_admin_required", data: { code: "FORBIDDEN" } },
+        isFetchedAfterMount: true,
+      };
+      const html = mountDetail().html();
+      expect(html).toContain("settings-git-pat-unavailable");
+      expect(html).not.toContain("wxyz");
+    });
+
+    it("saves access with both revisions, then waits for a confirmed read", async () => {
+      const read = deferred<undefined>();
+      mocks.pat.setAccess.mockResolvedValue({ integrationId });
+      mocks.pat.confirm.mockReturnValue(read.promise);
+      const view = mountDetail();
+      const save = view.root().props.actions?.saveAccess({
+        mode: "all_projects",
+        projectIds: [],
+        accessRevision: 5,
+        lifecycleRevision: 3,
+      });
+      let settled = false;
+      void save?.then(() => {
+        settled = true;
+      });
+      await vi.waitFor(() => {
+        expect(mocks.pat.confirm).toHaveBeenCalledOnce();
+      });
+      expect(mocks.pat.setAccess).toHaveBeenCalledWith({
+        accountId,
+        integrationId,
+        lifecycleRevision: 3,
+        accessRevision: 5,
+        access: { mode: "all_projects" },
+      });
+      expect(view.root().props.busy).toBe(true);
+      expect(settled).toBe(false);
+      read.resolve(undefined);
+      await save;
+      expect(view.root().props.busy).toBe(false);
+      expect(mocks.pat.invalidateList).toHaveBeenCalledWith({ accountId });
+    });
+
+    it("maps a changed token on save to a stale access decision", async () => {
+      mocks.pat.setAccess.mockRejectedValue(patRefusal("git_pat_changed", "CONFLICT"));
+      const view = mountDetail();
+      await expect(
+        view.root().props.actions?.saveAccess({
+          mode: "selected_projects",
+          projectIds: [],
+          accessRevision: 5,
+          lifecycleRevision: 3,
+        }),
+      ).rejects.toBeInstanceOf(StaleIntegrationAccessError);
+      expect(mocks.pat.invalidateGet).toHaveBeenCalledWith({ accountId, integrationId });
+      expect(mocks.pat.invalidateList).toHaveBeenCalledWith({ accountId });
+    });
+
+    it.each([
+      ["access", "Access saved"],
+      ["edit", "Repositories saved"],
+      ["replace", "Token replaced"],
+    ] as const)(
+      "keeps a committed %s write visible when its reload fails, and retries only the read",
+      async (kind, notice) => {
+        const success = vi.spyOn(toast, "success").mockImplementation(() => "");
+        try {
+          mocks.pat.setAccess.mockResolvedValue({ integrationId });
+          mocks.pat.confirm.mockImplementationOnce(failedRead);
+          const view = mountDetail();
+          const actions = view.root().props.actions;
+          if (!actions) throw new Error("Missing actions");
+          if (kind === "access") {
+            await actions.saveAccess({
+              mode: "selected_projects",
+              projectIds: ["p1"],
+              accessRevision: 5,
+              lifecycleRevision: 3,
+            });
+          } else {
+            (kind === "edit" ? actions.editRepositories : actions.replaceToken)(patDetail());
+            const pushed = mocks.pat.subview?.push.mock.calls[0]?.[0] as {
+              content: ReactElement<{ onCommitted: (notice: string) => void }>;
+            };
+            pushed.content.props.onCommitted(notice);
+            expect(success).toHaveBeenCalledWith(notice);
+          }
+          await vi.waitFor(() => {
+            expect(text(view.html())).toContain(`${notice}. The latest state could not be loaded.`);
+          });
+          expect(view.html()).not.toContain("wxyz");
+          mocks.pat.confirm.mockImplementationOnce(() => {
+            mocks.pat.get = { data: patDetail(), ...ok };
+            return Promise.resolve();
+          });
+          view.root().props.onRetry?.();
+          await vi.waitFor(() => {
+            expect(view.html()).toContain("settings-git-pat-detail");
+          });
+          expect(mocks.pat.confirm).toHaveBeenCalledTimes(2);
+          expect(mocks.pat.setAccess).toHaveBeenCalledTimes(kind === "access" ? 1 : 0);
+          expect(mocks.pat.editRepositories).not.toHaveBeenCalled();
+          expect(mocks.pat.replace).not.toHaveBeenCalled();
+        } finally {
+          success.mockRestore();
+        }
+      },
+    );
+
+    it("invalidates detail and list when refresh is refused", async () => {
+      mocks.pat.refresh.mockRejectedValue(patRefusal("git_pat_expired"));
+      const view = mountDetail();
+      await expect(
+        view.root().props.actions?.refresh({ lifecycleRevision: 3, accessRevision: 5 }),
+      ).rejects.toThrow("git_pat_expired");
+      expect(mocks.pat.invalidateGet).toHaveBeenCalledWith({ accountId, integrationId });
+      expect(mocks.pat.invalidateList).toHaveBeenCalledWith({ accountId });
+    });
+
+    it("refreshes with the shown pair and confirms the reload", async () => {
+      mocks.pat.refresh.mockResolvedValue({ integrationId });
+      const view = mountDetail();
+      await view.root().props.actions?.refresh({ lifecycleRevision: 3, accessRevision: 5 });
+      expect(mocks.pat.refresh).toHaveBeenCalledWith({
+        accountId,
+        integrationId,
+        lifecycleRevision: 3,
+        accessRevision: 5,
+      });
+      await vi.waitFor(() => {
+        expect(mocks.pat.confirm).toHaveBeenCalledOnce();
+      });
+    });
+
+    it("removes the committed row from the list cache and closes to the list", async () => {
+      mocks.pat.remove.mockResolvedValue({ integrationId });
+      const view = mountDetail();
+      await view.root().props.actions?.remove({ lifecycleRevision: 3, accessRevision: 5 });
+      expect(mocks.pat.remove).toHaveBeenCalledWith({
+        accountId,
+        integrationId,
+        lifecycleRevision: 3,
+        accessRevision: 5,
+      });
+      const [key, update] = mocks.pat.setListData.mock.calls[0] as [
+        object,
+        (rows: { id: string }[]) => { id: string }[],
+      ];
+      expect(key).toEqual({ accountId });
+      expect(update([{ id: integrationId }, { id: "other" }])).toEqual([{ id: "other" }]);
+      expect(mocks.pat.subview?.close).toHaveBeenCalledWith(7);
+      expect(mocks.pat.removeQueries).toHaveBeenCalledOnce();
+      expect(mocks.pat.invalidateList).toHaveBeenCalledWith({ accountId });
+    });
+
+    it("splits a long Selected preview under the budget and unions the batches", async () => {
+      const ids = Array.from(
+        { length: 500 },
+        (_, index) => `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
+      );
+      const remotes = ids.map((projectId, index) => ({
+        projectId,
+        projectSlug: `p${String(index)}`,
+        remoteId: `r${String(index)}`,
+        remoteName: "origin",
+        repoUrl: `${origin}/acme/api`,
+      }));
+      mocks.pat.previewImpact.mockImplementation(
+        (input: { access: { mode: string; projectIds?: string[] } }) =>
+          Promise.resolve({
+            current: remotes,
+            proposed: remotes.filter((remote) =>
+              input.access.projectIds?.includes(remote.projectId),
+            ),
+            lost: [],
+            lifecycleRevision: 3,
+            accessRevision: 5,
+          }),
+      );
+      const view = mountDetail();
+      const actions = view.root().props.actions;
+      const preview = await actions?.previewAccess({
+        mode: "selected_projects",
+        projectIds: ids.slice(0, 499),
+      });
+      const calls = mocks.pat.previewImpact.mock.calls.map(([input]) => input as object);
+      expect(calls.length).toBeGreaterThan(1);
+      for (const input of calls)
+        expect(encodedQueryInputLength(input)).toBeLessThanOrEqual(GIT_PAT_PREVIEW_INPUT_BUDGET);
+      expect(preview).toEqual({
+        lifecycleRevision: 3,
+        accessRevision: 5,
+        affected: [
+          {
+            kind: "git_pat",
+            projectId: ids[499],
+            projectSlug: "p499",
+            remotes: [{ remoteId: "r499", remoteName: "origin", repoUrl: `${origin}/acme/api` }],
+          },
+        ],
+      });
+
+      mocks.pat.previewImpact.mockImplementation(() =>
+        Promise.resolve({
+          current: [],
+          proposed: [],
+          lost: [],
+          lifecycleRevision: 3,
+          accessRevision: mocks.pat.previewImpact.mock.calls.length % 2 ? 5 : 6,
+        }),
+      );
+      const mismatch = await actions?.previewAccess({ mode: "selected_projects", projectIds: ids });
+      expect(mismatch?.accessRevision).toBe(-1);
+
+      mocks.pat.setAccess.mockResolvedValue({ integrationId });
+      await actions?.saveAccess({
+        mode: "selected_projects",
+        projectIds: ids,
+        accessRevision: 5,
+        lifecycleRevision: 3,
+      });
+      expect(mocks.pat.setAccess.mock.calls[0]?.[0]).toMatchObject({
+        access: { mode: "selected_projects", projectIds: ids },
+      });
+    });
+  });
+
+  describe("strict access review", () => {
+    const projects = [
+      { id: "p1", slug: "api" },
+      { id: "p2", slug: "web" },
+    ];
+    function mountAccess(strictReview: boolean) {
+      const refresh = vi.fn(() => Promise.resolve());
+      const previewAccess = vi.fn();
+      const saveAccess = vi.fn(() => Promise.resolve());
+      const view = mount(IntegrationProjectAccessSection, {
+        integrationName: "GitLab PAT",
+        provider: "git_pat" as const,
+        accessMode: "selected_projects" as const,
+        selectedProjectIds: ["p1"],
+        accessRevision: 5,
+        lifecycleRevision: 3,
+        projects,
+        strictReview,
+        actions: {
+          accessSource: {
+            read: () => ({
+              accessMode: "selected_projects" as const,
+              grantedProjectIds: ["p1"],
+              accessRevision: 5,
+              lifecycleRevision: 3,
+            }),
+            refresh,
+          },
+          previewAccess,
+          saveAccess,
+        },
+      });
+      const controls = () => view.find((_, node) => node.type === ProjectAccessControls).props;
+      return { ...view, refresh, previewAccess, saveAccess, controls };
+    }
+
+    it("drops a click decided against an older lifecycle instead of replaying it", async () => {
+      const error = vi.spyOn(toast, "error").mockImplementation(() => "");
+      try {
+        const access = mountAccess(true);
+        access.previewAccess.mockResolvedValue({
+          accessRevision: 5,
+          lifecycleRevision: 4,
+          affected: [],
+        });
+        access.controls().onProjectChange?.("p2", true);
+        await vi.waitFor(() => {
+          expect(error).toHaveBeenCalledWith(
+            "Project access changed elsewhere. Review the current access and try again.",
+          );
+        });
+        expect(access.previewAccess).toHaveBeenCalledOnce();
+        expect(access.refresh).toHaveBeenCalledOnce();
+        expect(access.saveAccess).not.toHaveBeenCalled();
+      } finally {
+        error.mockRestore();
+      }
+    });
+
+    it("locks the controls until the save and its confirmation read finish", async () => {
+      const access = mountAccess(true);
+      const save = deferred<undefined>();
+      access.previewAccess.mockResolvedValue({
+        accessRevision: 5,
+        lifecycleRevision: 3,
+        affected: [],
+      });
+      access.saveAccess.mockReturnValue(save.promise);
+      expect(access.controls().disabled).toBe(false);
+      access.controls().onProjectChange?.("p2", true);
+      expect(access.controls().disabled).toBe(true);
+      await vi.waitFor(() => {
+        expect(access.saveAccess).toHaveBeenCalledWith({
+          mode: "selected_projects",
+          projectIds: ["p1", "p2"],
+          accessRevision: 5,
+          lifecycleRevision: 3,
+        });
+      });
+      expect(access.controls().disabled).toBe(true);
+      save.resolve(undefined);
+      await vi.waitFor(() => {
+        expect(access.controls().disabled).toBe(false);
+      });
+    });
+
+    it("shows the lost remotes of a narrowing before saving", async () => {
+      const access = mountAccess(true);
+      access.previewAccess.mockResolvedValue({
+        accessRevision: 5,
+        lifecycleRevision: 3,
+        affected: [
+          {
+            kind: "git_pat",
+            projectId: "p1",
+            projectSlug: "api",
+            remotes: [{ remoteId: "r1", remoteName: "origin", repoUrl: `${origin}/acme/api` }],
+          },
+        ],
+      });
+      access.controls().onProjectChange?.("p1", false);
+      await vi.waitFor(() => {
+        expect(access.find((_, node) => node.type === AlertDialog).props.open).toBe(true);
+      });
+      expect(
+        access.find((_, node) => node.type === GitPatRemovalEffects).props.impact,
+      ).toMatchObject({ projectSlug: "api" });
+      expect(access.saveAccess).not.toHaveBeenCalled();
+      expect(
+        text(
+          renderToStaticMarkup(
+            createElement(GitPatRemovalEffects, {
+              impact: {
+                kind: "git_pat",
+                projectId: "p1",
+                projectSlug: "api",
+                remotes: [{ remoteId: "r1", remoteName: "origin", repoUrl: `${origin}/acme/api` }],
+              },
+            }),
+          ),
+        ),
+      ).toContain("Another integration may still cover these remotes.");
+    });
+
+    it("keeps the native queue replaying once after a mismatch", async () => {
+      const access = mountAccess(false);
+      access.previewAccess
+        .mockResolvedValueOnce({ accessRevision: 4, affected: [] })
+        .mockResolvedValueOnce({ accessRevision: 5, lifecycleRevision: 3, affected: [] });
+      access.controls().onProjectChange?.("p2", true);
+      await vi.waitFor(() => {
+        expect(access.saveAccess).toHaveBeenCalledOnce();
+      });
+      expect(access.previewAccess).toHaveBeenCalledTimes(2);
+      expect(access.refresh).toHaveBeenCalledOnce();
+    });
+  });
+
+  describe("edit repositories", () => {
+    const pair = { lifecycleRevision: 3, accessRevision: 5 };
+    function mountEdit(detail: GitPatDetail) {
+      const onCommitted = vi.fn();
+      const view = mount(GitPatEditRepositoriesSubview, {
+        accountId,
+        integrationId,
+        detail,
+        onCommitted,
+      });
+      const editor = () => view.find((props) => props.rows !== undefined).props;
+      const submit = () => {
+        view
+          .find((props) => props.onSubmit !== undefined)
+          .props.onSubmit?.({
+            preventDefault: vi.fn(),
+          });
+      };
+      return { ...view, onCommitted, editor, submit };
+    }
+    const echo = (input: { repoUrls?: string[] }) =>
+      Promise.resolve({
+        current: [],
+        proposed: [],
+        lost: [],
+        ...pair,
+        echoed: input.repoUrls,
+      });
+
+    it("previews 50 long URLs in budgeted batches and saves with the frozen pair", async () => {
+      const coverage = Array.from({ length: 50 }, (_, index) =>
+        repo(`acme/group-with-a-fairly-long-name/sub-group-name/repository-${String(index)}`),
+      );
+      mocks.pat.previewImpact.mockImplementation(echo);
+      mocks.pat.editRepositories.mockResolvedValue({ integrationId });
+      const edit = mountEdit(patDetail({ coverage }));
+      edit.submit();
+      await vi.waitFor(() => {
+        expect(edit.onCommitted).toHaveBeenCalledWith("Repositories saved");
+      });
+      const batches = mocks.pat.previewImpact.mock.calls.map(
+        ([input]) => input as { repoUrls: string[] },
+      );
+      expect(batches.length).toBeGreaterThan(1);
+      expect(batches.flatMap((input) => input.repoUrls)).toHaveLength(50);
+      for (const input of batches)
+        expect(encodedQueryInputLength(input)).toBeLessThanOrEqual(GIT_PAT_PREVIEW_INPUT_BUDGET);
+      expect(mocks.pat.editRepositories).toHaveBeenCalledWith({
+        accountId,
+        integrationId,
+        ...pair,
+        repoUrls: coverage.map((entry) => entry.repoUrl),
+      });
+      expect(mocks.pat.subview?.pop).toHaveBeenCalledWith(7);
+    });
+
+    it("sends a near-4096-character URL as its own preview", async () => {
+      const long = `acme/${Array.from({ length: 1290 }, () => "ab").join("/")}`;
+      const coverage = [repo(long), repo("acme/api")];
+      expect(coverage[0]?.repoUrl.length).toBeLessThanOrEqual(4096);
+      expect(
+        encodedQueryInputLength({ accountId, integrationId, repoUrls: [coverage[0]?.repoUrl] }),
+      ).toBeGreaterThan(GIT_PAT_PREVIEW_INPUT_BUDGET);
+      mocks.pat.previewImpact.mockImplementation(echo);
+      mocks.pat.editRepositories.mockResolvedValue({ integrationId });
+      const edit = mountEdit(patDetail({ coverage }));
+      edit.submit();
+      await vi.waitFor(() => {
+        expect(mocks.pat.editRepositories).toHaveBeenCalledOnce();
+      });
+      const batches = mocks.pat.previewImpact.mock.calls.map(
+        ([input]) => (input as { repoUrls: string[] }).repoUrls,
+      );
+      expect(batches).toContainEqual([coverage[0]?.repoUrl]);
+    });
+
+    it("refuses a URL on another origin before any preview", () => {
+      const edit = mountEdit(patDetail());
+      (edit.editor().onChange as (rows: { id: number; value: string }[]) => void)([
+        { id: 0, value: "https://gitlab.other.test/acme/api" },
+      ]);
+      edit.submit();
+      expect(edit.editor().errors?.[0]).toBe(
+        `This token is for ${origin}. Add a separate token for another host.`,
+      );
+      expect(mocks.pat.previewImpact).not.toHaveBeenCalled();
+    });
+
+    it("confirms the remotes a removed repository loses", async () => {
+      const coverage = [repo("acme/api"), repo("acme/web")];
+      mocks.pat.previewImpact.mockResolvedValue({
+        current: [
+          {
+            projectId: "p1",
+            projectSlug: "api",
+            remoteId: "r1",
+            remoteName: "origin",
+            repoUrl: coverage[0]?.repoUrl,
+          },
+          {
+            projectId: "p2",
+            projectSlug: "web",
+            remoteId: "r2",
+            remoteName: "origin",
+            repoUrl: coverage[1]?.repoUrl,
+          },
+        ],
+        proposed: [
+          {
+            projectId: "p2",
+            projectSlug: "web",
+            remoteId: "r2",
+            remoteName: "origin",
+            repoUrl: coverage[1]?.repoUrl,
+          },
+        ],
+        lost: [],
+        ...pair,
+      });
+      const edit = mountEdit(patDetail({ coverage }));
+      (edit.editor().onChange as (rows: { id: number; value: string }[]) => void)([
+        { id: 1, value: coverage[1]?.repoUrl ?? "" },
+      ]);
+      edit.submit();
+      await vi.waitFor(() => {
+        expect(edit.find((_, node) => node.type === AlertDialog).props.open).toBe(true);
+      });
+      expect(edit.find((_, node) => node.type === GitPatRemovalEffects).props.impact).toMatchObject(
+        { projectSlug: "api", remotes: [{ remoteId: "r1" }] },
+      );
+      expect(mocks.pat.editRepositories).not.toHaveBeenCalled();
+      mocks.pat.editRepositories.mockResolvedValue({ integrationId });
+      edit.testId("settings-git-pat-edit-confirm").onClick?.({ preventDefault: vi.fn() });
+      await vi.waitFor(() => {
+        expect(mocks.pat.editRepositories).toHaveBeenCalledWith({
+          accountId,
+          integrationId,
+          ...pair,
+          repoUrls: [coverage[1]?.repoUrl],
+        });
+      });
+    });
+
+    it("goes stale on mismatched batches and re-freezes the latest pair on Load latest", async () => {
+      const coverage = Array.from({ length: 50 }, (_, index) =>
+        repo(`acme/group-with-a-fairly-long-name/sub-group-name/repository-${String(index)}`),
+      );
+      mocks.pat.previewImpact.mockImplementation(() =>
+        Promise.resolve({
+          current: [],
+          proposed: [],
+          lost: [],
+          lifecycleRevision: mocks.pat.previewImpact.mock.calls.length === 1 ? 3 : 4,
+          accessRevision: 5,
+        }),
+      );
+      const edit = mountEdit(patDetail({ coverage }));
+      edit.submit();
+      await vi.waitFor(() => {
+        expect(edit.html()).toContain("settings-git-pat-stale");
+      });
+      expect(edit.find((_, node) => node.type === SettingsFormActions).props.disabled).toBe(true);
+      expect(mocks.pat.editRepositories).not.toHaveBeenCalled();
+      mocks.pat.getData.mockReturnValue(patDetail({ coverage, lifecycleRevision: 4 }));
+      edit.testId("settings-git-pat-load-latest").onClick?.();
+      await vi.waitFor(() => {
+        expect(edit.html()).not.toContain("settings-git-pat-stale");
+      });
+      expect(mocks.pat.confirm).toHaveBeenCalledOnce();
+      mocks.pat.previewImpact.mockImplementation(() =>
+        Promise.resolve({
+          current: [],
+          proposed: [],
+          lost: [],
+          lifecycleRevision: 4,
+          accessRevision: 5,
+        }),
+      );
+      mocks.pat.editRepositories.mockResolvedValue({ integrationId });
+      edit.submit();
+      await vi.waitFor(() => {
+        expect(mocks.pat.editRepositories).toHaveBeenCalledWith(
+          expect.objectContaining({ lifecycleRevision: 4, accessRevision: 5 }),
+        );
+      });
+    });
+  });
+
+  describe("replace token", () => {
+    function mountReplace() {
+      const onCommitted = vi.fn();
+      const view = mount(GitPatReplaceSubview, {
+        accountId,
+        integrationId,
+        detail: patDetail(),
+        onCommitted,
+      });
+      const type = (value: string) => {
+        (
+          view.find((props) => props.id === "git-pat-replace-token").props.onChange as (
+            v: string,
+          ) => void
+        )(value);
+      };
+      const submit = () => {
+        view
+          .find((props) => props.onSubmit !== undefined)
+          .props.onSubmit?.({
+            preventDefault: vi.fn(),
+          });
+      };
+      const disabled = () =>
+        view.find((_, node) => node.type === SettingsFormActions).props.disabled;
+      return { ...view, onCommitted, type, submit, disabled };
+    }
+
+    it("replaces with the frozen pair and a sealed token, then pops its entry", async () => {
+      mocks.pat.replace.mockResolvedValue({ integrationId });
+      const replace = mountReplace();
+      replace.type("glpat-secretValue9876");
+      replace.submit();
+      await vi.waitFor(() => {
+        expect(replace.onCommitted).toHaveBeenCalledWith("Token replaced");
+      });
+      const sent = mocks.pat.replace.mock.calls[0]?.[0] as object;
+      expect(sent).toEqual({
+        accountId,
+        integrationId,
+        lifecycleRevision: 3,
+        accessRevision: 5,
+        token: { envelope: TEST_SEALED_ENVELOPE, last4: "9876" },
+      });
+      expect(JSON.stringify(sent)).not.toContain("glpat-secretValue9876");
+      expect(mocks.pat.subview?.pop).toHaveBeenCalledWith(7);
+    });
+
+    it("stops after a changed token and resubmits only after Load latest", async () => {
+      mocks.pat.replace.mockRejectedValueOnce(patRefusal("git_pat_changed", "CONFLICT"));
+      const replace = mountReplace();
+      replace.type("glpat-secretValue9876");
+      replace.submit();
+      await vi.waitFor(() => {
+        expect(replace.html()).toContain("settings-git-pat-stale");
+      });
+      expect(replace.disabled()).toBe(true);
+      replace.submit();
+      expect(mocks.pat.replace).toHaveBeenCalledOnce();
+      mocks.pat.getData.mockReturnValue(patDetail({ lifecycleRevision: 4 }));
+      mocks.pat.get = { data: patDetail({ lifecycleRevision: 4 }), ...ok };
+      replace.testId("settings-git-pat-load-latest").onClick?.();
+      await vi.waitFor(() => {
+        expect(replace.disabled()).toBe(false);
+      });
+      mocks.pat.replace.mockResolvedValue({ integrationId });
+      replace.submit();
+      await vi.waitFor(() => {
+        expect(mocks.pat.replace).toHaveBeenLastCalledWith(
+          expect.objectContaining({ lifecycleRevision: 4, accessRevision: 5 }),
+        );
+      });
+    });
+
+    it("drops the typed token and shows unavailable once the token cannot be read", () => {
+      const replace = mountReplace();
+      replace.type("glpat-secretValue9876");
+      mocks.pat.get = {
+        data: patDetail(),
+        isError: true,
+        error: { message: "integration_not_found", data: { code: "NOT_FOUND" } },
+        isFetchedAfterMount: true,
+      };
+      expect(replace.html()).toContain("settings-git-pat-unavailable");
+      mocks.pat.get = { data: patDetail(), ...ok };
+      expect(replace.find((props) => props.id === "git-pat-replace-token").props.value).toBe("");
+    });
+  });
+
+  describe("integration list", () => {
+    const patRow = {
+      id: integrationId,
+      provider: "git_pat" as const,
+      gitProvider: "github" as const,
+      status: "membership_expired" as const,
+    };
+
+    it.each([true, false])("activates PAT rows only for admins (admin=%s)", (canManage) => {
+      const html = renderToStaticMarkup(
+        createElement(AccountIntegrationListView, {
+          integrations: [patRow],
+          isLoading: false,
+          canManage,
+          onConnectSlack: vi.fn(),
+          onAddMcp: vi.fn(),
+          onManage: vi.fn(),
+        }),
+      );
+      expect(text(html)).toContain("GitHub PAT");
+      expect(text(html)).toContain("Personal access token · ID 0a1b2c3d");
+      expect(text(html)).toContain("Membership expired");
+      expect(html.includes('aria-label="Manage GitHub PAT 0a1b2c3d"')).toBe(canManage);
+      expect(html.includes('tabindex="0"')).toBe(canManage);
+    });
+
+    function mountSettings(myRole = "member") {
+      return mount(AccountIntegrationsSettings, { accountId, accountSlug: "acme", myRole });
+    }
+
+    it("keeps native rows while the PAT list loads, with no skeleton or empty state", () => {
+      mocks.inventory = [
+        {
+          id: "app",
+          provider: "github_app",
+          status: "connected",
+          githubApp: { targetLogin: "acme", repositorySelection: "all" },
+        },
+      ];
+      mocks.pat.list = { data: undefined, isLoading: true, isError: false, refetch: vi.fn() };
+      const view = mountSettings();
+      const props = view.root().props as Props & {
+        integrations: { id: string }[];
+        isLoading: boolean;
+        suppressEmpty: boolean;
+        patListStatus: ReactNode;
+      };
+      expect(props.isLoading).toBe(false);
+      expect(props.suppressEmpty).toBe(true);
+      expect(props.integrations.map((row) => row.id)).toEqual(["app"]);
+      expect(renderToStaticMarkup(props.patListStatus as ReactElement)).toContain(
+        "Loading personal access tokens",
+      );
+      const html = view.html();
+      expect(text(html)).toContain("acme");
+      expect(text(html)).not.toContain("No integrations connected");
+    });
+
+    it("shows a PAT list failure with its own Retry, after a removal left the cache without the row", () => {
+      mocks.pat.list = {
+        data: [{ id: "other", gitProvider: "gitlab", status: "verified" }],
+        isLoading: false,
+        isError: true,
+        refetch: vi.fn(() => Promise.resolve()),
+      };
+      const view = mountSettings("admin");
+      const props = view.root().props as Props & {
+        integrations: { id: string }[];
+        patListStatus: ReactElement;
+      };
+      expect(props.integrations.map((row) => row.id)).toEqual(["other"]);
+      expect(text(view.html())).toContain("Personal access tokens could not be loaded.");
+      const retry = jsxNodes<Props>(props.patListStatus).find(
+        (node) => node.props["data-testid"] === "settings-git-pat-list-retry",
+      );
+      retry?.props.onClick?.();
+      expect(mocks.pat.list.refetch).toHaveBeenCalledOnce();
+    });
   });
 });
