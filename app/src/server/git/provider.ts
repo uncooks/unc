@@ -669,7 +669,18 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       providerOpResultSchemas.branch_rules,
     );
   }
-  probe() {
+  async probe() {
+    const reply = await this.probeRepositoryIdentity();
+    if ("denied" in reply)
+      throw new GitProviderError(
+        "Repository probe could not verify the repository",
+        reply.denied === "transient" ? 503 : null,
+        reply.denied,
+      );
+    return reply;
+  }
+  /** Setup callers inspect denied replies without losing the attested repository. */
+  probeRepositoryIdentity() {
     return this.run(
       {
         type: "probe",
@@ -1049,19 +1060,37 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
     return this.run({ type: "gitlabBotIdentity" }, providerOpResultSchemas.gitlabBotIdentity);
   }
   async gitlabBotCoverage(userId: string) {
+    const reply = await this.gitlabBotCoverageResult(userId);
+    if ("denied" in reply)
+      throw new GitProviderError(
+        "Incomplete bot coverage evidence",
+        reply.denied === "transient" ? 503 : null,
+        reply.denied,
+      );
+    return reply;
+  }
+  /** A denied inventory can attest direct projects but cannot grant coverage. */
+  async gitlabBotCoverageResult(userId: string) {
     const reply = await this.run(
       { type: "gitlabBotCoverage", userId, includeEvidence: true },
       providerOpResultSchemas.gitlabBotCoverage,
       {},
       110_000,
     );
+    if ("denied" in reply) return reply;
     if (
       !reply.writeEvidence ||
       reply.memberships.some(
         (m) => m.membershipExpiresAt === undefined || (m.kind === "project" && !m.projectId),
       )
-    )
+    ) {
+      if (reply.repositoryObservations?.length)
+        return {
+          denied: "unverified" as const,
+          repositoryObservations: reply.repositoryObservations,
+        };
       throw new GitProviderError("Incomplete bot coverage evidence", null, "invalid");
+    }
     return reply;
   }
   gitlabBotProjects(input: {
