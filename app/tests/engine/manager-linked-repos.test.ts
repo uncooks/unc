@@ -1,4 +1,6 @@
 import { insertProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
+import { refreshRemoteBranchRules } from "@/server/git/remote-branch-rules";
+import { RuntimeGitProvider } from "@/server/git/provider";
 import { RUNTIME_PROTOCOL_VERSION, type RuntimeCommandBody } from "@/server/runtime/protocol";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
@@ -957,6 +959,7 @@ async function convertLinkedFixture(db: TestDb, fixture: Scaffold, shared = fals
   return {
     fake,
     oldWinner,
+    original,
     switch: async () => {
       await db.transaction((tx) =>
         setDefaultProjectRemote(tx, {
@@ -977,6 +980,64 @@ async function convertLinkedFixture(db: TestDb, fixture: Scaffold, shared = fals
     ],
   };
 }
+
+it("captures a linked read-only checkout even when its default requires signed commits", async () => {
+  const { db, pglite } = await createTestDatabase();
+  const rules = vi.spyOn(RuntimeGitProvider.prototype, "branchRules").mockResolvedValue({
+    requiresSignedCommits: true,
+  });
+  try {
+    const s = await scaffold(db);
+    const { original, oldWinner, expected } = await convertLinkedFixture(db, s);
+    const ref = { accountId: s.accountId, projectId: original.projectId, remoteId: original.id };
+    expect(await refreshRemoteBranchRules(db, ref)).toBe(true);
+    expect(rules).toHaveBeenCalledExactlyOnceWith(original.defaultBranch);
+    const caller = taskOrchestrationRouter.createCaller({
+      db,
+      session: { user: { id: s.userId }, session: {} },
+    } as never);
+    const started = await startManagerAndFlush(caller, {
+      projectId: s.hostId,
+      slug: "manager",
+      commandId: crypto.randomUUID(),
+      adapterType: "claude",
+      model: "opus",
+      effort: undefined,
+      runtimeId: s.runtimeId,
+    });
+    const [effect] = await db
+      .select()
+      .from(taskEffects)
+      .where(
+        and(eq(taskEffects.taskId, started.task.id), eq(taskEffects.effectKind, "runtime_spawn")),
+      );
+    expect(effect?.payload).toMatchObject({ firstStartLinkedRepos: expected });
+    const spawn = vi
+      .mocked(commands.sendRuntimeCommand)
+      .mock.calls.map(([, command]) => command)
+      .find((command) => command.type === "SpawnAgent");
+    expect(spawn).toMatchObject({ gitConfig: null, linkedRepos: expected });
+    expect(spawn?.initialPrompt).toContain(
+      "- ./be — project be, https://github.com/o/be, branch frozen-main",
+    );
+
+    await db
+      .update(accountIntegrations)
+      .set({ disabledAt: new Date(), disabledReason: "revoked" })
+      .where(eq(accountIntegrations.id, oldWinner));
+    expect(
+      await resolveLinkedRepoWorkspaces(db, {
+        hostProject: await hostProject(db, s.hostId),
+        runtimeId: s.runtimeId,
+      }),
+    ).toEqual([]);
+  } finally {
+    rules.mockRestore();
+    uninstallFakeCoverage();
+    vi.unstubAllEnvs();
+    await destroyTestDatabase(pglite);
+  }
+});
 
 describe("manager start on an idle runtime", () => {
   async function sleepRuntime(db: TestDb, runtimeId: string) {

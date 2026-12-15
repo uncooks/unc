@@ -427,7 +427,16 @@ async function resolve(
   return groups.map((rows) => decide(rows, purpose));
 }
 
-/** @public Credential readiness plus a separate, exact-remote default branch observation. */
+/** Credential diagnostics for the exact attached remote, independent of branch policy. */
+export async function readRemoteCredentialConnection(
+  db: AppDbOrTx,
+  ref: RemoteRef,
+): Promise<ProjectConnectionView | null> {
+  const [result] = await resolve(db, [ref], "automation");
+  return result?.view ?? null;
+}
+
+/** @public Repository status includes the signing observation for its default branch. */
 export async function remoteConnections(
   db: AppDbOrTx,
   refs: readonly Request[],
