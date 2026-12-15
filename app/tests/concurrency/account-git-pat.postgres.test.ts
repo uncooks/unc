@@ -2651,25 +2651,30 @@ describePostgres("account Git PAT authority races", () => {
       });
   }
 
-  it("settles an authenticated setup denial even when generic metadata disagrees", async () => {
-    await create();
-    const ref = await attachRemote();
-    exactSetupMismatch(async () => {
-      await holder.query("BEGIN");
-      await holder.query("SELECT id FROM project_git_remotes WHERE id=$1 FOR SHARE", [
-        ref.remoteId,
-      ]);
-    });
-    const refused = expect(probeRemote(reader.db, setup)).rejects.toThrow();
-    try {
-      await env.waitUntilBlockedBy([reader], holder);
-      expect(await conflictRevision(ref.remoteId)).toBeNull();
-    } finally {
-      await holder.query("ROLLBACK");
-    }
-    await refused;
-    expect(await conflictRevision(ref.remoteId)).toEqual(expect.any(String));
-  });
+  it.each(["internal", "project setup"] as const)(
+    "settles an authenticated setup denial even when generic metadata disagrees (%s)",
+    async (entry) => {
+      await create();
+      const ref = await attachRemote();
+      exactSetupMismatch(async () => {
+        await holder.query("BEGIN");
+        await holder.query("SELECT id FROM project_git_remotes WHERE id=$1 FOR SHARE", [
+          ref.remoteId,
+        ]);
+      });
+      const operation =
+        entry === "internal" ? probeRemote(reader.db, setup) : remoteApi().probe(setup);
+      const refused = expect(operation).rejects.toThrow();
+      try {
+        expect(await env.waitUntilBlocked(reader, { operation })).toContain(holder.pid);
+        expect(await conflictRevision(ref.remoteId)).toBeNull();
+      } finally {
+        await holder.query("ROLLBACK");
+      }
+      await refused;
+      expect(await conflictRevision(ref.remoteId)).toEqual(expect.any(String));
+    },
+  );
 
   it("refuses to record a setup denial after its credential generation changed", async () => {
     const pat = await create();
@@ -2764,7 +2769,7 @@ describePostgres("account Git PAT authority races", () => {
     expect(await conflictRevision(ref.remoteId)).toBeNull();
   });
 
-  it("requires request-local current link evidence and never waits on observation or confirmation locks", async () => {
+  it("requires request-local current link evidence and waits only to settle a contrary observation", async () => {
     const ref = await attachRemote();
     const taskId = "historical";
     await writer.db.insert(tasks).values({
@@ -2825,8 +2830,54 @@ describePostgres("account Git PAT authority races", () => {
       }
     }
     await expect(read()).resolves.toEqual(frozen);
-    exactSetupMismatch();
-    await expect(read()).resolves.toBeNull(); // stored A and clear revision cannot attest live B
+    const sibling = await writer.db.transaction((tx) =>
+      insertProjectRemote(tx, {
+        accountId,
+        projectId: OTHER_PROJECT,
+        repoUrl: REPO,
+        gitProvider: "github",
+        origin: ORIGIN,
+        defaultBranch: "main",
+        forgeRepoId: "43",
+        state: "attached",
+      }),
+    );
+    nextProof = {
+      repoUrl: REPO,
+      resolve: async (proof) => {
+        await holder.query("BEGIN");
+        await holder.query("SELECT id FROM project_git_remotes WHERE id=$1 FOR SHARE", [
+          sibling.id,
+        ]);
+        return proof;
+      },
+    };
+    const exactA = read();
+    try {
+      expect(await env.waitUntilBlocked(reader, { operation: exactA })).toContain(holder.pid);
+    } finally {
+      await holder.query("ROLLBACK");
+      await exactA;
+    }
+    await expect(exactA).resolves.toEqual(frozen);
+    expect(await conflictRevision(sibling.id)).toEqual(expect.any(String));
+    expect(await conflictRevision(ref.remoteId)).toBeNull();
+
+    exactSetupMismatch(async () => {
+      await holder.query("BEGIN");
+      await holder.query("SELECT id FROM project_git_remotes WHERE id=$1 FOR SHARE", [
+        ref.remoteId,
+      ]);
+    });
+    const exactB = read();
+    try {
+      expect(await env.waitUntilBlocked(reader, { operation: exactB })).toContain(holder.pid);
+      expect(await conflictRevision(ref.remoteId)).toBeNull();
+    } finally {
+      await holder.query("ROLLBACK");
+      await exactB;
+    }
+    await expect(exactB).resolves.toBeNull();
     expect(await conflictRevision(ref.remoteId)).toEqual(expect.any(String));
   });
 });

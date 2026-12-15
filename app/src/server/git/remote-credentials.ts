@@ -1,6 +1,7 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, ne, sql } from "drizzle-orm";
 import { normalizeBranchName } from "@/lib/git-ref";
 import type { AppDb } from "@/server/db/client";
+import { describeDbError } from "@/server/db/error";
 import {
   assertAccountNotDeleting,
   lockAccountDeletionAuthority,
@@ -268,6 +269,32 @@ function exactObservation(
   return matchesRepositoryRoute(route, observation) ? observation : null;
 }
 
+/** Advisory only: durable settlement still rereads and locks every affected route. */
+async function hasContraryAttachedRemote(
+  db: AppDb,
+  accountId: string,
+  observation: RepositoryObservation,
+) {
+  const { repoUrlKey } = repositoryCoordinates(observation.repoUrl);
+  const candidates = await db
+    .select({
+      gitProvider: projectGitRemotes.gitProvider,
+      repoUrl: projectGitRemotes.repoUrl,
+      origin: projectGitRemotes.origin,
+    })
+    .from(projectGitRemotes)
+    .where(
+      and(
+        eq(projectGitRemotes.accountId, accountId),
+        eq(projectGitRemotes.state, "attached"),
+        eq(projectGitRemotes.gitProvider, observation.gitProvider),
+        eq(projectGitRemotes.repoUrlKey, repoUrlKey),
+        ne(projectGitRemotes.forgeRepoId, observation.repoId),
+      ),
+    );
+  return candidates.some((remote) => matchesRepositoryRoute(remote, observation));
+}
+
 async function settleSetupObservation(
   db: AppDb,
   anchor: RemoteAnchor,
@@ -369,7 +396,7 @@ type AdmitRemoteSetup = (
 async function prepareRemoteProbe(
   db: AppDb,
   request: SetupRequest,
-  options: { nonWaiting?: true; admit?: AdmitRemoteSetup; setupActor?: SetupActor } = {},
+  options: { historicalRepoId?: string; admit?: AdmitRemoteSetup; setupActor?: SetupActor } = {},
 ) {
   assertRuntimeIoOutsideTransaction("ProviderOp");
   const started = performance.now();
@@ -392,17 +419,41 @@ async function prepareRemoteProbe(
   if (admit) await db.transaction((tx) => admit(tx, anchor));
   const settle = async (observation: RepositoryObservation | null) => {
     if (!observation) return;
-    if (!credentialUsed) throw new CoverageChangedError();
-    await settleSetupObservation(
-      db,
-      anchor,
-      credentialUsed,
-      observation,
-      appGeneration,
-      observationDeadline,
-      started,
-      options.nonWaiting,
-    );
+    const credential = credentialUsed;
+    if (!credential) throw new CoverageChangedError();
+    const write = (nonWaiting?: true) =>
+      settleSetupObservation(
+        db,
+        anchor,
+        credential,
+        observation,
+        appGeneration,
+        observationDeadline,
+        started,
+        nonWaiting,
+      );
+
+    const { historicalRepoId } = options;
+    if (
+      historicalRepoId === undefined ||
+      observation.repoId !== historicalRepoId ||
+      (await hasContraryAttachedRemote(db, anchor.accountId, observation))
+    ) {
+      await write();
+      return;
+    }
+    try {
+      await write(true);
+    } catch (error) {
+      // A newly visible contrary pin still needs durable settlement. Ordinary
+      // link contention must only suppress the link, never wait on row locks.
+      if (
+        describeDbError(error)?.code !== "55P03" ||
+        !(await hasContraryAttachedRemote(db, anchor.accountId, observation))
+      )
+        throw error;
+      await write();
+    }
   };
 
   let metadata: Awaited<ReturnType<RuntimeGitProvider["probeRepositoryIdentity"]>> | undefined;
@@ -630,9 +681,7 @@ export async function currentHistoricalRepositorySource(
       projectId: target.projectId,
       repoUrl: remote.repoUrl,
     };
-    // Attempt to persist authenticated facts even for a denied proof. The
-    // history read must not wait behind a credential or remote writer.
-    const handle = await prepareRemoteProbe(db, request, { nonWaiting: true });
+    const handle = await prepareRemoteProbe(db, request, { historicalRepoId: remote.forgeRepoId });
     const proof = proofs.get(handle);
     if (!proof) return null;
     return await db.transaction(async (tx) => {
