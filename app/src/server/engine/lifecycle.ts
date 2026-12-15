@@ -1913,7 +1913,11 @@ async function assertForkDispatchUnpaused(
       !sourceRepo ||
       !destination?.verifiedOwner ||
       !gitOwnersMatch(sourceRepo.verifiedOwner, destination.verifiedOwner) ||
-      !sameRepositoryUrl(sourceRepo.repoUrl, destination.repoUrl, destination.verifiedOwner.provider)
+      !sameRepositoryUrl(
+        sourceRepo.repoUrl,
+        destination.repoUrl,
+        destination.verifiedOwner.provider,
+      )
     )
       throw new SessionSupersededError(
         "Fork source and destination do not share the verified repository",

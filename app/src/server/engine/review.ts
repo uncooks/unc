@@ -1689,7 +1689,9 @@ async function lockReopenProjects(tx: Tx, hostId: string, target: AgentExecution
       )
       .for("share");
     if (!link)
-      throw new CodeTargetRepositoryMismatchError("The checkout project link changed before reopen");
+      throw new CodeTargetRepositoryMismatchError(
+        "The checkout project link changed before reopen",
+      );
   }
 }
 

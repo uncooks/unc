@@ -46,4 +46,3 @@ export const executionFetchCredentialWitnessSchema = z.strictObject({
     .optional(),
 });
 export type ExecutionFetchCredentialWitness = z.infer<typeof executionFetchCredentialWitnessSchema>;
-

@@ -27,10 +27,7 @@ import {
   ExternalAdmissionSupersededError,
   withExternalCause,
 } from "@/server/external-failure";
-import {
-  observeRemoteAutomationAnchor,
-  type RemoteAnchor,
-} from "@/server/git/remote-connection";
+import { observeRemoteAutomationAnchor, type RemoteAnchor } from "@/server/git/remote-connection";
 import {
   pinnedRepositoryMatchesSnapshot,
   readTaskExecutionRepository,
