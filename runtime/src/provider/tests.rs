@@ -8707,7 +8707,17 @@ async fn git_pat_gitlab_checks_membership_state_separately_from_user_state() {
         .await
         .unwrap();
         if let Some(reason) = denied {
-            assert_eq!(result, json!({"denied":reason}));
+            assert_eq!(
+                result,
+                json!({
+                    "denied": reason,
+                    "repositoryObservation": {
+                        "gitProvider": "gitlab",
+                        "repoId": "17",
+                        "repoUrl": "https://forge.example:444/g/p",
+                    },
+                })
+            );
         } else {
             assert_eq!(result["repoId"], "17");
             assert_eq!(result["owner"]["userId"], "42");
