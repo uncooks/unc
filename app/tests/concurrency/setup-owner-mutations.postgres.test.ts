@@ -886,14 +886,8 @@ describePostgres("setup task owner mutation authority", () => {
         async (...args) => {
           const command = args[1];
           if (command.type === "SpawnAgent") {
-            // The mark is durable; the contender can win immediately before
-            // the production lock-and-send fence, not before slot admission.
-            await args[5]?.();
-            const fence = args[6];
-            if (!fence) throw new Error("Missing physical spawn fence");
-            readyToSend.release();
-            await allowSend.wait;
-            await fence(() => {
+            if (!args[6]) throw new Error("Missing physical spawn fence");
+            await runSendBoundary(args, () => {
               sent(command);
             });
             return acceptRuntimeCommand(args[0], command);
@@ -914,8 +908,31 @@ describePostgres("setup task owner mutation authority", () => {
         const { f, a, b, task, credential } = fixture;
         const starter = await env.session("marked pinned spawn");
         const writer = await env.session("repository writer at physical spawn");
-        await expect(startConverted(starter, fixture)).resolves.toMatchObject({ spawned: true });
-        background = flushBackgroundWork();
+        const committed = new Error("test stopped after committed first start");
+        await expect(
+          startConverted(starter, fixture, {
+            onCommittedFirstStart: () => {
+              throw committed;
+            },
+          }),
+        ).rejects.toBe(committed);
+        const [effect] = await seeder.db
+          .select({ id: taskEffects.id })
+          .from(taskEffects)
+          .where(and(eq(taskEffects.taskId, task.id), eq(taskEffects.effectKind, "runtime_spawn")));
+        if (!effect) throw new Error("Missing first-start spawn effect");
+        background = runEffectSweep(starter.db, {
+          effectIds: [effect.id],
+          kinds: ["runtime_spawn"],
+          limit: 1,
+          afterRuntimeDispatchMarked: async (marked) => {
+            expect(marked).toMatchObject({ id: effect.id, attemptState: "dispatched" });
+            readyToSend.release();
+            await allowSend.wait;
+          },
+        }).then((sweep) => {
+          expect(sweep.claimed).toBe(1);
+        });
         await Promise.race([
           readyToSend.wait,
           background.then(() => {
