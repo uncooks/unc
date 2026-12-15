@@ -47,6 +47,16 @@ const MOBILE = { width: 390, height: 844 };
 const LONG_TOKEN = "MemoryChangelogSectionVisibilityFieldBoolsToVisibilityNameXY";
 /** 64 characters: wider than a phone's agents pane at mono 13. */
 const LONG_ROLE_NAME = "coordinator-with-a-deliberately-long-identifier-for-phone-widths";
+/** A child workflow with more agents than the agents pane's height cap holds. */
+const MANY_ROLES_WORKFLOW = "Many-Roles";
+const MANY_ROLE_NAMES = [
+  "worker-01",
+  "worker-02",
+  "worker-03",
+  "worker-04",
+  "worker-05",
+  "worker-06",
+];
 
 /** Every visible typeable that a tap can actually focus. Base UI renders
  *  `aria-hidden`, `tabindex="-1"` proxy inputs behind switches and selects;
@@ -64,6 +74,34 @@ async function smallFontTypeables(page: Page): Promise<string[]> {
       .filter((e) => parseFloat(getComputedStyle(e).fontSize) < 16)
       .map((e) => `${e.tagName}.${typeof e.className === "string" ? e.className : ""}`);
   });
+}
+
+/** Once every `.sect` label in `titles` shows: whether its text is clipped, and
+ *  whether the pane holding it overflows — the condition that can squeeze it. */
+async function sectionLabels(panel: Locator, titles: readonly string[]) {
+  const labels = titles.map((title) => panel.locator(`.sect[title="${title}"]`));
+  for (const label of labels) await expect(label).toBeVisible();
+  return Promise.all(
+    labels.map((label, i) =>
+      label.evaluate((el, title) => {
+        const pane = el.parentElement;
+        if (!pane) throw new Error(`No pane holds ${title}`);
+        return {
+          title,
+          clipped: el.scrollHeight > el.clientHeight,
+          paneOverflows: pane.scrollHeight > pane.clientHeight,
+        };
+      }, titles[i]),
+    ),
+  );
+}
+
+async function expectWheelScrolls(page: Page, pane: Locator) {
+  const box = await pane.boundingBox();
+  if (!box) throw new Error("Pane has no box");
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.wheel(0, 200);
+  await expect.poll(() => pane.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
 }
 
 interface Rect {
@@ -261,6 +299,26 @@ test.describe("mobile layout", () => {
       });
       if (!longRolesWorkflow) throw new Error("Failed to create Long-Roles workflow");
       longRolesWorkflowId = longRolesWorkflow.id;
+
+      const manyRoleIds: string[] = [];
+      for (const name of MANY_ROLE_NAMES) {
+        const worker = await client.role.create.mutate({
+          projectId,
+          name,
+          description: "One of many workers",
+          systemPrompt: "Do the work",
+          agent: { type: "claude", model: "claude" },
+        });
+        if (!worker) throw new Error(`Failed to create role ${name}`);
+        manyRoleIds.push(worker.id);
+      }
+      const manyRolesWorkflow = await client.workflow.create.mutate({
+        projectId,
+        name: MANY_ROLES_WORKFLOW,
+        coordinatorRoleId: role.id,
+        roleIds: [...manyRoleIds, validator.id],
+      });
+      if (!manyRolesWorkflow) throw new Error("Failed to create Many-Roles workflow");
 
       // A goal in setup lists the project's regular workflows under Subtasks.
       const goalWorkflow = await client.e2e.injectGoalWorkflow.mutate({
@@ -1729,6 +1787,69 @@ test.describe("mobile layout", () => {
         return getComputedStyle(col).paddingLeft;
       });
       expect(padding).toBe("24px");
+    });
+
+    test("task setup: the Workflow list title keeps its height when the list scrolls", async ({
+      page,
+    }) => {
+      await loginViaApi(page, { email: seed.email, password: seed.password });
+      await gotoResolved(page, `${projectBaseURL()}/api/go/task/${setupTaskId}`);
+      await page.getByTestId("task-setup-workflow-trigger").click();
+      const panel = page.getByTestId("task-setup-workflow-panel");
+      await expect(panel.getByRole("button", { name: "Extra-24", exact: true })).toBeVisible({
+        timeout: 20_000,
+      });
+
+      // Taller than the pane's cap, the list scrolls; its title keeps its line.
+      expect(await sectionLabels(panel, ["Workflow"])).toEqual([
+        { title: "Workflow", clipped: false, paneOverflows: true },
+      ]);
+      await expectWheelScrolls(page, panel.locator('.sect[title="Workflow"]').locator(".."));
+    });
+
+    test("task setup: Subtasks agent labels keep their height when the agents pane scrolls", async ({
+      page,
+    }) => {
+      const origin = projectBaseURL();
+      await loginViaApi(page, { email: seed.email, password: seed.password });
+      const cookieHeader = (await page.context().cookies())
+        .map((c) => `${c.name}=${c.value}`)
+        .join("; ");
+      const client = createTrpcClient(origin, cookieHeader);
+      // A connected runtime puts the focused workflow's agents in the panel.
+      const runtime = await connectFakeRuntime(client, origin, {
+        name: `desktop-subtasks-${crypto.randomUUID().slice(0, 6)}`,
+        availableAdapters: [
+          { id: "claude", name: "Claude", models: [{ id: "claude", efforts: ["high"] }] },
+        ],
+      });
+      try {
+        await gotoResolved(page, `${origin}/api/go/task/${goalSetupTaskId}`);
+        await page.getByTestId("task-setup-child-workflows-trigger").click();
+        const panel = page.getByTestId("child-workflows-panel");
+        await expect(panel).toBeVisible({ timeout: 20_000 });
+        await panel.getByTestId(`child-workflow-focus-${MANY_ROLES_WORKFLOW}`).click();
+        // Every agent row and the effort dial are in before the pane is measured.
+        const lastWorker = MANY_ROLE_NAMES[MANY_ROLE_NAMES.length - 1] ?? "";
+        await expect(panel.getByTitle(lastWorker, { exact: true })).toBeVisible({
+          timeout: 20_000,
+        });
+        await expect(
+          panel.getByTestId(`child-workflow-effort-${MANY_ROLES_WORKFLOW}`),
+        ).toBeVisible();
+
+        // Taller than the pane's cap, the agents scroll; no label is squeezed
+        // under the rows and the dial.
+        const titles = ["Coordinator", "Worker models", "Validation"];
+        expect(await sectionLabels(panel, titles)).toEqual(
+          titles.map((title) => ({ title, clipped: false, paneOverflows: true })),
+        );
+        await expectWheelScrolls(page, panel.locator('.sect[title="Coordinator"]').locator(".."));
+      } finally {
+        await runtime.close();
+        // The account's runtimes are shared by this describe's other tests.
+        await client.runtime.delete.mutate({ id: runtime.runtimeId });
+      }
     });
 
     test("task setup: the Base branch row is still label-left / field-right", async ({ page }) => {
