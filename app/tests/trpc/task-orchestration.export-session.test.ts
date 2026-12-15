@@ -189,7 +189,9 @@ async function terminallyCleanedGitSession(label: string) {
 
   const remove = vi.fn<(runtime: string, command: RuntimeCommandBody) => void>();
   sendMock.mockImplementationOnce(async (...args) => {
-    await runSendBoundary(args, () => remove(args[0], args[1]));
+    await runSendBoundary(args, () => {
+      remove(args[0], args[1]);
+    });
     return {
       v: RUNTIME_PROTOCOL_VERSION,
       kind: "commandAck",
@@ -398,7 +400,9 @@ describe("task.exportAgentSession — runtime-fed happy path", () => {
     const physicalSend = vi.fn<(runtime: string, command: ExportCommand) => void>();
     sendMock.mockImplementationOnce(async (...args) => {
       const cmd = asExportCommand(args[1]);
-      await runSendBoundary(args, () => physicalSend(args[0], cmd));
+      await runSendBoundary(args, () => {
+        physicalSend(args[0], cmd);
+      });
       await actAsRuntime(cmd);
       return {
         v: RUNTIME_PROTOCOL_VERSION,
