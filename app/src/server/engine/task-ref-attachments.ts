@@ -29,7 +29,8 @@ import {
   type TaskAttachmentRow,
 } from "@/server/db/task-attachment-rows";
 import { taskVisibleToUserSql, taskWritableByHumanSql } from "@/server/db/task-visibility";
-import { getTransactionParent } from "@/server/db/transaction-scope";
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import { getTransactionParent, isReleasedSavepoint } from "@/server/db/transaction-scope";
 import { resolveDocumentGoalContext } from "@/server/engine/goal-document-staging";
 import { HandoffRefusal, lockRecordedHandoffAuthority } from "@/server/engine/handoff-authority";
 import { McpToolError } from "@/server/engine/mcp-tool-error";
@@ -45,8 +46,9 @@ import {
   wireframeParticipationSql,
 } from "@/server/engine/wireframe-attachments";
 import { armTaskDataRetention } from "@/server/scheduler/due-work-producers";
+import type { PreparedWireframeCitation } from "@/server/engine/wireframe-ref-ingress";
 import type { ResolvedMcpSession } from "@/server/mcp/session";
-import { lockTaskBatch } from "@/server/task-state/task-batch-locks";
+import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
 import type { Tx } from "@/server/task-state/tx";
 
 interface PrepareTaskRefsInput {
@@ -60,6 +62,8 @@ interface PrepareTaskRefsInput {
   /** Full saved text after a setup edit, including unsubmitted fields. For release only. */
   retainedSetupRefs?: readonly ParsedAuthoredTaskRef[];
   extraTaskIds?: readonly string[];
+  /** Optional external human text may skip unavailable local wireframes. */
+  bestEffortLocalWireframes?: boolean;
 }
 
 interface ResolvedCitation {
@@ -90,9 +94,10 @@ interface Preparation {
   tx: Tx;
   discovery: Discovery;
   authorityLocked: boolean;
-  ownersLocked: boolean;
+  ownerHolders: WeakSet<Tx>;
   inaccessibleHandoffOwners: Set<string>;
   lockedLinkTargets: Set<string>;
+  resourceHolders: WeakSet<Tx>;
 }
 
 const preparations = new WeakMap<PreparedTaskRefAttachments, Preparation>();
@@ -314,9 +319,10 @@ export async function discoverTaskRefAttachmentsInTransaction(
     tx,
     discovery,
     authorityLocked: false,
-    ownersLocked: false,
+    ownerHolders: new WeakSet(),
     inaccessibleHandoffOwners: new Set(),
     lockedLinkTargets: new Set(),
+    resourceHolders: new WeakSet(),
   });
   return prepared;
 }
@@ -386,16 +392,49 @@ export async function lockTaskRefAttachmentOwnersInTransaction(
   extraTaskIds: readonly string[] = [],
 ): Promise<void> {
   const proofs = "taskIds" in prepared ? [prepared] : prepared;
-  const states = proofs.map((proof) => preparation(tx, proof, true));
+  const states = proofs.map((proof) => preparation(tx, proof));
   if (states.some((state) => !state.authorityLocked))
     throw new Error("Task ref authority prefix is required");
-  if (states.every((state) => state.ownersLocked) && !extraTaskIds.length) return;
-  if (states.some((state) => state.ownersLocked))
+  if (states.every((state) => ownersLocked(tx, state)) && !extraTaskIds.length) return;
+  if (states.some((state) => ownersLocked(tx, state)))
     throw new Error("Task ref owner batch cannot grow after acquisition");
   const taskIds = sorted([...extraTaskIds, ...proofs.flatMap((proof) => proof.taskIds)]);
-  const rows = await lockTaskBatch(tx, taskIds);
-  if (rows.length !== taskIds.length) throw new NormalWorkPreparationChangedError();
-  for (const state of states) state.ownersLocked = true;
+  if (taskIds.length) {
+    // This is a physical retention fence, not entry into the recipient's
+    // logical writer. The accepting command still takes its goal receipt first.
+    const rows = await tx
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(inArray(tasks.id, taskIds))
+      .orderBy(...parentFirstTaskOrder)
+      .for(TASK_ROW_LOCK);
+    if (rows.length !== taskIds.length) throw new NormalWorkPreparationChangedError();
+  }
+  for (const state of states) state.ownerHolders.add(tx);
+}
+
+function ownersLocked(tx: Tx, state: Preparation): boolean {
+  for (let holder: Tx | undefined = tx; holder; holder = getTransactionParent(holder)) {
+    if (state.ownerHolders.has(holder)) return true;
+  }
+  return false;
+}
+
+/** Carry a validator-prelock batch into its parent only after successful RELEASE. */
+export function promoteTaskRefAttachmentOwnersInTransaction(
+  parentTx: Tx,
+  releasedSavepoint: Tx,
+  prepared: PreparedTaskRefAttachments | readonly PreparedTaskRefAttachments[],
+): void {
+  if (!isReleasedSavepoint(parentTx, releasedSavepoint))
+    throw new Error("Task ref owner batch requires a released savepoint");
+  const proofs = "taskIds" in prepared ? [prepared] : prepared;
+  for (const proof of proofs) {
+    const state = preparation(parentTx, proof);
+    if (!state.ownerHolders.has(releasedSavepoint))
+      throw new Error("Released savepoint lacks task ref owner batch");
+    state.ownerHolders.add(parentTx);
+  }
 }
 
 /** Convenience for roots without an existing provider/owner prefix. */
@@ -408,14 +447,6 @@ export async function prelockTaskRefAttachmentsInTransaction(
   await lockTaskRefAttachmentAuthorityInTransaction(tx, prepared);
   await lockNormalWorkProjects(tx, prepared.projectIds);
   await lockTaskRefAttachmentOwnersInTransaction(tx, prepared);
-}
-
-export interface PreparedWireframeCitation {
-  taskId: string;
-  accountId: string;
-  hostProjectId: string;
-  value: string;
-  target: { wireframeId: string; wireframeProjectId: string; revisionId: string } | null;
 }
 
 const admissionBrand: unique symbol = Symbol("admitted task refs");
@@ -432,27 +463,68 @@ interface Validated {
 }
 const admissions = new WeakMap<TaskRefAttachmentAdmission, Validated>();
 
-async function lockRefResources(tx: Tx, discovery: Discovery): Promise<void> {
-  const documentIds = new Set<string>();
-  const wireframeIds = new Set<string>();
-  const observationIds = new Set<string>();
-  for (const { target } of [...discovery.accepted, ...discovery.retained]) {
-    const key = target?.key;
-    if (!key) continue;
-    if ("wireframeId" in key) wireframeIds.add(key.wireframeId);
-    if (key.kind === "document") documentIds.add(key.documentId);
-    if (key.kind === "observation") {
-      observationIds.add(key.observationId);
-      documentIds.add(key.observationDocumentId);
+interface ExtraResourceIds {
+  documentIds?: readonly string[];
+  wireframeIds?: readonly string[];
+  observationIds?: readonly string[];
+}
+
+function resourcesLocked(tx: Tx, state: Preparation): boolean {
+  for (let holder: Tx | undefined = tx; holder; holder = getTransactionParent(holder)) {
+    if (state.resourceHolders.has(holder)) return true;
+  }
+  return false;
+}
+
+/** Lock the complete stable resource union once, after its owners and before individual targets. */
+export async function lockTaskRefAttachmentResourcesInTransaction(
+  tx: Tx,
+  prepared: PreparedTaskRefAttachments | readonly PreparedTaskRefAttachments[],
+  extra: ExtraResourceIds = {},
+): Promise<void> {
+  const proofs = "taskIds" in prepared ? [prepared] : prepared;
+  const states = proofs.map((proof) => preparation(tx, proof));
+  if (states.some((state) => !ownersLocked(tx, state)))
+    throw new Error("Task ref owner batch is required");
+  const documentIds = new Set(extra.documentIds);
+  const wireframeIds = new Set(extra.wireframeIds);
+  const observationIds = new Set(extra.observationIds);
+  if (states.some((state) => resourcesLocked(tx, state))) {
+    if (
+      states.every((state) => resourcesLocked(tx, state)) &&
+      !documentIds.size &&
+      !wireframeIds.size &&
+      !observationIds.size
+    )
+      return;
+    throw new Error("Task ref resource batch cannot grow after acquisition");
+  }
+  for (const { discovery } of states) {
+    for (const { target } of [...discovery.accepted, ...discovery.retained]) {
+      const key = target?.key;
+      if (!key) continue;
+      if ("wireframeId" in key) wireframeIds.add(key.wireframeId);
+      if (key.kind === "document") documentIds.add(key.documentId);
+      if (key.kind === "observation") {
+        observationIds.add(key.observationId);
+        documentIds.add(key.observationDocumentId);
+      }
+    }
+    for (const row of discovery.setup) {
+      if (row.wireframeId) wireframeIds.add(row.wireframeId);
+      if (row.documentId) documentIds.add(row.documentId);
+      if (row.observationId && row.observationDocumentId) {
+        observationIds.add(row.observationId);
+        documentIds.add(row.observationDocumentId);
+      }
     }
   }
-  for (const row of discovery.setup) {
-    if (row.wireframeId) wireframeIds.add(row.wireframeId);
-    if (row.documentId) documentIds.add(row.documentId);
-    if (row.observationId && row.observationDocumentId) {
-      observationIds.add(row.observationId);
-      documentIds.add(row.observationDocumentId);
-    }
+  if (extra.observationIds?.length) {
+    const observations = await tx
+      .select({ documentId: documentObservations.documentId })
+      .from(documentObservations)
+      .where(inArray(documentObservations.id, extra.observationIds));
+    for (const { documentId } of observations) documentIds.add(documentId);
   }
   if (observationIds.size) {
     // Detach holds UPDATE on the binding before it checks for active pins.
@@ -485,6 +557,7 @@ async function lockRefResources(tx: Tx, discovery: Discovery): Promise<void> {
       .where(inArray(wireframes.id, [...wireframeIds]))
       .orderBy(wireframes.id)
       .for("no key update");
+  for (const state of states) state.resourceHolders.add(tx);
 }
 
 function sameTargets(before: ResolvedCitation[], after: ResolvedCitation[]): boolean {
@@ -579,7 +652,7 @@ export async function validateTaskRefAttachmentsInTransaction(
   taskId: string,
 ): Promise<TaskRefAttachmentAdmission> {
   const state = preparation(tx, prepared);
-  if (!state.ownersLocked) throw new Error("Task ref owner batch is required");
+  if (!ownersLocked(tx, state)) throw new Error("Task ref owner batch is required");
   const discovered = state.discovery;
   const { input } = discovered;
   if (input.taskId && input.taskId !== taskId) throw new Error("Task ref destination changed");
@@ -599,7 +672,7 @@ export async function validateTaskRefAttachmentsInTransaction(
     );
   if (!recipient) throw new McpToolError("Attachment destination not found");
 
-  await lockRefResources(tx, discovered);
+  if (!resourcesLocked(tx, state)) await lockTaskRefAttachmentResourcesInTransaction(tx, prepared);
   const current = await discover(tx, input);
   if (
     !isDeepStrictEqual(discovered.projectIds, current.projectIds) ||
@@ -612,6 +685,8 @@ export async function validateTaskRefAttachmentsInTransaction(
     throw new NormalWorkPreparationChangedError();
 
   const claimed = await claimedEndpoints(tx, sorted([taskId, ...prepared.taskIds]));
+  if (claimed.has(taskId) && (current.accepted.length || current.setup.length))
+    throw new McpToolError("Attachment destination is being retained; retry");
   const grants: Validated["grants"] = new Map();
   const preparedWireframeCitations: PreparedWireframeCitation[] = [];
   for (const { citation, target } of current.accepted) {
@@ -648,18 +723,16 @@ export async function validateTaskRefAttachmentsInTransaction(
     if (!readable) {
       if (actor.kind === "agent" && !local)
         throw new McpToolError(`Ref ${citation.value} is not readable by the sending task`);
-      if (actor.kind === "agent" && local && wireframe)
+      if ((actor.kind === "agent" || input.bestEffortLocalWireframes) && local && wireframe)
         preparedWireframeCitations.push({ ...proof, target: null });
       continue;
     }
     if (!key) continue; // Document proposals have no attachable branch.
-    if (
-      claimed.has(taskId) ||
-      ("retentionSourceTaskId" in key && claimed.has(key.retentionSourceTaskId))
-    )
+    if ("retentionSourceTaskId" in key && claimed.has(key.retentionSourceTaskId))
       throw new McpToolError("Attachment endpoint is being retained; retry");
     if (isWireframe(key) && "wireframeId" in key && target.wireframeRevision) {
-      if (actor.kind === "human" && local) continue; // Local participation has its own lifecycle.
+      const localHuman = actor.kind === "human" && local;
+      if (localHuman && !input.bestEffortLocalWireframes) continue;
       preparedWireframeCitations.push({
         ...proof,
         target: {
@@ -668,6 +741,7 @@ export async function validateTaskRefAttachmentsInTransaction(
           revisionId: target.wireframeRevision.id,
         },
       });
+      if (localHuman) continue; // Local participation has its own lifecycle.
     }
     if (key.kind === "document") continue; // Use the document-specific permission and notice writer.
     grants.set(attachmentIdentity(target.project.id, key), {
