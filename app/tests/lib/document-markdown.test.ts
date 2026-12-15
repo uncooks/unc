@@ -17,6 +17,8 @@ import {
 } from "@/lib/document-retention";
 import {
   extractAgentDocumentRefs,
+  extractAgentTaskRefs,
+  extractDirectHumanTaskRefs,
   extractDirectHumanDocumentRefs,
 } from "@/lib/document-ref-ingress";
 import {
@@ -560,6 +562,62 @@ describe("documentSections", () => {
     ).toEqual([
       [1, "Alpha"],
       [2, "Beta"],
+    ]);
+  });
+});
+
+describe("authored task refs", () => {
+  it("finds typed and selected refs without admitting inert Markdown or provider quotes", () => {
+    const task = "unc://alpha/task/8";
+    const item = "unc://alpha/result/3-2/item";
+    const todo = "unc://alpha/task/8/2";
+    const wireframe = "unc://alpha/wireframe/8-2";
+    const human = extractDirectHumanTaskRefs({
+      kind: "direct_human_message",
+      normalizedText: [
+        `[${task}](${task}) and ${task}.`,
+        `Use ${todo} and ${wireframe}.`,
+        "https://example.test/other/alpha/8",
+        `> unc://alpha/plan/9`,
+        "<<<slack-context",
+        "unc://alpha/validation/4",
+        "slack-context>>>",
+        "",
+        "```",
+        "unc://alpha/artifact/5",
+        "```",
+        "",
+        "`unc://alpha/plan/7`",
+        item,
+      ].join("\n"),
+      selectedDocumentRefs: ["unc://alpha/task/10", "unc://alpha/wireframe/9"],
+      selectedWireframeRefs: [wireframe, "unc://alpha/document/6", "unc://alpha/task/11"],
+      urlPolicy: { canonicalOrigin: "https://example.test", subdomains: false },
+    });
+    expect(human.map(({ value, ref, source }) => [value, ref.kind, source])).toEqual([
+      [wireframe, "wireframeRevision", "selected"],
+      [task, "task", "message"],
+      [todo, "todo", "message"],
+      ["https://example.test/other/alpha/8", "task", "message"],
+    ]);
+    expect(human.at(-1)).toMatchObject({ canonicalRef: task, accountSlug: "other" });
+
+    const exact = "unc://alpha/result/3-2/1";
+    const agent = extractAgentTaskRefs(
+      [
+        `See: \`${exact}\` or [attempt](${exact}).`,
+        "<<<provider-context",
+        "unc://alpha/task/99",
+        "provider-context>>>",
+        "",
+        "    unc://alpha/artifact/5",
+        "",
+        `[unc://beta/task/2](${task})`,
+      ].join("\n"),
+    );
+    expect(agent.map(({ value, ref }) => [value, ref.kind])).toEqual([
+      [exact, "resultItem"],
+      [task, "task"],
     ]);
   });
 });
