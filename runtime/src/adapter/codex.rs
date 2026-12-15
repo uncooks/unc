@@ -2966,10 +2966,8 @@ fn reconcile_resumed_turn(
 /// End the open-item tracking of a turn that is over.
 ///
 /// Items listed in the turn's finalized payload completed there. Whatever else
-/// is still open is reported once, as a completion the adapter did not observe:
-/// it was never sent, or it was sent while the socket was down and a reconnect
-/// kept the same turn running. A live `turn/completed` (`turn_status` set)
-/// reports them as a warning. A turn retired on reconnect (`turn_status`
+/// is still open is reported once: the adapter has not observed its completion.
+/// A live `turn/completed` (`turn_status` set) reports them as a warning. A turn retired on reconnect (`turn_status`
 /// absent) missed the frames sent during the drop, and the resume view cannot
 /// settle it either: legacy history renames agent messages and does not
 /// persist every command completion. That report is informational.
@@ -11659,12 +11657,7 @@ mod tests {
         fn install(&self) -> tracing::subscriber::DefaultGuard {
             use tracing_subscriber::prelude::*;
             crate::telemetry::capture::retain_multi_dispatcher_interest();
-            let guard =
-                tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()));
-            // A callsite another test registered before this dispatcher existed
-            // may already have cached `never`.
-            tracing::callsite::rebuild_interest_cache();
-            guard
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
         }
 
         fn named(&self, message: &str) -> Vec<CapturedEvent> {
@@ -12192,18 +12185,18 @@ mod tests {
     }
 
     /// Reconnecting into the same running turn keeps its open items: a
-    /// completion sent after the reconnect still closes one. A completion sent
-    /// while the socket was down is never observed, and the item is reported
-    /// when the turn ends.
+    /// completion sent after the reconnect still closes one, and a message
+    /// finalizes under the response id its streamed deltas used.
     #[tokio::test]
     async fn reconnect_into_the_same_turn_keeps_open_items() {
         let capture = EventCapture::default();
         let _guard = capture.install();
-        let (ctx, _tx, _rx) = test_ctx();
+        let (ctx, _tx, mut rx) = test_ctx();
         let mut sink = idle_ws_sink().await;
         let mut state = CodexState::new(ctx.agent_id.clone(), "th".into());
 
         let read = json!({ "type": "mcpToolCall", "id": "t", "server": "unc", "tool": "read" });
+        let message = json!({ "type": "agentMessage", "id": "m", "text": "" });
         feed_frame(&ctx, &mut state, &mut sink, turn_started("a")).await;
         feed_frame(
             &ctx,
@@ -12212,13 +12205,45 @@ mod tests {
             item_frame("item/started", "a", read),
         )
         .await;
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            item_frame("item/started", "a", message),
+        )
+        .await;
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            message_delta("a", "m", "partial"),
+        )
+        .await;
 
         reconcile_resumed_turn(&mut state, &ctx, Some("a".to_string()));
 
-        assert_eq!(state.active_items.len(), 1);
+        assert_eq!(state.active_items.len(), 2);
         assert_eq!(state.active_activities.len(), 1);
         assert!(capture.named(UNOBSERVED_ON_RECONNECT).is_empty());
         assert!(capture.named(OPEN_ITEMS_WARNING).is_empty());
+
+        let finished = json!({ "type": "agentMessage", "id": "m", "text": "partial answer" });
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            item_frame("item/completed", "a", finished),
+        )
+        .await;
+        let signals = drain_signals(&mut rx);
+        assert_eq!(
+            agent_messages(&signals),
+            vec![(
+                delta_response_id(&signals, "partial"),
+                "partial answer".to_string()
+            )]
+        );
+        assert_eq!(state.active_items.len(), 1);
     }
 
     #[tokio::test]
