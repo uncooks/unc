@@ -177,6 +177,9 @@ import { agentScopeProjectId } from "@/server/engine/agent-scope";
 import { formatOrgDirectoryBlock, loadOrgDirectory } from "@/server/engine/directory";
 import {
   assertLinkedRepoWorkspaceOwners,
+  assertSpawnGitProject,
+  spawnRepoOwner,
+  spawnRepoOwnerSchema,
   refreshFrozenLinkedRepoCredentials,
   resolveLinkedRepoWorkspaces,
   type LinkedRepoOwner,
@@ -227,6 +230,7 @@ import {
   requireExecutionInvalidationTeardown,
   resolveNewAgentExecutionTarget,
   resolveStoredAgentExecutionTarget,
+  assertSpawnGitExecution,
   spawnFailureMarker,
   spawnFailureMarkerFields,
   verifySpawnExecutionGeneration,
@@ -1797,9 +1801,8 @@ const spawnOwnerSchema = z.object({
   expectedRuntimeId: z.string().optional(),
   coverageFences: spawnCoverageSchema,
   expectedManagerAuthority: z.boolean().optional(),
-  linkedRepoOwners: z
-    .array(z.object({ credentialProjectId: z.string().optional(), repoUrl: z.string() }))
-    .optional(),
+  gitRepoOwner: spawnRepoOwnerSchema.optional(),
+  linkedRepoOwners: z.array(spawnRepoOwnerSchema).max(64).optional(),
 });
 const spawnOwnerPolicy = defineDispatchPolicy(
   "spawn-owner",
@@ -1860,6 +1863,7 @@ async function runForkDispatch(
       executionGeneration: args.executionGeneration,
       authority: authority,
       coverageFences: args.coverageFences,
+      gitRepoOwner: args.gitRepoOwner,
       expectedSpawnIncarnationId: args.expectedSpawnIncarnationId,
       expectedRuntimeId: args.expectedRuntimeId,
       lockOwners: async (tx) => {
@@ -1914,6 +1918,7 @@ async function runForkDispatch(
       executionGeneration: args.executionGeneration,
       authority: authority,
       coverageFences: args.coverageFences,
+      gitRepoOwner: args.gitRepoOwner,
       expectedSpawnIncarnationId: args.expectedSpawnIncarnationId,
       expectedRuntimeId: args.expectedRuntimeId,
       lockOwners: async (tx) => {
@@ -1995,6 +2000,8 @@ export async function executeSpawnWorker(
     }));
   opts.onPreparedLaunch?.(launch);
   const coverageFences = spawnCoverageFences(opts.gitConfig, opts.linkedRepos);
+  const gitRepoOwner = opts.gitConfig ? spawnRepoOwner(opts.gitConfig) : undefined;
+  const linkedRepoOwners = opts.linkedRepos?.map(spawnRepoOwner);
   const repoExpiries = [
     ...(opts.gitConfig ? [opts.gitConfig] : []),
     ...(opts.linkedRepos ?? []),
@@ -2105,12 +2112,16 @@ export async function executeSpawnWorker(
                 ...launch,
                 coverageFences,
                 repoExpiries,
+                gitRepoOwner,
+                linkedRepoOwners,
               }) ?? Promise.resolve(),
             {
               policy: opts.spawnDispatchPolicyForLaunch?.({
                 ...launch,
                 coverageFences,
                 repoExpiries,
+                gitRepoOwner,
+                linkedRepoOwners,
               }),
             },
           )
@@ -2123,6 +2134,8 @@ export async function executeSpawnWorker(
                   ...launch,
                   coverageFences,
                   repoExpiries,
+                  gitRepoOwner,
+                  linkedRepoOwners,
                 }),
               },
             )
@@ -2136,10 +2149,8 @@ export async function executeSpawnWorker(
                     executionGeneration: opts.executionGeneration,
                     expectedRuntimeId: opts.coordinatorRuntimeId,
                     expectedManagerAuthority: launch.fingerprint.audience === "manager",
-                    linkedRepoOwners: opts.linkedRepos?.map(({ credentialProjectId, repoUrl }) => ({
-                      credentialProjectId,
-                      repoUrl,
-                    })),
+                    gitRepoOwner,
+                    linkedRepoOwners,
                     authority,
                     coverageFences,
                   },
@@ -2152,10 +2163,8 @@ export async function executeSpawnWorker(
                   executionGeneration: opts.executionGeneration,
                   expectedRuntimeId: opts.coordinatorRuntimeId,
                   expectedManagerAuthority: launch.fingerprint.audience === "manager",
-                  linkedRepoOwners: opts.linkedRepos?.map(({ credentialProjectId, repoUrl }) => ({
-                    credentialProjectId,
-                    repoUrl,
-                  })),
+                  gitRepoOwner,
+                  linkedRepoOwners,
                   coverageFences,
                 }),
               },
@@ -2707,6 +2716,7 @@ export async function dispatchForkAgentSpawn(
           expectedSpawnIncarnationId: launch.spawnIncarnationId,
           coverageFences: [...(launch.coverageFences ?? [])],
           repoExpiries: launch.repoExpiries ?? [],
+          gitRepoOwner: launch.gitRepoOwner,
           attemptId,
           reuseCapture: claim.reuseCapture,
           claimToken: claim.claimToken,
@@ -2723,6 +2733,7 @@ export async function dispatchForkAgentSpawn(
             expectedSpawnIncarnationId: launch.spawnIncarnationId,
             coverageFences: [...(launch.coverageFences ?? [])],
             repoExpiries: launch.repoExpiries ?? [],
+            gitRepoOwner: launch.gitRepoOwner,
             attemptId,
             reuseCapture: claim.reuseCapture,
             claimToken: claim.claimToken,
@@ -4668,6 +4679,7 @@ export async function dispatchSpawnFenced(
     expectedRuntimeId?: string;
     expectedManagerAuthority?: boolean;
     linkedRepoOwners?: readonly LinkedRepoOwner[];
+    gitRepoOwner?: LinkedRepoOwner;
   },
   dispatch: () => void,
 ): Promise<void> {
@@ -4683,6 +4695,7 @@ export async function dispatchSpawnFenced(
     await lockNormalWorkAccounts(tx, { projectIds: [scope.projectId] });
     await assertCoverageFences(tx, opts.coverageFences ?? []);
     await lockNormalWorkProjects(tx, [scope.projectId]);
+    if (opts.gitRepoOwner) await assertSpawnGitProject(tx, scope.projectId, opts.gitRepoOwner);
     if (opts.linkedRepoOwners?.length) {
       if (!opts.expectedRuntimeId)
         throw new SessionSupersededError("Linked repository runtime owner is missing");
@@ -4712,6 +4725,7 @@ export async function dispatchSpawnFenced(
     const [row] = await tx
       .select({
         managerAuthority: agentManagerAuthoritySql(agents.id),
+        executionRepo: agents.executionRepo,
         executionGeneration: agents.executionGeneration,
         incarnation: agents.turnIncarnationId,
         runtimeId: agents.runtimeId,
@@ -4738,6 +4752,7 @@ export async function dispatchSpawnFenced(
       row.managerAuthority !== opts.expectedManagerAuthority
     )
       throw new SessionSupersededError("Manager authority changed before spawn dispatch");
+    if (opts.gitRepoOwner) assertSpawnGitExecution(opts.gitRepoOwner, row.executionRepo);
     if (await readTaskExecutionPaused(tx, { taskId: opts.taskId, agentId: opts.agentId }))
       throw new TaskExecutionPausedBeforeDispatchError();
     await opts.lockOwners?.(tx);
@@ -5444,30 +5459,28 @@ export async function respawnAgent(
       spawnAttempt: opts?.spawnAttempt,
       codeTargetLaunch,
       beforeSpawnDispatch: opts?.beforeSpawnDispatch,
-      spawnDispatchFence:
-        opts?.spawnDispatchFenceForLaunch === undefined
-          ? (opts?.spawnDispatchFence ??
-            ((dispatch, coverageFences) =>
+      spawnDispatchFence: opts?.spawnDispatchFence,
+      spawnDispatchFenceForLaunch:
+        opts?.spawnDispatchFenceForLaunch ??
+        (opts?.spawnDispatchFence
+          ? undefined
+          : (dispatch, launch) =>
               dispatchSpawnFenced(
                 db,
                 {
                   agentId: agent.id,
                   taskId: task.id,
                   executionGeneration: spawnGeneration,
-                  expectedSpawnIncarnationId: preparedSpawnIncarnationId ?? undefined,
+                  expectedSpawnIncarnationId: launch.spawnIncarnationId,
                   expectedRuntimeId: rt.id,
                   expectedManagerAuthority: managerAuthority,
-                  linkedRepoOwners: linkedRepos.map(({ credentialProjectId, repoUrl }) => ({
-                    credentialProjectId,
-                    repoUrl,
-                  })),
+                  linkedRepoOwners: launch.linkedRepoOwners,
+                  gitRepoOwner: launch.gitRepoOwner,
                   authority: spawnAuthority ?? undefined,
-                  coverageFences,
+                  coverageFences: launch.coverageFences,
                 },
                 dispatch,
-              )))
-          : undefined,
-      spawnDispatchFenceForLaunch: opts?.spawnDispatchFenceForLaunch,
+              )),
       spawnDispatchPolicyForLaunch:
         opts?.spawnDispatchPolicyForLaunch ??
         (opts?.spawnDispatchFence === undefined && opts?.spawnDispatchFenceForLaunch === undefined
@@ -5479,10 +5492,8 @@ export async function respawnAgent(
                 expectedSpawnIncarnationId: launch.spawnIncarnationId,
                 expectedRuntimeId: rt.id,
                 expectedManagerAuthority: launch.fingerprint.audience === "manager",
-                linkedRepoOwners: linkedRepos.map(({ credentialProjectId, repoUrl }) => ({
-                  credentialProjectId,
-                  repoUrl,
-                })),
+                linkedRepoOwners: launch.linkedRepoOwners,
+                gitRepoOwner: launch.gitRepoOwner,
                 coverageFences: [...(launch.coverageFences ?? [])],
               })
           : undefined),
