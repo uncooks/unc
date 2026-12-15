@@ -3245,6 +3245,10 @@ export const runtimes = pgTable(
     usageProbeDueAt: timestamp("usage_probe_due_at", { mode: "date", withTimezone: true }),
     usageProbeTaskId: text("usage_probe_task_id"),
     usageProbeSeq: bigint("usage_probe_seq", { mode: "number" }).notNull().default(0),
+    /** Set when the latest sent probe found no quota access; no probe runs until it clears. */
+    usageProbeBlockedAt: timestamp("usage_probe_blocked_at", { mode: "date", withTimezone: true }),
+    /** `usageProbeSeq` of the probe last sent in the current session. */
+    usageProbeSentSeq: bigint("usage_probe_sent_seq", { mode: "number" }),
   },
   (t) => [
     check("runtimes_type_check", sql`${t.type} IN ('self', 'unc_cloud')`),

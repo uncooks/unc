@@ -2633,6 +2633,15 @@ export function stubRuntimeSocketForTests(runtimeId: string): WebSocket | undefi
   return socketsByRuntimeId.get(runtimeId);
 }
 
+/** This exact session already completed its readiness transition in this process. */
+export function isRuntimeSessionMarkedReady(authority: SessionAuthority): boolean {
+  const ready = readySessions.get(authority.runtimeId);
+  return (
+    ready?.connectionId === authority.connectionId &&
+    ready.activeConnectionSeq === authority.activeConnectionSeq
+  );
+}
+
 export function localReadySessions(): LocalReadySession[] {
   return [...readySessions.values()].map((session) => ({ ...session }));
 }

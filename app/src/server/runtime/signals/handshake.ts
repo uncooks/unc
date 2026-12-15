@@ -23,6 +23,7 @@ import { runtimeKeySetDigest } from "@/server/kbs/runtime-key-set";
 import { and, eq, isNotNull, or, sql } from "drizzle-orm";
 import {
   logAdmissionError,
+  isRuntimeSessionMarkedReady,
   markRuntimeReady,
   markRuntimeDraining,
   markRuntimeUnready,
@@ -621,9 +622,20 @@ export async function markReconciledRuntimeReady(
           runtime.sequence !== snapshot.stateSequenceHighWater
         )
           return;
+        // A session's first readiness starts it with probes unblocked.
+        // Retiring earlier probes and re-keying a retained intent keeps an
+        // earlier probe's result or cached ACK from standing in for a fresh
+        // one. A resnapshot on an already-ready session keeps the block.
+        const usageProbeReset = isRuntimeSessionMarkedReady(authority)
+          ? {}
+          : {
+              usageProbeBlockedAt: null,
+              usageProbeSentSeq: null,
+              usageProbeSeq: sql`${runtimes.usageProbeSeq} + 1`,
+            };
         await tx
           .update(runtimes)
-          .set({ worktreeSweepDueAt: dbNow() })
+          .set({ worktreeSweepDueAt: dbNow(), ...usageProbeReset })
           .where(eq(runtimes.id, authority.runtimeId));
         await requestDispatch(tx, authority.runtimeId);
         await requestDispatch(tx, authority.runtimeId, { lane: "service" });

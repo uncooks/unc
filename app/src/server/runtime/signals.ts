@@ -281,7 +281,8 @@ import {
   runtimeSignalReceiptIdentity,
   type RuntimeSignalReceiptIdentity,
 } from "@/server/runtime/signal-receipt-identity";
-import { withSpan, recordError } from "@/server/tracing";
+import { withSpan, recordError, recordRejection } from "@/server/tracing";
+import { usageProbeCommandId } from "@/server/runtime/derived-command-id";
 import { maybeNotifyTaskReview } from "@/server/engine/review-notify";
 import { handleAdmissionProof, handleHandshakeSignal } from "./signals/handshake";
 import { refreshRuntimeConnectionLease, runtimeSessionLiveSql } from "./connection-lease";
@@ -1299,23 +1300,26 @@ export async function triggerClaudeUsageProbe(
   if (inFlight) return inFlight;
   const work = (async () => {
     const write = async (tx: AppDbOrTx) => {
+      // A blocked runtime keeps no due intent, so nothing is woken for it.
       const values = {
-        usageProbeDueAt: sql`least(coalesce(${runtimes.usageProbeDueAt}, date_trunc('milliseconds', now())), date_trunc('milliseconds', now()))`,
+        usageProbeDueAt: sql`CASE WHEN ${runtimes.usageProbeBlockedAt} IS NULL THEN least(coalesce(${runtimes.usageProbeDueAt}, date_trunc('milliseconds', now())), date_trunc('milliseconds', now())) END`,
         usageProbeTaskId: taskId,
         usageProbeSeq: sql`${runtimes.usageProbeSeq} + 1`,
       };
-      if (authority) {
-        await updateRuntimeUsageRow(
-          tx,
-          runtimeId,
-          (predicate) =>
-            tx.update(runtimes).set(values).where(predicate).returning({ id: runtimes.id }),
-          { nonWaiting: true },
-        );
-      } else {
-        await tx.update(runtimes).set(values).where(eq(runtimes.id, runtimeId));
-      }
-      await requestDispatch(tx, runtimeId);
+      const written = { id: runtimes.id, blockedAt: runtimes.usageProbeBlockedAt };
+      const rows = authority
+        ? await updateRuntimeUsageRow(
+            tx,
+            runtimeId,
+            (predicate) => tx.update(runtimes).set(values).where(predicate).returning(written),
+            { nonWaiting: true },
+          )
+        : await tx
+            .update(runtimes)
+            .set(values)
+            .where(eq(runtimes.id, runtimeId))
+            .returning(written);
+      if (rows[0]?.blockedAt === null) await requestDispatch(tx, runtimeId);
     };
     if (authority) await withDbRetry(() => authority.runFenced(db, write), usageWriteRetry);
     else await db.transaction(write);
@@ -1326,6 +1330,53 @@ export async function triggerClaudeUsageProbe(
   } finally {
     if (authority) usageTriggers.delete(authority);
   }
+}
+
+/**
+ * Lift the usage-probe block for a reply from an exact Claude owner. The owner
+ * is rechecked inside the write: an agent replaced since the caller's read
+ * leaves the block set. The recheck sits in SET because the non-waiting row
+ * lock reads an unmatched row as contention.
+ */
+async function clearUsageProbeBlock(
+  db: ReturnType<typeof getDb>,
+  runtimeId: string,
+  agentId: number,
+  generation: number,
+  incarnation: string | undefined,
+  authority?: SessionAuthority,
+): Promise<void> {
+  const unblock = async (tx: AppDbOrTx) => {
+    const exactOwner = exists(
+      tx
+        .select({ id: agents.id })
+        .from(agents)
+        .where(
+          and(
+            eq(agents.id, agentId),
+            eq(agents.runtimeId, runtimeId),
+            eq(agents.executionGeneration, generation),
+            incarnation === undefined ? undefined : eq(agents.turnIncarnationId, incarnation),
+            sql`${agents.agentConfig}->>'type' = 'claude'`,
+          ),
+        ),
+    );
+    return await updateRuntimeUsageRow(
+      tx,
+      runtimeId,
+      (predicate) =>
+        tx
+          .update(runtimes)
+          .set({
+            usageProbeBlockedAt: sql`CASE WHEN ${exactOwner} THEN NULL ELSE ${runtimes.usageProbeBlockedAt} END`,
+          })
+          .where(predicate)
+          .returning({ id: runtimes.id }),
+      { nonWaiting: authority !== undefined },
+    );
+  };
+  if (authority) await withDbRetry(() => authority.runFenced(db, unblock), usageWriteRetry);
+  else await db.transaction(unblock);
 }
 
 /**
@@ -1358,12 +1409,28 @@ export async function maybeProbeClaudeUsage(
       taskId: agents.taskId,
       count: runtimes.eventsSinceLastUsageProbe,
       lastProbeAt: runtimes.lastUsageProbeAt,
+      blockedAt: runtimes.usageProbeBlockedAt,
+      executionGeneration: agents.executionGeneration,
+      turnIncarnationId: agents.turnIncarnationId,
     })
     .from(agents)
     .leftJoin(runtimes, eq(runtimes.id, agents.runtimeId))
     .where(eq(agents.id, agentId))
     .limit(1);
   if (agentRow?.agentConfig.type !== "claude" || agentRow.runtimeId !== runtimeId) return;
+  if (agentRow.blockedAt) {
+    // Only a model reply from the current Claude incarnation lifts the block
+    // a probe without quota access set; nothing else counts toward a probe.
+    if (signal.type !== "AgentMessage" && signal.type !== "SubagentMessage") return;
+    const generation = signal.executionGeneration ?? 0;
+    const incarnation = "spawnIncarnationId" in signal ? signal.spawnIncarnationId : undefined;
+    if (
+      agentRow.executionGeneration !== generation ||
+      (incarnation !== undefined && agentRow.turnIncarnationId !== incarnation)
+    )
+      return;
+    await clearUsageProbeBlock(db, runtimeId, agentId, generation, incarnation, authority);
+  }
   let unfenced = unfencedUsageVolumes.get(db);
   if (!authority && !unfenced) {
     unfenced = new Map();
@@ -8718,6 +8785,36 @@ async function handleRuntimeSignalCore(
         }
         case "RuntimeOperationFailed": {
           const { scope } = signal;
+          if (signal.operation === "usage_probe" && signal.cause === "access_missing") {
+            // An expected rejection for a signed-out or quota-less Claude
+            // login. Only the probe this session actually sent blocks further
+            // probes; a retired probe's late result blocks nothing.
+            recordRejection(span, "usage_probe_access_missing");
+            if (scope.kind === "command") {
+              await runAdmittedSignalWriter(async (tx) => {
+                const [runtime] = await tx
+                  .select({ sentSeq: runtimes.usageProbeSentSeq })
+                  .from(runtimes)
+                  .where(eq(runtimes.id, runtimeId))
+                  .limit(1);
+                const sentSeq = runtime?.sentSeq;
+                if (
+                  sentSeq === null ||
+                  sentSeq === undefined ||
+                  scope.commandId !== usageProbeCommandId(runtimeId, sentSeq)
+                )
+                  return;
+                await tx
+                  .update(runtimes)
+                  .set({
+                    usageProbeBlockedAt: sql`date_trunc('milliseconds', now())`,
+                    usageProbeDueAt: null,
+                  })
+                  .where(and(eq(runtimes.id, runtimeId), eq(runtimes.usageProbeSentSeq, sentSeq)));
+              });
+            }
+            break;
+          }
           recordError(
             span,
             new Error(signal.error),

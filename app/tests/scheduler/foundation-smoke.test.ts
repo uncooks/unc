@@ -294,6 +294,22 @@ describe("durable scheduler foundation", () => {
   it("marks only reconciled accepted sessions ready and ignores old closes", async () => {
     const authority = sessionAuthority(runtimeId, "connection-1", 1);
     const ctx = testSignalContext({ isSocketValid: () => true });
+    const blockedAt = new Date("2030-01-02T09:00:00Z");
+    await db
+      .update(runtimes)
+      .set({ usageProbeBlockedAt: blockedAt, usageProbeSentSeq: 4, usageProbeSeq: 4 })
+      .where(eq(runtimes.id, runtimeId));
+    const usageProbe = async () => {
+      const [row] = await db
+        .select({
+          blockedAt: runtimes.usageProbeBlockedAt,
+          sentSeq: runtimes.usageProbeSentSeq,
+          seq: runtimes.usageProbeSeq,
+        })
+        .from(runtimes)
+        .where(eq(runtimes.id, runtimeId));
+      return row;
+    };
     expect(localReadySessions()).toEqual([]);
     await markReconciledRuntimeReady(
       db,
@@ -311,6 +327,8 @@ describe("durable scheduler foundation", () => {
       ctx,
     );
     expect(localReadySessions()).toEqual([]);
+    // An unreconciled session leaves the usage-probe block and its witness.
+    expect(await usageProbe()).toEqual({ blockedAt, sentSeq: 4, seq: 4 });
     await markReconciledRuntimeReady(
       db,
       authority,
@@ -318,6 +336,22 @@ describe("durable scheduler foundation", () => {
       ctx,
     );
     expect(localReadySessions()).toEqual([session()]);
+    expect(await usageProbe()).toEqual({ blockedAt: null, sentSeq: null, seq: 5 });
+    // A resnapshot on the already-ready session keeps a block set since.
+    await db
+      .update(runtimes)
+      .set({ usageProbeBlockedAt: blockedAt, usageProbeSentSeq: 5 })
+      .where(eq(runtimes.id, runtimeId));
+    await setRuntimeStateStream(db, runtimeId, { epoch: "epoch", sequence: 4 });
+    expect(
+      await markReconciledRuntimeReady(
+        db,
+        authority,
+        { connectionId: "connection-1", streamEpoch: "epoch", stateSequenceHighWater: 4 },
+        ctx,
+      ),
+    ).toBe(true);
+    expect(await usageProbe()).toEqual({ blockedAt, sentSeq: 5, seq: 5 });
     markRuntimeReady(runtimeId, "connection-2", 2);
     markRuntimeUnready(runtimeId, "connection-1", 1);
     expect(localReadySessions()[0]?.connectionId).toBe("connection-2");

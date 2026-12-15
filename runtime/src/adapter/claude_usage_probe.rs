@@ -10,9 +10,11 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 
+use super::claude::ClaudeScreenParser;
 use super::claude_reset_parse;
+use super::ScreenParser;
 use crate::pty::{PtySession, ReaderEnd};
-use crate::types::Result;
+use crate::types::{AgentErrorKind, Result, RuntimeFailureCause};
 
 /// One window of utilisation parsed from `/usage`'s TUI output.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +59,91 @@ pub enum ExitReason {
     WriteFailed(std::io::ErrorKind),
     /// PTY output ended before stability (not proof of child exit).
     PtyClosed,
+    /// The opened panel stayed stable without quota after Claude showed it is
+    /// signed out (its footer or an auth-failure banner, on any frame).
+    SignedOut,
+    /// The opened panel stayed stable saying it has no limits for this
+    /// sign-in, or that it could not load them.
+    NoQuota,
+}
+
+/// What the `/usage` panel shows. Classified from screen chrome only; the
+/// diagnostic carries the variant, never the text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum UsagePanel {
+    #[default]
+    NotOpened,
+    /// Claude is still fetching the quota.
+    Loading,
+    /// The Settings panel is open on screen.
+    Shown,
+    /// "No usage limits to show for this sign-in."
+    NoLimits,
+    /// "Couldn't load usage data".
+    LoadFailed,
+}
+
+impl UsagePanel {
+    fn classify(screen: &str) -> Self {
+        let (mut loading, mut no_limits, mut load_failed, mut shown) = (false, false, false, false);
+        for line in screen.lines().map(str::trim) {
+            loading |=
+                line.starts_with("Loading usage data") || line.starts_with("Refreshing usage");
+            no_limits |= line == "No usage limits to show for this sign-in.";
+            load_failed |= line.starts_with("Couldn't load usage data");
+            // The Settings tab row: `Settings  Status   Config   Usage   Stats`.
+            shown |= line
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .windows(3)
+                .any(|tabs| tabs == ["Status", "Config", "Usage"]);
+        }
+        if loading {
+            Self::Loading
+        } else if no_limits {
+            Self::NoLimits
+        } else if load_failed {
+            Self::LoadFailed
+        } else if shown {
+            Self::Shown
+        } else {
+            Self::NotOpened
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::NotOpened => "not opened",
+            Self::Loading => "loading",
+            Self::Shown => "shown",
+            Self::NoLimits => "no limits",
+            Self::LoadFailed => "load failed",
+        }
+    }
+}
+
+/// How the probe's child ended once the loop was done with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Teardown {
+    /// The child had already exited.
+    NotNeeded,
+    /// Esc and the double Ctrl-C ended it.
+    Exited,
+    /// It ignored them and was killed and reaped.
+    Killed,
+    /// It was killed but not reaped within the grace.
+    Unreaped,
+}
+
+impl Teardown {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NotNeeded => "not needed",
+            Self::Exited => "exited",
+            Self::Killed => "killed",
+            Self::Unreaped => "unreaped",
+        }
+    }
 }
 
 /// Full outcome of a probe run, including diagnostics needed to figure out
@@ -68,14 +155,32 @@ pub struct ProbeOutcome {
     elapsed_ms: u64,
     usage_sent: bool,
     saw_quota_label: bool,
+    signed_out: bool,
+    panel: UsagePanel,
     reader_end: Option<ReaderEnd>,
     child_status: String,
+    teardown: Teardown,
 }
 
 impl ProbeOutcome {
+    /// The typed cause the empty outcome is reported with.
+    pub fn failure_cause(&self) -> RuntimeFailureCause {
+        match self.exit_reason {
+            ExitReason::SignedOut => RuntimeFailureCause::AccessMissing,
+            ExitReason::NoQuota if self.panel == UsagePanel::LoadFailed => {
+                RuntimeFailureCause::ProviderUnavailable
+            }
+            ExitReason::NoQuota => RuntimeFailureCause::AccessMissing,
+            ExitReason::Timeout => RuntimeFailureCause::Timeout,
+            ExitReason::Stable | ExitReason::WriteFailed(_) | ExitReason::PtyClosed => {
+                RuntimeFailureCause::Unknown
+            }
+        }
+    }
+
     pub fn empty_diagnostic(&self) -> String {
         format!(
-            "Claude usage probe returned no parseable windows ({:?}, {}ms; /usage write={}, PTY reader={}, child={}, bytes={}, quota label seen={})",
+            "Claude usage probe returned no parseable windows ({:?}, {}ms; /usage write={}, PTY reader={}, child={}, bytes={}, quota label seen={}, signed out={}, usage panel={}, teardown={})",
             self.exit_reason, self.elapsed_ms,
             match self.exit_reason {
                 ExitReason::WriteFailed(_) => "failed",
@@ -89,6 +194,7 @@ impl ProbeOutcome {
                 None => "no end observed".to_string(),
             },
             self.child_status, self.total_bytes, self.saw_quota_label,
+            self.signed_out, self.panel.label(), self.teardown.label(),
         )
     }
 }
@@ -97,9 +203,47 @@ impl ProbeOutcome {
 struct SampleCapture {
     best: ParsedUsage,
     saw_quota_label: bool,
+    /// Sticky: opening the panel erases the footer that proved it.
+    signed_out: bool,
+    panel: UsagePanel,
 }
 
 impl SampleCapture {
+    /// Any frame, from spawn on: does Claude show it is signed out?
+    fn observe_auth(&mut self, screen: &str) {
+        let parser = ClaudeScreenParser;
+        self.signed_out |= parser.live_auth_footer(screen)
+            || screen.lines().any(|line| {
+                parser
+                    .classify_error(line)
+                    .is_some_and(|error| error.kind == AgentErrorKind::AuthFailure)
+            });
+    }
+
+    /// A frame after `/usage`: record what the panel shows. Once opened, the
+    /// panel is never demoted to not opened.
+    fn observe_panel(&mut self, screen: &str) {
+        let panel = UsagePanel::classify(screen);
+        self.panel = match (panel, self.panel) {
+            (UsagePanel::NotOpened, UsagePanel::NotOpened) => UsagePanel::NotOpened,
+            (UsagePanel::NotOpened, _) => UsagePanel::Shown,
+            (panel, _) => panel,
+        };
+    }
+
+    /// For a stable frame after `/usage`: positive evidence that no quota
+    /// will come. Signed-out evidence wins over the panel's own message.
+    fn verdict(&self) -> Option<ExitReason> {
+        if self.saw_quota_label || self.panel == UsagePanel::Loading {
+            return None;
+        }
+        if self.signed_out {
+            return Some(ExitReason::SignedOut);
+        }
+        matches!(self.panel, UsagePanel::NoLimits | UsagePanel::LoadFailed)
+            .then_some(ExitReason::NoQuota)
+    }
+
     /// Retain a single frame, not a combination of windows from different renders.
     fn observe(&mut self, screen: &str) -> bool {
         let parsed = parse_usage_screen(screen);
@@ -152,13 +296,25 @@ const STARTUP_WAIT: Duration = Duration::from_secs(3);
 const EXIT_GRACE: Duration = Duration::from_secs(1);
 /// How long the reap after SIGKILL may take before the probe gives up on it.
 const REAP_GRACE: Duration = Duration::from_secs(2);
+/// How long Claude gets to close the `/usage` panel on Esc; with the panel
+/// open it ignores the double Ctrl-C.
+const ESC_SETTLE: Duration = Duration::from_millis(200);
 
 /// Run the probe: spawn `claude` in `cwd`, send `/usage`, capture and parse.
 /// Returns `ProbeOutcome` with the parsed result *and* enough context to
 /// diagnose empty results. The caller is responsible for translating empty
 /// results into a "no signal emitted" outcome.
 pub async fn run_probe(cwd: &Path) -> Result<ProbeOutcome> {
-    probe_in("claude", cwd, &Default::default(), STARTUP_WAIT).await
+    run_probe_with_env(cwd, &Default::default()).await
+}
+
+/// [`run_probe`] with an explicit spawn environment; its `CLAUDE_CONFIG_DIR`
+/// selects the Claude login the probe reads.
+pub async fn run_probe_with_env(
+    cwd: &Path,
+    spawn_env: &crate::kbs::SecretMap,
+) -> Result<ProbeOutcome> {
+    probe_in("claude", cwd, spawn_env, STARTUP_WAIT).await
 }
 
 async fn probe_in(
@@ -241,8 +397,10 @@ async fn collect_probe(
                 parser.process(&bytes);
                 let cur = parser.screen().contents();
                 if cur != last_screen {
+                    capture.observe_auth(&cur);
                     if sent_usage {
                         current_complete = capture.observe(&cur);
+                        capture.observe_panel(&cur);
                     }
                     last_screen = cur;
                     last_change = Instant::now();
@@ -255,9 +413,15 @@ async fn collect_probe(
             Err(_) => {} // recv timeout; continue loop
         }
 
-        if sent_usage && last_change.elapsed() >= stable_threshold && current_complete {
-            exit_reason = ExitReason::Stable;
-            break;
+        if sent_usage && last_change.elapsed() >= stable_threshold {
+            if current_complete {
+                exit_reason = ExitReason::Stable;
+                break;
+            }
+            if let Some(reason) = capture.verdict() {
+                exit_reason = reason;
+                break;
+            }
         }
     }
 
@@ -289,15 +453,20 @@ async fn collect_probe(
         "claude /usage probe: loop done"
     );
 
-    if !matches!(exited, Some(Ok(_))) {
-        teardown(&mut session).await;
-    }
+    let teardown = if matches!(exited, Some(Ok(_))) {
+        Teardown::NotNeeded
+    } else {
+        teardown(&mut session).await
+    };
 
     ProbeOutcome {
         parsed,
         reader_end,
         child_status,
         saw_quota_label: capture.saw_quota_label,
+        signed_out: capture.signed_out,
+        panel: capture.panel,
+        teardown,
         exit_reason,
         total_bytes,
         elapsed_ms,
@@ -305,31 +474,37 @@ async fn collect_probe(
     }
 }
 
-/// Two Ctrl-Cs (Claude exits the REPL on double-Ctrl-C), the exit grace, then
-/// SIGKILL and a bounded reap. Every step has a deadline: the caller reports
-/// the probe only after this returns.
-async fn teardown(session: &mut PtySession) {
+/// Esc to close the `/usage` panel, two Ctrl-Cs (Claude exits the REPL on
+/// double-Ctrl-C), the exit grace, then SIGKILL and a bounded reap. Every step
+/// has a deadline: the caller reports the probe only after this returns.
+async fn teardown(session: &mut PtySession) -> Teardown {
     let interrupt = async {
+        let _ = session.write_all(b"\x1b").await;
+        tokio::time::sleep(ESC_SETTLE).await;
         let _ = session.send_interrupt().await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         let _ = session.send_interrupt().await;
     };
     let _ = tokio::time::timeout(EXIT_GRACE, interrupt).await;
     if let Ok(Ok(_)) = tokio::time::timeout(EXIT_GRACE, session.child.wait()).await {
-        return;
+        return Teardown::Exited;
     }
     if let Err(error) = session.child.start_kill() {
         tracing::warn!(%error, "claude /usage probe: SIGKILL failed");
     }
     match tokio::time::timeout(REAP_GRACE, session.child.wait()).await {
-        Ok(Ok(_)) => {}
+        Ok(Ok(_)) => Teardown::Killed,
         Ok(Err(error)) => {
             tracing::warn!(%error, "claude /usage probe: reaping the killed child failed");
+            Teardown::Unreaped
         }
-        Err(_) => tracing::warn!(
-            grace_secs = REAP_GRACE.as_secs(),
-            "claude /usage probe: killed child did not reap in time"
-        ),
+        Err(_) => {
+            tracing::warn!(
+                grace_secs = REAP_GRACE.as_secs(),
+                "claude /usage probe: killed child did not reap in time"
+            );
+            Teardown::Unreaped
+        }
     }
 }
 
@@ -631,11 +806,224 @@ printf 'Current week (Sonnet only)\n26%% used\nResets Apr 30, 3am (UTC)\n'
         assert!(outcome.parsed.is_empty());
         let diagnostic = outcome.empty_diagnostic();
         assert!(diagnostic.contains("child=still running"), "{diagnostic}");
+        assert!(diagnostic.contains("teardown=killed"), "{diagnostic}");
         assert_eq!(
             nix::sys::signal::kill(pid, None),
             Err(nix::errno::Errno::ESRCH),
             "the killed child is reaped"
         );
+    }
+
+    /// A real Claude 2.1.346 signed out: the footer before `/usage`, then the
+    /// Usage tab with no quota. Replayed frame by frame as the probe sees it.
+    #[test]
+    fn signed_out_recording_ends_with_signed_out_verdict() {
+        let cast = include_str!("../../tests/fixtures/claude_usage_signed_out/session.cast");
+        let mut lines = cast.lines();
+        let header: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(
+            (header["width"].as_u64(), header["height"].as_u64()),
+            (
+                Some(u64::from(crate::pty::PTY_COLS)),
+                Some(u64::from(crate::pty::PTY_ROWS))
+            )
+        );
+        let mut parser = vt100::Parser::new(crate::pty::PTY_ROWS, crate::pty::PTY_COLS, 0);
+        let mut capture = SampleCapture::default();
+        let mut sent_usage = false;
+        for line in lines {
+            let event: (f64, String, String) = serde_json::from_str(line).unwrap();
+            match event.1.as_str() {
+                "i" => {
+                    assert_eq!(event.2, "/usage\r");
+                    sent_usage = true;
+                }
+                "o" => {
+                    parser.process(event.2.as_bytes());
+                    let screen = parser.screen().contents();
+                    capture.observe_auth(&screen);
+                    if sent_usage {
+                        assert!(!capture.observe(&screen));
+                        capture.observe_panel(&screen);
+                    }
+                }
+                other => panic!("unexpected event kind {other}"),
+            }
+        }
+        assert!(sent_usage);
+        assert!(capture.signed_out);
+        assert_eq!(capture.panel, UsagePanel::Shown);
+        assert!(!capture.saw_quota_label);
+        assert!(capture.best.is_empty());
+        assert!(matches!(capture.verdict(), Some(ExitReason::SignedOut)));
+    }
+
+    /// A signed-out child that opens the panel ends on the verdict, not the
+    /// 15s budget; teardown reports whether Ctrl-C ended it or SIGKILL did.
+    #[tokio::test]
+    async fn signed_out_live_pty_ends_promptly_with_bounded_teardown() {
+        for (trap, ending, expected) in [
+            ("trap '' INT", "exec sleep 30", Teardown::Killed),
+            ("trap 'exit 0' INT", "sleep 30", Teardown::Exited),
+        ] {
+            let script = format!(
+                "{trap}; printf '  \\342\\217\\265\\342\\217\\265 bypass permissions on \\302\\267 Not logged in \\302\\267 Run /login\\n'; \
+                 IFS= read -r cmd && [ \"$cmd\" = /usage ] || exit 1; \
+                 printf '  Settings  Status   Config   Usage   Stats\\n  Session\\n  Estimated cost: SECRET\\n'; {ending}"
+            );
+            let (session, rx) = PtySession::spawn("/bin/sh", &["-c".into(), script], None, &[])
+                .await
+                .unwrap();
+            let pid =
+                nix::unistd::Pid::from_raw(i32::try_from(session.child.id().unwrap()).unwrap());
+            let started = Instant::now();
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(10),
+                collect_probe(session, rx, Duration::ZERO),
+            )
+            .await
+            .expect("probe ends and tears down within its deadlines");
+
+            assert!(
+                matches!(outcome.exit_reason, ExitReason::SignedOut),
+                "{}",
+                outcome.empty_diagnostic()
+            );
+            assert!(started.elapsed() < Duration::from_secs(8));
+            assert!(outcome.parsed.is_empty());
+            assert_eq!(outcome.teardown, expected);
+            assert_eq!(outcome.failure_cause(), RuntimeFailureCause::AccessMissing);
+            let diagnostic = outcome.empty_diagnostic();
+            for field in [
+                "signed out=true",
+                "usage panel=shown",
+                &format!("teardown={}", expected.label()),
+            ] {
+                assert!(diagnostic.contains(field), "{diagnostic}");
+            }
+            assert!(!diagnostic.contains("SECRET"), "{diagnostic}");
+            assert_eq!(
+                nix::sys::signal::kill(pid, None),
+                Err(nix::errno::Errno::ESRCH),
+                "the child is reaped"
+            );
+        }
+    }
+
+    #[test]
+    fn panel_and_auth_evidence_decide_the_early_verdict() {
+        const FOOTER: &str = "  ⏵⏵ bypass permissions on · Not logged in · Run /login";
+        const TABS: &str = "  Settings  Status   Config   Usage   Stats";
+        let panel = |body: &str| format!("{TABS}\n  {body}");
+        let loading = panel("Loading usage data…");
+        let shown = panel("Session");
+        let no_limits = panel("No usage limits to show for this sign-in.");
+        let load_failed = panel("Couldn't load usage data · r to retry");
+        let quota = panel("Current session\n  10% used");
+        // (frames before `/usage`, frames after, panel, verdict, cause)
+        let cases: [(
+            &[&str],
+            Vec<&str>,
+            UsagePanel,
+            Option<&str>,
+            RuntimeFailureCause,
+        ); 9] = [
+            (
+                &[],
+                vec!["❯ /usage"],
+                UsagePanel::NotOpened,
+                None,
+                RuntimeFailureCause::Unknown,
+            ),
+            (
+                &[FOOTER],
+                vec![&loading],
+                UsagePanel::Loading,
+                None,
+                RuntimeFailureCause::Unknown,
+            ),
+            (
+                &[],
+                vec![&shown],
+                UsagePanel::Shown,
+                None,
+                RuntimeFailureCause::Unknown,
+            ),
+            (
+                &[],
+                vec![&shown, ""],
+                UsagePanel::Shown,
+                None,
+                RuntimeFailureCause::Unknown,
+            ),
+            (
+                &[FOOTER],
+                vec![&shown],
+                UsagePanel::Shown,
+                Some("SignedOut"),
+                RuntimeFailureCause::AccessMissing,
+            ),
+            (
+                &[],
+                vec![&no_limits],
+                UsagePanel::NoLimits,
+                Some("NoQuota"),
+                RuntimeFailureCause::AccessMissing,
+            ),
+            (
+                &[],
+                vec![&loading, &load_failed],
+                UsagePanel::LoadFailed,
+                Some("NoQuota"),
+                RuntimeFailureCause::ProviderUnavailable,
+            ),
+            (
+                &[FOOTER],
+                vec![&load_failed],
+                UsagePanel::LoadFailed,
+                Some("SignedOut"),
+                RuntimeFailureCause::AccessMissing,
+            ),
+            (
+                &[FOOTER],
+                vec![&quota],
+                UsagePanel::Shown,
+                None,
+                RuntimeFailureCause::Unknown,
+            ),
+        ];
+        for (before, after, expected_panel, expected_verdict, cause) in cases {
+            let mut capture = SampleCapture::default();
+            for frame in before {
+                capture.observe_auth(frame);
+            }
+            for frame in &after {
+                capture.observe_auth(frame);
+                capture.observe(frame);
+                capture.observe_panel(frame);
+            }
+            assert_eq!(capture.panel, expected_panel, "{after:?}");
+            let verdict = capture.verdict();
+            assert_eq!(
+                verdict.map(|reason| format!("{reason:?}")).as_deref(),
+                expected_verdict,
+                "{before:?} {after:?}"
+            );
+            let outcome = ProbeOutcome {
+                parsed: ParsedUsage::default(),
+                exit_reason: verdict.unwrap_or(ExitReason::Stable),
+                total_bytes: 0,
+                elapsed_ms: 0,
+                usage_sent: true,
+                saw_quota_label: capture.saw_quota_label,
+                signed_out: capture.signed_out,
+                panel: capture.panel,
+                reader_end: None,
+                child_status: "still running".into(),
+                teardown: Teardown::Exited,
+            };
+            assert_eq!(outcome.failure_cause(), cause, "{before:?} {after:?}");
+        }
     }
 
     #[test]
@@ -649,7 +1037,7 @@ printf 'Current week (Sonnet only)\n26%% used\nResets Apr 30, 3am (UTC)\n'
 
     #[test]
     fn empty_failure_is_bounded_and_distinguishes_probe_stages() {
-        for (reason, sent, reader, write, end, frame, label) in [
+        for (reason, sent, reader, write, end, frame, label, cause) in [
             (
                 ExitReason::PtyClosed,
                 false,
@@ -658,6 +1046,7 @@ printf 'Current week (Sonnet only)\n26%% used\nResets Apr 30, 3am (UTC)\n'
                 "EOF",
                 "",
                 false,
+                RuntimeFailureCause::Unknown,
             ),
             (
                 ExitReason::WriteFailed(std::io::ErrorKind::BrokenPipe),
@@ -667,6 +1056,7 @@ printf 'Current week (Sonnet only)\n26%% used\nResets Apr 30, 3am (UTC)\n'
                 "no end observed",
                 "",
                 false,
+                RuntimeFailureCause::Unknown,
             ),
             (
                 ExitReason::PtyClosed,
@@ -679,6 +1069,7 @@ printf 'Current week (Sonnet only)\n26%% used\nResets Apr 30, 3am (UTC)\n'
                 "read error Other (errno 5)",
                 "Current session\nSECRET",
                 true,
+                RuntimeFailureCause::Unknown,
             ),
             (
                 ExitReason::Timeout,
@@ -688,32 +1079,62 @@ printf 'Current week (Sonnet only)\n26%% used\nResets Apr 30, 3am (UTC)\n'
                 "no end observed",
                 "SECRET",
                 false,
+                RuntimeFailureCause::Timeout,
+            ),
+            (
+                ExitReason::SignedOut,
+                true,
+                None,
+                "completed",
+                "no end observed",
+                "SECRET\n  ⏵⏵ bypass permissions on · Not logged in · Run /login",
+                false,
+                RuntimeFailureCause::AccessMissing,
+            ),
+            (
+                ExitReason::Stable,
+                true,
+                None,
+                "completed",
+                "no end observed",
+                "SECRET",
+                false,
+                RuntimeFailureCause::Unknown,
             ),
         ] {
             let mut capture = SampleCapture::default();
+            capture.observe_auth(frame);
             capture.observe(frame);
+            capture.observe_panel(frame);
             assert!(capture.best.is_empty());
-            let diagnostic = ProbeOutcome {
+            let outcome = ProbeOutcome {
                 parsed: capture.best,
                 exit_reason: reason,
                 total_bytes: frame.len(),
                 elapsed_ms: 3900,
                 usage_sent: sent,
                 saw_quota_label: capture.saw_quota_label,
+                signed_out: capture.signed_out,
+                panel: capture.panel,
                 reader_end: reader,
                 child_status: "still running".into(),
-            }
-            .empty_diagnostic();
+                teardown: Teardown::Unreaped,
+            };
+            assert_eq!(outcome.failure_cause(), cause);
+            let diagnostic = outcome.empty_diagnostic();
             for expected in [
                 format!("{reason:?}"),
                 format!("/usage write={write}"),
                 format!("PTY reader={end}"),
                 format!("quota label seen={label}"),
                 "child=still running".into(),
+                format!("signed out={}", matches!(reason, ExitReason::SignedOut)),
+                "usage panel=not opened".into(),
+                "teardown=unreaped".into(),
             ] {
                 assert!(diagnostic.contains(&expected), "{diagnostic}");
             }
-            assert!(diagnostic.len() < 256 && !diagnostic.contains("SECRET"));
+            assert!(diagnostic.len() < 320 && !diagnostic.contains("SECRET"));
         }
     }
 
