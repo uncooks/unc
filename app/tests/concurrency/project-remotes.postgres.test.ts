@@ -59,6 +59,7 @@ import {
 } from "@/server/git/remote-webhook-receiver";
 import type { RemoteHookConsumer } from "@/server/git/remote-hook-contracts";
 import { authorityForRuntime, markRuntimeReady } from "@/server/runtime/connection";
+import * as runtimeConnections from "@/server/runtime/connection";
 import {
   controlPlaneToRuntimeMessageSchema,
   REPOSITORY_BOUND_HOOKS_CAPABILITY,
@@ -1023,7 +1024,14 @@ describePostgres("project remote storage", () => {
         if (command.type !== "ProviderOp") throw new Error("Unexpected activation command");
         // Execute the real relayed owner fence at the socket send boundary, then
         // supply the provider response. The operator process has no local socket.
-        await request.dispatchFence?.(() => ops.push(command.op));
+        const ready = vi
+          .spyOn(runtimeConnections, "localReadySessions")
+          .mockReturnValue([presence]);
+        try {
+          await request.dispatchFence?.(() => ops.push(command.op));
+        } finally {
+          ready.mockRestore();
+        }
         return {
           v: RUNTIME_PROTOCOL_VERSION,
           kind: "commandAck",
@@ -1068,6 +1076,7 @@ describePostgres("project remote storage", () => {
       await ownerReplica.start();
       const unknown = await activate();
       expect(unknown).toEqual([]);
+      expect(ops).toHaveLength(1);
       const held = await release(unknown);
       expect(held.status, held.stderr).toBe(1);
       expect(held.stderr).toContain("not definitively superseded");
