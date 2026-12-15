@@ -827,6 +827,11 @@ describePostgres("retirement producer fences", () => {
                   type: "GitPush",
                   agentId: String(coordinator.id),
                   repoUrl,
+                  verifiedOwner: {
+                    provider: "github",
+                    forgeOrigin: new URL(repoUrl).origin,
+                    repositoryId: "7",
+                  },
                   branch: coordinator.branchName,
                   pushId,
                   prePushHookTimeoutSecs: 60,

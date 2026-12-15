@@ -120,8 +120,9 @@ pub fn canonical_origin(value: &str) -> Result<String, String> {
 }
 pub fn ssh_origin(repo_url: &str) -> Result<String, String> {
     canonical_server_url(repo_url)?;
-    let ssh = crate::repo::https_to_ssh_url(&canonical_server_url(repo_url)?)
-        .map_err(|_| "secret_binding_mismatch")?;
+    let endpoint =
+        crate::repo::effective_git_endpoint(repo_url).map_err(|_| "secret_binding_mismatch")?;
+    let ssh = crate::repo::https_to_ssh_url(&endpoint).map_err(|_| "secret_binding_mismatch")?;
     let host = ssh
         .strip_prefix("git@")
         .and_then(|s| s.split_once(':'))

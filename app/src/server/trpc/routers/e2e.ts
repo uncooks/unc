@@ -3,7 +3,7 @@ import { MAX_RUNTIME_AGENTS } from "@/lib/runtime-limits";
 import { releaseApprovedPlan as releaseApprovedPlanInternal } from "@/server/engine/plan";
 import { e2eFixturesEnabled } from "@/lib/e2e-mode";
 import { forgeAutomationChoicesSchema } from "@/lib/forge-automation";
-import { computeLast4, gitTokenBinding, sealSecret } from "@/lib/sealed-secret";
+import { computeLast4, gitTransportTokenBinding, sealSecret } from "@/lib/sealed-secret";
 import { executionPolicyFields, withTaskExecutionPolicy } from "@/lib/task-policy";
 import {
   seedMemoryApplicationFixture,
@@ -366,7 +366,12 @@ async function sealFixtureGitToken(
 ) {
   const key = await (await brokerFor(db, accountId)).publicKey(accountId);
   return {
-    envelope: await sealSecret(key.publicKey, key.kid, plaintext, gitTokenBinding(repoUrl)),
+    envelope: await sealSecret(
+      key.publicKey,
+      key.kid,
+      plaintext,
+      gitTransportTokenBinding(repoUrl),
+    ),
     last4: computeLast4(plaintext),
   };
 }

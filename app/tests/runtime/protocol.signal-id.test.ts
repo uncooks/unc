@@ -333,9 +333,9 @@ describe("signalEnvelopeSchema — receipt identity", () => {
     ).toBe(false);
   });
 
-  it("rejects the previous protocol version (v: 12) even when otherwise well formed", () => {
+  it("rejects protocol v35 even when otherwise well formed", () => {
     expect(
-      signalEnvelopeSchema.safeParse({ v: 12, kind: "signal", signalId: TEST_SIGNAL_ID, signal })
+      signalEnvelopeSchema.safeParse({ v: 35, kind: "signal", signalId: TEST_SIGNAL_ID, signal })
         .success,
     ).toBe(false);
   });
