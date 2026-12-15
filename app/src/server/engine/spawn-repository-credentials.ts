@@ -311,8 +311,7 @@ export async function readSpawnCredentialUse(
       ),
     );
   if (
-    !effect ||
-    effect.state !== "leased" ||
+    effect?.state !== "leased" ||
     effect.attemptState === "dispatched" ||
     effect.dispatchedAt !== null ||
     effect.connectionSeq !== null ||
