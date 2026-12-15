@@ -226,6 +226,12 @@ impl HttpProtocolCtx {
                         )
                         .await;
                 }
+                stop @ SupervisorMsg::Stop { .. } => {
+                    // Keep the command in FIFO order, but don't start a
+                    // refresh once the driver has taken Stop from the channel.
+                    self.signal_tx.stop_resource_refresh();
+                    buffered_commands.push_back(stop);
+                }
                 message => buffered_commands.push_back(message),
             }
         }
@@ -241,9 +247,14 @@ impl HttpProtocolCtx {
             None => self.cmd_rx.recv().await,
         };
         if matches!(message, Some(SupervisorMsg::Stop { .. })) {
-            self.stop_requested.store(true, Ordering::Release);
+            self.note_stop_requested();
         }
         message
+    }
+
+    pub(crate) fn note_stop_requested(&self) {
+        self.signal_tx.stop_resource_refresh();
+        self.stop_requested.store(true, Ordering::Release);
     }
 
     /// Retract a held input in this spawn. Dispatched inputs are absent from
@@ -903,6 +914,7 @@ async fn idle_wait_loop(
         tokio::select! {
             msg = cmd_rx.recv() => match msg {
                 Some(SupervisorMsg::Stop { reason }) => {
+                    signal_tx.stop_resource_refresh();
                     tracing::info!(agent = %agent_id, ?reason, "http idle: stop received");
                     break;
                 }

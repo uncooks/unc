@@ -1277,6 +1277,107 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn http_graceful_stop_disarms_refresh_before_provider_shutdown_finishes() {
+        use crate::engine::{
+            agent_supervisor::{LiveSessionFacts, SupervisorMsg},
+            http_supervisor::HttpProtocolCtx,
+        };
+        use std::{collections::VecDeque, sync::atomic::AtomicBool};
+
+        for buffered in [false, true] {
+            let h = RefreshHarness::new().await;
+            h.spawn(2).await;
+            h.set_reading(100, None);
+            tokio::time::advance(RESOURCE_REFRESH_INTERVAL).await;
+            assert_eq!(h.through().await, 2, "the running agent refreshes");
+
+            let (commands, cmd_rx) = mpsc::unbounded_channel();
+            let agent_id = AgentId::new("41");
+            let (status_tx, _) = watch::channel(AgentRecord {
+                id: agent_id.clone(),
+                execution_generation: Some(7),
+                spawn_incarnation_id: Some(h.incarnation),
+                turn_epoch: None,
+                last_turn_epoch: 2,
+                pending_delivery_ids: vec![],
+                delivery_dispositions: vec![],
+                adapter: "opencode".into(),
+                state: AgentState::Working(None),
+                pid: Some(42),
+                worktree_name: None,
+                worktree_path: None,
+                last_activity: std::time::SystemTime::now(),
+            });
+            let stop_requested = Arc::new(AtomicBool::new(false));
+            let mut ctx = HttpProtocolCtx {
+                mcp_readiness: None,
+                agent_id,
+                execution_generation: Some(7),
+                adapter_name: "opencode".into(),
+                base_url: String::new(),
+                spawn_model: String::new(),
+                spawn_effort: None,
+                context_length: None,
+                auto_compact_tokens: 300_000,
+                worktree_path: None,
+                working_dir: h._work.path().into(),
+                scratch_dir: h._work.path().into(),
+                resume_session_id: None,
+                session_resume_policy: crate::types::SessionResumePolicy::Required,
+                codex_root: None,
+                fork_from: None,
+                cmd_rx,
+                signal_tx: h.publisher.clone(),
+                status_tx,
+                turn_epoch_counter: Arc::new(AtomicU64::new(2)),
+                protocol_failed: Arc::new(AtomicBool::new(false)),
+                stop_requested: stop_requested.clone(),
+                protocol_failure: Arc::new(Mutex::new(None)),
+                live_facts: Arc::new(LiveSessionFacts::default()),
+            };
+
+            tokio::time::advance(RESOURCE_REFRESH_INTERVAL - Duration::from_secs(1)).await;
+            h.set_reading(200, None);
+            commands.send(SupervisorMsg::Stop { reason: None }).unwrap();
+            let mut queue = VecDeque::new();
+            if buffered {
+                ctx.drain_pending_cancellations(&mut VecDeque::new(), &mut queue)
+                    .await;
+                assert!(h
+                    .publisher
+                    .resource_refresh_stop
+                    .as_ref()
+                    .unwrap()
+                    .is_cancelled());
+                assert!(
+                    !stop_requested.load(Ordering::Acquire),
+                    "buffering must not dispatch Stop"
+                );
+            }
+            let (finish, pending) = tokio::sync::oneshot::channel();
+            let mut graceful_stop = Box::pin(async {
+                assert!(matches!(
+                    ctx.recv_command(&mut queue).await,
+                    Some(SupervisorMsg::Stop { .. })
+                ));
+                pending.await.unwrap();
+            });
+            assert!(futures_util::poll!(graceful_stop.as_mut()).is_pending());
+            assert!(stop_requested.load(Ordering::Acquire));
+
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert_eq!(
+                h.through().await,
+                2,
+                "no refresh after the driver consumed Stop"
+            );
+            assert!(futures_util::poll!(graceful_stop.as_mut()).is_pending());
+            finish.send(()).unwrap();
+            graceful_stop.await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn resource_refresh_terminal_enqueue_allows_only_an_already_accepted_append() {
         for refresh_already_accepted in [false, true] {
             let h = RefreshHarness::new().await;
