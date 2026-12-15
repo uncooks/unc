@@ -247,6 +247,8 @@ export async function accountKeyConvergence(db: AppDbOrTx, accountId: string, re
         inArray(gitPushRequests.state, ["dispatching", "awaiting_result", "running"]),
         or(
           sql`${gitPushRequests.command}->'gitToken'->>'kid' = ${retiringKid}`,
+          sql`${gitPushRequests.command}->'probeCredential'->'gitToken'->>'kid' = ${retiringKid}`,
+          sql`${gitPushRequests.renewalCommand}->'body'->'probeCredential'->'gitToken'->>'kid' = ${retiringKid}`,
           sql`${gitPushRequests.renewalCommand}->'body'->'gitToken'->>'kid' = ${retiringKid}`,
         ),
       ),

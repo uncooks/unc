@@ -1,3 +1,4 @@
+import { resolveProjectConnections } from "@/server/git/connection";
 import { getUrlPolicy } from "@/server/routing/url-policy";
 import { externalUrlFor } from "@/lib/tenant-host";
 import { demandPushedResultCi } from "@/server/integrations/forge/ci-demand";
@@ -292,6 +293,8 @@ export async function recordSuccessfulPush(
   headSha: string,
   opts: {
     repositoryHeadAdvance?: boolean;
+    /** Landed SSH history is independently owned even when live PR coverage disappears. */
+    ssh?: true;
     pullRequestOwnerEffectId?: string | null;
     pushRequestId?: string;
     /** Repository identity frozen by the succeeded push, never a refreshed project. */
@@ -304,12 +307,6 @@ export async function recordSuccessfulPush(
     stillOwned?: (tx: AppDbOrTx) => Promise<boolean>;
   },
 ): Promise<"recorded" | "not-owned"> {
-  // Narrow HERE rather than trusting the callers: this is a shared tail, not an
-  // entry point. Every caller happens to abort on a falsy repo today, but that
-  // is three separate guards this function does not control — and it is reached
-  // only after a successful push, so a repo-less project can never legitimately
-  // arrive here.
-  const repo = requireRepo(project);
   const artifact = await recordBranchPushArtifact(db, {
     taskId,
     project,
@@ -318,9 +315,31 @@ export async function recordSuccessfulPush(
     branch: coordinator.branchName,
     headSha,
     repositoryHeadAdvance: opts.repositoryHeadAdvance,
+    ssh: opts.ssh,
     stillOwned: opts.stillOwned,
   });
   if (artifact === "not-owned") return "not-owned";
+  let stillOwned = opts.stillOwned;
+  if (opts.ssh) {
+    // PR operations have a separate, live authority requirement; a stored SSH
+    // source never authorizes forge publication.
+    const expected = opts.publicationRepository;
+    const mayPublish = async (tx: AppDbOrTx) => {
+      const [current] = await tx.select(projectRepoSelection()).from(projects)
+        .where(eq(projects.id, project.id)).limit(1);
+      if (!current || current.repoUrl !== expected.repoUrl ||
+          current.gitProvider !== expected.provider || !current.forgeRepoId ||
+          current.forgeRepoId !== expected.forgeRepoId) return false;
+      const [connection] = await resolveProjectConnections(tx, [current]);
+      return connection?.ready === true && connection.kind !== null &&
+        (await opts.stillOwned?.(tx)) === true;
+    };
+    if (!(await mayPublish(db))) return "recorded";
+    stillOwned = mayPublish;
+  }
+  const repo = requireRepo(project);
+  if (opts.ssh && (repo.repoUrl !== opts.publicationRepository.repoUrl ||
+      project.forgeRepoId !== opts.publicationRepository.forgeRepoId)) return "recorded";
   return autoCreatePullRequest(
     db,
     taskId,
@@ -329,12 +348,19 @@ export async function recordSuccessfulPush(
     coordinator,
     repo.defaultBranch,
     headSha,
-    opts.stillOwned,
+    stillOwned,
     opts.pullRequestOwnerEffectId,
     opts.actor === undefined ? { userId: task.createdBy } : opts.actor,
     opts.publicationRepository,
     opts.pushRequestId,
-  ).catch((error: Error) => {
+  ).then((result) => opts.ssh && result === "not-owned" ? "recorded" as const : result).catch((error: Error) => {
+    if (opts.ssh && (
+      error instanceof RoutingRetry ||
+      error instanceof FrozenForgeAuthorityStaleError ||
+      error instanceof ProjectRepositoryMismatchError ||
+      error instanceof RepoNotReadyError ||
+      !(await stillOwned?.(db))
+    )) return "recorded";
     if (
       error instanceof UnsentDispatchContentionError ||
       error instanceof ExternalAdmissionSupersededError ||
@@ -377,6 +403,7 @@ export async function recordBranchPushArtifact(
     taskId: string;
     project: RepoProject;
     repository: SourceRepositoryIdentity;
+    ssh?: true;
     agentId: number;
     branch: string;
     headSha: string;
@@ -395,7 +422,7 @@ export async function recordBranchPushArtifact(
   const branchUrl = `${branchBase}${branchSep}/tree/${encodeURIComponent(input.branch)}`;
   const sha = input.headSha.toLowerCase();
   const source = frozenForgeSource(input.repository);
-  if (!source) return "not-owned";
+  if (!source || (input.ssh && !input.stillOwned)) return "not-owned";
 
   // A new head can invalidate the task's submitted Result inside this
   // transaction; its follow-up work is flushed after commit.
@@ -407,12 +434,10 @@ export async function recordBranchPushArtifact(
       .select(projectRepoSelection())
       .from(projects)
       .where(eq(projects.id, input.project.id));
-    if (
-      !currentProject ||
+    if (!currentProject || (!input.ssh && (
       currentProject.repoUrl !== input.repository.repoUrl ||
       !sameForgeSource(source, await projectForgeSource(tx, currentProject))
-    )
-      return "not-owned" as const;
+    ))) return "not-owned" as const;
     const reservation = await reserveArtifactInsert(tx, {
       projectId: input.project.id,
       taskId: input.taskId,
@@ -435,7 +460,7 @@ export async function recordBranchPushArtifact(
       )
       .limit(1);
     if (existing) {
-      await demandPushedResultCi(tx, currentProject, input.taskId, sha, source);
+      if (!input.ssh) await demandPushedResultCi(tx, currentProject, input.taskId, sha, source);
       await cancelTaskCardMutation(tx, reservation.card);
       return "exists" as const;
     }
@@ -472,11 +497,11 @@ export async function recordBranchPushArtifact(
         type: "ArtifactCreated",
         artifactType: "branch-pushed",
         title: input.branch,
-        url: branchUrl,
+        ...(input.ssh ? {} : { url: branchUrl }),
         artifactId: id,
       },
     });
-    await demandPushedResultCi(tx, currentProject, input.taskId, sha, source);
+    if (!input.ssh) await demandPushedResultCi(tx, currentProject, input.taskId, sha, source);
     // Invalidation and the artifact share one cursor, including any repair notice and validation stop.
     const publication =
       postcommit.length > 0
