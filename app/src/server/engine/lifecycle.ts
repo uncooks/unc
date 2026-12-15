@@ -5276,6 +5276,7 @@ export async function respawnAgent(
         runtimeId: rt.id,
         actor,
         prepareCredentials: reissueAttempt?.credentialReissueRoot === undefined,
+        spawnAttempt: reissueAttempt,
       });
       if (frozen !== null) linkedRepos = frozen;
       else if (opts?.firstStart === true)

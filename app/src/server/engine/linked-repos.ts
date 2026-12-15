@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { normalizeBranchName } from "@/lib/git-ref";
+import { bindingMatches, gitTokenBinding } from "@/lib/sealed-secret";
 import { SLUG_REGEX } from "@/lib/slug-regex";
 import { effectiveGitRepoUrlSchema } from "@/server/git/verified-repository-owner";
 import {
@@ -18,7 +19,12 @@ import {
   durableSpawnLaunchSchema,
 } from "@/server/task-state/durable-spawn-launch";
 import { z } from "zod";
-import type { LinkedRepoOwner } from "@/server/task-state/spawn-dispatch-contract";
+import {
+  spawnRepoExpiriesSchema,
+  type LinkedRepoOwner,
+} from "@/server/task-state/spawn-dispatch-contract";
+import type { RuntimeSpawnAttempt } from "@/server/task-state/effects/runtime-spawn-contract";
+import { derivedWireCommandIdSql } from "@/server/task-state/effects/current-push";
 import { credentialRepoIdentity } from "./credential-expiry";
 import {
   resolveGitCredential,
@@ -58,7 +64,7 @@ import { projectGitRoute, projectRepoSelection } from "@/server/engine/repo";
  * credential-free `remote.origin.url` and injects the token per fetch, so the
  * agent's shell has nothing to push with.
  */
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { SessionSupersededError, type AppDbOrTx } from "@/server/runtime/session-authority";
 import {
@@ -66,6 +72,7 @@ import {
   events,
   projectLinks,
   projects,
+  spawnCredentialWitnesses,
   taskAgentResumeOwners,
   taskEffects,
   tasks,
@@ -332,12 +339,79 @@ interface ScratchManagerLinkedRepoInput {
   runtimeId: string;
   actor?: GitActor;
   prepareCredentials: boolean;
+  spawnAttempt?: RuntimeSpawnAttempt;
+}
+
+/** Only an unattempted launch may acquire authority for a migrated legacy checkout. */
+async function migratedLegacyRoutes(
+  db: AppDb,
+  acceptedEffectIds: string[],
+  attempt: RuntimeSpawnAttempt | undefined,
+): Promise<Set<string>> {
+  if (!acceptedEffectIds.length || attempt?.credentialReissueRoot || attempt?.firstStart)
+    return new Set();
+  if (attempt) {
+    const [unsent] = await db
+      .select({ id: taskEffects.id })
+      .from(taskEffects)
+      .where(
+        and(
+          eq(taskEffects.id, attempt.effectId),
+          eq(taskEffects.taskId, attempt.taskId),
+          eq(taskEffects.agentId, String(attempt.agentId)),
+          eq(taskEffects.runtimeId, attempt.runtimeId),
+          eq(taskEffects.executionGeneration, attempt.executionGeneration),
+          eq(taskEffects.spawnIncarnationId, attempt.spawnIncarnationId),
+          sql`${taskEffects.dispatchedAt} IS NULL
+          AND ${taskEffects.dispatchConnectionSeq} IS NULL
+          AND ${taskEffects.dispatchInstanceId} IS NULL
+          AND ${taskEffects.attemptState} IS DISTINCT FROM 'dispatched'
+          AND NOT EXISTS (
+            SELECT 1 FROM spawn_credential_witnesses w
+            WHERE w.agent_id = ${attempt.agentId} AND w.generation = ${attempt.executionGeneration}
+              AND w.incarnation = ${attempt.spawnIncarnationId}
+          )`,
+        ),
+      );
+    if (!unsent) return new Set();
+  }
+  const rows = await db
+    .select({ expiries: spawnCredentialWitnesses.repoExpiries })
+    .from(spawnCredentialWitnesses)
+    .innerJoin(
+      taskEffects,
+      and(
+        eq(taskEffects.id, spawnCredentialWitnesses.effectId),
+        eq(taskEffects.taskId, spawnCredentialWitnesses.taskId),
+        sql`${taskEffects.agentId} = ${spawnCredentialWitnesses.agentId}::text`,
+        eq(taskEffects.runtimeId, spawnCredentialWitnesses.runtimeId),
+        eq(taskEffects.executionGeneration, spawnCredentialWitnesses.generation),
+        eq(taskEffects.spawnIncarnationId, spawnCredentialWitnesses.incarnation),
+      ),
+    )
+    .where(
+      and(inArray(taskEffects.id, acceptedEffectIds), eq(spawnCredentialWitnesses.kind, "start")),
+    );
+  const legacy = new Set<string>();
+  const conflicting = new Set<string>();
+  for (const { expiries } of rows) {
+    const parsed = spawnRepoExpiriesSchema.safeParse(expiries);
+    if (!parsed.success) throw missingLinkedManifest();
+    const seen = new Set<string>();
+    for (const expiry of parsed.data) {
+      if (expiry.remote || seen.has(expiry.repoUrl)) conflicting.add(expiry.repoUrl);
+      else legacy.add(expiry.repoUrl);
+      seen.add(expiry.repoUrl);
+    }
+  }
+  for (const route of conflicting) legacy.delete(route);
+  return legacy;
 }
 
 /** Read the first-start manifest of this exact agent lineage, never a current project default. */
 export async function loadScratchManagerLinkedRepos(
   db: AppDb,
-  { agent, hostProject, actor, prepareCredentials }: ScratchManagerLinkedRepoInput,
+  { agent, hostProject, actor, prepareCredentials, spawnAttempt }: ScratchManagerLinkedRepoInput,
 ): Promise<LinkedRepoWorkspace[] | null> {
   const agentId = String(agent.id);
   // A historical prompt identifies affected sessions only. Its text never
@@ -348,12 +422,12 @@ export async function loadScratchManagerLinkedRepos(
     return null;
   }
   const ancestry = sql`WITH RECURSIVE ancestry AS (
-        SELECT id, previous_lifecycle_event_id, dedupe_key, event_type, payload
+        SELECT id, previous_lifecycle_event_id, dedupe_key, event_type, source, payload
         FROM events WHERE id = ${agent.lastLifecycleEventId}
           AND lifecycle_subject_kind = 'agent'
           AND lifecycle_task_id = ${agent.taskId} AND lifecycle_agent_id = ${agent.id}
         UNION
-        SELECT e.id, e.previous_lifecycle_event_id, e.dedupe_key, e.event_type, e.payload
+        SELECT e.id, e.previous_lifecycle_event_id, e.dedupe_key, e.event_type, e.source, e.payload
         FROM events e JOIN ancestry a ON e.id = a.previous_lifecycle_event_id
         WHERE e.lifecycle_subject_kind = 'agent'
           AND e.lifecycle_task_id = ${agent.taskId} AND e.lifecycle_agent_id = ${agent.id}
@@ -366,6 +440,45 @@ export async function loadScratchManagerLinkedRepos(
       AND spawned.payload->>'spawnIncarnationId' = ${taskEffects.spawnIncarnationId}
       AND spawned.payload->>'runtimeId' = ${taskEffects.runtimeId}
       AND spawned.payload->>'executionGeneration' = ${taskEffects.executionGeneration}::text
+  )`;
+  // A reissue consumes the initial witness and rotates the effect in place.
+  // The explicitly named root must prove the original command and failure
+  // edge to the current incarnation, not another attempt on the same agent.
+  const requestId = sql`${taskEffects.payload}->>'requestId'`;
+  const credentialReissueRoot = sql`${taskEffects.payload}->>'credentialReissueRoot'`;
+  const incarnation = sql`requested.payload->>'spawnIncarnationId'`;
+  const consumedRoot = sql`EXISTS (
+    SELECT 1 FROM spawn_credential_witnesses w
+    JOIN ancestry failed ON failed.event_type = 'AgentLifecycleSpawnFailed'
+      AND failed.payload->>'spawnIncarnationId' = w.incarnation
+      AND failed.payload->>'runtimeId' = w.runtime_id
+      AND failed.payload->>'executionGeneration' = w.generation::text
+    JOIN ancestry successor ON successor.previous_lifecycle_event_id = failed.id
+      AND successor.event_type = 'AgentLifecycleSpawnRequested'
+      AND successor.source = 'system'
+      AND successor.dedupe_key = regexp_replace(failed.dedupe_key, ':agent$', ':credential-reissue')
+      AND successor.dedupe_key LIKE 'runtime-signal:%:credential-reissue'
+      AND successor.payload->>'spawnIncarnationId' = ${taskEffects.spawnIncarnationId}
+      AND successor.payload->>'runtimeId' = w.runtime_id
+      AND successor.payload->>'executionGeneration' = w.generation::text
+    WHERE w.effect_id = ${taskEffects.id} AND w.task_id = ${agent.taskId}
+      AND w.agent_id = ${agent.id} AND w.runtime_id = ${taskEffects.runtimeId}
+      AND w.generation = ${taskEffects.executionGeneration}
+      AND w.kind = 'start' AND w.reissued
+      AND w.command_id = (${credentialReissueRoot}) AND w.root_command_id = w.command_id
+      AND w.command_id = CASE WHEN ${taskEffects.payload} ? 'transientRetries'
+        THEN ${derivedWireCommandIdSql(sql`'first-start-retry:' || (${requestId}) || ':' || w.incarnation`)}
+        ELSE (${requestId}) END
+      AND (
+        w.incarnation = (${incarnation})
+        OR (${taskEffects.payload} ? 'transientRetries' AND EXISTS (
+          SELECT 1 FROM ancestry retry WHERE retry.event_type = 'AgentLifecycleSpawnRequested'
+            AND retry.source = 'system' AND retry.dedupe_key LIKE 'runtime-signal:%:first-start-retry'
+            AND retry.payload->>'spawnIncarnationId' = w.incarnation
+            AND retry.payload->>'runtimeId' = w.runtime_id
+            AND retry.payload->>'executionGeneration' = w.generation::text
+        ))
+      )
   )`;
   // The canonical effect is keyed by the task lifecycle event. Its counterpart
   // in the agent chain shares the exact first-start command key.
@@ -395,17 +508,18 @@ export async function loadScratchManagerLinkedRepos(
         AND origin.payload->>'cycle' = ${taskEffects.originCycle}::text
         AND requested.payload->>'runtimeId' = ${taskEffects.runtimeId}
         AND requested.payload->>'executionGeneration' = ${taskEffects.executionGeneration}::text
-        AND (
-          requested.payload->>'spawnIncarnationId' = ${taskEffects.spawnIncarnationId}
+        AND ((${credentialReissueRoot}) IS NULL AND (
+          (${incarnation}) = ${taskEffects.spawnIncarnationId}
           OR EXISTS (
             SELECT 1 FROM spawn_credential_witnesses w
             WHERE w.effect_id = ${taskEffects.id} AND w.task_id = ${agent.taskId}
               AND w.agent_id = ${agent.id} AND w.runtime_id = ${taskEffects.runtimeId}
               AND w.generation = ${taskEffects.executionGeneration}
-              AND w.incarnation = requested.payload->>'spawnIncarnationId'
-              AND NOT w.reissued
+              AND w.incarnation = (${incarnation})
+              AND w.kind = 'start' AND NOT w.reissued
+              AND w.command_id = (${requestId}) AND w.root_command_id = w.command_id
           )
-        )
+        ) OR ${consumedRoot})
       UNION ALL
       SELECT 1 FROM ancestry requested JOIN ancestry baseline
         ON baseline.id = requested.previous_lifecycle_event_id
@@ -413,9 +527,10 @@ export async function loadScratchManagerLinkedRepos(
       WHERE requested.event_type = 'AgentLifecycleSpawnRequested'
         AND requested.dedupe_key = 'durable-spawn:' || (${taskEffects.payload}->>'requestId')
         AND ${taskEffects.originKey} = 'durable_spawn:' || (${taskEffects.payload}->>'requestId')
-        AND requested.payload->>'spawnIncarnationId' = ${taskEffects.spawnIncarnationId}
         AND requested.payload->>'runtimeId' = ${taskEffects.runtimeId}
         AND requested.payload->>'executionGeneration' = ${taskEffects.executionGeneration}::text
+        AND ((${credentialReissueRoot}) IS NULL AND
+          (${incarnation}) = ${taskEffects.spawnIncarnationId} OR ${consumedRoot})
     )`,
       ),
     );
@@ -448,12 +563,13 @@ export async function loadScratchManagerLinkedRepos(
     (birth.originKey.startsWith("lifecycle:") && payload.data.firstStart !== true)
   )
     throw missingLinkedManifest();
-  const parts = linkedManifestParts(
-    payload.data,
-    birth.state === "succeeded" && birth.dispatchedAt !== null && entry.physical,
-  );
+  const birthPhysical =
+    birth.state === "succeeded" && birth.dispatchedAt !== null && entry.physical;
+  const parts = linkedManifestParts(payload.data, birthPhysical);
+  const acceptedEffectIds = birthPhysical ? [birth.id] : [];
   const copies = await db
     .select({
+      id: taskEffects.id,
       payload: taskEffects.payload,
       physical: sql<boolean>`${taskEffects.dispatchedAt} IS NOT NULL AND ${acceptedInLineage}`,
     })
@@ -513,6 +629,9 @@ export async function loadScratchManagerLinkedRepos(
     if (!parsed.success || parsed.data.firstStart !== true) throw missingLinkedManifest();
     parts.push(...linkedManifestParts(parsed.data, copy.physical));
   }
+  for (const copy of copies) {
+    if (copy.physical) acceptedEffectIds.push(copy.id);
+  }
   const [manifest] = parts;
   if (
     !manifest ||
@@ -526,6 +645,7 @@ export async function loadScratchManagerLinkedRepos(
     new Set(manifest.map((repo) => repo.credentialProjectId)).size !== manifest.length
   )
     throw missingLinkedManifest();
+  let legacyRoutes: Promise<Set<string>> | undefined;
   return Promise.all(
     manifest.map(async (repo) => {
       const branch = normalizeBranchName(repo.defaultBranch);
@@ -563,20 +683,30 @@ export async function loadScratchManagerLinkedRepos(
       if (!selection) throw missingLinkedManifest();
       const captured = { ...repo, expiresAt: repo.expiresAt ? new Date(repo.expiresAt) : null };
       if (selection.kind === "pinned") {
-        if (!repo.remoteCredential) throw missingLinkedManifest();
-        // Prove the original launch binding without requiring its credential to
-        // still be eligible. A new wake is allowed to select a new winner.
-        const original = restoreExecutionFetchCredential(
-          selection,
-          repo.remoteCredential,
-          repo.gitToken,
-          repo.repoUrl,
-        );
-        if (
-          original.authScheme !== repo.authScheme ||
-          original.expiresAt?.toISOString() !== captured.expiresAt?.toISOString()
-        )
-          throw missingLinkedManifest();
+        if (repo.remoteCredential) {
+          // Validate the captured binding without requiring its winner to
+          // still be eligible for a new launch.
+          const original = restoreExecutionFetchCredential(
+            selection,
+            repo.remoteCredential,
+            repo.gitToken,
+            repo.repoUrl,
+          );
+          if (
+            original.authScheme !== repo.authScheme ||
+            original.expiresAt?.toISOString() !== captured.expiresAt?.toISOString()
+          )
+            throw missingLinkedManifest();
+        } else {
+          if (
+            !prepareCredentials ||
+            !bindingMatches(repo.gitToken.bind, gitTokenBinding(repo.repoUrl))
+          )
+            throw missingLinkedManifest();
+          legacyRoutes ??= migratedLegacyRoutes(db, acceptedEffectIds, spawnAttempt);
+          if (!(await legacyRoutes).has(credentialRepoIdentity(repo.repoUrl)))
+            throw missingLinkedManifest();
+        }
         if (!prepareCredentials) return captured;
         const credential = await prepareExecutionFetchCredential(
           db,
@@ -589,6 +719,7 @@ export async function loadScratchManagerLinkedRepos(
           gitToken: credential.envelope,
           authScheme: credential.authScheme,
           expiresAt: credential.expiresAt,
+          coverageFence: null,
           remoteCredential: credential.witness,
         };
       }
