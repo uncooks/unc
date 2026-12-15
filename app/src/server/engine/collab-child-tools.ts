@@ -89,21 +89,27 @@ import { alias } from "drizzle-orm/pg-core";
 import { createHash } from "node:crypto";
 import { ulid } from "ulid";
 import {
-  attachParentAgentDocumentRefsInTransaction,
-  collabParentDocumentRefs,
-  parentAgentDocumentCitationsChanged,
-  prepareParentAgentDocumentRefsInTransaction,
-  publishParentAgentDocumentGrants,
-  type ParentAgentDocumentGrants,
   applyParentAgentTaskRefsInTransaction,
   discoverParentAgentTaskRefsInTransaction,
   lockParentAgentTaskRefsInTransaction,
+  parentAgentTaskCitationsChanged,
+  publishParentAgentDocumentGrants,
   validateParentAgentTaskRefsInTransaction,
+  type ParentAgentDocumentGrants,
   type PreparedParentAgentTaskRefs,
 } from "./parent-agent-document-refs";
 import { ownerAnswerText } from "./findings";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
-import { lockNormalTaskCreation, projectAccessSql } from "@/server/db/normal-work-authority";
+import {
+  lockNormalWorkAccounts,
+  lockNormalWorkProjects,
+  projectAccessSql,
+} from "@/server/db/normal-work-authority";
+import {
+  lockTaskRefAttachmentAuthorityInTransaction,
+  lockTaskRefAttachmentOwnersInTransaction,
+  lockTaskRefAttachmentResourcesInTransaction,
+} from "./task-ref-attachments";
 import { createTaskWithLifecycle, setCreatedTaskRouting } from "@/server/task-state/create";
 import { taskCreationPolicy, withTaskExecutionPolicy, type TaskProduct } from "@/lib/task-policy";
 import { normalizeMarkdown } from "@/lib/normalize-markdown";
@@ -201,34 +207,6 @@ async function resolveCollabChildTarget(
     return { kind: "finding" as const, child, authority, ...finding };
   }
   return { kind: "task" as const, child, authority };
-}
-
-/** Read-only discovery of a child ref's owning task, for prefixes taken before any owner. */
-async function discoverCollabChildRef(
-  db: AppDb | Tx,
-  session: ResolvedMcpSession,
-  value: string,
-): Promise<{ kind: string; projectId: string; findingId: string | null } | null> {
-  const ref = parseUncRef(value);
-  if (!ref || !["task", "resultAttempt", "planRevision", "validationFinding"].includes(ref.kind))
-    return null;
-  const owner = await resolveCanonicalRefTaskOwner(db, ref, session.accountId);
-  if (!owner?.taskId || !owner.projectId) return null;
-  if (ref.kind !== "validationFinding")
-    return { kind: ref.kind, projectId: owner.projectId, findingId: null };
-  const [finding] = await db
-    .select({ id: validationFindings.id })
-    .from(validationFindings)
-    .innerJoin(validations, eq(validations.id, validationFindings.validationId))
-    .where(
-      and(
-        eq(validations.taskId, owner.taskId),
-        eq(validations.number, ref.validationSequence),
-        eq(validationFindings.position, ref.findingPosition - 1),
-      ),
-    )
-    .limit(1);
-  return finding ? { kind: ref.kind, projectId: owner.projectId, findingId: finding.id } : null;
 }
 
 /**
@@ -989,8 +967,25 @@ export async function prelockCollabChildCreation(
   session: ResolvedMcpSession,
   input: CreateCollabChildInput,
   commandId: string,
-  /** The engine body's database handle: a registered call's fence transaction. */
-  within?: AppDb | Tx,
+): Promise<void> {
+  const prepared = await prepareCollabChildCreation(tx, session, input, commandId);
+  collabCreationPrefixes.set(tx, { input, commandId, prepared });
+}
+
+const collabCreationPrefixes = new WeakMap<
+  object,
+  {
+    input: CreateCollabChildInput;
+    commandId: string;
+    prepared: Awaited<ReturnType<typeof prepareCollabChildCreation>>;
+  }
+>();
+
+async function prepareCollabChildCreation(
+  tx: Tx,
+  session: ResolvedMcpSession,
+  input: CreateCollabChildInput,
+  commandId: string,
 ) {
   const hash = requestHash(input);
   const saved = await savedChild(tx, session, commandId);
@@ -1017,6 +1012,30 @@ export async function prelockCollabChildCreation(
     )
     .limit(1);
   if (!project) throw new McpToolError("linked child: project unavailable");
+  const carriedWitness =
+    sourceOwner?.taskId && sourceOwner.projectId
+      ? await discoverCarriedDecisions(tx, sourceOwner.projectId, sourceOwner.taskId)
+      : undefined;
+  const assignmentRefs = await discoverParentAgentTaskRefsInTransaction(tx, {
+    session,
+    destinationProjectId: project.id,
+    markdown: [normalizeMarkdown(input.assignment)],
+    extraTaskIds: sourceOwner?.taskId ? [sourceOwner.taskId] : undefined,
+    origin: "setup",
+  });
+  const carriedRefs = carriedWitness
+    ? await discoverParentAgentTaskRefsInTransaction(tx, {
+        session,
+        destinationProjectId: project.id,
+        markdown: carriedWitness.markdown,
+        extraTaskIds: carriedWitness.taskIds,
+      })
+    : undefined;
+  const attachmentRefs = [assignmentRefs, carriedRefs].flatMap((refs) =>
+    refs ? [refs.attachmentRefs] : [],
+  );
+  await lockNormalWorkAccounts(tx, { accountIds: [session.accountId] });
+  for (const refs of attachmentRefs) await lockTaskRefAttachmentAuthorityInTransaction(tx, refs);
   let principalUserId: string;
   try {
     const authority =
@@ -1046,16 +1065,23 @@ export async function prelockCollabChildCreation(
       );
     throw new McpToolError("linked child: target project is not authorized");
   }
-  const documentRefs = collabParentDocumentRefs(session, project.id, [
-    normalizeMarkdown(input.assignment),
-    ...(sourceOwner?.taskId && sourceOwner.projectId
-      ? await carriedDecisionMarkdown(tx, sourceOwner.projectId, sourceOwner.taskId)
-      : []),
+  await lockNormalWorkProjects(tx, [
+    session.projectId,
+    project.id,
+    ...attachmentRefs.flatMap((refs) => refs.projectIds),
   ]);
-  await prepareParentAgentDocumentRefsInTransaction(tx, documentRefs, within);
-  await lockNormalTaskCreation(tx, project.id);
   await lockProjectInsertFence(tx, project.id);
-  return { kind: "new" as const, project, principalUserId, sourceOwner, documentRefs };
+  if (attachmentRefs.length) await lockTaskRefAttachmentOwnersInTransaction(tx, attachmentRefs);
+  return {
+    kind: "new" as const,
+    project,
+    principalUserId,
+    sourceOwner,
+    assignmentRefs,
+    carriedRefs,
+    carriedWitness,
+    attachmentRefs,
+  };
 }
 
 /**
@@ -1063,21 +1089,22 @@ export async function prelockCollabChildCreation(
  * open findings: the authorized change and the current decision's latest
  * comment. Validator-authored title and detail are not parent text.
  */
-async function carriedDecisionMarkdown(
-  tx: Tx,
-  sourceProjectId: string,
-  sourceTaskId: string,
-): Promise<string[]> {
+async function discoverCarriedDecisions(tx: Tx, sourceProjectId: string, sourceTaskId: string) {
+  const rootValidation = alias(validations, "collab_carried_text_root_validation");
   const root = alias(validationFindings, "collab_carried_text_root");
   const rows = await tx
     .select({
+      findingId: validationFindings.id,
       rootId: root.id,
+      taskId: validations.taskId,
+      rootTaskId: rootValidation.taskId,
       decision: root.decision,
       authorizedChange: root.authorizedChange,
     })
     .from(validationFindings)
     .innerJoin(validations, eq(validations.id, validationFindings.validationId))
     .innerJoin(root, eq(root.id, validationFindings.lineageRootFindingId))
+    .innerJoin(rootValidation, eq(rootValidation.id, root.validationId))
     .where(
       and(
         eq(validationFindings.projectId, sourceProjectId),
@@ -1090,7 +1117,11 @@ async function carriedDecisionMarkdown(
     )
     .orderBy(asc(validationFindings.id));
   const carried = rows.filter((row) => row.decision === "fix" || row.decision === "answer");
-  if (carried.length === 0) return [];
+  const witness = {
+    findingIds: rows.map((row) => row.findingId),
+    taskIds: [...new Set(rows.flatMap((row) => [row.taskId, row.rootTaskId]))].sort(),
+  };
+  if (carried.length === 0) return { ...witness, markdown: [] };
   const decisionByRoot = new Map(carried.map((row) => [row.rootId, row.decision]));
   const commentByRoot = new Map<string, string | null>();
   for (const comment of await tx
@@ -1105,10 +1136,13 @@ async function carriedDecisionMarkdown(
     if (decisionByRoot.get(comment.findingId) === comment.decision)
       commentByRoot.set(comment.findingId, comment.comment);
   }
-  return carried.flatMap((row) => [
-    ...(row.authorizedChange ? [row.authorizedChange] : []),
-    ...[commentByRoot.get(row.rootId) ?? null].filter((text): text is string => text !== null),
-  ]);
+  return {
+    ...witness,
+    markdown: carried.flatMap((row) => [
+      ...(row.authorizedChange ? [row.authorizedChange] : []),
+      ...[commentByRoot.get(row.rootId) ?? null].filter((text): text is string => text !== null),
+    ]),
+  };
 }
 
 export async function mcpCreateCollabChild(
@@ -1120,10 +1154,15 @@ export async function mcpCreateCollabChild(
   if (session.childParent !== "collab") throw new McpToolError("collab coordinator required");
   const hash = requestHash(input);
   const resultInvalidationPostcommit: FrozenResultInvalidationPostcommitCollector = [];
-  let documentGrants: ParentAgentDocumentGrants | null = null;
+  let documentGrants: ParentAgentDocumentGrants[] = [];
   const created = await db.transaction(async (tx) => {
-    documentGrants = null;
-    const prepared = await prelockCollabChildCreation(tx, session, input, identity.commandId, db);
+    documentGrants = [];
+    const prefix = collabCreationPrefixes.get(db);
+    if (!("$client" in db) && (prefix?.input !== input || prefix.commandId !== identity.commandId))
+      throw new McpToolError("cited refs changed; retry");
+    const prepared =
+      prefix?.prepared ??
+      (await prepareCollabChildCreation(tx, session, input, identity.commandId));
     const authority = await lockParentCommandAuthority(tx, session);
     const saved = await savedChild(tx, session, identity.commandId);
     if (saved) {
@@ -1223,6 +1262,7 @@ export async function mcpCreateCollabChild(
         .limit(1);
       if (
         !lockedSource ||
+        source.id !== prepared.sourceOwner.taskId ||
         source.projectId !== prepared.project.id ||
         !result ||
         result.result.currentAttemptId !== result.attempt.id ||
@@ -1276,6 +1316,13 @@ export async function mcpCreateCollabChild(
           throw new McpToolError("from_result requires one frozen repository snapshot");
         startPointRequestSha = snapshots[0].snapshotHeadSha;
       }
+      const current = await discoverCarriedDecisions(tx, source.projectId, source.id);
+      if (
+        JSON.stringify(prepared.carriedWitness?.findingIds) !==
+          JSON.stringify(current.findingIds) ||
+        JSON.stringify(prepared.carriedWitness?.taskIds) !== JSON.stringify(current.taskIds)
+      )
+        throw new McpToolError("cited refs changed; retry");
       const root = alias(validationFindings, "collab_replacement_root");
       carried = await tx
         .select({
@@ -1289,6 +1336,7 @@ export async function mcpCreateCollabChild(
         .where(
           and(
             eq(validationFindings.projectId, source.projectId),
+            inArray(validationFindings.id, current.findingIds),
             or(
               eq(validations.taskId, source.id),
               eq(validationFindings.carriedToTaskId, source.id),
@@ -1316,6 +1364,8 @@ export async function mcpCreateCollabChild(
     const admissionId = prepared.project.id !== session.projectId ? ulid() : null;
     let artifactReservation: Awaited<ReturnType<typeof reserveArtifactInsert>> | undefined;
     const id = ulid();
+    if (prepared.attachmentRefs.length)
+      await lockTaskRefAttachmentResourcesInTransaction(tx, prepared.attachmentRefs);
     const number = await allocateProjectOwnedSerial(tx, prepared.project.id, "task");
     const content = normalizeMarkdown(input.assignment);
     const packet = carried.length
@@ -1418,26 +1468,21 @@ export async function mcpCreateCollabChild(
       },
       resultInvalidationPostcommit,
     });
-    // The packet is read under the finding locks; an answer that changed since
-    // preparation may cite a document whose project was never locked.
+    // The packet is read under the finding locks. Do not admit newly selected
+    // citations under an owner batch discovered from different decision text.
     if (
-      parentAgentDocumentCitationsChanged(
-        prepared.documentRefs,
-        collabParentDocumentRefs(session, prepared.project.id, [
-          content,
-          ...(packet?.findings ?? []).flatMap((finding) => [
-            finding.authorizedChange,
-            finding.comment,
-          ]),
-        ]),
+      parentAgentTaskCitationsChanged(
+        prepared.carriedRefs,
+        (packet?.findings ?? []).flatMap((finding) => [finding.authorizedChange, finding.comment]),
       )
     )
-      throw new McpToolError("cited documents changed; retry");
-    documentGrants = await attachParentAgentDocumentRefsInTransaction(
-      tx,
-      prepared.documentRefs,
-      id,
-    );
+      throw new McpToolError("cited refs changed; retry");
+    const setup = await validateParentAgentTaskRefsInTransaction(tx, prepared.assignmentRefs, id);
+    const decisions = await validateParentAgentTaskRefsInTransaction(tx, prepared.carriedRefs, id);
+    documentGrants = [
+      await applyParentAgentTaskRefsInTransaction(tx, setup),
+      await applyParentAgentTaskRefsInTransaction(tx, decisions),
+    ];
     if (admissionId)
       await insertChildAdmission(tx, {
         id: admissionId,
@@ -1543,10 +1588,49 @@ export async function mcpCreateCollabChild(
   };
 }
 
-/** MCP `beforeTaskLock` of `update_child`: the cited documents' prefix, then the child authority. */
 /** Setup text as the child's task stores it, so citations match what the child reads. */
 function storedSetupText(...texts: (string | undefined)[]): (string | undefined)[] {
   return texts.map((text) => (text === undefined ? undefined : normalizeMarkdown(text)));
+}
+
+const collabEditPrefixes = new WeakMap<
+  object,
+  { input: UpdateCollabChildInput; prepared: CollabEditPrefix }
+>();
+
+interface CollabEditPrefix {
+  child: typeof tasks.$inferSelect;
+  refs: PreparedParentAgentTaskRefs | undefined;
+}
+
+async function prepareCollabChildEdit(
+  tx: Tx,
+  session: ResolvedMcpSession,
+  input: UpdateCollabChildInput,
+): Promise<CollabEditPrefix> {
+  const child = await resolveDirectChild(tx, session, input.task_id, { discoveryOnly: true });
+  const [content, brief] = storedSetupText(input.content, input.brief);
+  const editsText = content !== undefined || brief !== undefined;
+  const refs = editsText
+    ? await discoverParentAgentTaskRefsInTransaction(tx, {
+        session,
+        destinationProjectId: child.projectId,
+        taskId: child.id,
+        markdown: [content, brief],
+        retainedSetupMarkdown: [content ?? child.content, brief ?? child.brief],
+        origin: "setup",
+      })
+    : undefined;
+  await lockNormalWorkAccounts(tx, { accountIds: [session.accountId] });
+  if (refs) await lockTaskRefAttachmentAuthorityInTransaction(tx, refs.attachmentRefs);
+  const admitted = await resolveDirectChild(tx, session, input.task_id, { authorityOnly: true });
+  if (admitted.id !== child.id) throw new McpToolError("child parent relation changed");
+  await lockNormalWorkProjects(
+    tx,
+    refs?.attachmentRefs.projectIds ?? [session.projectId, child.projectId],
+  );
+  if (refs) await lockTaskRefAttachmentOwnersInTransaction(tx, refs.attachmentRefs);
+  return { child, refs };
 }
 
 export function updateCollabChildPrelock(
@@ -1555,17 +1639,10 @@ export function updateCollabChildPrelock(
 ) {
   return {
     beforeTaskLock: async (tx: Tx) => {
-      const target = await discoverCollabChildRef(tx, session, input.task_id);
-      if (target)
-        await prepareParentAgentDocumentRefsInTransaction(
-          tx,
-          collabParentDocumentRefs(
-            session,
-            target.projectId,
-            storedSetupText(input.content, input.brief),
-          ),
-        );
-      await resolveDirectChild(tx, session, input.task_id, { authorityOnly: true });
+      collabEditPrefixes.set(tx, {
+        input,
+        prepared: await prepareCollabChildEdit(tx, session, input),
+      });
     },
   };
 }
@@ -1584,9 +1661,12 @@ export async function mcpUpdateCollabChild(
   session: ResolvedMcpSession,
   input: UpdateCollabChildInput,
 ): Promise<{ taskDbId: string; projectId: string }> {
-  const child = await db.transaction((tx) =>
-    resolveDirectChild(tx, session, input.task_id, { authorityOnly: true }),
-  );
+  const prefix = collabEditPrefixes.get(db);
+  if (!("$client" in db) && prefix?.input !== input)
+    throw new McpToolError("cited refs changed; retry");
+  const child =
+    prefix?.prepared.child ??
+    (await resolveDirectChild(db, session, input.task_id, { discoveryOnly: true }));
   const [project] = await db
     .select(projectRepoSelection())
     .from(projects)
@@ -1597,11 +1677,7 @@ export async function mcpUpdateCollabChild(
     (input.product ?? (child.deliveryCode === "required" ? "code" : "other")) === "other"
   )
     throw new McpToolError("Other children cannot specify a branch");
-  const documentRefs = collabParentDocumentRefs(
-    session,
-    child.projectId,
-    storedSetupText(input.content, input.brief),
-  );
+  let preparedRefs: PreparedParentAgentTaskRefs | undefined;
   let documentGrants: ParentAgentDocumentGrants | null = null;
   const updated = await commitSetupTaskEdit(
     db,
@@ -1620,17 +1696,31 @@ export async function mcpUpdateCollabChild(
     {
       rootPrelock: async (tx) => {
         documentGrants = null;
-        await prepareParentAgentDocumentRefsInTransaction(tx, documentRefs, db);
-        await resolveDirectChild(tx, session, input.task_id, { authorityOnly: true });
+        const prepared = prefix?.prepared ?? (await prepareCollabChildEdit(tx, session, input));
+        if (prepared.child.id !== child.id) throw new McpToolError("child parent relation changed");
+        preparedRefs = prepared.refs;
         await lockParentCommandAuthority(tx, session, session.taskId, child.id);
       },
-      beforeCommit: async (tx) => {
-        await resolveDirectChild(tx, session, input.task_id);
-        documentGrants = await attachParentAgentDocumentRefsInTransaction(
+      beforeCommit: async (tx, task) => {
+        const admitted = await resolveDirectChild(tx, session, input.task_id);
+        if (admitted.id !== child.id) throw new McpToolError("child parent relation changed");
+        if (
+          parentAgentTaskCitationsChanged(
+            preparedRefs,
+            [
+              input.content === undefined ? undefined : task.content,
+              input.brief === undefined ? undefined : task.brief,
+            ],
+            preparedRefs ? [task.content, task.brief] : undefined,
+          )
+        )
+          throw new McpToolError("cited refs changed; retry");
+        const admission = await validateParentAgentTaskRefsInTransaction(
           tx,
-          documentRefs,
+          preparedRefs,
           child.id,
         );
+        documentGrants = await applyParentAgentTaskRefsInTransaction(tx, admission);
       },
     },
   );

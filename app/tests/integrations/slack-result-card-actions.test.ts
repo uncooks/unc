@@ -1,3 +1,4 @@
+import { formatTaskRef } from "@/lib/unc-ref";
 import { commitResultSubmission } from "@/server/engine/results/submission";
 import { childStatusEffects, scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
 import { commitSetupTaskEdit } from "@/server/task-state/setup-owner-mutation";
@@ -40,6 +41,7 @@ import {
   slackResultCardProjections,
   integrationOutbox,
   integrationDisclosureGrants,
+  taskAttachments,
   taskChannels,
   tasks,
   taskResults,
@@ -541,6 +543,38 @@ describe("core Result card capability buttons", () => {
       expect(execute).toHaveBeenCalledTimes(1);
     },
   );
+  it("pins only typed Result feedback and does not add grants on replay", async () => {
+    const f = await setup();
+    const opts = { accountId: f.fixture.task.accountId, userId: f.fixture.task.userId };
+    const source = await scaffoldTask(f.db, opts);
+    const quoted = await scaffoldTask(f.db, opts);
+    const ref = formatTaskRef(source.projectSlug, source.taskNumber);
+    const quoteRef = formatTaskRef(quoted.projectSlug, quoted.taskNumber);
+    const pins = () =>
+      f.db
+        .select()
+        .from(taskAttachments)
+        .where(
+          and(eq(taskAttachments.taskId, f.fixture.task.taskId), eq(taskAttachments.kind, "task")),
+        );
+
+    await f.deliver(press(f.fixture, "result.request_changes_open"));
+    expect(await pins()).toEqual([]);
+    const answer = submission(f.fake, `Compare ${ref}.\n> ${quoteRef}`);
+    await f.deliver(answer);
+    await f.deliver(answer);
+
+    expect(await reviews(f.db, f.fixture)).toMatchObject([{ decision: "changes_requested" }]);
+    expect(await pins()).toEqual([
+      expect.objectContaining({
+        kind: "task",
+        retentionSourceTaskId: source.taskId,
+        independent: true,
+        setup: false,
+      }),
+    ]);
+  });
+
   it("refuses a modal submitted after its generation changes", async () => {
     const f = await setup();
     await f.deliver(press(f.fixture, "result.request_changes_open"));
@@ -548,8 +582,12 @@ describe("core Result card capability buttons", () => {
       .update(slackResultCardProjections)
       .set({ generation: f.fixture.card.generation + 1 })
       .where(eq(slackResultCardProjections.id, f.fixture.card.id));
-    await f.deliver(submission(f.fake, "Stale feedback"));
+    const ref = formatTaskRef(f.fixture.task.projectSlug, f.fixture.task.taskNumber);
+    await f.deliver(submission(f.fake, `Stale feedback citing ${ref}`));
     expect(await reviews(f.db, f.fixture)).toEqual([]);
+    expect(
+      await f.db.select().from(taskAttachments).where(eq(taskAttachments.kind, "task")),
+    ).toEqual([]);
   });
   it("makes prevalidation refusal visible without admitting the modal or changing the Result", async () => {
     const f = await setup();

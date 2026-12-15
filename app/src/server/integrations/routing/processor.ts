@@ -35,7 +35,12 @@ import { routingRefusalDecision } from "./settlement";
 import { notifyProjectSelectionRefusal } from "./project-refusal";
 import { MessageTextAttachmentRequired, prepareMessageTextAttachment } from "./message-render";
 import { ulid } from "ulid";
-import { prepareRoutingHumanDocumentRefParticipants } from "./human-document-refs";
+import {
+  lockRoutingHumanTaskRefAuthorities,
+  lockRoutingHumanTaskRefOwners,
+  prepareRoutingHumanDocumentRefParticipants,
+} from "./human-document-refs";
+import { withRoutingAuthorityPrefix } from "./access-fence";
 import { routeRearmedIntegrationInput } from "./rearmed-mutation";
 import { lockDecisionGroup } from "./decision-lock";
 import {
@@ -114,6 +119,7 @@ import { routeExistingClaims, settleRoutingHolderHandoff } from "./claims";
 import { routeFollowUpLoops } from "./followup";
 import {
   materializeIntegrationTask,
+  prelockMaterializationRuntimeForRefs,
   probeMaterializationHolder,
   materializationChannels,
   RoutingHolderHandoff,
@@ -264,28 +270,44 @@ export async function lockRoutingApplicationAuthority(
   context: RoutingStageContext,
   plan: RoutingPlan,
   application: RoutingApplication,
+  options: { ownPrefix?: true } = {},
 ): Promise<void> {
   const { inbox, delivery } = context;
-  if (!plan.candidate) return;
-  delivery.destinationProjectId = plan.candidate.projectId;
+  const candidate = plan.candidate;
+  if (!candidate) return;
+  delivery.destinationProjectId = candidate.projectId;
   if (plan.decision === "created")
     await prepareRoutingHumanDocumentRefParticipants(tx, [
       {
         inbox,
+        delivery,
+        creating: true,
         taskId: application.reservedTaskId,
-        projectId: plan.candidate.projectId,
+        projectId: candidate.projectId,
         machineUserId: plan.revision?.runAsUserId ?? "",
       },
     ]);
-  const access = await lockOriginalDestination(tx, {
-    inbox,
-    machineUserId: plan.revision?.runAsUserId ?? "",
-    projectId: plan.candidate.projectId,
-    stage: "materialize",
-    subscriptionId: plan.candidate.subscriptionId,
-    deferPrincipal: true,
-    additionalFences: application.channelDestinations.fences,
-  });
+  const acquire = () =>
+    lockOriginalDestination(tx, {
+      inbox,
+      machineUserId: plan.revision?.runAsUserId ?? "",
+      projectId: candidate.projectId,
+      stage: "materialize",
+      subscriptionId: candidate.subscriptionId,
+      deferPrincipal: true,
+      additionalFences: application.channelDestinations.fences,
+    });
+  const access = options.ownPrefix
+    ? await withRoutingAuthorityPrefix(tx, async () => {
+        const value = await acquire();
+        if (!("refused" in value)) {
+          await lockRoutingHumanTaskRefAuthorities(tx);
+          if (plan.decision === "created" && plan.revision)
+            await prelockMaterializationRuntimeForRefs(tx, inbox, plan.revision);
+        }
+        return value;
+      })
+    : await acquire();
   if ("refused" in access) throw new RoutingRefusal(access.refused);
   if (access.refreshedFrozen)
     delivery.routingTrace = [
@@ -372,7 +394,8 @@ export async function applyRouting(
 ): Promise<void> {
   const application = await prepareRoutingApplication(db, context, plan);
   const taskId = await db.transaction(async (tx) => {
-    await lockRoutingApplicationAuthority(tx, context, plan, application);
+    // Discovery must register the shared project batch before entering the provider prefix.
+    await lockRoutingApplicationAuthority(tx, context, plan, application, { ownPrefix: true });
     const groupKey = getIntegrationProvider(context.inbox.provider).eventTypes[
       context.inbox.eventType
     ]?.decisionGroup?.key(context.inbox);
@@ -390,6 +413,7 @@ export async function applyRouting(
         );
       if (reserved) throw new RoutingDeferred("decision_reservation_pending");
     }
+    await lockRoutingHumanTaskRefOwners(tx);
     return applyRoutingInTransaction(tx, context, plan, application);
   });
   await publishRoutingApplication(db, application);
