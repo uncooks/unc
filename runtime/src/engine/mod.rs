@@ -9439,35 +9439,39 @@ impl RuntimeEngine {
                 let signal_tx = self.signal_tx.clone();
                 let command_id = command_id.map(str::to_owned);
                 tokio::spawn(async move {
-                    let error = match crate::adapter::claude_usage_probe::run_probe(&cwd).await {
-                        Ok(outcome) if !outcome.parsed.is_empty() => {
-                            let _ = signal_tx
-                                .send(Signal::ClaudeUsageReport {
-                                    five_hour: outcome.parsed.five_hour.map(Into::into),
-                                    seven_day: outcome.parsed.seven_day.map(Into::into),
-                                    seven_day_sonnet: outcome
-                                        .parsed
-                                        .seven_day_sonnet
-                                        .map(Into::into),
-                                    captured_at: std::time::SystemTime::now(),
-                                })
-                                .await;
-                            return;
-                        }
-                        Ok(outcome) => outcome.empty_diagnostic(),
-                        Err(error) => format!("Claude usage probe failed: {error}"),
-                    };
+                    let (cause, error) =
+                        match crate::adapter::claude_usage_probe::run_probe(&cwd).await {
+                            Ok(outcome) if !outcome.parsed.is_empty() => {
+                                let _ = signal_tx
+                                    .send(Signal::ClaudeUsageReport {
+                                        five_hour: outcome.parsed.five_hour.map(Into::into),
+                                        seven_day: outcome.parsed.seven_day.map(Into::into),
+                                        seven_day_sonnet: outcome
+                                            .parsed
+                                            .seven_day_sonnet
+                                            .map(Into::into),
+                                        captured_at: std::time::SystemTime::now(),
+                                    })
+                                    .await;
+                                return;
+                            }
+                            Ok(outcome) => (outcome.failure_cause(), outcome.empty_diagnostic()),
+                            Err(error) => (
+                                RuntimeFailureCause::Unknown,
+                                format!("Claude usage probe failed: {error}"),
+                            ),
+                        };
                     if let Some(command_id) = command_id {
                         signal_tx
                             .report_operation_failure(RuntimeOperationFailure::new(
                                 RuntimeOperation::UsageProbe,
                                 RuntimeFailureScope::Command { command_id },
-                                RuntimeFailureCause::Unknown,
+                                cause,
                                 error,
                             ))
                             .await;
                     } else {
-                        tracing::warn!(error = %crate::types::failure_diagnostic(&error, 2048), "Claude usage probe failed");
+                        tracing::warn!(?cause, error = %crate::types::failure_diagnostic(&error, 2048), "Claude usage probe failed");
                     }
                 });
                 Ok(None)

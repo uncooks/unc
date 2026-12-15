@@ -1777,6 +1777,45 @@ async fn claude_interrupt_resubmits_when_idle() {
     dump_signals(&collected);
 }
 
+/// A signed-out Claude (fresh `CLAUDE_CONFIG_DIR`, no credentials) shows the
+/// `/usage` panel without quota. The probe must end on that evidence instead
+/// of the 15s budget, report it as missing access, and let Claude exit on
+/// Esc and the double Ctrl-C rather than SIGKILL.
+///
+/// Needs the real `claude` binary but no credentials, and no Anthropic
+/// credentials in the environment.
+#[tokio::test]
+#[ignore = "requires real Claude CLI"]
+async fn claude_usage_probe_signed_out_ends_promptly() {
+    init_tracing();
+    let dir = tempfile::tempdir().unwrap();
+    std::process::Command::new("git")
+        .args(["init", dir.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    let config_dir = tempfile::tempdir().unwrap();
+    std::env::set_var("CLAUDE_CONFIG_DIR", config_dir.path());
+
+    let start = Instant::now();
+    let outcome = unc_runtime::adapter::claude_usage_probe::run_probe(dir.path())
+        .await
+        .expect("probe runs");
+    let elapsed = start.elapsed();
+
+    let diagnostic = outcome.empty_diagnostic();
+    assert!(outcome.parsed.is_empty(), "{diagnostic}");
+    assert!(diagnostic.contains("(SignedOut,"), "{diagnostic}");
+    assert!(diagnostic.contains("teardown=exited"), "{diagnostic}");
+    assert_eq!(
+        outcome.failure_cause(),
+        unc_runtime::types::RuntimeFailureCause::AccessMissing
+    );
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "{elapsed:?}: {diagnostic}"
+    );
+}
+
 /// A freshly provisioned runtime: `CLAUDE_CONFIG_DIR` is empty and Claude has
 /// never been logged in. Claude's first-run screens (theme picker, login
 /// method, security notes), the workspace-trust menu and the Bypass
