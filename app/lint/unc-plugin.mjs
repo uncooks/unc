@@ -619,6 +619,7 @@ export const TASK_ENTITY_OWNER_TABLES = [
   "task_agent_pause_scopes",
   "task_agent_resume_owners",
   "task_document_attachments",
+  "task_attachments",
   "task_effects",
   "task_followup_cycle_owners",
   "task_results",

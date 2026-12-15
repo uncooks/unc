@@ -751,7 +751,7 @@ function stringArrayFromPlugin(exportName: string): string[] {
 
 describe("unc/no-owner-write-outside-task-boundary", () => {
   it("lints every fixture and reports the complete diagnostic set", () => {
-    expect(markerLines(MARKER)).toHaveLength(115);
+    expect(markerLines(MARKER)).toHaveLength(116);
     expect(report.number_of_files).toBe(Object.keys(FIXTURES).length);
     expect(reported).toEqual(markerLines(MARKER));
     expect(reported.filter((hit) => hit.startsWith("negative-"))).toEqual([]);
