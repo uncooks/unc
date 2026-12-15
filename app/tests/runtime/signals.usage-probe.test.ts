@@ -10,7 +10,7 @@ import {
   InMemorySpanExporter,
   SimpleSpanProcessor,
 } from "@opentelemetry/sdk-trace-base";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import {
   createTestRuntime,
@@ -1362,6 +1362,38 @@ describe("usage probe block on access_missing", () => {
     }
   });
 
+  it("returns the cooldown of a probe known not to have left under the admission clock", async () => {
+    const { db, pglite, runtimeId, taskId, agentRow } = await blockFixture();
+    try {
+      const { triggerClaudeUsageProbe } = await import("@/server/runtime/signals");
+      await triggerClaudeUsageProbe(db, agentRow, taskId);
+      const dbNow = async () => {
+        const [row] = await db
+          .select({ now: sql`now()`.mapWith(runtimes.connectedAt) })
+          .from(runtimes)
+          .limit(1);
+        if (!(row?.now instanceof Date)) throw new Error("database clock missing");
+        return row.now;
+      };
+      vi.mocked(sendRuntimeCommand).mockImplementationOnce(async () => {
+        const witnessedAt = (await readRuntime(db, runtimeId)).lastUsageProbeAt;
+        if (!witnessedAt) throw new Error("witness cooldown missing");
+        // The refund transaction's admission clock reads past the witness.
+        await vi.waitFor(async () => {
+          expect((await dbNow()).getTime()).toBeGreaterThan(witnessedAt.getTime());
+        });
+        throw new CommandNotDispatchedError("socket closed before the send");
+      });
+      await driveUsageProbe(db, runtimeId, new Date(), undefined, "admission");
+      expect(sentCommandIds()).toHaveLength(1);
+      const refunded = await readRuntime(db, runtimeId);
+      expect(refunded.lastUsageProbeAt).toBeNull();
+      expect(refunded.usageProbeDueAt).not.toBeNull();
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("creates no intent, wakeup or dispatch while blocked", async () => {
     const { db, pglite, runtimeId, workerAgentId, taskId, agentRow } = await blockFixture();
     try {
@@ -1618,6 +1650,7 @@ async function driveUsageProbe(
   runtimeId: string | null,
   now = new Date(),
   session?: { connectionId: string; activeConnectionSeq: number },
+  clock: "pinned" | "admission" = "pinned",
 ): Promise<void> {
   if (!runtimeId) return;
   const connectionId = session?.connectionId ?? "probe-" + runtimeId;
@@ -1647,7 +1680,7 @@ async function driveUsageProbe(
       db,
       runtimeId,
       now,
-      leaseNow: () => now,
+      ...(clock === "pinned" ? { leaseNow: () => now } : {}),
       leaseToken: wakeup.leaseToken,
       passStartedAt: wakeup.claimedAt,
       authority: sessionAuthority(runtimeId, connectionId, activeConnectionSeq),

@@ -149,13 +149,18 @@ export async function runUsageProbeStage(
   // their own commit. Only the probe this session sent may block further
   // probes with its result, and a frame can reach the runtime even when the
   // send fails or its fence transaction rolls back. The cooldown holds any
-  // follow-up intent, so nothing re-witnesses before that result lands.
-  await db.transaction(async (tx) => {
-    await tx
+  // follow-up intent for the cooldown, so nothing re-witnesses while that
+  // result is expected.
+  const [witnessed] = await db.transaction(async (tx) =>
+    tx
       .update(runtimes)
       .set({ usageProbeSentSeq: intent.usageProbeSeq, lastUsageProbeAt: context.now })
-      .where(and(eq(runtimes.id, context.runtimeId), isNull(runtimes.usageProbeBlockedAt)));
-  });
+      .where(and(eq(runtimes.id, context.runtimeId), isNull(runtimes.usageProbeBlockedAt)))
+      .returning({ at: runtimes.lastUsageProbeAt }),
+  );
+  // The admission clock advances with every transaction; the refund matches
+  // the timestamp this witness persisted.
+  const witnessedAt = witnessed?.at ?? null;
   try {
     await sendRuntimeCommand(
       context.runtimeId,
@@ -170,7 +175,10 @@ export async function runUsageProbeStage(
     // A probe known never to have run returns its cooldown so the retry
     // follows the scheduler's backoff. Losing this write only delays the
     // retry until the cooldown ends.
-    if (error instanceof CommandNotDispatchedError || error instanceof CommandAckRejectedError)
+    if (
+      witnessedAt &&
+      (error instanceof CommandNotDispatchedError || error instanceof CommandAckRejectedError)
+    )
       await db
         .transaction(async (tx) => {
           await tx
@@ -180,7 +188,7 @@ export async function runUsageProbeStage(
               and(
                 eq(runtimes.id, context.runtimeId),
                 eq(runtimes.usageProbeSentSeq, intent.usageProbeSeq),
-                eq(runtimes.lastUsageProbeAt, context.now),
+                eq(runtimes.lastUsageProbeAt, witnessedAt),
               ),
             );
         })
@@ -199,7 +207,7 @@ export async function runUsageProbeStage(
       .where(eq(runtimes.id, context.runtimeId))
       .returning({ due: runtimes.usageProbeDueAt }),
   );
-  const cooled = new Date(context.now.getTime() + USAGE_PROBE_COOLDOWN_MS);
+  const cooled = new Date((witnessedAt ?? context.now).getTime() + USAGE_PROBE_COOLDOWN_MS);
   return {
     more: false,
     nextDueAt: current?.due ? new Date(Math.max(current.due.getTime(), cooled.getTime())) : null,
