@@ -102,7 +102,7 @@ export async function readRemoteAuthoritativeCiReadiness(
   const sha = fullGitShaSchema.safeParse(
     typeof refData.headSha === "string" ? refData.headSha.toLowerCase() : null,
   );
-  if (!remote || remote.state !== "attached" || !remote.repoId || !source.success || !sha.success)
+  if (remote?.state !== "attached" || !remote.repoId || !source.success || !sha.success)
     return false;
   try {
     const repo = repositoryCoordinates(remote.repoUrl);

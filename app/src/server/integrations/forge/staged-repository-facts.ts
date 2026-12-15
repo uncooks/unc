@@ -18,7 +18,7 @@ import { matchesClone, digest } from "@/server/git/legacy-authority";
 import { repositoryCoordinates } from "@/server/git/repo-url";
 import {
   remoteHookTargetSchema,
-  type RemoteHookDeliverySource,
+  type RemoteHookRetryEnvelope,
   type RemoteHookTarget,
 } from "@/server/git/remote-hook-contracts";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
@@ -66,7 +66,7 @@ type FactOccurrence = Pick<
 
 interface RepositoryFactInput {
   target: RemoteHookTarget;
-  source: RemoteHookDeliverySource;
+  source: RemoteHookRetryEnvelope["source"];
   occurrence: FactOccurrence;
 }
 
@@ -90,7 +90,7 @@ function payloadForFact(occurrence: FactOccurrence) {
   const payload = forgePayloadSchema.parse(occurrence.payload);
   if (
     occurrence.eventClass !== "provider_state_fact" ||
-    occurrence.envelope.actor.machine !== true ||
+    !occurrence.envelope.actor.machine ||
     !["state", "pr", "push", "ci", "tag"].includes(payload.kind)
   )
     throw new Error("Non-fact occurrence cannot enter staged Forge state");
@@ -170,9 +170,7 @@ export async function stageForgeRepositoryFact(
       receivedAt: occurrence.receivedAt,
       accessTarget: { kind: FORGE_STAGED_FACT_CONNECTION_KEY, frozen },
     })
-    .onConflictDoNothing({
-      target: [inbox.accountId, inbox.provider, inbox.connectionKey, inbox.occurrenceId],
-    })
+    .onConflictDoNothing()
     .returning({ id: inbox.id });
   if (inserted) return "admitted";
   const [row] = await tx
