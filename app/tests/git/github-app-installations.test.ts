@@ -210,6 +210,11 @@ describe("installation coverage keys", () => {
   });
 });
 
+const PAT_PROOF_OP = {
+  type: "verifyGitPatRepository",
+  expectedRepositoryId: "7",
+} as const satisfies ProviderOperation;
+
 const OPERATION_CASES: {
   op: ProviderOperation;
   permissions: FakeGithubPermissions;
@@ -508,7 +513,8 @@ describe("fake GitHub ProviderOp backend", () => {
   }
 
   it("enumerates implemented legacy GitHub operations; receipt-bearing ops use the injected forge client", () => {
-    expect(OPERATION_CASES.map((entry) => entry.op.type).sort()).toEqual(
+    const covered = [...OPERATION_CASES.map((entry) => entry.op.type), PAT_PROOF_OP.type];
+    expect(covered.sort()).toEqual(
       providerOperationSchema.options
         .filter(
           (schema) =>
@@ -520,6 +526,25 @@ describe("fake GitHub ProviderOp backend", () => {
         .map((schema) => schema.shape.type.value)
         .sort(),
     );
+  });
+
+  it("returns an unverified PAT proof without using an installation token", async () => {
+    const f = fixture();
+    expect(GITHUB_APP_OPERATION_PERMISSIONS[PAT_PROOF_OP.type]).toBeNull();
+    f.backend.registerPat("ghp_fake", [7]);
+    const { envelope } = await sealTestSecret(db, "fake-github-account", "ghp_fake");
+    const result = await f.backend.execute({
+      type: "ProviderOp",
+      provider: "github",
+      authScheme: "github_token",
+      repoUrl: "https://github.com/acme/api",
+      token: envelope,
+      deadlineMs: 20_000,
+      op: PAT_PROOF_OP,
+    });
+    expect(result).toEqual({ ok: true, value: { denied: "unverified" } });
+    expect(f.backend.calls).toEqual([]);
+    expect(f.github.mintBodies).toEqual([]);
   });
 
   it("resolves canonical users at the host root and reports missing identities", async () => {
