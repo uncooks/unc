@@ -238,8 +238,7 @@ pub(super) async fn github(
     {
         return Err(Denial::WriteDenied);
     }
-    if repo["archived"] != false || repo["disabled"] != false || repo["permissions"]["push"] != true
-    {
+    if repo["archived"] != false || repo["disabled"] != false {
         return Err(Denial::Unverified);
     }
     let public = match (repo["visibility"].as_str(), repo["private"].as_bool()) {
@@ -247,11 +246,21 @@ pub(super) async fn github(
         (Some("private" | "internal"), Some(true)) => false,
         _ => return Err(Denial::Unverified),
     };
+    // A confirmed public identity cannot retain a prior proof on the
+    // strength of public metadata that omits its role or scope evidence.
+    let missing_proof = if public {
+        Denial::PublicWriteUnverified
+    } else {
+        Denial::Unverified
+    };
+    if repo["permissions"]["push"] != true {
+        return Err(missing_proof);
+    }
     let scopes = reply
         .headers
         .get("x-oauth-scopes")
         .or_else(|| user.headers.get("x-oauth-scopes"))
-        .ok_or(Denial::Unverified)?
+        .ok_or(missing_proof)?
         .to_str()
         .map_err(|_| Denial::Unverified)?;
     let has = |wanted| scopes.split(',').any(|scope| scope.trim() == wanted);
