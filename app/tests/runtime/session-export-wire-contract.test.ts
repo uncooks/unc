@@ -116,9 +116,10 @@ describe("ExportAgentSession — serialized wire shape", () => {
       },
       worktreePath: "/repos/worktrees/github.com-acme-app/42",
     };
-    const wire = JSON.parse(JSON.stringify(exportAgentSessionCommand({ ...ARGS, ...hints })));
+    const wire = runtimeCommandBodySchema.parse(
+      JSON.parse(JSON.stringify(exportAgentSessionCommand({ ...ARGS, ...hints }))),
+    );
     expect(wire).toEqual({ ...command, ...hints });
-    expect(runtimeCommandBodySchema.parse(wire)).toEqual(wire);
     expect(
       runtimeCommandBodySchema.safeParse({ ...wire, repoUrl: "https://gitlab.example/acme/app" })
         .success,

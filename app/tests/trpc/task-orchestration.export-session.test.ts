@@ -276,7 +276,12 @@ describe("task.exportAgentSession — runtime-fed happy path", () => {
       await fence(send);
       expect(send).toHaveBeenCalledOnce();
       await actAsRuntime(asExportCommand(cmd));
-      return { commandId: "c", accepted: true };
+      return {
+        v: RUNTIME_PROTOCOL_VERSION,
+        kind: "commandAck",
+        commandId: "c",
+        accepted: true,
+      };
     });
 
     const result = await caller.task.exportAgentSession({
