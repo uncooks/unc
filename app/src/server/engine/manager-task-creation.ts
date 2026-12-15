@@ -4,7 +4,6 @@ import { TRPCError } from "@trpc/server";
 import { isManagerTask } from "@/lib/manager-task";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import type { AppDb } from "@/server/db/client";
-import { lockNormalTaskCreation } from "@/server/db/normal-work-authority";
 import { tasks, workflows } from "@/server/db/schema";
 import {
   createTaskWithLifecycle,
@@ -20,8 +19,9 @@ import { allocateProjectOwnedSerial, lockProjectInsertFence } from "./serials";
 import { codeDeliverableNotReady, hasRepo } from "./repo";
 import { managerTitleFromBrief, slugFromBrief } from "@/lib/quick-create-brief";
 import {
-  attachDirectHumanDocumentRefsInTransaction,
-  prepareNormalDirectHumanDocumentRefsInTransaction,
+  applyDirectHumanTaskRefsInTransaction,
+  discoverDirectHumanTaskRefsInTransaction,
+  prelockDirectHumanTaskRefsInTransaction,
 } from "@/server/engine/document-ref-ingress";
 import {
   dispatchDocumentAttachmentNotices,
@@ -136,7 +136,7 @@ export async function createManagerTask(
 ) {
   const receipt = await readManagerCreationReceipt(db, input);
   if (receipt) return { task: receipt, replayed: true };
-  await getProjectForUser(db, input.userId, input.projectId);
+  const host = await getProjectForUser(db, input.userId, input.projectId);
   const urlPolicy = getExternalDocumentUrlPolicy();
   const emitted = new EmittedSystemInputs();
   let attachmentNotices: DocumentAttachmentNoticeTrigger[] = [];
@@ -144,17 +144,17 @@ export async function createManagerTask(
   try {
     const created = await db.transaction(async (tx) => {
       const id = crypto.randomUUID();
-      const preparedRefs = await prepareNormalDirectHumanDocumentRefsInTransaction(tx, {
+      const preparedRefs = await discoverDirectHumanTaskRefsInTransaction(tx, {
         kind: "direct_human_message",
-        taskId: id,
-        projectId: input.projectId,
+        host: { projectId: host.id, accountId: host.accountId },
+        origin: "setup",
         userId: input.userId,
         normalizedText: input.brief,
         selectedDocumentRefs: input.documentRefs,
         urlPolicy,
         unresolvable: "throw",
       });
-      await lockNormalTaskCreation(tx, input.projectId);
+      await prelockDirectHumanTaskRefsInTransaction(tx, preparedRefs);
       await lockProjectInsertFence(tx, input.projectId);
       const project = await getProjectForDeliverable(tx, input.userId, input.projectId);
       const workflow = await lockManagerWorkflow(tx, input.projectId);
@@ -178,16 +178,10 @@ export async function createManagerTask(
         receiptPayloadHash: input.requestHash,
       };
       await createTaskWithLifecycle(tx, request);
-      attachmentNotices = await attachDirectHumanDocumentRefsInTransaction(tx, {
-        origin: "setup",
+      attachmentNotices = await applyDirectHumanTaskRefsInTransaction(tx, {
         prepared: preparedRefs,
-        emitted,
-        kind: "direct_human_message",
-        normalizedText: input.brief,
-        selectedDocumentRefs: input.documentRefs,
-        urlPolicy,
-        userId: input.userId,
         taskId: id,
+        emitted,
       });
       const [task] = await tx.select().from(tasks).where(eq(tasks.id, id)).limit(1);
       if (!task) throw new Error("Manager task insert failed");
