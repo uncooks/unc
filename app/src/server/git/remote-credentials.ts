@@ -1,3 +1,4 @@
+import type { BaseBranchProvisionPayload } from "@/lib/task-state/first-start-provision";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { normalizeBranchName } from "@/lib/git-ref";
@@ -74,11 +75,16 @@ function provider(
   db: AppDb,
   anchor: RemoteAnchor,
   onUsed?: (credential: ResolvedGitCredential) => void,
+  selected?: { taskId?: string; recipe?: BaseBranchProvisionPayload },
 ) {
   return new RuntimeGitProvider(
     db,
     {
       remote: anchor,
+      taskId: selected?.taskId,
+      ...(selected?.recipe && selected.taskId
+        ? { baseProvision: { taskId: selected.taskId, recipe: selected.recipe } }
+        : {}),
       accountId: anchor.accountId,
       projectId: anchor.projectId ?? undefined,
       provider: anchor.provider,
@@ -87,10 +93,15 @@ function provider(
       resolve: (op, operation, fresh) =>
         operation === "probe" && anchor.kind === "github_app"
           ? issue(db, anchor, { op: "push", operation: "push", actor: null, fresh: true })
-          : issue(db, anchor, { op, operation, fresh, actor: null }),
+          : issue(
+              db,
+              anchor,
+              { op, operation, fresh, actor: null },
+              selected ? { branchIndependent: true } : undefined,
+            ),
       onCredentialUsed: (_, credential) => onUsed?.(credential),
     },
-    { readOnly: true },
+    { readOnly: !selected?.recipe },
   );
 }
 
@@ -110,6 +121,22 @@ export async function createRemoteProvider(
 > {
   const { anchor } = await requireRemoteSelection(db, ref);
   return provider(db, anchor);
+}
+
+/** Exact selected remote only. Mutation remains guarded by its recipe and live effect lease. */
+export async function createSelectedBranchProvider(
+  db: AppDb,
+  selected: PinnedExecutionRepository,
+  recipe?: BaseBranchProvisionPayload,
+): Promise<Pick<RuntimeGitProvider, "branchRules" | "checkBranch" | "pushBranch">> {
+  const { anchor } = await requireRemoteSelection(db, selected.ref);
+  if (
+    anchor.repoUrl !== selected.savedUrl ||
+    anchor.provider !== selected.verifiedOwner.provider ||
+    anchor.forgeRepoId !== selected.verifiedOwner.repositoryId
+  )
+    throw new CoverageChangedError();
+  return provider(db, anchor, undefined, { taskId: selected.taskWitness?.id, recipe });
 }
 
 /** @public Transient, not a write to the project/branch cache. */
