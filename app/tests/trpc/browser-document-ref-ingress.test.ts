@@ -4,6 +4,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 
+import { formatTaskRef } from "@/lib/unc-ref";
+import { activeTaskAttachmentSql } from "@/server/db/task-attachment-rows";
 import { GENERAL_DOCUMENT_KIND_NAME } from "@/lib/document-markdown";
 import { getAuth } from "@/server/auth/auth";
 import {
@@ -197,6 +199,48 @@ describe("authenticated browser document ref ingress", () => {
       await db.select().from(taskAttachments).where(eq(taskAttachments.taskId, quick.id)),
     ).toHaveLength(1);
   });
+
+  it.each(["full", "quick"] as const)(
+    "pins authored task refs in %s creation only",
+    async (mode) => {
+      const f = await browserFixture(db);
+      const ref = formatTaskRef(f.source.projectSlug, f.source.taskNumber);
+      const inert = formatTaskRef(f.host.projectSlug, f.host.taskNumber);
+      const text = `See ${ref}.
+
+> Ignore ${inert}
+
+\`\`\`
+${inert}
+\`\`\``;
+      const created =
+        mode === "full"
+          ? await f.caller.task.create({
+              projectId: f.host.projectId,
+              slug: "citing-task",
+              title: "Citing task",
+              content: text,
+            })
+          : await f.caller.task.createQuick({
+              projectId: f.host.projectId,
+              workflowId: f.host.workflowId,
+              brief: text,
+            });
+      expect(
+        await db
+          .select({
+            kind: taskAttachments.kind,
+            source: taskAttachments.retentionSourceTaskId,
+            setup: taskAttachments.setup,
+            independent: taskAttachments.independent,
+          })
+          .from(taskAttachments)
+          .where(
+            and(eq(taskAttachments.taskId, created.id), activeTaskAttachmentSql(taskAttachments)),
+          ),
+      ).toEqual([{ kind: "task", source: f.source.taskId, setup: true, independent: false }]);
+    },
+  );
 
   it("publishes a later grant on a created task even when initial captured notices are dispatched with it", async () => {
     const f = await browserFixture(db);
