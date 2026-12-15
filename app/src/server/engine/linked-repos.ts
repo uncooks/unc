@@ -368,19 +368,20 @@ export async function loadScratchManagerLinkedRepos(
           AND e.lifecycle_task_id = ${agent.taskId} AND e.lifecycle_agent_id = ${agent.id}
       )
 `;
+  const acceptedInLineage = sql<boolean>`EXISTS (
+    ${ancestry}
+    SELECT 1 FROM ancestry spawned
+    WHERE spawned.event_type = 'AgentLifecycleSpawned'
+      AND spawned.payload->>'spawnIncarnationId' = ${taskEffects.spawnIncarnationId}
+      AND spawned.payload->>'runtimeId' = ${taskEffects.runtimeId}
+      AND spawned.payload->>'executionGeneration' = ${taskEffects.executionGeneration}::text
+  )`;
   // The canonical effect is keyed by the task lifecycle event. Its counterpart
   // in the agent chain shares the exact first-start command key.
   const effects = await db
     .select({
       effect: taskEffects,
-      physical: sql<boolean>`EXISTS (
-        ${ancestry}
-        SELECT 1 FROM ancestry spawned
-        WHERE spawned.event_type = 'AgentLifecycleSpawned'
-          AND spawned.payload->>'spawnIncarnationId' = ${taskEffects.spawnIncarnationId}
-          AND spawned.payload->>'runtimeId' = ${taskEffects.runtimeId}
-          AND spawned.payload->>'executionGeneration' = ${taskEffects.executionGeneration}::text
-      )`,
+      physical: acceptedInLineage,
     })
     .from(taskEffects)
     .where(
@@ -463,7 +464,7 @@ export async function loadScratchManagerLinkedRepos(
   const copies = await db
     .select({
       payload: taskEffects.payload,
-      physical: sql<boolean>`${taskEffects.dispatchedAt} IS NOT NULL`,
+      physical: sql<boolean>`${taskEffects.dispatchedAt} IS NOT NULL AND ${acceptedInLineage}`,
     })
     .from(taskEffects)
     .where(
@@ -474,7 +475,6 @@ export async function loadScratchManagerLinkedRepos(
         eq(taskEffects.originCycle, birth.originCycle),
         eq(taskEffects.effectKind, "runtime_spawn"),
         eq(taskEffects.state, "succeeded"),
-        sql`${taskEffects.payload}->'firstStartRecovery'->>'canonicalSpawnEffectId' = ${birth.id}`,
         sql`EXISTS (
         ${ancestry}
         SELECT 1 FROM ancestry e WHERE ${taskEffects.originKey} = 'lifecycle:' || e.id
@@ -482,6 +482,16 @@ export async function loadScratchManagerLinkedRepos(
           AND e.payload->>'spawnIncarnationId' = ${taskEffects.spawnIncarnationId}
           AND e.payload->>'executionGeneration' = ${taskEffects.executionGeneration}::text
           AND e.payload->>'runtimeId' = ${taskEffects.runtimeId}
+          AND (
+            ${taskEffects.payload}->'firstStartRecovery'->>'canonicalSpawnEffectId' = ${birth.id}
+            OR (
+              e.dedupe_key LIKE 'pause-successor:%'
+              AND e.payload->>'replacesStoppedIncarnationId' = ${birth.spawnIncarnationId}
+              AND ${taskEffects.executionGeneration} = ${birth.executionGeneration}
+              AND ${taskEffects.payload}->>'startConfigurationHash' =
+                (SELECT payload->>'startConfigurationHash' FROM task_effects WHERE id = ${birth.id})
+            )
+          )
       )`,
       ),
     );
@@ -500,7 +510,12 @@ export async function loadScratchManagerLinkedRepos(
   for (const copy of [
     ...copies,
     ...(resume?.acceptedLaunch?.requestId === payload.data.requestId
-      ? [{ payload: resume.acceptedLaunch, physical: birth.dispatchedAt !== null }]
+      ? [
+          {
+            payload: resume.acceptedLaunch,
+            physical: birth.dispatchedAt !== null && entry?.physical === true,
+          },
+        ]
       : []),
   ]) {
     const parsed = manifestPayloadSchema.safeParse(copy.payload);
