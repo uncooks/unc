@@ -3641,6 +3641,87 @@ describePostgres("goal child lock order", () => {
     });
   }
 
+  it("browser replies with reciprocal goal citations share an ordered parent task prefix", async () => {
+    const low = await createGoal("f0000000-0000-4000-8000-000000000101");
+    const high = await createGoal("f0000000-0000-4000-8000-000000000102", low.fixture);
+    const lowChild = await createQueuedChild(low);
+    const highChild = await createQueuedChild(high);
+    await prepareProducer("question", low, lowChild, true);
+    await prepareProducer("question", high, highChild, true);
+    const [lowQuestion] = await seeder.db.select().from(todos).where(eq(todos.taskId, lowChild.id));
+    const [highQuestion] = await seeder.db
+      .select()
+      .from(todos)
+      .where(eq(todos.taskId, highChild.id));
+    if (!lowQuestion || !highQuestion) throw new Error("source questions missing");
+
+    const holder = await caseSession("high goal state holder");
+    const lowActor = await caseSession("answer citing the high goal");
+    const highActor = await caseSession("dismissal citing the low goal");
+    const before = await deadlockCount(env, [lowActor, highActor]);
+    await holder.query("BEGIN");
+    await holder.query("SELECT task_id FROM task_states WHERE task_id=$1 FOR UPDATE", [
+      high.goalTaskId,
+    ]);
+    const observe = <T>(op: Promise<T>) =>
+      op.then(
+        (value) => ({ value }),
+        (error: Error) => ({ error }),
+      );
+    const first = observe(
+      completeSource(
+        "browser dismiss",
+        highActor,
+        high,
+        highQuestion,
+        formatTaskRef(low.session.projectSlug, low.session.taskNumber),
+      ),
+    );
+    let second: Promise<object> | undefined;
+    try {
+      expect(await env.waitUntilBlocked(highActor, { operation: first })).toEqual([holder.pid]);
+      second = observe(
+        completeSource(
+          "browser answer",
+          lowActor,
+          low,
+          lowQuestion,
+          formatTaskRef(high.session.projectSlug, high.session.taskNumber),
+        ),
+      );
+      expect(await env.waitUntilBlocked(lowActor, { operation: second })).toEqual([highActor.pid]);
+      for (const child of [lowChild, highChild]) await expectChildOwnerUnlocked(child.id);
+    } finally {
+      await holder.query("COMMIT");
+      await first;
+      await second;
+    }
+    expect(await first).not.toHaveProperty("error");
+    expect(await second).not.toHaveProperty("error");
+    expect(await deadlockCount(env, [lowActor, highActor])).toBe(before);
+    for (const [source, goalId] of [
+      [lowQuestion, high.goalTaskId],
+      [highQuestion, low.goalTaskId],
+    ] as const) {
+      expect(
+        await env.readCommitted("SELECT completed FROM todos WHERE id=$1", [source.id]),
+      ).toEqual([{ completed: true }]);
+      expect(
+        await seeder.db
+          .select({ source: taskAttachments.retentionSourceTaskId })
+          .from(taskAttachments)
+          .where(
+            and(
+              eq(taskAttachments.taskId, source.taskId),
+              eq(taskAttachments.kind, "task"),
+              eq(taskAttachments.independent, true),
+              activeTaskAttachmentSql(taskAttachments),
+            ),
+          ),
+      ).toEqual([{ source: goalId }]);
+    }
+  });
+
   it("transactional completion requires its pre-issued entry, not matching parent rows", async () => {
     const goal = await createGoal();
     const child = await createQueuedChild(goal);

@@ -103,8 +103,8 @@ export interface PreparedParentAgentTaskRefs {
 const parentTaskRefs = new WeakMap<PreparedParentAgentTaskRefs, ParentAgentTaskRefsInput>();
 
 /**
- * Discovery only. Before owner locks take the account, G authority and sorted
- * project prefix, then include attachmentRefs in the joint owner batch.
+ * Discovery only. Hold the account, membership, project links, recorded
+ * handoffs and sorted project rows before the joint attachment owner batch.
  * Pass this exact proof down the same transaction tree, never rediscover
  * after the owner batch. Replays do not prepare or apply grants.
  */

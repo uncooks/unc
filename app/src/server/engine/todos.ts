@@ -37,7 +37,7 @@ export { BrowserQuestionActionConflictError } from "./browser-question-action-er
 import { recordHumanTaskAction } from "@/server/engine/task-participants";
 import { acquireGoalChildEntry, assertGoalChildEntry } from "./goal-child-entry";
 import { markTaskOwnerAcquisition } from "@/server/task-state/entry-lock-order";
-import { lockRootCollabTaskRows } from "@/server/task-state/task-batch-locks";
+import { parentFirstTaskOrder, rootCollabTaskSql } from "@/server/task-state/task-batch-locks";
 import { settleGoalQuestionInput } from "./goal-child-input-settlement";
 import { normalWorkProjectAccount } from "@/server/db/normal-work-authority";
 import { seedTaskOwnerForPublication } from "@/server/task-state/entity-publication";
@@ -121,7 +121,7 @@ import {
 import type { TaskOwnerMutation } from "@/server/task-state/owner-mutations";
 import { TaskOwnerMutationConflictError } from "@/server/task-state/owner-mutations";
 import { associateWireframeReferencesInTransaction } from "@/server/engine/wireframe-ref-ingress";
-import { and, asc, eq, isNull, max, sql, getColumns } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, max, or, sql, getColumns } from "drizzle-orm";
 import { ulid } from "ulid";
 import { markOutboxBearingTx } from "@/server/integrations/outbound/errors";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
@@ -191,19 +191,31 @@ async function settleCompletedGoalQuestion(
   });
 }
 
-/** Preserve the question's parent-state prefix before any attachment takes a child task row. */
+/** Order all participating parent task rows before the question's parent-state receipt. */
 function enterQuestionParentBeforeRefOwners(
   tx: Tx,
-  question: Pick<QuestionWithGoal, "taskId" | "parentTaskId">,
+  { taskId, parentTaskId }: Pick<QuestionWithGoal, "taskId" | "parentTaskId">,
 ) {
   return async (ownerTaskIds: readonly string[]) => {
-    if (question.parentTaskId === null) return;
-    if (ownerTaskIds.length)
-      await lockRootCollabTaskRows(tx, [
-        ...ownerTaskIds.filter((id) => id !== question.taskId),
-        question.parentTaskId,
-      ]);
-    await acquireGoalChildEntry(tx, question.taskId, question.parentTaskId);
+    if (parentTaskId === null) return;
+    if (ownerTaskIds.length) {
+      // Reciprocal citations must lock both goals in the same order; leave
+      // the question's child row for the batch after acquiring its receipt.
+      await tx
+        .select({ id: tasks.id })
+        .from(tasks)
+        .where(
+          and(
+            inArray(tasks.id, [
+              ...new Set(ownerTaskIds.filter((id) => id !== taskId).concat(parentTaskId)),
+            ]),
+            or(rootCollabTaskSql(), eq(tasks.kind, "goal")),
+          ),
+        )
+        .orderBy(...parentFirstTaskOrder)
+        .for(TASK_ROW_LOCK);
+    }
+    await acquireGoalChildEntry(tx, taskId, parentTaskId);
   };
 }
 
