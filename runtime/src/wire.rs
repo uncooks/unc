@@ -4208,12 +4208,12 @@ const MAX_REPO_URL: usize = 4096;
 
 fn validate_repo_url(route: &str, allow_historical_http: bool) -> Result<(), String> {
     let authority = route
-        .strip_prefix("https://")
-        .or_else(|| {
-            allow_historical_http
-                .then(|| route.strip_prefix("http://"))
-                .flatten()
+        .split_once("://")
+        .filter(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("https")
+                || allow_historical_http && scheme.eq_ignore_ascii_case("http")
         })
+        .map(|(_, tail)| tail)
         .and_then(|route| route.split_once('/'))
         .filter(|(authority, path)| !authority.is_empty() && !path.trim_matches('/').is_empty());
     if route.encode_utf16().count() > MAX_REPO_URL

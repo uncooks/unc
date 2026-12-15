@@ -38,8 +38,9 @@ const MAX_OUTPUT: usize = 1024 * 1024;
 const DATA: &str = "mise-gc.json";
 const MARKER: &str = "mise-gc.complete";
 const RETENTION_FILE: &str = "mise-retention.json";
-const VERIFIED_KEY_PREFIX: &str = "physical-v1:";
-const UNPROVEN_SCOPE: &str = "!unproven-physical-scope";
+// A slash cannot occur in a historical filesystem bucket name.
+const VERIFIED_KEY_PREFIX: &str = "physical-v1/";
+const UNPROVEN_SCOPE: &str = "physical-scope/unproven";
 const BAKED_RUSTUP: &str = "/usr/local/rustup";
 const GLOBAL_CONFIG: &str = ".config/mise/config.toml";
 const CONFIGS: &[&str] = &[
