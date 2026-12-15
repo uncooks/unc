@@ -603,7 +603,7 @@ function registerAskChildTool(
           return { id };
         },
         {
-          ...askChildPrelock(session, input.ref, input.content),
+          ...askChildPrelock(session, input),
           invocationId: mcpToolCommandId(session, "ask_child", extra.requestId),
         },
       ),

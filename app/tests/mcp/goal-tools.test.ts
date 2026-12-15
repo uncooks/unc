@@ -6,10 +6,10 @@ import {
 } from "@/server/engine/document-attachments";
 import { mcpAskChild } from "@/server/engine/ask-child";
 import * as findingPacket from "@/server/engine/goal-child-finding-packet";
-import {
-  collabParentDocumentRefs,
-  prepareParentAgentDocumentRefsInTransaction,
-} from "@/server/engine/parent-agent-document-refs";
+import { assertRefReadableInTransaction } from "@/server/engine/ref-read-scope";
+import { activeDocumentTaskAttachmentSql } from "@/server/db/task-attachment-rows";
+import { createWireframe as createNeutralElements, wireframeCopy } from "@/lib/wireframe/model";
+import { associateWireframeWithTask, createWireframe } from "@/server/engine/wireframes";
 import { AUTO_START_MAX } from "@/server/engine/auto-start-budget";
 import { IDLE_TTL_STOP_REASON } from "@/server/engine/idle-agent-rest";
 import {
@@ -53,6 +53,7 @@ import {
   mcpCollabFindingDecision,
   mcpCreateCollabChild,
   mcpUpdateCollabChild,
+  prelockCollabChildCreation,
 } from "@/server/engine/collab-child-tools";
 import {
   projectLinks,
@@ -8758,7 +8759,7 @@ describe("collab child creation and setup", () => {
         );
         await expect(
           mcpCreateCollabChild(db, session, input, { commandId: "collab:replacement:late" }),
-        ).rejects.toThrow("cited documents changed; retry");
+        ).rejects.toThrow("cited refs changed; retry");
         const created = await mcpCreateCollabChild(db, session, input, {
           commandId: "collab:replacement",
         });
@@ -8870,7 +8871,9 @@ describe("collab child document references", () => {
     return db
       .select()
       .from(taskAttachments)
-      .where(eq(taskAttachments.taskId, taskId))
+      .where(
+        and(eq(taskAttachments.taskId, taskId), activeDocumentTaskAttachmentSql(taskAttachments)),
+      )
       .orderBy(taskAttachments.documentId);
   }
 
@@ -8995,6 +8998,23 @@ describe("collab child document references", () => {
           row.agentAccess,
         ]),
       ).toEqual([[f.own.id, "read"]]);
+      await mcpUpdateCollabChild(db, f.session, {
+        task_id: created.task_id,
+        brief: `Also use ${bareDocumentRef(f.library)}`,
+      });
+      await grantDocumentAttachmentAsHuman(
+        db,
+        { projectId: f.source.projectId, userId: f.source.userId },
+        { documentId: f.own.id, taskId: created.taskDbId, role: "reference", agentAccess: "read" },
+      );
+      await mcpUpdateCollabChild(db, f.session, {
+        task_id: created.task_id,
+        brief: "No setup references",
+        content: "Build it",
+      });
+      expect(await childAttachments(db, created.taskDbId)).toMatchObject([
+        { documentId: f.own.id, setup: false, independent: true },
+      ]);
     } finally {
       await flushBackgroundWork();
       vi.restoreAllMocks();
@@ -9052,46 +9072,90 @@ describe("collab child document references", () => {
     }
   });
 
-  it("refuses a body preparation that cites a project its registered prefix did not lock", async () => {
+  it("refuses to accept different creation text than the registered prefix prepared", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const f = await collabFixture(db);
-      const cite = `Read ${bareDocumentRef(f.library)}`;
-      const refs = (text: string) =>
-        collabParentDocumentRefs(f.session, f.target.projectId, [text]);
+      const input = {
+        title: "Implement feature",
+        assignment: "No citations yet.",
+        workflow: "W",
+        project: f.target.projectSlug,
+        product: "other" as const,
+      };
+      const commandId = "collab:docs:late-fence";
       await db.transaction(async (fence) => {
-        await prepareParentAgentDocumentRefsInTransaction(fence, refs("No citations yet."));
-        await expect(
-          fence.transaction((body) =>
-            prepareParentAgentDocumentRefsInTransaction(body, refs(cite), fence),
-          ),
-        ).rejects.toThrow("cited documents changed; retry");
-      });
-      await db.transaction(async (fence) => {
-        await prepareParentAgentDocumentRefsInTransaction(fence, refs(cite));
-        await fence.transaction((body) =>
-          prepareParentAgentDocumentRefsInTransaction(body, refs(cite), fence),
-        );
-      });
-      // The engine body carries the fence it runs on into its own preparation.
-      await db.transaction(async (fence) => {
-        await prepareParentAgentDocumentRefsInTransaction(fence, refs("No citations yet."));
+        await prelockCollabChildCreation(fence, f.session, input, commandId);
         await expect(
           mcpCreateCollabChild(
             fence as never as TestDb,
             f.session,
-            {
-              title: "Implement feature",
-              assignment: cite,
-              workflow: "W",
-              project: f.target.projectSlug,
-              product: "other",
-            },
-            { commandId: "collab:docs:late-fence" },
+            { ...input, assignment: `Read ${bareDocumentRef(f.library)}` },
+            { commandId },
           ),
-        ).rejects.toThrow("cited documents changed; retry");
+        ).rejects.toThrow("cited refs changed; retry");
       });
+      expect(await db.select().from(taskAttachments)).toEqual([]);
     } finally {
+      vi.restoreAllMocks();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("shares a task without a reverse link and does not infer a grant from an unsubmitted setup field", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const f = await collabFixture(db);
+      const source = formatTaskRef(f.source.projectSlug, f.source.taskNumber);
+      const localNumber = f.target.taskNumber + 100;
+      const local = formatTaskRef(f.target.projectSlug, localNumber);
+      const created = await mcpCreateCollabChild(
+        db,
+        f.session,
+        {
+          title: "Implement feature",
+          assignment: `Read ${source} and ${local} and unc://${f.target.projectSlug}/wireframe/1000.`,
+          workflow: "W",
+          project: f.target.projectSlug,
+          product: "other",
+        },
+        { commandId: "collab:cite:setup" },
+      );
+      const [row] = await db.select().from(tasks).where(eq(tasks.id, created.taskDbId));
+      if (!row) throw new Error("Missing child");
+      const childSession = buildMcpSession(
+        { ...f.target, taskId: row.id, taskNumber: row.number },
+        "coordinator",
+      );
+      expect(await assertRefReadableInTransaction(db, childSession, source)).toMatchObject({
+        branch: "attachment",
+      });
+
+      // The local ref now resolves. Replacing just content may retain an old
+      // brief claim but cannot admit new refs from the untouched brief.
+      await db.update(tasks).set({ number: localNumber }).where(eq(tasks.id, f.target.taskId));
+      await mcpUpdateCollabChild(db, f.session, {
+        task_id: created.task_id,
+        content: "New content",
+      });
+      async function grants() {
+        return db
+          .select({
+            source: taskAttachments.retentionSourceTaskId,
+            setup: taskAttachments.setup,
+          })
+          .from(taskAttachments)
+          .where(eq(taskAttachments.taskId, created.taskDbId));
+      }
+      expect(await grants()).toEqual([{ source: f.source.taskId, setup: true }]);
+      await mcpUpdateCollabChild(db, f.session, {
+        task_id: created.task_id,
+        brief: `Read ${local}`,
+      });
+      expect(await grants()).toEqual([{ source: f.target.taskId, setup: true }]);
+      await expect(assertRefReadableInTransaction(db, childSession, source)).rejects.toThrow();
+    } finally {
+      await flushBackgroundWork();
       vi.restoreAllMocks();
       await destroyTestDatabase(pglite);
     }
@@ -9201,10 +9265,25 @@ describe("collab child document references", () => {
         { projectId: third.projectId, userId: third.userId },
         { documentId: shared.id, taskId: f.parent.taskId, role: "reference", agentAccess: "edit" },
       );
+      const wire = await createWireframe({
+        db,
+        actor: { kind: "human", projectId: f.parent.projectId, userId: f.parent.userId },
+        document: wireframeCopy(createNeutralElements()),
+        command: { id: "collab:ask:wireframe", requestHash: "a".repeat(64) },
+        rationale: "Cited by the collab.",
+        sourceTaskId: f.parent.taskId,
+      });
+      await db.transaction((tx) =>
+        associateWireframeWithTask(tx, {
+          projectId: f.parent.projectId,
+          taskId: f.parent.taskId,
+          ref: wire.ref,
+        }),
+      );
       const token = await coordinatorToken(f.parent.projectId, f.parent.taskNumber);
       const args = {
         ref: formatTaskRef(f.child.projectSlug, f.child.taskNumber),
-        content: `Does ${bareDocumentRef(shared)} cover it?`,
+        content: `Does ${bareDocumentRef(shared)} match ${wire.ref} or unc://${f.child.projectSlug}/wireframe/1000?`,
       };
       const asked = await callTool(token, "ask_child", args, "ask-docs");
       expect(asked.result?.isError, JSON.stringify(asked)).not.toBe(true);
@@ -9212,6 +9291,9 @@ describe("collab child document references", () => {
       expect(granted.map((row) => [row.documentId, row.agentAccess])).toEqual([
         [shared.id, "edit"],
       ]);
+      await expect(
+        assertRefReadableInTransaction(db, buildMcpSession(f.child, "coordinator"), wire.ref),
+      ).resolves.toMatchObject({ branch: "attachment" });
       await db
         .update(projects)
         .set({ canvasDeletionStartedAt: new Date() })

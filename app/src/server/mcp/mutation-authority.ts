@@ -20,7 +20,10 @@ import {
   lockAgentOwner,
 } from "@/server/task-state/owner-context";
 import { seedTaskOwnerForPublication } from "@/server/task-state/entity-publication";
-import { lockNormalTaskCreation } from "@/server/db/normal-work-authority";
+import {
+  lockNormalTaskCreation,
+  NormalWorkPreparationChangedError,
+} from "@/server/db/normal-work-authority";
 import { withDeferredSpawnScope } from "@/server/task-state/effects/deferred-dispatch";
 import { withOutboxRetryBoundary } from "@/server/integrations/outbound/errors";
 import {
@@ -622,21 +625,24 @@ async function withRuntimeMcpExecutionGenerationFence<T>(
       } catch (error) {
         const cancellationConflict = error instanceof ValidationCancellationConflictError;
         const pauseScopeChanged = error instanceof McpPauseScopeChangedError;
+        const preparationChanged = error instanceof NormalWorkPreparationChangedError;
         if (
           !(error instanceof McpFencePrelockStaleError) &&
           !cancellationConflict &&
-          !pauseScopeChanged
+          !pauseScopeChanged &&
+          !preparationChanged
         )
           throw error;
         if (attempt >= PRELOCK_ATTEMPTS) {
           if (cancellationConflict) throw error;
+          if (preparationChanged) throw new McpToolError("cited refs changed; retry");
           throw new McpToolError(
             `Runtime placement or document owner changed during ${PRELOCK_ATTEMPTS} lock attempts; retry`,
           );
         }
         runtimeIds = sortedUnique([
           ...runtimeIds,
-          ...(cancellationConflict || pauseScopeChanged
+          ...(cancellationConflict || pauseScopeChanged || preparationChanged
             ? ((await prelock?.runtimes?.(db)) ?? [])
             : error.runtimeIds),
         ]);
