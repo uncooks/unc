@@ -1,5 +1,13 @@
 import { lockNormalTaskCreation } from "@/server/db/normal-work-authority";
-import { taskRepositoryMode, setupRepositoryPatch } from "@/server/git/task-repository";
+import {
+  readPinnedRepositoryReadiness,
+  readTaskExecutionRepository,
+  taskRepositoryExecutionEnabled,
+  taskRepositoryMode,
+  setupRepositoryPatch,
+  type TaskExecutionRepositoryInput,
+} from "@/server/git/task-repository";
+import { revokeGoalBaseProvisionIntent } from "@/server/task-state/goal-base-provision-intent";
 import { isMemberValidationCancellation } from "@/lib/lifecycle-events";
 import { documentRefsInputSchema } from "@/server/trpc/input-bounds";
 import {
@@ -187,6 +195,18 @@ import {
 
 const taskDeliverableSchema = z.enum(taskDeliverableEnum);
 const taskSlugSchema = slugFieldSchema(31);
+
+async function assertTaskSetupRepositoryReady(tx: Tx, task: TaskExecutionRepositoryInput) {
+  if (!taskRepositoryExecutionEnabled() || task.remoteId === null) return;
+  const selected = await readTaskExecutionRepository(tx, task);
+  if (selected.kind !== "pinned") throw new Error("Missing pinned setup repository");
+  if (!(await readPinnedRepositoryReadiness(tx, selected))?.ready) {
+    throw new TRPCError({
+      code: "PRECONDITION_FAILED",
+      message: "The selected repository connection is not ready",
+    });
+  }
+}
 
 async function taskRowWithCompositeState(
   db: AppDb,
@@ -903,7 +923,8 @@ const taskCrudRouter = router({
           commandId,
           ingress: "browser",
           receipt: { scope: "project", scopeId: input.projectId },
-          beforeLifecycleEvent: async (ownerTx) => {
+          beforeLifecycleEvent: async (ownerTx, task) => {
+            await assertTaskSetupRepositoryReady(ownerTx, task);
             await associateWireframeReferencesInTransaction(ownerTx, {
               kind: "author_controlled_wireframe_text",
               markdown: normalizeMarkdown(input.content),
@@ -1101,6 +1122,7 @@ const taskCrudRouter = router({
             commandId,
             ingress: "browser",
             receipt: { scope: "project", scopeId: input.projectId },
+            beforeLifecycleEvent: assertTaskSetupRepositoryReady,
             resultInvalidationPostcommit,
           };
           const hasDocuments = (input.documentRefs?.length ?? 0) > 0;
@@ -1321,6 +1343,8 @@ const taskCrudRouter = router({
               }
             },
             beforeCommit: async (tx, finalTask, previousTask) => {
+              if (finalTask.remoteId !== previousTask.remoteId)
+                await assertTaskSetupRepositoryReady(tx, finalTask);
               await recordHumanTaskAction(tx, {
                 taskId: input.taskId,
                 userId: ctx.session.user.id,
@@ -1565,6 +1589,12 @@ const taskCrudRouter = router({
             input,
             deliverable === "code" ? "required" : "not_required",
           );
+          if (pair && pair.remoteId !== task.remoteId)
+            await assertTaskSetupRepositoryReady(tx, {
+              ...task,
+              ...pair,
+              deliveryCode: deliverable === "code" ? "required" : "not_required",
+            });
           if (!pair && deliverable === "code" && currentDeliverable !== "code") {
             const notReady = await codeDeliverableNotReady(tx, project, deliverable);
             if (notReady)
@@ -1638,6 +1668,11 @@ const taskCrudRouter = router({
           // so only the code-only options are cleared.
           const answerFields =
             deliverable === "answer" ? { baseBranch: null, runDevServer: false } : {};
+          const repositoryPatch =
+            pair ??
+            (deliverable === "code" && input.baseBranch !== undefined
+              ? { baseBranch: input.baseBranch.trim() || null }
+              : {});
           // The preference applies to a new kind or workflow; a product
           // toggle on the same workflow keeps the task's chosen effort.
           const preferredEffort =
@@ -1678,10 +1713,7 @@ const taskCrudRouter = router({
               ...childPolicyReset,
               ...policy,
               ...answerFields,
-              ...(pair ??
-                (deliverable === "code" && input.baseBranch !== undefined
-                  ? { baseBranch: input.baseBranch.trim() || null }
-                  : {})),
+              ...repositoryPatch,
               ...(preferredEffort !== null
                 ? {
                     validationEffort: preferredEffort,
@@ -1690,6 +1722,14 @@ const taskCrudRouter = router({
                 : {}),
             })
             .where(and(eq(tasks.id, input.taskId), taskVisibleToUserSql(ctx.session.user.id)));
+          if (
+            task.kind === "goal" &&
+            (input.kind !== task.kind ||
+              (pair && pair.remoteId !== task.remoteId) ||
+              (repositoryPatch.baseBranch !== undefined &&
+                repositoryPatch.baseBranch !== task.baseBranch))
+          )
+            await revokeGoalBaseProvisionIntent(tx, task.id);
           await recordHumanTaskAction(tx, { taskId: input.taskId, userId: ctx.session.user.id });
           const updatedRows = await tx
             .select()

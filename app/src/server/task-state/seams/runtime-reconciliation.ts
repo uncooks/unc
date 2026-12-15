@@ -1,3 +1,9 @@
+import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
+import {
+  sameVerifiedGitRepository,
+  verifiedGitRepositorySchema,
+  type VerifiedGitRepository,
+} from "@/server/git/verified-repository-owner";
 import {
   TaskLocalRuntimeProcessingError,
   asTaskLocalRuntimeProcessingError,
@@ -1161,28 +1167,74 @@ export async function reconcileActiveAgents(
             id,
             snapshotGeneration,
             "stale execution generation",
-            false,
+            true,
             snapshotIncarnation,
           );
           if (snap.worktreePath && snapshotIncarnation !== null) {
             const worktreePath = snap.worktreePath;
-            postCommit.push({
-              taskId: cur?.taskId ?? `orphan-agent:${String(id)}`,
-              run: async () => {
-                await sendRuntimeCommand(
-                  runtimeId,
-                  removeWorktreeCommand(undefined, worktreePath, {
-                    agentId: String(id),
-                    executionGeneration: snapshotGeneration,
-                    spawnIncarnationId: snapshotIncarnation,
-                  }),
-                  undefined,
-                  authority,
-                ).catch((error) => {
-                  console.warn(`[signals] remove stale worktree for agent ${String(id)}:`, error);
+            let repository: VerifiedGitRepository | undefined;
+            let conflicting = false;
+            if (cur) {
+              // This is a predecessor, not the current row's checkout. Recover
+              // only the repository frozen for the exact reported launch.
+              const launches = await tx
+                .select({ payload: taskEffects.payload })
+                .from(taskEffects)
+                .where(
+                  and(
+                    eq(taskEffects.taskId, cur.taskId),
+                    eq(taskEffects.agentId, String(id)),
+                    eq(taskEffects.runtimeId, runtimeId),
+                    eq(taskEffects.executionGeneration, snapshotGeneration),
+                    eq(taskEffects.spawnIncarnationId, snapshotIncarnation),
+                    eq(taskEffects.effectKind, "runtime_spawn"),
+                  ),
+                );
+              for (const { payload } of launches) {
+                if (!("launch" in payload)) continue;
+                const launch = EFFECT_INTENT_SPECS.runtime_spawn.payloadSchema.safeParse(payload);
+                if (!launch.success) {
+                  conflicting = true;
+                  break;
+                }
+                const config = launch.data.launch?.gitConfig;
+                if (!config?.verifiedOwner) continue;
+                const proof = verifiedGitRepositorySchema.safeParse({
+                  repoUrl: config.repoUrl,
+                  verifiedOwner: config.verifiedOwner,
                 });
-              },
-            });
+                if (
+                  !proof.success ||
+                  (repository && !sameVerifiedGitRepository(repository, proof.data))
+                ) {
+                  conflicting = true;
+                  break;
+                }
+                repository = proof.data;
+              }
+            }
+            if (!conflicting) {
+              const command = removeWorktreeCommand(repository, worktreePath, {
+                agentId: String(id),
+                executionGeneration: snapshotGeneration,
+                spawnIncarnationId: snapshotIncarnation,
+              });
+              postCommit.push({
+                taskId: cur?.taskId ?? `orphan-agent:${String(id)}`,
+                run: async () => {
+                  // Historical predecessors without a frozen store witness
+                  // still require runtime-local ownership proof.
+                  await sendRuntimeCommand(runtimeId, command, undefined, authority).catch(
+                    (error) => {
+                      console.warn(
+                        `[signals] remove stale worktree for agent ${String(id)}:`,
+                        error,
+                      );
+                    },
+                  );
+                },
+              });
+            }
           }
           continue;
         }
