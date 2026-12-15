@@ -848,6 +848,8 @@ describePostgres("lost runtime commands", () => {
       await waitFor(() => old.ws.readyState === WebSocket.CLOSED, {
         message: "the old protocol Handshake was not refused",
       });
+      expect(old.commands).toEqual([]);
+      expect(old.ackedCommands).toEqual([]);
       expect({
         effect: await effectRow(db, start.id),
         agent: await agentRow(db, s.coordinator.id),
