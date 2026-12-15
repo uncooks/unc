@@ -408,7 +408,7 @@ impl RuntimeEngine {
         let expected = prior
             .as_ref()
             .map(|e| (e.key.generation, e.key.incarnation));
-        self.persist_owned_session_before_removal(agent, expected, workspace)
+        self.persist_cleanup_session(agent, expected, None, workspace, true)
             .await?;
         let locator = store
             .session_locator(agent.0.clone())
