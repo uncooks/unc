@@ -874,12 +874,15 @@ function GitPatCreateFenceCallout({ fence }: { fence: ReturnType<typeof useCreat
     );
   const { reviewed } = fence;
   return (
+    // A note, not an alert: the messages inside announce themselves, and
+    // live regions must not nest.
     <SettingsAttentionCallout
       className={PAT_CALLOUT}
+      role="note"
       data-testid="settings-git-pat-create-unconfirmed"
     >
       <span className="flex flex-col gap-2">
-        <span>{CREATE_UNKNOWN_TEXT}</span>
+        <span role="alert">{CREATE_UNKNOWN_TEXT}</span>
         {fence.checkError ? <span role="alert">{fence.checkError}</span> : null}
         {reviewed ? (
           <ImpactList label="Tokens on this account">
@@ -952,12 +955,15 @@ export function GitPatCreateFenceNotice({ accountId }: { accountId: string }) {
       </p>
     );
   return (
+    // A note, not an alert: the messages inside announce themselves, and
+    // live regions must not nest.
     <SettingsAttentionCallout
       className={PAT_CALLOUT}
+      role="note"
       data-testid="settings-git-pat-create-unconfirmed"
     >
       <span className="flex flex-col gap-2">
-        <span>{CREATE_UNKNOWN_TEXT}</span>
+        <span role="alert">{CREATE_UNKNOWN_TEXT}</span>
         {fence.checkError ? <span role="alert">{fence.checkError}</span> : null}
         <span>
           <button
@@ -2133,7 +2139,7 @@ function GitPatRepairUnconfirmed({
       className="flex flex-col items-start gap-3"
       data-testid="settings-git-pat-repair-unconfirmed"
     >
-      <SettingsAttentionCallout className={cn("self-stretch", PAT_CALLOUT)}>
+      <SettingsAttentionCallout className={cn("self-stretch", PAT_CALLOUT)} role="note">
         {checking ? (
           <span role="status" className="flex items-center gap-2">
             <Spinner className="size-3" />
@@ -2182,9 +2188,11 @@ function GitPatRemoveUnconfirmed({
       className="flex flex-col items-start gap-3"
       data-testid="settings-git-pat-remove-unconfirmed"
     >
-      <SettingsAttentionCallout className={cn("self-stretch", PAT_CALLOUT)}>
+      <SettingsAttentionCallout className={cn("self-stretch", PAT_CALLOUT)} role="note">
         <span className="flex flex-col gap-1">
-          <span>Removal could not be confirmed. The token may already be removed.</span>
+          <span role="alert">
+            Removal could not be confirmed. The token may already be removed.
+          </span>
           {error ? <span role="alert">{error}</span> : null}
         </span>
       </SettingsAttentionCallout>
