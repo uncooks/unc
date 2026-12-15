@@ -260,6 +260,8 @@ export async function assertLinkedRepoWorkspaceOwners(
   )) {
     if (!repo.credentialProjectId)
       throw new SessionSupersededError("Linked repository credential owner is missing");
+    if (!repo.dirName || !SLUG_REGEX.test(repo.dirName))
+      throw new SessionSupersededError("Linked repository directory is invalid");
     const [target] = await tx
       .select(projectRepoSelection())
       .from(projects)
@@ -267,9 +269,7 @@ export async function assertLinkedRepoWorkspaceOwners(
       .for("share");
     if (
       target?.accountId !== host.accountId ||
-      (repo.dirName !== undefined &&
-        (!SLUG_REGEX.test(repo.dirName) ||
-          (opts.requireCurrentSlug !== false && target.slug !== repo.dirName))) ||
+      (opts.requireCurrentSlug !== false && target.slug !== repo.dirName) ||
       !(await readFrozenLinkedTarget(tx, target, repo))
     )
       throw new SessionSupersededError("Linked repository identity changed");

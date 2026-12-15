@@ -114,6 +114,8 @@ export async function assertSpawnRepositoryCredentials(
   const bound = expiries.filter(({ remote }) => remote !== undefined);
   const linked = bound.filter(({ remote }) => remote?.linkedBranch !== undefined);
   if (
+    new Set(linkedOwners.map((repo) => repo.dirName)).size !== linkedOwners.length ||
+    new Set(linkedOwners.map((repo) => repo.credentialProjectId)).size !== linkedOwners.length ||
     linked.some(
       ({ remote }) =>
         linkedOwners.filter((repo) => matchesLinkedCredential(remote, repo)).length !== 1,
@@ -273,6 +275,8 @@ async function readSpawnReissueExpiries(
 }
 
 export interface SpawnCredentialUse {
+  /** Metadata-only scalar history cannot replay an envelope. */
+  kind: "legacy" | "bound" | "reissue";
   expiries: readonly SpawnRepoExpiry[];
   /** Present only on the first attempt to send a reissued command. */
   renewRepo?: string;
@@ -347,10 +351,19 @@ export async function readSpawnCredentialUse(
       current.kind !== kind
     )
       throw new SessionSupersededError("Spawn credential witness does not own this command");
-    return { expiries: spawnRepoExpiriesSchema.parse(current.repoExpiries) };
+    const expiries = spawnRepoExpiriesSchema.parse(current.repoExpiries);
+    if (
+      root &&
+      !expiries.some((entry) => entry.remote && entry.repoUrl === attempt.credentialReissueRepo)
+    )
+      throw new SessionSupersededError(
+        "Reissued spawn has no replayable credential for this command",
+      );
+    return { expiries, kind: expiries.some((entry) => entry.remote) ? "bound" : "legacy" };
   }
   if (!root) return null;
   return {
+    kind: "reissue",
     expiries: await readSpawnReissueExpiries(db, attempt, kind),
     renewRepo: attempt.credentialReissueRepo,
   };

@@ -69,6 +69,7 @@ import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { releaseApprovedPlan } from "@/server/engine/plan";
 import { agentInputCapability } from "@/server/engine/agent-input-capability";
 import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
 
 let db: TestDb;
 let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
@@ -86,8 +87,10 @@ beforeEach(() => {
   runtimeMocks.sendCommandWithAck.mockReset();
 });
 
-async function insertWakeEffect(options: { lifecycleOrigin?: boolean } = {}) {
-  const scaffold = await scaffoldTask(db, {
+async function insertWakeEffect(
+  options: { lifecycleOrigin?: boolean; verifiedGit?: boolean } = {},
+) {
+  const scaffold = await (options.verifiedGit ? scaffoldVerifiedGitTask : scaffoldTask)(db, {
     withWorker: false,
     taskStatus: "running",
     coordinatorState: "unknown",
@@ -644,7 +647,7 @@ describe("runtime_wake SpawnAgent dispatch", () => {
   });
 
   it("sends the effect ULID unchanged in the real protocol envelope across a proven no-send retry", async () => {
-    const fixture = await insertWakeEffect();
+    const fixture = await insertWakeEffect({ verifiedGit: true });
     const outbound: ControlPlaneToRuntimeMessage[] = [];
     runtimeMocks.sendCommandWithAck
       .mockImplementationOnce(

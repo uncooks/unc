@@ -68,6 +68,7 @@ import {
 } from "@/server/runtime/state-stream-order";
 import type { RuntimeCommandBody } from "@/server/runtime/protocol";
 import { resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
+import { CommandAckRejectedError } from "@/server/runtime/commands";
 import type { SessionAuthority } from "@/server/runtime/session-authority";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { buildMcpSession, type ScaffoldResult } from "../helpers/fixtures";
@@ -459,6 +460,11 @@ describe("replacement goal-child first start", () => {
         .set({ title: "mutated finding after create_child" })
         .where(eq(validationFindings.id, fixture.findings.fix.findingId));
 
+      spawnRefusal.error = new CommandAckRejectedError(
+        "first-spawn",
+        "workspace cleanup is in progress",
+        "workspace_cleanup_in_progress",
+      );
       await executeCanonicalFirstStart(db, {
         task,
         coordinatorRoleId: fixture.scaffold.coordinatorRoleId,
@@ -470,6 +476,7 @@ describe("replacement goal-child first start", () => {
       });
 
       await flushBackgroundWork();
+      spawnRefusal.error = null;
       expect(
         await db
           .select()
@@ -528,19 +535,12 @@ describe("replacement goal-child first start", () => {
         .from(taskEffects)
         .where(and(eq(taskEffects.taskId, task.id), eq(taskEffects.effectKind, "runtime_spawn")));
       if (!effect) throw new Error("replacement runtime spawn effect is missing");
-      await db
-        .update(taskEffects)
-        .set({
-          state: "pending",
-          availableAt: new Date(0),
-          leaseToken: null,
-          leaseExpiresAt: null,
-          ambiguousAt: null,
-          ambiguityDetail: null,
-          attemptState: null,
-          dispatchedAt: null,
-        })
-        .where(eq(taskEffects.id, effect.id));
+      expect(effect).toMatchObject({
+        state: "pending",
+        dispatchedAt: null,
+        dispatchConnectionSeq: null,
+        dispatchInstanceId: null,
+      });
       expect(
         await dispatchRuntimeSpawnEffectById(db, effect.id, {
           now: await effectRetryClock(db, { effectIds: [effect.id] }),

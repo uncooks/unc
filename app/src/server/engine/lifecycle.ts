@@ -5288,6 +5288,9 @@ export async function respawnAgent(
   const boundLinked = credentialUse?.expiries.filter(
     ({ remote }) => remote?.linkedBranch !== undefined,
   );
+  // An exact metadata-only legacy witness preserves scalar preparation, not
+  // authorization to bind or renew a converted credential on this command.
+  const prepareLinkedCredentials = credentialUse === null || credentialUse.kind === "legacy";
   const requireCurrentLinkedSlug = opts?.firstStart === true && credentialUse === null;
   if (managerAuthority && executionTarget.snapshot.kind === "scratch") {
     const actor = { userId: task.createdBy };
@@ -5307,7 +5310,7 @@ export async function respawnAgent(
         hostProject: project,
         runtimeId: rt.id,
         actor,
-        prepareCredentials: credentialUse === null,
+        prepareCredentials: prepareLinkedCredentials,
         credentialUse,
       });
       if (frozen !== null) linkedRepos = frozen;
