@@ -285,6 +285,12 @@ impl PinnedRoot {
         })
     }
 
+    pub(crate) fn sync_directory(&self) -> io::Result<()> {
+        let dir = fs::openat(&self.fd, ".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
+            .map_err(os_error)?;
+        fs::fsync(&dir).map_err(os_error)
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

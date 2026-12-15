@@ -12,8 +12,8 @@
 //! # Why nothing here consults the live agent map
 //!
 //! The download must work for an agent whose process exited hours ago, which is
-//! the whole point of the feature. Every path is rebuilt from `--repos-dir` +
-//! agent id + repo url, exactly like [`crate::types::Command::PurgeAgentSession`].
+//! the whole point of the feature. The engine admits the exact execution cwd
+//! or proves the existing workspace before it hands the paths to this job.
 //! A live handle is used only to *improve* two things (codex's authoritative
 //! rollout path, opencode's HTTP transcript), never as a precondition.
 //!
@@ -435,35 +435,6 @@ async fn secure_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     file.flush()
         .await
         .map_err(|e| format!("flush export member: {e}"))
-}
-
-// ---------------------------------------------------------------------------
-// Path reconstruction
-// ---------------------------------------------------------------------------
-
-/// Rebuild an agent's cwd from `--repos-dir` alone.
-///
-/// The ordering is load-bearing and identical to `PurgeAgentSession`'s:
-/// canonicalize `repos_dir` **first**, then derive the workspace path from the
-/// canonical root. Deriving first and canonicalizing later cannot work — by
-/// export time the worktree may be gone, so there is nothing left to
-/// canonicalize, and the literal path yields the wrong Claude cwd hash whenever
-/// `repos_dir` sits under a symlink (`/tmp` on macOS, for one).
-///
-/// An **empty** `repo_url` counts as absent: a control plane with a nullable
-/// repo column happily sends `""`, and `normalize_repo_name("")` is `""`, which
-/// would name a third path matching neither layout.
-pub fn reconstruct_worktree_path(
-    repos_dir: &Path,
-    repo_url: Option<&str>,
-    agent_id: &str,
-) -> PathBuf {
-    let canonical_repos =
-        std::fs::canonicalize(repos_dir).unwrap_or_else(|_| repos_dir.to_path_buf());
-    match repo_url.filter(|u| !u.is_empty()) {
-        Some(url) => crate::repo::worktree_dir_for(&canonical_repos, url, agent_id),
-        None => crate::repo::scratch_workspace_dir_for(&canonical_repos, agent_id),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1339,63 +1310,6 @@ mod tests {
         (0..archive.len())
             .map(|i| archive.by_index(i).unwrap().name().to_string())
             .collect()
-    }
-
-    // ── path reconstruction ────────────────────────────────────────────────
-
-    #[test]
-    fn reconstructs_both_layouts_from_repos_dir_alone() {
-        let repos = tempfile::tempdir().unwrap();
-        let with_repo =
-            reconstruct_worktree_path(repos.path(), Some("https://example.com/o/repo"), "42");
-        assert!(with_repo.ends_with("42"));
-        assert!(with_repo.starts_with(
-            std::fs::canonicalize(repos.path())
-                .unwrap()
-                .join("worktrees")
-        ));
-
-        let scratch = reconstruct_worktree_path(repos.path(), None, "42");
-        assert_eq!(
-            scratch,
-            crate::repo::scratch_workspace_dir_for(
-                &std::fs::canonicalize(repos.path()).unwrap(),
-                "42"
-            )
-        );
-        assert_ne!(with_repo, scratch);
-    }
-
-    /// An empty `repoUrl` is what a nullable control-plane column actually
-    /// sends for a repo-less project. Treating it as a repo name would name a
-    /// third path that matches neither layout.
-    #[test]
-    fn empty_repo_url_is_the_scratch_layout() {
-        let repos = tempfile::tempdir().unwrap();
-        assert_eq!(
-            reconstruct_worktree_path(repos.path(), Some(""), "7"),
-            reconstruct_worktree_path(repos.path(), None, "7")
-        );
-    }
-
-    /// The ordering gotcha: with `repos_dir` under a symlink, canonicalizing
-    /// *after* deriving would produce a different cwd — and therefore a
-    /// different Claude project hash — than the running agent used.
-    #[cfg(unix)]
-    #[test]
-    fn symlinked_repos_dir_resolves_to_the_real_path() {
-        let real = tempfile::tempdir().unwrap();
-        let parent = tempfile::tempdir().unwrap();
-        let link = parent.path().join("repos-link");
-        std::os::unix::fs::symlink(real.path(), &link).unwrap();
-
-        let via_link = reconstruct_worktree_path(&link, None, "9");
-        let direct = reconstruct_worktree_path(real.path(), None, "9");
-        assert_eq!(
-            via_link, direct,
-            "a symlinked repos dir must yield the same cwd as the real one"
-        );
-        assert!(!via_link.starts_with(parent.path()));
     }
 
     // ── collectors ─────────────────────────────────────────────────────────

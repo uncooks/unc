@@ -14,6 +14,7 @@ pub(super) mod repo_preparation;
 mod retention;
 mod workspace_removal;
 pub mod session_export;
+mod session_paths;
 #[cfg(test)]
 mod shutdown_tests;
 mod signal_sender;
@@ -983,6 +984,7 @@ struct SpawnParams {
     engine: RuntimeEngine,
     phase: Arc<AtomicU8>,
     agent_id: AgentId,
+    task_id: String,
     execution_generation: Option<u64>,
     adapter: Arc<dyn Adapter>,
     spawn: SpawnConfig,
@@ -1943,7 +1945,8 @@ struct CleanReservation {
 struct ExitedSessionMetadata {
     worktree: Option<std::path::PathBuf>,
     facts: Option<Arc<agent_supervisor::LiveSessionFacts>>,
-    locator_revision: Option<uuid::Uuid>,
+    execution: Option<crate::ws_client::SessionExecution>,
+    #[cfg(test)]
     from_locator: bool,
 }
 
@@ -4706,56 +4709,47 @@ impl RuntimeEngine {
         }
     }
 
+    async fn latest_session_exit(&self, agent_id: &AgentId) -> Option<crate::ws_client::ExitedAgentRecord> {
+        self.exited_agents.read().await.values()
+            .filter(|record| record.agent_id == agent_id.0)
+            .max_by_key(|r| (r.execution_generation.unwrap_or(0), r.ordinal.unwrap_or(0)))
+            .cloned()
+    }
+
     async fn exited_export_metadata(
         &self,
         agent_id: &AgentId,
         roots: &CleanupRoots,
     ) -> Result<ExitedSessionMetadata> {
-        let record = self
-            .exited_agents
-            .read()
-            .await
-            .values()
-            .filter(|record| record.agent_id == agent_id.0)
-            .max_by_key(|record| {
-                (
-                    record.execution_generation.unwrap_or(0),
-                    record.ordinal.unwrap_or(0),
-                )
-            })
-            .cloned();
-        let locator = match self.durable_store.read().await.clone() {
-            Some(store) => store.session_locator(agent_id.0.clone()).await?,
-            None => None,
+        let record = self.latest_session_exit(agent_id).await;
+        let (locator, execution) = match self.durable_store.read().await.clone() {
+            Some(store) => (
+                store.session_locator(agent_id.0.clone()).await?,
+                store.session_execution(agent_id.0.clone()).await?,
+            ),
+            None => (None, None),
         };
         let roots = roots.clone();
         let data = crate::blocking::run_blocking(move || {
             let from_locator = locator.as_ref().is_some_and(|l| {
                 record.as_ref().is_none_or(|r| {
                     (l.generation, l.ordinal)
-                        > (r.execution_generation.unwrap_or(0), r.ordinal.unwrap_or(0))
+                        >= (r.execution_generation.unwrap_or(0), r.ordinal.unwrap_or(0))
                 })
             });
-            let locator_revision = locator.as_ref().map(|l| l.revision);
-            let (git, cwd, rollout) = match (locator, record) {
-                (Some(l), _) if from_locator => (l.git, l.cwd, l.rollout),
-                (_, Some(r)) => (
-                    r.bare_repo.is_some(),
-                    r.worktree,
-                    r.live_session_facts.codex_rollout,
-                ),
-                _ => (false, None, None),
+            let rollout = if from_locator {
+                locator.as_ref().and_then(|l| l.rollout.clone())
+                    .or_else(|| record.as_ref().and_then(|r| r.live_session_facts.codex_rollout.clone()))
+            } else {
+                record.as_ref().and_then(|r| r.live_session_facts.codex_rollout.clone())
             };
-            let root = if git { &roots.worktrees } else { &roots.agents };
-            let worktree = cwd
-                .filter(|p| Self::durable_root_matches(root, p))
-                .map(|p| {
-                    if from_locator {
-                        root.path().join(p.relative)
-                    } else {
-                        root.descriptor_path().join(p.relative)
-                    }
-                });
+            let located = locator.and_then(|l| l.execution);
+            let execution = match (located, execution) {
+                (Some(l), Some(e)) if e.key.generation >= l.key.generation => Some(e),
+                (Some(l), _) => Some(l),
+                (None, e) => e,
+            };
+            let worktree = execution.as_ref().and_then(|e| e.cwd.as_ref()).map(std::path::PathBuf::from);
             let facts = rollout
                 .filter(|path| Self::durable_root_matches(&roots.codex_home, path))
                 .map(|path| {
@@ -4769,7 +4763,8 @@ impl RuntimeEngine {
             ExitedSessionMetadata {
                 worktree,
                 facts,
-                locator_revision,
+                execution,
+                #[cfg(test)]
                 from_locator,
             }
         })
@@ -4870,9 +4865,9 @@ impl RuntimeEngine {
     /// Rebuild `workspace_identities` from the durable exited-agent records.
     ///
     /// `workspace_identities` is the canonical workspace path of each agent's
-    /// last execution, which `ExportAgentSession` and `PurgeAgentSession` use
-    /// to key adapter transcript stores without reconstructing the path from a
-    /// root that may have been renamed. Spawn fills it, and it is process
+    /// last physical workspace, for workspace ownership and cleanup. Session
+    /// commands use independent exact cwd evidence for transcript stores.
+    /// Spawn fills this cache, and it is process
     /// memory, so a restart empties it. `ExitedAgentRecord` carries the
     /// worktree as a root-relative path, and a KEPT worktree sits at `Retained`
     /// until something removes the tree, so the record survives the restarts
@@ -6971,7 +6966,7 @@ impl RuntimeEngine {
         let replay = (source == AdmissionSource::External).then(|| cmd.clone());
         let Command::SpawnAgent {
             agent_id,
-            task_id: _,
+            task_id,
             adapter,
             spawn,
             mcp,
@@ -7517,6 +7512,7 @@ impl RuntimeEngine {
                         phase,
                         engine: engine.clone(),
                         agent_id,
+                        task_id,
                         execution_generation,
                         adapter: adapter_arc,
                         spawn,
@@ -9958,6 +9954,8 @@ impl RuntimeEngine {
                 adapter,
                 session_id,
                 repo_url,
+                verified_owner,
+                worktree_path: saved_worktree_path,
                 export_id,
                 events_url,
                 upload_url,
@@ -9985,51 +9983,33 @@ impl RuntimeEngine {
                     )));
                 }
 
-                // Deliberately NOT `self.agents.get(...)`: the old
-                // the old codex-only export did exactly that, which is why a download
-                // needed a live pid. Every path is reconstructed instead — see
-                // `reconstruct_worktree_path` for the canonicalize-first
-                // ordering this shares with `PurgeAgentSession`.
-                let stored_identity = self
-                    .workspace_identities
-                    .read()
-                    .await
-                    .get(&agent_id)
-                    .map(|identity| identity.path.clone());
+                let hints = session_paths::SessionHints::new(
+                    repo_url.as_deref(), verified_owner.as_ref(), saved_worktree_path,
+                )?;
                 let live_identity = self
-                    .agents
-                    .read()
-                    .await
-                    .get(&agent_id)
+                    .agents.read().await.get(&agent_id)
                     .and_then(|h| h.worktree_path.clone());
-                let ExitedSessionMetadata {
-                    worktree: exited_identity,
-                    facts: exited_facts,
-                    from_locator,
-                    ..
-                } = self
-                    .exited_export_metadata(&agent_id, cleanup_roots)
-                    .await?;
-                let session_path = if from_locator {
-                    // A recovered cache entry may describe an older, still-present tree.
-                    live_identity.or(exited_identity).or(stored_identity)
+                let ExitedSessionMetadata { worktree: exited_identity, facts: exited_facts, execution, .. } =
+                    self.exited_export_metadata(&agent_id, cleanup_roots).await?;
+                // Recovered workspace caches can only identify a physical tree,
+                // not its historical cwd spelling after an offline mount rename.
+                if let Some(e) = execution.as_ref().filter(|e| e.cwd.is_some()) {
+                    hints.check(e)?;
+                }
+                let cached = if self.signal_tx.durable_store().is_none() {
+                    self.workspace_identities.read().await.get(&agent_id).map(|id| id.path.clone())
                 } else {
-                    stored_identity.or(live_identity).or(exited_identity)
+                    None
                 };
-                let worktree_path = if let Some(identity) = session_path {
-                    identity
+                let worktree_path = if let Some(cwd) = live_identity.or(exited_identity).or(cached) {
+                    if hints.cwd.as_ref().is_some_and(|p| std::path::Path::new(p).as_os_str() != cwd.as_os_str()) {
+                        return Err(RuntimeError::Other("session cwd does not match export address".into()));
+                    }
+                    cwd
                 } else {
-                    let root = cleanup_roots.repos.clone();
-                    let url = repo_url.clone();
-                    let id = agent_id.0.clone();
-                    blocking_phase(move || {
-                        Ok(session_export::reconstruct_worktree_path(
-                            &root.descriptor_path(),
-                            url.as_deref(),
-                            &id,
-                        ))
-                    })
-                    .await?
+                    self.existing_export_cwd(
+                        &agent_id, &hints, repo_url.as_deref(), verified_owner.as_ref(),
+                    ).await?
                 };
                 tracing::info!(
                     agent_id = %agent_id,
@@ -10074,7 +10054,7 @@ impl RuntimeEngine {
                         }
                     };
                     let project_name =
-                        crate::adapter::claude_jsonl::project_dir_for(&admission_workspace)
+                        crate::adapter::claude_jsonl::project_dir_for_exact_cwd(&admission_workspace)
                             .file_name()
                             .ok_or_else(|| {
                                 RuntimeError::Other(
@@ -10665,185 +10645,22 @@ impl RuntimeEngine {
                 Ok(None)
                 }).await;
             }
-            Command::PurgeAgentSession { repo_url, agent_id } => {
-                let Some(_repos_dir) = self.repos_dir.as_ref() else {
-                    return Err(RuntimeError::Other(
-                        "--repos-dir required for PurgeAgentSession".into(),
-                    ));
-                };
-                let cleanup_roots = self
-                    .cleanup_roots
-                    .as_ref()
-                    .ok_or_else(|| RuntimeError::Other("cleanup roots were not admitted".into()))?;
-                // The agent's worktree is already gone by purge time, so we
-                // cannot let `project_dir_for` canonicalize it — its internal
-                // canonicalize would fail and fall back to the literal path,
-                // yielding the WRONG hash whenever `repos_dir` sits under a
-                // symlink. Canonicalize the still-present `repos_dir` FIRST,
-                // rebuild the agent's worktree cwd from that canonical root, and
-                // hash the already-canonical path.
-                //
-                // Only Claude's cwd-keyed `<config>/projects/<hash>` transcript
-                // store is per-agent and forever-persistent. Other adapters
-                // (codex/opencode) keep session state in shared stores or the
-                // already-reclaimed scratch/tmp dir, so there is nothing
-                // per-agent left to purge for them here.
-                //
-                // No `repo_url` means a repo-less agent: its cwd was the
-                // scratch workspace, so the transcript hash must be derived
-                // from *that* layout. Getting this wrong doesn't error — it
-                // hashes a path that never existed and reports "already gone",
-                // leaving the real transcript on disk forever — so the chosen
-                // derivation is logged.
-                let descriptor_repos = cleanup_roots.repos.descriptor_path();
-                let canonical_repos = blocking_phase(move || {
-                    Ok(descriptor_repos.canonicalize().unwrap_or(descriptor_repos))
-                })
-                .await?;
-                // An EMPTY `repoUrl` counts as absent: a control plane that
-                // stores a nullable repo column will happily send `""` for a
-                // repo-less project, and `normalize_repo_name("")` is `""`,
-                // which would hash `<repos>/worktrees//<id>` — a third path
-                // that matches neither layout and purges nothing.
-                let repo_url = repo_url.filter(|u| !u.is_empty());
-                let metadata = self
-                    .exited_export_metadata(&agent_id, cleanup_roots)
-                    .await?;
-                let cached = self
-                    .workspace_identities
-                    .read()
-                    .await
-                    .get(&agent_id)
-                    .map(|i| i.path.clone());
-                let worktree_path = if let Some(identity) = metadata
-                    .worktree
-                    .filter(|_| metadata.from_locator)
-                    .or(cached)
-                {
-                    identity
-                } else {
-                    let url = repo_url.clone();
-                    let id = agent_id.clone();
-                    let repos = canonical_repos.clone();
-                    blocking_phase(move || {
-                        let path = match url.as_deref() {
-                            Some(url) => repo::worktree_dir_for(&repos, url, id.0.as_str()),
-                            None => repo::scratch_workspace_dir_for(&repos, id.0.as_str()),
-                        };
-                        Ok(path.canonicalize().unwrap_or(path))
-                    })
-                    .await?
-                };
-                let claim_keys = self
-                    .workspace_claim_keys(Some(agent_id.clone()), &worktree_path, false)
-                    .await?;
-                let lease = self
-                    .claim_workspace_removal(claim_keys, "PurgeAgentSession")
-                    .await?;
-                return crate::blocking::with_operation_lifetime(lease, async {
-                    tracing::debug!(
-                        agent_id = %agent_id,
-                        layout = if repo_url.is_some() { "worktree" } else { "scratch" },
-                        cwd = %worktree_path.display(),
-                        "PurgeAgentSession: derived transcript cwd"
-                    );
-                    let retire_locator = async {
-                        if let (Some(store), Some(revision)) = (
-                            self.durable_store.read().await.clone(),
-                            metadata.locator_revision,
-                        ) {
-                            store.retire_locator(agent_id.0.clone(), revision).await?;
-                        }
-                        Ok::<(), RuntimeError>(())
-                    };
-                    let project_workspace = worktree_path.clone();
-                    let derived_project_dir = blocking_phase(move || {
-                        Ok(crate::adapter::claude_jsonl::project_dir_for(
-                            &project_workspace,
-                        ))
-                    })
-                    .await?;
-
-                    // SECURITY: `project_dir_for` always yields
-                    // `<config>/projects/<hash>`, but this is a recursive delete, so
-                    // assert containment explicitly and refuse anything that would
-                    // escape the Claude projects root.
-                    let project_name = derived_project_dir
-                        .file_name()
-                        .ok_or_else(|| {
-                            RuntimeError::Other(
-                                "PurgeAgentSession derived no Claude project name".into(),
-                            )
-                        })?
-                        .to_owned();
-                    let relative = std::path::PathBuf::from(&project_name);
-                    // Session data that lives OUTSIDE the Claude store: the
-                    // per-agent artifacts dir holds the PTY recording, exactly the
-                    // kind of transcript this command exists to purge. Placed below
-                    // the containment assert (nothing destructive runs before the
-                    // last thing that can reject the command) but above the
-                    // already-gone early return, so a purge still reclaims the
-                    // recording when the Claude dir happens to be gone already.
-                    // Unlike `RemoveWorktree` the owner needs no deriving — the
-                    // control plane named the agent — so there is no unvalidated
-                    // path in the way.
-                    let purge_root = cleanup_roots.claude_projects.clone();
-                    let purge_relative = relative.clone();
-                    let present = blocking_phase(move || {
-                        let present = purge_root.is_directory(&purge_relative).map_err(|e| {
-                            RuntimeError::Other(format!(
-                                "PurgeAgentSession existence check failed: {e}"
-                            ))
-                        })?;
-                        Ok(present)
-                    })
-                    .await?;
-                    if !present {
-                        tracing::info!(
-                            project = %project_name.to_string_lossy(),
-                            "PurgeAgentSession: session dir already gone"
-                        );
-                        self.remove_agent_roots(&agent_id).await?;
-                        retire_locator.await?;
-                        return Ok(None);
-                    }
-                    tracing::info!(
-                        agent_id = %agent_id,
-                        project = %project_name.to_string_lossy(),
-                        "PurgeAgentSession: removing Claude session dir"
-                    );
-                    crate::blocking::run_blocking({
-                        let projects = cleanup_roots.claude_projects.clone();
-                        #[cfg(test)]
-                        let gate = self.cleanup_unlink_gate.lock().unwrap().clone();
-                        move || {
-                            #[cfg(test)]
-                            if let Some(gate) = gate {
-                                gate.wait();
-                            }
-                            match projects.remove_dir_all(&relative) {
-                                Ok(()) => Ok(()),
-                                // The exists() check above raced a concurrent removal — the dir
-                                // is already gone, which is exactly the success we wanted.
-                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                                Err(e) => Err(e),
-                            }
-                        }
-                    })
-                    .await
-                    .map_err(|e| {
-                        RuntimeError::Other(format!("PurgeAgentSession task panicked: {e}"))
-                    })?
-                    .map_err(|e| {
-                        RuntimeError::Other(format!("PurgeAgentSession cleanup failed: {e}"))
-                    })?;
-                    // Keep the PTY artifact until Claude cleanup succeeds. A
-                    // failed first step therefore remains retryable and visible.
-                    self.remove_agent_roots(&agent_id).await?;
-                    retire_locator.await?;
-                    Ok(None)
-                })
-                .await;
+            Command::PurgeAgentSession {
+                repo_url,
+                verified_owner,
+                task_id,
+                expected_execution_generation,
+                expected_spawn_incarnation_id,
+                worktree_path,
+                agent_id,
+            } => {
+                let hints = session_paths::SessionHints::new(
+                    repo_url.as_deref(), verified_owner.as_ref(), worktree_path,
+                )?;
+                self.purge_session(
+                    agent_id, task_id, expected_execution_generation, expected_spawn_incarnation_id,
+                    hints, command_id,
+                ).await
             }
             _ => unreachable!("workspace cleanup command"),
         }
@@ -12971,6 +12788,7 @@ async fn perform_spawn_inner(
         engine,
         phase,
         agent_id,
+        task_id,
         execution_generation,
         adapter,
         mut spawn,
@@ -13019,6 +12837,10 @@ async fn perform_spawn_inner(
     if cancel.load(Ordering::SeqCst) {
         return Ok(SpawnOutcome::Cancelled);
     }
+    engine
+        .begin_session_attempt(&agent_id, &task_id, execution_generation, spawn.spawn_incarnation_id)
+        .await?;
+    let session_repo = session_paths::spawn_session_repo(git.as_ref())?;
     spawn.model = adapter_catalog.resolve_model(adapter.name(), &spawn.model)?;
     filesystem_ops.fetch_add(1, Ordering::SeqCst);
     let _agent_root_op = FilesystemOpGuard {
@@ -13453,6 +13275,9 @@ async fn perform_spawn_inner(
         })
         .await?;
     if let Some(path) = worktree_path.as_ref() {
+        engine
+            .record_session_cwd(&agent_id, &task_id, execution_generation, spawn.spawn_incarnation_id, session_repo, path)
+            .await?;
         spawn.working_dir = path.clone();
         workspace_identities
             .write()
@@ -15208,11 +15033,14 @@ mod tests {
             let _release_artifacts = crate::blocking::ReleaseGateOnDrop(artifacts.clone());
             *engine.cleanup_unlink_gate.lock().unwrap() = Some(gate.clone());
             *engine.cleanup_artifact_gate.lock().unwrap() = Some(artifacts.clone());
+            let incarnation = uuid::Uuid::new_v4();
             let cmd = if purge {
-                Command::PurgeAgentSession {
-                    repo_url: None,
-                    agent_id: id.clone(),
-                }
+                let durable = Arc::new(crate::ws_client::DurableSignalStore::open(
+                    repos.path(), "01TEST00000000000000000000",
+                ).await.unwrap());
+                engine.install_durable_signal_store(durable).await.unwrap();
+                test_session_witness(&engine, &id, 0, incarnation, &scratch).await;
+                test_purge_command(&id, 0, incarnation)
             } else {
                 remove_worktree_command(&wt, &id, false)
             };
@@ -18760,202 +18588,33 @@ esac
         );
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn purge_agent_session_removes_hashed_dir_via_canonicalized_repos() {
-        let config = stable_claude_config_dir();
-        let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config);
-
-        // Real repos dir + a symlink that points at its canonical location.
-        let real_repos = tempfile::tempdir().unwrap();
-        let canonical_repos = std::fs::canonicalize(real_repos.path()).unwrap();
-        let link_parent = tempfile::tempdir().unwrap();
-        let link = link_parent.path().join("repos-link");
-        std::os::unix::fs::symlink(&canonical_repos, &link).unwrap();
-
-        let repo_url = "https://example.com/o/repo";
-        let agent_id = "agent-7";
-
-        // The dir the handler MUST target: derived from the CANONICAL repos path.
-        // The worktree itself is intentionally NOT created (it is gone by purge
-        // time) — `project_dir_for` falls back to the literal canonical path.
-        let worktree = crate::repo::worktree_dir_for(&canonical_repos, repo_url, agent_id);
-        let project_dir = crate::adapter::claude_jsonl::project_dir_for(&worktree);
-        std::fs::create_dir_all(&project_dir).unwrap();
-        std::fs::write(project_dir.join("sess.jsonl"), b"transcript").unwrap();
-        assert!(project_dir.exists());
-        // Sanity: the target really is under <config>/projects/.
-        assert!(project_dir.starts_with(config.join("projects")));
-
-        let engine = RuntimeEngine::new().with_repos_dir(Some(link.clone()));
-        let result = engine
-            .handle_command(Command::PurgeAgentSession {
-                repo_url: Some(repo_url.into()),
-                agent_id: AgentId::new(agent_id),
-            })
-            .await;
-        assert!(result.is_ok(), "purge should ack ok: {result:?}");
-        assert!(!project_dir.exists(), "session dir must be removed");
-
-        // Idempotent: an already-gone dir is a legitimate no-op.
-        let again = engine
-            .handle_command(Command::PurgeAgentSession {
-                repo_url: Some(repo_url.into()),
-                agent_id: AgentId::new(agent_id),
-            })
-            .await;
-        assert!(again.is_ok(), "already-gone session dir must still ack ok");
-        // CLAUDE_CONFIG_DIR restored by `_config_guard` on drop.
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn purge_uses_recorded_execution_cwd_after_root_rename() {
-        let config = stable_claude_config_dir();
-        let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config);
-        let parent = tempfile::tempdir().unwrap();
-        let admitted = parent.path().join("repos");
-        std::fs::create_dir_all(&admitted).unwrap();
-        let agent_id = AgentId::new("renamed-session");
-        let repo_url = "https://example.com/o/repo";
-        let execution_cwd = repo::worktree_dir_for(&admitted, repo_url, agent_id.0.as_str());
-        let project = crate::adapter::claude_jsonl::project_dir_for(&execution_cwd);
-        std::fs::create_dir_all(&project).unwrap();
-        std::fs::write(project.join("session.jsonl"), b"transcript").unwrap();
-
-        let engine = RuntimeEngine::new().with_repos_dir(Some(admitted.clone()));
-        engine.workspace_identities.write().await.insert(
-            agent_id.clone(),
-            WorkspaceIdentity {
-                path: execution_cwd,
-            },
-        );
-        std::fs::rename(&admitted, parent.path().join("repos-moved")).unwrap();
-        std::fs::create_dir_all(&admitted).unwrap();
-
-        engine
-            .handle_command(Command::PurgeAgentSession {
-                repo_url: Some(repo_url.into()),
-                agent_id,
-            })
-            .await
-            .unwrap();
-        assert!(
-            !project.exists(),
-            "purge must use the cwd recorded at execution"
-        );
-    }
-
-    /// A repo-less agent has no `repoUrl`, and its transcripts are keyed on the
-    /// scratch workspace it ran in — so an absent `repoUrl` must select that
-    /// layout. Deriving the repo layout instead would hash a path that never
-    /// existed, report "already gone", and leave the transcripts on disk
-    /// forever: a silent leak, not a failure.
-    #[tokio::test]
-    async fn purge_agent_session_derives_scratch_cwd_when_repo_url_is_absent() {
-        let config = stable_claude_config_dir();
-        let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config);
-
-        let repos = tempfile::tempdir().unwrap();
-        let canonical_repos = std::fs::canonicalize(repos.path()).unwrap();
-        let agent_id = "77";
-
-        // The transcript dir of an agent that ran in a scratch workspace...
-        let scratch = crate::repo::scratch_workspace_dir_for(&canonical_repos, agent_id);
-        let scratch_project_dir = crate::adapter::claude_jsonl::project_dir_for(&scratch);
-        std::fs::create_dir_all(&scratch_project_dir).unwrap();
-        std::fs::write(scratch_project_dir.join("sess.jsonl"), b"transcript").unwrap();
-        // ...and a decoy at the repo-derived path, which must survive untouched.
-        let decoy_wt =
-            crate::repo::worktree_dir_for(&canonical_repos, "https://example.com/o/repo", agent_id);
-        let decoy = crate::adapter::claude_jsonl::project_dir_for(&decoy_wt);
-        std::fs::create_dir_all(&decoy).unwrap();
-
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        engine
-            .handle_command(Command::PurgeAgentSession {
-                repo_url: None,
-                agent_id: AgentId::new(agent_id),
-            })
-            .await
-            .expect("purge should ack ok");
-
-        assert!(
-            !scratch_project_dir.exists(),
-            "a repo-less agent's transcript dir must be purged"
-        );
-        assert!(decoy.exists(), "the repo-derived dir must not be touched");
-
-        // An empty `repoUrl` is the same case: a control plane with a nullable
-        // repo column sends `""` rather than omitting the field.
-        std::fs::create_dir_all(&scratch_project_dir).unwrap();
-        engine
-            .handle_command(Command::PurgeAgentSession {
-                repo_url: Some(String::new()),
-                agent_id: AgentId::new(agent_id),
-            })
-            .await
-            .expect("purge should ack ok");
-        assert!(
-            !scratch_project_dir.exists(),
-            "an empty repoUrl must resolve to the scratch layout, not a third path"
-        );
-        assert!(decoy.exists());
-    }
-
-    /// The inverse: with a `repoUrl` present the repo layout is used and a
-    /// same-id scratch transcript dir is left alone.
-    #[tokio::test]
-    async fn purge_agent_session_with_repo_url_leaves_scratch_transcripts_alone() {
-        let config = stable_claude_config_dir();
-        let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config);
-
-        let repos = tempfile::tempdir().unwrap();
-        let canonical_repos = std::fs::canonicalize(repos.path()).unwrap();
-        let repo_url = "https://example.com/o/repo";
-        let agent_id = "78";
-
-        let wt = crate::repo::worktree_dir_for(&canonical_repos, repo_url, agent_id);
-        let project_dir = crate::adapter::claude_jsonl::project_dir_for(&wt);
-        std::fs::create_dir_all(&project_dir).unwrap();
-        let scratch = crate::repo::scratch_workspace_dir_for(&canonical_repos, agent_id);
-        let scratch_project_dir = crate::adapter::claude_jsonl::project_dir_for(&scratch);
-        std::fs::create_dir_all(&scratch_project_dir).unwrap();
-
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        engine
-            .handle_command(Command::PurgeAgentSession {
-                repo_url: Some(repo_url.into()),
-                agent_id: AgentId::new(agent_id),
-            })
-            .await
-            .expect("purge should ack ok");
-
-        assert!(!project_dir.exists());
-        assert!(
-            scratch_project_dir.exists(),
-            "the scratch-derived dir must not be touched"
-        );
-    }
-
-    /// `PurgeAgentSession` requires `--repos-dir` (it reconstructs the cwd from it),
-    /// exactly like `RemoveWorktree`. Without it the command is an error, not a
-    /// silent skip.
     #[tokio::test]
     async fn purge_agent_session_requires_repos_dir() {
         let engine = RuntimeEngine::new();
-        let err = engine
-            .handle_command(Command::PurgeAgentSession {
-                repo_url: Some("https://example.com/o/repo".into()),
-                agent_id: AgentId::new("agent-1"),
-            })
-            .await
-            .expect_err("missing repos_dir must be rejected");
-        assert!(
-            err.to_string()
-                .contains("--repos-dir required for PurgeAgentSession"),
-            "unexpected error: {err}"
-        );
+        let err = engine.handle_command(test_purge_command(
+            &AgentId::new("agent-1"), 0, uuid::Uuid::new_v4(),
+        )).await.expect_err("missing repos_dir must be rejected");
+        assert!(err.to_string().contains("--repos-dir required for PurgeAgentSession"), "{err}");
+    }
+
+    fn test_purge_command(agent: &AgentId, generation: u64, incarnation: uuid::Uuid) -> Command {
+        Command::PurgeAgentSession {
+            repo_url: None,
+            verified_owner: None,
+            task_id: "1".into(),
+            expected_execution_generation: generation,
+            expected_spawn_incarnation_id: incarnation,
+            worktree_path: None,
+            agent_id: agent.clone(),
+        }
+    }
+
+    async fn test_session_witness(
+        engine: &RuntimeEngine, agent: &AgentId, generation: u64, incarnation: uuid::Uuid,
+        cwd: &std::path::Path,
+    ) {
+        engine.begin_session_attempt(agent, "1", Some(generation), Some(incarnation)).await.unwrap();
+        engine.record_session_cwd(agent, "1", Some(generation), Some(incarnation), None, cwd).await.unwrap();
     }
 
     /// A removal that genuinely fails to free the disk must be *rejected*, not
@@ -20190,6 +19849,7 @@ esac
                 .unwrap(),
             );
             engine.install_durable_signal_store(store).await.unwrap();
+            test_session_witness(&engine, &agent_id, 8, incarnation, &worktree.canonicalize().unwrap()).await;
             let handle = fake_supervisor_handle_for_identity(
                 &agent_id,
                 None,
@@ -20321,7 +19981,8 @@ esac
     async fn retained_metadata_preserves_session_locator_until_cp_retires_it() {
         use crate::types::{RetainedEntry, RetainedScope};
         let f = SupersedeFixture::new("4701").await;
-        f.retire(0, true).await;
+        let (incarnation, _) = f.retire(0, true).await;
+        test_session_witness(&f.engine, &f.agent_id, 0, incarnation, &f.worktree).await;
         let entry = retained_inventory(&f.engine).await.pop().unwrap();
         let recording = f.agent_dir().join("recording");
         std::fs::write(&recording, "keep").unwrap();
@@ -20369,32 +20030,6 @@ esac
         assert!(retained_inventory(&f.reopen().await.engine)
             .await
             .is_empty());
-    }
-
-    #[tokio::test]
-    async fn retained_metadata_purge_uses_session_locator_after_repository_change() {
-        let f = SupersedeFixture::new("4705").await;
-        f.retire(0, true).await;
-        let entry = retained_inventory(&f.engine).await.pop().unwrap();
-        f.engine
-            .reconcile_retained(entry, crate::types::RetainedScope::Workspace)
-            .await
-            .unwrap();
-        let f = f.reopen().await;
-        let projects = &f.engine.cleanup_roots.as_ref().unwrap().claude_projects;
-        let derived = crate::adapter::claude_jsonl::project_dir_for(&f.worktree);
-        let transcript = projects.path().join(derived.file_name().unwrap());
-        std::fs::create_dir(&transcript).unwrap();
-        std::fs::write(transcript.join("session.jsonl"), "{}").unwrap();
-        f.engine
-            .handle_command(Command::PurgeAgentSession {
-                agent_id: f.agent_id.clone(),
-                repo_url: Some("https://example.test/other.git".into()),
-            })
-            .await
-            .unwrap();
-        assert!(!transcript.exists());
-        assert!(retained_inventory(&f.engine).await.is_empty());
     }
 
     #[tokio::test]
@@ -24043,11 +23678,12 @@ esac
             .await
             .expect_err("CleanWorktree must not run in a deferred spawn's workspace");
         assert!(error.to_string().contains("deferred"), "{error}");
+        let durable = Arc::new(crate::ws_client::DurableSignalStore::open(
+            repos.path(), "01TEST00000000000000000000",
+        ).await.unwrap());
+        engine.install_durable_signal_store(durable).await.unwrap();
         let error = engine
-            .handle_command(Command::PurgeAgentSession {
-                repo_url: None,
-                agent_id: agent_id.clone(),
-            })
+            .handle_command(test_purge_command(&agent_id, 2, successor))
             .await
             .expect_err("PurgeAgentSession must not purge a deferred spawn's session");
         assert!(error.to_string().contains("deferred"), "{error}");
