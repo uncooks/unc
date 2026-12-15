@@ -35,6 +35,7 @@ import {
   lockNormalWorkAccounts,
   lockNormalWorkProjects,
   NormalWorkPreparationChangedError,
+  projectAccessSql,
 } from "@/server/db/normal-work-authority";
 import { activeDocumentTaskAttachmentSql } from "@/server/db/task-attachment-rows";
 import {
@@ -556,6 +557,8 @@ async function reconcileTargets(
           eq(taskAttachments.taskId, input.taskId),
           activeDocumentTaskAttachmentSql(taskAttachments),
           eq(taskAttachments.setup, true),
+          // Source project teardown releases rows that setup discovery excludes.
+          projectAccessSql(taskAttachments.sourceProjectId),
         ),
       );
     const kept = await resolveIngressDocuments(

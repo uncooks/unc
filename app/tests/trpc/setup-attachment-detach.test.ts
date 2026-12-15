@@ -16,7 +16,7 @@ import { formatTaskRef } from "@/lib/unc-ref";
 import { GENERAL_DOCUMENT_KIND_NAME } from "@/lib/document-markdown";
 import { wireframeDocumentSchema } from "@/lib/wireframe/document-schema";
 import { getAuth } from "@/server/auth/auth";
-import { documentRevisions, taskAttachments, tasks, uploads } from "@/server/db/schema";
+import { documentRevisions, projects, taskAttachments, tasks, uploads } from "@/server/db/schema";
 import { createDocumentAsHuman } from "@/server/engine/documents";
 import * as documentRefIngress from "@/server/engine/document-ref-ingress";
 import { purgeDetachedTaskUploads } from "@/server/engine/upload-detach";
@@ -350,6 +350,40 @@ describe("setup edits detach removed pills", () => {
     const documentUpload = await insertUpload(db, f);
     await update(f, { brief: "Brief again" });
     expect(await detachedAt(db, documentUpload.id)).toBeNull();
+  });
+
+  it("lets a setup edit remove a citation while its source project is deleting", async () => {
+    const f = await setupFixture(db);
+    const source = await scaffoldTask(db, {
+      accountId: f.identity.organizationId,
+      userId: f.identity.userId,
+      withWorker: false,
+    });
+    const document = await createDocumentAsHuman(
+      db,
+      { projectId: source.projectId, userId: f.identity.userId },
+      {
+        placement: "library",
+        title: "Deleting project's document",
+        kind: GENERAL_DOCUMENT_KIND_NAME,
+        body: "# Body",
+        rationale: "Cover setup reconciliation while project deletion drains.",
+      },
+    );
+    await update(f, { brief: `See ${document.wire} and ${f.document.wire}.` });
+    expect(await activeDocumentAttachments(db, f)).toEqual(
+      expect.arrayContaining([{ documentId: document.id }, { documentId: f.document.id }]),
+    );
+
+    await db
+      .update(projects)
+      .set({ canvasDeletionStartedAt: new Date() })
+      .where(eq(projects.id, source.projectId));
+
+    const edited = await update(f, { brief: "No document citations" });
+    expect(edited.brief).toBe("No document citations");
+    // Deletion owns the first row; the live project's setup grant is still revoked normally.
+    expect(await activeDocumentAttachments(db, f)).toEqual([{ documentId: document.id }]);
   });
 
   it("revokes a cross-project document and rejects a revoke the prelock did not cover", async () => {
