@@ -184,7 +184,7 @@ impl SmartSubtransport for Attempt {
         };
         let suffix = if advertise { "info/refs" } else { service };
         // Build on the verified URL, not on request or response data. URL
-        // concatenation preserves the path's encoding and any trailing slash.
+        // construction preserves path encoding and appends the RPC suffix.
         let mut endpoint = self.endpoint.clone();
         let path = format!("{}/{}", endpoint.path().trim_end_matches('/'), suffix);
         endpoint.set_path(&path);
