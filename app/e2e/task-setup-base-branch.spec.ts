@@ -1410,6 +1410,28 @@ test.describe("task setup: base branch with several remotes", () => {
             async () => (await client.task.repositorySetup.query({ projectId, taskId })).remoteId,
           )
           .toBe(anotherId);
+
+        // A long branch name wraps inside the value cell, caption and error alike.
+        const long =
+          "feature/ImproveRepositoryReadinessValidationForProtectedBranchesAndQueuedTasks";
+        await rest.click();
+        await branch.fill(long);
+        const caption = page.getByTestId("task-setup-base-pair-caption");
+        const error = page.getByTestId("task-setup-base-branch-error");
+        await expect(caption).toContainText(long);
+        await expect(error).toHaveText(`Branch "${long}" does not exist on another.`);
+        const cell = await pair.locator("..").boundingBox();
+        for (const line of [caption, error]) {
+          const box = await line.boundingBox();
+          expect(box && cell && box.x >= cell.x && box.x + box.width <= cell.x + cell.width).toBe(
+            true,
+          );
+        }
+        expect(
+          await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+        ).toBe(true);
+        await page.keyboard.press("Escape");
+        await expect(rest).toHaveText("another/main");
       } finally {
         await stub.dispose();
       }

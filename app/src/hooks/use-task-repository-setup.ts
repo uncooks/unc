@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { CancelledError, keepPreviousData } from "@tanstack/react-query";
 import { trpc } from "@/components/providers";
 import { readRepositorySignal, useRepositorySignal } from "@/lib/repository-signal-generation";
@@ -72,6 +72,15 @@ export function useTaskRepositorySetup(input: {
   }, [dataUpdatedAt, fetching]);
 
   const cardBehind = data !== undefined && cardVersion != null && cardVersion > data.cardChangeSeq;
+  const liveCard = useRef(cardVersion);
+  useLayoutEffect(() => {
+    liveCard.current = cardVersion;
+  }, [cardVersion]);
+  /** Whether the card the page shows now is newer than a setup's revision. */
+  const cardAhead = useCallback(
+    (cardChangeSeq: number) => liveCard.current != null && liveCard.current > cardChangeSeq,
+    [],
+  );
   const requestedCard = useRef<number | null>(null);
   useEffect(() => {
     if (!cardBehind || requestedCard.current === cardVersion) return;
@@ -81,6 +90,7 @@ export function useTaskRepositorySetup(input: {
 
   // Read after the last repository signal, without error: the project's mode
   // and remotes are current. Confirmed also needs the task's own revision.
+  // A failed refetch keeps the last answer on screen, but not editable.
   const current =
     data !== undefined && !query.isPlaceholderData && !query.isError && confirmedSignal >= signal;
   const confirmed = current && !cardBehind;
@@ -102,6 +112,8 @@ export function useTaskRepositorySetup(input: {
     data,
     current,
     confirmed,
+    failed: query.isError,
+    cardAhead,
     fetchFresh,
     readCached,
     readSignal,

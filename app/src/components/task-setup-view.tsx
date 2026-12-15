@@ -750,7 +750,10 @@ function RepositoryPairField({
         />
       </div>
       {editing && (
-        <span className="text-right text-12 text-t3" data-testid="task-setup-base-pair-caption">
+        <span
+          className="max-w-full text-right text-12 text-t3 wrap-anywhere"
+          data-testid="task-setup-base-pair-caption"
+        >
           Push and open PR against {remoteName}/{branch}.
         </span>
       )}
@@ -1910,10 +1913,12 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     (repositoryProblem !== null || pairValidation.blocking);
   const branchBlocksStart = converted ? repositoryBlocksStart : baseBranchBlocksStart;
   // Locked targets, a goal child's inherited base, a pin with no remote left,
-  // and a Type change being written keep the pair as it is.
+  // a Type change being written, and a setup that failed to refresh keep the
+  // pair as it is.
   const pairDisabled =
     !readiness.canEditSettings ||
     !converted ||
+    repository.failed ||
     converted.fixed ||
     converted.local ||
     identityPending ||
@@ -2166,8 +2171,8 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
    * whose mode is not known yet: the setup and then the branch check for the
    * exact saved pair, both read from the server now. A result is used only
    * while nothing it depends on moved: the configuration, the branch draft,
-   * the project's repository signal, and the setup's revision, pair and
-   * readiness.
+   * the project's repository signal, the task card the page shows, and the
+   * setup's revision, pair and readiness.
    */
   const repositoryGate = async (): Promise<RepositoryGate> => {
     const witness = {
@@ -2187,7 +2192,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       toast.error(REPOSITORY_UNVERIFIED);
       return "stop";
     }
-    if (!holds()) return "restart";
+    if (!holds() || repository.cardAhead(setup.cardChangeSeq)) return "restart";
     if (setup.legacy || setup.local) return setup.legacy ? "scalar" : "verified";
     const layout = repositoryRowLayout(setup);
     if (layout === "none") return "verified";
@@ -2215,6 +2220,9 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     const cached = repository.readCached();
     if (
       !holds() ||
+      // A card update delivered meanwhile can retarget the task before its
+      // setup is read again.
+      repository.cardAhead(setup.cardChangeSeq) ||
       !cached ||
       cached.cardChangeSeq !== setup.cardChangeSeq ||
       !samePair(savedRepositoryPair(cached), savedRepositoryPair(setup)) ||
@@ -2349,6 +2357,9 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
         // The gate awaited the server: the view may have unmounted meanwhile.
         if (gate === "stop" || !mounted()) return;
         if (gate === "restart" || generation !== configGeneration.current()) continue;
+        // The editors stay editable while the gate waits: text typed
+        // meanwhile is written and checked again before the start.
+        if (barrier.current.flushEdits()) continue;
         barrier.current.enqueue(gate);
         return;
       }
@@ -2918,7 +2929,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                   {converted && repositoryMessage !== null && (
                     <span
                       className={cn(
-                        "text-right text-12",
+                        "max-w-full text-right text-12 wrap-anywhere",
                         repositoryBlocksStart || repositoryNotice === repositoryMessage
                           ? "text-[var(--tone-error)]"
                           : "text-t3",
@@ -2933,7 +2944,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                   {!converted && (baseBranchError !== null || baseBranchMissing) && (
                     <span
                       className={cn(
-                        "text-right text-12",
+                        "max-w-full text-right text-12 wrap-anywhere",
                         baseBranchBlocksStart ? "text-[var(--tone-error)]" : "text-t3",
                       )}
                     >

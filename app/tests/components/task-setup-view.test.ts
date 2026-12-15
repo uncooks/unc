@@ -60,7 +60,11 @@ vi.mock("@/components/prose-input", () => ({
   ProseInput: () => null,
   useProseUploads: () => ({ pending: false, onFiles: vi.fn() }),
 }));
-vi.mock("@/hooks/use-task-entity-cache", () => ({ useNormalizedTaskSnapshot: () => ({}) }));
+vi.mock("@/hooks/use-task-entity-cache", () => ({
+  useNormalizedTaskSnapshot: () => ({
+    data: shownCard === undefined ? undefined : { task: { version: shownCard } },
+  }),
+}));
 vi.mock("@/hooks/use-task-heavy-slices", () => ({
   useTaskHeavySlices: () => ({
     data: {
@@ -73,7 +77,7 @@ vi.mock("@/hooks/use-task-heavy-slices", () => ({
       replacementStart,
       goalChildCoordinatorConfig,
     },
-    slices: {},
+    slices: shownCard === undefined ? {} : { taskMeta: {}, projectSetup: {} },
   }),
 }));
 vi.mock("@/hooks/use-task-detail-readiness", () => ({
@@ -163,7 +167,7 @@ vi.mock("@/components/providers", () => {
           useQuery: () => ({
             data: repo.cached,
             isPlaceholderData: false,
-            isError: false,
+            isError: repo.failed,
             dataUpdatedAt: repo.updatedAt,
             fetchStatus: "idle",
           }),
@@ -305,6 +309,8 @@ let loadedWorkflows = workflows;
 let uploads: string[] = [];
 let runtimes = [runtime];
 let projectReady = true;
+/** The card revision the page's task snapshot shows; none by default. */
+let shownCard: number | undefined;
 
 interface BranchCheckInput {
   projectId: string;
@@ -357,6 +363,8 @@ const convertedSetup: RepositorySetup = {
 const repo = {
   server: legacySetup,
   cached: legacySetup as RepositorySetup | undefined,
+  /** The last refetch failed; the cache keeps its previous answer. */
+  failed: false,
   updatedAt: 1,
   branches: new Set<string>(),
 };
@@ -394,8 +402,10 @@ beforeEach(() => {
   uploads = [];
   runtimes = [runtime];
   projectReady = true;
+  shownCard = undefined;
   repo.server = legacySetup;
   repo.cached = legacySetup;
+  repo.failed = false;
   repo.updatedAt = 1;
   repo.branches = new Set([
     "r-origin:main",
@@ -2197,6 +2207,84 @@ describe("repository pair in a project with remotes", () => {
     expect(fakes.errorToast).not.toHaveBeenCalled();
     expect(checkedPairs()).toEqual(["r-origin:main", "r-origin:main"]);
     expectStart(basic);
+  });
+
+  it("discards a verdict once the page shows a newer card, before the setup is read again", async () => {
+    serveRepository(convertedSetup);
+    shownCard = convertedSetup.cardChangeSeq;
+    const held = Promise.withResolvers<undefined>();
+    fakes.checkBranch.mockImplementationOnce(async () => {
+      await held.promise;
+      return { exists: true, remoteId: "r-origin", baseBranch: "main" };
+    });
+    const ui = pairUi();
+    await ui.settle();
+    ui.go();
+    await ui.settle();
+    // Another tab retargets the task; this page receives its card first.
+    repo.server = { ...repo.server, cardChangeSeq: 6, remoteId: "r-another", baseBranch: "main" };
+    const setupRead = Promise.withResolvers<undefined>();
+    fakes.fetchSetup.mockImplementation(async () => {
+      await setupRead.promise;
+      return serveSetup();
+    });
+    shownCard = 6;
+    await ui.advance();
+    held.resolve(undefined);
+    await ui.settle();
+    expect(fakes.enqueue).not.toHaveBeenCalled();
+    setupRead.resolve(undefined);
+    await ui.settle();
+    expect(fakes.errorToast).not.toHaveBeenCalled();
+    expect(checkedPairs()).toEqual(["r-origin:main", "r-another:main"]);
+    expectStart(basic);
+  });
+
+  it("writes text typed while the check is held before it starts", async () => {
+    serveRepository(convertedSetup);
+    const held = Promise.withResolvers<undefined>();
+    fakes.checkBranch.mockImplementationOnce(async () => {
+      await held.promise;
+      return { exists: true, remoteId: "r-origin", baseBranch: "main" };
+    });
+    const ui = pairUi();
+    await ui.settle();
+    const typeInBrief = ui.liveBrief(task.brief);
+    ui.go();
+    await ui.settle();
+    typeInBrief("Typed while the branch was checked");
+    held.resolve(undefined);
+    await ui.settle();
+    expect(fakes.update).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ ...scope, brief: "Typed while the branch was checked" }),
+    );
+    const [write] = fakes.update.mock.invocationCallOrder;
+    const [, recheck] = fakes.checkBranch.mock.invocationCallOrder;
+    expect(write).toBeLessThan(recheck ?? 0);
+    expectStart(basic);
+  });
+
+  it("keeps the pair on screen but not editable after a failed setup refresh", async () => {
+    serveRepository(convertedSetup);
+    const ui = pairUi();
+    await ui.settle();
+    expect(ui.pair()).toMatchObject({
+      value: { remoteId: "r-origin", branch: "main" },
+      disabled: false,
+    });
+    repo.failed = true;
+    await ui.advance();
+    expect(ui.pair()).toMatchObject({
+      value: { remoteId: "r-origin", branch: "main" },
+      disabled: true,
+    });
+    expect(ui.editor()).toMatchObject({ repoFiles: null, fileLinks: "inert" });
+    serveRepository({ ...convertedSetup, remotes: [originRemote] });
+    await ui.advance();
+    expect(ui.branch().disabled).toBe(true);
+    repo.failed = false;
+    await ui.advance();
+    expect(ui.branch().disabled).toBe(false);
   });
 
   it("asks the provider again at Go over a cached positive check", async () => {
