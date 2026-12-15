@@ -1993,7 +1993,9 @@ async fn provider_engine_dispatch_uses_shared_options_and_structured_errors() {
         token: "runtime-secret".into(),
         auth_scheme: GitAuthScheme::GitlabPrivateToken,
         deadline_ms: 5000,
-        op: crate::types::ProviderOperation::Probe,
+        op: crate::types::ProviderOperation::Probe {
+            expected_repository_id: None,
+        },
         result_features: Vec::new(),
         admitted_at: Instant::now(),
     };
@@ -3257,6 +3259,7 @@ async fn linked_push_access_uses_automation_permissions_and_checks_identity() {
         })
         .await;
         let op = ProviderOperation::CheckUserPushAccess {
+            expected_repository_id: None,
             user_id: "42".into(),
             login: "actor".into(),
         };
@@ -3267,6 +3270,7 @@ async fn linked_push_access_uses_automation_permissions_and_checks_identity() {
         .unwrap();
         assert_eq!(value, json!({"allowed":true}));
         let mismatch = ProviderOperation::CheckUserPushAccess {
+            expected_repository_id: None,
             user_id: "43".into(),
             login: "actor".into(),
         };
@@ -8463,6 +8467,7 @@ async fn git_pat_http_refusal_sends_no_authenticated_request() {
     })
     .await;
     let op = ProviderOperation::VerifyGitPatRepository {
+        bot: None,
         expected_repository_id: None,
     };
     let value = super::execute(
@@ -9018,4 +9023,107 @@ fn git_pat_rejects_ambiguous_routes_before_transport() {
         )
         .is_err());
     }
+}
+
+#[tokio::test]
+async fn remote_evidence_checks_the_selected_bot_and_grant() {
+    let op = json!({"type":"verifyGitPatRepository","expectedRepositoryId":"17","bot":{"userId":"42","kind":"group","path":"g"}});
+    let mut proof = gitlab_pat_inherited_responses();
+    proof["user"]["bot"] = json!(true);
+    proof["direct"]["access_level"] = json!(30);
+    let (t, server) = fake_gitlab_pat(proof.clone()).await;
+    let result = gl(&t, op.clone()).await.unwrap();
+    assert_eq!(result["membershipExpiresAt"], "2998-12-01T00:00:00Z");
+    server.abort();
+    proof["token"]["scopes"] = json!(["read_api", "read_repository"]);
+    let (t, server) = fake_gitlab_pat(proof).await;
+    assert_eq!(gl(&t, op).await.unwrap()["denied"], "write_denied");
+    server.abort();
+}
+
+#[tokio::test]
+async fn remote_evidence_refresh_checks_direct_deadlines_and_token_scope() {
+    let (mut t, server) = fake_host(|e| match e.uri.split('?').next().unwrap() {
+        "/api/v4/personal_access_tokens/self" => response(
+            200,
+            json!({
+                "user_id":42,"active":true,"revoked":false,
+                "scopes":["read_api","read_repository"],"expires_at":null
+            }),
+        ),
+        "/api/v4/groups" => paged_response(json!([{"id":2,"full_path":"team"}]), None),
+        "/api/v4/groups/2/members/42" => response(
+            200,
+            json!({
+                "id":42,"state":"active","access_level":30,"expires_at":null
+            }),
+        ),
+        "/api/v4/projects" => paged_response(
+            json!([{
+                "id":9,"path_with_namespace":"team/app",
+                "permissions":{"project_access":{"access_level":40}}
+            }]),
+            None,
+        ),
+        "/api/v4/projects/9/members/42" => response(
+            200,
+            json!({
+                "id":42,"state":"active","access_level":40,"expires_at":"2998-10-10"
+            }),
+        ),
+        other => panic!("unexpected {other}"),
+    })
+    .await;
+    t.repository_url = url::Url::parse("https://forge.example").unwrap();
+    let proof = gl(
+        &t,
+        json!({"type":"gitlabBotCoverage","userId":"42","includeEvidence":true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        proof["writeEvidence"],
+        json!({"canPush":false,"tokenExpiresAt":null})
+    );
+    assert_eq!(
+        proof["memberships"][0].get("membershipExpiresAt"),
+        Some(&Value::Null)
+    );
+    assert_eq!(
+        proof["memberships"][1]["membershipExpiresAt"],
+        "2998-10-10T00:00:00Z"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn remote_evidence_rejects_archived_apps_and_replaced_paths() {
+    let (t, server) = fake(GitProviderKind::Github, |e| {
+        assert_eq!(e.uri, "/repos/o/r");
+        response(
+            200,
+            json!({
+                "id":17,"archived":true,"disabled":false,"default_branch":"main",
+                "html_url":"https://github.com/o/r","full_name":"o/r"
+            }),
+        )
+    })
+    .await;
+    assert!(gh(&t, json!({"type":"probe","expectedRepositoryId":"17"}))
+        .await
+        .is_err());
+    assert_eq!(
+        gh(&t, json!({"type":"probe"})).await.unwrap()["repoId"],
+        "17"
+    );
+    for op in [
+        json!({"type":"checkUserPushAccess","userId":"1","login":"a","expectedRepositoryId":"18"}),
+        json!({"type":"branch_rules","branch":"main","expectedRepositoryId":"18"}),
+    ] {
+        assert_eq!(
+            gh(&t, op).await.unwrap_err().class,
+            "repository_identity_mismatch"
+        );
+    }
+    server.abort();
 }

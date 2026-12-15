@@ -500,9 +500,10 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
     };
     vec![
         BranchRules {
+            expected_repository_id:None,
             branch: "main".into(),
         },
-        Probe,
+        Probe {expected_repository_id:None},
         ValidateCredentials {
             default_branch: "main".into(),
         },
@@ -592,6 +593,7 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
         },
         GitlabBotIdentity,
         GitlabBotCoverage {
+            include_evidence: None,
             user_id: "4242".into(),
         },
         GitlabBotProjects {
@@ -618,6 +620,7 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
             user_id: "42".into(),
         },
         CheckUserPushAccess {
+            expected_repository_id:None,
             user_id: "42".into(),
             login: "actor".into(),
         },
@@ -774,7 +777,7 @@ fn provider_success(op: &unc_runtime::types::ProviderOperation) -> Value {
             json!({"id":"91","pathWithNamespace":"team/platform","defaultBranch":null})
         }
         BranchRules { .. } => json!({"requiresSignedCommits":true}),
-        Probe => json!({"gitProvider":"github","defaultBranch":"main"}),
+        Probe { .. } => json!({"gitProvider":"github","defaultBranch":"main"}),
         ValidateCredentials { .. } => json!({"login":"octocat","email":null}),
         VerifyGitPatRepository { .. } => unreachable!("built by verification_provider_cases"),
         CheckBranch { .. } => json!({"exists":true}),
@@ -840,6 +843,7 @@ fn verification_provider_cases() -> impl Iterator<Item = Value> {
         let id = format!("01ARZ3NDEKTSV4RRFFQ69G5FAV:{name}");
         let repo_url = "https://github.com/owner/repo";
         let op = ProviderOperation::VerifyGitPatRepository {
+            bot:None,
             expected_repository_id,
         };
         let message = command_message(

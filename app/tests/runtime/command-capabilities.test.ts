@@ -9,7 +9,7 @@ import { inspect } from "node:util";
 import { InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
 import { NodeSDK } from "@opentelemetry/sdk-node";
 import { createGitProviderForSnapshot } from "@/server/git/provider";
-import { gitTokenBinding } from "@/lib/sealed-secret";
+import { gitTransportTokenBinding } from "@/lib/sealed-secret";
 import { type RawData as WsRawData } from "ws";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "../helpers/runtime-test-websocket";
@@ -159,7 +159,12 @@ describe("runtime command dispatch", () => {
       });
 
       const repoUrl = "https://github.com/o/r";
-      const { envelope } = await sealTestSecret(db, accountId, "sample-verification-pat");
+      const { envelope } = await sealTestSecret(
+        db,
+        accountId,
+        "sample-verification-pat",
+        gitTransportTokenBinding(repoUrl),
+      );
       const provider = await createGitProviderForSnapshot(db, {
         accountId,
         provider: "github",
@@ -186,7 +191,7 @@ describe("runtime command dispatch", () => {
         db,
         accountId,
         "sample-gitlab-pat",
-        gitTokenBinding(gitlabProof.repoUrl),
+        gitTransportTokenBinding(gitlabProof.repoUrl),
       );
       const gitlab = await createGitProviderForSnapshot(db, {
         accountId,
@@ -203,7 +208,7 @@ describe("runtime command dispatch", () => {
         db,
         accountId,
         "sample-http-pat",
-        gitTokenBinding(httpRepoUrl),
+        gitTransportTokenBinding(httpRepoUrl),
       );
       const httpProvider = await createGitProviderForSnapshot(db, {
         accountId,
@@ -767,7 +772,10 @@ describe("runtime command dispatch", () => {
       const { runtimeId, apiKey } = await createTestRuntime(db, {
         accountId: accountId,
       });
-      capable = await connect(port, runtimeId, apiKey, [MCP_STDIO_CAPABILITY]);
+      capable = await connect(port, runtimeId, apiKey, [
+        MCP_STDIO_CAPABILITY,
+        "repository-bound-reads-v1",
+      ]);
       replacement = await connect(port, runtimeId, apiKey, []);
       const received: ControlPlaneToRuntimeMessage["command"][] = [];
       replacement.on("message", (raw) => {
@@ -795,6 +803,21 @@ describe("runtime command dispatch", () => {
       ).rejects.toMatchObject({
         name: "CommandNotDispatchedError",
         missingCapabilities: [MCP_STDIO_CAPABILITY],
+      });
+      const { envelope } = await sealTestSecret(db, accountId, "sample");
+      await expect(
+        sendRuntimeCommand(runtimeId, {
+          type: "ProviderOp",
+          provider: "github",
+          repoUrl: "https://github.com/o/r",
+          token: envelope,
+          authScheme: "github_token",
+          deadlineMs: 10000,
+          op: { type: "branch_rules", branch: "main", expectedRepositoryId: "7" },
+        }),
+      ).rejects.toMatchObject({
+        name: "CommandNotDispatchedError",
+        missingCapabilities: ["repository-bound-reads-v1"],
       });
       expect(received).toEqual([]);
     } finally {
