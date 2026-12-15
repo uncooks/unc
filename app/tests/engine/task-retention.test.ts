@@ -202,7 +202,10 @@ import {
   registerSchedulerDueWorkJobs,
 } from "@/server/scheduler/due-work-jobs";
 import { registeredDueWorkJobs } from "@/server/scheduler/due-work";
-import { insertDocumentFixtures } from "../helpers/document-fixtures";
+import {
+  insertDocumentFixtures,
+  insertTaskDocumentAttachmentFixture,
+} from "../helpers/document-fixtures";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -1534,42 +1537,6 @@ describe("drainRetentionJobs", () => {
     await expect(taskExists(db, goal.taskId)).resolves.toBe(false);
   });
 
-  async function insertRetentionDocumentAttachment(
-    tx: typeof db,
-    input: Pick<
-      typeof taskAttachments.$inferInsert,
-      | "id"
-      | "documentId"
-      | "taskId"
-      | "role"
-      | "consumedRevisionId"
-      | "grantedByUserId"
-      | "revokedAt"
-      | "revokedByUserId"
-    > & { projectId: string; documentId: string; consumedRevisionId: string },
-  ) {
-    const { projectId, ...attachment } = input;
-    const [project] = await tx
-      .select({ accountId: projects.accountId })
-      .from(projects)
-      .where(eq(projects.id, projectId));
-    const [document] = await tx
-      .select({ projectId: documents.projectId })
-      .from(documents)
-      .where(eq(documents.id, attachment.documentId));
-    if (!project || !document) throw new Error("Missing attachment fixture owners");
-    await tx.insert(taskAttachments).values({
-      ...attachment,
-      accountId: project.accountId,
-      kind: "document",
-      taskProjectId: projectId,
-      sourceProjectId: document.projectId,
-      agentAccess: "read",
-      firstConsumedRevisionId: attachment.consumedRevisionId,
-      independent: true,
-    });
-  }
-
   async function seedAttachedDocument(
     s: ScaffoldResult,
     input: { id: string; placement: "task" | "library"; attachedBy: string[] },
@@ -1599,7 +1566,7 @@ describe("drainRetentionJobs", () => {
       sourceKind: "backfill",
     });
     for (const [index, taskId] of input.attachedBy.entries()) {
-      await insertRetentionDocumentAttachment(db, {
+      await insertTaskDocumentAttachmentFixture(db, {
         id: `${input.id}-attachment-${String(index)}`,
         projectId: s.projectId,
         documentId: input.id,
@@ -1819,7 +1786,7 @@ describe("drainRetentionJobs", () => {
     // Insert the attachment after discovery, before the deletion transaction rechecks pins.
     jitHook.skip = 0;
     jitHook.beforeNext = async () => {
-      await insertRetentionDocumentAttachment(db, {
+      await insertTaskDocumentAttachmentFixture(db, {
         id: `${documentId}-late-attachment`,
         projectId: s.projectId,
         documentId,
@@ -2050,7 +2017,7 @@ describe("drainRetentionJobs", () => {
       });
     }
     await seedProposal(s, { documentId: "orphan-b-live", number: 1, taskId: null });
-    await insertRetentionDocumentAttachment(db, {
+    await insertTaskDocumentAttachmentFixture(db, {
       id: "orphan-c-attachment",
       projectId: s.projectId,
       documentId: "orphan-c-attached",
@@ -2126,7 +2093,7 @@ describe("drainRetentionJobs", () => {
         rationale: "Retention fixture",
         sourceKind: "backfill",
       });
-      await insertRetentionDocumentAttachment(db, {
+      await insertTaskDocumentAttachmentFixture(db, {
         id: `${id}-attachment`,
         projectId: s.projectId,
         documentId: id,
@@ -2368,7 +2335,7 @@ describe("drainRetentionJobs", () => {
       rationale: "Retention fixture.",
       sourceKind: "agent",
     });
-    await insertRetentionDocumentAttachment(db, {
+    await insertTaskDocumentAttachmentFixture(db, {
       id: "retention-revoked-attachment",
       projectId: owner.projectId,
       documentId: "retention-cross-task-document",
@@ -2538,7 +2505,7 @@ describe("drainRetentionJobs", () => {
       rationale: "Retention fixture.",
       sourceKind: "agent",
     });
-    await insertRetentionDocumentAttachment(db, {
+    await insertTaskDocumentAttachmentFixture(db, {
       id: "retention-revoked-only-attachment",
       projectId: s.projectId,
       documentId: "retention-revoked-only-document",

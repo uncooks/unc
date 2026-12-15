@@ -56,7 +56,7 @@ import {
   tasks,
   userNotifications,
   todos,
-  taskDocumentAttachments,
+  taskAttachments,
   validations,
   validationRounds,
 } from "@/server/db/schema";
@@ -3758,8 +3758,8 @@ describe("collab linked child content transport", () => {
         await flushBackgroundWork();
         const attached = await db
           .select()
-          .from(taskDocumentAttachments)
-          .where(eq(taskDocumentAttachments.taskId, child.taskId));
+          .from(taskAttachments)
+          .where(eq(taskAttachments.taskId, child.taskId));
         expect(attached.map((row) => [row.documentId, row.agentAccess])).toEqual(
           stale ? [] : [[spec.id, "read"]],
         );

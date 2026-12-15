@@ -1,3 +1,4 @@
+import { asDocumentTaskAttachment } from "@/server/db/task-attachment-rows";
 import {
   foldExpiringCanvasGrantReceipts,
   lockCanvasAccessRetentionOwners,
@@ -62,7 +63,7 @@ import {
   slackCanvasPublicationDocuments,
   slackInstallationSecrets,
   slackResultCardProjections,
-  taskDocumentAttachments,
+  taskAttachments,
   taskStates,
   tasks,
 } from "@/server/db/schema";
@@ -882,11 +883,11 @@ async function genuineMention(
   expect(payload.message).toMatchObject({ text: `Read ${ref}` });
   const attachments = await db
     .select()
-    .from(taskDocumentAttachments)
+    .from(taskAttachments)
     .where(
       and(
-        eq(taskDocumentAttachments.taskId, source.scaffold.taskId),
-        eq(taskDocumentAttachments.documentId, documentId),
+        eq(taskAttachments.taskId, source.scaffold.taskId),
+        eq(taskAttachments.documentId, documentId),
       ),
     );
   expect(attachments).toEqual([
@@ -2035,17 +2036,11 @@ describe("Slack canvas document mirror", () => {
       const ref = document.wire;
       const first = await genuineMention(db, source, document.id, ref, 1);
       expect(
-        await db
-          .select()
-          .from(taskDocumentAttachments)
-          .where(eq(taskDocumentAttachments.documentId, document.id)),
+        await db.select().from(taskAttachments).where(eq(taskAttachments.documentId, document.id)),
       ).toEqual([attachment]);
       const second = await genuineMention(db, source, document.id, ref, 2);
       expect(
-        await db
-          .select()
-          .from(taskDocumentAttachments)
-          .where(eq(taskDocumentAttachments.documentId, document.id)),
+        await db.select().from(taskAttachments).where(eq(taskAttachments.documentId, document.id)),
       ).toEqual([attachment]);
       expect(second.inboxId).not.toBe(first.inboxId);
       expect(second.deliveryId).not.toBe(first.deliveryId);
@@ -2178,10 +2173,7 @@ describe("Slack canvas document mirror", () => {
       const ref = document.wire;
       const first = await genuineMention(db, source, document.id, ref, 1);
       expect(
-        await db
-          .select()
-          .from(taskDocumentAttachments)
-          .where(eq(taskDocumentAttachments.documentId, document.id)),
+        await db.select().from(taskAttachments).where(eq(taskAttachments.documentId, document.id)),
       ).toEqual([attachment]);
       expect(first.channel.id).toBe(source.core.channel.id);
       expect(
@@ -2203,8 +2195,8 @@ describe("Slack canvas document mirror", () => {
       });
       const revokedAttachments = await db
         .select()
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.documentId, document.id));
+        .from(taskAttachments)
+        .where(eq(taskAttachments.documentId, document.id));
       const revokedAttachment = revokedAttachments[0];
       if (!revokedAttachment) throw new Error("genuine revoked attachment missing");
       expect(revokedAttachment.revokedAt).toBeInstanceOf(Date);
@@ -2237,10 +2229,7 @@ describe("Slack canvas document mirror", () => {
       expect(await genuineWorkPass(db, harness)).toEqual([]);
       expect(harness.client.calls).toEqual([]);
       expect(
-        await db
-          .select()
-          .from(taskDocumentAttachments)
-          .where(eq(taskDocumentAttachments.documentId, document.id)),
+        await db.select().from(taskAttachments).where(eq(taskAttachments.documentId, document.id)),
       ).toEqual(revokedAttachments);
     } finally {
       source?.dispose();
@@ -8280,15 +8269,15 @@ describe("Direct Canvas writes by an attached task", () => {
   async function attachment(db: TestDb, scaffold: ScaffoldResult, documentId: string) {
     const [row] = await db
       .select()
-      .from(taskDocumentAttachments)
+      .from(taskAttachments)
       .where(
         and(
-          eq(taskDocumentAttachments.taskId, scaffold.taskId),
-          eq(taskDocumentAttachments.documentId, documentId),
+          eq(taskAttachments.taskId, scaffold.taskId),
+          eq(taskAttachments.documentId, documentId),
         ),
       );
     if (!row) throw new Error("missing attachment");
-    return row;
+    return asDocumentTaskAttachment(row);
   }
 
   /** One direct write by the task's coordinator, against the current revision. */

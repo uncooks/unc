@@ -3,8 +3,8 @@ import { eq } from "drizzle-orm";
 
 import { createWireframe as createNeutralElements, wireframeCopy } from "@/lib/wireframe/model";
 import { getAuth } from "@/server/auth/auth";
-import { taskWireframeAttachments, tasks } from "@/server/db/schema";
-import { createWireframe } from "@/server/engine/wireframes";
+import { taskAttachments, tasks } from "@/server/db/schema";
+import { associateWireframeWithTask, createWireframe } from "@/server/engine/wireframes";
 import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter } from "@/server/trpc/router";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
@@ -76,8 +76,8 @@ describe("authenticated browser wireframe ref ingress", () => {
     expect(
       await db
         .select()
-        .from(taskWireframeAttachments)
-        .where(eq(taskWireframeAttachments.wireframeId, f.draft.wireframeId)),
+        .from(taskAttachments)
+        .where(eq(taskAttachments.wireframeId, f.draft.wireframeId)),
     ).toEqual([]);
   });
 
@@ -97,9 +97,42 @@ describe("authenticated browser wireframe ref ingress", () => {
 
     expect(
       await db
-        .select({ taskId: taskWireframeAttachments.taskId })
-        .from(taskWireframeAttachments)
-        .where(eq(taskWireframeAttachments.wireframeId, f.draft.wireframeId)),
+        .select({ taskId: taskAttachments.taskId })
+        .from(taskAttachments)
+        .where(eq(taskAttachments.wireframeId, f.draft.wireframeId)),
     ).toEqual([]);
   });
+  it.each([true, false])(
+    "preserves independent participation across setup removal (first: %s)",
+    async (first) => {
+      const f = await fixture();
+      const independent = () =>
+        db.transaction((tx) =>
+          associateWireframeWithTask(tx, {
+            projectId: f.scaffold.projectId,
+            taskId: f.scaffold.taskId,
+            ref: f.draft.ref,
+          }),
+        );
+      if (first) await independent();
+      await f.caller.task.update({
+        projectId: f.scaffold.projectId,
+        taskId: f.scaffold.taskId,
+        content: `Implement ${f.draft.ref}`,
+      });
+      if (!first) await independent();
+      await f.caller.task.update({
+        projectId: f.scaffold.projectId,
+        taskId: f.scaffold.taskId,
+        content: "",
+      });
+      const rows = await db
+        .select()
+        .from(taskAttachments)
+        .where(eq(taskAttachments.wireframeId, f.draft.wireframeId));
+      expect(rows).toMatchObject([
+        { wireframeRole: "participation", setup: false, independent: true },
+      ]);
+    },
+  );
 });

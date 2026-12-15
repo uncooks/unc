@@ -1,5 +1,5 @@
 import { sql, type SQLWrapper } from "drizzle-orm";
-import type { TaskAttachmentKind, taskAttachments } from "./schema";
+import { documentObservations, taskAttachments, type TaskAttachmentKind } from "./schema";
 
 type AttachmentPredicateColumns = Record<"kind" | "revokedAt" | "originPending", SQLWrapper>;
 
@@ -78,3 +78,50 @@ export function asWireframeTaskAttachment(row: TaskAttachmentRow) {
 }
 
 export type WireframeTaskAttachmentRow = ReturnType<typeof asWireframeTaskAttachment>;
+
+/** Document read, sync, and consumption authority excludes generic citations and migration staging. */
+export function activeDocumentTaskAttachmentSql(table: AttachmentPredicateColumns) {
+  return sql`${taskAttachmentConflictWhereSql(table, "document")} AND NOT ${table.originPending}`;
+}
+
+/** Observation grants keep the exact provider observation and its backing chain readable. */
+export function activeObservationAttachmentSql() {
+  return sql`${taskAttachmentConflictWhereSql(taskAttachments, "observation")} AND NOT ${taskAttachments.originPending}`;
+}
+
+/** Ordinary delete and release policy count both direct grants and observation citations. */
+export function documentAttachmentPinsSql(
+  documentId: SQLWrapper | string,
+  excludingTaskIds: readonly string[] = [],
+) {
+  const outsideDeletion = excludingTaskIds.length
+    ? sql`AND ${taskAttachments.taskId} NOT IN (${sql.join(
+        excludingTaskIds.map((id) => sql`${id}`),
+        sql`, `,
+      )})`
+    : sql``;
+  return sql`(
+    EXISTS (
+      SELECT 1 FROM ${taskAttachments}
+      WHERE ${taskAttachments.documentId} = ${documentId}
+        AND ${activeDocumentTaskAttachmentSql(taskAttachments)} ${outsideDeletion}
+    ) OR EXISTS (
+      SELECT 1 FROM ${taskAttachments}
+      WHERE ${taskAttachments.observationDocumentId} = ${documentId}
+        AND ${activeObservationAttachmentSql()} ${outsideDeletion}
+    )
+  )`;
+}
+
+/** A cited observation cannot survive loss of its particular binding. */
+export function observationAttachmentPinsBindingSql(bindingId: SQLWrapper | string) {
+  return sql`EXISTS (
+    SELECT 1 FROM ${documentObservations}
+    JOIN ${taskAttachments}
+      ON ${taskAttachments.observationId} = ${documentObservations.id}
+      AND ${taskAttachments.sourceProjectId} = ${documentObservations.projectId}
+      AND ${taskAttachments.observationDocumentId} = ${documentObservations.documentId}
+    WHERE ${documentObservations.bindingId} = ${bindingId}
+      AND ${activeObservationAttachmentSql()}
+  )`;
+}

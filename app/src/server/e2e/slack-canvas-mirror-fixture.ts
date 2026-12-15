@@ -1,6 +1,7 @@
+import { activeDocumentTaskAttachmentSql } from "@/server/db/task-attachment-rows";
 import { e2eFixturesEnabled } from "@/lib/e2e-mode";
 import { TRPCError } from "@trpc/server";
-import { and, desc, eq, inArray, isNotNull, isNull, ne } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, ne } from "drizzle-orm";
 import { z } from "zod";
 import type { AppDb } from "@/server/db/client";
 import {
@@ -14,7 +15,7 @@ import {
   resultReviews,
   slackCanvasPublicationDocuments,
   slackCanvasPublishRequests,
-  taskDocumentAttachments,
+  taskAttachments,
 } from "@/server/db/schema";
 import { readCoreFixtureChannels, readCoreFixtureEvidence } from "./core-channel-fixture";
 import { loadSlackBindingContext } from "@/server/integrations/slack/access";
@@ -137,16 +138,16 @@ export async function inspectSlackCanvasMirrorForE2e(
   const [attachment] =
     !relatedToTask && !association
       ? await db
-          .select({ id: taskDocumentAttachments.id })
-          .from(taskDocumentAttachments)
+          .select({ id: taskAttachments.id })
+          .from(taskAttachments)
           .where(
             and(
-              eq(taskDocumentAttachments.accountId, project.accountId),
-              eq(taskDocumentAttachments.taskId, input.taskId),
-              eq(taskDocumentAttachments.taskProjectId, input.projectId),
-              eq(taskDocumentAttachments.documentId, input.documentId),
-              eq(taskDocumentAttachments.documentProjectId, input.projectId),
-              isNull(taskDocumentAttachments.revokedAt),
+              eq(taskAttachments.accountId, project.accountId),
+              eq(taskAttachments.taskId, input.taskId),
+              eq(taskAttachments.taskProjectId, input.projectId),
+              eq(taskAttachments.documentId, input.documentId),
+              eq(taskAttachments.sourceProjectId, input.projectId),
+              activeDocumentTaskAttachmentSql(taskAttachments),
             ),
           )
       : [];

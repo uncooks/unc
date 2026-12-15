@@ -85,7 +85,7 @@ import {
   goalDocumentHeads,
   documents,
   events,
-  taskDocumentAttachments,
+  taskAttachments,
   tasks,
   userApiTokens,
   uploads,
@@ -1162,9 +1162,9 @@ describe("document MCP tools", () => {
       expect(
         (
           await db
-            .select({ consumedRevisionId: taskDocumentAttachments.consumedRevisionId })
-            .from(taskDocumentAttachments)
-            .where(eq(taskDocumentAttachments.id, granted.attachment.id))
+            .select({ consumedRevisionId: taskAttachments.consumedRevisionId })
+            .from(taskAttachments)
+            .where(eq(taskAttachments.id, granted.attachment.id))
         )[0]?.consumedRevisionId,
       ).toBe(approvedBeforeHumanEdit.revisionId);
 
@@ -1183,9 +1183,9 @@ describe("document MCP tools", () => {
       expect(bare.body).toContain("Human provider text with café.");
       expect(bare).not.toHaveProperty("path");
       const [advancedAttachment] = await db
-        .select({ consumedRevisionId: taskDocumentAttachments.consumedRevisionId })
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.id, granted.attachment.id));
+        .select({ consumedRevisionId: taskAttachments.consumedRevisionId })
+        .from(taskAttachments)
+        .where(eq(taskAttachments.id, granted.attachment.id));
       const [advancedDocument] = await db
         .select({ currentRevisionId: documents.currentRevisionId })
         .from(documents)
@@ -2013,10 +2013,7 @@ it.each(["discard", "publish", "discard-referenced"] as const)(
       ).toMatchObject([{ state: "staged", baseRevisionId: null }]);
       // No attachment is fabricated to make a reserved document readable.
       expect(
-        await db
-          .select()
-          .from(taskDocumentAttachments)
-          .where(eq(taskDocumentAttachments.documentId, documentId)),
+        await db.select().from(taskAttachments).where(eq(taskAttachments.documentId, documentId)),
       ).toEqual([]);
       await expect(resolveMcpDocumentRead(db, outsiderSession, read.ref)).rejects.toThrow(
         "unavailable",

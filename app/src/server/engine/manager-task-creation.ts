@@ -179,6 +179,7 @@ export async function createManagerTask(
       };
       await createTaskWithLifecycle(tx, request);
       attachmentNotices = await attachDirectHumanDocumentRefsInTransaction(tx, {
+        origin: "setup",
         prepared: preparedRefs,
         emitted,
         kind: "direct_human_message",

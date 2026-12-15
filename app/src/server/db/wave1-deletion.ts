@@ -1,4 +1,8 @@
-import { activeTaskAttachmentSql } from "@/server/db/task-attachment-rows";
+import {
+  activeDocumentTaskAttachmentSql,
+  activeTaskAttachmentSql,
+  documentAttachmentPinsSql,
+} from "@/server/db/task-attachment-rows";
 import { deleteUnretainedWireframes } from "@/server/engine/retention/wireframes";
 import { createHash } from "node:crypto";
 import { goalPrivateDocumentProposalsSql } from "@/server/db/goal-document-provenance";
@@ -274,8 +278,7 @@ export async function captureTaskAttachmentRelease(
       .from(taskAttachments)
       .where(
         and(
-          eq(taskAttachments.kind, "document"),
-          activeTaskAttachmentSql(taskAttachments),
+          activeDocumentTaskAttachmentSql(taskAttachments),
           inArray(taskAttachments.sourceProjectId, projectIds),
           notInArray(taskAttachments.taskProjectId, projectIds),
         ),
@@ -835,15 +838,7 @@ export async function prepareTaskDocumentsForRetention(
   for (const document of rows) {
     const pins = await tx.execute<{ pinned: boolean }>(sql`
       SELECT (
-        EXISTS (
-          SELECT 1 FROM ${taskAttachments}
-          WHERE (
-            ${taskAttachments.documentId} = ${document.id}
-            OR ${taskAttachments.observationDocumentId} = ${document.id}
-          )
-            AND ${activeTaskAttachmentSql(taskAttachments)}
-            AND NOT ${deletingAttachment}
-        )
+        ${documentAttachmentPinsSql(document.id, deletingTaskIds)}
         OR EXISTS (
           SELECT 1 FROM ${documentBindings}
           WHERE ${documentBindings.documentId} = ${document.id} AND ${documentBindingPinsDocumentSql()}

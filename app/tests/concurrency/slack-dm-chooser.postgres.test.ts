@@ -2231,7 +2231,7 @@ describePostgres("core DM decision protocol", () => {
           documentBindings,
           documentBindingWork,
           integrationActionReceipts,
-          taskDocumentAttachments,
+          taskAttachments,
         } = await import("@/server/db/schema");
         const { runCanvasMirrorLanes } = await import("../helpers/canvas-due-work");
         const { assertSessionConnectionFree } = await import("../helpers/postgres");
@@ -2279,8 +2279,8 @@ describePostgres("core DM decision protocol", () => {
           expect(
             await seed.db
               .select()
-              .from(taskDocumentAttachments)
-              .where(eq(taskDocumentAttachments.documentId, document.id)),
+              .from(taskAttachments)
+              .where(eq(taskAttachments.documentId, document.id)),
           ).toHaveLength(0);
         } finally {
           release.release();
@@ -2319,12 +2319,9 @@ describePostgres("core DM decision protocol", () => {
         expect(
           await seed.db
             .select()
-            .from(taskDocumentAttachments)
+            .from(taskAttachments)
             .where(
-              and(
-                eq(taskDocumentAttachments.taskId, taskId),
-                eq(taskDocumentAttachments.documentId, document.id),
-              ),
+              and(eq(taskAttachments.taskId, taskId), eq(taskAttachments.documentId, document.id)),
             ),
         ).toEqual([
           expect.objectContaining({
@@ -2353,9 +2350,9 @@ describePostgres("core DM decision protocol", () => {
           .orderBy(asc(pendingAgentInputs.id));
         const beforeReplayGrants = await seed.db
           .select()
-          .from(taskDocumentAttachments)
-          .where(eq(taskDocumentAttachments.taskId, taskId))
-          .orderBy(asc(taskDocumentAttachments.id));
+          .from(taskAttachments)
+          .where(eq(taskAttachments.taskId, taskId))
+          .orderBy(asc(taskAttachments.id));
         await processIntegrationDelivery(right.db, mutationId);
         await processDecisionGroup(right.db, root.id);
         await runCanvasMirrorLanes(seed.db, { clientFactory: () => f.client });
@@ -2410,9 +2407,9 @@ describePostgres("core DM decision protocol", () => {
         expect(
           await seed.db
             .select()
-            .from(taskDocumentAttachments)
-            .where(eq(taskDocumentAttachments.taskId, taskId))
-            .orderBy(asc(taskDocumentAttachments.id)),
+            .from(taskAttachments)
+            .where(eq(taskAttachments.taskId, taskId))
+            .orderBy(asc(taskAttachments.id)),
         ).toEqual(beforeReplayGrants);
         expect(
           (await activeInputs(taskId)).filter((input) => input.deliveryId === first.id),

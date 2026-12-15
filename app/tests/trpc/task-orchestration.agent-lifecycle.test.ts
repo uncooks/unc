@@ -14,7 +14,7 @@ import {
   pendingAgentInputs,
   tasks,
   taskStates,
-  taskWireframeAttachments,
+  taskAttachments,
   todos,
   wireframes,
 } from "@/server/db/schema";
@@ -174,8 +174,8 @@ describe("resetConversation", () => {
       await expect(
         db
           .select()
-          .from(taskWireframeAttachments)
-          .where(eq(taskWireframeAttachments.wireframeId, wireframe.wireframeId)),
+          .from(taskAttachments)
+          .where(eq(taskAttachments.wireframeId, wireframe.wireframeId)),
       ).resolves.toHaveLength(1);
     } finally {
       await destroyTestDatabase(pglite);
