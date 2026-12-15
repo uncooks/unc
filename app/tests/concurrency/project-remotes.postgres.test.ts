@@ -1,3 +1,4 @@
+import { lockRemoteSettings, removalBlockers } from "@/server/git/remote-settings";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -348,6 +349,114 @@ describePostgres("project remote storage", () => {
     await env.destroy();
   });
 
+  it("releases abandoned history after actual worktree cleanup without a user cleanup command", async () => {
+    const fixture = await seedProjectFixture(first);
+    const { db } = first;
+    const remote = await db.transaction((tx) => insertProjectRemote(tx, { ...repo, ...fixture }));
+    const taskId = await insertTaskWithBaselineState(first, fixture, { number: 1 });
+    await first.query("update tasks set remote_id=$2 where id=$1", [taskId, remote.id]);
+    await first.query(
+      "update task_states set phase='closed', outcome='abandoned',closure_cause='user',finished_at=now() where task_id=$1",
+      [taskId],
+    );
+    await db.insert(agents).values({
+      taskId,
+      roleId: fixture.roleId,
+      state: "unknown",
+      agentConfig: { type: "claude", model: "sonnet" },
+      worktreePath: "/worktree",
+      branchName: "local",
+      wireName: "worker",
+      executionProjectId: fixture.projectId,
+      executionRepo: {
+        kind: "git",
+        projectId: fixture.projectId,
+        repoUrl: remote.repoUrl,
+        gitProvider: "github",
+        defaultBranch: "trunk",
+        readOnly: false,
+      },
+    });
+    const blockers = () =>
+      db.transaction(async (tx) =>
+        removalBlockers(tx, await lockRemoteSettings(tx, fixture), remote),
+      );
+    expect(await blockers()).toContainEqual(expect.stringMatching(/workspace cleanup/));
+    await db.update(agents).set({ worktreePath: "", pid: null }).where(eq(agents.taskId, taskId));
+    expect(await blockers()).toEqual([]);
+  });
+
+  it("blocks only matching linked work, pending effects, hook ownership and suspended Forge", async () => {
+    const { db } = first;
+    const a = await db.transaction((tx) => insertProjectRemote(tx, repo));
+    const b = await db.transaction((tx) => insertProjectRemote(tx, other));
+    const check = (id: string) =>
+      db.transaction(async (tx) => {
+        const settings = await lockRemoteSettings(tx, owner);
+        const row = settings.rows.find((r) => r.id === id);
+        if (!row) throw new Error("Missing test remote");
+        return removalBlockers(tx, settings, row);
+      });
+    const fixture = await seedProjectFixture(first);
+    const taskId = await insertTaskWithBaselineState(first, fixture, { number: 1 });
+    await db.insert(agents).values({
+      taskId,
+      roleId: fixture.roleId,
+      state: "idle",
+      agentConfig: { type: "claude", model: "sonnet" },
+      worktreePath: "",
+      branchName: "local",
+      wireName: "reader",
+      executionProjectId: owner.projectId,
+      executionRepo: {
+        kind: "git",
+        projectId: owner.projectId,
+        repoUrl: a.repoUrl,
+        gitProvider: "github",
+        defaultBranch: "trunk",
+        readOnly: true,
+      },
+    });
+    expect(await check(a.id)).toContainEqual(expect.stringMatching(/linked/));
+    expect(await check(b.id)).toEqual([]);
+    // A linked workspace retains its immutable owner even across a rename.
+    await first.query(
+      "update agents set execution_repo=execution_repo || $1::jsonb where task_id=$2",
+      [
+        JSON.stringify({
+          repoUrl: b.repoUrl,
+          effectiveRepoUrl: b.repoUrl,
+          verifiedOwner: { provider: "github", forgeOrigin: a.origin, repositoryId: a.forgeRepoId },
+        }),
+        taskId,
+      ],
+    );
+    expect(await check(a.id)).toContainEqual(expect.stringMatching(/linked/));
+    expect(await check(b.id)).toEqual([]);
+    await insertPendingEffect(first, {
+      taskId,
+      lifecycleEventId: await loadBaselineLifecycleEvent(first, taskId),
+      kind: "runtime_wake",
+      target: "reader",
+    });
+    expect(await check(a.id)).toContainEqual(expect.stringMatching(/pending task/));
+    await first.query(
+      "update project_git_remotes set webhook_id='99', forge_automation='{}' where id=$1",
+      [b.id],
+    );
+    expect(await check(b.id)).toEqual([
+      expect.stringMatching(/Disconnect Forge/),
+      expect.stringMatching(/webhook/),
+    ]);
+    await first.query(
+      "update project_git_remotes set webhook_id=null, forge_automation=null where id=$1",
+      [b.id],
+    );
+    await first.query(
+      "insert into project_hook_reconciles(project_id,due_at) values ('one',now())",
+    );
+    expect(await check(b.id)).toEqual([expect.stringMatching(/hook reconcile/)]);
+  });
   it("serializes first attachments, default switch and retirement while retaining pinned history", async () => {
     const { db } = first;
     const second = await env.session("second");
