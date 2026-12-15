@@ -33,6 +33,9 @@ import {
   slackCanvasBindingState,
   slackInstallationSecrets,
   slackProjectBindingSettings,
+  taskAttachments,
+  tasks,
+  wireframes,
   taskChannels,
   taskResults,
   users,
@@ -48,10 +51,7 @@ import { readUploadText } from "../helpers/upload-storage";
 import { drainDueJob } from "../helpers/drain-due-job";
 import { cleanupProjectWorktrees } from "@/server/engine/worktree-cleanup";
 import * as slackClient from "@/server/integrations/slack/client";
-import {
-  insertDocumentFixtures,
-  insertTaskDocumentAttachmentFixture,
-} from "../helpers/document-fixtures";
+import { insertDocumentFixtures } from "../helpers/document-fixtures";
 import { loadResultAttemptView } from "@/server/engine/results/view";
 import { loadExternalResultForAttempt } from "@/server/engine/results/external-view";
 import {
@@ -231,13 +231,19 @@ async function seedWave1DeletionGraph(db: TestDb, s: ScaffoldResult) {
     .update(documents)
     .set({ currentRevisionId: revisionId })
     .where(eq(documents.id, documentId));
-  await insertTaskDocumentAttachmentFixture(db, {
+  await db.insert(taskAttachments).values({
     id: crypto.randomUUID(),
-    projectId: s.projectId,
+    accountId: s.accountId,
+    sourceProjectId: s.projectId,
+    taskProjectId: s.projectId,
+    kind: "document",
+    independent: true,
     documentId,
     taskId: s.taskId,
     role: "reference",
+    agentAccess: "read",
     consumedRevisionId: revisionId,
+    firstConsumedRevisionId: revisionId,
     grantedByUserId: s.userId,
   });
   await db.insert(integrationEntities).values({
@@ -886,6 +892,122 @@ describe("integration deletion regressions", () => {
       id: s.projectId,
     });
     expect(await db.select().from(projects).where(eq(projects.id, s.projectId))).toHaveLength(0);
+  });
+
+  it("releases both project sides, wakes a foreign source task and collects only released foreign orphans", async () => {
+    const doomed = await scaffoldTask(db, { taskSlug: "attachment-deletion-holder" });
+    const foreign = await scaffoldTask(db, {
+      accountId: doomed.accountId,
+      userId: doomed.userId,
+      taskSlug: "attachment-deletion-source",
+      taskStatus: "completed",
+    });
+    const orphanId = ulid();
+    const survivorId = ulid();
+    const draftId = ulid();
+    await db.insert(wireframes).values([
+      {
+        id: orphanId,
+        projectId: foreign.projectId,
+        seq: 1,
+        title: "Released orphan",
+        currentRevisionId: ulid(),
+        currentVersion: 1,
+      },
+      {
+        id: survivorId,
+        projectId: foreign.projectId,
+        seq: 2,
+        title: "Has another citation",
+        currentRevisionId: ulid(),
+        currentVersion: 1,
+      },
+      {
+        id: draftId,
+        projectId: foreign.projectId,
+        seq: 3,
+        title: "Unrelated draft",
+        currentRevisionId: ulid(),
+        currentVersion: 1,
+      },
+    ]);
+    const doomedGrant = {
+      accountId: doomed.accountId,
+      taskProjectId: doomed.projectId,
+      taskId: doomed.taskId,
+      sourceProjectId: foreign.projectId,
+      independent: true,
+    };
+    await db.insert(taskAttachments).values([
+      { ...doomedGrant, id: ulid(), kind: "task", retentionSourceTaskId: foreign.taskId },
+      {
+        ...doomedGrant,
+        id: ulid(),
+        kind: "wireframe",
+        wireframeId: orphanId,
+        wireframeRole: "citation",
+      },
+      {
+        ...doomedGrant,
+        id: ulid(),
+        kind: "wireframe",
+        wireframeId: survivorId,
+        wireframeRole: "citation",
+      },
+      {
+        ...doomedGrant,
+        id: ulid(),
+        kind: "wireframe",
+        taskProjectId: foreign.projectId,
+        taskId: foreign.taskId,
+        wireframeId: survivorId,
+        wireframeRole: "citation",
+      },
+      {
+        ...doomedGrant,
+        id: ulid(),
+        kind: "task",
+        taskProjectId: foreign.projectId,
+        taskId: foreign.taskId,
+        sourceProjectId: doomed.projectId,
+        retentionSourceTaskId: doomed.taskId,
+      },
+    ]);
+    await db
+      .update(tasks)
+      .set({ taskDataRetentionDueAt: null })
+      .where(eq(tasks.id, foreign.taskId));
+
+    await projectRouter.createCaller(ctxFor(db, doomed)).deleteForAccount({
+      accountId: doomed.accountId,
+      id: doomed.projectId,
+    });
+
+    expect(await db.select().from(projects).where(eq(projects.id, doomed.projectId))).toEqual([]);
+    expect(
+      await db
+        .select({ wireframeId: taskAttachments.wireframeId })
+        .from(taskAttachments)
+        .where(eq(taskAttachments.accountId, doomed.accountId)),
+    ).toEqual([{ wireframeId: survivorId }]);
+    expect(
+      (
+        await db
+          .select({ id: wireframes.id })
+          .from(wireframes)
+          .where(eq(wireframes.projectId, foreign.projectId))
+      )
+        .map(({ id }) => id)
+        .sort(),
+    ).toEqual([survivorId, draftId].sort());
+    expect(
+      (
+        await db
+          .select({ due: tasks.taskDataRetentionDueAt })
+          .from(tasks)
+          .where(eq(tasks.id, foreign.taskId))
+      )[0]?.due,
+    ).toBeInstanceOf(Date);
   });
 
   it("clears Wave 1 observation pointers only after deleting their attempts", async () => {

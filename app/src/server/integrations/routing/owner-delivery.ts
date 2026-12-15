@@ -21,6 +21,8 @@ import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import {
   attachRoutingHumanDocumentRefs,
   prepareRoutingHumanDocumentRefParticipants,
+  lockRoutingHumanTaskRefAuthorities,
+  lockRoutingHumanTaskRefOwners,
   type RoutingHumanDocumentRefs,
 } from "./human-document-refs";
 import { publishHumanTextAttachments } from "@/server/engine/human-text-attachments";
@@ -91,7 +93,11 @@ import type { RoutingStageContext } from "./processor";
 import type { RoutingRevision } from "./materialize";
 import { reopenRoutingOwner } from "./reopen";
 import { isUnconfirmedRootClaim } from "./pending-root";
-import { checkAuthorityTaskReuse, type RoutingAuthorityFence } from "./access-fence";
+import {
+  checkAuthorityTaskReuse,
+  withRoutingAuthorityPrefix,
+  type RoutingAuthorityFence,
+} from "./access-fence";
 import { withUntrustedNotice } from "@/server/engine/messages/untrusted-input";
 
 export interface OwnerRoutingProfile {
@@ -160,6 +166,7 @@ async function prepareRoutingOwner(
   context: RoutingStageContext,
   profile: OwnerRoutingProfile,
   extraFences: readonly RoutingAuthorityFence[] = [],
+  prefixOwned = false,
 ) {
   const machineUserId = ownerMachineUserId(context.inbox, profile);
   if (context.inbox.actor.isBot)
@@ -170,6 +177,7 @@ async function prepareRoutingOwner(
   await prepareRoutingHumanDocumentRefParticipants(tx, [
     {
       inbox: context.inbox,
+      delivery: context.delivery,
       taskId: profile.task.id,
       projectId: profile.task.projectId,
       machineUserId,
@@ -193,14 +201,22 @@ async function prepareRoutingOwner(
         ]
       : [],
   );
-  const access = await lockOriginalDestination(tx, {
-    machineUserId,
-    inbox: context.inbox,
-    projectId: profile.task.projectId,
-    stage: "followup",
-    subscriptionId: profile.claim?.projectSubscriptionId ?? profile.candidate?.subscriptionId,
-    additionalFences: [...prepared.fences, ...extraFences],
-  });
+  const acquire = () =>
+    lockOriginalDestination(tx, {
+      machineUserId,
+      inbox: context.inbox,
+      projectId: profile.task.projectId,
+      stage: "followup",
+      subscriptionId: profile.claim?.projectSubscriptionId ?? profile.candidate?.subscriptionId,
+      additionalFences: [...prepared.fences, ...extraFences],
+    });
+  const access = prefixOwned
+    ? await acquire()
+    : await withRoutingAuthorityPrefix(tx, async () => {
+        const value = await acquire();
+        if (!("refused" in value)) await lockRoutingHumanTaskRefAuthorities(tx);
+        return value;
+      });
   if ("refused" in access) throw new RoutingRefusal(access.refused);
   const reuse = await checkAuthorityTaskReuse(tx, context.inbox, profile.task);
   if ("refused" in reuse) throw new RoutingRefusal(reuse.refused);
@@ -232,8 +248,9 @@ export async function fenceRoutingOwner(
   context: RoutingStageContext,
   profile: OwnerRoutingProfile,
   extraFences?: readonly RoutingAuthorityFence[],
+  prefixOwned = false,
 ): Promise<string | undefined> {
-  const principal = await prepareRoutingOwner(tx, context, profile, extraFences);
+  const principal = await prepareRoutingOwner(tx, context, profile, extraFences, prefixOwned);
   if ("refused" in principal) throw new RoutingRefusal(principal.refused);
   return principal.userId;
 }
@@ -414,7 +431,7 @@ export async function commitRoutingOwnerInput(
     reopenedOwner?.documents ??
     (await attachRoutingHumanDocumentRefs(tx, {
       inbox: context.inbox,
-      deliveryId: context.delivery.id,
+      delivery: live,
       mode: "message",
       sourceChannelIds,
       taskId: profile.task.id,
@@ -734,7 +751,7 @@ export async function applyRoutingOwnerInTransaction(
           coordinatorId: reopening.coordinatorId,
           documents: await attachRoutingHumanDocumentRefs(tx, {
             inbox: context.inbox,
-            deliveryId: context.delivery.id,
+            delivery,
             mode: "message",
             sourceChannelIds: routingSourceChannelIds(
               tx,
@@ -821,6 +838,7 @@ async function routeToOwnerInternal(
       throw new RoutingRefusal(principal.refused);
     }
     await prepared?.prelock(tx);
+    await lockRoutingHumanTaskRefOwners(tx);
     return applyRoutingOwnerInTransaction(db, tx, context, profile, principal);
   });
   if (result.kind === "skip") {

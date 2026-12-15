@@ -145,7 +145,10 @@ import {
   reserveRuntimeSlotsAllOrNothing,
 } from "@/server/task-state/runtime-capacity";
 import type { Tx } from "@/server/task-state/tx";
-import { associateWireframeReferencesInTransaction } from "@/server/engine/wireframe-ref-ingress";
+import {
+  associateWireframeReferencesInTransaction,
+  unavailableForwardedWireframeRefsInTransaction,
+} from "@/server/engine/wireframe-ref-ingress";
 /* oxlint-disable unc/no-owner-write-outside-task-boundary */
 import type { TaskState } from "@/lib/task-state/state";
 import type { TaskOwnerMutation } from "@/server/task-state/owner-mutations";
@@ -794,7 +797,7 @@ async function tryReadValidationCancellationOwnerHints(
   };
 }
 
-async function readValidationCancellationOwnerHints(
+export async function readValidationCancellationOwnerHints(
   tx: AppDb | Tx,
   request: ValidationCancellationRequest,
 ): Promise<ValidationCancellationOwnerHints> {
@@ -1006,6 +1009,8 @@ export async function prelockValidationCancellationOwners(
      * as unlocked as a fresh read; the post-lock recheck catches a change.
      */
     hints?: ReadValidationCancellationOwnerHints;
+    /** A root batch already fixed the task set; never acquire a newly discovered owner late. */
+    heldTaskIds?: readonly string[];
   } = {},
 ): Promise<ValidationCancellationPrelock> {
   const {
@@ -1015,6 +1020,8 @@ export async function prelockValidationCancellationOwners(
   } = options.hints?.request === request
     ? options.hints.owners
     : await readValidationCancellationOwnerHints(tx, request);
+  if (options.heldTaskIds && prefixTaskIds.some((id) => !options.heldTaskIds?.includes(id)))
+    throw new ValidationCancellationConflictError("Validation cancellation owner set grew; retry");
   // `noWait` serves a caller whose enclosing transaction may already hold the
   // target task: it must not wait on prefix owners ordered before that task.
   const noWait = options.noWait === true;
@@ -3053,6 +3060,12 @@ export interface ValidationRoundSettlement {
  * Returns the locked owner task ids; none are locked when no such pass exists.
  */
 export async function prelockCancelRoundOwnerTasks(tx: Tx, taskId: string): Promise<string[]> {
+  const ownerTaskIds = await readCancelRoundOwnerTaskIds(tx, taskId);
+  await lockCancelRoundOwnerTasks(tx, ownerTaskIds);
+  return ownerTaskIds;
+}
+
+export async function readCancelRoundOwnerTaskIds(tx: Tx, taskId: string): Promise<string[]> {
   const owners = await tx
     .selectDistinct({ taskId: agents.taskId })
     .from(validations)
@@ -3066,12 +3079,10 @@ export async function prelockCancelRoundOwnerTasks(tx: Tx, taskId: string): Prom
         ne(agents.taskId, taskId),
       ),
     );
-  const ownerTaskIds = [...new Set(owners.map((owner) => owner.taskId))].sort();
-  await lockCancelRoundOwnerTasks(tx, ownerTaskIds);
-  return ownerTaskIds;
+  return [...new Set(owners.map((owner) => owner.taskId))].sort();
 }
 
-async function lockCancelRoundOwnerTasks(tx: Tx, taskIds: readonly string[]): Promise<void> {
+export async function lockCancelRoundOwnerTasks(tx: Tx, taskIds: readonly string[]): Promise<void> {
   if (taskIds.length === 0) return;
   await tx
     .select({ id: tasks.id })
@@ -3465,10 +3476,10 @@ async function materializeValidationSettlement(
   round: typeof validationRounds.$inferSelect,
   outcome: { targetSettled: boolean; cancellationReason?: string },
 ): Promise<{
-  event: EventRow;
+  event: EventRow | undefined;
   companion: EventRow | undefined;
   goalPlanReview: { childTaskId: string; planId: string } | null;
-  notice: SettlementNoticeTarget;
+  notice: SettlementNoticeTarget | undefined;
 }> {
   const payload = await deliveryPayload(tx, round);
   const [targetTask] = await tx
@@ -3517,34 +3528,58 @@ async function materializeValidationSettlement(
     !recipientState ||
     closedTaskAdmitsPendingInput(recipientState, { kind: "validation_settlement" });
 
-  for (const pass of payload.passes) {
-    for (const finding of pass.findings) {
-      await associateWireframeReferencesInTransaction(tx, {
-        kind: "author_controlled_wireframe_text",
-        taskId: target.taskId,
-        actor: { kind: "agent" },
-        markdown: [finding.title, finding.detail, finding.path, finding.proposal]
-          .filter(Boolean)
-          .join("\n\n"),
-        selectedWireframeRefs: finding.refs.flatMap((ref) => (ref.ref ? [ref.ref] : [])),
-      });
-    }
-  }
-
   const bridge = goalBridgeModule;
+  if (
+    (target.taskId !== payload.taskId && goaliePass?.requesterTaskId !== target.taskId) ||
+    !(await bridge.goalSettlementRecipientAllowedInTransaction(tx, payload.taskId, target.taskId))
+  ) {
+    return { event: undefined, companion: undefined, goalPlanReview: null, notice: undefined };
+  }
+  const unavailableRefs = await unavailableForwardedWireframeRefsInTransaction(tx, {
+    taskId: target.taskId,
+    markdown: payload.passes.flatMap((pass) =>
+      pass.findings.flatMap((finding) => [finding.title, finding.detail ?? "", finding.path ?? ""]),
+    ),
+    selectedWireframeRefs: payload.passes.flatMap((pass) =>
+      pass.findings.flatMap((finding) => finding.refs.flatMap((ref) => (ref.ref ? [ref.ref] : []))),
+    ),
+  });
+  // Keep the findings and authored prose. Remove stale citations from the
+  // actionable refs list and identify them in case they also appear in prose.
+  const reportPayload =
+    unavailableRefs.size === 0
+      ? payload
+      : {
+          ...payload,
+          passes: payload.passes.map((pass) => ({
+            ...pass,
+            findings: pass.findings.map((finding) => ({
+              ...finding,
+              refs: finding.refs.filter((ref) => !ref.ref || !unavailableRefs.has(ref.ref)),
+            })),
+          })),
+        };
+
   // A goal's own round reports to its goalie in goalie format, whichever
   // origin requested it.
   const report =
     goaliePass !== undefined || targetTask?.kind === "goal"
-      ? await bridge.composeGoalieValidationSettlementNotice(tx, payload, target.taskId)
+      ? await bridge.composeGoalieValidationSettlementNotice(tx, reportPayload, target.taskId)
       : bridge.composeChildValidationSettlementNotice(
-          payload,
+          reportPayload,
           await loadSubmissionOutlook(tx, { taskId: payload.taskId, kind: payload.targetKind }),
         );
-  const body =
-    outcome.cancellationReason === undefined
-      ? report
-      : `${await validationCancellationHeader(tx, round, outcome.cancellationReason)}\n\n${report}`;
+  const body = [
+    ...(outcome.cancellationReason === undefined
+      ? []
+      : [await validationCancellationHeader(tx, round, outcome.cancellationReason)]),
+    report,
+    ...(unavailableRefs.size === 0
+      ? []
+      : [
+          `Wireframe citations unavailable to this recipient: ${[...unavailableRefs].map((ref) => `\`${ref}\``).join(", ")}.`,
+        ]),
+  ].join("\n\n");
   const event = await insertTaskEventRow(tx, {
     taskId: target.taskId,
     agentId: target.id,

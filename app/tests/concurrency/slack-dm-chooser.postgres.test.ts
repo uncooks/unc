@@ -7,6 +7,8 @@ import {
   wireEnvelopeOf,
 } from "../helpers/runtime-command-mocks";
 import { randomUUID } from "node:crypto";
+import { formatTaskRef } from "@/lib/unc-ref";
+import { scaffoldTask } from "../helpers/fixtures";
 import { and, asc, eq, isNull, sql } from "drizzle-orm";
 import { beforeEach, afterAll, beforeAll, expect, it, vi } from "vitest";
 import { jsonStringField, type JsonObject } from "@/lib/json-value";
@@ -19,6 +21,7 @@ import {
   pendingAgentInputs,
   slackDmChooserChoices,
   slackDmChooserProjections,
+  taskAttachments,
   taskChannels,
   taskInputMailbox,
   taskSubscriptions,
@@ -2231,7 +2234,7 @@ describePostgres("core DM decision protocol", () => {
           documentBindings,
           documentBindingWork,
           integrationActionReceipts,
-          taskDocumentAttachments,
+          taskAttachments,
         } = await import("@/server/db/schema");
         const { runCanvasMirrorLanes } = await import("../helpers/canvas-due-work");
         const { assertSessionConnectionFree } = await import("../helpers/postgres");
@@ -2279,8 +2282,8 @@ describePostgres("core DM decision protocol", () => {
           expect(
             await seed.db
               .select()
-              .from(taskDocumentAttachments)
-              .where(eq(taskDocumentAttachments.documentId, document.id)),
+              .from(taskAttachments)
+              .where(eq(taskAttachments.documentId, document.id)),
           ).toHaveLength(0);
         } finally {
           release.release();
@@ -2319,12 +2322,9 @@ describePostgres("core DM decision protocol", () => {
         expect(
           await seed.db
             .select()
-            .from(taskDocumentAttachments)
+            .from(taskAttachments)
             .where(
-              and(
-                eq(taskDocumentAttachments.taskId, taskId),
-                eq(taskDocumentAttachments.documentId, document.id),
-              ),
+              and(eq(taskAttachments.taskId, taskId), eq(taskAttachments.documentId, document.id)),
             ),
         ).toEqual([
           expect.objectContaining({
@@ -2353,9 +2353,9 @@ describePostgres("core DM decision protocol", () => {
           .orderBy(asc(pendingAgentInputs.id));
         const beforeReplayGrants = await seed.db
           .select()
-          .from(taskDocumentAttachments)
-          .where(eq(taskDocumentAttachments.taskId, taskId))
-          .orderBy(asc(taskDocumentAttachments.id));
+          .from(taskAttachments)
+          .where(eq(taskAttachments.taskId, taskId))
+          .orderBy(asc(taskAttachments.id));
         await processIntegrationDelivery(right.db, mutationId);
         await processDecisionGroup(right.db, root.id);
         await runCanvasMirrorLanes(seed.db, { clientFactory: () => f.client });
@@ -2410,9 +2410,9 @@ describePostgres("core DM decision protocol", () => {
         expect(
           await seed.db
             .select()
-            .from(taskDocumentAttachments)
-            .where(eq(taskDocumentAttachments.taskId, taskId))
-            .orderBy(asc(taskDocumentAttachments.id)),
+            .from(taskAttachments)
+            .where(eq(taskAttachments.taskId, taskId))
+            .orderBy(asc(taskAttachments.id)),
         ).toEqual(beforeReplayGrants);
         expect(
           (await activeInputs(taskId)).filter((input) => input.deliveryId === first.id),
@@ -2605,13 +2605,30 @@ describePostgres("core DM decision protocol", () => {
       expect(
         before.find((claim) => claim.keyScope !== "decision-group")?.expiresAt?.getTime(),
       ).toBeGreaterThan(hard.getTime());
-      const follow = await f.send("Reopen inside original burst window");
+      const source = await scaffoldTask(seed.db, {
+        accountId: f.scaffold.accountId,
+        userId: f.scaffold.userId,
+      });
+      const ref = formatTaskRef(source.projectSlug, source.taskNumber);
+      const pins = () =>
+        seed.db
+          .select()
+          .from(taskAttachments)
+          .where(and(eq(taskAttachments.taskId, task.id), eq(taskAttachments.kind, "task")));
+      const follow = await f.send(`Reopen inside original burst window and use ${ref}`);
+      expect(await pins()).toEqual([]);
       expect(
         (await seed.db.select().from(taskStates).where(eq(taskStates.taskId, task.id)))[0]?.phase,
       ).toBe("closed");
       await f.outboxPass();
       await processDecisionGroup(left.db, (await row(follow.id)).decisionGroupId ?? follow.id);
       const reopenedDelivery = await row(follow.id);
+      expect(await pins()).toEqual([
+        expect.objectContaining({
+          retentionSourceTaskId: source.taskId,
+          independent: true,
+        }),
+      ]);
       expect({
         taskId: reopenedDelivery.taskId,
         reason: reopenedDelivery.reason,

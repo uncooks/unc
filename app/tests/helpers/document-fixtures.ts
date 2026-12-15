@@ -1,7 +1,8 @@
+import { type TaskDocumentAttachmentRole, type TaskDocumentAgentAccess } from "@/server/db/schema";
 import { sqlProfileFixture } from "./sql-profile/context";
 import { eq, type SQL } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
-import { documents, projects, taskDocumentAttachments } from "@/server/db/schema";
+import { documents, projects, taskAttachments } from "@/server/db/schema";
 
 type DocumentInsert = Omit<typeof documents.$inferInsert, "body"> & {
   id: string;
@@ -34,10 +35,27 @@ async function insertDocumentFixturesImpl(
     .returning();
 }
 
-type AttachmentInsert = Omit<
-  typeof taskDocumentAttachments.$inferInsert,
-  "accountId" | "documentProjectId" | "taskProjectId" | "firstConsumedRevisionId"
-> & { projectId: string; firstConsumedRevisionId?: string };
+type AttachmentInsert = Pick<
+  typeof taskAttachments.$inferInsert,
+  | "id"
+  | "taskId"
+  | "grantedByUserId"
+  | "grantedByAgentId"
+  | "revokedAt"
+  | "revokedByUserId"
+  | "revokedByAgentId"
+  | "createdAt"
+  | "updatedAt"
+  | "setup"
+  | "independent"
+> & {
+  projectId: string;
+  documentId: string;
+  consumedRevisionId: string;
+  firstConsumedRevisionId?: string;
+  role: TaskDocumentAttachmentRole;
+  agentAccess?: TaskDocumentAgentAccess;
+};
 
 /** Attachment fixtures default the first consumed revision to the consumed one. */
 export const insertTaskDocumentAttachmentFixture = sqlProfileFixture(
@@ -57,14 +75,18 @@ async function insertTaskDocumentAttachmentFixtureImpl(db: AppDb, input: Attachm
     .where(eq(documents.id, input.documentId))
     .limit(1);
   if (!project || !document) throw new Error("attachment fixture owner not found");
-  const { projectId, ...attachment } = input;
+  const { projectId, setup = false, independent = !setup, ...attachment } = input;
   return db
-    .insert(taskDocumentAttachments)
+    .insert(taskAttachments)
     .values({
       ...attachment,
+      kind: "document",
+      setup,
+      independent,
+      agentAccess: attachment.agentAccess ?? "read",
       firstConsumedRevisionId: attachment.firstConsumedRevisionId ?? attachment.consumedRevisionId,
       accountId: project.accountId,
-      documentProjectId: document.projectId,
+      sourceProjectId: document.projectId,
       taskProjectId: projectId,
     })
     .returning();

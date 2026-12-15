@@ -26,7 +26,7 @@ import {
   canvasImportRequests,
   integrationInbox,
   integrationInboxDeliveries,
-  taskDocumentAttachments,
+  taskAttachments,
   taskStates,
   workflows,
 } from "@/server/db/schema";
@@ -485,10 +485,7 @@ describePostgres("Canvas import races", () => {
     );
     expect(new Set(requests.map((row) => row.document_id))).toEqual(new Set([docs[0]?.id]));
     expect(
-      await seeder.db
-        .select()
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.taskId, peer)),
+      await seeder.db.select().from(taskAttachments).where(eq(taskAttachments.taskId, peer)),
     ).toEqual([expect.objectContaining({ documentId: docs[0]?.id })]);
   });
 
@@ -773,13 +770,8 @@ describePostgres("Canvas import races", () => {
     expect(
       await seeder.db
         .select()
-        .from(taskDocumentAttachments)
-        .where(
-          and(
-            eq(taskDocumentAttachments.taskId, peer),
-            eq(taskDocumentAttachments.documentId, mirror.id),
-          ),
-        ),
+        .from(taskAttachments)
+        .where(and(eq(taskAttachments.taskId, peer), eq(taskAttachments.documentId, mirror.id))),
     ).toHaveLength(1);
   });
 });

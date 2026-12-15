@@ -9,7 +9,7 @@ import {
   insertClientMcpManagerAgent,
 } from "@/server/engine/manager-provisioning";
 import { generatePat } from "@/server/mcp/pat";
-import { userApiTokens, taskDocumentAttachments } from "@/server/db/schema";
+import { userApiTokens, taskAttachments } from "@/server/db/schema";
 import { readCoordinationText } from "../helpers/mcp-text";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
@@ -238,7 +238,7 @@ describe("submit_result MCP", () => {
         managerTaskId: seeded.taskId,
       });
       expect(await db.select().from(documents)).toHaveLength(1);
-      expect(await db.select().from(taskDocumentAttachments)).toHaveLength(0);
+      expect(await db.select().from(taskAttachments)).toHaveLength(0);
 
       const member = await signUpAndCreateOrganization({
         auth: await getAuth(),
@@ -467,7 +467,7 @@ describe("submit_result MCP", () => {
           documentRevisionId: ownDocument?.currentRevisionId,
         }),
       ]);
-      expect(await db.select().from(taskDocumentAttachments)).toHaveLength(0);
+      expect(await db.select().from(taskAttachments)).toHaveLength(0);
       const { preDeleteTaskRetentionResults } = await import("@/server/db/wave1-deletion");
       await db.transaction(async (tx) => {
         await preDeleteTaskRetentionResults(tx, [seeded.taskId]);

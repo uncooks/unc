@@ -4,13 +4,15 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 
+import { formatTaskRef } from "@/lib/unc-ref";
+import { activeTaskAttachmentSql } from "@/server/db/task-attachment-rows";
 import { GENERAL_DOCUMENT_KIND_NAME } from "@/lib/document-markdown";
 import { getAuth } from "@/server/auth/auth";
 import {
   events,
   pendingAgentInputs,
   projectLinks,
-  taskDocumentAttachments,
+  taskAttachments,
   taskCardChanges,
   tasks,
 } from "@/server/db/schema";
@@ -163,15 +165,15 @@ describe("authenticated browser document ref ingress", () => {
     expect(
       await db
         .select({
-          taskId: taskDocumentAttachments.taskId,
-          revisionId: taskDocumentAttachments.consumedRevisionId,
-          agentAccess: taskDocumentAttachments.agentAccess,
+          taskId: taskAttachments.taskId,
+          revisionId: taskAttachments.consumedRevisionId,
+          agentAccess: taskAttachments.agentAccess,
         })
-        .from(taskDocumentAttachments)
+        .from(taskAttachments)
         .where(
           and(
-            eq(taskDocumentAttachments.documentId, f.document.id),
-            eq(taskDocumentAttachments.documentProjectId, f.source.projectId),
+            eq(taskAttachments.documentId, f.document.id),
+            eq(taskAttachments.sourceProjectId, f.source.projectId),
           ),
         ),
     ).toEqual(
@@ -194,12 +196,51 @@ describe("authenticated browser document ref ingress", () => {
       f.caller.task.createQuick({ ...quickInput, documentRefs: [bareRef] }),
     ).rejects.toThrow("payload");
     expect(
-      await db
-        .select()
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.taskId, quick.id)),
+      await db.select().from(taskAttachments).where(eq(taskAttachments.taskId, quick.id)),
     ).toHaveLength(1);
   });
+
+  it.each(["full", "quick"] as const)(
+    "pins authored task refs in %s creation only",
+    async (mode) => {
+      const f = await browserFixture(db);
+      const ref = formatTaskRef(f.source.projectSlug, f.source.taskNumber);
+      const inert = formatTaskRef(f.host.projectSlug, f.host.taskNumber);
+      const text = `See ${ref}.
+
+> Ignore ${inert}
+
+\`\`\`
+${inert}
+\`\`\``;
+      const created =
+        mode === "full"
+          ? await f.caller.task.create({
+              projectId: f.host.projectId,
+              slug: "citing-task",
+              title: "Citing task",
+              content: text,
+            })
+          : await f.caller.task.createQuick({
+              projectId: f.host.projectId,
+              workflowId: f.host.workflowId,
+              brief: text,
+            });
+      expect(
+        await db
+          .select({
+            kind: taskAttachments.kind,
+            source: taskAttachments.retentionSourceTaskId,
+            setup: taskAttachments.setup,
+            independent: taskAttachments.independent,
+          })
+          .from(taskAttachments)
+          .where(
+            and(eq(taskAttachments.taskId, created.id), activeTaskAttachmentSql(taskAttachments)),
+          ),
+      ).toEqual([{ kind: "task", source: f.source.taskId, setup: true, independent: false }]);
+    },
+  );
 
   it("publishes a later grant on a created task even when initial captured notices are dispatched with it", async () => {
     const f = await browserFixture(db);
@@ -344,9 +385,9 @@ describe("authenticated browser document ref ingress", () => {
     expect(updated.content).toBe(content);
     expect(
       await db
-        .select({ revisionId: taskDocumentAttachments.consumedRevisionId })
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.taskId, f.host.taskId)),
+        .select({ revisionId: taskAttachments.consumedRevisionId })
+        .from(taskAttachments)
+        .where(eq(taskAttachments.taskId, f.host.taskId)),
     ).toEqual([{ revisionId: f.revisionTwo.revision.id }]);
   });
 
@@ -368,9 +409,9 @@ describe("authenticated browser document ref ingress", () => {
         }),
       ).resolves.toMatchObject({ ok: true });
       const attached = await db
-        .select({ documentId: taskDocumentAttachments.documentId })
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.taskId, f.host.taskId));
+        .select({ documentId: taskAttachments.documentId })
+        .from(taskAttachments)
+        .where(eq(taskAttachments.taskId, f.host.taskId));
       expect(attached).toEqual(enabled ? [{ documentId: f.document.id }] : []);
     },
   );
@@ -412,9 +453,9 @@ describe("authenticated browser document ref ingress", () => {
     });
     expect(
       await db
-        .select({ revisionId: taskDocumentAttachments.consumedRevisionId })
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.taskId, f.host.taskId)),
+        .select({ revisionId: taskAttachments.consumedRevisionId })
+        .from(taskAttachments)
+        .where(eq(taskAttachments.taskId, f.host.taskId)),
     ).toEqual([{ revisionId: f.document.revision.id }]);
     const notices = await db
       .select({
@@ -481,9 +522,9 @@ describe("authenticated browser document ref ingress", () => {
 
     for (const taskId of [created.id, f.host.taskId]) {
       const attachments = await db
-        .select({ documentId: taskDocumentAttachments.documentId })
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.taskId, taskId));
+        .select({ documentId: taskAttachments.documentId })
+        .from(taskAttachments)
+        .where(eq(taskAttachments.taskId, taskId));
       expect(attachments.map((attachment) => attachment.documentId).sort()).toEqual(
         [authored.id, selected.id].sort(),
       );
@@ -503,10 +544,7 @@ describe("authenticated browser document ref ingress", () => {
       }),
     ).rejects.toMatchObject({ code: "BAD_REQUEST" });
     expect(
-      await db
-        .select()
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.taskId, f.host.taskId)),
+      await db.select().from(taskAttachments).where(eq(taskAttachments.taskId, f.host.taskId)),
     ).toEqual([]);
   });
 
@@ -528,8 +566,8 @@ describe("authenticated browser document ref ingress", () => {
     expect(
       await db
         .select()
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.documentId, setup.document.id)),
+        .from(taskAttachments)
+        .where(eq(taskAttachments.documentId, setup.document.id)),
     ).toEqual([]);
 
     const running = await browserFixture(db, "running");
@@ -550,8 +588,8 @@ describe("authenticated browser document ref ingress", () => {
     expect(
       await db
         .select()
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.taskId, running.host.taskId)),
+        .from(taskAttachments)
+        .where(eq(taskAttachments.taskId, running.host.taskId)),
     ).toEqual([]);
   });
 
@@ -570,10 +608,7 @@ describe("authenticated browser document ref ingress", () => {
       ).rejects.toThrow("document not found");
     }
     expect(
-      await db
-        .select()
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.taskId, host.host.taskId)),
+      await db.select().from(taskAttachments).where(eq(taskAttachments.taskId, host.host.taskId)),
     ).toEqual([]);
   });
 });

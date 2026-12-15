@@ -1,3 +1,4 @@
+import type { ParentAgentTaskRefAdmission } from "@/server/engine/parent-agent-document-refs";
 import { loadChildRouting } from "@/server/engine/child-routing";
 import {
   pendingInputTerminalRemovalIdentity,
@@ -603,6 +604,7 @@ async function optionalLiveCarryForLineage(
         isNotNull(validationFindings.carriedToTaskId),
       ),
     )
+    .orderBy(asc(validationFindings.id))
     .limit(1);
   return carry?.carriedToTaskId ? { carriedToTaskId: carry.carriedToTaskId } : null;
 }
@@ -890,6 +892,7 @@ export async function decideFinding(
   db: AppDb | Tx,
   input: DecideFindingInput,
   ownerAnswer?: { scope: OwnerAnswerScope; mode: "fresh" | "replay" },
+  parentTaskRefs?: ParentAgentTaskRefAdmission,
 ): Promise<FindingRow> {
   const payloadHash = commandPayloadHash("finding_decision", input);
   return withFindingTransaction(db, async (tx) => {
@@ -1007,6 +1010,8 @@ export async function decideFinding(
         input.actor.kind === "user"
           ? { kind: "human", userId: input.actor.userId }
           : { kind: "agent" },
+      preparedWireframeCitations: parentTaskRefs?.preparedWireframeCitations,
+      preparedWireframeCitationsOnly: parentTaskRefs !== undefined,
       markdown: [comment, authorizedChange, ...options].filter(Boolean).join("\n\n"),
     });
     const preserveOwnerDecision = input.actor.kind === "coordinator" && ownerVerdict !== undefined;

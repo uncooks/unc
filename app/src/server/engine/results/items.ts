@@ -1,3 +1,4 @@
+import { activeDocumentTaskAttachmentSql } from "@/server/db/task-attachment-rows";
 import { loadChildAdmissionsForParent } from "../child-admissions";
 import {
   projectLinkedChildResultItems,
@@ -19,7 +20,7 @@ import {
   resolveDocumentGoalContext,
 } from "@/server/engine/goal-document-staging";
 import { goalDocumentHeads } from "@/server/db/schema";
-import { and, asc, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import type { JsonValue } from "@/lib/json-value";
 import { NON_DELIVERABLE_ARTIFACT_TYPES } from "@/lib/artifact-view";
@@ -35,7 +36,7 @@ import {
   integrationActionReceipts,
   resultAttempts,
   resultItems,
-  taskDocumentAttachments,
+  taskAttachments,
   taskResults,
   tasks,
   projects,
@@ -197,14 +198,14 @@ async function deriveRevisionItemBase(
   let baseId: string | null = accepted?.revisionId ?? null;
   if (baseId === null) {
     const [attachment] = await db
-      .select({ firstConsumedRevisionId: taskDocumentAttachments.firstConsumedRevisionId })
-      .from(taskDocumentAttachments)
+      .select({ firstConsumedRevisionId: taskAttachments.firstConsumedRevisionId })
+      .from(taskAttachments)
       .where(
         and(
-          eq(taskDocumentAttachments.taskProjectId, input.projectId),
-          eq(taskDocumentAttachments.taskId, input.taskId),
-          eq(taskDocumentAttachments.documentId, input.documentId),
-          isNull(taskDocumentAttachments.revokedAt),
+          eq(taskAttachments.taskProjectId, input.projectId),
+          eq(taskAttachments.taskId, input.taskId),
+          eq(taskAttachments.documentId, input.documentId),
+          activeDocumentTaskAttachmentSql(taskAttachments),
         ),
       )
       .limit(1);

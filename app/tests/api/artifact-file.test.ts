@@ -35,13 +35,23 @@ import * as fsp from "node:fs/promises";
 import { eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import { getAuth } from "@/server/auth/auth";
-import { accounts, agents, artifacts, projects, tasks } from "@/server/db/schema";
+import {
+  accounts,
+  agents,
+  artifacts,
+  projectLinks,
+  projects,
+  taskAttachments,
+  tasks,
+} from "@/server/db/schema";
 import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter } from "@/server/trpc/router";
 import { handleRuntimeSignal } from "@/server/runtime/signals";
 import type { RuntimeSignalContext } from "@/server/runtime/connection";
 import { GET } from "@/app/api/artifact-file/[artifactId]/route";
-import { signArtifactReadToken } from "@/server/engine/artifact-file";
+import { runtimeArtifactFileUrl, signArtifactReadToken } from "@/server/engine/artifact-file";
+import { formatArtifactRef } from "@/lib/unc-ref";
+import { publishBlob, reserveBlob } from "@/server/storage/blobs";
 import { signSessionExportToken } from "@/server/engine/session-export";
 import { signUploadToken } from "@/server/engine/uploads";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
@@ -164,6 +174,8 @@ async function setupAuthedTask(db: TestDb) {
     .where(eq(agents.id, s.coordinator.id));
   return {
     headers,
+    accountId: organizationId,
+    userId,
     runtimeId,
     agentId: s.coordinator.id,
     taskId: s.taskId,
@@ -753,6 +765,143 @@ describe("file artifact flow: AgentArtifact signal → artifact-file route", () 
 });
 
 describe("shared artifact storage", () => {
+  it("streams only while the exact attachment, source and caller execution are live", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const storage = new MemoryFileStorage("s3");
+    setFileStorageForTests("s3", storage);
+    try {
+      const holder = await setupAuthedTask(db);
+      const source = await scaffoldTask(db, {
+        accountId: holder.accountId,
+        userId: holder.userId,
+        withWorker: false,
+      });
+      const blob = await reserveBlob(db, {
+        backend: "s3",
+        kind: "artifact",
+        key: "artifacts/scoped",
+      });
+      const stored = await storage.put(blob.objectKey, Buffer.from("scoped bytes"), {
+        contentLength: 12,
+      });
+      await db.transaction((tx) => publishBlob(tx, blob.id, stored));
+      const artifactId = "scoped-artifact";
+      const artifact = {
+        projectId: source.projectId,
+        taskId: source.taskId,
+        agentId: source.coordinator.id,
+        type: "file" as const,
+        title: "Scoped artifact",
+        blobId: blob.id,
+        refData: { filename: "scoped.dat", mimeType: "application/octet-stream" },
+      };
+      await db.insert(artifacts).values([
+        { ...artifact, id: artifactId, seq: 4 },
+        { ...artifact, id: "substitute", seq: 5 },
+      ]);
+      const grant = {
+        accountId: holder.accountId,
+        taskProjectId: holder.projectId,
+        taskId: holder.taskId,
+        sourceProjectId: source.projectId,
+        retentionSourceTaskId: source.taskId,
+        artifactId,
+        kind: "artifact" as const,
+        independent: true,
+      };
+      await db.insert(taskAttachments).values({ ...grant, id: "grant-at-mint" });
+      const scope = {
+        accountId: holder.accountId,
+        hostProjectId: holder.projectId,
+        taskId: holder.taskId,
+        agentId: holder.agentId,
+        runtimeId: holder.runtimeId,
+        executionGeneration: 0,
+        spawnIncarnationId: TEST_SPAWN_INCARNATION_ID,
+        sourceProjectId: source.projectId,
+        sourceTaskId: source.taskId,
+        sourceRef: formatArtifactRef(source.projectSlug, 4),
+        attachmentId: "grant-at-mint",
+      };
+      const tokenFor = async (overrides: Partial<typeof scope> = {}) => {
+        const url = new URL(await runtimeArtifactFileUrl(artifactId, { ...scope, ...overrides }));
+        const token = url.searchParams.get("token");
+        if (!token) throw new Error("Missing token");
+        return token;
+      };
+      const token = await tokenFor();
+      const request = new Request(
+        `http://localhost/api/artifact-image/${artifactId}?download=1&token=${encodeURIComponent(token)}`,
+        {
+          headers: { Range: "bytes=0-5" },
+        },
+      );
+      const res = await GETImage(request, { params: Promise.resolve({ artifactId }) });
+      expect(res.status).toBe(206);
+      expect(await res.text()).toBe("scoped");
+      expect(res.headers.get("location")).toBeNull();
+      expect(storage.signed).toHaveLength(0);
+
+      expect((await getRoute("substitute", holder.headers, token)).status).toBe(404);
+      expect(
+        (
+          await getRoute(
+            artifactId,
+            holder.headers,
+            await tokenFor({
+              sourceRef: formatArtifactRef(source.projectSlug, 5),
+            }),
+          )
+        ).status,
+      ).toBe(404);
+      expect(
+        (
+          await getRoute(
+            artifactId,
+            holder.headers,
+            await tokenFor({
+              agentId: source.coordinator.id,
+            }),
+          )
+        ).status,
+      ).toBe(404);
+      await db
+        .update(agents)
+        .set({ turnIncarnationId: crypto.randomUUID() })
+        .where(eq(agents.id, holder.agentId));
+      expect((await getRoute(artifactId, holder.headers, token)).status).toBe(404);
+      await db
+        .update(agents)
+        .set({ turnIncarnationId: TEST_SPAWN_INCARNATION_ID, executionGeneration: 1 })
+        .where(eq(agents.id, holder.agentId));
+      expect((await getRoute(artifactId, holder.headers, token)).status).toBe(404);
+      await db.update(agents).set({ executionGeneration: 0 }).where(eq(agents.id, holder.agentId));
+      await db
+        .update(projects)
+        .set({ canvasDeletionStartedAt: new Date() })
+        .where(eq(projects.id, source.projectId));
+      expect((await getRoute(artifactId, holder.headers, token)).status).toBe(404);
+      await db
+        .update(projects)
+        .set({ canvasDeletionStartedAt: null })
+        .where(eq(projects.id, source.projectId));
+
+      await db.delete(taskAttachments).where(eq(taskAttachments.id, "grant-at-mint"));
+      await db.insert(taskAttachments).values({ ...grant, id: "replacement-grant" });
+      await db.insert(projectLinks).values({
+        id: "ordinary-link",
+        accountId: holder.accountId,
+        sourceProjectId: holder.projectId,
+        targetProjectId: source.projectId,
+      });
+      expect((await getRoute(artifactId, holder.headers, token)).status).toBe(404);
+      expect(storage.reads).toHaveLength(1);
+      expect(storage.signed).toHaveLength(0);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("publishes S3 artifacts, redirects browsers, and proxies exact capabilities and sandboxed previews", async () => {
     const { db, pglite } = await createTestDatabase();
     const storage = new MemoryFileStorage("s3");

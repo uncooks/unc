@@ -1,7 +1,13 @@
 import { appendAndProjectTaskLifecycle } from "@/server/lifecycle/projector";
 import { maybeRecycleValidator } from "@/server/engine/validator-session-lifecycle";
 import { updateTaskPolicy } from "../helpers/fixtures";
-import { blockingFindingsForTarget, validationTargetGateState } from "@/server/engine/findings";
+import {
+  blockingFindingsForTarget,
+  reportFinding,
+  validationTargetGateState,
+} from "@/server/engine/findings";
+import { createWireframe as createNeutralElements, wireframeCopy } from "@/lib/wireframe/model";
+import { associateWireframeWithTask, createWireframe } from "@/server/engine/wireframes";
 import { releaseApprovedPlan } from "@/server/engine/plan";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { captureValidationEntityPublication } from "@/server/engine/validation-entity-publication";
@@ -16,9 +22,11 @@ import {
   tasks,
   pendingAgentInputs,
   plans,
+  projectLinks,
   projects,
   todos,
   resultAttempts,
+  taskAttachments,
   taskEffects,
   taskStates,
   validationRounds,
@@ -740,52 +748,204 @@ describe("validation rounds", () => {
     }
   });
 
-  it("delivers a goalie-requested user-managed child round to the goalie with full content", async () => {
-    const value = await fixture(1);
+  it("delivers Plan settlement and signals the goal after a finding's wireframe link is removed", async () => {
+    const { db, pglite } = await createTestDatabase();
     try {
-      const goal = await scaffoldTask(value.db, {
-        accountId: value.s.accountId,
-        userId: value.s.userId,
+      const child = await scaffoldTask(db, {
+        taskStatus: "planning",
+        requirePlanApproval: true,
         withWorker: false,
+      });
+      const parent = await scaffoldTask(db, {
+        accountId: child.accountId,
+        userId: child.userId,
         taskNumber: 2,
-        taskSlug: "requesting-goal",
-        taskStatus: "running",
-        coordinatorState: "idle",
+        withWorker: false,
       });
-      await updateTaskPolicy(value.db, goal.taskId, { kind: "goal", projectId: value.s.projectId });
-      await updateTaskPolicy(value.db, value.s.taskId, {
-        goalTaskId: goal.taskId,
-        relatedTaskId: goal.taskId,
-        userManaged: true,
+      await updateTaskPolicy(db, parent.taskId, { kind: "goal", projectId: child.projectId });
+      await updateTaskPolicy(db, child.taskId, {
+        goalTaskId: parent.taskId,
+        parentTaskId: parent.taskId,
+        relatedTaskId: parent.taskId,
       });
-      goal.projectId = value.s.projectId;
-      const topology = await createValidatorTopology(value.db, goal, { count: 1 });
-      const validator = topology.validators[0];
+      const foreign = await scaffoldTask(db, {
+        accountId: child.accountId,
+        userId: child.userId,
+        withWorker: false,
+      });
+      const linkId = ulid();
+      await db.insert(projectLinks).values({
+        id: linkId,
+        accountId: child.accountId,
+        sourceProjectId: child.projectId,
+        targetProjectId: foreign.projectId,
+      });
+      const makeWireframe = async (host: ScaffoldResult) => {
+        const wireframe = await createWireframe({
+          db,
+          actor: { kind: "human", projectId: host.projectId, userId: host.userId },
+          document: wireframeCopy(createNeutralElements()),
+          command: { id: ulid(), requestHash: "0".repeat(64) },
+          rationale: "Plan review evidence",
+          sourceTaskId: host.taskId,
+        });
+        await db.transaction((tx) =>
+          associateWireframeWithTask(tx, {
+            projectId: host.projectId,
+            taskId: host.taskId,
+            ref: wireframe.ref,
+          }),
+        );
+        return wireframe;
+      };
+      const linked = await makeWireframe(foreign);
+      const local = await makeWireframe(child);
+      const { validators } = await createValidatorTopology(db, child, { count: 1 });
+      const validator = validators[0];
       if (!validator) throw new Error("validator missing");
-      const opened = await openRound(value.db, {
-        target: { kind: "result", taskId: value.s.taskId, ...value.result },
-        requester: {
-          kind: "goalie",
-          validatorOwnerTaskId: goal.taskId,
-          requesterTaskId: goal.taskId,
-          requestedByAgentId: goal.coordinator.id,
-        },
-        passes: [{ roleSlug: slug(validator.roleName), assignment: "Private detailed review" }],
+      const planId = ulid();
+      await installExactCurrentPlanSnapshot(db, {
+        taskId: child.taskId,
+        planId,
+        content: "Implement the settings screen",
+      });
+      const opened = await openRound(db, {
+        target: { kind: "plan", taskId: child.taskId, planId },
+        requester: { kind: "system", validatorOwnerTaskId: child.taskId },
+        passes: [{ roleSlug: slug(validator.roleName), assignment: "Review settings" }],
       });
       const pass = opened.validations[0];
-      if (!pass) throw new Error("pass missing");
-      await settleRoundIfTerminal(value.db, {
+      if (pass?.status !== "running") throw new Error("running Plan pass missing");
+      const finding = await reportFinding(db, {
         validationId: pass.validationId,
-        status: "completed",
-        summary: "Full goalie-requested validation content",
+        callerAgentId: pass.validatorAgentId,
+        commandId: ulid(),
+        severity: "MINOR",
+        title: "Clarify the pending state",
+        detail: `Contrast the Plan with [the linked design](${linked.wire}).`,
+        refs: [linked.ref, local.ref],
       });
-      const notice = await pendingRow(value.db, `validation-round:${opened.roundId}:settlement`);
-      expect(notice).toMatchObject({ taskId: goal.taskId, targetAgentId: goal.coordinator.id });
-      expect(notice?.payload).toContain("Full goalie-requested validation content");
+      expect(finding.refs?.map((ref) => ref.ref)).toEqual([linked.ref, local.ref]);
+      await db.delete(projectLinks).where(eq(projectLinks.id, linkId));
+      const attachments = () => db.select().from(taskAttachments).orderBy(taskAttachments.id);
+      const before = await attachments();
+      await makeLive(db, child.accountId, child.coordinator.id);
+      manifestHooks.runtimeAuthority = true;
+      manifestHooks.acceptCommands = true;
+
+      await expect(
+        settleRoundIfTerminal(db, {
+          validationId: pass.validationId,
+          status: "completed",
+          summary: "Plan review completed",
+        }),
+      ).resolves.toMatchObject({ roundId: opened.roundId, settled: true });
+
+      const notice = await pendingRow(db, `validation-round:${opened.roundId}:settlement`);
+      if (!notice?.triggeringEventId) throw new Error("Plan settlement notice or event missing");
+      expect(notice).toMatchObject({
+        taskId: child.taskId,
+        targetAgentId: child.coordinator.id,
+      });
+      expect(notice.dispatchClaimedAt).toBeInstanceOf(Date);
+      expect(notice.payload).toContain("Plan review completed");
+      expect(notice.payload).toContain("Clarify the pending state");
+      expect(notice.payload).toContain(`refs: ${local.ref}`);
+      expect(notice.payload).not.toContain(`refs: ${linked.ref}`);
+      const unavailable = notice.payload
+        .split("\n")
+        .find((line) => line.startsWith("Wireframe citations unavailable"));
+      expect(unavailable).toBe(
+        `Wireframe citations unavailable to this recipient: \`${linked.ref}\`, \`${linked.wire}\`.`,
+      );
+      const [event] = await db.select().from(events).where(eq(events.id, notice.triggeringEventId));
+      expect(event?.payload).toMatchObject({
+        type: "SystemInput",
+        kind: "validation_settlement",
+        text: notice.payload,
+      });
+      const [signal] = await db
+        .select()
+        .from(pendingAgentInputs)
+        .where(
+          and(
+            eq(pendingAgentInputs.taskId, parent.taskId),
+            eq(pendingAgentInputs.refId, `goal-plan-review:${planId}`),
+          ),
+        );
+      expect(signal?.targetAgentId).toBe(parent.coordinator.id);
+      expect(await attachments()).toEqual(before);
+      const [stored] = await db
+        .select()
+        .from(validationFindings)
+        .where(eq(validationFindings.id, finding.id));
+      expect(stored?.refs).toEqual(finding.refs);
     } finally {
-      await destroyTestDatabase(value.pglite);
+      await destroyTestDatabase(pglite);
     }
   });
+
+  it.each(["current", "stale"] as const)(
+    "routes a goalie-requested user-managed child round with a %s parent",
+    async (relation) => {
+      const value = await fixture(1);
+      try {
+        const goal = await scaffoldTask(value.db, {
+          accountId: value.s.accountId,
+          userId: value.s.userId,
+          withWorker: false,
+          taskNumber: 2,
+          taskSlug: "requesting-goal",
+          taskStatus: "running",
+          coordinatorState: "idle",
+        });
+        await updateTaskPolicy(value.db, goal.taskId, {
+          kind: "goal",
+          projectId: value.s.projectId,
+        });
+        await updateTaskPolicy(value.db, value.s.taskId, {
+          parentTaskId: goal.taskId,
+          goalTaskId: goal.taskId,
+          relatedTaskId: goal.taskId,
+          userManaged: true,
+        });
+        goal.projectId = value.s.projectId;
+        const topology = await createValidatorTopology(value.db, goal, { count: 1 });
+        const validator = topology.validators[0];
+        if (!validator) throw new Error("validator missing");
+        const opened = await openRound(value.db, {
+          target: { kind: "result", taskId: value.s.taskId, ...value.result },
+          requester: {
+            kind: "goalie",
+            validatorOwnerTaskId: goal.taskId,
+            requesterTaskId: goal.taskId,
+            requestedByAgentId: goal.coordinator.id,
+          },
+          passes: [{ roleSlug: slug(validator.roleName), assignment: "Private detailed review" }],
+        });
+        const pass = opened.validations[0];
+        if (!pass) throw new Error("pass missing");
+        if (relation === "stale")
+          await updateTaskPolicy(value.db, value.s.taskId, { parentTaskId: null });
+        await expect(
+          settleRoundIfTerminal(value.db, {
+            validationId: pass.validationId,
+            status: "completed",
+            summary: "Full goalie-requested validation content",
+          }),
+        ).resolves.toMatchObject({ roundId: opened.roundId, settled: true });
+        const notice = await pendingRow(value.db, `validation-round:${opened.roundId}:settlement`);
+        if (relation === "current") {
+          expect(notice).toMatchObject({ taskId: goal.taskId, targetAgentId: goal.coordinator.id });
+          expect(notice?.payload).toContain("Full goalie-requested validation content");
+        } else {
+          expect(notice).toBeUndefined();
+        }
+      } finally {
+        await destroyTestDatabase(value.pglite);
+      }
+    },
+  );
 
   it("gives every validator assignment a transcript row of its own", async () => {
     const value = await fixture(2);

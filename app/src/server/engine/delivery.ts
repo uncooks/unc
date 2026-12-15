@@ -554,6 +554,8 @@ export interface DeliverOpts {
   refId?: string | null;
   /** When false, skip writing a SystemInput event row for this delivery. Defaults to true. */
   recordSystemInput?: boolean;
+  /** Stable transcript identity for receipt-backed input replay. */
+  systemInputDedupeKey?: string;
   /** Human-facing outcome of a newly admitted input, committed with it. */
   companionTranscriptEvent?: CompanionChildTransition;
   /**
@@ -880,6 +882,7 @@ async function deliverAdmittedInput(
         return {
           emit: {
             kind: inputKind,
+            ...(opts.systemInputDedupeKey ? { dedupeKey: opts.systemInputDedupeKey } : {}),
             ...(opts.sender ? { sender: opts.sender } : {}),
             ...(opts.todoSeq === undefined ? {} : { todoSeq: opts.todoSeq }),
             ...(opts.body === undefined ? {} : { body: opts.body }),

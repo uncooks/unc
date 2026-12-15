@@ -603,7 +603,7 @@ function registerAskChildTool(
           return { id };
         },
         {
-          ...askChildPrelock(session, input.ref, input.content),
+          ...askChildPrelock(session, input),
           invocationId: mcpToolCommandId(session, "ask_child", extra.requestId),
         },
       ),
@@ -759,8 +759,8 @@ function registerCollabChildTools(
           return withEntityRef({ ok: true }, childTaskRef(session, result));
         },
         collabChildToolPrelock(session, input.ref, "changes_requested", {
-          kind: "text",
-          text: input.assignment ?? "",
+          text: { kind: "text", text: input.assignment ?? "" },
+          commandId: mcpToolCommandId(session, "request_changes", extra.requestId),
         }),
       ),
   );

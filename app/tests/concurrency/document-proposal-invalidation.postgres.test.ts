@@ -14,7 +14,7 @@ import {
   resultAttempts,
   resultInputInvalidationIntents,
   runtimes,
-  taskDocumentAttachments,
+  taskAttachments,
   taskResults,
   validationRounds,
   validations,
@@ -510,12 +510,12 @@ describePostgres("document proposal invalidation lock order", () => {
           throw new Error("human save did not commit before its drain");
         }
         await seed.db
-          .update(taskDocumentAttachments)
+          .update(taskAttachments)
           .set({ consumedRevisionId: advanced.revisionId })
           .where(
             and(
-              eq(taskDocumentAttachments.taskId, scaffold.taskId),
-              eq(taskDocumentAttachments.documentId, document.id),
+              eq(taskAttachments.taskId, scaffold.taskId),
+              eq(taskAttachments.documentId, document.id),
             ),
           );
         submission = submitRevision(

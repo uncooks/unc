@@ -1,3 +1,12 @@
+import {
+  discoverHumanTextReferencesInTransaction,
+  lockHumanTextReferenceAuthorityInTransaction,
+  lockHumanTextReferenceOwnersInTransaction,
+  registerHumanTextReferenceParticipantsInTransaction,
+  type PreparedHumanTextReferences,
+  type HumanTextReferenceInput,
+} from "@/server/engine/human-text-attachments";
+import type { RoutingAuthorityFence } from "@/server/integrations/routing/access-fence";
 import { lockDocumentBindingAuthorities } from "@/server/integrations/provider-sync-storage";
 import { acquireGoalChildEntry } from "@/server/engine/goal-child-entry";
 import {
@@ -42,6 +51,7 @@ import type { Tx } from "@/server/task-state/tx";
 import {
   prelockValidationCancellationOwners,
   readResultInvalidationOwners,
+  readValidationCancellationOwnerHints,
   type ReadValidationCancellationOwnerHints,
   readCurrentResultValidationCancellationRequest,
   type ResultInvalidationOwners,
@@ -77,6 +87,8 @@ export interface PrepareResultReviewTransactionInput {
   decision: "accept" | "changes_requested";
   publicationAdmission?: ResultDocumentPublicationAdmission;
   actorUserId?: string;
+  /** Original text from a verified human, not a rendered review delivery. */
+  humanFeedback?: Omit<HumanTextReferenceInput, "taskId">;
 }
 
 /** Read-only discovery; safe before the press dispatcher's authority fences. */
@@ -148,13 +160,22 @@ export async function prepareResultReviewTransaction(
     task ? (task.goalTaskId ?? null) : undefined,
   );
   addOwners(ownOwners);
+  const ownCancellationHints =
+    cancellationRequest && input.decision === "changes_requested"
+      ? {
+          request: cancellationRequest,
+          owners: await readValidationCancellationOwnerHints(db, cancellationRequest),
+        }
+      : ownOwners.hints;
+  for (const id of ownCancellationHints?.owners.prefixTaskIds ?? []) ownerTaskIds.add(id);
   for (const taskId of parentTaskIds) {
     const request = await readCurrentResultValidationCancellationRequest(db, {
       taskId,
       reason: "Validation cancelled because the submitted Result became stale.",
     });
     if (request) parentCancellationRequests.push(request);
-    addOwners(await readResultInvalidationOwners(db, taskId, request));
+    const parentOwners = await readResultInvalidationOwners(db, taskId, request);
+    addOwners(parentOwners);
   }
   // Only root collabs precede the goal prefix. Structurally owned collabs
   // lock with the other children; related-only collabs are roots.
@@ -195,8 +216,25 @@ export async function prepareResultReviewTransaction(
     validatorAgentIds: [...validatorAgentIds].sort((a, b) => a - b),
     validatorRuntimeIds: [...validatorRuntimeIds].sort(),
   };
-  if (cancellationRequest && ownOwners.hints?.request === cancellationRequest)
-    preparedCancellationHints.set(prepared, ownOwners.hints);
+  if (input.humanFeedback?.markdown.trim()) {
+    if ("$client" in db) throw new Error("Result feedback requires its writer transaction");
+    if (
+      input.decision !== "changes_requested" ||
+      (prepared.actorUserId && prepared.actorUserId !== input.humanFeedback.userId)
+    )
+      throw new ResultReviewPreparationStaleError(
+        "Result feedback author conflicts with the review",
+      );
+    reviewReferences.set(
+      prepared,
+      await discoverHumanTextReferencesInTransaction(db, {
+        ...input.humanFeedback,
+        taskId: input.taskId,
+      }),
+    );
+  }
+  if (cancellationRequest && ownCancellationHints?.request === cancellationRequest)
+    preparedCancellationHints.set(prepared, ownCancellationHints);
   return prepared;
 }
 
@@ -204,6 +242,18 @@ export async function prepareResultReviewTransaction(
  * The owner hints discovery read for the prepared cancellation request. Kept
  * out of the prepared value so the post-lock recheck compares owners only.
  */
+const reviewReferences = new WeakMap<object, PreparedHumanTextReferences>();
+const reviewBindingAuthorityHeld = new WeakMap<object, Tx>();
+
+/** Register extra reference projects before the routing provider fence is consumed. */
+export async function prelockResultReviewReferenceParticipants(
+  tx: Tx,
+  prepared: PreparedResultReviewTransaction,
+): Promise<void> {
+  const refs = reviewReferences.get(prepared);
+  if (refs) await registerHumanTextReferenceParticipantsInTransaction(tx, refs);
+}
+
 const preparedCancellationHints = new WeakMap<object, ReadValidationCancellationOwnerHints>();
 
 export type PreparedResultReviewTransaction = Awaited<
@@ -228,10 +278,15 @@ export async function prelockResultReviewTransaction(
   input: PreparedResultReviewTransaction,
   options: { noWait?: boolean } = {},
 ): Promise<void> {
+  const humanRefs = reviewReferences.get(input);
+  if (humanRefs && reviewBindingAuthorityHeld.get(input) !== rawTx)
+    await prelockResultReviewReferenceParticipants(rawTx, input);
   if (input.publicationPreparation)
     await prelockResultPublicationParticipants(rawTx, input.publicationPreparation);
   await withNormalWorkProviderPrefix(rawTx, async () => {
-    await lockDocumentBindingAuthorities(rawTx, input.bindingAuthorityIds);
+    if (reviewBindingAuthorityHeld.get(input) !== rawTx)
+      await lockDocumentBindingAuthorities(rawTx, input.bindingAuthorityIds);
+    if (humanRefs) await lockHumanTextReferenceAuthorityInTransaction(rawTx, humanRefs);
     if (input.publicationPreparation) {
       await prelockResultPublicationAuthority(rawTx, input.publicationPreparation);
     } else if (input.actorUserId && input.projectId) {
@@ -246,9 +301,12 @@ export async function prelockResultReviewTransaction(
   });
   // Discovery ran once before these locks; the review body rechecks it under
   // the final task lock (`assertResultReviewTransactionPrelocksCurrent`).
+  const heldTaskIds = humanRefs ? [input.taskId, ...input.ownerTaskIds] : undefined;
+  if (humanRefs && heldTaskIds)
+    await lockHumanTextReferenceOwnersInTransaction(rawTx, humanRefs, heldTaskIds);
   await lockRootCollabTaskRows(rawTx, input.collabTaskIds, options);
   for (const request of input.parentCancellationRequests) {
-    await prelockValidationCancellationOwners(rawTx, request, options);
+    await prelockValidationCancellationOwners(rawTx, request, { ...options, heldTaskIds });
   }
   await acquireGoalChildEntry(rawTx, input.taskId, input.parentTaskId, null, options);
   const otherParentTaskIds = input.parentTaskIds.filter((id) => id !== input.parentTaskId);
@@ -270,6 +328,7 @@ export async function prelockResultReviewTransaction(
     ? await prelockValidationCancellationOwners(rawTx, input.cancellationRequest, {
         ...options,
         hints: preparedCancellationHints.get(input),
+        heldTaskIds,
       })
     : null;
   if (input.publicationPreparation?.participants) {
@@ -345,8 +404,31 @@ export async function assertResultReviewTransactionPrelocksCurrent(
 export async function resultReviewTransactionAuthorityFences(
   db: AppDb | Tx,
   prepared: PreparedResultReviewTransaction,
+  options: { updateInstallationIds?: readonly string[] } = {},
 ) {
-  return prepared.publicationPreparation
-    ? resultPublicationAuthorityFences(db, prepared.publicationPreparation)
+  const fences: RoutingAuthorityFence[] = prepared.publicationPreparation
+    ? await resultPublicationAuthorityFences(db, prepared.publicationPreparation)
     : [];
+  const humanRefs = reviewReferences.get(prepared);
+  const updateInstallationIds = [...new Set(options.updateInstallationIds ?? [])].sort();
+  if (humanRefs || updateInstallationIds.length) {
+    fences.push({
+      leading: true,
+      identity: {
+        authorityKind: "result_review_bindings",
+        lockOwner: JSON.stringify([prepared.bindingAuthorityIds, updateInstallationIds]),
+        projectId: prepared.projectId ?? "",
+      },
+      async acquire(tx) {
+        // The routing destination can take UPDATE on an installation of its own.
+        // Lock it in the same order and final mode as the reviewed document bindings.
+        await lockDocumentBindingAuthorities(tx, prepared.bindingAuthorityIds, {
+          updateInstallationIds,
+        });
+        if (humanRefs) await lockHumanTextReferenceAuthorityInTransaction(tx, humanRefs);
+        reviewBindingAuthorityHeld.set(prepared, tx);
+      },
+    });
+  }
+  return fences;
 }

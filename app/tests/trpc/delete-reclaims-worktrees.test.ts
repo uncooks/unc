@@ -66,7 +66,7 @@ import {
   validations,
   projects,
   tasks,
-  taskWireframeAttachments,
+  taskAttachments,
   wireframeRevisions,
   wireframes,
 } from "@/server/db/schema";
@@ -268,8 +268,8 @@ describe("project/account delete reclaims task worktrees", () => {
       expect(
         await db
           .select()
-          .from(taskWireframeAttachments)
-          .where(eq(taskWireframeAttachments.wireframeId, wireframe.wireframeId)),
+          .from(taskAttachments)
+          .where(eq(taskAttachments.wireframeId, wireframe.wireframeId)),
       ).toHaveLength(0);
     } finally {
       await destroyTestDatabase(pglite);
