@@ -36,7 +36,7 @@ import {
 } from "@/server/integrations/forge/loop-seeds";
 import { lockRemoteCoverage } from "@/server/git/remote-connection";
 import { insertProjectRemote } from "@/server/git/project-remotes";
-import { repositoryCoordinates } from "@/server/git/repo-url";
+import { effectiveGitRepoUrl, repositoryCoordinates } from "@/server/git/repo-url";
 import { createForgeOutbound } from "@/server/integrations/forge/outbox-handlers";
 import { createForgeChannelKinds } from "@/server/integrations/forge/channel-kinds";
 import { createForgePrivateAccess } from "@/server/integrations/forge/private-access";
@@ -108,6 +108,7 @@ import {
   users,
   projects,
   projectGitRemotes,
+  agents,
   artifacts,
   runtimes,
   roles,
@@ -2253,6 +2254,33 @@ describe("loop router", () => {
           deliveryCode: "not_required",
           executionPolicy: undefined,
         });
+      } else {
+        const repoUrl = "https://github.com/o/r";
+        const repositoryId = "42";
+        await db
+          .update(projects)
+          .set({ forgeRepoId: repositoryId })
+          .where(eq(projects.id, target.projectId));
+        await db
+          .update(agents)
+          .set({
+            executionProjectId: target.projectId,
+            executionRepo: {
+              kind: "git",
+              projectId: target.projectId,
+              repoUrl,
+              effectiveRepoUrl: effectiveGitRepoUrl(repoUrl),
+              defaultBranch: "main",
+              gitProvider: "github",
+              readOnly: false,
+              verifiedOwner: {
+                provider: "github",
+                forgeOrigin: "https://github.com",
+                repositoryId,
+              },
+            },
+          })
+          .where(eq(agents.id, target.coordinator.id));
       }
       const actor = randomUUID();
       await db
@@ -9634,7 +9662,7 @@ describe("explicit forge automation Connect", () => {
 
     await db
       .update(accountIntegrations)
-      .set({ disabledAt: new Date() })
+      .set({ disabledAt: new Date(), disabledReason: "uninstalled" })
       .where(eq(accountIntegrations.id, input.integrationId));
     const { status } = await staged.forgeAutomation(second);
     expect(status).toMatchObject({ state: "suspended", authorityVersion: null });
