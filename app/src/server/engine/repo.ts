@@ -11,7 +11,7 @@ import {
   type VerifiedRepositoryOwner,
 } from "@/server/git/verified-repository-owner";
 import { SECRET_NAMES, secretExistsSql } from "@/server/kbs/secrets-store";
-import { NO_CREDENTIAL_PROBLEM, type ConnectionProblem } from "@/lib/connection-label";
+import type { ConnectionProblem } from "@/lib/connection-label";
 import { RepoNotReadyError } from "@/server/git/repo-not-ready";
 export { isRepoNotReadyError, RepoNotReadyError } from "@/server/git/repo-not-ready";
 import {
@@ -222,25 +222,6 @@ export async function requireReadyRepo(
       project.slug ?? project.id,
       await loadProjectConnectionProblems(db, project.id),
     );
-  return repo;
-}
-
-/**
- * Readiness for a push with the user's own SSH key. The key is its own
- * credential, so a missing automation credential (`no_credential`) does not
- * block it. Every other blocking problem does, and throws `RepoNotReadyError`
- * with those problems.
- */
-export async function requireSshPushRepo(
-  db: AppDbOrTx,
-  project: MaybeRepoProject & { id: string },
-): Promise<RepoConfig> {
-  const repo = requireRepo(project);
-  if (project.connectionReady) return repo;
-  const blocking = (await loadProjectConnectionProblems(db, project.id)).filter(
-    (problem) => problem.code !== NO_CREDENTIAL_PROBLEM,
-  );
-  if (blocking.length > 0) throw new RepoNotReadyError(project.slug ?? project.id, blocking);
   return repo;
 }
 
