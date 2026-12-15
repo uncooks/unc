@@ -120,7 +120,9 @@ async function githubAppCredentialGeneration(
     .from(instanceSettings)
     .where(eq(instanceSettings.key, "github_app"))
     .limit(1);
-  const [row] = await (lock ? query.for("share", options) : query);
+  const [row] = await (lock
+    ? query.for("share", options.noWait ? { noWait: true } : undefined)
+    : query);
   const app = row ? githubAppSettingSchema.parse(row.value) : null;
   return app ? hash(["db", app.appId, app.privateKeyCiphertext]) : null;
 }

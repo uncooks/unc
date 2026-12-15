@@ -378,14 +378,14 @@ async function prepareRemoteProbe(db: AppDb, request: SetupRequest) {
   };
 
   let metadata: Awaited<ReturnType<RuntimeGitProvider["probeRepositoryIdentity"]>> | undefined;
-  let metadataError: unknown;
+  let metadataError: Error | undefined;
   try {
     metadata = await runtime.probeRepositoryIdentity();
   } catch (error) {
     // When the admitted credential is already pinned, a failed branch probe
     // must not suppress a separately authenticated exact repository fact.
     if (anchor.kind === "github_app" || !anchor.forgeRepoId) throw error;
-    metadataError = error;
+    metadataError = error instanceof Error ? error : new ProjectRepositoryMismatchError();
   }
   let observation: RepositoryObservation | null;
   if (anchor.kind === "github_app") {
@@ -577,8 +577,7 @@ export async function currentHistoricalRepositorySource(
   try {
     const remote = await readTaskPinnedRepository(db, target);
     if (
-      !remote ||
-      remote.repositoryConflictRevision !== null ||
+      remote?.repositoryConflictRevision !== null ||
       remote.forgeRepoId !== frozen.repoId ||
       !matchesRepositoryRoute(remote, frozen)
     )

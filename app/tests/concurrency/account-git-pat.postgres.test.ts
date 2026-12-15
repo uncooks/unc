@@ -2117,7 +2117,7 @@ describePostgres("account Git PAT authority races", () => {
   }
 
   async function conflictRevision(remoteId: string) {
-    const [row] = await writer.query(
+    const [row] = await writer.query<{ repository_conflict_revision: string | null }>(
       "SELECT repository_conflict_revision FROM project_git_remotes WHERE id=$1",
       [remoteId],
     );
@@ -2273,6 +2273,18 @@ describePostgres("account Git PAT authority races", () => {
       remoteId: ref.remoteId,
       baseBranch: "main",
       createdBy: actorUserId,
+      title: taskId,
+      content: "",
+      executionPolicy: {
+        version: 1,
+        startMode: "direct",
+        planApproval: false,
+        autonomous: false,
+        deliveryCode: "required",
+        resultRequirement: "required",
+        retention: "standard",
+        dormancy: "disabled",
+      },
     });
     const frozen = { gitProvider: "github" as const, repoUrl: REPO, repoId: "41" };
     const read = () => currentHistoricalRepositorySource(reader.db, { ...ref, taskId }, frozen);

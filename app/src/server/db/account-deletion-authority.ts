@@ -45,7 +45,7 @@ export async function lockAccountDeletionAuthority(
     .from(accounts)
     .where(eq(accounts.id, accountId))
     .limit(1)
-    .for(mode, { noWait: options.noWait });
+    .for(mode, options.noWait ? { noWait: true } : undefined);
   if (!account) throw new Error("Account not found");
   const held = heldAccounts.get(tx) ?? new Set<string>();
   held.add(accountId);
