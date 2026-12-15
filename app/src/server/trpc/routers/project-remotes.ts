@@ -185,12 +185,9 @@ async function prepare(
     userId,
     onboarding: first ? { revision: first.revision, step: first.step } : undefined,
   };
-  const admit = async (winner?: Winner) => {
-    const choice = await db.transaction(async (tx) => {
-      const saved = await guard(tx, userId, accountId, repoUrl, first);
-      if (projectId) await getProjectForAccount(tx, projectId, accountId);
-      return saved;
-    });
+  const check = async (tx: Tx, winner?: Winner) => {
+    const choice = await guard(tx, userId, accountId, repoUrl, first);
+    if (projectId) await getProjectForAccount(tx, projectId, accountId);
     if (
       choice &&
       winner &&
@@ -200,6 +197,7 @@ async function prepare(
   };
   try {
     if (first?.gitToken) {
+      const admit = () => db.transaction((tx) => check(tx));
       await admit();
       const token = requirePatToken(first.gitToken, repo.origin);
       const probe = await probeProjectRepository(
@@ -243,18 +241,16 @@ async function prepare(
         code: "BAD_REQUEST",
         message: connection.problems[0]?.message ?? "Check repository coverage in Integrations.",
       });
-    await admit(connection);
     const handle = await probeRemote(
       db,
       request,
-      async (winner) => {
+      async (tx, winner) => {
         if (winner.kind !== connection.kind || winner.integrationId !== connection.integrationId)
           stale();
-        await admit(winner);
+        await check(tx, winner);
       },
       actor,
     );
-    await admit(connection);
     const result = { ...handle, origin: repo.origin };
     compare(result, expected);
     return { preview: result, handle, request };
@@ -331,11 +327,11 @@ async function create(
             access: { mode: "selected_projects", projectIds: [projectId] },
           });
           const [winner] = await remoteConnections(tx, [{ accountId, projectId, remoteId }]);
-          if (winner?.integrationId !== integrationId)
+          // The saved PAT proves setup; a unique native connection takes operational priority.
+          if (!winner?.ready || (winner.kind === "pat" && winner.integrationId !== integrationId))
             throw new TRPCError({
               code: "CONFLICT",
-              message:
-                "The chosen token would not be the unique active connection. Check Integrations.",
+              message: "The repository needs one active connection. Check Integrations.",
             });
         } else if (prepared) await confirm(tx, prepared);
       },

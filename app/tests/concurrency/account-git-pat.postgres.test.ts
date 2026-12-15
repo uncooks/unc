@@ -101,6 +101,7 @@ describePostgres("account Git PAT authority races", () => {
   let writer: PostgresSession;
   let holder: PostgresSession;
   let probesSent: number;
+  let probeReply: ReturnType<typeof makeGate> | undefined;
   let nextProof:
     | { repoUrl: string; resolve(reply: Verification): Promise<Verification> }
     | undefined;
@@ -138,6 +139,7 @@ describePostgres("account Git PAT authority races", () => {
     const { runtimeId } = await createTestRuntime(writer.db, { accountId });
     await connectTestRuntime(writer.db, runtimeId);
     probesSent = 0;
+    probeReply = undefined;
     nextProof = undefined;
     expiresAt = null;
     membershipExpiresAt = null;
@@ -147,6 +149,10 @@ describePostgres("account Git PAT authority races", () => {
       if (command.type === "ProviderOp" && command.op.type === "probe") {
         const ack = await acceptRuntimeCommand(...args);
         probesSent++;
+        if (probeReply) {
+          probeReply.arrive();
+          await probeReply.released;
+        }
         return {
           ...ack,
           result: {
@@ -927,27 +933,31 @@ describePostgres("account Git PAT authority races", () => {
     await expect(api.probe({ accountId, repoUrl: REPO })).rejects.toThrow(/Integrations/);
   });
 
+  async function setupAppProbe() {
+    await writer.db.update(members).set({ role: "owner" });
+    await app("82");
+    await writer.db.insert(onboardingProgress).values({
+      accountId,
+      userId: actorUserId,
+      step: "git",
+      revision: 2,
+      draft: onboardingDraftSchema.parse({
+        source: "github",
+        integrationId: "82",
+        repoUrl: REPO,
+      }),
+      sources: { github: true, gitlab: false, pat: false },
+    });
+    const { runtimeId } = await createTestRuntime(writer.db, { accountId });
+    await connectTestRuntime(writer.db, runtimeId, {
+      session: registerStubRuntimeSocket(runtimeId, ["repository-bound-reads-v1"]),
+    });
+  }
+
   it.each(["member", "progress"] as const)(
     "refuses socket dispatch when %s changes during App mint",
     async (fence) => {
-      await writer.db.update(members).set({ role: "owner" });
-      await app("82");
-      await writer.db.insert(onboardingProgress).values({
-        accountId,
-        userId: actorUserId,
-        step: "git",
-        revision: 2,
-        draft: onboardingDraftSchema.parse({
-          source: "github",
-          integrationId: "82",
-          repoUrl: REPO,
-        }),
-        sources: { github: true, gitlab: false, pat: false },
-      });
-      const { runtimeId } = await createTestRuntime(writer.db, { accountId });
-      await connectTestRuntime(writer.db, runtimeId, {
-        session: registerStubRuntimeSocket(runtimeId, ["repository-bound-reads-v1"]),
-      });
+      await setupAppProbe();
       const mint = vi
         .spyOn(getForgeTokenMinter(), "mintInstallationToken")
         .mockImplementation(async () => {
@@ -1028,6 +1038,97 @@ describePostgres("account Git PAT authority races", () => {
       step: "git",
       revision: 2,
     });
+  });
+
+  it.each(["git", "ordinary"] as const)(
+    "rejects an automatic %s preview expiring at final admission",
+    async (stage) => {
+      await setupAppProbe();
+      const now = Date.now();
+      const advance = await installReadClock(now);
+      const mint = vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockResolvedValue({
+        token: "installation-test",
+        expiresAt: new Date(now + 3600000),
+        permissions: { metadata: "read", contents: "write", workflows: "write" },
+        repositoryIds: [41],
+        repositorySelection: "selected",
+      });
+      const gate = makeGate();
+      probeReply = gate;
+      const api = remoteApi();
+      const request = { accountId, repoUrl: REPO };
+      const operation =
+        stage === "git"
+          ? api.probeOnboarding({ ...request, revision: 2, step: "git" })
+          : api.probe(request);
+      try {
+        await awaitGateBeforeSettle(gate, operation, "App probe");
+        await holder.db.transaction(async (tx) => {
+          if (stage === "git") await tx.select().from(onboardingProgress).for("update");
+          else await tx.select().from(members).for("update");
+          gate.release();
+          expect(await env.waitUntilBlocked(reader, { operation })).toContain(holder.pid);
+          await advance(now + 120001);
+        });
+        await expect(operation).rejects.toMatchObject({ code: "CONFLICT" });
+        expect(probesSent).toBe(1);
+      } finally {
+        gate.release();
+        mint.mockRestore();
+      }
+    },
+  );
+
+  it("publishes the chosen first-run PAT under a unique App but rolls back a native tie", async () => {
+    vi.stubEnv("UNC_E2E_REAL_GIT", "1");
+    try {
+      await writer.db.update(members).set({ role: "owner" });
+      await app("82");
+      const api = remoteApi();
+      const draft = onboardingDraftSchema.parse({ source: "pat", repoUrl: REPO });
+      await writer.db.insert(onboardingProgress).values({
+        accountId,
+        userId: actorUserId,
+        step: "git",
+        revision: 2,
+        draft,
+        sources: { github: true, gitlab: false, pat: true },
+      });
+      const gitToken = await sign(TOKEN);
+      const request = { accountId, repoUrl: REPO, gitToken };
+      const git = await api.probeOnboarding({ ...request, step: "git", revision: 2 });
+      await writer.db.update(onboardingProgress).set({ step: "project", revision: 3 });
+      const preview = await api.probeOnboarding({ ...request, step: "project", revision: 3 });
+      expect(preview).toEqual(git);
+      const save = { accountId, gitToken, preview, revision: 3, slug: "chosen-pat" };
+      await app("83");
+      await expect(api.createOnboarding(save)).rejects.toMatchObject({ code: "CONFLICT" });
+      expect(
+        await writer.query("select id from account_integrations where provider='git_pat'"),
+      ).toEqual([]);
+      expect(await writer.query("select id from projects where slug='chosen-pat'")).toEqual([]);
+      expect((await writer.db.select().from(onboardingProgress))[0]?.completedAt).toBeNull();
+      await writer.db.delete(accountIntegrations).where(eq(accountIntegrations.id, "83"));
+      const { id } = await api.createOnboarding(save);
+      const [pat] = await writer.db
+        .select()
+        .from(accountIntegrations)
+        .where(eq(accountIntegrations.provider, "git_pat"));
+      if (!pat) throw new Error("Missing first-run PAT");
+      expect(pat).toMatchObject({
+        accessMode: "selected_projects",
+        coverage: [{ repoUrl: REPO, forgeRepoId: "41" }],
+      });
+      const published = await snapshot(pat.id);
+      expect(published.grants).toEqual([{ projectId: id }]);
+      expect(published.secret).toBeDefined();
+      expect((await api.get({ accountId, projectId: id })).remotes).toMatchObject([
+        { connection: { kind: "github_app", integrationId: "82" } },
+      ]);
+      expect((await writer.db.select().from(onboardingProgress))[0]?.completedAt).toBeTruthy();
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("advertises only the writable App, refuses a PAT substitution and completes the saved App choice", async () => {

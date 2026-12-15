@@ -222,7 +222,7 @@ function checkPatMembership(anchor: RemoteAnchor, observed: string | null) {
 export async function probeRemote(
   db: AppDb,
   request: SetupRequest,
-  admit?: (winner: Pick<RemoteAnchor, "kind" | "integrationId">) => Promise<void>,
+  admit?: (tx: Tx, winner: Pick<RemoteAnchor, "kind" | "integrationId">) => Promise<void>,
   setupActor?: SetupActor,
 ) {
   const { anchor, nowMs } = await requireRemoteSelection(db, request);
@@ -237,7 +237,7 @@ export async function probeRemote(
     },
     setupActor,
   );
-  await admit?.(anchor);
+  if (admit) await db.transaction((tx) => admit(tx, anchor));
   const { repoId, gitProvider, defaultBranch } = await runtime.probe();
   const branch = normalizeBranchName(defaultBranch);
   if (
@@ -250,7 +250,7 @@ export async function probeRemote(
   )
     throw new ProjectRepositoryMismatchError();
   if (anchor.kind !== "github_app") {
-    await admit?.(anchor);
+    if (admit) await db.transaction((tx) => admit(tx, anchor));
     const proof = await runtime.verifyGitPatRepository(repoId);
     if ("denied" in proof) {
       if (proof.denied === "membership_expired" && proof.repoId === repoId)
@@ -279,7 +279,9 @@ export async function probeRemote(
     defaultBranch,
   });
   proofs.set(result, { anchor, kid, deadline, repoId, defaultBranch });
-  await db.transaction((tx) => confirmRemoteProbe(tx, request, result));
+  await db.transaction((tx) =>
+    confirmRemoteProbe(tx, request, result, admit ? () => admit(tx, anchor) : undefined),
+  );
   return result;
 }
 
