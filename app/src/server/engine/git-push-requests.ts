@@ -1975,17 +1975,18 @@ export async function settleGitPush(
           if (failed.inserted) emitted.push(failed.row);
         }
         let targetChanged = false;
-        const authenticatedSshLanding =
-          report !== undefined && terminal?.origin === "ssh" && terminal.state === "succeeded";
+        const authenticatedSshResult = report !== undefined && terminal?.origin === "ssh";
         if (
           terminal &&
           terminal.expectedRemoteHeadSha !== null &&
-          (await gitPushOwnerMatches(
-            ownerTx,
-            terminal,
-            true,
-            authenticatedSshLanding ? { sshCheckoutOnly: true } : undefined,
-          ))
+          (authenticatedSshResult && terminal.errorClass === "remote_head_moved"
+            ? currentLease && (await isCurrentOwner(ownerTx, terminal, { sshCheckoutOnly: true }))
+            : await gitPushOwnerMatches(
+                ownerTx,
+                terminal,
+                true,
+                authenticatedSshResult ? { sshCheckoutOnly: true } : undefined,
+              ))
         ) {
           const task = currentTask;
           if (
