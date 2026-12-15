@@ -130,6 +130,7 @@ describe("shared secret-operation protocol corpus", () => {
       const outcomes = new Set<boolean>();
       const denials: string[] = [];
       let verified = 0;
+      let membershipExpiryDenials = 0;
       for (const raw of entry.acks) {
         const ack = commandAckSchema.parse(raw);
         expect(ack.commandId).toBe(message.commandId);
@@ -147,8 +148,16 @@ describe("shared secret-operation protocol corpus", () => {
         if (verifiesPat) {
           const proof = providerOpResultSchemas.verifyGitPatRepository.parse(ack.result);
           if (!proof.ok) continue;
-          if ("denied" in proof.value) denials.push(proof.value.denied);
-          else {
+          if ("denied" in proof.value) {
+            if (proof.value.denied === "membership_expired") {
+              expect(proof.value).toEqual({
+                denied: "membership_expired",
+                repoId: "17",
+                membershipExpiresAt: "2020-12-01T00:00:00Z",
+              });
+              membershipExpiryDenials++;
+            } else denials.push(proof.value.denied);
+          } else {
             expect(proof.value.gitProvider).toBe(command.provider);
             if (command.provider === "github") expect(proof.value.membershipExpiresAt).toBeNull();
             else {
@@ -162,6 +171,7 @@ describe("shared secret-operation protocol corpus", () => {
       expect(outcomes, entry.name).toEqual(new Set([true, false]));
       if (verifiesPat) {
         expect(verified).toBe(1);
+        expect(membershipExpiryDenials).toBe(command.provider === "gitlab" ? 1 : 0);
         expect(denials.sort()).toEqual([
           "credential_rejected",
           "public_write_unverified",

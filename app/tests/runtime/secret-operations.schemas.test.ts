@@ -513,6 +513,28 @@ describe("secret-consuming runtime operation schemas", () => {
     ).toBe(false);
   });
 
+  it("requires repository identity and a UTC deadline for a membership expiry denial", () => {
+    const result = providerOpResultSchemas.verifyGitPatRepository;
+    const value = {
+      denied: "membership_expired",
+      repoId: "17",
+      membershipExpiresAt: "2020-12-01T00:00:00Z",
+    };
+    expect(result.parse({ ok: true, value })).toEqual({ ok: true, value });
+    for (const invalid of [
+      { denied: value.denied },
+      { ...value, repoId: undefined },
+      { ...value, repoId: "0" },
+      { ...value, membershipExpiresAt: undefined },
+      { ...value, membershipExpiresAt: null },
+      { ...value, membershipExpiresAt: "2020-12-01" },
+      { ...value, membershipExpiresAt: "2020-12-01T00:00:00+00:00" },
+      { ...value, diagnostic: "unexpected" },
+      { ...value, denied: "write_denied" },
+    ])
+      expect(result.safeParse({ ok: true, value: invalid }).success).toBe(false);
+  });
+
   it("requires an immutable repository id for publication operations", () => {
     for (const type of ["findPullRequests", "createPullRequest", "updatePullRequest"] as const) {
       const [op] = samples[type];
