@@ -148,7 +148,9 @@ function payloadBoolean(payload: TaskEffectRow["payload"], key: string): boolean
   return typeof value === "boolean" ? value : null;
 }
 
-function isTerminalTeardownBackfillProjectionOrigin(effect: TaskEffectRow): boolean {
+export function isTerminalTeardownBackfillProjectionOrigin(
+  effect: Pick<TaskEffectRow, "effectKind" | "taskId" | "originCycle" | "originKey" | "target">,
+): boolean {
   if (effect.effectKind !== "worktree_cleanup") return false;
   const prefix = `projection:terminal-teardown:${effect.taskId}:${String(effect.originCycle)}:`;
   if (!effect.originKey.startsWith(prefix)) return false;

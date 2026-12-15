@@ -2598,7 +2598,7 @@ function TaskRightSidebar() {
 
   // The request carries the rendered action owner but no projection version.
   // The server admits it against the current semantic action set. Stopping the
-  // agents remains server-owned through finalizeCancel.
+  // agents remains server-owned through durable cleanup effects.
   const handleCancel = async () => {
     if (!readiness.actionsConfirmed) return;
     if (!projectId || !taskId) return;
