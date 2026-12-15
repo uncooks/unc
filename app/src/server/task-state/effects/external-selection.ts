@@ -168,9 +168,14 @@ function pinnedReconcileKeysSql(owner: SQL, credentialKey?: string, keysOnly = f
   const key = sql`ee.payload #>> '{pinned,credentialKey}'`;
   return sql`SELECT p.account_id, 'git' AS system,
     ${scopeKey} AS scope_key, 'commit_artifact_reconcile:ListBranchCommits' AS work_kind,
-    ${key} AS credential_key, ${keysOnly ? sql`NULL::text` : sql`p.id`} AS project_id,
-    CASE WHEN ${key} ~ '^(app|gitlab_bot):' THEN split_part(${key}, ':', 2) END AS integration_id,
-    NULL::jsonb AS credential_fingerprint
+    ${key} AS credential_key,
+    ${
+      keysOnly
+        ? sql`NULL::text AS project_id`
+        : sql`p.id AS project_id,
+          CASE WHEN ${key} ~ '^(app|gitlab_bot):' THEN split_part(${key}, ':', 2) END AS integration_id,
+          NULL::jsonb AS credential_fingerprint`
+    }
     FROM (${owner}) ee
     JOIN tasks t ON t.id = ee.task_id
     JOIN projects p ON p.id = t.project_id
