@@ -34,8 +34,10 @@ import {
   accounts,
   agents,
   artifacts,
+  events,
   gitPushRequests,
   members,
+  pendingAgentInputs,
   projectHookReconciles,
   projects,
   remoteBranchRules,
@@ -47,6 +49,7 @@ import {
 } from "@/server/db/schema";
 import {
   driveGitPush,
+  REMOTE_HEAD_MOVED_NOTICE,
   runOwnerEffects,
   sendGitPushSshPermission,
   startCoordinatorPush,
@@ -380,10 +383,16 @@ describePostgres("SSH final permission against repository replacement and signed
     expect(row?.repository_conflict_revision).toMatch(/^[a-f0-9-]{36}$/);
   }
 
-  async function expectNoSecondPush(f: SshFixture, prior?: { pushId: string; effectId: string }) {
+  async function expectNoSecondPush(
+    f: SshFixture,
+    prior?: { pushId: string; effectId: string },
+    reason:
+      | "code_target_repository_mismatch"
+      | "code_target_push_blocked" = "code_target_repository_mismatch",
+  ) {
     const fresh = await env.session("fresh admission reader");
     expect(await startCoordinatorPush(fresh.db, { taskId: f.taskId, origin: "ssh" })).toMatchObject(
-      { started: false, reason: "code_target_repository_mismatch" },
+      { started: false, reason },
     );
     const [pushes, effects, published] = await Promise.all([
       fresh.db
@@ -402,10 +411,20 @@ describePostgres("SSH final permission against repository replacement and signed
     expect(sent.filter((command) => command.type === "GitPushSsh")).toHaveLength(prior ? 1 : 0);
   }
 
-  it.each(["current", "stale"] as const)(
-    "restores dirty only for a %s checkout after a held write is denied, and retains the veto after observer removal",
-    async (ownership) => {
+  it.each([
+    { ownership: "current", failure: "permission refused" },
+    { ownership: "stale checkout", failure: "permission refused" },
+    { ownership: "current", failure: "remote head moved" },
+    { ownership: "stale checkout", failure: "remote head moved" },
+    { ownership: "changed lease", failure: "remote head moved" },
+  ] as const)(
+    "settles $failure during held replacement for $ownership and retains the veto after observer removal",
+    async ({ ownership, failure }) => {
       const f = await sshFixture();
+      const branchMoved = failure === "remote head moved";
+      const initialHeadSha = "a".repeat(40);
+      const newerHeadSha = "c".repeat(40);
+      if (branchMoved) await installTestCodeTarget(seed.db, f.taskId, { initialHeadSha });
       const observer = await createObserver(f, true);
       const original = await readObserver(observer.integrationId);
       const push = await admit(f);
@@ -414,14 +433,26 @@ describePostgres("SSH final permission against repository replacement and signed
         sendAttempts: 1,
         command: null,
       });
-      const readDirty = async () => {
-        const [task] = await env.readCommitted<{ dirty: boolean }>(
-          "SELECT dirty FROM tasks WHERE id = $1",
+      if (branchMoved)
+        expect(sent).toEqual([
+          expect.objectContaining({ type: "GitPushSsh", expectedRemoteHeadSha: initialHeadSha }),
+        ]);
+      const readTask = async () => {
+        const [task] = await env.readCommitted<{
+          dirty: boolean;
+          code_target_push_refused_at: Date | null;
+          code_target_remote_head_sha: string | null;
+        }>(
+          "SELECT dirty, code_target_push_refused_at, code_target_remote_head_sha FROM tasks WHERE id = $1",
           [f.taskId],
         );
-        return task?.dirty;
+        return task;
       };
-      expect(await readDirty()).toBe(false);
+      expect(await readTask()).toMatchObject({
+        dirty: false,
+        code_target_push_refused_at: null,
+        code_target_remote_head_sha: branchMoved ? initialHeadSha : null,
+      });
       await signal(f, {
         type: "PrePushHookStarted",
         pushId: push.pushId,
@@ -429,13 +460,13 @@ describePostgres("SSH final permission against repository replacement and signed
         timeoutSecs: 60,
       });
 
-      // The Rust hook is represented by this explicit pause before requesting permission.
+      // The lease probe after the hook can refuse before requesting write permission.
       const hook = makeGate();
-      const challenge = startPermission(f, push.pushId);
+      const challenge = branchMoved ? null : startPermission(f, push.pushId);
       const finishHook = (async () => {
         hook.arrive();
         await hook.released;
-        return challenge.send();
+        return challenge?.send();
       })();
       try {
         await hook.reached;
@@ -453,35 +484,104 @@ describePostgres("SSH final permission against repository replacement and signed
             .where(eq(accountIntegrationProjects.accountIntegrationId, observer.integrationId)),
         ).toEqual([{ projectId: f.projectId }]);
         hook.release();
-        expect(await finishHook).toMatchObject({ ack: "completed" });
-        expect(physicalPermissions()).toEqual([
-          {
-            type: "SetGitPushSshPermission",
-            pushId: push.pushId,
-            permissionId: challenge.permissionId,
-            allowed: false,
-          },
-        ]);
-        if (ownership === "stale")
+        const reply = await finishHook;
+        if (challenge) {
+          expect(reply).toMatchObject({ ack: "completed" });
+          expect(physicalPermissions()).toEqual([
+            {
+              type: "SetGitPushSshPermission",
+              pushId: push.pushId,
+              permissionId: challenge.permissionId,
+              allowed: false,
+            },
+          ]);
+        } else {
+          expect(physicalPermissions()).toEqual([]);
+        }
+        if (ownership === "stale checkout")
           await writer.db
             .update(agents)
             .set({ turnIncarnationId: crypto.randomUUID() })
             .where(eq(agents.id, f.coordinator.id));
-        expect(
-          await signal(f, {
-            type: "GitPushFinished",
-            pushId: push.pushId,
-            branch: "b1",
-            error: "SSH push permission refused",
-            errorClass: "permanent",
-          }),
-        ).toMatchObject({ ack: "completed" });
-        const [settled] = await env.readCommitted<{ state: string; head_sha: string | null }>(
-          "SELECT state, head_sha FROM git_push_requests WHERE id = $1",
-          [push.pushId],
-        );
-        expect(settled).toMatchObject({ state: "failed", head_sha: null });
-        expect(await readDirty()).toBe(ownership === "current");
+        if (ownership === "changed lease")
+          await writer.db
+            .update(tasks)
+            .set({ codeTargetRemoteHeadSha: newerHeadSha })
+            .where(eq(tasks.id, f.taskId));
+        const report: RuntimeSignal = {
+          type: "GitPushFinished",
+          pushId: push.pushId,
+          branch: "b1",
+          error: branchMoved
+            ? "ExpectedRemoteRefMoved: external head"
+            : "SSH push permission refused",
+          errorClass: branchMoved ? "remote_head_moved" : "permanent",
+        };
+        const reportId = randomUUID();
+        expect(await signal(f, report, reportId)).toMatchObject({ ack: "completed" });
+        const [settled] = await env.readCommitted<{
+          state: string;
+          head_sha: string | null;
+          error_class: string;
+        }>("SELECT state, head_sha, error_class FROM git_push_requests WHERE id = $1", [
+          push.pushId,
+        ]);
+        expect(settled).toMatchObject({
+          state: "failed",
+          head_sha: null,
+          error_class: report.errorClass,
+        });
+        const refused = branchMoved && ownership === "current";
+        const settledTask = await readTask();
+        expect(settledTask).toMatchObject({
+          dirty: ownership === "current",
+          code_target_push_refused_at: refused ? expect.any(Date) : null,
+          code_target_remote_head_sha:
+            ownership === "changed lease" ? newerHeadSha : branchMoved ? initialHeadSha : null,
+        });
+        if (branchMoved) {
+          const readNotices = () =>
+            seed.db
+              .select({ id: events.id, payload: events.payload })
+              .from(events)
+              .where(
+                and(
+                  eq(events.taskId, f.taskId),
+                  sql`${events.payload}->>'type' = 'SystemInput'`,
+                  sql`${events.payload}->>'text' = ${REMOTE_HEAD_MOVED_NOTICE}`,
+                ),
+              );
+          const notices = await readNotices();
+          expect(notices).toEqual(
+            refused
+              ? [
+                  {
+                    id: expect.any(String),
+                    payload: expect.objectContaining({
+                      type: "SystemInput",
+                      kind: "git_push_request",
+                    }),
+                  },
+                ]
+              : [],
+          );
+          await signal(f, report, reportId);
+          await signal(f, report); // The same terminal result may arrive in a new receipt.
+          expect(await readTask()).toEqual(settledTask);
+          expect(await readNotices()).toEqual(notices);
+          if (!refused)
+            expect(
+              await seed.db
+                .select({ id: pendingAgentInputs.id })
+                .from(pendingAgentInputs)
+                .where(
+                  eq(
+                    pendingAgentInputs.notificationId,
+                    `git-push-remote-head-moved:${push.pushId}`,
+                  ),
+                ),
+            ).toEqual([]);
+        }
 
         await removeGitPat(writer.db, { ...refreshed, ...observer });
         expect(
@@ -495,7 +595,11 @@ describePostgres("SSH final permission against repository replacement and signed
         await connectTestRuntime(seed.db, f.runtimeId, {
           session: registerStubRuntimeSocket(f.runtimeId),
         });
-        await expectNoSecondPush(f, push);
+        await expectNoSecondPush(
+          f,
+          push,
+          refused ? "code_target_push_blocked" : "code_target_repository_mismatch",
+        );
       } finally {
         hook.release();
         await Promise.allSettled([finishHook]);
