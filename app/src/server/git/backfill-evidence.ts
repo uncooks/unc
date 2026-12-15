@@ -97,6 +97,11 @@ export async function planPins(tx: Tx, evidence: Evidence, current: Root | null)
       archived: tasks.errorArchivedAt,
       phase: taskStates.phase,
       outcome: taskStates.outcome,
+      // Follow-up admission matches the close event against this projection.
+      cycle: taskStates.cycle,
+      closureCause: taskStates.closureCause,
+      phaseChangedAt: sql<string | null>`${taskStates.phaseChangedAt}::text`,
+      lastLifecycleEventId: taskStates.lastLifecycleEventId,
       outstanding: sql<boolean>`exists(select from task_effects e where e.task_id = ${tasks.id} and e.state <> 'succeeded'
      -- task-pause.cancelUnsent terminates pending or leased starts without a send.
      and not (e.state='dead' and e.last_error is not distinct from 'Task paused by user.'

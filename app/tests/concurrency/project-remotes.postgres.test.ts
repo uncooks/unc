@@ -1127,6 +1127,17 @@ describePostgres("project remote storage", () => {
     const report = await offlineBackfill(db, manifest, dry);
     const restore = { ...dry, baseline: report.baseline };
     const apply = { mode: "apply", baseline: report.baseline, cutoverReady: true } as const;
+    const shiftClosure = (milliseconds: number) =>
+      first.query(
+        "update task_states set phase_changed_at=phase_changed_at + $1 * interval '1 millisecond' where task_id=$2",
+        [milliseconds, taskId],
+      );
+    await shiftClosure(1);
+    expect(await readCodeTargetRecoveryClosedOwner(db, taskId)).toEqual(recovery);
+    await expect(offlineBackfill(db, manifest, restore)).rejects.toThrow("baseline");
+    await expect(offlineBackfill(db, manifest, apply)).rejects.toThrow("baseline");
+    await shiftClosure(-1);
+    expect(await offlineBackfill(db, manifest, restore)).toEqual(report);
     const loseRecovery = () =>
       first.query("update events set payload=payload-'codeTargetRecoveryReopen' where id=$1", [
         recovery.closedEventId,
@@ -1143,10 +1154,13 @@ describePostgres("project remote storage", () => {
     expect(await offlineBackfill(db, manifest, restore)).toEqual(report);
     expect(await offlineBackfill(db, manifest, apply)).toEqual(report);
     expect(await readCodeTargetRecoveryClosedOwner(db, taskId)).toEqual(recovery);
+    const verify = { mode: "verify", baseline: report.baseline } as const;
+    await shiftClosure(1);
+    await expect(offlineBackfill(db, manifest, verify)).rejects.toThrow("baseline");
+    await shiftClosure(-1);
+    expect(await offlineBackfill(db, manifest, verify)).toEqual(report);
     await loseRecovery();
-    await expect(
-      offlineBackfill(db, manifest, { mode: "verify", baseline: report.baseline }),
-    ).rejects.toThrow("baseline");
+    await expect(offlineBackfill(db, manifest, verify)).rejects.toThrow("baseline");
   });
 
   it("blocks retirement only while the applied PR cancellation authorizes recovery", async () => {
