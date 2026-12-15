@@ -1520,7 +1520,7 @@ export async function settleGitPush(
     /** Required for a runtime report: only the runtime the push went to settles it. */
     runtimeId?: string;
     /** Exact GitPushFinished body from the authenticated runtime signal receipt transaction. */
-    authenticatedReport?: { branch: string };
+    authenticatedReport?: { branch: string; receiptReplay?: true };
     deadlineClaimToken?: string;
     unfrozen?: "initial" | "renewal";
     /** Proven local credential refusal; a frozen command alone does not prove a send. */
@@ -1624,6 +1624,9 @@ export async function settleGitPush(
           candidate?.origin === "ssh" &&
           candidate.state === "failed" &&
           candidate.failureCause === "runtime_no_report";
+        if (report?.receiptReplay && !lateSshReport) {
+          return { value: { settled: false, ownerEffectId: null }, sources: [] };
+        }
         const linkRefused =
           input.outcome.state === "failed" && input.outcome.errorClass === "user_link_changed";
         const deadlineRelease = Boolean(input.deadlineClaimToken);

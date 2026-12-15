@@ -1,3 +1,4 @@
+import { runtimeSignalReceiptIdentity } from "@/server/runtime/signal-receipt-identity";
 import { canonicalVerifiedForgeOrigin } from "@/server/git/verified-repository-owner";
 import { gitTokenBinding } from "@/lib/sealed-secret";
 import { uiEventWireSchema } from "@/lib/ui-event-wire";
@@ -71,6 +72,7 @@ import {
   artifacts,
   events,
   gitPushRequests,
+  runtimeSignalReceipts,
   pendingAgentInputs,
   taskStates,
   credentialAccounts,
@@ -562,6 +564,45 @@ describe("git push requests", () => {
     }
   });
 
+  it("fences an SSH send after same-path execution replacement at the socket", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const fixture = await setup(db);
+      const started = await startCoordinatorPush(db, { taskId: fixture.taskId, origin: "ssh" });
+      if (!started.started) throw new Error(started.reason);
+      const wire = vi.fn();
+      vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+        await db
+          .update(agents)
+          .set({ turnIncarnationId: crypto.randomUUID() })
+          .where(eq(agents.id, fixture.coordinator.id));
+        await runSendBoundary(args, () => {
+          wire(args[1]);
+        });
+        return {
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck",
+          commandId: "test",
+          accepted: true,
+        };
+      });
+      const row = await driveGitPush(db, started.pushId, {
+        credential: {
+          kind: "ssh",
+          privateKey: (await sealTestSecret(db, fixture.accountId, "ssh-key")).envelope,
+        },
+      });
+      expect(wire).not.toHaveBeenCalled();
+      expect(row).toMatchObject({
+        state: "failed",
+        error: GIT_PUSH_OBSOLETE_REASON,
+        command: null,
+      });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("records late exact SSH results after a deadline without coverage or a reusable artifact URL", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
@@ -600,12 +641,24 @@ describe("git push requests", () => {
         headSha: HEAD,
       });
       expect((await onlyRow(db)).state).toBe("failed");
-      await signal(fixture.runtimeId, {
+      const exact = {
         type: "GitPushFinished",
         pushId: row.id,
         branch: "b1",
         headSha: HEAD,
+      } as const;
+      const signalId = crypto.randomUUID();
+      await db.insert(runtimeSignalReceipts).values({
+        signalId,
+        runtimeId: fixture.runtimeId,
+        ...runtimeSignalReceiptIdentity(exact),
+        result: "completed",
       });
+      await handleRuntimeSignal(
+        exact,
+        testSignalContext({ runtimeId: fixture.runtimeId, signalId }),
+      );
+      await runDueEffects(db, ["git_push"]);
       expect(await onlyRow(db)).toMatchObject({
         state: "succeeded",
         headSha: HEAD,
@@ -2850,6 +2903,7 @@ describe("push credential renewal", () => {
           pushId: row.id,
           renewalId: input.renewalId,
           repoUrl: row.repoUrl,
+          verifiedOwner: row.command?.verifiedOwner,
           gitToken: next.envelope,
           authScheme: next.authScheme,
           credentialExpiresAt: next.expiresAt.toISOString(),
