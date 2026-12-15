@@ -81,6 +81,60 @@ describe("authenticated browser wireframe ref ingress", () => {
     ).toEqual([]);
   });
 
+  it("admits a chat citation without extending wireframe participation across projects", async () => {
+    const f = await fixture();
+    await f.caller.task.update({
+      projectId: f.scaffold.projectId,
+      taskId: f.scaffold.taskId,
+      content: f.draft.ref,
+    });
+    const recipient = await scaffoldTask(db, {
+      accountId: f.scaffold.accountId,
+      userId: f.scaffold.userId,
+      withWorker: false,
+    });
+    const chat = {
+      projectId: recipient.projectId,
+      taskId: recipient.taskId,
+      commandId: crypto.randomUUID(),
+    };
+    await expect(
+      f.caller.task.sendCoordinatorInput({
+        ...chat,
+        text: `${f.draft.ref} and unc://${f.scaffold.projectSlug}/wireframe/2147483647`,
+      }),
+    ).rejects.toThrow("wireframe is unavailable");
+    const rows = () =>
+      db.select().from(taskAttachments).where(eq(taskAttachments.wireframeId, f.draft.wireframeId));
+    expect(await rows()).toMatchObject([
+      {
+        taskId: f.scaffold.taskId,
+        wireframeRole: "participation",
+        setup: true,
+        independent: false,
+      },
+    ]);
+
+    await expect(
+      f.caller.task.sendCoordinatorInput({
+        ...chat,
+        commandId: crypto.randomUUID(),
+        text: `Compare ${f.draft.ref}.`,
+      }),
+    ).resolves.toMatchObject({ ok: true });
+    expect(await rows()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          taskId: recipient.taskId,
+          wireframeRole: "citation",
+          sourceProjectId: f.scaffold.projectId,
+          independent: true,
+        }),
+      ]),
+    );
+    expect((await rows()).filter(({ taskId }) => taskId === recipient.taskId)).toHaveLength(1);
+  });
+
   it("drops a setup association when later task text removes the ref", async () => {
     const f = await fixture();
 

@@ -129,7 +129,17 @@ import {
   type GoalChildEntry,
 } from "@/server/engine/goal-child-entry";
 import { beginParentAcquisition } from "@/server/task-state/entry-lock-order";
-import { closeFoldedFollowUpInTransaction } from "@/server/engine/fold-in";
+import {
+  assertFoldInTarget,
+  closeFoldedFollowUpInTransaction,
+  prelockFoldInParentInTransaction,
+} from "@/server/engine/fold-in";
+import { discoverDirectHumanTaskRefsInTransaction } from "@/server/engine/document-ref-ingress";
+import {
+  lockTaskRefAttachmentAuthorityInTransaction,
+  lockTaskRefAttachmentOwnersInTransaction,
+} from "@/server/engine/task-ref-attachments";
+import { lockNormalWorkAccounts, lockNormalWorkProjects } from "@/server/db/normal-work-authority";
 import { closeConversationAsMember } from "@/server/engine/conversation-close";
 import { cascadeGoalTerminal } from "@/server/engine/goal-terminal-cascade";
 import { insertCreatedDraft, scaffoldDevTaskHandoff } from "../helpers/dev-task";
@@ -4381,10 +4391,31 @@ describePostgres("goal child lock order", () => {
     } else if (kind === "fold-in") {
       close = async (actor) => {
         await actor.db.transaction(async (tx) => {
-          const result = await closeFoldedFollowUpInTransaction(tx, {
+          const input = {
+            projectId: goal.fixture.projectId,
             parentTaskId: goal.goalTaskId,
             followUpTaskId: child.id,
-            goalTaskId: goal.goalTaskId,
+          };
+          const target = await assertFoldInTarget(tx, input);
+          const prepared = await discoverDirectHumanTaskRefsInTransaction(tx, {
+            kind: "direct_human_message",
+            normalizedText: "Fold it in",
+            urlPolicy: null,
+            taskId: goal.goalTaskId,
+            userId: goal.fixture.userId,
+            host: { projectId: input.projectId, accountId: goal.fixture.accountId },
+            extraTaskIds: [child.id, ...target.validatorTaskIds],
+          });
+          const { refs } = prepared;
+          if (!refs) throw new Error("missing fold-in preparation");
+          await lockNormalWorkAccounts(tx, { accountIds: [goal.fixture.accountId] });
+          await lockTaskRefAttachmentAuthorityInTransaction(tx, refs);
+          await lockNormalWorkProjects(tx, prepared.projectIds);
+          await prelockFoldInParentInTransaction(tx, prepared.taskIds, child.id, target);
+          await lockTaskRefAttachmentOwnersInTransaction(tx, refs);
+          const result = await closeFoldedFollowUpInTransaction(tx, {
+            ...input,
+            target,
             commandId: `fold-close:${child.id}`,
           });
           expect(result.result?.applied).toBe(true);
