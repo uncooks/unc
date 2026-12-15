@@ -81,6 +81,7 @@ import { GithubAppVisibility } from "@/components/github-app-visibility";
 import { InstanceGithubAppSettings } from "@/components/settings/instance-github-app-settings";
 
 const mocks = vi.hoisted(() => ({
+  surfaces: { remotes: false, removal: false, branchEditing: false },
   appConfigured: false,
   createdPublic: false,
   omitCreatedPublic: false,
@@ -274,6 +275,16 @@ vi.mock("@/components/providers", () => ({
         },
       },
       project: { repositoryCoverage: { invalidate: () => Promise.resolve() } },
+      projectRemotes: {
+        coverage: { invalidate: () => Promise.resolve() },
+        list: { invalidate: () => Promise.resolve() },
+      },
+      remoteCutover: {
+        surfaces: {
+          fetch: () => Promise.resolve(mocks.surfaces),
+          invalidate: () => Promise.resolve(),
+        },
+      },
       account: {
         publicKey: {
           fetch: () =>
@@ -308,6 +319,21 @@ vi.mock("@/components/providers", () => ({
       replaceOnboardingRuntime: { useMutation: () => ({ mutateAsync: vi.fn(), isPending: false }) },
     },
     uncCloud: { prepareLink: { useMutation: () => ({ mutateAsync: mocks.prepareLink }) } },
+    remoteCutover: {
+      surfaces: {
+        useQuery: () => ({
+          data: mocks.surfaces,
+          isPending: false,
+          error: null,
+          refetch: vi.fn(),
+        }),
+      },
+    },
+    projectRemotes: {
+      coverage: {
+        useQuery: () => ({ data: undefined, isSuccess: false, isError: false, refetch: vi.fn() }),
+      },
+    },
     instanceAdmin: {
       githubApp: {
         get: {
@@ -496,6 +522,11 @@ function gitProps(
     outcome: null,
     save: vi.fn().mockResolvedValue(true),
     refresh: vi.fn().mockResolvedValue(undefined),
+    remotes: false,
+    saved: {
+      draft: { ...EMPTY_ONBOARDING_DRAFT, repoUrl: "https://github.com/acme/repo" },
+      sources: { github: true, gitlab: false, pat: false },
+    },
     ...overrides,
   };
 }
@@ -3334,8 +3365,8 @@ describe("onboarding repository choice", () => {
     const second = git.props.save({ draft: { repoUrl: "https://github.com/acme/two" } }, 1);
     mocks.cachedRevision = 3;
     release({ revision: 2, step: "git", draft: EMPTY_ONBOARDING_DRAFT, sources: none });
-    await expect(first).resolves.toBe(false);
-    await expect(second).resolves.toBe(false);
+    await expect(first).resolves.toBeNull();
+    await expect(second).resolves.toBeNull();
     expect(mocks.saveProgress).toHaveBeenCalledOnce();
     mocks.captureEffects = false;
   });

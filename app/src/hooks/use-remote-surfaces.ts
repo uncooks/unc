@@ -18,8 +18,9 @@ export class StaleRepositoryFormError extends Error {
  * Which project remotes groups the served router exposes. Never persisted and
  * never assumed: callers wait for `surfaces` before choosing a path.
  */
-export function useRemoteSurfaces() {
+export function useRemoteSurfaces({ enabled = true }: { enabled?: boolean } = {}) {
   const query = trpc.remoteCutover.surfaces.useQuery(undefined, {
+    enabled,
     staleTime: 0,
     refetchOnMount: "always",
     refetchOnWindowFocus: true,

@@ -21,6 +21,7 @@ import {
 import { RuntimeCreateForm, type CreatedRuntimePayload } from "@/components/runtime-create-form";
 import { RuntimeCreatedConnectPanel } from "@/components/runtime-created-connect-panel";
 import { OnboardingGit } from "@/components/onboarding-git";
+import { useRemoteSurfaces } from "@/hooks/use-remote-surfaces";
 import { Input } from "@/components/ui/input";
 import { SettingsLoading, SettingsRow, SettingsSection } from "@/components/ui/settings";
 import { Toaster } from "@/components/ui/sonner";
@@ -265,6 +266,7 @@ function OnboardingContent() {
       void refresh();
       void utils.directory.listAccountIntegrations.invalidate();
       void utils.project.repositoryCoverage.invalidate();
+      void utils.projectRemotes.coverage.invalidate();
     });
     return () => {
       unsubscribe?.();
@@ -273,15 +275,20 @@ function OnboardingContent() {
     };
   }, [refresh, utils, queryClient]);
   const save = useCallback(
-    (values: Omit<RouterInputs["bootstrap"]["save"], "revision">, composedRevision?: number) => {
+    (
+      values: Omit<RouterInputs["bootstrap"]["save"], "revision">,
+      fence?: { composedRevision: number; step: "git" | "project" },
+      exactRevision?: number,
+    ) => {
+      const fenced = fence !== undefined || exactRevision !== undefined;
       const operation = queue.current
         .catch(() => undefined)
         .then(async () => {
           if (!progressRef.current) throw new Error("Setup is no longer in progress");
           // A refresh can reach the query cache before the render that remounts
-          // the Git form. Local queued saves may advance the revision; external
+          // the step's form. Local queued saves may advance the revision; external
           // advances fence out all drafts composed against an earlier revision.
-          if (composedRevision !== undefined) {
+          if (fenced) {
             const observed = utils.bootstrap.status.getData();
             if (observed && !observed.progress) return undefined;
             if (observed?.progress && observed.progress.revision > progressRef.current.revision) {
@@ -300,9 +307,14 @@ function OnboardingContent() {
               );
             }
             if (
-              composedRevision < externalRevisionRef.current ||
-              progressRef.current.step !== "git"
+              fence &&
+              (fence.composedRevision < externalRevisionRef.current ||
+                progressRef.current.step !== fence.step)
             )
+              return undefined;
+            // A transition bound to the revision its own flush saved: any write
+            // since, local or external, refuses it rather than moving newer progress.
+            if (exactRevision !== undefined && progressRef.current.revision !== exactRevision)
               return undefined;
           }
           if (
@@ -321,8 +333,7 @@ function OnboardingContent() {
             ...values,
             revision: progressRef.current.revision,
           });
-          const observed =
-            composedRevision === undefined ? undefined : utils.bootstrap.status.getData();
+          const observed = fenced ? utils.bootstrap.status.getData() : undefined;
           if (observed && (!observed.progress || observed.progress.revision > result.revision))
             return undefined;
           if (progressRef.current.revision > result.revision) return undefined;
@@ -338,16 +349,33 @@ function OnboardingContent() {
     },
     [saveProgress, utils],
   );
+  /** Resolves to the revision the Git step's write saved, or null when it was refused. */
   const saveGit = useCallback(
-    async (values: Omit<RouterInputs["bootstrap"]["save"], "revision">, composedRevision: number) =>
-      (await save(values, composedRevision)) !== undefined,
+    async (
+      values: Omit<RouterInputs["bootstrap"]["save"], "revision">,
+      composedRevision: number,
+      exactRevision?: number,
+    ) => (await save(values, { composedRevision, step: "git" }, exactRevision))?.revision ?? null,
     [save],
   );
+  /** Resolves to the revision the Project step's draft saved, or null when it was refused. */
   const saveDraft = useCallback(
-    async (draft: OnboardingDraftPatch) => {
-      await save({ draft });
-    },
+    async (draft: OnboardingDraftPatch, composedRevision: number) =>
+      (await save({ draft }, { composedRevision, step: "project" }))?.revision ?? null,
     [save],
+  );
+  /** Back to Git, only from the progress the Project form's own flush saved. */
+  const backToGit = useCallback(
+    (revision: number) => {
+      void save({ step: "git" }, undefined, revision)
+        .then((saved) => {
+          if (saved === undefined) void refresh();
+        })
+        .catch((e: Error) => {
+          setError(e);
+        });
+    },
+    [save, refresh],
   );
   const go = useCallback(
     (step: "git" | "project" | "connect" | "runtime") => {
@@ -360,6 +388,16 @@ function OnboardingContent() {
   const current = progress
     ? ["organization", "runtime", "connect", "git", "project"].indexOf(progress.step)
     : 0;
+  // The repository steps run on the contract the server serves; a switch remounts them.
+  const remoteSurfaces = useRemoteSurfaces({
+    enabled: progress?.step === "git" || progress?.step === "project",
+  });
+  const remotePath =
+    remoteSurfaces.surfaces === undefined
+      ? "pending"
+      : remoteSurfaces.surfaces.remotes
+        ? "remotes"
+        : "legacy";
   const [errorStep, setErrorStep] = useState(current);
   if (errorStep !== current) {
     setErrorStep(current);
@@ -794,7 +832,9 @@ function OnboardingContent() {
                   >
                     <Suspense fallback={<SettingsLoading />}>
                       <OnboardingGit
-                        key={externalRevision}
+                        key={`${String(externalRevision)}:${remotePath}`}
+                        remotes={remoteSurfaces.surfaces?.remotes}
+                        saved={{ draft: progress.draft, sources: progress.sources }}
                         accountId={progress.accountId}
                         sources={progress.sources}
                         initialDraft={progress.draft}
@@ -816,18 +856,18 @@ function OnboardingContent() {
                     description="You can skip and come back later from your organization page."
                   >
                     <ProjectCreateForm
-                      key={externalRevision}
+                      key={`${String(externalRevision)}:${remotePath}`}
                       onCreatingChange={setProjectCreating}
                       accountId={progress.accountId}
                       repository={projectRepository(progress, stagedToken)}
                       onboarding={{
                         initialDraft: progress.draft,
-                        revision: () => getRevision(),
+                        // The form reads this at mount, before the progress effect runs.
+                        revision: () =>
+                          Math.max(progressRef.current?.revision ?? 0, progress.revision),
                         saveDraft,
                         refresh,
-                        onBack: () => {
-                          go("git");
-                        },
+                        onBack: backToGit,
                       }}
                       cancelLabel="Skip"
                       onCancel={() => {

@@ -62,6 +62,7 @@ import {
   UNVERIFIED_REPOSITORY_MESSAGE,
   useRemoteVerification,
 } from "@/hooks/use-remote-verification";
+import { verificationFailure } from "@/lib/write-outcome";
 
 export interface OnboardingProjectRepository {
   repoUrl: string;
@@ -134,6 +135,7 @@ const SLUG_TOO_LONG_MESSAGE = `Slug must be at most ${String(PROJECT_SLUG_MAX)} 
 
 export const UNCONFIRMED_PROJECT_MESSAGE =
   "Couldn't confirm the project was created. Check the project list before trying again.";
+const UNCONFIRMED_ONBOARDING_PROJECT_MESSAGE = "Couldn't confirm the project was created.";
 const PATH_CHANGED_MESSAGE = "Repository setup changed. Review the form and create again.";
 
 function normalizeSlug(slug: string): string {
@@ -154,9 +156,11 @@ export function ProjectCreateForm({
   onboarding?: {
     initialDraft: OnboardingDraft;
     revision: () => number;
-    saveDraft: (draft: OnboardingDraftPatch) => Promise<void>;
+    /** Saves the Project step's draft composed at `composedRevision`; resolves to the saved revision or null. */
+    saveDraft: (draft: OnboardingDraftPatch, composedRevision: number) => Promise<number | null>;
     refresh: () => Promise<void>;
-    onBack: () => void;
+    /** Back to Git from the revision the form's own flush saved. */
+    onBack: (revision: number) => void;
   };
   repository?: OnboardingProjectRepository | null;
   accountId: string;
@@ -274,6 +278,9 @@ export function ProjectCreateForm({
           : null
       : null;
 
+  // The page remounts this form on any external progress change, so the
+  // revision at mount is the one every draft write of this form composes on.
+  const [composedRevision] = useState(onboarding ? onboarding.revision() : 0);
   const draft = { slug, description, memoryEnabled, defaultKinds, playbookIds };
   const draftKey = JSON.stringify(draft);
   const queuedDraft = useRef(draftKey);
@@ -293,22 +300,24 @@ export function ProjectCreateForm({
       // Record the scheduled patch before awaiting it so reverting an edit
       // still queues the newer value while an older save is in flight.
       queuedDraft.current = draftKey;
-      void draftSave.current?.(JSON.parse(draftKey) as OnboardingDraftPatch).catch(() => undefined);
+      void draftSave
+        .current?.(JSON.parse(draftKey) as OnboardingDraftPatch, composedRevision)
+        .catch(() => undefined);
     }, 400);
     draftTimer.current = t;
     return () => {
       clearTimeout(t);
     };
-  }, [draftKey, slugTooLong]);
-  async function persistDraft() {
+  }, [draftKey, slugTooLong, composedRevision]);
+  /** Onboarding: resolves to the revision the flush saved, or null when it was refused. */
+  async function persistDraft(): Promise<number | null | undefined> {
     if (draftTimer.current) {
       clearTimeout(draftTimer.current);
       draftTimer.current = null;
     }
-    if (onboarding) {
-      queuedDraft.current = draftKey;
-      await onboarding.saveDraft(draft);
-    }
+    if (!onboarding) return undefined;
+    queuedDraft.current = draftKey;
+    return onboarding.saveDraft(draft, composedRevision);
   }
   const intent = () => (onboarding ? { revision: onboarding.revision() } : undefined);
   function changeRepository(url: string) {
@@ -425,8 +434,68 @@ export function ProjectCreateForm({
     }
   }
 
+  /**
+   * First-run Create on the project remotes contract, from the revision the
+   * flush saved: verify the saved repository, then create with that preview.
+   * A PAT travels only through the direct client, never a mutation cache.
+   */
+  async function createOnboardingOnRemotes(
+    setup: NonNullable<typeof onboarding>,
+    revision: number,
+  ): Promise<void> {
+    const slugValue = normalizeSlug(slug);
+    if (!slugValue) {
+      setFieldErrors({ slug: "Slug is required" });
+      return;
+    }
+    const url = repository ? (strictRepositoryUrl(repository.repoUrl).url ?? null) : null;
+    if (repository && !url) {
+      setFieldErrors({ repoUrl: "Check the repository again on the Git step." });
+      return;
+    }
+    const gitToken = repository?.connection?.kind === "pat" ? repository.gitToken : undefined;
+    onCreatingChange?.(true);
+    try {
+      let preview;
+      if (url) {
+        await fence.ensure();
+        preview = await utils.client.projectRemotes.probeOnboarding.mutate({
+          accountId,
+          repoUrl: url,
+          step: "project",
+          revision,
+          ...(gitToken ? { gitToken } : {}),
+        });
+      }
+      await fence.ensure();
+      const p = await utils.client.projectRemotes.createOnboarding.mutate({
+        accountId,
+        slug: slugValue,
+        description,
+        memoryEnabled,
+        playbookIds,
+        defaultKinds,
+        revision,
+        ...(preview ? { preview } : {}),
+        ...(preview && gitToken ? { gitToken } : {}),
+      });
+      await projectCreated(p);
+      void utils.projectRemotes.list.invalidate({ accountId });
+    } catch (error) {
+      if (error instanceof StaleRepositoryFormError) return;
+      const verdict = verificationFailure(error);
+      if (verdict.kind === "runtime") verification.setFailure({ kind: "runtime" });
+      // Setup may have completed: the refreshed status leaves onboarding or keeps the draft.
+      else if (verdict.kind === "uncertain") setUnconfirmed(true);
+      else fail(error);
+    } finally {
+      onCreatingChange?.(false);
+      void setup.refresh();
+    }
+  }
+
   async function handleCreate(): Promise<void> {
-    if (!onboarding && pathUnresolved) return;
+    if (pathUnresolved) return;
     verification.clear();
     setUnconfirmed(false);
     if (!onboarding && remotesPath) {
@@ -441,14 +510,23 @@ export function ProjectCreateForm({
       slugTooLong
     )
       return;
-    await persistDraft();
+    const flushed = await persistDraft();
+    if (onboarding && (flushed === null || flushed === undefined)) {
+      // Newer progress or another step owns the draft now: nothing is sent.
+      void onboarding.refresh();
+      return;
+    }
+    if (onboarding && remotesPath && typeof flushed === "number") {
+      await createOnboardingOnRemotes(onboarding, flushed);
+      return;
+    }
     if (!hasRepository) {
       if (!slug.trim()) {
         setFieldErrors({ slug: "Slug is required" });
         return;
       }
       try {
-        if (!onboarding) await fence.ensure();
+        await fence.ensure();
         await create({
           accountId,
           slug: slug.trim().toLowerCase().replace(/\s+/g, "-"),
@@ -498,7 +576,7 @@ export function ProjectCreateForm({
       }
     }
     try {
-      if (!onboarding) await fence.ensure();
+      await fence.ensure();
       // The project starts on the remote's default branch; Settings can change it.
       const result = onboarding
         ? await utils.client.project.probeRepository.mutate({
@@ -513,7 +591,7 @@ export function ProjectCreateForm({
             gitToken: await sealGitToken(gitToken, safeRepoUrl),
             connection: undefined,
           });
-      if (!onboarding) await fence.ensure();
+      await fence.ensure();
       await create({
         accountId,
         slug: slug.trim().toLowerCase().replace(/\s+/g, "-"),
@@ -742,7 +820,7 @@ export function ProjectCreateForm({
       ) : null}
       {unconfirmed ? (
         <SettingsAttentionCallout className="mt-4" data-testid="new-project-unconfirmed">
-          {UNCONFIRMED_PROJECT_MESSAGE}
+          {onboarding ? UNCONFIRMED_ONBOARDING_PROJECT_MESSAGE : UNCONFIRMED_PROJECT_MESSAGE}
         </SettingsAttentionCallout>
       ) : null}
       {remoteSurfaces.error && pathUnresolved ? (
@@ -763,7 +841,7 @@ export function ProjectCreateForm({
           runtimeRequired ||
           !!repositoryAttention ||
           description.length > PROJECT_DESCRIPTION_MAX ||
-          (!onboarding && pathUnresolved) ||
+          pathUnresolved ||
           (!onboarding && remotesPath && connectRepository && !coverageReady)
         }
         submitTestId="new-project-save"
@@ -779,7 +857,11 @@ export function ProjectCreateForm({
               submitting.current = true;
               setPending(true);
               void persistDraft()
-                .then(onboarding.onBack)
+                .then((flushed) => {
+                  // A refused flush moves nothing; the refreshed progress shows why.
+                  if (flushed === null || flushed === undefined) void onboarding.refresh();
+                  else onboarding.onBack(flushed);
+                })
                 .catch((error: Error) => {
                   fail(error);
                 })

@@ -38,6 +38,7 @@ const mocks = vi.hoisted(() => {
   };
   const storedToken = (): { last4: string } | null => ({ last4: "test" });
   return {
+    surfaces: { remotes: false, removal: false, branchEditing: false },
     states: [] as HookValue[],
     connected: true,
     onboardingProbe: vi.fn(),
@@ -130,6 +131,14 @@ vi.mock("@/components/providers", () => {
     trpc: {
       useUtils: () => ({
         account: { publicKey: { fetch: mocks.publicKey } },
+        remoteCutover: {
+          surfaces: {
+            fetch: () => Promise.resolve(mocks.surfaces),
+            invalidate: () => Promise.resolve(),
+          },
+        },
+        projectRemotes: { coverage: invalidate, list: invalidate },
+        directory: { listAccountIntegrations: invalidate },
         client: {
           project: {
             probeRepository: { mutate: mocks.onboardingProbe },
@@ -147,6 +156,21 @@ vi.mock("@/components/providers", () => {
       }),
       playbook: { list: { useQuery: () => ({ data: [], isLoading: false, error: null }) } },
       runtime: { repositoryStatus: { useQuery: mocks.runtimeQuery } },
+      remoteCutover: {
+        surfaces: {
+          useQuery: () => ({
+            data: mocks.surfaces,
+            isPending: false,
+            error: null,
+            refetch: vi.fn(),
+          }),
+        },
+      },
+      projectRemotes: {
+        coverage: {
+          useQuery: () => ({ data: undefined, isSuccess: false, isError: false, refetch: vi.fn() }),
+        },
+      },
       project: {
         getWebhookStatus: {
           useQuery: () => ({
@@ -306,8 +330,8 @@ describe("project creation fields", () => {
   ) {
     const render = harness.mount();
     const saveDraft = vi
-      .fn<(patch: OnboardingDraftPatch) => Promise<void>>()
-      .mockResolvedValue(undefined);
+      .fn<(patch: OnboardingDraftPatch, composedRevision: number) => Promise<number | null>>()
+      .mockResolvedValue(1);
     const onBack = vi.fn();
     const onCancel = vi.fn();
     const onCreated = vi.fn();
@@ -614,6 +638,7 @@ describe("project creation fields", () => {
     await vi.advanceTimersByTimeAsync(400);
     expect(form.saveDraft).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ slug: "a".repeat(128) }),
+      1,
     );
   });
 
@@ -623,7 +648,7 @@ describe("project creation fields", () => {
     let refuse: (failure: Error) => void = () => undefined;
     form.saveDraft.mockImplementationOnce(
       () =>
-        new Promise<void>((_, reject) => {
+        new Promise<number | null>((_, reject) => {
           refuse = reject;
         }),
     );
@@ -672,13 +697,16 @@ describe("project creation fields", () => {
     });
     form.render();
     await vi.advanceTimersByTimeAsync(400);
-    expect(form.saveDraft).toHaveBeenCalledExactlyOnceWith({
-      slug: draft.slug,
-      description: "Updated",
-      memoryEnabled: true,
-      defaultKinds: true,
-      playbookIds: draft.playbookIds,
-    });
+    expect(form.saveDraft).toHaveBeenCalledExactlyOnceWith(
+      {
+        slug: draft.slug,
+        description: "Updated",
+        memoryEnabled: true,
+        defaultKinds: true,
+        playbookIds: draft.playbookIds,
+      },
+      1,
+    );
   });
 });
 
@@ -1110,7 +1138,8 @@ describe("coverage-aware repository forms", () => {
       const view = mountSettings("https://user@github.com/acme/project", "synthetic-token");
       submit(view());
       await vi.waitFor(() => {
-        expect(field(view(), "new-project-repo").error).toContain("username or password");
+        // The URL parser refuses user-info before the token binding would.
+        expect(field(view(), "new-project-repo").error).toContain("credential-free");
       });
       expect(mocks.probe).not.toHaveBeenCalled();
       expect(mocks.publicKey).not.toHaveBeenCalled();
