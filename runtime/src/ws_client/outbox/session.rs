@@ -5,6 +5,7 @@ const PREFIX: &str = "metadata.session.v1.";
 const MAX_RECEIPTS: usize = 32_768;
 const MAX_COMMAND_IDS: usize = 32;
 
+/// Scoped to this runtime by the private runtime-specific signal directory.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SessionExecutionKey {
@@ -86,7 +87,6 @@ fn valid_key(k: &SessionExecutionKey) -> bool {
         && crate::engine::is_safe_filename(&k.agent_id)
         && !k.task_id.is_empty()
         && k.task_id.len() <= 256
-        && !k.incarnation.is_nil()
 }
 
 pub(super) fn valid_exact_cwd(s: &str) -> bool {
@@ -123,6 +123,10 @@ fn receipt_key(key: &SessionExecutionKey) -> (String, u64, Uuid) {
 }
 
 impl SessionJournal {
+    pub(super) fn execution(&self, agent: &str) -> Option<&SessionExecution> {
+        self.agents.get(agent).and_then(|a| a.execution.as_ref())
+    }
+
     pub(super) fn load(&mut self, dir: &OwnedFd, name: &str) -> io::Result<bool> {
         if !name.starts_with(PREFIX) {
             return Ok(false);
@@ -203,6 +207,14 @@ impl DurableSignalStore {
             .run(move |o| {
                 if !valid_key(&key) {
                     return Err(redacted_error("invalid session execution key"));
+                }
+                if o.exited
+                    .sidecars
+                    .session_journal
+                    .receipts
+                    .contains_key(&receipt_key(&key))
+                {
+                    return Err(redacted_error("session purge fences this execution"));
                 }
                 let prior = o.exited.sidecars.session_journal.agents.get(&key.agent_id);
                 if let Some(prior) = prior {
@@ -321,6 +333,39 @@ impl DurableSignalStore {
             })
             .await
             .map_err(|_| redacted_error("session purge receipt lookup failed"))?
+    }
+
+    pub(crate) async fn retire_completed_session(
+        &self,
+        key: SessionExecutionKey,
+        locator_revision: Option<Uuid>,
+    ) -> io::Result<()> {
+        self.writer
+            .run(move |o| {
+                let journal = &o.exited.sidecars.session_journal;
+                if !journal.receipts.get(&receipt_key(&key)).is_some_and(|r| {
+                    r.complete && r.execution.key == key && r.locator_revision == locator_revision
+                }) {
+                    return Err(redacted_error(
+                        "session purge must complete before retirement",
+                    ));
+                }
+                if let Some(agent) = journal
+                    .agents
+                    .get(&key.agent_id)
+                    .filter(|a| a.execution.as_ref().is_some_and(|e| e.key == key))
+                {
+                    let mut agent = agent.clone();
+                    agent.execution = None;
+                    o.write_session_entry(Entry::Agent(agent))?;
+                }
+                if let Some(revision) = locator_revision {
+                    o.retire_session_locator(&key.agent_id, revision)?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|_| redacted_error("completed session retirement failed"))?
     }
 
     pub(crate) async fn write_session_purge(

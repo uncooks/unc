@@ -29,19 +29,6 @@ fn key(
     }
 }
 
-fn binding(url: &str, owner: &VerifiedRepoOwner) -> Result<repo::RepoBinding> {
-    #[cfg(any(test, feature = "test-support"))]
-    if url.starts_with('/') && owner.forge_origin == "local" {
-        return Ok(repo::RepoBinding::local(Path::new(url))?);
-    }
-    Ok(repo::RepoBinding::new(
-        url,
-        owner.provider,
-        &owner.forge_origin,
-        &owner.repository_id,
-    )?)
-}
-
 fn session_repo(binding: &repo::RepoBinding) -> SessionRepo {
     SessionRepo {
         endpoint_key: binding.endpoint_key().into(),
@@ -50,7 +37,7 @@ fn session_repo(binding: &repo::RepoBinding) -> SessionRepo {
 }
 
 pub(super) fn spawn_session_repo(git: Option<&GitConfig>) -> Result<Option<SessionRepo>> {
-    git.map(|g| binding(&g.repo_url, &g.verified_owner).map(|b| session_repo(&b)))
+    git.map(|g| repo_binding_for_command(&g.repo_url, &g.verified_owner).map(|b| session_repo(&b)))
         .transpose()
 }
 
@@ -69,7 +56,7 @@ impl SessionHints {
     ) -> Result<Self> {
         let url = url.filter(|u| !u.is_empty());
         let repo = match (url, owner) {
-            (Some(url), Some(owner)) => Some(session_repo(&binding(url, owner)?)),
+            (Some(url), Some(owner)) => Some(session_repo(&repo_binding_for_command(url, owner)?)),
             (_, None) => None,
             (None, Some(_)) => {
                 return Err(RuntimeError::Other(
@@ -103,7 +90,7 @@ impl SessionHints {
                     forge_origin: actual.owner.forge_origin.clone(),
                     repository_id: actual.owner.repository_id.clone(),
                 };
-                binding(route, &owner).is_ok_and(|b| session_repo(&b) == *actual)
+                repo_binding_for_command(route, &owner).is_ok_and(|b| session_repo(&b) == *actual)
             }
             (None, None, _) => true,
             (_, _, None) => false,
@@ -194,7 +181,10 @@ impl RuntimeEngine {
         if let (Some(store), Some(0), Some(incarnation)) =
             (self.signal_tx.durable_store(), generation, incarnation)
         {
-            let repo = session_repo(&binding(&git.repo_url, &git.verified_owner)?);
+            let repo = session_repo(&repo_binding_for_command(
+                &git.repo_url,
+                &git.verified_owner,
+            )?);
             store
                 .record_session_execution(SessionExecution {
                     key: key(agent, task, 0, incarnation),
@@ -357,7 +347,7 @@ impl RuntimeEngine {
         let binding = url
             .filter(|u| !u.is_empty())
             .zip(owner)
-            .map(|(url, owner)| binding(url, owner))
+            .map(|(url, owner)| repo_binding_for_command(url, owner))
             .transpose()?;
         let engine = self.clone();
         blocking_phase(move || {
@@ -477,10 +467,24 @@ impl RuntimeEngine {
                         "session purge address does not match execution".into(),
                     ));
                 }
-                let locator_revision = locator
+                // Purge itself can unlink the scratch cwd. Keep an exact
+                // locator until the final receipt is durable, including when
+                // the only starting evidence was an extant v35 workspace.
+                let locator_revision = if let Some(loc) = locator
                     .as_ref()
                     .filter(|l| l.execution.as_ref() == Some(&execution))
-                    .map(|l| l.revision);
+                {
+                    Some(loc.revision)
+                } else {
+                    let owning_exit = record.filter(|r| key_matches(r, &execution.key));
+                    store
+                        .persist_exact_session_locator(owning_exit, execution.clone())
+                        .await?;
+                    store
+                        .session_locator(agent_id.0.clone())
+                        .await?
+                        .map(|l| l.revision)
+                };
                 let capture_roots = roots.clone();
                 let capture_execution = execution.clone();
                 let targets =
@@ -522,7 +526,7 @@ impl RuntimeEngine {
         let artifact_gate = self.cleanup_artifact_gate.lock().unwrap().clone();
         let transcript = targets.transcript;
         let projects = roots.claude_projects.clone();
-        blocking_phase(move || {
+        git_blocking_phase(move || {
             #[cfg(test)]
             if let Some(gate) = transcript_gate {
                 gate.wait();
@@ -540,7 +544,7 @@ impl RuntimeEngine {
             unlink_target(&roots.agents, targets.agent.as_ref())?;
             unlink_target(&roots.runtime_private, targets.runtime.as_ref())
         };
-        self.with_foreign_reclaim(&agent.0, &foreign, || blocking_phase(cleanup.clone()))
+        self.with_foreign_reclaim(&agent.0, &foreign, || git_blocking_phase(cleanup.clone()))
             .await
     }
 }
@@ -560,11 +564,9 @@ async fn finish_purge_replay(
     store
         .write_session_purge(receipt.clone(), command, fingerprint)
         .await?;
-    if let Some(revision) = receipt.locator_revision {
-        store
-            .retire_locator(receipt.execution.key.agent_id, revision)
-            .await?;
-    }
+    store
+        .retire_completed_session(receipt.execution.key.clone(), receipt.locator_revision)
+        .await?;
     Ok(None)
 }
 
@@ -610,4 +612,354 @@ fn unlink_target(root: &PinnedRoot, target: Option<&DurableRelativePath>) -> Res
         root.sync_directory()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ws_client::DurableSignalStore;
+    use uuid::Uuid;
+
+    struct Fixture {
+        disk: tempfile::TempDir,
+        agent: AgentId,
+        token: Uuid,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            Self {
+                disk: tempfile::tempdir().unwrap(),
+                agent: AgentId::new("84137"),
+                token: Uuid::new_v4(),
+            }
+        }
+
+        async fn engine_at(&self, mount: &str) -> RuntimeEngine {
+            let path = self.disk.path();
+            let repos = path.join(mount);
+            let mut engine = RuntimeEngine::new().with_repos_dir(Some(repos.clone()));
+            engine.cleanup_roots = Some(
+                CleanupRoots::admit_with(&repos, &path.join("claude"), &path.join("codex"))
+                    .unwrap(),
+            );
+            let store = Arc::new(
+                DurableSignalStore::open(path, "01TEST00000000000000000000")
+                    .await
+                    .unwrap(),
+            );
+            engine.install_durable_signal_store(store).await.unwrap();
+            engine
+        }
+
+        async fn launch(
+            &self,
+            engine: &RuntimeEngine,
+            generation: u64,
+            incarnation: Uuid,
+        ) -> (PathBuf, PathBuf) {
+            let roots = engine.cleanup_roots.as_ref().unwrap();
+            let cwd = roots.agents.path().join(&self.agent.0).join("scratch");
+            std::fs::create_dir_all(&cwd).unwrap();
+            let project = crate::adapter::claude_jsonl::project_dir_for_exact_cwd(&cwd);
+            let transcript = roots
+                .claude_projects
+                .path()
+                .join(project.file_name().unwrap());
+            std::fs::create_dir_all(&transcript).unwrap();
+            std::fs::write(transcript.join("sess.jsonl"), b"transcript").unwrap();
+            engine
+                .begin_session_attempt(&self.agent, "task", Some(generation), Some(incarnation))
+                .await
+                .unwrap();
+            engine
+                .record_session_cwd(
+                    &self.agent,
+                    "task",
+                    Some(generation),
+                    Some(incarnation),
+                    None,
+                    &cwd,
+                )
+                .await
+                .unwrap();
+            (cwd, transcript)
+        }
+
+        fn command(&self, task: &str) -> Command {
+            Command::PurgeAgentSession {
+                agent_id: self.agent.clone(),
+                task_id: task.into(),
+                expected_execution_generation: 0,
+                expected_spawn_incarnation_id: self.token,
+                repo_url: None,
+                verified_owner: None,
+                worktree_path: None,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn session_paths_survive_unlink_restart_and_mount_rename_and_replay() {
+        let f = Fixture::new();
+        let engine = f.engine_at("repos").await;
+        let (cwd, transcript) = f.launch(&engine, 0, f.token).await;
+        engine
+            .persist_owned_session_before_removal(&f.agent, Some((0, f.token)), &cwd)
+            .await
+            .unwrap();
+        std::fs::remove_dir(&cwd).unwrap();
+        drop(engine);
+        std::fs::rename(f.disk.path().join("repos"), f.disk.path().join("renamed")).unwrap();
+        let engine = f.engine_at("renamed").await;
+        let metadata = engine
+            .exited_export_metadata(&f.agent, engine.cleanup_roots.as_ref().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(metadata.worktree, Some(cwd));
+        engine
+            .handle_command_with_id(f.command("task"), Some("invalidation"))
+            .await
+            .unwrap();
+        assert!(!transcript.exists());
+        drop(engine); // Simulate ACK loss followed by runtime restart.
+
+        let engine = f.engine_at("renamed").await;
+        let (_, new_transcript) = f.launch(&engine, 1, Uuid::new_v4()).await;
+        let replacement_artifacts = engine
+            .cleanup_roots
+            .as_ref()
+            .unwrap()
+            .runtime_private
+            .path()
+            .join(&f.agent.0);
+        std::fs::create_dir_all(&replacement_artifacts).unwrap();
+        std::fs::write(replacement_artifacts.join("recording"), b"replacement").unwrap();
+        for id in ["invalidation", "direct-delete", "task-retention"] {
+            engine
+                .handle_command_with_id(f.command("task"), Some(id))
+                .await
+                .unwrap();
+        }
+        assert!(new_transcript.join("sess.jsonl").exists());
+        assert!(replacement_artifacts.join("recording").exists());
+        let err = engine
+            .handle_command_with_id(f.command("different-task"), Some("direct-delete"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("conflict"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn session_paths_partial_receipt_retries_only_original_targets() {
+        let _executors = crate::blocking::isolate_test_executors(2, 4);
+        let f = Fixture::new();
+        let engine = f.engine_at("repos").await;
+        let (cwd, transcript) = f.launch(&engine, 0, f.token).await;
+        let path = engine
+            .cleanup_roots
+            .as_ref()
+            .unwrap()
+            .runtime_private
+            .path()
+            .join(&f.agent.0);
+        std::fs::create_dir(&path).unwrap();
+        let aside = path.with_extension("original");
+        let gate = Arc::new(crate::blocking::DelayGate::default());
+        let _release = crate::blocking::ReleaseGateOnDrop(gate.clone());
+        *engine.cleanup_artifact_gate.lock().unwrap() = Some(gate.clone());
+        let purge = tokio::spawn({
+            let engine = engine.clone();
+            let command = f.command("task");
+            async move {
+                engine
+                    .handle_command_with_id(command, Some("partial"))
+                    .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), gate.wait_for_entries(1))
+            .await
+            .unwrap();
+        assert!(!transcript.exists());
+        std::fs::rename(&path, &aside).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        gate.release();
+        assert!(purge.await.unwrap().is_err());
+        assert!(path.exists());
+        assert!(!cwd.exists());
+        assert!(engine
+            .signal_tx
+            .durable_store()
+            .unwrap()
+            .session_locator(f.agent.0.clone())
+            .await
+            .unwrap()
+            .is_some());
+        // Restore the exact target and prove recovery from the pending receipt,
+        // not from re-snapshotting the current namespace.
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(aside, &path).unwrap();
+        drop(engine);
+        let engine = f.engine_at("repos").await;
+        engine
+            .handle_command_with_id(f.command("task"), Some("partial"))
+            .await
+            .unwrap();
+        assert!(!path.exists());
+        assert!(engine
+            .signal_tx
+            .durable_store()
+            .unwrap()
+            .session_locator(f.agent.0.clone())
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn session_paths_same_checkout_new_execution_fences_first_purge() {
+        let f = Fixture::new();
+        let engine = f.engine_at("repos").await;
+        let (_, transcript) = f.launch(&engine, 0, f.token).await;
+        let same_generation_replacement = Uuid::new_v4();
+        let (cwd, _) = f.launch(&engine, 0, same_generation_replacement).await;
+        let artifact = cwd.parent().unwrap().join("retained");
+        std::fs::write(&artifact, b"replacement").unwrap();
+        drop(engine);
+        let engine = f.engine_at("repos").await;
+        let error = engine
+            .handle_command_with_id(f.command("task"), Some("late"))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("fenced"), "{error}");
+        assert!(transcript.exists());
+        assert_eq!(std::fs::read(artifact).unwrap(), b"replacement");
+    }
+
+    #[tokio::test]
+    async fn session_paths_unknown_history_is_not_never_launched() {
+        let f = Fixture::new();
+        let engine = f.engine_at("repos").await;
+        let roots = engine.cleanup_roots.as_ref().unwrap();
+        let relative = Path::new(&f.agent.0).join("scratch");
+        std::fs::create_dir_all(roots.agents.path().join(&relative)).unwrap();
+        let witness = RuntimeEngine::durable_relative_path(
+            &roots.agents,
+            &relative,
+            roots.agents.directory_identity(&relative).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_dir(roots.agents.path().join(&relative)).unwrap();
+        let generation = Some(0);
+        let incarnation = Some(f.token);
+        let retired = RuntimeEngine::exited_agent_record(
+            &f.agent,
+            generation,
+            incarnation,
+            &Signal::AgentExited {
+                agent_id: f.agent.clone(),
+                execution_generation: generation,
+                spawn_incarnation_id: incarnation,
+                exit_code: Some(0),
+                signal: None,
+                exit_reason: ExitReason::Clean,
+            },
+            true,
+            Some(witness),
+            None,
+            None,
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        engine.exited_agents.write().await.insert(
+            CleanupExecutionKey {
+                agent_id: f.agent.clone(),
+                execution_generation: generation,
+                spawn_incarnation_id: incarnation,
+            },
+            retired,
+        );
+        let store = engine.signal_tx.durable_store().unwrap();
+        store.register_agent_task(&f.agent.0, "task").await.unwrap();
+        let mut command = f.command("task");
+        if let Command::PurgeAgentSession { worktree_path, .. } = &mut command {
+            *worktree_path = Some(roots.agents.path().join(relative).to_str().unwrap().into());
+        }
+        let error = engine
+            .handle_command_with_id(command, Some("historical"))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("cwd cannot be proven"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_paths_only_positive_initial_no_launch_proof_allows_purge_without_cwd() {
+        let f = Fixture::new();
+        let engine = f.engine_at("repos").await;
+        let owner = VerifiedRepoOwner {
+            provider: crate::types::GitProviderKind::Gitlab,
+            forge_origin: "https://forge.example".into(),
+            repository_id: "51".into(),
+        };
+        let git = GitConfig {
+            repo_url: "https://forge.example/o/r.git".into(),
+            verified_owner: owner,
+            git_token: crate::kbs::SecretString::new("".into()),
+            auth_scheme: None,
+            worktree: WorktreeKind::Detached {
+                parent_branch: "main".into(),
+            },
+            user_name: None,
+            user_email: None,
+        };
+        let failed_resume = AgentId::new("84138");
+        let resume_token = Uuid::new_v4();
+        engine
+            .begin_session_attempt(&failed_resume, "task", Some(1), Some(resume_token))
+            .await
+            .unwrap();
+        engine
+            .record_prelaunch_no_session(&failed_resume, "task", Some(1), Some(resume_token), &git)
+            .await
+            .unwrap();
+        assert!(engine
+            .purge_session(
+                failed_resume,
+                "task".into(),
+                1,
+                resume_token,
+                SessionHints::new(None, None, None).unwrap(),
+                Some("failed-resume".into())
+            )
+            .await
+            .is_err());
+
+        engine
+            .begin_session_attempt(&f.agent, "task", Some(0), Some(f.token))
+            .await
+            .unwrap();
+        engine
+            .record_prelaunch_no_session(&f.agent, "task", Some(0), Some(f.token), &git)
+            .await
+            .unwrap();
+        let artifact = engine
+            .cleanup_roots
+            .as_ref()
+            .unwrap()
+            .runtime_private
+            .path()
+            .join(&f.agent.0);
+        std::fs::create_dir(&artifact).unwrap();
+        drop(engine);
+        let engine = f.engine_at("repos").await;
+        engine
+            .handle_command_with_id(f.command("task"), Some("never-launched"))
+            .await
+            .unwrap();
+        assert!(!artifact.exists());
+    }
 }
