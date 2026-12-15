@@ -1,4 +1,5 @@
 import { commitGitSync } from "@/server/engine/git-sync-action";
+import { repositorySetup, repositorySetupInput } from "@/server/trpc/task-repository-read";
 import { lockNormalTaskCreation } from "@/server/db/normal-work-authority";
 import {
   readPinnedRepositoryReadiness,

@@ -743,13 +743,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
   }
   checkBranch(branch: string) {
     return this.run(
-      {
-        type: "checkBranch",
-        branch,
-        ...(this.snapshot.remote?.remoteId
-          ? { expectedRepositoryId: this.expectedRepositoryId() }
-          : {}),
-      },
+      { type: "checkBranch", branch, ...this.frozenPermissionIdentity() },
       providerOpResultSchemas.checkBranch,
     );
   }
@@ -1758,6 +1752,7 @@ function checkRemoteOperation(anchor: RemoteAnchor, op: ProviderOperation) {
   } else if (
     (op.type === "checkUserPushAccess" ||
       op.type === "checkBranch" ||
+      op.type === "listRepoFiles" ||
       op.type === "branch_rules" ||
       op.type === "getPullRequest" ||
       op.type === "findPullRequests") &&

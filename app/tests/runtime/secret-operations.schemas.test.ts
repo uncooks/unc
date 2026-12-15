@@ -11,6 +11,7 @@ import {
   providerOpResultSchemas,
   providerOperationCapability,
   REPOSITORY_BOUND_BRANCHES_CAPABILITY,
+  REPOSITORY_EDITOR_READS_CAPABILITY,
   RUNTIME_PROTOCOL_VERSION,
   RUNTIME_SIGNAL_EXECUTION_IDENTITY,
   RUNTIME_SIGNAL_PROJECTION_STREAM,
@@ -663,9 +664,13 @@ describe("secret-consuming runtime operation schemas", () => {
     expect(runtimeCommandBodySchema.safeParse({ ...command, deadlineMs: -1 }).success).toBe(false);
   });
 
-  it.each([samples.checkBranch[0], samples.pushBranch[0]])(
-    "keeps $type legacy omission distinct from an explicit repository ID",
-    (op) => {
+  it.each([
+    [samples.checkBranch[0], REPOSITORY_BOUND_BRANCHES_CAPABILITY],
+    [samples.pushBranch[0], REPOSITORY_BOUND_BRANCHES_CAPABILITY],
+    [samples.listRepoFiles[0], REPOSITORY_EDITOR_READS_CAPABILITY],
+  ] as const)(
+    "keeps %j legacy omission distinct from an explicit repository ID",
+    (op, capability) => {
       const command = providerCommand(op);
       expect(runtimeCommandBodySchema.parse(command)).toEqual(command);
       expect(providerOperationCapability(op)).toBeUndefined();
@@ -675,7 +680,7 @@ describe("secret-consuming runtime operation schemas", () => {
         ...command,
         op: bound,
       });
-      expect(providerOperationCapability(bound)).toBe(REPOSITORY_BOUND_BRANCHES_CAPABILITY);
+      expect(providerOperationCapability(bound)).toBe(capability);
 
       for (const id of [null, 1, "", "0", "01", "-1", "1\n", "1".repeat(21)]) {
         expect(
