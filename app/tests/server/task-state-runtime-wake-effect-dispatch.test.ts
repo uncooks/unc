@@ -73,6 +73,7 @@ import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle"
 import { FIXTURE_GIT_ROUTE, scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
 
 let db: TestDb;
+let restoreForgeProbe: () => void;
 let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
 
 beforeAll(async () => {
@@ -87,7 +88,7 @@ beforeEach(() => {
   runtimeMocks.authority = null;
   runtimeMocks.sendCommandWithAck.mockReset();
   // Keep the forge result independent of the SpawnAgent socket send under test.
-  vi.spyOn(RuntimeGitProvider.prototype, "probe").mockImplementation(function (
+  const forgeProbe = vi.spyOn(RuntimeGitProvider.prototype, "probe").mockImplementation(function (
     this: RuntimeGitProvider,
   ) {
     const { provider, repoUrl } = this.repository;
@@ -102,6 +103,7 @@ beforeEach(() => {
       repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
     });
   });
+  restoreForgeProbe = () => forgeProbe.mockRestore();
 });
 
 afterEach(() => {
@@ -661,7 +663,7 @@ describe("runtime_wake SpawnAgent dispatch", () => {
   });
 
   it("sends the effect ULID unchanged in the real protocol envelope across a proven no-send retry", async () => {
-    vi.mocked(RuntimeGitProvider.prototype.probe).mockRestore();
+    restoreForgeProbe();
     const fixture = await insertWakeEffect();
     const outbound: ControlPlaneToRuntimeMessage[] = [];
     runtimeMocks.sendCommandWithAck.mockImplementation(
