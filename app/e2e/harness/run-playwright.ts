@@ -12,6 +12,7 @@ import {
   accountSubdomainsScenario,
   selectAccountSubdomains,
 } from "./account-subdomains";
+import { selectRemoteScenario } from "./remote-scenarios";
 import {
   acquireLaunchLock,
   claimPort,
@@ -101,6 +102,9 @@ async function main() {
   const args = process.argv.slice(2);
   const explicitScenario = accountSubdomainsScenario();
   if (!explicitScenario) selectAccountSubdomains(args);
+  // After the tenant selection, so it can refuse the combination, and before the
+  // server key, CA and ports are derived.
+  selectRemoteScenario(args);
   process.exitCode = await runPlaywright(args);
   if (process.exitCode !== 0 || explicitScenario || !accountSubdomainsScenario()) return;
 

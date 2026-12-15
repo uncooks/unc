@@ -26,6 +26,9 @@ interface ElementProps {
   submitTestId?: string;
   label?: string;
   className?: string;
+  onFocusCapture?: () => void;
+  onBlur?: () => void;
+  error?: string | null;
 }
 interface RemotesViewFixture {
   projectId: string;
@@ -332,6 +335,7 @@ interface FieldControl {
   onChange: (next: string) => void;
   disabled: boolean;
   error: string | null;
+  value?: string;
 }
 function field(tree: ReactNode, testId: string): FieldControl {
   const node = jsxNodes<FieldControl>(tree).find((entry) => entry.props.testId === testId);
@@ -1324,7 +1328,7 @@ function coverageAnswers(answers: Map<string, { data?: object; at: number; error
 }
 
 function statusOf(tree: ReactNode, testId: string): ReactNode {
-  const row = jsxNodes<{ testId?: string; status?: ReactNode }>(tree).find(
+  const row = jsxNodes<{ children?: ReactNode; testId?: string; status?: ReactNode }>(tree).find(
     (node) => node.props.testId === testId,
   );
   if (!row) throw new Error(`${testId} missing`);
@@ -1436,7 +1440,7 @@ describe("project remotes contract", () => {
       expect(mocks.remotes.createForAccount).not.toHaveBeenCalled();
 
       mocks.surfacesQuery = { data: undefined, isPending: false, error: new Error("offline") };
-      const retry = jsxNodes<{ onRetry?: () => void }>(view()).find(
+      const retry = jsxNodes<{ children?: ReactNode; onRetry?: () => void }>(view()).find(
         (node) => node.type === RemoteSurfacesRetry,
       );
       expect(retry).toBeDefined();
@@ -1484,9 +1488,11 @@ describe("project remotes contract", () => {
           repoUrl: COVERED_URL,
         });
       });
-      const notice = jsxNodes<{ testId?: string; failure?: { message?: string } }>(view()).find(
-        (node) => node.props.testId === "new-project-verification-error",
-      );
+      const notice = jsxNodes<{
+        children?: ReactNode;
+        testId?: string;
+        failure?: { message?: string };
+      }>(view()).find((node) => node.props.testId === "new-project-verification-error");
       expect(notice?.props.failure?.message).toBe(
         "Repository setup changed. Reload and verify again.",
       );
@@ -1534,9 +1540,11 @@ describe("project remotes contract", () => {
         expect(mocks.remotes.probe).toHaveBeenCalledOnce();
       });
       await Promise.resolve();
-      const notice = jsxNodes<{ testId?: string; failure?: { kind: string } }>(view()).find(
-        (node) => node.props.testId === "new-project-verification-error",
-      );
+      const notice = jsxNodes<{
+        children?: ReactNode;
+        testId?: string;
+        failure?: { kind: string };
+      }>(view()).find((node) => node.props.testId === "new-project-verification-error");
       expect(notice?.props.failure?.kind).toBe(kind);
       if (kind === "access") {
         const rendered = renderFunction(notice);
@@ -1957,9 +1965,9 @@ describe("project remotes contract", () => {
       find(view(), (props) => props["data-testid"] === "project-remote-attach-open").onClick?.();
       const formMount = harness.mount();
       const form = () => formMount(() => renderFunction(mocks.content));
-      expect(jsxNodes(form()).some((node) => node.props.testId === "project-remote-name")).toBe(
-        false,
-      );
+      // A first repository takes the server's name: no name field.
+      expect(hasTestId(form(), "project-remote-name")).toBe(false);
+      expect(hasTestId(form(), "project-remote-form")).toBe(true);
       field(form(), "project-remote-url-input").onChange(COVERED_URL);
       submit(form());
       await vi.waitFor(() => {

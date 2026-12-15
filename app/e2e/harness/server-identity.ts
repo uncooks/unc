@@ -13,6 +13,7 @@ import {
   accountSubdomainsRollback,
   accountSubdomainsScenario,
 } from "./account-subdomains";
+import { remoteScenario } from "./remote-scenarios";
 
 /**
  * Single source of truth for "which server does this e2e run own?".
@@ -417,7 +418,9 @@ export function serverKey(appRoot: string = resolveAppRoot()): string {
     : accountSubdomainsScenario()
       ? "#account-subdomains"
       : "";
-  return `${appRoot}#${e2eDbMode()}#${slackOriginScenario()}${tenant}${realGit}`;
+  const scenario = remoteScenario();
+  const remote = scenario === null ? "" : `#remote-${scenario}`;
+  return `${appRoot}#${e2eDbMode()}#${slackOriginScenario()}${tenant}${remote}${realGit}`;
 }
 
 /** Stable CA storage for the server identified by `key`. */
