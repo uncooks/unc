@@ -3098,7 +3098,7 @@ async fn await_response_controlled(
                 } => {
                     match message {
                         Some(SupervisorMsg::Stop { .. }) | None => {
-                            ctx.stop_requested.store(true, std::sync::atomic::Ordering::Release);
+                            ctx.note_stop_requested();
                             return Err(AwaitResponseError::Transport("establishment stopped".into()));
                         }
                         Some(SupervisorMsg::Input { text, triggering_event_id, delivery_attempt_id }) => {
