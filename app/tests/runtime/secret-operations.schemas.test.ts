@@ -191,6 +191,7 @@ const samples = {
       repoUrl: "https://github.com/o/r",
       owner: { userId: "42", login: "octocat", email: null },
       expiresAt: null,
+      membershipExpiresAt: null,
     },
   ],
   checkBranch: [{ type: "checkBranch", branch: "main" }, { exists: true }],
@@ -483,6 +484,55 @@ describe("secret-consuming runtime operation schemas", () => {
     ]) {
       expect(result.safeParse({ ok: true, value: invalid }).success).toBe(false);
     }
+  });
+
+  it("requires a nullable UTC membership deadline separate from PAT expiry", () => {
+    const [, github] = samples.verifyGitPatRepository;
+    const result = providerOpResultSchemas.verifyGitPatRepository;
+    const gitlab = {
+      ...github,
+      gitProvider: "gitlab",
+      repoUrl: "https://gitlab.example/o/r",
+      expiresAt: "2030-01-01T00:00:00Z",
+      membershipExpiresAt: "2029-12-01T00:00:00Z",
+    };
+    expect(result.parse({ ok: true, value: gitlab })).toEqual({ ok: true, value: gitlab });
+    expect(
+      result.safeParse({ ok: true, value: { ...gitlab, membershipExpiresAt: null } }).success,
+    ).toBe(true);
+    for (const membershipExpiresAt of [undefined, "2029-12-01", "2029-12-01T00:00:00+00:00", 0]) {
+      expect(
+        result.safeParse({ ok: true, value: { ...gitlab, membershipExpiresAt } }).success,
+      ).toBe(false);
+    }
+    expect(
+      result.safeParse({
+        ok: true,
+        value: { ...github, membershipExpiresAt: gitlab.membershipExpiresAt },
+      }).success,
+    ).toBe(false);
+  });
+
+  it("requires repository identity and a UTC deadline for a membership expiry denial", () => {
+    const result = providerOpResultSchemas.verifyGitPatRepository;
+    const value = {
+      denied: "membership_expired",
+      repoId: "17",
+      membershipExpiresAt: "2020-12-01T00:00:00Z",
+    };
+    expect(result.parse({ ok: true, value })).toEqual({ ok: true, value });
+    for (const invalid of [
+      { denied: value.denied },
+      { ...value, repoId: undefined },
+      { ...value, repoId: "0" },
+      { ...value, membershipExpiresAt: undefined },
+      { ...value, membershipExpiresAt: null },
+      { ...value, membershipExpiresAt: "2020-12-01" },
+      { ...value, membershipExpiresAt: "2020-12-01T00:00:00+00:00" },
+      { ...value, diagnostic: "unexpected" },
+      { ...value, denied: "write_denied" },
+    ])
+      expect(result.safeParse({ ok: true, value: invalid }).success).toBe(false);
   });
 
   it("requires an immutable repository id for publication operations", () => {

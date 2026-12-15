@@ -130,10 +130,31 @@ export function readPatRows(db: AppDbOrTx, input: PatRowsInput) {
 }
 
 type PatRow = Awaited<ReturnType<typeof readPatRows>>[number];
+type PatCoverageEntry = ReturnType<typeof parseVerifiedPatCoverage>[number];
+
+export function patMembershipExpired(entry: PatCoverageEntry, nowMs: number): boolean {
+  const expiry = entry.membershipExpiresAt;
+  return expiry != null && Date.parse(expiry) <= nowMs;
+}
+
+function effectiveExpiry(tokenExpiresAt: string | null, entry: PatCoverageEntry): string | null {
+  const membershipExpiresAt = entry.membershipExpiresAt ?? null;
+  if (tokenExpiresAt === null) return membershipExpiresAt;
+  if (membershipExpiresAt === null) return tokenExpiresAt;
+  return Date.parse(tokenExpiresAt) <= Date.parse(membershipExpiresAt)
+    ? tokenExpiresAt
+    : membershipExpiresAt;
+}
 
 export function readPatSnapshot(row: PatRow) {
   const config = parsePatConfig(row.config);
   const coverage = parseVerifiedPatCoverage(row);
+  const currentMemberships = coverage.filter((entry) => !patMembershipExpired(entry, row.nowMs));
+  const membershipStatus = !currentMemberships.length
+    ? "membership_expired"
+    : currentMemberships.length < coverage.length
+      ? "partially_verified"
+      : "verified";
   const expiryMs = config?.expiresAt == null ? null : Date.parse(config.expiresAt);
   const validKey =
     !row.retireRequestedAt && (row.keyStatus === "active" || row.keyStatus === "retiring");
@@ -146,8 +167,10 @@ export function readPatSnapshot(row: PatRow) {
           ? "unhealthy"
           : !coverage.length || !config?.origin.startsWith("https://") || !validKey
             ? "unverified"
-            : "verified";
-  return { config, coverage, status } as const;
+            : membershipStatus;
+  const eligibleCoverage =
+    status === "verified" || status === "partially_verified" ? currentMemberships : [];
+  return { config, coverage, eligibleCoverage, status } as const;
 }
 
 interface CandidateScope {
@@ -168,7 +191,7 @@ type CandidateTarget =
 
 interface AccountPatCandidate {
   integrationId: string;
-  coverage: ReturnType<typeof parseVerifiedPatCoverage>[number];
+  coverage: PatCoverageEntry;
   coverageFence: CoverageFence;
   envelope: SealedEnvelope;
   secretId: string;
@@ -196,9 +219,8 @@ export async function readEligibleAccountPats(db: AppDbOrTx, input: CandidateTar
   });
   const result: AccountPatCandidate[] = [];
   for (const row of rows) {
-    const { config, status, coverage } = readPatSnapshot(row);
+    const { config, eligibleCoverage } = readPatSnapshot(row);
     if (
-      status !== "verified" ||
       !config ||
       config.provider !== input.provider ||
       config.origin !== input.origin ||
@@ -209,7 +231,7 @@ export async function readEligibleAccountPats(db: AppDbOrTx, input: CandidateTar
       !row.updatedAt
     )
       continue;
-    const match = coverage.find((entry) =>
+    const match = eligibleCoverage.find((entry) =>
       input.forgeRepoId !== undefined
         ? entry.forgeRepoId === input.forgeRepoId
         : entry.repoUrlKey === input.repoUrlKey,
@@ -236,7 +258,7 @@ export async function readEligibleAccountPats(db: AppDbOrTx, input: CandidateTar
       envelope: envelope.data,
       secretId: row.secretId,
       secretUpdatedAt: row.updatedAt,
-      expiresAt: config.expiresAt,
+      expiresAt: effectiveExpiry(config.expiresAt, match),
     });
   }
   return result;

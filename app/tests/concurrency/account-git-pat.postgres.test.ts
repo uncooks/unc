@@ -2,7 +2,7 @@ import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { gitTokenBinding } from "@/lib/sealed-secret";
 import { setTestDb } from "@/server/db/client";
-import { gitPatConfigSchema } from "@/server/db/json-types";
+import { gitPatConfigSchema, gitPatCoverageSchema } from "@/server/db/json-types";
 import {
   accountIntegrationProjects,
   accountIntegrations,
@@ -49,6 +49,9 @@ vi.mock("@/server/runtime/commands", async (original) => {
 const ORIGIN = "https://github.com";
 const REPO = `${ORIGIN}/team/app`;
 const OTHER_REPO = `${ORIGIN}/team/other`;
+const GITLAB_ORIGIN = "https://gitlab.example";
+const GITLAB_REPO = `${GITLAB_ORIGIN}/team/subgroup/app`;
+const GITLAB_SIBLING = `${GITLAB_ORIGIN}/team/subgroup/other`;
 const PROJECT = "pat-project";
 const OTHER_PROJECT = "pat-other-project";
 const TOKEN = "synthetic-pat-first";
@@ -59,18 +62,26 @@ const conflict = { code: "CONFLICT", message: "git_pat_changed" };
 const forbidden = { code: "FORBIDDEN", message: "git_pat_admin_required" };
 
 type Denial = "write_denied" | "public_write_unverified";
-type Verification = { denied: Denial } | { expiresAt: string | null };
+type Verification =
+  | { denied: Denial }
+  | {
+      expiresAt: string | null;
+      membershipExpiresAt: string | null;
+    };
 
 describePostgres("account Git PAT authority races", () => {
   let env: PostgresTestEnv;
   let reader: PostgresSession;
   let writer: PostgresSession;
   let holder: PostgresSession;
-  let nextProof: ((reply: Verification) => Promise<Verification>) | undefined;
+  let nextProof:
+    | { repoUrl: string; resolve(reply: Verification): Promise<Verification> }
+    | undefined;
   let expiresAt: string | null;
+  let membershipExpiresAt: string | null;
 
-  function sign(value: string) {
-    return sealTestSecret(writer.db, accountId, value, gitTokenBinding(ORIGIN));
+  function sign(value: string, origin = ORIGIN) {
+    return sealTestSecret(writer.db, accountId, value, gitTokenBinding(origin));
   }
 
   beforeEach(async () => {
@@ -101,6 +112,7 @@ describePostgres("account Git PAT authority races", () => {
     await connectTestRuntime(writer.db, runtimeId);
     nextProof = undefined;
     expiresAt = null;
+    membershipExpiresAt = null;
     vi.mocked(sendRuntimeCommand).mockReset();
     vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
       const command = args[1];
@@ -108,13 +120,19 @@ describePostgres("account Git PAT authority races", () => {
         throw new Error(`Unexpected runtime command: ${command.type}`);
       }
       const ack = await acceptRuntimeCommand(...args);
-      const repoId = command.repoUrl === REPO ? "41" : command.repoUrl === OTHER_REPO ? "42" : null;
+      const primary = command.repoUrl === REPO || command.repoUrl === GITLAB_REPO;
+      const sibling = command.repoUrl === OTHER_REPO || command.repoUrl === GITLAB_SIBLING;
+      const repoId = primary ? "41" : sibling ? "42" : null;
       if (!repoId) throw new Error("No fixture for requested repository");
       if (command.op.expectedRepositoryId !== undefined)
         expect(command.op.expectedRepositoryId).toBe(repoId);
-      const pause = nextProof;
-      nextProof = undefined;
-      const reply = pause ? await pause({ expiresAt }) : { expiresAt };
+      const proof = {
+        expiresAt,
+        membershipExpiresAt: command.provider === "gitlab" && primary ? membershipExpiresAt : null,
+      };
+      const pause = nextProof?.repoUrl === command.repoUrl ? nextProof : undefined;
+      if (pause) nextProof = undefined;
+      const reply = pause ? await pause.resolve(proof) : proof;
       return {
         ...ack,
         result: {
@@ -123,11 +141,11 @@ describePostgres("account Git PAT authority races", () => {
             "denied" in reply
               ? reply
               : {
-                  gitProvider: "github",
+                  gitProvider: command.provider,
                   repoId,
                   repoUrl: command.repoUrl,
                   owner: { userId: "100", login: "operator", email: null },
-                  expiresAt: reply.expiresAt,
+                  ...reply,
                 },
         },
       };
@@ -164,18 +182,21 @@ describePostgres("account Git PAT authority races", () => {
     return { row, secret, grants };
   }
 
-  async function create() {
+  async function create(gitProvider: "github" | "gitlab" = "github") {
+    const github = gitProvider === "github";
     const { integrationId } = await createGitPat(writer.db, {
       accountId,
       actorUserId,
-      gitProvider: "github",
-      repoUrls: [REPO],
-      token: await sign(TOKEN),
+      gitProvider,
+      repoUrls: github ? [REPO] : [GITLAB_REPO, GITLAB_SIBLING],
+      token: await sign(TOKEN, github ? ORIGIN : GITLAB_ORIGIN),
       access: { mode: "selected_projects", projectIds: [PROJECT] },
     });
     const { row } = await snapshot(integrationId);
     if (!row) throw new Error("PAT creation did not publish an integration");
-    expect(row.coverage).toEqual([expect.objectContaining({ forgeRepoId: "41" })]);
+    expect(gitPatCoverageSchema.parse(row.coverage).map(({ forgeRepoId }) => forgeRepoId)).toEqual(
+      github ? ["41"] : ["41", "42"],
+    );
     return {
       accountId,
       actorUserId,
@@ -191,17 +212,26 @@ describePostgres("account Git PAT authority races", () => {
     baseline: Baseline,
     compete: (finishProof: () => void, refresh: ReturnType<typeof refreshGitPat>) => Promise<void>,
     denial?: Denial,
+    repoUrl = REPO,
   ) {
     const gate = makeGate();
-    nextProof = async (defaultReply) => {
-      gate.arrive();
-      await gate.released;
-      return denial ? { denied: denial } : defaultReply;
+    nextProof = {
+      repoUrl,
+      async resolve(defaultReply) {
+        gate.arrive();
+        await gate.released;
+        return denial ? { denied: denial } : defaultReply;
+      },
     };
     const refresh = refreshGitPat(reader.db, baseline);
     try {
       await awaitGateBeforeSettle(gate, refresh, "PAT proof");
-      expect(vi.mocked(sendRuntimeCommand).mock.lastCall?.[1]).toMatchObject({
+      const command = vi
+        .mocked(sendRuntimeCommand)
+        .mock.calls.findLast(
+          ([, cmd]) => cmd.type === "ProviderOp" && cmd.repoUrl === repoUrl,
+        )?.[1];
+      expect(command).toMatchObject({
         op: { type: "verifyGitPatRepository", expectedRepositoryId: "41" },
       });
       await assertSessionConnectionFree(reader);
@@ -386,12 +416,19 @@ describePostgres("account Git PAT authority races", () => {
       CREATE FUNCTION pat_test_clock.clock_timestamp() RETURNS timestamptz LANGUAGE SQL AS
       $$ SELECT pg_catalog.to_timestamp(last_value / 1000.0) FROM pat_test_clock.millis $$
     `);
+    await writer.query(`
+      CREATE FUNCTION pat_test_clock.statement_timestamp() RETURNS timestamptz LANGUAGE SQL AS
+      $$ SELECT pat_test_clock.clock_timestamp() $$
+    `);
     const moveClock = (ms: number) =>
       writer.query("SELECT setval('pat_test_clock.millis', $1::bigint)", [ms]);
     await moveClock(now);
     await reader.query("SET search_path TO pat_test_clock, public, pg_catalog");
-    const [clock] = await reader.query<{ at: Date }>("SELECT clock_timestamp() AS at");
+    const [clock] = await reader.query<{ at: Date; statement: Date }>(
+      "SELECT clock_timestamp() AS at, statement_timestamp() AS statement",
+    );
     expect(clock?.at.getTime()).toBe(now);
+    expect(clock?.statement.getTime()).toBe(now);
     return moveClock;
   }
 
@@ -457,6 +494,122 @@ describePostgres("account Git PAT authority races", () => {
       });
     },
   );
+
+  function gitlabCandidates(forgeRepoId: string) {
+    return readEligibleAccountPats(reader.db, {
+      accountId,
+      projectId: PROJECT,
+      provider: "gitlab",
+      origin: GITLAB_ORIGIN,
+      forgeRepoId,
+    });
+  }
+
+  it("settles a newly learned GitLab membership deadline without dropping live sibling coverage", async () => {
+    const now = Date.now();
+    const expiry = now + 60 * 60_000;
+    const deadline = new Date(expiry).toISOString();
+    const moveClock = await installReadClock(now);
+    const tokenExpiry = new Date(expiry + 60 * 60_000).toISOString();
+    expiresAt = tokenExpiry;
+    const baseline = await create("gitlab");
+    const before = await snapshot(baseline.integrationId);
+    expect(await gitlabCandidates("41")).toEqual([
+      expect.objectContaining({ integrationId: baseline.integrationId, expiresAt: tokenExpiry }),
+    ]);
+
+    membershipExpiresAt = deadline;
+    await withPendingRefresh(
+      baseline,
+      async (finishProof, refresh) => {
+        await holder.query("BEGIN");
+        try {
+          await holder.query("SELECT id FROM account_integrations WHERE id = $1 FOR UPDATE", [
+            baseline.integrationId,
+          ]);
+          finishProof();
+          expect(await env.waitUntilBlocked(reader, { operation: refresh })).toContain(holder.pid);
+          await moveClock(expiry);
+          await holder.query("COMMIT");
+          await expect(refresh).rejects.toMatchObject({
+            code: "PRECONDITION_FAILED",
+            message: "git_pat_membership_expired",
+          });
+          const current = await snapshot(baseline.integrationId);
+          expect(current.row).toMatchObject({
+            config: {
+              expiresAt: tokenExpiry,
+              refreshSeq: gitPatConfigSchema.parse(before.row?.config).refreshSeq + 1,
+            },
+            lifecycleRevision: baseline.lifecycleRevision + 1,
+            accessRevision: baseline.accessRevision,
+            healthError: null,
+            healthCheckedAt: before.row?.healthCheckedAt,
+          });
+          expect(current.row?.coverage).toEqual(
+            gitPatCoverageSchema
+              .parse(before.row?.coverage)
+              .map((entry) =>
+                entry.forgeRepoId === "41" ? { ...entry, membershipExpiresAt: deadline } : entry,
+              ),
+          );
+          expect(current.secret).toEqual(before.secret);
+          expect(current.grants).toEqual(before.grants);
+          expect(await gitlabCandidates("41")).toEqual([]);
+          expect(await gitlabCandidates("42")).toEqual([
+            expect.objectContaining({
+              integrationId: baseline.integrationId,
+              expiresAt: tokenExpiry,
+            }),
+          ]);
+        } finally {
+          await holder.query("ROLLBACK");
+        }
+      },
+      undefined,
+      GITLAB_REPO,
+    );
+  });
+
+  it("cannot use stale GitLab renewal evidence to reinstate expired membership coverage", async () => {
+    const now = Date.now();
+    const expiry = now + 60 * 60_000;
+    const deadline = new Date(expiry).toISOString();
+    const tokenExpiry = new Date(expiry + 60 * 60_000).toISOString();
+    const moveClock = await installReadClock(now);
+    expiresAt = tokenExpiry;
+    const baseline = await create("gitlab");
+    // The parked response attests no deadline; a fresher refresh learns a deadline.
+    await withPendingRefresh(
+      baseline,
+      async (finishProof, refresh) => {
+        membershipExpiresAt = deadline;
+        await refreshGitPat(writer.db, baseline);
+        const winner = await snapshot(baseline.integrationId);
+        expect(winner.row?.coverage).toEqual([
+          expect.objectContaining({ forgeRepoId: "41", membershipExpiresAt: deadline }),
+          expect.objectContaining({ forgeRepoId: "42", membershipExpiresAt: null }),
+        ]);
+        expect(await gitlabCandidates("41")).toEqual([
+          expect.objectContaining({ integrationId: baseline.integrationId, expiresAt: deadline }),
+        ]);
+        await moveClock(expiry);
+        expect(await gitlabCandidates("41")).toEqual([]);
+        finishProof();
+        await expect(refresh).rejects.toMatchObject(conflict);
+        expect(await snapshot(baseline.integrationId)).toEqual(winner);
+        expect(await gitlabCandidates("41")).toEqual([]);
+        expect(await gitlabCandidates("42")).toEqual([
+          expect.objectContaining({
+            integrationId: baseline.integrationId,
+            expiresAt: tokenExpiry,
+          }),
+        ]);
+      },
+      undefined,
+      GITLAB_REPO,
+    );
+  });
 
   it("does not resurrect a removed integration, slot or grant after a late success", async () => {
     const baseline = await create();

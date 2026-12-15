@@ -116,7 +116,15 @@ describe("runtime command dispatch", () => {
       const secret = "sentinel-must-not-leak-from-verification-ack";
       const otherDiagnostic = "legacy-probe-ack-error";
       let commands = 0;
-      let mode: "reject" | "outer" | "typed" = "reject";
+      const gitlabProof = {
+        gitProvider: "gitlab",
+        repoId: "7",
+        repoUrl: "https://gitlab.example/o/r",
+        owner: { userId: "42", login: "owner", email: null },
+        expiresAt: "2030-01-01T00:00:00Z",
+        membershipExpiresAt: "2029-12-01T00:00:00Z",
+      };
+      let mode: "reject" | "outer" | "typed" | "verified" = "reject";
       ws.on("message", (raw) => {
         const parsed = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(wsRawToUtf8(raw)));
         if (!parsed.success || parsed.data.command.type !== "ProviderOp") return;
@@ -138,10 +146,12 @@ describe("runtime command dispatch", () => {
                   result:
                     mode === "typed"
                       ? { ok: true, value: { denied: "public_write_unverified" } }
-                      : {
-                          ok: false,
-                          error: { class: "unauthorized", message: secret, diagnostic: secret },
-                        },
+                      : mode === "verified"
+                        ? { ok: true, value: gitlabProof }
+                        : {
+                            ok: false,
+                            error: { class: "unauthorized", message: secret, diagnostic: secret },
+                          },
                 }
               : {}),
           }),
@@ -172,6 +182,22 @@ describe("runtime command dispatch", () => {
       await expect(provider.verifyGitPatRepository("7")).resolves.toEqual({
         denied: "public_write_unverified",
       });
+      const { envelope: gitlabEnvelope } = await sealTestSecret(
+        db,
+        accountId,
+        "sample-gitlab-pat",
+        gitTokenBinding(gitlabProof.repoUrl),
+      );
+      const gitlab = await createGitProviderForSnapshot(db, {
+        accountId,
+        provider: "gitlab",
+        repoUrl: gitlabProof.repoUrl,
+        envelope: gitlabEnvelope,
+        actor: null,
+      });
+      mode = "verified";
+      await expect(gitlab.verifyGitPatRepository("7")).resolves.toEqual(gitlabProof);
+
       const httpRepoUrl = "http://gitlab.example/o/r";
       const { envelope: httpEnvelope } = await sealTestSecret(
         db,
@@ -189,7 +215,7 @@ describe("runtime command dispatch", () => {
       await expect(httpProvider.verifyGitPatRepository()).rejects.toThrow(
         "requires an HTTPS repository",
       );
-      expect(commands).toBe(3);
+      expect(commands).toBe(4);
 
       await expect(
         sendRuntimeCommand(runtimeId, {
@@ -202,7 +228,7 @@ describe("runtime command dispatch", () => {
           op: { type: "probe" },
         }),
       ).rejects.toThrow(otherDiagnostic);
-      expect(commands).toBe(4);
+      expect(commands).toBe(5);
 
       const spans = exporter.getFinishedSpans();
       const sendSpans = spans.filter(
@@ -213,8 +239,8 @@ describe("runtime command dispatch", () => {
         (span) =>
           span.name === "ws.runtime.command" && span.attributes["command.type"] === "ProviderOp",
       );
-      expect(sendSpans).toHaveLength(4);
-      expect(commandSpans).toHaveLength(4);
+      expect(sendSpans).toHaveLength(5);
+      expect(commandSpans).toHaveLength(5);
       expect(
         commandSpans.some((span) => span.status.message?.includes("Git PAT verification rejected")),
       ).toBe(true);
