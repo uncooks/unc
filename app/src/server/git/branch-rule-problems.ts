@@ -28,24 +28,6 @@ function signedCommitProblemsSql(
         AND rules.requires_signed_commits = true`;
 }
 
-/** Read affirmative repository policy independently of automation credentials. */
-export async function readSignedCommitProblem(
-  db: AppDbOrTx,
-  projectId: string,
-): Promise<ConnectionProblem | undefined> {
-  const { rows } = await db.execute<{ code: string; message: string }>(sql`
-    SELECT problem.code, problem.message
-    FROM projects AS current_project
-    CROSS JOIN LATERAL (${signedCommitProblemsSql({
-      projectId: sql`current_project.id`,
-      repoUrl: sql`current_project.repo_url`,
-      provider: sql`current_project.git_provider`,
-    })}) AS problem
-    WHERE current_project.id = ${projectId}
-  `);
-  return rows[0];
-}
-
 /** Reads only a matching affirmative rule. The caller owns the project policy barrier. */
 export async function readSshSignedCommitProblem(
   db: AppDbOrTx,
