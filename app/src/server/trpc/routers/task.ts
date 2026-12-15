@@ -1,3 +1,4 @@
+import { commitGitSync } from "@/server/engine/git-sync-action";
 import { lockNormalTaskCreation } from "@/server/db/normal-work-authority";
 import {
   readPinnedRepositoryReadiness,
@@ -10,11 +11,6 @@ import {
 import { revokeGoalBaseProvisionIntent } from "@/server/task-state/goal-base-provision-intent";
 import { isMemberValidationCancellation } from "@/lib/lifecycle-events";
 import { documentRefsInputSchema } from "@/server/trpc/input-bounds";
-import {
-  forgeFailureDetail,
-  forgeFailureReason,
-  providerErrorCause,
-} from "@/server/engine/chat-failure-copy";
 import { detachTaskChannel } from "@/server/integrations/routing/manual-attachment";
 import { listHumanTaskChannels } from "@/server/integrations/routing/channel-roster";
 import { LOCK_TIMEOUT_CONTENTION_RETRY, withDbRetry } from "@/server/db/retry";
@@ -37,9 +33,7 @@ import { buildTaskPath } from "@/server/routing/task-url";
 import { projectHandoffEvents } from "@/server/engine/handoff-authority";
 import { projectHandoffArtifact } from "@/server/engine/handoff-authority";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
-import { GitProviderError } from "@/server/git/errors";
 import { deleteUploads } from "@/server/storage/uploads";
-import { assertBranchRules } from "@/server/git/branch-rules";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { NormalWorkPreparationChangedError } from "@/server/db/normal-work-authority";
 import { TRPCError } from "@trpc/server";
@@ -131,11 +125,7 @@ import {
   taskDetailSelect,
   taskAcceptsFindingOwnerActions,
 } from "@/server/engine/task-views";
-import {
-  requestGitRebase,
-  taskMutationResponse,
-  taskOrchestrationRouter,
-} from "./task-orchestration";
+import { taskMutationResponse, taskOrchestrationRouter } from "./task-orchestration";
 import { taskHeavySlicesRouter } from "./task-heavy-slices";
 import { taskLabelingRouter } from "./task-labeling";
 import { markTaskSeen } from "./task-seen";
@@ -150,10 +140,6 @@ import {
   commitTaskCardMutation,
   commitOptionalTaskCardMutation,
 } from "@/server/task-state/card-publication";
-import {
-  armCommitArtifactReconcileForBaseChange,
-  reconcileBaseBranch,
-} from "@/server/task-state/effects/commit-artifact-reconcile";
 import {
   compositeTaskEntitySelect,
   materializeSelectedTaskEntity,
@@ -1270,7 +1256,7 @@ const taskCrudRouter = router({
         deliverable: taskDeliverableSchema.optional(),
         remoteId: z.string().min(1).optional(),
         expectedCardChangeSeq: z.number().int().nonnegative().optional(),
-        // Empty string clears the override (falls back to project.defaultBranch).
+        // Blank selects the execution repository’s default branch.
         baseBranch: z.string().max(256).optional(),
         documentRefs: documentRefsInputSchema.optional(),
         /** Uploads the setup editors created; reconciled against the saved text. */
@@ -1776,11 +1762,6 @@ const taskCrudRouter = router({
       if (!task) {
         throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
       }
-      if (task.remoteId !== null)
-        throw new TRPCError({
-          code: "PRECONDITION_FAILED",
-          message: "Pinned task repositories require upgraded Git consumers",
-        });
       if (task.codeTarget !== null)
         throw new TRPCError({
           code: "PRECONDITION_FAILED",
@@ -1792,99 +1773,13 @@ const taskCrudRouter = router({
           message: `This is a ${task.kind} task; only goal tasks can amend their base branch`,
         });
       }
-      // Blank input clears the override (falls back to project.defaultBranch).
-      const trimmedBase = input.baseBranch.trim();
-      const nextBase = trimmedBase.length > 0 ? trimmedBase : null;
-      const effectiveBase = nextBase ?? project.defaultBranch;
-      if (effectiveBase) {
-        try {
-          await assertBranchRules(ctx.db, project.id, effectiveBase, {
-            userId: ctx.session.user.id,
-          });
-        } catch (error) {
-          if (!(error instanceof GitProviderError)) throw error;
-          throw new TRPCError({
-            code: "PRECONDITION_FAILED",
-            message: error.wireDetail
-              ? forgeFailureReason({
-                  ...forgeFailureDetail(error),
-                  cause: providerErrorCause(error),
-                  operation: "check branch rules",
-                })
-              : error.message,
-            cause: error,
-          });
-        }
-      }
-      // Runtime I/O intentionally happens outside a transaction and before the
-      // mutation. The proposed target requires a successful fetch and a
-      // durably sent or queued coordinator input.
-      const { baseBranch } = await requestGitRebase(ctx.db, {
+      const { task: updatedTask, baseBranch } = await commitGitSync(ctx.db, {
         project,
         task,
         userId: ctx.session.user.id,
-        proposedBaseBranch: nextBase,
+        proposedBaseBranch: input.baseBranch.trim() || null,
         requestId: input.requestId,
       });
-      // Do not let an older, slower runtime request overwrite a base accepted
-      // and persisted by a newer request. Runtime I/O stays outside a DB
-      // transaction; the originally-read base is the optimistic revision.
-      const originalBaseCondition =
-        task.baseBranch === null ? isNull(tasks.baseBranch) : eq(tasks.baseBranch, task.baseBranch);
-      const updatedTask = await commitTaskCardMutation(
-        ctx.db,
-        {
-          taskId: input.taskId,
-          projectId: input.projectId,
-          writerKind: "task",
-          entitySources: ["tasks", "task_effects"],
-          signals: [{ tag: "taskChanged" }],
-        },
-        async (tx) => {
-          const updatedRows = await tx
-            .update(tasks)
-            .set({ baseBranch: nextBase })
-            .where(
-              and(
-                eq(tasks.id, input.taskId),
-                eq(tasks.projectId, input.projectId),
-                originalBaseCondition,
-              ),
-            )
-            .returning();
-          const persisted = updatedRows[0];
-          if (!persisted) {
-            const currentRows = await tx
-              .select({ baseBranch: tasks.baseBranch })
-              .from(tasks)
-              .where(
-                and(
-                  taskVisibleToUserSql(ctx.session.user.id),
-                  eq(tasks.id, input.taskId),
-                  eq(tasks.projectId, input.projectId),
-                ),
-              )
-              .limit(1);
-            const describe = (branch: string | null | undefined) =>
-              branch ?? `the project default (${project.defaultBranch ?? "none"})`;
-            throw new TRPCError({
-              code: "CONFLICT",
-              message: `Goal base branch changed while the rebase was requested: it is now ${describe(currentRows[0]?.baseBranch)}, not ${describe(task.baseBranch)}; reload and retry`,
-            });
-          }
-          // The rebase can leave the head where it was, and then nothing
-          // re-walks the commit artifacts against the new base.
-          await armCommitArtifactReconcileForBaseChange(tx, {
-            taskId: input.taskId,
-            baseBranch: reconcileBaseBranch({
-              baseBranch: nextBase,
-              defaultBranch: project.defaultBranch,
-            }),
-          });
-          await recordHumanTaskAction(tx, { taskId: input.taskId, userId: ctx.session.user.id });
-          return persisted;
-        },
-      );
       return { ...taskMutationResponse(updatedTask), rebaseRequested: true as const, baseBranch };
     }),
 
