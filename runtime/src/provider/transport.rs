@@ -1,4 +1,7 @@
-use super::error_body::{self, PublicCode};
+use super::{
+    error_body::{self, PublicCode},
+    pat::Denial,
+};
 use crate::{
     kbs::SecretString,
     types::{GitProviderKind, ProviderResultFeature},
@@ -127,6 +130,14 @@ pub(super) struct Reply {
     pub bytes: Vec<u8>,
     pub truncated: bool,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PatRequest {
+    Repository,
+    Identity,
+    PublicCollaborator,
+}
+
 impl Reply {
     pub fn json(self) -> Result<Value> {
         self.check()?;
@@ -540,6 +551,101 @@ impl Transport {
     ) -> Result<Reply> {
         let response = self.send(method, suffix, query, body, root, accept).await?;
         self.read_response(response, logs).await
+    }
+
+    pub(super) fn is_classic_github_pat(&self) -> bool {
+        self.token
+            .as_str()
+            .strip_prefix("ghp_")
+            .is_some_and(|suffix| !suffix.is_empty())
+    }
+
+    /// Keep forge response content out of the generic diagnostic paths.
+    pub(super) async fn pat_get(
+        &self,
+        suffix: &str,
+        root: bool,
+        purpose: PatRequest,
+    ) -> std::result::Result<Reply, Denial> {
+        if self.repository_url.scheme() != "https"
+            || self.auth_scheme == crate::types::GitAuthScheme::GitlabOauth
+        {
+            return Err(Denial::Unverified);
+        }
+        let accept =
+            (self.provider == GitProviderKind::Github).then_some("application/vnd.github+json");
+        let response = self
+            .send(Method::GET, suffix, &[], None, root, accept)
+            .await
+            .map_err(Denial::transport)?;
+        let status = response.status();
+        let headers = response.headers();
+        let code = status.as_u16();
+        if code == 429 || code >= 500 || matches!(code, 408 | 425) {
+            return Err(Denial::Transient);
+        }
+        if code == 403
+            && (headers.contains_key("retry-after")
+                || headers
+                    .get("x-ratelimit-remaining")
+                    .is_some_and(|h| h == "0"))
+        {
+            return Err(Denial::Transient);
+        }
+        if code == 401 {
+            return Err(Denial::CredentialRejected);
+        }
+        if matches!(code, 301 | 308) && purpose == PatRequest::Repository {
+            return Err(Denial::RepositoryIdentityMismatch);
+        }
+        if code == 403 {
+            let saml_required = self.provider == GitProviderKind::Github
+                && matches!(
+                    purpose,
+                    PatRequest::Repository | PatRequest::PublicCollaborator
+                )
+                && headers
+                    .get("x-github-sso")
+                    .and_then(|header| header.to_str().ok())
+                    .and_then(|header| header.split(';').next())
+                    .is_some_and(|state| state.trim().eq_ignore_ascii_case("required"));
+            // Secondary rate limits can lack headers. Inspect the bounded body
+            // for the fixed marker without formatting or logging its contents.
+            let reply = self
+                .read_response(response, false)
+                .await
+                .map_err(Denial::transport)?;
+            if reply.is_rate_limited() {
+                return Err(Denial::Transient);
+            }
+            if saml_required {
+                return Err(Denial::WriteDenied);
+            }
+            return Err(if purpose == PatRequest::PublicCollaborator {
+                Denial::PublicWriteUnverified
+            } else {
+                Denial::Unverified
+            });
+        }
+        if purpose == PatRequest::PublicCollaborator {
+            return if code == 204 {
+                Ok(Reply {
+                    provider: self.provider,
+                    status,
+                    headers: HeaderMap::new(),
+                    bytes: Vec::new(),
+                    truncated: false,
+                })
+            } else {
+                Err(Denial::PublicWriteUnverified)
+            };
+        }
+        if code != 200 {
+            return Err(Denial::Unverified);
+        }
+        self.read_response(response, false)
+            .await
+            .map_err(Denial::transport)
     }
     async fn send(
         &self,

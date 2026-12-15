@@ -754,6 +754,7 @@ fn provider_success(op: &unc_runtime::types::ProviderOperation) -> Value {
         BranchRules { .. } => json!({"requiresSignedCommits":true}),
         Probe => json!({"gitProvider":"github","defaultBranch":"main"}),
         ValidateCredentials { .. } => json!({"login":"octocat","email":null}),
+        VerifyGitPatRepository { .. } => unreachable!("built by verification_provider_cases"),
         CheckBranch { .. } => json!({"exists":true}),
         PushBranch { .. } => json!({"branchName":"feature","tipSha":"a".repeat(40)}),
         FindWebhookRegistration { .. } => json!({"id":"17"}),
@@ -799,6 +800,58 @@ fn provider_success(op: &unc_runtime::types::ProviderOperation) -> Value {
         }
     }
 }
+fn verification_provider_cases() -> impl Iterator<Item = Value> {
+    use unc_runtime::{types::ProviderOperation, wire::CommandAckMessage};
+    [
+        ("github", "github_token", None, Value::Null),
+        (
+            "gitlab",
+            "gitlab_private_token",
+            Some("17".into()),
+            json!("2030-01-01T00:00:00Z"),
+        ),
+    ]
+    .into_iter()
+    .map(|(provider, scheme, expected_repository_id, expires_at)| {
+        let name = format!("provider-verifyGitPatRepository-{provider}");
+        let id = format!("01ARZ3NDEKTSV4RRFFQ69G5FAV:{name}");
+        let repo_url = "https://github.com/owner/repo";
+        let op = ProviderOperation::VerifyGitPatRepository {
+            expected_repository_id,
+        };
+        let message = command_message(
+            &id,
+            json!({"type":"ProviderOp","provider":provider,"authScheme":scheme,
+                "repoUrl":repo_url,"token":sealed("git-token"),"deadlineMs":120000,"op":op}),
+        );
+        let mut acks = vec![CommandAckMessage::accepted_with_result(
+            id.clone(),
+            json!({"ok":true,"value":{
+                "gitProvider":provider,"repoId":"17","repoUrl":repo_url,
+                "owner":{"userId":"42","login":"repo-owner","email":null},"expiresAt":expires_at
+            }}),
+        )];
+        for denied in [
+            "credential_rejected",
+            "repository_identity_mismatch",
+            "write_denied",
+            "public_write_unverified",
+            "unverified",
+            "transient",
+        ] {
+            acks.push(CommandAckMessage::accepted_with_result(
+                id.clone(),
+                json!({"ok":true,"value":{"denied":denied}}),
+            ));
+        }
+        acks.push(CommandAckMessage::accepted_with_result(
+            id,
+            json!({"ok":false,"error":{"class":"invalid","message":"Provider operation failed"}}),
+        ));
+        json!({"name":name,"message":message,"acks":acks})
+    })
+}
+
 fn secret_operations() -> Value {
     use unc_runtime::{types::ProviderOperation, wire::CommandAckMessage};
     let errors = [
@@ -952,6 +1005,7 @@ fn secret_operations() -> Value {
         }
         cases.push(json!({"name":format!("provider-{name}"),"message":message,"acks":acks}));
     }
+    cases.extend(verification_provider_cases());
     for ssh in [false, true] {
         let name = if ssh {
             "git-push-ssh-explicit-lease"

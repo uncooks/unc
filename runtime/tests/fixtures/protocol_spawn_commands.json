@@ -29,8 +29,8 @@
                 "purpose": "runtime-env",
                 "target": ""
               },
-              "ct": "pcP1KxsN2Z9mNieZsFBJdOaybyRiYoglieu6pbHAhe1XF_HFRFEMzA",
-              "enc": "qw3-7F1oSt6wOSUDvG3cySQsiZjSxg6o-VVtxy3exjs",
+              "ct": "NjB9ysLWhBLEo4AZt-k50bH4L_V_3T4jnTM-xT0NGwZ_hnn67nQ2Pg",
+              "enc": "-DnYGwtKltZKKWJoHnOAMs-6JJYnnkCzyilvNkSdHEY",
               "kid": "vector-active",
               "v": 2
             }
@@ -55,8 +55,8 @@
               "purpose": "git-token",
               "target": "https://github.com"
             },
-            "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
-            "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+            "ct": "2iHGNm5-2kLL61iLXCZH8Yh8j_ijH88G1T_1eMu4ByrW2-WYaok",
+            "enc": "w63-MiHgH8hxnpesJgFfAKw30JjospAktc_bZgDf5U0",
             "kid": "vector-active",
             "v": 2
           },
@@ -77,8 +77,8 @@
                 "purpose": "git-token",
                 "target": "https://github.com"
               },
-              "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
-              "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+              "ct": "2iHGNm5-2kLL61iLXCZH8Yh8j_ijH88G1T_1eMu4ByrW2-WYaok",
+              "enc": "w63-MiHgH8hxnpesJgFfAKw30JjospAktc_bZgDf5U0",
               "kid": "vector-active",
               "v": 2
             },
@@ -96,8 +96,8 @@
                     "purpose": "mcp-bearer",
                     "target": "https://mcp.example.test/api?x=1"
                   },
-                  "ct": "vv2TanK0rOsi8CrQAwchkyboM4uW8Q-sb3mah6-LsMNE1DCf0c3dVQ",
-                  "enc": "99QOCqX-Ut0vSAH0aHmLr6GU2RiM3v8A1N4f5endwHQ",
+                  "ct": "sl-EoZJsFgBRC_J1MkU7TM_J0t4KPA0onTHCUuLlc4v1niQxovnU1w",
+                  "enc": "RvKfXdp09iClpt7Rp4_OOK3GTTAL6b4ofvBMzR-g6Ho",
                   "kid": "vector-active",
                   "v": 2
                 }
@@ -114,8 +114,8 @@
                     "purpose": "mcp-oauth-access",
                     "target": "https://mcp.example.test/api/"
                   },
-                  "ct": "CO3uoUoXSDi03rTP--UC7DTkovSkkJ16pr91XRiMmYyVUoCMYo8cag",
-                  "enc": "7JtXBtolfA6B5ldDOHQWPyHxyVSsA04NKu92Y0JO5m4",
+                  "ct": "EoL-2nyMgaKIkHB2VAB4kxUSrGjUScLWkieJkvNA0D4_-VCqGxJTSw",
+                  "enc": "_OfcdXvPjFzftsWQBCq3zvV31HIYwOW7J5nBjJryXnQ",
                   "kid": "vector-active",
                   "v": 2
                 },
@@ -133,8 +133,8 @@
                       "purpose": "mcp-header",
                       "target": "https://mcp.example.test/api"
                     },
-                    "ct": "JQoSKH6rvmoYk-6EGS10ZHBNk43qoZjYubxp0pkuyjPC6U1Vpp6G-w",
-                    "enc": "XUXXIzt4Blx49i4XquzuW5hP0VhDGBPCGyp-wY54SBc",
+                    "ct": "7r7c7m813o3yeyqj3CIFAhgBrPLAa-3fiL3zC7bpmNWudTBIHHqqtQ",
+                    "enc": "R3xI4YyChuy4ByVcNS3cJhUU0zvxCOsZKGfhppOAqj8",
                     "kid": "vector-active",
                     "v": 2
                   }
@@ -153,7 +153,7 @@
       },
       "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV:continue-input",
       "kind": "command",
-      "v": 35
+      "v": 36
     },
     "name": "continue-input"
   },
@@ -181,8 +181,8 @@
                 "purpose": "runtime-env",
                 "target": ""
               },
-              "ct": "pcP1KxsN2Z9mNieZsFBJdOaybyRiYoglieu6pbHAhe1XF_HFRFEMzA",
-              "enc": "qw3-7F1oSt6wOSUDvG3cySQsiZjSxg6o-VVtxy3exjs",
+              "ct": "NjB9ysLWhBLEo4AZt-k50bH4L_V_3T4jnTM-xT0NGwZ_hnn67nQ2Pg",
+              "enc": "-DnYGwtKltZKKWJoHnOAMs-6JJYnnkCzyilvNkSdHEY",
               "kid": "vector-active",
               "v": 2
             }
@@ -207,8 +207,8 @@
               "purpose": "git-token",
               "target": "https://github.com"
             },
-            "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
-            "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+            "ct": "2iHGNm5-2kLL61iLXCZH8Yh8j_ijH88G1T_1eMu4ByrW2-WYaok",
+            "enc": "w63-MiHgH8hxnpesJgFfAKw30JjospAktc_bZgDf5U0",
             "kid": "vector-active",
             "v": 2
           },
@@ -229,8 +229,8 @@
                 "purpose": "git-token",
                 "target": "https://github.com"
               },
-              "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
-              "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+              "ct": "2iHGNm5-2kLL61iLXCZH8Yh8j_ijH88G1T_1eMu4ByrW2-WYaok",
+              "enc": "w63-MiHgH8hxnpesJgFfAKw30JjospAktc_bZgDf5U0",
               "kid": "vector-active",
               "v": 2
             },
@@ -248,8 +248,8 @@
                     "purpose": "mcp-bearer",
                     "target": "https://mcp.example.test/api?x=1"
                   },
-                  "ct": "vv2TanK0rOsi8CrQAwchkyboM4uW8Q-sb3mah6-LsMNE1DCf0c3dVQ",
-                  "enc": "99QOCqX-Ut0vSAH0aHmLr6GU2RiM3v8A1N4f5endwHQ",
+                  "ct": "sl-EoZJsFgBRC_J1MkU7TM_J0t4KPA0onTHCUuLlc4v1niQxovnU1w",
+                  "enc": "RvKfXdp09iClpt7Rp4_OOK3GTTAL6b4ofvBMzR-g6Ho",
                   "kid": "vector-active",
                   "v": 2
                 }
@@ -266,8 +266,8 @@
                     "purpose": "mcp-oauth-access",
                     "target": "https://mcp.example.test/api/"
                   },
-                  "ct": "CO3uoUoXSDi03rTP--UC7DTkovSkkJ16pr91XRiMmYyVUoCMYo8cag",
-                  "enc": "7JtXBtolfA6B5ldDOHQWPyHxyVSsA04NKu92Y0JO5m4",
+                  "ct": "EoL-2nyMgaKIkHB2VAB4kxUSrGjUScLWkieJkvNA0D4_-VCqGxJTSw",
+                  "enc": "_OfcdXvPjFzftsWQBCq3zvV31HIYwOW7J5nBjJryXnQ",
                   "kid": "vector-active",
                   "v": 2
                 },
@@ -285,8 +285,8 @@
                       "purpose": "mcp-header",
                       "target": "https://mcp.example.test/api"
                     },
-                    "ct": "JQoSKH6rvmoYk-6EGS10ZHBNk43qoZjYubxp0pkuyjPC6U1Vpp6G-w",
-                    "enc": "XUXXIzt4Blx49i4XquzuW5hP0VhDGBPCGyp-wY54SBc",
+                    "ct": "7r7c7m813o3yeyqj3CIFAhgBrPLAa-3fiL3zC7bpmNWudTBIHHqqtQ",
+                    "enc": "R3xI4YyChuy4ByVcNS3cJhUU0zvxCOsZKGfhppOAqj8",
                     "kid": "vector-active",
                     "v": 2
                   }
@@ -305,7 +305,7 @@
       },
       "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV:continue-input-empty",
       "kind": "command",
-      "v": 35
+      "v": 36
     },
     "name": "continue-input-empty-text"
   },
@@ -335,8 +335,8 @@
                 "purpose": "runtime-env",
                 "target": ""
               },
-              "ct": "pcP1KxsN2Z9mNieZsFBJdOaybyRiYoglieu6pbHAhe1XF_HFRFEMzA",
-              "enc": "qw3-7F1oSt6wOSUDvG3cySQsiZjSxg6o-VVtxy3exjs",
+              "ct": "NjB9ysLWhBLEo4AZt-k50bH4L_V_3T4jnTM-xT0NGwZ_hnn67nQ2Pg",
+              "enc": "-DnYGwtKltZKKWJoHnOAMs-6JJYnnkCzyilvNkSdHEY",
               "kid": "vector-active",
               "v": 2
             }
@@ -357,8 +357,8 @@
               "purpose": "git-token",
               "target": "https://github.com"
             },
-            "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
-            "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+            "ct": "2iHGNm5-2kLL61iLXCZH8Yh8j_ijH88G1T_1eMu4ByrW2-WYaok",
+            "enc": "w63-MiHgH8hxnpesJgFfAKw30JjospAktc_bZgDf5U0",
             "kid": "vector-active",
             "v": 2
           },
@@ -379,8 +379,8 @@
                 "purpose": "git-token",
                 "target": "https://github.com"
               },
-              "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
-              "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+              "ct": "2iHGNm5-2kLL61iLXCZH8Yh8j_ijH88G1T_1eMu4ByrW2-WYaok",
+              "enc": "w63-MiHgH8hxnpesJgFfAKw30JjospAktc_bZgDf5U0",
               "kid": "vector-active",
               "v": 2
             },
@@ -398,8 +398,8 @@
                     "purpose": "mcp-bearer",
                     "target": "https://mcp.example.test/api?x=1"
                   },
-                  "ct": "vv2TanK0rOsi8CrQAwchkyboM4uW8Q-sb3mah6-LsMNE1DCf0c3dVQ",
-                  "enc": "99QOCqX-Ut0vSAH0aHmLr6GU2RiM3v8A1N4f5endwHQ",
+                  "ct": "sl-EoZJsFgBRC_J1MkU7TM_J0t4KPA0onTHCUuLlc4v1niQxovnU1w",
+                  "enc": "RvKfXdp09iClpt7Rp4_OOK3GTTAL6b4ofvBMzR-g6Ho",
                   "kid": "vector-active",
                   "v": 2
                 }
@@ -416,8 +416,8 @@
                     "purpose": "mcp-oauth-access",
                     "target": "https://mcp.example.test/api/"
                   },
-                  "ct": "CO3uoUoXSDi03rTP--UC7DTkovSkkJ16pr91XRiMmYyVUoCMYo8cag",
-                  "enc": "7JtXBtolfA6B5ldDOHQWPyHxyVSsA04NKu92Y0JO5m4",
+                  "ct": "EoL-2nyMgaKIkHB2VAB4kxUSrGjUScLWkieJkvNA0D4_-VCqGxJTSw",
+                  "enc": "_OfcdXvPjFzftsWQBCq3zvV31HIYwOW7J5nBjJryXnQ",
                   "kid": "vector-active",
                   "v": 2
                 },
@@ -443,7 +443,7 @@
       },
       "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV:stdio",
       "kind": "command",
-      "v": 35
+      "v": 36
     },
     "name": "stdio"
   },
@@ -473,8 +473,8 @@
                 "purpose": "runtime-env",
                 "target": ""
               },
-              "ct": "pcP1KxsN2Z9mNieZsFBJdOaybyRiYoglieu6pbHAhe1XF_HFRFEMzA",
-              "enc": "qw3-7F1oSt6wOSUDvG3cySQsiZjSxg6o-VVtxy3exjs",
+              "ct": "NjB9ysLWhBLEo4AZt-k50bH4L_V_3T4jnTM-xT0NGwZ_hnn67nQ2Pg",
+              "enc": "-DnYGwtKltZKKWJoHnOAMs-6JJYnnkCzyilvNkSdHEY",
               "kid": "vector-active",
               "v": 2
             }
@@ -495,8 +495,8 @@
               "purpose": "git-token",
               "target": "https://github.com"
             },
-            "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
-            "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+            "ct": "2iHGNm5-2kLL61iLXCZH8Yh8j_ijH88G1T_1eMu4ByrW2-WYaok",
+            "enc": "w63-MiHgH8hxnpesJgFfAKw30JjospAktc_bZgDf5U0",
             "kid": "vector-active",
             "v": 2
           },
@@ -520,8 +520,8 @@
                 "purpose": "git-token",
                 "target": "https://github.com"
               },
-              "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
-              "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+              "ct": "2iHGNm5-2kLL61iLXCZH8Yh8j_ijH88G1T_1eMu4ByrW2-WYaok",
+              "enc": "w63-MiHgH8hxnpesJgFfAKw30JjospAktc_bZgDf5U0",
               "kid": "vector-active",
               "v": 2
             },
@@ -539,8 +539,8 @@
                     "purpose": "mcp-bearer",
                     "target": "https://mcp.example.test/api?x=1"
                   },
-                  "ct": "vv2TanK0rOsi8CrQAwchkyboM4uW8Q-sb3mah6-LsMNE1DCf0c3dVQ",
-                  "enc": "99QOCqX-Ut0vSAH0aHmLr6GU2RiM3v8A1N4f5endwHQ",
+                  "ct": "sl-EoZJsFgBRC_J1MkU7TM_J0t4KPA0onTHCUuLlc4v1niQxovnU1w",
+                  "enc": "RvKfXdp09iClpt7Rp4_OOK3GTTAL6b4ofvBMzR-g6Ho",
                   "kid": "vector-active",
                   "v": 2
                 }
@@ -557,8 +557,8 @@
                     "purpose": "mcp-oauth-access",
                     "target": "https://mcp.example.test/api/"
                   },
-                  "ct": "CO3uoUoXSDi03rTP--UC7DTkovSkkJ16pr91XRiMmYyVUoCMYo8cag",
-                  "enc": "7JtXBtolfA6B5ldDOHQWPyHxyVSsA04NKu92Y0JO5m4",
+                  "ct": "EoL-2nyMgaKIkHB2VAB4kxUSrGjUScLWkieJkvNA0D4_-VCqGxJTSw",
+                  "enc": "_OfcdXvPjFzftsWQBCq3zvV31HIYwOW7J5nBjJryXnQ",
                   "kid": "vector-active",
                   "v": 2
                 },
@@ -576,8 +576,8 @@
                       "purpose": "mcp-header",
                       "target": "https://mcp.example.test/api"
                     },
-                    "ct": "JQoSKH6rvmoYk-6EGS10ZHBNk43qoZjYubxp0pkuyjPC6U1Vpp6G-w",
-                    "enc": "XUXXIzt4Blx49i4XquzuW5hP0VhDGBPCGyp-wY54SBc",
+                    "ct": "7r7c7m813o3yeyqj3CIFAhgBrPLAa-3fiL3zC7bpmNWudTBIHHqqtQ",
+                    "enc": "R3xI4YyChuy4ByVcNS3cJhUU0zvxCOsZKGfhppOAqj8",
                     "kid": "vector-active",
                     "v": 2
                   }
@@ -595,7 +595,7 @@
       },
       "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV:initial-remote-head",
       "kind": "command",
-      "v": 35
+      "v": 36
     },
     "name": "initial-remote-head"
   },
@@ -625,8 +625,8 @@
                 "purpose": "runtime-env",
                 "target": ""
               },
-              "ct": "pcP1KxsN2Z9mNieZsFBJdOaybyRiYoglieu6pbHAhe1XF_HFRFEMzA",
-              "enc": "qw3-7F1oSt6wOSUDvG3cySQsiZjSxg6o-VVtxy3exjs",
+              "ct": "NjB9ysLWhBLEo4AZt-k50bH4L_V_3T4jnTM-xT0NGwZ_hnn67nQ2Pg",
+              "enc": "-DnYGwtKltZKKWJoHnOAMs-6JJYnnkCzyilvNkSdHEY",
               "kid": "vector-active",
               "v": 2
             }
@@ -647,8 +647,8 @@
               "purpose": "git-token",
               "target": "https://github.com"
             },
-            "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
-            "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+            "ct": "2iHGNm5-2kLL61iLXCZH8Yh8j_ijH88G1T_1eMu4ByrW2-WYaok",
+            "enc": "w63-MiHgH8hxnpesJgFfAKw30JjospAktc_bZgDf5U0",
             "kid": "vector-active",
             "v": 2
           },
@@ -673,8 +673,8 @@
                 "purpose": "git-token",
                 "target": "https://github.com"
               },
-              "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
-              "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+              "ct": "2iHGNm5-2kLL61iLXCZH8Yh8j_ijH88G1T_1eMu4ByrW2-WYaok",
+              "enc": "w63-MiHgH8hxnpesJgFfAKw30JjospAktc_bZgDf5U0",
               "kid": "vector-active",
               "v": 2
             },
@@ -692,8 +692,8 @@
                     "purpose": "mcp-bearer",
                     "target": "https://mcp.example.test/api?x=1"
                   },
-                  "ct": "vv2TanK0rOsi8CrQAwchkyboM4uW8Q-sb3mah6-LsMNE1DCf0c3dVQ",
-                  "enc": "99QOCqX-Ut0vSAH0aHmLr6GU2RiM3v8A1N4f5endwHQ",
+                  "ct": "sl-EoZJsFgBRC_J1MkU7TM_J0t4KPA0onTHCUuLlc4v1niQxovnU1w",
+                  "enc": "RvKfXdp09iClpt7Rp4_OOK3GTTAL6b4ofvBMzR-g6Ho",
                   "kid": "vector-active",
                   "v": 2
                 }
@@ -710,8 +710,8 @@
                     "purpose": "mcp-oauth-access",
                     "target": "https://mcp.example.test/api/"
                   },
-                  "ct": "CO3uoUoXSDi03rTP--UC7DTkovSkkJ16pr91XRiMmYyVUoCMYo8cag",
-                  "enc": "7JtXBtolfA6B5ldDOHQWPyHxyVSsA04NKu92Y0JO5m4",
+                  "ct": "EoL-2nyMgaKIkHB2VAB4kxUSrGjUScLWkieJkvNA0D4_-VCqGxJTSw",
+                  "enc": "_OfcdXvPjFzftsWQBCq3zvV31HIYwOW7J5nBjJryXnQ",
                   "kid": "vector-active",
                   "v": 2
                 },
@@ -729,8 +729,8 @@
                       "purpose": "mcp-header",
                       "target": "https://mcp.example.test/api"
                     },
-                    "ct": "JQoSKH6rvmoYk-6EGS10ZHBNk43qoZjYubxp0pkuyjPC6U1Vpp6G-w",
-                    "enc": "XUXXIzt4Blx49i4XquzuW5hP0VhDGBPCGyp-wY54SBc",
+                    "ct": "7r7c7m813o3yeyqj3CIFAhgBrPLAa-3fiL3zC7bpmNWudTBIHHqqtQ",
+                    "enc": "R3xI4YyChuy4ByVcNS3cJhUU0zvxCOsZKGfhppOAqj8",
                     "kid": "vector-active",
                     "v": 2
                   }
@@ -748,7 +748,7 @@
       },
       "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV:adopt-remote-head",
       "kind": "command",
-      "v": 35
+      "v": 36
     },
     "name": "adopt-remote-head"
   },
@@ -778,8 +778,8 @@
                 "purpose": "runtime-env",
                 "target": ""
               },
-              "ct": "pcP1KxsN2Z9mNieZsFBJdOaybyRiYoglieu6pbHAhe1XF_HFRFEMzA",
-              "enc": "qw3-7F1oSt6wOSUDvG3cySQsiZjSxg6o-VVtxy3exjs",
+              "ct": "NjB9ysLWhBLEo4AZt-k50bH4L_V_3T4jnTM-xT0NGwZ_hnn67nQ2Pg",
+              "enc": "-DnYGwtKltZKKWJoHnOAMs-6JJYnnkCzyilvNkSdHEY",
               "kid": "vector-active",
               "v": 2
             }
@@ -800,8 +800,8 @@
               "purpose": "git-token",
               "target": "https://github.com"
             },
-            "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
-            "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+            "ct": "2iHGNm5-2kLL61iLXCZH8Yh8j_ijH88G1T_1eMu4ByrW2-WYaok",
+            "enc": "w63-MiHgH8hxnpesJgFfAKw30JjospAktc_bZgDf5U0",
             "kid": "vector-active",
             "v": 2
           },
@@ -825,8 +825,8 @@
                 "purpose": "git-token",
                 "target": "https://github.com"
               },
-              "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
-              "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+              "ct": "2iHGNm5-2kLL61iLXCZH8Yh8j_ijH88G1T_1eMu4ByrW2-WYaok",
+              "enc": "w63-MiHgH8hxnpesJgFfAKw30JjospAktc_bZgDf5U0",
               "kid": "vector-active",
               "v": 2
             },
@@ -844,8 +844,8 @@
                     "purpose": "mcp-bearer",
                     "target": "https://mcp.example.test/api?x=1"
                   },
-                  "ct": "vv2TanK0rOsi8CrQAwchkyboM4uW8Q-sb3mah6-LsMNE1DCf0c3dVQ",
-                  "enc": "99QOCqX-Ut0vSAH0aHmLr6GU2RiM3v8A1N4f5endwHQ",
+                  "ct": "sl-EoZJsFgBRC_J1MkU7TM_J0t4KPA0onTHCUuLlc4v1niQxovnU1w",
+                  "enc": "RvKfXdp09iClpt7Rp4_OOK3GTTAL6b4ofvBMzR-g6Ho",
                   "kid": "vector-active",
                   "v": 2
                 }
@@ -862,8 +862,8 @@
                     "purpose": "mcp-oauth-access",
                     "target": "https://mcp.example.test/api/"
                   },
-                  "ct": "CO3uoUoXSDi03rTP--UC7DTkovSkkJ16pr91XRiMmYyVUoCMYo8cag",
-                  "enc": "7JtXBtolfA6B5ldDOHQWPyHxyVSsA04NKu92Y0JO5m4",
+                  "ct": "EoL-2nyMgaKIkHB2VAB4kxUSrGjUScLWkieJkvNA0D4_-VCqGxJTSw",
+                  "enc": "_OfcdXvPjFzftsWQBCq3zvV31HIYwOW7J5nBjJryXnQ",
                   "kid": "vector-active",
                   "v": 2
                 },
@@ -881,8 +881,8 @@
                       "purpose": "mcp-header",
                       "target": "https://mcp.example.test/api"
                     },
-                    "ct": "JQoSKH6rvmoYk-6EGS10ZHBNk43qoZjYubxp0pkuyjPC6U1Vpp6G-w",
-                    "enc": "XUXXIzt4Blx49i4XquzuW5hP0VhDGBPCGyp-wY54SBc",
+                    "ct": "7r7c7m813o3yeyqj3CIFAhgBrPLAa-3fiL3zC7bpmNWudTBIHHqqtQ",
+                    "enc": "R3xI4YyChuy4ByVcNS3cJhUU0zvxCOsZKGfhppOAqj8",
                     "kid": "vector-active",
                     "v": 2
                   }
@@ -900,7 +900,7 @@
       },
       "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV:preserve-remote-head",
       "kind": "command",
-      "v": 35
+      "v": 36
     },
     "name": "preserve-remote-head"
   },
@@ -930,8 +930,8 @@
                 "purpose": "runtime-env",
                 "target": ""
               },
-              "ct": "pcP1KxsN2Z9mNieZsFBJdOaybyRiYoglieu6pbHAhe1XF_HFRFEMzA",
-              "enc": "qw3-7F1oSt6wOSUDvG3cySQsiZjSxg6o-VVtxy3exjs",
+              "ct": "NjB9ysLWhBLEo4AZt-k50bH4L_V_3T4jnTM-xT0NGwZ_hnn67nQ2Pg",
+              "enc": "-DnYGwtKltZKKWJoHnOAMs-6JJYnnkCzyilvNkSdHEY",
               "kid": "vector-active",
               "v": 2
             }
@@ -973,8 +973,8 @@
                     "purpose": "mcp-bearer",
                     "target": "https://mcp.example.test/api?x=1"
                   },
-                  "ct": "vv2TanK0rOsi8CrQAwchkyboM4uW8Q-sb3mah6-LsMNE1DCf0c3dVQ",
-                  "enc": "99QOCqX-Ut0vSAH0aHmLr6GU2RiM3v8A1N4f5endwHQ",
+                  "ct": "sl-EoZJsFgBRC_J1MkU7TM_J0t4KPA0onTHCUuLlc4v1niQxovnU1w",
+                  "enc": "RvKfXdp09iClpt7Rp4_OOK3GTTAL6b4ofvBMzR-g6Ho",
                   "kid": "vector-active",
                   "v": 2
                 }
@@ -991,8 +991,8 @@
                     "purpose": "mcp-oauth-access",
                     "target": "https://mcp.example.test/api/"
                   },
-                  "ct": "CO3uoUoXSDi03rTP--UC7DTkovSkkJ16pr91XRiMmYyVUoCMYo8cag",
-                  "enc": "7JtXBtolfA6B5ldDOHQWPyHxyVSsA04NKu92Y0JO5m4",
+                  "ct": "EoL-2nyMgaKIkHB2VAB4kxUSrGjUScLWkieJkvNA0D4_-VCqGxJTSw",
+                  "enc": "_OfcdXvPjFzftsWQBCq3zvV31HIYwOW7J5nBjJryXnQ",
                   "kid": "vector-active",
                   "v": 2
                 },
@@ -1010,8 +1010,8 @@
                       "purpose": "mcp-header",
                       "target": "https://mcp.example.test/api"
                     },
-                    "ct": "JQoSKH6rvmoYk-6EGS10ZHBNk43qoZjYubxp0pkuyjPC6U1Vpp6G-w",
-                    "enc": "XUXXIzt4Blx49i4XquzuW5hP0VhDGBPCGyp-wY54SBc",
+                    "ct": "7r7c7m813o3yeyqj3CIFAhgBrPLAa-3fiL3zC7bpmNWudTBIHHqqtQ",
+                    "enc": "R3xI4YyChuy4ByVcNS3cJhUU0zvxCOsZKGfhppOAqj8",
                     "kid": "vector-active",
                     "v": 2
                   }
@@ -1029,7 +1029,7 @@
       },
       "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV:public",
       "kind": "command",
-      "v": 35
+      "v": 36
     },
     "name": "public-repositories"
   },
@@ -1059,8 +1059,8 @@
                 "purpose": "runtime-env",
                 "target": ""
               },
-              "ct": "pcP1KxsN2Z9mNieZsFBJdOaybyRiYoglieu6pbHAhe1XF_HFRFEMzA",
-              "enc": "qw3-7F1oSt6wOSUDvG3cySQsiZjSxg6o-VVtxy3exjs",
+              "ct": "NjB9ysLWhBLEo4AZt-k50bH4L_V_3T4jnTM-xT0NGwZ_hnn67nQ2Pg",
+              "enc": "-DnYGwtKltZKKWJoHnOAMs-6JJYnnkCzyilvNkSdHEY",
               "kid": "vector-active",
               "v": 2
             }
@@ -1081,8 +1081,8 @@
               "purpose": "git-token",
               "target": "https://github.com"
             },
-            "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
-            "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+            "ct": "2iHGNm5-2kLL61iLXCZH8Yh8j_ijH88G1T_1eMu4ByrW2-WYaok",
+            "enc": "w63-MiHgH8hxnpesJgFfAKw30JjospAktc_bZgDf5U0",
             "kid": "vector-active",
             "v": 2
           },
@@ -1103,8 +1103,8 @@
                 "purpose": "git-token",
                 "target": "https://github.com"
               },
-              "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
-              "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+              "ct": "2iHGNm5-2kLL61iLXCZH8Yh8j_ijH88G1T_1eMu4ByrW2-WYaok",
+              "enc": "w63-MiHgH8hxnpesJgFfAKw30JjospAktc_bZgDf5U0",
               "kid": "vector-active",
               "v": 2
             },
@@ -1122,8 +1122,8 @@
                     "purpose": "mcp-bearer",
                     "target": "https://mcp.example.test/api?x=1"
                   },
-                  "ct": "vv2TanK0rOsi8CrQAwchkyboM4uW8Q-sb3mah6-LsMNE1DCf0c3dVQ",
-                  "enc": "99QOCqX-Ut0vSAH0aHmLr6GU2RiM3v8A1N4f5endwHQ",
+                  "ct": "sl-EoZJsFgBRC_J1MkU7TM_J0t4KPA0onTHCUuLlc4v1niQxovnU1w",
+                  "enc": "RvKfXdp09iClpt7Rp4_OOK3GTTAL6b4ofvBMzR-g6Ho",
                   "kid": "vector-active",
                   "v": 2
                 }
@@ -1140,8 +1140,8 @@
                     "purpose": "mcp-oauth-access",
                     "target": "https://mcp.example.test/api/"
                   },
-                  "ct": "CO3uoUoXSDi03rTP--UC7DTkovSkkJ16pr91XRiMmYyVUoCMYo8cag",
-                  "enc": "7JtXBtolfA6B5ldDOHQWPyHxyVSsA04NKu92Y0JO5m4",
+                  "ct": "EoL-2nyMgaKIkHB2VAB4kxUSrGjUScLWkieJkvNA0D4_-VCqGxJTSw",
+                  "enc": "_OfcdXvPjFzftsWQBCq3zvV31HIYwOW7J5nBjJryXnQ",
                   "kid": "vector-active",
                   "v": 2
                 },
@@ -1159,8 +1159,8 @@
                       "purpose": "mcp-header",
                       "target": "https://mcp.example.test/api"
                     },
-                    "ct": "JQoSKH6rvmoYk-6EGS10ZHBNk43qoZjYubxp0pkuyjPC6U1Vpp6G-w",
-                    "enc": "XUXXIzt4Blx49i4XquzuW5hP0VhDGBPCGyp-wY54SBc",
+                    "ct": "7r7c7m813o3yeyqj3CIFAhgBrPLAa-3fiL3zC7bpmNWudTBIHHqqtQ",
+                    "enc": "R3xI4YyChuy4ByVcNS3cJhUU0zvxCOsZKGfhppOAqj8",
                     "kid": "vector-active",
                     "v": 2
                   }
@@ -1178,7 +1178,7 @@
       },
       "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV:no-session",
       "kind": "command",
-      "v": 35
+      "v": 36
     },
     "name": "no-session"
   },
@@ -1208,8 +1208,8 @@
                 "purpose": "runtime-env",
                 "target": ""
               },
-              "ct": "pcP1KxsN2Z9mNieZsFBJdOaybyRiYoglieu6pbHAhe1XF_HFRFEMzA",
-              "enc": "qw3-7F1oSt6wOSUDvG3cySQsiZjSxg6o-VVtxy3exjs",
+              "ct": "NjB9ysLWhBLEo4AZt-k50bH4L_V_3T4jnTM-xT0NGwZ_hnn67nQ2Pg",
+              "enc": "-DnYGwtKltZKKWJoHnOAMs-6JJYnnkCzyilvNkSdHEY",
               "kid": "vector-active",
               "v": 2
             }
@@ -1230,8 +1230,8 @@
               "purpose": "git-token",
               "target": "https://github.com"
             },
-            "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
-            "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+            "ct": "2iHGNm5-2kLL61iLXCZH8Yh8j_ijH88G1T_1eMu4ByrW2-WYaok",
+            "enc": "w63-MiHgH8hxnpesJgFfAKw30JjospAktc_bZgDf5U0",
             "kid": "vector-active",
             "v": 2
           },
@@ -1252,8 +1252,8 @@
                 "purpose": "git-token",
                 "target": "https://github.com"
               },
-              "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
-              "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+              "ct": "2iHGNm5-2kLL61iLXCZH8Yh8j_ijH88G1T_1eMu4ByrW2-WYaok",
+              "enc": "w63-MiHgH8hxnpesJgFfAKw30JjospAktc_bZgDf5U0",
               "kid": "vector-active",
               "v": 2
             },
@@ -1271,8 +1271,8 @@
                     "purpose": "mcp-bearer",
                     "target": "https://mcp.example.test/api?x=1"
                   },
-                  "ct": "vv2TanK0rOsi8CrQAwchkyboM4uW8Q-sb3mah6-LsMNE1DCf0c3dVQ",
-                  "enc": "99QOCqX-Ut0vSAH0aHmLr6GU2RiM3v8A1N4f5endwHQ",
+                  "ct": "sl-EoZJsFgBRC_J1MkU7TM_J0t4KPA0onTHCUuLlc4v1niQxovnU1w",
+                  "enc": "RvKfXdp09iClpt7Rp4_OOK3GTTAL6b4ofvBMzR-g6Ho",
                   "kid": "vector-active",
                   "v": 2
                 }
@@ -1289,8 +1289,8 @@
                     "purpose": "mcp-oauth-access",
                     "target": "https://mcp.example.test/api/"
                   },
-                  "ct": "CO3uoUoXSDi03rTP--UC7DTkovSkkJ16pr91XRiMmYyVUoCMYo8cag",
-                  "enc": "7JtXBtolfA6B5ldDOHQWPyHxyVSsA04NKu92Y0JO5m4",
+                  "ct": "EoL-2nyMgaKIkHB2VAB4kxUSrGjUScLWkieJkvNA0D4_-VCqGxJTSw",
+                  "enc": "_OfcdXvPjFzftsWQBCq3zvV31HIYwOW7J5nBjJryXnQ",
                   "kid": "vector-active",
                   "v": 2
                 },
@@ -1308,8 +1308,8 @@
                       "purpose": "mcp-header",
                       "target": "https://mcp.example.test/api"
                     },
-                    "ct": "JQoSKH6rvmoYk-6EGS10ZHBNk43qoZjYubxp0pkuyjPC6U1Vpp6G-w",
-                    "enc": "XUXXIzt4Blx49i4XquzuW5hP0VhDGBPCGyp-wY54SBc",
+                    "ct": "7r7c7m813o3yeyqj3CIFAhgBrPLAa-3fiL3zC7bpmNWudTBIHHqqtQ",
+                    "enc": "R3xI4YyChuy4ByVcNS3cJhUU0zvxCOsZKGfhppOAqj8",
                     "kid": "vector-active",
                     "v": 2
                   }
@@ -1329,7 +1329,7 @@
       },
       "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV:required",
       "kind": "command",
-      "v": 35
+      "v": 36
     },
     "name": "required"
   },
@@ -1359,8 +1359,8 @@
                 "purpose": "runtime-env",
                 "target": ""
               },
-              "ct": "pcP1KxsN2Z9mNieZsFBJdOaybyRiYoglieu6pbHAhe1XF_HFRFEMzA",
-              "enc": "qw3-7F1oSt6wOSUDvG3cySQsiZjSxg6o-VVtxy3exjs",
+              "ct": "NjB9ysLWhBLEo4AZt-k50bH4L_V_3T4jnTM-xT0NGwZ_hnn67nQ2Pg",
+              "enc": "-DnYGwtKltZKKWJoHnOAMs-6JJYnnkCzyilvNkSdHEY",
               "kid": "vector-active",
               "v": 2
             }
@@ -1381,8 +1381,8 @@
               "purpose": "git-token",
               "target": "https://github.com"
             },
-            "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
-            "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+            "ct": "2iHGNm5-2kLL61iLXCZH8Yh8j_ijH88G1T_1eMu4ByrW2-WYaok",
+            "enc": "w63-MiHgH8hxnpesJgFfAKw30JjospAktc_bZgDf5U0",
             "kid": "vector-active",
             "v": 2
           },
@@ -1403,8 +1403,8 @@
                 "purpose": "git-token",
                 "target": "https://github.com"
               },
-              "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
-              "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+              "ct": "2iHGNm5-2kLL61iLXCZH8Yh8j_ijH88G1T_1eMu4ByrW2-WYaok",
+              "enc": "w63-MiHgH8hxnpesJgFfAKw30JjospAktc_bZgDf5U0",
               "kid": "vector-active",
               "v": 2
             },
@@ -1422,8 +1422,8 @@
                     "purpose": "mcp-bearer",
                     "target": "https://mcp.example.test/api?x=1"
                   },
-                  "ct": "vv2TanK0rOsi8CrQAwchkyboM4uW8Q-sb3mah6-LsMNE1DCf0c3dVQ",
-                  "enc": "99QOCqX-Ut0vSAH0aHmLr6GU2RiM3v8A1N4f5endwHQ",
+                  "ct": "sl-EoZJsFgBRC_J1MkU7TM_J0t4KPA0onTHCUuLlc4v1niQxovnU1w",
+                  "enc": "RvKfXdp09iClpt7Rp4_OOK3GTTAL6b4ofvBMzR-g6Ho",
                   "kid": "vector-active",
                   "v": 2
                 }
@@ -1440,8 +1440,8 @@
                     "purpose": "mcp-oauth-access",
                     "target": "https://mcp.example.test/api/"
                   },
-                  "ct": "CO3uoUoXSDi03rTP--UC7DTkovSkkJ16pr91XRiMmYyVUoCMYo8cag",
-                  "enc": "7JtXBtolfA6B5ldDOHQWPyHxyVSsA04NKu92Y0JO5m4",
+                  "ct": "EoL-2nyMgaKIkHB2VAB4kxUSrGjUScLWkieJkvNA0D4_-VCqGxJTSw",
+                  "enc": "_OfcdXvPjFzftsWQBCq3zvV31HIYwOW7J5nBjJryXnQ",
                   "kid": "vector-active",
                   "v": 2
                 },
@@ -1459,8 +1459,8 @@
                       "purpose": "mcp-header",
                       "target": "https://mcp.example.test/api"
                     },
-                    "ct": "JQoSKH6rvmoYk-6EGS10ZHBNk43qoZjYubxp0pkuyjPC6U1Vpp6G-w",
-                    "enc": "XUXXIzt4Blx49i4XquzuW5hP0VhDGBPCGyp-wY54SBc",
+                    "ct": "7r7c7m813o3yeyqj3CIFAhgBrPLAa-3fiL3zC7bpmNWudTBIHHqqtQ",
+                    "enc": "R3xI4YyChuy4ByVcNS3cJhUU0zvxCOsZKGfhppOAqj8",
                     "kid": "vector-active",
                     "v": 2
                   }
@@ -1480,7 +1480,7 @@
       },
       "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV:provisional",
       "kind": "command",
-      "v": 35
+      "v": 36
     },
     "name": "provisional"
   },
@@ -1510,8 +1510,8 @@
                 "purpose": "runtime-env",
                 "target": ""
               },
-              "ct": "pcP1KxsN2Z9mNieZsFBJdOaybyRiYoglieu6pbHAhe1XF_HFRFEMzA",
-              "enc": "qw3-7F1oSt6wOSUDvG3cySQsiZjSxg6o-VVtxy3exjs",
+              "ct": "NjB9ysLWhBLEo4AZt-k50bH4L_V_3T4jnTM-xT0NGwZ_hnn67nQ2Pg",
+              "enc": "-DnYGwtKltZKKWJoHnOAMs-6JJYnnkCzyilvNkSdHEY",
               "kid": "vector-active",
               "v": 2
             }
@@ -1532,8 +1532,8 @@
               "purpose": "git-token",
               "target": "https://github.com"
             },
-            "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
-            "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+            "ct": "2iHGNm5-2kLL61iLXCZH8Yh8j_ijH88G1T_1eMu4ByrW2-WYaok",
+            "enc": "w63-MiHgH8hxnpesJgFfAKw30JjospAktc_bZgDf5U0",
             "kid": "vector-active",
             "v": 2
           },
@@ -1554,8 +1554,8 @@
                 "purpose": "git-token",
                 "target": "https://github.com"
               },
-              "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
-              "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+              "ct": "2iHGNm5-2kLL61iLXCZH8Yh8j_ijH88G1T_1eMu4ByrW2-WYaok",
+              "enc": "w63-MiHgH8hxnpesJgFfAKw30JjospAktc_bZgDf5U0",
               "kid": "vector-active",
               "v": 2
             },
@@ -1573,8 +1573,8 @@
                     "purpose": "mcp-bearer",
                     "target": "https://mcp.example.test/api?x=1"
                   },
-                  "ct": "vv2TanK0rOsi8CrQAwchkyboM4uW8Q-sb3mah6-LsMNE1DCf0c3dVQ",
-                  "enc": "99QOCqX-Ut0vSAH0aHmLr6GU2RiM3v8A1N4f5endwHQ",
+                  "ct": "sl-EoZJsFgBRC_J1MkU7TM_J0t4KPA0onTHCUuLlc4v1niQxovnU1w",
+                  "enc": "RvKfXdp09iClpt7Rp4_OOK3GTTAL6b4ofvBMzR-g6Ho",
                   "kid": "vector-active",
                   "v": 2
                 }
@@ -1591,8 +1591,8 @@
                     "purpose": "mcp-oauth-access",
                     "target": "https://mcp.example.test/api/"
                   },
-                  "ct": "CO3uoUoXSDi03rTP--UC7DTkovSkkJ16pr91XRiMmYyVUoCMYo8cag",
-                  "enc": "7JtXBtolfA6B5ldDOHQWPyHxyVSsA04NKu92Y0JO5m4",
+                  "ct": "EoL-2nyMgaKIkHB2VAB4kxUSrGjUScLWkieJkvNA0D4_-VCqGxJTSw",
+                  "enc": "_OfcdXvPjFzftsWQBCq3zvV31HIYwOW7J5nBjJryXnQ",
                   "kid": "vector-active",
                   "v": 2
                 },
@@ -1610,8 +1610,8 @@
                       "purpose": "mcp-header",
                       "target": "https://mcp.example.test/api"
                     },
-                    "ct": "JQoSKH6rvmoYk-6EGS10ZHBNk43qoZjYubxp0pkuyjPC6U1Vpp6G-w",
-                    "enc": "XUXXIzt4Blx49i4XquzuW5hP0VhDGBPCGyp-wY54SBc",
+                    "ct": "7r7c7m813o3yeyqj3CIFAhgBrPLAa-3fiL3zC7bpmNWudTBIHHqqtQ",
+                    "enc": "R3xI4YyChuy4ByVcNS3cJhUU0zvxCOsZKGfhppOAqj8",
                     "kid": "vector-active",
                     "v": 2
                   }
@@ -1631,7 +1631,7 @@
       },
       "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV:replacement",
       "kind": "command",
-      "v": 35
+      "v": 36
     },
     "name": "replacement-session"
   },
@@ -1659,8 +1659,8 @@
                 "purpose": "runtime-env",
                 "target": ""
               },
-              "ct": "pcP1KxsN2Z9mNieZsFBJdOaybyRiYoglieu6pbHAhe1XF_HFRFEMzA",
-              "enc": "qw3-7F1oSt6wOSUDvG3cySQsiZjSxg6o-VVtxy3exjs",
+              "ct": "NjB9ysLWhBLEo4AZt-k50bH4L_V_3T4jnTM-xT0NGwZ_hnn67nQ2Pg",
+              "enc": "-DnYGwtKltZKKWJoHnOAMs-6JJYnnkCzyilvNkSdHEY",
               "kid": "vector-active",
               "v": 2
             }
@@ -1681,8 +1681,8 @@
               "purpose": "git-token",
               "target": "https://github.com"
             },
-            "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
-            "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+            "ct": "2iHGNm5-2kLL61iLXCZH8Yh8j_ijH88G1T_1eMu4ByrW2-WYaok",
+            "enc": "w63-MiHgH8hxnpesJgFfAKw30JjospAktc_bZgDf5U0",
             "kid": "vector-active",
             "v": 2
           },
@@ -1703,8 +1703,8 @@
                 "purpose": "git-token",
                 "target": "https://github.com"
               },
-              "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
-              "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+              "ct": "2iHGNm5-2kLL61iLXCZH8Yh8j_ijH88G1T_1eMu4ByrW2-WYaok",
+              "enc": "w63-MiHgH8hxnpesJgFfAKw30JjospAktc_bZgDf5U0",
               "kid": "vector-active",
               "v": 2
             },
@@ -1722,8 +1722,8 @@
                     "purpose": "mcp-bearer",
                     "target": "https://mcp.example.test/api?x=1"
                   },
-                  "ct": "vv2TanK0rOsi8CrQAwchkyboM4uW8Q-sb3mah6-LsMNE1DCf0c3dVQ",
-                  "enc": "99QOCqX-Ut0vSAH0aHmLr6GU2RiM3v8A1N4f5endwHQ",
+                  "ct": "sl-EoZJsFgBRC_J1MkU7TM_J0t4KPA0onTHCUuLlc4v1niQxovnU1w",
+                  "enc": "RvKfXdp09iClpt7Rp4_OOK3GTTAL6b4ofvBMzR-g6Ho",
                   "kid": "vector-active",
                   "v": 2
                 }
@@ -1740,8 +1740,8 @@
                     "purpose": "mcp-oauth-access",
                     "target": "https://mcp.example.test/api/"
                   },
-                  "ct": "CO3uoUoXSDi03rTP--UC7DTkovSkkJ16pr91XRiMmYyVUoCMYo8cag",
-                  "enc": "7JtXBtolfA6B5ldDOHQWPyHxyVSsA04NKu92Y0JO5m4",
+                  "ct": "EoL-2nyMgaKIkHB2VAB4kxUSrGjUScLWkieJkvNA0D4_-VCqGxJTSw",
+                  "enc": "_OfcdXvPjFzftsWQBCq3zvV31HIYwOW7J5nBjJryXnQ",
                   "kid": "vector-active",
                   "v": 2
                 },
@@ -1759,8 +1759,8 @@
                       "purpose": "mcp-header",
                       "target": "https://mcp.example.test/api"
                     },
-                    "ct": "JQoSKH6rvmoYk-6EGS10ZHBNk43qoZjYubxp0pkuyjPC6U1Vpp6G-w",
-                    "enc": "XUXXIzt4Blx49i4XquzuW5hP0VhDGBPCGyp-wY54SBc",
+                    "ct": "7r7c7m813o3yeyqj3CIFAhgBrPLAa-3fiL3zC7bpmNWudTBIHHqqtQ",
+                    "enc": "R3xI4YyChuy4ByVcNS3cJhUU0zvxCOsZKGfhppOAqj8",
                     "kid": "vector-active",
                     "v": 2
                   }
@@ -1780,7 +1780,7 @@
       },
       "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV:malformed",
       "kind": "command",
-      "v": 35
+      "v": 36
     },
     "name": "malformed-policy"
   },
@@ -1821,8 +1821,8 @@
                 "purpose": "runtime-env",
                 "target": ""
               },
-              "ct": "pcP1KxsN2Z9mNieZsFBJdOaybyRiYoglieu6pbHAhe1XF_HFRFEMzA",
-              "enc": "qw3-7F1oSt6wOSUDvG3cySQsiZjSxg6o-VVtxy3exjs",
+              "ct": "NjB9ysLWhBLEo4AZt-k50bH4L_V_3T4jnTM-xT0NGwZ_hnn67nQ2Pg",
+              "enc": "-DnYGwtKltZKKWJoHnOAMs-6JJYnnkCzyilvNkSdHEY",
               "kid": "vector-active",
               "v": 2
             }
@@ -1843,8 +1843,8 @@
               "purpose": "git-token",
               "target": "https://github.com"
             },
-            "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
-            "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+            "ct": "2iHGNm5-2kLL61iLXCZH8Yh8j_ijH88G1T_1eMu4ByrW2-WYaok",
+            "enc": "w63-MiHgH8hxnpesJgFfAKw30JjospAktc_bZgDf5U0",
             "kid": "vector-active",
             "v": 2
           },
@@ -1865,8 +1865,8 @@
                 "purpose": "git-token",
                 "target": "https://github.com"
               },
-              "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
-              "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+              "ct": "2iHGNm5-2kLL61iLXCZH8Yh8j_ijH88G1T_1eMu4ByrW2-WYaok",
+              "enc": "w63-MiHgH8hxnpesJgFfAKw30JjospAktc_bZgDf5U0",
               "kid": "vector-active",
               "v": 2
             },
@@ -1884,8 +1884,8 @@
                     "purpose": "mcp-bearer",
                     "target": "https://mcp.example.test/api?x=1"
                   },
-                  "ct": "vv2TanK0rOsi8CrQAwchkyboM4uW8Q-sb3mah6-LsMNE1DCf0c3dVQ",
-                  "enc": "99QOCqX-Ut0vSAH0aHmLr6GU2RiM3v8A1N4f5endwHQ",
+                  "ct": "sl-EoZJsFgBRC_J1MkU7TM_J0t4KPA0onTHCUuLlc4v1niQxovnU1w",
+                  "enc": "RvKfXdp09iClpt7Rp4_OOK3GTTAL6b4ofvBMzR-g6Ho",
                   "kid": "vector-active",
                   "v": 2
                 }
@@ -1902,8 +1902,8 @@
                     "purpose": "mcp-oauth-access",
                     "target": "https://mcp.example.test/api/"
                   },
-                  "ct": "CO3uoUoXSDi03rTP--UC7DTkovSkkJ16pr91XRiMmYyVUoCMYo8cag",
-                  "enc": "7JtXBtolfA6B5ldDOHQWPyHxyVSsA04NKu92Y0JO5m4",
+                  "ct": "EoL-2nyMgaKIkHB2VAB4kxUSrGjUScLWkieJkvNA0D4_-VCqGxJTSw",
+                  "enc": "_OfcdXvPjFzftsWQBCq3zvV31HIYwOW7J5nBjJryXnQ",
                   "kid": "vector-active",
                   "v": 2
                 },
@@ -1921,8 +1921,8 @@
                       "purpose": "mcp-header",
                       "target": "https://mcp.example.test/api"
                     },
-                    "ct": "JQoSKH6rvmoYk-6EGS10ZHBNk43qoZjYubxp0pkuyjPC6U1Vpp6G-w",
-                    "enc": "XUXXIzt4Blx49i4XquzuW5hP0VhDGBPCGyp-wY54SBc",
+                    "ct": "7r7c7m813o3yeyqj3CIFAhgBrPLAa-3fiL3zC7bpmNWudTBIHHqqtQ",
+                    "enc": "R3xI4YyChuy4ByVcNS3cJhUU0zvxCOsZKGfhppOAqj8",
                     "kid": "vector-active",
                     "v": 2
                   }
@@ -1940,7 +1940,7 @@
       },
       "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV:labelled",
       "kind": "command",
-      "v": 35
+      "v": 36
     },
     "name": "guardrail-labels"
   },
@@ -1972,8 +1972,8 @@
                 "purpose": "runtime-env",
                 "target": ""
               },
-              "ct": "pcP1KxsN2Z9mNieZsFBJdOaybyRiYoglieu6pbHAhe1XF_HFRFEMzA",
-              "enc": "qw3-7F1oSt6wOSUDvG3cySQsiZjSxg6o-VVtxy3exjs",
+              "ct": "NjB9ysLWhBLEo4AZt-k50bH4L_V_3T4jnTM-xT0NGwZ_hnn67nQ2Pg",
+              "enc": "-DnYGwtKltZKKWJoHnOAMs-6JJYnnkCzyilvNkSdHEY",
               "kid": "vector-active",
               "v": 2
             }
@@ -1994,8 +1994,8 @@
               "purpose": "git-token",
               "target": "https://github.com"
             },
-            "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
-            "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+            "ct": "2iHGNm5-2kLL61iLXCZH8Yh8j_ijH88G1T_1eMu4ByrW2-WYaok",
+            "enc": "w63-MiHgH8hxnpesJgFfAKw30JjospAktc_bZgDf5U0",
             "kid": "vector-active",
             "v": 2
           },
@@ -2016,8 +2016,8 @@
                 "purpose": "git-token",
                 "target": "https://github.com"
               },
-              "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
-              "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+              "ct": "2iHGNm5-2kLL61iLXCZH8Yh8j_ijH88G1T_1eMu4ByrW2-WYaok",
+              "enc": "w63-MiHgH8hxnpesJgFfAKw30JjospAktc_bZgDf5U0",
               "kid": "vector-active",
               "v": 2
             },
@@ -2035,8 +2035,8 @@
                     "purpose": "mcp-bearer",
                     "target": "https://mcp.example.test/api?x=1"
                   },
-                  "ct": "vv2TanK0rOsi8CrQAwchkyboM4uW8Q-sb3mah6-LsMNE1DCf0c3dVQ",
-                  "enc": "99QOCqX-Ut0vSAH0aHmLr6GU2RiM3v8A1N4f5endwHQ",
+                  "ct": "sl-EoZJsFgBRC_J1MkU7TM_J0t4KPA0onTHCUuLlc4v1niQxovnU1w",
+                  "enc": "RvKfXdp09iClpt7Rp4_OOK3GTTAL6b4ofvBMzR-g6Ho",
                   "kid": "vector-active",
                   "v": 2
                 }
@@ -2053,8 +2053,8 @@
                     "purpose": "mcp-oauth-access",
                     "target": "https://mcp.example.test/api/"
                   },
-                  "ct": "CO3uoUoXSDi03rTP--UC7DTkovSkkJ16pr91XRiMmYyVUoCMYo8cag",
-                  "enc": "7JtXBtolfA6B5ldDOHQWPyHxyVSsA04NKu92Y0JO5m4",
+                  "ct": "EoL-2nyMgaKIkHB2VAB4kxUSrGjUScLWkieJkvNA0D4_-VCqGxJTSw",
+                  "enc": "_OfcdXvPjFzftsWQBCq3zvV31HIYwOW7J5nBjJryXnQ",
                   "kid": "vector-active",
                   "v": 2
                 },
@@ -2072,8 +2072,8 @@
                       "purpose": "mcp-header",
                       "target": "https://mcp.example.test/api"
                     },
-                    "ct": "JQoSKH6rvmoYk-6EGS10ZHBNk43qoZjYubxp0pkuyjPC6U1Vpp6G-w",
-                    "enc": "XUXXIzt4Blx49i4XquzuW5hP0VhDGBPCGyp-wY54SBc",
+                    "ct": "7r7c7m813o3yeyqj3CIFAhgBrPLAa-3fiL3zC7bpmNWudTBIHHqqtQ",
+                    "enc": "R3xI4YyChuy4ByVcNS3cJhUU0zvxCOsZKGfhppOAqj8",
                     "kid": "vector-active",
                     "v": 2
                   }
@@ -2091,7 +2091,7 @@
       },
       "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV:empty-labels",
       "kind": "command",
-      "v": 35
+      "v": 36
     },
     "name": "guardrail-empty-labels"
   },
@@ -2125,8 +2125,8 @@
                 "purpose": "runtime-env",
                 "target": ""
               },
-              "ct": "pcP1KxsN2Z9mNieZsFBJdOaybyRiYoglieu6pbHAhe1XF_HFRFEMzA",
-              "enc": "qw3-7F1oSt6wOSUDvG3cySQsiZjSxg6o-VVtxy3exjs",
+              "ct": "NjB9ysLWhBLEo4AZt-k50bH4L_V_3T4jnTM-xT0NGwZ_hnn67nQ2Pg",
+              "enc": "-DnYGwtKltZKKWJoHnOAMs-6JJYnnkCzyilvNkSdHEY",
               "kid": "vector-active",
               "v": 2
             }
@@ -2147,8 +2147,8 @@
               "purpose": "git-token",
               "target": "https://github.com"
             },
-            "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
-            "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+            "ct": "2iHGNm5-2kLL61iLXCZH8Yh8j_ijH88G1T_1eMu4ByrW2-WYaok",
+            "enc": "w63-MiHgH8hxnpesJgFfAKw30JjospAktc_bZgDf5U0",
             "kid": "vector-active",
             "v": 2
           },
@@ -2169,8 +2169,8 @@
                 "purpose": "git-token",
                 "target": "https://github.com"
               },
-              "ct": "wRSrnr8zl0E5vUqign1Z5_bU4l7oYA_L5nim2MYaU9oVJudkwzw",
-              "enc": "Gabw-PM_uPi5BfRF6k9n9A1SRIqJxFIzUXeqpoV4Q1Q",
+              "ct": "2iHGNm5-2kLL61iLXCZH8Yh8j_ijH88G1T_1eMu4ByrW2-WYaok",
+              "enc": "w63-MiHgH8hxnpesJgFfAKw30JjospAktc_bZgDf5U0",
               "kid": "vector-active",
               "v": 2
             },
@@ -2188,8 +2188,8 @@
                     "purpose": "mcp-bearer",
                     "target": "https://mcp.example.test/api?x=1"
                   },
-                  "ct": "vv2TanK0rOsi8CrQAwchkyboM4uW8Q-sb3mah6-LsMNE1DCf0c3dVQ",
-                  "enc": "99QOCqX-Ut0vSAH0aHmLr6GU2RiM3v8A1N4f5endwHQ",
+                  "ct": "sl-EoZJsFgBRC_J1MkU7TM_J0t4KPA0onTHCUuLlc4v1niQxovnU1w",
+                  "enc": "RvKfXdp09iClpt7Rp4_OOK3GTTAL6b4ofvBMzR-g6Ho",
                   "kid": "vector-active",
                   "v": 2
                 }
@@ -2206,8 +2206,8 @@
                     "purpose": "mcp-oauth-access",
                     "target": "https://mcp.example.test/api/"
                   },
-                  "ct": "CO3uoUoXSDi03rTP--UC7DTkovSkkJ16pr91XRiMmYyVUoCMYo8cag",
-                  "enc": "7JtXBtolfA6B5ldDOHQWPyHxyVSsA04NKu92Y0JO5m4",
+                  "ct": "EoL-2nyMgaKIkHB2VAB4kxUSrGjUScLWkieJkvNA0D4_-VCqGxJTSw",
+                  "enc": "_OfcdXvPjFzftsWQBCq3zvV31HIYwOW7J5nBjJryXnQ",
                   "kid": "vector-active",
                   "v": 2
                 },
@@ -2225,8 +2225,8 @@
                       "purpose": "mcp-header",
                       "target": "https://mcp.example.test/api"
                     },
-                    "ct": "JQoSKH6rvmoYk-6EGS10ZHBNk43qoZjYubxp0pkuyjPC6U1Vpp6G-w",
-                    "enc": "XUXXIzt4Blx49i4XquzuW5hP0VhDGBPCGyp-wY54SBc",
+                    "ct": "7r7c7m813o3yeyqj3CIFAhgBrPLAa-3fiL3zC7bpmNWudTBIHHqqtQ",
+                    "enc": "R3xI4YyChuy4ByVcNS3cJhUU0zvxCOsZKGfhppOAqj8",
                     "kid": "vector-active",
                     "v": 2
                   }
@@ -2244,7 +2244,7 @@
       },
       "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV:mismatched",
       "kind": "command",
-      "v": 35
+      "v": 36
     },
     "name": "guardrail-label-count-mismatch"
   }

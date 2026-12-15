@@ -7,6 +7,7 @@ mod forge_items;
 mod github;
 mod gitlab;
 mod logs;
+mod pat;
 mod routing;
 #[cfg(test)]
 mod tests;
@@ -36,6 +37,7 @@ pub async fn execute(
     ca_bundle: Option<&std::path::Path>,
 ) -> Value {
     let merge = matches!(op, ProviderOperation::MergePullRequest { .. });
+    let verifies_pat = matches!(op, ProviderOperation::VerifyGitPatRepository { .. });
     let pr_mutation = matches!(
         op,
         ProviderOperation::CreatePullRequest { .. }
@@ -43,6 +45,19 @@ pub async fn execute(
     );
     let mut mutation_started = false;
     let result = async {
+        if let ProviderOperation::VerifyGitPatRepository {
+            expected_repository_id,
+        } = &op
+        {
+            if let Err(denial) = pat::validate_target(
+                repo_url,
+                provider,
+                auth_scheme,
+                expected_repository_id.as_deref(),
+            ) {
+                return Ok(denial.value());
+            }
+        }
         let origin = crate::kbs::envelope::canonical_origin(repo_url)
             .map_err(|_| ProviderError::invalid("invalid repository origin"))?;
         let mut transport = Transport::new(
@@ -63,7 +78,12 @@ pub async fn execute(
         };
         mutation_started = transport.mutation_started();
         if result.is_ok() {
-            transport.remaining()?;
+            if let Err(error) = transport.remaining() {
+                if verifies_pat {
+                    return Ok(pat::Denial::transport(error).value());
+                }
+                return Err(error);
+            }
         }
         result
     }
