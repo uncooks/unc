@@ -3672,6 +3672,8 @@ describe("Git personal access tokens", () => {
     checking?: boolean;
     retrying?: boolean;
     fence?: { addAnyway: () => void };
+    calloutRef?: { current: object | null };
+    reloadRef?: { current: object | null };
     onCheck?: () => void;
     onReturn?: () => void;
     repairOutcome?: string | null;
@@ -4402,6 +4404,55 @@ describe("Git personal access tokens", () => {
       } finally {
         success.mockRestore();
       }
+    });
+
+    /** Stands in for the mounted callout and its Reload, which a static render never attaches. */
+    function attachFence(view: ReturnType<typeof mountAdd>) {
+      const callout = view.find((props) => props.fence !== undefined).props;
+      const scrollIntoView = vi.fn();
+      const focus = vi.fn();
+      if (!callout.calloutRef || !callout.reloadRef) throw new Error("Missing fence refs");
+      callout.calloutRef.current = { scrollIntoView };
+      callout.reloadRef.current = { focus };
+      return { scrollIntoView, focus };
+    }
+
+    it("brings a lost Save's warning into view with focus on Reload, once, only where it was lost", async () => {
+      const form = await loseCreate();
+      const shown = attachFence(form);
+      form.effects();
+      // Save is at the end of the form and now locked: the way out comes to the admin.
+      expect(shown.scrollIntoView).toHaveBeenCalledExactlyOnceWith({ block: "nearest" });
+      expect(shown.focus).toHaveBeenCalledExactlyOnceWith({ preventScroll: true });
+      // Later renders leave the admin where they are.
+      clickFence(form, "settings-git-pat-check-list");
+      await drain();
+      form.effects();
+      expect(shown.scrollIntoView).toHaveBeenCalledOnce();
+      expect(shown.focus).toHaveBeenCalledOnce();
+
+      // A reopened Add leads with the warning but takes no focus.
+      form.unmount();
+      const reopened = mountAdd();
+      const opened = attachFence(reopened);
+      reopened.effects();
+      expect(opened.scrollIntoView).not.toHaveBeenCalled();
+      expect(opened.focus).not.toHaveBeenCalled();
+
+      // A refused add-anyway keeps its error beside Save, where the admin is.
+      clickFence(reopened, "settings-git-pat-check-list");
+      await drain();
+      clickFence(reopened, "settings-git-pat-add-anyway");
+      mocks.pat.probe.mockResolvedValue(proof);
+      await verifyDraft(reopened);
+      mocks.pat.create.mockRejectedValueOnce(patRefusal("credential_rejected"));
+      reopened.submit();
+      await drain();
+      expect(reopened.html()).toContain('data-testid="settings-git-pat-error"');
+      const refused = attachFence(reopened);
+      reopened.effects();
+      expect(refused.scrollIntoView).not.toHaveBeenCalled();
+      expect(refused.focus).not.toHaveBeenCalled();
     });
 
     it("keeps the warning when Add anyway is abandoned before a send, across Cancel and a reload", async () => {

@@ -984,15 +984,18 @@ export function SettingsAttentionCallout({
   children,
   className,
   role = "alert",
+  ref,
   "data-testid": testId,
 }: {
   children: React.ReactNode;
   className?: string;
   role?: "alert" | "note";
+  ref?: React.Ref<HTMLSpanElement>;
   "data-testid"?: string;
 }) {
   return (
     <span
+      ref={ref}
       className={cn(
         "block rounded-8 bg-[var(--tone-attention-soft)] p-3 text-[var(--tone-attention)]",
         className,

@@ -877,9 +877,19 @@ const CREATE_UNKNOWN_TEXT =
 /**
  * The Add form's view of an open or lost create. A lost one keeps Save locked
  * until this form reloads the token list, shows it, and the admin picks
- * "Add anyway"; the warning stays until that create is sent.
+ * "Add anyway"; the warning stays until that create is sent. The form holds
+ * the callout and its Reload so it can bring them into view and focus when its
+ * own Save loses the response.
  */
-function GitPatCreateFenceCallout({ fence }: { fence: ReturnType<typeof useCreateFence> }) {
+function GitPatCreateFenceCallout({
+  fence,
+  calloutRef,
+  reloadRef,
+}: {
+  fence: ReturnType<typeof useCreateFence>;
+  calloutRef?: React.Ref<HTMLSpanElement>;
+  reloadRef?: React.Ref<HTMLButtonElement>;
+}) {
   const state = fence.fence?.state;
   if (!state) return null;
   if (state === "pending")
@@ -898,7 +908,9 @@ function GitPatCreateFenceCallout({ fence }: { fence: ReturnType<typeof useCreat
     // A note, not an alert: the messages inside announce themselves, and
     // live regions must not nest.
     <SettingsAttentionCallout
-      className={PAT_CALLOUT}
+      ref={calloutRef}
+      // Clears the pane's top padding when revealed.
+      className={cn(PAT_CALLOUT, "scroll-mt-3")}
       role="note"
       data-testid="settings-git-pat-create-unconfirmed"
     >
@@ -906,6 +918,7 @@ function GitPatCreateFenceCallout({ fence }: { fence: ReturnType<typeof useCreat
       <span className="flex flex-col items-start gap-2">
         <span role="alert">{CREATE_UNKNOWN_TEXT}</span>
         <button
+          ref={reloadRef}
           type="button"
           className={CALLOUT_ACTION}
           aria-disabled={fence.checking || undefined}
@@ -1057,6 +1070,21 @@ export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onD
     else onDone();
   };
   const createFence = useCreateFence(accountId);
+  const fenceCalloutRef = useRef<HTMLSpanElement>(null);
+  const fenceReloadRef = useRef<HTMLButtonElement>(null);
+  // Set when this form's own Save loses its response. Save sits at the end of
+  // the form and the warning mounts above the fields, so the next render that
+  // shows the warning scrolls it into view and hands focus to Reload, its
+  // only way forward: the focused Save is disabled by then.
+  const revealFence = useRef(false);
+  useEffect(() => {
+    const callout = fenceCalloutRef.current;
+    const reload = fenceReloadRef.current;
+    if (!revealFence.current || !callout || !reload) return;
+    revealFence.current = false;
+    callout.scrollIntoView({ block: "nearest" });
+    reload.focus({ preventScroll: true });
+  });
   // A lost create locks this form until the admin reviewed the list and chose to add anyway.
   const fenced = createFence.fence !== undefined && !createFence.overriding;
   const frozen = pending || fenced;
@@ -1178,7 +1206,11 @@ export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onD
         await outcome;
       } catch (failure) {
         if (!live.current) throw failure;
-        if (isTransportError(failure)) throw failure;
+        if (isTransportError(failure)) {
+          // The outcome above left its warning unless the session changed since.
+          if (isClientCacheGeneration(slot.generation)) revealFence.current = true;
+          throw failure;
+        }
         if (failureCode(failure) === "git_pat_invalid_grants") {
           void recheckProjects();
           throw failure;
@@ -1208,7 +1240,13 @@ export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onD
       }}
     >
       {/* Above the fields it locks: why the form is locked comes first, with the way out. */}
-      {pending ? null : <GitPatCreateFenceCallout fence={createFence} />}
+      {pending ? null : (
+        <GitPatCreateFenceCallout
+          fence={createFence}
+          calloutRef={fenceCalloutRef}
+          reloadRef={fenceReloadRef}
+        />
+      )}
       <SettingsSection
         title="Token"
         description={<GitPatRequirements provider={provider} />}
