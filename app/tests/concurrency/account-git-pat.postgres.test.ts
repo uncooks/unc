@@ -45,7 +45,7 @@ import { getAccountGitPat, previewAccountGitPatImpact } from "@/server/git/pat-p
 import { digest, originalPatAuthority } from "@/server/git/legacy-authority";
 import { offlineBackfill } from "@/server/git/offline-backfill";
 import { patSecretTimestamp, verifiedPatCoverage } from "@/server/git/pat-storage";
-import { insertProjectRemote } from "@/server/git/project-remotes";
+import { insertProjectRemote, readProjectRemote } from "@/server/git/project-remotes";
 import { LocalKbsBroker } from "@/server/kbs/key-broker";
 import { getEnvelopeWithIdentity, putSealedSecret, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
@@ -86,6 +86,10 @@ const forbidden = { code: "FORBIDDEN", message: "git_pat_admin_required" };
 type Denial = "write_denied" | "public_write_unverified";
 type Verification =
   | { denied: Denial }
+  | {
+      denied: "repository_identity_mismatch";
+      repositoryObservation: { gitProvider: "github"; repoUrl: string; repoId: string };
+    }
   | { denied: "membership_expired"; repoId: string; membershipExpiresAt: string }
   | {
       expiresAt: string | null;
@@ -258,7 +262,7 @@ describePostgres("account Git PAT authority races", () => {
   async function withPendingRefresh(
     baseline: Baseline,
     compete: (finishProof: () => void, refresh: ReturnType<typeof refreshGitPat>) => Promise<void>,
-    denial?: Denial,
+    denial?: Denial | Verification,
     repoUrl = REPO,
   ) {
     const gate = makeGate();
@@ -267,7 +271,7 @@ describePostgres("account Git PAT authority races", () => {
       async resolve(defaultReply) {
         gate.arrive();
         await gate.released;
-        return denial ? { denied: denial } : defaultReply;
+        return typeof denial === "string" ? { denied: denial } : (denial ?? defaultReply);
       },
     };
     const refresh = refreshGitPat(reader.db, baseline);
@@ -884,6 +888,58 @@ describePostgres("account Git PAT authority races", () => {
     );
     return { accountId, projectId: PROJECT, remoteId: row.id };
   }
+  it.each(["grants", "slot", "actor", "wrong-route"] as const)(
+    "fences PAT replacement observations independently: %s",
+    async (change) => {
+      const pat = await create();
+      const remote = await attachRemote();
+      await withPendingRefresh(
+        pat,
+        async (finish, running) => {
+          if (change === "grants")
+            await setGitPatAccess(writer.db, {
+              ...pat,
+              access: { mode: "selected_projects", projectIds: [] },
+            });
+          if (change === "slot")
+            await replaceGitPat(writer.db, { ...pat, token: await sign(REPLACEMENT) });
+          if (change === "actor")
+            await writer.db
+              .update(members)
+              .set({ role: "member" })
+              .where(eq(members.userId, actorUserId));
+          finish();
+          await expect(running).rejects.toMatchObject(
+            change === "actor"
+              ? forbidden
+              : change === "wrong-route"
+                ? { message: "repository_identity_mismatch" }
+                : conflict,
+          );
+          if (change === "grants") {
+            const current = await snapshot(pat.integrationId);
+            if (!current.row) throw new Error("Missing PAT");
+            await removeGitPat(writer.db, {
+              ...pat,
+              accessRevision: current.row.accessRevision,
+            });
+          }
+          const row = await readProjectRemote(writer.db, { ...remote, id: remote.remoteId });
+          expect(row?.repositoryConflictRevision).toEqual(
+            change === "grants" ? expect.any(String) : null,
+          );
+        },
+        {
+          denied: "repository_identity_mismatch",
+          repositoryObservation: {
+            gitProvider: "github",
+            repoUrl: change === "wrong-route" ? OTHER_REPO : REPO,
+            repoId: "43",
+          },
+        },
+      );
+    },
+  );
   async function app(externalId: string, write = true, covered = true) {
     const config = {
       targetLogin: "team",
