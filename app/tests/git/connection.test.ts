@@ -861,6 +861,18 @@ describe("GitLab bot coverage source", () => {
 });
 
 describe("canonical forge repository URLs", () => {
+  it.each(["", "/", ".git", ".git/"])(
+    "resolves clone suffix %j to the same API paths",
+    (suffix) => {
+      expect(parseGitHubRepoUrl(`https://github.com/team/app${suffix}`)).toEqual({
+        owner: "team",
+        repo: "app",
+      });
+      expect(parseGitLabRepoUrl(`https://gitlab.example/team/sub/app${suffix}`).projectPath).toBe(
+        "team/sub/app",
+      );
+    },
+  );
   it("normalizes the GitHub alias and default HTTPS port together", () => {
     expect(canonicalRepoUrl(" https://WWW.GITHUB.com:443/Acme/Platform.git ")).toBe(
       "https://github.com/Acme/Platform.git",

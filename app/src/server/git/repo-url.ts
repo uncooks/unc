@@ -18,6 +18,10 @@ function stripGitSuffix(path: string): string {
   return path.replace(/\.git$/i, "");
 }
 
+function forgeProjectPath(url: URL): string {
+  return stripGitSuffix(url.pathname.replace(/^\/+|\/+$/g, ""));
+}
+
 const WEB_ORIGIN_HINT =
   "Use an https:// repository URL (copy from the browser). SSH (git@…) and git:// URLs are not supported.";
 
@@ -150,7 +154,7 @@ export function parseGitHubRepoUrl(repoUrl: string): ParsedGitHubRepo {
   if (host !== "github.com") {
     throw new GitProviderError("GitHub provider requires a github.com repo URL");
   }
-  const segments = stripGitSuffix(u.pathname.replace(/^\/+/, ""))
+  const segments = forgeProjectPath(u)
     .split("/")
     .filter((s) => s.length > 0);
   if (segments.length < 2) {
@@ -205,7 +209,7 @@ export function parseGitLabRepoUrl(repoUrl: string): ParsedGitLabRepo {
     throw new GitProviderError("Could not parse repository URL. Paste a full https:// link.");
   }
   requireHttpOrHttpsRepoUrl(u);
-  const path = stripGitSuffix(u.pathname.replace(/^\/+/, "")).replace(/\/$/, "");
+  const path = forgeProjectPath(u);
   if (!path) {
     throw new GitProviderError("GitLab repo URL must include a project path");
   }
