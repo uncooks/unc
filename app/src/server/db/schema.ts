@@ -8129,33 +8129,6 @@ export const wireframeRevisions = pgTable(
 );
 
 /** One owning-project task association per wireframe identity. */
-export const taskWireframeAttachments = pgTable(
-  "task_wireframe_attachments",
-  {
-    projectId: text("project_id").notNull(),
-    taskId: text("task_id").notNull(),
-    wireframeId: text("wireframe_id").notNull(),
-    firstAssociatedAt: timestamp("first_associated_at", { mode: "date", withTimezone: true })
-      .notNull()
-      .defaultNow(),
-  },
-  (t) => [
-    index("task_wireframe_attachments_project_task_fk_idx").on(t.projectId, t.taskId),
-    primaryKey({ columns: [t.taskId, t.wireframeId] }),
-    index("task_wireframe_attachments_wireframe_idx").on(t.wireframeId, t.taskId),
-    foreignKey({
-      columns: [t.projectId, t.taskId],
-      foreignColumns: [tasks.projectId, tasks.id],
-      name: "task_wireframe_attachments_project_task_fkey",
-    }).onDelete("cascade"),
-    foreignKey({
-      columns: [t.projectId, t.wireframeId],
-      foreignColumns: [wireframes.projectId, wireframes.id],
-      name: "task_wireframe_attachments_project_wireframe_fkey",
-    }).onDelete("cascade"),
-  ],
-);
-
 export const documentProposalStateEnum = [
   "pending",
   "staged",
@@ -8318,91 +8291,6 @@ export const taskDocumentAttachmentRoleEnum = ["reference", "dependency"] as con
 export type TaskDocumentAttachmentRole = (typeof taskDocumentAttachmentRoleEnum)[number];
 export const taskDocumentAgentAccessEnum = ["read", "edit"] as const;
 export type TaskDocumentAgentAccess = (typeof taskDocumentAgentAccessEnum)[number];
-
-/** Task context and retention pin for an exact document revision. */
-export const taskDocumentAttachments = pgTable(
-  "task_document_attachments",
-  {
-    id: text("id").primaryKey(),
-    accountId: text("account_id").notNull(),
-    documentProjectId: text("document_project_id").notNull(),
-    documentId: text("document_id").notNull(),
-    taskProjectId: text("task_project_id").notNull(),
-    taskId: text("task_id").notNull(),
-    role: text("role").$type<TaskDocumentAttachmentRole>().notNull(),
-    consumedRevisionId: text("consumed_revision_id").notNull(),
-    /** The revision this task consumed when the attachment row was created. Advances never change it. */
-    firstConsumedRevisionId: text("first_consumed_revision_id").notNull(),
-    agentAccess: text("agent_access").$type<TaskDocumentAgentAccess>().notNull().default("read"),
-    grantedByUserId: text("granted_by_user_id").references(() => users.id, {
-      onDelete: "restrict",
-    }),
-    grantedByAgentId: integer("granted_by_agent_id").references(() => agents.id, {
-      onDelete: "restrict",
-    }),
-    revokedAt: timestamp("revoked_at", { mode: "date", withTimezone: true }),
-    revokedByUserId: text("revoked_by_user_id").references(() => users.id, {
-      onDelete: "restrict",
-    }),
-    revokedByAgentId: integer("revoked_by_agent_id").references(() => agents.id, {
-      onDelete: "restrict",
-    }),
-    createdAt: timestamp("created_at", { mode: "date", withTimezone: true }).notNull().defaultNow(),
-    updatedAt: timestamp("updated_at", { mode: "date", withTimezone: true }).notNull().defaultNow(),
-  },
-  (t) => [
-    index("task_document_attachments_granted_by_agent_id_idx").on(t.grantedByAgentId),
-    index("task_document_attachments_revoked_by_agent_id_idx").on(t.revokedByAgentId),
-    index("task_document_attachments_task_project_id_task_id_idx").on(t.taskProjectId, t.taskId),
-    uniqueIndex("task_document_attachments_active_task_document_uidx")
-      .on(t.taskId, t.documentId)
-      .where(sql`${t.revokedAt} IS NULL`),
-    foreignKey({
-      columns: [t.accountId, t.documentProjectId],
-      foreignColumns: [projects.accountId, projects.id],
-      name: "task_document_attachments_account_document_project_fkey",
-    }).onDelete("restrict"),
-    foreignKey({
-      columns: [t.accountId, t.taskProjectId],
-      foreignColumns: [projects.accountId, projects.id],
-      name: "task_document_attachments_account_task_project_fkey",
-    }).onDelete("restrict"),
-    foreignKey({
-      columns: [t.documentProjectId, t.documentId],
-      foreignColumns: [documents.projectId, documents.id],
-      name: "task_document_attachments_document_fkey",
-    }).onDelete("restrict"),
-    foreignKey({
-      columns: [t.taskProjectId, t.taskId],
-      foreignColumns: [tasks.projectId, tasks.id],
-      name: "task_document_attachments_task_fkey",
-    }).onDelete("cascade"),
-    foreignKey({
-      columns: [t.documentId, t.consumedRevisionId],
-      foreignColumns: [documentRevisions.documentId, documentRevisions.id],
-      name: "task_document_attachments_revision_fkey",
-    }).onDelete("restrict"),
-    foreignKey({
-      columns: [t.documentId, t.firstConsumedRevisionId],
-      foreignColumns: [documentRevisions.documentId, documentRevisions.id],
-      name: "task_document_attachments_first_consumed_revision_fkey",
-    }).onDelete("restrict"),
-    check("task_document_attachments_role_check", sql`${t.role} IN ('reference', 'dependency')`),
-    check(
-      "task_document_attachments_agent_access_check",
-      sql`${t.agentAccess} IN ('read', 'edit')`,
-    ),
-    check(
-      "task_document_attachments_grant_actor_check",
-      sql`(${t.grantedByUserId} IS NOT NULL)::int + (${t.grantedByAgentId} IS NOT NULL)::int = 1`,
-    ),
-    check(
-      "task_document_attachments_revoke_actor_check",
-      sql`(${t.revokedAt} IS NULL AND ${t.revokedByUserId} IS NULL AND ${t.revokedByAgentId} IS NULL)
-        OR (${t.revokedAt} IS NOT NULL AND ((${t.revokedByUserId} IS NOT NULL)::int + (${t.revokedByAgentId} IS NOT NULL)::int = 1))`,
-    ),
-  ],
-);
 
 export const integrationEntityAvailabilityEnum = ["available", "unavailable", "removed"] as const;
 export type IntegrationEntityAvailability = (typeof integrationEntityAvailabilityEnum)[number];
@@ -14015,10 +13903,8 @@ export const fullSchema = {
   documentRevisions,
   wireframes,
   wireframeRevisions,
-  taskWireframeAttachments,
   documentProposals,
   goalDocumentHeads,
-  taskDocumentAttachments,
   taskAttachments,
   taskRetentionBlockedWitnesses,
   events,
