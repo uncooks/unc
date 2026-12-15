@@ -970,6 +970,65 @@ pub fn list_worktrees_with_agents(
     )
 }
 
+/// A query for an unallocated repository is empty, never an unfiltered scan.
+pub(crate) fn list_worktrees_for_store(
+    store: &crate::repo::RepoStore,
+    worktrees: &crate::safe_remove::PinnedRoot,
+    agents: &crate::safe_remove::PinnedRoot,
+    binding: Option<&crate::repo::RepoBinding>,
+    include_sizes: bool,
+    page_size: usize,
+    cursor: Option<&str>,
+) -> Result<WorktreeListing, String> {
+    let resolved = match binding {
+        Some(binding) => match store.lookup(binding).map_err(|e| e.to_string())? {
+            Some(repo) => Some(repo),
+            None if cursor.is_none() => return Ok(WorktreeListing::default()),
+            None => return Err("ListWorktrees cursor has no resolved repository".into()),
+        },
+        None => None,
+    };
+    let scope = resolved.as_ref().map(|repo| {
+        let marker = repo.marker();
+        format!(
+            "{}:{:?}:{:?}",
+            repo.bucket(),
+            marker.volume_identity,
+            marker.bare_identity
+        )
+    });
+    let mut listing = list_inventory(
+        &worktrees.descriptor_path(),
+        Some(&agents.descriptor_path()),
+        resolved.as_ref().map(|repo| repo.bucket()),
+        scope.as_deref(),
+        include_sizes,
+        page_size,
+        cursor,
+        &mut dir_size_bytes,
+    )?;
+    for entry in &mut listing.entries {
+        let root = if Path::new(&entry.path).starts_with(agents.descriptor_path()) {
+            agents
+        } else {
+            worktrees
+        };
+        entry.path = restore_inventory_path(&entry.path, root)?;
+    }
+    Ok(listing)
+}
+
+fn restore_inventory_path(
+    path: &str,
+    root: &crate::safe_remove::PinnedRoot,
+) -> Result<String, String> {
+    let descriptor = root.descriptor_path();
+    let relative = Path::new(path)
+        .strip_prefix(&descriptor)
+        .map_err(|_| "ListWorktrees path left its descriptor".to_owned())?;
+    Ok(root.path().join(relative).to_string_lossy().into_owned())
+}
+
 fn list_worktrees_with_agents_and_sizer(
     worktrees_root: &Path,
     agents_root: Option<&Path>,
@@ -979,8 +1038,30 @@ fn list_worktrees_with_agents_and_sizer(
     cursor: Option<&str>,
     size: &mut impl FnMut(&Path) -> u64,
 ) -> Result<WorktreeListing, String> {
+    list_inventory(
+        worktrees_root,
+        agents_root,
+        repo_filter,
+        repo_filter,
+        include_sizes,
+        page_size,
+        cursor,
+        size,
+    )
+}
+
+fn list_inventory(
+    worktrees_root: &Path,
+    agents_root: Option<&Path>,
+    repo_filter: Option<&str>,
+    cursor_scope: Option<&str>,
+    include_sizes: bool,
+    page_size: usize,
+    cursor: Option<&str>,
+    size: &mut impl FnMut(&Path) -> u64,
+) -> Result<WorktreeListing, String> {
     let after = cursor
-        .map(|value| decode_worktree_cursor(value, repo_filter, include_sizes))
+        .map(|value| decode_worktree_cursor(value, cursor_scope, include_sizes))
         .transpose()?;
     // Retain only the smallest page_size + 1 keys greater than the cursor.
     // BinaryHeap is a max-heap, so the largest retained key is replaced when
@@ -1073,7 +1154,7 @@ fn list_worktrees_with_agents_and_sizer(
     let next_cursor = has_more.then(|| {
         encode_worktree_cursor(
             &candidates.last().expect("nonempty page").0,
-            repo_filter,
+            cursor_scope,
             include_sizes,
         )
     });
