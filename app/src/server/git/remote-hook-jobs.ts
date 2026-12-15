@@ -526,14 +526,14 @@ function hookCleanupTarget(
   };
 }
 
-/** Coverage, project and remote are locked by the caller. Never take another worker's claim. */
-async function retainPatHook(
+/** Caller holds coverage and owner locks and has reselected delivery mode and hook admin. */
+export async function retainPatHook(
   tx: Tx,
   remote: Remote,
   target: RemoteHookTarget,
   credential: RemoteHookCredentialWitness,
   claim?: Pick<Cleanup, "id" | "claimToken">,
-) {
+): Promise<{ kind: "retained" | "not_applicable" } | { kind: "pending"; notBefore: Date | null }> {
   if (
     target.provider !== "github" ||
     !remote.webhookCutoverIntegrationId ||
@@ -543,23 +543,30 @@ async function retainPatHook(
     remote.webhookRegistrarKind !== credential.kind ||
     remote.webhookIntegrationId !== credential.integrationId
   )
-    return false;
+    return { kind: "not_applicable" };
   const installed = hookCleanupTarget(remote, target);
   if (
     !installed ||
     installed.credentialWitness.kind !== credential.kind ||
     installed.credentialWitness.integrationId !== credential.integrationId
   )
-    return false;
+    return { kind: "not_applicable" };
   // The cleanup helper also supports a conclusively denied bot delete. App
   // restoration needs the stronger proof that no delete was ever reserved.
   const [unsent] = await tx
-    .select({ id: cleanups.id })
+    .select({
+      id: cleanups.id,
+      claimUntil: cleanups.claimUntil,
+      claimLive: sql<boolean>`(${cleanups.claimUntil} > clock_timestamp()) IS TRUE`,
+      dispatchLeaseUntil: cleanups.providerDispatchLeaseUntil,
+      dispatchLive: sql<boolean>`(${cleanups.providerDispatchLeaseUntil} > clock_timestamp()) IS TRUE`,
+    })
     .from(cleanups)
     .where(
       and(
         eq(cleanups.accountId, target.accountId),
         eq(cleanups.projectId, target.projectId),
+        eq(cleanups.remoteProjectId, target.projectId),
         eq(cleanups.remoteId, target.remoteId),
         eq(cleanups.provider, target.provider),
         eq(cleanups.hookId, installed.hookId),
@@ -571,7 +578,6 @@ async function retainPatHook(
         sql`${cleanups.credentialWitness}->>'kind' = ${credential.kind}`,
         isNull(cleanups.registrationId),
         isNull(cleanups.providerDispatchStartedAt),
-        sql`(${cleanups.providerDispatchLeaseUntil} IS NULL OR ${cleanups.providerDispatchLeaseUntil} <= clock_timestamp())`,
         isNull(cleanups.completedAt),
         isNull(cleanups.deletionRequestId),
         claim
@@ -584,7 +590,19 @@ async function retainPatHook(
       ),
     )
     .for("update");
-  if (!unsent) return false;
+  if (!unsent) return { kind: "not_applicable" };
+  // Distinguish an untouched cleanup with a live lease from a possible send.
+  // Registration must wait without arming replacement when it cannot cancel.
+  if ((!claim && unsent.claimLive) || unsent.dispatchLive)
+    return {
+      kind: "pending",
+      notBefore: new Date(
+        Math.max(
+          claim ? 0 : (unsent.claimUntil?.getTime() ?? 0),
+          unsent.dispatchLeaseUntil?.getTime() ?? 0,
+        ),
+      ),
+    };
   if (claim)
     await tx
       .update(cleanups)
@@ -593,13 +611,13 @@ async function retainPatHook(
   if (!(await cancelRestoredRemoteHookCleanup(tx, installed))) {
     // The claim release must never commit without the exact cancellation.
     if (claim) throw new CoverageChangedError();
-    return false;
+    return { kind: "pending", notBefore: null };
   }
   await tx
     .update(remotes)
     .set({ webhookCutoverIntegrationId: null, webhookSetupFailure: null })
     .where(refPredicate(target));
-  return true;
+  return { kind: "retained" };
 }
 
 async function prepareReconcile(
@@ -636,7 +654,7 @@ async function prepareReconcile(
     if (!current) return null;
     const desired = await desiredHook(tx, remote, target);
     if (desired.kind === "register")
-      return (await retainPatHook(tx, remote, target, desired.credential))
+      return (await retainPatHook(tx, remote, target, desired.credential)).kind === "retained"
         ? null
         : { target, ...desired };
     if (desired.kind === "none") return null;
@@ -882,7 +900,8 @@ async function retainBeforeCleanup(db: AppDb, row: Cleanup) {
       return false;
     const desired = await desiredHook(tx, remote, target);
     return (
-      desired.kind === "register" && retainPatHook(tx, remote, target, desired.credential, row)
+      desired.kind === "register" &&
+      (await retainPatHook(tx, remote, target, desired.credential, row)).kind === "retained"
     );
   });
 }

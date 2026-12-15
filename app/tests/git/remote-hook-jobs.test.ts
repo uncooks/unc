@@ -1,13 +1,17 @@
 import { and, eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { gitTokenBinding } from "@/lib/sealed-secret";
 import {
+  accountIntegrations,
   accounts,
   externalFailureCauses,
   integrationChangeEvents,
   projectGitRemotes,
   projectHookCleanups,
   projects,
+  projectWebhookRegistrations,
   remoteHookReconciles,
+  secrets,
 } from "@/server/db/schema";
 import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
 import {
@@ -17,7 +21,13 @@ import {
 } from "@/server/git/remote-hook-cleanup";
 import { remoteHookDelivery } from "@/server/git/remote-hook-delivery";
 import { createRemoteHookRegistration } from "@/server/git/remote-hook-registration";
-import { resolveRemoteHookCleanupWitness } from "@/server/git/remote-hook-dispatch";
+import {
+  remoteHookDispatch,
+  resolveRemoteHookCleanupWitness,
+} from "@/server/git/remote-hook-dispatch";
+import { patSecretTimestamp } from "@/server/git/pat-storage";
+import { repositoryCoordinates } from "@/server/git/repo-url";
+import { putSealedSecret, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { clearExternalFailureCause, withExternalCause } from "@/server/external-failure";
 import "@/server/git/forge-retry";
 import {
@@ -43,6 +53,7 @@ import type {
 } from "@/server/git/remote-hook-contracts";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { must } from "../helpers/assert";
+import { provisionTestAccountKeys, sealTestSecret, unverifiedPat } from "../helpers/secrets";
 
 const mocks = vi.hoisted(() => ({ select: vi.fn() }));
 vi.mock("@/server/git/remote-connection", async (importOriginal) => ({
@@ -106,6 +117,7 @@ beforeEach(async () => {
   });
 });
 afterEach(async () => {
+  vi.unstubAllEnvs();
   await destroyTestDatabase(instance.pglite);
 });
 
@@ -603,6 +615,155 @@ describe("remote hook jobs", () => {
           marker: "app",
         });
       }
+    },
+  );
+
+  it.each([
+    ["interactive", "untouched"],
+    ["interactive", "claimed"],
+    ["worker", "untouched"],
+    ["worker", "claimed"],
+    ["interactive", "possibly sent"],
+  ] as const)(
+    "%s registration respects %s App cleanup and preserves the installed callback",
+    async (caller, stage) => {
+      vi.stubEnv("UNC_PUBLIC_URL", "https://unc.example");
+      const { db } = instance;
+      const actual = await vi.importActual<typeof import("@/server/git/remote-connection")>(
+        "@/server/git/remote-connection",
+      );
+      mocks.select.mockImplementation(actual.requireRemoteSelection);
+      const coordinates = repositoryCoordinates(a.repoUrl);
+      await db
+        .update(projectGitRemotes)
+        .set({ repoUrlKey: coordinates.repoUrlKey })
+        .where(eq(projectGitRemotes.id, a.remoteId));
+      await provisionTestAccountKeys(db, a.accountId);
+      const pat = unverifiedPat(a.accountId);
+      const config = { ...pat.config, provider: a.provider, origin: a.origin };
+      await db.insert(accountIntegrations).values({ ...pat, accessMode: "all_projects", config });
+      await putSealedSecret(db, {
+        accountId: a.accountId,
+        scope: "account",
+        scopeId: pat.id,
+        name: SECRET_NAMES.gitPatToken,
+        ...(await sealTestSecret(db, a.accountId, "hook-test-token", gitTokenBinding(a.origin))),
+      });
+      const [slot] = await db
+        .select({ id: secrets.id, updatedAt: patSecretTimestamp() })
+        .from(secrets)
+        .where(eq(secrets.scopeId, pat.id));
+      await db
+        .update(accountIntegrations)
+        .set({
+          config: { ...config, verifiedSecret: must(slot, "PAT slot") },
+          coverage: [
+            {
+              forgeRepoId: a.forgeRepoId,
+              repoUrl: coordinates.repoUrl,
+              repoUrlKey: coordinates.repoUrlKey,
+              verifiedAt: new Date().toISOString(),
+            },
+          ],
+        })
+        .where(eq(accountIntegrations.id, pat.id));
+      const { credentialWitness } = await remoteHookDispatch.prepare(db, a);
+      const originalHook = {
+        webhookId: "original-hook",
+        webhookSecret: "sealed-original",
+        webhookIntegrationId: pat.id,
+        webhookRegistrarKind: credentialWitness.kind,
+        webhookCredentialWitness: credentialWitness,
+        webhookInstalledGeneration: generation,
+        webhookCallbackUrl: "https://unc.example/api/webhooks/project",
+      };
+      const dispatch = {
+        prepare: vi.fn<RemoteHookDispatchApi["prepare"]>((connection, ref) =>
+          remoteHookDispatch.prepare(connection, ref),
+        ),
+        send: vi.fn(async () => Promise.reject(new Error("No provider operation expected"))),
+      };
+      const service = createRemoteHookCleanup({ dispatch, admission: remoteHookDelivery });
+      const registration = createRemoteHookRegistration(dispatch, service);
+      await db.transaction(async (tx) => {
+        await lockAccountDeletionAuthority(tx, a.accountId);
+        await tx
+          .update(projectGitRemotes)
+          .set({ ...originalHook, webhookCutoverIntegrationId: "app" })
+          .where(eq(projectGitRemotes.id, a.remoteId));
+        await service.recordTarget(tx, {
+          target: a,
+          hookId: originalHook.webhookId,
+          callback: { route: "legacy", url: originalHook.webhookCallbackUrl },
+          credentialWitness,
+          installedGeneration: generation,
+        });
+        if (stage === "possibly sent")
+          await tx
+            .update(projectHookCleanups)
+            .set({ providerDispatchStartedAt: past, providerDispatchLeaseUntil: past })
+            .where(eq(projectHookCleanups.remoteId, a.remoteId));
+      });
+      const cleanupJob = createRemoteHookCleanupJob(db, service.worker, {
+        resolveCleanupWitness: resolveRemoteHookCleanupWitness,
+      });
+      const held =
+        stage === "claimed"
+          ? must((await cleanupJob.claim(db, { limit: 1 }))[0], "live ordinary cleanup claim")
+          : null;
+
+      if (caller === "interactive") {
+        const result = registration.register(db, a);
+        if (stage === "untouched") await expect(result).resolves.toBe("registered");
+        else
+          await expect(result).rejects.toMatchObject({
+            name: "RemoteHookRegistrationPendingError",
+            notBefore: held?.row.claimUntil ?? null,
+          });
+      } else {
+        await db.transaction((tx) => armRemoteHookReconcile(tx, a));
+        const reconcile = createRemoteHookReconcileJob(db, { cleanup: service, registration });
+        const item = must((await reconcile.claim(db, { limit: 1 }))[0], "restore demand");
+        const outcome = await reconcile.run(item);
+        expect(outcome).toEqual(
+          held ? { next: held.row.claimUntil, preserveRetry: true } : { next: null },
+        );
+        await reconcile.complete(item, outcome);
+      }
+
+      const [live] = await db
+        .select()
+        .from(projectGitRemotes)
+        .where(eq(projectGitRemotes.id, a.remoteId));
+      const [journal] = await db.select().from(projectHookCleanups);
+      expect(live).toMatchObject({
+        ...originalHook,
+        webhookCutoverIntegrationId: stage === "untouched" ? null : "app",
+      });
+      if (stage === "possibly sent") expect(live?.webhookReplacementPendingAt).toBeInstanceOf(Date);
+      else expect(live?.webhookReplacementPendingAt).toBeNull();
+      expect(journal).toMatchObject({
+        outcome: stage === "untouched" ? "cancelled" : null,
+        claimToken: held?.row.claimToken ?? null,
+        providerDispatchStartedAt: stage === "possibly sent" ? past : null,
+      });
+      expect(dispatch.prepare).toHaveBeenCalledTimes(caller === "worker" && !held ? 0 : 1);
+      expect(await db.select().from(projectWebhookRegistrations)).toEqual([]);
+      if (held) {
+        await cleanupJob.complete(held, await cleanupJob.run(held));
+        const [cancelled] = await db.select().from(projectHookCleanups);
+        expect(cancelled?.outcome).toBe("cancelled");
+        const [restored] = await db
+          .select()
+          .from(projectGitRemotes)
+          .where(eq(projectGitRemotes.id, a.remoteId));
+        expect(restored).toMatchObject({
+          ...originalHook,
+          webhookCutoverIntegrationId: null,
+          webhookReplacementPendingAt: null,
+        });
+      }
+      expect(dispatch.send).not.toHaveBeenCalled();
     },
   );
 
