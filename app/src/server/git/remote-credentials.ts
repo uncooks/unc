@@ -88,10 +88,11 @@ function provider(
   );
 }
 
-/** @public Only repository-bound reads are admitted, including on relay. */
+/** @public Only repository-bound reads are admitted, including on relay. An expected anchor prevents reselection. */
 export async function createRemoteProvider(
   db: AppDb,
   ref: RemoteRef,
+  expectedAnchor?: RemoteAnchor,
 ): Promise<
   Pick<
     RuntimeGitProvider,
@@ -102,6 +103,17 @@ export async function createRemoteProvider(
     | "repository"
   >
 > {
+  if (expectedAnchor) {
+    if (
+      expectedAnchor.accountId !== ref.accountId ||
+      expectedAnchor.projectId !== ref.projectId ||
+      expectedAnchor.remoteId !== ref.remoteId ||
+      expectedAnchor.purpose !== "automation"
+    )
+      throw new CoverageChangedError();
+    await currentRemoteSelection(db, expectedAnchor);
+    return provider(db, expectedAnchor);
+  }
   const { anchor } = await requireRemoteSelection(db, ref);
   return provider(db, anchor);
 }
