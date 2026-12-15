@@ -276,7 +276,12 @@ describe("task.exportAgentSession — runtime-fed happy path", () => {
       await fence(send);
       expect(send).toHaveBeenCalledOnce();
       await actAsRuntime(asExportCommand(cmd));
-      return { commandId: "c", accepted: true };
+      return {
+        v: RUNTIME_PROTOCOL_VERSION,
+        kind: "commandAck",
+        commandId: "c",
+        accepted: true,
+      };
     });
 
     const result = await caller.task.exportAgentSession({
@@ -696,10 +701,10 @@ describe("task.exportAgentSession — relayed through a peer replica", () => {
       installRuntimeReplicaPort(callerRouter);
       expect(callerRouter.remote(runtimeId)).toBeDefined();
       // Each call is one export poll that found the runtime missing from A's view.
-      const firstPoll = Promise.withResolvers<void>();
+      const firstPoll = Promise.withResolvers<null>();
       const presenceComplete = callerRouter.presenceComplete.bind(callerRouter);
       const polls = vi.spyOn(callerRouter, "presenceComplete").mockImplementation(() => {
-        firstPoll.resolve();
+        firstPoll.resolve(null);
         return presenceComplete();
       });
       sendMock.mockImplementation(async (rt, body, timeout, authority, _id, before, fence) => {

@@ -1191,7 +1191,8 @@ export async function reconcileActiveAgents(
                   ),
                 );
               for (const { payload } of launches) {
-                if (!("launch" in payload)) continue;
+                if (typeof payload !== "object" || payload === null || !("launch" in payload))
+                  continue;
                 const launch = EFFECT_INTENT_SPECS.runtime_spawn.payloadSchema.safeParse(payload);
                 if (!launch.success) {
                   conflicting = true;

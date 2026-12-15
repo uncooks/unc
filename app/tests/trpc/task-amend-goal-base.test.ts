@@ -69,7 +69,7 @@ async function seedTask(
     baseBranch?: string | null;
     repoBacked?: boolean;
   },
-): Promise<{ projectId: string; taskId: string }> {
+): Promise<{ projectId: string; taskId: string; agentId: number }> {
   const projectId = ulid();
   await db.insert(projects).values(
     opts.repoBacked === false
@@ -200,14 +200,13 @@ async function expectQueuedSync(db: TestDb, taskId: string, branch: string) {
     (event) => event.eventType === "UserChat",
   );
   expect(transcript).toHaveLength(1);
-  expect(inputs).toEqual([
-    expect.objectContaining({
-      kind: "git_sync_request",
-      triggeringEventId: transcript[0]?.id,
-      payload: expect.stringContaining(`origin/${branch}`),
-      interruptAfterInput: true,
-    }),
-  ]);
+  expect(inputs).toHaveLength(1);
+  expect(inputs[0]).toMatchObject({
+    kind: "git_sync_request",
+    triggeringEventId: transcript[0]?.id,
+    interruptAfterInput: true,
+  });
+  expect(inputs[0]?.payload).toContain(`origin/${branch}`);
 }
 
 describe("task.amendGoalBase", () => {
@@ -463,20 +462,20 @@ describe("task.amendGoalBase", () => {
       });
       expect((await loadTask(db, taskId)).baseBranch).toBe("pinned-main");
       expect(fetch).not.toHaveBeenCalled();
-      expect(fetchPinned).toHaveBeenCalledExactlyOnceWith(
-        db,
-        expect.objectContaining({ taskId }),
-        expect.objectContaining({
-          agentId: String(agentId),
-          repository: FIXTURE_GIT_ROUTE,
-          branch: "pinned-main",
-          selected: expect.objectContaining({
-            ref: { accountId, projectId, remoteId: remote.id },
-            baseBranch: "same-name",
-          }),
-        }),
-        expect.objectContaining({ lockOwners: expect.any(Function) }),
-      );
+      expect(fetchPinned).toHaveBeenCalledOnce();
+      const [fetchDb, target, request, options] = must(fetchPinned.mock.calls[0], "pinned fetch");
+      expect(fetchDb).toBe(db);
+      expect(target).toMatchObject({ taskId });
+      expect(request).toMatchObject({
+        agentId: String(agentId),
+        repository: FIXTURE_GIT_ROUTE,
+        branch: "pinned-main",
+        selected: {
+          ref: { accountId, projectId, remoteId: remote.id },
+          baseBranch: "same-name",
+        },
+      });
+      expect(typeof options.lockOwners).toBe("function");
       await expectQueuedSync(db, taskId, "pinned-main");
     } finally {
       vi.unstubAllEnvs();

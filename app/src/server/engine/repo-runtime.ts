@@ -186,7 +186,7 @@ async function assertRepositoryAccess(
   access: RepoAccess,
   task: typeof tasks.$inferSelect,
   pinnedAccess: PinnedAccess | undefined,
-) {
+): Promise<ExecutionFetchCredential | undefined> {
   // The host project is already share-locked by the dispatch fence.
   const pinned = pinnedAccess ? await readTaskExecutionRepository(tx, task) : undefined;
   if (pinnedAccess) {
@@ -216,7 +216,7 @@ async function assertRepositoryAccess(
     throw new ProjectRepositoryMismatchError();
   if (access.agentId === "repository") {
     if (pinnedAccess) throw new ProjectRepositoryMismatchError();
-    return;
+    return undefined;
   }
   const agentPredicate = and(
     eq(agents.id, Number(access.agentId)),
@@ -256,6 +256,7 @@ async function assertRepositoryAccess(
     const { witness, envelope } = pinnedAccess.credential;
     return restoreExecutionFetchCredential(pinned, witness, envelope, access.repoUrl);
   }
+  return undefined;
 }
 
 export interface RepoRuntimeDispatchOptions {
