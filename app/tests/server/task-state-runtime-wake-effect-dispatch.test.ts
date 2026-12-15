@@ -103,7 +103,9 @@ beforeEach(() => {
       repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
     });
   });
-  restoreForgeProbe = () => forgeProbe.mockRestore();
+  restoreForgeProbe = () => {
+    forgeProbe.mockRestore();
+  };
 });
 
 afterEach(() => {
