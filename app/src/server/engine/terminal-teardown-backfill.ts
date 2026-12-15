@@ -226,6 +226,7 @@ export async function backfillTerminalTeardownEffects(
         runtimeId === null ||
         spawnIncarnationId === null
       ) {
+        const repository = executionGitRepository(owner.executionRepo);
         return {
           kind: "worktree_cleanup",
           target: String(owner.id),
@@ -234,7 +235,7 @@ export async function backfillTerminalTeardownEffects(
             runtimeId: owner.runtimeId,
             executionGeneration: owner.executionGeneration,
             spawnIncarnationId: owner.spawnIncarnationId,
-            repository: executionGitRepository(owner.executionRepo) ?? undefined,
+            ...(repository === null ? {} : { repository }),
           },
         };
       }

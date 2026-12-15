@@ -679,7 +679,12 @@ describe("task.exportAgentSession — relayed through a peer replica", () => {
         await request.dispatchFence(() => {
           command = asExportCommand(request.message.command);
         });
-        return { commandId: request.message.commandId, accepted: true };
+        return {
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck",
+          commandId: request.message.commandId,
+          accepted: true,
+        };
       },
     });
     let releaseRenewal: () => void = () => undefined;

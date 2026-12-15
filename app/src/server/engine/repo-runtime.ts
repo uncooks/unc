@@ -252,11 +252,9 @@ async function assertRepositoryAccess(
   )
     throw new ProjectRepositoryMismatchError();
   if (pinnedAccess?.credential) {
-    if (pinned?.kind !== "pinned" || "$client" in tx) throw new ProjectRepositoryMismatchError();
+    if (pinned?.kind !== "pinned") throw new ProjectRepositoryMismatchError();
     const { witness, envelope } = pinnedAccess.credential;
-    await assertExecutionCredentialFences(tx, [
-      restoreExecutionFetchCredential(pinned, witness, envelope, access.repoUrl),
-    ]);
+    return restoreExecutionFetchCredential(pinned, witness, envelope, access.repoUrl);
   }
 }
 
@@ -506,9 +504,14 @@ async function runRepoRuntimeDispatchFence(
           throw new RepoRuntimeTargetError("unavailable", "Repository agent host changed");
         }
       }
-      if (repositoryAccess)
-        await assertRepositoryAccess(tx, target, repositoryAccess, task, pinnedAccess);
+      const credential = repositoryAccess
+        ? await assertRepositoryAccess(tx, target, repositoryAccess, task, pinnedAccess)
+        : undefined;
       await lockOwners?.(tx);
+      if (credential) {
+        if ("$client" in tx) throw new ProjectRepositoryMismatchError();
+        await assertExecutionCredentialFences(tx, [credential]);
+      }
       send?.();
       return true;
     };
