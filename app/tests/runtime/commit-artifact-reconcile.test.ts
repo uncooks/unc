@@ -2426,11 +2426,10 @@ describe("commit artifact reconcile after a base change at a standing head", () 
       expect.any(Object),
     );
     expect(await runReconciles(ctx.db)).toEqual(["settled"]);
-    expect(sentCommands.filter(({ type }) => type === "ListBranchCommits")).toEqual(
-      ["main", "release"].map((baseBranch) =>
-        expect.objectContaining({ type: "ListBranchCommits", ...checkout, baseBranch }),
-      ),
-    );
+    expect(sentCommands.filter(({ type }) => type === "ListBranchCommits")).toMatchObject([
+      { ...checkout, baseBranch: "main" },
+      { ...checkout, baseBranch: "release" },
+    ]);
   });
 
   it("blocks the pinned walk on its own credential's denial", async () => {
