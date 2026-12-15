@@ -33,6 +33,7 @@ import { preparedValidatorFor, scaffoldTask } from "../helpers/fixtures";
 import { seedSubmittedResultV2 } from "../helpers/result-fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { TEST_CONNECTION_ID } from "../helpers/runtime-signal";
+import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 
 vi.mock("@/server/runtime/connection", async (importOriginal) => {
   const { acceptCommandWithAck, checkedCommandWithAckMock } =
@@ -317,6 +318,7 @@ describe("joinColleague", () => {
   it("joins a worker to a coordinator-only workflow and tells the coordinator to delegate", () =>
     withDb(async (db) => {
       const w = await world(db, "running", false);
+      await seedVerifiedGitCoordinator(db, w.s);
       await db.delete(workflowRoles).where(eq(workflowRoles.workflowId, w.s.workflowId));
       expect(await isSoloTask(db, w.s.taskId)).toBe(true);
       const first = await joinColleague(db, { taskId: w.s.taskId, roleId: w.docsRoleId });
