@@ -21375,9 +21375,7 @@ esac
             assert!(engine.handle_command(refused).await.is_err());
         }
 
-        // A recreated directory and runtime cast are not proof for this session.
-        std::fs::create_dir_all(&cwd).unwrap();
-        std::fs::write(cwd.join("copied"), "unrelated checkout contents").unwrap();
+        // A cast can reappear independently of the removed checkout.
         let artifacts = engine
             .cleanup_roots
             .as_ref()
@@ -21391,14 +21389,7 @@ esac
             "unrelated cast",
         )
         .unwrap();
-        assert!(engine
-            .handle_command(command(
-                Some(owner.clone()),
-                Some("sess-1"),
-                Some(cwd.to_str().unwrap().into()),
-            ))
-            .await
-            .is_err());
+        assert!(!cwd.exists());
         engine
             .handle_command(command(Some(owner.clone()), Some("sess-1"), None))
             .await
@@ -21409,6 +21400,18 @@ esac
         assert!(zip.contains_key("transcript/claude/sess-1/subagents/child.jsonl"));
         assert!(!zip.contains_key("transcript/claude/sess-2.jsonl"));
         assert!(!zip.contains_key("pty/session.cast"));
+
+        // A recreated directory is not a registered checkout.
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(cwd.join("copied"), "unrelated checkout contents").unwrap();
+        assert!(engine
+            .handle_command(command(
+                Some(owner.clone()),
+                Some("sess-1"),
+                Some(cwd.to_str().unwrap().into()),
+            ))
+            .await
+            .is_err());
 
         let other_incarnation = uuid::Uuid::new_v4();
         engine
