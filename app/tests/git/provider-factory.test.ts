@@ -139,6 +139,7 @@ import {
 import { CommandAckRejectedError, sendRuntimeCommand } from "@/server/runtime/commands";
 import {
   RUNTIME_PROTOCOL_VERSION,
+  REPOSITORY_EDITOR_READS_CAPABILITY,
   providerOpResultSchemas,
   type ProviderOpResult,
 } from "@/server/runtime/protocol";
@@ -3075,7 +3076,17 @@ describe("linked-user push selection", () => {
         const editorRuntime = preferred.id === FALLBACK ? PIN : FALLBACK;
         await reconnectWith(editorRuntime, [
           "repository-bound-reads-v1",
-          "repository-editor-reads-v1",
+          REPOSITORY_EDITOR_READS_CAPABILITY,
+        ]);
+        vi.mocked(sendRuntimeCommand).mockClear();
+        await expect(remote.checkBranch("release/next")).rejects.toThrow(
+          "Connect a runtime to reach the repository",
+        );
+        expect(sendRuntimeCommand).not.toHaveBeenCalled();
+        await reconnectWith(editorRuntime, [
+          "repository-bound-reads-v1",
+          REPOSITORY_EDITOR_READS_CAPABILITY,
+          "repository-bound-branches-v1",
         ]);
         result = { ok: true, value: { exists: true } };
         await remote.checkBranch("release/next");
@@ -3085,6 +3096,7 @@ describe("linked-user push selection", () => {
         });
         result = { ok: true, value: { files: [], truncated: false } };
         await remote.listFiles({ ref: "main" });
+        expect(vi.mocked(sendRuntimeCommand).mock.lastCall?.[0]).toBe(editorRuntime);
         expect(vi.mocked(sendRuntimeCommand).mock.lastCall?.[1]).toMatchObject({
           op: { type: "listRepoFiles", ref: "main", expectedRepositoryId: "19" },
         });
