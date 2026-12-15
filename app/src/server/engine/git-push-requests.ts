@@ -338,17 +338,14 @@ async function sshPushOwnerMatches(
   const frozen = await frozenSshExecution(db, row);
   if (!frozen) return false;
   const taskQuery = db.select().from(tasks).where(eq(tasks.id, row.taskId)).limit(1);
-  const [task] = lock
-    ? await taskQuery.for(TASK_ROW_LOCK, { noWait: options.nonWaiting })
-    : await taskQuery;
+  const lockOptions = options.nonWaiting ? ({ noWait: true } as const) : undefined;
+  const [task] = lock ? await taskQuery.for(TASK_ROW_LOCK, lockOptions) : await taskQuery;
   const agentQuery = db
     .select()
     .from(agents)
     .where(and(eq(agents.taskId, row.taskId), eq(agents.wireName, "coordinator")))
     .limit(1);
-  const [coordinator] = lock
-    ? await agentQuery.for("share", { noWait: options.nonWaiting })
-    : await agentQuery;
+  const [coordinator] = lock ? await agentQuery.for("share", lockOptions) : await agentQuery;
   if (
     !task ||
     !coordinator ||
@@ -390,9 +387,7 @@ async function sshPushOwnerMatches(
     .from(projects)
     .where(eq(projects.id, row.projectId))
     .limit(1);
-  const [project] = lock
-    ? await projectQuery.for("share", { noWait: options.nonWaiting })
-    : await projectQuery;
+  const [project] = lock ? await projectQuery.for("share", lockOptions) : await projectQuery;
   if (!project) return false;
   const route = await readSshPushRoute(
     db,
@@ -406,7 +401,9 @@ async function sshPushOwnerMatches(
       ? route.repoUrl !== row.repoUrl ||
         (route.forgeRepoId && route.forgeRepoId !== row.forgeRepoId)
       : route.forgeRepoId !== row.forgeRepoId ||
-        route.origin !== current.execution.verifiedOwner.forgeOrigin ||
+        route.origin === null ||
+        canonicalVerifiedForgeOrigin(effectiveGitRepoUrl(route.repoUrl), route.gitProvider) !==
+          current.execution.verifiedOwner.forgeOrigin ||
         !matchesRepositoryRoute({ ...route, origin: route.origin }, row)
   )
     return false;
