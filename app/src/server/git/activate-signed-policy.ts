@@ -1,3 +1,4 @@
+import { localReadySessions } from "@/server/runtime/connection";
 import type { AppDb } from "@/server/db/client";
 import { runtimeReplicaPort, installRuntimeReplicaPort } from "@/server/replica/runtime-port";
 import { RuntimeReplicaRouter } from "@/server/replica/runtime";
@@ -33,19 +34,7 @@ export async function activateSignedPolicy(db: AppDb, input: unknown, transport:
     );
     installRuntimeReplicaPort(router);
 
-    const receipts = [];
-    for (const tuple of targets) {
-      try {
-        const result = await refreshTransferredBranchRule(db, tuple, tuple);
-        if (result.requiresSignedCommits === false)
-          receipts.push({ ...result, requiresSignedCommits: false as const });
-      } catch (error) {
-        // Credential-less routes may retain their transferred veto without acquiring a grant.
-        // No receipt means the stopped release check requires the exact true still to be present.
-        if (!(error instanceof CoverageChangedError)) throw error;
-      }
-    }
-    return receipts;
+    return await refreshActivationTargets(db, targets);
   } finally {
     installRuntimeReplicaPort(previous);
     try {
@@ -54,4 +43,36 @@ export async function activateSignedPolicy(db: AppDb, input: unknown, transport:
       await transport.close();
     }
   }
+}
+
+/** Only callable inside the opted-in, Redis-free app that owns the runtime socket. */
+// oxlint-disable-next-line typescript/no-restricted-types -- The protected transfer file is validated before dispatch.
+export async function activateSignedPolicyOnSocketOwner(db: AppDb, input: unknown) {
+  const targets = await activationPolicyTargets(db, input);
+  if (!targets.length) return [];
+  requireEvidence(
+    localReadySessions().length > 0,
+    "no ready local runtime socket owner",
+    "activation",
+  );
+  return refreshActivationTargets(db, targets);
+}
+
+async function refreshActivationTargets(
+  db: AppDb,
+  targets: Awaited<ReturnType<typeof activationPolicyTargets>>,
+) {
+  const receipts = [];
+  for (const tuple of targets) {
+    try {
+      const result = await refreshTransferredBranchRule(db, tuple, tuple);
+      if (result.requiresSignedCommits === false)
+        receipts.push({ ...result, requiresSignedCommits: false as const });
+    } catch (error) {
+      // A route without credentials may retain its true veto without acquiring a grant.
+      // The stopped release check requires exact true wherever no receipt is available.
+      if (!(error instanceof CoverageChangedError)) throw error;
+    }
+  }
+  return receipts;
 }

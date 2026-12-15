@@ -143,33 +143,68 @@ Record successful full-scan responses and re-run the inventory. Check the same i
 ### Mandatory post-activation policy release check
 
 Complete activation, including the exact branch-rule refreshes in the hook
-switch, while ingress is still held. Run the operator CLI as the final exact
-policy refresh for the captured tuples:
+switch, while ingress is still held. Choose how to perform the final exact
+refresh for the captured tuples:
 
-```sh
-umask 077
-pnpm exec tsx scripts/git-signed-policy-cutover.ts activate transfer.json --activation-ingress-held > activation-false-receipts.json
-```
+- **Single app without Redis (including local file storage).** On the app host,
+  as its service OS user, stage the verified transfer in a private directory
+  before starting the matched app for activation:
 
-Run it from `app/` on a trusted deployment host with the matched v36 app
-environment (including `DATABASE_URL`, keyring, and the same `UNC_REDIS_URL` and
-`UNC_REDIS_PREFIX` as the socket-owning app; use the supported Redis/S3 replica
-configuration). At least one eligible v36 runtime with repository-bound reads
-must be connected and ready on a matched app replica. The CLI starts an
-outbound replica peer, discovers the socket owner, and uses the existing
-authenticated relay and repository dispatch fence. It neither listens for
-HTTP nor accepts a browser token or repository credential argument. Restrict
-shell, environment, database and Redis access to trusted deployment operators;
-the HTTP allowlist remains runtime WebSockets and the three admin observer
-operations above. An installation without the replica transport must configure
-the supported deployment transport before using this command; a bare CLI cannot
-reach an app's local socket. Do not open general ingress to work around that.
+  ```sh
+  umask 077
+  ACTIVATION_DIR="$(realpath "$(mktemp -d)")"
+  install -m 600 transfer.json "$ACTIVATION_DIR/transfer.json"
+  export UNC_SIGNED_POLICY_ACTIVATION_DIR="$ACTIVATION_DIR"
+  ```
+
+  Launch the normal matched app process with this environment variable through
+  the usual service manager (for containers, mount that private directory and
+  use its canonical path **inside** the app). Keep ingress held. Wait for the
+  app's activation log line and for an eligible v36 runtime with repository-bound
+  reads to be connected and ready on that app. Set `APP_PID` to the actual Node
+  app PID in that log, not the pnpm launcher or supervisor. While still held:
+
+  ```sh
+  kill -s USR2 "$APP_PID"
+  ```
+
+  Wait for `[signed-policy] activation receipt ready` in the app log. Then copy
+  the atomically published result into the protected working directory:
+
+  ```sh
+  install -m 600 "$ACTIVATION_DIR/activation-false-receipts.json" activation-false-receipts.json
+  ```
+
+  A blocked log without a new receipt is not success. For a retry, wait for the
+  preceding attempt to finish, move any existing receipt to a protected audit
+  file, and send the signal again under the hold. Stop the app to freeze writers
+  for release and remove `UNC_SIGNED_POLICY_ACTIVATION_DIR` from its next
+  startup; normal serving installs no activation handler. No Redis or storage
+  change is needed.
+
+- **Existing Redis replica deployment.** Run the operator CLI from `app/` on
+  a trusted deployment host with the matched v36 app environment, including
+  `DATABASE_URL`, keyring and the same `UNC_REDIS_URL` and `UNC_REDIS_PREFIX` as
+  the socket-owning app. The CLI starts an outbound replica peer and uses the
+  existing authenticated runtime relay. A ready v36 runtime with repository-bound
+  reads must be connected to an eligible app replica.
+
+  ```sh
+  umask 077
+  pnpm exec tsx scripts/git-signed-policy-cutover.ts activate transfer.json --activation-ingress-held > activation-false-receipts.json
+  ```
+
+Neither path exposes an HTTP route, a browser token or repository credentials.
+Restrict files, process signaling and the app environment to trusted deployment
+operators; the HTTP allowlist remains runtime WebSockets and the three admin
+observer operations above.
 
 The output includes only completed exact false receipts, not credentials.
+A retained exact true does not require a receipt; if no captured rules were
+refreshed and all remain true, `[]` is sufficient for the stopped release check.
 Unknown or unselectable authority does not produce a receipt; a credential-less
 route may instead retain its transferred true without acquiring a grant. A
-reservation timestamp or successful
-inventory is not a completion receipt. If the command fails, keep the gate
+reservation timestamp or successful inventory is not a completion receipt. If the command fails, keep the gate
 closed and retry under the hold (don't use a partial or empty output from a
 failed invocation). Do not run any further branch refresh after collecting
 receipts; another reservation or settlement can invalidate them.

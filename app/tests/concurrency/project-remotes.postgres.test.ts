@@ -1,7 +1,15 @@
 import { createHash, createHmac } from "node:crypto";
 import { lockRemoteSettings, removalBlockers } from "@/server/git/remote-settings";
 import { execFile, execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { z } from "zod";
@@ -12,6 +20,7 @@ import { requestHardDeletion } from "@/server/engine/hard-deletion";
 import { offlineBackfill } from "@/server/git/offline-backfill";
 import { offlineSignedPolicy } from "@/server/git/offline-signed-policy";
 import { activateSignedPolicy } from "@/server/git/activate-signed-policy";
+import { installSignedPolicyActivationSignal } from "@/server/git/signed-policy-activation-signal";
 import { RuntimeReplicaRouter } from "@/server/replica/runtime";
 import { ReplicaTransport } from "@/server/replica/transport";
 import { replicaTestNetwork } from "../helpers/replica";
@@ -1048,7 +1057,7 @@ describePostgres("project remote storage", () => {
         new ReplicaTransport(network.endpoint().io),
       );
     const scratch = mkdtempSync(join(tmpdir(), "signed-policy-release-"));
-    const release = (receipts: Awaited<ReturnType<typeof activateSignedPolicy>>) => {
+    const release = (receipts: JsonValue) => {
       const file = join(scratch, "release.json");
       writeFileSync(file, JSON.stringify({ transfer, receipts }), { mode: 0o600 });
       return new Promise<{ status: number | string | null; stdout: string; stderr: string }>(
@@ -1103,9 +1112,107 @@ describePostgres("project remote storage", () => {
         })),
       );
     } finally {
-      rmSync(scratch, { recursive: true, force: true });
       await ownerReplica.close();
       await socketOwnerTransport.close();
+    }
+
+    // Redis-free: the opt-in app signal enters the same worker that physically
+    // owns the admitted runtime WebSocket, and publishes only completed receipts.
+    const { runtimeId: localRuntimeId, apiKey } = await createTestRuntime(db, owner);
+    const runtime = await env.session("local activation socket");
+    setTestDb(runtime.db);
+    const server = await startRuntimeWsTestServer();
+    const directory = realpathSync(scratch);
+    const receiptFile = join(directory, "activation-false-receipts.json");
+    writeFileSync(join(directory, "transfer.json"), JSON.stringify(transfer), { mode: 0o600 });
+    const dispose = await installSignedPolicyActivationSignal(db, directory);
+    const localOps: ProviderOperation[] = [];
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws/runtime`);
+      await new Promise<void>((resolve, reject) => {
+        ws.once("open", resolve);
+        ws.once("error", reject);
+      });
+      ws.send(
+        JSON.stringify(
+          signalEnvelope({
+            type: "Handshake",
+            store: { encrypted: false, tokenKid: null },
+            connectionId: crypto.randomUUID(),
+            runtimeId: localRuntimeId,
+            apiKey,
+            version: "test",
+            availableAdapters: [],
+            capabilities: ["repository-bound-reads-v1"],
+          }),
+        ),
+      );
+      await ws.waitForAdmission();
+      const authority = must(authorityForRuntime(localRuntimeId), "ready local socket");
+      markRuntimeReady(localRuntimeId, authority.connectionId, authority.activeConnectionSeq);
+      ws.on("message", (data) => {
+        const bytes = Buffer.isBuffer(data)
+          ? data
+          : Array.isArray(data)
+            ? Buffer.concat(data)
+            : Buffer.from(data);
+        const frame = controlPlaneToRuntimeMessageSchema.safeParse(
+          JSON.parse(bytes.toString("utf8")),
+        );
+        if (!frame.success || frame.data.command.type !== "ProviderOp") return;
+        localOps.push(frame.data.command.op);
+        ws.send(
+          JSON.stringify({
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "commandAck",
+            commandId: frame.data.commandId,
+            accepted: true,
+            result: { ok: true, value: { requiresSignedCommits: observed } },
+          }),
+        );
+      });
+      const localActivate = async (required: boolean | null) => {
+        observed = required;
+        rmSync(receiptFile, { force: true });
+        process.kill(process.pid, "SIGUSR2");
+        await vi.waitFor(
+          () => {
+            expect(existsSync(receiptFile)).toBe(true);
+          },
+          { timeout: 10_000 },
+        );
+        return z.json().parse(JSON.parse(readFileSync(receiptFile, "utf8")));
+      };
+      const retainedReceipts = await localActivate(true);
+      expect(retainedReceipts).toEqual([]);
+      expect((await release(retainedReceipts)).status).toBe(0);
+      const unknownReceipts = await localActivate(null);
+      expect(unknownReceipts).toEqual([]);
+      expect((await release(unknownReceipts)).stderr).toContain("not definitively superseded");
+      const dischargedReceipts = await localActivate(false);
+      expect(dischargedReceipts).toMatchObject([
+        {
+          ...owner,
+          remoteId: remote.id,
+          forgeRepoId: "42",
+          branch: originalProof.branch,
+          requiresSignedCommits: false,
+        },
+      ]);
+      const allowed = await release(dischargedReceipts);
+      expect(allowed.status, allowed.stderr).toBe(0);
+      expect(localOps).toEqual(
+        Array.from({ length: 3 }, () => ({
+          type: "branch_rules",
+          branch: originalProof.branch,
+          expectedRepositoryId: "42",
+        })),
+      );
+    } finally {
+      dispose();
+      await server.close();
+      setTestDb(null);
+      rmSync(scratch, { recursive: true, force: true });
     }
   }, 120_000);
 
