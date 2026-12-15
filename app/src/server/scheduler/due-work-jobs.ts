@@ -1,3 +1,4 @@
+import { reapTaskRetentionProofRows } from "@/server/db/task-retention-witness";
 import { sweepExpiredTaskRetentionWitnesses } from "@/server/db/task-retention-components";
 import { storageMaintenancePlanCases } from "@/server/storage/maintenance";
 import { retainedDocumentApplicationCandidatesQuery } from "@/server/engine/results/document-application-owner";
@@ -1094,8 +1095,11 @@ export function registerSchedulerDueWorkJobs(
           pollMs: 60_000,
           concurrency: 1,
           claim: async (connection) => {
-            await sweepReleasedDocuments(connection);
+            await connection.transaction(async (tx) => {
+              await reapTaskRetentionProofRows(tx, { at: await dueWorkTime(tx), limit: 500 });
+            });
             await sweepExpiredTaskRetentionWitnesses(connection);
+            await sweepReleasedDocuments(connection);
             return [];
           },
           run: () => Promise.resolve({ next: null }),
