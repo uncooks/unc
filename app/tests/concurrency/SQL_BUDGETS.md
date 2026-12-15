@@ -192,7 +192,7 @@ The N100 fixture represents a newly created runtime and explicitly seeds its zer
 
 Gate = **max + 3 × sample SD**, denominator **N−1**, rounded upward to four-decimal means or integer p95. Fail closed if **3SD > 10% of mean** for mean ≥10; below 10, absolute tolerance is 1 in that metric's units. Each normal and diagnostic stratum must pass independently. Pool only after query/client/tx/op/window reconciliation; unexplained differences require additional controlled runs and a causal resolution. Never silently discard outliers or widen pins. This is an **empirical regression envelope, not statistical assurance**.
 
-**Calibration cohort A** contains **12 observations: normal 6 / diag 6**. Subcohort A1 has normal3/diag3; A2 has normal3; A3 has diag3. Reproduce raw values, N, mean, max, sample SD, guards and ceilings by mode and pool from the committed `runtime-load-calibration.json` using `scripts/calibrate-runtime-load.ts`. All mode and pooled guards pass. Every observation is retained. Calibration and passing proof are disjoint cohorts.
+**Historical calibration cohort A** contains **12 observations: normal 6 / diag 6**. Subcohort A1 has normal3/diag3; A2 has normal3; A3 has diag3. Both modes and the pooled cohort passed the stability guards with no observations discarded. Calibration and passing proof are disjoint cohorts. The proof ranges and historical ceilings are listed below; the current six-stratum calibration is separate and does not reproduce the pooled report.
 
 **Empty-claim branch witness W:** a heavy30-candidate pass has30 guarded inspections +4 ordinary boundaries, or35 transactions with one empty SKIP LOCKED claim. A2 normal3 and A3 diagnostic1/3 reproduce the35-transaction branch with exact driver identities. The observed 35 transactions exceed gate configuration Q34’s ceiling of 34 (pin identity `1fa3ec323`). Cohort A derives the frozen ceiling **37** from max35 +3×sample SD0.452267, with upward integer rounding. Other concurrent ceilings are lower than Q34’s; closed caps are equal. Comparison gate configuration Q9.6 has transaction-mean ceiling9.6, exceeded by five A1 samples. The number of existing guarded inspections varies with receipt/advisory progress under fixed arrivals; it is not a new mandatory writer transaction.
 
@@ -370,7 +370,7 @@ The inventory has no reverse acquisition requiring an additional lock-policy dec
 
 ## Verification
 
-Configuration verification: 72 chat/product/background PG tests passed (one skip), 54 receipt/socket PG tests passed (23 skips), 98 owner/lifecycle/idle-wake unit tests passed. All 3 guarded-calibration regression tests pass. The verification scope covers affected folders and PostgreSQL concurrency specifications, not the full repository suite. Broad verification scope U (engine/runtime/scheduler/task-state/server): **7,770 passed, 20 skipped, one todo; zero failures** across 391 files (389 passed, two skipped). Dedicated PostgreSQL18.6 scope G: **1,697 passed, three skipped; zero failures**, all **160** concurrency specifications passed. Targeted catalogue/worker and preparation/replanning/validator checks: **69 unit +43 PostgreSQL passed**. All 2,066 frozen measured-input hashes match; these fixture/catalogue/document changes do not change production or the N100 proof configuration.
+Configuration verification: 72 chat/product/background PG tests passed (one skip), 54 receipt/socket PG tests passed (23 skips), 98 owner/lifecycle/idle-wake unit tests passed. All 3 guarded-calibration regression tests pass. The verification scope covers affected folders and PostgreSQL concurrency specifications, not the full repository suite. Broad verification scope U (engine/runtime/scheduler/task-state/server): **7,770 passed, 20 skipped, one todo; zero failures** across 391 files (389 passed, two skipped). Dedicated PostgreSQL18.6 scope G: **1,697 passed, three skipped; zero failures**, all **160** concurrency specifications passed. Targeted catalogue/worker and preparation/replanning/validator checks: **69 unit +43 PostgreSQL passed**. All 2,066 frozen measured-input hashes match the manifest for proof cohort P.
 
 ## Concurrent calibration and transaction-origin accounting
 
@@ -403,6 +403,12 @@ ceiling. Every observation is retained; the failed cohort is neither pooled into
 eligible strata nor silently discarded. Full raw rows for all 30
 historical/eligible/excluded calibration observations agree between canonical
 TypeScript transaction-origin replay and independent journal reconstruction.
+
+From `app/`, regenerate the current unpooled, six-stratum pins with:
+
+```sh
+pnpm exec tsx scripts/calibrate-runtime-load.ts tests/concurrency/runtime-load-calibration.json
+```
 
 | Concurrent pin                            | Ceiling  | Winning stratum                                                                          |
 | ----------------------------------------- | -------- | ---------------------------------------------------------------------------------------- |
