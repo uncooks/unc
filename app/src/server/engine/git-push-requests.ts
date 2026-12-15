@@ -2353,7 +2353,12 @@ export async function handleGitPushEffect(
     return pullRequestStageRetry(error, row);
   });
   if (typeof applied !== "string") return applied;
-  if (applied === "obsolete" && !(await gitPushOwnerMatches(db, row, false))) {
+  if (
+    applied === "obsolete" &&
+    !(row.origin === "ssh"
+      ? await gitPushOwnerMatches(db, row, false)
+      : await pushRepositoryMatches(db, row, false))
+  ) {
     await recordPushFailedEvent(db, row, GIT_PUSH_IGNORED_REASON, false);
     return { outcome: "compensated", error: GIT_PUSH_IGNORED_REASON };
   }
@@ -2934,7 +2939,7 @@ export async function runGoalPush(
     return pullRequestStageRetry(error, row);
   });
   if (typeof applied !== "string") return applied;
-  if (applied === "obsolete" && !(await gitPushOwnerMatches(db, row, false))) {
+  if (applied === "obsolete" && !(await pushRepositoryMatches(db, row, false))) {
     await recordPushFailedEvent(db, row, GIT_PUSH_IGNORED_REASON, false);
     return { outcome: "compensated", error: GIT_PUSH_IGNORED_REASON };
   }

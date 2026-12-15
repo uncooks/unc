@@ -653,6 +653,7 @@ describe("git push requests", () => {
         runtimeId: fixture.runtimeId,
         ...runtimeSignalReceiptIdentity(exact),
         result: "completed",
+        completedAt: new Date(),
       });
       await handleRuntimeSignal(
         exact,

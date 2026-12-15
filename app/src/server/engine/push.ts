@@ -308,6 +308,7 @@ export async function recordSuccessfulPush(
     stillOwnedForPublication?: (tx: AppDbOrTx) => Promise<boolean>;
   },
 ): Promise<"recorded" | "not-owned"> {
+  const tokenRepo = opts.ssh ? null : requireRepo(project);
   const artifact = await recordBranchPushArtifact(db, {
     taskId,
     project,
@@ -349,7 +350,7 @@ export async function recordSuccessfulPush(
     if (!(await mayPublish(db))) return "recorded" as const;
     stillOwned = mayPublish;
   }
-  const repo = requireRepo(project);
+  const repo = tokenRepo ?? requireRepo(project);
   if (
     opts.ssh &&
     (repo.repoUrl !== opts.publicationRepository.repoUrl ||

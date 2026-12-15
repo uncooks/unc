@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use crate::engine::is_safe_filename;
 use crate::repo::{self, RepoBinding, RepoStore, ResolvedRepo, StoreOwnerMarker};
 use crate::safe_remove::PinnedRoot;
-use crate::types::VerifiedRepoOwner;
 
 const MAX_MANIFEST: u64 = 256 * 1024;
 
@@ -121,18 +120,6 @@ fn write_manifest(
         File::open(root.child(dir, false)?.descriptor_path())?.sync_all()?;
     }
     File::open(root.descriptor_path())?.sync_all()
-}
-
-pub(crate) fn binding(url: &str, owner: &VerifiedRepoOwner) -> io::Result<RepoBinding> {
-    if url.starts_with('/') && owner.forge_origin == "local" {
-        return RepoBinding::local(Path::new(url));
-    }
-    RepoBinding::new(
-        url,
-        owner.provider,
-        &owner.forge_origin,
-        &owner.repository_id,
-    )
 }
 
 fn checkout_exists(scratch: &PinnedRoot, dir: &str) -> io::Result<bool> {
@@ -327,9 +314,16 @@ impl LinkedRepoReconciler {
         Ok(Some((path, existing)))
     }
 
-    pub(crate) fn verify_checkout(&self, store: &ResolvedRepo, path: &Path) -> io::Result<()> {
-        self.stores.verify_workspace(store, path)?;
-        Ok(())
+    pub(crate) fn checkout_destination(&self, dir: &str) -> PathBuf {
+        self.scratch.descriptor_path().join(dir)
+    }
+
+    pub(crate) fn verify_checkout(
+        &self,
+        store: &ResolvedRepo,
+        path: &Path,
+    ) -> io::Result<PinnedRoot> {
+        self.stores.verify_workspace(store, path)
     }
 }
 
@@ -382,4 +376,87 @@ pub(crate) fn verify_linked_subtree(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::worktree;
+
+    #[test]
+    fn linked_claim_survives_restart_before_and_after_registration() {
+        let volume = tempfile::tempdir().unwrap();
+        let root = PinnedRoot::admit(volume.path(), false).unwrap();
+        let stores = RepoStore::open(root.clone()).unwrap();
+        let agents = root.child(Path::new("agents/agent/scratch"), true).unwrap();
+        let path = agents.path();
+        let binding = RepoBinding::local(Path::new("/test/linked-repo")).unwrap();
+        let layout = stores.provisional(&binding).unwrap();
+        let resolved = stores
+            .initialize(&layout, &binding, |staged| {
+                let bare = git2::Repository::init_bare(staged.descriptor_path()).unwrap();
+                bare.remote("origin", binding.endpoint()).unwrap();
+                let tree = bare.treebuilder(None).unwrap().write().unwrap();
+                let sig = git2::Signature::now("test", "test@example.com").unwrap();
+                bare.commit(
+                    Some("HEAD"),
+                    &sig,
+                    &sig,
+                    "seed",
+                    &bare.find_tree(tree).unwrap(),
+                    &[],
+                )
+                .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        let mut reconciler = LinkedRepoReconciler::new(stores, path, "agent").unwrap();
+        let (checkout, exists) = reconciler
+            .claim("linked", &binding, &resolved)
+            .unwrap()
+            .unwrap();
+        assert!(!exists);
+        assert!(!checkout.exists());
+        drop(reconciler);
+
+        let stores = RepoStore::open(root.clone()).unwrap();
+        let mut reconciler = LinkedRepoReconciler::new(stores.clone(), path, "agent").unwrap();
+        assert_eq!(
+            reconciler.existing_bucket("linked").unwrap().as_deref(),
+            Some(resolved.bucket())
+        );
+        reconciler
+            .reconcile_existing("linked", Some(resolved.bucket()), None)
+            .unwrap();
+        assert!(read_manifest(&root, "agent").unwrap().is_empty());
+
+        reconciler
+            .claim("linked", &binding, &resolved)
+            .unwrap()
+            .unwrap();
+        worktree::add_detached_to_absent_path(
+            &resolved.bare().descriptor_path(),
+            &reconciler.checkout_destination("linked"),
+            "HEAD",
+        )
+        .unwrap();
+        drop(reconciler);
+
+        let stores = RepoStore::open(root.clone()).unwrap();
+        let mut reconciler = LinkedRepoReconciler::new(stores.clone(), path, "agent").unwrap();
+        let agents = root.child(Path::new("agents"), false).unwrap();
+        verify_linked_subtree(&stores, &agents, Path::new("agent")).unwrap();
+        reconciler
+            .reconcile_existing("linked", Some(resolved.bucket()), None)
+            .unwrap();
+        assert!(!checkout.exists());
+        assert!(read_manifest(&root, "agent").unwrap().is_empty());
+        assert_eq!(
+            fs::read_dir(resolved.layout().bare_path().join("worktrees"))
+                .unwrap()
+                .count(),
+            0
+        );
+        verify_linked_subtree(&stores, &agents, Path::new("agent")).unwrap();
+    }
 }
