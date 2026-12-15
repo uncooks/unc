@@ -1,7 +1,7 @@
 import { automaticRestartBudget } from "@/server/engine/idle-agent-rest";
 import { NORMAL_RUNTIME_EFFECT_KINDS } from "@/server/task-state/effects/lanes";
-import { loadAgentManagerAuthority } from "./manager-authority";
-import { assertLinkedRepoWorkspaceOwners } from "./linked-repos";
+import { spawnRepoOwner } from "./linked-repos";
+import { projectGitRoute, projectRepoSelection } from "./repo";
 import { isPatHost } from "@/lib/manager-task";
 import { z } from "zod";
 import { normalizeMcpToolError, typedRuntimeFailureSchema } from "@/server/mcp/tool-errors";
@@ -12,17 +12,8 @@ import {
 } from "./code-target-launch";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { and, eq, inArray, isNull } from "drizzle-orm";
-import {
-  agents,
-  projects,
-  projectLinks,
-  runtimes,
-  taskEffects,
-  taskStates,
-  tasks,
-} from "@/server/db/schema";
+import { agents, projects, runtimes, taskEffects, taskStates, tasks } from "@/server/db/schema";
 import type { AppDb } from "@/server/db/client";
-import type { Tx } from "@/server/task-state/tx";
 import { durableSpawnLaunchSchema } from "@/server/task-state/durable-spawn-launch";
 import {
   armOriginKeyEffects,
@@ -39,9 +30,10 @@ import { isRuntimeAsleep } from "@/server/runtime/presence";
 import { executeSpawnWorker, type ExecuteSpawnWorkerOptions, type respawnAgent } from "./lifecycle";
 import { signMcpJwt, getMcpJwtSecret } from "@/server/mcp/auth";
 import { formatTaskSessionClaim } from "@/server/mcp/session-claim";
-import { resolveGitCredential } from "@/server/git/credentials";
+import { resolveGitCredential, verifyGitTransportOwner } from "@/server/git/credentials";
 import { credentialRepoIdentity } from "./credential-expiry";
 import {
+  assertSpawnGitExecution,
   resolveStoredAgentExecutionTarget,
   verifySpawnExecutionGeneration,
 } from "./agent-execution-repo";
@@ -269,6 +261,7 @@ export async function dispatchDurableSpawnLaunch(
     .where(
       and(
         eq(agents.id, attempt.agentId),
+        eq(agents.taskId, attempt.taskId),
         eq(agents.runtimeId, attempt.runtimeId),
         eq(agents.executionGeneration, attempt.executionGeneration),
         eq(agents.turnIncarnationId, attempt.spawnIncarnationId),
@@ -297,6 +290,10 @@ export async function dispatchDurableSpawnLaunch(
   });
   let gitConfig = launch.gitConfig ? restoreRepo(launch.gitConfig) : null;
   let linkedRepos = launch.linkedRepos.map(restoreRepo);
+  if (gitConfig) assertSpawnGitExecution(spawnRepoOwner(gitConfig), executionTarget.snapshot);
+  else if (executionTarget.snapshot.kind === "git")
+    throw new Error("Durable spawn repository is missing");
+
   const codeTargetLaunch = attempt.codeTargetLaunch ?? launch.codeTargetLaunch;
   if (task.codeTarget && agent.wireName === "coordinator") {
     if (!codeTargetLaunch || !gitConfig) throw new Error("Code target launch owner is missing");
@@ -313,19 +310,30 @@ export async function dispatchDurableSpawnLaunch(
       (repo) => credentialRepoIdentity(repo.repoUrl) === identity,
     );
     const failedRepo = matches[0];
-    if (matches.length !== 1 || !failedRepo?.credentialProjectId)
+    if (matches.length !== 1 || !failedRepo?.credentialProjectId || !failedRepo.verifiedOwner)
       throw new Error("Expired spawn repository owner is absent");
     const [project] = await db
-      .select({ repoUrl: projects.repoUrl })
+      .select(projectRepoSelection())
       .from(projects)
       .where(eq(projects.id, failedRepo.credentialProjectId));
-    if (!project?.repoUrl || credentialRepoIdentity(project.repoUrl) !== identity)
+    if (
+      !project ||
+      projectGitRoute(project, failedRepo.verifiedOwner)?.repoUrl !== failedRepo.repoUrl
+    )
       throw new Error("Expired spawn repository changed");
     const credential = await resolveGitCredential(db, {
       projectId: failedRepo.credentialProjectId,
       op: "fetch",
       actor: null,
       fresh: true,
+    });
+
+    await verifyGitTransportOwner(db, {
+      accountId: project.accountId,
+      provider: failedRepo.verifiedOwner.provider,
+      repoUrl: failedRepo.repoUrl,
+      forgeRepoId: failedRepo.verifiedOwner.repositoryId,
+      credential,
     });
 
     const replace = <T extends { repoUrl: string }>(repo: T): T =>
@@ -373,58 +381,4 @@ export async function dispatchDurableSpawnLaunch(
     spawnDispatchPolicyForLaunch: dispatchOptions.spawnDispatchPolicyForLaunch,
   });
   return undefined;
-}
-
-/** Check repository/link ownership under the common dispatch transaction. */
-export async function assertDurableSpawnRepositories(
-  tx: Tx,
-  attempt: RuntimeSpawnAttempt,
-): Promise<void> {
-  const launch = attempt.launch;
-  if (!launch && attempt.firstStartLinkedRepos === undefined) return;
-  const [task] = await tx
-    .select({ projectId: tasks.projectId, kind: tasks.kind, workflowId: tasks.workflowId })
-    .from(tasks)
-    .where(eq(tasks.id, attempt.taskId));
-  if (!task) throw new Error("Spawn task disappeared");
-  if (isPatHost(task)) throw new McpToolError("PAT hosts cannot run agents");
-  const linkedRepos = launch?.linkedRepos ?? attempt.firstStartLinkedRepos ?? [];
-  if (linkedRepos.length > 0 && !(await loadAgentManagerAuthority(tx, attempt.agentId))) {
-    throw new McpToolError("Linked repository spawn authority changed");
-  }
-  await assertLinkedRepoWorkspaceOwners(tx, {
-    taskId: attempt.taskId,
-    runtimeId: attempt.runtimeId,
-    repos: linkedRepos,
-  });
-  const repos = launch?.gitConfig ? [launch.gitConfig] : [];
-  for (const repo of repos.sort((a, b) =>
-    (a.credentialProjectId ?? "").localeCompare(b.credentialProjectId ?? ""),
-  )) {
-    if (!repo.credentialProjectId) continue;
-    const [project] = await tx
-      .select({ repoUrl: projects.repoUrl })
-      .from(projects)
-      .where(eq(projects.id, repo.credentialProjectId))
-      .for("share");
-    if (
-      !project?.repoUrl ||
-      credentialRepoIdentity(project.repoUrl) !== credentialRepoIdentity(repo.repoUrl)
-    ) {
-      throw new Error("Durable spawn repository changed");
-    }
-    if (repo.credentialProjectId !== task.projectId) {
-      const [link] = await tx
-        .select({ id: projectLinks.id })
-        .from(projectLinks)
-        .where(
-          and(
-            eq(projectLinks.sourceProjectId, task.projectId),
-            eq(projectLinks.targetProjectId, repo.credentialProjectId),
-          ),
-        )
-        .for("share");
-      if (!link) throw new Error("Durable spawn repository link changed");
-    }
-  }
 }

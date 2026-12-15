@@ -1,6 +1,12 @@
+import { z } from "zod";
+import { verifiedRepositoryOwnerSchema } from "@/server/git/verified-repository-owner";
 import { credentialRepoIdentity } from "./credential-expiry";
-import { resolveGitCredential, type GitActor } from "@/server/git/credentials";
-import { projectRepoSelection } from "@/server/engine/repo";
+import {
+  resolveGitCredential,
+  verifyGitTransportOwner,
+  type GitActor,
+} from "@/server/git/credentials";
+import { projectGitRoute, projectRepoSelection } from "@/server/engine/repo";
 /**
  * Linked-repo workspaces: read-only checkouts of directly linked projects'
  * repositories, placed inside a REPO-LESS manager-authority coordinator's scratch workspace.
@@ -100,15 +106,25 @@ export async function resolveLinkedRepoWorkspaces(
     // A repository without a ready connection cannot be cloned; skip it.
     if (!hasRepo(row) || !row.connectionReady) continue;
     const repo = requireRepo(row);
+    const route = projectGitRoute(row);
+    if (!route)
+      throw new SessionSupersededError("Linked repository verified identity is unavailable");
     const credential = await resolveGitCredential(db, {
       projectId: row.id,
       op: "fetch",
       actor: opts.actor ?? null,
       fresh: opts.fresh,
     });
+    await verifyGitTransportOwner(db, {
+      accountId: row.accountId,
+      provider: route.verifiedOwner.provider,
+      repoUrl: route.repoUrl,
+      forgeRepoId: route.verifiedOwner.repositoryId,
+      credential,
+    });
     result.push({
       dirName: row.slug,
-      repoUrl: repo.repoUrl,
+      ...route,
       gitToken: credential.envelope,
       authScheme: credential.authScheme,
       defaultBranch: repo.defaultBranch,
@@ -121,7 +137,50 @@ export async function resolveLinkedRepoWorkspaces(
 }
 
 /** Token-free frozen identities retained by a final dispatch policy. */
-export type LinkedRepoOwner = Pick<LinkedRepoWorkspace, "credentialProjectId" | "repoUrl">;
+export const spawnRepoOwnerSchema = z.strictObject({
+  credentialProjectId: z.string().optional(),
+  repoUrl: z.string().min(1).max(4096),
+  verifiedOwner: verifiedRepositoryOwnerSchema.optional(),
+});
+export type LinkedRepoOwner = z.infer<typeof spawnRepoOwnerSchema>;
+
+export function spawnRepoOwner(repo: LinkedRepoOwner): LinkedRepoOwner {
+  return {
+    credentialProjectId: repo.credentialProjectId,
+    repoUrl: repo.repoUrl,
+    verifiedOwner: repo.verifiedOwner,
+  };
+}
+
+export async function assertSpawnGitProject(
+  tx: AppDbOrTx,
+  hostProjectId: string,
+  repo: LinkedRepoOwner,
+): Promise<void> {
+  if (!repo.credentialProjectId || !repo.verifiedOwner)
+    throw new SessionSupersededError("Spawn repository owner is missing");
+  const [project] = await tx
+    .select(projectRepoSelection())
+    .from(projects)
+    .where(eq(projects.id, repo.credentialProjectId))
+    .for("share");
+  if (!project || projectGitRoute(project, repo.verifiedOwner)?.repoUrl !== repo.repoUrl)
+    throw new SessionSupersededError("Spawn project repository owner changed");
+  if (repo.credentialProjectId !== hostProjectId) {
+    const [link] = await tx
+      .select({ id: projectLinks.id })
+      .from(projectLinks)
+      .where(
+        and(
+          eq(projectLinks.sourceProjectId, hostProjectId),
+          eq(projectLinks.targetProjectId, repo.credentialProjectId),
+          eq(projectLinks.accountId, project.accountId),
+        ),
+      )
+      .for("share");
+    if (!link) throw new SessionSupersededError("Spawn repository scope link changed");
+  }
+}
 
 /** Hold direct link and repository ownership through the synchronous socket send. */
 export async function assertLinkedRepoWorkspaceOwners(
@@ -142,14 +201,14 @@ export async function assertLinkedRepoWorkspaceOwners(
     if (!repo.credentialProjectId)
       throw new SessionSupersededError("Linked repository credential owner is missing");
     const [target] = await tx
-      .select({ repoUrl: projects.repoUrl, accountId: projects.accountId })
+      .select(projectRepoSelection())
       .from(projects)
       .where(eq(projects.id, repo.credentialProjectId))
       .for("share");
     if (
       target?.accountId !== host.accountId ||
-      !target.repoUrl ||
-      credentialRepoIdentity(target.repoUrl) !== credentialRepoIdentity(repo.repoUrl)
+      !repo.verifiedOwner ||
+      projectGitRoute(target, repo.verifiedOwner)?.repoUrl !== repo.repoUrl
     )
       throw new SessionSupersededError("Linked repository identity changed");
     const [link] = await tx
@@ -181,12 +240,26 @@ export async function refreshFrozenLinkedRepoCredentials(
       continue;
     }
     matched++;
-    if (!repo.credentialProjectId) throw new Error("Frozen checkout credential owner is missing");
+    if (!repo.credentialProjectId || !repo.verifiedOwner)
+      throw new Error("Frozen checkout credential owner is missing");
+    const [target] = await db
+      .select(projectRepoSelection())
+      .from(projects)
+      .where(eq(projects.id, repo.credentialProjectId));
+    if (!target || projectGitRoute(target, repo.verifiedOwner)?.repoUrl !== repo.repoUrl)
+      throw new Error("Frozen checkout repository changed");
     const credential = await resolveGitCredential(db, {
       projectId: repo.credentialProjectId,
       op: "fetch",
       actor: null,
       fresh: true,
+    });
+    await verifyGitTransportOwner(db, {
+      accountId: target.accountId,
+      provider: repo.verifiedOwner.provider,
+      repoUrl: repo.repoUrl,
+      forgeRepoId: repo.verifiedOwner.repositoryId,
+      credential,
     });
     refreshed.push({
       ...repo,

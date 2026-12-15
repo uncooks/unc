@@ -2,8 +2,14 @@ import { eq } from "drizzle-orm";
 import { z } from "zod";
 import type { AppDb } from "@/server/db/client";
 import { projects } from "@/server/db/schema";
+import { gitOwnersMatch, projectGitRoute, projectRepoSelection } from "@/server/engine/repo";
+import { verifiedRepositoryOwnerSchema } from "@/server/git/verified-repository-owner";
 import { assertCoverageFence } from "@/server/git/connection";
-import { currentCredentialAuthority, resolveGitCredential } from "@/server/git/credentials";
+import {
+  currentCredentialAuthority,
+  resolveGitCredential,
+  verifyGitTransportOwner,
+} from "@/server/git/credentials";
 import { assertUserCredentialFence } from "@/server/git/user-credential-fence";
 import { prepareRepoCommand, sendRuntimeCommand } from "@/server/runtime/commands";
 import { authorityForRuntime } from "@/server/runtime/connection";
@@ -22,6 +28,8 @@ const warmupPolicy = defineDispatchPolicy(
     projectId: z.string(),
     accountId: z.string(),
     repoUrl: z.string(),
+    effectiveRepoUrl: z.string(),
+    verifiedOwner: verifiedRepositoryOwnerSchema,
     expiresAt: z.number().int().nonnegative(),
     credentialAuthorityHash: z.string().nullable(),
     coverageFence: z
@@ -48,11 +56,17 @@ const warmupPolicy = defineDispatchPolicy(
         throw new CommandNotDispatchedError("Repository warm-up runtime is unreachable");
       const project = await lockProjectRow(tx, input.projectId, "share");
       const [current] = await tx
-        .select({ repoUrl: projects.repoUrl })
+        .select(projectRepoSelection())
         .from(projects)
         .where(eq(projects.id, input.projectId))
         .limit(1);
-      if (project?.accountId !== input.accountId || current?.repoUrl !== input.repoUrl)
+      const route = current && projectGitRoute(current);
+      if (
+        project?.accountId !== input.accountId ||
+        current?.repoUrl !== input.repoUrl ||
+        route?.repoUrl !== input.effectiveRepoUrl ||
+        !gitOwnersMatch(route.verifiedOwner, input.verifiedOwner)
+      )
         throw new CommandNotDispatchedError("Repository warm-up project changed");
       if (
         input.credentialAuthorityHash !== null &&
@@ -99,15 +113,31 @@ export async function warmProjectRepository(
         assertBudget();
         const authority = authorityForRuntime(runtime.id);
         if (!authority) return;
+        const [project] = await db
+          .select(projectRepoSelection())
+          .from(projects)
+          .where(eq(projects.id, input.projectId));
+        const route =
+          project && project.accountId === input.accountId && project.repoUrl === input.repoUrl
+            ? projectGitRoute(project)
+            : null;
+        if (!route) return;
         const credential = await resolveGitCredential(db, {
           projectId: input.projectId,
           op: "fetch",
           actor: { userId: input.createdBy },
         });
+        await verifyGitTransportOwner(db, {
+          accountId: input.accountId,
+          provider: route.verifiedOwner.provider,
+          repoUrl: route.repoUrl,
+          forgeRepoId: route.verifiedOwner.repositoryId,
+          credential,
+        });
         assertBudget();
         await sendRuntimeCommand(
           runtime.id,
-          prepareRepoCommand(input.repoUrl, credential),
+          prepareRepoCommand(route.repoUrl, credential, route.verifiedOwner),
           Math.min(WARMUP_ACK_TIMEOUT_MS, expiresAt - Date.now()),
           authority,
           undefined,
@@ -116,6 +146,8 @@ export async function warmProjectRepository(
             { db, authority },
             {
               ...input,
+              effectiveRepoUrl: route.repoUrl,
+              verifiedOwner: route.verifiedOwner,
               expiresAt,
               credentialAuthorityHash:
                 credential.authority === null ? null : hashTaskStatePayload(credential.authority),
