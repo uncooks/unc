@@ -1,3 +1,7 @@
+import { withTaskExecutionPolicy } from "@/lib/task-policy";
+import { createTaskWithLifecycle } from "@/server/task-state/create";
+import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
+import { ulid } from "ulid";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { projectRepoSelection } from "@/server/engine/repo";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -261,6 +265,92 @@ describe("git actions for a parked coordinator", () => {
       expect((await db.select().from(tasks).where(eq(tasks.id, s.taskId)))[0]?.baseBranch).toBe(
         "new-base",
       );
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("uses the goal's local branch only while both checkouts share a store", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { s, task: goal, project } = await parked(db, "goal");
+      const [goalie] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
+      if (!goalie?.branchName || !goalie.runtimeId) throw new Error("Missing local goal checkout");
+
+      const taskId = ulid();
+      const child = withTaskExecutionPolicy({
+        id: taskId,
+        projectId: s.projectId,
+        number: 2,
+        slug: "goal-child",
+        title: "Goal child",
+        brief: "Local branch fixture",
+        content: "",
+        kind: "regular",
+        workflowId: s.workflowId,
+        createdBy: s.userId,
+        goalTaskId: goal.id,
+        parentTaskId: goal.id,
+        runtimeId: goalie.runtimeId,
+        baseBranch: goalie.branchName,
+        deliveryCode: "required",
+        resultRequirement: "required",
+      }) satisfies typeof tasks.$inferInsert;
+      await createTaskWithLifecycle(db, {
+        task: child,
+        commandId: `test:local-git-sync:${taskId}`,
+        ingress: "browser",
+        receipt: { scope: "project", scopeId: project.id },
+      });
+      await installLegacyTaskStatusPreset(db, taskId, "running");
+      const [coordinator] = await db
+        .insert(agents)
+        .values({
+          taskId,
+          runtimeId: goalie.runtimeId,
+          roleId: s.coordinatorRoleId,
+          state: "unknown",
+          wireName: "coordinator",
+          instanceIndex: 1,
+          agentConfig: goalie.agentConfig,
+          branchName: "goal-child",
+          worktreePath: "/retained/child",
+          executionProjectId: s.projectId,
+          executionRepo: goalie.executionRepo,
+          stoppedAt: new Date(),
+          intentionalStopAt: new Date(),
+          stopReason: "idle_ttl",
+        })
+        .returning();
+      const [task] = await db.select().from(tasks).where(eq(tasks.id, taskId));
+      if (!task || !coordinator) throw new Error("Missing local goal child");
+
+      await expect(requestGitRebase(db, { project, task, userId: s.userId })).resolves.toEqual({
+        baseBranch: goalie.branchName,
+      });
+      const input = await queuedChat(db, { ...s, taskId, coordinator });
+      expect(input?.payload).toContain(`refs/heads/${goalie.branchName}`);
+      expect(input?.payload).not.toContain("origin/");
+      expect(vi.mocked(checkSelectedBaseBranch)).not.toHaveBeenCalled();
+      expect(vi.mocked(sendRuntimeCommand)).not.toHaveBeenCalled();
+
+      const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
+      await db.update(agents).set({ runtimeId }).where(eq(agents.id, goalie.id));
+      await expect(requestGitRebase(db, { project, task, userId: s.userId })).rejects.toMatchObject(
+        {
+          code: "PRECONDITION_FAILED",
+        },
+      );
+      expect(
+        await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.taskId, taskId)),
+      ).toHaveLength(1);
+      expect(
+        await db
+          .select()
+          .from(events)
+          .where(and(eq(events.taskId, taskId), eq(events.eventType, "UserChat"))),
+      ).toHaveLength(1);
+      expect(vi.mocked(sendRuntimeCommand)).not.toHaveBeenCalled();
     } finally {
       await destroyTestDatabase(pglite);
     }
