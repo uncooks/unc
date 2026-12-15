@@ -20,22 +20,35 @@ import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
 import { executeDispatchPolicy, validateDispatchPolicy } from "@/server/runtime/dispatch-policy";
 import { registerStubRuntimeSocket } from "@/server/runtime/connection";
 import { seedGitlabBot } from "../helpers/fake-gitlab-bot";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { gitTokenBinding } from "@/lib/sealed-secret";
+import { gitTokenBinding, sshKeyBinding } from "@/lib/sealed-secret";
 import { setTestDb } from "@/server/db/client";
 import { gitPatConfigSchema, gitPatCoverageSchema } from "@/server/db/json-types";
 import {
   accountIntegrationProjects,
   accountIntegrations,
   accounts,
+  agents,
+  artifacts,
+  gitPushRequests,
   members,
+  projectBranchRules,
   projectHookReconciles,
   projects,
+  runtimes,
   secrets,
+  taskEffects,
   tasks,
   users,
 } from "@/server/db/schema";
+import {
+  driveGitPush,
+  sendGitPushSshPermission,
+  startCoordinatorPush,
+} from "@/server/engine/git-push-requests";
+import { refreshBranchRules } from "@/server/git/branch-rules";
+import { effectiveGitRepoUrl } from "@/server/git/repo-url";
 import { readEligibleAccountPats } from "@/server/git/pat-eligibility";
 import {
   createGitPat,
@@ -54,15 +67,25 @@ import { LocalKbsBroker } from "@/server/kbs/key-broker";
 import { getEnvelopeWithIdentity, putSealedSecret, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
+import {
+  RUNTIME_PROTOCOL_VERSION,
+  runtimeSignalSchema,
+  type RuntimeCommandBody,
+  type RuntimeSignal,
+} from "@/server/runtime/protocol";
+import { handleRuntimeSignal } from "@/server/runtime/signals";
 import { awaitGateBeforeSettle, makeGate } from "../helpers/db-gate";
 import {
   assertSessionConnectionFree,
   createPostgresTestEnv,
   describePostgres,
+  gateBeforeCommit,
   type PostgresSession,
   type PostgresTestEnv,
 } from "../helpers/postgres";
-import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
+import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
+import { scaffoldTask } from "../helpers/fixtures";
+import { testSignalContext } from "../helpers/runtime-signal";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { openTestSecret, sealTestSecret, seedAccount } from "../helpers/secrets";
 
@@ -99,6 +122,579 @@ type Verification =
       expiresAt: string | null;
       membershipExpiresAt: string | null;
     };
+
+// The socket is simulated here; the runtime transport suite verifies the actual
+// hook and upload-pack/receive-pack boundary using the same permission messages.
+describePostgres("SSH final permission against repository replacement and signed policy", () => {
+  type Permission = Extract<RuntimeCommandBody, { type: "SetGitPushSshPermission" }>;
+  type SshStart = Extract<RuntimeCommandBody, { type: "GitPushSsh" }>;
+
+  let env: PostgresTestEnv;
+  let seed: PostgresSession;
+  let request: PostgresSession;
+  let writer: PostgresSession;
+  let sent: (SshStart | Permission)[];
+  let atPermissionBoundary:
+    | ((args: Parameters<typeof sendRuntimeCommand>) => Promise<void>)
+    | undefined;
+  let atStartAck: (() => Promise<void>) | undefined;
+  let atReplacementAck: (() => Promise<void>) | undefined;
+  let patReplacement: boolean;
+
+  beforeEach(async () => {
+    resetRuntimeConnectionsForTests();
+    env = await createPostgresTestEnv({ label: "ssh_route_permission", schema: { kind: "app" } });
+    seed = await env.session("SSH fixture and admission");
+    request = await env.session("SSH receipt and final permission");
+    writer = await env.session("PAT refresh or signed-policy writer");
+    setTestDb(request.db);
+    sent = [];
+    atPermissionBoundary = undefined;
+    atStartAck = undefined;
+    atReplacementAck = undefined;
+    patReplacement = false;
+    vi.mocked(sendRuntimeCommand).mockReset();
+    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      const command = args[1];
+      if (command.type === "SetGitPushSshPermission") {
+        if (atPermissionBoundary) await atPermissionBoundary(args);
+        else
+          await runSendBoundary(args, () => {
+            sent.push(command);
+          });
+      } else {
+        await runSendBoundary(args, () => {
+          if (command.type === "GitPushSsh") sent.push(command);
+        });
+      }
+      const ack = {
+        v: RUNTIME_PROTOCOL_VERSION,
+        kind: "commandAck" as const,
+        commandId: args[4] ?? "test",
+        accepted: true,
+      };
+      if (command.type === "GitPushSsh") {
+        await atStartAck?.();
+        return { ...ack, result: { pushId: command.pushId, started: true } };
+      }
+      if (command.type === "SetGitPushSshPermission") return ack;
+      if (command.type !== "ProviderOp")
+        throw new Error(`Unexpected SSH fixture command: ${command.type}`);
+      if (command.op.type === "branch_rules")
+        return { ...ack, result: { ok: true, value: { requiresSignedCommits: true } } };
+      if (command.op.type !== "verifyGitPatRepository")
+        throw new Error(`Unexpected SSH fixture provider operation: ${command.op.type}`);
+      expect(command.repoUrl).toBe(REPO);
+      if (patReplacement) {
+        expect(command.op.expectedRepositoryId).toBe("41");
+        await atReplacementAck?.();
+        return {
+          ...ack,
+          result: {
+            ok: true,
+            value: {
+              denied: "repository_identity_mismatch",
+              repositoryObservation: { gitProvider: command.provider, repoUrl: REPO, repoId: "42" },
+            },
+          },
+        };
+      }
+      return {
+        ...ack,
+        result: {
+          ok: true,
+          value: {
+            gitProvider: command.provider,
+            repoId: "41",
+            repoUrl: command.repoUrl,
+            owner: { userId: "100", login: "operator", email: null },
+            expiresAt: null,
+            membershipExpiresAt: null,
+          },
+        },
+      };
+    });
+  }, 120_000);
+
+  afterEach(async () => {
+    resetRuntimeConnectionsForTests();
+    setTestDb(null);
+    await env.destroy();
+  });
+
+  async function sshFixture(options: { legacyToken?: true; pinUrl?: string } = {}) {
+    const s = await scaffoldTask(seed.db, { withWorker: false, coordinatorState: "idle" });
+    const instanceId = crypto.randomUUID();
+    const { runtimeId } = await createTestRuntime(seed.db, { accountId: s.accountId });
+    const authority = registerStubRuntimeSocket(runtimeId);
+    await connectTestRuntime(seed.db, runtimeId, { session: authority });
+    await seed.db
+      .update(runtimes)
+      .set({ activeInstanceId: instanceId })
+      .where(eq(runtimes.id, runtimeId));
+    await seed.db
+      .update(projects)
+      .set({ repoUrl: REPO, gitProvider: "github", forgeRepoId: "41", defaultBranch: "main" })
+      .where(eq(projects.id, s.projectId));
+    if (!options.legacyToken) await seed.db.delete(secrets).where(eq(secrets.scopeId, s.projectId));
+    const repoUrl = options.pinUrl ?? REPO;
+    const remote = await seed.db.transaction((tx) =>
+      insertProjectRemote(tx, {
+        accountId: s.accountId,
+        projectId: s.projectId,
+        repoUrl,
+        origin: ORIGIN,
+        gitProvider: "github",
+        forgeRepoId: "41",
+        state: "attached",
+        defaultBranch: "main",
+      }),
+    );
+    await seed.db
+      .update(tasks)
+      .set({ runtimeId, remoteId: remote.id, baseBranch: "main", dirty: true })
+      .where(eq(tasks.id, s.taskId));
+    await seed.db
+      .update(agents)
+      .set({
+        runtimeId,
+        turnIncarnationId: crypto.randomUUID(),
+        executionProjectId: s.projectId,
+        executionRepo: {
+          kind: "git",
+          projectId: s.projectId,
+          repoUrl,
+          effectiveRepoUrl: effectiveGitRepoUrl(repoUrl),
+          defaultBranch: "main",
+          gitProvider: "github",
+          readOnly: false,
+          verifiedOwner: { provider: "github", forgeOrigin: ORIGIN, repositoryId: "41" },
+        },
+      })
+      .where(eq(agents.id, s.coordinator.id));
+    const key = await sealTestSecret(
+      seed.db,
+      s.accountId,
+      "synthetic-ssh-key",
+      sshKeyBinding(repoUrl),
+    );
+    return { ...s, runtimeId, authority, instanceId, remote, key };
+  }
+
+  type SshFixture = Awaited<ReturnType<typeof sshFixture>>;
+
+  async function admit(f: SshFixture) {
+    const result = await startCoordinatorPush(seed.db, { taskId: f.taskId, origin: "ssh" });
+    if (!result.started) throw new Error(`SSH admission refused: ${result.reason}`);
+    return result;
+  }
+
+  function drive(f: SshFixture, pushId: string) {
+    return driveGitPush(seed.db, pushId, {
+      credential: { kind: "ssh", privateKey: f.key.envelope },
+    });
+  }
+
+  function signal(f: SshFixture, signal: RuntimeSignal) {
+    return handleRuntimeSignal(
+      runtimeSignalSchema.parse(signal),
+      testSignalContext({
+        runtimeId: f.runtimeId,
+        connectionId: f.authority.connectionId,
+        sessionAuthority: f.authority,
+        signalId: crypto.randomUUID(),
+      }),
+    );
+  }
+
+  function startPermission(f: SshFixture, pushId: string) {
+    const permissionId = crypto.randomUUID();
+    return {
+      permissionId,
+      send: () => signal(f, { type: "GitPushSshPermissionRequested", pushId, permissionId }),
+    };
+  }
+
+  function physicalPermissions() {
+    return sent.filter((command) => command.type === "SetGitPushSshPermission");
+  }
+
+  function expectNoAllow() {
+    expect(physicalPermissions().filter((command) => command.allowed)).toEqual([]);
+  }
+
+  async function createObserver(f: SshFixture, granted: boolean) {
+    const { integrationId } = await createGitPat(seed.db, {
+      accountId: f.accountId,
+      actorUserId: f.userId,
+      gitProvider: "github",
+      repoUrls: [REPO],
+      token: await sealTestSecret(seed.db, f.accountId, TOKEN, gitTokenBinding(ORIGIN)),
+      access: { mode: "selected_projects", projectIds: granted ? [f.projectId] : [] },
+    });
+    return { accountId: f.accountId, actorUserId: f.userId, integrationId };
+  }
+
+  async function readObserver(id: string) {
+    const [row] = await seed.db
+      .select()
+      .from(accountIntegrations)
+      .where(eq(accountIntegrations.id, id));
+    if (!row) throw new Error("Missing observer integration");
+    return row;
+  }
+
+  async function expectConflict(f: SshFixture) {
+    const [row] = await env.readCommitted<{
+      forge_repo_id: string;
+      repository_conflict_revision: string | null;
+    }>(
+      "SELECT forge_repo_id, repository_conflict_revision FROM project_git_remotes WHERE id = $1",
+      [f.remote.id],
+    );
+    expect(row?.forge_repo_id).toBe("41");
+    expect(row?.repository_conflict_revision).toMatch(/^[a-f0-9-]{36}$/);
+  }
+
+  async function expectNoSecondPush(f: SshFixture, prior?: { pushId: string; effectId: string }) {
+    const fresh = await env.session("fresh admission reader");
+    expect(await startCoordinatorPush(fresh.db, { taskId: f.taskId, origin: "ssh" })).toMatchObject(
+      { started: false, reason: "code_target_repository_mismatch" },
+    );
+    const [pushes, effects, published] = await Promise.all([
+      fresh.db
+        .select({ id: gitPushRequests.id })
+        .from(gitPushRequests)
+        .where(eq(gitPushRequests.taskId, f.taskId)),
+      fresh.db
+        .select({ id: taskEffects.id })
+        .from(taskEffects)
+        .where(and(eq(taskEffects.taskId, f.taskId), eq(taskEffects.effectKind, "git_push"))),
+      fresh.db.select().from(artifacts).where(eq(artifacts.taskId, f.taskId)),
+    ]);
+    expect(pushes).toEqual(prior ? [{ id: prior.pushId }] : []);
+    expect(effects).toEqual(prior ? [{ id: prior.effectId }] : []);
+    expect(published).toEqual([]);
+    expect(sent.filter((command) => command.type === "GitPushSsh")).toHaveLength(prior ? 1 : 0);
+  }
+
+  it("denies a held write after a denied refresh and remembers replacement after observer removal", async () => {
+    const f = await sshFixture();
+    const observer = await createObserver(f, true);
+    const original = await readObserver(observer.integrationId);
+    const push = await admit(f);
+    expect(await drive(f, push.pushId)).toMatchObject({
+      state: "running",
+      sendAttempts: 1,
+      command: null,
+    });
+    await signal(f, {
+      type: "PrePushHookStarted",
+      pushId: push.pushId,
+      branch: "b1",
+      timeoutSecs: 60,
+    });
+
+    // The Rust hook is represented by this explicit pause before requesting permission.
+    const hook = makeGate();
+    const challenge = startPermission(f, push.pushId);
+    const finishHook = (async () => {
+      hook.arrive();
+      await hook.released;
+      return challenge.send();
+    })();
+    try {
+      await hook.reached;
+      patReplacement = true;
+      await expect(refreshGitPat(writer.db, { ...observer, ...original })).rejects.toMatchObject({
+        message: "repository_identity_mismatch",
+      });
+      await expectConflict(f);
+      const refreshed = await readObserver(observer.integrationId);
+      expect(refreshed.coverage).toEqual(original.coverage);
+      expect(
+        await seed.db
+          .select({ projectId: accountIntegrationProjects.projectId })
+          .from(accountIntegrationProjects)
+          .where(eq(accountIntegrationProjects.accountIntegrationId, observer.integrationId)),
+      ).toEqual([{ projectId: f.projectId }]);
+      hook.release();
+      expect(await finishHook).toMatchObject({ ack: "completed" });
+      expect(physicalPermissions()).toEqual([
+        {
+          type: "SetGitPushSshPermission",
+          pushId: push.pushId,
+          permissionId: challenge.permissionId,
+          allowed: false,
+        },
+      ]);
+      await signal(f, {
+        type: "GitPushFinished",
+        pushId: push.pushId,
+        branch: "b1",
+        error: "SSH push permission refused",
+        errorClass: "permanent",
+      });
+      const [settled] = await env.readCommitted<{ state: string; head_sha: string | null }>(
+        "SELECT state, head_sha FROM git_push_requests WHERE id = $1",
+        [push.pushId],
+      );
+      expect(settled).toMatchObject({ state: "failed", head_sha: null });
+
+      await removeGitPat(writer.db, { ...refreshed, ...observer });
+      expect(
+        await seed.db
+          .select()
+          .from(accountIntegrations)
+          .where(eq(accountIntegrations.id, observer.integrationId)),
+      ).toEqual([]);
+      await expectConflict(f);
+      resetRuntimeConnectionsForTests();
+      await connectTestRuntime(seed.db, f.runtimeId, {
+        session: registerStubRuntimeSocket(f.runtimeId),
+      });
+      await expectNoSecondPush(f, push);
+    } finally {
+      hook.release();
+      await Promise.allSettled([finishHook]);
+    }
+  });
+
+  it("blocks admission from a preexisting ungranted observation at a valid alias", async () => {
+    const f = await sshFixture({ pinUrl: "https://github.com/Team/App.git" });
+    const observer = await createObserver(f, false);
+    const original = await readObserver(observer.integrationId);
+    patReplacement = true;
+    await expect(refreshGitPat(writer.db, { ...original, ...observer })).rejects.toMatchObject({
+      message: "repository_identity_mismatch",
+    });
+    await expectConflict(f);
+    await expectNoSecondPush(f);
+    const [task] = await seed.db
+      .select({ dirty: tasks.dirty })
+      .from(tasks)
+      .where(eq(tasks.id, f.taskId));
+    expect(task?.dirty).toBe(true);
+  });
+
+  it("permits the exact no-grant request while the start ACK is in flight", async () => {
+    const f = await sshFixture();
+    const push = await admit(f);
+    const ack = makeGate();
+    atStartAck = async () => {
+      ack.arrive();
+      await ack.released;
+    };
+    const driving = drive(f, push.pushId);
+    try {
+      await awaitGateBeforeSettle(ack, driving, "SSH start ACK");
+      const [current] = await env.readCommitted<{
+        state: string;
+        dispatch_instance_id: string | null;
+      }>("SELECT state, dispatch_instance_id FROM git_push_requests WHERE id = $1", [push.pushId]);
+      expect(current).toMatchObject({ state: "dispatching", dispatch_instance_id: f.instanceId });
+      const challenge = startPermission(f, push.pushId);
+      await challenge.send();
+      expect(physicalPermissions()).toEqual([
+        {
+          type: "SetGitPushSshPermission",
+          pushId: push.pushId,
+          permissionId: challenge.permissionId,
+          allowed: true,
+        },
+      ]);
+      expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, command]) => command.type)).toEqual([
+        "GitPushSsh",
+        "SetGitPushSshPermission",
+      ]);
+      ack.release();
+      expect(await driving).toMatchObject({ state: "running" });
+    } finally {
+      ack.release();
+      await Promise.allSettled([driving]);
+    }
+  });
+  async function seedRule(f: SshFixture, existing: "false" | "absent") {
+    if (existing === "false")
+      await seed.db.insert(projectBranchRules).values({
+        projectId: f.projectId,
+        repoUrl: f.remote.repoUrl,
+        gitProvider: f.remote.gitProvider,
+        branch: "main",
+        requiresSignedCommits: false,
+        checkedAt: new Date(),
+      });
+  }
+
+  function permissionArgs(f: SshFixture, pushId: string) {
+    return {
+      runtimeId: f.runtimeId,
+      connectionId: f.authority.connectionId,
+      activeConnectionSeq: f.authority.activeConnectionSeq,
+      pushId,
+      permissionId: crypto.randomUUID(),
+    };
+  }
+
+  it.each(["false", "absent"] as const)(
+    "rechecks signed policy when %s becomes true before the physical reply",
+    async (existing) => {
+      const f = await sshFixture({ legacyToken: true });
+      await seedRule(f, existing);
+      const push = await admit(f);
+      expect(await drive(f, push.pushId)).toMatchObject({ state: "running" });
+
+      const dispatch = makeGate();
+      atPermissionBoundary = async (args) => {
+        dispatch.arrive();
+        await dispatch.released;
+        const command = args[1];
+        if (command.type !== "SetGitPushSshPermission")
+          throw new Error("Missing permission command");
+        await runSendBoundary(args, () => {
+          sent.push(command);
+        });
+      };
+      const allowing = startPermission(f, push.pushId).send();
+      try {
+        await awaitGateBeforeSettle(dispatch, allowing, "signed-policy race before socket fence");
+        await expect(refreshBranchRules(writer.db, f.projectId, "main")).resolves.toBe(true);
+        dispatch.release();
+        await allowing;
+        expectNoAllow();
+      } finally {
+        dispatch.release();
+        await Promise.allSettled([allowing]);
+      }
+    },
+  );
+
+  it.each([
+    { existing: "false", relay: false },
+    { existing: "absent", relay: true },
+  ] as const)(
+    "holds the signed-policy write barrier through a physical reply (initial $existing, relay=$relay)",
+    async ({ existing, relay }) => {
+      const f = await sshFixture({ legacyToken: true });
+      await seedRule(f, existing);
+      const push = await admit(f);
+      expect(await drive(f, push.pushId)).toMatchObject({ state: "running" });
+      const args = permissionArgs(f, push.pushId);
+      const replyGate = gateBeforeCommit(request);
+      if (relay)
+        atPermissionBoundary = async (boundary) => {
+          const [, command, , authority, , before, fence] = boundary;
+          if (!authority || !fence?.policy || command.type !== "SetGitPushSshPermission")
+            throw new Error("Missing serializable SSH permission dispatch");
+          const policy = structuredClone(fence.policy);
+          validateDispatchPolicy(policy);
+          await before?.();
+          await executeDispatchPolicy({ db: replyGate.db, authority }, policy, () => {
+            sent.push(command);
+          });
+        };
+      const allow = sendGitPushSshPermission(relay ? request.db : replyGate.db, args);
+      let refresh: ReturnType<typeof refreshBranchRules> | undefined;
+      try {
+        await Promise.race([
+          replyGate.entered,
+          allow.then(() => {
+            throw new Error("Permission returned before the socket transaction gate");
+          }),
+        ]);
+        expect(physicalPermissions()).toEqual([
+          {
+            type: "SetGitPushSshPermission",
+            pushId: push.pushId,
+            permissionId: args.permissionId,
+            allowed: true,
+          },
+        ]);
+
+        // This is the real branch-rule writer. It must not get past the project
+        // barrier while the reply transaction owns it, even with no rule row.
+        refresh = refreshBranchRules(writer.db, f.projectId, "main");
+        expect(await env.waitUntilBlocked(writer, { operation: refresh })).toContain(request.pid);
+        const [rule] = await env.readCommitted<{ requires_signed_commits: boolean }>(
+          "SELECT requires_signed_commits FROM project_branch_rules WHERE project_id = $1 AND branch = 'main'",
+          [f.projectId],
+        );
+        expect(rule?.requires_signed_commits).toBe(existing === "false" ? false : undefined);
+        replyGate.release();
+        await allow;
+        await expect(refresh).resolves.toBe(true);
+      } finally {
+        replyGate.release();
+        await Promise.allSettled([allow, refresh]);
+      }
+    },
+  );
+
+  it("holds the conflict writer's remote row through a physical permission reply", async () => {
+    const f = await sshFixture();
+    const observer = await createObserver(f, false);
+    const original = await readObserver(observer.integrationId);
+    const push = await admit(f);
+    expect(await drive(f, push.pushId)).toMatchObject({ state: "running" });
+    const args = permissionArgs(f, push.pushId);
+    const replyGate = gateBeforeCommit(request);
+    const providerAck = makeGate();
+    atReplacementAck = async () => {
+      providerAck.arrive();
+      await providerAck.released;
+    };
+    patReplacement = true;
+    const refresh = refreshGitPat(writer.db, { ...original, ...observer });
+    let approval: Promise<void> | undefined;
+    try {
+      // The verification command has already sent. Only its DB settlement,
+      // not a shared runtime-session fence, can block after releasing the ACK.
+      await awaitGateBeforeSettle(providerAck, refresh, "PAT replacement ACK");
+      const allow = (approval = sendGitPushSshPermission(replyGate.db, args));
+      await Promise.race([
+        replyGate.entered,
+        allow.then(() => {
+          throw new Error("Permission returned before the socket transaction gate");
+        }),
+      ]);
+      expect(physicalPermissions()).toEqual([
+        {
+          type: "SetGitPushSshPermission",
+          pushId: push.pushId,
+          permissionId: args.permissionId,
+          allowed: true,
+        },
+      ]);
+      providerAck.release();
+      expect(await env.waitUntilBlocked(writer, { operation: refresh })).toContain(request.pid);
+      const [remote] = await env.readCommitted<{ repository_conflict_revision: string | null }>(
+        "SELECT repository_conflict_revision FROM project_git_remotes WHERE id = $1",
+        [f.remote.id],
+      );
+      expect(remote?.repository_conflict_revision).toBeNull();
+      replyGate.release();
+      await allow;
+      await expect(refresh).rejects.toMatchObject({ message: "repository_identity_mismatch" });
+      await expectConflict(f);
+    } finally {
+      replyGate.release();
+      providerAck.release();
+      await Promise.allSettled([approval, refresh]);
+    }
+  });
+
+  it("rejects a stale dispatch instance even on an otherwise current socket", async () => {
+    const f = await sshFixture();
+    const push = await admit(f);
+    expect(await drive(f, push.pushId)).toMatchObject({ state: "running" });
+    await writer.db
+      .update(runtimes)
+      .set({ activeInstanceId: crypto.randomUUID() })
+      .where(eq(runtimes.id, f.runtimeId));
+    await startPermission(f, push.pushId).send();
+    expectNoAllow();
+  });
+});
 
 describePostgres("account Git PAT authority races", () => {
   let env: PostgresTestEnv;
