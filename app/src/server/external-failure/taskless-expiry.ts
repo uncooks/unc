@@ -32,6 +32,8 @@ const retainedOwners = new Set([
   "integration_oauth_tokens",
   "pr_reconciles",
   "provider_event_receipts",
+  "remote_hook_reconciles",
+  "remote_hook_cleanups",
   "task_effects",
   "user_notifications",
 ]);

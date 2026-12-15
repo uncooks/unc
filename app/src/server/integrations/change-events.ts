@@ -23,6 +23,12 @@ export async function emitIntegrationChange(tx: Tx, change: IntegrationChange): 
   await tx.insert(integrationChangeEvents).values(change);
   // The consumer backs off while idle; resume it once this change commits.
   if (change.provider === "gitlab_bot") wakeDueWorkJobs(["gitlab-bot-change-consumer"]);
+  if (
+    change.provider === "github_app" ||
+    change.provider === "gitlab_bot" ||
+    change.provider === "git_pat"
+  )
+    wakeDueWorkJobs(["remote-hook-change-consumer"]);
 }
 
 /** One pending change of a provider, so its consumer's idle poll opens no transaction. */
