@@ -95,26 +95,6 @@ export function collabParentDocumentRefs(
   return { session, destinationProjectId, markdown: texts };
 }
 
-function citedRefValues(refs: ParentAgentDocumentRefs | undefined): string {
-  return JSON.stringify(
-    [
-      ...new Set(
-        (refs?.markdown ?? []).flatMap((text) =>
-          extractAgentDocumentRefs(text).map((ref) => ref.value),
-        ),
-      ),
-    ].sort(),
-  );
-}
-
-/** Whether text read under the owner locks cites other refs than the prepared text did. */
-export function parentAgentDocumentCitationsChanged(
-  prepared: ParentAgentDocumentRefs | undefined,
-  locked: ParentAgentDocumentRefs | undefined,
-): boolean {
-  return citedRefValues(prepared) !== citedRefValues(locked);
-}
-
 /**
  * Read-only: cited documents resolve only in available projects of the
  * coordinator's account. An unavailable parent or destination, or no cited
