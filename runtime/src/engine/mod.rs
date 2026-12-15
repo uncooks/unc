@@ -1962,7 +1962,6 @@ struct ExitedSessionMetadata {
     worktree: Option<std::path::PathBuf>,
     facts: Option<agent_supervisor::SessionExportFacts>,
     execution: Option<crate::ws_client::SessionExecution>,
-    owner_seen: bool,
     unpaired_facts: bool,
 }
 
@@ -4926,7 +4925,6 @@ impl RuntimeEngine {
                 worktree,
                 facts,
                 execution,
-                owner_seen,
                 unpaired_facts,
             }
         })
@@ -10303,7 +10301,7 @@ impl RuntimeEngine {
                     )
                 });
                 let live_owner = live.is_some();
-                let (live_identity, facts, has_owner, unpaired_facts) =
+                let (live_identity, facts, unpaired_facts) =
                     if let Some((cwd, binding, live_adapter, facts)) = live {
                         if live_adapter != adapter {
                             return Err(RuntimeError::Other(
@@ -10311,7 +10309,7 @@ impl RuntimeEngine {
                             ));
                         }
                         hints.check_live(binding.as_ref(), cwd.as_deref())?;
-                        (cwd, Some(facts), true, false)
+                        (cwd, Some(facts), false)
                     } else {
                         let exited = self
                             .exited_export_metadata(&agent_id, cleanup_roots)
@@ -10319,12 +10317,7 @@ impl RuntimeEngine {
                         if let Some(e) = exited.execution.as_ref().filter(|e| e.cwd.is_some()) {
                             hints.check(e)?;
                         }
-                        (
-                            exited.worktree,
-                            exited.facts,
-                            exited.owner_seen,
-                            exited.unpaired_facts,
-                        )
+                        (exited.worktree, exited.facts, exited.unpaired_facts)
                     };
                 let matches_session = facts
                     .as_ref()
@@ -10383,10 +10376,9 @@ impl RuntimeEngine {
                     "ExportAgentSession: derived session paths"
                 );
 
-                // Unscoped artifacts may describe another session. A parked
-                // workspace with no owner metadata can still carry its cast.
-                let proven_untagged_scratch = has_owner
-                    && !live_owner
+                // Unscoped artifacts may describe another session. Only an
+                // exact dead scratch layout can prove ownership without a tag.
+                let proven_untagged_scratch = !live_owner
                     && !tagged
                     && !unpaired_facts
                     && repo_url.is_none()
@@ -10395,7 +10387,7 @@ impl RuntimeEngine {
                         .existing_export_cwd(&agent_id, &hints, None, None)
                         .await
                         .is_ok();
-                let include_artifacts = matches_session || !has_owner || proven_untagged_scratch;
+                let include_artifacts = matches_session || proven_untagged_scratch;
                 let admission_roots = cleanup_roots.clone();
                 let admission_id = agent_id.clone();
                 let admission_workspace = worktree_path.clone();
@@ -21182,6 +21174,13 @@ esac
         let agent = AgentId::new("53");
         let (url, owner, _, cwd) = init_export_git_checkout(&engine, &agent);
         let roots = engine.cleanup_roots.as_ref().unwrap();
+        let artifacts = roots.runtime_private.path().join(&agent.0);
+        std::fs::create_dir_all(&artifacts).unwrap();
+        std::fs::write(
+            crate::pty::recorder::pty_recording_path_for(&artifacts),
+            "unscoped parked Git cast",
+        )
+        .unwrap();
         let project = crate::adapter::claude_jsonl::project_dir_for_exact_cwd(&cwd);
         let transcript = roots
             .claude_projects
@@ -21219,6 +21218,11 @@ esac
             .handle_command(command(url.clone(), None))
             .await
             .is_err());
+        let mut nonliteral = command(url.clone(), Some(owner.clone()));
+        if let Command::ExportAgentSession { worktree_path, .. } = &mut nonliteral {
+            *worktree_path = Some(format!("{}/.", cwd.display()));
+        }
+        assert!(engine.handle_command(nonliteral).await.is_err());
         engine
             .handle_command(command(alias.into(), Some(owner.clone())))
             .await
@@ -21228,6 +21232,7 @@ esac
         assert!(zip["transcript/claude/sess-1.jsonl"].contains("original"));
         assert!(zip.contains_key("transcript/claude/sess-1/subagents/child.jsonl"));
         assert!(!zip.contains_key("transcript/claude/sess-2.jsonl"));
+        assert!(!zip.contains_key("pty/session.cast"));
         std::fs::remove_file(cwd.join(".git")).unwrap();
         assert!(engine
             .handle_command(command(url, Some(owner)))

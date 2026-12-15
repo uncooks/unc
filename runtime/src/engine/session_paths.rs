@@ -496,19 +496,19 @@ impl RuntimeEngine {
             if let Some(binding) = binding {
                 let stores = engine.repo_store()?;
                 let resolved = stores.lookup(&binding)?.ok_or_else(ambiguous_cwd)?;
-                if resolved.layout().worktree_path(&agent)? != cwd {
+                if resolved.layout().worktree_path(&agent)?.as_os_str() != cwd.as_os_str() {
                     return Err(ambiguous_cwd());
                 }
                 stores.verify_workspace(&resolved, &cwd)?;
             } else {
                 let relative = Path::new(&agent).join("scratch");
-                if roots.agents.path().join(&relative) != cwd
+                if roots.agents.path().join(&relative).as_os_str() != cwd.as_os_str()
                     || !roots.agents.is_directory(&relative)?
                 {
                     return Err(ambiguous_cwd());
                 }
             }
-            if cwd.canonicalize().ok().as_ref() != Some(&cwd) {
+            if cwd.canonicalize().ok().as_deref().map(Path::as_os_str) != Some(cwd.as_os_str()) {
                 return Err(ambiguous_cwd());
             }
             Ok(cwd)
