@@ -1,10 +1,10 @@
 {
-  "id": "d98b2746-3eb0-4ed0-a7b8-993a9277a70f",
-  "prevIds": [
-    "171ffb78-8cf0-43ae-94cf-a7534017a6dc"
-  ],
   "version": "8",
   "dialect": "postgres",
+  "id": "23fcde7b-59f2-466b-a773-71a863608412",
+  "prevIds": [
+    "8c637b32-1230-4b47-a600-e3e51731124f"
+  ],
   "ddl": [
     {
       "values": [
@@ -1340,24 +1340,6 @@
     {
       "isRlsEnabled": false,
       "name": "task_retention_claims",
-      "entityType": "tables",
-      "schema": "public"
-    },
-    {
-      "isRlsEnabled": false,
-      "name": "task_retention_cleanup_witnesses",
-      "entityType": "tables",
-      "schema": "public"
-    },
-    {
-      "isRlsEnabled": false,
-      "name": "task_retention_guards",
-      "entityType": "tables",
-      "schema": "public"
-    },
-    {
-      "isRlsEnabled": false,
-      "name": "task_retention_retired_guards",
       "entityType": "tables",
       "schema": "public"
     },
@@ -3593,6 +3575,19 @@
       "generated": null,
       "identity": null,
       "name": "token_usage",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "agents"
+    },
+    {
+      "type": "jsonb",
+      "typeSchema": null,
+      "notNull": false,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "resource_usage",
       "entityType": "columns",
       "schema": "public",
       "table": "agents"
@@ -37058,110 +37053,6 @@
       "default": null,
       "generated": null,
       "identity": null,
-      "name": "owner_id",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "task_retention_cleanup_witnesses"
-    },
-    {
-      "type": "text",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "token",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "task_retention_cleanup_witnesses"
-    },
-    {
-      "type": "boolean",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": "false",
-      "generated": null,
-      "identity": null,
-      "name": "dirty",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "task_retention_cleanup_witnesses"
-    },
-    {
-      "type": "timestamp with time zone",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "expires_at",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "task_retention_cleanup_witnesses"
-    },
-    {
-      "type": "text",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "kind",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "task_retention_guards"
-    },
-    {
-      "type": "text",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "owner_id",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "task_retention_guards"
-    },
-    {
-      "type": "text",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "kind",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "task_retention_retired_guards"
-    },
-    {
-      "type": "text",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "owner_id",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "task_retention_retired_guards"
-    },
-    {
-      "type": "text",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
       "name": "task_id",
       "entityType": "columns",
       "schema": "public",
@@ -61378,41 +61269,6 @@
       "nameExplicit": true,
       "columns": [
         {
-          "value": "expires_at",
-          "isExpression": false,
-          "asc": true,
-          "nullsFirst": false,
-          "opclass": null
-        },
-        {
-          "value": "owner_id",
-          "isExpression": false,
-          "asc": true,
-          "nullsFirst": false,
-          "opclass": null
-        },
-        {
-          "value": "token",
-          "isExpression": false,
-          "asc": true,
-          "nullsFirst": false,
-          "opclass": null
-        }
-      ],
-      "isUnique": false,
-      "where": null,
-      "with": "",
-      "method": "btree",
-      "concurrently": false,
-      "name": "task_retention_cleanup_witnesses_expiry_idx",
-      "entityType": "indexes",
-      "schema": "public",
-      "table": "task_retention_cleanup_witnesses"
-    },
-    {
-      "nameExplicit": true,
-      "columns": [
-        {
           "value": "phase",
           "isExpression": false,
           "asc": true,
@@ -74600,39 +74456,6 @@
     },
     {
       "columns": [
-        "owner_id",
-        "token"
-      ],
-      "nameExplicit": false,
-      "name": "task_retention_cleanup_witnesses_pkey",
-      "entityType": "pks",
-      "schema": "public",
-      "table": "task_retention_cleanup_witnesses"
-    },
-    {
-      "columns": [
-        "kind",
-        "owner_id"
-      ],
-      "nameExplicit": false,
-      "name": "task_retention_guards_pkey",
-      "entityType": "pks",
-      "schema": "public",
-      "table": "task_retention_guards"
-    },
-    {
-      "columns": [
-        "kind",
-        "owner_id"
-      ],
-      "nameExplicit": false,
-      "name": "task_retention_retired_guards_pkey",
-      "entityType": "pks",
-      "schema": "public",
-      "table": "task_retention_retired_guards"
-    },
-    {
-      "columns": [
         "user_id",
         "project_id"
       ],
@@ -79942,13 +79765,6 @@
       "entityType": "checks",
       "schema": "public",
       "table": "task_results"
-    },
-    {
-      "value": "\"kind\" IN ('project', 'task')",
-      "name": "task_retention_guards_kind_check",
-      "entityType": "checks",
-      "schema": "public",
-      "table": "task_retention_guards"
     },
     {
       "value": "\"lifecycle_version\" >= 1",

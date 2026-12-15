@@ -1,7 +1,7 @@
 {
-  "id": "5ac29c47-f474-4a8c-b920-c85c77967656",
+  "id": "8c637b32-1230-4b47-a600-e3e51731124f",
   "prevIds": [
-    "f3f7d09a-2fcf-4daa-a2af-6fdb4cd62adc"
+    "637635b2-29be-4e75-a8dc-ef1cd11832db"
   ],
   "version": "8",
   "dialect": "postgres",
@@ -3587,6 +3587,19 @@
       "generated": null,
       "identity": null,
       "name": "token_usage",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "agents"
+    },
+    {
+      "type": "jsonb",
+      "typeSchema": null,
+      "notNull": false,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "resource_usage",
       "entityType": "columns",
       "schema": "public",
       "table": "agents"
