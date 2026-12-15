@@ -83,6 +83,9 @@ async function resolveManagerWorktreeForTask(
   return null;
 }
 
+/** Minimum spacing between sent usage probes on one runtime. */
+const USAGE_PROBE_COOLDOWN_MS = 15 * 60_000;
+
 /** One durable per-runtime usage intent; concurrent producers retain their seq and deadline. */
 export async function runUsageProbeStage(
   context: RuntimeStageContext,
@@ -97,7 +100,7 @@ export async function runUsageProbeStage(
   if (!intent?.usageProbeDueAt || intent.usageProbeBlockedAt)
     return { more: false, nextDueAt: null };
   const cooldown = intent.lastUsageProbeAt
-    ? new Date(intent.lastUsageProbeAt.getTime() + 15 * 60_000)
+    ? new Date(intent.lastUsageProbeAt.getTime() + USAGE_PROBE_COOLDOWN_MS)
     : context.now;
   const due = new Date(Math.max(cooldown.getTime(), intent.usageProbeDueAt.getTime()));
   if (due > context.now) return { more: false, nextDueAt: due };
@@ -148,7 +151,6 @@ export async function runUsageProbeStage(
       .update(runtimes)
       .set({ usageProbeSentSeq: intent.usageProbeSeq })
       .where(and(eq(runtimes.id, context.runtimeId), isNull(runtimes.usageProbeBlockedAt)));
-    await admission.beforeCommit?.(tx);
   });
   await sendRuntimeCommand(
     context.runtimeId,
@@ -159,24 +161,25 @@ export async function runUsageProbeStage(
     undefined,
     dispatchFence,
   );
-  await db.transaction(async (tx) => {
-    await tx
+  // A sent probe starts the cooldown even when a newer intent arrived during
+  // the send: that intent waits, so the sent probe's result lands while it is
+  // still the witnessed one. Only the sent intent itself is cleared.
+  const [current] = await db.transaction(async (tx) =>
+    tx
       .update(runtimes)
       .set({
         lastUsageProbeAt: context.now,
         eventsSinceLastUsageProbe: 0,
-        usageProbeDueAt: null,
+        usageProbeDueAt: sql`CASE WHEN ${runtimes.usageProbeSeq} = ${intent.usageProbeSeq} THEN NULL ELSE ${runtimes.usageProbeDueAt} END`,
       })
-      .where(
-        and(eq(runtimes.id, context.runtimeId), eq(runtimes.usageProbeSeq, intent.usageProbeSeq)),
-      );
-  });
-  const [current] = await db
-    .select({ due: runtimes.usageProbeDueAt })
-    .from(runtimes)
-    .where(eq(runtimes.id, context.runtimeId))
-    .limit(1);
-  return { more: false, nextDueAt: current?.due ?? null };
+      .where(eq(runtimes.id, context.runtimeId))
+      .returning({ due: runtimes.usageProbeDueAt }),
+  );
+  const cooled = new Date(context.now.getTime() + USAGE_PROBE_COOLDOWN_MS);
+  return {
+    more: false,
+    nextDueAt: current?.due ? new Date(Math.max(current.due.getTime(), cooled.getTime())) : null,
+  };
 }
 
 const usageProbeDispatchPolicy = defineDispatchPolicy(

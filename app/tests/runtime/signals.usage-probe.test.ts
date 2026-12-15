@@ -1315,6 +1315,42 @@ describe("usage probe block on access_missing", () => {
     }
   });
 
+  it("holds a follow-up queued during the send behind the cooldown so the sent probe stays witnessed", async () => {
+    const { db, pglite, runtimeId, taskId, agentRow } = await blockFixture();
+    try {
+      const { triggerClaudeUsageProbe } = await import("@/server/runtime/signals");
+      await triggerClaudeUsageProbe(db, agentRow, taskId);
+      const sent = (await readRuntime(db, runtimeId)).usageProbeSeq;
+      vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+        await runSendBoundary(args, () => undefined);
+        // A dream completion queues the next probe before the ACK is handled.
+        await triggerClaudeUsageProbe(db, agentRow, taskId);
+        return { v: RUNTIME_PROTOCOL_VERSION, kind: "commandAck", commandId: "x", accepted: true };
+      });
+      const now = new Date();
+      await driveUsageProbe(db, runtimeId, now);
+      const acked = await readRuntime(db, runtimeId);
+      expect(acked.lastUsageProbeAt).toEqual(now);
+      expect(acked.usageProbeSeq).toBe(sent + 1);
+      expect(acked.usageProbeDueAt).not.toBeNull();
+      expect(acked.usageProbeSentSeq).toBe(sent);
+
+      await driveUsageProbe(db, runtimeId, new Date(now.getTime() + 60_000));
+      expect(sentCommandIds()).toEqual([usageProbeCommandId(runtimeId, sent)]);
+      expect((await readRuntime(db, runtimeId)).usageProbeSentSeq).toBe(sent);
+
+      await deliver(
+        probeFailure(usageProbeCommandId(runtimeId, sent), "access_missing"),
+        runtimeId,
+      );
+      const blocked = await readRuntime(db, runtimeId);
+      expect(blocked.usageProbeBlockedAt).toBeInstanceOf(Date);
+      expect(blocked.usageProbeDueAt).toBeNull();
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("creates no intent, wakeup or dispatch while blocked", async () => {
     const { db, pglite, runtimeId, workerAgentId, taskId, agentRow } = await blockFixture();
     try {

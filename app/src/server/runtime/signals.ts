@@ -8786,9 +8786,9 @@ async function handleRuntimeSignalCore(
         case "RuntimeOperationFailed": {
           const { scope } = signal;
           if (signal.operation === "usage_probe" && signal.cause === "access_missing") {
-            // An expected outcome for a signed-out or quota-less Claude login,
-            // not an error. Only the probe this session actually sent blocks
-            // further probes; a retired probe's late result blocks nothing.
+            // An expected rejection for a signed-out or quota-less Claude
+            // login. Only the probe this session actually sent blocks further
+            // probes; a retired probe's late result blocks nothing.
             recordRejection(span, "usage_probe_access_missing");
             if (scope.kind === "command") {
               await runAdmittedSignalWriter(async (tx) => {

@@ -305,7 +305,16 @@ const ESC_SETTLE: Duration = Duration::from_millis(200);
 /// diagnose empty results. The caller is responsible for translating empty
 /// results into a "no signal emitted" outcome.
 pub async fn run_probe(cwd: &Path) -> Result<ProbeOutcome> {
-    probe_in("claude", cwd, &Default::default(), STARTUP_WAIT).await
+    run_probe_with_env(cwd, &Default::default()).await
+}
+
+/// [`run_probe`] with an explicit spawn environment; its `CLAUDE_CONFIG_DIR`
+/// selects the Claude login the probe reads.
+pub async fn run_probe_with_env(
+    cwd: &Path,
+    spawn_env: &crate::kbs::SecretMap,
+) -> Result<ProbeOutcome> {
+    probe_in("claude", cwd, spawn_env, STARTUP_WAIT).await
 }
 
 async fn probe_in(

@@ -1778,9 +1778,8 @@ async fn claude_interrupt_resubmits_when_idle() {
 }
 
 /// A signed-out Claude (fresh `CLAUDE_CONFIG_DIR`, no credentials) shows the
-/// `/usage` panel without quota. The probe must end on that evidence instead
-/// of the 15s budget, report it as missing access, and let Claude exit on
-/// Esc and the double Ctrl-C rather than SIGKILL.
+/// `/usage` panel without quota. The empty probe reports `access_missing` in
+/// under 8s, and Claude exits on Esc and the double Ctrl-C.
 ///
 /// Needs the real `claude` binary but no credentials, and no Anthropic
 /// credentials in the environment.
@@ -1794,10 +1793,13 @@ async fn claude_usage_probe_signed_out_ends_promptly() {
         .output()
         .unwrap();
     let config_dir = tempfile::tempdir().unwrap();
-    std::env::set_var("CLAUDE_CONFIG_DIR", config_dir.path());
+    let env = unc_runtime::kbs::SecretMap::from([(
+        "CLAUDE_CONFIG_DIR".to_string(),
+        config_dir.path().display().to_string().into(),
+    )]);
 
     let start = Instant::now();
-    let outcome = unc_runtime::adapter::claude_usage_probe::run_probe(dir.path())
+    let outcome = unc_runtime::adapter::claude_usage_probe::run_probe_with_env(dir.path(), &env)
         .await
         .expect("probe runs");
     let elapsed = start.elapsed();

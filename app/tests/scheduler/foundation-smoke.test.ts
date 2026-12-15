@@ -337,6 +337,21 @@ describe("durable scheduler foundation", () => {
     );
     expect(localReadySessions()).toEqual([session()]);
     expect(await usageProbe()).toEqual({ blockedAt: null, sentSeq: null, seq: 5 });
+    // A resnapshot on the already-ready session keeps a block set since.
+    await db
+      .update(runtimes)
+      .set({ usageProbeBlockedAt: blockedAt, usageProbeSentSeq: 5 })
+      .where(eq(runtimes.id, runtimeId));
+    await setRuntimeStateStream(db, runtimeId, { epoch: "epoch", sequence: 4 });
+    expect(
+      await markReconciledRuntimeReady(
+        db,
+        authority,
+        { connectionId: "connection-1", streamEpoch: "epoch", stateSequenceHighWater: 4 },
+        ctx,
+      ),
+    ).toBe(true);
+    expect(await usageProbe()).toEqual({ blockedAt, sentSeq: 5, seq: 5 });
     markRuntimeReady(runtimeId, "connection-2", 2);
     markRuntimeUnready(runtimeId, "connection-1", 1);
     expect(localReadySessions()[0]?.connectionId).toBe("connection-2");
