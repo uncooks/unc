@@ -120,7 +120,11 @@ import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import type { SpawnFailureMarker } from "@/server/engine/agent-execution-repo";
 import { decryptPushAuth } from "@/server/app-secrets";
 import { wireCommandId } from "@/server/runtime/command-id";
-import { archiveRetirementCleanupSchema, dbRepairPayloadSchema } from "./intents";
+import {
+  archiveRetirementCleanupSchema,
+  dbRepairPayloadSchema,
+  EFFECT_INTENT_SPECS,
+} from "./intents";
 import { effectRoutingSql } from "./lanes";
 import { rearmEffect } from "./rearm";
 import { isReversibleIdleRest } from "@/server/engine/idle-agent-rest";
@@ -333,6 +337,7 @@ async function handleWorktreeCleanup(
       deleteAllUploads: payload.deleteAllUploads,
       mustStop: payload.archiveRetirement?.mustStop,
       originCycle: effect.originCycle,
+      lease: effectDispatchWitness(effect),
     });
     if (cleanup.outcome === "unrecoverable") {
       return {
@@ -363,21 +368,7 @@ async function handleTaskDataPurge(
       error: "task data purge target does not match its task",
     };
   }
-  const payload = z
-    .object({
-      deleteAllUploads: z.boolean().optional(),
-      sessionOwners: z.array(
-        z
-          .object({
-            agentId: z.number().int().positive(),
-            runtimeId: z.string().min(1),
-            repoUrl: z.string().nullable(),
-          })
-          .strict(),
-      ),
-    })
-    .strict()
-    .parse(effect.payload);
+  const payload = EFFECT_INTENT_SPECS.task_data_purge.payloadSchema.parse(effect.payload);
   try {
     await purgeTaskDataEffect(context.db, {
       effectId: effect.id,

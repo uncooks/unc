@@ -285,6 +285,17 @@ impl PinnedRoot {
         })
     }
 
+    pub(crate) fn sync_directory(&self) -> io::Result<()> {
+        let dir = fs::openat(
+            &self.fd,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(os_error)?;
+        fs::fsync(&dir).map_err(os_error)
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -631,9 +642,51 @@ impl PinnedRoot {
         })
     }
 
+    /// Finish an already-cleared directory without moving it to a temporary
+    /// name. A crash or failed rmdir leaves the journal's exact path intact.
+    pub(crate) fn remove_empty_child_if_identity(
+        &self,
+        leaf: &Path,
+        expected: (u64, u64),
+    ) -> io::Result<()> {
+        let names = relative_components(leaf, false)?;
+        let [name] = names.as_slice() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected one child name",
+            ));
+        };
+        let stat = fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW).map_err(os_error)?;
+        if !FileType::from_raw_mode(stat.st_mode).is_dir() || file_identity(&stat) != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "cleanup target identity changed",
+            ));
+        }
+        fs::unlinkat(&self.fd, name, AtFlags::REMOVEDIR).map_err(os_error)
+    }
+
     pub fn clear_dir_except(&self, relative: &Path, keep: &OsStr) -> io::Result<()> {
         assisted(self, relative, None, || {
-            clear_dir_from_fd(&self.fd, relative, keep, runtime_uid(), || {})
+            clear_dir_from_fd(&self.fd, relative, keep, runtime_uid(), None, || {})
+        })
+    }
+
+    pub(crate) fn clear_dir_except_if_identity(
+        &self,
+        relative: &Path,
+        keep: &OsStr,
+        identity: (u64, u64),
+    ) -> io::Result<()> {
+        assisted(self, relative, Some(identity), || {
+            clear_dir_from_fd(
+                &self.fd,
+                relative,
+                keep,
+                runtime_uid(),
+                Some(identity),
+                || {},
+            )
         })
     }
 
@@ -946,7 +999,7 @@ fn clear_dir_beneath_except_with<F: FnOnce()>(
     after_open: F,
 ) -> io::Result<()> {
     let root_fd = open_absolute_dir(root)?;
-    clear_dir_from_fd(&root_fd, relative, keep, runtime_uid(), after_open)
+    clear_dir_from_fd(&root_fd, relative, keep, runtime_uid(), None, after_open)
 }
 
 fn clear_dir_from_fd<F: FnOnce()>(
@@ -954,6 +1007,7 @@ fn clear_dir_from_fd<F: FnOnce()>(
     relative: &Path,
     keep: &OsStr,
     repair_uid: Option<u32>,
+    expected: Option<(u64, u64)>,
     after_open: F,
 ) -> io::Result<()> {
     let names = relative_components(relative, false)?;
@@ -963,6 +1017,14 @@ fn clear_dir_from_fd<F: FnOnce()>(
         let next = fs::openat(&dir, &name, flags, Mode::empty())
             .map_err(|error| denied_on("open", &dir, &name, os_error(error)));
         dir = next?;
+    }
+    if let Some(expected) = expected {
+        if file_identity(&fs::fstat(&dir).map_err(os_error)?) != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "cleanup target identity changed",
+            ));
+        }
     }
     after_open();
     grant_owner_access(&dir, repair_uid);

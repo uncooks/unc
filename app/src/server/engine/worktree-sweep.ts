@@ -212,7 +212,7 @@ export interface SweepCandidate {
   decision: SweepDecision;
   /** Absolute path to delete, as reported by the runtime. */
   path: string;
-  /** Repo URL for `RemoveWorktree`; absent for orphans (the project row is gone). */
+  /** Snapshot URL compared on reread, never used to derive a storage path. */
   repoUrl: string | undefined;
   /** Present for every row-derived aged deletion; absent only for true orphans. */
   expectedOwner:
@@ -592,7 +592,7 @@ export function sweepDecisionIsSafe(
 ): boolean {
   if (!isSweepDecision(decision)) return true;
   if (decision === "sweep-orphan") return ctx === undefined;
-  if (ctx === undefined) return true;
+  if (ctx === undefined) return false;
   return (
     (ctx.agentState === "unknown" || ctx.agentState === "errored") &&
     ctx.taskState?.phase === "closed" &&
@@ -602,8 +602,8 @@ export function sweepDecisionIsSafe(
 }
 
 /**
- * Corroborate a runtime-reported path against the entry it was enumerated under:
- * it must end in `/worktrees/<repo>/<agentId>`.
+ * Corroborate the opaque runtime-reported path with its inventory entry.
+ * The bucket is an opaque identifier, not a transformation of a URL.
  *
  * Defense in depth, NOT the security boundary. `RemoveWorktree` with `repoUrl`
  * omitted is "delete this absolute path", so the runtime is required to
@@ -618,6 +618,14 @@ export function sweepDecisionIsSafe(
  * diverged, and we decline rather than forward it.
  */
 export function pathMatchesEntry(path: string, entry: WorktreeEntry): boolean {
+  if (
+    !path.startsWith("/") ||
+    path.includes("\\") ||
+    path.split("/").some((part) => part === "." || part === "..") ||
+    !entry.repo ||
+    entry.repo.includes("/")
+  )
+    return false;
   return (
     path.endsWith(`/worktrees/${entry.repo}/${String(entry.agentId)}`) ||
     (entry.repo === "agents" && isScratchWorkspacePath(path, entry.agentId))
@@ -760,6 +768,7 @@ function cursorDigest(cursor: string): string {
 }
 
 interface SweepOwners {
+  pathsById: Map<number, { runtimeId: string | null; path: string }>;
   byId: Map<number, AgentContext>;
   ownersById: Map<number, SweepCandidate["expectedOwner"]>;
   cleanContextById: Map<
@@ -778,7 +787,8 @@ async function loadSweepOwners(
     .select({
       agentId: agents.id,
       agentState: agents.state,
-      taskId: tasks.id,
+      runtimeId: agents.runtimeId,
+      taskId: agents.taskId,
       taskErrorArchivedAt: tasks.errorArchivedAt,
       repoUrl: projects.repoUrl,
       cleanupCommand: projects.cleanupCommand,
@@ -793,8 +803,8 @@ async function loadSweepOwners(
       workspaceCleanedAt: agents.workspaceCleanedAt,
     })
     .from(agents)
-    .innerJoin(tasks, eq(tasks.id, agents.taskId))
-    .innerJoin(projects, eq(projects.id, tasks.projectId))
+    .leftJoin(tasks, eq(tasks.id, agents.taskId))
+    .leftJoin(projects, eq(projects.id, tasks.projectId))
     .where(inArray(agents.id, [...ids]));
 
   const taskIds = [...new Set(rows.map((row) => row.taskId))];
@@ -833,6 +843,7 @@ async function loadSweepOwners(
     }
   }
 
+  const pathsById: SweepOwners["pathsById"] = new Map();
   const byId = new Map<number, AgentContext>();
   const ownersById = new Map<number, SweepCandidate["expectedOwner"]>();
   const cleanContextById = new Map<
@@ -840,6 +851,7 @@ async function loadSweepOwners(
     { retired: boolean; alreadyCleaned: boolean; hasCommand: boolean; owner: WorkspaceCleanOwner }
   >();
   for (const row of rows) {
+    pathsById.set(row.agentId, { runtimeId: row.runtimeId, path: row.worktreePath });
     byId.set(row.agentId, {
       agentState: row.agentState,
       taskState: sweepStateByTaskId.get(row.taskId) ?? null,
@@ -851,6 +863,7 @@ async function loadSweepOwners(
             ? null
             : row.repoUrl,
     });
+    if (row.runtimeId !== runtimeId) continue;
     cleanContextById.set(row.agentId, {
       retired: agentWorkspaceIsRetired({
         state: row.agentState,
@@ -886,7 +899,7 @@ async function loadSweepOwners(
       });
     }
   }
-  return { byId, ownersById, cleanContextById };
+  return { pathsById, byId, ownersById, cleanContextById };
 }
 
 /**
@@ -906,6 +919,7 @@ async function candidateStillSweepable(
   c: {
     runtimeId: string;
     entry: { agentId: number };
+    path: string;
     decision: string;
     repoUrl?: string;
     expectedOwner?: {
@@ -917,6 +931,9 @@ async function candidateStillSweepable(
   now: number,
 ): Promise<boolean> {
   const fresh = await loadSweepOwners(db, c.runtimeId, [c.entry.agentId]);
+  const known = fresh.pathsById.get(c.entry.agentId);
+  if (known && (known.runtimeId !== c.runtimeId || (known.path !== "" && known.path !== c.path)))
+    return false;
   const ctx = fresh.byId.get(c.entry.agentId);
   const decision = classifyWorktree(ctx, now, WORKTREE_SWEEP_GRACE_MS);
   if (decision !== c.decision || !sweepDecisionIsSafe(ctx, decision)) return false;
@@ -946,10 +963,24 @@ async function classifyWorktreePage(
     throw new Error("ListWorktrees page exceeded the bounded DB owner join size");
   }
   scan.maxDbOwnerIdsPerPage = Math.max(scan.maxDbOwnerIdsPerPage, ids.length);
-  const { byId, ownersById, cleanContextById } = await loadSweepOwners(db, runtimeId, ids);
+  const { pathsById, byId, ownersById, cleanContextById } = await loadSweepOwners(
+    db,
+    runtimeId,
+    ids,
+  );
 
   const pageCandidates: SweepCandidate[] = [];
   for (const entry of entries) {
+    const known = pathsById.get(entry.agentId);
+    // Each bounded page joins globally. Neither assignment to another
+    // runtime nor a different path turns a surviving owner into an orphan.
+    if (
+      known &&
+      (known.runtimeId !== runtimeId || (known.path !== "" && known.path !== entry.path))
+    ) {
+      scan.kept += 1;
+      continue;
+    }
     const ctx = byId.get(entry.agentId);
     const decision = classifyWorktree(ctx, now, WORKTREE_SWEEP_GRACE_MS);
     if (!isSweepDecision(decision)) {
@@ -968,7 +999,7 @@ async function classifyWorktreePage(
         !isScratchWorkspacePath(entry.path, entry.agentId) &&
         !isScratchWorkspacePath(cleanCtx.owner.worktreePath, entry.agentId) &&
         !cleanCtx.alreadyCleaned &&
-        cleanCtx.owner.worktreePath.length > 0 &&
+        cleanCtx.owner.worktreePath === entry.path &&
         pathMatchesEntry(entry.path, entry)
       ) {
         if (!cleanCtx.hasCommand) {
@@ -1375,8 +1406,7 @@ export async function sweepWorktrees(
 
   for (const c of candidates) {
     try {
-      // `repoUrl` is undefined for orphans — deliberately omitted from the
-      // command so the runtime unlinks without attempting a prune.
+      // The runtime resolves the opaque path against its own store evidence.
       if (c.decision !== "sweep-orphan" && !c.expectedOwner) {
         throw new Error(
           `row-derived worktree deletion missing owner for agent ${String(c.entry.agentId)}`,
@@ -1391,55 +1421,22 @@ export async function sweepWorktrees(
       await sendRuntimeCommand(
         c.runtimeId,
         c.expectedOwner
-          ? removeWorktreeCommand(c.repoUrl, c.path, c.expectedOwner)
-          : removeOrphanWorktreeCommand(c.repoUrl, c.path),
+          ? removeWorktreeCommand(undefined, c.path, c.expectedOwner)
+          : removeOrphanWorktreeCommand(c.path),
         undefined,
         options.authority,
         undefined,
         undefined,
-        options.admission
-          ? Object.assign(
-              async (dispatch: () => void) => {
-                await db.transaction(async (tx) => {
-                  const [owner] = await tx
-                    .select({ taskId: agents.taskId })
-                    .from(agents)
-                    .where(eq(agents.id, c.entry.agentId))
-                    .limit(1);
-                  if (owner) {
-                    await tx
-                      .select({ id: tasks.id })
-                      .from(tasks)
-                      .where(eq(tasks.id, owner.taskId))
-                      .for(TASK_ROW_LOCK);
-                    await tx
-                      .select({ id: taskStates.taskId })
-                      .from(taskStates)
-                      .where(eq(taskStates.taskId, owner.taskId))
-                      .for("update");
-                    await tx
-                      .select({ id: agents.id })
-                      .from(agents)
-                      .where(eq(agents.id, c.entry.agentId))
-                      .for("update");
-                  }
-                  if (!(await candidateStillSweepable(tx, c, now)))
-                    throw new Error("Worktree owner changed before send");
-                  await options.admission?.beforeCommit?.(tx);
-                  dispatch();
-                });
-              },
-              {
-                policy: options.admission.witness
-                  ? worktreeSweepDispatchPolicy.descriptor({
-                      c,
-                      now,
-                      admission: options.admission.witness,
-                    })
-                  : undefined,
-              },
-            )
-          : undefined,
+        Object.assign(
+          (dispatch: () => void) => fenceSweepDeletion(db, c, now, options.admission, dispatch),
+          {
+            policy: worktreeSweepDispatchPolicy.descriptor({
+              c,
+              now,
+              admission: options.admission?.witness,
+            }),
+          },
+        ),
       );
       summary.deleted += 1;
       addToTally(summary.deletedBytes, c.entry.sizeBytes);
@@ -1537,12 +1534,50 @@ function formatBytes(n: number): string {
   return `${v.toFixed(1)} ${units[i] ?? "B"}`;
 }
 
+async function fenceSweepDeletion(
+  db: AppDb,
+  c: Parameters<typeof candidateStillSweepable>[1],
+  now: number,
+  admission?: SchedulerAdmissionHooks,
+  dispatch?: () => void,
+): Promise<void> {
+  await db.transaction(async (tx) => {
+    const [owner] = await tx
+      .select({ taskId: agents.taskId })
+      .from(agents)
+      .where(eq(agents.id, c.entry.agentId))
+      .limit(1);
+    if (owner) {
+      await tx
+        .select({ id: tasks.id })
+        .from(tasks)
+        .where(eq(tasks.id, owner.taskId))
+        .for(TASK_ROW_LOCK);
+      await tx
+        .select({ id: taskStates.taskId })
+        .from(taskStates)
+        .where(eq(taskStates.taskId, owner.taskId))
+        .for("update");
+      await tx
+        .select({ id: agents.id })
+        .from(agents)
+        .where(eq(agents.id, c.entry.agentId))
+        .for("update");
+    }
+    if (!(await candidateStillSweepable(tx, c, now)))
+      throw new Error("Worktree owner changed before send");
+    await admission?.beforeCommit?.(tx);
+    dispatch?.();
+  });
+}
+
 const worktreeSweepDispatchPolicy = defineDispatchPolicy(
   "worktree-sweep",
   z.object({
     c: z.object({
       runtimeId: z.string(),
       entry: z.object({ agentId: z.number().int() }),
+      path: z.string(),
       decision: z.string(),
       repoUrl: z.string().optional(),
       expectedOwner: z
@@ -1554,39 +1589,13 @@ const worktreeSweepDispatchPolicy = defineDispatchPolicy(
         .optional(),
     }),
     now: z.number(),
-    admission: schedulerAdmissionSchema,
+    admission: schedulerAdmissionSchema.optional(),
   }),
   async (context, { c, now, admission: witness }, dispatch) => {
-    const admission = schedulerAdmissionFromWitness(context.db, witness);
-    const db = withSchedulerAdmission(context.db, admission);
-
-    await db.transaction(async (tx) => {
-      const [owner] = await tx
-        .select({ taskId: agents.taskId })
-        .from(agents)
-        .where(eq(agents.id, c.entry.agentId))
-        .limit(1);
-      if (owner) {
-        await tx
-          .select({ id: tasks.id })
-          .from(tasks)
-          .where(eq(tasks.id, owner.taskId))
-          .for(TASK_ROW_LOCK);
-        await tx
-          .select({ id: taskStates.taskId })
-          .from(taskStates)
-          .where(eq(taskStates.taskId, owner.taskId))
-          .for("update");
-        await tx
-          .select({ id: agents.id })
-          .from(agents)
-          .where(eq(agents.id, c.entry.agentId))
-          .for("update");
-      }
-      if (!(await candidateStillSweepable(tx, c, now)))
-        throw new Error("Worktree owner changed before send");
-      await admission.beforeCommit?.(tx);
-      dispatch?.();
-    });
+    if (context.authority.runtimeId !== c.runtimeId)
+      throw new Error("Worktree sweep runtime changed before send");
+    const admission = witness && schedulerAdmissionFromWitness(context.db, witness);
+    const db = admission ? withSchedulerAdmission(context.db, admission) : context.db;
+    await fenceSweepDeletion(db, c, now, admission, dispatch);
   },
 );

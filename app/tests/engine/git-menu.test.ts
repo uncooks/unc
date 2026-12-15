@@ -39,6 +39,7 @@ import * as gitProvider from "@/server/git/provider";
 import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { readTaskStatus } from "../helpers/task-lifecycle";
 import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
+import { FIXTURE_GIT_ROUTE, scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
 
 let deliveryModule: typeof import("@/server/engine/delivery");
 
@@ -362,6 +363,29 @@ const gitMenuIdentities = new WeakMap<
   GitMenuIdentity
 >();
 
+async function acceptGitMenuCommand(
+  ...args: Parameters<typeof runtimeCommands.sendRuntimeCommand>
+) {
+  const ack = await acceptRuntimeCommand(...args);
+  const command = args[1];
+  if (command.type !== "ProviderOp" || command.op.type !== "probe") return ack;
+  expect(command).toMatchObject({
+    provider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
+    repoUrl: FIXTURE_GIT_ROUTE.repoUrl,
+  });
+  return {
+    ...ack,
+    result: {
+      ok: true,
+      value: {
+        gitProvider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
+        defaultBranch: "main",
+        repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+      },
+    },
+  };
+}
+
 async function setupGitMenuCaller(
   db: Awaited<ReturnType<typeof createTestDatabase>>["db"],
   freshIdentity = false,
@@ -385,7 +409,7 @@ async function setupGitMenuCaller(
   }
   const { headers, organizationId, userId } = identity;
 
-  const s = await scaffoldTask(db, {
+  const s = await scaffoldVerifiedGitTask(db, {
     accountId: organizationId,
     userId,
     coordinatorState: "idle",
@@ -395,6 +419,7 @@ async function setupGitMenuCaller(
   const rt = await createTestRuntime(db, { accountId: s.accountId });
   await connectTestRuntime(db, rt.runtimeId);
   await db.update(agents).set({ runtimeId: rt.runtimeId }).where(eq(agents.id, s.coordinator.id));
+  vi.mocked(runtimeCommands.sendRuntimeCommand).mockImplementation(acceptGitMenuCommand);
 
   const ctx = await createTRPCContext(headers);
   ctx.db = db;
@@ -442,7 +467,7 @@ describe("gitRebase tRPC mutation", () => {
   });
 
   it("sends FetchRepo as a plain pre-fetch (no defaultBranch / base-SHA resolution)", async () => {
-    const { s, rt } = await setupGitMenuCaller(db);
+    const { s } = await setupGitMenuCaller(db);
 
     const peerId = await createParticipationPeer(db, s.accountId);
     const { appRouter } = await import("@/server/trpc/router");
@@ -450,16 +475,16 @@ describe("gitRebase tRPC mutation", () => {
     await caller.task.gitRebase({ projectId: s.projectId, taskId: s.taskId });
 
     await expectTaskParticipation(db, s.taskId, s.userId, [peerId]);
-    // First call: FetchRepo — credentialed pre-fetch only.
     const calls = vi.mocked(runtimeCommands.sendRuntimeCommand).mock.calls;
-    expect(calls.length).toBeGreaterThanOrEqual(1);
-    const [, fetchCmd] = calls[0] ?? [];
+    expect(calls.map(([, command]) => command.type)).toEqual(["ProviderOp", "FetchRepo"]);
+    expect(calls[0]?.[1]).toMatchObject({ op: { type: "probe" } });
+    const fetchCmd = calls[1]?.[1];
     expect(fetchCmd).toMatchObject({
       type: "FetchRepo",
       agentId: String(s.coordinator.id),
+      ...FIXTURE_GIT_ROUTE,
     });
     expect((fetchCmd as { defaultBranch?: string }).defaultBranch).toBeUndefined();
-    void rt; // suppress unused-var
   }, 30_000);
 
   it("delivers the plain rebase prompt as a standard user message with interruptAfterInput:true", async () => {
@@ -501,12 +526,7 @@ describe("gitRebase tRPC mutation", () => {
     await caller.task.gitRebase({ projectId: s.projectId, taskId: s.taskId });
 
     const calls = vi.mocked(runtimeCommands.sendRuntimeCommand).mock.calls;
-    const interrupts = calls.filter(
-      ([, cmd]) => (cmd as { type?: string }).type === "InterruptAgent",
-    );
-    expect(interrupts).toHaveLength(0);
-    expect(calls).toHaveLength(1);
-    expect((calls[0]?.[1] as { type?: string }).type).toBe("FetchRepo");
+    expect(calls.map(([, command]) => command.type)).toEqual(["ProviderOp", "FetchRepo"]);
   }, 30_000);
 
   it.each(["git-comment", "result-invalidated"] as const)(
@@ -533,7 +553,7 @@ describe("gitRebase tRPC mutation", () => {
       const commandTypes = vi
         .mocked(runtimeCommands.sendRuntimeCommand)
         .mock.calls.map(([, command]) => command.type);
-      expect(commandTypes).toEqual(["FetchRepo"]);
+      expect(commandTypes).toEqual(["ProviderOp", "FetchRepo"]);
       const [pending] = await db
         .select({
           notificationId: pendingAgentInputs.notificationId,
@@ -584,8 +604,12 @@ describe("gitFetch tRPC mutation", () => {
 
     // The whole point of Fetch: refresh origin, say nothing to the agent.
     const calls = vi.mocked(runtimeCommands.sendRuntimeCommand).mock.calls;
-    expect(calls).toHaveLength(1);
-    expect(calls[0]?.[1]).toMatchObject({ type: "FetchRepo", agentId: String(s.coordinator.id) });
+    expect(calls.map(([, command]) => command.type)).toEqual(["ProviderOp", "FetchRepo"]);
+    expect(calls[1]?.[1]).toMatchObject({
+      type: "FetchRepo",
+      agentId: String(s.coordinator.id),
+      ...FIXTURE_GIT_ROUTE,
+    });
     expect(vi.mocked(deliveryModule.deliverOrQueueToAgent)).not.toHaveBeenCalled();
 
     const rows = await db.select().from(events).where(eq(events.taskId, s.taskId));
@@ -599,13 +623,17 @@ describe("gitFetch tRPC mutation", () => {
       if (action === "amendGoalBase")
         await db.update(tasks).set({ kind: "goal" }).where(eq(tasks.id, s.taskId));
       const input = { projectId: s.projectId, taskId: s.taskId, requestId: crypto.randomUUID() };
-      vi.mocked(runtimeCommands.sendRuntimeCommand).mockRejectedValue(
-        new runtimeCommands.CommandAckRejectedError(
-          "fetch-ack",
-          "private fetch diagnostic",
-          undefined,
-          "auth_rejected",
-        ),
+      vi.mocked(runtimeCommands.sendRuntimeCommand).mockImplementation((...args) =>
+        args[1].type === "FetchRepo"
+          ? Promise.reject(
+              new runtimeCommands.CommandAckRejectedError(
+                "fetch-ack",
+                "private fetch diagnostic",
+                undefined,
+                "auth_rejected",
+              ),
+            )
+          : acceptGitMenuCommand(...args),
       );
       const run = () =>
         action === "amendGoalBase"
@@ -645,7 +673,8 @@ describe("gitFetch tRPC mutation", () => {
     const sent = Promise.withResolvers<undefined>();
     const releaseAck = Promise.withResolvers<undefined>();
     const refusal = new runtimeCommands.CommandAckRejectedError("fetch-ack", "private diagnostic");
-    vi.mocked(runtimeCommands.sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+    vi.mocked(runtimeCommands.sendRuntimeCommand).mockImplementation(async (...args) => {
+      if (args[1].type !== "FetchRepo") return acceptGitMenuCommand(...args);
       const ack = await acceptRuntimeCommand(...args);
       sent.resolve(undefined);
       await releaseAck.promise;
@@ -682,7 +711,7 @@ describe("gitFetch tRPC mutation", () => {
       releaseAck.resolve(undefined);
     }
     await outcome;
-    expect(runtimeCommands.sendRuntimeCommand).toHaveBeenCalledTimes(1);
+    expect(runtimeCommands.sendRuntimeCommand).toHaveBeenCalledTimes(2);
     expect(await fetchNotices(s.taskId)).toEqual(
       change === "unchanged"
         ? [
@@ -780,15 +809,18 @@ describe("gitFetch tRPC mutation", () => {
   it("reports one git_setup warning without reporting a downstream merge refusal", async () => {
     const { s, caller } = await setupGitMenuCaller(db);
     const input = { projectId: s.projectId, taskId: s.taskId, requestId: crypto.randomUUID() };
-    vi.mocked(runtimeCommands.sendRuntimeCommand).mockImplementation(async (...args) => ({
-      ...(await acceptRuntimeCommand(...args)),
-      result: {
-        warnings: [
-          { substep: "local_default", cause: "git_command_failed" },
-          { substep: "origin_head", cause: "git_command_failed" },
-        ],
-      },
-    }));
+    vi.mocked(runtimeCommands.sendRuntimeCommand).mockImplementation(async (...args) => {
+      if (args[1].type !== "FetchRepo") return acceptGitMenuCommand(...args);
+      return {
+        ...(await acceptRuntimeCommand(...args)),
+        result: {
+          warnings: [
+            { substep: "local_default", cause: "git_command_failed" },
+            { substep: "origin_head", cause: "git_command_failed" },
+          ],
+        },
+      };
+    });
     vi.mocked(deliveryModule.deliverOrQueueToAgent).mockRejectedValue(
       new Error("merge delivery refused"),
     );
@@ -839,8 +871,7 @@ describe("gitMerge tRPC mutation", () => {
     expect(result).toMatchObject({ mergeRequested: true, baseBranch: "main" });
 
     const calls = vi.mocked(runtimeCommands.sendRuntimeCommand).mock.calls;
-    expect(calls).toHaveLength(1);
-    expect((calls[0]?.[1] as { type?: string }).type).toBe("FetchRepo");
+    expect(calls.map(([, command]) => command.type)).toEqual(["ProviderOp", "FetchRepo"]);
 
     expect(vi.mocked(deliveryModule.deliverOrQueueToAgent)).toHaveBeenCalledTimes(1);
     const [, deliverArgs] = vi.mocked(deliveryModule.deliverOrQueueToAgent).mock.calls[0] ?? [];

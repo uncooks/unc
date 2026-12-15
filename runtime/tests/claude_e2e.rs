@@ -8,6 +8,9 @@
 //! Run with:
 //!   cargo test -p unc --test claude_e2e -- --ignored --nocapture
 
+#[path = "support/repo_owner.rs"]
+mod repo_owner;
+
 use std::sync::Once;
 use std::time::{Duration, Instant};
 
@@ -439,6 +442,7 @@ async fn claude_worktree_lifecycle() {
         mcp: McpConfig::default(),
         git: Some(GitConfig {
             repo_url: repo_url.clone(),
+            verified_owner: repo_owner::local(),
             git_token: Default::default(),
             auth_scheme: None,
             worktree: WorktreeKind::Branch {

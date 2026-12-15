@@ -1,9 +1,15 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { gitTokenBinding, type SealedEnvelope } from "@/lib/sealed-secret";
+import {
+  gitTokenBinding,
+  gitTransportTokenBinding,
+  type SealedEnvelope,
+} from "@/lib/sealed-secret";
 import {
   checkBranchExists,
   validateProjectGitCredentials,
 } from "@/server/git/validate-project-credentials";
+import { verifyGitTransportOwner } from "@/server/git/credentials";
+import { repoUrlInputSchema } from "@/server/git/repo-url";
 import { probeProjectRepository } from "@/server/git/probe-repository";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { providerOpResultSchemas, type ProviderOpResult } from "@/server/runtime/protocol";
@@ -90,6 +96,77 @@ describe("runtime repository setup", () => {
       { op: { type: "validateCredentials", defaultBranch: "trunk" } },
     ]);
   });
+  it.each(["", ":80", ":8443", ":443"])(
+    "keeps the explicit HTTP port %j through TLS validation and the verified owner",
+    async (port) => {
+      const logical = repoUrlInputSchema.parse(`http://GL.example${port}/group/proj@ect.git`);
+      const tlsPort = port === ":443" ? "" : port;
+      const origin = `https://gl.example${tlsPort}`;
+      const envelope = (
+        await sealTestSecret(
+          db,
+          "branch-account",
+          "synthetic-project-token",
+          gitTransportTokenBinding(logical),
+        )
+      ).envelope;
+      expect(envelope.bind.target).toBe(origin);
+      result = { ok: true, value: { gitProvider: "gitlab", defaultBranch: "main", repoId: "7" } };
+      expect(await probeProjectRepository("branch-account", logical, envelope, db)).toEqual(
+        result.value,
+      );
+      const proof = {
+        accountId: "branch-account",
+        provider: "gitlab" as const,
+        repoUrl: logical,
+        forgeRepoId: "7",
+        credential: {
+          envelope,
+          authScheme: "gitlab_private_token" as const,
+          principal: "pat" as const,
+          authority: null,
+          coverageFence: null,
+          expiresAt: null,
+        },
+      };
+      expect(await verifyGitTransportOwner(db, proof)).toEqual({
+        provider: "gitlab",
+        forgeOrigin: origin,
+        repositoryId: "7",
+      });
+      expect(vi.mocked(sendRuntimeCommand).mock.calls.map((args) => args[1])).toMatchObject([
+        { repoUrl: `${origin}/group/proj@ect.git`, token: envelope, op: { type: "probe" } },
+        { repoUrl: `${origin}/group/proj@ect.git`, token: envelope, op: { type: "probe" } },
+      ]);
+      await expect(
+        verifyGitTransportOwner(db, { ...proof, forgeRepoId: "8" }),
+      ).rejects.toMatchObject({ name: "ProjectRepositoryMismatchError" });
+      await expect(
+        verifyGitTransportOwner(db, { ...proof, forgeRepoId: null }),
+      ).rejects.toMatchObject({ name: "RepositoryIdLookupUnavailableError" });
+      expect(sendRuntimeCommand).toHaveBeenCalledTimes(3);
+    },
+  );
+
+  it("rejects a PAT genuinely sealed for the HTTP origin without dispatching", async () => {
+    const logical = "http://gl.example:80/group/project";
+    const legacy = (
+      await sealTestSecret(db, "branch-account", "legacy-pat", gitTokenBinding(logical))
+    ).envelope;
+    expect(legacy.bind.target).toBe("http://gl.example");
+    await expect(probeProjectRepository("branch-account", logical, legacy, db)).rejects.toThrow(
+      /re-enter/i,
+    );
+    expect(sendRuntimeCommand).not.toHaveBeenCalled();
+  });
+
+  it("refuses an ambiguous GitHub probe route before dispatching", async () => {
+    await expect(
+      probeProjectRepository("branch-account", `${REPO}/tree/main`, token, db),
+    ).rejects.toThrow(/HTTPS endpoint cannot be verified/);
+    expect(sendRuntimeCommand).not.toHaveBeenCalled();
+  });
+
   it.each(["7", null])(
     "resolves a missing validation repository id via probe (%s)",
     async (repoId) => {
