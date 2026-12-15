@@ -383,6 +383,7 @@ pub async fn run_http_supervisor(
     repository_flush: mpsc::UnboundedReceiver<RepositoryFlushReply>,
 ) {
     let signal_tx = signal_tx.ordered_publisher();
+    let resource_refresh_stop = signal_tx.resource_refresh_stop_guard();
     let snapshot_runtime = signal_tx.snapshots.clone();
     let snapshot_context = snapshot_runtime.register(
         &agent_id.0,
@@ -425,6 +426,7 @@ pub async fn run_http_supervisor(
     let pattern = match Regex::new(listen_url_pattern) {
         Ok(re) => re,
         Err(e) => {
+            signal_tx.stop_resource_refresh();
             tracing::error!(agent = %agent_id, "invalid listen_url_pattern: {e}");
             kill_pgroup_async(pgid).await;
             snapshot_runtime
@@ -735,9 +737,13 @@ pub async fn run_http_supervisor(
                 live_facts: live_facts.clone(),
             };
             let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
-            observed_exit =
-                drive_protocol_until_exit(&mut child, proto.run_until_exit(ctx, exit_rx), exit_tx)
-                    .await;
+            observed_exit = drive_protocol_until_exit(
+                &mut child,
+                proto.run_until_exit(ctx, exit_rx),
+                exit_tx,
+                || signal_tx.stop_resource_refresh(),
+            )
+            .await;
             if observed_exit.is_none()
                 && protocol_failed.load(Ordering::Acquire)
                 && !stop_requested.load(Ordering::Acquire)
@@ -767,6 +773,7 @@ pub async fn run_http_supervisor(
         }
     };
 
+    drop(resource_refresh_stop);
     // Tear down: stop the monitor, kill the process group, then let the
     // stdio drainer tasks exit on their own when the pipes hit EOF
     // (which happens immediately once the child is reaped). Aborting the
@@ -849,18 +856,23 @@ async fn drive_protocol_until_exit(
     child: &mut Child,
     protocol: impl std::future::Future<Output = ()>,
     child_exited: tokio::sync::oneshot::Sender<()>,
+    stop_resource_refresh: impl FnOnce(),
 ) -> Option<std::process::ExitStatus> {
     tokio::pin!(protocol);
     tokio::select! {
         biased;
         status = child.wait() => {
+            stop_resource_refresh();
             let _ = child_exited.send(());
             if tokio::time::timeout(PROTOCOL_EXIT_FLUSH_TIMEOUT, &mut protocol).await.is_err() {
                 tracing::warn!("HTTP protocol local exit flush timed out");
             }
             status.ok()
         },
-        () = &mut protocol => child.try_wait().ok().flatten(),
+        () = &mut protocol => {
+            stop_resource_refresh();
+            child.try_wait().ok().flatten()
+        },
     }
 }
 
@@ -971,6 +983,7 @@ async fn fail_spawn(
     pgid: i32,
 ) {
     tracing::error!(agent = %agent_id, "{error}");
+    signal_tx.stop_resource_refresh();
     kill_pgroup_async(pgid).await;
     signal_tx
         .snapshots
@@ -1466,14 +1479,17 @@ mod tests {
                 .unwrap();
             child.wait().await.unwrap();
             let flushed = AtomicBool::new(false);
+            let refresh_stopped = AtomicBool::new(false);
             let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
             let status = drive_protocol_until_exit(
                 &mut child,
                 async {
                     exit_rx.await.unwrap();
+                    assert!(refresh_stopped.load(Ordering::SeqCst));
                     flushed.store(true, Ordering::SeqCst);
                 },
                 exit_tx,
+                || refresh_stopped.store(true, Ordering::SeqCst),
             )
             .await
             .unwrap();
@@ -1492,11 +1508,16 @@ mod tests {
     #[tokio::test]
     async fn protocol_failure_with_a_live_child_has_no_observed_exit() {
         let mut child = Command::new("/bin/sleep").arg("300").spawn().unwrap();
-        assert!(
-            drive_protocol_until_exit(&mut child, async {}, tokio::sync::oneshot::channel().0)
-                .await
-                .is_none()
-        );
+        let mut refresh_stopped = false;
+        assert!(drive_protocol_until_exit(
+            &mut child,
+            async {},
+            tokio::sync::oneshot::channel().0,
+            || refresh_stopped = true
+        )
+        .await
+        .is_none());
+        assert!(refresh_stopped);
         child.kill().await.unwrap();
     }
 
@@ -1516,6 +1537,7 @@ mod tests {
                 std::future::pending::<()>().await;
             },
             exit_tx,
+            || {},
         )
         .await
         .unwrap();

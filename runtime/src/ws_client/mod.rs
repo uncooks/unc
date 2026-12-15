@@ -1124,6 +1124,7 @@ impl WsClient {
             "control-plane ActiveAgents send",
         )
         .await?;
+        self.engine.signal_sender().advance_connection_epoch();
         *session_started = Some(tokio::time::Instant::now());
         if draining_announced {
             self.draining_announced.send_replace(true);

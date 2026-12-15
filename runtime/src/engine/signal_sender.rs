@@ -1,12 +1,15 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 use tracing::Instrument;
 
 use tokio::sync::{broadcast, mpsc, watch};
+use tokio::time::{sleep_until, Instant};
+use tokio_util::sync::{CancellationToken, DropGuard};
 use uuid::Uuid;
 
 use crate::priority::ResourceSample;
-use crate::types::{AgentId, AgentRecord, Signal, SignalEmission};
+use crate::types::{AgentId, AgentRecord, AgentState, Signal, SignalEmission};
 use crate::ws_client::{DurableSignalStore, TelemetryBuffer};
 
 pub(crate) fn signal_identity(status: &watch::Sender<AgentRecord>) -> (Option<Uuid>, u64) {
@@ -52,10 +55,20 @@ struct AgentResourceRoot {
     incarnation: Option<Uuid>,
     pid: u32,
     start_time: u64,
-    lookup: fn(u32, u64) -> Option<ResourceSample>,
+    lookup: Arc<dyn Fn(u32, u64) -> Option<ResourceSample> + Send + Sync>,
 }
 
 impl AgentResourceRoot {
+    fn owns(&self, agent_id: &AgentId, generation: Option<u64>, incarnation: Option<Uuid>) -> bool {
+        *agent_id == self.agent_id
+            && generation == self.generation
+            && incarnation == self.incarnation
+    }
+
+    fn sample(&self) -> Option<ResourceSample> {
+        (self.lookup)(self.pid, self.start_time)
+    }
+
     fn attach(&self, signal: &mut Signal) -> Option<ResourceSample> {
         let Signal::AgentStateChanged {
             agent_id,
@@ -69,20 +82,22 @@ impl AgentResourceRoot {
         else {
             return None;
         };
-        if *agent_id != self.agent_id
-            || *execution_generation != self.generation
-            || *spawn_incarnation_id != self.incarnation
-        {
+        if !self.owns(agent_id, *execution_generation, *spawn_incarnation_id) {
             return None;
         }
-        let sample = (self.lookup)(self.pid, self.start_time)?;
+        let sample = self.sample()?;
         *rss_bytes = Some(sample.rss_bytes);
         *cpu_percent = sample.cpu_percent;
         Some(sample)
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+const RESOURCE_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+const RESOURCE_REFRESH_DELTA_DENOMINATOR: i128 = 10;
+const RESOURCE_REFRESH_RELATIVE_DELTA: f64 = 1.0 / RESOURCE_REFRESH_DELTA_DENOMINATOR as f64;
+const RESOURCE_REFRESH_CPU_EPSILON: f64 = 1e-9;
+
+#[derive(Clone, Copy)]
 struct PersistedResourceSample {
     sample: ResourceSample,
     connection_epoch: u64,
@@ -91,13 +106,187 @@ struct PersistedResourceSample {
 struct PublisherResources {
     root: AgentResourceRoot,
     last_persisted: Option<PersistedResourceSample>,
+    last_state: Option<(AgentState, u64)>,
+    deadline: Option<Instant>,
+    stop: CancellationToken,
+}
+
+enum ResourceStatePublication {
+    Spawned(u64),
+    State(AgentState, u64),
+}
+
+fn resource_refresh_needed(
+    reference: Option<PersistedResourceSample>,
+    sample: ResourceSample,
+    connection_epoch: u64,
+) -> bool {
+    let Some(reference) = reference else {
+        return true;
+    };
+    if sample.sampled_at < reference.sample.sampled_at {
+        return false;
+    }
+    if connection_epoch > reference.connection_epoch {
+        return true;
+    }
+    if sample.sampled_at == reference.sample.sampled_at {
+        return false;
+    }
+    let old_rss = i128::from(reference.sample.rss_bytes);
+    let new_rss = i128::from(sample.rss_bytes);
+    if (new_rss - old_rss).abs() * RESOURCE_REFRESH_DELTA_DENOMINATOR > old_rss {
+        return true;
+    }
+    match (reference.sample.cpu_percent, sample.cpu_percent) {
+        (None, Some(_)) => true,
+        (Some(0.0), Some(new)) => new > 0.0,
+        (Some(old), Some(new)) => {
+            (new - old).abs() - RESOURCE_REFRESH_RELATIVE_DELTA * old
+                > RESOURCE_REFRESH_CPU_EPSILON * old.max(1.0)
+        }
+        (_, None) => false,
+    }
 }
 
 impl PublisherResources {
-    fn note_persisted(&mut self, reference: PersistedResourceSample) {
-        if self.last_persisted != Some(reference) {
+    fn state_publication(&self, signal: &Signal) -> Option<ResourceStatePublication> {
+        match signal {
+            Signal::AgentSpawned {
+                agent_id,
+                execution_generation,
+                spawn_incarnation_id,
+                pid,
+                turn_epoch: Some(turn_epoch),
+                ..
+            } if self
+                .root
+                .owns(agent_id, *execution_generation, *spawn_incarnation_id)
+                && *pid == self.root.pid
+                && execution_generation.is_some()
+                && spawn_incarnation_id.is_some() =>
+            {
+                Some(ResourceStatePublication::Spawned(*turn_epoch))
+            }
+            Signal::AgentStateChanged {
+                agent_id,
+                execution_generation,
+                spawn_incarnation_id,
+                turn_epoch: Some(turn_epoch),
+                new_state,
+                resource_refresh: None,
+                ..
+            } if self
+                .root
+                .owns(agent_id, *execution_generation, *spawn_incarnation_id) =>
+            {
+                Some(ResourceStatePublication::State(
+                    new_state.clone(),
+                    *turn_epoch,
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn note_persisted(
+        &mut self,
+        reference: Option<PersistedResourceSample>,
+        publication: Option<ResourceStatePublication>,
+    ) {
+        if let Some(reference) = reference {
             self.last_persisted = Some(reference);
         }
+        match publication {
+            Some(ResourceStatePublication::Spawned(turn_epoch)) if !self.stop.is_cancelled() => {
+                self.last_state
+                    .get_or_insert((AgentState::Starting, turn_epoch));
+                self.deadline
+                    .get_or_insert_with(|| Instant::now() + RESOURCE_REFRESH_INTERVAL);
+            }
+            Some(ResourceStatePublication::State(state, turn_epoch)) => {
+                self.last_state = Some((state, turn_epoch));
+            }
+            _ => {}
+        }
+    }
+
+    async fn next_publication(
+        &mut self,
+        rx: &mut mpsc::Receiver<Publication>,
+        destination: &SignalSender,
+    ) -> Option<Publication> {
+        loop {
+            if rx.is_closed() || self.stop.is_cancelled() {
+                self.deadline = None;
+            }
+            let Some(deadline) = self.deadline else {
+                return rx.recv().await;
+            };
+            if deadline <= Instant::now() {
+                self.refresh(destination).await;
+                continue;
+            }
+            let item = tokio::select! {
+                item = rx.recv() => item,
+                _ = sleep_until(deadline) => continue,
+                _ = self.stop.cancelled() => continue,
+            };
+            // If input and the deadline became ready together, the timer
+            // still gets this publication boundary.
+            if item.is_some() && !rx.is_closed() && deadline <= Instant::now() {
+                self.refresh(destination).await;
+            }
+            return item;
+        }
+    }
+
+    async fn refresh(&mut self, destination: &SignalSender) {
+        let result = self.try_refresh(destination).await;
+        // Rearm even when there's no reading, it changed too little, or the
+        // outbox couldn't take it. Teardown can race an accepted append.
+        self.deadline =
+            (!self.stop.is_cancelled()).then(|| Instant::now() + RESOURCE_REFRESH_INTERVAL);
+        if let Err(error) = result {
+            tracing::warn!(%error, "agent resource refresh publication failed");
+        }
+    }
+
+    async fn try_refresh(&mut self, destination: &SignalSender) -> Result<(), String> {
+        if self.stop.is_cancelled() {
+            return Ok(());
+        }
+        let Some((state, turn_epoch)) = &self.last_state else {
+            return Ok(());
+        };
+        let Some(sample) = self.root.sample() else {
+            return Ok(());
+        };
+        let connection_epoch = destination.connection_epoch.load(Ordering::Acquire);
+        if !resource_refresh_needed(self.last_persisted, sample, connection_epoch) {
+            return Ok(());
+        }
+        let signal = Signal::AgentStateChanged {
+            agent_id: self.root.agent_id.clone(),
+            execution_generation: self.root.generation,
+            spawn_incarnation_id: self.root.incarnation,
+            new_state: state.clone(),
+            turn_epoch: Some(*turn_epoch),
+            started_delivery_id: None,
+            resource_refresh: Some(true),
+            rss_bytes: Some(sample.rss_bytes),
+            cpu_percent: sample.cpu_percent,
+        };
+        if destination
+            .persist_resource_refresh(signal.into(), &self.stop)
+            .await?
+        {
+            self.last_persisted = Some(PersistedResourceSample {
+                sample,
+                connection_epoch,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -125,6 +314,7 @@ pub struct SignalSender {
     ordered: Option<mpsc::Sender<Publication>>,
     publishers: Arc<Mutex<Vec<Publisher>>>,
     resource_root: Option<AgentResourceRoot>,
+    resource_refresh_stop: Option<CancellationToken>,
     connection_epoch: Arc<AtomicU64>,
 }
 
@@ -143,7 +333,7 @@ impl SignalSender {
             incarnation,
             pid,
             start_time,
-            lookup: crate::priority::resource_sample,
+            lookup: Arc::new(crate::priority::resource_sample),
         });
         self
     }
@@ -164,16 +354,28 @@ impl SignalSender {
         }
         let mut destination = self.clone();
         destination.ordered = None;
+        destination.resource_refresh_stop = None;
         let mut resources = destination
             .resource_root
             .take()
             .map(|root| PublisherResources {
                 root,
                 last_persisted: None,
+                last_state: None,
+                deadline: None,
+                stop: CancellationToken::new(),
             });
+        let resource_refresh_stop = resources.as_ref().map(|state| state.stop.clone());
         tokio::spawn(
             async move {
-                while let Some(publication) = rx.recv().await {
+                loop {
+                    let publication = match &mut resources {
+                        Some(state) => state.next_publication(&mut rx, &destination).await,
+                        None => rx.recv().await,
+                    };
+                    let Some(publication) = publication else {
+                        break;
+                    };
                     match publication {
                         Publication::Batch(signals) => {
                             for signal in signals {
@@ -183,6 +385,18 @@ impl SignalSender {
                             }
                         }
                         Publication::Signal(mut emission, done) => {
+                            if matches!(
+                                emission.signal,
+                                Signal::AgentExited { .. } | Signal::SpawnFailed { .. }
+                            ) {
+                                if let Some(state) = &mut resources {
+                                    state.stop.cancel();
+                                    state.deadline = None;
+                                }
+                            }
+                            let state_publication = resources
+                                .as_ref()
+                                .and_then(|state| state.state_publication(&emission.signal));
                             let reference = resources.as_ref().and_then(|state| {
                                 let sample = state.root.attach(&mut emission.signal)?;
                                 Some(PersistedResourceSample {
@@ -197,9 +411,8 @@ impl SignalSender {
                                 .as_ref()
                                 .is_ok_and(|publication| publication.persisted)
                             {
-                                if let (Some(state), Some(reference)) = (&mut resources, reference)
-                                {
-                                    state.note_persisted(reference);
+                                if let Some(state) = &mut resources {
+                                    state.note_persisted(reference, state_publication);
                                 }
                             }
                             if let Err(error) = &result {
@@ -246,7 +459,48 @@ impl SignalSender {
         );
         let mut sender = self.clone();
         sender.ordered = Some(tx);
+        sender.resource_refresh_stop = resource_refresh_stop;
         sender
+    }
+
+    pub(super) fn resource_refresh_stop_guard(&self) -> Option<DropGuard> {
+        self.resource_refresh_stop
+            .clone()
+            .map(CancellationToken::drop_guard)
+    }
+
+    pub(super) fn stop_resource_refresh(&self) {
+        if let Some(stop) = &self.resource_refresh_stop {
+            stop.cancel();
+        }
+    }
+
+    /// Called only after this session has sent its ActiveAgents snapshot.
+    pub(crate) fn advance_connection_epoch(&self) {
+        self.connection_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    async fn persist_resource_refresh(
+        &self,
+        emission: SignalEmission,
+        stop: &CancellationToken,
+    ) -> Result<bool, String> {
+        let Some(durable) = self.durable_store() else {
+            return Ok(false);
+        };
+        emission
+            .signal
+            .validate_durable_execution_identity()
+            .map_err(str::to_owned)?;
+        let accepted = durable
+            .persist_emission_if_capacity(emission, Some(stop))
+            .await
+            .map_err(|error| error.to_string())?;
+        if let Some(stamped) = accepted {
+            let _ = self.observers.send(stamped.signal);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Queue one shutdown batch on a fresh ordered publisher. A single queue
@@ -473,6 +727,7 @@ impl SignalSender {
             ordered: None,
             publishers: Arc::new(Mutex::new(Vec::new())),
             resource_root: None,
+            resource_refresh_stop: None,
             connection_epoch: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -561,12 +816,14 @@ impl SignalSender {
     pub(crate) async fn send_emission(&self, emission: SignalEmission) -> Result<usize, String> {
         let signal = &emission.signal;
         if self.ordered.is_some() && !matches!(signal, Signal::PtyOutput { .. }) {
-            let terminal = matches!(
+            let ends_execution = matches!(
                 signal,
-                Signal::AgentExited { .. }
-                    | Signal::SpawnFailed { .. }
-                    | Signal::RuntimeOperationFailed(_)
+                Signal::AgentExited { .. } | Signal::SpawnFailed { .. }
             );
+            if ends_execution {
+                self.stop_resource_refresh();
+            }
+            let terminal = ends_execution || matches!(signal, Signal::RuntimeOperationFailed(_));
             let (done, wait) = tokio::sync::oneshot::channel();
             self.enqueue(Publication::Signal(emission, terminal.then_some(done)))
                 .await?;
@@ -671,6 +928,448 @@ impl SignalSender {
 mod tests {
     use super::*;
 
+    struct ManualClock(tokio::task::JoinHandle<()>);
+
+    impl Drop for ManualClock {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    struct RefreshHarness {
+        publisher: SignalSender,
+        store: Arc<DurableSignalStore>,
+        reading: Arc<Mutex<Option<ResourceSample>>>,
+        incarnation: Uuid,
+        _work: tempfile::TempDir,
+        _clock: ManualClock,
+    }
+
+    impl RefreshHarness {
+        async fn new() -> Self {
+            // Disk writes run on the outbox thread. Keep paused time from
+            // auto-advancing while the test waits for their replies.
+            let clock = ManualClock(tokio::spawn(async {
+                loop {
+                    tokio::task::yield_now().await;
+                }
+            }));
+            let work = tempfile::tempdir().unwrap();
+            let store = Arc::new(
+                DurableSignalStore::open(work.path(), "01TEST00000000000000000000")
+                    .await
+                    .unwrap(),
+            );
+            let incarnation = Uuid::new_v4();
+            let reading = Arc::new(Mutex::new(None));
+            let mut sender = SignalSender::new(32).with_agent_resource_root(
+                AgentId::new("41"),
+                Some(7),
+                Some(incarnation),
+                42,
+                Some(99),
+            );
+            sender.resource_root.as_mut().unwrap().lookup = Arc::new({
+                let reading = reading.clone();
+                move |pid, start_time| {
+                    assert_eq!((pid, start_time), (42, 99));
+                    *reading.lock().unwrap()
+                }
+            });
+            sender.install_durable_store(store.clone());
+            Self {
+                publisher: sender.ordered_publisher(),
+                store,
+                reading,
+                incarnation,
+                _work: work,
+                _clock: clock,
+            }
+        }
+
+        fn set_reading(&self, rss_bytes: u64, cpu_percent: Option<f64>) {
+            *self.reading.lock().unwrap() = Some(ResourceSample {
+                rss_bytes,
+                cpu_percent,
+                sampled_at: Instant::now().into_std(),
+            });
+        }
+
+        async fn spawn(&self, turn_epoch: u64) {
+            self.publisher
+                .send(Signal::AgentSpawned {
+                    agent_id: AgentId::new("41"),
+                    execution_generation: Some(7),
+                    spawn_incarnation_id: Some(self.incarnation),
+                    turn_epoch: Some(turn_epoch),
+                    pid: 42,
+                    worktree_name: None,
+                    worktree_path: None,
+                    checked_out_head_sha: None,
+                })
+                .await
+                .unwrap();
+            self.publisher.barrier().await.unwrap();
+        }
+
+        async fn state(&self, new_state: AgentState, turn_epoch: u64, started: Option<String>) {
+            self.publisher
+                .send(Signal::AgentStateChanged {
+                    agent_id: AgentId::new("41"),
+                    execution_generation: Some(7),
+                    spawn_incarnation_id: Some(self.incarnation),
+                    turn_epoch: Some(turn_epoch),
+                    started_delivery_id: started,
+                    new_state,
+                    rss_bytes: None,
+                    cpu_percent: None,
+                    resource_refresh: None,
+                })
+                .await
+                .unwrap();
+            self.publisher.barrier().await.unwrap();
+        }
+
+        fn exit(&self) -> Signal {
+            Signal::AgentExited {
+                agent_id: AgentId::new("41"),
+                execution_generation: Some(7),
+                spawn_incarnation_id: Some(self.incarnation),
+                exit_code: Some(0),
+                signal: None,
+                exit_reason: crate::types::ExitReason::Stopped,
+            }
+        }
+
+        async fn through(&self) -> u64 {
+            self.publisher.barrier().await.unwrap()
+        }
+
+        async fn frames(&self) -> Vec<serde_json::Value> {
+            self.store
+                .pending_after(None, 16)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|entry| serde_json::from_str(&entry.json).unwrap())
+                .collect()
+        }
+
+        async fn pause_writer(
+            &self,
+        ) -> (
+            crate::blocking::ReleaseGateOnDrop,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let gate = Arc::new(crate::blocking::DelayGate::default());
+            let release = crate::blocking::ReleaseGateOnDrop(gate.clone());
+            let paused = tokio::spawn({
+                let store = self.store.clone();
+                let gate = gate.clone();
+                async move { store.pause_writer_for_test(gate).await }
+            });
+            gate.wait_for_entries(1).await;
+            (release, paused)
+        }
+
+        async fn wait_for_writer_request(&self) {
+            let start = std::time::Instant::now();
+            while self.store.queued_requests_for_test() == 0 {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "no append reached the writer"
+                );
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
+    #[test]
+    fn resource_refresh_threshold_is_strict_relative_and_unrounded() {
+        let at = std::time::Instant::now();
+        let sample = |rss_bytes, cpu_percent, sampled_at| ResourceSample {
+            rss_bytes,
+            cpu_percent,
+            sampled_at,
+        };
+        let compare = |rss0, rss1, cpu0, cpu1| {
+            resource_refresh_needed(
+                Some(PersistedResourceSample {
+                    sample: sample(rss0, cpu0, at),
+                    connection_epoch: 0,
+                }),
+                sample(rss1, cpu1, at + Duration::from_secs(1)),
+                0,
+            )
+        };
+        let mb = 1024 * 1024;
+        assert!(!compare(100 * mb, 110 * mb, None, None));
+        assert!(compare(100 * mb, 110 * mb + 1, None, None));
+        assert!(!compare(100 * mb, 90 * mb, None, None));
+        assert!(compare(100 * mb, 90 * mb - 1, None, None));
+        assert!(compare(0, 1, None, None));
+        assert!(!compare(0, 0, None, None));
+        assert!(!compare(0, 0, Some(0.30), Some(0.33)));
+        assert!(!compare(0, 0, Some(10.0), Some(9.0)));
+        assert!(compare(0, 0, Some(0.999), Some(1.100)));
+        assert!(compare(0, 0, Some(5.0), Some(5.6)));
+        assert!(compare(0, 0, Some(0.3), Some(0.4)));
+        assert!(compare(0, 0, Some(0.0), Some(1e-10)));
+        assert!(!compare(0, 0, Some(0.0), Some(0.0)));
+        assert!(compare(0, 0, None, Some(0.0)));
+        assert!(!compare(0, 0, Some(5.0), None));
+
+        let reading = sample(10, None, at);
+        let reference = Some(PersistedResourceSample {
+            sample: reading,
+            connection_epoch: 2,
+        });
+        assert!(resource_refresh_needed(None, reading, 2));
+        assert!(!resource_refresh_needed(reference, sample(99, None, at), 2));
+        assert!(!resource_refresh_needed(
+            reference,
+            sample(99, None, at - Duration::from_secs(1)),
+            3
+        ));
+        assert!(resource_refresh_needed(reference, reading, 3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resource_refresh_arms_at_spawn_and_copies_only_informational_state() {
+        let h = RefreshHarness::new().await;
+        h.set_reading(100, Some(5.0));
+        tokio::time::advance(RESOURCE_REFRESH_INTERVAL).await;
+        assert_eq!(h.through().await, 0);
+
+        h.spawn(23).await;
+        tokio::time::advance(RESOURCE_REFRESH_INTERVAL - Duration::from_secs(1)).await;
+        assert_eq!(h.through().await, 1);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(h.through().await, 2);
+        let frames = h.frames().await;
+        assert_eq!(frames[1]["signal"]["state"]["newState"], "starting");
+        assert_eq!(frames[1]["signal"]["turnEpoch"], 23);
+        assert_eq!(frames[1]["signal"]["resourceRefresh"], true);
+        assert_eq!(frames[1]["signal"]["rssBytes"], 100);
+        assert_eq!(frames[1]["ordinal"], 1);
+        assert_eq!(frames[1]["signal"]["stateSequence"], 2);
+
+        let activity = crate::types::WorkingActivity::Responding("writing".to_owned());
+        h.state(
+            AgentState::Working(Some(activity)),
+            24,
+            Some(Uuid::new_v4().to_string()),
+        )
+        .await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        h.set_reading(111, Some(5.0));
+        tokio::time::advance(RESOURCE_REFRESH_INTERVAL - Duration::from_secs(1)).await;
+        assert_eq!(h.through().await, 4);
+        let frames = h.frames().await;
+        assert!(frames[2]["signal"].get("startedDeliveryId").is_some());
+        assert!(frames[3]["signal"].get("startedDeliveryId").is_none());
+        assert_eq!(frames[3]["signal"]["turnEpoch"], 24);
+        assert_eq!(frames[3]["signal"]["state"], frames[2]["signal"]["state"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resource_refresh_rearms_after_missing_and_small_samples_and_keeps_errored_state() {
+        let h = RefreshHarness::new().await;
+        h.spawn(3).await;
+        let error = crate::types::AgentError::kind_only(crate::types::AgentErrorKind::Network);
+        h.state(AgentState::Errored(error), 4, None).await;
+        tokio::time::advance(RESOURCE_REFRESH_INTERVAL).await;
+        assert_eq!(h.through().await, 2, "missing sample");
+
+        h.set_reading(100, Some(10.0));
+        assert_eq!(h.through().await, 2, "missing sample must rearm");
+        tokio::time::advance(RESOURCE_REFRESH_INTERVAL).await;
+        assert_eq!(h.through().await, 3);
+        assert_eq!(
+            h.frames().await[2]["signal"]["state"]["newState"],
+            "errored"
+        );
+        h.set_reading(108, Some(10.0));
+        tokio::time::advance(RESOURCE_REFRESH_INTERVAL).await;
+        assert_eq!(h.through().await, 3, "below threshold");
+
+        h.set_reading(111, Some(10.0));
+        assert_eq!(h.through().await, 3, "below threshold must rearm");
+        tokio::time::advance(RESOURCE_REFRESH_INTERVAL).await;
+        assert_eq!(h.through().await, 4, "drift compares to the persisted 100");
+        tokio::time::advance(RESOURCE_REFRESH_INTERVAL).await;
+        assert_eq!(h.through().await, 4, "unchanged sample");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resource_refresh_gets_a_turn_before_an_already_ready_queue() {
+        let h = RefreshHarness::new().await;
+        h.spawn(2).await;
+        let (gate, writer) = h.pause_writer().await;
+        for ch in ["a", "b", "c"] {
+            h.publisher
+                .send(commit_signal(&ch.repeat(40)))
+                .await
+                .unwrap();
+        }
+        h.wait_for_writer_request().await;
+        h.set_reading(100, None);
+        tokio::time::advance(RESOURCE_REFRESH_INTERVAL).await;
+        drop(gate);
+        writer.await.unwrap();
+        assert_eq!(h.through().await, 5);
+        let frames = h.frames().await;
+        assert_eq!(frames[1]["signal"]["type"], "CommitDetected");
+        assert_eq!(frames[2]["signal"]["resourceRefresh"], true);
+        assert_eq!(frames[3]["signal"]["type"], "CommitDetected");
+        assert_eq!(frames[4]["signal"]["type"], "CommitDetected");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resource_refresh_after_reconnect_uses_epoch_before_the_awaited_append() {
+        let h = RefreshHarness::new().await;
+        h.spawn(2).await;
+        h.set_reading(100, None);
+        h.state(AgentState::Idle, 3, None).await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        h.set_reading(120, None);
+        let (gate, writer) = h.pause_writer().await;
+        tokio::time::advance(RESOURCE_REFRESH_INTERVAL - Duration::from_secs(1)).await;
+        h.wait_for_writer_request().await;
+        h.publisher.advance_connection_epoch();
+        drop(gate);
+        writer.await.unwrap();
+        assert_eq!(h.through().await, 3);
+        tokio::time::advance(RESOURCE_REFRESH_INTERVAL).await;
+        assert_eq!(
+            h.through().await,
+            4,
+            "resend the same reading after reconnect"
+        );
+        tokio::time::advance(RESOURCE_REFRESH_INTERVAL).await;
+        assert_eq!(h.through().await, 4, "only once in the new epoch");
+        let frames = h.frames().await;
+        assert_eq!(frames[2]["signal"], {
+            let mut next = frames[3]["signal"].clone();
+            next["stateSequence"] = 3.into();
+            next
+        });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resource_refresh_skips_a_full_outbox_without_waiting_for_an_ack() {
+        let h = RefreshHarness::new().await;
+        h.spawn(2).await;
+        h.set_reading(100, None);
+        h.store.force_count_quota_full().unwrap();
+        tokio::time::advance(RESOURCE_REFRESH_INTERVAL).await;
+        assert_eq!(
+            h.through().await,
+            1,
+            "full outbox cannot hold the ordered publisher"
+        );
+        let spawn = h.store.pending().await.unwrap().unwrap();
+        assert!(h.store.acknowledge(&spawn, spawn.signal_id).await.unwrap());
+        assert_eq!(h.through().await, 1, "quota refusal must rearm");
+        tokio::time::advance(RESOURCE_REFRESH_INTERVAL).await;
+        assert_eq!(h.through().await, 2, "a refused sample is not remembered");
+        assert_eq!(h.frames().await[0]["signal"]["resourceRefresh"], true);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resource_refresh_terminal_enqueue_allows_only_an_already_accepted_append() {
+        for refresh_already_accepted in [false, true] {
+            let h = RefreshHarness::new().await;
+            h.spawn(2).await;
+            h.set_reading(100, None);
+            let (gate, writer) = h.pause_writer().await;
+            if !refresh_already_accepted {
+                h.publisher
+                    .send(commit_signal(&"a".repeat(40)))
+                    .await
+                    .unwrap();
+                h.wait_for_writer_request().await;
+            }
+            tokio::time::advance(RESOURCE_REFRESH_INTERVAL).await;
+            h.wait_for_writer_request().await;
+            let mut exit = Box::pin(h.publisher.send(h.exit()));
+            assert!(futures_util::poll!(exit.as_mut()).is_pending());
+            assert!(h
+                .publisher
+                .resource_refresh_stop
+                .as_ref()
+                .unwrap()
+                .is_cancelled());
+            drop(gate);
+            writer.await.unwrap();
+            exit.await.unwrap();
+            h.set_reading(200, None);
+            tokio::time::advance(RESOURCE_REFRESH_INTERVAL).await;
+            assert_eq!(h.through().await, 3);
+            let frames = h.frames().await;
+            if refresh_already_accepted {
+                assert_eq!(frames[1]["signal"]["resourceRefresh"], true);
+            } else {
+                assert_eq!(frames[1]["signal"]["type"], "CommitDetected");
+            }
+            assert_eq!(frames[2]["signal"]["type"], "AgentExited");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resource_refresh_stops_on_spawn_failure_guard_drop_and_queue_closure() {
+        for how in ["spawn failure", "guard drop", "queue closure"] {
+            let h = RefreshHarness::new().await;
+            h.spawn(2).await;
+            h.set_reading(100, None);
+            match how {
+                "spawn failure" => {
+                    // Exercise the receiving worker's terminal handling by
+                    // bypassing the sender-side stop at terminal enqueue.
+                    h.publisher
+                        .enqueue(Publication::Signal(
+                            Signal::SpawnFailed {
+                                agent_id: AgentId::new("41"),
+                                execution_generation: Some(7),
+                                spawn_incarnation_id: Some(h.incarnation),
+                                error: "spawn failed".into(),
+                                failed_repo_url: None,
+                                error_class: None,
+                            }
+                            .into(),
+                            None,
+                        ))
+                        .await
+                        .unwrap();
+                    assert_eq!(h.through().await, 2);
+                    tokio::time::advance(RESOURCE_REFRESH_INTERVAL).await;
+                    assert_eq!(h.through().await, 2);
+                }
+                "guard drop" => {
+                    let result = tokio::spawn({
+                        let guard = h.publisher.resource_refresh_stop_guard();
+                        async move {
+                            let _guard = guard;
+                            panic!("supervisor unwound");
+                        }
+                    })
+                    .await;
+                    assert!(result.unwrap_err().is_panic());
+                    tokio::time::advance(RESOURCE_REFRESH_INTERVAL).await;
+                    assert_eq!(h.through().await, 1);
+                }
+                "queue closure" => {
+                    let mut done = h.publisher.publishers.lock().unwrap()[0].done.clone();
+                    drop(h.publisher);
+                    tokio::time::advance(RESOURCE_REFRESH_INTERVAL).await;
+                    done.wait_for(|done| *done).await.unwrap();
+                    assert_eq!(h.store.persisted_next(), 1);
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn ordered_state_enriches_only_the_leader_execution_without_changing_order() {
         let work = tempfile::tempdir().unwrap();
@@ -688,13 +1387,13 @@ mod tests {
             42,
             Some(99),
         );
-        sender.resource_root.as_mut().unwrap().lookup = |pid, start_time| {
+        sender.resource_root.as_mut().unwrap().lookup = Arc::new(|pid, start_time| {
             ((pid, start_time) == (42, 99)).then(|| ResourceSample {
                 rss_bytes: 4096,
                 cpu_percent: Some(0.0),
                 sampled_at: std::time::Instant::now(),
             })
-        };
+        });
         sender.install_durable_store(store.clone());
         let publisher = sender.ordered_publisher();
         let delivery = Uuid::new_v4().to_string();
@@ -756,7 +1455,7 @@ mod tests {
             incarnation: None,
             pid: 7,
             start_time: 11,
-            lookup: |_, _| None,
+            lookup: Arc::new(|_, _| None),
         };
         let mut signal = Signal::AgentStateChanged {
             agent_id,
