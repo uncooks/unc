@@ -45,6 +45,24 @@ export function ciInventoryFingerprint(items: Inventory, branch: string | null =
     .digest("hex");
 }
 
+/**
+ * Identity of a settled generation. A failure is identified by its failing items alone:
+ * other pipelines on the same SHA (a tag pipeline, a sync branch) and the observed branch
+ * cannot announce an unchanged failure again, while a retried job (new id or attempt) can.
+ */
+export function ciGenerationFingerprint(
+  outcome: CiSettledOutcome,
+  items: Inventory,
+  branch: string | null = null,
+): string {
+  if (outcome !== "failed") return ciInventoryFingerprint(items, branch);
+  const failed = items
+    .filter((item) => item.conclusion && CI_FAILED_CONCLUSIONS.has(item.conclusion))
+    .map((item) => [item.kind, item.id, item.attempt, item.conclusion]);
+  failed.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+  return createHash("sha256").update(JSON.stringify({ failed })).digest("hex");
+}
+
 export function nextCiGeneration(
   current: {
     generation: number;

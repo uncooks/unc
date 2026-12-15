@@ -692,6 +692,7 @@ describe("repo-url", () => {
 
 import {
   aggregateCiOutcome,
+  ciGenerationFingerprint,
   ciInventoryFingerprint,
   isCurrentCiRead,
   nextCiGeneration,
@@ -770,6 +771,29 @@ describe("authoritative CI aggregate", () => {
       nextCiGeneration({ ...current, generation: 2, lastFingerprint: main }, "failed", main),
     ).toBe(2);
     expect(ciInventoryFingerprint(items, null)).toBe(unknown);
+  });
+  it("identifies a failed generation by its failing items, not other pipelines or the branch", () => {
+    const failing = inventoryItem({ id: "47429", conclusion: "failure" });
+    const passing = inventoryItem({ id: "50000", conclusion: "success" });
+    const failed = ciGenerationFingerprint("failed", [failing], "dev");
+    expect(ciGenerationFingerprint("failed", [passing, failing], null)).toBe(failed);
+    expect(
+      ciGenerationFingerprint("failed", [
+        failing,
+        inventoryItem({ id: "50001", status: "in_progress", conclusion: null }),
+      ]),
+    ).toBe(failed);
+    expect(ciGenerationFingerprint("failed", [{ ...failing, id: "47430" }], "dev")).not.toBe(
+      failed,
+    );
+    expect(ciGenerationFingerprint("failed", [{ ...failing, attempt: 2 }], "dev")).not.toBe(failed);
+    expect(
+      ciGenerationFingerprint("failed", [failing, { ...passing, conclusion: "timed_out" }], "dev"),
+    ).not.toBe(failed);
+    for (const outcome of ["passed", "cancelled"] as const)
+      expect(ciGenerationFingerprint(outcome, [passing], "dev")).toBe(
+        ciInventoryFingerprint([passing], "dev"),
+      );
   });
   it("advances exactly once per changed settled inventory/outcome", () => {
     const current = { generation: 4, lastOutcome: "failed" as const, lastFingerprint: "same" };

@@ -2236,7 +2236,10 @@ describe("GitHub App project fan-out", () => {
           host: "github.com",
           forgeRepoId: "7",
           commitSha: sha,
-          kind: "merge",
+          // Only an exact tag record owns a tag or release; merge records own deployments.
+          ...(kind === "deployment"
+            ? { kind: "merge" as const }
+            : { kind: "tag" as const, refName: "v1" }),
           taskId: owner === "configured" ? fixture.taskId : otherFixture.taskId,
           evidenceRef: "machine-readiness-merge",
         });

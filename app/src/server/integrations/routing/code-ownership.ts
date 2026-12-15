@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, or } from "drizzle-orm";
+import { and, asc, eq, inArray } from "drizzle-orm";
 import { readCiRun } from "@/lib/ci-status";
 import type { AppDb } from "@/server/db/client";
 import {
@@ -33,7 +33,10 @@ export interface CodeOwnershipInput {
   repoId: string;
   repoUrl: string;
   headSha?: string;
-  /** A release/tag ref constrains tag records to that exact name. */
+  /**
+   * A release/tag ref accepts only tag records of that exact name. Merge records never
+   * own a tag: release tags land on whichever merge commit is base head at the time.
+   */
   tagName?: string;
   branch?: string;
   pullRequestNumber?: number;
@@ -274,12 +277,9 @@ export async function resolveCodeOwnership(
             eq(codeOwnershipRecords.forgeRepoId, input.repoId),
             eq(codeOwnershipRecords.commitSha, input.headSha.toLowerCase()),
             input.tagName
-              ? or(
-                  eq(codeOwnershipRecords.kind, "merge"),
-                  and(
-                    eq(codeOwnershipRecords.kind, "tag"),
-                    eq(codeOwnershipRecords.refName, input.tagName),
-                  ),
+              ? and(
+                  eq(codeOwnershipRecords.kind, "tag"),
+                  eq(codeOwnershipRecords.refName, input.tagName),
                 )
               : undefined,
           ),
