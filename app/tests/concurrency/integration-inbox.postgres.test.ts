@@ -6306,6 +6306,51 @@ describePostgres("INB-05 integration inbox concurrency", () => {
       },
     );
 
+    it.each(["confirm", "dismiss"] as const)(
+      "offline preflight counts an ambiguous root without inbox work until %s",
+      async (action) => {
+        const before = await repositoryPreflight(seed);
+        const { f, root } = await rootFixture("stop");
+        const pending = (before.pending_roots ?? 0) + 1;
+        expect((await repositoryPreflight(seed)).pending_roots).toBe(pending);
+        fixtureOutboundControls.dispatch = () => Promise.resolve({ ambiguous: true as const });
+        const { job, claimed } = await claimOne(first.db);
+        expect(claimed.id).toBe(root.id);
+        await job.run(claimed);
+        const live = await outboxRow(root.id);
+        expect(live.status).toBe("unconfirmed");
+        expect(live.rootClaimId).toBeTruthy();
+        expect(
+          await seed.query("SELECT id FROM integration_inbox WHERE account_id=$1", [f.accountId]),
+        ).toEqual([]);
+        expect(await repositoryPreflight(seed)).toMatchObject({
+          routing: before.routing,
+          pending_roots: pending,
+        });
+        if (action === "confirm") {
+          const conversation = randomUUID();
+          fixtureOutboundControls.receipts.set(live.marker ?? live.id, {
+            providerMessageId: conversation,
+            coordinates: { connectionKey: f.identity.connectionKey, conversation },
+          });
+          const reconcile = createIntegrationOutboxReconcileJob(second.db);
+          const claims = await reconcile.claim(second.db, { limit: 1 });
+          expect(claims.map((row) => row.id)).toEqual([root.id]);
+          for (const claim of claims) await reconcile.run(claim);
+          expect((await outboxRow(root.id)).status).toBe("sent");
+        } else {
+          await closeOwner(first.db, f);
+          expect((await repositoryPreflight(seed)).pending_roots).toBe(pending);
+          await expect(
+            integrationOutboxRouter
+              .createCaller(routerContext(second.db, f))
+              .dismiss({ opId: root.id }),
+          ).resolves.toMatchObject({ resolution: "dismissed" });
+        }
+        expect((await repositoryPreflight(seed)).pending_roots).toBe(before.pending_roots);
+      },
+    );
+
     it("OUT-RootDismiss: abandonment wins against a stale worker before claim installation", async () => {
       const { f, channel, root } = await rootFixture();
       const { job, claimed } = await claimOne(second.db);
