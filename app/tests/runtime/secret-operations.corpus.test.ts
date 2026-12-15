@@ -150,6 +150,11 @@ describe("shared secret-operation protocol corpus", () => {
           if ("denied" in proof.value) denials.push(proof.value.denied);
           else {
             expect(proof.value.gitProvider).toBe(command.provider);
+            if (command.provider === "github") expect(proof.value.membershipExpiresAt).toBeNull();
+            else {
+              expect(proof.value.expiresAt).toBe("2030-01-01T00:00:00Z");
+              expect(proof.value.membershipExpiresAt).toBe("2029-12-01T00:00:00Z");
+            }
             verified++;
           }
         }
