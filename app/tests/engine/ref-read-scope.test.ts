@@ -432,9 +432,9 @@ describe("accepted task-ref attachments", () => {
         ).rejects.toThrow("validator set grew");
         const [rolledBack] = abandoned;
         if (!rolledBack) throw new Error("Missing rolled-back savepoint");
-        expect(() => promoteTaskRefAttachmentOwnersInTransaction(tx, rolledBack, proof)).toThrow(
-          "requires a released savepoint",
-        );
+        expect(() => {
+          promoteTaskRefAttachmentOwnersInTransaction(tx, rolledBack, proof);
+        }).toThrow("requires a released savepoint");
         await expect(
           validateTaskRefAttachmentsInTransaction(tx, proof, host.taskId),
         ).rejects.toThrow("owner batch is required");
