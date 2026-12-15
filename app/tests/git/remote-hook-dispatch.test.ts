@@ -1,6 +1,7 @@
 import { and, eq, sql } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
 import { gitTokenBinding } from "@/lib/sealed-secret";
+import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
 import {
   accountIntegrations,
   projectGitRemotes,
@@ -17,7 +18,9 @@ import {
 } from "@/server/git/remote-hook-dispatch";
 import { createRemoteHookCleanup } from "@/server/git/remote-hook-cleanup";
 import { remoteHookDelivery } from "@/server/git/remote-hook-delivery";
+import * as hookFailure from "@/server/git/remote-hook-failure";
 import { createRemoteHookCleanupJob } from "@/server/git/remote-hook-jobs";
+import { remoteHasAppDelivery } from "@/server/git/remote-connection";
 import type {
   RemoteHookCleanupFence,
   RemoteHookRegistrationFence,
@@ -492,6 +495,169 @@ describe("remote hook dispatch", () => {
           .from(projectHookCleanups)
           .where(eq(projectHookCleanups.id, cleanup.cleanupId));
         expect(renewed?.witness).toMatchObject({ integrationId: pat.id, accessRevision: 7 });
+
+        if (provider === "github") {
+          const appId = crypto.randomUUID();
+          await db.insert(accountIntegrations).values({
+            id: appId,
+            accountId,
+            provider: "github_app",
+            externalId: "424242",
+            displayName: "Hooks App",
+            accessMode: "all_projects",
+            coverage: [{ repoId: "11", fullName: "team/left", key: "team/left" }],
+            config: {
+              targetLogin: "team",
+              targetType: "Organization",
+              repositorySelection: "all",
+              boundByUserId: null,
+              suspendedAt: null,
+              coverageSyncedAt: null,
+              capabilities: {
+                checkedAt: new Date().toISOString(),
+                events: null,
+                appPermissions: null,
+                permissions: { contents: "write", workflows: "write", metadata: "read" },
+              },
+            },
+          });
+          expect(await remoteHasAppDelivery(db, a)).toBe(true);
+          const installed = {
+            webhookId: "17",
+            webhookCallbackUrl: callback.url,
+            webhookInstalledGeneration: crypto.randomUUID(),
+            webhookSecret: "sealed",
+            webhookRegistrarKind: pa.credentialWitness.kind,
+            webhookIntegrationId: pat.id,
+            webhookCredentialWitness: pa.credentialWitness,
+          };
+          await db
+            .update(projectGitRemotes)
+            .set({ ...installed, webhookCutoverIntegrationId: appId })
+            .where(eq(projectGitRemotes.id, a.remoteId));
+          const cleanupId = crypto.randomUUID();
+          await db.insert(projectHookCleanups).values({
+            id: cleanupId,
+            accountId,
+            projectId,
+            remoteProjectId: projectId,
+            remoteId: a.remoteId,
+            forgeRepoId: "11",
+            repoUrl: left.repoUrl,
+            provider,
+            hookId: installed.webhookId,
+            callbackUrl: installed.webhookCallbackUrl,
+            installedGeneration: installed.webhookInstalledGeneration,
+            credentialWitness: pa.credentialWitness,
+            dueAt: sql`clock_timestamp()`,
+          });
+          const service = createRemoteHookCleanup({
+            dispatch: remoteHookDispatch,
+            admission: remoteHookDelivery,
+          });
+          const jobs = createRemoteHookCleanupJob(db, service.worker, {
+            resolveCleanupWitness: resolveRemoteHookCleanupWitness,
+          });
+          const [first] = await jobs.claim(db, { limit: 1 });
+          if (!first) throw new Error("Missing App cleanup claim");
+          const originalGate = hookFailure.gateRemoteHookFailure;
+          const gate = vi.spyOn(hookFailure, "gateRemoteHookFailure");
+          gate.mockImplementationOnce(async (connection, input) => {
+            // The real dispatch preparation succeeded while the App covered
+            // this repository. Remove coverage before the lease reservation.
+            await db
+              .update(accountIntegrations)
+              .set({ disabledAt: sql`clock_timestamp()` })
+              .where(eq(accountIntegrations.id, appId));
+            return originalGate(connection, input);
+          });
+          const beforeLoss = [...received];
+          try {
+            const outcome = await jobs.run(first);
+            expect(gate).toHaveBeenCalledOnce();
+            expect(outcome).toHaveProperty("preserveRetry", true);
+            await jobs.complete(first, outcome);
+          } finally {
+            gate.mockRestore();
+          }
+          const [pending] = await db
+            .select()
+            .from(projectHookCleanups)
+            .where(eq(projectHookCleanups.id, cleanupId));
+          expect(pending).toMatchObject({
+            completedAt: null,
+            providerDispatchStartedAt: null,
+            claimToken: null,
+            retryAttempts: 0,
+          });
+          await db
+            .update(projectHookCleanups)
+            .set({ dueAt: sql`clock_timestamp()` })
+            .where(eq(projectHookCleanups.id, cleanupId));
+          const [next] = await jobs.claim(db, { limit: 1 });
+          if (!next) throw new Error("Missing App cleanup retry");
+          await jobs.complete(next, await jobs.run(next));
+          const [cancelled] = await db
+            .select()
+            .from(projectHookCleanups)
+            .where(eq(projectHookCleanups.id, cleanupId));
+          expect(cancelled?.outcome).toBe("cancelled");
+          const [retained] = await db
+            .select()
+            .from(projectGitRemotes)
+            .where(eq(projectGitRemotes.id, a.remoteId));
+          expect(retained).toMatchObject({ ...installed, webhookCutoverIntegrationId: null });
+          await socketCheckpoint(ws);
+          expect(received).toEqual(beforeLoss);
+
+          await db
+            .update(accountIntegrations)
+            .set({ disabledAt: null })
+            .where(eq(accountIntegrations.id, appId));
+          await db
+            .update(projectGitRemotes)
+            .set({ webhookCutoverIntegrationId: appId })
+            .where(eq(projectGitRemotes.id, a.remoteId));
+          await db.transaction(async (tx) => {
+            await lockAccountDeletionAuthority(tx, accountId);
+            await service.recordTarget(tx, {
+              target: pa.target,
+              hookId: installed.webhookId,
+              callback,
+              installedGeneration: installed.webhookInstalledGeneration,
+              credentialWitness: pa.credentialWitness,
+            });
+          });
+          const [reserved] = await jobs.claim(db, { limit: 1 });
+          if (!reserved) throw new Error("Missing rearmed App cleanup");
+          transport.mockImplementationOnce(async (...args) => {
+            // After a durable reservation, the cutoff must retain possible
+            // send ownership rather than assume that the hook still exists.
+            await db
+              .update(accountIntegrations)
+              .set({ disabledAt: sql`clock_timestamp()` })
+              .where(eq(accountIntegrations.id, appId));
+            return originalTransport(...args);
+          });
+          reply = { ok: true, value: null };
+          await jobs.complete(reserved, await jobs.run(reserved));
+          await socketCheckpoint(ws);
+          expect(received).toEqual([
+            ...beforeLoss,
+            {
+              type: "deleteWebhook",
+              webhookId: installed.webhookId,
+              expectedRepositoryId: "11",
+              url: callback.url,
+            },
+          ]);
+          const [drained] = await db
+            .select()
+            .from(projectHookCleanups)
+            .where(eq(projectHookCleanups.id, cleanupId));
+          expect(drained?.outcome).toBe("deleted");
+          expect(drained?.providerDispatchStartedAt).toBeInstanceOf(Date);
+        }
       } finally {
         transport.mockRestore();
         await replicas?.close();

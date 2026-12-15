@@ -489,7 +489,7 @@ describe("remote hook jobs", () => {
     });
   });
 
-  it.each(["untouched", "live claim", "possibly sent", "different PAT"] as const)(
+  it.each(["untouched", "cleanup first", "live claim", "possibly sent", "different PAT"] as const)(
     "keeps the original callback on App coverage loss (%s cleanup)",
     async (stage) => {
       const { db } = instance;
@@ -548,6 +548,16 @@ describe("remote hook jobs", () => {
           .set(evidence)
           .where(eq(projectHookCleanups.id, cleanup.id));
       appCovered = false;
+      const worker = { run: vi.fn(), complete: vi.fn() };
+      const cleanupJob = createRemoteHookCleanupJob(db, worker, {
+        resolveCleanupWitness: resolveRemoteHookCleanupWitness,
+      });
+      if (stage === "cleanup first") {
+        const [claim] = await cleanupJob.claim(db, { limit: 1 });
+        const beforeReconcile = must(claim, "cleanup claim before coverage event is consumed");
+        await expect(cleanupJob.run(beforeReconcile)).resolves.toEqual({ next: null });
+        expect(worker.run).not.toHaveBeenCalled();
+      }
       await db.insert(integrationChangeEvents).values({
         accountId: a.accountId,
         integrationId: "app",
@@ -556,9 +566,14 @@ describe("remote hook jobs", () => {
         lifecycleRevision: 2,
       });
       expect(await consumeRemoteHookChanges(db, 10)).toBe(1);
-      const [claimed] = await job.claim(db, { limit: 2 });
-      const restore = must(claimed, "App removal claim");
-      await job.complete(restore, await job.run(restore));
+      const restore = (await job.claim(db, { limit: 2 })).find(
+        ({ row }) => row.remoteId === a.remoteId,
+      );
+      if (stage === "cleanup first") expect(restore).toBeUndefined();
+      else {
+        const item = must(restore, "App removal claim");
+        await job.complete(item, await job.run(item));
+      }
 
       const [retained] = await db
         .select()
@@ -572,23 +587,19 @@ describe("remote hook jobs", () => {
         installedGeneration: generation,
         hookId: originalHook.webhookId,
       });
-      if (stage === "untouched") {
+      if (stage === "untouched" || stage === "cleanup first") {
         expect(retained?.webhookCutoverIntegrationId).toBeNull();
         expect(journal?.outcome).toBe("cancelled");
         expect(journal?.dueAt).toBeNull();
         expect(deps.registration.register).not.toHaveBeenCalled();
-        const worker = { run: vi.fn(), complete: vi.fn() };
-        const cleanupJob = createRemoteHookCleanupJob(db, worker, {
-          resolveCleanupWitness: resolveRemoteHookCleanupWitness,
-        });
         expect(await cleanupJob.claim(db, { limit: 1 })).toEqual([]);
       } else {
         expect(retained?.webhookCutoverIntegrationId).toBe("app");
         expect(journal?.outcome).toBeNull();
         expect(journal).toMatchObject(evidence ?? {});
         expect(deps.registration.register).toHaveBeenCalledWith(db, a, {
-          claimToken: restore.row.claimToken,
-          demandGeneration: restore.row.demandGeneration,
+          claimToken: restore?.row.claimToken,
+          demandGeneration: restore?.row.demandGeneration,
           marker: "app",
         });
       }

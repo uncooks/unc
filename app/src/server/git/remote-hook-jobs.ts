@@ -1,5 +1,7 @@
 import { and, asc, eq, gt, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
+import { AccountDeletionStartedError } from "@/server/db/account-deletion-authority";
+import { describeDbError } from "@/server/db/error";
 import {
   accounts,
   integrationChangeEvents,
@@ -524,12 +526,13 @@ function hookCleanupTarget(
   };
 }
 
-/** Coverage, project, remote and reconcile claim are locked by the caller. */
+/** Coverage, project and remote are locked by the caller. Never take another worker's claim. */
 async function retainPatHook(
   tx: Tx,
   remote: Remote,
   target: RemoteHookTarget,
   credential: RemoteHookCredentialWitness,
+  claim?: Pick<Cleanup, "id" | "claimToken">,
 ) {
   if (
     target.provider !== "github" ||
@@ -560,13 +563,38 @@ async function retainPatHook(
         eq(cleanups.remoteId, target.remoteId),
         eq(cleanups.provider, target.provider),
         eq(cleanups.hookId, installed.hookId),
+        eq(cleanups.forgeRepoId, target.forgeRepoId),
+        eq(cleanups.repoUrl, target.repoUrl),
+        eq(cleanups.callbackUrl, installed.callback.url),
+        sql`${cleanups.installedGeneration} = ${installed.installedGeneration}::uuid`,
+        sql`${cleanups.credentialWitness}->>'integrationId' = ${credential.integrationId}`,
+        sql`${cleanups.credentialWitness}->>'kind' = ${credential.kind}`,
+        isNull(cleanups.registrationId),
         isNull(cleanups.providerDispatchStartedAt),
+        sql`(${cleanups.providerDispatchLeaseUntil} IS NULL OR ${cleanups.providerDispatchLeaseUntil} <= clock_timestamp())`,
         isNull(cleanups.completedAt),
         isNull(cleanups.deletionRequestId),
+        claim
+          ? and(
+              eq(cleanups.id, claim.id),
+              eq(cleanups.claimToken, claim.claimToken ?? ""),
+              sql`${cleanups.claimUntil} > clock_timestamp()`,
+            )
+          : undefined,
       ),
     )
     .for("update");
-  if (!unsent || !(await cancelRestoredRemoteHookCleanup(tx, installed))) return false;
+  if (!unsent) return false;
+  if (claim)
+    await tx
+      .update(cleanups)
+      .set({ claimToken: null, claimUntil: null })
+      .where(eq(cleanups.id, unsent.id));
+  if (!(await cancelRestoredRemoteHookCleanup(tx, installed))) {
+    // The claim release must never commit without the exact cancellation.
+    if (claim) throw new CoverageChangedError();
+    return false;
+  }
   await tx
     .update(remotes)
     .set({ webhookCutoverIntegrationId: null, webhookSetupFailure: null })
@@ -829,6 +857,36 @@ function cleanupTarget(row: Cleanup): RemoteHookTarget | null {
     : null;
 }
 
+async function retainBeforeCleanup(db: AppDb, row: Cleanup) {
+  if (
+    row.provider !== "github" ||
+    row.credentialWitness?.kind !== "git_pat" ||
+    !row.installedGeneration ||
+    row.providerDispatchStartedAt ||
+    row.registrationId ||
+    row.deletionRequestId
+  )
+    return false;
+  const target = cleanupTarget(row);
+  if (!target) return false;
+  return db.transaction(async (tx) => {
+    await lockRemoteCoverage(tx, row.accountId);
+    const remote = await liveRemote(tx, target, "no key update");
+    if (
+      !remote?.webhookCutoverIntegrationId ||
+      remote.gitProvider !== target.provider ||
+      remote.repoUrl !== target.repoUrl ||
+      remote.origin !== target.origin ||
+      remote.forgeRepoId !== target.forgeRepoId
+    )
+      return false;
+    const desired = await desiredHook(tx, remote, target);
+    return (
+      desired.kind === "register" && retainPatHook(tx, remote, target, desired.credential, row)
+    );
+  });
+}
+
 /** @public Installed only by the post-cutover scheduler. */
 export function createRemoteHookCleanupJob(
   db: AppDb,
@@ -841,7 +899,20 @@ export function createRemoteHookCleanupJob(
     concurrency: 2,
     planCases: () => [],
     claim: (connection, { limit, now }) => claimCleanup(connection, limit, now),
-    run: ({ row, now, expired }) => worker.run(db, row, now, expired),
+    async run({ row, now, expired }) {
+      try {
+        if (await retainBeforeCleanup(db, row)) return { next: null };
+      } catch (error) {
+        if (
+          error instanceof CoverageChangedError ||
+          error instanceof AccountDeletionStartedError ||
+          describeDbError(error)?.code === "55P03"
+        )
+          return wait(now);
+        throw error;
+      }
+      return worker.run(db, row, now, expired);
+    },
     async complete({ row, now }, outcome) {
       await worker.complete(db, row, outcome, now);
       // A token can rotate after dispatch but before the old failure parks its row.
