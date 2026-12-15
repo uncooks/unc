@@ -25,6 +25,8 @@ import {
 } from "@/server/db/schema";
 import {
   activeTaskAttachmentSql,
+  asDocumentTaskAttachment,
+  type DocumentTaskAttachmentRow,
   taskAttachmentConflictWhereSql,
   type TaskAttachmentRow,
 } from "@/server/db/task-attachment-rows";
@@ -453,6 +455,14 @@ const admissionBrand: unique symbol = Symbol("admitted task refs");
 export interface TaskRefAttachmentAdmission {
   readonly [admissionBrand]: true;
   readonly preparedWireframeCitations: readonly PreparedWireframeCitation[];
+  /** A collab's exact, live document citations, for the specialized writer. */
+  readonly parentDocuments: readonly {
+    documentId: string;
+    projectId: string;
+    projectSlug: string;
+    revisionId?: string;
+  }[];
+  readonly releasedParentDocuments: readonly DocumentTaskAttachmentRow[];
 }
 interface Validated {
   tx: Tx;
@@ -689,6 +699,7 @@ export async function validateTaskRefAttachmentsInTransaction(
     throw new McpToolError("Attachment destination is being retained; retry");
   const grants: Validated["grants"] = new Map();
   const preparedWireframeCitations: PreparedWireframeCitation[] = [];
+  const parentDocuments = new Map<string, TaskRefAttachmentAdmission["parentDocuments"][number]>();
   for (const { citation, target } of current.accepted) {
     const local = citation.ref.projectSlug === current.destinationSlug;
     const wireframe =
@@ -710,6 +721,7 @@ export async function validateTaskRefAttachmentsInTransaction(
       );
     const readable =
       target &&
+      (key?.kind !== "document" || target.documentState === "live") &&
       !deniedByHandoff &&
       (actor.kind === "human"
         ? await humanCanRead(tx, input, taskId, actor.userId, target)
@@ -722,7 +734,7 @@ export async function validateTaskRefAttachmentsInTransaction(
           ));
     if (!readable) {
       if (actor.kind === "agent" && !local)
-        throw new McpToolError(`Ref ${citation.value} is not readable by the sending task`);
+        throw new McpToolError(`Ref ${citation.value} is not readable by this task`);
       if (actor.kind === "human" && wireframe && !input.bestEffortLocalWireframes)
         throw new McpToolError("wireframe is unavailable");
       if ((actor.kind === "agent" || input.bestEffortLocalWireframes) && local && wireframe)
@@ -744,7 +756,16 @@ export async function validateTaskRefAttachmentsInTransaction(
       });
       if (localHuman) continue; // Local participation has its own lifecycle.
     }
-    if (key.kind === "document") continue; // Use the document-specific permission and notice writer.
+    if (key.kind === "document") {
+      if (actor.kind === "agent" && !parentDocuments.has(key.documentId))
+        parentDocuments.set(key.documentId, {
+          documentId: key.documentId,
+          projectId: target.project.id,
+          projectSlug: target.project.slug,
+          revisionId: target.documentRevisionId,
+        });
+      continue;
+    }
     grants.set(attachmentIdentity(target.project.id, key), {
       key,
       sourceProjectId: target.project.id,
@@ -755,6 +776,18 @@ export async function validateTaskRefAttachmentsInTransaction(
     if (target?.key) kept.add(attachmentIdentity(target.project.id, target.key));
   }
   const release = current.setup.filter((row) => isManagedRow(row) && !kept.has(rowIdentity(row)));
+  const releasedParentDocuments =
+    actor.kind === "agent"
+      ? current.setup
+          .filter(
+            (row) =>
+              row.kind === "document" &&
+              row.documentId !== null &&
+              !parentDocuments.has(row.documentId) &&
+              !kept.has(rowIdentity(row)),
+          )
+          .map(asDocumentTaskAttachment)
+      : [];
   if (
     release.some(
       (row) =>
@@ -766,6 +799,8 @@ export async function validateTaskRefAttachmentsInTransaction(
   const admission: TaskRefAttachmentAdmission = {
     [admissionBrand]: true,
     preparedWireframeCitations,
+    parentDocuments: [...parentDocuments.values()],
+    releasedParentDocuments,
   };
   admissions.set(admission, { tx, input, taskId, grants, release });
   return admission;
