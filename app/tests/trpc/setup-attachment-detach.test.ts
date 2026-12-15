@@ -247,6 +247,56 @@ describe("setup edits detach removed pills", () => {
     },
   );
 
+  it.each(["> Background", "```text\nBackground"])(
+    "keeps Content's setup citations independent of Brief Markdown: %s",
+    async (brief) => {
+      const f = await setupFixture(db);
+      const source = await scaffoldTask(db, {
+        accountId: f.identity.organizationId,
+        userId: f.identity.userId,
+        withWorker: false,
+      });
+      const wireframe = await createWireframe({
+        db,
+        actor: { kind: "human", projectId: f.host.projectId, userId: f.identity.userId },
+        document: wireframeDocument("Setup layout"),
+        command: { id: ulid(), requestHash: "a".repeat(64) },
+        rationale: "Fixture",
+      });
+      const content = [
+        formatTaskRef(source.projectSlug, source.taskNumber),
+        f.document.wire,
+        wireframe.ref,
+      ].join(" ");
+      const setupKinds = () =>
+        db
+          .select({ kind: taskAttachments.kind, independent: taskAttachments.independent })
+          .from(taskAttachments)
+          .where(
+            and(
+              eq(taskAttachments.taskId, f.host.taskId),
+              eq(taskAttachments.setup, true),
+              activeTaskAttachmentSql(taskAttachments),
+            ),
+          )
+          .orderBy(taskAttachments.kind);
+      const expected = ["document", "task", "wireframe"].map((kind) => ({
+        kind,
+        independent: false,
+      }));
+
+      await update(f, { content });
+      expect(await setupKinds()).toEqual(expected);
+      await update(f, { brief });
+      expect(await setupKinds()).toEqual(expected);
+
+      await update(f, { content: "" });
+      expect(await setupKinds()).toEqual([]);
+      await update(f, { brief, content });
+      expect(await setupKinds()).toEqual(expected);
+    },
+  );
+
   it("deletes the wireframe attachment row when its pill leaves the text", async () => {
     const f = await setupFixture(db);
     const wireframe = await createWireframe({

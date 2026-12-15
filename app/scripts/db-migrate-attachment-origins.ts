@@ -1,6 +1,6 @@
 import type { Client, QueryResult } from "pg";
 import { extractDirectHumanDocumentRefs } from "../src/lib/document-ref-ingress";
-import { setupAuthorText } from "../src/lib/task-setup-markdown";
+import { setupMarkdownFields } from "../src/lib/task-setup-markdown";
 import type { UrlPolicy } from "../src/lib/tenant-host";
 import { extractWireframeReferences } from "../src/lib/wireframe-ref-ingress";
 
@@ -24,7 +24,7 @@ function targetKey(projectSlug: string, sequence: number): string {
 }
 
 function parseSetupRefs(row: PendingAttachment, urlPolicy: UrlPolicy): SetupRefs {
-  const markdown = setupAuthorText(row);
+  const markdown = setupMarkdownFields(row);
   const refs: SetupRefs = { document: new Map(), wireframe: new Map() };
   const add = (kind: PendingAttachment["kind"], key: string, version: number | null) => {
     const versions = refs[kind].get(key);

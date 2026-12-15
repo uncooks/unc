@@ -305,7 +305,7 @@ interface DirectHumanTaskRefsInput extends DirectHumanDocumentRefInput {
   userId: string;
   origin?: DocumentAttachmentOrigin;
   /** Both saved fields after the edit, used only to release existing setup claims. */
-  retainedSetupText?: string;
+  retainedSetupFields?: readonly string[];
   extraTaskIds?: readonly string[];
   bestEffortLocalWireframes?: true;
   unresolvable?: "throw" | "ignore";
@@ -324,14 +324,14 @@ export async function discoverDirectHumanTaskRefsInTransaction(
   tx: Tx,
   input: DirectHumanTaskRefsInput,
 ): Promise<PreparedDirectHumanTaskRefs> {
-  const { host, taskId, userId, retainedSetupText, extraTaskIds } = input;
+  const { host, taskId, userId, retainedSetupFields, extraTaskIds } = input;
   const parsed = extractDirectHumanTaskRefs(input);
   const retainedSetupRefs =
-    retainedSetupText === undefined
+    retainedSetupFields === undefined
       ? undefined
       : extractDirectHumanTaskRefs({
           kind: "direct_human_message",
-          normalizedText: retainedSetupText,
+          normalizedText: retainedSetupFields,
           urlPolicy: input.urlPolicy,
         });
   const refs =
@@ -418,12 +418,12 @@ export async function applyDirectHumanTaskRefsInTransaction(
     taskId,
     actor: { kind: "human", userId: input.userId },
   });
-  const retainedSetupText = input.retainedSetupText;
-  if (retainedSetupText !== undefined)
+  const retainedSetupFields = input.retainedSetupFields;
+  if (retainedSetupFields !== undefined)
     await reconcileWireframeSetupParticipation(tx, {
       hostProjectId: input.host.projectId,
       taskId,
-      retainedSetupText,
+      retainedSetupFields,
       acceptedWireframeIds: wireframeAssociations.map((association) => association.wireframeId),
     });
   if (admission) await applyTaskRefAttachmentsInTransaction(tx, admission);
@@ -438,7 +438,7 @@ export async function applyDirectHumanTaskRefsInTransaction(
       upgradeReadToEditDocumentIds: options.upgradeReadToEditDocumentIds,
       prepared: prepared.documents ? { ...prepared.documents, taskId } : undefined,
     },
-    retainedSetupText,
+    retainedSetupFields,
   );
 }
 
@@ -447,7 +447,7 @@ async function reconcileWireframeSetupParticipation(
   input: {
     hostProjectId: string;
     taskId: string;
-    retainedSetupText: string;
+    retainedSetupFields: readonly string[];
     acceptedWireframeIds: readonly string[];
   },
 ): Promise<void> {
@@ -455,7 +455,7 @@ async function reconcileWireframeSetupParticipation(
   const retained = new Set(
     extractWireframeReferences({
       kind: "author_controlled_wireframe_text",
-      markdown: input.retainedSetupText,
+      markdown: input.retainedSetupFields,
     }).map((ref) => key(ref.projectSlug, ref.wireframeSequence)),
   );
   const accepted = new Set(input.acceptedWireframeIds);
@@ -501,16 +501,16 @@ function holdsIngressProjectAuthority(tx: Tx, projectId: string): boolean {
 async function reconcileTargets(
   tx: Tx,
   input: AttachDirectHumanDocumentRefsInput,
-  retainedSetupText?: string,
+  retainedSetupFields?: readonly string[],
 ): Promise<DocumentAttachmentNoticeTrigger[]> {
   const parsed = extractDirectHumanDocumentRefs(input);
-  const parseText = (normalizedText: string) =>
+  const parseText = (normalizedText: readonly string[]) =>
     extractDirectHumanDocumentRefs({
       kind: "direct_human_message",
       normalizedText,
       urlPolicy: input.urlPolicy,
     });
-  if (parsed.length === 0 && retainedSetupText === undefined) return [];
+  if (parsed.length === 0 && retainedSetupFields === undefined) return [];
 
   // A preparation for this task whose project this transaction holds FOR SHARE
   // names the current host: the project's account cannot change under that lock.
@@ -545,7 +545,7 @@ async function reconcileTargets(
     ...target,
     operation: "grant",
   }));
-  if (retainedSetupText !== undefined) {
+  if (retainedSetupFields !== undefined) {
     const persisted = await tx
       .select({
         documentId: taskAttachments.documentId,
@@ -564,7 +564,7 @@ async function reconcileTargets(
     const kept = await resolveIngressDocuments(
       tx,
       host.accountId,
-      parseText(retainedSetupText),
+      parseText(retainedSetupFields),
       "ignore",
     );
     for (const { documentId, documentProjectId } of persisted) {

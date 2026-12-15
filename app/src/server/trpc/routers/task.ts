@@ -157,6 +157,7 @@ import {
   prelockDirectHumanTaskRefsInTransaction,
   type PreparedDirectHumanTaskRefs,
 } from "@/server/engine/document-ref-ingress";
+import { setupMarkdownFields } from "@/lib/task-setup-markdown";
 import { reconcileSetupTaskUploadsInTransaction } from "@/server/engine/upload-detach";
 import { extractUploadIds } from "@/lib/upload-refs";
 import { EmittedSystemInputs } from "@/server/engine/pending-input-insert";
@@ -1238,15 +1239,15 @@ const taskCrudRouter = router({
                 host: { projectId: project.id, accountId: project.accountId },
                 userId: ctx.session.user.id,
                 origin: "setup",
-                normalizedText: setupAuthorText({
-                  brief: normalizedBrief ?? null,
-                  content: normalizedContent ?? "",
+                normalizedText: setupMarkdownFields({
+                  brief: normalizedBrief,
+                  content: normalizedContent,
                 }),
                 selectedDocumentRefs: input.documentRefs,
                 urlPolicy,
                 unresolvable: "throw",
-                retainedSetupText: observedText
-                  ? setupAuthorText({
+                retainedSetupFields: observedText
+                  ? setupMarkdownFields({
                       brief: normalizedBrief ?? observedText.brief,
                       content: normalizedContent ?? observedText.content,
                     })
@@ -1280,8 +1281,6 @@ const taskCrudRouter = router({
                   observedText.content !== previousTask.content)
               )
                 throw new NormalWorkPreparationChangedError();
-              const previousText = setupAuthorText(previousTask);
-              const nextText = setupAuthorText(finalTask);
               if (preparedRefs)
                 attachmentNotices = await applyDirectHumanTaskRefsInTransaction(tx, {
                   prepared: preparedRefs,
@@ -1292,8 +1291,8 @@ const taskCrudRouter = router({
               await reconcileSetupTaskUploadsInTransaction(tx, {
                 projectId: finalTask.projectId,
                 taskId: input.taskId,
-                previousMarkdown: previousText,
-                nextMarkdown: nextText,
+                previousFields: setupMarkdownFields(previousTask),
+                nextFields: setupMarkdownFields(finalTask),
                 ownedUploadIds: input.uploadIds,
               });
             },
@@ -2297,11 +2296,6 @@ async function markCreatorSeen(
 ): Promise<number> {
   await markTaskSeen(db, { userId, taskId: task.id, seq: task.textSeq, textSeq: task.textSeq });
   return task.textSeq;
-}
-
-/** The author-controlled setup text: brief and content as saved. */
-function setupAuthorText(task: { brief: string | null; content: string }): string {
-  return [task.brief, task.content].filter(Boolean).join("\n");
 }
 
 export const taskRouter = router({

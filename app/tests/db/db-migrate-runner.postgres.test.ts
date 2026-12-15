@@ -251,13 +251,13 @@ describePostgres("migration runner", () => {
     expect((await journal()).map((row) => row.name)).toEqual(prefixNames);
 
     const brief = [
-      "[Setup](https://origin-account.unc.example.test/source/documents/doc_1)",
       "https://unrelated.example.test/origin-account/source/documents/doc_2",
       "https://other-account.unc.example.test/source/documents/doc_3",
       "unc://source/document/4-1 unc://source/document/5-99 unc://source/document/6 unc://source/document/7",
+      "> Brief background",
     ].join("\n\n");
     const content = [
-      "[Layout](unc://holder/wireframe/1-1)",
+      "[Setup](https://origin-account.unc.example.test/source/documents/doc_1) [Layout](unc://holder/wireframe/1-1)",
       "`unc://holder/wireframe/2`",
       "> unc://holder/wireframe/3",
       "```text\nunc://holder/wireframe/4\n```",

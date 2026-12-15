@@ -1,4 +1,7 @@
-/** The author-controlled setup text: brief and content as saved. */
-export function setupAuthorText(task: { brief: string | null; content: string }): string {
-  return [task.brief, task.content].filter(Boolean).join("\n");
+/** Each setup editor is a separate Markdown document. */
+export function setupMarkdownFields(task: {
+  brief?: string | null;
+  content?: string | null;
+}): string[] {
+  return [task.brief, task.content].filter((field): field is string => Boolean(field));
 }

@@ -19,7 +19,8 @@ export interface DirectHumanDocumentRefInput {
    * agent output, relayed messages, unfurls, or quoted provider content here.
    */
   kind: "direct_human_message";
-  normalizedText: string;
+  /** One message, or separate Markdown fields in source order. */
+  normalizedText: string | readonly string[];
   /** Canonical refs selected by a trusted picker, outside the Markdown body. */
   selectedDocumentRefs?: readonly string[];
   selectedWireframeRefs?: readonly string[];
@@ -186,7 +187,10 @@ function inlineCandidates(
   return found;
 }
 
-function messageCandidates(markdownSource: string): string[] {
+function messageCandidates(markdownSource: string | readonly string[]): string[] {
+  if (typeof markdownSource !== "string") {
+    return [...new Set(markdownSource.flatMap((source) => messageCandidates(source)))];
+  }
   const found: string[] = [];
   let blockquoteDepth = 0;
   const source = withoutProviderQuotedContent(markdownSource);

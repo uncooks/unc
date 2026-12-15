@@ -327,6 +327,8 @@ async function resolveWireframeReferencesInTransaction(
   const results: AuthorizedWireframeReference[] = [];
   const seen = new Set<string>();
   for (const ref of refs) {
+    if (seen.has(ref.value)) continue;
+    seen.add(ref.value);
     const proof = prepared.get(ref.value);
     if (!proof && input.preparedWireframeCitationsOnly) continue;
     if (
@@ -393,12 +395,7 @@ async function resolveWireframeReferencesInTransaction(
       });
     }
 
-    const result = authorized(ref, target, linked);
-    const key = `${result.value}:${result.revisionId}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      results.push(result);
-    }
+    results.push(authorized(ref, target, linked));
   }
   return results;
 }

@@ -24,10 +24,10 @@ export function noDurableUploadReference(db: Tx | AppDb): SQL[] {
 export interface ReconcileSetupTaskUploadsInput {
   projectId: string;
   taskId: string;
-  /** Saved `brief + content` before this edit. */
-  previousMarkdown: string;
-  /** Saved `brief + content` after this edit. */
-  nextMarkdown: string;
+  /** Saved Brief and Content before this edit. */
+  previousFields: readonly string[];
+  /** Saved Brief and Content after this edit. */
+  nextFields: readonly string[];
   /** Uploads the setup editors created, reported by the client. */
   ownedUploadIds?: readonly string[];
 }
@@ -45,9 +45,9 @@ export async function reconcileSetupTaskUploadsInTransaction(
   tx: Tx,
   input: ReconcileSetupTaskUploadsInput,
 ): Promise<boolean> {
-  const next = new Set(extractUploadIds(input.nextMarkdown));
+  const next = new Set(input.nextFields.flatMap(extractUploadIds));
   const candidates = new Set([
-    ...extractUploadIds(input.previousMarkdown),
+    ...input.previousFields.flatMap(extractUploadIds),
     ...(input.ownedUploadIds ?? []).map((id) => id.toLowerCase()),
   ]);
   const detach = [...candidates].filter((id) => !next.has(id));
