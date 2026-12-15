@@ -429,25 +429,49 @@ fn subtree_reconciler(
     Ok(Some(reconciler))
 }
 
-fn verify_claims(
-    reconciler: &LinkedRepoReconciler,
-    locks: &repo::RepoLockMap,
-    held_bucket: Option<&str>,
-) -> io::Result<()> {
-    for (dir, entry) in &reconciler.owned {
-        let path = reconciler.scratch.path().join(dir);
-        let exists = checkout_exists(&reconciler.scratch, dir)?;
-        let proof = reconciler.stores.linked_unlink_proof(&path)?;
-        let Some(bucket) = reconciler.existing_bucket(dir)? else {
+impl LinkedRepoReconciler {
+    /// Reread the manifest and rescan the admitted scratch directory just
+    /// before launch. A replacement scratch is not this spawn's workspace.
+    pub(crate) fn reopen_for_launch(self) -> io::Result<Self> {
+        let fresh = Self::new(self.stores.clone(), self.scratch.path(), &self.agent_id)?;
+        if fresh.scratch.identity()? != self.scratch.identity()? {
+            return Err(invalid("linked launch workspace changed during setup"));
+        }
+        Ok(fresh)
+    }
+
+    /// The caller holds this claim's physical store lock, if any.
+    fn verify_claim(
+        &self,
+        dir: &str,
+        locked_bucket: Option<&str>,
+        allow_unlink_replay: bool,
+    ) -> io::Result<()> {
+        let scratch_relative = Path::new("agents").join(&self.agent_id).join("scratch");
+        if self.stores.root().directory_identity(&scratch_relative)?
+            != Some(self.scratch.identity()?)
+            || self.existing_bucket(dir)?.as_deref() != locked_bucket
+        {
+            return Err(invalid(
+                "linked checkout changed while waiting for verification",
+            ));
+        }
+        let entry = self
+            .owned
+            .get(dir)
+            .ok_or_else(|| invalid("missing linked claim"))?;
+        let path = self.scratch.path().join(dir);
+        let exists = checkout_exists(&self.scratch, dir)?;
+        let proof = self.stores.linked_unlink_proof(&path)?;
+        let Some(bucket) = locked_bucket else {
             if exists || proof.is_some() {
                 return Err(invalid("linked checkout has no verified store"));
             }
-            continue;
+            return Ok(());
         };
-        let _guard = lock_for_cleanup(locks, Some(&bucket), held_bucket)?;
-        let store = reconciler
+        let store = self
             .stores
-            .lookup_bucket(&bucket)?
+            .lookup_bucket(bucket)?
             .ok_or_else(|| invalid("linked checkout has no verified physical Git store"))?;
         if entry
             .claim
@@ -459,12 +483,30 @@ fn verify_claims(
             ));
         }
         if let Some(proof) = proof {
-            reconciler
-                .stores
-                .resume_linked_unlink(&store, &path, &proof)?;
+            if !allow_unlink_replay {
+                return Err(invalid("linked checkout has an unfinished unlink"));
+            }
+            self.stores.resume_linked_unlink(&store, &path, &proof)?;
         } else if exists {
-            reconciler.verify_checkout(&store, &path)?;
+            self.verify_checkout(&store, &path)?;
         }
+        Ok(())
+    }
+
+    pub(crate) fn verify_launch_claim(&self, dir: &str, bucket: Option<&str>) -> io::Result<()> {
+        self.verify_claim(dir, bucket, false)
+    }
+}
+
+fn verify_claims(
+    reconciler: &LinkedRepoReconciler,
+    locks: &repo::RepoLockMap,
+    held_bucket: Option<&str>,
+) -> io::Result<()> {
+    for dir in reconciler.owned.keys() {
+        let bucket = reconciler.existing_bucket(dir)?;
+        let _guard = lock_for_cleanup(locks, bucket.as_deref(), held_bucket)?;
+        reconciler.verify_claim(dir, bucket.as_deref(), true)?;
     }
     Ok(())
 }
@@ -488,7 +530,7 @@ fn lock_for_cleanup(
     }
 }
 
-/// Read-only check before exposing scratch or deleting unrelated session data.
+/// Nonwaiting, read-only preflight before deleting unrelated session data.
 pub(crate) fn verify_linked_subtree(
     stores: &RepoStore,
     agents: &PinnedRoot,
