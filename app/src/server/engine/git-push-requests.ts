@@ -1191,14 +1191,14 @@ async function driveGitPushInner(
           : null;
   const counted = await db
     .transaction(async (tx) => {
-      await assertCoverageFence(tx, probeCoverage(preparedProbe ?? row.command?.probeAuthority));
+      const expectedProbe = preparedProbe ?? row.command?.probeAuthority;
+      await assertCoverageFence(tx, probeCoverage(expectedProbe));
       await assertUserCredentialFence(
         tx,
         row.command ? row.credentialPrincipal : candidateCredential?.principal,
         row.command ? row.credentialUserFence : candidateCredential?.userFence,
       );
-      if (liftLegacy || preparedProbe || row.command?.probeAuthority)
-        await lockProjectRow(tx, row.projectId, "share");
+      if (liftLegacy || expectedProbe) await lockProjectRow(tx, row.projectId, "share");
       if (liftLegacy) {
         await tx
           .select({ id: tasks.id })
@@ -1236,7 +1236,13 @@ async function driveGitPushInner(
       )
         return null;
       const writeCommand = liftLegacy || current.command === null;
-      const { probeAuthority = preparedProbe, ...stored } = current.command ?? {};
+      const { probeAuthority: frozenProbe, ...stored } = current.command ?? {};
+      const probeAuthority = writeCommand ? preparedProbe : frozenProbe;
+      if (
+        probeAuthority &&
+        (!expectedProbe || !probeAuthorityMatches(expectedProbe, probeAuthority))
+      )
+        return null;
       const command = writeCommand ? candidate : (stored as TokenCommand);
       if (!command) return null;
       const parsed = runtimeCommandBodySchema.safeParse(command);

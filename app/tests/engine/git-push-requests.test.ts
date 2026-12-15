@@ -396,96 +396,136 @@ function webRepoSpelling(url: string): string {
 }
 
 describe("git push requests", () => {
-  it("separates the linked GitLab writer from a project-only probe through renewal and refuses a revoked probe", async () => {
-    const { db, pglite } = await createTestDatabase();
-    const verify = vi.mocked(gitCredentials.verifyGitTransportOwner);
-    try {
-      const fixture = await setup(db);
-      const repoUrl = "https://gitlab.example/o/r";
-      const verifiedOwner = {
-        provider: "gitlab",
-        forgeOrigin: new URL(repoUrl).origin,
-        repositoryId: "7",
-      } as const;
-      await db
-        .update(projects)
-        .set({ repoUrl, gitProvider: "gitlab" })
-        .where(eq(projects.id, fixture.projectId));
-      await db.delete(secrets).where(eq(secrets.scopeId, fixture.projectId));
-      await seedProjectGitToken(db, { projectId: fixture.projectId, accountId: fixture.accountId });
-      const readCredential = await resolveGitCredential(db, {
-        projectId: fixture.projectId,
-        op: "provider_read",
-        actor: null,
-      });
-      const userFence = await seedTestUserCredentialFence(db, fixture.userId);
-      const writeCredential = {
-        ...(await sealTestSecret(db, fixture.accountId, "linked-gitlab", gitTokenBinding(repoUrl))),
-        authScheme: "gitlab_oauth" as const,
-        principal: "user:link" as const,
-        expiresAt: new Date(Date.now() + 60_000),
-        authority: null,
-        coverageFence: null,
-        userFence,
-      };
-      setGitCredentialResolverForTests((_db, input) =>
-        Promise.resolve(input.op === "push" ? writeCredential : readCredential),
-      );
-      verify.mockResolvedValue(verifiedOwner);
-      const started = await startCoordinatorPush(db, {
-        taskId: fixture.taskId,
-        origin: "manual",
-        actorUserId: fixture.userId,
-      });
-      if (!started.started) throw new Error(started.reason);
-      await driveGitPush(db, started.pushId, { credential: { kind: "token" } });
-      expect(verify).toHaveBeenCalledWith(
-        db,
-        expect.objectContaining({ credential: readCredential }),
-      );
-      const start = gitPushCalls()[0]?.[1];
-      expect(start).toMatchObject({
-        gitToken: writeCredential.envelope,
-        verifiedOwner,
-        probeCredential: { gitToken: readCredential.envelope, authScheme: "gitlab_private_token" },
-      });
-      expect(start).not.toHaveProperty("probeAuthority");
-      expect(await onlyRow(db)).toMatchObject({
-        credentialUserFence: userFence,
-        command: { probeAuthority: readCredential.authority },
-      });
-      const input = {
-        runtimeId: fixture.runtimeId,
-        pushId: started.pushId,
-        renewalId: crypto.randomUUID(),
-      };
-      expect(await db.transaction((tx) => prepareGitPushCredentialRenewal(tx, input))).toBe(true);
-      await sendGitPushCredentialRenewal(db, input);
-      expect((await onlyRow(db)).renewalCommand?.body).toMatchObject({
-        gitToken: writeCredential.envelope,
-        probeCredential: { gitToken: readCredential.envelope, authScheme: "gitlab_private_token" },
-      });
-      // Replaying the same sealed renewal cannot reacquire an authority the project removed.
-      await db.delete(secrets).where(eq(secrets.scopeId, fixture.projectId));
-      const wire = vi.fn();
-      vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
-        await runSendBoundary(args, () => {
-          wire(args[1]);
+  it.each([false, true])(
+    "separates the linked GitLab writer through renewal and refuses a revoked probe (v35=%s)",
+    async (legacy) => {
+      const { db, pglite } = await createTestDatabase();
+      const verify = vi.mocked(gitCredentials.verifyGitTransportOwner);
+      try {
+        const fixture = await setup(db);
+        const repoUrl = "https://gitlab.example/o/r";
+        const verifiedOwner = {
+          provider: "gitlab",
+          forgeOrigin: new URL(repoUrl).origin,
+          repositoryId: "7",
+        } as const;
+        await db
+          .update(projects)
+          .set({ repoUrl, gitProvider: "gitlab" })
+          .where(eq(projects.id, fixture.projectId));
+        await db.delete(secrets).where(eq(secrets.scopeId, fixture.projectId));
+        await seedProjectGitToken(db, {
+          projectId: fixture.projectId,
+          accountId: fixture.accountId,
         });
-        return {
-          v: RUNTIME_PROTOCOL_VERSION,
-          kind: "commandAck",
-          commandId: "test",
-          accepted: true,
+        const readCredential = await resolveGitCredential(db, {
+          projectId: fixture.projectId,
+          op: "provider_read",
+          actor: null,
+        });
+        const userFence = await seedTestUserCredentialFence(db, fixture.userId);
+        const writeCredential = {
+          ...(await sealTestSecret(
+            db,
+            fixture.accountId,
+            "linked-gitlab",
+            gitTokenBinding(repoUrl),
+          )),
+          authScheme: "gitlab_oauth" as const,
+          principal: "user:link" as const,
+          expiresAt: new Date(Date.now() + 60_000),
+          authority: null,
+          coverageFence: null,
+          userFence,
         };
-      });
-      await sendGitPushCredentialRenewal(db, input);
-      expect(wire).not.toHaveBeenCalled();
-      expect((await onlyRow(db)).credentialPrincipal).toBe("user:link");
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
+        setGitCredentialResolverForTests((_db, input) =>
+          Promise.resolve(input.op === "push" ? writeCredential : readCredential),
+        );
+        verify.mockResolvedValue(verifiedOwner);
+        const started = await startCoordinatorPush(db, {
+          taskId: fixture.taskId,
+          origin: "manual",
+          actorUserId: fixture.userId,
+        });
+        if (!started.started) throw new Error(started.reason);
+        if (legacy) {
+          const row = await onlyRow(db);
+          const command = {
+            type: "GitPush",
+            pushId: row.id,
+            agentId: String(row.coordinatorAgentId),
+            repoUrl,
+            branch: row.branch,
+            prePushHookTimeoutSecs: row.timeoutSeconds,
+            gitToken: writeCredential.envelope,
+            authScheme: writeCredential.authScheme,
+            credentialExpiresAt: writeCredential.expiresAt.toISOString(),
+          };
+          await db
+            .update(gitPushRequests)
+            .set({
+              command: sql`${JSON.stringify(command)}::jsonb`,
+              credentialPrincipal: writeCredential.principal,
+              credentialUserFence: userFence,
+              credentialExpiresAt: writeCredential.expiresAt,
+            })
+            .where(eq(gitPushRequests.id, row.id));
+        }
+        await driveGitPush(db, started.pushId, { credential: { kind: "token" } });
+        expect(verify).toHaveBeenCalledWith(
+          db,
+          expect.objectContaining({ credential: readCredential }),
+        );
+        const start = gitPushCalls()[0]?.[1];
+        expect(start).toMatchObject({
+          gitToken: writeCredential.envelope,
+          verifiedOwner,
+          probeCredential: {
+            gitToken: readCredential.envelope,
+            authScheme: "gitlab_private_token",
+          },
+        });
+        expect(start).not.toHaveProperty("probeAuthority");
+        expect(await onlyRow(db)).toMatchObject({
+          credentialUserFence: userFence,
+          command: { probeAuthority: readCredential.authority },
+        });
+        const input = {
+          runtimeId: fixture.runtimeId,
+          pushId: started.pushId,
+          renewalId: crypto.randomUUID(),
+        };
+        expect(await db.transaction((tx) => prepareGitPushCredentialRenewal(tx, input))).toBe(true);
+        await sendGitPushCredentialRenewal(db, input);
+        expect((await onlyRow(db)).renewalCommand?.body).toMatchObject({
+          gitToken: writeCredential.envelope,
+          probeCredential: {
+            gitToken: readCredential.envelope,
+            authScheme: "gitlab_private_token",
+          },
+        });
+        // Replaying the same sealed renewal cannot reacquire an authority the project removed.
+        await db.delete(secrets).where(eq(secrets.scopeId, fixture.projectId));
+        const wire = vi.fn();
+        vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+          await runSendBoundary(args, () => {
+            wire(args[1]);
+          });
+          return {
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "commandAck",
+            commandId: "test",
+            accepted: true,
+          };
+        });
+        await sendGitPushCredentialRenewal(db, input);
+        expect(wire).not.toHaveBeenCalled();
+        expect((await onlyRow(db)).credentialPrincipal).toBe("user:link");
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
 
   it("lifts only the proven-unsent v35 body, preserving the existing command and owner IDs", async () => {
     const { db, pglite } = await createTestDatabase();
