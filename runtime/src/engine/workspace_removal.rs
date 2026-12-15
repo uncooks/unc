@@ -1,0 +1,213 @@
+//! Descriptor-based teardown after an execution or workspace claim.
+use super::*;
+use std::path::Path;
+
+pub(super) fn verified_binding(
+    url: Option<String>,
+    owner: Option<crate::types::VerifiedRepoOwner>,
+) -> Result<Option<repo::RepoBinding>> {
+    match (url, owner) {
+        (None, None) => Ok(None),
+        (Some(url), Some(owner)) => Ok(Some(repo::RepoBinding::new(
+            &url,
+            owner.provider,
+            &owner.forge_origin,
+            &owner.repository_id,
+        )?)),
+        _ => Err(RuntimeError::Other(
+            "repoUrl and verifiedOwner must be supplied together".into(),
+        )),
+    }
+}
+
+pub(super) fn bucket(relative: &Path) -> Result<&str> {
+    use std::path::Component::Normal;
+    let [Normal(bucket), Normal(agent)] = relative.components().collect::<Vec<_>>()[..] else {
+        return Err(RuntimeError::Other("invalid Git worktree path".into()));
+    };
+    bucket
+        .to_str()
+        .filter(|bucket| is_safe_filename(bucket))
+        .filter(|_| agent.to_str().is_some_and(is_safe_filename))
+        .ok_or_else(|| RuntimeError::Other("invalid Git worktree key".into()))
+}
+
+fn remove_pinned(
+    root: &crate::safe_remove::PinnedRoot,
+    path: &Path,
+    identity: (u64, u64),
+) -> Result<()> {
+    root.remove_dir_all_if_identity(path, identity.0, identity.1)?;
+    Ok(())
+}
+
+pub(super) fn verify_agent_subtree(roots: &CleanupRoots, rel: &Path) -> Result<()> {
+    crate::linked_repos::verify_linked_subtree(&roots.repo_store, &roots.agents, rel)?;
+    Ok(())
+}
+
+pub(super) fn verify_checkout(
+    roots: &CleanupRoots,
+    relative: &Path,
+    expected_bare: Option<&Path>,
+    allow_unbacked: bool,
+) -> Result<crate::safe_remove::PinnedRoot> {
+    let store = &roots.repo_store;
+    let bucket = bucket(relative)?;
+    let abs = roots.worktrees.path().join(relative);
+    if store.root().directory_identity(Path::new("worktrees"))? != Some(roots.worktrees.identity()?)
+    {
+        return Err(RuntimeError::Other("worktree root identity changed".into()));
+    }
+    if let Some(repo) = store.lookup_bucket(bucket)? {
+        if expected_bare.is_some_and(|path| path != repo.layout().bare_path()) {
+            return Err(RuntimeError::Other(
+                "worktree checkout does not match the live Git store".into(),
+            ));
+        }
+        return Ok(store.verify_workspace(&repo, &abs)?);
+    }
+    if allow_unbacked {
+        if let Some(workspace) = store.verify_unbacked_orphan(&abs)? {
+            return Ok(workspace);
+        }
+    }
+    Err(RuntimeError::Other(
+        "no verified Git store for worktree".into(),
+    ))
+}
+
+/// Call with the path claim and its physical store lock held. Path-only
+/// authority can establish confinement, but cannot select a bare clone to
+/// prune without an independent binding or a persisted bare inode.
+pub(super) fn unlink_git_workspace(
+    roots: &CleanupRoots,
+    relative: &Path,
+    binding: Option<&repo::RepoBinding>,
+    expected_bare: Option<&crate::ws_client::DurableRelativePath>,
+    expected_workspace: Option<(u64, u64)>,
+    owner: Option<&CleanupExecutionKey>,
+) -> Result<()> {
+    let store = &roots.repo_store;
+    let bucket = bucket(relative)?;
+    let abs = roots.worktrees.path().join(relative);
+    if store.root().directory_identity(Path::new("worktrees"))? != Some(roots.worktrees.identity()?)
+    {
+        return Err(RuntimeError::Other("worktree root identity changed".into()));
+    }
+    if let Some(binding) = binding {
+        if store.provisional(binding)?.bucket() != bucket {
+            return Err(RuntimeError::Other(
+                "worktree path belongs to a different Git store".into(),
+            ));
+        }
+    }
+    let current_workspace = roots.worktrees.directory_identity(relative)?;
+    let mut proof = store.partial_unlink_proof(&abs)?;
+    if current_workspace.is_none() && proof.is_none() {
+        return Ok(());
+    }
+    if current_workspace.is_some()
+        && expected_workspace.is_some()
+        && current_workspace != expected_workspace
+    {
+        return Err(RuntimeError::Other(
+            "worktree cleanup target replaced".into(),
+        ));
+    }
+    let resolved = match binding {
+        Some(binding) => store.lookup(binding)?,
+        None => store.lookup_bucket(bucket)?,
+    };
+    let Some(resolved) = resolved else {
+        if binding.is_some() || expected_bare.is_some() {
+            return Err(RuntimeError::Other(
+                "no verified Git store for worktree cleanup".into(),
+            ));
+        }
+        if let Some(workspace) = store.verify_unbacked_orphan(&abs)? {
+            remove_pinned(&roots.worktrees, relative, workspace.identity()?)?;
+        }
+        return Ok(());
+    };
+    if resolved.bucket() != bucket {
+        return Err(RuntimeError::Other("resolved Git store changed".into()));
+    }
+    if let Some(bare) = expected_bare {
+        if !RuntimeEngine::durable_root_matches(&roots.repos, bare)
+            || resolved.layout().bare_relative() != Path::new(&bare.relative)
+            || resolved.bare().identity()? != (bare.target_device, bare.target_inode)
+        {
+            return Err(RuntimeError::Other(
+                "worktree cleanup bare identity changed".into(),
+            ));
+        }
+    }
+    let tuple = owner.and_then(|key| {
+        Some((
+            key.agent_id.0.as_str(),
+            key.execution_generation?,
+            key.spawn_incarnation_id?,
+        ))
+    });
+    let workspace = match proof.as_ref() {
+        Some(proof) => {
+            if tuple
+                != Some((
+                    proof.agent_id.as_str(),
+                    proof.execution_generation,
+                    proof.spawn_incarnation_id,
+                ))
+            {
+                return Err(RuntimeError::Other(
+                    "pre-unlink proof belongs to a different execution".into(),
+                ));
+            }
+            store.resume_partial_unlink(&resolved, proof)?
+        }
+        None if current_workspace.is_none() => None,
+        None => {
+            let workspace = store.verify_workspace(&resolved, &abs)?;
+            if Some(workspace.identity()?) != current_workspace {
+                return Err(RuntimeError::Other(
+                    "worktree cleanup target replaced".into(),
+                ));
+            }
+            if let Some((agent, generation, incarnation)) = tuple {
+                proof = Some(store.record_pre_unlink(
+                    &resolved,
+                    &abs,
+                    agent,
+                    generation,
+                    incarnation,
+                )?);
+                if proof.as_ref().map(|p| p.workspace_identity) != current_workspace {
+                    return Err(RuntimeError::Other(
+                        "worktree cleanup target replaced".into(),
+                    ));
+                }
+            }
+            Some(workspace)
+        }
+    };
+    if let Some(workspace) = workspace {
+        remove_pinned(&roots.worktrees, relative, workspace.identity()?)?;
+    }
+    // Revalidate the store after unlink and use its pinned descriptor. Never
+    // invoke Git on a same-name repository installed during the removal.
+    if (binding.is_some() || expected_bare.is_some())
+        && (current_workspace.is_some() || proof.is_some())
+    {
+        let current = store
+            .lookup_bucket(bucket)?
+            .ok_or_else(|| RuntimeError::Other("Git store vanished before prune".into()))?;
+        if current.marker() != resolved.marker() {
+            return Err(RuntimeError::Other("Git store changed before prune".into()));
+        }
+        store.prune_absent_workspace(&current, &abs)?;
+    }
+    if let Some(proof) = proof {
+        store.finish_partial_unlink(&proof)?;
+    }
+    Ok(())
+}

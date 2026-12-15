@@ -76,6 +76,10 @@ import {
 } from "@/server/engine/user-signals";
 import { listBranchCommitsCommand } from "@/server/runtime/commands";
 import {
+  executionGitRepository,
+  sameVerifiedGitRepository,
+} from "@/server/git/verified-repository-owner";
+import {
   listBranchCommitsResultSchema,
   MAX_BRANCH_COMMITS,
   type ListBranchCommitsResult,
@@ -280,11 +284,18 @@ async function insertCommitArtifactReconcile(
     .where(eq(taskStates.taskId, input.taskId))
     .limit(1);
   if (!origin) throw new Error(`Task ${input.taskId} has no lifecycle projection`);
+  const [agent] = await tx
+    .select({ executionRepo: agents.executionRepo })
+    .from(agents)
+    .where(and(eq(agents.taskId, input.taskId), eq(agents.id, input.agentId)))
+    .limit(1);
+  const repository = executionGitRepository(agent?.executionRepo ?? null);
   const payload: ReconcilePayload = {
     agentId: input.agentId,
     branch: input.branch,
     baseBranch: input.baseBranch,
     observedHead: input.head.toLowerCase(),
+    ...(repository ? { repository } : {}),
   };
   const armed = await armOriginKeyEffects(
     tx,
@@ -743,6 +754,7 @@ async function handleCommitArtifactReconcileEffectInner(
       taskId: agents.taskId,
       runtimeId: agents.runtimeId,
       executionGeneration: agents.executionGeneration,
+      executionRepo: agents.executionRepo,
     })
     .from(agents)
     .where(eq(agents.id, agentId))
@@ -763,6 +775,18 @@ async function handleCommitArtifactReconcileEffectInner(
   if (!owner?.repoUrl) {
     return { outcome: "failed", error: "commit artifact reconcile repository is unavailable" };
   }
+  const currentRepository = executionGitRepository(agent?.executionRepo ?? null);
+  // Generation zero has no superseded execution to confuse with an old
+  // branch notice. With no frozen binding, never infer authority after reset.
+  const repository =
+    payload.repository ?? (agent?.executionGeneration === 0 ? currentRepository : null);
+  if (
+    agent?.taskId !== effect.taskId ||
+    !repository ||
+    !currentRepository ||
+    !sameVerifiedGitRepository(repository, currentRepository)
+  )
+    return { outcome: "failed", error: "commit artifact repository identity unavailable" };
   const defer = async (): Promise<EffectHandlerResult> => {
     const deferred = await db.transaction(async (tx) => {
       const lease = await lockActiveEffectLeaseForCommit(tx, {
@@ -781,7 +805,7 @@ async function handleCommitArtifactReconcileEffectInner(
   };
   await captureEffectExternalOperation("ListBranchCommits", owner.externalAdmission);
   await assertEffectExternalOperation("ListBranchCommits");
-  const resolution = await resolveRepoRuntimeTarget(db, owner.task, agent ?? null);
+  const resolution = await resolveRepoRuntimeTarget(db, owner.task, agent);
   if (resolution.outcome !== "available") {
     return defer();
   }
@@ -792,7 +816,6 @@ async function handleCommitArtifactReconcileEffectInner(
     branch: payload.branch,
   });
 
-  const repoUrl = owner.repoUrl;
   let reply: ListBranchCommitsResult;
   try {
     reply = await runEffectExternalOperation("ListBranchCommits", null, async () => {
@@ -803,7 +826,7 @@ async function handleCommitArtifactReconcileEffectInner(
         resolution.target,
         listBranchCommitsCommand({
           agentId: String(agentId),
-          repoUrl,
+          ...repository,
           branch: payload.branch,
           ...(baseBranch === null ? {} : { baseBranch }),
           knownShas: reconcileKnownShas(existing),
@@ -877,12 +900,25 @@ async function handleCommitArtifactReconcileEffectInner(
         // commits, and a rebase onto the new base can leave the head where it
         // was, so the head fence alone would let it through.
         const currentBase = await currentReconcileBaseBranch(ownerTx, effect.taskId);
+        const [currentAgent] = await ownerTx
+          .select({
+            executionRepo: agents.executionRepo,
+            executionGeneration: agents.executionGeneration,
+            runtimeId: agents.runtimeId,
+          })
+          .from(agents)
+          .where(and(eq(agents.id, agentId), eq(agents.taskId, effect.taskId)))
+          .for("share")
+          .limit(1);
+        const applyRepository = executionGitRepository(currentAgent?.executionRepo ?? null);
         const staleReason =
-          journalHead !== null && journalHead !== reply.resolvedHead.toLowerCase()
-            ? "the branch moved while its commits were being listed"
-            : currentBase !== baseBranch
-              ? "the base changed while its commits were being listed"
-              : null;
+          !applyRepository || !sameVerifiedGitRepository(repository, applyRepository)
+            ? "the repository changed while its commits were being listed"
+            : journalHead !== null && journalHead !== reply.resolvedHead.toLowerCase()
+              ? "the branch moved while its commits were being listed"
+              : currentBase !== baseBranch
+                ? "the base changed while its commits were being listed"
+                : null;
         if (staleReason !== null) {
           const lease = await lockActiveEffectLeaseForCommit(ownerTx, {
             id: effect.id,
@@ -1112,23 +1148,12 @@ async function handleCommitArtifactReconcileEffectInner(
               changed = true;
             }
             // Fresh commit rows need a push even when their monitor signal arrives later.
-            if (agent) {
-              const [current] = await ownerTx
-                .select({ executionRepo: agents.executionRepo })
-                .from(agents)
-                .where(
-                  and(
-                    eq(agents.id, agentId),
-                    eq(agents.taskId, effect.taskId),
-                    eq(agents.runtimeId, resolution.target.runtimeId),
-                    eq(agents.executionGeneration, agent.executionGeneration),
-                  ),
-                )
-                .for("share")
-                .limit(1);
-              if (current && !executionRepoIsReadOnly(current)) {
-                await ownerTx.update(tasks).set({ dirty: true }).where(eq(tasks.id, effect.taskId));
-              }
+            if (
+              currentAgent?.runtimeId === resolution.target.runtimeId &&
+              currentAgent.executionGeneration === agent.executionGeneration &&
+              !executionRepoIsReadOnly(currentAgent)
+            ) {
+              await ownerTx.update(tasks).set({ dirty: true }).where(eq(tasks.id, effect.taskId));
             }
             await recordTaskCardUpsert(ownerTx, reservation.card);
           }

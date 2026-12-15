@@ -32,14 +32,22 @@ import {
 
 describe("commands", () => {
   it("prepares a repository with sealed credentials and no agent identity", () => {
-    const command = prepareRepoCommand("https://github.com/o/r", {
-      envelope: TEST_SEALED_ENVELOPE,
-      authScheme: "github_token",
-      principal: "pat",
-      expiresAt: null,
-      coverageFence: null,
-      authority: null,
-    });
+    const command = prepareRepoCommand(
+      "https://github.com/o/r",
+      {
+        envelope: TEST_SEALED_ENVELOPE,
+        authScheme: "github_token",
+        principal: "pat",
+        expiresAt: null,
+        coverageFence: null,
+        authority: null,
+      },
+      {
+        provider: "github",
+        forgeOrigin: "https://github.com",
+        repositoryId: "123",
+      },
+    );
     expect(runtimeCommandBodySchema.parse(command)).toEqual(command);
     expect(command).not.toHaveProperty("agentId");
     expect(runtimeCommandBodySchema.safeParse({ ...command, authScheme: null }).success).toBe(

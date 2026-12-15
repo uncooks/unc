@@ -1,3 +1,4 @@
+import { importExecutionRepoOwner } from "@/server/engine/execution-repo-owner-import";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { insertFixtureCredential } from "../helpers/fixture-authority";
@@ -188,6 +189,27 @@ describe("canonical first-start assignment outbox", () => {
         withWorker: false,
         coordinatorState: "unknown",
       });
+      const legacyRepo = {
+        kind: "git",
+        projectId: s.projectId,
+        repoUrl: "https://github.com/o/r",
+        gitProvider: "github",
+        defaultBranch: "main",
+        readOnly: false,
+      } as const;
+      const verifiedOwner = {
+        provider: "github",
+        forgeOrigin: "https://github.com",
+        repositoryId: "123",
+      } as const;
+      await db.update(projects).set({ forgeRepoId: "123" }).where(eq(projects.id, s.projectId));
+      await db
+        .update(agents)
+        .set({
+          executionProjectId: s.projectId,
+          executionRepo: { ...legacyRepo, effectiveRepoUrl: legacyRepo.repoUrl, verifiedOwner },
+        })
+        .where(eq(agents.id, s.coordinator.id));
       await db.insert(taskChannels).values({
         taskId: s.taskId,
         provider: "fixture",
@@ -303,6 +325,20 @@ describe("canonical first-start assignment outbox", () => {
         .update(runtimes)
         .set({ activeConnectionId: "connection-b", activeConnectionSeq: 2 })
         .where(eq(runtimes.id, runtimeId));
+      const bucket = "github.com-o-r";
+      const worktreePath = `/repos/worktrees/${bucket}/${coordinator.id}`;
+      const [parked] = await db
+        .update(agents)
+        .set({
+          executionRepo: legacyRepo,
+          worktreePath,
+          pid: null,
+        })
+        .where(eq(agents.id, coordinator.id))
+        .returning();
+      if (!parked) throw new Error("Missing parked coordinator");
+      // Current forge identity is not part of the retained command receipt.
+      await db.update(projects).set({ forgeRepoId: "456" }).where(eq(projects.id, s.projectId));
       const [startedTask] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
       if (!startedTask) throw new Error("started task missing");
       await expect(
@@ -317,6 +353,23 @@ describe("canonical first-start assignment outbox", () => {
       ]);
       expect(hooks.sentPayloads).toEqual([assignmentPayload.text]);
 
+      await expect(
+        importExecutionRepoOwner(db, {
+          runtimeId,
+          taskId: s.taskId,
+          agentId: coordinator.id,
+          executionGeneration: parked.executionGeneration,
+          spawnIncarnationId: parked.turnIncarnationId,
+          worktreePath,
+          volume: {
+            bucket,
+            repoUrl: legacyRepo.repoUrl,
+            originUrl: legacyRepo.repoUrl,
+            ...verifiedOwner,
+            worktreePaths: [worktreePath],
+          },
+        }),
+      ).resolves.toBe("imported");
       await expect(
         executeCanonicalFirstStart(db, { ...input, task: startedTask }),
       ).resolves.toMatchObject({ agentId: coordinator.id, replayed: true });

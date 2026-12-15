@@ -1,3 +1,4 @@
+import type { VerifiedRepositoryOwner } from "@/server/git/verified-repository-owner";
 import { z } from "zod";
 import { registerRuntimePolicyError } from "@/server/replica/runtime-policy-errors";
 import {
@@ -7,6 +8,7 @@ import {
   type RuntimeDispatchFence,
 } from "./dispatch-policy";
 import type { GitAuthScheme, ResolvedGitCredential } from "@/server/git/credentials";
+import type { VerifiedGitRepository } from "@/server/git/verified-repository-owner";
 import type { CoverageFence } from "@/lib/connection-label";
 import { runtimeEnvBinding, type SealedEnvelope } from "@/lib/sealed-secret";
 import { requireSecretBinding } from "@/server/kbs/bindings";
@@ -202,6 +204,8 @@ export function opencodeAuthCommand(
 export const OPENCODE_AUTH_TIMEOUT_MS = 60_000;
 
 export interface GitConfigInput {
+  /** Required at wire dispatch; retained inputs may predate ownership evidence. */
+  verifiedOwner?: VerifiedRepositoryOwner;
   repoUrl: string;
   gitToken?: SealedEnvelope | null;
   authScheme: GitAuthScheme | null;
@@ -237,6 +241,8 @@ export interface GitConfigInput {
  * of letting the runtime derive one from the URL.
  */
 export interface LinkedRepoInput {
+  /** Required at wire dispatch; retained inputs may predate ownership evidence. */
+  verifiedOwner?: VerifiedRepositoryOwner;
   dirName: string;
   repoUrl: string;
   gitToken?: SealedEnvelope | null;
@@ -344,16 +350,18 @@ export function spawnAgentCommand(opts: {
   };
 }
 
-function wireGitConfig(gitConfig: GitConfigInput): GitConfigInput {
-  const wire = { ...gitConfig };
+function wireGitConfig(gitConfig: GitConfigInput) {
+  if (!gitConfig.verifiedOwner) throw new Error("Spawn repository owner is missing");
+  const wire = { ...gitConfig, verifiedOwner: gitConfig.verifiedOwner };
   delete wire.coverageFence;
   delete wire.expiresAt;
   delete wire.credentialProjectId;
   return wire;
 }
 
-function wireLinkedRepo(repo: LinkedRepoInput): LinkedRepoInput {
-  const wire = { ...repo };
+function wireLinkedRepo(repo: LinkedRepoInput) {
+  if (!repo.verifiedOwner) throw new Error("Linked repository owner is missing");
+  const wire = { ...repo, verifiedOwner: repo.verifiedOwner };
   delete wire.coverageFence;
   delete wire.expiresAt;
   delete wire.credentialProjectId;
@@ -436,14 +444,9 @@ export function worktreeStatusCommand(
   };
 }
 
-export function inspectGitMergeCommand(input: {
-  agentId: string;
-  repoUrl: string;
-  submittedSha: string;
-  acceptedHeadSha?: string;
-  mergeSha: string;
-  canonicalBranchRef?: string;
-}): Extract<RuntimeCommandBody, { type: "InspectGitMerge" }> {
+export function inspectGitMergeCommand(
+  input: Omit<Extract<RuntimeCommandBody, { type: "InspectGitMerge" }>, "type">,
+): Extract<RuntimeCommandBody, { type: "InspectGitMerge" }> {
   return { type: "InspectGitMerge", ...input };
 }
 
@@ -460,23 +463,21 @@ export function inspectGitMergeCommand(input: {
  * in `known`, which is what lets a row whose commit is unreachable but not yet
  * pruned still be recognised.
  */
-export function listBranchCommitsCommand(input: {
-  agentId: string;
-  repoUrl: string;
-  branch: string;
-  baseBranch?: string;
-  knownShas: string[];
-}): Extract<RuntimeCommandBody, { type: "ListBranchCommits" }> {
+export function listBranchCommitsCommand(
+  input: Omit<Extract<RuntimeCommandBody, { type: "ListBranchCommits" }>, "type">,
+): Extract<RuntimeCommandBody, { type: "ListBranchCommits" }> {
   return { type: "ListBranchCommits", ...input };
 }
 
 export function prepareRepoCommand(
   repoUrl: string,
   credential: ResolvedGitCredential,
+  verifiedOwner: VerifiedRepositoryOwner,
 ): Extract<RuntimeCommandBody, { type: "PrepareRepo" }> {
   return {
     type: "PrepareRepo",
     repoUrl,
+    verifiedOwner,
     gitToken: credential.envelope,
     authScheme: credential.authScheme,
   };
@@ -484,7 +485,7 @@ export function prepareRepoCommand(
 
 export function fetchRepoCommand(
   agentId: string,
-  repoUrl: string,
+  repository: VerifiedGitRepository,
   credential: ResolvedGitCredential,
   branch?: string,
   deadlineMs?: number,
@@ -494,7 +495,7 @@ export function fetchRepoCommand(
     ...(deadlineMs === undefined ? {} : { deadlineMs }),
     ...(branch === undefined ? {} : { branch }),
     agentId,
-    repoUrl,
+    ...repository,
     gitToken: credential.envelope,
     authScheme: credential.authScheme,
   };
@@ -518,23 +519,12 @@ export function stopAgentCommand(
 }
 
 /**
- * Remove a worktree directory. Pass `repoUrl` when it is known so the runtime can
- * prune the bare repo's worktree metadata as well; pass `null`/`undefined` for an
- * orphan (project row deleted, `hasGitdir: false`) or a repo-less project's
- * scratch workspace, where there is no bare repo to prune and the runtime
- * unlinks directly.
- *
- * The spread is a TRUTHINESS check, not `!== undefined`: a repo-less project's
- * column is `null`, and `protocol.ts` types the field `z.string().min(1)` —
- * emitting `repoUrl: null` (or `""`) would fail validation before the command
- * ever left the process.
- *
- * The runtime confines `worktreePath` to `<repos_dir>/worktrees/` after resolving
- * symlinks and rejects anything outside it — see the schema comment in
- * `protocol.ts`. Do not treat this as a general-purpose delete.
+ * Remove an opaque runtime-reported path. A qualified request must include the
+ * verified owner and effective endpoint together. The runtime verifies the
+ * physical store and the workspace before deleting or pruning anything.
  */
 export function removeWorktreeCommand(
-  repoUrl: string | null | undefined,
+  repository: { repoUrl: string; verifiedOwner: VerifiedRepositoryOwner } | undefined,
   worktreePath: string,
   expectedOwner: {
     agentId: string;
@@ -544,7 +534,7 @@ export function removeWorktreeCommand(
 ): RuntimeCommandBody {
   return {
     type: "RemoveWorktree",
-    ...(repoUrl ? { repoUrl } : {}),
+    ...repository,
     worktreePath,
     expectedAgentId: expectedOwner.agentId,
     expectedExecutionGeneration: expectedOwner.executionGeneration,
@@ -589,15 +579,8 @@ export function cleanWorktreeCommand(input: {
  * there is no surviving agent row. Row-derived cleanup must use
  * {@link removeWorktreeCommand} with an exact owner snapshot.
  */
-export function removeOrphanWorktreeCommand(
-  repoUrl: string | null | undefined,
-  worktreePath: string,
-): RuntimeCommandBody {
-  return {
-    type: "RemoveWorktree",
-    ...(repoUrl ? { repoUrl } : {}),
-    worktreePath,
-  };
+export function removeOrphanWorktreeCommand(worktreePath: string): RuntimeCommandBody {
+  return { type: "RemoveWorktree", worktreePath };
 }
 
 export function listRetainedMetadataCommand(cursor?: string): RuntimeCommandBody {
@@ -630,8 +613,10 @@ export function reconcileRetainedMetadataCommand(
  * override of ~300s on `sendRuntimeCommand`.
  */
 export function listWorktreesCommand(
-  opts: {
-    repoUrl?: string;
+  opts: (
+    | { repoUrl?: never; verifiedOwner?: never }
+    | { repoUrl: string; verifiedOwner: VerifiedRepositoryOwner }
+  ) & {
     includeSizes?: boolean;
     pageSize?: number;
     cursor?: string;
@@ -640,7 +625,7 @@ export function listWorktreesCommand(
 ): RuntimeCommandBody {
   return {
     type: "ListWorktrees",
-    ...(opts.repoUrl !== undefined && { repoUrl: opts.repoUrl }),
+    ...(opts.repoUrl !== undefined && { repoUrl: opts.repoUrl, verifiedOwner: opts.verifiedOwner }),
     ...(opts.includeSizes !== undefined && { includeSizes: opts.includeSizes }),
     pageSize: opts.pageSize ?? LIST_WORKTREES_MAX_PAGE_SIZE,
     ...(opts.cursor !== undefined && { cursor: opts.cursor }),
@@ -649,21 +634,28 @@ export function listWorktreesCommand(
 }
 
 /**
- * Permanently delete an agent's Claude CLI session transcript directory on its
- * owning runtime. The runtime reconstructs the worktree cwd from `repoUrl` +
- * `agentId` and confines the delete to `<claude-config>/projects/`. Sent only
- * from permanent-delete paths (task-data retention, project delete) — never
- * normal terminal teardown, since a resumed task replays that transcript.
- *
- * A `null` `repoUrl` (repo-less project) is not "unknown" — it SELECTS the
- * scratch-workspace layout the runtime must hash instead. Omitting the field is
- * how that is expressed on the wire; see the `protocol.ts` schema comment.
+ * Retire the exact execution's persisted session and artifacts. The path is
+ * an opaque hint; the runtime uses durable evidence, not a prospective cwd.
  */
-export function purgeAgentSessionCommand(
-  repoUrl: string | null | undefined,
-  agentId: string,
-): RuntimeCommandBody {
-  return { type: "PurgeAgentSession", ...(repoUrl ? { repoUrl } : {}), agentId };
+export function purgeAgentSessionCommand(input: {
+  agentId: string;
+  taskId: string;
+  executionGeneration: number;
+  spawnIncarnationId: string;
+  worktreePath?: string;
+  repoUrl?: string | null;
+  verifiedOwner?: VerifiedRepositoryOwner;
+}): RuntimeCommandBody {
+  return {
+    type: "PurgeAgentSession",
+    agentId: input.agentId,
+    taskId: input.taskId,
+    expectedExecutionGeneration: input.executionGeneration,
+    expectedSpawnIncarnationId: input.spawnIncarnationId,
+    ...(input.worktreePath ? { worktreePath: input.worktreePath } : {}),
+    ...(input.repoUrl ? { repoUrl: input.repoUrl } : {}),
+    ...(input.verifiedOwner ? { verifiedOwner: input.verifiedOwner } : {}),
+  };
 }
 
 export function sendInputCommand(

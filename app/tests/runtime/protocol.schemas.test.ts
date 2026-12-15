@@ -32,13 +32,7 @@ import { describe, expect, it } from "vitest";
 import { ulid } from "ulid";
 import { TEST_CONNECTION_ID } from "../helpers/runtime-signal";
 import { TEST_SEALED_ENVELOPE } from "../fixtures/sealed-envelope";
-import {
-  gitPushCommand,
-  inspectGitMergeCommand,
-  listBranchCommitsCommand,
-  sendInputCommand,
-  listWorktreesCommand,
-} from "@/server/runtime/commands";
+import { sendInputCommand, listWorktreesCommand } from "@/server/runtime/commands";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { derivedWireCommandId } from "@/server/runtime/derived-command-id";
@@ -47,6 +41,12 @@ const exact = {
   expectedExecutionGeneration: 7,
   expectedSpawnIncarnationId: "00000000-0000-4000-8000-000000000007",
 };
+const exampleOwner = {
+  provider: "github",
+  forgeOrigin: "https://example.com",
+  repositoryId: "42",
+} as const;
+const exampleTestOwner = { ...exampleOwner, forgeOrigin: "https://example.test" };
 
 const commands = [
   { type: "SendInput", agentId: "1", text: "hello" },
@@ -489,13 +489,15 @@ describe("MCP own-key wire records", () => {
 
 describe("git merge lineage runtime contract", () => {
   it("accepts merge-parent derivation and canonical branch evidence", () => {
-    const command = inspectGitMergeCommand({
+    const command = {
+      type: "InspectGitMerge",
       agentId: "42",
       repoUrl: "https://example.test/project.git",
+      verifiedOwner: exampleTestOwner,
       submittedSha: "a".repeat(40),
       mergeSha: "b".repeat(40),
       canonicalBranchRef: "refs/heads/unc/goal/coordinator",
-    });
+    };
     expect(runtimeCommandBodySchema.parse(command)).toEqual(command);
     expect(
       gitMergeLineageResultSchema.parse({
@@ -517,6 +519,7 @@ describe("git merge lineage runtime contract", () => {
         type: "InspectGitMerge",
         agentId: "42",
         repoUrl: "https://example.test/project.git",
+        verifiedOwner: exampleTestOwner,
         submittedSha: "a".repeat(40),
         mergeSha: "b".repeat(40),
         canonicalBranchRef: "refs/tags/unrelated",
@@ -534,12 +537,14 @@ describe("git merge lineage runtime contract", () => {
     ).toBe(false);
   });
   it("requires a bounded repository URL when listing branch commits", () => {
-    const command = listBranchCommitsCommand({
+    const command = {
+      type: "ListBranchCommits",
       agentId: "42",
       repoUrl: "https://example.test/project.git",
+      verifiedOwner: exampleTestOwner,
       branch: "unc/task/coordinator",
       knownShas: [],
-    });
+    };
     expect(runtimeCommandBodySchema.parse(command)).toEqual(command);
     const withoutRepo = Object.fromEntries(
       Object.entries(command).filter(([key]) => key !== "repoUrl"),
@@ -552,20 +557,18 @@ describe("git merge lineage runtime contract", () => {
   });
 
   it("pushes a repository branch without a process identity", () => {
-    const command = gitPushCommand(
-      "42",
-      "https://example.test/project.git",
-      {
-        envelope: TEST_SEALED_ENVELOPE,
-        authScheme: "github_token",
-        principal: "pat",
-        expiresAt: null,
-        coverageFence: null,
-        authority: null,
-      },
-      "unc/task/coordinator",
-      { pushId: "01JPUSH000000000000000000A", prePushHookTimeoutSecs: 600 },
-    );
+    const command = {
+      type: "GitPush",
+      agentId: "42",
+      repoUrl: "https://example.test/project.git",
+      verifiedOwner: exampleTestOwner,
+      gitToken: TEST_SEALED_ENVELOPE,
+      authScheme: "github_token",
+      credentialExpiresAt: null,
+      branch: "unc/task/coordinator",
+      pushId: "01JPUSH000000000000000000A",
+      prePushHookTimeoutSecs: 600,
+    };
     expect(runtimeCommandBodySchema.parse(command)).toEqual(command);
     expect(
       runtimeCommandBodySchema.safeParse({ ...command, prePushHookTimeoutSecs: 7201 }).success,
@@ -650,20 +653,18 @@ const entry = {
 describe("protocol v11 ListWorktrees pagination", () => {
   it("builds the default 512-record first page and preserves an opaque cursor", () => {
     expect(listWorktreesCommand()).toEqual({ type: "ListWorktrees", pageSize: 512 });
-    const command = listWorktreesCommand({
-      repoUrl: "https://example.com/repo.git",
-      includeSizes: false,
-      pageSize: 17,
-      cursor: "opaque:page:2",
-    });
-    expect(command).toEqual({
+    const command = {
       type: "ListWorktrees",
       repoUrl: "https://example.com/repo.git",
+      verifiedOwner: exampleOwner,
       includeSizes: false,
       pageSize: 17,
       cursor: "opaque:page:2",
-    });
-    expect(runtimeCommandBodySchema.safeParse(command).success).toBe(true);
+    };
+    expect(runtimeCommandBodySchema.parse(command)).toEqual(command);
+    expect(
+      runtimeCommandBodySchema.safeParse({ ...command, verifiedOwner: undefined }).success,
+    ).toBe(false);
   });
 
   it("requires pageSize in 1..512 and caps cursor UTF-8 bytes at 2 KiB", () => {
@@ -834,7 +835,7 @@ describe("protocol.ts — ExportAgentSession", () => {
     agentId: "42",
     adapter: "codex" as const,
     sessionId: "0198f4b2-1234",
-    repoUrl: "git@example.com:acme/app.git",
+    repoUrl: "https://example.com/acme/app.git",
     exportId: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
     eventsUrl: "http://127.0.0.1:3000/api/session-export/x/events?token=t",
     uploadUrl: "http://127.0.0.1:3000/api/session-export/x?token=t",
@@ -1081,6 +1082,7 @@ describe("code-target checkout and push contracts", () => {
       spawnIncarnationId: "00000000-0000-4000-8000-000000000004",
       gitConfig: {
         repoUrl: "https://example.com/repo.git",
+        verifiedOwner: exampleOwner,
         authScheme: null,
         worktree: { type: "Branch", ...base, ...fields },
       },
@@ -1202,11 +1204,17 @@ describe("code-target checkout and push contracts", () => {
     const credential =
       type === "GitPush"
         ? { gitToken: null, authScheme: null, credentialExpiresAt: null }
-        : { sshPrivateKey: TEST_SEALED_ENVELOPE };
+        : {
+            ...exact,
+            taskId: "task-1",
+            worktreePath: "/repos/worktrees/repo/42",
+            sshPrivateKey: TEST_SEALED_ENVELOPE,
+          };
     const command = {
       type,
       agentId: "42",
       repoUrl: "https://example.com/repo.git",
+      verifiedOwner: exampleOwner,
       branch: "feature/pr",
       pushId: "push:1",
       prePushHookTimeoutSecs: 60,
@@ -1417,6 +1425,7 @@ describe("mergeability verification protocol", () => {
       type: "InspectGitMergeability",
       agentId: "1",
       repoUrl: "https://github.com/o/r",
+      verifiedOwner: { ...exampleOwner, forgeOrigin: "https://github.com" },
       branch: "feature",
       baseBranch: "main",
       expectedHeadSha: "a".repeat(40),

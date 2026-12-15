@@ -385,6 +385,7 @@ async function runStopBoundary(
   leaseToken: string,
   now?: Date,
   dispatch?: () => void,
+  recordDispatch = true,
 ): Promise<void> {
   const payload = runtimeStopPayloadSchema.parse(effect.payload);
   const runtimeId = effect.runtimeId;
@@ -449,7 +450,10 @@ async function runStopBoundary(
             : eq(agents.worktreePath, workspaceRetention.worktreePath),
           invalidationCleanup === undefined
             ? undefined
-            : eq(agents.errorType, "execution_repo_invalidated"),
+            : and(
+                eq(agents.errorType, "execution_repo_invalidated"),
+                eq(agents.worktreePath, invalidationCleanup.worktreePath),
+              ),
           goalAcceptanceFreezeToken === undefined
             ? undefined
             : eq(agents.goalAcceptanceFreezeToken, goalAcceptanceFreezeToken),
@@ -509,25 +513,34 @@ async function runStopBoundary(
       "applied"
     )
       throw new RuntimeStopLeaseLostError();
-    const result = await markDispatched(
-      tx,
-      { id: effect.id, leaseToken },
-      { runtimeId: authority.runtimeId, connectionSeq: authority.activeConnectionSeq },
-    );
-    if (result.outcome === "lost_lease") throw new RuntimeStopLeaseLostError();
+    if (recordDispatch) {
+      const result = await markDispatched(
+        tx,
+        { id: effect.id, leaseToken },
+        { runtimeId: authority.runtimeId, connectionSeq: authority.activeConnectionSeq },
+      );
+      if (result.outcome === "lost_lease") throw new RuntimeStopLeaseLostError();
+    }
     dispatch?.();
-    return result;
   });
 }
 const runtimeStopPolicy = defineDispatchPolicy(
   "runtime-stop",
-  effectDispatchWitnessSchema.extend({ now: z.date().optional() }),
+  effectDispatchWitnessSchema.extend({ now: z.date().optional(), cleanup: z.boolean().optional() }),
   async ({ db, authority }, args, dispatch) => {
     return withUnsentDispatchContention(
       "runtime stop policy",
       async (dispatch) => {
         const effect = await loadDispatchEffect(db, args);
-        await runStopBoundary(db, authority, effect, args.leaseToken, args.now, dispatch);
+        await runStopBoundary(
+          db,
+          authority,
+          effect,
+          args.leaseToken,
+          args.now,
+          dispatch,
+          args.cleanup !== true,
+        );
       },
       dispatch,
     );
@@ -785,43 +798,73 @@ export async function handleRuntimeStopEffect(
         return { outcome: "settled" };
       }
       if (invalidationCleanup !== undefined) {
+        if (spawnIncarnationId === null) return { outcome: "lost_lease" };
+        const cleanupFence = runtimeStopPolicy.fence(
+          { db, authority },
+          { ...stopArgs, cleanup: true },
+        );
         try {
-          await sendRuntimeCommand(
-            runtimeId,
-            removeWorktreeCommand(
-              invalidationCleanup.repoUrl ?? undefined,
-              invalidationCleanup.worktreePath,
-              {
+          if (invalidationCleanup.worktreePath !== "")
+            await sendRuntimeCommand(
+              runtimeId,
+              removeWorktreeCommand(undefined, invalidationCleanup.worktreePath, {
                 agentId: effect.agentId,
                 executionGeneration,
-                spawnIncarnationId: effect.spawnIncarnationId,
-              },
-            ),
-            undefined,
-            authority,
-            wireCommandId(effect.id, "remove-worktree"),
-          );
+                spawnIncarnationId,
+              }),
+              undefined,
+              authority,
+              wireCommandId(effect.id, "remove-worktree"),
+              undefined,
+              cleanupFence,
+            );
+          if (invalidationCleanup.purgeSession) {
+            await sendRuntimeCommand(
+              runtimeId,
+              purgeAgentSessionCommand({
+                agentId: effect.agentId,
+                taskId: effect.taskId,
+                executionGeneration,
+                spawnIncarnationId,
+                worktreePath: invalidationCleanup.worktreePath,
+                repoUrl:
+                  invalidationCleanup.verifiedOwner || invalidationCleanup.worktreePath
+                    ? invalidationCleanup.repoUrl
+                    : null,
+                verifiedOwner: invalidationCleanup.verifiedOwner,
+              }),
+              undefined,
+              authority,
+              wireCommandId(effect.id, "purge-session"),
+              undefined,
+              cleanupFence,
+            );
+          }
         } catch (error) {
-          if (!(error instanceof CommandAckRejectedError)) throw error;
-          if (error.errorCode === "cleanup_permission_denied") {
+          if (error instanceof RuntimeStopLeaseLostError) return { outcome: "lost_lease" };
+          if (
+            error instanceof CommandAckRejectedError &&
+            error.errorCode === "cleanup_permission_denied"
+          )
             return {
               outcome: "compensated",
               error: `${CLEANUP_PERMISSION_DENIED_PREFIX}${error.ackError}`,
             };
-          }
-          return { outcome: "retryable", error: reportPublicFailure(error, "runtime-stop") };
+          // Both subcommands have stable identities and runtime receipts. Do not
+          // resolve an uncertain purge from StopAgent ACK/exit evidence.
+          return {
+            outcome: "retryable",
+            error: reportRuntimeDispatchFailure(error, "runtime-stop"),
+          };
         }
-        if (invalidationCleanup.purgeSession) {
-          await sendRuntimeCommand(
-            runtimeId,
-            purgeAgentSessionCommand(invalidationCleanup.repoUrl, effect.agentId),
-            undefined,
-            authority,
-            wireCommandId(effect.id, "purge-session"),
-          );
-        }
-        const projected = await authority.runFenced(db, (tx) =>
-          tx
+
+        const settled = await authority.runFenced(db, async (tx) => {
+          await tx
+            .select({ id: tasks.id })
+            .from(tasks)
+            .where(eq(tasks.id, effect.taskId))
+            .for(TASK_ROW_LOCK);
+          const projected = await tx
             .update(agents)
             .set({
               worktreePath: "",
@@ -840,31 +883,29 @@ export async function handleRuntimeStopEffect(
                 eq(agents.taskId, effect.taskId),
                 eq(agents.runtimeId, runtimeId),
                 eq(agents.executionGeneration, invalidationCleanup.supersedingExecutionGeneration),
-                spawnIncarnationId === null
-                  ? isNull(agents.turnIncarnationId)
-                  : eq(agents.turnIncarnationId, spawnIncarnationId),
+                eq(agents.turnIncarnationId, spawnIncarnationId),
                 eq(agents.errorType, "execution_repo_invalidated"),
                 eq(agents.worktreePath, invalidationCleanup.worktreePath),
               ),
             )
-            .returning(),
-        );
-        if (projected?.length !== 1) {
-          return {
-            outcome: "ambiguous",
-            detail: {
-              kind: "runtime_owner_changed_during_dispatch",
-              summary: "execution invalidation cleanup was accepted after its owner changed",
-              context: {
-                runtimeId,
-                agentId: effect.agentId,
-                executionGeneration,
-                spawnIncarnationId,
-                supersedingExecutionGeneration: invalidationCleanup.supersedingExecutionGeneration,
-              },
-            },
-          };
-        }
+            .returning({ id: agents.id });
+          if (projected.length !== 1) return false;
+          // Commit the projection and its durable receipt together. A lost
+          // lease must leave the original path available to the next retry.
+          if (
+            (await lockActiveEffectLeaseForCommit(tx as Tx, { id: effect.id, leaseToken }))
+              .outcome === "lost_lease" ||
+            (await completeEffect(tx, { id: effect.id, leaseToken })).outcome === "lost_lease"
+          )
+            throw new RuntimeStopLeaseLostError();
+          return true;
+        });
+        return settled === true
+          ? { outcome: "settled" }
+          : {
+              outcome: "retryable",
+              error: "Execution invalidation cleanup owner changed before settlement",
+            };
       }
       if (validatorRecycleToken !== undefined) {
         // The generation bump and terminal owner update are one boundary write.
