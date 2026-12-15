@@ -639,7 +639,7 @@ mod tests {
 
     #[test]
     fn bound_hook_manual_marker_survives_ack_redaction() {
-        let redactor = Redactor::default();
+        let redactor = Redactor::default().with_min_secret_bytes(1);
         let marker = crate::provider::HOOK_CALLBACK_MISMATCH;
         redactor.register(marker.as_bytes()).unwrap();
         redactor.register(b"invalid").unwrap();
