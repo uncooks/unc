@@ -52,21 +52,38 @@ export async function readChunkGraphClaim(
     .orderBy(memoryGraphDirty.memoryId);
 }
 
+/**
+ * Delete exactly the claimed `(memory_id, revision)` pairs that are still
+ * current. The claim binds as one `jsonb` parameter, so its size is unbounded.
+ *
+ * `SKIP LOCKED` keeps settlement from ever waiting on a writer: a row a writer
+ * holds is being upserted to a new revision and has to survive anyway, and if
+ * that writer rolls back the row keeps its claimed revision and only costs one
+ * more pass. A row updated and committed after this statement's snapshot is
+ * re-checked against its new revision and skipped.
+ */
 async function deleteCapturedDirty(
   db: AppDbOrTx,
   projectId: string,
   dirty: ChunkGraphClaim,
 ): Promise<void> {
   if (dirty.length === 0) return;
-  await db.delete(memoryGraphDirty).where(
-    and(
-      eq(memoryGraphDirty.projectId, projectId),
-      sql`(${memoryGraphDirty.memoryId}, ${memoryGraphDirty.revision}) IN (${sql.join(
-        dirty.map((row) => sql`(${row.memoryId}, ${row.revision}::bigint)`),
-        sql`, `,
-      )})`,
-    ),
+  const claim = JSON.stringify(
+    dirty.map((row) => ({ memory_id: row.memoryId, revision: row.revision })),
   );
+  await db.execute(sql`
+    WITH claimed AS MATERIALIZED (
+      SELECT d.memory_id, d.revision
+      FROM memory_graph_dirty d
+      JOIN jsonb_to_recordset(${claim}::jsonb) AS c(memory_id text, revision bigint)
+        ON c.memory_id = d.memory_id AND c.revision = d.revision
+      WHERE d.project_id = ${projectId}
+      FOR UPDATE OF d SKIP LOCKED
+    )
+    DELETE FROM memory_graph_dirty d
+    USING claimed c
+    WHERE d.project_id = ${projectId} AND d.memory_id = c.memory_id AND d.revision = c.revision
+  `);
 }
 
 /** Clear only rows included in the manual rebuild, preserving late commits. */
@@ -76,8 +93,9 @@ export async function clearChunkGraphRefresh(
   claimed: { claim: ChunkGraphClaim },
 ): Promise<void> {
   await db.transaction(async (tx) => {
-    // Match lane settlement: work owner first, then dirty-row CAS. Neither path
-    // holds chunk/edge locks while touching these scheduler records.
+    // Match lane settlement: work owner first, then dirty-row CAS, which skips
+    // rows a writer holds. Neither path holds chunk/edge locks while touching
+    // these scheduler records.
     await tx
       .select({ projectId: memoryGraphWork.projectId })
       .from(memoryGraphWork)

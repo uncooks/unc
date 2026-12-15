@@ -8,7 +8,7 @@
 // convention as reindex.ts — never hold DB locks across model inference); the
 // cheap row writes happen inside it via `applyMemoryIndex`.
 import { recordMemoryGraphChunkRemoval } from "@/server/scheduler/due-work-producers";
-import { eq, inArray, sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import type { AppDb } from "@/server/db/client";
 import { memories, memoryChunks } from "@/server/db/schema";
@@ -157,6 +157,8 @@ export async function computeMemoryIndexSafe(
  * Replace one memory's derived index rows inside the caller's transaction:
  * delete its existing chunks, insert the recomputed chunks, and set its
  * description embedding (null for non-indexable). Cheap — no model inference.
+ * One memory per transaction: a transaction writing several memories uses
+ * `applyMemoryIndexes`, whose single edge prelock keeps one lock order.
  */
 export async function applyMemoryIndex(
   tx: Tx,
@@ -191,9 +193,40 @@ export async function applyMemoryIndex(
 }
 
 /**
- * Set-based `applyMemoryIndex` for memories of one project: one graph-removal
- * capture, one chunk delete for pre-existing memories, one chunk insert and
- * one description-embedding update.
+ * Rows per chunk INSERT and per description UPDATE in `applyMemoryIndexes`. At
+ * eight and two binds per row both stay under PostgreSQL's 65,535 bind limit.
+ */
+const MEMORY_INDEX_WRITE_ROWS = 4096;
+
+/**
+ * Locks the rows of the given memories of one project in id order and returns
+ * the ids still present. Writers hold a memory's row before its edges: edits and
+ * deletes update or lock it first, stage units lock theirs in id order. A writer
+ * that indexes memories it has not locked calls this before `applyMemoryIndexes`
+ * so its edge prelock never waits on a row held by a writer waiting on its edges.
+ */
+export async function lockMemoriesForIndex(
+  tx: Tx,
+  projectId: string,
+  memoryIds: readonly string[],
+): Promise<Set<string>> {
+  if (memoryIds.length === 0) return new Set();
+  const locked = await tx.execute<{ id: string }>(sql`
+    SELECT id FROM memories
+    WHERE project_id = ${projectId}
+      AND id IN (SELECT jsonb_array_elements_text(${JSON.stringify(memoryIds)}::jsonb))
+    ORDER BY id
+    FOR NO KEY UPDATE
+  `);
+  return new Set(locked.rows.map((row) => row.id));
+}
+
+/**
+ * Set-based `applyMemoryIndex` for memories of one project, any number of them
+ * in one transaction: one edge prelock and graph-dirty upsert, one chunk delete
+ * for pre-existing memories, then chunk inserts and description-embedding
+ * updates of at most `MEMORY_INDEX_WRITE_ROWS` rows each. The caller already
+ * holds every memory row (see `lockMemoriesForIndex`).
  */
 export async function applyMemoryIndexes(
   tx: Tx,
@@ -208,7 +241,10 @@ export async function applyMemoryIndexes(
   );
   const existing = entries.filter((e) => e.existing).map((e) => e.memoryId);
   if (existing.length)
-    await tx.delete(memoryChunks).where(inArray(memoryChunks.memoryId, existing));
+    await tx.execute(sql`
+      DELETE FROM memory_chunks
+      WHERE memory_id IN (SELECT jsonb_array_elements_text(${JSON.stringify(existing)}::jsonb))
+    `);
   const chunks = entries.flatMap((e) =>
     e.index.chunks.map((c) => ({
       id: ulid(),
@@ -221,21 +257,26 @@ export async function applyMemoryIndexes(
       vector: c.vector,
     })),
   );
-  if (chunks.length) await tx.insert(memoryChunks).values(chunks);
-  const rows = sql.join(
-    entries.map(
-      (e) =>
-        sql`(${e.memoryId}::text, ${
-          e.index.descriptionVector ? `[${e.index.descriptionVector.join(",")}]` : null
-        }::text)`,
-    ),
-    sql`, `,
-  );
-  await tx.execute(sql`
-    UPDATE memories AS m SET description_embedding = v.embedding::vector
-    FROM (VALUES ${rows}) AS v(id, embedding)
-    WHERE m.id = v.id AND m.project_id = ${projectId}
-  `);
+  for (let start = 0; start < chunks.length; start += MEMORY_INDEX_WRITE_ROWS)
+    await tx.insert(memoryChunks).values(chunks.slice(start, start + MEMORY_INDEX_WRITE_ROWS));
+  for (let start = 0; start < entries.length; start += MEMORY_INDEX_WRITE_ROWS) {
+    const rows = sql.join(
+      entries
+        .slice(start, start + MEMORY_INDEX_WRITE_ROWS)
+        .map(
+          (e) =>
+            sql`(${e.memoryId}::text, ${
+              e.index.descriptionVector ? `[${e.index.descriptionVector.join(",")}]` : null
+            }::text)`,
+        ),
+      sql`, `,
+    );
+    await tx.execute(sql`
+      UPDATE memories AS m SET description_embedding = v.embedding::vector
+      FROM (VALUES ${rows}) AS v(id, embedding)
+      WHERE m.id = v.id AND m.project_id = ${projectId}
+    `);
+  }
 }
 
 /**

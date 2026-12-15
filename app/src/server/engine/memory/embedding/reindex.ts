@@ -23,7 +23,12 @@
 import { and, asc, count, eq, gt, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { memories, memoryKinds, projects } from "@/server/db/schema";
-import { applyMemoryIndex, computeMemoryIndex, type ComputedIndex } from "./incremental";
+import {
+  applyMemoryIndexes,
+  lockMemoriesForIndex,
+  computeMemoryIndex,
+  type ComputedIndex,
+} from "./incremental";
 import { buildChunkNeighborGraph } from "./graph";
 import { persistSearchCalibration } from "./epsilon";
 import { resolveMemorySettings } from "./settings";
@@ -126,10 +131,21 @@ export async function reindexProjectBatch(
     chunksWritten += index.chunks.length;
   }
 
+  // Memory rows in id order, then one set-based write whose single ordered edge
+  // prelock covers the whole batch. A memory deleted since the read is skipped.
   await db.transaction(async (tx) => {
-    for (const c of computed) {
-      await applyMemoryIndex(tx, c.id, c.index);
-    }
+    const held = await lockMemoriesForIndex(
+      tx,
+      projectId,
+      computed.map((c) => c.id),
+    );
+    await applyMemoryIndexes(
+      tx,
+      projectId,
+      computed.flatMap((c) =>
+        held.has(c.id) ? [{ memoryId: c.id, index: c.index, existing: true }] : [],
+      ),
+    );
   });
 
   const done = rows.length < batchSize;

@@ -48,7 +48,10 @@ import { ulid } from "ulid";
 import type { PGlite } from "@electric-sql/pglite";
 import { memoryChunkNeighbors, projects } from "@/server/db/schema";
 import { CHUNK_NEIGHBOR_K_MAX } from "@/server/engine/memory/embedding/config";
-import { buildChunkNeighborGraph } from "@/server/engine/memory/embedding/graph";
+import {
+  buildChunkNeighborGraph,
+  underfilledExactSources,
+} from "@/server/engine/memory/embedding/graph";
 import {
   clearChunkGraphRefresh,
   readChunkGraphClaim,
@@ -436,6 +439,18 @@ describe("buildChunkNeighborGraph — SQL/ANN rebuild", () => {
   });
 
   describe("the exact-repair pass", () => {
+    it("flags an exact selection short of its own snapshot's fan-out", () => {
+      expect(
+        underfilledExactSources([
+          { chunkId: "full", neighborChunkId: "a", expected: 2 },
+          { chunkId: "full", neighborChunkId: "b", expected: 2 },
+          { chunkId: "short", neighborChunkId: "a", expected: 2 },
+          { chunkId: "none", neighborChunkId: null, expected: 1 },
+          { chunkId: "alone", neighborChunkId: null, expected: 0 },
+        ]),
+      ).toEqual(["none", "short"]);
+    });
+
     /**
      * Run the rebuild's own neighbor INSERT with the plan knobs starved, over
      * one 256-id batch — the same statement shape the implementation issues,
