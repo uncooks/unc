@@ -8167,6 +8167,23 @@ async fn git_pat_github_proves_private_and_internal_with_one_token() {
     }
 }
 
+fn observed_denial(
+    denial: impl Into<Value>,
+    provider: &str,
+    repo_url: &str,
+    repo_id: &str,
+) -> Value {
+    let denial = denial.into();
+    let mut value = if denial.is_string() {
+        json!({"denied":denial})
+    } else {
+        denial
+    };
+    value["repositoryObservation"] =
+        json!({"gitProvider":provider,"repoUrl":repo_url,"repoId":repo_id});
+    value
+}
+
 #[tokio::test]
 async fn git_pat_github_requires_exact_identity_scope_visibility_and_live_repo() {
     let tests = [
@@ -8229,7 +8246,12 @@ async fn git_pat_github_requires_exact_identity_scope_visibility_and_live_repo()
             )
             .await
             .unwrap(),
-            json!({"denied":denied}),
+            match path {
+                "/id" if denied == "repository_identity_mismatch" =>
+                    observed_denial(denied, "github", "https://github.com/O/R", "18"),
+                "/id" | "/full_name" | "/html_url" => json!({"denied":denied}),
+                _ => observed_denial(denied, "github", "https://github.com/O/R", "17"),
+            },
             "{path}",
         );
         task.abort();
@@ -8281,10 +8303,15 @@ async fn git_pat_github_public_gate_is_off_by_default_and_id_bound_when_exercise
             )
             .await
             .unwrap(),
-            json!({"denied":"public_write_unverified"}),
+            observed_denial(
+                "public_write_unverified",
+                "github",
+                "https://github.com/O/R",
+                "17"
+            ),
         );
         assert_eq!(checks.load(std::sync::atomic::Ordering::Relaxed), 0);
-        let exercised = pat::github(&t, Some("17"), true).await;
+        let exercised = pat::github(&t, Some("17"), true, &mut None).await;
         if let Some(denied) = expected {
             assert_eq!(exercised.unwrap_err(), denied);
         } else {
@@ -8357,7 +8384,7 @@ async fn git_pat_github_public_with_missing_scope_or_role_cannot_keep_prior_proo
             )
             .await
             .unwrap(),
-            json!({"denied":denied})
+            observed_denial(denied, "github", "https://github.com/O/R", "17")
         );
         task.abort();
     }
@@ -8719,7 +8746,14 @@ async fn git_pat_gitlab_rejects_missing_or_denied_identity_scope_expiry_and_role
             )
             .await
             .unwrap(),
-            json!({"denied":denied}),
+            match field {
+                "/repo/id" =>
+                    observed_denial(denied, "gitlab", "https://forge.example:444/g/p", "100"),
+                "/repo/web_url" | "/repo/path_with_namespace" => json!({"denied":denied}),
+                field if field.starts_with("/token") || field.starts_with("/user") =>
+                    json!({"denied":denied}),
+                _ => observed_denial(denied, "gitlab", "https://forge.example:444/g/p", "17"),
+            },
             "{field}",
         );
         task.abort();
@@ -8752,7 +8786,7 @@ async fn git_pat_gitlab_scopes_expired_membership_to_verified_repository() {
             )
             .await
             .unwrap(),
-            expected,
+            observed_denial(expected, "gitlab", "https://forge.example:444/g/p", "17"),
         );
         task.abort();
     }
@@ -8799,7 +8833,11 @@ async fn git_pat_gitlab_binds_inherited_expiry_to_a_specific_write_grant() {
             )
             .await
             .unwrap(),
-            outcome,
+            if outcome.get("denied").is_some() {
+                observed_denial(outcome, "gitlab", "https://forge.example:444/g/sub/p", "17")
+            } else {
+                outcome
+            },
         );
         task.abort();
     }
@@ -8842,7 +8880,12 @@ async fn git_pat_gitlab_rejects_ambiguous_or_changed_grants() {
             )
             .await
             .unwrap(),
-            json!({"denied":"unverified"}),
+            observed_denial(
+                "unverified",
+                "gitlab",
+                "https://forge.example:444/g/sub/p",
+                "17"
+            ),
             "{field} recheck={recheck}"
         );
         task.abort();
@@ -8958,7 +9001,15 @@ async fn git_pat_gitlab_needs_no_positive_proof_for_a_higher_shared_role() {
             assert_eq!(proof.get("membershipExpiresAt"), Some(deadline), "{proof}");
             assert!(proof.get("denied").is_none());
         } else {
-            assert_eq!(proof, expected);
+            assert_eq!(
+                proof,
+                observed_denial(
+                    expected,
+                    "gitlab",
+                    "https://forge.example:444/g/sub/p",
+                    "17"
+                )
+            );
         }
         task.abort();
     }
@@ -8977,7 +9028,12 @@ async fn git_pat_gitlab_rechecks_selected_raw_role_below_effective_role() {
             gl(&t, json!({"type":"verifyGitPatRepository"}))
                 .await
                 .unwrap(),
-            json!({"denied":"unverified"}),
+            observed_denial(
+                "unverified",
+                "gitlab",
+                "https://forge.example:444/g/sub/p",
+                "17"
+            ),
         );
         task.abort();
     }
@@ -9060,7 +9116,7 @@ async fn remote_evidence_refresh_checks_direct_deadlines_and_token_scope() {
         ),
         "/api/v4/projects" => paged_response(
             json!([{
-                "id":9,"path_with_namespace":"team/app",
+                "id":9,"path_with_namespace":"team/app","web_url":"https://forge.example/team/app",
                 "permissions":{"project_access":{"access_level":40}}
             }]),
             None,
@@ -9109,9 +9165,14 @@ async fn remote_evidence_rejects_archived_apps_and_replaced_paths() {
         )
     })
     .await;
-    assert!(gh(&t, json!({"type":"probe","expectedRepositoryId":"17"}))
-        .await
-        .is_err());
+    for (expected, denial) in [("17", "unverified"), ("18", "repository_identity_mismatch")] {
+        assert_eq!(
+            gh(&t, json!({"type":"probe","expectedRepositoryId":expected}))
+                .await
+                .unwrap(),
+            observed_denial(denial, "github", "https://github.com/o/r", "17"),
+        );
+    }
     assert_eq!(
         gh(&t, json!({"type":"probe"})).await.unwrap()["repoId"],
         "17"
@@ -9126,4 +9187,170 @@ async fn remote_evidence_rejects_archived_apps_and_replaced_paths() {
         );
     }
     server.abort();
+}
+
+#[tokio::test]
+async fn git_pat_gitlab_observes_replacement_on_second_repository_read() {
+    let mut replies = gitlab_pat_responses();
+    replies["recheck"] = replies.clone();
+    replies["recheck"]["repo"]["id"] = json!(18);
+    replies["recheck"]["repo"]["archived"] = json!(true);
+    let (t, server) = fake_gitlab_pat(replies).await;
+    assert_eq!(
+        gl(
+            &t,
+            json!({"type":"verifyGitPatRepository","expectedRepositoryId":"17"})
+        )
+        .await
+        .unwrap(),
+        observed_denial(
+            "repository_identity_mismatch",
+            "gitlab",
+            "https://forge.example:444/g/p",
+            "18"
+        ),
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn remote_evidence_bot_preserves_direct_route_before_later_scan_failure() {
+    for failure in ["page", "membership", "expiry", "route", "none"] {
+        let (mut t, server) = fake_host(move |e| {
+            assert_eq!(e.private_token.as_deref(), Some("runtime-bot-secret"));
+            match e.uri.split('?').next().unwrap() {
+                "/api/v4/personal_access_tokens/self" => response(200, json!({
+                    "user_id":42,"active":true,"revoked":false,
+                    "scopes":["read_api"],"expires_at":null
+                })),
+                "/api/v4/groups" => paged_response(json!([]), None),
+                "/api/v4/projects" if e.uri.split('&').any(|kv| kv == "page=2") =>
+                    response(503, json!({"message":"provider diagnostic"})),
+                "/api/v4/projects" => {
+                    let mut projects = vec![
+                        json!({"id":18,"path_with_namespace":"Team/Repo","web_url":"https://forge.example:444/Team/Repo.git/",
+                            "permissions":{"project_access":{"access_level":20}}}),
+                        json!({"id":19,"path_with_namespace":"Team/Inherited","web_url":"https://forge.example:444/Team/Inherited",
+                            "permissions":{"project_access":null,"group_access":{"access_level":50}}}),
+                    ];
+                    if failure == "route" {
+                        projects.extend([
+                            json!({"id":20,"path_with_namespace":"Team/Elsewhere","web_url":"https://forge.example/Team/Elsewhere",
+                                "permissions":{"project_access":{"access_level":40}}}),
+                            json!({"id":"020","path_with_namespace":"Team/Malformed","web_url":"https://forge.example:444/Team/Malformed",
+                                "permissions":{"project_access":{"access_level":40}}}),
+                        ]);
+                    }
+                    paged_response(json!(projects), (failure == "page").then_some(2))
+                }
+                "/api/v4/projects/18/members/42" if failure == "membership" => raw(503, ""),
+                "/api/v4/projects/18/members/42" if failure == "expiry" => response(200, json!({
+                    "id":42,"state":"active","access_level":20,"expires_at":"2999-02-31"
+                })),
+                "/api/v4/projects/18/members/42" => raw(404, ""),
+                other => panic!("unexpected {other}"),
+            }
+        }).await;
+        t.repository_url = url::Url::parse("https://forge.example:444/").unwrap();
+        let reply = gl(
+            &t,
+            json!({"type":"gitlabBotCoverage","userId":"42","includeEvidence":true}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reply["repositoryObservations"],
+            json!([
+                {"gitProvider":"gitlab","repoId":"18","repoUrl":"https://forge.example:444/Team/Repo"}
+            ])
+        );
+        if failure == "none" {
+            assert_eq!(reply["memberships"], json!([]));
+        } else {
+            assert!(reply.get("memberships").is_none());
+            assert!(reply.get("writeEvidence").is_none());
+            assert_eq!(
+                reply["denied"],
+                if matches!(failure, "expiry" | "route") {
+                    "unverified"
+                } else {
+                    "transient"
+                }
+            );
+        }
+        server.abort();
+    }
+}
+
+#[test]
+fn remote_evidence_deadline_discards_eligibility_not_completed_observations() {
+    let observation =
+        json!({"gitProvider":"github","repoUrl":"https://github.com/o/r","repoId":"18"});
+    let denied =
+        json!({"denied":"repository_identity_mismatch","repositoryObservation":observation});
+    assert_eq!(
+        super::observation_deadline(&denied, false),
+        json!({"denied":"transient","repositoryObservation":observation}),
+    );
+    let mut success = observation.clone();
+    success["defaultBranch"] = json!("main");
+    assert_eq!(
+        super::observation_deadline(&success, false),
+        json!({"denied":"transient","repositoryObservation":observation}),
+    );
+    assert_eq!(
+        super::observation_deadline(
+            &json!({"memberships":[],"repositoryObservations":[observation]}),
+            true
+        ),
+        json!({"denied":"transient","repositoryObservations":[observation]}),
+    );
+}
+
+#[tokio::test]
+async fn remote_evidence_pinned_app_observes_valid_alias_only() {
+    for (url, scope, id, expected) in [
+        ("https://www.github.com:443/O/R.git/", "O/R", 17, None),
+        ("https://www.github.com:443/O/R.git/", "O/R", 18, Some("18")),
+        (
+            "https://github.com/o/elsewhere",
+            "o/elsewhere",
+            18,
+            Some(""),
+        ),
+        ("https://github.com/O/R", "o/elsewhere", 18, Some("")),
+    ] {
+        let (t, server) = fake(GitProviderKind::Github, move |e| {
+            assert_eq!(e.uri, "/repos/o/r");
+            response(
+                200,
+                json!({
+                    "id":id,"archived":false,"disabled":false,"default_branch":"main",
+                    "html_url":url,"full_name":scope
+                }),
+            )
+        })
+        .await;
+        let result = gh(&t, json!({"type":"probe","expectedRepositoryId":"17"}))
+            .await
+            .unwrap();
+        match expected {
+            None => assert_eq!(
+                result,
+                json!({"gitProvider":"github","repoId":"17",
+                "repoUrl":"https://github.com/O/R","defaultBranch":"main"})
+            ),
+            Some("") => assert_eq!(result, json!({"denied":"repository_identity_mismatch"})),
+            Some(id) => assert_eq!(
+                result,
+                observed_denial(
+                    "repository_identity_mismatch",
+                    "github",
+                    "https://github.com/O/R",
+                    id
+                )
+            ),
+        }
+        server.abort();
+    }
 }

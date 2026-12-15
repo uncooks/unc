@@ -413,6 +413,7 @@ async fn root_listing(
     query: &[(&str, &str)],
     cap: usize,
     over_cap: &str,
+    mut observe: impl FnMut(&Value) -> Result<()>,
 ) -> Result<Vec<Value>> {
     let mut page = 1;
     let mut out = Vec::new();
@@ -427,12 +428,20 @@ async fn root_listing(
         let reply = t
             .request(Method::GET, path, &query, None, true, None, false)
             .await?;
-        let next = reply.next_page()?;
-        out.extend(array(&reply.json()?)?.iter().cloned());
-        if out.len() > cap {
-            return Err(ProviderError::invalid(over_cap));
+        if reply.status.as_u16() != 200 {
+            reply.check()?;
+            return Err(ProviderError::invalid("invalid GitLab listing status"));
         }
-        let Some(next) = next else { return Ok(out) };
+        let next = reply.next_page();
+        let data = reply.json()?;
+        for entry in array(&data)? {
+            if out.len() == cap {
+                return Err(ProviderError::invalid(over_cap));
+            }
+            observe(entry)?;
+            out.push(entry.clone());
+        }
+        let Some(next) = next? else { return Ok(out) };
         page = next;
     }
     Err(ProviderError::invalid(over_cap))
@@ -471,7 +480,71 @@ fn evidenced_member(member: &Value, user_id: &str, mut entry: Value) -> Result<O
     Ok(Some(entry))
 }
 
+const BOT_PROJECT_SCAN_CAP: usize = 10_000;
+const BOT_OBSERVATION_BYTES_CAP: usize = 4 * 1024 * 1024;
+
+struct BotObservations {
+    entries: Vec<Value>,
+    bytes: usize,
+    incomplete: bool,
+}
+
+impl BotObservations {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            bytes: 2,
+            incomplete: false,
+        }
+    }
+
+    fn observe(&mut self, t: &Transport, project: &Value) -> Result<()> {
+        let observation = match super::pat::direct_gitlab_observation(t, project) {
+            Ok(Some(observation)) => observation,
+            Ok(None) => return Ok(()),
+            Err(_) => {
+                self.incomplete = true;
+                return Ok(());
+            }
+        };
+        let value = json!(observation);
+        let bytes = value.to_string().len() + usize::from(!self.entries.is_empty());
+        if self.entries.len() >= BOT_PROJECT_SCAN_CAP
+            || self.bytes + bytes > BOT_OBSERVATION_BYTES_CAP
+        {
+            return Err(ProviderError::invalid(
+                "GitLab repository observation limit exceeded",
+            ));
+        }
+        self.bytes += bytes;
+        self.entries.push(value);
+        Ok(())
+    }
+}
+
 async fn bot_coverage(t: &Transport, user_id: &str, evidence: bool) -> Result<Value> {
+    let mut observations = BotObservations::new();
+    let result = collect_bot_coverage(t, user_id, evidence, &mut observations).await;
+    if observations.entries.is_empty() {
+        return result;
+    }
+    let mut value = result.unwrap_or_else(|error| {
+        let denial = match super::pat::Denial::transport(error) {
+            super::pat::Denial::Transient => super::pat::Denial::Transient,
+            _ => super::pat::Denial::Unverified,
+        };
+        denial.value()
+    });
+    value["repositoryObservations"] = json!(observations.entries);
+    Ok(value)
+}
+
+async fn collect_bot_coverage(
+    t: &Transport,
+    user_id: &str,
+    evidence: bool,
+    observations: &mut BotObservations,
+) -> Result<Value> {
     let user = numeric(user_id)?;
     let proof = if evidence {
         let (expiry, can_push) = super::pat::gitlab_token(t, user_id)
@@ -497,6 +570,7 @@ async fn bot_coverage(t: &Transport, user_id: &str, evidence: bool) -> Result<Va
         ],
         2000,
         "the bot can see more than 2000 groups",
+        |_| Ok(()),
     )
     .await?;
     let groups = groups
@@ -543,10 +617,22 @@ async fn bot_coverage(t: &Transport, user_id: &str, evidence: bool) -> Result<Va
             ("order_by", "id"),
             ("sort", "asc"),
         ],
-        10000,
+        BOT_PROJECT_SCAN_CAP,
         "the bot can see more than 10000 projects",
+        |project| {
+            if evidence {
+                observations.observe(t, project)
+            } else {
+                Ok(())
+            }
+        },
     )
     .await?;
+    if observations.incomplete {
+        return Err(ProviderError::invalid(
+            "cannot verify direct bot repository routes",
+        ));
+    }
     let projects = projects
         .into_iter()
         .filter(|p| !p["permissions"]["project_access"].is_null());
@@ -846,11 +932,17 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
         VerifyGitPatRepository {
             expected_repository_id,
             bot,
-        } => Ok(
-            super::pat::gitlab(t, expected_repository_id.as_deref(), bot.as_ref())
-                .await
-                .unwrap_or_else(super::pat::Denial::value),
-        ),
+        } => {
+            let mut observed = None;
+            let result = super::pat::gitlab(
+                t,
+                expected_repository_id.as_deref(),
+                bot.as_ref(),
+                &mut observed,
+            )
+            .await;
+            Ok(result.unwrap_or_else(|denial| super::pat::denied_value(denial, observed)))
+        }
         Probe {
             expected_repository_id: Some(_),
         } => Err(ProviderError::invalid("unsupported probe")),
