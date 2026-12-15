@@ -59,7 +59,7 @@ export const remoteHookRegistrationFenceSchema = z.strictObject({
   expectedHookId: id.nullable(),
   expectedEventsVersion: revision.optional(),
   expectedInstalledGeneration: z.uuid().nullable(),
-  restore: remoteHookOwnerClaimSchema.extend({ marker: id }).optional(),
+  restore: remoteHookOwnerClaimSchema.extend({ marker: id.nullable() }).optional(),
   credentialWitness: remoteHookCredentialWitnessSchema,
 });
 export type RemoteHookRegistrationFence = z.infer<typeof remoteHookRegistrationFenceSchema>;
