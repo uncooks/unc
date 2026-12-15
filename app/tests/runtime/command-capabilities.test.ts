@@ -644,7 +644,10 @@ describe("runtime command dispatch", () => {
       const { runtimeId, apiKey } = await createTestRuntime(db, {
         accountId: accountId,
       });
-      capable = await connect(port, runtimeId, apiKey, [MCP_STDIO_CAPABILITY]);
+      capable = await connect(port, runtimeId, apiKey, [
+        MCP_STDIO_CAPABILITY,
+        "repository-bound-reads-v1",
+      ]);
       replacement = await connect(port, runtimeId, apiKey, []);
       const received: ControlPlaneToRuntimeMessage["command"][] = [];
       replacement.on("message", (raw) => {
@@ -672,6 +675,21 @@ describe("runtime command dispatch", () => {
       ).rejects.toMatchObject({
         name: "CommandNotDispatchedError",
         missingCapabilities: [MCP_STDIO_CAPABILITY],
+      });
+      const { envelope } = await sealTestSecret(db, accountId, "sample");
+      await expect(
+        sendRuntimeCommand(runtimeId, {
+          type: "ProviderOp",
+          provider: "github",
+          repoUrl: "https://github.com/o/r",
+          token: envelope,
+          authScheme: "github_token",
+          deadlineMs: 10000,
+          op: { type: "branch_rules", branch: "main", expectedRepositoryId: "7" },
+        }),
+      ).rejects.toMatchObject({
+        name: "CommandNotDispatchedError",
+        missingCapabilities: ["repository-bound-reads-v1"],
       });
       expect(received).toEqual([]);
     } finally {

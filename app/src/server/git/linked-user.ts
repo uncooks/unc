@@ -8,7 +8,8 @@ import { RuntimeIoInTransactionError } from "@/server/db/transaction-scope";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { forgeIdentityProviderId } from "./forge-identity";
 import type { GitActor, ResolvedGitCredential } from "./credentials";
-import { createGitProviderForProject } from "./provider";
+import { CoverageChangedError } from "./coverage-changed-error";
+import { createGitProviderForProject, type RuntimeGitProvider } from "./provider";
 import { brokerFor } from "@/server/kbs/key-broker";
 
 interface Repository {
@@ -55,12 +56,13 @@ export async function resolveLinkedUserPushCredential(
   actor: GitActor,
   fresh?: boolean,
   replaces?: UserCredentialFence,
+  remote?: Pick<RuntimeGitProvider, "checkUserPushAccess">,
 ): Promise<ResolvedGitCredential | null> {
   const link = await findLinkedForgeActor(db, project, actor);
   if (!link) return null;
   // The provider permission check and OAuth refresh require a root writer.
   if (!("$client" in db)) throw new RuntimeIoInTransactionError("linked user push credential");
-  return resolveLinkedUserPushFromRoot(db, project, link, fresh, replaces);
+  return resolveLinkedUserPushFromRoot(db, project, link, fresh, replaces, remote);
 }
 
 async function resolveLinkedUserPushFromRoot(
@@ -69,10 +71,12 @@ async function resolveLinkedUserPushFromRoot(
   link: NonNullable<Awaited<ReturnType<typeof findLinkedForgeActor>>>,
   fresh?: boolean,
   replaces?: UserCredentialFence,
+  remote?: Pick<RuntimeGitProvider, "checkUserPushAccess">,
 ): Promise<ResolvedGitCredential | null> {
   try {
     // Repository REST uses automation permissions. GitLab's user grant permits Git-over-HTTPS.
-    const provider = await createGitProviderForProject(db, { projectId: project.id, actor: null });
+    const provider =
+      remote ?? (await createGitProviderForProject(db, { projectId: project.id, actor: null }));
     if (
       !(await provider.checkUserPushAccess({ userId: link.accountId, login: link.login })).allowed
     )
@@ -83,7 +87,10 @@ async function resolveLinkedUserPushFromRoot(
       replaces: fresh ? replaces : undefined,
     });
     // Relinking between the permission check and locked token read changes identity.
-    if (token.linkId !== link.id || token.forgeUserId !== link.accountId) return null;
+    if (token.linkId !== link.id || token.forgeUserId !== link.accountId) {
+      if (remote) throw new CoverageChangedError();
+      return null;
+    }
     const key = await (await brokerFor(db, project.accountId)).publicKey(project.accountId);
     return {
       envelope: await sealSecret(
@@ -101,6 +108,7 @@ async function resolveLinkedUserPushFromRoot(
     };
   } catch (error) {
     if (error instanceof RuntimeIoInTransactionError) throw error;
+    if (remote) throw new CoverageChangedError();
     // Provider and OAuth errors can contain credential material. No error object escapes fallback.
     return null;
   }

@@ -49,6 +49,7 @@ export interface GitCredentialIssueInput {
   operation?: GitCredentialOperation;
   fresh?: boolean;
   rejectedUserCredential?: UserCredentialFence;
+  requirePush?: boolean;
 }
 export type GitActor = { userId: string } | null;
 export type { GitCredentialPrincipal } from "@/lib/connection-label";

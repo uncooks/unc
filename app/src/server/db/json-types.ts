@@ -1365,6 +1365,8 @@ export const githubAppCapabilitiesSchema = z.strictObject({
   /** Null when App metadata was unavailable or ownerless; absent on older snapshots. */
   app: githubAppIdentitySchema.nullable().optional(),
   checkedAt: z.iso.datetime(),
+  /** Separate only when the snapshot retains App metadata from another read. */
+  permissionsCheckedAt: z.iso.datetime().optional(),
 });
 export type GithubAppCapabilities = z.infer<typeof githubAppCapabilitiesSchema>;
 
@@ -1400,6 +1402,7 @@ export const gitlabBotMembershipSchema = z
   .object({
     kind: z.enum(["group", "project"]),
     path: z.string().min(1).max(1024),
+    membershipExpiresAt: z.iso.datetime().nullable().optional(),
     accessLevel: z.number().int().min(0).max(100),
     projectId: z
       .string()
@@ -1431,6 +1434,13 @@ export const gitlabBotConfigSchema = z
     tokenExpiresAt: z.string().nullable(),
     coverageRefreshedAt: z.string(),
     refreshSeq: z.number().int().nonnegative(),
+    writeEvidence: z
+      .strictObject({
+        secretId: z.string(),
+        updatedAt: z.iso.datetime({ precision: 6 }),
+        canPush: z.boolean(),
+      })
+      .optional(),
     namespaces: z.array(gitlabBotMembershipSchema).max(2000),
   })
   .strict();
