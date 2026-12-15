@@ -1016,7 +1016,8 @@ it("captures a linked read-only checkout even when its default requires signed c
       .mocked(commands.sendRuntimeCommand)
       .mock.calls.map(([, command]) => command)
       .find((command) => command.type === "SpawnAgent");
-    expect(spawn).toMatchObject({ gitConfig: null, linkedRepos: expected });
+    expect(spawn).toMatchObject({ linkedRepos: expected });
+    expect(spawn?.gitConfig).toBeUndefined();
     expect(spawn?.initialPrompt).toContain(
       "- ./be — project be, https://github.com/o/be, branch frozen-main",
     );
