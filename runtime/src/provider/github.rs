@@ -207,7 +207,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
         | GitlabProjectLookup { .. } => Err(ProviderError::invalid(
             "GitLab host operation is not supported on GitHub",
         )),
-        CheckUserPushAccess { user_id, login } => {
+        CheckUserPushAccess { user_id, login, .. } => {
             let reply = t
                 .request(
                     Method::GET,
@@ -296,8 +296,10 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             .await?;
             Ok(Value::Null)
         }
-        BranchRules { branch } => branch_rules(t, &branch).await,
+        BranchRules { branch, .. } => branch_rules(t, &branch).await,
+        VerifyGitPatRepository { bot: Some(_), .. } => Ok(super::pat::Denial::Unverified.value()),
         VerifyGitPatRepository {
+            bot: None,
             expected_repository_id,
         } => Ok(super::pat::github(
             t,
@@ -306,8 +308,25 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
         )
         .await
         .unwrap_or_else(super::pat::Denial::value)),
-        Probe => {
+        Probe {
+            expected_repository_id,
+        } => {
             let data = t.get("", &[]).await?;
+            if let Some(expected) = expected_repository_id {
+                if data["archived"] != false
+                    || data["disabled"] != false
+                    || super::pat::verified_repository(
+                        t,
+                        &data,
+                        Some(&expected),
+                        "html_url",
+                        "full_name",
+                    )
+                    .is_err()
+                {
+                    return Err(ProviderError::invalid("repository write access unverified"));
+                }
+            }
             Ok(
                 json!({"gitProvider":"github","defaultBranch":string(&data,"default_branch")?,"repoId":repository_id(&data)?}),
             )

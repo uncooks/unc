@@ -1,3 +1,22 @@
+import {
+  remoteConnections,
+  requireRemoteSelection,
+  lockRemoteCoverage,
+  finishRemoteFence,
+} from "@/server/git/remote-connection";
+import {
+  prepareRemoteCredential,
+  assertRemoteCredential,
+  renewRemoteCredential,
+  createRemoteProvider,
+  checkRemoteBranch,
+  confirmRemoteProbe,
+  probeRemote,
+} from "@/server/git/remote-credentials";
+import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
+import { executeDispatchPolicy, validateDispatchPolicy } from "@/server/runtime/dispatch-policy";
+import { registerStubRuntimeSocket } from "@/server/runtime/connection";
+import { seedGitlabBot } from "../helpers/fake-gitlab-bot";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { gitTokenBinding } from "@/lib/sealed-secret";
@@ -116,6 +135,30 @@ describePostgres("account Git PAT authority races", () => {
     vi.mocked(sendRuntimeCommand).mockReset();
     vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
       const command = args[1];
+      if (command.type === "ProviderOp" && command.op.type === "probe") {
+        const ack = await acceptRuntimeCommand(...args);
+        return {
+          ...ack,
+          result: {
+            ok: true,
+            value: {
+              gitProvider: command.provider,
+              defaultBranch: "main",
+              repoId: command.repoUrl === GITLAB_SIBLING ? "42" : "41",
+            },
+          },
+        };
+      }
+      if (command.type === "ProviderOp" && command.op.type === "branch_rules") {
+        const ack = await acceptRuntimeCommand(...args);
+        return {
+          ...ack,
+          result: {
+            ok: true,
+            value: { requiresSignedCommits: command.repoUrl !== GITLAB_SIBLING },
+          },
+        };
+      }
       if (command.type !== "ProviderOp" || command.op.type !== "verifyGitPatRepository") {
         throw new Error(`Unexpected runtime command: ${command.type}`);
       }
@@ -729,4 +772,455 @@ describePostgres("account Git PAT authority races", () => {
       await expect(read()).rejects.toMatchObject({ code: "FORBIDDEN" });
     },
   );
+
+  function lastRemoteDispatch() {
+    const call = vi.mocked(sendRuntimeCommand).mock.lastCall;
+    if (!call?.[3] || !call[6]?.policy) throw new Error("Missing dispatch fence");
+    return { call, ctx: { db: reader.db, authority: call[3] }, descriptor: call[6].policy };
+  }
+  const setup = { accountId, projectId: PROJECT, repoUrl: REPO };
+  async function attachRemote(repoUrl = REPO, forgeRepoId = "41") {
+    const github = repoUrl === REPO;
+    const row = await writer.db.transaction((tx) =>
+      insertProjectRemote(tx, {
+        accountId,
+        projectId: PROJECT,
+        name: "second",
+        repoUrl,
+        gitProvider: github ? "github" : "gitlab",
+        origin: github ? ORIGIN : GITLAB_ORIGIN,
+        defaultBranch: "main",
+        forgeRepoId,
+        state: "attached",
+      }),
+    );
+    return { accountId, projectId: PROJECT, remoteId: row.id };
+  }
+  async function app(externalId: string, write = true, covered = true) {
+    const config = {
+      targetLogin: "team",
+      targetType: "Organization" as const,
+      repositorySelection: "selected" as const,
+      suspendedAt: null,
+      boundByUserId: null,
+      coverageSyncedAt: null,
+      capabilities: {
+        events: null,
+        appPermissions: null,
+        permissions: { metadata: "read", contents: "write", workflows: write ? "write" : "read" },
+        checkedAt: new Date().toISOString(),
+      },
+    };
+    await writer.db.insert(accountIntegrations).values({
+      id: externalId,
+      externalId,
+      accountId,
+      provider: "github_app",
+      displayName: "team",
+      config,
+      coverage: covered ? [{ repoId: "41", key: "team/app", fullName: "team/app" }] : [],
+    });
+  }
+
+  it("Selected-only attach probes and commits the same proof; a slot change invalidates both commit and relay", async () => {
+    const pat = await create();
+    expect(
+      await remoteConnections(reader.db, [
+        { ...setup, projectId: null },
+        setup,
+        { ...setup, projectId: OTHER_PROJECT },
+        { ...setup, accountId: "wrong" },
+      ]),
+    ).toMatchObject([{ ready: false }, { kind: "pat", ready: true }, { ready: false }, null]);
+    const handle = await probeRemote(reader.db, setup);
+    expect(
+      await reader.db.transaction((tx) => confirmRemoteProbe(tx, setup, handle)),
+    ).toMatchObject({ forgeRepoId: "41" });
+    const { ctx, descriptor } = lastRemoteDispatch();
+    expect(descriptor.kind).toBe("git-remote-read-v1");
+    expect(() => {
+      validateDispatchPolicy({ ...descriptor, kind: "unknown-owner-policy" });
+    }).toThrow();
+    expect(() => {
+      validateDispatchPolicy({ ...descriptor, args: {} });
+    }).toThrow();
+    const sent = vi.fn();
+    await executeDispatchPolicy(ctx, descriptor, sent);
+    expect(sent).toHaveBeenCalledOnce();
+    const ref = await attachRemote();
+    const prepared = await prepareRemoteCredential(reader.db, ref, "fetch");
+    await replaceGitPat(writer.db, { ...pat, token: await sign(REPLACEMENT) });
+    await expect(renewRemoteCredential(reader.db, prepared)).rejects.toThrow();
+    await expect(
+      reader.db.transaction((tx) => assertRemoteCredential(tx, prepared)),
+    ).rejects.toThrow();
+    await expect(
+      reader.db.transaction((tx) => confirmRemoteProbe(tx, setup, handle)),
+    ).rejects.toThrow();
+    await expect(executeDispatchPolicy(ctx, descriptor, sent)).rejects.toThrow();
+    expect(sent).toHaveBeenCalledOnce();
+  });
+
+  it("rejects mismatched setup IDs and freshly denied PAT proofs", async () => {
+    await create();
+    vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => ({
+      ...(await acceptRuntimeCommand(...args)),
+      result: { ok: true, value: { gitProvider: "github", defaultBranch: "main", repoId: "42" } },
+    }));
+    await expect(probeRemote(reader.db, setup)).rejects.toThrow();
+    nextProof = { repoUrl: REPO, resolve: () => Promise.resolve({ denied: "write_denied" }) };
+    await expect(probeRemote(reader.db, setup)).rejects.toThrow();
+  });
+
+  it("isolates same-named branches across attached remotes and checks non-default relay against its own ID", async () => {
+    await create("gitlab");
+    const first = await attachRemote(GITLAB_REPO);
+    const second = await attachRemote(GITLAB_SIBLING, "42");
+    const provider = await createRemoteProvider(reader.db, second);
+    await expect(provider.branchRules("main")).rejects.toThrow();
+    const { runtimeId } = await createTestRuntime(writer.db, { accountId });
+    await connectTestRuntime(writer.db, runtimeId, {
+      session: registerStubRuntimeSocket(runtimeId, ["repository-bound-reads-v1"]),
+    });
+    const rules = [
+      await checkRemoteBranch(reader.db, first),
+      await checkRemoteBranch(reader.db, second),
+    ];
+    const { call, ctx, descriptor } = lastRemoteDispatch();
+    expect(call[0]).toBe(runtimeId);
+    expect(call[1]).toMatchObject({ repoUrl: GITLAB_SIBLING, op: { expectedRepositoryId: "42" } });
+    const sent = vi.fn();
+    await executeDispatchPolicy(ctx, descriptor, sent);
+    expect(sent).toHaveBeenCalledOnce();
+    const views = await remoteConnections(reader.db, [first, second], rules);
+    expect(views).toMatchObject([
+      { ready: false, sshReady: false },
+      { ready: true, sshReady: true },
+    ]);
+    expect(views[1]).toEqual((await remoteConnections(reader.db, [second], rules))[0]);
+    expect(JSON.stringify(views)).not.toMatch(/secret|ciphertext|slot|envelope|synthetic-pat/i);
+  });
+
+  it("uses pinned SSH without automation, and never hides an ambiguous winner", async () => {
+    const ref = await attachRemote();
+    expect(await remoteConnections(reader.db, [ref])).toMatchObject([
+      { ready: false, sshReady: true },
+    ]);
+    await create();
+    await create();
+    expect(await remoteConnections(reader.db, [ref])).toMatchObject([
+      { ready: false, sshReady: false, problems: [{ code: "ambiguous_coverage" }] },
+    ]);
+    await app("81", false);
+    expect(await remoteConnections(reader.db, [ref])).toMatchObject([{ ready: false }]);
+    await app("82");
+    expect(await remoteConnections(reader.db, [ref])).toMatchObject([
+      { kind: "github_app", integrationId: "82" },
+    ]);
+    await app("83");
+    expect(await remoteConnections(reader.db, [ref])).toMatchObject([
+      { ready: false, sshReady: false },
+    ]);
+  });
+
+  it("does not promote a read-only App; a partial mint or a new rival never retries as PAT", async () => {
+    const pat = await create();
+    const ref = await attachRemote();
+    await app("91", false);
+    expect((await requireRemoteSelection(reader.db, ref)).anchor.integrationId).toBe(
+      pat.integrationId,
+    );
+    await app("92");
+    const { runtimeId } = await createTestRuntime(writer.db, { accountId });
+    await connectTestRuntime(writer.db, runtimeId, {
+      session: registerStubRuntimeSocket(runtimeId, ["repository-bound-reads-v1"]),
+    });
+    const mint = vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockResolvedValue({
+      token: "installation-test",
+      expiresAt: new Date(Date.now() + 3600000),
+      permissions: { metadata: "read", contents: "write" },
+      repositoryIds: [41],
+      repositorySelection: "selected",
+    });
+    try {
+      await expect(probeRemote(reader.db, setup)).rejects.toThrow();
+      expect(mint).toHaveBeenCalledWith(
+        92,
+        expect.objectContaining({
+          repositoryIds: [41],
+          fresh: true,
+          permissions: { workflows: "write", contents: "write", metadata: "read" },
+        }),
+      );
+      mint.mockResolvedValueOnce({
+        token: "fresh-app",
+        expiresAt: new Date(Date.now() + 3600000),
+        permissions: { metadata: "read", contents: "write", workflows: "write" },
+        repositoryIds: [41],
+        repositorySelection: "selected",
+      });
+      const handle = await probeRemote(reader.db, setup);
+      expect(lastRemoteDispatch().call[1]).toMatchObject({
+        op: { type: "probe", expectedRepositoryId: "41" },
+      });
+      const prepared = await prepareRemoteCredential(reader.db, ref, "fetch");
+      expect(prepared.credential.principal).toBe("github_app");
+      expect(
+        (await prepareRemoteCredential(reader.db, ref, "webhook_admin")).credential.principal,
+      ).toBe("pat");
+      await app("93");
+      await expect(
+        reader.db.transaction((tx) => confirmRemoteProbe(tx, setup, handle)),
+      ).rejects.toThrow();
+      await expect(renewRemoteCredential(reader.db, prepared)).rejects.toThrow();
+    } finally {
+      mint.mockRestore();
+    }
+  });
+
+  it("filters bot evidence and direct expiry or ID before ranking the surviving ancestor", async () => {
+    const pat = await create("gitlab");
+    const ref = await attachRemote(GITLAB_REPO);
+    const bot = await seedGitlabBot(writer.db, {
+      accountId,
+      memberships: [
+        {
+          kind: "project",
+          projectId: "41",
+          path: "team/subgroup/app",
+          accessLevel: 40,
+          membershipExpiresAt: "2000-01-01T00:00:00Z",
+        },
+        { kind: "group", path: "team", accessLevel: 30, membershipExpiresAt: null },
+      ],
+    });
+    async function evidence(id: string, canPush: boolean) {
+      await writer.query(
+        `UPDATE account_integrations i SET config=i.config||jsonb_build_object('writeEvidence',
+ jsonb_build_object('canPush',$2::boolean,'secretId',s.id,'updatedAt',to_char(s.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')))
+ FROM secrets s WHERE i.id=$1 AND s.scope_id=i.id`,
+        [id, canPush],
+      );
+    }
+    await evidence(bot, false);
+    expect((await requireRemoteSelection(reader.db, ref)).anchor.integrationId).toBe(
+      pat.integrationId,
+    );
+    await evidence(bot, true);
+    const initial = await prepareRemoteCredential(reader.db, ref, "fetch");
+    expect(initial.anchor.grant?.path).toBe("team");
+    const rival = await seedGitlabBot(writer.db, {
+      accountId,
+      botUserId: "902",
+      memberships: [
+        { kind: "group", path: "team/subgroup", accessLevel: 30, membershipExpiresAt: null },
+      ],
+    });
+    await evidence(rival, true);
+    expect((await requireRemoteSelection(reader.db, ref)).anchor.integrationId).toBe(rival);
+    await expect(
+      reader.db.transaction((tx) => assertRemoteCredential(tx, initial)),
+    ).rejects.toThrow();
+    await writer.query(
+      `UPDATE account_integrations SET coverage=jsonb_set(jsonb_set(coverage,'{0,membershipExpiresAt}','null'),'{0,projectId}','"42"') WHERE id=$1`,
+      [bot],
+    );
+    expect((await requireRemoteSelection(reader.db, ref)).anchor.integrationId).toBe(rival);
+    await writer.query(
+      `UPDATE account_integrations SET coverage=jsonb_set(coverage,'{0,projectId}','"41"') WHERE id=$1`,
+      [bot],
+    );
+    expect((await requireRemoteSelection(reader.db, ref)).anchor.grant?.kind).toBe("project");
+    await writer.query(
+      "UPDATE secrets SET updated_at=updated_at+interval '1 microsecond' WHERE scope_id=$1",
+      [bot],
+    );
+    expect((await requireRemoteSelection(reader.db, ref)).anchor.integrationId).toBe(rival);
+  });
+
+  it("keeps matched PAT membership expiry independent from token and sibling", async () => {
+    const pat = await create("gitlab");
+    const first = await attachRemote(GITLAB_REPO);
+    const second = await attachRemote(GITLAB_SIBLING, "42");
+    const prepared = await prepareRemoteCredential(reader.db, first, "fetch");
+    await writer.query(
+      `UPDATE account_integrations SET coverage=jsonb_set(coverage,'{0,membershipExpiresAt}','"2001-01-01T00:00:00Z"') WHERE id=$1`,
+      [pat.integrationId],
+    );
+    expect(await remoteConnections(reader.db, [first, second])).toMatchObject([
+      { ready: false },
+      { ready: true },
+    ]);
+    await expect(
+      reader.db.transaction((tx) => assertRemoteCredential(tx, prepared)),
+    ).rejects.toThrow();
+  });
+
+  it("holds existing nonmatches and excludes new competitors through commit", async () => {
+    await create();
+    await app("108", true, false);
+    const handle = await probeRemote(reader.db, setup);
+    const ref = await attachRemote();
+    const { anchor } = await requireRemoteSelection(reader.db, ref);
+    let insertion: Promise<void> | undefined;
+    let edit: Promise<void> | undefined;
+    await reader.db.transaction(async (tx) => {
+      await lockRemoteCoverage(tx, accountId);
+      await finishRemoteFence(tx, anchor);
+      insertion = app("109");
+      edit = holder
+        .query(
+          `UPDATE account_integrations SET coverage='[{"repoId":"41","key":"team/app","fullName":"team/app"}]' WHERE id='108'`,
+        )
+        .then(() => undefined);
+      expect(await env.waitUntilBlocked(writer, { operation: insertion })).toContain(reader.pid);
+      expect(await env.waitUntilBlocked(holder, { operation: edit })).toContain(reader.pid);
+    });
+    await Promise.all([insertion, edit]);
+    await expect(
+      reader.db.transaction((tx) => confirmRemoteProbe(tx, setup, handle)),
+    ).rejects.toThrow();
+    expect(await remoteConnections(reader.db, [ref])).toMatchObject([{ ready: false }]);
+  });
+
+  it("backs off a refresh owner before it needs its event FK; rechecks after atomic PAT to App switch", async () => {
+    const pat = await create();
+    const ref = await attachRemote();
+    await app("121", true, false);
+    await holder.query("BEGIN");
+    try {
+      await holder.query("SELECT id FROM account_integrations WHERE id='121' FOR UPDATE");
+      await expect(
+        reader.db.transaction((tx) => lockRemoteCoverage(tx, accountId)),
+      ).rejects.toMatchObject({ cause: { code: "55P03" } });
+      await holder.query(
+        "INSERT INTO integration_change_events(account_id,integration_id,provider,kind,lifecycle_revision) VALUES ($1,'121','github_app','synced',1)",
+        [accountId],
+      );
+      await holder.query(
+        `UPDATE account_integrations SET coverage='[{"repoId":"41","key":"team/app","fullName":"team/app"}]' WHERE id='121'`,
+      );
+      await holder.query("UPDATE account_integrations SET health_error='invalid' WHERE id=$1", [
+        pat.integrationId,
+      ]);
+      expect(await remoteConnections(reader.db, [ref])).toMatchObject([{ kind: "pat" }]);
+      await holder.query("COMMIT");
+      expect(await remoteConnections(reader.db, [ref])).toMatchObject([{ kind: "github_app" }]);
+    } finally {
+      await holder.query("ROLLBACK");
+    }
+  });
+
+  it("refuses a replay after grant loss or during takeover before retaining keys", async () => {
+    const pat = await create();
+    await probeRemote(reader.db, setup);
+    const { call, ctx, descriptor } = lastRemoteDispatch();
+    const sent = vi.fn();
+    if (
+      !descriptor.args ||
+      typeof descriptor.args !== "object" ||
+      Array.isArray(descriptor.args) ||
+      descriptor.args instanceof Date
+    )
+      throw new Error("Missing dispatch arguments");
+    const immediate = { ...descriptor, args: { ...descriptor.args, nonWaiting: true } };
+    const replay = () => executeDispatchPolicy(ctx, immediate, sent);
+    await holder.query("BEGIN");
+    try {
+      await holder.query(
+        "SELECT runtime_id FROM runtime_authority_gates WHERE runtime_id=$1 FOR UPDATE",
+        [call[0]],
+      );
+      await expect(replay()).rejects.toThrow();
+      await holder.query("SELECT id FROM account_keys WHERE account_id=$1 FOR UPDATE NOWAIT", [
+        accountId,
+      ]);
+    } finally {
+      await holder.query("ROLLBACK");
+    }
+    await writer.query("DELETE FROM account_integration_projects WHERE account_integration_id=$1", [
+      pat.integrationId,
+    ]);
+    await expect(replay()).rejects.toThrow();
+    expect(sent).not.toHaveBeenCalled();
+  });
+
+  it("limits All-grant pre-project proof to its exact URL and short lifetime", async () => {
+    const pat = await create();
+    await writer.query("UPDATE account_integrations SET access_mode='all_projects' WHERE id=$1", [
+      pat.integrationId,
+    ]);
+    const req = { ...setup, projectId: null };
+    const now = Date.now();
+    const advance = await installReadClock(now);
+    const handle = await probeRemote(reader.db, req);
+    await expect(
+      reader.db.transaction((tx) =>
+        confirmRemoteProbe(tx, { ...req, repoUrl: OTHER_REPO }, handle),
+      ),
+    ).rejects.toThrow();
+    await advance(now + 120000);
+    await expect(
+      reader.db.transaction((tx) => confirmRemoteProbe(tx, req, handle)),
+    ).rejects.toThrow();
+  });
+
+  it("publishes only marked bot replies for the verified slot and checks the exact selected group at setup", async () => {
+    const { createGitlabBot, refreshGitlabBot } = await import("@/server/git/gitlab-bot/lifecycle");
+    const { runtimeId } = await createTestRuntime(writer.db, { accountId });
+    await connectTestRuntime(writer.db, runtimeId, {
+      session: registerStubRuntimeSocket(runtimeId, ["repository-bound-reads-v1"]),
+    });
+    function sync(marked: boolean, canPush = true) {
+      const mock = vi.mocked(sendRuntimeCommand);
+      mock.mockImplementationOnce(async (...args) => ({
+        ...(await acceptRuntimeCommand(...args)),
+        result: {
+          ok: true,
+          value: { userId: "100", username: "group_100_bot_test", bot: true, tokenExpiresAt: null },
+        },
+      }));
+      mock.mockImplementationOnce(async (...args) => {
+        expect(args[1]).toMatchObject({ op: { type: "gitlabBotCoverage", includeEvidence: true } });
+        return {
+          ...(await acceptRuntimeCommand(...args)),
+          result: {
+            ok: true,
+            value: {
+              ...(marked ? { writeEvidence: { canPush, tokenExpiresAt: null } } : {}),
+              memberships: [
+                { kind: "group", path: "team", accessLevel: 30, membershipExpiresAt: null },
+              ],
+            },
+          },
+        };
+      });
+    }
+    sync(true);
+    const { integrationId } = await createGitlabBot(writer.db, {
+      accountId,
+      userId: actorUserId,
+      host: "gitlab.example",
+      token: await sign(TOKEN, GITLAB_ORIGIN),
+      access: { mode: "all_projects", projectIds: [] },
+    });
+    const req = { accountId, projectId: null, repoUrl: GITLAB_REPO };
+    const handle = await probeRemote(reader.db, req);
+    expect(vi.mocked(sendRuntimeCommand).mock.lastCall?.[1]).toMatchObject({
+      op: {
+        type: "verifyGitPatRepository",
+        expectedRepositoryId: "41",
+        bot: { kind: "group", path: "team", userId: "100" },
+      },
+    });
+    sync(false);
+    await expect(refreshGitlabBot(writer.db, { integrationId })).rejects.toThrow();
+    expect((await requireRemoteSelection(reader.db, req)).anchor.integrationId).toBe(integrationId);
+    sync(true, false);
+    await refreshGitlabBot(writer.db, { integrationId });
+    await expect(
+      reader.db.transaction((tx) => confirmRemoteProbe(tx, req, handle)),
+    ).rejects.toThrow();
+    expect(await remoteConnections(reader.db, [req])).toMatchObject([{ ready: false }]);
+  });
 });

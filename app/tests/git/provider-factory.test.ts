@@ -3016,6 +3016,96 @@ describe("GitHub App credentials", () => {
 });
 
 describe("linked-user push selection", () => {
+  it.each(["relink", "revoke"])(
+    "retains the permission grant and user fence after a remote check: %s",
+    async (change) => {
+      const { insertProjectRemote } = await import("@/server/git/project-remotes");
+      const { prepareRemoteCredential, assertRemoteCredential, createRemoteProvider } =
+        await import("@/server/git/remote-credentials");
+      const { projectGitRemotes } = await import("@/server/db/schema");
+      await link("github");
+      await reconnectWith(FALLBACK, ["repository-bound-reads-v1"]);
+      const row = await db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          accountId: ACCOUNT,
+          projectId: PROJECT,
+          state: "attached",
+          repoUrl: "https://github.com/o/remote",
+          origin: "https://github.com",
+          gitProvider: "github",
+          defaultBranch: "main",
+          forgeRepoId: "19",
+        }),
+      );
+      const ref = { accountId: ACCOUNT, projectId: PROJECT, remoteId: row.id };
+      const id = "remote-push-app";
+      try {
+        await db.insert(accountIntegrations).values({
+          id,
+          accountId: ACCOUNT,
+          provider: "github_app",
+          externalId: "1919",
+          displayName: "team",
+          config: {
+            targetLogin: "o",
+            targetType: "Organization",
+            repositorySelection: "selected",
+            suspendedAt: null,
+            boundByUserId: null,
+            coverageSyncedAt: null,
+            capabilities: {
+              events: null,
+              appPermissions: null,
+              permissions: { metadata: "read", contents: "write", workflows: "write" },
+              checkedAt: new Date().toISOString(),
+            },
+          },
+          coverage: [{ repoId: "19", key: "o/remote", fullName: "o/remote" }],
+        });
+        vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockResolvedValue({
+          token: "installation-test",
+          expiresAt: new Date(Date.now() + 3600000),
+          permissions: { metadata: "read" },
+          repositoryIds: [19],
+          repositorySelection: "selected",
+        });
+        const remote = await createRemoteProvider(db, ref);
+        const preferred = await selectRuntimeForProviderOp(db, { accountId: ACCOUNT });
+        await reconnectWith(preferred.id, []);
+        await reconnectWith(preferred.id === FALLBACK ? PIN : FALLBACK, [
+          "repository-bound-reads-v1",
+        ]);
+        result = { ok: true, value: [] };
+        await remote.findPullRequests({ headBranch: "feature", baseBranch: "main" });
+        expect(vi.mocked(sendRuntimeCommand).mock.lastCall?.[0]).toBe(preferred.id);
+        result = { ok: true, value: { allowed: true } };
+        const prepared = await prepareRemoteCredential(db, ref, "push", {
+          userId: "provider-user",
+        });
+        expect(prepared.credential.principal).toBe("user:push-link");
+        expect(prepared.anchor.integrationId).toBe(id);
+        expect(vi.mocked(sendRuntimeCommand).mock.lastCall?.[1]).toMatchObject({
+          op: { type: "checkUserPushAccess", expectedRepositoryId: "19" },
+        });
+        if (change === "relink")
+          await db
+            .update(credentialAccounts)
+            .set({ forgeLogin: "other" })
+            .where(eq(credentialAccounts.id, "push-link"));
+        else
+          await db
+            .update(accountIntegrations)
+            .set({ accessMode: "selected_projects" })
+            .where(eq(accountIntegrations.id, id));
+        await expect(
+          db.transaction((tx) => assertRemoteCredential(tx, prepared)),
+        ).rejects.toThrow();
+      } finally {
+        await db.delete(accountIntegrations).where(eq(accountIntegrations.id, id));
+        await db.delete(projectGitRemotes).where(eq(projectGitRemotes.id, row.id));
+      }
+    },
+  );
   beforeEach(async () => {
     await db.delete(externalFailureCauses);
     await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, PROJECT));

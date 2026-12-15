@@ -18,6 +18,7 @@ import { GithubAppApiError, type InstallationToken } from "./client";
 import { githubAppCoverageContainsSql, githubAppCoverageEligibleSql } from "./coverage";
 import {
   GITHUB_APP_OPERATION_PERMISSIONS,
+  hasPushPermissions,
   type GithubAppPermissions,
 } from "./operation-permissions";
 import { bumpInstallationReconcile } from "./reconcile-pending";
@@ -34,6 +35,7 @@ export async function mintCoverageInstallationToken(
     permissions: GithubAppPermissions;
     operation: GitCredentialOperation | null;
     fresh?: boolean;
+    requirePush?: boolean;
   },
 ): Promise<InstallationToken> {
   const { installationId, operation } = input;
@@ -68,6 +70,13 @@ export async function mintCoverageInstallationToken(
     !["read", "write"].includes(token.permissions.administration ?? "")
   )
     throw new GithubAppAdministrationReadRequiredError();
+  if (
+    input.requirePush &&
+    (!hasPushPermissions(token.permissions) ||
+      (token.repositoryIds !== null &&
+        (token.repositoryIds.length !== 1 || token.repositoryIds[0] !== input.repoId)))
+  )
+    throw new GithubAppTokenRefusedError();
   return token;
 }
 
@@ -159,6 +168,7 @@ export const githubAppCoverageSource: CoverageSource = {
       permissions,
       operation,
       fresh: input.fresh,
+      requirePush: input.requirePush,
     });
     const key = await (await brokerFor(db, integration.accountId)).publicKey(integration.accountId);
     return {

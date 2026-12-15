@@ -739,17 +739,33 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("checkUserPushAccess"),
+      expectedRepositoryId: forgeWireIdSchema.optional(),
       userId: z.string().regex(/^[1-9]\d*$/),
       login: z.string().min(1).max(256),
     })
     .strict(),
-  z.object({ type: z.literal("branch_rules"), branch: z.string().min(1).max(256) }).strict(),
-  z.object({ type: z.literal("probe") }).strict(),
+  z
+    .object({
+      type: z.literal("branch_rules"),
+      expectedRepositoryId: forgeWireIdSchema.optional(),
+      branch: z.string().min(1).max(256),
+    })
+    .strict(),
+  z
+    .object({ type: z.literal("probe"), expectedRepositoryId: forgeWireIdSchema.optional() })
+    .strict(),
   z
     .object({ type: z.literal("validateCredentials"), defaultBranch: z.string().min(1).max(256) })
     .strict(),
   z.strictObject({
     type: z.literal("verifyGitPatRepository"),
+    bot: z
+      .strictObject({
+        userId: forgeWireIdSchema,
+        kind: z.enum(["group", "project"]),
+        path: z.string().min(1).max(1024),
+      })
+      .optional(),
     expectedRepositoryId: forgeWireIdSchema.optional(),
   }),
   z.object({ type: z.literal("checkBranch"), branch: z.string().min(1).max(256) }).strict(),
@@ -887,6 +903,7 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("gitlabBotCoverage"),
+      includeEvidence: z.literal(true).optional(),
       userId: z.string().regex(/^[1-9][0-9]{0,19}$/),
     })
     .strict(),
@@ -901,6 +918,20 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("gitlabProjectLookup"), path: z.string().min(3).max(1024) }).strict(),
 ]);
 export type ProviderOperation = z.infer<typeof providerOperationSchema>;
+
+/** Shared by runtime preference and the last physical-socket check. */
+export function repositoryReadCapability(op: ProviderOperation) {
+  const required =
+    op.type === "gitlabBotCoverage"
+      ? op.includeEvidence
+      : op.type === "verifyGitPatRepository"
+        ? op.bot !== undefined
+        : (op.type === "probe" ||
+            op.type === "branch_rules" ||
+            op.type === "checkUserPushAccess") &&
+          op.expectedRepositoryId !== undefined;
+  return required ? "repository-bound-reads-v1" : undefined;
+}
 /** Provider operations that run against a bare GitLab origin. */
 export const GITLAB_HOST_OPERATION_TYPES = [
   "gitlabBotIdentity",
@@ -1239,6 +1270,9 @@ const providerOperationValueSchemas = {
     .strict(),
   gitlabBotCoverage: z
     .object({
+      writeEvidence: z
+        .strictObject({ canPush: z.boolean(), tokenExpiresAt: z.iso.date().nullable() })
+        .optional(),
       memberships: z
         .array(
           z
@@ -1246,6 +1280,7 @@ const providerOperationValueSchemas = {
               kind: z.enum(["group", "project"]),
               path: z.string().min(1),
               accessLevel: z.number().int().nonnegative(),
+              membershipExpiresAt: z.iso.datetime().nullable().optional(),
               projectId: z
                 .string()
                 .regex(/^[1-9][0-9]{0,19}$/)

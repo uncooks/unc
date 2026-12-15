@@ -1,5 +1,5 @@
 import { assertBranchRules } from "@/server/git/branch-rules";
-import { readyRuntimeSessions } from "@/server/runtime/connection";
+import { readyRuntimeSessions, runtimeHasCapability } from "@/server/runtime/connection";
 import {
   runtimeActorEligibleSql,
   runtimeTaskEligibleSql,
@@ -806,17 +806,19 @@ export async function pinTaskRuntime(
  */
 export async function selectRuntimeForProviderOp(
   db: AppDbOrTx,
-  opts: { accountId: string; taskId?: string },
+  opts: { accountId: string; taskId?: string; requiredCapability?: string },
 ): Promise<typeof runtimes.$inferSelect> {
   const ready = readyRuntimeSessions();
   const connected = await accountScopedRuntimes(db, opts.accountId, runtimeConnectedSql());
-  const candidates = connected.filter((runtime) =>
-    ready.some(
-      (session) =>
-        session.runtimeId === runtime.id &&
-        session.connectionId === runtime.activeConnectionId &&
-        session.activeConnectionSeq === runtime.activeConnectionSeq,
-    ),
+  const candidates = connected.filter(
+    (runtime) =>
+      (!opts.requiredCapability || runtimeHasCapability(runtime.id, opts.requiredCapability)) &&
+      ready.some(
+        (session) =>
+          session.runtimeId === runtime.id &&
+          session.connectionId === runtime.activeConnectionId &&
+          session.activeConnectionSeq === runtime.activeConnectionSeq,
+      ),
   );
   const [task] = opts.taskId
     ? await db
