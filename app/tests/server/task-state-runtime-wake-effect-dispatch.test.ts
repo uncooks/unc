@@ -500,7 +500,7 @@ describe("runtime_wake SpawnAgent dispatch", () => {
           id: integrationId,
           accountId: scope.accountId,
           provider: "github_app",
-          externalId: "1717",
+          externalId: { default: "1717", credential: "1718", base: "1719" }[change],
           displayName: "Pinned wake installation",
           config: {
             targetLogin: "o",
