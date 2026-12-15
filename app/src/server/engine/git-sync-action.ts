@@ -46,7 +46,13 @@ import {
 } from "./repo-fetch";
 import { insertTaskEventRowIfAbsent, publishInsertedTaskEvent } from "./events";
 import { insertChatFailureEvent } from "./chat-failure-events";
-import { publicFailureReason, type PublicFailureCause } from "./chat-failure-copy";
+import {
+  forgeFailureDetail,
+  forgeFailureReason,
+  providerErrorCause,
+  publicFailureReason,
+  type PublicFailureCause,
+} from "./chat-failure-copy";
 import { insertPendingAgentInput } from "./pending-input-insert";
 import { dispatchQueuedInputAfterCommit } from "./spawn-repair";
 import { formatBrowserGitSyncInstruction } from "./messages";
@@ -410,7 +416,17 @@ export async function commitGitSync(db: AppDb, opts: GitSyncOptions) {
       await assertBranchRules(db, project.id, normalized.value, { userId });
     }
   } catch (error) {
-    if (error instanceof GitProviderError) throw precondition(error.message, error);
+    if (error instanceof GitProviderError)
+      throw precondition(
+        error.wireDetail
+          ? forgeFailureReason({
+              ...forgeFailureDetail(error),
+              cause: providerErrorCause(error),
+              operation: "check branch rules",
+            })
+          : error.message,
+        error,
+      );
     throw error;
   }
   const warning = localGoal

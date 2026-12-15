@@ -1256,7 +1256,7 @@ const taskCrudRouter = router({
         deliverable: taskDeliverableSchema.optional(),
         remoteId: z.string().min(1).optional(),
         expectedCardChangeSeq: z.number().int().nonnegative().optional(),
-        // Blank selects the execution repository’s default branch.
+        // Empty string clears the override (falls back to project.defaultBranch).
         baseBranch: z.string().max(256).optional(),
         documentRefs: documentRefsInputSchema.optional(),
         /** Uploads the setup editors created; reconciled against the saved text. */
