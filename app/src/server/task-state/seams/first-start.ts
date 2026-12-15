@@ -1705,6 +1705,24 @@ async function executeCanonicalFirstStartInOutboxBoundary(
       const lockedRepository = await assertLockedTaskExecutionRepository(tx, task, taskRepository);
       if (lockedRepository.kind === "pinned") {
         await assertPinnedRepositoryReady(tx, lockedRepository);
+        if (replacementSource !== null) {
+          const [source] = await tx
+            .select({ snapshot: agents.executionRepo })
+            .from(agents)
+            .where(
+              and(
+                eq(agents.taskId, replacementSource.sourceTaskId),
+                eq(agents.wireName, COORDINATOR_WIRE_NAME),
+              ),
+            )
+            .limit(1);
+          if (
+            !source?.snapshot ||
+            source.snapshot.readOnly ||
+            !pinnedRepositoryMatchesSnapshot(lockedRepository, source.snapshot)
+          )
+            throw new TaskRepositoryUnavailable();
+        }
         if (boundProvision) {
           const current = await readSelectedBaseProvisionIntent(tx, task, lockedRepository);
           if (!isDeepStrictEqual(current, boundProvision))
