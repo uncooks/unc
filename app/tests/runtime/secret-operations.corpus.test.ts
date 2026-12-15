@@ -248,6 +248,70 @@ describe("shared secret-operation protocol corpus", () => {
     ]);
   });
 
+  it("binds hook IDs and cleanup callbacks and preserves certified no-send results", () => {
+    function hookCase(
+      type: "registerWebhook" | "findWebhookRegistration" | "updateWebhookEvents" | "deleteWebhook",
+    ) {
+      const entry = cases.find((candidate) => candidate.name === `provider-${type}`);
+      if (!entry) throw new Error(`Missing fixture for ${type}`);
+      const { command } = controlPlaneToRuntimeMessageSchema.parse(entry.message);
+      if (command.type !== "ProviderOp" || command.op.type !== type)
+        throw new Error(`Expected ProviderOp ${type}`);
+      const results = entry.acks.map((raw) => {
+        const ack = commandAckSchema.parse(raw);
+        expect(ack.accepted).toBe(true);
+        return providerOpResultSchemas[type].parse(ack.result);
+      });
+      return { op: command.op, results };
+    }
+
+    const callback = "https://control.example/webhook";
+    const registration = {
+      expectedRepositoryId: "8",
+      registrationId: "00000000-0000-4000-8000-000000000001",
+      webhookUrl: callback,
+    };
+    const register = hookCase("registerWebhook");
+    const find = hookCase("findWebhookRegistration");
+    const update = hookCase("updateWebhookEvents");
+    const remove = hookCase("deleteWebhook");
+    expect(register.op).toMatchObject({ ...registration, deferActivation: true });
+    expect(find.op).toMatchObject(registration);
+    expect(update.op).toMatchObject({
+      expectedRepositoryId: registration.expectedRepositoryId,
+      webhookId: "17",
+      webhookUrl: callback,
+      disabled: true,
+    });
+    expect(remove.op).toEqual({
+      type: "deleteWebhook",
+      expectedRepositoryId: registration.expectedRepositoryId,
+      webhookId: "17",
+      url: callback,
+    });
+    expect(register.results).toContainEqual({
+      ok: true,
+      value: { id: "17", pendingActivation: true, signed: true },
+    });
+    expect(find.results).toContainEqual({ ok: true, value: { id: "17" } });
+    expect(register.results).toContainEqual({
+      ok: false,
+      error: {
+        class: "deadline",
+        message: "provider operation deadline exceeded",
+        unsent: true,
+      },
+    });
+    expect(remove.results).toContainEqual({
+      ok: false,
+      error: { class: "invalid", message: "HOOK_CALLBACK_MISMATCH", unsent: true },
+    });
+    expect(remove.results).toContainEqual({
+      ok: false,
+      error: { class: "transient", httpStatus: 503, message: "Provider operation failed" },
+    });
+  });
+
   it("preserves authenticated repository coordinates independently of coverage", () => {
     function providerAcks(
       name: string,
