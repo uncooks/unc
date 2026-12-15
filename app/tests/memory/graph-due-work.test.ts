@@ -33,7 +33,11 @@ import {
   buildChunkNeighborGraph,
   refreshChunkNeighborGraph,
 } from "@/server/engine/memory/embedding/graph";
-import { armMemoryGraphWork, recordMemoryGraphDirty } from "@/server/scheduler/due-work-producers";
+import {
+  armMemoryGraphWork,
+  recordMemoryGraphChunkRemoval,
+  recordMemoryGraphDirty,
+} from "@/server/scheduler/due-work-producers";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 
 async function markGraphDirty(
@@ -480,7 +484,7 @@ it("records only a deleted memory and leaves its incoming sources filled", async
   await clearChunkGraphRefresh(db, projectId, { claim: await readChunkGraphClaim(db, projectId) });
   const deleted = must(ids[0], "deleted source");
   await db.transaction(async (tx) => {
-    await recordMemoryGraphDirty(tx, projectId, [deleted]);
+    await recordMemoryGraphChunkRemoval(tx, projectId, [deleted]);
     await tx.delete(memories).where(eq(memories.id, deleted));
   });
   const dirty = await readChunkGraphClaim(db, projectId);

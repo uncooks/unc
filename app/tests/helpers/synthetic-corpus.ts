@@ -41,7 +41,7 @@ import {
   clearChunkGraphRefresh,
   readChunkGraphClaim,
 } from "@/server/engine/memory/embedding/graph-refresh";
-import { recordMemoryGraphDirty } from "@/server/scheduler/due-work-producers";
+import { recordMemoryGraphChunkRemoval } from "@/server/scheduler/due-work-producers";
 
 /** Word pool for chunk/description text, so the lexical (`ts_rank`) legs have
  *  something to match on. Drawn from this codebase's own vocabulary. */
@@ -330,7 +330,7 @@ export async function seedMemoryGraphRefreshFixture(
   await clearChunkGraphRefresh(db, projectId, { claim: await readChunkGraphClaim(db, projectId) });
   const rechunkedMemoryIds = corpus.memoryIds.slice(0, shape.rechunked);
   const freshChunkIds = await db.transaction(async (tx) => {
-    await recordMemoryGraphDirty(tx, projectId, rechunkedMemoryIds);
+    await recordMemoryGraphChunkRemoval(tx, projectId, rechunkedMemoryIds);
     const fresh = await tx.execute<{ id: string }>(sql`
       WITH old AS (
         DELETE FROM memory_chunks

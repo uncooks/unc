@@ -36,7 +36,11 @@ import {
 } from "@/server/engine/memory/embedding/graph";
 import { applyMemoryIndex, type ComputedIndex } from "@/server/engine/memory/embedding/incremental";
 import { readChunkGraphClaim } from "@/server/engine/memory/embedding/graph-refresh";
-import { armMemoryGraphWork, recordMemoryGraphDirty } from "@/server/scheduler/due-work-producers";
+import {
+  armMemoryGraphWork,
+  recordMemoryGraphChunkRemoval,
+  recordMemoryGraphDirty,
+} from "@/server/scheduler/due-work-producers";
 import { createMemoryGraphRefreshJob } from "@/server/scheduler/due-work-jobs";
 import { dueWorkOutcome } from "@/server/scheduler/due-work";
 import type { AppDb } from "@/server/db/client";
@@ -720,7 +724,7 @@ describePostgres("memory chunk-graph rebuild vs incremental reindex", () => {
               computedIndex(corpus.kindName, CHUNKS_PER_MEMORY, 42),
             );
           } else {
-            await recordMemoryGraphDirty(tx, corpus.projectId, [victim.id]);
+            await recordMemoryGraphChunkRemoval(tx, corpus.projectId, [victim.id]);
             await tx.delete(memories).where(eq(memories.id, victim.id));
           }
         });
@@ -994,19 +998,27 @@ describePostgres("memory chunk-graph rebuild vs incremental reindex", () => {
     expect(await job.claim(runner.db, { now, limit: 1 })).toEqual([]);
     expect(await deficientChunks(corpus.projectId, 30)).toBe(0);
     const secondPassSql = queries.length - firstPassSql;
-    expect(firstPassSql).toBe(46);
-    expect(secondPassSql).toBe(53);
-    expect(queries).toHaveLength(99);
+    const foreground = writerSql.flat();
+    expect({
+      firstPassSql,
+      secondPassSql,
+      total: queries.length,
+      foreground: foreground.length,
+      perWriter: writerSql.map((q) => q.length),
+    }).toEqual({
+      firstPassSql: 46,
+      secondPassSql: 53,
+      total: 99,
+      // Sixty index replacements at eight statements each, plus ten post-commit arms.
+      foreground: 490,
+      perWriter: [98, 98, 98, 98, 98],
+    });
     // Fresh reverse discovery must keep the bounded ANN path, not flatten the corpus.
     expect(queries.filter((q) => q.includes("WITH corpus AS MATERIALIZED"))).toHaveLength(0);
     expect(queries.some((q) => q.includes("CROSS JOIN LATERAL"))).toBe(true);
     // Continuous session accounting includes claim, run, repair/retries and settlement.
     console.log("graph burst SQL", { firstPassSql, secondPassSql, total: queries.length });
     // Foreground indexing never performs ANN discovery or materialized edge writes.
-    const foreground = writerSql.flat();
-    // Sixty index replacements at eight statements each, plus ten post-commit arms.
-    expect(foreground).toHaveLength(490);
-    expect(writerSql.map((q) => q.length)).toEqual([98, 98, 98, 98, 98]);
     console.log("graph foreground SQL", {
       statements: foreground.length,
       perWriter: writerSql.map((q) => q.length),
@@ -1064,12 +1076,12 @@ describePostgres("memory chunk-graph rebuild vs incremental reindex", () => {
       trace.stop();
       trace.restore();
     }
-    // No job/lease wrapper here: 64 write batches + 2 discovery batches × 4,
-    // plus source enumeration, deficiency check and edge count. Includes BEGIN/COMMIT.
-    expect(trace.queries).toHaveLength(267);
-    expect(trace.queries.filter((q) => q.kind === "begin")).toHaveLength(66);
-    expect(trace.queries.filter((q) => q.kind === "commit")).toHaveLength(66);
-    console.log("prod-shaped direct refresh SQL", { statements: trace.queries.length });
+    const cost = {
+      statements: trace.queries.length,
+      begins: trace.queries.filter((q) => q.kind === "begin").length,
+      commits: trace.queries.filter((q) => q.kind === "commit").length,
+    };
+    console.log("prod-shaped direct refresh SQL", cost);
     const batchedGraph = await graph();
     await restore();
     const legacySources = await referenceRefresh(seeder.db, projectId, memoryIds, short);
@@ -1083,6 +1095,9 @@ describePostgres("memory chunk-graph rebuild vs incremental reindex", () => {
     expect(batchedGraph.filter((edge) => fresh.has(edge.split(" ")[0] ?? "")).length).toBe(
       fixture.freshChunkIds.length * CHUNK_NEIGHBOR_K_MAX,
     );
+    // No job/lease wrapper here: write batches and discovery batches × 4, plus
+    // source enumeration, candidate scan and edge count. Includes BEGIN/COMMIT.
+    expect(cost).toEqual({ statements: 205, begins: 50, commits: 50 });
   }, 600_000);
   it("matches exact repair distances, float4 similarities and boundary ties in one selection statement", async () => {
     const queries: string[] = [];

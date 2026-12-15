@@ -17,7 +17,10 @@ import {
   validatorMemoryScope,
 } from "@/server/engine/memory/stage-context";
 import { hasMemoryConflictMarkers } from "@/server/engine/memory/write-guards";
-import { armMemoryGraphWork, recordMemoryGraphDirty } from "@/server/scheduler/due-work-producers";
+import {
+  armMemoryGraphWork,
+  recordMemoryGraphChunkRemoval,
+} from "@/server/scheduler/due-work-producers";
 import { TRPCError } from "@trpc/server";
 import { isUniqueViolation } from "@/server/db/errors";
 import {
@@ -1338,7 +1341,7 @@ export const memoryRouter = router({
           },
         });
 
-        await recordMemoryGraphDirty(tx, input.projectId, [input.id]);
+        await recordMemoryGraphChunkRemoval(tx, input.projectId, [input.id]);
         await tx.delete(memories).where(eq(memories.id, input.id));
       });
       await armMemoryGraphWork(ctx.db, input.projectId);

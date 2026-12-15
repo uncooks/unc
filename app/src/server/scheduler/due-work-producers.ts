@@ -679,12 +679,9 @@ const CHUNK_GRAPH_MAX_WAIT_MS = graphRefreshMs("MEMORY_GRAPH_REFRESH_MAX_WAIT_MS
 
 /**
  * Writer-side invalidation touches only per-memory rows, never the project work
- * row. Sequence versions are exact dirty-row CAS identities.
- *
- * Writers record only the memories they change or delete. Sources whose edges
- * the chunk delete cascades away are not recorded: the refresh finds every
- * short chunk in the project itself. The ids bind as one `jsonb` parameter, so
- * any number of memories fits one statement, and upsert in ascending id order.
+ * row. Sequence versions are exact dirty-row CAS identities. The ids bind as one
+ * `jsonb` parameter, so any number of memories fits one statement, and upsert
+ * in ascending id order.
  */
 export async function recordMemoryGraphDirty(
   tx: AppDbOrTx,
@@ -700,6 +697,37 @@ export async function recordMemoryGraphDirty(
     ON CONFLICT (project_id, memory_id)
     DO UPDATE SET revision = nextval('memory_graph_dirty_revision_seq')
   `);
+}
+
+/**
+ * Call before deleting these memories' chunks (re-chunk or memory delete).
+ *
+ * Locks every edge the delete will cascade, in key order: two writers whose
+ * memories are each other's neighbours both cascade the edges between them,
+ * and without one lock order their deletes deadlock. Then marks only these
+ * memories dirty. Sources that lose edges to the cascade are not recorded: the
+ * refresh finds every short chunk in the project itself.
+ */
+export async function recordMemoryGraphChunkRemoval(
+  tx: AppDbOrTx,
+  projectId: string,
+  memoryIds: readonly string[],
+): Promise<void> {
+  const ids = [...new Set(memoryIds)];
+  if (ids.length === 0) return;
+  await tx.execute(sql`
+    SELECT count(*) FROM (
+      SELECT 1 FROM memory_chunk_neighbors n
+      CROSS JOIN (
+        SELECT coalesce(array_agg(c.id), '{}') AS ids FROM memory_chunks c
+        WHERE c.memory_id IN (SELECT jsonb_array_elements_text(${JSON.stringify(ids)}::jsonb))
+      ) own
+      WHERE n.chunk_id = ANY(own.ids) OR n.neighbor_chunk_id = ANY(own.ids)
+      ORDER BY n.chunk_id, n.neighbor_chunk_id
+      FOR UPDATE OF n
+    ) locked
+  `);
+  await recordMemoryGraphDirty(tx, projectId, ids);
 }
 
 /**
