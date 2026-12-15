@@ -128,6 +128,7 @@ describe("wireframe ref ingress authority", () => {
     markdown: string;
     selectedWireframeRefs?: readonly string[];
     preparedWireframeCitations?: readonly PreparedWireframeCitation[];
+    preparedWireframeCitationsOnly?: boolean;
     acceptHeldWireframeCitations?: boolean;
   }) {
     return db.transaction((tx) =>
@@ -225,6 +226,51 @@ describe("wireframe ref ingress authority", () => {
         .from(taskAttachments)
         .where(eq(taskAttachments.wireframeId, draft.wireframeId)),
     ).toHaveLength(0);
+  });
+
+  it("uses only admitted eligible local human refs from best-effort external text", async () => {
+    const eligible = await createDraft(host, "Eligible external citation");
+    const skipped = await createDraft(host, "Skipped external citation");
+    const unproved = await createDraft(host, "Unproved external citation");
+    const foreign = await createDraft(target, "Unproved foreign external citation");
+    const proof = {
+      taskId: host.taskId,
+      accountId: host.accountId,
+      hostProjectId: host.projectId,
+    };
+    await expect(
+      cite({
+        taskId: host.taskId,
+        actor: { kind: "human", userId },
+        markdown: [eligible.wire, skipped.wire, unproved.wire, foreign.wire].join(" "),
+        preparedWireframeCitationsOnly: true,
+        preparedWireframeCitations: [
+          {
+            ...proof,
+            value: eligible.wire,
+            target: {
+              wireframeId: eligible.wireframeId,
+              wireframeProjectId: host.projectId,
+              revisionId: eligible.id,
+            },
+          },
+          { ...proof, value: skipped.wire, target: null },
+        ],
+      }),
+    ).resolves.toMatchObject([{ exactRef: eligible.ref, linked: false }]);
+    for (const [draft, count] of [
+      [eligible, 1],
+      [skipped, 0],
+      [unproved, 0],
+      [foreign, 0],
+    ] as const) {
+      const rows = await db
+        .select()
+        .from(taskAttachments)
+        .where(eq(taskAttachments.wireframeId, draft.wireframeId));
+      expect(rows).toHaveLength(count);
+      if (count) expect(rows[0]?.wireframeRole).toBe("participation");
+    }
   });
 
   it("lets an account member attach an unassociated same-project draft", async () => {
