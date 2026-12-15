@@ -134,7 +134,6 @@ describePostgres("account Git PAT authority races", () => {
   }, 120_000);
 
   afterEach(async () => {
-    vi.useRealTimers();
     nextProof = undefined;
     resetRuntimeConnectionsForTests();
     setTestDb(null);
@@ -378,23 +377,45 @@ describePostgres("account Git PAT authority races", () => {
     },
   );
 
-  it("does not extend eligibility from a refresh still in flight at expiry", async () => {
-    const now = new Date();
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(now);
-    expiresAt = new Date(now.getTime() + 60_000).toISOString();
+  it("checks expiry after acquiring the settlement lock, not before waiting for it", async () => {
+    const now = Date.now();
+    const expiry = now + 60 * 60_000;
+    await writer.query("CREATE SCHEMA pat_test_clock");
+    await writer.query("CREATE SEQUENCE pat_test_clock.millis");
+    // Sequence state is observable even by an already-started transaction.
+    await writer.query(`
+      CREATE FUNCTION pat_test_clock.clock_timestamp() RETURNS timestamptz LANGUAGE SQL AS
+      $$ SELECT pg_catalog.to_timestamp(last_value / 1000.0) FROM pat_test_clock.millis $$
+    `);
+    const moveClock = (ms: number) =>
+      writer.query("SELECT setval('pat_test_clock.millis', $1::bigint)", [ms]);
+    await moveClock(now);
+    await reader.query("SET search_path TO pat_test_clock, public, pg_catalog");
+    const [clock] = await reader.query<{ at: Date }>("SELECT clock_timestamp() AS at");
+    expect(clock?.at.getTime()).toBe(now);
+    expiresAt = new Date(expiry).toISOString();
     const baseline = await create();
     const before = await snapshot(baseline.integrationId);
     // A provider reply without an expiry cannot erase the prior known expiry.
     expiresAt = null;
     await withPendingRefresh(baseline, async (finishProof, refresh) => {
-      vi.setSystemTime(new Date(now.getTime() + 60_001));
-      finishProof();
-      await expect(refresh).rejects.toMatchObject({
-        code: "PRECONDITION_FAILED",
-        message: "git_pat_expired",
-      });
-      expect(await snapshot(baseline.integrationId)).toEqual(before);
+      await holder.query("BEGIN");
+      try {
+        await holder.query("SELECT id FROM account_integrations WHERE id = $1 FOR UPDATE", [
+          baseline.integrationId,
+        ]);
+        finishProof();
+        expect(await env.waitUntilBlocked(reader, { operation: refresh })).toContain(holder.pid);
+        await moveClock(expiry + 1);
+        await holder.query("COMMIT");
+        await expect(refresh).rejects.toMatchObject({
+          code: "PRECONDITION_FAILED",
+          message: "git_pat_expired",
+        });
+        expect(await snapshot(baseline.integrationId)).toEqual(before);
+      } finally {
+        await holder.query("ROLLBACK");
+      }
     });
   });
 
