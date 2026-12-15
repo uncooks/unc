@@ -103,9 +103,10 @@ describe("shared secret-operation protocol corpus", () => {
     }
   });
 
-  it("covers every provider op exactly once with success and business-error ACKs", () => {
+  it("covers each provider op and both PAT forges with success and business-error ACKs", () => {
     expect(new Set(cases.map((entry) => entry.name)).size).toBe(cases.length);
     const operations: string[] = [];
+    const patProviders: string[] = [];
     const errorClasses = new Set<string>();
     const authSchemes = new Set<string>();
     let rejectedAcks = 0;
@@ -114,9 +115,22 @@ describe("shared secret-operation protocol corpus", () => {
       expect(message.v).toBe(RUNTIME_PROTOCOL_VERSION);
       const command = message.command;
       if (command.type !== "ProviderOp") continue;
-      operations.push(command.op.type);
+      const verifiesPat = command.op.type === "verifyGitPatRepository";
+      if (command.op.type === "verifyGitPatRepository") {
+        patProviders.push(command.provider);
+        expect(command.authScheme).toBe(
+          command.provider === "github" ? "github_token" : "gitlab_private_token",
+        );
+        if (command.provider === "github") expect(command.op.expectedRepositoryId).toBeUndefined();
+        else expect(command.op.expectedRepositoryId).toMatch(/^[1-9][0-9]{0,19}$/);
+      } else {
+        operations.push(command.op.type);
+      }
       authSchemes.add(command.authScheme);
       const outcomes = new Set<boolean>();
+      const denials: string[] = [];
+      let verified = 0;
+      let membershipExpiryDenials = 0;
       for (const raw of entry.acks) {
         const ack = commandAckSchema.parse(raw);
         expect(ack.commandId).toBe(message.commandId);
@@ -131,13 +145,51 @@ describe("shared secret-operation protocol corpus", () => {
         expect(result).toEqual(ack.result);
         outcomes.add(result.ok);
         if (!result.ok) errorClasses.add(result.error.class);
+        if (verifiesPat) {
+          const proof = providerOpResultSchemas.verifyGitPatRepository.parse(ack.result);
+          if (!proof.ok) continue;
+          if ("denied" in proof.value) {
+            if (proof.value.denied === "membership_expired") {
+              expect(proof.value).toEqual({
+                denied: "membership_expired",
+                repoId: "17",
+                membershipExpiresAt: "2020-12-01T00:00:00Z",
+              });
+              membershipExpiryDenials++;
+            } else denials.push(proof.value.denied);
+          } else {
+            expect(proof.value.gitProvider).toBe(command.provider);
+            if (command.provider === "github") expect(proof.value.membershipExpiresAt).toBeNull();
+            else {
+              expect(proof.value.expiresAt).toBe("2030-01-01T00:00:00Z");
+              expect(proof.value.membershipExpiresAt).toBe("2029-12-01T00:00:00Z");
+            }
+            verified++;
+          }
+        }
       }
       expect(outcomes, entry.name).toEqual(new Set([true, false]));
+      if (verifiesPat) {
+        expect(verified).toBe(1);
+        expect(membershipExpiryDenials).toBe(command.provider === "gitlab" ? 1 : 0);
+        expect(denials.sort()).toEqual([
+          "credential_rejected",
+          "public_write_unverified",
+          "repository_identity_mismatch",
+          "transient",
+          "unverified",
+          "write_denied",
+        ]);
+      }
     }
     expect(operations.sort()).toEqual(
-      providerOperationSchema.options.map((op) => op.shape.type.value).sort(),
+      providerOperationSchema.options
+        .map((op) => op.shape.type.value)
+        .filter((op) => op !== "verifyGitPatRepository")
+        .sort(),
     );
     expect([...errorClasses].sort()).toEqual([...providerOpErrorSchema.shape.class.options].sort());
+    expect(patProviders.sort()).toEqual(["github", "gitlab"]);
     expect(rejectedAcks).toBe(1);
     expect([...authSchemes].sort()).toEqual([
       "github_token",

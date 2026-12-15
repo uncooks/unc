@@ -162,6 +162,7 @@ interface ProviderSnapshot {
     targetKind?: "issue" | "pr",
   ) => Promise<ResolvedGitCredential>;
   onCredentialUsed?: (op: ProviderOperation, credential: ResolvedGitCredential) => void;
+  verificationEnvelope?: SealedEnvelope;
 }
 interface DeadlineOptions {
   resultFeatures?: ("missing_commit" | "component_detail")[];
@@ -298,6 +299,19 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
   }
 
   private resolveOperationCredential(op: ProviderOperation, fresh: boolean) {
+    if (op.type === "verifyGitPatRepository") {
+      const { verificationEnvelope, provider } = this.snapshot;
+      if (!verificationEnvelope)
+        throw new GitProviderError("Git PAT verification requires a sealed token", null, "invalid");
+      return Promise.resolve<ResolvedGitCredential>({
+        envelope: verificationEnvelope,
+        authScheme: provider === "github" ? "github_token" : "gitlab_private_token",
+        principal: "pat",
+        expiresAt: null,
+        coverageFence: null,
+        authority: null,
+      });
+    }
     const targetKind =
       op.type === "listForgeItems" || op.type === "readForgeItem"
         ? op.targetKind
@@ -465,6 +479,11 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
             },
           ),
         ).catch((error: Error) => {
+          if (op.type === "verifyGitPatRepository") {
+            if (error instanceof RuntimeRequiredError || error instanceof CommandNotDispatchedError)
+              throw new RuntimeRequiredError();
+            throw new GitProviderError("Git PAT verification did not complete", null, "transient");
+          }
           if (error instanceof CommandPayloadTooLargeError)
             throw new GitProviderError(error.message, null, "invalid", { mutationUnsent: true });
           if (error instanceof CommandNotDispatchedError)
@@ -516,6 +535,8 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
           throw error;
         });
         const result = schema.safeParse(ack.result);
+        if (op.type === "verifyGitPatRepository" && (!result.success || !result.data.ok))
+          throw new GitProviderError("Git PAT verification did not complete", null, "transient");
         if (!result.success)
           throw new GitProviderError("Runtime returned an invalid repository result");
         if (!result.data.ok) {
@@ -620,6 +641,27 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
   }
   probe() {
     return this.run({ type: "probe" }, providerOpResultSchemas.probe);
+  }
+  async verifyGitPatRepository(expectedRepositoryId?: string) {
+    if (!this.snapshot.repoUrl.startsWith("https://") || !this.snapshot.verificationEnvelope)
+      throw new GitProviderError(
+        "Git PAT verification requires an HTTPS repository and sealed token",
+        null,
+        "invalid",
+      );
+    if (
+      expectedRepositoryId !== undefined &&
+      !forgeWireIdSchema.safeParse(expectedRepositoryId).success
+    )
+      throw new GitProviderError("Invalid expected repository ID", null, "invalid");
+    return this.run(
+      {
+        type: "verifyGitPatRepository",
+        ...(expectedRepositoryId !== undefined ? { expectedRepositoryId } : {}),
+      },
+      providerOpResultSchemas.verifyGitPatRepository,
+      { readOnly: true },
+    );
   }
   validateCredentials(defaultBranch: string) {
     return this.run(
@@ -1055,6 +1097,7 @@ export async function createGitProviderForSnapshot(
     taskId: snapshot.taskId,
     webhookFence: snapshot.webhookFence,
     hookCleanup: snapshot.hookCleanup,
+    verificationEnvelope: snapshot.envelope,
     resolve: (op, operation, fresh, targetKind) => {
       if (
         snapshot.provider === "github" &&

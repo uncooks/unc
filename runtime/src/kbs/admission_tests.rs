@@ -191,6 +191,52 @@ fn provider_deadline_is_clamped_at_admission() {
 }
 
 #[test]
+fn git_pat_rejects_matching_http_binding_and_oauth_before_secret_open() {
+    for (repo_url, auth_scheme) in [
+        ("http://forge.example/g/p", "gitlab_private_token"),
+        ("https://forge.example/g/p", "gitlab_oauth"),
+    ] {
+        let mut wrapped = json!({"command":{
+            "type":"ProviderOp", "provider":"gitlab", "repoUrl":repo_url,
+            "token":"git-pat-admission-sentinel", "authScheme":auth_scheme, "deadlineMs":30000,
+            "op":{"type":"verifyGitPatRepository"}
+        }});
+        fixtures::seal_command(&mut wrapped);
+        let mut command: WireCommand = serde_json::from_value(wrapped["command"].clone()).unwrap();
+        assert_eq!(
+            command
+                .open_secrets(&AccountKeyStore::default())
+                .unwrap_err(),
+            "PAT verification requires an HTTPS repository and PAT auth"
+        );
+        assert!(matches!(
+            command,
+            WireCommand::ProviderOp {
+                token: WireSecret::Sealed(_),
+                ..
+            }
+        ));
+
+        // The binding and key are themselves valid, and legacy probe admission
+        // accepts this command with the same credential and origin.
+        wrapped["command"]["op"] = json!({"type":"probe"});
+        let mut probe: WireCommand = serde_json::from_value(wrapped["command"].clone()).unwrap();
+        let mut keys = AccountKeyStore::default();
+        keys.insert(fixtures::KID.into(), fixtures::account_private())
+            .unwrap();
+        keys.redactor = Some(crate::redaction::Redactor::default());
+        probe.open_secrets(&keys).unwrap();
+        assert!(matches!(
+            probe,
+            WireCommand::ProviderOp {
+                token: WireSecret::Opened(_),
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
 fn provider_result_features_survive_wire_admission() {
     use crate::types::{Command, ProviderResultFeature};
     let mut wrapped = json!({"command":{

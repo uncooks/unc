@@ -1458,6 +1458,8 @@ export const gitPatCoverageSchema = z
       repoUrl: z.string().max(4096),
       repoUrlKey: z.string().min(1),
       verifiedAt: z.iso.datetime(),
+      // Older verified snapshots have no recorded membership deadline.
+      membershipExpiresAt: z.iso.datetime().nullable().optional(),
     }),
   )
   .max(2000);

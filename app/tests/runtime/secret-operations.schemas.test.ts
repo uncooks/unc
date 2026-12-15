@@ -183,6 +183,17 @@ const samples = {
     { type: "validateCredentials", defaultBranch: "main" },
     { login: null, email: null },
   ],
+  verifyGitPatRepository: [
+    { type: "verifyGitPatRepository", expectedRepositoryId: "7" },
+    {
+      gitProvider: "github",
+      repoId: "7",
+      repoUrl: "https://github.com/o/r",
+      owner: { userId: "42", login: "octocat", email: null },
+      expiresAt: null,
+      membershipExpiresAt: null,
+    },
+  ],
   checkBranch: [{ type: "checkBranch", branch: "main" }, { exists: true }],
   pushBranch: [
     { type: "pushBranch", branchName: "topic", baseShaOrRef: "main" },
@@ -427,6 +438,101 @@ describe("secret-consuming runtime operation schemas", () => {
         providerOpResultSchemas[op.type].safeParse({ ok: true, value, unexpected: true }).success,
       ).toBe(false);
     }
+  });
+
+  it("requires exact PAT verification discriminants and sealed operation inputs", () => {
+    const [op, value] = samples.verifyGitPatRepository;
+    const result = providerOpResultSchemas.verifyGitPatRepository;
+    expect(providerOperationSchema.parse({ type: op.type })).toEqual({ type: op.type });
+    const command = providerCommand(op);
+    expect(
+      runtimeCommandBodySchema.safeParse({ ...command, repoUrl: "http://github.com/o/r" }).success,
+    ).toBe(false);
+    expect(
+      runtimeCommandBodySchema.safeParse({
+        ...command,
+        provider: "gitlab",
+        repoUrl: "https://gitlab.example/o/r",
+        authScheme: "gitlab_oauth",
+      }).success,
+    ).toBe(false);
+    for (const id of [null, 7, "0", "7".repeat(21)])
+      expect(providerOperationSchema.safeParse({ ...op, expectedRepositoryId: id }).success).toBe(
+        false,
+      );
+    for (const denied of [
+      "credential_rejected",
+      "repository_identity_mismatch",
+      "write_denied",
+      "public_write_unverified",
+      "unverified",
+      "transient",
+    ]) {
+      expect(result.parse({ ok: true, value: { denied } })).toEqual({
+        ok: true,
+        value: { denied },
+      });
+      expect(result.safeParse({ ok: true, value: { denied, ...value } }).success).toBe(false);
+    }
+    for (const invalid of [
+      { denied: "forbidden" },
+      { ...value, repoId: 7 },
+      { ...value, owner: { ...value.owner, userId: "0" } },
+      { ...value, owner: { ...value.owner, token: "unexpected" } },
+      { ...value, expiresAt: "2026-12-17" },
+      { ...value, expiresAt: undefined },
+    ]) {
+      expect(result.safeParse({ ok: true, value: invalid }).success).toBe(false);
+    }
+  });
+
+  it("requires a nullable UTC membership deadline separate from PAT expiry", () => {
+    const [, github] = samples.verifyGitPatRepository;
+    const result = providerOpResultSchemas.verifyGitPatRepository;
+    const gitlab = {
+      ...github,
+      gitProvider: "gitlab",
+      repoUrl: "https://gitlab.example/o/r",
+      expiresAt: "2030-01-01T00:00:00Z",
+      membershipExpiresAt: "2029-12-01T00:00:00Z",
+    };
+    expect(result.parse({ ok: true, value: gitlab })).toEqual({ ok: true, value: gitlab });
+    expect(
+      result.safeParse({ ok: true, value: { ...gitlab, membershipExpiresAt: null } }).success,
+    ).toBe(true);
+    for (const membershipExpiresAt of [undefined, "2029-12-01", "2029-12-01T00:00:00+00:00", 0]) {
+      expect(
+        result.safeParse({ ok: true, value: { ...gitlab, membershipExpiresAt } }).success,
+      ).toBe(false);
+    }
+    expect(
+      result.safeParse({
+        ok: true,
+        value: { ...github, membershipExpiresAt: gitlab.membershipExpiresAt },
+      }).success,
+    ).toBe(false);
+  });
+
+  it("requires repository identity and a UTC deadline for a membership expiry denial", () => {
+    const result = providerOpResultSchemas.verifyGitPatRepository;
+    const value = {
+      denied: "membership_expired",
+      repoId: "17",
+      membershipExpiresAt: "2020-12-01T00:00:00Z",
+    };
+    expect(result.parse({ ok: true, value })).toEqual({ ok: true, value });
+    for (const invalid of [
+      { denied: value.denied },
+      { ...value, repoId: undefined },
+      { ...value, repoId: "0" },
+      { ...value, membershipExpiresAt: undefined },
+      { ...value, membershipExpiresAt: null },
+      { ...value, membershipExpiresAt: "2020-12-01" },
+      { ...value, membershipExpiresAt: "2020-12-01T00:00:00+00:00" },
+      { ...value, diagnostic: "unexpected" },
+      { ...value, denied: "write_denied" },
+    ])
+      expect(result.safeParse({ ok: true, value: invalid }).success).toBe(false);
   });
 
   it("requires an immutable repository id for publication operations", () => {
@@ -725,7 +831,7 @@ describe("secret-consuming runtime operation schemas", () => {
       expect(RUNTIME_SIGNAL_EXECUTION_IDENTITY[type]).toBe("process");
       expect(RUNTIME_SIGNAL_PROJECTION_STREAM[type]).toBe("signal_id_only");
     }
-    expect(RUNTIME_PROTOCOL_VERSION).toBe(35);
+    expect(RUNTIME_PROTOCOL_VERSION).toBe(36);
   });
 });
 
