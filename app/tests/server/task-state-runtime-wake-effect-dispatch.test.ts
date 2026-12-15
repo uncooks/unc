@@ -1,5 +1,6 @@
 import { accountIntegrations, projects } from "@/server/db/schema";
 import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
+import { GITHUB_APP_OPERATION_PERMISSIONS } from "@/server/git/github-app/operation-permissions";
 import { insertProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
 import { gitPushRequests } from "@/server/db/schema";
 import { installTestCodeTarget } from "../helpers/code-target";
@@ -479,6 +480,14 @@ describe("runtime_wake SpawnAgent dispatch", () => {
           gitProvider: "github",
           origin: "https://github.com",
         } as const;
+        await db.transaction((tx) =>
+          insertProjectRemote(tx, {
+            ...common,
+            name: "original-default",
+            repoUrl: "https://github.com/o/original-default",
+            forgeRepoId: "16",
+          }),
+        );
         const pinned = await db.transaction((tx) =>
           insertProjectRemote(tx, {
             ...common,
@@ -487,6 +496,7 @@ describe("runtime_wake SpawnAgent dispatch", () => {
             forgeRepoId: "17",
           }),
         );
+        expect(pinned.isDefault).toBe(false);
         const other = await db.transaction((tx) =>
           insertProjectRemote(tx, {
             ...common,
@@ -512,7 +522,7 @@ describe("runtime_wake SpawnAgent dispatch", () => {
             capabilities: {
               events: null,
               appPermissions: null,
-              permissions: { metadata: "read", contents: "read" },
+              permissions: GITHUB_APP_OPERATION_PERMISSIONS.push,
               checkedAt: new Date().toISOString(),
             },
           },
@@ -561,7 +571,11 @@ describe("runtime_wake SpawnAgent dispatch", () => {
           }
         });
         await runEffectSweep(db, { effectIds: [fixture.effect.id], afterRuntimeDispatchMarked });
-        expect(afterRuntimeDispatchMarked).toHaveBeenCalledOnce();
+        const [settledEffect] = await db
+          .select({ state: taskEffects.state, lastError: taskEffects.lastError })
+          .from(taskEffects)
+          .where(eq(taskEffects.id, fixture.effect.id));
+        expect(afterRuntimeDispatchMarked, JSON.stringify(settledEffect)).toHaveBeenCalledOnce();
         expect(sent()).toBe(change === "default" ? 1 : 0);
         const [record] = await db
           .select()
