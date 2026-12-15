@@ -8,6 +8,7 @@ import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import { agents, runtimes, artifacts, events, projects, taskEffects } from "@/server/db/schema";
 import { projectRepoSelection } from "@/server/engine/repo";
+import { canonicalVerifiedForgeOrigin } from "@/server/git/verified-repository-owner";
 import {
   applyMergeabilityStatusInTransaction,
   applyMergeabilityStatus,
@@ -176,6 +177,25 @@ describe.each(["github", "gitlab"] as const)(
         .update(projects)
         .set({ repoUrl, gitProvider: forge, forgeRepoId: "1" })
         .where(eq(projects.id, seeded.projectId));
+      await db
+        .update(agents)
+        .set({
+          executionRepo: {
+            kind: "git",
+            projectId: seeded.projectId,
+            repoUrl,
+            effectiveRepoUrl: repoUrl,
+            verifiedOwner: {
+              provider: forge,
+              forgeOrigin: must(canonicalVerifiedForgeOrigin(repoUrl, forge)),
+              repositoryId: "1",
+            },
+            gitProvider: forge,
+            defaultBranch: "main",
+            readOnly: false,
+          },
+        })
+        .where(eq(agents.id, seeded.coordinator.id));
       const project = must(
         (
           await db
