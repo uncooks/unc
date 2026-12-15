@@ -1,5 +1,5 @@
 import { gitTokenBinding } from "@/lib/sealed-secret";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { accountIntegrations, agents, projects, secrets } from "@/server/db/schema";
 import { patSecretTimestamp } from "@/server/git/pat-storage";
@@ -23,6 +23,22 @@ export async function seedVerifiedGitCoordinator(
   scaffold: ScaffoldResult,
   binding: { repoUrl: string; verifiedOwner: VerifiedRepositoryOwner } = FIXTURE_GIT_ROUTE,
 ): Promise<void> {
+  await seedVerifiedGitAgents(db, scaffold, [scaffold.coordinator.id], binding);
+}
+
+/** Give session-bearing fork fixtures a verified host checkout for each agent. */
+export async function seedVerifiedGitTaskAgents(db: AppDb, scaffold: ScaffoldResult) {
+  const agentIds = [scaffold.coordinator.id];
+  if (scaffold.worker) agentIds.push(scaffold.worker.id);
+  await seedVerifiedGitAgents(db, scaffold, agentIds, FIXTURE_GIT_ROUTE);
+}
+
+async function seedVerifiedGitAgents(
+  db: AppDb,
+  scaffold: ScaffoldResult,
+  agentIds: number[],
+  binding: { repoUrl: string; verifiedOwner: VerifiedRepositoryOwner },
+): Promise<void> {
   const { repoUrl, verifiedOwner } = binding;
   await db
     .update(projects)
@@ -43,7 +59,7 @@ export async function seedVerifiedGitCoordinator(
         readOnly: false,
       },
     })
-    .where(eq(agents.id, scaffold.coordinator.id));
+    .where(and(eq(agents.taskId, scaffold.taskId), inArray(agents.id, agentIds)));
 }
 
 export async function scaffoldVerifiedGitTask(db: AppDb, opts?: ScaffoldOpts) {

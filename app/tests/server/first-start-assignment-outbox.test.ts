@@ -1157,7 +1157,7 @@ it("rechecks a code target added during prelaunch under the first-start task loc
         ingress: "browser",
         existingAgent: coordinator,
       }),
-    ).rejects.toThrow("does not match");
+    ).rejects.toThrow("Code target changed before first start");
     expect(prompt).toHaveBeenCalledTimes(1);
     expect(await db.select().from(taskEffects)).toEqual(beforeEffects);
     expect(await db.select().from(agents)).toEqual(beforeAgents);

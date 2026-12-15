@@ -79,8 +79,8 @@ import { NO_CREDENTIAL_MESSAGE } from "@/lib/connection-label";
 import { REPO_NOT_READY } from "@/server/engine/agent-execution-repo";
 import { SessionSupersededError } from "@/server/runtime/session-authority";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
-import { scaffoldTask } from "../helpers/fixtures";
-import { buildMcpSession } from "../helpers/fixtures";
+import { buildMcpSession, scaffoldTask, type ScaffoldOpts } from "../helpers/fixtures";
+import { seedVerifiedGitTaskAgents } from "../helpers/verified-git-execution";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
 import { must, waitFor } from "../helpers/assert";
@@ -104,6 +104,12 @@ afterEach(() => {
 
 type RuntimeCommand = z.infer<typeof controlPlaneToRuntimeMessageSchema>["command"];
 type SpawnAgentCommand = Extract<RuntimeCommand, { type: "SpawnAgent" }>;
+
+async function scaffoldForkTask(db: AppDb, opts: ScaffoldOpts) {
+  const fixture = await scaffoldTask(db, opts);
+  await seedVerifiedGitTaskAgents(db, fixture);
+  return fixture;
+}
 
 beforeEach(() => {
   process.env.VITEST = "true";
@@ -465,7 +471,7 @@ describe("fork_agent coordinator tool", () => {
         accountId,
       });
 
-      const scaffold = await scaffoldTask(db, {
+      const scaffold = await scaffoldForkTask(db, {
         withWorker: true,
         workerState: "idle",
         withRuntime: { coordinatorRuntimeId: runtimeId, workerRuntimeId: runtimeId },
@@ -506,6 +512,7 @@ describe("fork_agent coordinator tool", () => {
         repoUrl: "https://github.com/target/fork-advisory",
         defaultBranch: "target-main",
         gitProvider: "github",
+        forgeRepoId: "124",
       });
       await seedProjectGitToken(db, {
         accountId: scaffold.accountId,
@@ -756,7 +763,7 @@ describe("fork_agent coordinator tool", () => {
           accountId,
         });
 
-        const scaffold = await scaffoldTask(db, {
+        const scaffold = await scaffoldForkTask(db, {
           withWorker: true,
           workerState: "idle",
           withRuntime: { coordinatorRuntimeId: runtimeId, workerRuntimeId: runtimeId },
@@ -914,7 +921,7 @@ describe("fork_agent coordinator tool", () => {
         accountId,
       });
 
-      const scaffold = await scaffoldTask(db, {
+      const scaffold = await scaffoldForkTask(db, {
         withWorker: true,
         workerState: "idle",
         withRuntime: { coordinatorRuntimeId: runtimeId, workerRuntimeId: runtimeId },
@@ -1029,7 +1036,7 @@ describe("fork_agent coordinator tool", () => {
         accountId,
       });
 
-      const scaffold = await scaffoldTask(db, {
+      const scaffold = await scaffoldForkTask(db, {
         withWorker: true,
         workerState: "idle",
         withRuntime: { coordinatorRuntimeId: runtimeId, workerRuntimeId: runtimeId },
@@ -1137,7 +1144,7 @@ describe("fork_agent spawn settlement", () => {
     const { runtimeId, apiKey } = await createTestRuntime(db, {
       accountId: ulid(),
     });
-    const scaffold = await scaffoldTask(db, {
+    const scaffold = await scaffoldForkTask(db, {
       withWorker: true,
       workerState: "idle",
       withRuntime: { coordinatorRuntimeId: runtimeId, workerRuntimeId: runtimeId },
@@ -2047,6 +2054,8 @@ describe("fork_agent spawn settlement", () => {
           roleId: scaffold.workerRoleId,
           state: "unknown",
           agentConfig: src.agentConfig,
+          executionProjectId: src.executionProjectId,
+          executionRepo: src.executionRepo,
           worktreePath: "",
           branchName: "",
           wireName: "dev_9",
