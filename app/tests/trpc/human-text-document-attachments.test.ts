@@ -71,7 +71,7 @@ describe("TUI free-text answers", () => {
     expect(await attachedDocumentIds(db, s.taskId)).toEqual([cited.id]);
   });
 
-  it("retains a cited task in another project without a project link, but ignores quoted choices", async () => {
+  it("retains a cited task in another project without a project link, but ignores inline code", async () => {
     const { db, s, witness } = await setup();
     const source = await scaffoldTask(db, { accountId: s.accountId, userId: s.userId });
     const skipped = await scaffoldTask(db, { accountId: s.accountId, userId: s.userId });
