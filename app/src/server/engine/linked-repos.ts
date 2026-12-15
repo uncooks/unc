@@ -237,12 +237,12 @@ export async function assertLinkedRepoWorkspaceOwners(
 ): Promise<void> {
   if (opts.repos.length === 0) return;
   const [host] = await tx
-    .select({ id: projects.id, accountId: projects.accountId })
+    .select({ id: projects.id, accountId: projects.accountId, repoUrl: projects.repoUrl })
     .from(tasks)
     .innerJoin(projects, eq(projects.id, tasks.projectId))
     .where(eq(tasks.id, opts.taskId));
-  if (!host) throw new SessionSupersededError("Linked repository host disappeared");
-  // A captured scratch workspace does not gain Git when the host's default changes.
+  if (!host || host.repoUrl !== null || (await projectHasRepositoryRows(tx, host.id)))
+    throw new SessionSupersededError("Linked repository host no longer has a scratch workspace");
   for (const repo of [...opts.repos].sort((a, b) =>
     (a.credentialProjectId ?? "").localeCompare(b.credentialProjectId ?? ""),
   )) {
@@ -326,7 +326,7 @@ function linkedManifestParts(payload: CapturedPayload, physical: boolean): Captu
   // is not a manifest. A real durable manager launch can prove explicit [].
   const launch = payload.launch;
   const durable =
-    physical && launch?.jwtRole === "manager" && launch.gitConfig === null
+    physical && launch && launch.jwtRole !== "worker" && launch.gitConfig === null
       ? launch.linkedRepos
       : undefined;
   return [payload.firstStartLinkedRepos, durable].filter((part) => part !== undefined);
@@ -362,8 +362,6 @@ export async function loadScratchManagerLinkedRepos(
           AND e.lifecycle_task_id = ${agent.taskId} AND e.lifecycle_agent_id = ${agent.id}
       )
 `;
-  // The canonical effect is keyed by the task lifecycle event. Its counterpart
-  // in the agent chain shares the exact first-start command key.
   // The canonical effect is keyed by the task lifecycle event. Its counterpart
   // in the agent chain shares the exact first-start command key.
   const effects = await db

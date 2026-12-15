@@ -591,7 +591,8 @@ export async function buildExecutionSpawnGitConfig(
     await assertPinnedRepositoryReady(db, pinned);
     const credential = args.renew
       ? await renewExecutionFetchCredential(db, pinned, args.renew)
-      : args.retained ?? await prepareExecutionFetchCredential(db, pinned, args.actor, effectiveRepoUrl);
+      : (args.retained ??
+        (await prepareExecutionFetchCredential(db, pinned, args.actor, effectiveRepoUrl)));
     repo = {
       repoUrl: effectiveRepoUrl,
       gitProvider: verifiedOwner.provider,
@@ -605,7 +606,8 @@ export async function buildExecutionSpawnGitConfig(
     };
   } else {
     if (
-      args.renew || args.retained ||
+      args.renew ||
+      args.retained ||
       !snapshotMatchesProject(target.snapshot, target.project) ||
       taskRepositoryExecutionEnabled() ||
       (await projectHasRepositoryRows(db, target.project.id))

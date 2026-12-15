@@ -1,3 +1,4 @@
+import { remoteAnchorSchema } from "@/server/git/remote-credential-contract";
 import { forgeFailureNotice } from "@/server/engine/chat-failure-stages/forge";
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 import {
@@ -28,7 +29,6 @@ import {
 import { ExternalEffectLeaseLostError } from "./external";
 import {
   observeRemoteAutomationAnchor,
-  remoteAnchorSchema,
   type RemoteAnchor,
 } from "@/server/git/remote-connection";
 import {

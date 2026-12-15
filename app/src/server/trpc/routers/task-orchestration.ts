@@ -1,3 +1,6 @@
+import { createRemoteProvider } from "@/server/git/remote-credentials";
+import { readTaskExecutionRepository } from "@/server/git/task-repository";
+import { resolveFollowupBase } from "@/server/engine/followup-base";
 import { requestGitFetch, requestGitRebase } from "@/server/engine/git-sync-action";
 export { requestGitFetch, requestGitRebase } from "@/server/engine/git-sync-action";
 import { maxRecordKeys } from "@/lib/record-key-count";
@@ -481,8 +484,13 @@ async function readArchivePullRequestMerge(
   task: typeof tasks.$inferSelect,
   cycle: number,
   actor: GitActor,
-): Promise<(Omit<PullRequestStatus, "mergedAt"> & { mergedAt: Date }) | null> {
-  if (!hasRepo(project)) return null;
+): Promise<{
+  status: Omit<PullRequestStatus, "mergedAt"> & { mergedAt: Date };
+  provider: NonNullable<typeof projects.$inferSelect.gitProvider>;
+  repository: NonNullable<Awaited<ReturnType<typeof freezeProviderTerminalRepository>>> | null;
+} | null> {
+  const selected = await readTaskExecutionRepository(db, task, project);
+  if (selected.kind === "scratch" || (selected.kind === "legacy" && !hasRepo(project))) return null;
   const [pullRequest] = await db
     .select({ prNumber: artifacts.prNumber })
     .from(artifacts)
@@ -500,11 +508,22 @@ async function readArchivePullRequestMerge(
     number = publication?.number ?? null;
   }
   if (number === null) return null;
+  const providerName =
+    selected.kind === "pinned" ? selected.verifiedOwner.provider : requireRepo(project).gitProvider;
   let status: PullRequestStatus;
   try {
-    status = await (
-      await createGitProviderForProject(db, { projectId: project.id, taskId: task.id, actor })
-    ).getPullRequestStatus({ number });
+    const provider =
+      selected.kind === "pinned"
+        ? await createRemoteProvider(db, selected.ref)
+        : await createGitProviderForProject(db, { projectId: project.id, taskId: task.id, actor });
+    if (
+      selected.kind === "pinned" &&
+      (provider.repository.provider !== providerName ||
+        provider.repository.forgeRepoId !== selected.verifiedOwner.repositoryId ||
+        new URL(provider.repository.repoUrl).origin !== selected.verifiedOwner.forgeOrigin)
+    )
+      throw new Error("Task repository changed before reading pull request status");
+    status = await provider.getPullRequestStatus({ number });
   } catch (error) {
     console.warn(`[archive] PR #${String(number)} status read failed:`, error);
     const detail = forgeFailureDetail(error instanceof Error ? error : null);
@@ -520,7 +539,7 @@ async function readArchivePullRequestMerge(
       code: "PRECONDITION_FAILED",
       message:
         reason ??
-        `Could not verify pull request #${String(number)} status from ${project.gitProvider ?? "the git provider"} (${error instanceof GitProviderError ? gitProviderFailureSummary(error) : "unexpected error"}); retry`,
+        `Could not verify pull request #${String(number)} status from ${providerName} (${error instanceof GitProviderError ? gitProviderFailureSummary(error) : "unexpected error"}); retry`,
       cause: error,
     });
   }
@@ -528,12 +547,32 @@ async function readArchivePullRequestMerge(
   if (status.mergedAt === null) {
     throw new TRPCError({
       code: "PRECONDITION_FAILED",
-      message: `Pull request #${String(number)} is merged but ${project.gitProvider ?? "the git provider"} reports no merge time; retry`,
+      message: `Pull request #${String(number)} is merged but ${providerName} reports no merge time; retry`,
     });
   }
   const mergedAt = new Date(status.mergedAt);
-  if (await isArchiveMergeConsumed(db, project, task.id, cycle, status.id, mergedAt)) return null;
-  return { ...status, mergedAt };
+  if (
+    await isArchiveMergeConsumed(
+      db,
+      { ...project, gitProvider: providerName },
+      task.id,
+      cycle,
+      status.id,
+      mergedAt,
+    )
+  )
+    return null;
+  return {
+    status: { ...status, mergedAt },
+    provider: providerName,
+    repository:
+      selected.kind === "pinned"
+        ? {
+            host: new URL(selected.verifiedOwner.forgeOrigin).host,
+            forgeRepoId: selected.verifiedOwner.repositoryId,
+          }
+        : await db.transaction((tx) => freezeProviderTerminalRepository(tx, project.id, project)),
+  };
 }
 
 /**
@@ -1539,17 +1578,24 @@ async function sendTaskChat(ctx: TaskChatContext, input: TaskChatInput): Promise
             .limit(1);
           const coord = await getCoordinatorAgentForTask(db, input.taskId);
           if (!task || !coord) return;
-          const followup = await maybeReopenCoordinatorForFollowup(db, task, project, coord, {
-            userId: ctx.session.user.id,
-            source: "user",
-            pendingUserChat: {
-              id: pendingInputId,
-              notificationId: committed.notificationId,
-              triggeringEventId: committed.event.id,
-              userText: agentPayload,
-              defaultBranch: hasRepo(project) ? taskBaseBranch(task, requireRepo(project)) : null,
+          const base = await resolveFollowupBase(db, task, project);
+          const followup = await maybeReopenCoordinatorForFollowup(
+            db,
+            task,
+            { ...project, gitProvider: base.gitProvider },
+            coord,
+            {
+              userId: ctx.session.user.id,
+              source: "user",
+              pendingUserChat: {
+                id: pendingInputId,
+                notificationId: committed.notificationId,
+                triggeringEventId: committed.event.id,
+                userText: agentPayload,
+                ...base,
+              },
             },
-          });
+          );
           if (followup.outcome !== "reopened" && followup.outcome !== "already_open") {
             return;
           }
@@ -1565,9 +1611,7 @@ async function sendTaskChat(ctx: TaskChatContext, input: TaskChatInput): Promise
                   prRef: followup.prRef,
                   prUrl: followup.prUrl,
                   newBranch: followup.newBranch,
-                  defaultBranch: hasRepo(project)
-                    ? taskBaseBranch(task, requireRepo(project))
-                    : null,
+                  ...base,
                   userText: agentPayload,
                 });
           return prepareAndDeliverPayloadWithUploads(db, {
@@ -1912,24 +1956,12 @@ export const taskOrchestrationRouter = router({
       // this path: its guard lives on the abandon close below.
       const merge =
         expectedPhase === undefined
-          ? {
-              repository: await ctx.db.transaction((tx) =>
-                freezeProviderTerminalRepository(tx, project.id, project),
-              ),
-              status: await readArchivePullRequestMerge(ctx.db, project, task, state.cycle, {
-                userId: ctx.session.user.id,
-              }),
-            }
+          ? await readArchivePullRequestMerge(ctx.db, project, task, state.cycle, {
+              userId: ctx.session.user.id,
+            })
           : null;
-      if (merge !== null && merge.status !== null) {
-        const { repository, status: mergedStatus } = merge;
-        const gitProvider = project.gitProvider;
-        if (gitProvider === null) {
-          throw new TRPCError({
-            code: "PRECONDITION_FAILED",
-            message: "Project has no git provider",
-          });
-        }
+      if (merge !== null) {
+        const { repository, status: mergedStatus, provider: gitProvider } = merge;
         const ingested = await ingestProviderTerminalEvent(ctx.db, {
           ...providerStatusTerminalInput({
             repository,
