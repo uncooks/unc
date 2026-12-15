@@ -5,6 +5,15 @@
 //! `SpawnAgent` and reused on subsequent spawns. A per-URL mutex serialises
 //! clone/fetch/push operations to avoid races.
 
+mod endpoint;
+mod store;
+
+pub use endpoint::{effective_git_endpoint, RepoBinding, RepoOwner};
+pub use store::{
+    LegacyPreflightResult, PartialUnlinkProof, RepoLayout, RepoStore, ResolvedRepo,
+    StoreOwnerMarker,
+};
+
 use crate::safe_remove::PassPinnedRoots;
 use crate::timing::{DeadlineCommand, LOCAL_GIT_TIMEOUT};
 use std::collections::HashMap;

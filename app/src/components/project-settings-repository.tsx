@@ -15,7 +15,7 @@ import { ExternalFailureStatus } from "./settings/external-failure-status";
 import { errorText } from "@/lib/error-text";
 import { ForgeAutomationStatus } from "./settings/forge-automation";
 
-import { gitTokenBinding, computeLast4, sealSecret } from "@/lib/sealed-secret";
+import { gitTransportTokenBinding, computeLast4, sealSecret } from "@/lib/sealed-secret";
 
 import {
   RepositoryRuntimeRequired,
@@ -424,7 +424,8 @@ function RepositoryRows({
     const previous = repoSource.source.read() ?? project.repoUrl;
     if (previous) {
       try {
-        originChanged = gitTokenBinding(value).target !== gitTokenBinding(previous).target;
+        originChanged =
+          gitTransportTokenBinding(value).target !== gitTransportTokenBinding(previous).target;
       } catch {
         toast.error("Enter a valid repository URL.");
         return false;
@@ -685,7 +686,7 @@ function RepoAttachForm({ project, onDone }: { project: ProjectFormData; onDone:
         key.publicKey,
         key.kid,
         plaintext,
-        gitTokenBinding(repoUrl.trim()),
+        gitTransportTokenBinding(repoUrl.trim()),
       ),
       last4: computeLast4(plaintext),
     };
@@ -992,7 +993,7 @@ function GitTokenForm({ project, onDone }: { project: ProjectFormData; onDone: (
                   key.publicKey,
                   key.kid,
                   trimmed,
-                  gitTokenBinding(project.repoUrl ?? ""),
+                  gitTransportTokenBinding(project.repoUrl ?? ""),
                 ),
                 last4: computeLast4(trimmed),
               },

@@ -53,6 +53,7 @@ import { getIntegrationProvider } from "@/server/integrations/routing/registry";
 import { setSlackRoutingClientFactory } from "@/server/integrations/slack/routing-provider";
 import { registerStubRuntimeSocket } from "@/server/runtime/connection";
 import { HOST_RUNTIME_CAPABILITIES } from "@/server/runtime/protocol";
+import * as launch from "@/server/task-state/effective-launch";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { executeCanonicalFirstStart } from "@/server/task-state/seams/first-start";
 import { and, asc, eq } from "drizzle-orm";
@@ -99,6 +100,7 @@ vi.mock("@/server/engine/plan", { spy: true });
 vi.mock("@/server/task-state/effects/dispatcher", { spy: true });
 vi.mock("@/server/engine/user-signals", { spy: true });
 vi.mock("@/server/engine/delivery", { spy: true });
+vi.mock("@/server/task-state/effective-launch", { spy: true });
 
 type FailurePoint = "mutation" | "effect" | "delivery";
 
@@ -178,7 +180,7 @@ beforeEach(() => {
 });
 
 describe("canonical first-start assignment outbox", () => {
-  it("reuses the committed effective launch across reconnect and rejects capability drift", async () => {
+  it("replays a v35 first-start receipt on reconnect without replacing its launch or assignment", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, {
@@ -223,7 +225,20 @@ describe("canonical first-start assignment outbox", () => {
         existingAgent: coordinator,
       };
       hooks.deliver.mockRejectedValueOnce(new Error("postcommit launch crash"));
-      await expect(executeCanonicalFirstStart(db, input)).resolves.toMatchObject({ spawned: true });
+      const realLaunch = await vi.importActual<typeof launch>(
+        "@/server/task-state/effective-launch",
+      );
+      vi.mocked(launch.resolveEffectiveFirstStartLaunchSpec).mockImplementationOnce(
+        async (input) => ({
+          ...(await realLaunch.resolveEffectiveFirstStartLaunchSpec(input)),
+          runtimeProtocolVersion: 35,
+        }),
+      );
+      await expect(executeCanonicalFirstStart(db, input)).resolves.toMatchObject({
+        agentId: coordinator.id,
+        spawned: true,
+        replayed: false,
+      });
       await flushBackgroundWork();
       const [storedState] = await db
         .select({ revision: taskStates.lifecycleVersion })
@@ -256,6 +271,7 @@ describe("canonical first-start assignment outbox", () => {
       expect(effect?.payload).toMatchObject({
         effectiveLaunch: {
           version: 1,
+          runtimeProtocolVersion: 35,
           runtimeId,
           handshakeConnectionId: "connection-a",
           handshakeConnectionSeq: 1,
@@ -264,6 +280,24 @@ describe("canonical first-start assignment outbox", () => {
           effort: "medium",
         },
       });
+      const getReceipt = () =>
+        db
+          .select()
+          .from(events)
+          .where(
+            and(
+              eq(events.taskId, s.taskId),
+              eq(events.dedupeKey, `task-first-start:${input.action.commandId}`),
+            ),
+          );
+      const getAssignments = () =>
+        db
+          .select({ id: events.id, payload: events.payload })
+          .from(events)
+          .where(and(eq(events.taskId, s.taskId), eq(events.eventType, "SystemInput")));
+      const receipt = await getReceipt();
+      const assignment = await getAssignments();
+      expect(receipt).toHaveLength(1);
 
       await db
         .update(runtimes)
@@ -273,9 +307,22 @@ describe("canonical first-start assignment outbox", () => {
       if (!startedTask) throw new Error("started task missing");
       await expect(
         executeCanonicalFirstStart(db, { ...input, task: startedTask }),
-      ).resolves.toMatchObject({ replayed: true });
+      ).resolves.toMatchObject({ agentId: coordinator.id, replayed: true });
 
       await flushBackgroundWork();
+      expect(await getReceipt()).toEqual(receipt);
+      expect(await getAssignments()).toEqual(assignment);
+      expect(await db.select().from(taskEffects).where(eq(taskEffects.taskId, s.taskId))).toEqual([
+        effect,
+      ]);
+      expect(hooks.sentPayloads).toEqual([assignmentPayload.text]);
+
+      await expect(
+        executeCanonicalFirstStart(db, { ...input, task: startedTask }),
+      ).resolves.toMatchObject({ agentId: coordinator.id, replayed: true });
+      await flushBackgroundWork();
+      expect(hooks.sentPayloads).toEqual([assignmentPayload.text]);
+
       await db
         .update(runtimes)
         .set({

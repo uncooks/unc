@@ -1499,7 +1499,11 @@ describe("McpStdioExited strict signal schema", () => {
 
 describe("ConfigureToolchains", () => {
   const tool = { tool: "node", version: "22.11.0" };
-  const retention = { repo: "github.com-org-repo", days: null };
+  const retention = {
+    repoUrl: "https://github.com/org/repo",
+    verifiedOwner: { provider: "github", forgeOrigin: "https://github.com", repositoryId: "42" },
+    days: null,
+  };
   const command = {
     type: "ConfigureToolchains",
     toolchains: [tool],
@@ -1586,7 +1590,7 @@ describe("ConfigureToolchains", () => {
       toolchains: Array.from({ length: 50 }, (_, i) => ({ ...tool, version: `22.0.${String(i)}` })),
       repoRetentionDays: Array.from({ length: 16_384 }, (_, i) => ({
         ...retention,
-        repo: `repo-${String(i)}`,
+        repoUrl: `https://github.com/org/repo-${String(i)}`,
       })),
     };
     expect(runtimeCommandBodySchema.safeParse(atLimit).success).toBe(true);
@@ -1596,7 +1600,14 @@ describe("ConfigureToolchains", () => {
       { ...command, extra: true },
       { ...command, toolchains: [{ ...tool, extra: true }] },
       { ...command, repoRetentionDays: [{ ...retention, extra: true }] },
-      { ...command, repoRetentionDays: [{ repo: retention.repo }] },
+      { ...command, repoRetentionDays: [{ ...retention, days: undefined }] },
+      { ...command, repoRetentionDays: [{ ...retention, verifiedOwner: undefined }] },
+      {
+        ...command,
+        repoRetentionDays: [
+          { ...retention, verifiedOwner: { ...retention.verifiedOwner, extra: true } },
+        ],
+      },
       ...[0, 3651, 1.5, "7"].map((days) => ({
         ...command,
         repoRetentionDays: [{ ...retention, days }],
