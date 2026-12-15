@@ -1,3 +1,4 @@
+import type { VerifiedRepositoryOwner } from "@/server/git/verified-repository-owner";
 import { z } from "zod";
 import { registerRuntimePolicyError } from "@/server/replica/runtime-policy-errors";
 import {
@@ -518,23 +519,12 @@ export function stopAgentCommand(
 }
 
 /**
- * Remove a worktree directory. Pass `repoUrl` when it is known so the runtime can
- * prune the bare repo's worktree metadata as well; pass `null`/`undefined` for an
- * orphan (project row deleted, `hasGitdir: false`) or a repo-less project's
- * scratch workspace, where there is no bare repo to prune and the runtime
- * unlinks directly.
- *
- * The spread is a TRUTHINESS check, not `!== undefined`: a repo-less project's
- * column is `null`, and `protocol.ts` types the field `z.string().min(1)` —
- * emitting `repoUrl: null` (or `""`) would fail validation before the command
- * ever left the process.
- *
- * The runtime confines `worktreePath` to `<repos_dir>/worktrees/` after resolving
- * symlinks and rejects anything outside it — see the schema comment in
- * `protocol.ts`. Do not treat this as a general-purpose delete.
+ * Remove an opaque runtime-reported path. A qualified request must include the
+ * verified owner and effective endpoint together. The runtime verifies the
+ * physical store and the workspace before deleting or pruning anything.
  */
 export function removeWorktreeCommand(
-  repoUrl: string | null | undefined,
+  repository: { repoUrl: string; verifiedOwner: VerifiedRepositoryOwner } | undefined,
   worktreePath: string,
   expectedOwner: {
     agentId: string;
@@ -544,7 +534,7 @@ export function removeWorktreeCommand(
 ): RuntimeCommandBody {
   return {
     type: "RemoveWorktree",
-    ...(repoUrl ? { repoUrl } : {}),
+    ...repository,
     worktreePath,
     expectedAgentId: expectedOwner.agentId,
     expectedExecutionGeneration: expectedOwner.executionGeneration,
@@ -589,15 +579,8 @@ export function cleanWorktreeCommand(input: {
  * there is no surviving agent row. Row-derived cleanup must use
  * {@link removeWorktreeCommand} with an exact owner snapshot.
  */
-export function removeOrphanWorktreeCommand(
-  repoUrl: string | null | undefined,
-  worktreePath: string,
-): RuntimeCommandBody {
-  return {
-    type: "RemoveWorktree",
-    ...(repoUrl ? { repoUrl } : {}),
-    worktreePath,
-  };
+export function removeOrphanWorktreeCommand(worktreePath: string): RuntimeCommandBody {
+  return { type: "RemoveWorktree", worktreePath };
 }
 
 export function listRetainedMetadataCommand(cursor?: string): RuntimeCommandBody {
@@ -630,8 +613,10 @@ export function reconcileRetainedMetadataCommand(
  * override of ~300s on `sendRuntimeCommand`.
  */
 export function listWorktreesCommand(
-  opts: {
-    repoUrl?: string;
+  opts: (
+    | { repoUrl?: never; verifiedOwner?: never }
+    | { repoUrl: string; verifiedOwner: VerifiedRepositoryOwner }
+  ) & {
     includeSizes?: boolean;
     pageSize?: number;
     cursor?: string;
@@ -640,7 +625,7 @@ export function listWorktreesCommand(
 ): RuntimeCommandBody {
   return {
     type: "ListWorktrees",
-    ...(opts.repoUrl !== undefined && { repoUrl: opts.repoUrl }),
+    ...(opts.repoUrl !== undefined && { repoUrl: opts.repoUrl, verifiedOwner: opts.verifiedOwner }),
     ...(opts.includeSizes !== undefined && { includeSizes: opts.includeSizes }),
     pageSize: opts.pageSize ?? LIST_WORKTREES_MAX_PAGE_SIZE,
     ...(opts.cursor !== undefined && { cursor: opts.cursor }),
