@@ -2811,17 +2811,19 @@ describePostgres("product SQL budgets", () => {
         expect(sqlCounts(total.queries, total.checkouts)).toMatchObject({
           // Three owner-locked loss-decision reads on the ordinary coordinator exit.
           // The close retires the task's ambiguous runtime inputs: +1 statement.
-          statements: merging ? (cold ? 1355 : 1348) : cold ? 886 : 879,
+          // The merge's memory graph refresh scans the project for short chunks
+          // in its own statement: +1 statement and checkout.
+          statements: merging ? (cold ? 1356 : 1349) : cold ? 886 : 879,
           transactions: merging ? (cold ? 114 : 113) : cold ? 76 : 75,
-          checkouts: merging ? (cold ? 346 : 344) : cold ? 249 : 247,
+          checkouts: merging ? (cold ? 347 : 345) : cold ? 249 : 247,
           savepoints: merging ? 12 : 11,
           releases: merging ? 12 : 11,
           rollbacks: 0,
         });
         expect(sqlCounts(due.queries, due.checkouts)).toMatchObject({
-          statements: merging ? 549 : 328,
+          statements: merging ? 550 : 328,
           transactions: merging ? 58 : 39,
-          checkouts: merging ? 133 : 101,
+          checkouts: merging ? 134 : 101,
           savepoints: merging ? 5 : 4,
           releases: merging ? 5 : 4,
           rollbacks: 0,

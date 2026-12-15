@@ -248,6 +248,65 @@ describePostgres("memory graph dirty commit order and bounded advice plans", () 
     await job.complete(next, dueWorkOutcome(null));
   });
 
+  it("settles a claim without waiting on a writer's uncommitted dirty row", async () => {
+    const project = (await scaffoldTask(reader.db, { withWorker: false })).projectId;
+    await recordMemoryGraphDirty(reader.db, project, ["settle-a", "settle-b"]);
+    const claim = await readChunkGraphClaim(reader.db, project);
+    const deadlocks = async () =>
+      must(
+        (
+          await env.readCommitted<{ deadlocks: number }>(
+            "SELECT deadlocks::int AS deadlocks FROM pg_stat_database WHERE datname = current_database()",
+          )
+        )[0],
+        "deadlock counter",
+      ).deadlocks;
+    const deadlocksBefore = await deadlocks();
+    const gate = gateBeforeCommit(first);
+    const writing = gate.db.transaction((tx) => recordMemoryGraphDirty(tx, project, ["settle-a"]));
+    const settled = Promise.allSettled([writing]);
+    try {
+      await gate.entered;
+      // A wait on the writer's row lock fails this statement instead of hanging the spec.
+      await second.query("SET lock_timeout = '5s'");
+      await clearChunkGraphRefresh(second.db, project, { claim });
+      await env.assertNotBlocked(second);
+      const visible = await env.readCommitted<{ memory_id: string; revision: string }>(
+        "SELECT memory_id, revision::text FROM memory_graph_dirty WHERE project_id = $1 ORDER BY memory_id",
+        [project],
+      );
+      expect(visible.map((row) => row.memory_id)).toEqual(["settle-a"]);
+    } finally {
+      await second.query("RESET lock_timeout");
+      gate.release();
+    }
+    await settled;
+    await writing;
+    const [kept] = await readChunkGraphClaim(reader.db, project);
+    const claimed = must(
+      claim.find((row) => row.memoryId === "settle-a"),
+      "claimed settle-a",
+    );
+    expect(kept?.memoryId).toBe("settle-a");
+    expect(kept?.revision).toBeGreaterThan(claimed.revision);
+    expect(await deadlocks()).toBe(deadlocksBefore);
+  });
+
+  it("claims, refreshes and settles more dirty memories than one statement can bind", async () => {
+    const project = (await scaffoldTask(reader.db, { withWorker: false })).projectId;
+    const ids = Array.from({ length: 70_000 }, (_, i) => `tombstone-${String(i).padStart(5, "0")}`);
+    await recordMemoryGraphDirty(reader.db, project, ids);
+    const at = new Date(Date.now() + 600_000);
+    await armMemoryGraphWork(reader.db, project, { now: new Date(at.getTime() - 5000) });
+    const job = createMemoryGraphRefreshJob(reader.db, { now: () => at });
+    const item = must((await job.claim(reader.db, { now: at, limit: 1 }))[0], "oversized claim");
+    expect(item.row.projectId).toBe(project);
+    expect(item.dirty).toHaveLength(ids.length);
+    await job.run(item);
+    await job.complete(item, dueWorkOutcome(null));
+    expect(await readChunkGraphClaim(reader.db, project)).toEqual([]);
+  }, 120_000);
+
   it("uses the chunk HNSW index for bounded write advice on a production-shaped corpus", async () => {
     const { seedSyntheticCorpus } = await import("../helpers/synthetic-corpus");
     const { writeAdviceNeighborQuery, suggestRelatedForWrite } =
