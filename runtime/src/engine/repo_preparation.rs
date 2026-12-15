@@ -287,7 +287,11 @@ mod tests {
         let repos = tempfile::tempdir().unwrap();
         let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().join("clones")));
         let mut signals = engine.signal_sender().subscribe();
-        let url = format!("file://{}", repos.path().join("missing.git").display());
+        let url = repos
+            .path()
+            .join("missing.git")
+            .to_string_lossy()
+            .into_owned();
         engine
             .handle_command_with_id(
                 Command::PrepareRepo {
