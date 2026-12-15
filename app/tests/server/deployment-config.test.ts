@@ -751,8 +751,8 @@ describe("client storage import boundary", () => {
   });
 });
 
-// The image installs `dependencies` only, so code the server runs (server.ts, src/ under tsx and the
-// Next bundle, and the operational scripts run in the image) must not load a devDependency.
+// The image installs `dependencies` only, so code the server runs (the compiled custom server,
+// the Next bundle, and the operational scripts run in the image) must not load a devDependency.
 // `drizzle-orm/pglite` loads `@electric-sql/pglite`; the e2e PGlite bootstrap alone may import
 // PGlite, and only lazily.
 const PEER_LOADING_SPECIFIERS: Record<string, string> = {
@@ -833,17 +833,44 @@ describe("production dependency boundary", () => {
     );
   });
 
-  it("uses the custom server for all supported app startup commands", () => {
+  it("launches the compiled custom server directly with source maps", () => {
     const manifest = JSON.parse(readFileSync("package.json", "utf8")) as {
       scripts: Record<string, string>;
     };
-    expect(manifest.scripts.dev).toBe("tsx server.ts");
-    expect(manifest.scripts.start).toBe("NODE_ENV=production tsx server.ts");
+    const compileDev = "node scripts/build-server.mjs --dev";
+    const launchDev = "exec node --enable-source-maps build/custom-server-dev/server.cjs";
+    expect(manifest.scripts.dev).toBe(`${compileDev} && ${launchDev}`);
+    expect(manifest.scripts["dev:pglite"]).toMatch(
+      /^node scripts\/build-server\.mjs --dev && E2E_DB=pglite DEV_SEED=1 /,
+    );
+    expect(manifest.scripts["dev:pglite"]?.endsWith(launchDev)).toBe(true);
+    expect(manifest.scripts.start).toBe(
+      "NODE_ENV=production exec node --enable-source-maps .next/unc-server/server.cjs",
+    );
     expect(manifest.scripts).not.toHaveProperty("dev:next-only");
     expect(manifest.scripts).not.toHaveProperty("start:next-only");
-    expect(readFileSync("../Dockerfile.app", "utf8")).toContain(
-      'CMD ["node", "--import", "tsx", "server.ts"]',
+    const dockerfile = readFileSync("../Dockerfile.app", "utf8");
+    expect(dockerfile).toContain(
+      'CMD ["node", "--enable-source-maps", ".next/unc-server/server.cjs"]',
     );
+    expect(dockerfile).toContain("COPY --from=builder /app/.next ./.next");
+    expect(dockerfile).toContain(
+      "find .next -name '*.map' ! -path '.next/unc-server/server.cjs.map' -delete",
+    );
+  });
+
+  it("loads env, installs Next request storage, and starts tracing before the app graph", () => {
+    const source = ts.createSourceFile(
+      "server.ts",
+      readFileSync("server.ts", "utf8"),
+      ts.ScriptTarget.Latest,
+      true,
+    );
+    expect(runtimeSpecifiers(source).slice(0, 3)).toEqual([
+      { specifier: "@/server/load-env", dynamic: false },
+      { specifier: "next/dist/server/node-environment-baseline", dynamic: false },
+      { specifier: "@/server/tracing/boot", dynamic: false },
+    ]);
   });
 
   it("loads only production dependencies from server, src and image scripts", () => {

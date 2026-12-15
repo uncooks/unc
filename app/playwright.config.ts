@@ -60,8 +60,8 @@ process.env.APP_SECRETS_KEYRING ??= TEST_APP_SECRETS_KEYRING;
  *                       – record the server's coverage per spec for the test
  *                         map (e2e/harness/test-map-coverage-reporter.ts)
  *
- * Every mode verifies or creates a current production build, then uses
- * `tsx server.ts` so one Node process owns the database (one in-memory PGlite DB,
+ * Every mode verifies or creates a current production build, then launches
+ * the compiled custom server so one Node process owns the database (one in-memory PGlite DB,
  * or one pool on the scratch Postgres database) and attaches `/ws/runtime` for
  * the Rust runtime. Plain `next start` does not attach that
  * socket, which breaks manager-agent E2E.

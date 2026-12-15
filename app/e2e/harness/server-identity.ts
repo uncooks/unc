@@ -768,6 +768,7 @@ export function releaseRunLock(lock: string | null): void {
 const BUILD_INPUT_DIRS = ["src/", "public/", "drizzle/"];
 const BUILD_INPUT_FILES = [
   "server.ts",
+  "scripts/build-server.mjs",
   "next.config.ts",
   "postcss.config.mjs",
   "tsconfig.json",
@@ -782,6 +783,14 @@ export function isBuildInput(file: string): boolean {
 }
 
 export const BUILD_MANIFEST_FILE = ".next/unc-build-inputs.json";
+export const CUSTOM_SERVER_ENTRY = ".next/unc-server/server.cjs";
+
+/** The linked map and its JS must both be regular files. */
+export function missingCustomServerArtifact(appRoot: string): string | undefined {
+  return [CUSTOM_SERVER_ENTRY, `${CUSTOM_SERVER_ENTRY}.map`].find(
+    (file) => shapeOf(path.join(appRoot, file)) !== "file",
+  );
+}
 
 /**
  * Build inputs that exist on disk, as git sees the tree (tracked + new). A
@@ -1101,6 +1110,15 @@ export async function assertServerIdentity(baseURL: string): Promise<ServerIdent
   const actual = await fetchIdentity(serverProbeBaseURL(baseURL));
   const mismatch = describeIdentityMismatch(baseURL, expected, actual);
   if (mismatch !== null) throw new Error(mismatch);
+  if (actual.buildId !== null) {
+    const missing = missingCustomServerArtifact(expected.worktree);
+    if (missing !== undefined) {
+      throw new Error(
+        `[e2e] INCOMPLETE BUILD on ${baseURL}: ${missing} is missing or not a regular file.\n` +
+          `Stop the reused server and let Playwright rebuild.\n${killHint(actual)}`,
+      );
+    }
+  }
   // The build the server serves is the build on disk — but was that build made
   // from the code that is here now? Compare the inputs recorded at build time
   // with the tree as it stands, so a DELETED file counts as drift too.

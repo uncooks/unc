@@ -89,17 +89,19 @@ describe("web-server-command", () => {
   const APP_ROOT = path.resolve(import.meta.dirname, "../..");
 
   describe("Playwright web server command", () => {
-    it("launches tsx through the local bin shim", () => {
+    it("builds through the local shim and execs the compiled server in Node", () => {
       expect(WEB_SERVER_COMMAND).not.toContain("pnpm");
-      expect(WEB_SERVER_COMMAND).toContain(`exec ${LOCAL_TSX_BIN} server.ts`);
+      expect(WEB_SERVER_COMMAND).toBe(
+        `${LOCAL_TSX_BIN} e2e/harness/ensure-build.ts && NODE_ENV=production exec node --enable-source-maps .next/unc-server/server.cjs`,
+      );
     });
 
     // Mirrors Playwright's webServer launch and teardown: a detached shell with
     // piped stdio, SIGKILL on its process group, then wait for `close`, which
     // fires only once every holder of the pipes has exited.
-    it("keeps the tsx server inside the process group Playwright kills", async () => {
+    it("keeps the Node server inside the process group Playwright kills", async () => {
       const child = spawn(
-        `${LOCAL_TSX_BIN} -e "setInterval(() => {}, 1000); console.log('ready')" && true`,
+        `${LOCAL_TSX_BIN} -e "void 0" && exec node --enable-source-maps -e "setInterval(() => {}, 1000); console.log('ready')"`,
         { cwd: APP_ROOT, detached: true, shell: true, stdio: ["ignore", "pipe", "pipe"] },
       );
       const pid = child.pid;

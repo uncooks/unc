@@ -10,9 +10,9 @@ type ConsoleWrite = (...args: ConsoleArgs) => void;
 const CONSOLE_METHODS: readonly ConsoleMethod[] = ["log", "info", "warn", "error", "debug"];
 
 /**
- * Process-wide logging state. `server.ts` loads `server/tracing/sdk.ts`
- * through tsx while Next routes load bundled copies of this module, so a
- * module-local `let` would give each copy its own sink and install flags. The
+ * Process-wide logging state. The custom server and the Next route bundles
+ * each load their own copy of this module, so a module-local `let` would give
+ * each copy its own sink and install flags. The
  * slot lives on `globalThis` under a registry symbol, which every copy resolves
  * to the same object (the `db/client.ts` singleton uses the same boundary).
  */
