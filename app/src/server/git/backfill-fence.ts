@@ -12,19 +12,20 @@ export async function fence(tx: Tx) {
  task_effects, task_agent_resume_owners, events, agents, artifacts, git_push_requests,
  pr_reconciles, provider_event_receipts, result_member_merge_commands,
  project_hook_cleanups, project_hook_reconciles, project_webhook_registrations,
- project_webhook_reconciles, webhook_deliveries, integration_inbox, integration_inbox_deliveries,
+ project_webhook_reconciles, project_branch_rules, remote_branch_rules, remote_hook_reconciles,
+ webhook_deliveries, webhook_installation_targets, webhook_effect_stages, integration_inbox, integration_inbox_deliveries,
  integration_outbox, forge_identity_prompts, forge_tag_confirmations, forge_ci_head_states, forge_self_operations
  in share row exclusive mode nowait`);
 }
 
 // These changes arm project hook reconciliation even after installation sync.
-const hookChange = sql`provider in ('github_app','gitlab_bot')`;
+const hookChange = sql`provider in ('github_app','gitlab_bot','git_pat')`;
 
 // Unresolved work is an empty-set invariant, not permission to rebind a queue entry.
 export async function checkPending(tx: Tx) {
   const pending = await tx.execute<{ kind: string; id: string }>(sql`
  select 'hook cleanup' kind,id from project_hook_cleanups
- where completed_at is null or outcome='gave_up' or provider_dispatch_lease_until>now()
+ where completed_at is null or outcome='gave_up' or provider_dispatch_lease_until>now() or claim_until>now()
  union all select 'installation reconcile',installation_id from github_app_installation_reconciles
  where generation<>reconciled_generation or due_at is not null or claim_token is not null
  or claim_until is not null or retry_gave_up_at is not null
@@ -34,10 +35,15 @@ export async function checkPending(tx: Tx) {
  where due_at is not null or claim_token is not null or retry_gave_up_at is not null
  union all select 'webhook reconcile',project_id from project_webhook_reconciles
  where due_at is not null or claim_token is not null or retry_gave_up_at is not null
+ union all select 'remote hook reconcile',remote_id from remote_hook_reconciles
+ where due_at is not null or claim_token is not null or claim_until is not null or retry_gave_up_at is not null
  union all select 'hook registration',id from project_webhook_registrations
  where state <> 'retired' or provider_dispatch_lease_until>now()
+ or (manual_block is not null and (manual_block->>'generation') is distinct from (manual_resolution->>'generation'))
  union all select 'delivery recovery',id from webhook_deliveries
- where status<>'done' or recovery_claim_token is not null
+ where status<>'done' or recovery_claim_token is not null or lease_until>now() or recovery_claim_until>now()
+ union all select 'installation target admission',receipt_id from webhook_installation_targets
+ where outcome is null or claim_token is not null or claim_until is not null
  union all select 'forge delivery',d.id::text from integration_inbox_deliveries d
  join integration_inbox i on i.id=d.inbox_id where i.provider in ('github','gitlab') and d.status<>'settled'
  union all select 'forge send',id::text from integration_outbox
@@ -72,11 +78,14 @@ export async function checkPending(tx: Tx) {
 // (including microsecond timestamps and JSON numbers beyond JS precision).
 const unchangedTables = [
   "project_branch_rules",
+  "remote_branch_rules",
   "project_webhook_registrations",
   "project_hook_cleanups",
   "project_hook_reconciles",
+  "remote_hook_reconciles",
   "project_webhook_reconciles",
   "webhook_deliveries",
+  "webhook_installation_targets",
   "webhook_effect_stages",
   "github_app_installation_reconciles",
   "forge_identity_prompts",
