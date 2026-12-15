@@ -1077,7 +1077,10 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
     );
   }
   listFiles(input: Types.ListFilesInput) {
-    return this.run({ type: "listRepoFiles", ...input }, providerOpResultSchemas.listRepoFiles);
+    return this.run(
+      { type: "listRepoFiles", ...input, ...this.frozenPermissionIdentity() },
+      providerOpResultSchemas.listRepoFiles,
+    );
   }
   listOpenMergeRequests(input: { targetBranch: string }) {
     return this.run(

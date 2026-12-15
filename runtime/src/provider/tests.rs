@@ -9392,11 +9392,98 @@ async fn remote_evidence_rejects_archived_apps_and_replaced_paths() {
     for op in [
         json!({"type":"checkUserPushAccess","userId":"1","login":"a","expectedRepositoryId":"18"}),
         json!({"type":"branch_rules","branch":"main","expectedRepositoryId":"18"}),
+        json!({"type":"checkBranch","branch":"main","expectedRepositoryId":"18"}),
+        json!({"type":"listRepoFiles","ref":"main","expectedRepositoryId":"18"}),
     ] {
         assert_eq!(
             gh(&t, op).await.unwrap_err().class,
             "repository_identity_mismatch"
         );
     }
+    server.abort();
+}
+
+#[tokio::test]
+async fn bound_editor_trees_resolve_sha_shaped_branch_names() {
+    for provider in [GitProviderKind::Github, GitProviderKind::Gitlab] {
+        let (t, server) = fake(provider, move |e| {
+            let name = "a".repeat(40);
+            let sha = "b".repeat(if provider == GitProviderKind::Gitlab {
+                64
+            } else {
+                40
+            });
+            if e.uri == "/repos/o/r" || e.uri == "/api/v4/projects/g%2Fp" {
+                return response(200, json!({"id":17}));
+            }
+            if e.uri == format!("/repositories/17/git/ref/heads/{name}") {
+                return response(200, json!({"object":{"type":"commit","sha":sha}}));
+            }
+            if e.uri == format!("/api/v4/projects/17/repository/branches/{name}") {
+                return response(200, json!({"commit":{"id":sha}}));
+            }
+            if e.uri
+                .starts_with(&format!("/repositories/17/git/trees/{sha}?"))
+            {
+                return response(200, json!({"tree":[]}));
+            }
+            assert!(
+                e.uri
+                    .starts_with(&format!("/api/v4/projects/17/repository/tree?ref={sha}&")),
+                "{}",
+                e.uri
+            );
+            response(200, json!([]))
+        })
+        .await;
+        let op = json!({"type":"listRepoFiles","ref":"a".repeat(40),"expectedRepositoryId":"17"});
+        let data = match provider {
+            GitProviderKind::Github => gh(&t, op).await,
+            GitProviderKind::Gitlab => gl(&t, op).await,
+        }
+        .unwrap();
+        assert_eq!(data["files"], json!([]));
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn bound_gitlab_branch_check_requires_branch_specific_absence() {
+    let (t, server) = fake(GitProviderKind::Gitlab, |event| match event.uri.as_str() {
+        "/api/v4/projects/g%2Fp" => response(200, json!({"id":17})),
+        "/api/v4/projects/17/repository/branches/missing" => {
+            response(404, json!({"message":"404 Branch Not Found"}))
+        }
+        "/api/v4/projects/17/repository/branches/hidden" => {
+            response(404, json!({"message":"404 Repository Not Found"}))
+        }
+        "/api/v4/projects/17/repository/branches/project" => {
+            response(404, json!({"message":"404 Project Not Found"}))
+        }
+        "/api/v4/projects/17/repository/branches/generic" => {
+            response(404, json!({"message":"404 Not Found"}))
+        }
+        "/api/v4/projects/17/repository/branches/proxy" => raw(404, "404 Branch Not Found"),
+        "/api/v4/projects/g%2Fp/repository/branches/legacy" => raw(404, ""),
+        path => panic!("unexpected endpoint: {path}"),
+    })
+    .await;
+    let check =
+        |branch: &str| json!({"type":"checkBranch","branch":branch,"expectedRepositoryId":"17"});
+    assert_eq!(
+        gl(&t, check("missing")).await.unwrap(),
+        json!({"exists":false})
+    );
+    for branch in ["hidden", "project", "generic", "proxy"] {
+        let error = gl(&t, check(branch)).await.unwrap_err();
+        assert_eq!(error.class, "not_found");
+        assert_eq!(error.http_status, Some(404));
+    }
+    assert_eq!(
+        gl(&t, json!({"type":"checkBranch","branch":"legacy"}))
+            .await
+            .unwrap(),
+        json!({"exists":false})
+    );
     server.abort();
 }

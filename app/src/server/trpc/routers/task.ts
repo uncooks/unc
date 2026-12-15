@@ -2350,6 +2350,9 @@ function setupAuthorText(task: { brief: string | null; content: string }): strin
 }
 
 export const taskRouter = router({
+  repositorySetup: protectedProcedure
+    .input(repositorySetupInput)
+    .query(({ ctx, input }) => repositorySetup(ctx.db, ctx.session.user.id, input)),
   channels: router({
     list: protectedProcedure
       .input(z.strictObject({ taskId: z.string().min(1) }))

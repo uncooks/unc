@@ -392,6 +392,26 @@ export async function setupRepositoryPatch(
   if (pair === null) return null;
   if (input.expectedCardChangeSeq !== task.cardChangeSeq)
     throw new TRPCError({ code: "CONFLICT", message: "Task setup changed; reload and retry" });
+  if (await repositoryFixed(tx, task))
+    throw new TRPCError({
+      code: "PRECONDITION_FAILED",
+      message: "This task's repository and base are fixed",
+    });
+  if (!wantsGit && input.baseBranch?.trim()) throw new TaskRepositoryUnavailable();
+  return pair;
+}
+
+export async function repositoryFixed(tx: Tx, task: Task) {
+  if (
+    task.kind === "manager" ||
+    task.goalTaskId ||
+    task.codeTarget ||
+    task.replacementSourceAttemptId ||
+    task.autoStartRequestedAt ||
+    task.loopRevisionId ||
+    task.source === "schedule"
+  )
+    return true;
   const [claim] = await tx
     .execute<{ claimed: boolean }>(sql`SELECT
     EXISTS (SELECT 1 FROM ${agents} WHERE ${agents.taskId}=${task.id})
@@ -400,19 +420,5 @@ export async function setupRepositoryPatch(
       AND ${taskEffects.effectKind} IN ('base_branch_provision','runtime_spawn','runtime_wake')
       AND ${taskEffects.state} IN ('pending','leased','ambiguous')) AS claimed`)
     .then((result) => result.rows);
-  if (
-    claim?.claimed ||
-    task.goalTaskId ||
-    task.codeTarget ||
-    task.replacementSourceAttemptId ||
-    task.autoStartRequestedAt ||
-    task.loopRevisionId ||
-    task.source === "schedule"
-  )
-    throw new TRPCError({
-      code: "PRECONDITION_FAILED",
-      message: "This task's repository and base are fixed",
-    });
-  if (!wantsGit && input.baseBranch?.trim()) throw new TaskRepositoryUnavailable();
-  return pair;
+  return claim?.claimed ?? false;
 }

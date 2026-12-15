@@ -897,7 +897,13 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
     })
     .strict(),
   z.object({ type: z.literal("deleteWebhook"), webhookId: z.string() }).strict(),
-  z.object({ type: z.literal("listRepoFiles"), ref: z.string() }).strict(),
+  z
+    .object({
+      type: z.literal("listRepoFiles"),
+      expectedRepositoryId: forgeWireIdSchema.optional(),
+      ref: z.string(),
+    })
+    .strict(),
   z
     .object({
       type: z.literal("findPullRequests"),

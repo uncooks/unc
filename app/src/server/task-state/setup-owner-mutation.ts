@@ -177,6 +177,14 @@ async function writeExactTaskPatch(tx: Tx, task: TaskRow, patch: SetupTaskPatch)
   return projected ?? updated;
 }
 
+export function canEditSetupDeliverable(task: TaskRow, deliverable: TaskDeliverable) {
+  return (
+    task.goalTaskId === null &&
+    ((task.kind === "regular" && !isProviderConversationTask(task)) ||
+      (task.kind === "goal" && task.parentTaskId !== null && deliverable === "code"))
+  );
+}
+
 export async function commitSetupTaskEdit(
   db: AppDb,
   input: SetupTaskEditInput,
@@ -209,18 +217,7 @@ export async function commitSetupTaskEdit(
             "task has no brief — fill_task_details is only for brief-created tasks",
           );
         }
-        if (
-          input.deliverable !== undefined &&
-          (task.kind !== "regular" ||
-            task.goalTaskId !== null ||
-            isProviderConversationTask(task)) &&
-          !(
-            task.kind === "goal" &&
-            task.parentTaskId !== null &&
-            task.goalTaskId === null &&
-            input.deliverable === "code"
-          )
-        ) {
+        if (input.deliverable !== undefined && !canEditSetupDeliverable(task, input.deliverable)) {
           throw new SetupTaskMutationRejectedError(
             "invalid_edit",
             "Can only edit the product of ordinary regular tasks",
