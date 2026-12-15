@@ -100,6 +100,11 @@ pub(super) fn unlink_git_workspace(
     let current_workspace = roots.worktrees.directory_identity(relative)?;
     let mut proof = store.partial_unlink_proof(&abs)?;
     if current_workspace.is_none() && proof.is_none() {
+        // A missing checkout needs no unlink or prune, but a supplied
+        // binding must not transfer authority over that agent's artifacts.
+        if let Some(binding) = binding {
+            store.lookup(binding)?;
+        }
         return Ok(());
     }
     if current_workspace.is_some()

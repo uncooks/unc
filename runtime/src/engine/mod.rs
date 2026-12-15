@@ -12289,6 +12289,7 @@ fn spawn_cancelled_cleanup_continuation(
                 Ok(target) => target,
                 Err(error) => {
                     tracing::warn!(agent = %agent_id, %error, "cancelled workspace identity unavailable");
+                    drop(guard);
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     continue;
                 }
@@ -12303,6 +12304,7 @@ fn spawn_cancelled_cleanup_continuation(
                     .await
                 {
                     tracing::warn!(agent = %agent_id, %error, "cancelled workspace retained without a session locator");
+                    drop(guard);
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     continue;
                 }
@@ -20358,78 +20360,83 @@ esac
 
     #[tokio::test]
     async fn retained_metadata_prunes_git_checkout_and_tracks_later_normal_exit() {
-        for cleanup_successor_first in [false, true] {
-            let f = SupersedeFixture::new("4706").await;
-            let base = f.repos.path();
-            let git = |args: &[&str]| {
-                let out = std::process::Command::new("git")
-                    .current_dir(base)
-                    .args(args)
-                    .output()
-                    .unwrap();
-                assert!(
-                    out.status.success(),
-                    "git {args:?}: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
-            };
-            git(&["init", "-b", "main", "src"]);
-            git(&[
-                "-C",
-                "src",
-                "-c",
-                "user.name=test",
-                "-c",
-                "user.email=test@example.test",
-                "commit",
-                "--allow-empty",
-                "-m",
-                "initial",
-            ]);
-            git(&["clone", "--bare", "src", "repo.git"]);
-            let tree = base.join("worktrees/repo/4706");
-            let checkout = [
-                "-C",
-                "repo.git",
-                "worktree",
-                "add",
-                tree.to_str().unwrap(),
-                "main",
-            ];
-            git(&checkout);
-            f.retire_at(0, true, Some(base.join("repo.git")), tree.clone())
-                .await;
-            if cleanup_successor_first {
-                let (incarnation, _) = f.retire(1, false).await;
-                f.stop(1, incarnation, false).await.unwrap();
-            }
-            let entry = retained_inventory(&f.engine)
-                .await
-                .into_iter()
-                .find(|e| matches!(e, crate::types::RetainedEntry::Workspace { .. }))
-                .unwrap();
-            f.engine
-                .reconcile_retained(entry, crate::types::RetainedScope::Workspace)
-                .await
-                .unwrap();
-            assert!(!tree.exists());
-            git(&checkout);
-            // The next execution uses scratch. Its ordinary keep-false cleanup
-            // removes its exit metadata, not its ownership of the session locator.
-            if !cleanup_successor_first {
-                let (incarnation, _) = f.retire(1, false).await;
-                f.stop(1, incarnation, false).await.unwrap();
-            }
-            assert!(f.store.pending_exited_agents().await.unwrap().is_empty());
-            let f = f.reopen().await;
-            let metadata = f
-                .engine
-                .exited_export_metadata(&f.agent_id, f.engine.cleanup_roots.as_ref().unwrap())
-                .await
-                .unwrap();
-            assert!(metadata.from_locator);
-            assert_eq!(metadata.worktree, Some(f.worktree));
-        }
+        let f = SupersedeFixture::new("4706").await;
+        let (origin, _) = init_expected_parent_repo();
+        let selected = initialize_command_test_store(
+            &f.engine,
+            "https://example.com/o/retained",
+            origin.path(),
+        );
+        let tree = selected.worktree_path(&f.agent_id).unwrap();
+        let bare = selected.layout.bare_path();
+        std::fs::create_dir_all(tree.parent().unwrap()).unwrap();
+        worktree::worktree_add_branch(&bare, &tree, "parked", "HEAD", false, false).unwrap();
+        let (incarnation, _) = f.retire_at(0, true, Some(bare.clone()), tree.clone()).await;
+        f.engine
+            .begin_session_attempt(&f.agent_id, "1", Some(0), Some(incarnation))
+            .await
+            .unwrap();
+        f.engine
+            .record_session_cwd(
+                &f.agent_id,
+                "1",
+                Some(0),
+                Some(incarnation),
+                Some(crate::ws_client::SessionRepo {
+                    endpoint_key: selected.binding.endpoint_key().into(),
+                    owner: selected.binding.owner().clone(),
+                }),
+                &tree,
+            )
+            .await
+            .unwrap();
+        let entry = retained_inventory(&f.engine)
+            .await
+            .into_iter()
+            .find(|e| matches!(e, crate::types::RetainedEntry::Workspace { .. }))
+            .unwrap();
+        f.engine
+            .reconcile_retained(entry, crate::types::RetainedScope::Workspace)
+            .await
+            .unwrap();
+        assert!(!tree.exists());
+        assert_eq!(
+            std::fs::read_dir(bare.join("worktrees")).unwrap().count(),
+            0
+        );
+
+        // A later ordinary scratch exit supplies its own locator without
+        // reviving the retired Git workspace or inferring its old path.
+        let (incarnation, _) = f.retire(1, false).await;
+        test_session_witness(&f.engine, &f.agent_id, 1, incarnation, &f.worktree).await;
+        f.stop(1, incarnation, false).await.unwrap();
+        assert!(f.store.pending_exited_agents().await.unwrap().is_empty());
+        let f = f.reopen().await;
+        let locator = f
+            .store
+            .session_locator(f.agent_id.0.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            locator.execution.and_then(|e| e.cwd).as_deref(),
+            f.worktree.to_str()
+        );
+    }
+
+    #[tokio::test]
+    async fn retained_metadata_fences_an_existing_workspace_without_launch_cwd() {
+        let f = SupersedeFixture::new("4710").await;
+        f.retire(0, true).await;
+        let entry = retained_inventory(&f.engine).await.pop().unwrap();
+        let error = f
+            .engine
+            .reconcile_retained(entry, crate::types::RetainedScope::Agent)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("session cwd cannot be proven"));
+        assert!(f.worktree.exists());
+        assert!(f.agent_dir().exists());
     }
 
     #[tokio::test]
@@ -20441,7 +20448,7 @@ esac
         f.retire_at(
             0,
             true,
-            Some(bare),
+            Some(bare.clone()),
             f.repos.path().join("worktrees/repo/4707"),
         )
         .await;
@@ -20451,6 +20458,12 @@ esac
             .await
             .unwrap();
         assert!(!f.agent_dir().exists());
+        assert_eq!(
+            std::fs::read_to_string(bare.join("config")).unwrap(),
+            "[broken"
+        );
+        // Correct the unadmittable fixture before reopening the volume.
+        std::fs::rename(&bare, bare.with_extension("quarantined")).unwrap();
         assert!(retained_inventory(&f.reopen().await.engine)
             .await
             .is_empty());
@@ -25386,6 +25399,54 @@ esac
             notify.clone(),
         );
         (filesystem_ops, notify, workspace)
+    }
+
+    #[tokio::test]
+    async fn cancellation_continuation_fences_until_original_cwd_is_preserved() {
+        let disk = tempfile::tempdir().unwrap();
+        let repos = tempfile::tempdir().unwrap();
+        let engine = durable_cleanup_engine(repos.path(), disk.path()).await;
+        let agent = AgentId::new("cancelled-parked");
+        let (ops, notice, workspace) = install_finished_retained_spawn(&engine, &agent, true).await;
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("preserve"), b"parked data").unwrap();
+        engine
+            .spawning
+            .read()
+            .await
+            .get(&agent)
+            .unwrap()
+            .keep_worktree_on_cancel
+            .store(false, Ordering::SeqCst);
+        ops.store(0, Ordering::SeqCst);
+        notice.notify_waiters();
+        let released = cleanup_change_barrier(engine.spawn_cleanup_changed.clone()).await;
+        let mut released = std::pin::pin!(released);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut released)
+                .await
+                .is_err()
+        );
+        assert!(workspace.join("preserve").exists());
+        test_session_witness(&engine, &agent, 6, uuid::Uuid::new_v4(), &workspace).await;
+        notice.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(5), &mut released)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!workspace.exists());
+        let locator = engine
+            .signal_tx
+            .durable_store()
+            .unwrap()
+            .session_locator(agent.0.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            locator.execution.and_then(|e| e.cwd).as_deref(),
+            workspace.to_str()
+        );
     }
 
     async fn wait_for_replacement_spawn(
