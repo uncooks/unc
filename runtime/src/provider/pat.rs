@@ -420,6 +420,7 @@ async fn gitlab_effective_role(t: &Transport, project_id: &str, user_id: &str) -
 struct GitlabGrant {
     source: String,
     ancestors: Vec<GitlabGroup>,
+    role: u64,
     created_at: DateTime<Utc>,
     expiry: Option<DateTime<Utc>>,
     // The base member response can omit this separate EE seat state.
@@ -432,6 +433,14 @@ impl GitlabGrant {
     }
 }
 
+const GITLAB_DEVELOPER: u64 = 30;
+
+enum GitlabGrantLookup {
+    Grant(GitlabGrant),
+    NotQualified,
+    Inaccessible,
+}
+
 async fn gitlab_grant(
     t: &Transport,
     scope: &str,
@@ -439,20 +448,22 @@ async fn gitlab_grant(
     ancestors: &[GitlabGroup],
     user_id: &str,
     effective_role: u64,
-) -> Proof<Option<GitlabGrant>> {
+) -> Proof<GitlabGrantLookup> {
     let source = format!("/{scope}/{id}/members/{user_id}");
     let reply = t
         .pat_get(&source, true, PatRequest::GitlabDirectMember)
         .await?;
-    if reply.status.as_u16() == 404 {
-        return Ok(None);
+    match reply.status.as_u16() {
+        403 => return Ok(GitlabGrantLookup::Inaccessible),
+        404 => return Ok(GitlabGrantLookup::NotQualified),
+        _ => {}
     }
     let member = read_json(&reply)?;
     let role = gitlab_role(&member, user_id)?;
-    if role < effective_role {
-        return Ok(None);
+    if role < GITLAB_DEVELOPER {
+        return Ok(GitlabGrantLookup::NotQualified);
     }
-    if role != effective_role || member["state"] != "active" {
+    if role > effective_role || member["state"] != "active" {
         return Err(Denial::Unverified);
     }
     let awaiting = match member.get("membership_state") {
@@ -468,13 +479,55 @@ async fn gitlab_grant(
         .and_then(|date| DateTime::parse_from_rfc3339(date).ok())
         .ok_or(Denial::Unverified)?
         .to_utc();
-    Ok(Some(GitlabGrant {
+    Ok(GitlabGrantLookup::Grant(GitlabGrant {
         source,
         ancestors: ancestors.to_vec(),
+        role,
         created_at,
         expiry: gitlab_date(member.get("expires_at"))?,
         awaiting,
     }))
+}
+
+#[derive(Default)]
+struct GitlabGrantChoices {
+    live: Option<GitlabGrant>,
+    inactive: Option<GitlabGrant>,
+    uncertain: bool,
+}
+
+impl GitlabGrantChoices {
+    /// An undated live grant is already the longest proof possible.
+    fn observe(&mut self, lookup: GitlabGrantLookup, now: DateTime<Utc>) -> Option<GitlabGrant> {
+        match lookup {
+            GitlabGrantLookup::Grant(grant) if grant.is_live(now) => {
+                if grant.expiry.is_none() {
+                    return Some(grant);
+                }
+                if self
+                    .live
+                    .as_ref()
+                    .is_none_or(|best| grant.expiry > best.expiry)
+                {
+                    self.live = Some(grant);
+                }
+            }
+            GitlabGrantLookup::Grant(grant) => {
+                self.uncertain |= self.inactive.replace(grant).is_some();
+            }
+            GitlabGrantLookup::Inaccessible => self.uncertain = true,
+            GitlabGrantLookup::NotQualified => {}
+        }
+        None
+    }
+
+    fn select(self) -> Proof<GitlabGrant> {
+        // An inaccessible alternate source cannot negate a proved live grant,
+        // but it also cannot turn an inactive grant into definitive denial.
+        self.live
+            .or(self.inactive.filter(|_| !self.uncertain))
+            .ok_or(Denial::Unverified)
+    }
 }
 
 async fn gitlab_select_grant(
@@ -484,23 +537,19 @@ async fn gitlab_select_grant(
     role: u64,
 ) -> Proof<GitlabGrant> {
     let now = Utc::now();
-    let mut inactive = match gitlab_grant(t, "projects", &project.id, &[], user_id, role).await? {
-        Some(grant) if grant.is_live(now) => return Ok(grant),
-        other => other,
-    };
+    let mut choices = GitlabGrantChoices::default();
+    let direct = gitlab_grant(t, "projects", &project.id, &[], user_id, role).await?;
+    if let Some(grant) = choices.observe(direct, now) {
+        return Ok(grant);
+    }
     if let GitlabNamespace::Group(group) = &project.namespace {
         const MAX_GROUPS: usize = 20;
         let mut ancestors = vec![group.clone()];
-        let mut ambiguous_inactive = false;
         loop {
             let group = ancestors.last().ok_or(Denial::Unverified)?;
-            if let Some(grant) =
-                gitlab_grant(t, "groups", &group.id, &ancestors, user_id, role).await?
-            {
-                if grant.is_live(now) {
-                    return Ok(grant);
-                }
-                ambiguous_inactive |= inactive.replace(grant).is_some();
+            let lookup = gitlab_grant(t, "groups", &group.id, &ancestors, user_id, role).await?;
+            if let Some(grant) = choices.observe(lookup, now) {
+                return Ok(grant);
             }
             let Some(parent_id) = &group.parent_id else {
                 break;
@@ -509,24 +558,25 @@ async fn gitlab_select_grant(
                 return Err(Denial::Unverified);
             }
             let (path, _) = group.path.rsplit_once('/').ok_or(Denial::Unverified)?;
-            let parent = get(
-                t,
-                &format!("/groups/{parent_id}"),
-                true,
-                PatRequest::GitlabGroup,
-            )
-            .await?;
-            let parent = GitlabGroup::parse(&parent, path)?;
+            let reply = t
+                .pat_get(
+                    &format!("/groups/{parent_id}"),
+                    true,
+                    PatRequest::GitlabGroup,
+                )
+                .await?;
+            if matches!(reply.status.as_u16(), 403 | 404) {
+                choices.uncertain = true;
+                break;
+            }
+            let parent = GitlabGroup::parse(&read_json(&reply)?, path)?;
             if &parent.id != parent_id {
                 return Err(Denial::Unverified);
             }
             ancestors.push(parent);
         }
-        if ambiguous_inactive {
-            return Err(Denial::Unverified);
-        }
     }
-    inactive.ok_or(Denial::Unverified)
+    choices.select()
 }
 
 pub(super) async fn gitlab(t: &Transport, expected: Option<&str>) -> Proof<Value> {
@@ -565,7 +615,7 @@ pub(super) async fn gitlab(t: &Transport, expected: Option<&str>) -> Proof<Value
     }
     let project = gitlab_project(t, expected).await?;
     let role = gitlab_effective_role(t, &project.id, &owner.user_id).await?;
-    if role < 30 {
+    if role < GITLAB_DEVELOPER {
         return Err(Denial::WriteDenied);
     }
     // /members/all can combine effective access_level with another row's

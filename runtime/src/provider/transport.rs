@@ -588,6 +588,17 @@ impl Transport {
         let status = response.status();
         let headers = response.headers();
         let code = status.as_u16();
+        let gitlab_grant_lookup = matches!(
+            purpose,
+            PatRequest::GitlabGroup | PatRequest::GitlabDirectMember
+        );
+        let empty_reply = || Reply {
+            provider: self.provider,
+            status,
+            headers: HeaderMap::new(),
+            bytes: Vec::new(),
+            truncated: false,
+        };
         if code == 429 || code >= 500 || matches!(code, 408 | 425) {
             return Err(Denial::Transient);
         }
@@ -628,6 +639,9 @@ impl Transport {
             if saml_required {
                 return Err(Denial::WriteDenied);
             }
+            if gitlab_grant_lookup {
+                return Ok(empty_reply());
+            }
             return Err(if purpose == PatRequest::PublicCollaborator {
                 Denial::PublicWriteUnverified
             } else {
@@ -635,15 +649,9 @@ impl Transport {
             });
         }
         if (purpose == PatRequest::PublicCollaborator && code == 204)
-            || (purpose == PatRequest::GitlabDirectMember && code == 404)
+            || (gitlab_grant_lookup && code == 404)
         {
-            return Ok(Reply {
-                provider: self.provider,
-                status,
-                headers: HeaderMap::new(),
-                bytes: Vec::new(),
-                truncated: false,
-            });
+            return Ok(empty_reply());
         }
         if purpose == PatRequest::PublicCollaborator {
             return Err(Denial::PublicWriteUnverified);
