@@ -1556,8 +1556,20 @@ describePostgres("account Git PAT authority races", () => {
   it("settles an authenticated setup denial even when generic metadata disagrees", async () => {
     await create();
     const ref = await attachRemote();
-    exactSetupMismatch();
-    await expect(probeRemote(reader.db, setup)).rejects.toThrow();
+    exactSetupMismatch(async () => {
+      await holder.query("BEGIN");
+      await holder.query("SELECT id FROM project_git_remotes WHERE id=$1 FOR SHARE", [
+        ref.remoteId,
+      ]);
+    });
+    const refused = expect(probeRemote(reader.db, setup)).rejects.toThrow();
+    try {
+      await env.waitUntilBlockedBy([reader], holder);
+      expect(await conflictRevision(ref.remoteId)).toBeNull();
+    } finally {
+      await holder.query("ROLLBACK");
+    }
+    await refused;
     expect(await conflictRevision(ref.remoteId)).toEqual(expect.any(String));
   });
 
