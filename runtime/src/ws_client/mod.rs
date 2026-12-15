@@ -104,6 +104,7 @@ const DRAINING_ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(1);
 pub const OPENCODE_AUTH_CAPABILITY: &str = "opencode-auth-v1";
 const GUARDED_FEEDBACK_CAPABILITY: &str = "guarded_feedback_v1";
 pub const REPOSITORY_BOUND_READS_CAPABILITY: &str = "repository-bound-reads-v1";
+pub const REPOSITORY_BOUND_BRANCHES_CAPABILITY: &str = "repository-bound-branches-v1";
 pub const TOOLCHAINS_CAPABILITY: &str = "toolchains-v1";
 /// `SpawnAgent.continueInput` is honoured. A runtime without it ignores the
 /// field, so the control plane never sends it there.
@@ -1033,6 +1034,7 @@ impl WsClient {
                     GUARDED_FEEDBACK_CAPABILITY.to_owned(),
                     SPAWN_CONTINUE_INPUT_CAPABILITY.to_owned(),
                     REPOSITORY_BOUND_READS_CAPABILITY.to_owned(),
+                    REPOSITORY_BOUND_BRANCHES_CAPABILITY.to_owned(),
                 ])
                 .chain(
                     self.config
@@ -3351,7 +3353,8 @@ mod tests {
                 serde_json::json!([
                     "guarded_feedback_v1",
                     SPAWN_CONTINUE_INPUT_CAPABILITY,
-                    REPOSITORY_BOUND_READS_CAPABILITY
+                    REPOSITORY_BOUND_READS_CAPABILITY,
+                    REPOSITORY_BOUND_BRANCHES_CAPABILITY
                 ])
             );
             shutdown_tx.send_replace(true);

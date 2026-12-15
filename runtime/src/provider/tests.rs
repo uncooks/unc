@@ -5785,6 +5785,176 @@ async fn bound_publication_operations_use_only_immutable_repository_endpoints() 
     }
 }
 
+fn branch_operations() -> [Value; 2] {
+    [
+        json!({"type":"checkBranch","branch":"team/topic"}),
+        json!({"type":"pushBranch","branchName":"team/topic","baseShaOrRef":"release/main"}),
+    ]
+}
+
+#[test]
+fn bound_branch_repository_id_is_optional_but_not_nullable() {
+    for mut op in branch_operations() {
+        let legacy = serde_json::from_value::<ProviderOperation>(op.clone()).unwrap();
+        assert_eq!(serde_json::to_value(legacy).unwrap(), op);
+        for id in [
+            Value::Null,
+            json!(17),
+            json!(""),
+            json!("0"),
+            json!("017"),
+            json!("-17"),
+            json!("17/other"),
+            json!("123456789012345678901"),
+        ] {
+            op["expectedRepositoryId"] = id;
+            assert!(
+                serde_json::from_value::<ProviderOperation>(op.clone()).is_err(),
+                "{op}"
+            );
+        }
+        op["expectedRepositoryId"] = json!("12345678901234567890");
+        let bound = serde_json::from_value::<ProviderOperation>(op.clone()).unwrap();
+        assert_eq!(serde_json::to_value(bound).unwrap(), op);
+    }
+}
+
+#[tokio::test]
+async fn bound_branch_lookup_and_creation_refuse_replaced_path() {
+    for provider in [GitProviderKind::Github, GitProviderKind::Gitlab] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let requests = seen.clone();
+        let (t, task) = fake(provider, move |event| {
+            assert_eq!(event.method, "GET");
+            assert_eq!(
+                event.uri,
+                if provider == GitProviderKind::Github {
+                    "/repos/o/r"
+                } else {
+                    "/api/v4/projects/g%2Fp"
+                }
+            );
+            requests.lock().unwrap().push(event);
+            response(200, json!({"id":18}))
+        })
+        .await;
+        for mut op in branch_operations() {
+            op["expectedRepositoryId"] = json!("17");
+            let before = seen.lock().unwrap().len();
+            let error = match provider {
+                GitProviderKind::Github => gh(&t, op).await,
+                GitProviderKind::Gitlab => gl(&t, op).await,
+            }
+            .unwrap_err();
+            assert_eq!(error.class, "repository_identity_mismatch");
+            assert_eq!(error.http_status, None);
+            assert_eq!(seen.lock().unwrap().len(), before + 1);
+        }
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn bound_branch_uses_immutable_lookup_source_and_create_only_endpoints() {
+    for provider in [GitProviderKind::Github, GitProviderKind::Gitlab] {
+        let github = provider == GitProviderKind::Github;
+        let root = if github {
+            "/repos/o/r"
+        } else {
+            "/api/v4/projects/g%2Fp"
+        };
+        let branch = if github {
+            "/repositories/17/branches/team%2Ftopic"
+        } else {
+            "/api/v4/projects/17/repository/branches/team%2Ftopic"
+        };
+        let source = "/repositories/17/git/ref/heads/release/main";
+        let create = if github {
+            "/repositories/17/git/refs"
+        } else {
+            "/api/v4/projects/17/repository/branches"
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let requests = seen.clone();
+        let (t, task) = fake(provider, move |event| {
+            let mut requests = requests.lock().unwrap();
+            let previously_created = requests.iter().any(|e: &Event| e.method == "POST");
+            let reply = match (event.method.as_str(), event.uri.as_str()) {
+                // The path is only usable for the binding probe. If it is
+                // reassigned after that probe, a target request by path fails
+                // this matcher instead of operating on the original ID.
+                ("GET", path) if path == root => response(200, json!({"id":17})),
+                ("GET", path) if path == branch && previously_created => response(200, json!({})),
+                ("GET", path) if path == branch => response(404, json!({})),
+                ("GET", path) if github && path == source => response(
+                    200,
+                    json!({"object":{"type":"commit","sha":"a".repeat(40)}}),
+                ),
+                ("POST", path) if path == create => {
+                    assert_eq!(
+                        event.body,
+                        if github {
+                            json!({"ref":"refs/heads/team/topic","sha":"a".repeat(40)})
+                        } else {
+                            json!({"branch":"team/topic","ref":"release/main"})
+                        }
+                    );
+                    if previously_created {
+                        response(409, json!({"message":"branch exists"}))
+                    } else {
+                        response(
+                            201,
+                            json!({"name":"team/topic","commit":{"id":"a".repeat(40)}}),
+                        )
+                    }
+                }
+                _ => panic!("request escaped branch authority: {event:?}"),
+            };
+            requests.push(event);
+            reply
+        })
+        .await;
+        let [mut check, mut push] = branch_operations();
+        check["expectedRepositoryId"] = json!("17");
+        push["expectedRepositoryId"] = json!("17");
+        let run = |op| {
+            let t = &t;
+            async move {
+                if github {
+                    gh(t, op).await
+                } else {
+                    gl(t, op).await
+                }
+            }
+        };
+        assert_eq!(run(check.clone()).await.unwrap(), json!({"exists":false}));
+        assert_eq!(
+            run(push.clone()).await.unwrap(),
+            json!({"branchName":"team/topic","tipSha":"a".repeat(40)})
+        );
+        assert_eq!(run(check).await.unwrap(), json!({"exists":true}));
+        assert_eq!(run(push).await.unwrap_err().http_status, Some(409));
+        let mut expected = vec![root, branch, root];
+        if github {
+            expected.push(source);
+        }
+        expected.extend([create, root, branch, root]);
+        if github {
+            expected.push(source);
+        }
+        expected.push(create);
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .map(|e| e.uri.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        task.abort();
+    }
+}
+
 #[tokio::test]
 async fn commit_checks_validates_sha_and_pr_witness_before_binding() {
     for provider in [GitProviderKind::Github, GitProviderKind::Gitlab] {

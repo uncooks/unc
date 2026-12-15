@@ -260,9 +260,21 @@ pub enum ProviderOperation {
         expected_repository_id: Option<String>,
     },
     CheckBranch {
+        #[serde(
+            default,
+            deserialize_with = "present_repository_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expected_repository_id: Option<String>,
         branch: String,
     },
     PushBranch {
+        #[serde(
+            default,
+            deserialize_with = "present_repository_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expected_repository_id: Option<String>,
         branch_name: String,
         base_sha_or_ref: String,
     },

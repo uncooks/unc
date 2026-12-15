@@ -1093,6 +1093,12 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
                 } else {
                     assert!(new_operation, "duplicate {name}");
                 }
+                if matches!(name, "checkBranch" | "pushBranch") {
+                    assert_eq!(
+                        case["message"]["command"]["op"]["expectedRepositoryId"],
+                        "17"
+                    );
+                }
                 if matches!(
                     name,
                     "findPullRequests"

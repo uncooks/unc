@@ -151,7 +151,7 @@ pub(crate) fn enforce_forge_item_result_caps(result: &mut Value) {
     }
 }
 
-/// Publication and CI operations require immutable repository authority.
+/// Verify repository authority for operations that carry an expected ID.
 async fn bind_operation(
     t: &Transport,
     op: &ProviderOperation,
@@ -163,6 +163,14 @@ async fn bind_operation(
             ..
         }
         | BranchRules {
+            expected_repository_id: Some(expected),
+            ..
+        }
+        | CheckBranch {
+            expected_repository_id: Some(expected),
+            ..
+        }
+        | PushBranch {
             expected_repository_id: Some(expected),
             ..
         } => expected,

@@ -878,7 +878,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                 json!({"repoId":id(&repo,"id")?,"login":user.as_ref().and_then(|v|v["username"].as_str()),"email":user.as_ref().and_then(|v|v["email"].as_str())}),
             )
         }
-        CheckBranch { branch } => {
+        CheckBranch { branch, .. } => {
             let res = t
                 .request(
                     Method::GET,
@@ -899,6 +899,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
         PushBranch {
             branch_name,
             base_sha_or_ref,
+            ..
         } => {
             let data = t
                 .json(

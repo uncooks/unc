@@ -508,9 +508,11 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
             default_branch: "main".into(),
         },
         CheckBranch {
+            expected_repository_id: Some("17".into()),
             branch: "main".into(),
         },
         PushBranch {
+            expected_repository_id: Some("17".into()),
             branch_name: "feature".into(),
             base_sha_or_ref: "main".into(),
         },
