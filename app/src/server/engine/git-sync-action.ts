@@ -475,8 +475,7 @@ export async function commitGitSync(db: AppDb, opts: GitSyncOptions) {
             : [];
           const parentRepository = executionGitRepository(goalie?.executionRepo ?? null);
           if (
-            !goal ||
-            goal.kind !== "goal" ||
+            goal?.kind !== "goal" ||
             goal.projectId !== project.id ||
             goal.remoteId !== task.remoteId ||
             !goalie ||
