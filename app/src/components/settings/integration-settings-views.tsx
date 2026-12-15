@@ -2221,6 +2221,24 @@ function SlackBindingRow({
 }
 
 /**
+ * The per-project effects of a confirmation. A long list scrolls inside the
+ * dialog, so its title and actions stay on screen at any viewport height.
+ */
+export function ImpactList({ children }: { children: React.ReactNode }) {
+  return (
+    <span
+      role="region"
+      aria-label="Affected remotes"
+      tabIndex={0}
+      className="-mx-1 flex max-h-[50dvh] flex-col gap-4 overflow-y-auto px-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+      data-testid="settings-impact-list"
+    >
+      {children}
+    </span>
+  );
+}
+
+/**
  * A project whose remotes would stop matching a Git PAT. Matching is potential
  * coverage, so the copy never says that work stops.
  */
@@ -2885,7 +2903,7 @@ export function IntegrationProjectAccessSection({
                   review the current access, and try again.
                 </SettingsAttentionCallout>
               ) : (
-                <span className="flex flex-col gap-4 text-left">
+                <ImpactList>
                   {confirmation?.affected.map((affected) =>
                     "kind" in affected ? (
                       <GitPatRemovalEffects key={affected.projectId} impact={affected} />
@@ -2893,7 +2911,7 @@ export function IntegrationProjectAccessSection({
                       <RemovalEffects key={affected.projectId} preview={affected} stale={false} />
                     ),
                   )}
-                </span>
+                </ImpactList>
               )}
             </AlertDialogDescription>
           </AlertDialogHeader>

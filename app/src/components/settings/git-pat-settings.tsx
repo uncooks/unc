@@ -3,7 +3,7 @@
 import { getQueryKey } from "@trpc/react-query";
 import type { inferRouterOutputs } from "@trpc/server";
 import { Plus, RefreshCw, ShieldCheck, Trash2, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import superjson from "superjson";
 import { trpc } from "@/components/providers";
@@ -55,6 +55,7 @@ import {
   GitPatIcon,
   gitPatName,
   GitPatRemovalEffects,
+  ImpactList,
   GitPatStatusChip,
   IntegrationProjectAccessSection,
   ProjectAccessControls,
@@ -536,19 +537,33 @@ interface VerifiedDraft {
   proof: GitPatProof;
 }
 
-export function GitPatAddSubview({
-  accountId,
-  projects,
-  onDone,
-}: {
-  accountId: string;
+/**
+ * The account's projects, read live: a subview element is stored when it
+ * opens, so a list passed in then would stay whatever had loaded by that time.
+ */
+function useAccountProjects(accountId: string): {
   projects: readonly IntegrationProjectOption[];
-  onDone: () => void;
-}) {
+  loading: boolean;
+} {
+  const query = trpc.project.listForAccount.useQuery({ accountId });
+  const projects = useMemo(
+    () =>
+      (query.data ?? []).map((project) => ({
+        id: project.id,
+        slug: project.slug,
+        repoUrl: project.repoUrl,
+      })),
+    [query.data],
+  );
+  return { projects, loading: query.isLoading };
+}
+
+export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onDone: () => void }) {
   const subview = useSettingsSubview();
   const entryId = subview?.entryId;
   const requestErrorMessage = useRequestErrorMessage();
   const kbsKeyPending = useKbsKeyPending(accountId);
+  const { projects, loading: projectsLoading } = useAccountProjects(accountId);
   const utils = trpc.useUtils();
   const seal = useSealGitToken(accountId);
   const probe = trpc.accountGitPat.probe.useMutation();
@@ -563,6 +578,8 @@ export function GitPatAddSubview({
   const [tokenError, setTokenError] = useState<string | null>(null);
   const [verified, setVerified] = useState<VerifiedDraft | null>(null);
   const [probing, setProbing] = useState(false);
+  // Verification problems show beside Verify; create failures beside Save.
+  const [verifyError, setVerifyError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [mode, setMode] = useState<IntegrationAccessMode>("selected_projects");
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
@@ -581,6 +598,7 @@ export function GitPatAddSubview({
     submission.changed();
     setVerified(null);
     setProbing(false);
+    setVerifyError(null);
     setError(null);
   };
 
@@ -594,7 +612,8 @@ export function GitPatAddSubview({
     );
     setTokenError(plaintext ? null : "Enter the token.");
     setUrlErrors(check.errors);
-    setError(check.formError);
+    setVerifyError(check.formError);
+    setError(null);
     if (!plaintext || !check.ok || !check.origin) return;
     setProbing(true);
     try {
@@ -611,7 +630,7 @@ export function GitPatAddSubview({
     } catch (failure) {
       if (generation.current !== started) return;
       setVerified(null);
-      setError(
+      setVerifyError(
         requestErrorMessage(failure, (value) =>
           gitPatFailureText(value, provider, "Verification failed"),
         ),
@@ -629,7 +648,7 @@ export function GitPatAddSubview({
       onSubmit={(event) => {
         event.preventDefault();
         const draft = verified;
-        if (!draft || pending || probing) return;
+        if (!draft || pending || probing || projectsLoading) return;
         setError(null);
         submission.submit(async () => {
           try {
@@ -723,6 +742,15 @@ export function GitPatAddSubview({
             Verify
           </button>
         </RepositoryUrlsEditor>
+        {verifyError ? (
+          <p
+            role="alert"
+            className="text-12 text-destructive wrap-anywhere"
+            data-testid="settings-git-pat-verify-error"
+          >
+            {verifyError}
+          </p>
+        ) : null}
         {probing ? (
           <p className="flex items-center gap-2 py-2 text-12 text-[var(--t3)]" role="status">
             <Spinner className="size-3" />
@@ -753,26 +781,42 @@ export function GitPatAddSubview({
         description="Only integrations with All projects access can cover a new project during creation."
         data-testid="settings-git-pat-add-access"
       >
-        <ProjectAccessControls
-          mode={mode}
-          onModeChange={(value) => {
-            submission.changed();
-            setMode(value);
-          }}
-          selected={selected}
-          onSelectedChange={(value) => {
-            submission.changed();
-            setSelected(value);
-          }}
-          projects={projects}
-          disabled={pending}
-          asyncState={submission.asyncProps["data-async"]}
-        />
-        <span className="mt-3 text-12 text-[var(--t3)]" data-testid="settings-git-pat-add-count">
-          {mode === "all_projects"
-            ? "Current and future projects"
-            : `${String(selected.size)} of ${String(projects.length)} selected`}
-        </span>
+        {projectsLoading ? (
+          <p
+            className="flex items-center gap-2 py-2 text-12 text-[var(--t3)]"
+            role="status"
+            data-testid="settings-git-pat-projects-loading"
+          >
+            <Spinner className="size-3" />
+            Loading projects…
+          </p>
+        ) : (
+          <>
+            <ProjectAccessControls
+              mode={mode}
+              onModeChange={(value) => {
+                submission.changed();
+                setMode(value);
+              }}
+              selected={selected}
+              onSelectedChange={(value) => {
+                submission.changed();
+                setSelected(value);
+              }}
+              projects={projects}
+              disabled={pending}
+              asyncState={submission.asyncProps["data-async"]}
+            />
+            <span
+              className="mt-3 text-12 text-[var(--t3)]"
+              data-testid="settings-git-pat-add-count"
+            >
+              {mode === "all_projects"
+                ? "Current and future projects"
+                : `${String(selected.size)} of ${String(projects.length)} selected`}
+            </span>
+          </>
+        )}
       </SettingsSection>
       {error ? (
         <p
@@ -787,7 +831,7 @@ export function GitPatAddSubview({
         submitLabel="Save"
         submitTestId="settings-git-pat-submit"
         pending={pending}
-        disabled={!verified || probing}
+        disabled={!verified || probing || projectsLoading}
         onCancel={done}
       />
     </form>
@@ -898,9 +942,13 @@ function GitPatRemoveControl({
                     Deletes the stored token and its project access from unc. Nothing changes on{" "}
                     {providerLabel(provider)}.
                   </span>
-                  {impact.map((entry) => (
-                    <GitPatRemovalEffects key={entry.projectId} impact={entry} />
-                  ))}
+                  {impact.length > 0 ? (
+                    <ImpactList>
+                      {impact.map((entry) => (
+                        <GitPatRemovalEffects key={entry.projectId} impact={entry} />
+                      ))}
+                    </ImpactList>
+                  ) : null}
                 </span>
               )}
             </AlertDialogDescription>
@@ -1216,15 +1264,14 @@ function useGitPatDetail(accountId: string, integrationId: string, always: boole
 export function GitPatDetailSubview({
   accountId,
   integrationId,
-  projects,
 }: {
   accountId: string;
   integrationId: string;
-  projects: readonly IntegrationProjectOption[];
 }) {
   const subview = useSettingsSubview();
   const entryId = subview?.entryId;
   const { utils, input, query, source } = useGitPatDetail(accountId, integrationId, true);
+  const { projects, loading: projectsLoading } = useAccountProjects(accountId);
   const refresh = trpc.accountGitPat.refresh.useMutation();
   const setAccess = trpc.accountGitPat.setAccess.useMutation();
   const remove = trpc.accountGitPat.remove.useMutation();
@@ -1390,7 +1437,7 @@ export function GitPatDetailSubview({
       />
     );
   // Only this open's own successful read is shown: never a cached earlier one.
-  if (!query.isFetchedAfterMount || !query.data) return <SettingsLoading />;
+  if (!query.isFetchedAfterMount || !query.data || projectsLoading) return <SettingsLoading />;
   return (
     <GitPatDetailView
       detail={query.data}
@@ -1401,13 +1448,29 @@ export function GitPatDetailSubview({
   );
 }
 
-/** Edit and Replace drop their draft when the token can no longer be read. */
+/**
+ * Edit and Replace drop their draft when the token can no longer be read.
+ * `open` turns false on Cancel and on unmount: work started before then
+ * (a preview, sealing) must not go on to write.
+ */
 function usePushedSubview(accountId: string, integrationId: string) {
   const subview = useSettingsSubview();
   const entryId = subview?.entryId;
   const detail = useGitPatDetail(accountId, integrationId, false);
+  const open = useRef(true);
+  useEffect(() => {
+    open.current = true;
+    return () => {
+      open.current = false;
+    };
+  }, []);
   return {
     ...detail,
+    open,
+    cancel: () => {
+      open.current = false;
+      subview?.pop(entryId);
+    },
     pop: () => {
       subview?.pop(entryId);
     },
@@ -1429,7 +1492,10 @@ export function GitPatEditRepositoriesSubview({
   detail: GitPatDetail;
   onCommitted: (notice: string) => void;
 }) {
-  const { utils, input, query, source, pop, close } = usePushedSubview(accountId, integrationId);
+  const { utils, input, query, source, open, cancel, pop, close } = usePushedSubview(
+    accountId,
+    integrationId,
+  );
   const edit = trpc.accountGitPat.editRepositories.useMutation();
   const [base, setBase] = useState(detail);
   const [rows, setRows] = useState<RepoRow[]>(() =>
@@ -1506,12 +1572,15 @@ export function GitPatEditRepositoriesSubview({
         );
       }
     } catch (failure) {
+      if (!open.current) return;
       setStage("editing");
       setError(
         `Could not preview the change: ${gitPatFailureText(failure, provider, "Preview failed")} Nothing has changed.`,
       );
       return;
     }
+    // Canceled while the preview ran: nothing was decided, nothing is written.
+    if (!open.current) return;
     if (!outcome || !samePair(outcome.pair, base)) {
       setStage("stale");
       return;
@@ -1609,7 +1678,7 @@ export function GitPatEditRepositoriesSubview({
         submitTestId="settings-git-pat-edit-submit"
         pending={working}
         disabled={stage === "stale"}
-        onCancel={pop}
+        onCancel={cancel}
       />
       <AlertDialog
         open={lost !== null}
@@ -1621,11 +1690,11 @@ export function GitPatEditRepositoriesSubview({
           <AlertDialogHeader>
             <AlertDialogTitle>Remove repositories from {gitPatName(provider)}?</AlertDialogTitle>
             <AlertDialogDescription render={<div />}>
-              <span className="flex flex-col gap-4 text-left">
+              <ImpactList>
                 {lost?.impact.map((entry) => (
                   <GitPatRemovalEffects key={entry.projectId} impact={entry} />
                 ))}
-              </span>
+              </ImpactList>
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -1661,7 +1730,10 @@ export function GitPatReplaceSubview({
   detail: GitPatDetail;
   onCommitted: (notice: string) => void;
 }) {
-  const { utils, input, query, source, pop, close } = usePushedSubview(accountId, integrationId);
+  const { utils, input, query, source, open, cancel, pop, close } = usePushedSubview(
+    accountId,
+    integrationId,
+  );
   const kbsKeyPending = useKbsKeyPending(accountId);
   const seal = useSealGitToken(accountId);
   const replace = trpc.accountGitPat.replace.useMutation();
@@ -1695,6 +1767,8 @@ export function GitPatReplaceSubview({
     try {
       const sealed = await seal(plaintext, origin);
       if (!sealed) throw new Error("Enter the token.");
+      // Canceled while sealing: the replacement was never sent.
+      if (!open.current) return;
       await replace.mutateAsync({ ...input, ...revisionPair(base), token: sealed });
     } catch (failure) {
       void utils.accountGitPat.get.invalidate(input);
@@ -1797,7 +1871,7 @@ export function GitPatReplaceSubview({
         submitTestId="settings-git-pat-replace-submit"
         pending={stage === "saving"}
         disabled={stale}
-        onCancel={pop}
+        onCancel={cancel}
       />
     </form>
   );

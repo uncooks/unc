@@ -1134,9 +1134,7 @@ export function AccountIntegrationsSettings({
         if (!canManage) return;
         subview?.open({
           title: "Add Git personal access token",
-          content: (
-            <GitPatAddSubview accountId={accountId} projects={projects} onDone={closeSubview} />
-          ),
+          content: <GitPatAddSubview accountId={accountId} onDone={closeSubview} />,
         });
       }}
       onManage={(integration) => {
@@ -1144,13 +1142,7 @@ export function AccountIntegrationsSettings({
         if (integration.provider === "git_pat") {
           subview?.open({
             title: `${gitPatName(integration.gitProvider)} · ${gitPatShortId(integration.id)}`,
-            content: (
-              <GitPatDetailSubview
-                accountId={accountId}
-                integrationId={integration.id}
-                projects={projects}
-              />
-            ),
+            content: <GitPatDetailSubview accountId={accountId} integrationId={integration.id} />,
           });
           return;
         }
