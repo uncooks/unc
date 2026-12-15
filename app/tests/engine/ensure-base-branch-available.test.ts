@@ -1,5 +1,5 @@
 import { and, eq } from "drizzle-orm";
-import { events, projectGitRemotes, tasks } from "@/server/db/schema";
+import { events, projectGitRemotes, remoteBranchRules, tasks } from "@/server/db/schema";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import type { PinnedExecutionRepository } from "@/server/git/task-repository";
 import { readTaskExecutionRepository } from "@/server/git/task-repository";
@@ -31,6 +31,7 @@ import { projects } from "@/server/db/schema";
  */
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { GitProviderError } from "@/server/git/errors";
+import { RuntimeRequiredError } from "@/server/git/runtime-required";
 
 const mockRules = vi.fn<(branch: string) => Promise<{ requiresSignedCommits: boolean | null }>>();
 const mockCheckBranch = vi.fn<(branch: string) => Promise<{ exists: boolean }>>();
@@ -195,6 +196,93 @@ describe("pinned base branch policy", () => {
     mockRules.mockResolvedValue({ requiresSignedCommits: true });
     mockCheckBranch.mockClear();
     await expect(checkSelectedBaseBranch(db, selected)).rejects.toThrow(/signed/i);
+    expect(mockCheckBranch).not.toHaveBeenCalled();
+    expect(mockPushBranch).not.toHaveBeenCalled();
+  });
+
+  it("uses only the exact cached signing requirement for provision and an amended base", async () => {
+    const [remote, sibling] = await db.transaction(async (tx) => {
+      const owner = {
+        accountId: project.accountId,
+        projectId: project.id,
+        state: "attached",
+        gitProvider: "github",
+        origin: "https://github.com",
+        defaultBranch: "main",
+      } as const;
+      const remote = await insertProjectRemote(tx, {
+        ...owner,
+        name: "target",
+        repoUrl: selected.savedUrl,
+        forgeRepoId: "19",
+      });
+      const sibling = await insertProjectRemote(tx, {
+        ...owner,
+        name: "sibling",
+        repoUrl: "https://github.com/o/elsewhere",
+        forgeRepoId: "20",
+      });
+      return [remote, sibling] as const;
+    });
+    const target = {
+      ...selected,
+      ref: { accountId: project.accountId, projectId: project.id, remoteId: remote.id },
+    };
+    const provision = {
+      ...recipe,
+      projectId: project.id,
+      bound: { ...recipe.bound, remoteId: remote.id },
+    };
+    await db.insert(remoteBranchRules).values(
+      (
+        [
+          [remote.id, "19"],
+          [sibling.id, "20"],
+        ] as const
+      ).map(([remoteId, forgeRepoId]) => ({
+        projectId: project.id,
+        remoteId,
+        forgeRepoId,
+        branch: "topic",
+        requiresSignedCommits: true,
+        checkedAt: new Date(),
+      })),
+    );
+    mockRules.mockRejectedValueOnce(new RuntimeRequiredError());
+    await expect(ensureSelectedBaseBranchAvailable(db, target, provision)).rejects.toThrow(
+      'Branch "topic" requires signed commits',
+    );
+    expect(mockCheckBranch).not.toHaveBeenCalled();
+    expect(mockPushBranch).not.toHaveBeenCalled();
+
+    mockCheckBranch.mockResolvedValue({ exists: true });
+    mockRules.mockRejectedValueOnce(
+      new GitProviderError("temporarily unavailable", 503, "transient"),
+    );
+    await expect(checkSelectedBaseBranch(db, target, { branch: "amended" })).resolves.toEqual({
+      exists: true,
+    });
+    expect(mockCheckBranch).toHaveBeenLastCalledWith("amended");
+    mockRules.mockResolvedValueOnce({ requiresSignedCommits: false });
+    await expect(checkSelectedBaseBranch(db, target)).resolves.toEqual({ exists: true });
+
+    await db
+      .update(remoteBranchRules)
+      .set({ forgeRepoId: "21" })
+      .where(eq(remoteBranchRules.remoteId, remote.id));
+    await expect(checkSelectedBaseBranch(db, target)).resolves.toEqual({ exists: true });
+    expect(mockCheckBranch.mock.calls).toEqual([["amended"], ["topic"], ["topic"]]);
+    expect(mockPushBranch).not.toHaveBeenCalled();
+  });
+
+  it("does not treat a repository-binding or credential refusal as unknown signing rules", async () => {
+    const mismatch = new GitProviderError("path reused", 404, "repository_identity_mismatch");
+    const unauthorized = new GitProviderError("token rejected", 401, "unauthorized");
+    mockRules.mockRejectedValueOnce(mismatch).mockRejectedValueOnce(unauthorized);
+    await expect(checkSelectedBaseBranch(db, selected)).rejects.toBe(mismatch);
+    await expect(ensureSelectedBaseBranchAvailable(db, selected, recipe)).rejects.toBe(
+      unauthorized,
+    );
     expect(mockCheckBranch).not.toHaveBeenCalled();
     expect(mockPushBranch).not.toHaveBeenCalled();
   });

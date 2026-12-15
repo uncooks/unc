@@ -1,5 +1,6 @@
 import { startRoutedTask } from "@/server/engine/routed-task-start";
 import { refreshRemoteBranchRules } from "@/server/git/remote-branch-rules";
+import { requireRemoteSelection } from "@/server/git/remote-connection";
 import { taskRouter } from "@/server/trpc/routers/task";
 import { nextTaskEntityAgentPart } from "@/server/task-state/entity-agent-part";
 import { taskEntityAgentReadRowsSql } from "@/server/task-state/entity-agent-read";
@@ -47,7 +48,7 @@ import { scaffoldTask } from "../helpers/fixtures";
 import { createTestRuntime, connectTestRuntime } from "../helpers/runtime-fixtures";
 import { resolveAgentCommandAttempts } from "@/server/engine/agent-command-attempts";
 import { RuntimeRequiredError } from "@/server/git/runtime-required";
-import { GitProviderError } from "@/server/git/errors";
+import { GithubAppAdministrationReadRequiredError, GitProviderError } from "@/server/git/errors";
 import { isTransientProviderError } from "@/server/external-failure/classify";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import * as branchCredentials from "@/server/git/e2e-branch-operations";
@@ -171,12 +172,14 @@ async function seedPinnedInstallation(
   accountId: string,
   repositoryId: string,
   repoPath: string,
+  { externalId = "1919", administration = false } = {},
 ) {
+  const id = ulid();
   await db.insert(accountIntegrations).values({
-    id: ulid(),
+    id,
     accountId,
     provider: "github_app",
-    externalId: "1919",
+    externalId,
     displayName: "Pinned installation",
     config: {
       targetLogin: "o",
@@ -188,12 +191,18 @@ async function seedPinnedInstallation(
       capabilities: {
         events: null,
         appPermissions: null,
-        permissions: { metadata: "read", contents: "write", workflows: "write" },
+        permissions: {
+          metadata: "read",
+          contents: "write",
+          workflows: "write",
+          ...(administration ? { administration: "read" } : {}),
+        },
         checkedAt: new Date().toISOString(),
       },
     },
     coverage: [{ repoId: repositoryId, key: repoPath, fullName: repoPath }],
   });
+  return id;
 }
 
 describe("first-start durable admission", () => {
@@ -378,7 +387,7 @@ describe("first-start durable admission", () => {
       await destroyTestDatabase(pglite);
     }
   });
-  it("saves and starts an unsigned release despite a signed default, while rejecting the signed task base", async () => {
+  it("saves and starts an unsigned release despite a signed default, but blocks the known signed base after Administration read is lost", async () => {
     const { db, pglite } = await createTestDatabase();
     vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     const rules = vi
@@ -423,12 +432,23 @@ describe("first-start durable admission", () => {
         }),
       );
       const ref = { accountId: s.accountId, projectId: s.projectId, remoteId: remote.id };
-      await seedPinnedInstallation(db, s.accountId, "19", "o/b");
+      const oldWinner = await seedPinnedInstallation(db, s.accountId, "19", "o/b", {
+        administration: true,
+      });
       expect(await refreshRemoteBranchRules(db, ref)).toBe(true);
       expect(
         await db.select().from(remoteBranchRules).where(eq(remoteBranchRules.remoteId, remote.id)),
       ).toMatchObject([{ branch: "main", forgeRepoId: "19", requiresSignedCommits: true }]);
       rules.mockClear();
+      await db
+        .update(accountIntegrations)
+        .set({ disabledAt: new Date(), disabledReason: "revoked" })
+        .where(eq(accountIntegrations.id, oldWinner));
+      const winner = await seedPinnedInstallation(db, s.accountId, "19", "o/b", {
+        externalId: "2020",
+      });
+      expect((await requireRemoteSelection(db, ref)).anchor.integrationId).toBe(winner);
+      rules.mockRejectedValue(new GithubAppAdministrationReadRequiredError());
 
       const caller = taskRouter.createCaller({
         db,

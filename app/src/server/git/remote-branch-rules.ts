@@ -17,9 +17,12 @@ import {
   type RemoteAnchor,
   type RemoteRef,
 } from "./remote-connection";
+import type { RuntimeGitProvider } from "./provider";
 import { createRemoteProvider } from "./remote-credentials";
 import type { RemoteHookTarget } from "./remote-hook-contracts";
 import { RuntimeRequiredError } from "./runtime-required";
+import type { PinnedExecutionRepository } from "./task-repository";
+import type { AppDbOrTx } from "@/server/runtime/session-authority";
 
 interface RemoteBranchTarget extends Pick<RemoteHookTarget, "forgeRepoId"> {
   defaultBranch: string;
@@ -36,6 +39,66 @@ async function branchTarget(db: AppDb, ref: RemoteRef): Promise<RemoteBranchTarg
   const scope = await remoteBranchRuleSelection(db, ref);
   if (!scope.anchor) throw new CoverageChangedError();
   return { ...scope, anchor: scope.anchor };
+}
+
+async function observeSigningRule(
+  provider: Pick<RuntimeGitProvider, "branchRules">,
+  branch: string,
+): Promise<{
+  required: boolean | null;
+  readError: typeof GITHUB_APP_ADMINISTRATION_READ_REQUIRED | null;
+}> {
+  try {
+    const { requiresSignedCommits: required } = await provider.branchRules(branch);
+    return { required, readError: null };
+  } catch (error) {
+    if (error instanceof GithubAppAdministrationReadRequiredError)
+      return { required: null, readError: GITHUB_APP_ADMINISTRATION_READ_REQUIRED };
+    if (
+      error instanceof RuntimeRequiredError ||
+      (error instanceof GitProviderError &&
+        (error.errorClass === "transient" ||
+          error.errorClass === "rate_limited" ||
+          error.errorClass === "deadline"))
+    )
+      return { required: null, readError: null };
+    // Repository binding and credential refusals are not rule observations.
+    throw error;
+  }
+}
+
+async function readObservedSigningRule(
+  db: AppDbOrTx,
+  ref: RemoteRef,
+  forgeRepoId: string,
+  branch: string,
+) {
+  const [existing] = await db
+    .select({ required: remoteBranchRules.requiresSignedCommits })
+    .from(remoteBranchRules)
+    .where(
+      and(
+        eq(remoteBranchRules.projectId, ref.projectId),
+        eq(remoteBranchRules.remoteId, ref.remoteId),
+        eq(remoteBranchRules.forgeRepoId, forgeRepoId),
+        eq(remoteBranchRules.branch, branch),
+      ),
+    );
+  return existing?.required ?? null;
+}
+
+/** Signing evidence can block, but cannot authorize a checkout or stand in for branch lookup. */
+export async function assertSelectedRemoteBranchRules(
+  db: AppDb,
+  selected: PinnedExecutionRepository,
+  branch: string,
+  provider: Pick<RuntimeGitProvider, "branchRules">,
+): Promise<void> {
+  const { required } = await observeSigningRule(provider, branch);
+  const effective =
+    required ??
+    (await readObservedSigningRule(db, selected.ref, selected.verifiedOwner.repositoryId, branch));
+  if (effective) throw new GitProviderError(signedCommitsBaseMessage(branch));
 }
 
 async function refresh(
@@ -73,34 +136,16 @@ async function refresh(
 
   // Provider I/O is outside the reservation and settlement transactions.
   const provider = await createRemoteProvider(db, ref, anchor);
-  let required: boolean | null = null;
-  let readError: typeof GITHUB_APP_ADMINISTRATION_READ_REQUIRED | null = null;
-  try {
-    ({ requiresSignedCommits: required } = await provider.branchRules(branch));
-  } catch (error) {
-    if (error instanceof GithubAppAdministrationReadRequiredError) {
-      readError = GITHUB_APP_ADMINISTRATION_READ_REQUIRED;
-    } else if (
-      !(error instanceof RuntimeRequiredError) &&
-      !(
-        error instanceof GitProviderError &&
-        (error.errorClass === "transient" ||
-          error.errorClass === "rate_limited" ||
-          error.errorClass === "deadline")
-      )
-    ) {
-      // Bound rule adapters return null for unreadable rules. A definitive failure
-      // to bind the repository itself is not a rule observation.
-      throw error;
-    }
-  }
+  const { required, readError } = await observeSigningRule(provider, branch);
+  // An unreadable observation cannot clear an exact, previously confirmed requirement.
+  const effective = required ?? (reservation.requiresSignedCommits === true ? true : null);
 
   return db.transaction(async (tx) => {
     await lockRemoteCoverage(tx, ref.accountId);
     await finishRemoteFence(tx, anchor);
     const [applied] = await tx
       .update(remoteBranchRules)
-      .set({ requiresSignedCommits: required, readError })
+      .set({ requiresSignedCommits: effective, readError })
       .where(
         and(
           eq(remoteBranchRules.projectId, ref.projectId),
@@ -135,18 +180,7 @@ async function checkSshBranchRules(db: AppDb, ref: RemoteRef, branch: string) {
     const scope = await remoteBranchRuleSelection(tx, ref);
     if (scope.anchor) return { scope: { ...scope, anchor: scope.anchor } };
     if (!scope.missingCredential) throw new CoverageChangedError();
-    const [existing] = await tx
-      .select({ required: remoteBranchRules.requiresSignedCommits })
-      .from(remoteBranchRules)
-      .where(
-        and(
-          eq(remoteBranchRules.projectId, ref.projectId),
-          eq(remoteBranchRules.remoteId, ref.remoteId),
-          eq(remoteBranchRules.forgeRepoId, scope.forgeRepoId),
-          eq(remoteBranchRules.branch, branch),
-        ),
-      );
-    return { required: existing?.required ?? null };
+    return { required: await readObservedSigningRule(tx, ref, scope.forgeRepoId, branch) };
   });
   // Only an initially credential-less SSH check can use the advisory cache path.
   return outcome.scope ? refresh(db, ref, outcome.scope, branch) : outcome.required;
