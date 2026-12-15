@@ -24,9 +24,9 @@ import { createForgeRemoteIngress } from "@/server/integrations/forge/remote-ing
 import { forgeRoutingEvidenceSchema } from "@/server/integrations/forge/remote-ingress-contracts";
 import { withForgeRemotePublication } from "@/server/integrations/forge/remote-publication";
 import { setForgeRepositoryDefaultProject } from "@/server/integrations/routing/admission";
-import { createLoop, publishLoopRevision } from "@/server/integrations/routing/loop-publication";
+import { publishLoopRevision } from "@/server/integrations/routing/loop-publication";
 import {
-  prepareLoopCreation,
+  prepareLoopRevision,
   prepareLoopSeed,
 } from "@/server/integrations/routing/metadata-authority";
 import { processIntegrationDelivery } from "@/server/integrations/routing/processor";
@@ -1258,9 +1258,22 @@ describePostgres("remote webhook transport", () => {
       const revision = await first.db.transaction(async (tx) => {
         await lockRemoteCoverage(tx, accountId);
         const frozen = must(await prepareForgeRemoteAuthority(tx, b.ref), "active B authority");
+        const key = forgeSeedSystemKey(
+          frozen.provider,
+          b.connection.connectionKey,
+          frozen.repository,
+          `follow-up:${event}`,
+        );
+        const [seed] = await tx
+          .select({ id: projectLoops.id })
+          .from(projectLoops)
+          .where(
+            and(eq(projectLoops.projectId, b.target.projectId), eq(projectLoops.systemKey, key)),
+          );
+        const loopId = must(seed, "Connect-published B follow-up").id;
         return withForgeRemotePublication(tx, frozen, async () => {
           const definition = {
-            projectId: b.target.projectId,
+            loopId,
             name: `Attach B ${eventType}`,
             action: "follow_up" as const,
             runAsUserId: userId,
@@ -1277,8 +1290,8 @@ describePostgres("remote webhook transport", () => {
               afterClose: { mode: "stop" as const, ttlDays: 0 },
             },
           };
-          await prepareLoopCreation(tx, definition);
-          return createLoop(tx, definition, userId);
+          await prepareLoopRevision(tx, loopId, definition);
+          return publishLoopRevision(tx, definition, userId);
         });
       });
       const taskId = ulid();
@@ -1835,7 +1848,7 @@ describePostgres("remote webhook transport", () => {
       const other = await remote("b", "rb", "shared");
       await first.db
         .update(accountIntegrations)
-        .set({ disabledAt: now() })
+        .set({ disabledAt: now(), disabledReason: "uninstalled" })
         .where(eq(accountIntegrations.id, "installation"));
       await installApp(["a", "b"], "other-installation", "43");
       const b = await activate(other);
