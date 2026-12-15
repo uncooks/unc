@@ -581,6 +581,30 @@ function RepositoryPairField({
   const restRef = useRef<HTMLButtonElement>(null);
   const selectOpen = useRef(false);
   const focusRest = useRef(false);
+  // A press that moves focus out commits at once, but the editor keeps its
+  // layout until the press ends: its caption collapsing under a pointer that
+  // is still down would move the press's target, and the click would miss.
+  const pressed = useRef(false);
+  const releaseClose = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    if (!editing) return;
+    const down = () => {
+      pressed.current = true;
+    };
+    const up = () => {
+      pressed.current = false;
+    };
+    window.addEventListener("pointerdown", down, true);
+    window.addEventListener("pointerup", up, true);
+    window.addEventListener("pointercancel", up, true);
+    return () => {
+      pressed.current = false;
+      window.removeEventListener("pointerdown", down, true);
+      window.removeEventListener("pointerup", up, true);
+      window.removeEventListener("pointercancel", up, true);
+    };
+  }, [editing]);
+  useEffect(() => () => releaseClose.current?.(), []);
   const remote = remotes.find((candidate) => candidate.id === value.remoteId);
   const branch = value.branch.trim() || (remote?.defaultBranch ?? "");
   const remoteName = remote?.name ?? "unavailable remote";
@@ -599,6 +623,23 @@ function RepositoryPairField({
     else onCancel();
     focusRest.current = returnFocus;
     setEditing(false);
+  };
+  /** Commit now; collapse once the press that took focus away is released. */
+  const commitOnRelease = () => {
+    onCommit();
+    const settle = () => {
+      window.removeEventListener("pointerup", settle);
+      window.removeEventListener("pointercancel", settle);
+      releaseClose.current = null;
+      // Focus came back into the editor while the press was held: stay open.
+      if (!inside(document.activeElement)) setEditing(false);
+    };
+    releaseClose.current = () => {
+      window.removeEventListener("pointerup", settle);
+      window.removeEventListener("pointercancel", settle);
+    };
+    window.addEventListener("pointerup", settle);
+    window.addEventListener("pointercancel", settle);
   };
   const inside = (node: EventTarget | null) =>
     node instanceof Node &&
@@ -631,7 +672,8 @@ function RepositoryPairField({
         onFocus={open}
         onBlur={(event) => {
           if (!editing || selectOpen.current || inside(event.relatedTarget)) return;
-          close(true, false);
+          if (pressed.current) commitOnRelease();
+          else close(true, false);
         }}
         onKeyDown={(event) => {
           // The popup is portaled: its keys bubble here through React but

@@ -20,7 +20,10 @@ import {
   FAKE_GITLAB_BOT_TOKEN,
   FAKE_GITLAB_BOT_LOGIN,
 } from "./helpers/fake-gitlab";
-import { fakeGitLabRuntimeResults } from "./helpers/fake-gitlab-runtime";
+import {
+  FAKE_GITLAB_RUNTIME_CAPABILITIES,
+  fakeGitLabRuntimeResults,
+} from "./helpers/fake-gitlab-runtime";
 import { sealedSecretInputSchema } from "@/lib/sealed-secret";
 
 test.use({ ignoreHTTPSErrors: true });
@@ -863,7 +866,7 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
   const runtime = await connectFakeRuntime(client, baseURL, {
     created: { id, apiKey },
     ackCommands: true,
-    capabilities: [],
+    capabilities: FAKE_GITLAB_RUNTIME_CAPABILITIES,
     results: {
       ProviderOp: {
         ...fakeGitLabRuntimeResults(fakeGitlab),

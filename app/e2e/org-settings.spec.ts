@@ -15,7 +15,10 @@ import {
   startFakeGitLabProvider,
   type FakeGitLabProvider,
 } from "./helpers/fake-gitlab";
-import { fakeGitLabRuntimeResults } from "./helpers/fake-gitlab-runtime";
+import {
+  FAKE_GITLAB_RUNTIME_CAPABILITIES,
+  fakeGitLabRuntimeResults,
+} from "./helpers/fake-gitlab-runtime";
 import { connectFakeRuntime, type FakeRuntime } from "./helpers/fake-runtime";
 import type { Page, APIRequestContext, Browser } from "@playwright/test";
 
@@ -701,7 +704,7 @@ test.describe("Org settings GitLab bot", () => {
     runtimes.push(
       await connectFakeRuntime(client, test.info().project.use.baseURL ?? "", {
         ackCommands: true,
-        capabilities: [],
+        capabilities: FAKE_GITLAB_RUNTIME_CAPABILITIES,
         results: { ProviderOp: fakeGitLabRuntimeResults(fakeGitLab) },
       }),
     );
