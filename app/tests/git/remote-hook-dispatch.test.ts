@@ -11,7 +11,13 @@ import {
   secrets,
 } from "@/server/db/schema";
 import { patSecretTimestamp } from "@/server/git/pat-storage";
-import { remoteHookDispatch } from "@/server/git/remote-hook-dispatch";
+import {
+  remoteHookDispatch,
+  resolveRemoteHookCleanupWitness,
+} from "@/server/git/remote-hook-dispatch";
+import { createRemoteHookCleanup } from "@/server/git/remote-hook-cleanup";
+import { remoteHookDelivery } from "@/server/git/remote-hook-delivery";
+import { createRemoteHookCleanupJob } from "@/server/git/remote-hook-jobs";
 import type {
   RemoteHookCleanupFence,
   RemoteHookRegistrationFence,
@@ -320,12 +326,104 @@ describe("remote hook dispatch", () => {
             url: `https://control.test/api/webhooks/${projectId}/${b.remoteId}`,
           },
         };
-        await db
-          .update(projectGitRemotes)
-          .set({ state: "retiring" })
-          .where(
-            and(eq(projectGitRemotes.id, b.remoteId), eq(projectGitRemotes.accountId, accountId)),
-          );
+        if (provider === "gitlab") {
+          const attemptId = crypto.randomUUID();
+          await db.insert(projectWebhookRegistrations).values({
+            id: attemptId,
+            projectId,
+            remoteId: b.remoteId,
+            provider,
+            repoUrl: right.repoUrl,
+            forgeRepoId: "12",
+            callbackUrl: cleanup.callback.url,
+            credentialWitness: pb.credentialWitness,
+            state: "unknown",
+          });
+          const service = createRemoteHookCleanup({
+            dispatch: remoteHookDispatch,
+            admission: remoteHookDelivery,
+          });
+          await expect(
+            db.transaction((tx) => service.beginRetirement(tx, b)),
+          ).resolves.toMatchObject({
+            kind: "pending",
+          });
+          const job = createRemoteHookCleanupJob(db, service.worker, {
+            resolveCleanupWitness: resolveRemoteHookCleanupWitness,
+          });
+          const [marker] = await job.claim(db, { limit: 1 });
+          if (!marker?.row.claimToken) throw new Error("Missing transferred marker claim");
+          expect(marker.row).toMatchObject({
+            remoteId: b.remoteId,
+            hookId: `registration:${attemptId}`,
+            registrationId: attemptId,
+            callbackUrl: cleanup.callback.url,
+          });
+          const find = {
+            type: "findWebhookRegistration" as const,
+            registrationId: attemptId,
+            expectedRepositoryId: "12",
+            webhookUrl: cleanup.callback.url,
+          };
+          const markerFence = {
+            ...cleanup,
+            cleanupId: marker.row.id,
+            claimToken: marker.row.claimToken,
+          };
+          const otherCallback = callback.url;
+          await expect(
+            remoteHookDispatch.send(db, {
+              fence: { ...markerFence, callback: { route: "remote", url: otherCallback } },
+              operation: { ...find, webhookUrl: otherCallback },
+            }),
+          ).rejects.toMatchObject({ mutationUnsent: true });
+          await expect(
+            remoteHookDispatch.send(db, {
+              fence: { ...markerFence, target: pa.target },
+              operation: { ...find, expectedRepositoryId: "11" },
+            }),
+          ).rejects.toMatchObject({ mutationUnsent: true });
+
+          reply = { ok: true, value: { id: "39" } };
+          await job.complete(marker, await job.run(marker));
+          expect(received).toEqual([register, find]);
+
+          const [known] = await job.claim(db, { limit: 1 });
+          if (!known) throw new Error("Missing recovered hook claim");
+          expect(known.row).toMatchObject({
+            remoteId: b.remoteId,
+            hookId: "39",
+            registrationId: null,
+            callbackUrl: cleanup.callback.url,
+          });
+          expect(known.row.id).not.toBe(marker.row.id);
+          reply = { ok: true, value: null };
+          await job.complete(known, await job.run(known));
+          expect(received).toEqual([
+            register,
+            find,
+            {
+              type: "deleteWebhook",
+              webhookId: "39",
+              expectedRepositoryId: "12",
+              url: cleanup.callback.url,
+            },
+          ]);
+          const [deleted] = await db
+            .select()
+            .from(projectHookCleanups)
+            .where(eq(projectHookCleanups.id, known.row.id));
+          expect(deleted?.outcome).toBe("deleted");
+          expect(deleted?.completedAt).toBeInstanceOf(Date);
+        } else {
+          await db
+            .update(projectGitRemotes)
+            .set({ state: "retiring" })
+            .where(
+              and(eq(projectGitRemotes.id, b.remoteId), eq(projectGitRemotes.accountId, accountId)),
+            );
+        }
+        const beforeClaimLoss = [...received];
         await db.insert(projectHookCleanups).values({
           id: cleanup.cleanupId,
           accountId,
@@ -360,7 +458,7 @@ describe("remote hook dispatch", () => {
           mutationUnsent: true,
         });
         await socketCheckpoint(ws);
-        expect(received).toEqual([register]);
+        expect(received).toEqual(beforeClaimLoss);
         await db
           .update(projectHookCleanups)
           .set({
