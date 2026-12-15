@@ -1145,6 +1145,11 @@ const providerOperationValueSchemas = {
         "transient",
       ]),
     }),
+    z.strictObject({
+      denied: z.literal("membership_expired"),
+      repoId: forgeWireIdSchema,
+      membershipExpiresAt: z.iso.datetime(),
+    }),
   ]),
   branch_rules: z.object({ requiresSignedCommits: z.boolean().nullable() }).strict(),
   checkBranch: z.object({ exists: z.boolean() }).strict(),
