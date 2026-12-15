@@ -173,14 +173,9 @@ async function recordPushStartRefusal(
 
 async function startReportingPush(
   db: AppDb,
-  input: {
-    taskId: string;
+  input: Parameters<typeof startCoordinatorPush>[1] & {
     origin: "auto" | "manual" | "ssh";
-    actorUserId?: string;
-    sshAdmission?: {
-      binding: SealedEnvelope["bind"];
-      expectedRoute?: { remoteId: string | null; repoUrl: string };
-    };
+    ownerEffectId?: never;
   },
   requestId: string | null,
 ): Promise<StartCoordinatorPushResult> {
