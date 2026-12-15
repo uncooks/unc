@@ -307,11 +307,21 @@ function deduplicateAuthoredRefs(refs: (ParsedAuthoredTaskRef | null)[]): Parsed
 export function extractDirectHumanTaskRefs(
   input: DirectHumanDocumentRefInput,
 ): ParsedAuthoredTaskRef[] {
+  const documents = (input.selectedDocumentRefs ?? []).map((value) => {
+    const candidate = authoredRef(value, "selected", input.urlPolicy);
+    return candidate?.ref.kind === "document" || candidate?.ref.kind === "documentRevision"
+      ? candidate
+      : null;
+  });
+  const wireframes = (input.selectedWireframeRefs ?? []).map((value) => {
+    const candidate = authoredRef(value, "selected", null);
+    return candidate?.ref.kind === "wireframe" || candidate?.ref.kind === "wireframeRevision"
+      ? candidate
+      : null;
+  });
   return deduplicateAuthoredRefs([
-    ...(input.selectedDocumentRefs ?? []).map((value) =>
-      authoredRef(value, "selected", input.urlPolicy),
-    ),
-    ...(input.selectedWireframeRefs ?? []).map((value) => authoredRef(value, "selected", null)),
+    ...documents,
+    ...wireframes,
     ...messageCandidates(input.normalizedText).map((value) =>
       authoredRef(value, "message", input.urlPolicy),
     ),
