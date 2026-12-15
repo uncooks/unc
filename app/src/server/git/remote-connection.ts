@@ -453,6 +453,15 @@ export async function remoteConnections(
   });
 }
 
+/** Local repository operations can observe credential identity without issuing a token. */
+export async function observeRemoteAutomationAnchor(
+  db: AppDbOrTx,
+  ref: RemoteRef,
+): Promise<RemoteAnchor | null> {
+  const [result] = await resolve(db, [ref], "automation");
+  return result?.selection?.anchor ?? null;
+}
+
 export async function requireRemoteSelection(
   db: AppDbOrTx,
   ref: Request,

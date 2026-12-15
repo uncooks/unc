@@ -1,3 +1,4 @@
+import type { GitConfigInput, LinkedRepoInput } from "@/server/runtime/commands";
 import {
   readSpawnReissueExpiries,
   renewSpawnRepoCredential,
@@ -290,12 +291,12 @@ export async function dispatchDurableSpawnLaunch(
     })) === "stale"
   )
     return "stale";
-  const restoreRepo = <T extends { expiresAt?: string | null }>(repo: T) => ({
+  const restoreRepo = <T extends { expiresAt?: string | null }>({ expiresAt, ...repo }: T) => ({
     ...repo,
-    expiresAt: repo.expiresAt ? new Date(repo.expiresAt) : null,
+    expiresAt: expiresAt ? new Date(expiresAt) : null,
   });
-  let gitConfig = launch.gitConfig ? restoreRepo(launch.gitConfig) : null;
-  let linkedRepos = launch.linkedRepos.map(restoreRepo);
+  let gitConfig: GitConfigInput | null = launch.gitConfig ? restoreRepo(launch.gitConfig) : null;
+  let linkedRepos: LinkedRepoInput[] = launch.linkedRepos.map(restoreRepo);
   if (gitConfig) assertSpawnGitExecution(spawnRepoOwner(gitConfig), executionTarget.snapshot);
   else if (executionTarget.snapshot.kind === "git")
     throw new Error("Durable spawn repository is missing");

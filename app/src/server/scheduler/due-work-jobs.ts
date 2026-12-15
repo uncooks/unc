@@ -816,6 +816,7 @@ export function runtimeDueWorkArmsSql(
       WHERE a.runtime_id = ${runtimeId}
         AND a.state IN ('errored','unknown')
         AND a.retry_not_before IS NOT NULL AND a.retry_not_before <= ${clock}
+        AND ${taskRepositoryLaunchAllowedSql(sql`a.task_id`)}
         AND a.error_type IS DISTINCT FROM 'execution_repo_invalidated'
         AND a.error_type IS DISTINCT FROM 'nudge_loop'
         AND (a.stop_reason IS DISTINCT FROM 'retired' OR a.intentional_stop_at IS NULL)

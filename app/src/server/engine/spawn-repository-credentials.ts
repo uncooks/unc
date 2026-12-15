@@ -3,7 +3,10 @@ import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { sealedEnvelopeSchema } from "@/lib/sealed-secret";
 import type { AppDb } from "@/server/db/client";
-import type { AgentExecutionRepo, SpawnRepoExpiry } from "@/server/db/json-types";
+import type { SpawnRepoExpiry } from "@/server/db/json-types";
+import type { AgentExecutionRepo } from "@/server/db/schema";
+import type { LinkedRepoOwner } from "./linked-repos";
+import { gitOwnersMatch } from "./repo";
 import { projectLinks, spawnCredentialWitnesses } from "@/server/db/schema";
 import type { GitConfigInput, LinkedRepoInput } from "@/server/runtime/commands";
 import { SessionSupersededError } from "@/server/runtime/session-authority";
@@ -34,6 +37,7 @@ const spawnRemoteCredentialSchema = z.strictObject({
   envelope: sealedEnvelopeSchema,
   owner: verifiedRepositoryOwnerSchema,
   linkedBranch: z.string().min(1).optional(),
+  linkedDirectory: z.string().min(1).optional(),
 });
 
 export type SpawnRemoteCredential = z.infer<typeof spawnRemoteCredentialSchema>;
@@ -57,7 +61,9 @@ export function spawnRepoExpiry(repo: GitConfigInput | LinkedRepoInput): SpawnRe
       witness: repo.remoteCredential,
       envelope: repo.gitToken,
       owner: repo.verifiedOwner,
-      ...("defaultBranch" in repo ? { linkedBranch: repo.defaultBranch } : {}),
+      ...("defaultBranch" in repo
+        ? { linkedBranch: repo.defaultBranch, linkedDirectory: repo.dirName }
+        : {}),
     },
   });
 }
@@ -72,13 +78,16 @@ export function hasBoundMainCredential(expiries: readonly SpawnRepoExpiry[]) {
 
 export function isBoundLinkedCredential(
   expiries: readonly SpawnRepoExpiry[],
-  repo: { credentialProjectId?: string; repoUrl: string },
+  repo: LinkedRepoOwner,
 ) {
   return expiries.some(
     ({ remote }) =>
       remote?.linkedBranch !== undefined &&
+      remote.linkedBranch === repo.defaultBranch &&
+      remote.linkedDirectory === repo.dirName &&
       remote.witness.anchor.projectId === repo.credentialProjectId &&
-      remote.witness.transportUrl === repo.repoUrl,
+      remote.witness.transportUrl === repo.repoUrl &&
+      gitOwnersMatch(remote.owner, repo.verifiedOwner),
   );
 }
 
@@ -163,9 +172,9 @@ export async function assertSpawnRepositoryCredentials(
       verifiedOwner: remote.owner,
       readOnly: true,
     });
-    if (!target.pinnedRepository)
+    if (!target.pinnedRepository || target.project.slug !== remote.linkedDirectory)
       throw new SessionSupersededError(
-        "Linked spawn repository no longer has a verified bound route",
+        "Linked spawn repository no longer has a verified bound route or directory",
       );
     await lockScopedLink(tx, task.projectId, target.project.id, target.project.accountId);
     credentials.push(
@@ -264,6 +273,7 @@ export async function restoreLinkedSpawnCredentials(
       const matches = expiries.filter(
         ({ remote }) =>
           remote?.linkedBranch === repo.defaultBranch &&
+          remote.linkedDirectory === repo.dirName &&
           remote.witness.anchor.projectId === repo.credentialProjectId &&
           remote.witness.transportUrl === repo.repoUrl,
       );
