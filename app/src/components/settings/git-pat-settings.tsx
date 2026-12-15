@@ -315,13 +315,16 @@ function notifyFences(): void {
 }
 
 // Sign-in and sign-out purge the client cache: the outgoing viewer's fences go
-// with it (their session flags are cleared by the purge itself).
+// with it. The purge clears their session flags before this runs.
 onClientCacheReset(() => {
   fences.clear();
   notifyFences();
 });
 
 function readFence(slot: FenceSlot): GitPatFence | undefined {
+  // A slot from an ended session: a subscriber still holding it during the
+  // sign-out reset must neither see nor restore that session's fence.
+  if (!isClientCacheGeneration(slot.generation)) return undefined;
   const held = fences.get(slot.key);
   if (held || !slot.flag || !readSessionFlag(slot.viewerId, slot.flag)) return held;
   // Set before a reload: its response never reached this page.
@@ -850,6 +853,21 @@ function useCreateFence(accountId: string) {
   };
 }
 
+/**
+ * A ghost button on the attention callout: the callout's own ink, since the
+ * ghost's muted ink falls below 4.5:1 on the composited amber fill in dark.
+ */
+const CALLOUT_ACTION = "btn btn-ghost text-tone-attention-text";
+
+/**
+ * The PAT destructive confirms, readable on their composited wash. The raw
+ * destructive tone is a fill colour and fails as label text; in dark even the
+ * error ink needs the lighter 10% wash, so hover brightens the label instead
+ * of deepening the fill, as ghost buttons do.
+ */
+const PAT_DESTRUCTIVE_CONFIRM =
+  "text-tone-error-text dark:bg-destructive/10 dark:hover:bg-destructive/10 dark:hover:text-[var(--t1)]";
+
 const CREATE_UNKNOWN_TEXT =
   "A token may have been added, but its response was lost. Reload the token list and look for it before adding another: adding again may create a duplicate token that you'd need to remove.";
 
@@ -881,58 +899,59 @@ function GitPatCreateFenceCallout({ fence }: { fence: ReturnType<typeof useCreat
       role="note"
       data-testid="settings-git-pat-create-unconfirmed"
     >
-      <span className="flex flex-col gap-2">
+      {/* Forward order is the workflow: reload, review the list, then override. */}
+      <span className="flex flex-col items-start gap-2">
         <span role="alert">{CREATE_UNKNOWN_TEXT}</span>
+        <button
+          type="button"
+          className={CALLOUT_ACTION}
+          disabled={fence.checking}
+          onClick={() => {
+            void fence.reloadList();
+          }}
+          data-testid="settings-git-pat-check-list"
+        >
+          <PendingIcon pending={fence.checking} icon={RefreshCw} />
+          Reload the token list
+        </button>
         {fence.checkError ? <span role="alert">{fence.checkError}</span> : null}
         {reviewed ? (
-          <ImpactList label="Tokens on this account">
-            <span className="flex flex-col gap-1.5" data-testid="settings-git-pat-reviewed-list">
-              <span className="font-semibold">
-                {reviewed.length === 1
-                  ? "1 token on this account"
-                  : `${reviewed.length} tokens on this account`}
+          <span className="self-stretch">
+            <ImpactList label="Tokens on this account">
+              <span className="flex flex-col gap-1.5" data-testid="settings-git-pat-reviewed-list">
+                <span className="font-semibold">
+                  {reviewed.length === 1
+                    ? "1 token on this account"
+                    : `${reviewed.length} tokens on this account`}
+                </span>
+                {reviewed.length > 0 ? (
+                  <ul className="list-disc space-y-1 pl-5">
+                    {reviewed.map((row) => (
+                      <li key={row.id}>
+                        {gitPatName(row.gitProvider)} · {gitPatShortId(row.id)}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
               </span>
-              {reviewed.length > 0 ? (
-                <ul className="list-disc space-y-1 pl-5">
-                  {reviewed.map((row) => (
-                    <li key={row.id}>
-                      {gitPatName(row.gitProvider)} · {gitPatShortId(row.id)}
-                    </li>
-                  ))}
-                </ul>
-              ) : null}
-            </span>
-          </ImpactList>
+            </ImpactList>
+          </span>
         ) : null}
+        <button
+          type="button"
+          className={CALLOUT_ACTION}
+          disabled={!reviewed || fence.checking || fence.overriding}
+          aria-pressed={fence.overriding}
+          onClick={fence.addAnyway}
+          data-testid="settings-git-pat-add-anyway"
+        >
+          Add anyway
+        </button>
         {fence.overriding ? (
           <span role="status" data-testid="settings-git-pat-override">
             Save adds another token, even if the first one was added.
           </span>
         ) : null}
-        <span className="flex flex-wrap gap-2">
-          <button
-            type="button"
-            className="btn btn-ghost"
-            disabled={fence.checking}
-            onClick={() => {
-              void fence.reloadList();
-            }}
-            data-testid="settings-git-pat-check-list"
-          >
-            <PendingIcon pending={fence.checking} icon={RefreshCw} />
-            Reload the token list
-          </button>
-          <button
-            type="button"
-            className="btn btn-ghost"
-            disabled={!reviewed || fence.checking || fence.overriding}
-            aria-pressed={fence.overriding}
-            onClick={fence.addAnyway}
-            data-testid="settings-git-pat-add-anyway"
-          >
-            Add anyway
-          </button>
-        </span>
       </span>
     </SettingsAttentionCallout>
   );
@@ -968,7 +987,7 @@ export function GitPatCreateFenceNotice({ accountId }: { accountId: string }) {
         <span>
           <button
             type="button"
-            className="btn btn-ghost"
+            className={CALLOUT_ACTION}
             disabled={fence.checking}
             onClick={() => {
               void fence.reloadList();
@@ -1185,6 +1204,8 @@ export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onD
         save();
       }}
     >
+      {/* Above the fields it locks: why the form is locked comes first, with the way out. */}
+      {pending ? null : <GitPatCreateFenceCallout fence={createFence} />}
       <SettingsSection
         title="Token"
         description={<GitPatRequirements provider={provider} />}
@@ -1379,9 +1400,7 @@ export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onD
         >
           Adding the token. Leaving won&apos;t stop it.
         </p>
-      ) : (
-        <GitPatCreateFenceCallout fence={createFence} />
-      )}
+      ) : null}
       <SettingsFormActions
         submitLabel="Save"
         submitTestId="settings-git-pat-submit"
@@ -1674,8 +1693,7 @@ function GitPatUnavailableGrants({
             </AlertDialogCancel>
             <AlertDialogAction
               variant="destructive"
-              // The raw destructive tone is a fill colour; as label text on its wash it fails contrast.
-              className="text-tone-error-text"
+              className={PAT_DESTRUCTIVE_CONFIRM}
               disabled={stage !== "confirming"}
               data-testid="settings-git-pat-remove-unavailable-confirm"
               onClick={(event) => {
@@ -1794,7 +1812,7 @@ function GitPatRemoveControl({
             {stage === "stale" ? null : (
               <AlertDialogAction
                 variant="destructive"
-                className="text-tone-error-text"
+                className={PAT_DESTRUCTIVE_CONFIRM}
                 disabled={stage !== "ready"}
                 data-testid="settings-git-pat-remove-confirm"
                 onClick={(event) => {

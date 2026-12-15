@@ -106,8 +106,7 @@ import {
   UnconfirmedIntegrationAccessError,
 } from "@/components/settings/integration-settings-views";
 import { SettingsFormActions } from "@/components/ui/settings";
-import { resetClientCacheGeneration } from "@/lib/client-cache/generation";
-import { clearSessionFlags } from "@/lib/session-flags";
+import { clearAllClientCache } from "@/lib/client-db/db";
 import { isNonPersistedQuery } from "@/lib/client-cache/policy";
 import { repositoryCoordinates } from "@/server/git/repo-url";
 
@@ -152,6 +151,11 @@ const mocks = vi.hoisted(() => ({
   effects: [] as EffectCallback[],
   /** Client semantics for one mount: external stores read live and memos persist across renders. */
   liveStores: false,
+  /**
+   * Subscribes every live store read the way React does: each notification
+   * reads the snapshot again, synchronously, with the getter of the last render.
+   */
+  storeSubscriptions: null as null | (() => void)[],
   replace: vi.fn(),
   appLoading: false,
   inventory: [] as {
@@ -358,6 +362,12 @@ vi.mock("react", async (original) => {
       if (getSnapshot.name === "savedHostSnapshot" && mocks.rememberedHost !== null)
         return mocks.rememberedHost;
       const server = react.useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
+      if (mocks.liveStores && mocks.storeSubscriptions)
+        mocks.storeSubscriptions.push(
+          subscribe(() => {
+            getSnapshot();
+          }),
+        );
       return mocks.liveStores ? getSnapshot() : server;
     },
   };
@@ -3765,6 +3775,8 @@ describe("Git personal access tokens", () => {
   afterEach(() => {
     mocks.stateValues = null;
     mocks.liveStores = false;
+    for (const unsubscribe of mocks.storeSubscriptions ?? []) unsubscribe();
+    mocks.storeSubscriptions = null;
     mocks.viewer = null;
     mocks.pat.subview = null;
     mocks.pat.projects = null;
@@ -4351,6 +4363,19 @@ describe("Git personal access tokens", () => {
 
         clickFence(form, "settings-git-pat-add-anyway");
         html = form.html();
+        // Forward order: why the form is locked comes before the fields it
+        // locks, then reload, the reviewed list, the override and its note.
+        const at = (id: string) => html.indexOf(`data-testid="${id}"`);
+        expect(at("settings-git-pat-create-unconfirmed")).toBeLessThan(
+          at("settings-git-pat-token-section"),
+        );
+        expect(at("settings-git-pat-check-list")).toBeLessThan(
+          at("settings-git-pat-reviewed-list"),
+        );
+        expect(at("settings-git-pat-reviewed-list")).toBeLessThan(
+          at("settings-git-pat-add-anyway"),
+        );
+        expect(at("settings-git-pat-add-anyway")).toBeLessThan(at("settings-git-pat-override"));
         // The shared warning stays until the send: the list still shows it.
         expect(html).toContain('data-testid="settings-git-pat-create-unconfirmed"');
         expect(html).toContain('data-testid="settings-git-pat-override"');
@@ -4438,15 +4463,20 @@ describe("Git personal access tokens", () => {
       expect(mount(GitPatCreateFenceNotice, { accountId }).html()).toBe("");
     });
 
-    it("drops a viewer's lost create once the session changes", () => {
+    it("drops a viewer's lost create on sign-out, even with the list still subscribed", async () => {
       const storage = memoryStorage();
       vi.stubGlobal("window", { sessionStorage: storage });
       storage.setItem(createFlag(), "1");
-      expect(mountAdd().html()).toContain('data-testid="settings-git-pat-create-unconfirmed"');
-      // What the client cache purge does on sign-in and sign-out.
-      resetClientCacheGeneration();
-      clearSessionFlags();
+      mocks.storeSubscriptions = [];
+      // The Integrations list stays mounted and subscribed through the purge.
+      const list = mount(GitPatCreateFenceNotice, { accountId });
+      expect(list.html()).toContain('data-testid="settings-git-pat-create-unconfirmed"');
+      expect(mocks.storeSubscriptions.length).toBeGreaterThan(0);
+      await clearAllClientCache();
+      expect(storage.length).toBe(0);
+      // The same viewer signing back in, in this tab, starts clean.
       expect(mountAdd().html()).not.toContain("settings-git-pat-create-");
+      expect(list.html()).toBe("");
     });
 
     it("records nothing for a create that ends after the session changed", async () => {
@@ -4461,8 +4491,7 @@ describe("Git personal access tokens", () => {
       expect(storage.getItem(createFlag())).toBe("1");
       // Back, then sign out while the create is still on its way.
       form.unmount();
-      resetClientCacheGeneration();
-      clearSessionFlags();
+      await clearAllClientCache();
       created.reject(transportFailure());
       await drain();
       expect(storage.length).toBe(0);

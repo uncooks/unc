@@ -397,8 +397,10 @@ export async function writeTaskCardCursor(
 export async function clearAllClientCache(
   options: { keepCommandsForUserId?: string } = {},
 ): Promise<void> {
-  resetClientCacheGeneration();
+  // Flags first: the generation reset notifies mounted subscribers
+  // synchronously, and a read during that must find nothing to restore.
   clearSessionFlags();
+  resetClientCacheGeneration();
   const db = getDb();
   if (!db) return;
   const keep = options.keepCommandsForUserId;
