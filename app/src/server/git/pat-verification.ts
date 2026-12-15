@@ -13,6 +13,7 @@ import { providerOpResultSchemas } from "@/server/runtime/protocol";
 import { createGitProviderForSnapshot } from "./provider";
 import { repositoryCoordinates, sameRepositoryUrl } from "./repo-url";
 import { isRuntimeRequiredError } from "./runtime-required";
+import type { RepositoryObservation } from "@/server/runtime/protocol";
 import type { z } from "zod";
 
 export const MAX_GIT_PAT_REPOSITORIES = 50;
@@ -139,11 +140,7 @@ export function narrowPatMembershipDeadlines(
   return coverage.some((entry, index) => entry !== prior[index]) ? coverage : null;
 }
 
-function attestationDenial(
-  repo: Repository,
-  value: Exclude<Verification, { denied: string }>,
-  expected: string | undefined,
-): Denial | null {
+function attestationDenial(repo: Repository, value: RepositoryObservation): Denial | null {
   let attested: Repository;
   try {
     attested = repositoryCoordinates(value.repoUrl);
@@ -155,8 +152,7 @@ function attestationDenial(
     attested.gitProvider !== repo.gitProvider ||
     attested.origin !== repo.origin ||
     attested.repoUrlKey !== repo.repoUrlKey ||
-    !sameRepositoryUrl(repo.repoUrl, attested.repoUrl, repo.gitProvider) ||
-    (expected !== undefined && expected !== value.repoId)
+    !sameRepositoryUrl(repo.repoUrl, attested.repoUrl, repo.gitProvider)
   )
     return "repository_identity_mismatch";
   return null;
@@ -211,11 +207,12 @@ export async function verifyPatRepositories(
     verifiedAt: Date;
   },
 ): Promise<
-  | { proof: PatProof }
+  | { proof: PatProof; repositoryObservations: RepositoryObservation[] }
   | {
       denied: PatVerificationFailure;
       expiresAt: string | null;
       observedCoverage: MembershipObservation[];
+      repositoryObservations: RepositoryObservation[];
     }
 > {
   assertRuntimeIoOutsideTransaction("ProviderOp");
@@ -223,6 +220,7 @@ export async function verifyPatRepositories(
   const ids = new Set<string>();
   const coverage: Coverage = [];
   const observedCoverage: MembershipObservation[] = [];
+  const repositoryObservations: RepositoryObservation[] = [];
   const denials: PatVerificationFailure[] = [];
   let owner: { userId: string; login: string; email: string | null } | undefined;
   let expiresAt: string | null = null;
@@ -240,6 +238,16 @@ export async function verifyPatRepositories(
     );
     for (const { repo, result } of batch) {
       const expectedId = expectedIds.get(repo.repoUrlKey);
+      const observed =
+        "denied" in result
+          ? "repositoryObservation" in result
+            ? result.repositoryObservation
+            : undefined
+          : result;
+      if (observed && !attestationDenial(repo, observed)) {
+        const { gitProvider, repoUrl, repoId } = observed;
+        repositoryObservations.push({ gitProvider, repoUrl, repoId });
+      }
       if ("denied" in result) {
         if (result.denied !== "membership_expired") {
           denials.push(result.denied);
@@ -259,7 +267,11 @@ export async function verifyPatRepositories(
         }
         continue;
       }
-      const denied = attestationDenial(repo, result, expectedId);
+      const denied =
+        attestationDenial(repo, result) ??
+        (expectedId !== undefined && result.repoId !== expectedId
+          ? "repository_identity_mismatch"
+          : null);
       if (denied) {
         denials.push(denied);
         continue;
@@ -307,9 +319,10 @@ export async function verifyPatRepositories(
     }
   }
   const [denied] = denials.sort((a, b) => denialPriority[b] - denialPriority[a]);
-  if (denied) return { denied, expiresAt, observedCoverage };
-  if (!owner) return { denied: "unverified", expiresAt, observedCoverage };
+  if (denied) return { denied, expiresAt, observedCoverage, repositoryObservations };
+  if (!owner) return { denied: "unverified", expiresAt, observedCoverage, repositoryObservations };
   return {
+    repositoryObservations,
     proof: {
       gitProvider: input.gitProvider,
       origin: input.origin,
