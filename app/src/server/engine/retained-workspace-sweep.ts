@@ -166,8 +166,8 @@ async function classify(
       continue;
     }
     if (knownPaths.has(entry.path)) continue;
-    const suffix = workspaceSuffix(entry.path, entry.agentId);
-    if (!suffix) throw new Error("malformed retained workspace path");
+    if (!isWorkspacePath(entry.path, entry.agentId))
+      throw new Error("malformed retained workspace path");
     if (!o) {
       result.push({ entry, scope: "agent" });
       continue;
@@ -183,32 +183,25 @@ async function classify(
       o.freeze
     )
       continue;
-    // The pinned root can have another display name after a runtime move. Only
-    // authorize a different well-formed relative workspace, or an empty ref.
-    if (
-      o.path &&
-      (!workspaceSuffix(o.path, entry.agentId) || workspaceSuffix(o.path, entry.agentId) === suffix)
-    )
-      continue;
+    // A surviving nonblank projection cannot authorize deletion of another path.
+    if (o.path !== "") continue;
     result.push({ entry, scope: "workspace" });
   }
   return result;
 }
-function workspaceSuffix(path: string, id: string): string | undefined {
+function isWorkspacePath(path: string, id: string): boolean {
   if (
     !path.startsWith("/") ||
     path.includes("\\") ||
     path.split("/").some((c) => c === "." || c === "..")
   )
-    return;
+    return false;
   const parts = path.split("/");
   const [root, bucket, leaf] = parts.slice(-3);
-  if (
+  return (
     (root === "agents" && bucket === id && leaf === "scratch") ||
-    (root === "worktrees" && bucket && leaf === id)
-  )
-    return parts.slice(-3).join("/");
-  return undefined;
+    (root === "worktrees" && Boolean(bucket) && leaf === id)
+  );
 }
 async function fenced(
   db: AppDb,

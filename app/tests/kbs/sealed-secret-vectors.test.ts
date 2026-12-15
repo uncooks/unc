@@ -120,6 +120,8 @@ async function checkVectors(vectors: Vectors) {
     "64kb",
     "cli-auth",
     "empty",
+    "gitlab-project-probe",
+    "gitlab-user-write",
     "mcp-bearer",
     "mcp-header",
     "mcp-oauth-access",

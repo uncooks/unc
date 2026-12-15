@@ -124,6 +124,7 @@ describe("runtime command dispatch", () => {
                 kind: "git",
                 projectId: task.projectId,
                 repoUrl: url,
+                effectiveRepoUrl: url,
                 defaultBranch: "main",
                 gitProvider: "gitlab",
                 readOnly: false,
@@ -160,6 +161,7 @@ describe("runtime command dispatch", () => {
               kind: "git",
               projectId: task.projectId,
               repoUrl,
+              effectiveRepoUrl: repoUrl,
               defaultBranch: "main",
               gitProvider: "gitlab",
               readOnly: false,
@@ -167,12 +169,14 @@ describe("runtime command dispatch", () => {
             },
           })
           .where(eq(agents.id, task.coordinator.id));
-        const error: unknown = await toolchainsSync.readToolchainsConfiguration(db, runtimeId).then(
-          () => null,
-          (reason: unknown) => reason,
-        );
-        expect(error).toBeInstanceOf(Error);
-        expect(String(error)).not.toContain("fixture-secret");
+        try {
+          await toolchainsSync.readToolchainsConfiguration(db, runtimeId);
+        } catch (error) {
+          expect(error).toBeInstanceOf(Error);
+          expect(String(error)).not.toContain("fixture-secret");
+          return;
+        }
+        throw new Error("unsafe retention scope was accepted");
       } finally {
         await destroyTestDatabase(pglite);
       }
@@ -389,6 +393,7 @@ describe("runtime command dispatch", () => {
                 kind: "git",
                 projectId: task.projectId,
                 repoUrl: retainedUrl,
+                effectiveRepoUrl: retainedUrl,
                 defaultBranch: "main",
                 gitProvider: "gitlab",
                 readOnly: false,

@@ -16,20 +16,28 @@ import { resolveGitCredential } from "@/server/git/credentials";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { projectRepoSelection } from "@/server/engine/repo";
 import { createHash } from "node:crypto";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
+import { effectiveGitRepoUrl, pullRequestBelongsToRepository } from "@/server/git/repo-url";
+import {
+  canonicalVerifiedForgeOrigin,
+  executionGitRepository,
+  sameVerifiedGitRepository,
+  verifiedGitRepositorySchema,
+} from "@/server/git/verified-repository-owner";
 import { parseProviderEventPayload } from "@/lib/provider-event-receipts";
 import type { Tx } from "@/server/task-state/tx";
 import type { AppDb } from "@/server/db/client";
 import {
   agents,
+  forgeSelfOperations,
   projects,
   providerEventReceipts,
+  resultAttemptPublications,
   resultAttempts,
   runtimes,
   taskEffects,
   tasks,
 } from "@/server/db/schema";
-import { requireRepo } from "@/server/engine/repo";
 import {
   armOriginKeyEffects,
   preallocateEffectIntents,
@@ -197,7 +205,94 @@ async function handleRepositoryLineageProbeInner(
   if (owner.receipt.provider === "slack")
     return { outcome: "compensated", error: "repository lineage probe provider mismatch" };
   const provider = owner.receipt.provider;
-  const repo = requireRepo(owner.project);
+  // Use the publication's original repository proof, even when its agent row
+  // is gone. A PR number, project route and current coordinator are not proof.
+  const [binding, duplicate] = await db
+    .select({
+      publication: resultAttemptPublications,
+      payload: taskEffects.payload,
+      operation: forgeSelfOperations,
+    })
+    .from(resultAttemptPublications)
+    .leftJoin(
+      taskEffects,
+      and(
+        eq(taskEffects.taskId, effect.taskId),
+        eq(taskEffects.effectKind, "result_publish"),
+        eq(taskEffects.target, payload.attemptId),
+        sql`${taskEffects.payload}->>'publicationCommandId' = ${resultAttemptPublications.publicationCommandId}`,
+      ),
+    )
+    .leftJoin(
+      forgeSelfOperations,
+      and(
+        eq(forgeSelfOperations.taskId, effect.taskId),
+        eq(forgeSelfOperations.kind, "pr_open"),
+        eq(forgeSelfOperations.ownerKey, sql`'result:' || ${taskEffects.id}`),
+      ),
+    )
+    .where(
+      and(
+        eq(resultAttemptPublications.projectId, owner.project.id),
+        eq(resultAttemptPublications.taskId, effect.taskId),
+        eq(resultAttemptPublications.attemptId, payload.attemptId),
+        eq(resultAttemptPublications.provider, provider),
+        eq(resultAttemptPublications.providerPullRequestId, receiptPayload.providerPullRequestId),
+        eq(resultAttemptPublications.providerPullRequestNumber, receiptPayload.number),
+      ),
+    )
+    .limit(2);
+  if (
+    !binding ||
+    duplicate ||
+    binding.publication.submittedHeadSha.toLowerCase() !== payload.candidateSha.toLowerCase()
+  )
+    return { outcome: "failed", error: "repository lineage publication binding unavailable" };
+  const publication = EFFECT_INTENT_SPECS.result_publish.payloadSchema.safeParse(binding.payload);
+  const operation = binding.operation;
+  const request = operation?.prEvidence?.request;
+  const fromExecution = executionGitRepository(owner.agent?.executionRepo ?? null);
+  const sameExecution = publication.success
+    ? owner.agent?.id === publication.data.coordinatorAgentId &&
+      owner.agent.executionGeneration === publication.data.executionGeneration &&
+      owner.agent.turnIncarnationId === publication.data.spawnIncarnationId
+    : owner.agent?.executionGeneration === 0;
+  const fromOperation =
+    operation?.provider === provider &&
+    operation.accountId === owner.project.accountId &&
+    publication.success &&
+    operation.prEvidence?.repoUrl === publication.data.repoUrl &&
+    request?.id === receiptPayload.providerPullRequestId &&
+    request.number === receiptPayload.number &&
+    request.sourceRepositoryId === operation.repoId &&
+    request.targetRepositoryId === operation.repoId;
+  const repoUrl = publication.success
+    ? effectiveGitRepoUrl(publication.data.repoUrl)
+    : fromExecution?.repoUrl;
+  const repository = verifiedGitRepositorySchema.safeParse({
+    repoUrl,
+    verifiedOwner:
+      fromOperation && repoUrl
+        ? {
+            provider,
+            forgeOrigin: canonicalVerifiedForgeOrigin(repoUrl, provider),
+            repositoryId: operation.repoId,
+          }
+        : sameExecution
+          ? fromExecution?.verifiedOwner
+          : undefined,
+  });
+  if (
+    !repository.success ||
+    !pullRequestBelongsToRepository(
+      binding.publication.providerPullRequestUrl,
+      repository.data.repoUrl,
+      provider,
+    ) ||
+    (owner.agent !== null &&
+      (!fromExecution || !sameVerifiedGitRepository(repository.data, fromExecution)))
+  )
+    return { outcome: "failed", error: "repository lineage execution identity unavailable" };
   const ref = { id: effect.id, leaseToken: effect.leaseToken ?? "" };
   const credential = await resolveGitCredential(db, {
     projectId: owner.project.id,
@@ -213,7 +308,7 @@ async function handleRepositoryLineageProbeInner(
         task: owner.task,
         agent: owner.agent,
         agentId: owner.attempt.coordinatorAgentId,
-        repoUrl: repo.repoUrl,
+        repository: repository.data,
         credential,
         submittedSha: payload.candidateSha,
         acceptedHeadSha: payload.targetSha,

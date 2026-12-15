@@ -259,7 +259,20 @@ async function seedPublishedResult(
   const submittedHeadSha = n.toString(16).padStart(40, "1").slice(-40);
   await db
     .update(agents)
-    .set({ runtimeId: runtime.runtimeId, branchName: branch })
+    .set({
+      runtimeId: runtime.runtimeId,
+      branchName: branch,
+      executionRepo: {
+        kind: "git",
+        projectId: seeded.projectId,
+        repoUrl: "https://github.com/o/r",
+        effectiveRepoUrl: "https://github.com/o/r",
+        verifiedOwner: { provider: "github", forgeOrigin: "https://github.com", repositoryId: "7" },
+        gitProvider: "github",
+        defaultBranch: "main",
+        readOnly: false,
+      },
+    })
     .where(eq(agents.id, seeded.coordinator.id));
   await db.insert(artifacts).values({
     id: ulid(),
@@ -1480,6 +1493,11 @@ async function seedPublishedResultWithProviderKindProposal(db: AppDb, n: number)
 beforeEach(async () => {
   const provider =
     await vi.importActual<typeof import("@/server/git/provider")>("@/server/git/provider");
+  vi.spyOn(provider.RuntimeGitProvider.prototype, "probe").mockResolvedValue({
+    gitProvider: "github",
+    defaultBranch: "main",
+    repoId: "7",
+  });
   productionCreateGitProvider.mockImplementation(provider.createGitProviderForProject);
   const productionDispatcher = await vi.importActual<
     typeof import("@/server/task-state/effects/dispatcher")

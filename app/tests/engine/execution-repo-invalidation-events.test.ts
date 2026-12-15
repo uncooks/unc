@@ -1,3 +1,4 @@
+import { importExecutionRepoOwner } from "@/server/engine/execution-repo-owner-import";
 import { connectTestRuntime } from "../helpers/runtime-fixtures";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { activeAgentsSignal, testSignalContext } from "../helpers/runtime-signal";
@@ -62,7 +63,10 @@ import {
   registerStubRuntimeSocket,
   resetRuntimeConnectionsForTests,
 } from "@/server/runtime/connection";
-import { invalidateAgentExecutionTargets } from "@/server/engine/agent-execution-repo";
+import {
+  invalidateAgentExecutionTargets,
+  snapshotsMatch,
+} from "@/server/engine/agent-execution-repo";
 import { handleRuntimeSignal } from "@/server/runtime/signals";
 
 const SPAWN_INCARNATION_ID = "00000000-0000-4000-8000-000000000043";
@@ -138,6 +142,101 @@ async function stateEventsFor(
     .where(and(eq(events.agentId, agentId), eq(events.eventType, "AgentStateChanged")))
     .orderBy(events.id);
 }
+
+describe("offline execution owner evidence", () => {
+  it("only enriches the exact parked Git execution and verifies persisted ownership", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { taskId, workerAgentId: agentId, runtimeId } = await seedProjectWithOneAgent(db);
+      const bucket = "github.com-o-r";
+      const worktreePath = `/repos/worktrees/${bucket}/${agentId}`;
+      const readAgent = async () => {
+        const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+        if (!agent) throw new Error("Missing test agent");
+        return agent;
+      };
+      await db
+        .update(agents)
+        .set({ pid: null, state: "unknown", worktreePath })
+        .where(eq(agents.id, agentId));
+      const original = await readAgent();
+      const verifiedOwner = {
+        provider: "github",
+        forgeOrigin: "https://github.com",
+        repositoryId: "123",
+      } as const;
+      const evidence = {
+        taskId,
+        agentId,
+        runtimeId,
+        executionGeneration: original.executionGeneration,
+        spawnIncarnationId: original.turnIncarnationId,
+        worktreePath,
+        volume: {
+          bucket,
+          repoUrl: "https://github.com/o/r",
+          originUrl: "https://github.com/o/r",
+          ...verifiedOwner,
+          worktreePaths: [worktreePath],
+        },
+      };
+      const refused = "Execution repository owner import refused";
+      for (const other of [
+        { ...evidence, runtimeId: "different-runtime" },
+        { ...evidence, taskId: "different-task" },
+        { ...evidence, agentId: agentId + 1 },
+        { ...evidence, executionGeneration: original.executionGeneration + 1 },
+        { ...evidence, spawnIncarnationId: crypto.randomUUID() },
+        { ...evidence, worktreePath: worktreePath + "-replacement" },
+        { ...evidence, volume: { ...evidence.volume, bucket: "wrong-bucket" } },
+        { ...evidence, volume: { ...evidence.volume, worktreePaths: [worktreePath + "-other"] } },
+        { ...evidence, volume: { ...evidence.volume, repoUrl: evidence.volume.repoUrl + ".git" } },
+        { ...evidence, volume: { ...evidence.volume, repoUrl: "https://token@github.com/o/r" } },
+        { ...evidence, volume: { ...evidence.volume, provider: "gitlab" } },
+        {
+          ...evidence,
+          volume: { ...evidence.volume, originUrl: "https://github.com/o/elsewhere" },
+        },
+        { ...evidence, volume: { ...evidence.volume, forgeOrigin: "https://elsewhere.test" } },
+      ]) {
+        await expect(importExecutionRepoOwner(db, other)).rejects.toThrow(refused);
+      }
+      await expect(importExecutionRepoOwner(db, evidence, true)).rejects.toThrow(refused);
+      expect(await readAgent()).toEqual(original);
+
+      await expect(importExecutionRepoOwner(db, evidence)).resolves.toBe("imported");
+      await expect(importExecutionRepoOwner(db, evidence, true)).resolves.toBe("verified");
+      await expect(importExecutionRepoOwner(db, evidence)).resolves.toBe("verified");
+      const persisted = await readAgent();
+      const snapshot = persisted.executionRepo;
+      expect(persisted).toEqual({
+        ...original,
+        executionRepo: {
+          ...original.executionRepo,
+          effectiveRepoUrl: evidence.volume.repoUrl,
+          verifiedOwner,
+        },
+      });
+      if (snapshot?.kind !== "git") throw new Error("Missing test Git snapshot");
+      expect(snapshotsMatch(snapshot, snapshot)).toBe(true);
+      expect(
+        snapshotsMatch(snapshot, {
+          ...snapshot,
+          verifiedOwner: { ...verifiedOwner, repositoryId: "456" },
+        }),
+      ).toBe(false);
+      await expect(
+        importExecutionRepoOwner(db, {
+          ...evidence,
+          volume: { ...evidence.volume, repositoryId: "456" },
+        }),
+      ).rejects.toThrow(refused);
+      expect(await readAgent()).toEqual(persisted);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});
 
 describe("execution-repo invalidation — the fence is announced, once", () => {
   it("revokes the accepted spawn reservation when a generic owner mutation invalidates the execution", async () => {
