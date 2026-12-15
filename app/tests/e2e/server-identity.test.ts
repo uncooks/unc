@@ -42,7 +42,9 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import {
   acquireLaunchLock,
   acquireRunLock,
+  assertServerIdentity,
   BUILD_MANIFEST_FILE,
+  CUSTOM_SERVER_ENTRY,
   buildInputs,
   readBuildManifest,
   registryDir,
@@ -760,6 +762,7 @@ describe("build-input drift", () => {
   it("counts only what the server build is actually made of", () => {
     expect(isBuildInput("src/app/page.tsx")).toBe(true);
     expect(isBuildInput("server.ts")).toBe(true);
+    expect(isBuildInput("scripts/build-server.mjs")).toBe(true);
     expect(isBuildInput("drizzle/migrations/20260101120000_x/migration.sql")).toBe(true);
     expect(isBuildInput("package.json")).toBe(true);
     expect(isBuildInput("tsconfig.build.json")).toBe(true);
@@ -954,6 +957,43 @@ describe("describeIdentityMismatch", () => {
       ),
     ).toBeNull();
   });
+});
+
+describe("assertServerIdentity", () => {
+  it.each([CUSTOM_SERVER_ENTRY, `${CUSTOM_SERVER_ENTRY}.map`])(
+    "refuses to reuse a production server missing %s but does not require it for dev",
+    async (missing) => {
+      const root = registry();
+      writeFileSync(path.join(root, "playwright.config.ts"), "");
+      mkdirSync(path.dirname(path.join(root, CUSTOM_SERVER_ENTRY)), { recursive: true });
+      writeFileSync(path.join(root, ".next", "BUILD_ID"), "fixture-build");
+      for (const file of [CUSTOM_SERVER_ENTRY, `${CUSTOM_SERVER_ENTRY}.map`]) {
+        if (file !== missing) writeFileSync(path.join(root, file), "");
+      }
+
+      const cwd = vi.spyOn(process, "cwd").mockReturnValue(root);
+      vi.stubEnv("PLAYWRIGHT_BASE_URL", BASE_URL);
+      vi.stubEnv("UNC_E2E_ACCOUNT_SUBDOMAINS", undefined);
+      try {
+        const actual: ServerIdentity = {
+          ...expectedIdentity(),
+          pid: 4242,
+          startedAt: "2026-01-01T00:00:00.000Z",
+        };
+        expect(actual.buildId).toBe("fixture-build");
+        vi.stubGlobal("fetch", () => Promise.resolve(Response.json(actual)));
+        await expect(assertServerIdentity(BASE_URL)).rejects.toThrow(
+          `${missing} is missing or not a regular file`,
+        );
+        actual.buildId = null;
+        await expect(assertServerIdentity(BASE_URL)).resolves.toEqual(actual);
+      } finally {
+        vi.unstubAllGlobals();
+        vi.unstubAllEnvs();
+        cwd.mockRestore();
+      }
+    },
+  );
 });
 
 describe("oauthConfigFingerprint", () => {

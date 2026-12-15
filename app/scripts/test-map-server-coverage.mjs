@@ -8,7 +8,7 @@
  *
  * The directory holds the V8 dumps `/api/e2e/test-map-coverage` took and its
  * `labels.jsonl`, which names the spec each dump belongs to. A dump has every
- * script the server ran: the tsx-loaded src/ modules and the webpack server
+ * script the server ran: the compiled custom server and the webpack server
  * chunks, each with its source map in `source-map-cache` (Node records them
  * when NODE_V8_COVERAGE is set; the chunks have them because the scheduled
  * build sets serverSourceMaps, see next.config.ts). A called function's start
@@ -116,7 +116,7 @@ for (const { spec, file } of labels) {
     if (scriptPath.includes(`${sep}node_modules${sep}`)) continue;
     const mapped = scriptMap(script.url, dump["source-map-cache"]);
     if (mapped === null) {
-      // A src/ module tsx did not map, or a chunk built without serverSourceMaps.
+      // A native source entry without a map or a build artifact missing its map.
       if (
         resolve(scriptPath).startsWith(join(root, COVERED_ROOT)) ||
         scriptPath.includes(".next")

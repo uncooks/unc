@@ -80,9 +80,9 @@ jobs:
   # It peaks at ~13 GiB, which a runner holds only with swap, and swap needs the
   # host, so the build runs in a `docker run` of the shards' image rather than as
   # a container job: the `.next` it ships was made by the Node the shards serve it
-  # with. ensure-build runs `next build --webpack` and records the content of
-  # every build input in .next/unc-build-inputs.json. Each shard checks that
-  # against its own checkout and skips the build.
+  # with. ensure-build runs `next build --webpack`, compiles the custom server,
+  # and records every build input in .next/unc-build-inputs.json. Each shard
+  # checks that against its own checkout and skips the build.
   build-e2e-app:
     if: false
     runs-on: ubuntu-latest
@@ -100,6 +100,8 @@ jobs:
               pnpm exec tsx e2e/harness/ensure-build.ts
               test -f .next/BUILD_ID
               test -f .next/unc-build-inputs.json
+              test -f .next/unc-server/server.cjs
+              test -f .next/unc-server/server.cjs.map
             '
       # .next/cache is webpack's incremental cache: only a later build reads it.
       - uses: actions/upload-artifact@v7

@@ -6,8 +6,8 @@ import { accountSubdomainsEnv } from "@/server/routing/url-policy";
 /**
  * Process-global record of the build this server booted with.
  *
- * `Symbol.for` keeps the value shared across module registries: `server.ts` runs
- * through tsx while route handlers run inside Next's bundle, so a plain
+ * `Symbol.for` keeps the value shared across module registries: the custom server
+ * and Next route handlers run in separate bundles, so a plain
  * module-level variable would not be the same variable (same reason as
  * `health-origin-override.ts`).
  *

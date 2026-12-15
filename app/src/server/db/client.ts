@@ -14,8 +14,8 @@ export type AppDb =
   | ReturnType<typeof drizzlePglite<Relations>>;
 
 // Production caches live on globalThis so the singleton survives webpack
-// module duplication: server.ts (tsx/native) and Next.js routes (webpack
-// bundle) each get their own copy of this module, and Playwright E2E
+// module duplication: the custom server and the Next route bundles each get
+// their own copy of this module, and Playwright E2E
 // (E2E_DB=pglite) needs both copies to share the same in-memory DB.
 // eslint-disable-next-line @typescript-eslint/no-restricted-types -- globalThis cast requires unknown
 const g = globalThis as unknown as {

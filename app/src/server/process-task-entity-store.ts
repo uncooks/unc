@@ -1,7 +1,7 @@
 import { InMemoryTaskEntityStore, type TaskEntitySnapshot } from "@/server/task-state/entity-store";
 
 /**
- * `server.ts` (tsx) and the Next route bundle load separate copies of every
+ * The custom server and the Next route bundle load separate copies of every
  * server module. One store on `globalThis` gives every mutation boundary in the
  * process the same resident pre-images, so a frame published by one copy
  * starts at the version the other copy last published.

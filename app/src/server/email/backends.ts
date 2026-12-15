@@ -24,7 +24,7 @@ const SMTP_DNS_TIMEOUT_MS = 5_000;
 export const SMTP_SEND_TIMEOUT_MS = 120_000;
 
 /**
- * `server.ts` (tsx) and the Next bundle load separate copies of this module:
+ * The custom server and the Next bundle load separate copies of this module:
  * the scheduler sends from the first, e2e routes read the sink from the second.
  * Both see one registry and one sink through globalThis.
  */
