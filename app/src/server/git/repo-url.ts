@@ -217,7 +217,16 @@ export function parseGitLabRepoUrl(repoUrl: string): ParsedGitLabRepo {
   return { apiBase, projectPath: path };
 }
 
-/** Storage boundary for verified clone roots, not arbitrary forge web pages. */
+// GitLab::PathRegex::PROJECT_WILDCARD_ROUTES (lib/gitlab/path_regex.rb).
+// Match complete routes only after a possible namespace/project pair.
+// The segment grammar already excludes the modern /-/ separator.
+const GITLAB_PROJECT_ROUTE =
+  /(?:^|\/)(?:badges|blame|blob|builds|commits|create|create_dir|edit|environments\/folders|files|find_file|gitlab-lfs\/objects|info\/lfs\/objects|new|preview|raw|refs|tree|update|wikis)(?:\/|$)/i;
+
+/**
+ * Storage syntax check only. Non-reserved GitLab aliases like issues/123 can
+ * also name nested projects; callers need forge or historical clone evidence.
+ */
 export function repositoryCoordinates(input: string) {
   // WHATWG accepts missing or extra scheme slashes and can erase traversal
   // before the raw path check sees a recognizable authority.
@@ -243,7 +252,8 @@ export function repositoryCoordinates(input: string) {
         !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(part) || part.endsWith(".") || /\.git$/i.test(part)
       );
     }) ||
-    (gitProvider === "github" && (url.origin !== "https://github.com" || segments.length !== 2))
+    (gitProvider === "github" && (url.origin !== "https://github.com" || segments.length !== 2)) ||
+    (gitProvider === "gitlab" && GITLAB_PROJECT_ROUTE.test(segments.slice(2).join("/")))
   )
     throw new GitProviderError(invalid);
   return { repoUrl, repoUrlKey, gitProvider, origin: gitTokenBinding(repoUrl).target };

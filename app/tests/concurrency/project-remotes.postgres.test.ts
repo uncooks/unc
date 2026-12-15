@@ -49,6 +49,7 @@ const other = {
   forgeRepoId: "43",
   name: " Another ",
 };
+const gitlabBranchPages = ["/tree/main", "/-/tree/main"];
 const invalidUrls = [
   "https:/github.com/team/archive/%2e%2e/repo",
   "https:/github.com/team/repo",
@@ -167,6 +168,47 @@ describePostgres("project remote storage", () => {
     expect(await db.select().from(projectGitRemotes)).toEqual([elsewhere]);
     await db.delete(accounts).where(eq(accounts.id, owner.accountId));
     expect(await db.select().from(projectGitRemotes)).toEqual([]);
+  });
+
+  it("keeps origin available for a nested GitLab clone and refuses page evidence", async () => {
+    const { db } = first;
+    const target = {
+      ...repo,
+      gitProvider: "gitlab" as const,
+      origin: "https://gitlab.example",
+      repoUrl: "https://gitlab.example/Team/Sub/App.git/",
+    };
+    const pages = gitlabBranchPages.map((suffix) => ({
+      ...target,
+      repoUrl: target.origin + "/Team/Sub/App" + suffix,
+    }));
+    const invalid = /^Expected a credential-free repository clone URL$/;
+    for (const page of pages) {
+      await expect(
+        db.transaction((tx) =>
+          insertProjectRemote(tx, { ...page, state: "quarantined", forgeRepoId: null }),
+        ),
+      ).rejects.toThrow(invalid);
+      await expect(db.transaction((tx) => insertProjectRemote(tx, page))).rejects.toThrow(invalid);
+    }
+    const expected = {
+      name: "origin",
+      repoUrl: target.repoUrl,
+      repoUrlKey: "gitlab.example/team/sub/app",
+      isDefault: true,
+    };
+    expect(await db.transaction((tx) => insertProjectRemote(tx, target))).toMatchObject(expected);
+    const known = await db.transaction((tx) =>
+      insertProjectRemote(tx, { ...target, projectId: "two", state: "quarantined" }),
+    );
+    for (const page of pages) {
+      await expect(db.transaction((tx) => repairProjectRemote(tx, known, page))).rejects.toThrow(
+        invalid,
+      );
+    }
+    expect(await readProjectRemote(db, known)).toEqual(known);
+    await db.transaction((tx) => repairProjectRemote(tx, known, target));
+    expect(await defaultProjectRemote(db, known)).toMatchObject({ ...expected, id: known.id });
   });
 
   it("reserves GitLab path case variants even when quarantine has no forge ID", async () => {
@@ -384,6 +426,21 @@ describePostgres("project remote storage", () => {
         .update(accountIntegrations)
         .set({ config, coverage })
         .where(eq(accountIntegrations.id, pat.id));
+    const second = {
+      ...entry,
+      repoUrl: pat.config.origin + "/Team/Sub/Other",
+      repoUrlKey: "gitlab.example/team/sub/other",
+      forgeRepoId: "43",
+    };
+    await publish([entry, second]);
+    expect(await read()).toEqual([entry, second]);
+    for (const suffix of gitlabBranchPages) {
+      await publish([
+        entry,
+        { ...second, repoUrl: second.repoUrl + suffix, repoUrlKey: second.repoUrlKey + suffix },
+      ]);
+      expect(await read()).toEqual([]);
+    }
     await publish([entry]);
     expect(await read()).toEqual([entry]);
     expect(
