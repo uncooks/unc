@@ -107,6 +107,7 @@ export const MCP_STDIO_CAPABILITY = "mcp-stdio-v1" as const;
 export const SPAWN_CONTINUE_INPUT_CAPABILITY = "spawn-continue-input-v1" as const;
 
 /** Provider branch lookup and create-only provisioning can bind an immutable repository ID. */
+export const REPOSITORY_EDITOR_READS_CAPABILITY = "repository-editor-reads-v1" as const;
 export const REPOSITORY_BOUND_BRANCHES_CAPABILITY = "repository-bound-branches-v1" as const;
 
 export const TOOLCHAINS_CAPABILITY = "toolchains-v1" as const;
@@ -897,7 +898,13 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
     })
     .strict(),
   z.object({ type: z.literal("deleteWebhook"), webhookId: z.string() }).strict(),
-  z.object({ type: z.literal("listRepoFiles"), ref: z.string() }).strict(),
+  z
+    .object({
+      type: z.literal("listRepoFiles"),
+      expectedRepositoryId: forgeWireIdSchema.optional(),
+      ref: z.string(),
+    })
+    .strict(),
   z
     .object({
       type: z.literal("findPullRequests"),
@@ -1023,6 +1030,9 @@ export type ProviderOperation = z.infer<typeof providerOperationSchema>;
 export function providerOperationCapability(op: ProviderOperation) {
   if (op.type === "checkBranch" || op.type === "pushBranch") {
     return op.expectedRepositoryId === undefined ? undefined : REPOSITORY_BOUND_BRANCHES_CAPABILITY;
+  }
+  if (op.type === "listRepoFiles") {
+    return op.expectedRepositoryId === undefined ? undefined : REPOSITORY_EDITOR_READS_CAPABILITY;
   }
   const required =
     op.type === "gitlabBotCoverage"

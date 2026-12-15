@@ -1,4 +1,5 @@
 import { commitGitSync } from "@/server/engine/git-sync-action";
+import { repositorySetup, repositorySetupInput } from "@/server/trpc/task-repository-read";
 import { lockNormalTaskCreation } from "@/server/db/normal-work-authority";
 import {
   readPinnedRepositoryReadiness,
@@ -2350,6 +2351,9 @@ function setupAuthorText(task: { brief: string | null; content: string }): strin
 }
 
 export const taskRouter = router({
+  repositorySetup: protectedProcedure
+    .input(repositorySetupInput)
+    .query(({ ctx, input }) => repositorySetup(ctx.db, ctx.session.user.id, input)),
   channels: router({
     list: protectedProcedure
       .input(z.strictObject({ taskId: z.string().min(1) }))

@@ -531,6 +531,7 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
             webhook_id: "17".into(),
         },
         ListRepoFiles {
+            expected_repository_id: Some("17".into()),
             r#ref: "main".into(),
         },
         FindPullRequests {

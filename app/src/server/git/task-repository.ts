@@ -61,14 +61,18 @@ export function taskRepositoryExecutionEnabled(): boolean {
 
 /** Keeps the legacy effect lane from claiming work that requires converted Git. */
 export function legacyTaskRepositoryLaunchAllowedSql(taskId: SQLWrapper) {
-  return sql<boolean>`NOT EXISTS (
-    SELECT 1 FROM tasks pin WHERE pin.id = ${taskId} AND (
-      pin.remote_id IS NOT NULL OR (
-        (pin.delivery_code = 'required' OR pin.code_target IS NOT NULL)
-        AND EXISTS (SELECT 1 FROM project_git_remotes r WHERE r.project_id = pin.project_id)
-      )
-    )
-  )`;
+  return sql<boolean>`NOT EXISTS (SELECT 1 FROM tasks pin WHERE pin.id = ${taskId} AND NOT (${legacyTaskRowLaunchAllowedSql(sql`pin`)}))`;
+}
+
+function legacyTaskRowLaunchAllowedSql(task: SQL) {
+  return sql<boolean>`${task}.remote_id IS NULL AND NOT ((${task}.delivery_code = 'required' OR ${task}.code_target IS NOT NULL) AND EXISTS (SELECT 1 FROM project_git_remotes WHERE project_id = ${task}.project_id))`;
+}
+
+/** Reuse the gate when the demand arm has already loaded the task row. */
+export function taskRowRepositoryLaunchAllowedSql(task: SQL) {
+  return taskRepositoryExecutionEnabled()
+    ? sql<boolean>`true`
+    : legacyTaskRowLaunchAllowedSql(task);
 }
 
 /** @public Shared claim/demand gate; validated selection still owns each converted send. */
@@ -392,6 +396,26 @@ export async function setupRepositoryPatch(
   if (pair === null) return null;
   if (input.expectedCardChangeSeq !== task.cardChangeSeq)
     throw new TRPCError({ code: "CONFLICT", message: "Task setup changed; reload and retry" });
+  if (await repositoryFixed(tx, task))
+    throw new TRPCError({
+      code: "PRECONDITION_FAILED",
+      message: "This task's repository and base are fixed",
+    });
+  if (!wantsGit && input.baseBranch?.trim()) throw new TaskRepositoryUnavailable();
+  return pair;
+}
+
+export async function repositoryFixed(tx: Tx, task: Task) {
+  if (
+    task.kind === "manager" ||
+    task.goalTaskId ||
+    task.codeTarget ||
+    task.replacementSourceAttemptId ||
+    task.autoStartRequestedAt ||
+    task.loopRevisionId ||
+    task.source === "schedule"
+  )
+    return true;
   const [claim] = await tx
     .execute<{ claimed: boolean }>(sql`SELECT
     EXISTS (SELECT 1 FROM ${agents} WHERE ${agents.taskId}=${task.id})
@@ -400,19 +424,5 @@ export async function setupRepositoryPatch(
       AND ${taskEffects.effectKind} IN ('base_branch_provision','runtime_spawn','runtime_wake')
       AND ${taskEffects.state} IN ('pending','leased','ambiguous')) AS claimed`)
     .then((result) => result.rows);
-  if (
-    claim?.claimed ||
-    task.goalTaskId ||
-    task.codeTarget ||
-    task.replacementSourceAttemptId ||
-    task.autoStartRequestedAt ||
-    task.loopRevisionId ||
-    task.source === "schedule"
-  )
-    throw new TRPCError({
-      code: "PRECONDITION_FAILED",
-      message: "This task's repository and base are fixed",
-    });
-  if (!wantsGit && input.baseBranch?.trim()) throw new TaskRepositoryUnavailable();
-  return pair;
+  return claim?.claimed ?? false;
 }

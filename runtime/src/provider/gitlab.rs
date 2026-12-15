@@ -168,6 +168,17 @@ async fn branch_head(t: &Transport, branch: &str) -> Option<String> {
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
 }
+async fn resolve_branch(t: &Transport, branch: &str) -> Result<String> {
+    let data = t
+        .get(&format!("/repository/branches/{}", segment(branch)?), &[])
+        .await?;
+    if string(&data, "name")? != branch {
+        return Err(ProviderError::invalid(
+            "provider returned a different source branch",
+        ));
+    }
+    super::branch_source_commit(&data["commit"], "id")
+}
 async fn get_status(t: &Transport, number: u64) -> Result<Value> {
     status(
         &t.get(
@@ -890,7 +901,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                     false,
                 )
                 .await?;
-            if res.status.as_u16() == 404 {
+            if super::branch_is_missing(&res, bound.is_some(), "404 Branch Not Found") {
                 return Ok(json!({"exists":false}));
             }
             res.check()?;
@@ -907,15 +918,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                 .strip_prefix("refs/heads/")
                 .filter(|_| bound.is_some())
             {
-                let data = t
-                    .get(&format!("/repository/branches/{}", segment(branch)?), &[])
-                    .await?;
-                if string(&data, "name")? != branch {
-                    return Err(ProviderError::invalid(
-                        "provider returned a different source branch",
-                    ));
-                }
-                super::branch_source_commit(&data["commit"], "id")?
+                resolve_branch(t, branch).await?
             } else {
                 base_sha_or_ref
             };
@@ -1057,7 +1060,12 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             res.check()?;
             Ok(Value::Null)
         }
-        ListRepoFiles { r#ref } => {
+        ListRepoFiles { r#ref, .. } => {
+            let r#ref = if bound.is_some() {
+                resolve_branch(t, &r#ref).await?
+            } else {
+                r#ref
+            };
             let (mut files, mut next, total) = tree_page(t, &r#ref, 1).await?;
             if let Some(total) = total {
                 if total > MAX_PAGES {

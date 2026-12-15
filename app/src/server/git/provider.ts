@@ -743,13 +743,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
   }
   checkBranch(branch: string) {
     return this.run(
-      {
-        type: "checkBranch",
-        branch,
-        ...(this.snapshot.remote?.remoteId
-          ? { expectedRepositoryId: this.expectedRepositoryId() }
-          : {}),
-      },
+      { type: "checkBranch", branch, ...this.frozenPermissionIdentity() },
       providerOpResultSchemas.checkBranch,
     );
   }
@@ -1077,7 +1071,10 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
     );
   }
   listFiles(input: Types.ListFilesInput) {
-    return this.run({ type: "listRepoFiles", ...input }, providerOpResultSchemas.listRepoFiles);
+    return this.run(
+      { type: "listRepoFiles", ...input, ...this.frozenPermissionIdentity() },
+      providerOpResultSchemas.listRepoFiles,
+    );
   }
   listOpenMergeRequests(input: { targetBranch: string }) {
     return this.run(
@@ -1755,6 +1752,7 @@ function checkRemoteOperation(anchor: RemoteAnchor, op: ProviderOperation) {
   } else if (
     (op.type === "checkUserPushAccess" ||
       op.type === "checkBranch" ||
+      op.type === "listRepoFiles" ||
       op.type === "branch_rules" ||
       op.type === "getPullRequest" ||
       op.type === "findPullRequests") &&

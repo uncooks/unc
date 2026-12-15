@@ -75,6 +75,7 @@ import {
 } from "@/server/db/schema";
 import {
   buildExecutionSpawnGitConfig,
+  ExecutionRepoSupersededError,
   resolveStoredAgentExecutionTarget,
   resolveAgentSnapshotTarget,
   snapshotsMatch,
@@ -2564,11 +2565,16 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
   if (!project) return { reopened: false, respawned: false };
   const codeTargetLaunch =
     agent.wireName === "coordinator" ? freezeCodeTargetLaunch(task) : undefined;
-  const executionTarget = codeTargetLaunch
-    ? await resolveCodeTargetExecutionTarget(task, () =>
-        resolveStoredAgentExecutionTarget(db, agent),
-      )
-    : await resolveStoredAgentExecutionTarget(db, agent);
+  const resolveExecutionTarget = () => resolveStoredAgentExecutionTarget(db, agent);
+  const executionTarget = await (
+    codeTargetLaunch
+      ? resolveCodeTargetExecutionTarget(task, resolveExecutionTarget)
+      : resolveExecutionTarget()
+  ).catch((error) => {
+    if (error instanceof ExecutionRepoSupersededError) return null;
+    throw error;
+  });
+  if (!executionTarget) return { reopened: false, respawned: false };
   const freshConversationBranch =
     initialState.phase === "closed" &&
     !codeTargetLaunch &&
