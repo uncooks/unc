@@ -1,3 +1,4 @@
+import { RuntimeGitProvider } from "@/server/git/provider";
 import { credentialAccountTokenRef } from "@/server/app-secrets/credential-accounts";
 import { encryptAppSecret } from "@/server/app-secrets";
 import { getForgeUserToken } from "@/server/auth/forge-user-token";
@@ -102,6 +103,7 @@ describePostgres("Git push credential row locking", () => {
 
   async function fixture(frozen: boolean) {
     const s = await scaffoldTask(seed.db, { withWorker: false, coordinatorState: "idle" });
+    const instanceId = crypto.randomUUID();
     const { runtimeId } = await createTestRuntime(seed.db, {
       accountId: s.accountId,
     });
@@ -111,16 +113,38 @@ describePostgres("Git push credential row locking", () => {
         status: "connected",
         activeConnectionId: `test:${runtimeId}`,
         activeConnectionSeq: 1,
+        activeInstanceId: instanceId,
         connectionLeaseAt: new Date(),
       })
       .where(eq(runtimes.id, runtimeId));
-    await seed.db.update(agents).set({ runtimeId }).where(eq(agents.id, s.coordinator.id));
     await seed.db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
     const [project] = await seed.db
       .select(projectRepoSelection())
       .from(projects)
       .where(eq(projects.id, s.projectId));
-    if (!project?.repoUrl) throw new Error("Missing repository");
+    if (!project?.repoUrl || !project.defaultBranch) throw new Error("Missing repository");
+    const verifiedOwner = {
+      provider: "github",
+      forgeOrigin: new URL(project.repoUrl).origin,
+      repositoryId: "7",
+    } as const;
+    await seed.db
+      .update(agents)
+      .set({
+        runtimeId,
+        executionProjectId: project.id,
+        executionRepo: {
+          kind: "git",
+          projectId: project.id,
+          repoUrl: project.repoUrl,
+          defaultBranch: project.defaultBranch,
+          gitProvider: "github",
+          readOnly: false,
+          effectiveRepoUrl: project.repoUrl,
+          verifiedOwner,
+        },
+      })
+      .where(eq(agents.id, s.coordinator.id));
     const credential = await resolveGitCredential(seed.db, {
       projectId: s.projectId,
       op: "push",
@@ -144,14 +168,11 @@ describePostgres("Git push credential row locking", () => {
         .set({
           state: "running",
           sendAttempts: 1,
+          dispatchInstanceId: instanceId,
           command: gitPushCommand(String(s.coordinator.id), project.repoUrl, credential, "b1", {
             pushId,
             prePushHookTimeoutSecs: 600,
-            verifiedOwner: {
-              provider: "github",
-              forgeOrigin: new URL(project.repoUrl).origin,
-              repositoryId: "7",
-            },
+            verifiedOwner,
           }),
         })
         .where(eq(gitPushRequests.id, pushId));
@@ -751,6 +772,9 @@ describePostgres("Git push credential row locking", () => {
         project: must(project, "missing project"),
         task: must(task, "missing task"),
       };
+      const probe = vi
+        .spyOn(RuntimeGitProvider.prototype, "probe")
+        .mockResolvedValue({ gitProvider: "github", defaultBranch: "main", repoId: "7" });
       const retrying = barrier();
       const retry = barrier();
       const clock = useFakeContentionClock();
@@ -832,6 +856,7 @@ describePostgres("Git push credential row locking", () => {
         await Promise.allSettled([fetching]);
         clock.restore();
         observed.restore();
+        probe.mockRestore();
       }
     },
   );
