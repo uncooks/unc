@@ -15409,15 +15409,22 @@ mod tests {
         let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_owned()));
         let id = AgentId::new("claim-repo");
         let url = "https://example.com/org/repo.git";
-        let wt = repo::worktree_dir_for(repos.path(), url, &id.0);
-        std::fs::create_dir_all(&wt).unwrap();
-        let repo_guard = engine.repo_locks.acquire(url).await;
+        let (origin, _) = init_expected_parent_repo();
+        let selected = initialize_command_test_store(&engine, url, origin.path());
+        let wt = selected.worktree_path(&id).unwrap();
+        std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+        worktree::worktree_add_branch(
+            &selected.layout.bare_path(), &wt, "cleanup", "HEAD", false, false,
+        ).unwrap();
+        let bucket = selected.layout.bucket();
+        let repo_guard = engine.repo_locks.acquire_normalized(bucket).await;
         let gate = Arc::new(crate::blocking::DelayGate::default());
         let _release = crate::blocking::ReleaseGateOnDrop(gate.clone());
         *engine.cleanup_unlink_gate.lock().unwrap() = Some(gate.clone());
         let mut cmd = remove_worktree_command(&wt, &id, false);
-        if let Command::RemoveWorktree { repo_url, .. } = &mut cmd {
-            *repo_url = Some(url.trim_end_matches(".git").into());
+        if let Command::RemoveWorktree { repo_url, verified_owner, .. } = &mut cmd {
+            *repo_url = Some(url.into());
+            *verified_owner = Some(test_command_owner(url));
         }
         let job = tokio::spawn({
             let engine = engine.clone();
@@ -15433,7 +15440,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), gate.wait_for_entries(1))
             .await
             .unwrap();
-        assert!(engine.repo_locks.try_acquire_for_test(url).await.is_none());
+        assert!(engine.repo_locks.try_acquire_for_test(bucket).await.is_none());
         assert!(engine
             .repo_locks
             .try_acquire_for_test("https://example.com/other/repo")
@@ -15441,7 +15448,7 @@ mod tests {
             .is_some());
         gate.release();
         job.await.unwrap().unwrap();
-        assert!(engine.repo_locks.try_acquire_for_test(url).await.is_some());
+        assert!(engine.repo_locks.try_acquire_for_test(bucket).await.is_some());
     }
 
     #[tokio::test]
@@ -17656,6 +17663,7 @@ esac
                 .unwrap(),
             );
             engine.install_durable_signal_store(store).await.unwrap();
+            test_session_witness(&engine, &agent_id, 7, incarnation, &wt).await;
             engine.agents.write().await.insert(
                 agent_id.clone(),
                 fake_supervisor_handle_for_identity(
@@ -17959,6 +17967,7 @@ esac
         read_only_go_tree(&agent.join("tools/gopath"));
         read_only_go_tree(&runtime.join("playwright-cache"));
         let engine = durable_cleanup_engine(repos.path(), disk.path()).await;
+        test_session_witness(&engine, &agent_id, 3, incarnation, &wt).await;
 
         engine
             .handle_command(exact_remove_worktree(&wt, &agent_id, 3, incarnation))
@@ -17998,6 +18007,7 @@ esac
         std::fs::create_dir_all(&runtime).unwrap();
         std::fs::write(runtime.join("pty-recording.cast"), b"recording").unwrap();
         let engine = durable_cleanup_engine(repos.path(), disk.path()).await;
+        test_session_witness(&engine, &agent_id, 5, incarnation, &wt).await;
         engine
             .fail_next_remove_worktree_artifact_cleanup
             .store(true, Ordering::SeqCst);
@@ -18087,6 +18097,9 @@ esac
             std::fs::create_dir_all(worktree(agent)).unwrap();
         }
         let incarnation = uuid::Uuid::new_v4();
+        for agent in [&expired, &fresh, &stuck, &late] {
+            test_session_witness(&engine, agent, 1, incarnation, &worktree(agent)).await;
+        }
         for agent in [&expired, &fresh] {
             engine
                 .handle_command(exact_remove_worktree(
@@ -18150,6 +18163,7 @@ esac
         *restarted.worktree_cleanups_pruned_at.lock().unwrap() =
             Some(std::time::Instant::now() - COMPLETED_WORKTREE_CLEANUP_PRUNE_INTERVAL);
         std::fs::create_dir_all(worktree(&late)).unwrap();
+        test_session_witness(&restarted, &late, 2, incarnation, &worktree(&late)).await;
         restarted
             .handle_command(exact_remove_worktree(
                 &worktree(&late),
@@ -18202,6 +18216,7 @@ esac
         std::fs::create_dir_all(&other).unwrap();
         std::fs::create_dir_all(&scratch).unwrap();
         let engine = durable_cleanup_engine(repos.path(), disk.path()).await;
+        test_session_witness(&engine, &agent_id, 2, incarnation, &wt).await;
         engine
             .fail_next_remove_worktree_artifact_cleanup
             .store(true, Ordering::SeqCst);
@@ -18387,6 +18402,7 @@ esac
                 .unwrap(),
             );
             engine.install_durable_signal_store(store).await.unwrap();
+            test_session_witness(&engine, &agent_id, 8, incarnation, &wt).await;
             engine
                 .workspace_identities
                 .write()
@@ -18464,6 +18480,7 @@ esac
                 .unwrap(),
             );
             engine.install_durable_signal_store(store).await.unwrap();
+            test_session_witness(&engine, &agent_id, 12, incarnation, &wt).await;
             engine
                 .workspace_identities
                 .write()
@@ -18835,7 +18852,8 @@ esac
 
         let repos = tempfile::tempdir().unwrap();
         let err = CleanupRoots::admit_with(repos.path(), &not_a_dir, codex_home.path())
-            .expect_err("admitting a config dir that is a regular file must fail");
+            .err()
+            .expect("admitting a config dir that is a regular file must fail");
         let message = err.to_string();
 
         assert!(
@@ -20260,7 +20278,8 @@ esac
     #[tokio::test]
     async fn linked_conflict_blocks_scratch_and_enclosing_retained_cleanup() {
         let f = SupersedeFixture::new("4709").await;
-        f.retire(0, true).await;
+        let (incarnation, _) = f.retire(0, true).await;
+        test_session_witness(&f.engine, &f.agent_id, 0, incarnation, &f.worktree).await;
         let unexplained = f.worktree.join("unexplained-checkout");
         std::fs::create_dir_all(unexplained.join(".git")).unwrap();
         std::fs::write(unexplained.join("dirty"), b"keep me").unwrap();

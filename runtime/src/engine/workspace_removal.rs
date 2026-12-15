@@ -8,12 +8,7 @@ pub(super) fn verified_binding(
 ) -> Result<Option<repo::RepoBinding>> {
     match (url, owner) {
         (None, None) => Ok(None),
-        (Some(url), Some(owner)) => Ok(Some(repo::RepoBinding::new(
-            &url,
-            owner.provider,
-            &owner.forge_origin,
-            &owner.repository_id,
-        )?)),
+        (Some(url), Some(owner)) => Ok(Some(repo_binding_for_command(&url, &owner)?)),
         _ => Err(RuntimeError::Other(
             "repoUrl and verifiedOwner must be supplied together".into(),
         )),
