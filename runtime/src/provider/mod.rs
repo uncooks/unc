@@ -268,6 +268,7 @@ pub(crate) fn verify_git_repository(
     auth: crate::types::GitAuthScheme,
     ca: Option<&std::path::Path>,
     budget: std::time::Duration,
+    shared_write_token: bool,
 ) -> Result<(), git2::Error> {
     let handle = tokio::runtime::Handle::try_current().map_err(|_| {
         git2::Error::from_str("repository identity probe requires the runtime executor")
@@ -278,6 +279,13 @@ pub(crate) fn verify_git_repository(
         ))
         .map_err(|error| {
             let mismatch = error.class == "repository_identity_mismatch";
+            if shared_write_token && matches!(error.http_status, Some(401 | 403)) {
+                return git2::Error::new(
+                    git2::ErrorCode::Auth,
+                    git2::ErrorClass::Http,
+                    crate::git_transport::TOKEN_REJECTED_MESSAGE,
+                );
+            }
             if matches!(error.class, "deadline" | "transient")
                 && !error
                     .http_status

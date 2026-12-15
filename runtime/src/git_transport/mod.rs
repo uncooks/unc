@@ -11,9 +11,9 @@
 //! - the proxy comes from the runtime's own environment, never from git
 //!   config, and TLS verification is libgit2's own (`http.sslVerify` is not
 //!   read);
-//! - the credential is released only to the operation's own origin (scheme,
-//!   host, port), only over `https` for tokens and `ssh` for keys, and at most
-//!   once per attempt;
+//! - verified HTTPS uses a no-redirect smart subtransport bound to the exact
+//!   Git route; libgit2's SSH credential callback requires a matching host key
+//!   and hands the private key to libssh2 at most once per attempt;
 //! - an anonymous remote whose URL comes back rewritten (agent-planted
 //!   `url.*.insteadOf` / `pushInsteadOf`) fails the operation;
 //! - a push updates exactly `refs/heads/<branch>`, with the remote's current
@@ -75,7 +75,8 @@ fn transfer_percent(received: usize, objects: usize, indexed: usize, deltas: usi
 }
 
 /// Stable marker for a second credential callback after sending a token.
-const TOKEN_REJECTED_MESSAGE: &str = "authentication failed: the forge rejected the token";
+pub(crate) const TOKEN_REJECTED_MESSAGE: &str =
+    "authentication failed: the forge rejected the token";
 
 /// Non-secret credential callbacks (libssh2 asks for a username first) allowed
 /// per attempt before the callback gives up.
@@ -104,6 +105,7 @@ enum AttemptCheck {
         binding: crate::repo::RepoBinding,
         read: crate::types::RepoProbeCredential,
         ca: Option<std::path::PathBuf>,
+        shared_write_token: bool,
     },
     Ssh {
         host: String,
@@ -157,6 +159,7 @@ impl Credential {
                 binding: binding.clone(),
                 read,
                 ca,
+                shared_write_token: probe.is_none(),
             }
         };
         Ok(Self::Verified(VerifiedCredential {
@@ -217,13 +220,19 @@ impl Credential {
         }
         match &verified.check {
             AttemptCheck::Local => {}
-            AttemptCheck::Provider { binding, read, ca } => {
+            AttemptCheck::Provider {
+                binding,
+                read,
+                ca,
+                shared_write_token,
+            } => {
                 crate::provider::verify_git_repository(
                     binding,
                     read.git_token.clone(),
                     read.auth_scheme,
                     ca.as_deref(),
                     budget,
+                    *shared_write_token,
                 )?;
             }
             AttemptCheck::Ssh { verify_store, .. } => {
@@ -1137,7 +1146,7 @@ fn fetch_once(
         .download_tags(tags)
         .follow_redirects(RemoteRedirect::Initial);
     anonymous_remote(repo, url)?;
-    let mut remote = https::run(url, credential, deadline, control, |transport_url| {
+    let remote = https::run(url, credential, deadline, control, |transport_url| {
         let mut remote = anonymous_remote(repo, transport_url)?;
         credential.verify_attempt(url, deadline, control)?;
         remote.fetch(refspecs, Some(&mut options), Some("unc: fetch"))?;
@@ -1737,33 +1746,6 @@ fn ensure_mergeable(
         base_branch: base.to_string(),
         paths,
     })
-}
-
-/// Push `refs/heads/<branch>` to an explicit SSH URL with an in-memory key.
-/// `repo::push_branch_ssh` derives the production `git@host:path.git` URL.
-#[allow(clippy::too_many_arguments)]
-pub fn push_branch_ssh_url(
-    bare_path: &Path,
-    ssh_url: &str,
-    private_key: &str,
-    branch: &str,
-    pin: Option<PushPin>,
-    expected_remote_head_sha: Option<&str>,
-    already_landed_proof_sha: Option<&str>,
-    policy: RetryPolicy,
-) -> Attempted<String> {
-    let credential = Credential::SshKey(private_key.into());
-    push(
-        bare_path,
-        ssh_url,
-        &credential,
-        branch,
-        pin,
-        expected_remote_head_sha,
-        already_landed_proof_sha,
-        None,
-        policy,
-    )
 }
 
 /// The remote's current `refs/heads/<branch>`, or `None` when the branch does
