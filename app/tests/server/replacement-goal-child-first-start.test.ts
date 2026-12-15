@@ -107,7 +107,19 @@ vi.mock("@/server/runtime/commands", async (importOriginal) => {
         await runSendBoundary(args);
         throw spawnRefusal.error;
       }
-      return acceptRuntimeCommand(...args);
+      const ack = await acceptRuntimeCommand(...args);
+      const command = args[1];
+      if (command.type === "ProviderOp" && command.op.type === "probe") {
+        expect(command).toMatchObject({ provider: "github", repoUrl: "https://github.com/o/r" });
+        return {
+          ...ack,
+          result: {
+            ok: true,
+            value: { gitProvider: "github", defaultBranch: "main", repoId: "7" },
+          },
+        };
+      }
+      return ack;
     }),
   };
 });
