@@ -10,6 +10,7 @@ import {
   buildInputs,
   compareBuildInputs,
   describeBuildDrift,
+  missingCustomServerArtifact,
   readBuildManifest,
   resolveAppRoot,
   writeBuildManifest,
@@ -24,6 +25,12 @@ function runNextBuild(appRoot: string): void {
   // The local bin shim keeps `next build` in the web server's process group, so
   // Playwright's teardown SIGKILL reaches it. `pnpm exec` starts a new group.
   execFileSync(path.join(appRoot, "node_modules", ".bin", "next"), ["build", "--webpack"], {
+    cwd: appRoot,
+    env: process.env,
+    stdio: "inherit",
+  });
+  // The custom server lives under .next, which Next clears during the build.
+  execFileSync(process.execPath, ["scripts/build-server.mjs"], {
     cwd: appRoot,
     env: process.env,
     stdio: "inherit",
@@ -72,6 +79,10 @@ function ensureBuildUnderLock(appRoot: string, options: EnsureBuildOptions): boo
     const inputs = buildInputs(appRoot);
     try {
       runBuild(appRoot);
+      const missing = missingCustomServerArtifact(appRoot);
+      if (missing !== undefined) {
+        throw new Error(`[e2e] build did not produce ${missing} as a regular file.`);
+      }
       if (inputs !== null) {
         const afterBuild = buildInputs(appRoot);
         if (afterBuild === null) {
@@ -102,6 +113,11 @@ function ensureBuildUnderLock(appRoot: string, options: EnsureBuildOptions): boo
   };
   if (!fs.existsSync(path.join(appRoot, ".next", "BUILD_ID"))) {
     log("[e2e] building with next build --webpack: .next/BUILD_ID is missing.");
+    return build();
+  }
+  const missing = missingCustomServerArtifact(appRoot);
+  if (missing !== undefined) {
+    log(`[e2e] rebuilding with next build --webpack: ${missing} is missing or not a regular file.`);
     return build();
   }
 

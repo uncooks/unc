@@ -112,7 +112,9 @@ pnpm db:migrate
 pnpm dev
 ```
 
-The control plane comes up on `http://localhost:3000`.
+The control plane comes up on `http://localhost:3000`. Restart `pnpm dev` after changing the custom server so it recompiles.
+
+To run a production build from source, run `pnpm build` followed by `pnpm start`.
 
 ## Run the runtime without Docker
 

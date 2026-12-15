@@ -2936,7 +2936,7 @@ export interface EnvGatedSlackFakeHooks {
 }
 
 /**
- * `server.ts` (tsx) and the Next route bundle load separate copies of this
+ * The custom server and the Next route bundle load separate copies of this
  * module. One map on `globalThis` lets the scheduler's effect worker and the
  * routes see the same fake workspace.
  */
