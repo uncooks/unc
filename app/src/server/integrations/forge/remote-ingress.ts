@@ -19,7 +19,7 @@ import type {
   RemoteHookConsumer,
   RemoteHookRetryEnvelope,
 } from "@/server/git/remote-hook-contracts";
-import { parseGitLabRepoUrl } from "@/server/git/repo-url";
+import { parseGitLabRepoUrl, sameRepositoryUrl } from "@/server/git/repo-url";
 import { WebhookDeliveryConflictError } from "@/server/git/webhook-deliveries";
 import type { Tx } from "@/server/task-state/tx";
 import {
@@ -39,6 +39,7 @@ import {
 import { normalizeCredentiallessForgeFacts } from "./core-facts";
 import { normalizeGithub } from "./github/normalize";
 import { normalizeGitlab } from "./gitlab/normalize";
+import { forgeObservedRepository } from "./normalize";
 import { resolveRemoteForgeProjectDesignation } from "./project-designation";
 import {
   isForgeRemoteActivated,
@@ -76,6 +77,22 @@ function sameRepository(
     left.repository.id === right.repository.id &&
     new URL(left.repository.url).origin === new URL(right.repository.url).origin
   );
+}
+
+function normalizationRepository(input: RemoteHookRetryEnvelope, authority: ForgeRemoteAuthority) {
+  const { provider, repository } = authority;
+  try {
+    const observed = forgeObservedRepository(provider, input.payload, repository.url);
+    if (
+      observed &&
+      sameRepository(authority, { provider, repository: observed }) &&
+      sameRepositoryUrl(observed.url, repository.url, provider)
+    )
+      return observed;
+  } catch {
+    // A malformed optional web URL does not change the verified repository.
+  }
+  return repository;
 }
 
 /** Discovery uses the retained account prefix, never locks another destination out of order. */
@@ -378,7 +395,9 @@ async function firstBind(
           )
       : [];
   const context = {
-    authority,
+    // Web and clone URLs can differ. Keep equivalent provider observations
+    // compatible with legacy content hashes, without changing frozen authority.
+    authority: { ...authority, repository: normalizationRepository(input, authority) },
     receivedAt: new Date(input.receivedAt),
     deliveryId: input.deliveryId,
     appSlug: input.appSlug,

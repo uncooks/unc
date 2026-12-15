@@ -4,6 +4,7 @@ import {
   parseCommentCommandMention,
 } from "@/server/integrations/forge/comment-command";
 import { createHash } from "node:crypto";
+import { canonicalRepoUrl, parseGitLabRepoUrl } from "@/server/git/repo-url";
 import type { NormalizedOccurrence } from "../routing/registry";
 import { fullGitShaSchema, scopedKey, type FullGitSha } from "../routing/registry";
 import {
@@ -14,9 +15,12 @@ import {
   forgeOccurrenceKey,
   forgePayloadSchema,
   forgeRepoRoutingKey,
+  forgeRepositorySchema,
   type ForgeCommand,
+  type ForgeProvider,
   type ForgeRoutingAuthority,
   type ForgePayload,
+  type ForgeRepository,
 } from "./contracts";
 
 export interface ForgeObservationContext {
@@ -45,6 +49,25 @@ export function id(value: JsonValue | undefined): string {
     : typeof value === "string" && /^[1-9][0-9]*$/.test(value)
       ? value
       : "";
+}
+/** Provider-observed coordinates for normalization, not credential or routing authority. */
+export function forgeObservedRepository(
+  provider: ForgeProvider,
+  payload: JsonObject,
+  fallbackUrl: string,
+): ForgeRepository | null {
+  const raw = object(provider === "github" ? payload.repository : payload.project);
+  const repoId = id(raw.id) || (provider === "gitlab" ? id(payload.project_id) : "");
+  if (!repoId) return null;
+  const providerUrl = text(provider === "github" ? raw.html_url : raw.web_url);
+  const url = canonicalRepoUrl(providerUrl || fallbackUrl);
+  const parsed = forgeRepositorySchema.safeParse({
+    host: new URL(url).host,
+    id: repoId,
+    fullPath: parseGitLabRepoUrl(url).projectPath,
+    url,
+  });
+  return parsed.success ? parsed.data : null;
 }
 export function number(value: JsonValue | undefined): number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : 0;
