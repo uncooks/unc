@@ -1,5 +1,5 @@
 import { and, eq, sql } from "drizzle-orm";
-import { projectBranchRules, type GitProvider } from "@/server/db/schema";
+import { projectBranchRules, remoteBranchRules, type GitProvider } from "@/server/db/schema";
 import { sameRepositoryUrl } from "./repo-url";
 import {
   GITHUB_APP_ADMINISTRATION_READ_REQUIRED,
@@ -31,8 +31,45 @@ function signedCommitProblemsSql(
 /** Reads only a matching affirmative rule. The caller owns the project policy barrier. */
 export async function readSshSignedCommitProblem(
   db: AppDbOrTx,
-  target: { projectId: string; repoUrl: string; gitProvider: GitProvider; defaultBranch: string },
+  target: { projectId: string; defaultBranch: string } & (
+    | { remoteId: string; forgeRepoId: string }
+    | { remoteId: null; repoUrl: string; gitProvider: GitProvider }
+  ),
 ): Promise<ConnectionProblem | undefined> {
+  const required =
+    target.remoteId === null
+      ? await hasScalarSignedCommitRule(db, target)
+      : await hasRemoteSignedCommitRule(db, target);
+  if (!required) return undefined;
+  return {
+    code: SIGNED_COMMITS_REQUIRED,
+    message: `Branch ${target.defaultBranch}${SIGNED_COMMITS_SETTINGS_SUFFIX}`,
+  };
+}
+
+async function hasRemoteSignedCommitRule(
+  db: AppDbOrTx,
+  target: { projectId: string; remoteId: string; forgeRepoId: string; defaultBranch: string },
+) {
+  const [rule] = await db
+    .select({ remoteId: remoteBranchRules.remoteId })
+    .from(remoteBranchRules)
+    .where(
+      and(
+        eq(remoteBranchRules.projectId, target.projectId),
+        eq(remoteBranchRules.remoteId, target.remoteId),
+        eq(remoteBranchRules.forgeRepoId, target.forgeRepoId),
+        eq(remoteBranchRules.branch, target.defaultBranch),
+        eq(remoteBranchRules.requiresSignedCommits, true),
+      ),
+    );
+  return rule !== undefined;
+}
+
+async function hasScalarSignedCommitRule(
+  db: AppDbOrTx,
+  target: { projectId: string; repoUrl: string; gitProvider: GitProvider; defaultBranch: string },
+) {
   const [rule] = await db
     .select({ repoUrl: projectBranchRules.repoUrl })
     .from(projectBranchRules)
@@ -44,12 +81,7 @@ export async function readSshSignedCommitProblem(
         eq(projectBranchRules.requiresSignedCommits, true),
       ),
     );
-  if (!rule || !sameRepositoryUrl(rule.repoUrl, target.repoUrl, target.gitProvider))
-    return undefined;
-  return {
-    code: SIGNED_COMMITS_REQUIRED,
-    message: `Branch ${target.defaultBranch}${SIGNED_COMMITS_SETTINGS_SUFFIX}`,
-  };
+  return !!rule && sameRepositoryUrl(rule.repoUrl, target.repoUrl, target.gitProvider);
 }
 
 export const signedCommitProblemSource: ProjectProblemSource = {

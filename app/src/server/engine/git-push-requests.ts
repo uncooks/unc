@@ -215,14 +215,14 @@ function sshExecutionFor(task: TaskRow, coordinator: typeof agents.$inferSelect)
   return parsed.success ? { execution: parsed.data, snapshot } : null;
 }
 
-interface SshRoute {
-  remoteId: string | null;
-  origin: string | null;
+type SshRoute = {
   repoUrl: string;
   gitProvider: GitProvider;
   defaultBranch: string;
-  forgeRepoId: string | null;
-}
+} & (
+  | { remoteId: string; origin: string; forgeRepoId: string }
+  | { remoteId: null; origin: null; forgeRepoId: string | null }
+);
 
 interface SshAdmission {
   binding: SecretBinding;
@@ -420,10 +420,9 @@ async function sshPushOwnerMatches(
       ? route.repoUrl !== row.repoUrl ||
         (route.forgeRepoId && route.forgeRepoId !== row.forgeRepoId)
       : route.forgeRepoId !== row.forgeRepoId ||
-        route.origin === null ||
         canonicalVerifiedForgeOrigin(effectiveGitRepoUrl(route.repoUrl), route.gitProvider) !==
           current.execution.verifiedOwner.forgeOrigin ||
-        !matchesRepositoryRoute({ ...route, origin: route.origin }, row)
+        !matchesRepositoryRoute(route, row)
   )
     return false;
   // A refused write still belongs to this checkout even if the current policy blocks another push.
@@ -725,7 +724,12 @@ export async function gitPushOwnerMatches(
   db: AppDbOrTx,
   row: SshPushRow & Pick<GitPushRequestRow, "origin">,
   lock: boolean,
-  options?: { historical?: true; failedSshSettlement?: true; sentExecution?: SshPushExecution },
+  options?: {
+    historical?: true;
+    failedSshSettlement?: true;
+    sentExecution?: SshPushExecution;
+    nonWaiting?: true;
+  },
 ): Promise<boolean> {
   if (row.origin === "ssh") return sshPushOwnerMatches(db, row, lock, options);
   if (!(await pushRepositoryMatches(db, row, lock))) return false;
@@ -1589,6 +1593,11 @@ async function driveGitPushInner(
         (error instanceof RepoRuntimeTargetError &&
           error.cause instanceof Error &&
           isTaskExecutionPausedError(error.cause)));
+    if (error instanceof UnsentDispatchContentionError && row.origin === "ssh") {
+      // The inline SSH key cannot be replayed. A certified no-send is terminal.
+      await notStarted(reportRuntimeDispatchFailure(error, "git-push"), "transient");
+      return loadGitPushRequest(db, pushId);
+    }
     if (error instanceof UnsentDispatchContentionError || pausedBeforeDispatch) {
       await refundSend();
       if (pausedBeforeDispatch) return loadGitPushRequest(db, pushId);
@@ -2807,8 +2816,12 @@ export async function startCoordinatorPush(
   try {
     outcome = await boundary.settle(
       db.transaction(async (tx) => {
-        // A retry's `isCurrentOwner` locks the project; it goes before the task lock.
-        await lockProjectRow(tx, task.projectId, "share");
+        // Take the SSH policy barrier (or the retry's project lock) before the task lock.
+        await lockProjectRow(
+          tx,
+          task.projectId,
+          input.origin === "ssh" ? "no key update" : "share",
+        );
         return boundary.mutateInTransaction<InsertAndArmOutcome>(
           tx,
           input.taskId,
@@ -3592,11 +3605,12 @@ async function lockGitPushStartOwner(
   sendAttempts: number,
   sshExecution: SshPushExecution | null,
 ) {
+  const nonWaiting = expected.origin === "ssh" ? true : undefined;
   const [locked] = await tx
     .select()
     .from(gitPushRequests)
     .where(eq(gitPushRequests.id, expected.id))
-    .for("update")
+    .for("update", nonWaiting ? { noWait: true } : undefined)
     .limit(1);
   if (
     locked?.state !== "dispatching" ||
@@ -3615,7 +3629,12 @@ async function lockGitPushStartOwner(
     locked.codeTargetEpoch !== expected.codeTargetEpoch
   )
     throw new GitPushFenceError("push is no longer dispatching");
-  if (!(await gitPushOwnerMatches(tx, locked, true, { sentExecution: sshExecution ?? undefined })))
+  if (
+    !(await gitPushOwnerMatches(tx, locked, true, {
+      sentExecution: sshExecution ?? undefined,
+      nonWaiting,
+    }))
+  )
     throw new GitPushFenceError(GIT_PUSH_OBSOLETE_REASON);
   if (locked.origin === "ssh") {
     if (!sshExecution || sendAttempts !== 1 || locked.sendAttempts !== sendAttempts)
