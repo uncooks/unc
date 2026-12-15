@@ -16,14 +16,21 @@ import {
   type AgentExecutionTarget,
 } from "./agent-execution-repo";
 import { gitOwnersMatch, projectGitRoute } from "./repo";
-import { effectiveGitRepoUrl, repositoryIdentityKey, sameRepositoryUrl } from "@/server/git/repo-url";
+import {
+  effectiveGitRepoUrl,
+  repositoryIdentityKey,
+  sameRepositoryUrl,
+} from "@/server/git/repo-url";
 import {
   pinnedRepositoryMatchesSnapshot,
   TaskRepositoryExecutionHeld,
   TaskRepositoryUnavailable,
   type TaskExecutionRepositoryInput,
 } from "@/server/git/task-repository";
-import { canonicalVerifiedForgeOrigin, executionGitRepository } from "@/server/git/verified-repository-owner";
+import {
+  canonicalVerifiedForgeOrigin,
+  executionGitRepository,
+} from "@/server/git/verified-repository-owner";
 import { McpToolError } from "./mcp-tool-error";
 import type { GitConfigInput } from "@/server/runtime/commands";
 
@@ -47,7 +54,9 @@ export function freezeCodeTargetLaunch(task: TargetTask): CodeTargetLaunch | und
     branch: target.branch,
     repositoryUrl: target.repository.repoUrl,
     repositoryProvider: target.repository.provider,
-    ...(target.repository.forgeRepoId === null ? {} : { expectedRepositoryId: target.repository.forgeRepoId }),
+    ...(target.repository.forgeRepoId === null
+      ? {}
+      : { expectedRepositoryId: target.repository.forgeRepoId }),
     epoch: task.codeTargetEpoch,
   };
   if (task.codeTargetAdoptFromSha !== null)
@@ -81,8 +90,12 @@ export function assertCodeTargetRepository(
   const checkout = executionGitRepository(target.snapshot);
   const selected = target.pinnedRepository;
   const route = selected ?? projectGitRoute(target.project, checkout?.verifiedOwner);
-  if (!checkout || !route || target.snapshot.projectId !== target.project.id ||
-      (selected && !pinnedRepositoryMatchesSnapshot(selected, target.snapshot))) {
+  if (
+    !checkout ||
+    !route ||
+    target.snapshot.projectId !== target.project.id ||
+    (selected && !pinnedRepositoryMatchesSnapshot(selected, target.snapshot))
+  ) {
     throw new CodeTargetRepositoryMismatchError(
       `Code target ${targetRepo} requires a verified writable checkout of the selected repository`,
     );
@@ -91,7 +104,8 @@ export function assertCodeTargetRepository(
   let targetOrigin;
   try {
     targetOrigin = canonicalVerifiedForgeOrigin(
-      effectiveGitRepoUrl(repository.repoUrl), repository.provider,
+      effectiveGitRepoUrl(repository.repoUrl),
+      repository.provider,
     );
   } catch {
     throw new CodeTargetRepositoryMismatchError("Code target repository route is invalid");
@@ -110,10 +124,12 @@ export function assertCodeTargetRepository(
     );
   }
   if (!launch) return;
-  if ((launch.repositoryProvider !== undefined && launch.repositoryProvider !== owner.provider) ||
-      (launch.expectedRepositoryId !== undefined &&
-        (launch.expectedRepositoryId !== owner.repositoryId ||
-          launch.expectedRepositoryId !== repository.forgeRepoId))) {
+  if (
+    (launch.repositoryProvider !== undefined && launch.repositoryProvider !== owner.provider) ||
+    (launch.expectedRepositoryId !== undefined &&
+      (launch.expectedRepositoryId !== owner.repositoryId ||
+        launch.expectedRepositoryId !== repository.forgeRepoId))
+  ) {
     throw new CodeTargetRepositoryMismatchError("The frozen launch repository identity changed");
   }
   if (!sameRepositoryUrl(launch.repositoryUrl, repository.repoUrl, repository.provider))
@@ -210,11 +226,12 @@ export async function resolveCodeTargetExecutionTarget(
   try {
     return await resolve();
   } catch (error) {
-    if (task.codeTarget && (
-      error instanceof ExecutionRepoUnavailableError ||
-      error instanceof TaskRepositoryUnavailable ||
-      error instanceof TaskRepositoryExecutionHeld
-    ))
+    if (
+      task.codeTarget &&
+      (error instanceof ExecutionRepoUnavailableError ||
+        error instanceof TaskRepositoryUnavailable ||
+        error instanceof TaskRepositoryExecutionHeld)
+    )
       throw new CodeTargetRepositoryMismatchError(
         `The code target checkout is unavailable: ${error.message}`,
       );

@@ -326,51 +326,61 @@ export async function dispatchDurableSpawnLaunch(
         authScheme: credential.authScheme,
         expiresAt: credential.expiresAt,
       };
-    } else if (linkedRepos.some((repo) => repo.remoteCredential && credentialRepoIdentity(repo.repoUrl) === identity)) {
-      linkedRepos = await restoreLinkedSpawnCredentials(db, task.projectId, linkedRepos, original, identity);
+    } else if (
+      linkedRepos.some(
+        (repo) => repo.remoteCredential && credentialRepoIdentity(repo.repoUrl) === identity,
+      )
+    ) {
+      linkedRepos = await restoreLinkedSpawnCredentials(
+        db,
+        task.projectId,
+        linkedRepos,
+        original,
+        identity,
+      );
     } else {
-    const matches = [...(gitConfig ? [gitConfig] : []), ...linkedRepos].filter(
-      (repo) => credentialRepoIdentity(repo.repoUrl) === identity,
-    );
-    const failedRepo = matches[0];
-    if (matches.length !== 1 || !failedRepo?.credentialProjectId || !failedRepo.verifiedOwner)
-      throw new Error("Expired spawn repository owner is absent");
-    const [project] = await db
-      .select(projectRepoSelection())
-      .from(projects)
-      .where(eq(projects.id, failedRepo.credentialProjectId));
-    if (
-      !project ||
-      projectGitRoute(project, failedRepo.verifiedOwner)?.repoUrl !== failedRepo.repoUrl
-    )
-      throw new Error("Expired spawn repository changed");
-    const credential = await resolveGitCredential(db, {
-      projectId: failedRepo.credentialProjectId,
-      op: "fetch",
-      actor: null,
-      fresh: true,
-    });
+      const matches = [...(gitConfig ? [gitConfig] : []), ...linkedRepos].filter(
+        (repo) => credentialRepoIdentity(repo.repoUrl) === identity,
+      );
+      const failedRepo = matches[0];
+      if (matches.length !== 1 || !failedRepo?.credentialProjectId || !failedRepo.verifiedOwner)
+        throw new Error("Expired spawn repository owner is absent");
+      const [project] = await db
+        .select(projectRepoSelection())
+        .from(projects)
+        .where(eq(projects.id, failedRepo.credentialProjectId));
+      if (
+        !project ||
+        projectGitRoute(project, failedRepo.verifiedOwner)?.repoUrl !== failedRepo.repoUrl
+      )
+        throw new Error("Expired spawn repository changed");
+      const credential = await resolveGitCredential(db, {
+        projectId: failedRepo.credentialProjectId,
+        op: "fetch",
+        actor: null,
+        fresh: true,
+      });
 
-    await verifyGitTransportOwner(db, {
-      accountId: project.accountId,
-      provider: failedRepo.verifiedOwner.provider,
-      repoUrl: failedRepo.repoUrl,
-      forgeRepoId: failedRepo.verifiedOwner.repositoryId,
-      credential,
-    });
+      await verifyGitTransportOwner(db, {
+        accountId: project.accountId,
+        provider: failedRepo.verifiedOwner.provider,
+        repoUrl: failedRepo.repoUrl,
+        forgeRepoId: failedRepo.verifiedOwner.repositoryId,
+        credential,
+      });
 
-    const replace = <T extends { repoUrl: string }>(repo: T): T =>
-      credentialRepoIdentity(repo.repoUrl) === identity
-        ? {
-            ...repo,
-            gitToken: credential.envelope,
-            authScheme: credential.authScheme,
-            coverageFence: credential.coverageFence,
-            expiresAt: credential.expiresAt,
-          }
-        : repo;
-    gitConfig = gitConfig ? replace(gitConfig) : null;
-    linkedRepos = linkedRepos.map(replace);
+      const replace = <T extends { repoUrl: string }>(repo: T): T =>
+        credentialRepoIdentity(repo.repoUrl) === identity
+          ? {
+              ...repo,
+              gitToken: credential.envelope,
+              authScheme: credential.authScheme,
+              coverageFence: credential.coverageFence,
+              expiresAt: credential.expiresAt,
+            }
+          : repo;
+      gitConfig = gitConfig ? replace(gitConfig) : null;
+      linkedRepos = linkedRepos.map(replace);
     }
   }
   const mcpSessionToken = await signMcpJwt(

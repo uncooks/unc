@@ -235,7 +235,10 @@ export const executionFetchCredentialWitnessSchema = z.strictObject({
   transportUrl: effectiveGitRepoUrlSchema,
   kid: z.string().min(1),
   expiresAt: z.iso.datetime().nullable(),
-  taskBinding: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  taskBinding: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/)
+    .optional(),
 });
 export type ExecutionFetchCredentialWitness = z.infer<typeof executionFetchCredentialWitnessSchema>;
 
@@ -269,9 +272,11 @@ function assertExecutionAnchor(
 // Authority evidence, not a second repository selector. Project defaults are
 // deliberately absent: only the saved task pair binds a converted launch.
 function executionTaskBinding(target: PinnedExecutionRepository): string | undefined {
-  return target.taskWitness === undefined ? undefined : createHash("sha256")
-    .update(JSON.stringify([target.ref.remoteId, target.baseBranch, target.taskWitness]))
-    .digest("hex");
+  return target.taskWitness === undefined
+    ? undefined
+    : createHash("sha256")
+        .update(JSON.stringify([target.ref.remoteId, target.baseBranch, target.taskWitness]))
+        .digest("hex");
 }
 
 /** @public Rebuild the original anchor using independently resolved checkout ownership. */
