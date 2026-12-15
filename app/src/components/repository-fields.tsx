@@ -276,7 +276,7 @@ export const HTTPS_REPOSITORY_URL_MESSAGE = "Enter an HTTPS repository URL.";
  */
 export function strictRepositoryUrl(
   value: string,
-): { url: string; key: string; error?: never } | { error: string; url?: never } {
+): { url: string; key: string; error?: never } | { error: string; url?: never; key?: never } {
   const raw = value.trim();
   if (/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i.test(raw)) return { error: CREDENTIAL_URL_MESSAGE };
   try {

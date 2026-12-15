@@ -63,6 +63,13 @@ import {
   type ProjectConnectionView,
 } from "@/lib/connection-label";
 import { useSettingsModalOptional } from "@/contexts/settings-modal";
+import { ProjectRemotesSection } from "@/components/project-settings-remotes";
+import { RemoteSurfacesRetry, StaleRepositoryForm } from "@/components/repository-cutover";
+import {
+  StaleRepositoryFormError,
+  useCutoverFence,
+  useRemoteSurfaces,
+} from "@/hooks/use-remote-surfaces";
 
 interface ProjectFormData {
   id: string;
@@ -96,6 +103,10 @@ interface ProjectFormData {
  * repo-less project: `project.update` needs URL, branch and token in a single
  * call, and a row saves one field. A repo-less project shows an attach action
  * in place of the rows, opening `RepoAttachForm` as a subview.
+ *
+ * Which of the two contracts renders is the served capability's answer, read
+ * live: nothing renders until it resolves, and the project remotes section
+ * takes over once its procedures are served.
  */
 export function ProjectSettingsRepository({
   projectId,
@@ -105,13 +116,19 @@ export function ProjectSettingsRepository({
   focusWebhook?: boolean;
 }) {
   const { data: project, isLoading } = trpc.project.get.useQuery({ id: projectId });
+  const { surfaces, error: surfacesError, retry } = useRemoteSurfaces();
 
+  /* `key` resets row-local state (dialog drafts) on project switch. */
+  if (project && surfaces?.remotes)
+    return <ProjectRemotesSection key={project.id} project={project} />;
   return (
     <SettingsSection
       title="Repository & Git"
       description="Where this project's code lives and how agents authenticate to it."
     >
-      {isLoading || !project ? (
+      {surfacesError ? (
+        <RemoteSurfacesRetry onRetry={retry} />
+      ) : isLoading || !project || !surfaces ? (
         <SettingsLoading />
       ) : (
         /* `key` resets row-local state (dialog drafts) on project switch. */
@@ -683,6 +700,7 @@ function RepoAttachForm({ project, onDone }: { project: ProjectFormData; onDone:
     },
   });
   const [sealing, setSealing] = useState(false);
+  const fence = useCutoverFence("remotes", false);
   const pending = sealing || probe.isPending || attach.isPending;
   /** The sealed PAT, or undefined when none was typed (an App or bot may cover the repository). */
   async function sealGitToken() {
@@ -709,6 +727,7 @@ function RepoAttachForm({ project, onDone }: { project: ProjectFormData; onDone:
     }
     setSealing(true);
     try {
+      await fence.ensure();
       await attach.mutateAsync({
         id: project.id,
         repoUrl: repoUrl.trim(),
@@ -716,7 +735,8 @@ function RepoAttachForm({ project, onDone }: { project: ProjectFormData; onDone:
         gitToken: await sealGitToken(),
       });
     } catch (error) {
-      setErrors([errorText(error, "Could not seal git token")]);
+      if (error instanceof StaleRepositoryFormError) setConfirmOpen(false);
+      else setErrors([errorText(error, "Could not seal git token")]);
     } finally {
       setSealing(false);
     }
@@ -732,6 +752,7 @@ function RepoAttachForm({ project, onDone }: { project: ProjectFormData; onDone:
     if (local.length > 0) return;
     setSealing(true);
     try {
+      await fence.ensure();
       const result = await probe.mutateAsync({
         accountId: project.accountId,
         repoUrl: repoUrl.trim(),
@@ -742,6 +763,7 @@ function RepoAttachForm({ project, onDone }: { project: ProjectFormData; onDone:
       setDefaultBranch(result.defaultBranch);
       setStep(2);
     } catch (e) {
+      if (e instanceof StaleRepositoryFormError) return;
       setErrors([
         e instanceof Error
           ? repositorySetupError(e, "Could not reach the repository")
@@ -772,6 +794,7 @@ function RepoAttachForm({ project, onDone }: { project: ProjectFormData; onDone:
     setConfirmOpen(true);
   }
 
+  if (fence.stale) return <StaleRepositoryForm onClose={onDone} />;
   if (kbsKeyPending) return <KbsKeyPendingNotice />;
   return (
     <>
@@ -980,7 +1003,9 @@ function GitTokenForm({ project, onDone }: { project: ProjectFormData; onDone: (
       onDone();
     },
   });
+  const fence = useCutoverFence("remotes", false);
 
+  if (fence.stale) return <StaleRepositoryForm onClose={onDone} />;
   if (kbsKeyPending) return <KbsKeyPendingNotice />;
   return (
     <form
@@ -993,6 +1018,7 @@ function GitTokenForm({ project, onDone }: { project: ProjectFormData; onDone: (
         setSealing(true);
         void (async () => {
           try {
+            await fence.ensure();
             const key = await getVerifiedSealingKey(
               await utils.account.publicKey.fetch({ accountId: project.accountId }),
               { accountId: project.accountId },
@@ -1010,7 +1036,8 @@ function GitTokenForm({ project, onDone }: { project: ProjectFormData; onDone: (
               },
             });
           } catch (error) {
-            toast.error(errorText(error, "Could not seal git token"));
+            if (!(error instanceof StaleRepositoryFormError))
+              toast.error(errorText(error, "Could not seal git token"));
           } finally {
             setSealing(false);
           }

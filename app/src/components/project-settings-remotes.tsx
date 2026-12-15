@@ -1,0 +1,1020 @@
+"use client";
+
+import { useEffect, useRef, useState, type ReactNode, type SyntheticEvent } from "react";
+import { GitBranch, RefreshCw, Trash2 } from "lucide-react";
+import { toast } from "sonner";
+
+import { trpc } from "@/components/providers";
+import { PendingIcon } from "@/components/ui/pending-icon";
+import { Spinner } from "@/components/ui/spinner";
+import { Dialog, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { InlineEdit } from "@/components/ui/inline-edit";
+import {
+  SettingsAddButton,
+  SettingsAttentionCallout,
+  SettingsDialogContent,
+  SettingsFormActions,
+  SettingsLoading,
+  SettingsRow,
+  SettingsSection,
+} from "@/components/ui/settings";
+import { useSettingsSubview } from "@/components/settings/settings-modal-shell";
+import { useSettingsModalOptional } from "@/contexts/settings-modal";
+import {
+  BranchNameTemplateField,
+  ProjectConnectionRow,
+} from "@/components/project-settings-repository";
+import {
+  CREDENTIAL_URL_MESSAGE,
+  RepoUrlRow,
+  RepositoryCoverageStatus,
+  coverageProblemText,
+  normalizeRemoteName,
+  remoteNameError,
+  remoteRepositoryError,
+  repositoryKey,
+  strictRepositoryUrl,
+  useRepositoryCoverage,
+} from "@/components/repository-fields";
+import { RemoteFormFailureNotice, StaleRepositoryForm } from "@/components/repository-cutover";
+import { useDebouncedValue } from "@/hooks/use-debounced-value";
+import {
+  StaleRepositoryFormError,
+  isMissingProcedure,
+  useCutoverFence,
+  useRemoteSurfaces,
+} from "@/hooks/use-remote-surfaces";
+import {
+  UNVERIFIED_REPOSITORY_MESSAGE,
+  useRemoteVerification,
+} from "@/hooks/use-remote-verification";
+import { NOT_CONNECTED_LABEL, remoteProblemMessage } from "@/lib/connection-label";
+import { errorText } from "@/lib/error-text";
+import {
+  UNCONFIRMED_REMOTE_CHANGE,
+  addRemote,
+  refreshRemoteReads,
+  removeRemote,
+  setDefaultRemote,
+  updateRemoteBranch,
+  type ProjectRemote,
+  type ProjectRemotesView,
+  type RemoteOwner,
+} from "@/lib/project-remote-writes";
+import { trpcErrorCode } from "@/lib/write-outcome";
+
+/** The project fields the section needs beside its remotes. */
+interface RemotesProject {
+  id: string;
+  accountId: string;
+  accountSlug: string;
+  branchNameTemplate: string | null;
+}
+
+const SETTINGS_CHANGED_MESSAGE = "Settings changed while you were editing. Review and save again.";
+const TASK_HISTORY_KEPT = "Tasks that used it keep their history.";
+const RECOVERY_STATE_LABEL: Record<string, string> = {
+  quarantined: "Quarantined",
+  retiring: "Being removed",
+};
+
+/** A repository URL in lists and dialogs, where the scheme is noise. */
+function shortRepositoryUrl(url: string): string {
+  return url.replace(/^https:\/\//, "");
+}
+
+function remoteSummary(remote: ProjectRemote): string {
+  return [
+    shortRepositoryUrl(remote.repoUrl),
+    remote.defaultBranch,
+    remote.connection?.label ?? NOT_CONNECTED_LABEL,
+  ].join(" · ");
+}
+
+/**
+ * One project's remotes. Every subview and dialog subscribes to this by
+ * project and resolves its remote by ID on each render, so none acts on a
+ * view or version captured when it opened.
+ */
+export function useProjectRemotes(owner: RemoteOwner) {
+  const utils = trpc.useUtils();
+  const query = trpc.projectRemotes.get.useQuery(owner, {
+    staleTime: 0,
+    refetchOnMount: true,
+    refetchOnWindowFocus: true,
+    retry: false,
+  });
+  const { error, refetch } = query;
+  useEffect(() => {
+    if (isMissingProcedure(error)) void utils.remoteCutover.surfaces.invalidate();
+  }, [error, utils]);
+  const view = query.data;
+  return {
+    view,
+    attached: view?.remotes.filter((remote) => remote.state === "attached") ?? [],
+    /** Rows left by an unfinished attach or removal: shown, never acted on. */
+    recovery: view?.remotes.filter((remote) => remote.state !== "attached") ?? [],
+    pending: query.isPending,
+    error: view ? null : error,
+    retry: () => {
+      void refetch();
+    },
+  };
+}
+
+/** The latest cached view, for checks made after an awaited request. */
+function cachedView(
+  utils: ReturnType<typeof trpc.useUtils>,
+  owner: RemoteOwner,
+  fallback: ProjectRemotesView,
+): ProjectRemotesView {
+  return utils.projectRemotes.get.getData(owner) ?? fallback;
+}
+
+function useOpenIntegrations(accountSlug: string) {
+  const modal = useSettingsModalOptional();
+  if (!modal) return undefined;
+  return (integrationId?: string) => {
+    modal.openOrgSettings(accountSlug, "integrations", integrationId ? { integrationId } : {});
+  };
+}
+
+/**
+ * Repository & Git on the project remotes contract. The layout follows the
+ * attached count: none offers Attach, one keeps the single-repository rows,
+ * and several list each remote with its own actions.
+ */
+export function ProjectRemotesSection({ project }: { project: RemotesProject }) {
+  const owner = { accountId: project.accountId, projectId: project.id };
+  const remotes = useProjectRemotes(owner);
+  const { surfaces } = useRemoteSurfaces();
+  const subview = useSettingsSubview();
+  const openIntegrations = useOpenIntegrations(project.accountSlug);
+  const { view } = remotes;
+  const multi = remotes.attached.length >= 2;
+  const single = remotes.attached.length === 1 ? remotes.attached[0] : undefined;
+
+  function openAddForm(mode: "attach" | "add"): void {
+    subview?.open({
+      title: mode === "attach" ? "Attach repository" : "Add remote",
+      content: (
+        <RemoteAddForm
+          owner={owner}
+          mode={mode}
+          onOpenIntegrations={openIntegrations}
+          onDone={() => {
+            subview.close();
+          }}
+        />
+      ),
+    });
+  }
+
+  const recovery = remotes.recovery.map((remote) => (
+    <SettingsRow
+      key={remote.id}
+      label={<span className="text-t3">{remote.name}</span>}
+      description={`${shortRepositoryUrl(remote.repoUrl)} · ${RECOVERY_STATE_LABEL[remote.state] ?? remote.state}`}
+      data-testid={`project-remote-recovery-${remote.name}`}
+    />
+  ));
+  let body: ReactNode;
+  if (remotes.pending) body = <SettingsLoading />;
+  else if (!view)
+    body = (
+      <div role="alert" className="flex flex-wrap items-center gap-3 text-13 text-t2">
+        <span>{errorText(remotes.error, "Couldn't load this project's repositories.")}</span>
+        <button type="button" className="btn btn-ghost" onClick={remotes.retry}>
+          Retry
+        </button>
+      </div>
+    );
+  else if (remotes.attached.length === 0)
+    body = (
+      <>
+        <SettingsRow
+          label="Repository"
+          description="None — agents work in a scratch workspace and produce answers, not commits."
+          data-testid="project-repo-less-note"
+        >
+          <button
+            type="button"
+            className="btn btn-success"
+            data-testid="project-remote-attach-open"
+            onClick={() => {
+              openAddForm("attach");
+            }}
+          >
+            <GitBranch width={14} height={14} />
+            Attach repository
+          </button>
+        </SettingsRow>
+        {recovery}
+      </>
+    );
+  else if (single) {
+    const remote = single;
+    body = (
+      <>
+        <SettingsRow label="Repository URL" data-testid="project-remote-single">
+          <span className="flex min-w-0 items-center gap-2">
+            <span className="min-w-0 break-all text-14 text-t2" data-testid="project-remote-url">
+              {remote.repoUrl}
+            </span>
+            <button
+              type="button"
+              className="btn btn-ghost shrink-0"
+              data-testid="project-remote-edit"
+              onClick={() => {
+                subview?.open({
+                  title: "Repository",
+                  content: (
+                    <RepositorySubview
+                      owner={owner}
+                      remoteId={remote.id}
+                      onOpenIntegrations={openIntegrations}
+                      onClose={() => {
+                        subview.close();
+                      }}
+                    />
+                  ),
+                });
+              }}
+            >
+              Edit
+            </button>
+          </span>
+        </SettingsRow>
+        <RemoteBranchRow
+          owner={owner}
+          remote={remote}
+          version={view.version}
+          editable={surfaces?.branchEditing === true}
+        />
+        <BranchNameTemplateField project={project} />
+        <RemoteConnectionRow remote={remote} onOpenIntegration={openIntegrations} />
+        {recovery}
+      </>
+    );
+  } else
+    body = (
+      <>
+        {remotes.attached.map((remote) => (
+          <RemoteListRow
+            key={remote.id}
+            owner={owner}
+            remote={remote}
+            view={view}
+            removable={surfaces?.removal === true}
+            last={false}
+            onManage={() => {
+              subview?.open({
+                title: remote.name,
+                content: (
+                  <ManageRemoteSubview
+                    owner={owner}
+                    remoteId={remote.id}
+                    onOpenIntegrations={openIntegrations}
+                    onClose={() => {
+                      subview.close();
+                    }}
+                  />
+                ),
+              });
+            }}
+          />
+        ))}
+        {recovery}
+        <BranchNameTemplateField project={project} />
+      </>
+    );
+
+  return (
+    <SettingsSection
+      title="Repository & Git"
+      description="Where this project's code lives and how agents reach it."
+      data-testid="project-remotes-section"
+      action={
+        multi ? (
+          <SettingsAddButton
+            label="Add remote"
+            data-testid="project-remote-add-open"
+            onClick={() => {
+              openAddForm("add");
+            }}
+          />
+        ) : undefined
+      }
+    >
+      {body}
+    </SettingsSection>
+  );
+}
+
+function RemoteConnectionRow({
+  remote,
+  onOpenIntegration,
+}: {
+  remote: ProjectRemote;
+  onOpenIntegration?: (integrationId: string) => void;
+}) {
+  if (!remote.connection) return null;
+  return (
+    <ProjectConnectionRow
+      connection={remote.connection}
+      problemText={remoteProblemMessage}
+      openAnyIntegration
+      onOpenIntegration={onOpenIntegration}
+    />
+  );
+}
+
+/**
+ * One attached remote in a list: name and default marker, then where it
+ * points. `last` switches the removal copy to the return-to-no-Git variant.
+ */
+function RemoteListRow({
+  owner,
+  remote,
+  view,
+  removable,
+  last,
+  onManage,
+}: {
+  owner: RemoteOwner;
+  remote: ProjectRemote;
+  view: ProjectRemotesView;
+  removable: boolean;
+  last: boolean;
+  onManage?: () => void;
+}) {
+  const utils = trpc.useUtils();
+  const fence = useCutoverFence("remotes", true);
+  const [settingDefault, setSettingDefault] = useState(false);
+  const [removing, setRemoving] = useState(false);
+
+  async function makeDefault(): Promise<void> {
+    setSettingDefault(true);
+    try {
+      await fence.ensure();
+      const target = { ...owner, version: view.version, remoteId: remote.id };
+      const result = await setDefaultRemote(utils, target);
+      if (result.kind === "refused") toast.error(result.message);
+      else if (
+        result.kind === "uncertain" &&
+        cachedView(utils, owner, view).defaultRemoteId !== remote.id
+      )
+        toast.error(UNCONFIRMED_REMOTE_CHANGE);
+    } catch (error) {
+      if (!(error instanceof StaleRepositoryFormError)) throw error;
+    } finally {
+      setSettingDefault(false);
+    }
+  }
+
+  return (
+    <SettingsRow
+      label={
+        <span>
+          {remote.name}
+          {remote.isDefault ? <span className="font-normal text-t3"> · Default</span> : null}
+        </span>
+      }
+      description={<span className="break-all">{remoteSummary(remote)}</span>}
+      data-testid={`project-remote-row-${remote.name}`}
+    >
+      <span className="flex flex-wrap items-center gap-2">
+        {onManage && !remote.isDefault ? (
+          <button
+            type="button"
+            className="btn btn-ghost"
+            data-testid={`project-remote-set-default-${remote.name}`}
+            disabled={settingDefault}
+            onClick={() => {
+              void makeDefault();
+            }}
+          >
+            {settingDefault ? <Spinner className="size-4" /> : null}
+            Set default
+          </button>
+        ) : null}
+        {onManage ? (
+          <button
+            type="button"
+            className="btn btn-ghost"
+            data-testid={`project-remote-manage-${remote.name}`}
+            onClick={onManage}
+          >
+            Manage
+          </button>
+        ) : null}
+        {removable ? (
+          <button
+            type="button"
+            className="btn btn-danger"
+            data-testid={`project-remote-remove-${remote.name}`}
+            onClick={() => {
+              setRemoving(true);
+            }}
+          >
+            Remove
+          </button>
+        ) : null}
+      </span>
+      {removable ? (
+        <RemoveRemoteDialog
+          owner={owner}
+          remote={remote}
+          view={view}
+          last={last}
+          open={removing}
+          onClose={() => {
+            setRemoving(false);
+          }}
+        />
+      ) : null}
+    </SettingsRow>
+  );
+}
+
+/** Closes a subview once the remote it was opened for is no longer attached. */
+function useCloseWhenDetached(
+  view: ProjectRemotesView | undefined,
+  remote: ProjectRemote | undefined,
+  onClose: () => void,
+) {
+  const detached = view !== undefined && remote === undefined;
+  useEffect(() => {
+    if (detached) onClose();
+  }, [detached, onClose]);
+}
+
+/**
+ * The single-remote Edit subview: the current remote with Remove, and the
+ * form that adds a second one. Several remotes get their own Add subview.
+ */
+function RepositorySubview({
+  owner,
+  remoteId,
+  onOpenIntegrations,
+  onClose,
+}: {
+  owner: RemoteOwner;
+  remoteId: string;
+  onOpenIntegrations?: (integrationId?: string) => void;
+  onClose: () => void;
+}) {
+  const remotes = useProjectRemotes(owner);
+  const { surfaces } = useRemoteSurfaces();
+  const fence = useCutoverFence("remotes", true);
+  const remote = remotes.attached.find((row) => row.id === remoteId);
+  useCloseWhenDetached(remotes.view, remote, onClose);
+  if (fence.stale) return <StaleRepositoryForm onClose={onClose} />;
+  if (!remotes.view || !remote) return <SettingsLoading />;
+  return (
+    <div className="settings-col flex flex-col" data-testid="project-remote-repository">
+      <RemoteListRow
+        owner={owner}
+        remote={remote}
+        view={remotes.view}
+        removable={surfaces?.removal === true}
+        last={remotes.attached.length === 1}
+      />
+      <SettingsSection variant="sub" title="Add another remote" className="mt-6">
+        <RemoteAddForm
+          owner={owner}
+          mode="add"
+          onOpenIntegrations={onOpenIntegrations}
+          onDone={onClose}
+        />
+      </SettingsSection>
+    </div>
+  );
+}
+
+/** One remote of several: where it points, its default branch and its connection. */
+function ManageRemoteSubview({
+  owner,
+  remoteId,
+  onOpenIntegrations,
+  onClose,
+}: {
+  owner: RemoteOwner;
+  remoteId: string;
+  onOpenIntegrations?: (integrationId?: string) => void;
+  onClose: () => void;
+}) {
+  const remotes = useProjectRemotes(owner);
+  const { surfaces } = useRemoteSurfaces();
+  const fence = useCutoverFence("remotes", true);
+  const remote = remotes.attached.find((row) => row.id === remoteId);
+  useCloseWhenDetached(remotes.view, remote, onClose);
+  if (fence.stale) return <StaleRepositoryForm onClose={onClose} />;
+  if (!remotes.view || !remote) return <SettingsLoading />;
+  return (
+    <div className="settings-col flex flex-col" data-testid="project-remote-manage">
+      <SettingsRow label="Repository URL">
+        <span className="min-w-0 break-all text-14 text-t2">{remote.repoUrl}</span>
+      </SettingsRow>
+      <RemoteBranchRow
+        owner={owner}
+        remote={remote}
+        version={remotes.view.version}
+        editable={surfaces?.branchEditing === true}
+        description="New tasks on this remote start from it."
+      />
+      <RemoteConnectionRow remote={remote} onOpenIntegration={onOpenIntegrations} />
+    </div>
+  );
+}
+
+function RemoteBranchRow(props: {
+  owner: RemoteOwner;
+  remote: ProjectRemote;
+  version: string;
+  editable: boolean;
+  description?: string;
+}) {
+  if (props.editable) return <RemoteBranchEditor {...props} />;
+  return (
+    <SettingsRow label="Default branch" description={props.description}>
+      <span className="text-14 text-t2" data-testid="project-remote-branch">
+        {props.remote.defaultBranch}
+      </span>
+    </SettingsRow>
+  );
+}
+
+/**
+ * The default branch, saved against the settings version seen when editing
+ * started. If the settings changed before the save, nothing is sent and the
+ * field returns to the current value.
+ */
+function RemoteBranchEditor({
+  owner,
+  remote,
+  version,
+  description,
+}: {
+  owner: RemoteOwner;
+  remote: ProjectRemote;
+  version: string;
+  description?: string;
+}) {
+  const utils = trpc.useUtils();
+  const fence = useCutoverFence("branchEditing", true);
+  const started = useRef<string | null>(null);
+  const submitted = useRef<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const id = `project-remote-branch-${remote.id}`;
+
+  async function save(value: string): Promise<void> {
+    const target = {
+      ...owner,
+      version: submitted.current ?? version,
+      remoteId: remote.id,
+      defaultBranch: value,
+    };
+    await fence.ensure();
+    const result = await updateRemoteBranch(utils, target);
+    if (result.kind === "done") return;
+    const now = utils.projectRemotes.get.getData(owner);
+    if (
+      result.kind === "uncertain" &&
+      now?.remotes.find((row) => row.id === remote.id)?.defaultBranch === value
+    )
+      return;
+    throw new Error(result.kind === "refused" ? result.message : UNCONFIRMED_REMOTE_CHANGE);
+  }
+
+  return (
+    <SettingsRow label="Default branch" htmlFor={id} description={description}>
+      <div
+        className="min-w-0"
+        onFocusCapture={() => {
+          started.current ??= version;
+        }}
+        onInputCapture={() => {
+          setNotice(null);
+        }}
+      >
+        <InlineEdit
+          id={id}
+          value={remote.defaultBranch}
+          placeholder="main"
+          ariaLabel="Default branch"
+          data-testid="project-remote-branch-input"
+          error={notice}
+          validate={(raw) => (raw.trim() ? null : "Enter a default branch.")}
+          onBlur={() => {
+            started.current = null;
+          }}
+          requestSave={(_value, decide) => {
+            if (started.current !== version) {
+              started.current = version;
+              setNotice(SETTINGS_CHANGED_MESSAGE);
+              decide(false);
+              return;
+            }
+            submitted.current = version;
+            decide(true);
+          }}
+          save={save}
+          // Settlement already refetched the remotes view.
+          confirm={() => Promise.resolve()}
+        />
+      </div>
+    </SettingsRow>
+  );
+}
+
+/**
+ * Removal, confirmed against a preflight of the live settings version. A
+ * result for an older version is never used, and a refusal at confirm time
+ * re-runs the preflight: only a fresh clean answer enables Remove again.
+ */
+function RemoveRemoteDialog({
+  owner,
+  remote,
+  view,
+  last,
+  open,
+  onClose,
+}: {
+  owner: RemoteOwner;
+  remote: ProjectRemote;
+  view: ProjectRemotesView;
+  last: boolean;
+  open: boolean;
+  onClose: () => void;
+}) {
+  const utils = trpc.useUtils();
+  const fence = useCutoverFence("removal", true);
+  const target = { ...owner, version: view.version, remoteId: remote.id };
+  const preflight = trpc.projectRemotes.removalPreflight.useQuery(target, {
+    enabled: open && !fence.stale,
+    staleTime: 0,
+    gcTime: 0,
+    retry: false,
+    refetchOnMount: "always",
+    refetchOnWindowFocus: false,
+    // Each answer must be a new object, so a refusal can tell it from the one before.
+    structuralSharing: false,
+  });
+  const [refusal, setRefusal] = useState<{
+    message: string;
+    against: typeof preflight.data;
+  } | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [pending, setPending] = useState(false);
+  const fresh = preflight.isSuccess && !preflight.isFetching && preflight.data !== refusal?.against;
+  const clean = fresh && preflight.data.blockers.length === 0;
+  const blockers =
+    refusal && !fresh ? [refusal.message] : preflight.isSuccess ? preflight.data.blockers : [];
+
+  function close(): void {
+    setRefusal(null);
+    setNotice(null);
+    onClose();
+  }
+
+  async function confirmRemove(): Promise<void> {
+    if (!clean || pending) return;
+    setPending(true);
+    setNotice(null);
+    try {
+      await fence.ensure();
+      const result = await removeRemote(utils, target);
+      if (result.kind === "done") {
+        close();
+        return;
+      }
+      if (result.kind === "refused") {
+        if (result.code === "PRECONDITION_FAILED") {
+          setRefusal({ message: result.message, against: preflight.data });
+          void preflight.refetch();
+        } else setNotice(result.message);
+        return;
+      }
+      const now = cachedView(utils, owner, view);
+      if (!now.remotes.some((row) => row.id === remote.id && row.state === "attached")) {
+        close();
+        return;
+      }
+      setNotice(UNCONFIRMED_REMOTE_CHANGE);
+    } catch (error) {
+      if (!(error instanceof StaleRepositoryFormError)) throw error;
+    } finally {
+      setPending(false);
+    }
+  }
+
+  function onSubmit(event: SyntheticEvent): void {
+    event.preventDefault();
+    void confirmRemove();
+  }
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) close();
+      }}
+    >
+      <SettingsDialogContent className="sm:max-w-md" data-testid="project-remote-remove-dialog">
+        <DialogHeader>
+          <DialogTitle>Remove {remote.name}?</DialogTitle>
+        </DialogHeader>
+        {fence.stale ? (
+          <StaleRepositoryForm onClose={close} />
+        ) : (
+          <form className="flex flex-col gap-4" onSubmit={onSubmit}>
+            {last ? (
+              <p className="text-13 text-t2">
+                It is this project&apos;s only repository. The project returns to no Git: new tasks
+                work in a scratch workspace. {TASK_HISTORY_KEPT}
+              </p>
+            ) : (
+              <p className="text-13 text-t2">
+                New work stops using {shortRepositoryUrl(remote.repoUrl)}. {TASK_HISTORY_KEPT}
+              </p>
+            )}
+            {blockers.length > 0 ? (
+              <SettingsAttentionCallout data-testid="project-remote-remove-blockers">
+                {blockers.map((blocker) => (
+                  <span key={blocker} className="block">
+                    {blocker}
+                  </span>
+                ))}
+              </SettingsAttentionCallout>
+            ) : null}
+            {preflight.isError && !preflight.isFetching ? (
+              <p role="alert" className="text-13 text-[var(--tone-error)]">
+                {errorText(preflight.error, "Couldn't check whether this remote can be removed.")}
+              </p>
+            ) : null}
+            {notice ? (
+              <p
+                role="alert"
+                className="text-13 text-[var(--tone-error)]"
+                data-testid="project-remote-remove-notice"
+              >
+                {notice}
+              </p>
+            ) : null}
+            <DialogFooter className="sm:justify-between">
+              {blockers.length > 0 || preflight.isError ? (
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  data-testid="project-remote-remove-recheck"
+                  disabled={preflight.isFetching}
+                  onClick={() => {
+                    void preflight.refetch();
+                  }}
+                >
+                  <PendingIcon pending={preflight.isFetching} icon={RefreshCw} />
+                  Check again
+                </button>
+              ) : (
+                <span />
+              )}
+              <span className="flex flex-wrap justify-end gap-2">
+                <button type="button" className="btn btn-ghost" onClick={close}>
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="btn btn-danger"
+                  data-testid="project-remote-remove-submit"
+                  disabled={!clean || pending}
+                >
+                  <PendingIcon pending={pending} icon={Trash2} />
+                  Remove
+                </button>
+              </span>
+            </DialogFooter>
+          </form>
+        )}
+      </SettingsDialogContent>
+    </Dialog>
+  );
+}
+
+/**
+ * Attach a first repository or add another remote: verify the exact URL, then
+ * add it with the verified preview against the live settings version.
+ */
+function RemoteAddForm({
+  owner,
+  mode,
+  onOpenIntegrations,
+  onDone,
+}: {
+  owner: RemoteOwner;
+  mode: "attach" | "add";
+  onOpenIntegrations?: (integrationId?: string) => void;
+  onDone: () => void;
+}) {
+  const utils = trpc.useUtils();
+  const remotes = useProjectRemotes(owner);
+  const fence = useCutoverFence("remotes", true);
+  const verification = useRemoteVerification(owner.accountId);
+  const [name, setName] = useState("");
+  const [repoUrl, setRepoUrl] = useState("");
+  const [fieldErrors, setFieldErrors] = useState<{ name?: string; repoUrl?: string }>({});
+  const [pending, setPending] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  /** An add whose outcome is unknown, matched against the refetched remotes. */
+  const [pinned, setPinned] = useState<{ name: string; key: string } | null>(null);
+  const runtime = trpc.runtime.repositoryStatus.useQuery(
+    { accountId: owner.accountId },
+    { refetchInterval: (query) => (query.state.data?.connected ? false : 5_000) },
+  );
+  const trimmed = repoUrl.trim();
+  const strict = trimmed ? strictRepositoryUrl(trimmed) : null;
+  const typed = useDebouncedValue(trimmed, 400);
+  // A credential is refused at once; any other shape once typing stops.
+  const strictError =
+    strict?.error && (strict.error === CREDENTIAL_URL_MESSAGE || typed === trimmed)
+      ? strict.error
+      : null;
+  const coverage = useRepositoryCoverage({
+    accountId: owner.accountId,
+    projectId: owner.projectId,
+    repoUrl: strict?.url ?? "",
+    path: "remotes",
+    deniedAt: verification.deniedAt,
+  });
+  const coverageReady = !!strict?.url && coverage.ready && coverage.settledFor === strict.url;
+  const rows = remotes.view?.remotes ?? [];
+  const nameNeeded = mode === "add" || rows.length > 0;
+  const nameError = name.trim() ? remoteNameError(name, rows) : null;
+  const duplicateRepository = strict?.key ? remoteRepositoryError(strict.key, rows) : null;
+  const settled =
+    pinned !== null &&
+    remotes.attached.some(
+      (row) =>
+        (pinned.name !== "" && row.name === pinned.name) ||
+        repositoryKey(row.repoUrl) === pinned.key,
+    );
+  useEffect(() => {
+    if (settled) onDone();
+  }, [settled, onDone]);
+
+  async function submit(): Promise<void> {
+    if (pending || !remotes.view) return;
+    setNotice(null);
+    verification.clear();
+    const url = strict?.url;
+    const key = strict?.key;
+    const errors = {
+      name: nameNeeded ? (remoteNameError(name, rows) ?? undefined) : undefined,
+      repoUrl: !trimmed
+        ? "Repository URL is required."
+        : (strict?.error ??
+          duplicateRepository ??
+          (coverageReady ? undefined : coverageProblemText(coverage.problems))),
+    };
+    setFieldErrors(errors);
+    if (errors.name || errors.repoUrl || !url || !key) return;
+    if (runtime.data?.connected === false) {
+      verification.setFailure({ kind: "runtime" });
+      return;
+    }
+    setPending(true);
+    try {
+      await fence.ensure();
+      let preview;
+      try {
+        preview = await utils.client.projectRemotes.probe.mutate({ ...owner, repoUrl: url });
+      } catch (error) {
+        if (trpcErrorCode(error) === "CONFLICT") void refreshRemoteReads(utils, owner);
+        if (!verification.refuse(error, { repoUrl: url, projectId: owner.projectId }))
+          verification.setFailure({ kind: "message", message: UNVERIFIED_REPOSITORY_MESSAGE });
+        return;
+      }
+      await fence.ensure();
+      // The settings may have moved while the repository was verified.
+      const live = cachedView(utils, owner, remotes.view);
+      const liveName =
+        nameNeeded || live.remotes.length > 0 ? remoteNameError(name, live.remotes) : null;
+      const liveRepository = remoteRepositoryError(key, live.remotes);
+      if (liveName || liveRepository) {
+        setFieldErrors({ name: liveName ?? undefined, repoUrl: liveRepository ?? undefined });
+        return;
+      }
+      const normalized = normalizeRemoteName(name);
+      const result = await addRemote(utils, {
+        ...owner,
+        version: live.version,
+        preview,
+        ...(live.remotes.length > 0 ? { name: normalized } : {}),
+      });
+      if (result.kind === "done") {
+        toast.success(mode === "attach" ? "Repository attached" : "Remote added");
+        onDone();
+        return;
+      }
+      if (result.kind === "refused") {
+        verification.refuse(result.error, { repoUrl: url, projectId: owner.projectId });
+        return;
+      }
+      setPinned({ name: live.remotes.length > 0 ? normalized : "", key });
+      setNotice(UNCONFIRMED_REMOTE_CHANGE);
+    } catch (error) {
+      if (!(error instanceof StaleRepositoryFormError)) throw error;
+    } finally {
+      setPending(false);
+    }
+  }
+
+  if (fence.stale) return <StaleRepositoryForm onClose={onDone} />;
+  if (!remotes.view) return <SettingsLoading />;
+  return (
+    <form
+      className="settings-col flex flex-col"
+      data-testid="project-remote-form"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void submit();
+      }}
+    >
+      {nameNeeded ? (
+        <SettingsRow label="Remote name" htmlFor="project-remote-name">
+          <InlineEdit
+            id="project-remote-name"
+            className="sm:w-80"
+            value={name}
+            onChange={(next) => {
+              setName(next);
+              setFieldErrors((current) => ({ ...current, name: undefined }));
+            }}
+            disabled={pending}
+            placeholder="upstream"
+            ariaLabel="Remote name"
+            error={fieldErrors.name ?? nameError}
+            data-testid="project-remote-name"
+          />
+        </SettingsRow>
+      ) : null}
+      <RepoUrlRow
+        id="project-remote-url-input"
+        testId="project-remote-url-input"
+        value={repoUrl}
+        onChange={(next) => {
+          setRepoUrl(next);
+          setFieldErrors((current) => ({ ...current, repoUrl: undefined }));
+          setPinned(null);
+          verification.clear();
+        }}
+        disabled={pending}
+        error={fieldErrors.repoUrl ?? strictError ?? duplicateRepository}
+        status={
+          strictError || duplicateRepository ? undefined : (
+            <RepositoryCoverageStatus
+              coverage={coverage}
+              onOpenIntegrations={
+                onOpenIntegrations
+                  ? () => {
+                      onOpenIntegrations();
+                    }
+                  : undefined
+              }
+              testId="project-remote-coverage"
+            />
+          )
+        }
+      />
+      {verification.failure ? (
+        <RemoteFormFailureNotice
+          failure={verification.failure}
+          onOpenIntegrations={
+            onOpenIntegrations
+              ? () => {
+                  onOpenIntegrations();
+                }
+              : undefined
+          }
+          testId="project-remote-verification-error"
+        />
+      ) : null}
+      {notice ? (
+        <p
+          role="alert"
+          className="mt-4 text-13 text-[var(--tone-error)]"
+          data-testid="project-remote-unconfirmed"
+        >
+          {notice}
+        </p>
+      ) : null}
+      <SettingsFormActions
+        submitLabel={mode === "attach" ? "Attach" : "Add"}
+        onCancel={onDone}
+        pending={pending}
+        disabled={!coverageReady || !!duplicateRepository || !!nameError}
+        submitTestId="project-remote-submit"
+      />
+    </form>
+  );
+}

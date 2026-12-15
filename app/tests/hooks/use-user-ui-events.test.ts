@@ -330,6 +330,7 @@ describe("connection edge during visibility catch-up", () => {
       workflow: utils.workflow,
       runtime: utils.runtime,
       directory: utils.directory,
+      projectRemotes: utils.projectRemotes,
       client,
     });
     mocks.queryClient.mockReturnValue(queryClient);

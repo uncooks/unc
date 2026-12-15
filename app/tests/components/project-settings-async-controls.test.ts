@@ -287,6 +287,17 @@ vi.mock("@/components/providers", () => {
         },
         removeLink: { useMutation: () => ({ mutateAsync: fake.remove }) },
       },
+      // The served router has no project remotes procedures: the legacy rows render.
+      remoteCutover: {
+        surfaces: {
+          useQuery: () => ({
+            data: { remotes: false, removal: false, branchEditing: false },
+            isPending: false,
+            error: null,
+            refetch: vi.fn(),
+          }),
+        },
+      },
       instanceAdmin: {
         privateForgeHosts: {
           get: { useQuery: () => ({ data: fake.privateHosts }) },

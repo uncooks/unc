@@ -853,6 +853,10 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       add(utils.loop.get.invalidate());
       // A deleted link target leaves every source's link list.
       add(utils.project.listLinks.invalidate());
+      // Project creation and membership change which remotes, and which grants, apply.
+      add(utils.projectRemotes.list.invalidate());
+      add(utils.projectRemotes.get.invalidate());
+      add(utils.projectRemotes.coverage.invalidate());
     }
     if (p.runtime) {
       p.runtime = false;
@@ -934,7 +938,9 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       // Every source lists its link targets' slugs, and the changed project
       // may be one of them (rename) or a source (link added or removed).
       add(utils.project.listLinks.invalidate());
+      add(utils.projectRemotes.list.invalidate());
       for (const projectId of projectIds) {
+        add(utils.projectRemotes.get.invalidate({ projectId }));
         add(invalidateProjectDefaultRefFileLists(queryClient, projectId));
         add(utils.project.get.invalidate({ id: projectId }));
         add(utils.project.getWebhookStatus.invalidate({ id: projectId }));
