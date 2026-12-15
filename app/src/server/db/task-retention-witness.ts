@@ -68,47 +68,74 @@ export async function removeTaskRetentionCleanupWitness(
   `);
 }
 
-/** Separate maintenance transaction; never scan live owners or wait on a gate/enrollment. */
-export async function reapTaskRetentionProofRows(
-  tx: Tx,
-  { at, limit }: { at: Date; limit: number },
-): Promise<void> {
-  const retired = await tx.execute<{ kind: RetentionGuardKind; owner_id: string }>(sql`
-    SELECT g.kind, g.owner_id
-    FROM task_retention_retired_guards r
-    JOIN task_retention_guards g USING (kind, owner_id)
-    ORDER BY r.kind, r.owner_id
-    LIMIT ${limit}
-    FOR UPDATE OF g SKIP LOCKED
-  `);
-  if (retired.rows.length > 0) {
-    // The guard lock serializes with seeding and new retirements. Recheck
-    // absence in a fresh snapshot in case an owner was recreated.
-    await tx.execute(sql`
-      WITH locked AS MATERIALIZED (
-        SELECT * FROM jsonb_to_recordset(${JSON.stringify(retired.rows)}::jsonb)
-          AS r(kind text, owner_id text)
-      ), absent AS (
-        SELECT r.kind, r.owner_id FROM locked r
-        WHERE (r.kind = 'task' AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = r.owner_id))
-           OR (r.kind = 'project' AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.id = r.owner_id))
-      ), removed AS (
-        DELETE FROM task_retention_guards g USING absent a
-        WHERE (g.kind, g.owner_id) = (a.kind, a.owner_id)
-      )
-      DELETE FROM task_retention_retired_guards r USING locked l
-      WHERE (r.kind, r.owner_id) = (l.kind, l.owner_id)
-    `);
-  }
-  await tx.execute(sql`
-    WITH expired AS (
-      SELECT owner_id, token FROM task_retention_cleanup_witnesses
-      WHERE expires_at <= ${at}::timestamptz
+export function retiredTaskRetentionGuardsSql(limit: number) {
+  return sql`
+    SELECT r.kind, r.owner_id, g.guard_tid
+    FROM (
+      SELECT kind, owner_id
+      FROM task_retention_retired_guards
+      ORDER BY kind, owner_id
+      LIMIT ${limit}
+    ) r
+    CROSS JOIN LATERAL (
+      SELECT g.ctid::text AS guard_tid
+      FROM task_retention_guards g
+      WHERE (g.kind, g.owner_id) = (r.kind, r.owner_id)
+      FOR UPDATE SKIP LOCKED
+    ) g
+  `;
+}
+
+export function expiredTaskRetentionCleanupWitnessesSql(limit: number, at?: Date) {
+  return sql`
+    DELETE FROM task_retention_cleanup_witnesses
+    WHERE ctid = ANY(ARRAY(
+      SELECT ctid FROM task_retention_cleanup_witnesses
+      WHERE expires_at <= ${at ? sql`${at}::timestamptz` : sql`statement_timestamp()`}
       ORDER BY expires_at, owner_id, token
       LIMIT ${limit}
       FOR UPDATE SKIP LOCKED
-    )
-    DELETE FROM task_retention_cleanup_witnesses w USING expired e
-    WHERE (w.owner_id, w.token) = (e.owner_id, e.token)
-  `);
+    ))
+  `;
+}
+
+/** Separate maintenance transaction; never scan live owners or wait on a gate/enrollment. */
+export async function reapTaskRetentionProofRows(
+  tx: Tx,
+  { at, limit }: { at?: Date; limit: number },
+): Promise<void> {
+  const retired = await tx.execute<{
+    kind: RetentionGuardKind;
+    owner_id: string;
+    guard_tid: string;
+  }>(retiredTaskRetentionGuardsSql(limit));
+  if (retired.rows.length > 0) {
+    // The guard lock serializes with seeding and new retirements. Recheck
+    // absence and resolve the retirement tuple in a fresh snapshot in case
+    // the owner was recreated and retired again before we locked its guard.
+    await tx.execute(sql`
+      WITH locked AS MATERIALIZED (
+        SELECT * FROM jsonb_to_recordset(${JSON.stringify(retired.rows)}::jsonb)
+          AS r(kind text, owner_id text, guard_tid tid)
+        LIMIT ${limit}
+      ), removed AS (
+        DELETE FROM task_retention_guards
+        WHERE ctid = ANY(ARRAY(
+          SELECT r.guard_tid FROM locked r
+          WHERE (r.kind = 'task' AND (SELECT 1 FROM tasks t WHERE t.id = r.owner_id LIMIT 1) IS NULL)
+             OR (r.kind = 'project' AND (SELECT 1 FROM projects p WHERE p.id = r.owner_id LIMIT 1) IS NULL)
+        ))
+      )
+      DELETE FROM task_retention_retired_guards
+      WHERE ctid = ANY(ARRAY(
+        SELECT r.ctid FROM locked l
+        CROSS JOIN LATERAL (
+          SELECT q.ctid FROM task_retention_retired_guards q
+          WHERE (q.kind, q.owner_id) = (l.kind, l.owner_id)
+          LIMIT 1
+        ) r
+      ))
+    `);
+  }
+  await tx.execute(expiredTaskRetentionCleanupWitnessesSql(limit, at));
 }

@@ -100,16 +100,20 @@ export function documentAttachmentPinsSql(
         sql`, `,
       )})`
     : sql``;
+  // Keep the two probes correlated to the candidate identity. An EXISTS
+  // under the OR can become a hash of the entire active attachment branch.
   return sql`(
-    EXISTS (
-      SELECT 1 FROM ${taskAttachments}
+    (
+      SELECT true FROM ${taskAttachments}
       WHERE ${taskAttachments.documentId} = ${documentId}
         AND ${activeDocumentTaskAttachmentSql(taskAttachments)} ${outsideDeletion}
-    ) OR EXISTS (
-      SELECT 1 FROM ${taskAttachments}
+      LIMIT 1
+    ) IS NOT NULL OR (
+      SELECT true FROM ${taskAttachments}
       WHERE ${taskAttachments.observationDocumentId} = ${documentId}
         AND ${activeObservationAttachmentSql()} ${outsideDeletion}
-    )
+      LIMIT 1
+    ) IS NOT NULL
   )`;
 }
 
