@@ -1,9 +1,17 @@
+import { offlineBackfill } from "@/server/git/offline-backfill";
+import { digest, originalPatAuthority, originalWebhookRemote } from "@/server/git/legacy-authority";
+import { rotateAppSecrets } from "@/server/app-secrets/rotate";
+import { insertTaskWithBaselineState } from "../helpers/postgres-task-state";
 import { resolveTargetConnection } from "@/server/git/connection";
 import { eq } from "drizzle-orm";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { gitTokenBinding } from "@/lib/sealed-secret";
 import {
   accounts,
+  projectHookCleanups,
+  projectHookReconciles,
+  projectWebhookRegistrations,
+  agents,
   accountIntegrations,
   accountIntegrationProjects,
   projectGitRemotes,
@@ -20,7 +28,7 @@ import {
   retireProjectRemote,
   setDefaultProjectRemote,
 } from "@/server/git/project-remotes";
-import { verifiedPatCoverage } from "@/server/git/pat-storage";
+import { verifiedPatCoverage, patSecretTimestamp } from "@/server/git/pat-storage";
 import { repositoryCoordinates, repositoryIdentityKey } from "@/server/git/repo-url";
 import { getEnvelopeWithIdentity, putSealedSecret, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { APP_SECRET_COLUMNS, appSecretColumnRef } from "@/server/app-secrets/columns";
@@ -85,6 +93,7 @@ describePostgres("project remote storage", () => {
       .values(["one", "two"].map((id) => ({ id, slug: id, accountId: owner.accountId })));
   }, 120000);
   afterEach(async () => {
+    vi.unstubAllEnvs();
     await env.destroy();
   });
 
@@ -481,5 +490,403 @@ describePostgres("project remote storage", () => {
     expect(await read()).toEqual([]);
     await db.delete(secrets).where(eq(secrets.id, stored.secretId));
     expect(await read()).toEqual([]);
+  });
+
+  const root = {
+    repoUrl: "https://github.com/team/repo.git",
+    gitProvider: repo.gitProvider,
+    origin: repo.origin,
+    forgeRepoId: "42",
+  };
+  const secondRoot = { ...root, repoUrl: other.repoUrl, forgeRepoId: "43" };
+  const verifiedAt = "2025-01-02T00:00:00.000Z";
+  const empty = { ...owner, projectId: "two", current: null, code: [] };
+  const dry = { mode: "preflight" } as const;
+  async function populated() {
+    const { db } = first;
+    const forgeAutomation = {
+      runtimeId: null,
+      implementWorkflowId: "implement",
+      converseWorkflowId: "converse",
+      runAsUserId: "owner",
+      provider: root.gitProvider,
+      connectionKey: "pat:one",
+      host: "github.com",
+      repositoryId: "42",
+    };
+    const ciphertext = encryptAppSecret(
+      { table: "projects", column: "webhook_secret_ciphertext", rowId: "one" },
+      "hook-value",
+    );
+    await db
+      .update(projects)
+      .set({
+        repoUrl: root.repoUrl,
+        gitProvider: root.gitProvider,
+        forgeRepoId: "42",
+        defaultBranch: "main",
+        gitTokenLogin: "member",
+        webhookId: "17",
+        webhookSecret: ciphertext,
+        webhookEventsVersion: 2,
+        webhookCutoverIntegrationId: "app",
+        forgeAutomation,
+      })
+      .where(eq(projects.id, "one"));
+    await db.insert(projectWebhookRegistrations).values({
+      id: "owned",
+      projectId: "one",
+      repoUrl: root.repoUrl,
+      provider: "github",
+      webhookId: "17",
+      state: "retired",
+    });
+    const source = { scope: "project" as const, scopeId: "one", name: SECRET_NAMES.gitToken };
+    await putSealedSecret(db, {
+      accountId: owner.accountId,
+      ...source,
+      ...(await sealTestSecret(db, owner.accountId, "legacy-pat")),
+    });
+    await db.delete(projectHookReconciles);
+    await first.query("update secrets set updated_at='2025-01-01 01:02:03.123456Z'");
+    const [stored] = await db
+      .select({ secret: secrets, stamp: patSecretTimestamp() })
+      .from(secrets);
+    if (!stored) throw new Error("Missing token");
+    const {
+      id,
+      kid,
+      bindPurpose,
+      bindTarget,
+      bindLabel,
+      ciphertext: sealed,
+      last4,
+    } = stored.secret;
+    const pat = {
+      slot: "project/git_token",
+      secretId: id,
+      updatedAt: stored.stamp,
+      sealedDigest: digest([kid, bindPurpose, bindTarget, bindLabel, sealed, last4]),
+      owner: { login: "member", email: null },
+      expiresAt: null,
+      tokenRepository: true,
+      tokenWrite: true,
+      principalPush: true,
+    };
+    const proof = { ...owner, current: { ...root, webhookId: "17", verifiedAt, pat }, code: [] };
+    const manifest = { snapshotId: "backup", projects: [proof, empty] };
+    return { proof, manifest, source, stored, ciphertext, forgeAutomation };
+  }
+
+  it("resumes only intact checkpoints, rebinds hooks and preserves the exact original authority", async () => {
+    const { db } = first;
+    const { proof, source, stored, ciphertext, forgeAutomation } = await populated();
+    await db
+      .update(projects)
+      .set({
+        repoUrl: other.repoUrl,
+        gitProvider: repo.gitProvider,
+        forgeRepoId: "43",
+        defaultBranch: "prod",
+      })
+      .where(eq(projects.id, "two"));
+    const manifest = {
+      snapshotId: "backup",
+      projects: [
+        proof,
+        { ...empty, current: { ...secondRoot, webhookId: null, verifiedAt, pat: null } },
+      ],
+    };
+    const report = await offlineBackfill(db, manifest, dry);
+    expect(report).toMatchObject({ projects: 2, remotes: 2, pats: 1 });
+    expect(await db.select().from(projectGitRemotes)).toEqual([]);
+    expect(await db.select().from(accountIntegrations)).toEqual([]);
+    const legacy = await getEnvelopeWithIdentity(db, source);
+    if (!legacy) throw new Error("missing legacy secret");
+    const witness = {
+      ...owner,
+      provider: root.gitProvider,
+      repoUrl: "https://github.com/Team/Repo",
+      forgeRepoId: "42",
+      secretId: legacy.secretId,
+      secretUpdatedAt: legacy.secretUpdatedAt,
+    };
+    expect(witness.secretUpdatedAt).toBe("2025-01-01T01:02:03.123Z");
+    const apply = { mode: "apply", baseline: report.baseline, cutoverReady: true } as const;
+    const verify = { mode: "verify", baseline: report.baseline } as const;
+    await expect(offlineBackfill(db, manifest, { ...apply, cutoverReady: false })).rejects.toThrow(
+      "acknowledged",
+    );
+    await expect(offlineBackfill(db, manifest, { ...apply, baseline: "invalid" })).rejects.toThrow(
+      "baseline",
+    );
+    await expect(
+      offlineBackfill(db, manifest, {
+        ...apply,
+        onCommit() {
+          throw new Error("interrupted");
+        },
+      }),
+    ).rejects.toThrow("interrupted");
+    await expect(offlineBackfill(db, manifest, verify)).rejects.toThrow("missing checkpoint");
+    const replacement = await sealTestSecret(db, owner.accountId, "other-token");
+    await db
+      .update(secrets)
+      .set({ ciphertext: replacement.envelope.enc + "." + replacement.envelope.ct });
+    await expect(offlineBackfill(db, manifest, apply)).rejects.toThrow("PAT proof");
+    await db.update(secrets).set({ ciphertext: stored.secret.ciphertext });
+    expect(await offlineBackfill(db, manifest, apply)).toEqual(report);
+    expect(await offlineBackfill(db, manifest, apply)).toEqual(report);
+    expect(await offlineBackfill(db, manifest, verify)).toEqual(report);
+    expect(await getEnvelopeWithIdentity(db, source)).toBeNull();
+    const remote = await originalWebhookRemote(db, owner);
+    if (!remote?.webhookSecret) throw new Error("missing hook");
+    expect(remote).toMatchObject({
+      name: "origin",
+      webhookId: "17",
+      webhookEventsVersion: 2,
+      webhookCutoverIntegrationId: "app",
+      forgeAutomation,
+    });
+    expect(remote.webhookSecret).not.toEqual(ciphertext);
+    const ref = {
+      table: "project_git_remotes",
+      column: "webhook_secret_ciphertext",
+      rowId: remote.id,
+    };
+    expect(() => decryptAppSecret(ref, ciphertext)).toThrow();
+    expect(decryptAppSecret(ref, remote.webhookSecret)).toBe("hook-value");
+    const [integration] = await db.select().from(accountIntegrations);
+    if (!integration) throw new Error("missing integration");
+    const accountIntegrationId = integration.id;
+    expect(integration.accessMode).toBe("selected_projects");
+    expect(await db.select().from(accountIntegrationProjects)).toEqual([
+      { ...owner, accountIntegrationId },
+    ]);
+    expect(await verifiedPatCoverage(db, owner.accountId, integration.id)).toEqual([
+      expect.objectContaining({ forgeRepoId: "42", repoUrl: root.repoUrl }),
+    ]);
+    const slot = {
+      scope: "account" as const,
+      scopeId: integration.id,
+      name: SECRET_NAMES.gitPatToken,
+    };
+    expect(await db.select().from(secrets)).toEqual([{ ...stored.secret, ...slot }]);
+    expect(await getEnvelopeWithIdentity(db, slot)).toEqual({
+      ...legacy,
+      secretUpdatedAt: stored.stamp,
+    });
+    await db
+      .insert(accountIntegrationProjects)
+      .values({ ...owner, projectId: "two", accountIntegrationId });
+    await expect(offlineBackfill(db, manifest, verify)).rejects.toThrow("PAT checkpoint");
+    await db
+      .delete(accountIntegrationProjects)
+      .where(eq(accountIntegrationProjects.projectId, "two"));
+    await db.update(accountIntegrations).set({ accessMode: "all_projects" });
+    await expect(offlineBackfill(db, manifest, verify)).rejects.toThrow("PAT checkpoint");
+    await db.update(accountIntegrations).set({ accessMode: "selected_projects" });
+    const sibling = await db.transaction((tx) => insertProjectRemote(tx, other));
+    await db.transaction((tx) => setDefaultProjectRemote(tx, sibling));
+    expect(await originalWebhookRemote(db, owner)).toMatchObject({
+      id: remote.id,
+      isDefault: false,
+      webhookId: "17",
+      webhookSecret: remote.webhookSecret,
+    });
+    expect(await originalWebhookRemote(db, { ...owner, accountId: "other" })).toBeNull();
+    expect(await originalPatAuthority(db, witness)).toEqual({
+      remoteId: remote.id,
+      integrationId: integration.id,
+    });
+    for (const diff of [
+      { accountId: "other" },
+      { projectId: "two" },
+      { forgeRepoId: "41" },
+      { repoUrl: other.repoUrl },
+      { repoUrl: other.repoUrl, forgeRepoId: "43" },
+    ]) {
+      expect(await originalPatAuthority(db, { ...witness, ...diff })).toBeNull();
+    }
+    vi.stubEnv(
+      "APP_SECRETS_KEYRING",
+      "rotated:" + "54".repeat(32) + "," + process.env.APP_SECRETS_KEYRING,
+    );
+    await rotateAppSecrets(db);
+    const rotated = await originalWebhookRemote(db, owner);
+    expect(rotated?.webhookSecret).toMatch(/^as1\.rotated\./);
+    expect(decryptAppSecret(ref, rotated?.webhookSecret ?? "")).toBe("hook-value");
+    await putSealedSecret(db, { accountId: owner.accountId, ...slot, ...replacement });
+    expect(await originalPatAuthority(db, witness)).toBeNull();
+  });
+
+  it("blocks old cleanup, stale or read-only PAT proof, cross-account changes and invalid clone roots", async () => {
+    const { db } = first;
+    const { manifest, proof } = await populated();
+    const pat = proof.current.pat;
+    for (const diff of [
+      { tokenWrite: false },
+      { tokenRepository: false },
+      { principalPush: false },
+      { updatedAt: "2025-01-01T01:02:03.123457Z" },
+      { sealedDigest: "0".repeat(64) },
+      { secretId: "another" },
+    ]) {
+      await expect(
+        offlineBackfill(
+          db,
+          {
+            ...manifest,
+            projects: [
+              { ...proof, current: { ...proof.current, pat: { ...pat, ...diff } } },
+              empty,
+            ],
+          },
+          dry,
+        ),
+      ).rejects.toThrow();
+    }
+    await db.update(secrets).set({ accountId: "other" });
+    await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("account");
+    await db.update(secrets).set({ accountId: owner.accountId });
+    await db.update(projectWebhookRegistrations).set({ state: "ready" });
+    await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("hook registration");
+    await db.update(projectWebhookRegistrations).set({ state: "retired" });
+    await db.insert(projectHookCleanups).values({
+      ...owner,
+      id: "cleanup",
+      provider: "github",
+      repoUrl: other.repoUrl,
+      hookId: "12",
+    });
+    await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("hook cleanup");
+    await db.update(projectHookCleanups).set({ completedAt: new Date(), outcome: "deleted" });
+    await first.query(
+      "insert into pr_reconciles(id,project_id,repo_id,pr_number,generation) values ('pr','one','43',1,1)",
+    );
+    await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("PR reconcile");
+    await first.query("update pr_reconciles set reconciled_generation=generation");
+    for (const repoUrl of [...invalidUrls, "https://gitlab.example/team/repo/issues/123"]) {
+      await db.update(projects).set({ repoUrl }).where(eq(projects.id, "one"));
+      await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("project identity mismatch");
+    }
+    expect(await db.select().from(accountIntegrations)).toEqual([]);
+    expect(await db.select().from(projectGitRemotes)).toEqual([]);
+  });
+  it("pins only proven Code, keeps PR and checkout branches distinct and retires only settled history", async () => {
+    const { db } = first;
+    await db
+      .update(projects)
+      .set({
+        repoUrl: root.repoUrl,
+        gitProvider: root.gitProvider,
+        forgeRepoId: "42",
+        defaultBranch: "trunk",
+      })
+      .where(eq(projects.id, "one"));
+    const fixture = { ...owner, userId: "member", roleId: "role", workflowId: "workflow" };
+    await first.query(
+      "insert into users(id,name,email) values ('member','member','owner@example.org')",
+    );
+    await first.query(
+      "insert into roles(id,project_id,name,description,system_prompt,agent) values ('role','one','role','','','{}')",
+    );
+    await first.query(
+      "insert into workflows(id,project_id,name,coordinator_role_id) values ('workflow','one','workflow','role')",
+    );
+    const live = await insertTaskWithBaselineState(first, fixture, { number: 1 });
+    const past = await insertTaskWithBaselineState(first, fixture, { number: 2 });
+    const scratch = await insertTaskWithBaselineState(first, fixture, { number: 3 });
+    await db.update(tasks).set({ deliveryCode: "not_required" }).where(eq(tasks.id, scratch));
+    const target = {
+      kind: "trigger_pr_head",
+      repository: {
+        repoUrl: "https://github.com/Team/Repo",
+        forgeRepoId: "42",
+        provider: "github",
+      },
+      branch: "feature/foo",
+      baseBranch: "main",
+      initialHeadSha: "a".repeat(40),
+    };
+    await first.query(
+      "update tasks set code_target=$1::jsonb, base_branch='override' where id=$2",
+      [JSON.stringify(target), live],
+    );
+    const agent = {
+      roleId: "role",
+      state: "idle" as const,
+      agentConfig: { type: "claude" as const, model: "sonnet" },
+      worktreePath: "",
+      branchName: "local",
+      wireName: "worker",
+    };
+    const snap = {
+      kind: "git" as const,
+      projectId: "one",
+      repoUrl: root.repoUrl,
+      gitProvider: root.gitProvider,
+      readOnly: false,
+      defaultBranch: "old-default",
+    };
+    await db.insert(agents).values([
+      { ...agent, taskId: live, executionRepo: snap },
+      {
+        ...agent,
+        taskId: scratch,
+        executionRepo: { ...snap, projectId: "two", readOnly: true, repoUrl: other.repoUrl },
+      },
+    ]);
+    const current = { ...root, webhookId: null, verifiedAt, pat: null };
+    const code = [
+      { ...root, taskId: live, defaultBranch: "old-default", settled: false },
+      { ...secondRoot, taskId: past, defaultBranch: "historical-default", settled: true },
+    ];
+    const manifest = { snapshotId: "backup", projects: [{ ...owner, current, code }, empty] };
+    await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("unsettled");
+    await first.query(
+      "update task_states set phase='closed', outcome='success',closure_cause='user',finished_at=now() where task_id=$1",
+      [past],
+    );
+    await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("reopenable");
+    await first.query("update task_states set outcome='abandoned' where task_id=$1", [past]);
+    const reused = structuredClone(manifest);
+    for (const p of reused.projects)
+      for (const item of p.code) if (item.taskId === past) item.repoUrl = root.repoUrl;
+    await expect(offlineBackfill(db, reused, dry)).rejects.toThrow("reused");
+    for (const diff of [{ projectId: "two" }, { repoUrl: other.repoUrl }]) {
+      await db
+        .update(agents)
+        .set({ executionRepo: { ...snap, ...diff } })
+        .where(eq(agents.taskId, live));
+      await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("writable execution");
+    }
+    await db.update(agents).set({ executionRepo: snap }).where(eq(agents.taskId, live));
+    const report = await offlineBackfill(db, manifest, dry);
+    expect(report).toMatchObject({ projects: 2, remotes: 2, pats: 0, tasks: 3, pins: 2 });
+    await db.update(tasks).set({ baseBranch: "drift" }).where(eq(tasks.id, live));
+    const apply = { mode: "apply", baseline: report.baseline, cutoverReady: true } as const;
+    await expect(offlineBackfill(db, manifest, apply)).rejects.toThrow("baseline");
+    await db.update(tasks).set({ baseBranch: "override" }).where(eq(tasks.id, live));
+    const before = await db.select().from(tasks).orderBy(tasks.id);
+    await offlineBackfill(db, manifest, apply);
+    const origin = await originalWebhookRemote(db, owner);
+    const [historical] = await db
+      .select()
+      .from(projectGitRemotes)
+      .where(eq(projectGitRemotes.state, "retired"));
+    expect(historical).toMatchObject({
+      isDefault: false,
+      defaultBranch: "historical-default",
+      repoUrl: other.repoUrl,
+    });
+    expect(origin).toMatchObject({ defaultBranch: "trunk", isDefault: true });
+    expect(await db.select().from(tasks).orderBy(tasks.id)).toEqual(
+      before.map((row) => ({
+        ...row,
+        remoteId: row.id === live ? origin?.id : row.id === past ? historical?.id : null,
+      })),
+    );
+    expect(await originalWebhookRemote(db, empty)).toBeNull();
   });
 });

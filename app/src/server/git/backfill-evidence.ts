@@ -1,0 +1,278 @@
+import { eq, sql } from "drizzle-orm";
+import { z } from "zod";
+import { normalizeBranchName } from "@/lib/git-ref";
+import type { AppDb } from "@/server/db/client";
+import { taskCodeTargetSchema, gitPatConfigSchema } from "@/server/db/json-types";
+import {
+  agents,
+  artifacts,
+  gitPushRequests as pushes,
+  tasks,
+  taskStates,
+} from "@/server/db/schema";
+import { digest, legacyOriginId, matchesClone } from "./legacy-authority";
+import { repositoryCoordinates, pullRequestBelongsToRepository } from "./repo-url";
+import { forgeSourceSchema } from "./source-authority-schema";
+
+export type Tx = Parameters<Parameters<AppDb["transaction"]>[0]>[0];
+export class BackfillBlock extends Error {}
+// oxlint-disable-next-line typescript/no-restricted-types -- Assertion narrows arbitrary optional values without exposing them.
+export function requireEvidence(ok: unknown, reason: string, id: string): asserts ok {
+  if (!ok) throw new BackfillBlock(JSON.stringify({ reason, id }));
+}
+
+const id = z.string().min(1);
+const root = z.strictObject({
+  repoUrl: id,
+  origin: id,
+  gitProvider: z.enum(["github", "gitlab"]),
+  forgeRepoId: z.string().regex(/^[1-9][0-9]{0,19}$/),
+});
+const project = z.strictObject({
+  projectId: id,
+  accountId: id,
+  current: root
+    .extend({
+      verifiedAt: z.iso.datetime(),
+      webhookId: id.nullable(),
+      pat: z
+        .strictObject({
+          slot: z.literal("project/git_token"),
+          secretId: id,
+          updatedAt: z.iso.datetime({ precision: 6 }),
+          sealedDigest: z.string().regex(/^[a-f0-9]{64}$/),
+          owner: gitPatConfigSchema.shape.owner,
+          expiresAt: z.iso.datetime().nullable(),
+          tokenRepository: z.literal(true),
+          tokenWrite: z.literal(true),
+          principalPush: z.literal(true),
+        })
+        .nullable(),
+    })
+    .nullable(),
+  code: z.array(root.extend({ taskId: id, defaultBranch: id, settled: z.boolean() })),
+});
+export const evidenceSchema = z.strictObject({ snapshotId: id, projects: z.array(project) });
+export type Evidence = z.infer<typeof project>;
+
+export function validateRoot(input: z.infer<typeof root>, defaultBranch: string, subject: string) {
+  let repo;
+  try {
+    repo = repositoryCoordinates(input.repoUrl);
+  } catch {
+    throw new BackfillBlock(JSON.stringify({ reason: "invalid clone URL", id: subject }));
+  }
+  const branch = normalizeBranchName(defaultBranch);
+  requireEvidence(
+    input.repoUrl === repo.repoUrl &&
+      input.origin === repo.origin &&
+      input.gitProvider === repo.gitProvider &&
+      branch.ok &&
+      branch.value === defaultBranch,
+    "invalid clone or default",
+    subject,
+  );
+  return { ...repo, forgeRepoId: input.forgeRepoId, defaultBranch };
+}
+export type Root = ReturnType<typeof validateRoot>;
+
+export async function planPins(tx: Tx, evidence: Evidence, current: Root | null) {
+  const { accountId, projectId } = evidence;
+  const rows = await tx
+    .select({
+      id: tasks.id,
+      remoteId: tasks.remoteId,
+      delivery: tasks.deliveryCode,
+      codeTarget: tasks.codeTarget,
+      baseBranch: tasks.baseBranch,
+      archived: tasks.errorArchivedAt,
+      phase: taskStates.phase,
+      outcome: taskStates.outcome,
+      outstanding: sql<boolean>`exists(select from task_effects e where e.task_id = ${tasks.id} and e.state <> 'succeeded')
+   or exists(select from task_results r where r.task_id = ${tasks.id} and r.state='open')
+   or exists(select from task_agent_resume_owners o where o.task_id = ${tasks.id})`,
+    })
+    .from(tasks)
+    .leftJoin(taskStates, eq(taskStates.taskId, tasks.id))
+    .where(eq(tasks.projectId, projectId))
+    .orderBy(tasks.id);
+  const executions = await tx
+    .select({
+      taskId: agents.taskId,
+      id: agents.id,
+      project: agents.executionProjectId,
+      repo: agents.executionRepo,
+      branch: agents.branchName,
+    })
+    .from(agents)
+    .innerJoin(tasks, eq(tasks.id, agents.taskId))
+    .where(eq(tasks.projectId, projectId))
+    .orderBy(agents.id);
+  const requests = await tx
+    .select({
+      taskId: pushes.taskId,
+      id: pushes.id,
+      project: pushes.projectId,
+      url: pushes.repoUrl,
+      provider: pushes.gitProvider,
+      forgeId: pushes.forgeRepoId,
+      branch: pushes.branch,
+      defaultBranch: pushes.defaultBranch,
+      state: pushes.state,
+    })
+    .from(pushes)
+    .innerJoin(tasks, eq(tasks.id, pushes.taskId))
+    .where(eq(tasks.projectId, projectId))
+    .orderBy(pushes.id);
+  const refs = await tx
+    .select({
+      taskId: artifacts.taskId,
+      id: artifacts.id,
+      project: artifacts.projectId,
+      repository: sql<object | null>`${artifacts.refData}->'repository'`,
+      prUrl: artifacts.prUrl,
+      pending: sql<boolean>`${artifacts.ciNextCheckAt} is not null or ${artifacts.ciClaimToken} is not null
+       or ${artifacts.mergeabilityNextCheckAt} is not null or ${artifacts.mergeabilityClaimToken} is not null`,
+    })
+    .from(artifacts)
+    .innerJoin(tasks, eq(tasks.id, artifacts.taskId))
+    .where(eq(tasks.projectId, projectId))
+    .orderBy(artifacts.id);
+  const proofs = new Map(evidence.code.map((p) => [p.taskId, p]));
+  requireEvidence(proofs.size === evidence.code.length, "duplicate task", projectId);
+  const history = new Map<string, Root>();
+  const roots = new Map<string, Root>();
+  const identities = new Map<string, string>();
+  function reserve(repo: Root, subject: string) {
+    const key = JSON.stringify([repo.origin, repo.gitProvider, repo.forgeRepoId]);
+    const prior = roots.get(repo.repoUrlKey);
+    requireEvidence(
+      !prior ||
+        (prior.forgeRepoId === repo.forgeRepoId &&
+          matchesClone(prior, repo.repoUrl, repo.gitProvider)),
+      "ambiguous or reused URL",
+      subject,
+    );
+    requireEvidence(
+      !identities.has(key) || identities.get(key) === repo.repoUrlKey,
+      "conflicting repository paths",
+      subject,
+    );
+    roots.set(repo.repoUrlKey, repo);
+    identities.set(key, repo.repoUrlKey);
+  }
+  if (current) reserve(current, projectId);
+  const pins = new Map<string, string>();
+  const byAgent = Map.groupBy(executions, (x) => x.taskId);
+  const byPush = Map.groupBy(requests, (x) => x.taskId);
+  const byArtifact = Map.groupBy(refs, (x) => x.taskId);
+  for (const task of rows) {
+    const { id } = task;
+    const proof = proofs.get(id);
+    requireEvidence(
+      (task.delivery === "required") === !!proof,
+      "missing or unexpected task proof",
+      id,
+    );
+    proofs.delete(id);
+    const repo = proof ? validateRoot(proof, proof.defaultBranch, id) : null;
+    if (task.codeTarget !== null) {
+      const target = taskCodeTargetSchema.safeParse(task.codeTarget);
+      requireEvidence(repo && target.success, "invalid code target", id);
+      const frozen = target.data.repository;
+      requireEvidence(
+        matchesClone(repo, frozen.repoUrl, frozen.provider) &&
+          (frozen.forgeRepoId === null || frozen.forgeRepoId === repo.forgeRepoId),
+        "code target mismatch",
+        id,
+      );
+    }
+    for (const a of byAgent.get(id) ?? []) {
+      const snap = a.repo;
+      if (snap === null) continue;
+      requireEvidence(typeof snap.readOnly === "boolean", "invalid snapshot", id);
+      if (snap.readOnly) continue;
+      requireEvidence(
+        snap.projectId === projectId &&
+          (!a.project || a.project === projectId) &&
+          (repo
+            ? snap.kind === "git" && matchesClone(repo, snap.repoUrl, snap.gitProvider)
+            : snap.kind === "scratch"),
+        "writable execution mismatch",
+        id,
+      );
+    }
+    const taskPushes = byPush.get(id) ?? [];
+    for (const p of taskPushes)
+      requireEvidence(
+        repo &&
+          p.project === projectId &&
+          matchesClone(repo, p.url, p.provider) &&
+          (p.forgeId === null || p.forgeId === repo.forgeRepoId),
+        "push mismatch",
+        id,
+      );
+    const taskRefs = byArtifact.get(id) ?? [];
+    for (const ref of taskRefs) {
+      if (ref.prUrl !== null)
+        requireEvidence(
+          repo && pullRequestBelongsToRepository(ref.prUrl, repo.repoUrl, repo.gitProvider),
+          "PR link mismatch",
+          id,
+        );
+      if (ref.repository === null) continue;
+      const source = forgeSourceSchema.safeParse(ref.repository);
+      requireEvidence(
+        repo &&
+          source.success &&
+          (ref.project === null || ref.project === projectId) &&
+          source.data.provider === repo.gitProvider &&
+          source.data.host === new URL(repo.origin).host &&
+          source.data.forgeRepoId === repo.forgeRepoId,
+        "artifact mismatch",
+        id,
+      );
+    }
+    if (!repo) continue;
+    reserve(repo, id);
+    if (current?.repoUrlKey === repo.repoUrlKey) {
+      pins.set(id, legacyOriginId(evidence));
+      continue;
+    }
+    requireEvidence(
+      proof?.settled &&
+        task.phase === "closed" &&
+        (task.outcome === "abandoned" || (task.outcome === "error" && task.archived)) &&
+        !task.outstanding &&
+        !taskRefs.some((ref) => ref.pending) &&
+        taskPushes.every((p) => p.state === "succeeded" || p.state === "failed"),
+      "unsettled or reopenable old target",
+      id,
+    );
+    const remoteId = digest([
+      "legacy-history-v1",
+      accountId,
+      projectId,
+      repo.origin,
+      repo.gitProvider,
+      repo.forgeRepoId,
+      repo.repoUrlKey,
+    ]);
+    const prior = history.get(remoteId);
+    requireEvidence(
+      !prior || prior.defaultBranch === repo.defaultBranch,
+      "conflicting historical default",
+      id,
+    );
+    history.set(remoteId, repo);
+    pins.set(id, remoteId);
+  }
+  requireEvidence(!proofs.size, "unknown task", projectId);
+  const inventory = digest([
+    rows.map((row) => ({ ...row, remoteId: pins.get(row.id) ?? null })),
+    executions,
+    requests,
+    refs,
+  ]);
+  return { inventory, history, pins, rows };
+}
