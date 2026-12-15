@@ -1,4 +1,8 @@
-import { forgeSeedTargetsQuery } from "../forge/loop-seeds";
+import { forgeSeedTargetsQuery, listRemoteForgeSeedTargets } from "../forge/loop-seeds";
+import { forgeConnectionKey } from "../forge/contracts";
+import { lockForgeRemoteAuthority } from "../forge/remote-authority";
+import { lockRemoteCoverage } from "@/server/git/remote-connection";
+import { initializeForgeRepositoryDefault } from "./forge-defaults";
 import { slackSeedTargetsQuery } from "../slack/loop-seeds";
 import type {
   TasklessExpiryCandidate,
@@ -19,7 +23,7 @@ import { getIntegrationProvider, listIntegrationProviders, type SeedTarget } fro
 
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { integrationLoopSeedDemands, integrationLoopSeedStates } from "@/server/db/schema";
-import { seedTargetPendingSql, LOOP_SEED_SCHEMA_VERSION } from "./seed-state";
+import { seedTargetPendingSql, seedTargetStorageKey, LOOP_SEED_SCHEMA_VERSION } from "./seed-state";
 
 class SeedPublicationDeferredError extends Error {
   constructor() {
@@ -33,9 +37,25 @@ export async function seedLoopsForBinding(tx: Tx, target: SeedTarget): Promise<v
   await assertNormalWorkProjectAuthorityHeld(tx, target.projectId);
   const provider = getIntegrationProvider(target.connection.provider);
   const version = provider.seedCatalogVersion;
+  const { remoteAuthority } = target;
+  const storageKey = seedTargetStorageKey(target);
+  if (
+    remoteAuthority &&
+    (remoteAuthority.accountId !== target.connection.accountId ||
+      remoteAuthority.anchor.projectId !== target.projectId ||
+      remoteAuthority.provider !== target.connection.provider ||
+      forgeConnectionKey(remoteAuthority.provider, remoteAuthority.config) !==
+        target.connection.connectionKey ||
+      !(await lockForgeRemoteAuthority(tx, remoteAuthority, {
+        coverageHeld: true,
+        activation: "enabled",
+      })))
+  )
+    throw new SeedPublicationDeferredError();
   const publish = async () => {
     if ((await provider.seedLoops?.(tx, target)) !== "published")
       throw new SeedPublicationDeferredError();
+    if (remoteAuthority) await initializeForgeRepositoryDefault(tx, remoteAuthority);
   };
   if (version === undefined) {
     await publish();
@@ -49,14 +69,14 @@ export async function seedLoopsForBinding(tx: Tx, target: SeedTarget): Promise<v
       and(
         eq(integrationLoopSeedDemands.projectId, target.projectId),
         eq(integrationLoopSeedDemands.provider, target.connection.provider),
-        eq(integrationLoopSeedDemands.connectionKey, target.connection.connectionKey),
+        eq(integrationLoopSeedDemands.connectionKey, storageKey),
       ),
     );
   const previous = await tx.execute<{ previous: string | null }>(sql`
     SELECT current_setting('unc.loop_seed_target', true) AS previous`);
   await tx.execute(sql`SELECT set_config('unc.loop_seed_target',
     jsonb_build_array(${target.projectId}::text, ${target.connection.provider}::text,
-      ${target.connection.connectionKey}::text)::text, true)`);
+      ${storageKey}::text)::text, true)`);
   await publish();
   await tx.execute(
     sql`SELECT set_config('unc.loop_seed_target', ${previous.rows[0]?.previous ?? ""}, true)`,
@@ -70,7 +90,7 @@ export async function seedLoopsForBinding(tx: Tx, target: SeedTarget): Promise<v
     .values({
       projectId: target.projectId,
       provider: target.connection.provider,
-      connectionKey: target.connection.connectionKey,
+      connectionKey: storageKey,
       schemaVersion: LOOP_SEED_SCHEMA_VERSION,
       catalogVersion: version,
     })
@@ -155,6 +175,8 @@ export async function reconcileIntegrationLoopSeeds(
     maxPages?: number;
     maxMs?: number;
     progress?: SeedRecoveryProgress;
+    /** Explicit staged Forge lane; keep scalar Forge and Slack on their own job. */
+    mode?: "scalar" | "remote-forge" | "slack";
   } = {},
 ): Promise<{ attempted: number; failed: number }> {
   const limit = options.pageSize ?? 25;
@@ -168,7 +190,12 @@ export async function reconcileIntegrationLoopSeeds(
   const progress = options.progress ?? { providerIndex: 0 };
   if (progress.done) Object.assign(progress, { providerIndex: 0, cursor: undefined, done: false });
   const providers = listIntegrationProviders().filter(
-    (p) => p.listSeedTargets !== undefined && p.seedLoops !== undefined,
+    (p) =>
+      p.listSeedTargets !== undefined &&
+      p.seedLoops !== undefined &&
+      (options.mode === "remote-forge"
+        ? p.id === "github" || p.id === "gitlab"
+        : options.mode !== "slack" || p.id === "slack"),
   );
   let attempted = 0,
     failed = 0,
@@ -182,7 +209,11 @@ export async function reconcileIntegrationLoopSeeds(
     if (!provider?.listSeedTargets) break;
     if (!progress.pending) {
       try {
-        const page = await provider.listSeedTargets(db, { cursor: progress.cursor, limit });
+        const pageInput = { cursor: progress.cursor, limit };
+        const page =
+          options.mode === "remote-forge" && (provider.id === "github" || provider.id === "gitlab")
+            ? await listRemoteForgeSeedTargets(db, provider.id, pageInput)
+            : await provider.listSeedTargets(db, pageInput);
         options.signal?.throwIfAborted();
         pages++;
         progress.pending = page.targets;
@@ -205,26 +236,28 @@ export async function reconcileIntegrationLoopSeeds(
       const target = progress.pending.shift();
       if (!target) break;
       visited++;
+      const storageKey = seedTargetStorageKey(target);
       try {
         if (target.connection.provider !== provider.id) throw new Error("invalid_seed_target");
         const entered = await withRoutingMetadataRetry(() =>
           db.transaction(async (tx) => {
             // Nonwaiting and scheduler-only: never wait here while retaining provider owners.
             const lock = await tx.execute<{ locked: boolean }>(sql`SELECT pg_try_advisory_xact_lock(
-            hashtextextended(${seedTargetLockKey(target.projectId, provider.id, target.connection.connectionKey)}, 0)) AS locked`);
+            hashtextextended(${seedTargetLockKey(target.projectId, provider.id, storageKey)}, 0)) AS locked`);
             if (!lock.rows[0]?.locked) return false;
             if (provider.seedCatalogVersion !== undefined) {
               const check = await tx.execute<{ pending: boolean }>(
                 sql`SELECT ${seedTargetPendingSql(
                   target.projectId,
                   provider.id,
-                  target.connection.connectionKey,
+                  storageKey,
                   provider.seedCatalogVersion,
                 )} AS pending`,
               );
               if (!check.rows[0]?.pending) return false;
             }
             options.signal?.throwIfAborted();
+            if (target.remoteAuthority) await lockRemoteCoverage(tx, target.connection.accountId);
             await prepareLoopSeed(tx, target);
             options.signal?.throwIfAborted();
             await seedLoopsForBinding(tx, target);
@@ -249,7 +282,7 @@ export async function reconcileIntegrationLoopSeeds(
             .values({
               projectId: target.projectId,
               provider: provider.id,
-              connectionKey: target.connection.connectionKey,
+              connectionKey: storageKey,
               retryAfter: new Date(Date.now() + 60_000),
             })
             .onConflictDoUpdate({
@@ -286,42 +319,50 @@ export function requestIntegrationLoopSeedReconciliation(): void {
   wakeDueWorkJobs(["integration-loop-seeds"]);
 }
 
-export function createIntegrationLoopSeedJob(db: AppDb): DueWorkPassJob {
+export function createIntegrationLoopSeedJob(
+  db: AppDb,
+  mode: "scalar" | "remote-forge" | "slack" = "scalar",
+): DueWorkPassJob {
   let nextSweep = 0;
   let seenGeneration = -1;
   let running: object | null = null;
   let progress: SeedRecoveryProgress = { providerIndex: 0 };
   return {
     planCases: () =>
-      (["github", "gitlab", "slack"] as const).flatMap((provider) =>
-        (["first", "resume", "project", "settled"] as const).map((variant) => ({
-          key: `integration-loop-seeds:${provider}:${variant}`,
-          selectiveOn:
-            provider === "slack"
-              ? [
-                  "account_integrations.provider",
-                  "project_integrations.account_integration_id",
-                  "project_integrations.project_id",
-                ]
-              : variant === "project"
-                ? ["projects.git_provider", "projects.id"]
-                : ["projects.git_provider"],
-          build: (db: AppDb) => {
-            const input = {
-              limit: 4,
-              cursor: variant === "resume" ? "plan-cursor" : undefined,
-              projectId: variant === "project" ? "plan-project" : undefined,
-              includeSettled: variant === "settled",
-            };
-            return (
-              provider === "slack"
-                ? slackSeedTargetsQuery(db, input, 4)
-                : forgeSeedTargetsQuery(db, provider, input, 4)
-            ).getSQL();
-          },
-        })),
-      ),
-    name: "integration-loop-seeds",
+      mode === "remote-forge"
+        ? []
+        : (["github", "gitlab", "slack"] as const)
+            .filter((p) => mode !== "slack" || p === "slack")
+            .flatMap((provider) =>
+              (["first", "resume", "project", "settled"] as const).map((variant) => ({
+                key: `integration-loop-seeds:${provider}:${variant}`,
+                selectiveOn:
+                  provider === "slack"
+                    ? [
+                        "account_integrations.provider",
+                        "project_integrations.account_integration_id",
+                        "project_integrations.project_id",
+                      ]
+                    : variant === "project"
+                      ? ["projects.git_provider", "projects.id"]
+                      : ["projects.git_provider"],
+                build: (db: AppDb) => {
+                  const input = {
+                    limit: 4,
+                    cursor: variant === "resume" ? "plan-cursor" : undefined,
+                    projectId: variant === "project" ? "plan-project" : undefined,
+                    includeSettled: variant === "settled",
+                  };
+                  return (
+                    provider === "slack"
+                      ? slackSeedTargetsQuery(db, input, 4)
+                      : forgeSeedTargetsQuery(db, provider, input, 4)
+                  ).getSQL();
+                },
+              })),
+            ),
+    name:
+      mode === "remote-forge" ? "integration-remote-forge-loop-seeds" : "integration-loop-seeds",
     pollMs: 1000,
     concurrency: 1,
     claim: async (_connection, options) => {
@@ -342,6 +383,7 @@ export function createIntegrationLoopSeedJob(db: AppDb): DueWorkPassJob {
             const swept = await reconcileIntegrationLoopSeeds(db, {
               progress: nextProgress,
               signal,
+              mode,
             });
             if (signal.aborted) return;
             attempted = swept.attempted;
