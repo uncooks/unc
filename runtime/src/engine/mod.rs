@@ -1915,6 +1915,8 @@ pub struct RuntimeEngine {
     #[cfg(test)]
     spawn_phase_gate: Arc<std::sync::Mutex<Option<SpawnPhaseGate>>>,
     #[cfg(test)]
+    linked_launch_lock_blocked: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
     prewarm_mock: bool,
     #[cfg(test)]
     pub(crate) fail_next_remove_worktree_artifact_cleanup: Arc<AtomicBool>,
@@ -3287,6 +3289,8 @@ impl RuntimeEngine {
             cleanup_artifact_gate: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             spawn_phase_gate: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            linked_launch_lock_blocked: Arc::new(tokio::sync::Notify::new()),
             #[cfg(test)]
             prewarm_mock: false,
             #[cfg(test)]
@@ -12094,7 +12098,7 @@ async fn remove_playwright_cache_relative(cache_dir: &std::path::Path, child: &s
     .await;
 }
 
-/// Revoke unauthorized checkouts before exposing the scratch workspace.
+/// Revoke unauthorized checkouts and reconcile the requested linked repos.
 #[allow(clippy::too_many_arguments)]
 async fn setup_linked_repos(
     stores: &repo::RepoStore,
@@ -12110,7 +12114,7 @@ async fn setup_linked_repos(
     deadline: std::time::Instant,
     reporter: &SignalSender,
     scope: Option<RuntimeFailureScope>,
-) -> Result<()> {
+) -> Result<crate::linked_repos::LinkedRepoReconciler> {
     use crate::linked_repos::LinkedRepoReconciler;
     use crate::types::WorktreeCliError;
 
@@ -12259,19 +12263,7 @@ async fn setup_linked_repos(
             }
         }
     }
-    if cancel.load(Ordering::SeqCst) {
-        return Ok(());
-    }
-    verify_linked_launch(
-        reconciler,
-        repo_locks,
-        filesystem_ops,
-        filesystem_notify,
-        deadline,
-        #[cfg(test)]
-        None,
-    )
-    .await
+    Ok(reconciler)
 }
 
 /// A healthy checkout can share its bare clone with ordinary fetches. Launch
@@ -12279,11 +12271,15 @@ async fn setup_linked_repos(
 async fn verify_linked_launch(
     reconciler: crate::linked_repos::LinkedRepoReconciler,
     repo_locks: &RepoLockMap,
+    cancel: &AtomicBool,
     filesystem_ops: &Arc<AtomicUsize>,
     filesystem_notify: &Arc<tokio::sync::Notify>,
     deadline: std::time::Instant,
     #[cfg(test)] blocked: Option<&tokio::sync::Notify>,
 ) -> Result<()> {
+    if cancel.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     tokio::time::timeout_at(deadline.into(), async {
         let mut reconciler = spawn_filesystem_phase(filesystem_ops, filesystem_notify, move || {
             Ok(reconciler.reopen_for_launch()?)
@@ -12314,10 +12310,30 @@ async fn verify_linked_launch(
                     })
                     .await
                 };
-                Some(acquire.await)
+                let cancelled = async {
+                    loop {
+                        // StopAgent sets the bit before broadcasting on this
+                        // notify, which also wakes on filesystem completion.
+                        let changed = filesystem_notify.notified();
+                        tokio::pin!(changed);
+                        changed.as_mut().enable();
+                        if cancel.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        changed.await;
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    () = cancelled => return Ok(()),
+                    guard = acquire => Some(guard),
+                }
             } else {
                 None
             };
+            if cancel.load(Ordering::SeqCst) {
+                return Ok(());
+            }
             reconciler = spawn_filesystem_phase(filesystem_ops, filesystem_notify, move || {
                 let _guard = guard;
                 returned.verify_launch_claim(&dir, bucket.as_deref())?;
@@ -13864,7 +13880,7 @@ async fn perform_spawn_inner(
         created_scratch_workspace = created_scratch;
         spawn.working_dir = scratch_workspace.clone();
         SpawnPhase::LinkedRepos.set(&phase);
-        setup_linked_repos(
+        let reconciler = setup_linked_repos(
             engine.repo_store()?,
             &scratch_workspace,
             &agent_id.0,
@@ -13878,6 +13894,21 @@ async fn perform_spawn_inner(
             deadline,
             &signal_tx,
             failure_scope,
+        )
+        .await?;
+        #[cfg(test)]
+        wait_spawn_phase_gate(&engine, SpawnPhase::LinkedRepos).await;
+        // A stop while waiting for proof skips verification and reaches the
+        // same prelaunch cancellation checkpoint as other spawn phases.
+        verify_linked_launch(
+            reconciler,
+            &repo_locks,
+            &cancel,
+            &filesystem_ops,
+            &filesystem_notify,
+            deadline,
+            #[cfg(test)]
+            Some(&engine.linked_launch_lock_blocked),
         )
         .await?;
         (None, Some(scratch_workspace.clone()), None, None)
@@ -20823,10 +20854,12 @@ esac
         let blocked = tokio::sync::Notify::new();
         let operations = Arc::new(AtomicUsize::new(0));
         let done = Arc::new(tokio::sync::Notify::new());
+        let cancel = AtomicBool::new(false);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let verification = verify_linked_launch(
             reconciler,
             &locks,
+            &cancel,
             &operations,
             &done,
             deadline,
@@ -20841,6 +20874,103 @@ esac
         verification
             .await
             .expect("a normal fetch releases the store before the launch deadline");
+    }
+
+    #[tokio::test]
+    async fn stop_agent_cancels_linked_launch_while_the_store_is_locked() {
+        let _executors = crate::blocking::isolate_test_executors(4, 4);
+        let volume = tempfile::tempdir().unwrap();
+        let engine = RuntimeEngine::new().with_repos_dir(Some(volume.path().to_owned()));
+        let roots = engine.cleanup_roots.as_ref().unwrap();
+        let id = AgentId::new("linked-launch-stop");
+        let incarnation = uuid::Uuid::new_v4();
+        let scratch = roots
+            .agents
+            .child(&std::path::Path::new(&id.0).join("scratch"), true)
+            .unwrap();
+        roots
+            .runtime_private
+            .child(std::path::Path::new(&id.0), true)
+            .unwrap();
+
+        let source = tempfile::tempdir().unwrap();
+        {
+            let repo = git2::Repository::init_bare(source.path()).unwrap();
+            let tree = repo
+                .find_tree(repo.treebuilder(None).unwrap().write().unwrap())
+                .unwrap();
+            let sig = git2::Signature::now("test", "test@example.com").unwrap();
+            repo.commit(Some("refs/heads/main"), &sig, &sig, "seed", &tree, &[])
+                .unwrap();
+            repo.set_head("refs/heads/main").unwrap();
+        }
+        let binding = repo::RepoBinding::local(source.path()).unwrap();
+        let mut command = mock_spawn_command(&id, 1, incarnation);
+        let Command::SpawnAgent { linked_repos, .. } = &mut command else {
+            unreachable!();
+        };
+        linked_repos.push(LinkedRepo {
+            repo_url: binding.endpoint().into(),
+            verified_owner: crate::types::VerifiedRepoOwner {
+                provider: binding.owner().provider,
+                forge_origin: binding.owner().forge_origin.clone(),
+                repository_id: binding.owner().repository_id.clone(),
+            },
+            git_token: Default::default(),
+            auth_scheme: None,
+            default_branch: "main".into(),
+            dir_name: "linked".into(),
+        });
+
+        // Let reconciliation finish, then occupy the same lock as a fetch.
+        let gate = Arc::new(crate::blocking::DelayGate::default());
+        let _release = crate::blocking::ReleaseGateOnDrop(gate.clone());
+        *engine.spawn_phase_gate.lock().unwrap() = Some((SpawnPhase::LinkedRepos, gate.clone()));
+        let mut signals = engine.subscribe_signals();
+        engine.handle_command(command).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), gate.wait_for_entries(1))
+            .await
+            .expect("linked reconciliation reaches launch verification");
+        assert!(scratch.path().join("linked/.git").is_file());
+        let bucket = engine.repo_store().unwrap().provisional(&binding).unwrap();
+        let fetch_guard = engine.repo_locks.acquire_normalized(bucket.bucket()).await;
+        gate.release();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            engine.linked_launch_lock_blocked.notified(),
+        )
+        .await
+        .expect("launch verification is queued on the fetch lock");
+
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            engine.handle_command(Command::StopAgent {
+                agent_id: id.clone(),
+                reason: None,
+                keep_worktree: true,
+                expected_execution_generation: Some(1),
+                expected_spawn_incarnation_id: Some(incarnation),
+            }),
+        )
+        .await
+        .expect("StopAgent completes before the fetch releases its lock")
+        .unwrap();
+        let seen = collect_until(&mut signals, |signal| {
+            matches!(signal, Signal::AgentExited {
+                agent_id,
+                spawn_incarnation_id: Some(actual),
+                exit_reason: ExitReason::Stopped,
+                ..
+            } if agent_id == &id && *actual == incarnation)
+        })
+        .await;
+        assert!(!seen.iter().any(
+            |signal| matches!(signal, Signal::AgentSpawned { agent_id, .. } if agent_id == &id)
+        ));
+        assert!(!engine.agents.read().await.contains_key(&id));
+        assert!(!engine.spawning.read().await.contains_key(&id));
+        assert!(scratch.path().join("linked/.git").is_file());
+        drop(fetch_guard);
     }
 
     #[tokio::test]
