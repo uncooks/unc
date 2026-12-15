@@ -15,7 +15,7 @@ import {
 import { publicErrorMessage } from "@/server/public-error";
 import { wireCommandId } from "@/server/runtime/command-id";
 import { executeDurableSpawn } from "@/server/engine/durable-spawn";
-import { and, eq } from "drizzle-orm";
+import { and, eq, ne } from "drizzle-orm";
 import { ulid } from "ulid";
 import {
   agents,
@@ -1709,6 +1709,119 @@ describe("trigger-head recovery Archive and human follow-up", () => {
       ).toHaveLength(1);
     },
   );
+
+  it("waits for runtime-loss retirement through the teardown tail before a recovery wake", async () => {
+    const { MAX_EFFECT_INTENTS } = await import("@/server/task-state/inert-input");
+    const { runEffectSweep } = await import("@/server/task-state/effects/dispatcher");
+    const { terminalTeardownBackfillKey } =
+      await import("@/server/engine/terminal-teardown-backfill");
+    const s = await scaffoldTask(db, { withWorker: false });
+    const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
+    registerStubRuntimeSocket(runtimeId, HOST_RUNTIME_CAPABILITIES);
+    await connectTestRuntime(db, runtimeId);
+    await db
+      .update(agents)
+      .set({
+        turnIncarnationId: crypto.randomUUID(),
+        agentConfig: { type: "claude", model: "opus" },
+      })
+      .where(eq(agents.id, s.coordinator.id));
+    const owners = await db
+      .insert(agents)
+      .values(
+        Array.from({ length: MAX_EFFECT_INTENTS }, (_, i) => ({
+          taskId: s.taskId,
+          roleId: s.workerRoleId,
+          wireName: `worker_${i}`,
+          instanceIndex: i + 1,
+          state: "unknown" as const,
+          worktreePath: `/tree/${i}`,
+          branchName: "worker",
+          agentConfig: { type: "claude" as const, model: "opus" },
+        })),
+      )
+      .returning({ id: agents.id });
+    const tail = String(must(owners.at(-1)).id);
+    await installTestCodeTarget(db, s.taskId, { refusedAt: new Date(), epoch: 3 });
+    await db.transaction((tx) =>
+      claimTaskCloseTransition(tx, s.taskId, {
+        status: "cancelled",
+        cause: "user",
+        ingress: "browser",
+        commandId: `archive:${s.taskId}`,
+      }),
+    );
+    const reopen = async () =>
+      reopenCompletedTaskForAgent(db, s.taskId, await loadCoordinator(db, s.coordinator.id), {
+        userId: s.userId,
+        source: "user",
+      });
+    const effects = () => db.select().from(taskEffects).where(eq(taskEffects.taskId, s.taskId));
+    const before = await effects();
+    const repair = must(
+      before.find(
+        (row) =>
+          row.effectKind === "db_repair" &&
+          JSON.stringify(row.payload).includes(terminalTeardownBackfillKey(s.taskId)),
+      ),
+    );
+    expect(before.some((row) => row.target === tail)).toBe(false);
+    expect((await reopen()).outcome).toBe("blocked_pending_disposition");
+    const sweep = (id: string) =>
+      runEffectSweep(db, { lane: "db", localSessions: [], effectIds: [id], limit: 1 });
+    await sweep(repair.id);
+    const cleanup = (await effects()).filter((row) => row.effectKind === "worktree_cleanup");
+    const last = must(cleanup.find((row) => row.target === tail));
+    expect(last.originKey).toMatch(/^projection:terminal-teardown:/);
+    // Isolate the coordinator and last owner from the other settled workers.
+    await db
+      .update(taskEffects)
+      .set({ state: "succeeded" })
+      .where(
+        and(
+          eq(taskEffects.taskId, s.taskId),
+          eq(taskEffects.effectKind, "worktree_cleanup"),
+          ne(taskEffects.target, tail),
+          ne(taskEffects.target, String(s.coordinator.id)),
+        ),
+      );
+    await sweep(must(cleanup.find((row) => row.target === String(s.coordinator.id))).id);
+    expect((await reopen()).outcome).toBe("blocked_pending_disposition");
+    await sweep(last.id);
+    const retired = await loadCoordinator(db, s.coordinator.id);
+    expect(retired).toMatchObject({ runtimeId: null, state: "unknown", worktreePath: "/w1" });
+    await db
+      .update(taskEffects)
+      .set({ lastError: "source_cleanup_owner_changed" })
+      .where(eq(taskEffects.id, last.id));
+    expect((await reopen()).outcome).toBe("blocked_pending_disposition");
+    await db
+      .update(taskEffects)
+      .set({ lastError: "source_runtime_deleted" })
+      .where(eq(taskEffects.id, last.id));
+    await db
+      .update(agents)
+      .set({ worktreePath: "/changed" })
+      .where(eq(agents.id, Number(tail)));
+    expect((await reopen()).outcome).toBe("blocked_pending_disposition");
+    await db
+      .update(agents)
+      .set({ worktreePath: `/tree/${MAX_EFFECT_INTENTS - 1}` })
+      .where(eq(agents.id, Number(tail)));
+    expect((await reopen()).reopened).toBe(true);
+    expect(await loadCoordinator(db, s.coordinator.id)).toMatchObject({
+      runtimeId,
+      worktreePath: "",
+      executionGeneration: retired.executionGeneration + 1,
+    });
+    expect(await runtimeWakeEffects(s.taskId)).toMatchObject([
+      { runtimeId, payload: { reason: "code_target_reopen", codeTargetLaunch: { mode: "adopt" } } },
+    ]);
+    expect((await effects()).find((row) => row.id === last.id)).toMatchObject({
+      state: "dead",
+      lastError: "source_runtime_deleted",
+    });
+  });
 
   it.each(["target human", "ordinary human", "target provider", "target automatic"] as const)(
     "reopens only an exact witnessed human recovery cancellation: %s",

@@ -27,7 +27,6 @@ import {
 import { scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
-import { cleanupTaskWorktrees } from "@/server/engine/worktree-cleanup";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
@@ -63,21 +62,22 @@ vi.mock("@/server/runtime/commands", async (orig) => {
     ),
   };
 });
-// Spy-wrapped but REAL by default (`mockImplementation` in one cascade test uses it
-// as an interleaving seam — the cascade awaits it per child).
-vi.mock("@/server/engine/worktree-cleanup", async (orig) => {
-  const actual = await orig<typeof import("@/server/engine/worktree-cleanup")>();
-  return { ...actual, cleanupTaskWorktrees: vi.fn(actual.cleanupTaskWorktrees) };
-});
+vi.mock("@/server/engine/close-transition", { spy: true });
 
-const cleanupTaskWorktreesMock = vi.mocked(cleanupTaskWorktrees);
-beforeEach(async () => {
+async function afterFirstChildClose(run: (taskId: string) => Promise<void>) {
+  const actual = await vi.importActual<typeof import("@/server/engine/close-transition")>(
+    "@/server/engine/close-transition",
+  );
+  vi.mocked(claimTaskCloseTransition).mockImplementationOnce(async (...args) => {
+    const won = await actual.claimTaskCloseTransition(...args);
+    if (won) await run(args[1]);
+    return won;
+  });
+}
+
+beforeEach(() => {
   process.env.VITEST = "true";
   vi.clearAllMocks();
-  const actual = await vi.importActual<typeof import("@/server/engine/worktree-cleanup")>(
-    "@/server/engine/worktree-cleanup",
-  );
-  cleanupTaskWorktreesMock.mockImplementation(actual.cleanupTaskWorktrees);
 });
 
 /**
@@ -633,9 +633,9 @@ describe("goal terminal cascade", () => {
             effectId: effect.id,
             leaseToken: "scheduled-test",
           };
-          const cleaned: string[] = [];
-          cleanupTaskWorktreesMock.mockImplementation(async (_db, taskId) => {
-            cleaned.push(taskId);
+          const closedChildren: string[] = [];
+          await afterFirstChildClose(async (taskId) => {
+            closedChildren.push(taskId);
             if (taskId === first) {
               await db
                 .update(tasks)
@@ -651,7 +651,7 @@ describe("goal terminal cascade", () => {
             `test:cascade:${ingress}`,
             ingress === "effect_callback" ? evidence : undefined,
           );
-          expect(cleaned).toEqual([first]);
+          expect(closedChildren).toEqual([first]);
           expect(await readTaskStatus(db, first)).toBe("cancelled");
           const membership = await loadTask(db, leftover);
 
@@ -743,15 +743,6 @@ describe("goal terminal cascade", () => {
       },
     );
 
-    // separate DB: this test permanently overrides cleanupTaskWorktreesMock's
-    // implementation (to observe teardown interleaving) for the rest of its
-    // own run. That override must not leak into any other subcase, so it
-    // can't share a DB/it() with the merged group above.
-    //
-    // The snapshot of children can go stale while the loop awaits per-child runtime
-    // teardown (a 30s command timeout each) — and the goalie is still alive, free to
-    // land a merged child as `completed` in that window. The flip is conditional so
-    // it can't clobber that.
     it("does not clobber a child that reached a terminal status mid-cascade", async () => {
       const { db, pglite } = await createTestDatabase();
       try {
@@ -764,15 +755,10 @@ describe("goal terminal cascade", () => {
           status: "review",
         });
 
-        // Simulate the goalie completing `raced` (with its merge sha) while the
-        // cascade is inside the OTHER child's teardown — i.e. after the snapshot,
-        // before the loop reaches `raced`. Keyed on the taskId, and the cascade
-        // orders children by creation, so `slow` (inserted first) is always torn
-        // down first — the `torndown` assertion below pins that, since the whole
-        // scenario is vacuous if `raced` were processed first.
-        const torndown: string[] = [];
-        cleanupTaskWorktreesMock.mockImplementation(async (_db, taskId) => {
-          torndown.push(taskId);
+        // Complete the second child after the snapshot and the first close.
+        const closedFirst: string[] = [];
+        await afterFirstChildClose(async (taskId) => {
+          closedFirst.push(taskId);
           if (taskId !== slow) return;
           const state = await resolveTaskState(db, raced);
           if (state === null) throw new Error("raced task state missing");
@@ -789,7 +775,7 @@ describe("goal terminal cascade", () => {
         await cascadeGoalTerminal(db, { id: goal.taskId }, "https://github.com/o/r", "cancelled");
 
         // The interleaving actually happened in the intended order.
-        expect(torndown[0]).toBe(slow);
+        expect(closedFirst[0]).toBe(slow);
         expect(await readTaskStatus(db, (await loadTask(db, slow)).id)).toBe("cancelled");
         // The child keeps its completion.
         const r = await loadTask(db, raced);
