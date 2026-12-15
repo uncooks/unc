@@ -1,3 +1,4 @@
+import { runtimeSignalReceiptIdentity } from "@/server/runtime/signal-receipt-identity";
 import { canonicalVerifiedForgeOrigin } from "@/server/git/verified-repository-owner";
 import { gitTokenBinding } from "@/lib/sealed-secret";
 import { uiEventWireSchema } from "@/lib/ui-event-wire";
@@ -71,6 +72,7 @@ import {
   artifacts,
   events,
   gitPushRequests,
+  runtimeSignalReceipts,
   pendingAgentInputs,
   taskStates,
   credentialAccounts,
@@ -600,12 +602,24 @@ describe("git push requests", () => {
         headSha: HEAD,
       });
       expect((await onlyRow(db)).state).toBe("failed");
-      await signal(fixture.runtimeId, {
+      const exact = {
         type: "GitPushFinished",
         pushId: row.id,
         branch: "b1",
         headSha: HEAD,
+      } as const;
+      const signalId = crypto.randomUUID();
+      await db.insert(runtimeSignalReceipts).values({
+        signalId,
+        runtimeId: fixture.runtimeId,
+        ...runtimeSignalReceiptIdentity(exact),
+        result: "completed",
       });
+      await handleRuntimeSignal(
+        exact,
+        testSignalContext({ runtimeId: fixture.runtimeId, signalId }),
+      );
+      await runDueEffects(db, ["git_push"]);
       expect(await onlyRow(db)).toMatchObject({
         state: "succeeded",
         headSha: HEAD,
