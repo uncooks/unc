@@ -214,7 +214,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
         github: github.deps,
       }),
     ).rejects.toMatchObject({ reason: "github" });
-    expect(await remote()).toMatchObject({ repositoryConflictRevision: expect.any(String) });
+    expect((await remote())?.repositoryConflictRevision).toEqual(expect.any(String));
     expect(await coverageIds()).toEqual([A.id, B.id]);
   });
 
@@ -247,7 +247,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
       }),
     ).rejects.toMatchObject({ reason: "github" });
     expect(authorize).not.toHaveBeenCalled();
-    expect(await remote()).toMatchObject({ repositoryConflictRevision: expect.any(String) });
+    expect((await remote())?.repositoryConflictRevision).toEqual(expect.any(String));
     expect(await coverageIds()).toEqual([A.id, B.id]);
   });
 
@@ -305,7 +305,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
       release.release();
     }
     await refused;
-    expect(await remote()).toMatchObject({ repositoryConflictRevision: expect.any(String) });
+    expect((await remote())?.repositoryConflictRevision).toEqual(expect.any(String));
     expect(await coverageIds()).toEqual([A.id, C.id]);
   });
 

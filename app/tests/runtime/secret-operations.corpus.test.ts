@@ -297,15 +297,11 @@ describe("shared secret-operation protocol corpus", () => {
     const directProjects: RepositoryObservation[] = [
       { gitProvider: "gitlab", repoId: "91", repoUrl: "https://gitlab.example/Team/Platform" },
     ];
-    expect(bot).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          memberships: expect.any(Array),
-          repositoryObservations: directProjects,
-        }),
-        { denied: "transient", repositoryObservations: directProjects },
-      ]),
+    const botCoverage = bot.find(
+      (value) => "memberships" in value && Array.isArray(value.memberships),
     );
+    expect(botCoverage?.repositoryObservations).toEqual(directProjects);
+    expect(bot).toContainEqual({ denied: "transient", repositoryObservations: directProjects });
   });
 
   it.each(cases)("preserves commands and each operation-specific ACK: $name", async (entry) => {
@@ -337,6 +333,13 @@ describe("shared secret-operation protocol corpus", () => {
     } else if (command.type === "GetGitPushStatus") {
       expect(command.agentId).toBe("1");
       expect(Object.keys(command).sort()).toEqual(["agentId", "pushId", "type"]);
+    } else if (command.type === "SetGitPushSshPermission") {
+      expect(command).toEqual({
+        type: "SetGitPushSshPermission",
+        pushId: "push-ssh-permission",
+        permissionId: "00000000-0000-4000-8000-00000000c006",
+        allowed: true,
+      });
     } else if (command.type === "RefuseGitPushCredentialRenewal")
       expect(Object.keys(command).sort()).toEqual(["pushId", "renewalId", "repoUrl", "type"]);
     else if (command.type === "McpOAuthRefresh")
@@ -391,6 +394,13 @@ describe("shared secret-operation protocol corpus", () => {
         expect(gitPushStatusResultSchema.parse(ack.result)).toEqual({
           pushId: command.pushId,
           running: false,
+        });
+      else if (command.type === "SetGitPushSshPermission")
+        expect(ack).toEqual({
+          kind: "commandAck",
+          v: RUNTIME_PROTOCOL_VERSION,
+          commandId: message.commandId,
+          accepted: true,
         });
       else if (command.type === "McpOAuthRefresh") {
         const result = mcpOAuthRefreshResultSchema.parse(ack.result);

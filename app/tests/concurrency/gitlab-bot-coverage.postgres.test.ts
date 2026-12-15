@@ -213,10 +213,10 @@ describePostgres("GitLab bot coverage concurrency", () => {
         mode === "contention" ? 1 : 0,
       );
       await removeGitlabBot(second.db, owner.botId);
-      expect(await readProjectRemote(seed.db, { ...owner, id: remote.id })).toMatchObject({
-        repositoryConflictRevision:
-          mode === "partial" || mode === "contention" ? expect.any(String) : null,
-      });
+      const row = await readProjectRemote(seed.db, { ...owner, id: remote.id });
+      expect(row?.repositoryConflictRevision).toEqual(
+        mode === "partial" || mode === "contention" ? expect.any(String) : null,
+      );
     },
   );
 
