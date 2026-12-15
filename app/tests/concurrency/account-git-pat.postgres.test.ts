@@ -142,6 +142,8 @@ describePostgres("SSH final permission against repository replacement and signed
   let patReplacement: boolean;
 
   beforeEach(async () => {
+    // Exercise the real branch-policy writer even in the fixture server mode.
+    vi.stubEnv("UNC_E2E_REAL_GIT", "1");
     resetRuntimeConnectionsForTests();
     env = await createPostgresTestEnv({ label: "ssh_route_permission", schema: { kind: "app" } });
     seed = await env.session("SSH fixture and admission");
@@ -217,6 +219,7 @@ describePostgres("SSH final permission against repository replacement and signed
   }, 120_000);
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     resetRuntimeConnectionsForTests();
     setTestDb(null);
     await env.destroy();
