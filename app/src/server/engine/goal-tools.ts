@@ -34,12 +34,15 @@ import { isMcpToolError } from "@/server/engine/mcp-tool-error";
 import {
   projectRepoSelection,
   codeDeliverableNotReady,
-  requireRepo,
   supportsTaskDeliverable,
 } from "@/server/engine/repo";
 import { runAfterCommit } from "@/server/task-state/effects/deferred-dispatch";
 import { armTaskDataRetention } from "@/server/scheduler/due-work-producers";
 import { resolveRepoRuntimeTarget, sendRepoRuntimeCommand } from "@/server/engine/repo-runtime";
+import {
+  executionGitRepository,
+  sameVerifiedGitRepository,
+} from "@/server/git/verified-repository-owner";
 import {
   collectNotificationPublicationKeys,
   raiseNotification,
@@ -2090,6 +2093,7 @@ async function verifyGoalChildLineage(
         executionGeneration: agents.executionGeneration,
         spawnIncarnationId: agents.turnIncarnationId,
         state: agents.state,
+        executionRepo: agents.executionRepo,
       })
       .from(agents)
       .where(eq(agents.id, session.agentId))
@@ -2169,13 +2173,10 @@ async function verifyGoalChildLineage(
     // required to carry exactly that commit.
     const childHead = frozen.headSha;
     await assertGoalChildResultReviewAuthority(db, reviewAuthority);
-    const [project] = await db
-      .select(projectRepoSelection())
-      .from(projects)
-      .where(eq(projects.id, session.projectId))
-      .limit(1);
-    if (!project) throw new McpToolError("goal repository is unavailable");
-    const repo = requireRepo(project);
+    const repository = executionGitRepository(goalie.executionRepo);
+    const childRepository = executionGitRepository(childCoordinator.executionRepo);
+    if (!repository || !childRepository || !sameVerifiedGitRepository(repository, childRepository))
+      throw new McpToolError("goal and child repository ownership could not be verified");
     const [goalTask] = await db
       .select()
       .from(tasks)
@@ -2193,7 +2194,7 @@ async function verifyGoalChildLineage(
       resolution.target,
       inspectGitMergeCommand({
         agentId: String(session.agentId),
-        repoUrl: repo.repoUrl,
+        ...repository,
         submittedSha: frozen.headSha,
         mergeSha: suppliedMergeSha.trim(),
         canonicalBranchRef: `refs/heads/${goalie.branchName}`,

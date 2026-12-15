@@ -8,10 +8,21 @@ import { createWireframe as createNeutralElements, wireframeCopy } from "@/lib/w
 // ——— Mocks ———
 // Keep the real (pure) command builders so we can assert exact command shapes;
 // only stub the network send and the connection check.
-vi.mock("@/server/runtime/connection", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
-  isRuntimeConnected: vi.fn(() => true),
-}));
+vi.mock("@/server/runtime/connection", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/server/runtime/connection")>();
+  return {
+    ...actual,
+    isRuntimeConnected: vi.fn(() => true),
+    authorityForRuntime: (runtimeId: string) =>
+      ({
+        runtimeId,
+        connectionId: "test-runtime",
+        activeConnectionSeq: 1,
+        assertHeld: async () => {},
+        runFenced: (db, callback) => db.transaction(callback),
+      }) satisfies import("@/server/runtime/session-authority").SessionAuthority,
+  };
+});
 
 vi.mock("@/server/runtime/commands", async (importOriginal) => {
   const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
@@ -74,7 +85,8 @@ import { associateWireframeWithTask, createWireframe } from "@/server/engine/wir
 import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter } from "@/server/trpc/router";
 import { isRuntimeConnected } from "@/server/runtime/connection";
-import { sendRuntimeCommand } from "@/server/runtime/commands";
+import { CommandAckRejectedError, sendRuntimeCommand } from "@/server/runtime/commands";
+import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { signUpAndCreateOrganization } from "../helpers/fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
@@ -276,53 +288,61 @@ describe("project/account delete reclaims task worktrees", () => {
     }
   });
 
-  it("project delete succeeds and issues no teardown when the owning runtime is disconnected", async () => {
-    const { db: testDb, pglite } = await createTestDatabase();
-    try {
-      vi.mocked(isRuntimeConnected).mockReturnValue(false);
-      const auth = await getAuth();
-      const { headers, organizationId } = await signUpAndCreateOrganization({
-        auth,
-        email: "owner@example.com",
-        password: "password12345",
-        handle: "owner",
-        organizationHandle: "reclaim-offline",
-      });
-      const ctx = await createTRPCContext(headers);
-      const caller = appRouter.createCaller(ctx);
-      const db = getDb();
-      const { runtimeId } = await createTestRuntime(testDb, {
-        accountId: organizationId,
-      });
+  it.each([false, true])(
+    "project delete defers without cascading when runtime cleanup fails (connected=%s)",
+    async (connected) => {
+      const { db: testDb, pglite } = await createTestDatabase();
+      try {
+        vi.mocked(isRuntimeConnected).mockReturnValue(connected);
+        const auth = await getAuth();
+        const { headers, organizationId } = await signUpAndCreateOrganization({
+          auth,
+          email: "owner@example.com",
+          password: "password12345",
+          handle: "owner",
+          organizationHandle: "reclaim-offline",
+        });
+        const ctx = await createTRPCContext(headers);
+        const caller = appRouter.createCaller(ctx);
+        const db = getDb();
+        const { runtimeId } = await createTestRuntime(testDb, {
+          accountId: organizationId,
+        });
 
-      const { projectId, agentId } = await seedTaskWithLiveAgent({
-        caller,
-        accountId: organizationId,
-        slug: "p-offline",
-        runtimeId,
-        worktreePath: "/repos/worktrees/r/1",
-      });
+        const { projectId, agentId } = await seedTaskWithLiveAgent({
+          caller,
+          accountId: organizationId,
+          slug: "p-offline",
+          runtimeId,
+          worktreePath: "/repos/worktrees/r/1",
+        });
 
-      // Must not throw even though the runtime is unreachable — falls to the sweeper.
-      await expect(
-        caller.project.deleteForAccount({ accountId: organizationId, id: projectId }),
-      ).resolves.toEqual({ status: "deleted" });
+        const send = vi.mocked(sendRuntimeCommand);
+        if (connected) {
+          send
+            .mockImplementationOnce(acceptRuntimeCommand)
+            .mockRejectedValueOnce(
+              new CommandAckRejectedError("purge", "Session retirement is temporarily unavailable"),
+            );
+        }
+        await expect(
+          caller.project.deleteForAccount({ accountId: organizationId, id: projectId }),
+        ).resolves.toEqual({ status: "deleting" });
 
-      const sendMock = vi.mocked(sendRuntimeCommand);
-      const teardown = sendMock.mock.calls.filter(
-        ([, cmd]) => cmd.type === "StopAgent" || cmd.type === "RemoveWorktree",
-      );
-      expect(teardown.length).toBe(0);
-      expect(
-        await db.select({ id: projects.id }).from(projects).where(eq(projects.id, projectId)),
-      ).toHaveLength(0);
-      expect(
-        await db.select({ id: agents.id }).from(agents).where(eq(agents.id, agentId)),
-      ).toHaveLength(0);
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
+        expect(send.mock.calls.map((call) => call[1].type)).toEqual(
+          connected ? ["StopAgent", "PurgeAgentSession"] : [],
+        );
+        expect(
+          await db.select({ id: projects.id }).from(projects).where(eq(projects.id, projectId)),
+        ).toHaveLength(1);
+        expect(
+          await db.select({ id: agents.id }).from(agents).where(eq(agents.id, agentId)),
+        ).toHaveLength(1);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
 
   it("account delete reclaims worktrees across every project", async () => {
     const { db: testDb, pglite } = await createTestDatabase();
@@ -567,11 +587,15 @@ async function seedDeletionValidation(f: Awaited<ReturnType<typeof routingDeleti
     userId: f.userId,
     withWorker: false,
   });
+  await f.db
+    .update(agents)
+    .set({ worktreePath: "" })
+    .where(eq(agents.id, validationTask.coordinator.id));
   const topology = await createValidatorTopology(f.db, validationTask, { count: 1 });
   const validator = must(topology.validators[0], "validator");
   await f.db
     .update(agents)
-    .set({ runtimeId: f.runtimeId })
+    .set({ runtimeId: f.runtimeId, turnIncarnationId: crypto.randomUUID() })
     .where(eq(agents.id, validator.agent.id));
   const result = await seedSubmittedResultV2(f.db, validationTask.taskId);
   const round = await seedValidationRound(f.db, validationTask, {

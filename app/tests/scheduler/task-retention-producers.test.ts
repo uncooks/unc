@@ -1,5 +1,6 @@
 import { formatTaskRef } from "@/lib/unc-ref";
 import {
+  agents,
   events,
   integrationActionReceipts,
   pendingAgentInputs,
@@ -358,6 +359,8 @@ describe("task retention demand from real writers", () => {
         withWorker: false,
         taskNumber: 2,
       });
+      // This cross-project fixture has no runtime execution.
+      await db.update(agents).set({ worktreePath: "" }).where(eq(agents.id, source.coordinator.id));
       const receiptId = ulid();
       if (kind === "attachment") await documentPin(host, source);
       else {

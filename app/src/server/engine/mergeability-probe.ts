@@ -45,6 +45,7 @@ import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
 import { defineDispatchOwnerPolicy } from "@/server/runtime/dispatch-policy";
 import { gitMergeabilityResultSchema } from "@/server/runtime/protocol";
 import { resolveGitCredential } from "@/server/git/credentials";
+import { executionGitRepository } from "@/server/git/verified-repository-owner";
 import { publishProjectWebhookResult } from "@/server/git/webhook-ingest";
 import { emptyWebhookCoreResult } from "@/server/integrations/forge/state-result";
 import { getCoordinatorAgentForTask } from "./coordinator";
@@ -203,7 +204,15 @@ async function handleMergeabilityProbeInner(
   await captureEffectExternalOperation("VerifyMergeability", owner.externalAdmission);
   await assertEffectExternalOperation("VerifyMergeability");
   const coordinator = await getCoordinatorAgentForTask(db, effect.taskId);
-  const resolution = await resolveRepoRuntimeTarget(db, owner.task, coordinator ?? null);
+  const repository = executionGitRepository(coordinator?.executionRepo ?? null);
+  if (
+    coordinator?.id !== payload.agentId ||
+    !repository ||
+    repository.verifiedOwner.provider !== frozen.provider ||
+    repository.verifiedOwner.repositoryId !== frozen.repository.id
+  )
+    return { outcome: "failed", error: "mergeability execution repository identity unavailable" };
+  const resolution = await resolveRepoRuntimeTarget(db, owner.task, coordinator);
   if (resolution.outcome !== "available")
     return {
       outcome: "retryable",
@@ -227,7 +236,7 @@ async function handleMergeabilityProbeInner(
     await sendTaskFetchRepo(
       db,
       target,
-      { agentId: String(payload.agentId), repoUrl: payload.repoUrl, credential },
+      { agentId: String(payload.agentId), repository, credential },
       {
         timeoutMs: 20_000,
         nonWaiting: true,
@@ -240,7 +249,7 @@ async function handleMergeabilityProbeInner(
       {
         type: "InspectGitMergeability",
         agentId: String(payload.agentId),
-        repoUrl: payload.repoUrl,
+        ...repository,
         branch: payload.branch,
         baseBranch: payload.targetBranch,
         expectedHeadSha: payload.headSha,

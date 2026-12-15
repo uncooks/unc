@@ -110,6 +110,7 @@ describe("toolchain worktree retention scope", () => {
               kind: "git",
               projectId: task.projectId,
               repoUrl,
+              effectiveRepoUrl: repoUrl,
               gitProvider: "github",
               defaultBranch: "main",
               readOnly: false,
@@ -136,6 +137,7 @@ describe("toolchain worktree retention scope", () => {
         kind: "git",
         projectId: linked.projectId,
         repoUrl: "https://github.com/org/captured.git",
+        effectiveRepoUrl: "https://github.com/org/captured.git",
         gitProvider: "github",
         defaultBranch: "main",
         readOnly: true,
@@ -204,6 +206,7 @@ describe("toolchain worktree retention scope", () => {
                                   'gitProvider', 'github', 'defaultBranch', 'main',
                                   'readOnly', false,
                                   'verifiedOwner', ${JSON.stringify(verifiedOwner)}::jsonb,
+                                  'effectiveRepoUrl', 'https://github.com/org/repo-' || n,
                                   'repoUrl', 'https://github.com/org/repo-' || n)
         from agents cross join generate_series(1, 16385) as n
         where id = ${task.coordinator.id}

@@ -2721,6 +2721,8 @@ impl LiveSessionFacts {
 }
 
 pub struct SupervisorHandle {
+    pub repo_binding: Option<crate::repo::RepoBinding>,
+    pub workspace_root: Option<crate::safe_remove::PinnedRoot>,
     pub tx: mpsc::UnboundedSender<SupervisorMsg>,
     pub status_rx: watch::Receiver<AgentRecord>,
     /// If set, the engine cleans up this worktree on agent stop.
@@ -11324,6 +11326,8 @@ mod tests {
         engine.agents.write().await.insert(
             id.clone(),
             super::SupervisorHandle {
+                repo_binding: None,
+                workspace_root: None,
                 tx,
                 status_rx,
                 repo_root: None,
@@ -11561,6 +11565,8 @@ mod tests {
             engine.agents.write().await.insert(
                 id.clone(),
                 super::SupervisorHandle {
+                    repo_binding: None,
+                    workspace_root: None,
                     tx,
                     status_rx,
                     repo_root: Some(harness.dir.path().to_path_buf()),

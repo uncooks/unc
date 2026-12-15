@@ -51,10 +51,15 @@ import { resetTaskStateStoreForTests } from "@/server/process-task-entity-store"
 import { resetUiHubForTests } from "@/server/ui/hub";
 import { taskStates } from "@/server/db/schema";
 import { taskRouter } from "@/server/trpc/routers/task";
+import type { VerifiedGitRepository } from "@/server/git/verified-repository-owner";
 
 const STREAM_EPOCH = "00000000-0000-4000-8000-000000000862";
 const BRANCH = "unc/rebase-862/coordinator";
 const WORKER_BRANCH = "unc/rebase-862/worker";
+const repository: VerifiedGitRepository = {
+  repoUrl: "https://github.com/o/r",
+  verifiedOwner: { provider: "github", forgeOrigin: "https://github.com", repositoryId: "1" },
+};
 let nextStateSequence = 10;
 
 /**
@@ -80,6 +85,11 @@ vi.mock("@/server/runtime/connection", async () => {
     isRuntimeConnected: vi.fn(() => connected),
   });
 });
+
+vi.mock("@/server/git/credentials", async (original) => ({
+  ...(await original<typeof import("@/server/git/credentials")>()),
+  verifyGitTransportOwner: () => Promise.resolve(repository.verifiedOwner),
+}));
 
 // `amendGoalBase` fetches and messages the coordinator first; the arm under
 // test happens in the base write that follows.
@@ -196,6 +206,22 @@ async function seed() {
     workerRuntimeId: runtimeId,
     coordinatorRuntimeId: runtimeId,
   });
+  await db.update(projects).set({ forgeRepoId: "1" }).where(eq(projects.id, seeded.projectId));
+  await db
+    .update(agents)
+    .set({
+      executionRepo: {
+        kind: "git",
+        projectId: seeded.projectId,
+        repoUrl: repository.repoUrl,
+        effectiveRepoUrl: repository.repoUrl,
+        verifiedOwner: repository.verifiedOwner,
+        gitProvider: "github",
+        defaultBranch: "main",
+        readOnly: false,
+      },
+    })
+    .where(inArray(agents.id, [seeded.coordinatorAgentId, seeded.workerAgentId]));
   await db.update(runtimes).set({ accountId: seeded.accountId }).where(eq(runtimes.id, runtimeId));
   await db
     .update(agents)
@@ -2132,6 +2158,15 @@ describe("commit artifact reconcile for a deliberately stopped agent", () => {
     expect(after?.retryFirstFailedAt).toBeInstanceOf(Date);
   });
 
+  it("does not send an armed branch walk to a replacement repository at the same URL", async () => {
+    const ctx = await armed();
+    beforeRepoDispatch = async () => {
+      await ctx.db.update(projects).set({ forgeRepoId: "2" }).where(eq(projects.id, ctx.projectId));
+    };
+    expect(await runReconciles(ctx.db)).toEqual(["retryable"]);
+    expect(sentCommands).toEqual([]);
+  });
+
   it.each(["dormancy_park", "idle_ttl"] as const)(
     "lists commits while the coordinator is parked with %s",
     async (stopReason) => {
@@ -2247,7 +2282,7 @@ describe("commit artifact reconcile after a base change at a standing head", () 
     const { target } = await fetchTarget(ctx);
     await sendTaskFetchRepo(ctx.db, target, {
       agentId: String(ctx.coordinatorAgentId),
-      repoUrl: "https://github.com/o/r",
+      repository,
       credential: {
         envelope: TEST_SEALED_ENVELOPE,
         authScheme: "github_token",
@@ -2466,7 +2501,7 @@ describe("commit artifact reconcile after a base change at a standing head", () 
         task,
         agent,
         agentId: ctx.coordinatorAgentId,
-        repoUrl: "https://github.com/o/r",
+        repository,
         credential: {
           envelope: TEST_SEALED_ENVELOPE,
           authScheme: "github_token",

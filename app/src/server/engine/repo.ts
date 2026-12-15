@@ -1,10 +1,15 @@
 import { resolveCommitEmail } from "@/server/engine/git-identity";
-import { sameRepositoryUrl } from "@/server/git/repo-url";
+import { effectiveGitRepoUrl, sameRepositoryUrl } from "@/server/git/repo-url";
 import type { GitConfigInput } from "@/server/runtime/commands";
 import { eq, getColumns, sql } from "drizzle-orm";
 import { projects, type GitProvider } from "@/server/db/schema";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { resolveGitCredential, type GitActor } from "@/server/git/credentials";
+import {
+  canonicalVerifiedForgeOrigin,
+  verifiedRepositoryOwnerSchema,
+  type VerifiedRepositoryOwner,
+} from "@/server/git/verified-repository-owner";
 import { SECRET_NAMES, secretExistsSql } from "@/server/kbs/secrets-store";
 import { NO_CREDENTIAL_PROBLEM, type ConnectionProblem } from "@/lib/connection-label";
 import { RepoNotReadyError } from "@/server/git/repo-not-ready";
@@ -44,6 +49,39 @@ export type RepoProject = typeof projects.$inferSelect & {
   connectionReady: boolean;
   effectiveForgeRepoId: string | null;
 };
+
+export function projectGitRoute(
+  project: Pick<RepoProject, "repoUrl" | "gitProvider" | "effectiveForgeRepoId">,
+  frozenOwner?: VerifiedRepositoryOwner,
+): { repoUrl: string; verifiedOwner: VerifiedRepositoryOwner } | null {
+  if (!project.repoUrl || !project.gitProvider) return null;
+  try {
+    const repoUrl = effectiveGitRepoUrl(project.repoUrl);
+    const parsed = verifiedRepositoryOwnerSchema.safeParse({
+      provider: project.gitProvider,
+      forgeOrigin: canonicalVerifiedForgeOrigin(repoUrl, project.gitProvider),
+      repositoryId: project.effectiveForgeRepoId ?? frozenOwner?.repositoryId,
+    });
+    if (!parsed.success) return null;
+    if (frozenOwner && !gitOwnersMatch(parsed.data, frozenOwner)) return null;
+    return { repoUrl, verifiedOwner: parsed.data };
+  } catch {
+    return null;
+  }
+}
+
+export function gitOwnersMatch(
+  left: VerifiedRepositoryOwner | undefined,
+  right: VerifiedRepositoryOwner | undefined,
+): boolean {
+  return (
+    left !== undefined &&
+    right !== undefined &&
+    left.provider === right.provider &&
+    left.forgeOrigin === right.forgeOrigin &&
+    left.repositoryId === right.repositoryId
+  );
+}
 
 /** Prompt hint only: a ready connection on a repository with a known forge id; tools recheck authority. */
 export function isForgeBrowsable(

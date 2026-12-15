@@ -62,6 +62,16 @@ async function main(): Promise<void> {
         plaintext: "synthetic-purpose-secret",
         bind: { purpose: "mcp-oauth-access", target: "https://mcp.example.test/api", label: "" },
       },
+      {
+        name: "gitlab-user-write",
+        plaintext: "synthetic-gitlab-user-write",
+        bind: gitTokenBinding("https://gitlab.example"),
+      },
+      {
+        name: "gitlab-project-probe",
+        plaintext: "synthetic-gitlab-project-probe",
+        bind: gitTokenBinding("https://gitlab.example"),
+      },
     );
     const envelopes = await Promise.all(
       cases.map(async (entry) => ({

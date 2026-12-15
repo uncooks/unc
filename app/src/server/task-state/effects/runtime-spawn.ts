@@ -61,6 +61,7 @@ import {
 } from "@/server/db/schema";
 import { dbNow } from "@/server/db/sql-clock";
 import {
+  assertSpawnGitExecution,
   failSpawnExecutionGeneration,
   insertSpawnFailureMarkerEvent,
   spawnFailureMarkerFields,
@@ -75,10 +76,12 @@ import {
 } from "@/server/engine/agent-launch";
 import { assertCodeTargetExecutionBinding } from "@/server/engine/code-target-launch";
 import { recordDreamWakeNoSend } from "@/server/engine/dream-wake";
+import { dispatchDurableSpawnLaunch } from "@/server/engine/durable-spawn";
 import {
-  assertDurableSpawnRepositories,
-  dispatchDurableSpawnLaunch,
-} from "@/server/engine/durable-spawn";
+  assertLinkedRepoWorkspaceOwners,
+  assertSpawnGitProject,
+  spawnRepoOwnerSchema,
+} from "@/server/engine/linked-repos";
 import { replacementStartFailureReason } from "@/server/engine/goal-child-replacement-start-failure";
 import { respawnAgent } from "@/server/engine/lifecycle";
 import { settleLostRuntimeCommands } from "@/server/engine/lost-runtime-commands";
@@ -885,8 +888,14 @@ async function lockRuntimeStartDispatchOwners(
     // Runtime capacity precedes project readers, including queued project writers.
     await lockNormalWorkProjects(tx, [scope.projectId]);
     // Credential integrations and project precede task/agent owners.
-    if (input.attempt.launch || input.attempt.firstStartLinkedRepos !== undefined) {
-      await assertDurableSpawnRepositories(tx, input.attempt);
+    if (input.launch.gitRepoOwner)
+      await assertSpawnGitProject(tx, scope.projectId, input.launch.gitRepoOwner);
+    if (input.launch.linkedRepoOwners?.length) {
+      await assertLinkedRepoWorkspaceOwners(tx, {
+        taskId: input.attempt.taskId,
+        runtimeId: input.attempt.runtimeId,
+        repos: input.launch.linkedRepoOwners,
+      });
     }
     if (input.attempt.goalStartWitness !== undefined) {
       await assertLockedGoalStartWitness(tx, scope, input.attempt.goalStartWitness);
@@ -941,6 +950,8 @@ async function lockRuntimeStartDispatchOwners(
       .limit(1);
     if (agent === undefined)
       throw new SessionSupersededError("Spawn owner changed before dispatch");
+    if (input.launch.gitRepoOwner)
+      assertSpawnGitExecution(input.launch.gitRepoOwner, agent.executionRepo);
     if (input.attempt.restartBudget !== "manual_reset" && isSpawnFailureFence(agent.errorType))
       throw new RuntimeSpawnFencedError();
     if (await readTaskExecutionPaused(tx, { taskId: agent.taskId, agentId: agent.id }))
@@ -1221,6 +1232,8 @@ const runtimeStartLaunchSchema = z.object({
   sessionProvisional: z.boolean(),
   fingerprint: agentPromptSnapshotFingerprintSchema,
   coverageFences: spawnCoverageSchema.optional(),
+  gitRepoOwner: spawnRepoOwnerSchema.optional(),
+  linkedRepoOwners: z.array(spawnRepoOwnerSchema).max(64).optional(),
   repoExpiries: z
     .array(z.object({ repoUrl: z.string(), expiresAt: z.string().nullable() }))
     .optional(),
@@ -1232,6 +1245,8 @@ type RuntimeStartLaunch = Pick<
   | "sessionProvisional"
   | "fingerprint"
   | "coverageFences"
+  | "gitRepoOwner"
+  | "linkedRepoOwners"
   | "repoExpiries"
 >;
 const runtimeStartPlacementPolicy = defineDispatchPolicy(

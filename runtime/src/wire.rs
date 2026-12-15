@@ -4205,7 +4205,6 @@ fn validate_git_auth(
 }
 
 const MAX_REPO_URL: usize = 4096;
-const MAX_EXECUTION_GENERATION: u64 = 9_007_199_254_740_991;
 
 fn validate_repo_url(route: &str, allow_historical_http: bool) -> Result<(), String> {
     let authority = route
@@ -4268,7 +4267,7 @@ fn validate_exact_execution(
     generation: u64,
     worktree_path: Option<&str>,
 ) -> Result<(), String> {
-    if task_id.is_empty() || task_id.len() > 256 || generation > MAX_EXECUTION_GENERATION {
+    if task_id.is_empty() || task_id.len() > 256 || generation > MAX_JAVASCRIPT_SAFE_INTEGER {
         return Err("invalid git execution identity".into());
     }
     validate_path_hint(worktree_path)
@@ -6155,7 +6154,7 @@ mod tests {
         let renewal_id = uuid::Uuid::new_v4();
         let value = serde_json::json!({
             "type":"RenewGitPushCredential", "pushId":"push", "renewalId":renewal_id,
-            "repoUrl":"https://github.com/org/repo.git", "authScheme":"github_token",
+            "repoUrl":"https://github.com/org/repo.git", "verifiedOwner": {"provider":"github","forgeOrigin":"https://github.com","repositoryId":"17"}, "authScheme":"github_token",
             "gitToken":test_kbs::sealed_for("renewed-token", crate::kbs::envelope::SecretBinding::new("git-token", "https://github.com", "")),
             "credentialExpiresAt":null,
         });
@@ -6206,6 +6205,118 @@ mod tests {
     }
 
     #[test]
+    fn git_bindings_preserve_literal_path_and_seal_only_for_effective_https() {
+        use crate::kbs::envelope::SecretBinding;
+        use serde_json::json;
+        let route = "https://gitlab.example:80/team/repo@nested";
+        let value = json!({
+            "type": "PrepareRepo", "repoUrl": route,
+            "verifiedOwner": {"provider":"gitlab","forgeOrigin":"https://gitlab.example:80","repositoryId":"17"},
+            "authScheme": "gitlab_private_token",
+            "gitToken": test_kbs::sealed_for("https-token", SecretBinding::new("git-token", "https://gitlab.example:80", "")),
+        });
+        let convert = |value| {
+            let mut wire =
+                serde_json::from_value::<WireCommand>(value).map_err(|error| error.to_string())?;
+            wire.open_secrets(&test_keys())?;
+            wire_command_to_command(wire)
+        };
+        let Command::PrepareRepo {
+            repo_url,
+            verified_owner,
+            ..
+        } = convert(value.clone()).unwrap()
+        else {
+            panic!("expected PrepareRepo")
+        };
+        assert_eq!(repo_url, route);
+        assert_eq!(verified_owner.forge_origin, "https://gitlab.example:80");
+        for bad_route in [
+            "http://gitlab.example:80/team/repo@nested",
+            "https://gitlab.example/team/repo@nested",
+            "https://user:token@gitlab.example:80/team/repo@nested",
+            "https://gitlab.example:80/team/repo?secret=token",
+        ] {
+            let mut bad = value.clone();
+            bad["repoUrl"] = json!(bad_route);
+            assert!(convert(bad).is_err());
+        }
+        let mut wrong_binding = value;
+        wrong_binding["gitToken"] = test_kbs::sealed_for(
+            "http-token",
+            SecretBinding::new("git-token", "http://gitlab.example", ""),
+        );
+        assert_eq!(
+            convert(wrong_binding).unwrap_err(),
+            "secret_binding_mismatch"
+        );
+    }
+
+    #[test]
+    fn repository_inventory_and_removal_require_both_url_and_owner_or_neither() {
+        use serde_json::json;
+        for mut body in [
+            json!({"type":"ListWorktrees", "pageSize":1}),
+            json!({"type":"RemoveWorktree", "worktreePath":"/opaque/workspace/42"}),
+        ] {
+            let parse = |value| wire_command_to_command(serde_json::from_value(value).unwrap());
+            assert!(parse(body.clone()).is_ok());
+            body["repoUrl"] = json!("https://www.github.com:443/OWNER/REPO.git");
+            assert!(parse(body.clone()).is_err());
+            body["verifiedOwner"] =
+                json!({"provider":"github","forgeOrigin":"https://github.com","repositoryId":"17"});
+            assert!(parse(body.clone()).is_ok());
+            body.as_object_mut().unwrap().remove("repoUrl");
+            assert!(parse(body).is_err());
+        }
+    }
+
+    #[test]
+    fn gitlab_push_credential_and_probe_are_opened_and_bound_separately() {
+        use crate::kbs::envelope::SecretBinding;
+        use serde_json::json;
+        let token = |plaintext, origin| {
+            test_kbs::sealed_for(plaintext, SecretBinding::new("git-token", origin, ""))
+        };
+        let origin = "https://gitlab.example";
+        let command = json!({
+            "type":"GitPush", "agentId":"42", "repoUrl":"https://gitlab.example/team/repo",
+            "verifiedOwner":{"provider":"gitlab","forgeOrigin":origin,"repositoryId":"17"},
+            "authScheme":"gitlab_oauth", "gitToken":token("linked-user", origin),
+            "probeCredential":{"gitToken":token("project-read", origin),"authScheme":"gitlab_private_token"},
+            "credentialExpiresAt":null, "branch":"feature", "pushId":"push", "prePushHookTimeoutSecs":60,
+        });
+        let parse = |value| {
+            let mut wire =
+                serde_json::from_value::<WireCommand>(value).map_err(|error| error.to_string())?;
+            wire.open_secrets(&test_keys())?;
+            wire_command_to_command(wire)
+        };
+        let opened = parse(command.clone()).unwrap();
+        assert!(!opened.to_log().contains("project-read"));
+        let Command::GitPush {
+            git_token,
+            probe_credential,
+            ..
+        } = opened
+        else {
+            panic!("expected GitPush")
+        };
+        assert_eq!(git_token.as_str(), "linked-user");
+        assert_eq!(probe_credential.unwrap().git_token.as_str(), "project-read");
+
+        let mut missing = command.clone();
+        missing.as_object_mut().unwrap().remove("probeCredential");
+        assert!(parse(missing).is_err());
+        let mut mismatched = command.clone();
+        mismatched["probeCredential"]["gitToken"] = token("project-read", "https://other.example");
+        assert_eq!(parse(mismatched).unwrap_err(), "secret_binding_mismatch");
+        let mut wrong_scheme = command;
+        wrong_scheme["probeCredential"]["authScheme"] = json!("github_token");
+        assert!(parse(wrong_scheme).is_err());
+    }
+
+    #[test]
     fn push_renewal_signal_round_trips_without_credential_content() {
         let renewal_id = uuid::Uuid::new_v4();
         let value =
@@ -6229,7 +6340,7 @@ mod tests {
             ("GitPushSsh", "sshPrivateKey"),
             ("ProvideAuthInput", "input"),
         ] {
-            let mut command = serde_json::json!({"type":kind,"agentId":"42","repoUrl":"https://example.com/repo","branch":"main","pushId":"push","adapterType":"codex"});
+            let mut command = serde_json::json!({"type":kind,"agentId":"42","repoUrl":"https://example.com/repo", "verifiedOwner": {"provider":"github","forgeOrigin":"https://example.com","repositoryId":"17"},"branch":"main","pushId":"push","adapterType":"codex"});
             command[field] = serde_json::json!("plaintext-secret");
             assert!(serde_json::from_value::<WireCommand>(command).is_err());
         }
@@ -6256,7 +6367,7 @@ mod tests {
                 "projectSlug": "unc",
                 "files": [],
             "gitConfig": {
-                "repoUrl": "https://example.com/owner/repo",
+                "repoUrl": "https://example.com/owner/repo", "verifiedOwner": {"provider":"github","forgeOrigin":"https://example.com","repositoryId":"17"},
                 "authScheme": "github_token", "gitToken": "",
                 "worktree": worktree
             }
@@ -6449,10 +6560,36 @@ mod tests {
             panic!("expected ConfigureToolchains");
         };
         assert_eq!(toolchains[1].tool, "npm:@unc/example");
-        assert_eq!(repo_retention_days["github.com-owner-repository"], Some(7));
-        assert_eq!(repo_retention_days["github.com-owner-archive"], None);
+        assert_eq!(repo_retention_days.len(), 3);
+        for id in ["17", "18", "19"] {
+            let ((route, _), days) = repo_retention_days
+                .iter()
+                .find(|((_, owner), _)| owner.repository_id == id)
+                .unwrap();
+            assert_eq!(
+                route,
+                if id == "19" {
+                    "https://github.com/owner/a/b-c"
+                } else {
+                    "https://github.com/owner/a-b/c"
+                }
+            );
+            assert_eq!(
+                *days,
+                match id {
+                    "17" => None,
+                    "18" => Some(7),
+                    _ => Some(60),
+                }
+            );
+        }
 
-        for pointer in ["", "/toolchains/0", "/repoRetentionDays/0"] {
+        for pointer in [
+            "",
+            "/toolchains/0",
+            "/repoRetentionDays/0",
+            "/repoRetentionDays/0/verifiedOwner",
+        ] {
             let mut bad = body.clone();
             bad.pointer_mut(pointer)
                 .unwrap()
@@ -6471,7 +6608,11 @@ mod tests {
         let mut invalid = vec![
             ("/repoRetentionDays/0/days", serde_json::json!(0)),
             ("/repoRetentionDays/0/days", serde_json::json!(3651)),
-            ("/repoRetentionDays/0/repo", serde_json::json!("")),
+            (
+                "/repoRetentionDays/0/repoUrl",
+                serde_json::json!("https://bad-user:marker-secret@github.com/acme/a"),
+            ),
+            ("/repoRetentionDays/0/repoUrl", serde_json::json!("")),
             ("/toolchains/0/tool", serde_json::json!("unknown:example")),
             ("/toolchains/0/tool", serde_json::json!("github:foo/../bar")),
             (
@@ -6614,7 +6755,7 @@ mod tests {
     #[test]
     fn deserialize_spawn_agent_command() {
         let raw = r#"{
-            "v": PROTOCOL_VERSION,
+            "v": 36,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -6651,7 +6792,7 @@ mod tests {
                     }
                 },
                 "gitConfig": {
-                    "repoUrl": "https://github.com/owner/repo",
+                    "repoUrl": "https://github.com/owner/repo", "verifiedOwner": {"provider":"github","forgeOrigin":"https://github.com","repositoryId":"17"},
                     "authScheme": "github_token", "gitToken": "ghp_test123",
                     "worktree": {
                         "type": "Branch",
@@ -6834,9 +6975,13 @@ mod tests {
                 "0".repeat(40),
                 "no-sha".into(),
             ] {
-                let mut value = serde_json::json!({"type":if ssh {"GitPushSsh"} else {"GitPush"}, "agentId":"42", "repoUrl":"https://github.com/owner/repo", "branch":"feature/x", "pushId":"remote-head", "prePushHookTimeoutSecs":60, "expectedRemoteHeadSha":sha, "credentialExpiresAt":null});
+                let mut value = serde_json::json!({"type":if ssh {"GitPushSsh"} else {"GitPush"}, "agentId":"42", "repoUrl":"https://github.com/owner/repo", "verifiedOwner": {"provider":"github","forgeOrigin":"https://github.com","repositoryId":"17"}, "branch":"feature/x", "pushId":"remote-head", "prePushHookTimeoutSecs":60, "expectedRemoteHeadSha":sha, "credentialExpiresAt":null});
                 if ssh {
                     value["sshPrivateKey"] = "key".into();
+                    value["taskId"] = "1".into();
+                    value["expectedExecutionGeneration"] = 7.into();
+                    value["expectedSpawnIncarnationId"] = test_uuid(7).to_string().into();
+                    value["worktreePath"] = "/workspace/42".into();
                 } else {
                     value["gitToken"] = "token".into();
                     value["authScheme"] = "github_token".into();
@@ -6872,12 +7017,16 @@ mod tests {
                 ("z".repeat(40), true, false),
                 ("c".repeat(40), false, false),
             ] {
-                let mut value = serde_json::json!({"type":if ssh {"GitPushSsh"} else {"GitPush"}, "agentId":"42", "repoUrl":"https://github.com/owner/repo", "branch":"feature", "pushId":"proof", "prePushHookTimeoutSecs":60, "credentialExpiresAt":null, "alreadyLandedProofSha":proof});
+                let mut value = serde_json::json!({"type":if ssh {"GitPushSsh"} else {"GitPush"}, "agentId":"42", "repoUrl":"https://github.com/owner/repo", "verifiedOwner": {"provider":"github","forgeOrigin":"https://github.com","repositoryId":"17"}, "branch":"feature", "pushId":"proof", "prePushHookTimeoutSecs":60, "credentialExpiresAt":null, "alreadyLandedProofSha":proof});
                 if lease {
                     value["expectedRemoteHeadSha"] = "d".repeat(40).into();
                 }
                 if ssh {
                     value["sshPrivateKey"] = "key".into();
+                    value["taskId"] = "1".into();
+                    value["expectedExecutionGeneration"] = 7.into();
+                    value["expectedSpawnIncarnationId"] = test_uuid(7).to_string().into();
+                    value["worktreePath"] = "/workspace/42".into();
                 } else {
                     value["gitToken"] = "token".into();
                     value["authScheme"] = "github_token".into();
@@ -7120,7 +7269,7 @@ mod tests {
     #[test]
     fn pty_stream_stop_all_decodes_with_its_execution_fence() {
         let raw = r#"{
-            "v": PROTOCOL_VERSION,
+            "v": 36,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -7153,7 +7302,7 @@ mod tests {
     #[test]
     fn spawn_config_without_effort_field_decodes_to_none() {
         let raw = r#"{
-            "v": PROTOCOL_VERSION,
+            "v": 36,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -7188,7 +7337,7 @@ mod tests {
     #[test]
     fn spawn_guardrail_policy_and_incarnation_round_trip_contract() {
         let raw = r#"{
-            "v": PROTOCOL_VERSION,
+            "v": 36,
             "kind": "command",
             "commandId": "cmd-policy",
             "command": {
@@ -7349,7 +7498,7 @@ mod tests {
     fn deserialize_send_input_command() {
         // Without triggeringEventId — field should default to None.
         let raw = r#"{
-            "v": PROTOCOL_VERSION,
+            "v": 36,
             "kind": "command",
             "commandId": "cmd-1",
             "command": {
@@ -7388,7 +7537,7 @@ mod tests {
 
         // With triggeringEventId — field should round-trip correctly.
         let raw_with_id = r#"{
-            "v": PROTOCOL_VERSION,
+            "v": 36,
             "kind": "command",
             "commandId": "cmd-1b",
             "command": {
@@ -7431,7 +7580,7 @@ mod tests {
         // The generation fence is optional on the wire — an omitted field must
         // deserialize as "unfenced", not fail.
         let raw = r#"{
-            "v": PROTOCOL_VERSION,
+            "v": 36,
             "kind": "command",
             "commandId": "cmd-c1",
             "command": {
@@ -7452,7 +7601,7 @@ mod tests {
         }
 
         let raw_fenced = r#"{
-            "v": PROTOCOL_VERSION,
+            "v": 36,
             "kind": "command",
             "commandId": "cmd-c2",
             "command": {
@@ -7477,7 +7626,7 @@ mod tests {
     #[test]
     fn deserialize_stop_agent_command() {
         let raw = r#"{
-            "v": PROTOCOL_VERSION,
+            "v": 36,
             "kind": "command",
             "commandId": "cmd-2",
             "command": {
@@ -7535,7 +7684,7 @@ mod tests {
     #[test]
     fn deserialize_authenticate_cli_command() {
         let raw = r#"{
-            "v": PROTOCOL_VERSION,
+            "v": 36,
             "kind": "command",
             "commandId": "cmd-3",
             "command": {
@@ -8309,6 +8458,7 @@ mod tests {
                 events_url,
                 upload_url,
                 manifest,
+                ..
             } => {
                 assert_eq!(agent_id, AgentId::new("42"));
                 assert_eq!(adapter, "codex");
@@ -8352,46 +8502,62 @@ mod tests {
         }
     }
 
-    /// Scope `uncommitted`: no base, no head, so the handler reads the agent's
-    /// working tree. Both fields absent must decode to `None` rather than
-    /// failing the whole `ControlPlaneMessage` — an unknown/invalid variant
-    /// yields no ack at all, not a rejection.
     #[test]
-    fn purge_agent_session_wire_command_round_trips() {
+    fn purge_agent_session_wire_requires_exact_execution() {
         let json = serde_json::json!({
             "type": "PurgeAgentSession",
-            "repoUrl": "https://example.com/o/repo",
+            "repoUrl": "http://example.com:80/o/repo",
             "agentId": "42",
+            "taskId": "1",
+            "expectedExecutionGeneration": 7,
+            "expectedSpawnIncarnationId": "00000000-0000-4000-8000-000000000007",
+            "worktreePath": "/legacy/worktree/42",
         });
-        let wire: WireCommand = decode_command(json).unwrap();
-        let cmd = wire_command_to_command(wire).unwrap();
-        match cmd {
-            Command::PurgeAgentSession { repo_url, agent_id } => {
-                assert_eq!(repo_url.as_deref(), Some("https://example.com/o/repo"));
-                assert_eq!(agent_id, AgentId::new("42"));
-            }
-            _ => panic!("expected PurgeAgentSession"),
-        }
-    }
-
-    /// A repo-less agent has no repo URL. Both an omitted field and an explicit
-    /// `null` decode to `None`, which the handler reads as "derive the cwd from
-    /// the scratch workspace".
-    #[test]
-    fn purge_agent_session_accepts_absent_and_null_repo_url() {
-        for json in [
-            serde_json::json!({ "type": "PurgeAgentSession", "agentId": "42" }),
-            serde_json::json!({ "type": "PurgeAgentSession", "repoUrl": null, "agentId": "42" }),
+        let convert =
+            |value| decode_command(value).map(|cmd| wire_command_to_command(cmd).unwrap());
+        for key in [
+            "taskId",
+            "expectedExecutionGeneration",
+            "expectedSpawnIncarnationId",
         ] {
-            let wire: WireCommand = decode_command(json).unwrap();
-            match wire_command_to_command(wire).unwrap() {
-                Command::PurgeAgentSession { repo_url, agent_id } => {
-                    assert_eq!(repo_url, None);
-                    assert_eq!(agent_id, AgentId::new("42"));
-                }
-                _ => panic!("expected PurgeAgentSession"),
-            }
+            let mut missing = json.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(convert(missing).is_err(), "{key}");
         }
+        let Command::PurgeAgentSession {
+            repo_url,
+            verified_owner,
+            agent_id,
+            task_id,
+            expected_execution_generation,
+            expected_spawn_incarnation_id,
+            worktree_path,
+        } = convert(json.clone()).unwrap()
+        else {
+            panic!("expected PurgeAgentSession")
+        };
+        assert_eq!(repo_url.as_deref(), Some("http://example.com:80/o/repo"));
+        assert!(verified_owner.is_none());
+        assert_eq!(agent_id, AgentId::new("42"));
+        assert_eq!(task_id, "1");
+        assert_eq!(expected_execution_generation, 7);
+        assert_eq!(
+            expected_spawn_incarnation_id.to_string(),
+            "00000000-0000-4000-8000-000000000007"
+        );
+        assert_eq!(worktree_path.as_deref(), Some("/legacy/worktree/42"));
+
+        let mut scratch = json;
+        scratch["repoUrl"] = serde_json::Value::Null;
+        assert!(matches!(
+            convert(scratch.clone()).unwrap(),
+            Command::PurgeAgentSession { repo_url: None, .. }
+        ));
+        scratch.as_object_mut().unwrap().remove("repoUrl");
+        assert!(matches!(
+            convert(scratch).unwrap(),
+            Command::PurgeAgentSession { repo_url: None, .. }
+        ));
     }
 
     #[test]
@@ -8728,7 +8894,7 @@ mod tests {
     #[test]
     fn deserialize_interrupt_agent_command() {
         let raw = r#"{
-            "v": PROTOCOL_VERSION,
+            "v": 36,
             "kind": "command",
             "commandId": "cmd-5",
             "command": {
@@ -8900,7 +9066,7 @@ mod tests {
     #[test]
     fn deserialize_spawn_agent_without_session_id() {
         let raw = r#"{
-            "v": PROTOCOL_VERSION,
+            "v": 36,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -8942,7 +9108,7 @@ mod tests {
         ] {
             let raw = serde_json::json!({
                 "v": PROTOCOL_VERSION, "kind": "command", "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
-                "command": {"type": "FetchRepo", "agentId": "42", "repoUrl": "https://example.com/repo",
+                "command": {"type": "FetchRepo", "agentId": "42", "repoUrl": "https://example.com/repo", "verifiedOwner": {"provider":"github","forgeOrigin":"https://example.com","repositoryId":"17"},
                     "gitToken": null, "authScheme": null, "branch": branch}
             });
             let msg: ControlPlaneMessage = decode_message(&raw.to_string()).unwrap();
@@ -8961,7 +9127,7 @@ mod tests {
     fn bounded_fetch_validates_deadline() {
         for deadline in [0_u64, 1_800_000_000_000, 9_007_199_254_740_992] {
             let raw = serde_json::json!({"v":PROTOCOL_VERSION,"kind":"command","commandId":"fetch",
-                "command":{"type":"FetchRepo","agentId":"1","repoUrl":"https://forge/repo",
+                "command":{"type":"FetchRepo","agentId":"1","repoUrl":"https://forge/repo", "verifiedOwner": {"provider":"github","forgeOrigin":"https://forge","repositoryId":"17"},
                     "gitToken":null,"authScheme":null,"deadlineMs":deadline}});
             let msg: ControlPlaneMessage = decode_message(&raw.to_string()).unwrap();
             let result = wire_command_to_command(msg.command);
@@ -8972,13 +9138,13 @@ mod tests {
     #[test]
     fn deserialize_fetch_repo_command() {
         let raw = r#"{
-            "v": PROTOCOL_VERSION,
+            "v": 36,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
                 "type": "FetchRepo",
                 "agentId": "42",
-                "repoUrl": "https://example.com/owner/repo",
+                "repoUrl": "https://example.com/owner/repo", "verifiedOwner": {"provider":"github","forgeOrigin":"https://example.com","repositoryId":"17"},
                 "authScheme": "github_token", "gitToken": "token-xyz"
             }
         }"#;
@@ -8992,6 +9158,7 @@ mod tests {
                 auth_scheme,
                 branch,
                 deadline_ms,
+                ..
             } => {
                 assert_eq!(branch, None);
                 assert_eq!(deadline_ms, None);
@@ -9007,13 +9174,13 @@ mod tests {
     #[test]
     fn deserialize_git_push_ssh_command() {
         let raw = r#"{
-            "v": PROTOCOL_VERSION,
+            "v": 36,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
                 "type": "GitPushSsh",
                 "agentId": "42",
-                "repoUrl": "https://github.com/owner/repo",
+                "repoUrl": "https://github.com/owner/repo", "verifiedOwner": {"provider":"github","forgeOrigin":"https://github.com","repositoryId":"17"}, "taskId":"1", "expectedExecutionGeneration":7, "expectedSpawnIncarnationId":"00000000-0000-4000-8000-000000000007", "worktreePath":"/workspace/42",
                 "sshPrivateKey": "-----BEGIN OPENSSH PRIVATE KEY-----\nfake\n-----END OPENSSH PRIVATE KEY-----\n",
                 "branch": "unc/feature/coordinator",
                 "pushId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
@@ -9046,13 +9213,13 @@ mod tests {
     #[test]
     fn deserialize_git_push_command() {
         let raw = r#"{
-            "v": PROTOCOL_VERSION,
+            "v": 36,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
                 "type": "GitPush", "credentialExpiresAt": null,
                 "agentId": "42",
-                "repoUrl": "https://github.com/owner/repo",
+                "repoUrl": "https://github.com/owner/repo", "verifiedOwner": {"provider":"github","forgeOrigin":"https://github.com","repositoryId":"17"},
                 "authScheme": "github_token", "gitToken": "token-xyz",
                 "branch": "unc/feature/coordinator",
                 "pushId": "goal-push:01ARZ3NDEKTSV4RRFFQ69G5FAV:1",
@@ -9094,7 +9261,7 @@ mod tests {
             let wire: WireCommand = decode_command(serde_json::json!({
                 "type": "GitPush", "credentialExpiresAt": null,
                 "agentId": "42",
-                "repoUrl": "https://github.com/owner/repo",
+                "repoUrl": "https://github.com/owner/repo", "verifiedOwner": {"provider":"github","forgeOrigin":"https://github.com","repositoryId":"17"},
                 "authScheme": "github_token", "gitToken": "token",
                 "branch": "unc/feature/coordinator",
                 "pushId": "result-push",
@@ -9168,7 +9335,7 @@ mod tests {
             let wire: WireCommand = decode_command(serde_json::json!({
                 "type": "GitPush", "credentialExpiresAt": null,
                 "agentId": "42",
-                "repoUrl": "https://github.com/owner/repo",
+                "repoUrl": "https://github.com/owner/repo", "verifiedOwner": {"provider":"github","forgeOrigin":"https://github.com","repositoryId":"17"},
                 "authScheme": "github_token", "gitToken": "token",
                 "branch": "main",
                 "pushId": push_id,
@@ -9184,7 +9351,7 @@ mod tests {
         let wire: WireCommand = decode_command(serde_json::json!({
             "type": "GitPushSsh",
             "agentId": "42",
-            "repoUrl": "https://github.com/owner/repo",
+            "repoUrl": "https://github.com/owner/repo", "verifiedOwner": {"provider":"github","forgeOrigin":"https://github.com","repositoryId":"17"}, "taskId":"1", "expectedExecutionGeneration":7, "expectedSpawnIncarnationId":"00000000-0000-4000-8000-000000000007", "worktreePath":"/workspace/42",
             "sshPrivateKey": "key",
             "branch": "main",
             "pushId": long_id,
@@ -9205,7 +9372,7 @@ mod tests {
             serde_json::json!({
                 "type": "GitPush", "credentialExpiresAt": null,
                 "agentId": "42",
-                "repoUrl": "https://github.com/owner/repo",
+                "repoUrl": "https://github.com/owner/repo", "verifiedOwner": {"provider":"github","forgeOrigin":"https://github.com","repositoryId":"17"},
                 "authScheme": "github_token", "gitToken": "token",
                 "branch": "main",
                 "pushId": "push-1",
@@ -9261,6 +9428,15 @@ mod tests {
             already_landed_proof_sha: None,
             agent_id: AgentId::new("7".to_string()),
             repo_url: "https://github.com/owner/repo".to_string(),
+            verified_owner: VerifiedRepoOwner {
+                provider: crate::types::GitProviderKind::Github,
+                forge_origin: "https://github.com".into(),
+                repository_id: "17".into(),
+            },
+            task_id: "1".into(),
+            expected_execution_generation: 7,
+            expected_spawn_incarnation_id: test_uuid(7),
+            worktree_path: "/workspace/7".into(),
             ssh_private_key: "SUPER-SECRET-KEY-BYTES".into(),
             branch: "unc/feature/coordinator".to_string(),
             push_id: "push-1".to_string(),
@@ -9292,7 +9468,7 @@ mod tests {
     #[test]
     fn start_preview_tunnel_service_playwright_parses() {
         let raw = r#"{
-            "v": PROTOCOL_VERSION,
+            "v": 36,
             "kind": "command",
             "commandId": "cmd-pt-2",
             "command": {
@@ -9321,7 +9497,7 @@ mod tests {
     #[test]
     fn start_preview_tunnel_service_dev_server_explicit_parses() {
         let raw = r#"{
-            "v": PROTOCOL_VERSION,
+            "v": 36,
             "kind": "command",
             "commandId": "cmd-pt-3",
             "command": {
@@ -9346,7 +9522,7 @@ mod tests {
     #[test]
     fn stop_preview_tunnel_service_dev_server_parses() {
         let raw = r#"{
-            "v": PROTOCOL_VERSION,
+            "v": 36,
             "kind": "command",
             "commandId": "cmd-pt-4",
             "command": {
@@ -9474,7 +9650,7 @@ mod tests {
         let inspect = serde_json::json!({
             "type": "InspectGitMerge",
             "agentId": "7",
-            "repoUrl": "https://github.com/owner/repo",
+            "repoUrl": "https://github.com/owner/repo", "verifiedOwner": {"provider":"github","forgeOrigin":"https://github.com","repositoryId":"17"},
             "submittedSha": sha,
             "mergeSha": sha,
         });
@@ -9490,7 +9666,7 @@ mod tests {
     fn mergeability_inspection_requires_full_head_and_safe_remote_branches() {
         let body = serde_json::json!({
             "type": "InspectGitMergeability", "agentId": "7",
-            "repoUrl": "https://github.com/owner/repo", "branch": "feature",
+            "repoUrl": "https://github.com/owner/repo", "verifiedOwner": {"provider":"github","forgeOrigin":"https://github.com","repositoryId":"17"}, "branch": "feature",
             "baseBranch": "main", "expectedHeadSha": "a".repeat(40)
         });
         assert!(wire_command_to_command(serde_json::from_value(body.clone()).unwrap()).is_ok());
@@ -9509,7 +9685,7 @@ mod tests {
         let mut body = serde_json::json!({
             "type": "ListBranchCommits",
             "agentId": "7",
-            "repoUrl": "https://github.com/owner/repo",
+            "repoUrl": "https://github.com/owner/repo", "verifiedOwner": {"provider":"github","forgeOrigin":"https://github.com","repositoryId":"17"},
             "branch": branch,
             "knownShas": [],
         });
@@ -9645,7 +9821,7 @@ mod tests {
     fn optional_git_credentials_require_present_paired_auth_scheme() {
         use serde_json::json;
         for kind in ["FetchRepo", "RefreshWorktree", "GitPush"] {
-            let mut command = json!({"type":kind,"agentId":"42","repoUrl":"https://github.com/o/r","gitToken":null,"authScheme":null});
+            let mut command = json!({"type":kind,"agentId":"42","repoUrl":"https://github.com/o/r", "verifiedOwner": {"provider":"github","forgeOrigin":"https://github.com","repositoryId":"17"},"gitToken":null,"authScheme":null});
             if kind == "RefreshWorktree" {
                 command["defaultBranch"] = json!("main");
             }
@@ -9703,7 +9879,7 @@ mod tests {
     #[test]
     fn git_push_expiry_is_required_nullable_rfc3339() {
         use serde_json::json;
-        let mut command = json!({"type":"GitPush","agentId":"42","repoUrl":"https://github.com/o/r","gitToken":null,"authScheme":null,"branch":"feature","pushId":"push","prePushHookTimeoutSecs":600});
+        let mut command = json!({"type":"GitPush","agentId":"42","repoUrl":"https://github.com/o/r", "verifiedOwner": {"provider":"github","forgeOrigin":"https://github.com","repositoryId":"17"},"gitToken":null,"authScheme":null,"branch":"feature","pushId":"push","prePushHookTimeoutSecs":600});
         assert!(decode_command(command.clone()).is_err());
         for expiry in [
             serde_json::Value::Null,
@@ -9814,7 +9990,7 @@ mod tests {
     #[test]
     fn prepare_repo_decodes_without_an_agent() {
         let value = serde_json::json!({"v":PROTOCOL_VERSION, "kind":"command", "commandId":"prepare", "command": {
-            "type":"PrepareRepo", "repoUrl":"https://github.com/owner/repo", "gitToken":null, "authScheme":null
+            "type":"PrepareRepo", "repoUrl":"https://github.com/owner/repo", "verifiedOwner": {"provider":"github","forgeOrigin":"https://github.com","repositoryId":"17"}, "gitToken":null, "authScheme":null
         }});
         let message: ControlPlaneMessage = serde_json::from_value(value).unwrap();
         let command = wire_command_to_command(message.command).unwrap();
