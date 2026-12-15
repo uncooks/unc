@@ -2442,9 +2442,13 @@ struct CodexState {
     /// `turn/started`. Gates new turn dispatch so a second input in that window
     /// is queued (never steered into the running turn or double-started).
     turn_starting: bool,
-    /// Item ids that are currently between `item/started` and `item/completed`,
-    /// mapped to their label (see [`item_label`]) so a turn that ends with items
-    /// still open can name them.
+    /// Item ids of the active turn that are between `item/started` and
+    /// `item/completed`, mapped to their label (see [`item_label`]) so a turn
+    /// that ends with items still open can name them. Scoped to one turn:
+    /// [`retire_open_items`] reports what is left once and clears it, because
+    /// the stale-turn guard drops the later frames of a turn remembered as
+    /// finished, so a leftover entry could never close and would be
+    /// re-reported at every later turn end.
     active_items: HashMap<String, String>,
     /// The subset of `active_items` that produced a `WorkingActivity`, in start
     /// order. The last entry is what the UI is currently showing.
@@ -2460,7 +2464,9 @@ struct CodexState {
     active_activities: Vec<(String, WorkingActivity)>,
     /// When the active turn started, for turn-duration logging.
     turn_started_at: Option<Instant>,
-    /// Codex item_id (UUID string) → unc response_id (u64).
+    /// Codex item_id (UUID string) → unc response_id (u64). Lives for one
+    /// turn: the turn's finalized payload is reconciled under these ids before
+    /// [`retire_open_items`] clears them.
     item_to_response_id: HashMap<String, u64>,
     next_response_id: u64,
     delta_buffer: CodexDeltaBuffer,
@@ -2943,6 +2949,7 @@ fn reconcile_resumed_turn(
 ) {
     if state.active_turn_id != active_turn_id || active_turn_id.is_none() {
         if let Some(previous) = state.active_turn_id.take() {
+            retire_open_items(state, ctx, Some(&previous), None, &[]);
             remember_completed_turn(
                 state,
                 IssuingTurn {
@@ -2954,6 +2961,59 @@ fn reconcile_resumed_turn(
         ctx.finish_top_level_turn();
     }
     state.active_turn_id = active_turn_id;
+}
+
+/// End the open-item tracking of a turn that is over.
+///
+/// Items listed in the turn's finalized payload completed there. Whatever else
+/// is still open is reported once: the adapter has not observed its completion.
+/// A live `turn/completed` (`turn_status` set) reports them as a warning. A turn retired on reconnect (`turn_status`
+/// absent) missed the frames sent during the drop, and the resume view cannot
+/// settle it either: legacy history renames agent messages and does not
+/// persist every command completion. That report is informational.
+///
+/// The entries, their activities and their response-id mappings are dropped
+/// either way: the turn is remembered as finished, so the stale-turn guard
+/// discards its later frames and nothing could close them.
+fn retire_open_items(
+    state: &mut CodexState,
+    ctx: &HttpProtocolCtx,
+    turn_id: Option<&str>,
+    turn_status: Option<&str>,
+    finalized: &[Value],
+) {
+    for item in finalized {
+        if let Some(item_id) = item.get("id").and_then(Value::as_str) {
+            state.active_items.remove(item_id);
+        }
+    }
+    if !state.active_items.is_empty() {
+        let mut orphans: Vec<&str> = state.active_items.values().map(String::as_str).collect();
+        orphans.sort_unstable();
+        let orphans = orphans.join(",");
+        let orphan_count = state.active_items.len();
+        let turn_id = turn_id.unwrap_or("");
+        match turn_status {
+            Some(turn_status) => tracing::warn!(
+                agent = %ctx.agent_id,
+                turn_id,
+                turn_status,
+                orphan_count,
+                orphans = %orphans,
+                "codex turn ended with items still open",
+            ),
+            None => tracing::info!(
+                agent = %ctx.agent_id,
+                turn_id,
+                orphan_count,
+                orphans = %orphans,
+                "codex turn retired on reconnect with items unobserved",
+            ),
+        }
+    }
+    state.active_items.clear();
+    state.active_activities.clear();
+    state.item_to_response_id.clear();
 }
 
 /// Merge handshake-owned queues and apply explicit input admission once.
@@ -3778,6 +3838,9 @@ async fn handle_inbound(
                     .as_ref()
                     .is_some_and(|active| active != &turn.turn_id))
         }) {
+            if method == "item/completed" {
+                log_dropped_item_completion(ctx, &params, turn.as_ref());
+            }
             return;
         }
     }
@@ -4092,21 +4155,6 @@ async fn handle_inbound(
                 }
             }
             state.delta_buffer.flush_ctx(ctx).await;
-            // Items still open when the turn ends were announced by the CLI but
-            // never ran to completion — the case where the UI shows a tool call
-            // that produced no effect. Reported, not cleared: `active_items`
-            // still gates the `item_to_response_id` prune below.
-            if !state.active_items.is_empty() {
-                let mut orphans: Vec<&str> =
-                    state.active_items.values().map(String::as_str).collect();
-                orphans.sort_unstable();
-                tracing::warn!(
-                    agent = %ctx.agent_id,
-                    orphan_count = state.active_items.len(),
-                    orphans = %orphans.join(","),
-                    "codex turn ended with items still open",
-                );
-            }
             let turn_ms = state
                 .turn_started_at
                 .map(|t| t.elapsed().as_millis() as u64);
@@ -4122,21 +4170,42 @@ async fn handle_inbound(
                 "codex turn completed",
             );
             state.turn_started_at = None;
-            if let Some(items) = params.pointer("/turn/items").and_then(Value::as_array) {
-                // Defensive fallback: app-server normally emits
-                // `item/completed`, but the completed turn also carries the
-                // finalized items. Reconcile them so a dropped/missing item
-                // notification cannot leave the transcript silent.
-                for item in items {
-                    register_subagent_activity(state, ctx, item);
-                    capture_codex_subagent_item(state, ctx, item).await;
-                }
-                for item in items {
-                    if item.get("type").and_then(Value::as_str) == Some("agentMessage") {
-                        emit_agent_message_item(state, ctx, item).await;
-                    }
+            let finalized = params
+                .pointer("/turn/items")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            // Defensive fallback: app-server normally emits `item/completed`,
+            // but the completed turn also carries finalized items (a summary of
+            // the last agent message). Reconcile them so a dropped/missing item
+            // notification cannot leave the transcript silent.
+            for item in finalized {
+                register_subagent_activity(state, ctx, item);
+                capture_codex_subagent_item(state, ctx, item).await;
+            }
+            for item in finalized {
+                if item.get("type").and_then(Value::as_str) == Some("agentMessage") {
+                    emit_agent_message_item(state, ctx, item).await;
                 }
             }
+            // Retired only after the payload reconciliation above, which emits
+            // each finalized message under the response id its deltas used.
+            let ended_turn_id = params
+                .pointer("/turn/id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| state.active_turn_id.clone());
+            let ended_status = params
+                .pointer("/turn/status")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            retire_open_items(
+                state,
+                ctx,
+                ended_turn_id.as_deref(),
+                Some(ended_status),
+                finalized,
+            );
             if let Some(turn_id) = params
                 .pointer("/turn/id")
                 .and_then(Value::as_str)
@@ -4148,17 +4217,11 @@ async fn handle_inbound(
                 });
             }
             state.active_turn_id = None;
-            state.active_activities.clear();
             ctx.finish_top_level_turn();
             state.turn_starting = false;
             state.retry_attempt = 0;
             state.pending_user_input = None;
             state.pending_question_ui = None;
-            // Prune mapping for items that completed this turn — bounded
-            // memory for long-running sessions.
-            state
-                .item_to_response_id
-                .retain(|k, _| state.active_items.contains_key(k));
             // Force-flush the final cumulative usage regardless of the throttle
             // so the last figure of the turn is never dropped.
             flush_token_usage(state, ctx).await;
@@ -4361,6 +4424,42 @@ impl CodexState {
             })
             .is_some()
         })
+    }
+}
+
+/// Record an `item/completed` the stale-turn guard discarded. The CLI can
+/// finish an item after its turn ended (a unified-exec command's exit watcher
+/// reports against the turn that spawned it); the adapter has nothing left to
+/// attach it to, so it only leaves a trace. A dropped agent message with text
+/// is output the transcript never shows, hence the warning.
+fn log_dropped_item_completion(ctx: &HttpProtocolCtx, params: &Value, turn: Option<&IssuingTurn>) {
+    let Some(item) = params.get("item") else {
+        return;
+    };
+    let item_id = item.get("id").and_then(Value::as_str).unwrap_or("");
+    let label = item_label(item);
+    let turn_id = turn.map_or("", |turn| turn.turn_id.as_str());
+    let lost_text = item.get("type").and_then(Value::as_str) == Some("agentMessage")
+        && item
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.is_empty());
+    if lost_text {
+        tracing::warn!(
+            agent = %ctx.agent_id,
+            item_id,
+            item = %label,
+            turn_id,
+            "codex dropped item completion for an inactive turn",
+        );
+    } else {
+        tracing::debug!(
+            agent = %ctx.agent_id,
+            item_id,
+            item = %label,
+            turn_id,
+            "codex dropped item completion for an inactive turn",
+        );
     }
 }
 
@@ -11505,6 +11604,646 @@ mod tests {
             state.active_activities.is_empty(),
             "an orphaned activity must not survive into the next turn"
         );
+    }
+
+    const OPEN_ITEMS_WARNING: &str = "codex turn ended with items still open";
+    const UNOBSERVED_ON_RECONNECT: &str = "codex turn retired on reconnect with items unobserved";
+    const DROPPED_COMPLETION: &str = "codex dropped item completion for an inactive turn";
+
+    #[derive(Debug, Clone)]
+    struct CapturedEvent {
+        level: tracing::Level,
+        message: String,
+        fields: HashMap<String, String>,
+    }
+
+    /// Records every tracing event emitted on the installing thread, so tests
+    /// assert on the log lines an operator actually reads.
+    #[derive(Clone, Default)]
+    struct EventCapture(Arc<std::sync::Mutex<Vec<CapturedEvent>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EventCapture {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Fields<'a>(&'a mut HashMap<String, String>);
+            impl tracing::field::Visit for Fields<'_> {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    self.0.insert(field.name().to_string(), value.to_string());
+                }
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0
+                        .insert(field.name().to_string(), format!("{value:?}"));
+                }
+            }
+            let mut fields = HashMap::new();
+            event.record(&mut Fields(&mut fields));
+            let message = fields.remove("message").unwrap_or_default();
+            self.0.lock().unwrap().push(CapturedEvent {
+                level: *event.metadata().level(),
+                message,
+                fields,
+            });
+        }
+    }
+
+    impl EventCapture {
+        fn install(&self) -> tracing::subscriber::DefaultGuard {
+            use tracing_subscriber::prelude::*;
+            crate::telemetry::capture::retain_multi_dispatcher_interest();
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
+        }
+
+        fn named(&self, message: &str) -> Vec<CapturedEvent> {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| event.message == message)
+                .cloned()
+                .collect()
+        }
+    }
+
+    async fn feed_frame(
+        ctx: &HttpProtocolCtx,
+        state: &mut CodexState,
+        sink: &mut WsSink,
+        frame: Value,
+    ) {
+        handle_inbound(&frame.to_string(), state, ctx, sink).await;
+    }
+
+    fn turn_started(turn: &str) -> Value {
+        json!({ "method": "turn/started", "params": { "threadId": "th",
+            "turn": { "id": turn, "status": "inProgress", "items": [] } } })
+    }
+
+    fn item_frame(method: &str, turn: &str, item: Value) -> Value {
+        json!({ "method": method, "params": { "threadId": "th", "turnId": turn, "item": item } })
+    }
+
+    fn message_delta(turn: &str, item_id: &str, delta: &str) -> Value {
+        json!({ "method": "item/agentMessage/delta", "params": { "threadId": "th",
+            "turnId": turn, "itemId": item_id, "delta": delta } })
+    }
+
+    /// The app-server's terminal frame: a summary of the last agent message, or
+    /// nothing loaded at all.
+    fn turn_ended(turn: &str, status: &str, items: Vec<Value>) -> Value {
+        let view = if items.is_empty() {
+            "notLoaded"
+        } else {
+            "summary"
+        };
+        json!({ "method": "turn/completed", "params": { "threadId": "th",
+            "turn": { "id": turn, "status": status, "items": items, "itemsView": view } } })
+    }
+
+    /// `(response_id, text)` of every finalized agent message.
+    fn agent_messages(signals: &[Signal]) -> Vec<(u64, String)> {
+        signals
+            .iter()
+            .filter_map(|signal| match signal {
+                Signal::AgentMessage {
+                    response_id, text, ..
+                } => Some((*response_id, text.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn delta_response_id(signals: &[Signal], text: &str) -> u64 {
+        signals
+            .iter()
+            .find_map(|signal| match signal {
+                Signal::AgentResponseDelta {
+                    response_id, delta, ..
+                } if delta == text => Some(*response_id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no delta {text:?} in {signals:?}"))
+    }
+
+    fn assert_no_open_tracking(state: &CodexState) {
+        assert!(state.active_items.is_empty(), "{:?}", state.active_items);
+        assert!(
+            state.active_activities.is_empty(),
+            "{:?}",
+            state.active_activities
+        );
+        assert!(
+            state.item_to_response_id.is_empty(),
+            "{:?}",
+            state.item_to_response_id
+        );
+    }
+
+    /// An interrupted turn that announced a tool call the CLI never ran is
+    /// reported once, and the next turn's report covers only its own items:
+    /// a summary-only agent message (started, streamed, never completed on its
+    /// own) counts as finalized by the turn payload.
+    #[tokio::test]
+    async fn interrupted_turn_reports_open_items_once() {
+        let capture = EventCapture::default();
+        let _guard = capture.install();
+        let (ctx, _tx, mut rx) = test_ctx();
+        let mut sink = idle_ws_sink().await;
+        let mut state = CodexState::new(ctx.agent_id.clone(), "th".into());
+
+        let read = json!({ "type": "mcpToolCall", "id": "x", "server": "unc", "tool": "read" });
+        feed_frame(&ctx, &mut state, &mut sink, turn_started("a")).await;
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            item_frame("item/started", "a", read),
+        )
+        .await;
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            turn_ended("a", "interrupted", vec![]),
+        )
+        .await;
+
+        let warnings = capture.named(OPEN_ITEMS_WARNING);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].level, tracing::Level::WARN);
+        assert_eq!(warnings[0].fields["turn_id"], "a");
+        assert_eq!(warnings[0].fields["turn_status"], "interrupted");
+        assert_eq!(warnings[0].fields["orphan_count"], "1");
+        assert_eq!(warnings[0].fields["orphans"], "mcpToolCall:read");
+        assert_no_open_tracking(&state);
+        let _ = drain_signals(&mut rx);
+
+        let ls = json!({ "type": "commandExecution", "id": "y", "command": "ls" });
+        let summary = json!({ "type": "agentMessage", "id": "s", "text": "" });
+        feed_frame(&ctx, &mut state, &mut sink, turn_started("b")).await;
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            item_frame("item/started", "b", ls.clone()),
+        )
+        .await;
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            item_frame("item/completed", "b", ls),
+        )
+        .await;
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            item_frame("item/started", "b", summary),
+        )
+        .await;
+        feed_frame(&ctx, &mut state, &mut sink, message_delta("b", "s", "done")).await;
+        let final_summary = json!({ "type": "agentMessage", "id": "s", "text": "done" });
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            turn_ended("b", "completed", vec![final_summary]),
+        )
+        .await;
+
+        assert_eq!(
+            capture.named(OPEN_ITEMS_WARNING).len(),
+            1,
+            "turn b closed all its items"
+        );
+        let signals = drain_signals(&mut rx);
+        assert_eq!(
+            agent_messages(&signals),
+            vec![(delta_response_id(&signals, "done"), "done".to_string())]
+        );
+        assert_no_open_tracking(&state);
+    }
+
+    /// Each turn reports only the items it left open; a clean turn after two
+    /// leaky ones reports nothing.
+    #[tokio::test]
+    async fn open_items_are_reported_by_the_turn_that_left_them() {
+        let capture = EventCapture::default();
+        let _guard = capture.install();
+        let (ctx, _tx, mut rx) = test_ctx();
+        let mut sink = idle_ws_sink().await;
+        let mut state = CodexState::new(ctx.agent_id.clone(), "th".into());
+        let message =
+            |id: &str, text: &str| json!({ "type": "agentMessage", "id": id, "text": text });
+
+        // Turn 1: a message cut short by a steer, then the answer, finalized
+        // only through the turn summary.
+        feed_frame(&ctx, &mut state, &mut sink, turn_started("t1")).await;
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            item_frame("item/started", "t1", message("m1", "")),
+        )
+        .await;
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            message_delta("t1", "m1", "cut short"),
+        )
+        .await;
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            item_frame("item/started", "t1", message("m2", "")),
+        )
+        .await;
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            message_delta("t1", "m2", "first"),
+        )
+        .await;
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            turn_ended("t1", "completed", vec![message("m2", "first")]),
+        )
+        .await;
+
+        // Turn 2: a reasoning item that never completes.
+        let reasoning = json!({ "type": "reasoning", "id": "r", "summary": [], "content": [] });
+        feed_frame(&ctx, &mut state, &mut sink, turn_started("t2")).await;
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            item_frame("item/started", "t2", reasoning),
+        )
+        .await;
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            item_frame("item/started", "t2", message("m3", "")),
+        )
+        .await;
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            message_delta("t2", "m3", "second"),
+        )
+        .await;
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            item_frame("item/completed", "t2", message("m3", "second")),
+        )
+        .await;
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            turn_ended("t2", "completed", vec![message("m3", "second")]),
+        )
+        .await;
+
+        // Turn 3: everything completes.
+        let ls = json!({ "type": "commandExecution", "id": "c", "command": "ls" });
+        feed_frame(&ctx, &mut state, &mut sink, turn_started("t3")).await;
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            item_frame("item/started", "t3", ls.clone()),
+        )
+        .await;
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            item_frame("item/completed", "t3", ls),
+        )
+        .await;
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            item_frame("item/started", "t3", message("m4", "")),
+        )
+        .await;
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            message_delta("t3", "m4", "third"),
+        )
+        .await;
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            item_frame("item/completed", "t3", message("m4", "third")),
+        )
+        .await;
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            turn_ended("t3", "completed", vec![message("m4", "third")]),
+        )
+        .await;
+
+        let reported: Vec<(String, String)> = capture
+            .named(OPEN_ITEMS_WARNING)
+            .into_iter()
+            .map(|event| {
+                (
+                    event.fields["turn_id"].clone(),
+                    event.fields["orphans"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            reported,
+            vec![
+                ("t1".to_string(), "agentMessage".to_string()),
+                ("t2".to_string(), "reasoning".to_string()),
+            ]
+        );
+        let signals = drain_signals(&mut rx);
+        assert_eq!(
+            agent_messages(&signals),
+            vec![
+                (delta_response_id(&signals, "first"), "first".to_string()),
+                (delta_response_id(&signals, "second"), "second".to_string()),
+                (delta_response_id(&signals, "third"), "third".to_string()),
+            ]
+        );
+        assert_no_open_tracking(&state);
+    }
+
+    /// The CLI can finish a command after its turn ended. The completion is
+    /// dropped without touching the adapter's turn state, before and after the
+    /// next turn opens, and leaves a debug trace naming the item.
+    #[tokio::test]
+    async fn late_command_completion_is_dropped_and_logged() {
+        let capture = EventCapture::default();
+        let _guard = capture.install();
+        let (ctx, _tx, mut rx) = test_ctx();
+        let mut sink = idle_ws_sink().await;
+        let mut state = CodexState::new(ctx.agent_id.clone(), "th".into());
+        let command = json!({ "type": "commandExecution", "id": "c", "command": "sleep 60" });
+
+        feed_frame(&ctx, &mut state, &mut sink, turn_started("a")).await;
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            item_frame("item/started", "a", command.clone()),
+        )
+        .await;
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            turn_ended("a", "completed", vec![]),
+        )
+        .await;
+        assert_eq!(capture.named(OPEN_ITEMS_WARNING).len(), 1);
+        let _ = drain_signals(&mut rx);
+
+        let mut finished = command;
+        finished["exitCode"] = json!(0);
+        finished["status"] = json!("completed");
+        let late = item_frame("item/completed", "a", finished);
+        let snapshot = |state: &CodexState, ctx: &HttpProtocolCtx| {
+            format!(
+                "{:?} {:?} {:?} {:?} {:?}",
+                state.active_turn_id,
+                state.active_activities,
+                state.active_items,
+                ctx.status_tx.borrow().turn_epoch,
+                state.wait_tracker,
+            )
+        };
+
+        let before = snapshot(&state, &ctx);
+        feed_frame(&ctx, &mut state, &mut sink, late.clone()).await;
+        assert_eq!(snapshot(&state, &ctx), before);
+        assert!(drain_signals(&mut rx).is_empty());
+
+        let ls = json!({ "type": "commandExecution", "id": "y", "command": "ls" });
+        feed_frame(&ctx, &mut state, &mut sink, turn_started("b")).await;
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            item_frame("item/started", "b", ls),
+        )
+        .await;
+        // A repeat-wait episode for b that any processed tool completion would
+        // excuse, so a late frame leaking into normal handling would erase it.
+        let finished_child = json!({ "type": "collabAgentToolCall", "id": "w", "tool": "wait",
+            "agentsStates": { "sub-1": { "status": "completed", "message": "done" } } });
+        let turn_b = IssuingTurn {
+            thread_id: "th".into(),
+            turn_id: "b".into(),
+        };
+        state
+            .wait_tracker
+            .observe_collab_item(Some(&turn_b), &finished_child);
+        assert_eq!(state.wait_tracker.episode_count(), 1);
+        let _ = drain_signals(&mut rx);
+        let before = snapshot(&state, &ctx);
+        feed_frame(&ctx, &mut state, &mut sink, late).await;
+        assert_eq!(snapshot(&state, &ctx), before);
+        assert_eq!(state.wait_tracker.episode_count(), 1);
+        assert!(drain_signals(&mut rx).is_empty());
+
+        let dropped = capture.named(DROPPED_COMPLETION);
+        assert_eq!(dropped.len(), 2, "{dropped:?}");
+        for event in dropped {
+            assert_eq!(event.level, tracing::Level::DEBUG);
+            assert_eq!(event.fields["item_id"], "c");
+            assert_eq!(event.fields["item"], "commandExecution");
+            assert_eq!(event.fields["turn_id"], "a");
+        }
+    }
+
+    /// Agent-message text completed after its turn ended never reaches the
+    /// transcript, so the drop is a warning.
+    #[tokio::test]
+    async fn late_agent_message_completion_warns() {
+        let capture = EventCapture::default();
+        let _guard = capture.install();
+        let (ctx, _tx, mut rx) = test_ctx();
+        let mut sink = idle_ws_sink().await;
+        let mut state = CodexState::new(ctx.agent_id.clone(), "th".into());
+
+        let message = json!({ "type": "agentMessage", "id": "m", "text": "" });
+        feed_frame(&ctx, &mut state, &mut sink, turn_started("a")).await;
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            item_frame("item/started", "a", message),
+        )
+        .await;
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            turn_ended("a", "interrupted", vec![]),
+        )
+        .await;
+        let _ = drain_signals(&mut rx);
+
+        let late = json!({ "type": "agentMessage", "id": "m", "text": "late answer" });
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            item_frame("item/completed", "a", late),
+        )
+        .await;
+
+        assert!(agent_messages(&drain_signals(&mut rx)).is_empty());
+        let dropped = capture.named(DROPPED_COMPLETION);
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+        assert_eq!(dropped[0].level, tracing::Level::WARN);
+        assert_eq!(dropped[0].fields["item_id"], "m");
+        assert_eq!(dropped[0].fields["item"], "agentMessage");
+    }
+
+    /// A turn retired on reconnect missed the frames sent while the socket was
+    /// down, so its open items are unobserved: no warning, no replayed output,
+    /// and nothing left to resurface in a later turn.
+    #[tokio::test]
+    async fn reconnect_retires_open_items_as_unobserved() {
+        for resumed_turn in [None, Some("b")] {
+            let capture = EventCapture::default();
+            let _guard = capture.install();
+            let (ctx, _tx, mut rx) = test_ctx();
+            let mut sink = idle_ws_sink().await;
+            let mut state = CodexState::new(ctx.agent_id.clone(), "th".into());
+
+            let message = json!({ "type": "agentMessage", "id": "m", "text": "" });
+            let read = json!({ "type": "mcpToolCall", "id": "t", "server": "unc", "tool": "read" });
+            feed_frame(&ctx, &mut state, &mut sink, turn_started("a")).await;
+            feed_frame(
+                &ctx,
+                &mut state,
+                &mut sink,
+                item_frame("item/started", "a", message),
+            )
+            .await;
+            feed_frame(
+                &ctx,
+                &mut state,
+                &mut sink,
+                message_delta("a", "m", "partial"),
+            )
+            .await;
+            feed_frame(
+                &ctx,
+                &mut state,
+                &mut sink,
+                item_frame("item/started", "a", read),
+            )
+            .await;
+            let _ = drain_signals(&mut rx);
+
+            reconcile_resumed_turn(&mut state, &ctx, resumed_turn.map(str::to_string));
+
+            assert!(agent_messages(&drain_signals(&mut rx)).is_empty());
+            assert!(capture.named(OPEN_ITEMS_WARNING).is_empty());
+            let unobserved = capture.named(UNOBSERVED_ON_RECONNECT);
+            assert_eq!(unobserved.len(), 1, "{resumed_turn:?}: {unobserved:?}");
+            assert_eq!(unobserved[0].level, tracing::Level::INFO);
+            assert_eq!(unobserved[0].fields["turn_id"], "a");
+            assert_eq!(unobserved[0].fields["orphan_count"], "2");
+            assert_eq!(
+                unobserved[0].fields["orphans"],
+                "agentMessage,mcpToolCall:read"
+            );
+            assert_no_open_tracking(&state);
+        }
+    }
+
+    /// Reconnecting into the same running turn keeps its open items: a
+    /// completion sent after the reconnect still closes one, and a message
+    /// finalizes under the response id its streamed deltas used.
+    #[tokio::test]
+    async fn reconnect_into_the_same_turn_keeps_open_items() {
+        let capture = EventCapture::default();
+        let _guard = capture.install();
+        let (ctx, _tx, mut rx) = test_ctx();
+        let mut sink = idle_ws_sink().await;
+        let mut state = CodexState::new(ctx.agent_id.clone(), "th".into());
+
+        let read = json!({ "type": "mcpToolCall", "id": "t", "server": "unc", "tool": "read" });
+        let message = json!({ "type": "agentMessage", "id": "m", "text": "" });
+        feed_frame(&ctx, &mut state, &mut sink, turn_started("a")).await;
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            item_frame("item/started", "a", read),
+        )
+        .await;
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            item_frame("item/started", "a", message),
+        )
+        .await;
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            message_delta("a", "m", "partial"),
+        )
+        .await;
+
+        reconcile_resumed_turn(&mut state, &ctx, Some("a".to_string()));
+
+        assert_eq!(state.active_items.len(), 2);
+        assert_eq!(state.active_activities.len(), 1);
+        assert!(capture.named(UNOBSERVED_ON_RECONNECT).is_empty());
+        assert!(capture.named(OPEN_ITEMS_WARNING).is_empty());
+
+        let finished = json!({ "type": "agentMessage", "id": "m", "text": "partial answer" });
+        feed_frame(
+            &ctx,
+            &mut state,
+            &mut sink,
+            item_frame("item/completed", "a", finished),
+        )
+        .await;
+        let signals = drain_signals(&mut rx);
+        assert_eq!(
+            agent_messages(&signals),
+            vec![(
+                delta_response_id(&signals, "partial"),
+                "partial answer".to_string()
+            )]
+        );
+        assert_eq!(state.active_items.len(), 1);
     }
 
     #[tokio::test]

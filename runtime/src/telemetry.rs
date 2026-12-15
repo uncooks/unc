@@ -643,18 +643,24 @@ pub(crate) mod capture {
             Ok(())
         }
     }
+    /// Keep a scoped test subscriber from missing events. tracing-core's
+    /// single-dispatcher shortcut consults the thread that first registers a
+    /// callsite, so an unscoped test thread can cache `never` for a callsite a
+    /// scoped capture shares. An inert dispatcher kept for the process lifetime
+    /// retains multi-dispatcher interest calculation without installing a
+    /// thread or global default subscriber. Call before installing a scoped
+    /// subscriber.
+    pub(crate) fn retain_multi_dispatcher_interest() {
+        static UNSCOPED: OnceLock<tracing::Dispatch> = OnceLock::new();
+        UNSCOPED
+            .get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+    }
+
     impl Capture {
         pub(crate) fn subscriber(
             &self,
         ) -> (tracing::Dispatch, SdkLoggerProvider, SdkTracerProvider) {
-            // tracing-core's single-dispatcher shortcut consults the thread that
-            // first registers a callsite. An unscoped thread can cache never
-            // for a scoped capture. Retain multi-dispatcher interest calculation
-            // without installing a thread or global default subscriber.
-            static UNSCOPED: OnceLock<tracing::Dispatch> = OnceLock::new();
-            UNSCOPED.get_or_init(|| {
-                tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
-            });
+            retain_multi_dispatcher_interest();
             let provider = SdkLoggerProvider::builder()
                 .with_log_processor(redaction::Logs::default())
                 .with_simple_exporter(self.clone())
