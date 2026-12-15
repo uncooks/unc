@@ -22,10 +22,10 @@ import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
 import { executeDispatchPolicy, validateDispatchPolicy } from "@/server/runtime/dispatch-policy";
 import { registerStubRuntimeSocket } from "@/server/runtime/connection";
 import { seedGitlabBot } from "../helpers/fake-gitlab-bot";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { gitTokenBinding, sshKeyBinding } from "@/lib/sealed-secret";
-import { setTestDb } from "@/server/db/client";
+import { setTestDb, type AppDb } from "@/server/db/client";
 import { gitPatConfigSchema, gitPatCoverageSchema } from "@/server/db/json-types";
 import {
   onboardingProgress,
@@ -36,9 +36,9 @@ import {
   artifacts,
   gitPushRequests,
   members,
-  projectBranchRules,
   projectHookReconciles,
   projects,
+  remoteBranchRules,
   runtimes,
   secrets,
   taskEffects,
@@ -47,10 +47,11 @@ import {
 } from "@/server/db/schema";
 import {
   driveGitPush,
+  runOwnerEffects,
   sendGitPushSshPermission,
   startCoordinatorPush,
 } from "@/server/engine/git-push-requests";
-import { refreshBranchRules } from "@/server/git/branch-rules";
+import { refreshRemoteBranchRules } from "@/server/git/remote-branch-rules";
 import { effectiveGitRepoUrl } from "@/server/git/repo-url";
 import { readEligibleAccountPats } from "@/server/git/pat-eligibility";
 import {
@@ -87,6 +88,7 @@ import {
   createPostgresTestEnv,
   describePostgres,
   gateBeforeCommit,
+  pgErrorInfo,
   type PostgresSession,
   type PostgresTestEnv,
 } from "../helpers/postgres";
@@ -135,16 +137,17 @@ type Verification =
 describePostgres("SSH final permission against repository replacement and signed policy", () => {
   type Permission = Extract<RuntimeCommandBody, { type: "SetGitPushSshPermission" }>;
   type SshStart = Extract<RuntimeCommandBody, { type: "GitPushSsh" }>;
+  type SendArgs = Parameters<typeof sendRuntimeCommand>;
 
   let env: PostgresTestEnv;
   let seed: PostgresSession;
   let request: PostgresSession;
   let writer: PostgresSession;
   let sent: (SshStart | Permission)[];
-  let atPermissionBoundary:
-    | ((args: Parameters<typeof sendRuntimeCommand>) => Promise<void>)
-    | undefined;
+  let atPermissionBoundary: ((args: SendArgs) => Promise<void>) | undefined;
+  let atStartBoundary: ((args: SendArgs) => Promise<void>) | undefined;
   let atStartAck: (() => Promise<void>) | undefined;
+  let atRuleAck: (() => Promise<void>) | undefined;
   let atReplacementAck: (() => Promise<void>) | undefined;
   let patReplacement: boolean;
 
@@ -159,7 +162,9 @@ describePostgres("SSH final permission against repository replacement and signed
     setTestDb(request.db);
     sent = [];
     atPermissionBoundary = undefined;
+    atStartBoundary = undefined;
     atStartAck = undefined;
+    atRuleAck = undefined;
     atReplacementAck = undefined;
     patReplacement = false;
     vi.mocked(sendRuntimeCommand).mockReset();
@@ -171,6 +176,8 @@ describePostgres("SSH final permission against repository replacement and signed
           await runSendBoundary(args, () => {
             sent.push(command);
           });
+      } else if (command.type === "GitPushSsh" && atStartBoundary) {
+        await atStartBoundary(args);
       } else {
         await runSendBoundary(args, () => {
           if (command.type === "GitPushSsh") sent.push(command);
@@ -189,8 +196,12 @@ describePostgres("SSH final permission against repository replacement and signed
       if (command.type === "SetGitPushSshPermission") return ack;
       if (command.type !== "ProviderOp")
         throw new Error(`Unexpected SSH fixture command: ${command.type}`);
-      if (command.op.type === "branch_rules")
+      if (command.op.type === "branch_rules") {
+        expect(command.repoUrl).toBe(REPO);
+        expect(command.op).toMatchObject({ branch: "main", expectedRepositoryId: "41" });
+        await atRuleAck?.();
         return { ...ack, result: { ok: true, value: { requiresSignedCommits: true } } };
+      }
       if (command.op.type !== "verifyGitPatRepository")
         throw new Error(`Unexpected SSH fixture provider operation: ${command.op.type}`);
       expect(command.repoUrl).toBe(REPO);
@@ -232,11 +243,11 @@ describePostgres("SSH final permission against repository replacement and signed
     await env.destroy();
   });
 
-  async function sshFixture(options: { legacyToken?: true; pinUrl?: string } = {}) {
+  async function sshFixture(options: { pinUrl?: string } = {}) {
     const s = await scaffoldTask(seed.db, { withWorker: false, coordinatorState: "idle" });
     const instanceId = crypto.randomUUID();
     const { runtimeId } = await createTestRuntime(seed.db, { accountId: s.accountId });
-    const authority = registerStubRuntimeSocket(runtimeId);
+    const authority = registerStubRuntimeSocket(runtimeId, ["repository-bound-reads-v1"]);
     await connectTestRuntime(seed.db, runtimeId, { session: authority });
     await seed.db
       .update(runtimes)
@@ -246,7 +257,7 @@ describePostgres("SSH final permission against repository replacement and signed
       .update(projects)
       .set({ repoUrl: REPO, gitProvider: "github", forgeRepoId: "41", defaultBranch: "main" })
       .where(eq(projects.id, s.projectId));
-    if (!options.legacyToken) await seed.db.delete(secrets).where(eq(secrets.scopeId, s.projectId));
+    await seed.db.delete(secrets).where(eq(secrets.scopeId, s.projectId));
     const repoUrl = options.pinUrl ?? REPO;
     const remote = await seed.db.transaction((tx) =>
       insertProjectRemote(tx, {
@@ -305,23 +316,25 @@ describePostgres("SSH final permission against repository replacement and signed
     });
   }
 
-  function signal(f: SshFixture, signal: RuntimeSignal) {
+  function signal(f: SshFixture, signal: RuntimeSignal, signalId = randomUUID()) {
     return handleRuntimeSignal(
       runtimeSignalSchema.parse(signal),
       testSignalContext({
         runtimeId: f.runtimeId,
         connectionId: f.authority.connectionId,
         sessionAuthority: f.authority,
-        signalId: crypto.randomUUID(),
+        signalId,
       }),
     );
   }
 
   function startPermission(f: SshFixture, pushId: string) {
     const permissionId = crypto.randomUUID();
+    const signalId = randomUUID();
     return {
       permissionId,
-      send: () => signal(f, { type: "GitPushSshPermissionRequested", pushId, permissionId }),
+      send: () =>
+        signal(f, { type: "GitPushSshPermissionRequested", pushId, permissionId }, signalId),
     };
   }
 
@@ -506,7 +519,7 @@ describePostgres("SSH final permission against repository replacement and signed
     expect(task?.dirty).toBe(true);
   });
 
-  it("permits the exact no-grant request while the start ACK is in flight", async () => {
+  it("permits a no-grant request while start ACK is in flight, without replaying the permission", async () => {
     const f = await sshFixture();
     const push = await admit(f);
     const ack = makeGate();
@@ -523,6 +536,7 @@ describePostgres("SSH final permission against repository replacement and signed
       }>("SELECT state, dispatch_instance_id FROM git_push_requests WHERE id = $1", [push.pushId]);
       expect(current).toMatchObject({ state: "dispatching", dispatch_instance_id: f.instanceId });
       const challenge = startPermission(f, push.pushId);
+      await challenge.send();
       await challenge.send();
       expect(physicalPermissions()).toEqual([
         {
@@ -545,14 +559,35 @@ describePostgres("SSH final permission against repository replacement and signed
   });
   async function seedRule(f: SshFixture, existing: "false" | "absent") {
     if (existing === "false")
-      await seed.db.insert(projectBranchRules).values({
+      await seed.db.insert(remoteBranchRules).values({
         projectId: f.projectId,
-        repoUrl: f.remote.repoUrl,
-        gitProvider: f.remote.gitProvider,
+        remoteId: f.remote.id,
+        forgeRepoId: "41",
         branch: "main",
         requiresSignedCommits: false,
         checkedAt: new Date(),
       });
+  }
+
+  function publishRule(f: SshFixture) {
+    return refreshRemoteBranchRules(
+      writer.db,
+      {
+        accountId: f.accountId,
+        projectId: f.projectId,
+        remoteId: f.remote.id,
+      },
+      "main",
+    );
+  }
+
+  async function readRule(f: SshFixture) {
+    const [rule] = await env.readCommitted<{ requires_signed_commits: boolean }>(
+      `SELECT requires_signed_commits FROM remote_branch_rules
+       WHERE project_id = $1 AND remote_id = $2 AND forge_repo_id = '41' AND branch = 'main'`,
+      [f.projectId, f.remote.id],
+    );
+    return rule?.requires_signed_commits;
   }
 
   function permissionArgs(f: SshFixture, pushId: string) {
@@ -565,29 +600,60 @@ describePostgres("SSH final permission against repository replacement and signed
     };
   }
 
-  it.each(["false", "absent"] as const)(
-    "rechecks signed policy when %s becomes true before the physical reply",
-    async (existing) => {
-      const f = await sshFixture({ legacyToken: true });
+  async function physicalBoundary(args: SendArgs, db: AppDb, relay: boolean) {
+    const [, command, , authority, , before, fence] = args;
+    if (command.type !== "SetGitPushSshPermission" && command.type !== "GitPushSsh")
+      throw new Error("Missing SSH dispatch command");
+    const write = () => {
+      sent.push(command);
+    };
+    if (!relay) return runSendBoundary(args, write);
+    if (!authority || !fence?.policy) throw new Error("Missing serializable SSH dispatch");
+    const policy = structuredClone(fence.policy);
+    validateDispatchPolicy(policy);
+    await before?.();
+    await executeDispatchPolicy({ db, authority }, policy, write);
+  }
+
+  function settleWithoutLockWait<T>(session: PostgresSession, operation: Promise<T>) {
+    return Promise.race([
+      operation,
+      env.waitUntilBlocked(session, { operation }).then((pids) => {
+        throw new Error(
+          `Expected NOWAIT; operation waited for PostgreSQL sessions ${pids.join(", ")}`,
+        );
+      }),
+    ]);
+  }
+
+  const policyRaces = [
+    { existing: "false", relay: false },
+    { existing: "absent", relay: false },
+    { existing: "false", relay: true },
+    { existing: "absent", relay: true },
+  ] as const;
+
+  it.each(policyRaces)(
+    "rechecks signed policy when $existing becomes true before the physical reply (relay=$relay)",
+    async ({ existing, relay }) => {
+      const f = await sshFixture();
+      await createObserver(f, true);
       await seedRule(f, existing);
       const push = await admit(f);
       expect(await drive(f, push.pushId)).toMatchObject({ state: "running" });
 
       const dispatch = makeGate();
       atPermissionBoundary = async (args) => {
+        expect(args[1]).toMatchObject({ type: "SetGitPushSshPermission", allowed: true });
         dispatch.arrive();
         await dispatch.released;
-        const command = args[1];
-        if (command.type !== "SetGitPushSshPermission")
-          throw new Error("Missing permission command");
-        await runSendBoundary(args, () => {
-          sent.push(command);
-        });
+        await physicalBoundary(args, request.db, relay);
       };
       const allowing = startPermission(f, push.pushId).send();
       try {
         await awaitGateBeforeSettle(dispatch, allowing, "signed-policy race before socket fence");
-        await expect(refreshBranchRules(writer.db, f.projectId, "main")).resolves.toBe(true);
+        await expect(publishRule(f)).resolves.toBe(true);
+        expect(await readRule(f)).toBe(true);
         dispatch.release();
         await allowing;
         expectNoAllow();
@@ -598,33 +664,33 @@ describePostgres("SSH final permission against repository replacement and signed
     },
   );
 
-  it.each([
-    { existing: "false", relay: false },
-    { existing: "absent", relay: true },
-  ] as const)(
-    "holds the signed-policy write barrier through a physical reply (initial $existing, relay=$relay)",
+  it.each(policyRaces)(
+    "holds the signed-policy publication lock through the physical reply (initial $existing, relay=$relay)",
     async ({ existing, relay }) => {
-      const f = await sshFixture({ legacyToken: true });
+      const f = await sshFixture();
+      await createObserver(f, true);
       await seedRule(f, existing);
       const push = await admit(f);
       expect(await drive(f, push.pushId)).toMatchObject({ state: "running" });
       const args = permissionArgs(f, push.pushId);
+      const ackGate = makeGate();
       const replyGate = gateBeforeCommit(request);
       if (relay)
-        atPermissionBoundary = async (boundary) => {
-          const [, command, , authority, , before, fence] = boundary;
-          if (!authority || !fence?.policy || command.type !== "SetGitPushSshPermission")
-            throw new Error("Missing serializable SSH permission dispatch");
-          const policy = structuredClone(fence.policy);
-          validateDispatchPolicy(policy);
-          await before?.();
-          await executeDispatchPolicy({ db: replyGate.db, authority }, policy, () => {
-            sent.push(command);
-          });
-        };
-      const allow = sendGitPushSshPermission(relay ? request.db : replyGate.db, args);
-      let refresh: ReturnType<typeof refreshBranchRules> | undefined;
+        atPermissionBoundary = (boundary) => physicalBoundary(boundary, replyGate.db, true);
+
+      let allow: Promise<void> | undefined;
+      let refresh: ReturnType<typeof publishRule> | undefined;
       try {
+        if (existing === "false") {
+          atRuleAck = async () => {
+            ackGate.arrive();
+            await ackGate.released;
+          };
+          refresh = publishRule(f);
+          // Reservation and socket send have completed. Only settlement can refuse.
+          await awaitGateBeforeSettle(ackGate, refresh, "rule observation before settlement");
+        }
+        allow = sendGitPushSshPermission(relay ? request.db : replyGate.db, args);
         await Promise.race([
           replyGate.entered,
           allow.then(() => {
@@ -640,21 +706,118 @@ describePostgres("SSH final permission against repository replacement and signed
           },
         ]);
 
-        // This is the real branch-rule writer. It must not get past the project
-        // barrier while the reply transaction owns it, even with no rule row.
-        refresh = refreshBranchRules(writer.db, f.projectId, "main");
-        expect(await env.waitUntilBlocked(writer, { operation: refresh })).toContain(request.pid);
-        const [rule] = await env.readCommitted<{ requires_signed_commits: boolean }>(
-          "SELECT requires_signed_commits FROM project_branch_rules WHERE project_id = $1 AND branch = 'main'",
-          [f.projectId],
+        if (refresh) ackGate.release();
+        else refresh = publishRule(f); // With no row, reservation itself must refuse.
+        const denied = await settleWithoutLockWait(
+          writer,
+          refresh.then(
+            () => {
+              throw new Error("Publisher committed before the socket transaction released");
+            },
+            (error: Error) => pgErrorInfo(error),
+          ),
         );
-        expect(rule?.requires_signed_commits).toBe(existing === "false" ? false : undefined);
+        expect(denied.code).toBe("55P03");
+        expect(await readRule(f)).toBe(existing === "false" ? false : undefined);
         replyGate.release();
         await allow;
-        await expect(refresh).resolves.toBe(true);
+        atRuleAck = undefined;
+        await expect(publishRule(f)).resolves.toBe(true);
+        expect(await readRule(f)).toBe(true);
       } finally {
+        ackGate.release();
         replyGate.release();
         await Promise.allSettled([allow, refresh]);
+      }
+    },
+  );
+
+  it("refuses physical start when an affirmative rule is published after SSH admission", async () => {
+    const f = await sshFixture();
+    await createObserver(f, true);
+    const push = await admit(f);
+    const dispatch = makeGate();
+    atStartBoundary = async (args) => {
+      dispatch.arrive();
+      await dispatch.released;
+      await physicalBoundary(args, seed.db, false);
+    };
+    const driving = drive(f, push.pushId);
+    try {
+      await awaitGateBeforeSettle(dispatch, driving, "SSH start before socket fence");
+      await expect(publishRule(f)).resolves.toBe(true);
+      expect(await readRule(f)).toBe(true);
+      dispatch.release();
+      expect(await driving).toMatchObject({ state: "failed" });
+      expect(sent).toEqual([]);
+    } finally {
+      dispatch.release();
+      await Promise.allSettled([driving]);
+    }
+  });
+
+  it.each(["current", "stale"] as const)(
+    "settles a certified-unsent SSH start under publisher contention for a %s checkout",
+    async (ownership) => {
+      const f = await sshFixture();
+      const push = await admit(f);
+      const held = makeGate();
+      // This is the project's lock mode in both reservation and settlement.
+      // Hold only that lock so contention cannot come from credential or runtime rows.
+      const holding = writer.db.transaction(async (tx) => {
+        await tx.execute(sql`SELECT id FROM projects WHERE id = ${f.projectId} FOR SHARE`);
+        held.arrive();
+        await held.released;
+      });
+      let driving: ReturnType<typeof drive> | undefined;
+      let effects: ReturnType<typeof runOwnerEffects> | undefined;
+      try {
+        await awaitGateBeforeSettle(held, holding, "publisher's project SHARE");
+        atStartBoundary = async (args) => {
+          try {
+            await physicalBoundary(args, seed.db, ownership === "stale");
+          } catch (error) {
+            if (ownership === "stale")
+              await request.db
+                .update(agents)
+                .set({ turnIncarnationId: randomUUID() })
+                .where(eq(agents.id, f.coordinator.id));
+            throw error;
+          }
+        };
+        driving = drive(f, push.pushId);
+        expect(await settleWithoutLockWait(seed, driving)).toMatchObject({
+          state: "failed",
+          headSha: null,
+          errorClass: "transient",
+        });
+        expect(sent).toEqual([]);
+        // The inline SSH caller runs the terminal owner's effects before returning.
+        effects = runOwnerEffects(seed.db, [push.effectId]);
+        await settleWithoutLockWait(seed, effects);
+        const [requestRow] = await env.readCommitted<{ state: string }>(
+          "SELECT state FROM git_push_requests WHERE id = $1",
+          [push.pushId],
+        );
+        expect(requestRow?.state).toBe("failed");
+        const [task] = await env.readCommitted<{ dirty: boolean }>(
+          "SELECT dirty FROM tasks WHERE id = $1",
+          [f.taskId],
+        );
+        expect(task?.dirty).toBe(ownership === "current");
+
+        held.release();
+        await holding;
+        atStartBoundary = undefined;
+        const fresh = await admit(f);
+        expect(fresh.pushId).not.toBe(push.pushId);
+        expect(await drive(f, fresh.pushId)).toMatchObject({ state: "running" });
+        expect(sent).toEqual([
+          expect.objectContaining({ type: "GitPushSsh", pushId: fresh.pushId }),
+        ]);
+      } finally {
+        held.release();
+        await Promise.allSettled([holding, driving, effects]);
       }
     },
   );
