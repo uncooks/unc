@@ -29,6 +29,8 @@ import {
   readCoreFixtureEvidence,
 } from "@/server/e2e/core-channel-fixture";
 import { seedDeliveryFailures } from "@/server/e2e/delivery-failure-fixture";
+import { insertProjectRemote } from "@/server/git/project-remotes";
+import { repositoryCoordinates } from "@/server/git/repo-url";
 import { emailE2eProcedures } from "@/server/e2e/email-fixture";
 import { forgeE2eProcedures } from "@/server/e2e/forge-fixture";
 import { handoffE2eProcedures } from "@/server/e2e/handoff-fixture";
@@ -989,6 +991,38 @@ async function ensureE2eArtifactAgent(
 }
 
 export const e2eRouter = router({
+  /**
+   * Attaches a remote to a project through the production insert, as a
+   * verified attachment would. The first remote of a project is `origin`;
+   * a project with any remote reads and saves each task's repository pair.
+   */
+  attachProjectRemote: protectedProcedure
+    .input(
+      z.strictObject({
+        projectId: z.string().min(1),
+        name: z.string().min(1).max(64),
+        repoUrl: z.url(),
+        defaultBranch: z.string().min(1).max(255),
+        forgeRepoId: z.string().min(1).max(64),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      assertBehavioralE2eGate();
+      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const remote = await ctx.db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          accountId: project.accountId,
+          projectId: project.id,
+          ...repositoryCoordinates(input.repoUrl),
+          name: input.name,
+          forgeRepoId: input.forgeRepoId,
+          defaultBranch: input.defaultBranch,
+          state: "attached",
+        }),
+      );
+      return { id: remote.id, name: remote.name };
+    }),
+
   releaseApprovedPlan: protectedProcedure
     .input(z.object({ projectId: z.string().min(1), taskId: z.string().min(1) }))
     .mutation(async ({ ctx, input }) => {

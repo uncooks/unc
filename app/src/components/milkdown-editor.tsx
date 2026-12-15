@@ -85,12 +85,14 @@ import {
 import { softBreakSchema } from "@/lib/milkdown-hardbreak-schema";
 import { untitledImageSchema } from "@/lib/milkdown-image-schema";
 import { webkitCaretPlugin } from "@/lib/milkdown-webkit-caret";
-import { customProtocolLinkSchema } from "@/lib/milkdown-link-schema";
+import { customProtocolLinkSchema, linkMarkView } from "@/lib/milkdown-link-schema";
+import type { RepositoryFileLinks, RepositoryFileSource } from "@/lib/task-repository-pair";
 import {
   insertRefPills,
   type RefPillInput,
   refPillPlugins,
   setRefPillContext,
+  setFileLinksInert,
   refsRemovedCtx,
 } from "@/lib/milkdown-ref-pill";
 import {
@@ -833,6 +835,8 @@ function MilkdownInner({
   onNewWireframe,
   enableMentions,
   taskId,
+  repoFiles,
+  fileLinks,
   uploadScope,
   onDocumentSelect,
   attachesDocuments,
@@ -881,6 +885,8 @@ function MilkdownInner({
     taskId?: string;
     repoUrl?: string | null;
     defaultBranch?: string | null;
+    repoFiles?: RepositoryFileSource | null;
+    fileLinks?: RepositoryFileLinks;
     uploadScope?: import("@/hooks/use-file-uploader").UploadScope;
     /** Records the exact canonical ref chosen from the document mention picker. */
     onDocumentSelect?: (ref: string) => void;
@@ -1010,6 +1016,7 @@ function MilkdownInner({
     untitledImageSchema,
     softBreakSchema,
     ...refPillPlugins,
+    linkMarkView,
     ...channelPlugins,
     gfm,
     clipboard,
@@ -1589,6 +1596,20 @@ function MilkdownInner({
     }
   }, [refContextSlug, loading]);
 
+  const fileLinksAreInert = fileLinks === "inert";
+  useEffect(() => {
+    if (loading) return;
+    const editor = getEditorRef.current();
+    if (!editor) return;
+    try {
+      editor.action((ctx) => {
+        setFileLinksInert(ctx.get(editorViewCtx), fileLinksAreInert);
+      });
+    } catch {
+      // Editor may not be ready yet
+    }
+  }, [fileLinksAreInert, loading]);
+
   // Declared after the value sync so a caller acting on ready sees the value.
   const onReadyRef = useRef(onReady);
   useEffect(() => {
@@ -1804,6 +1825,7 @@ function MilkdownInner({
           attachesDocuments={attachesDocuments}
           attachesChannels={channelPlugins.length > 0}
           offerJoinableRoles={offerJoinableRoles}
+          repoFiles={repoFiles}
         />
       )}
       {!loading && tooltipState && (
@@ -1848,6 +1870,16 @@ export type MilkdownEditorProps = MilkdownFieldProps & {
   taskId?: string;
   repoUrl?: string | null;
   defaultBranch?: string | null;
+  /**
+   * The file tree `#` searches, scoped to one repository pair. Null offers no
+   * files; absent searches the project's repository.
+   */
+  repoFiles?: RepositoryFileSource | null;
+  /**
+   * Where path-only file references open. `inert` renders them as plain text;
+   * absent opens them on `repoUrl` at `defaultBranch`. Keep the object stable.
+   */
+  fileLinks?: RepositoryFileLinks;
   /** Upload scope for the mention popover upload section. */
   uploadScope?: import("@/hooks/use-file-uploader").UploadScope;
   /** Records the exact canonical ref chosen from the document mention picker. */
@@ -1932,6 +1964,7 @@ export function MilkdownEditor(props: MilkdownEditorProps) {
           : undefined),
     repoUrl: props.repoUrl,
     defaultBranch: props.defaultBranch,
+    fileLinks: props.fileLinks,
   });
   const onMouseDownCapture = useEventCallback(links.onMouseDownCapture);
   const onClickCapture = useEventCallback(links.onClickCapture);

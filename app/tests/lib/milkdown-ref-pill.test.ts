@@ -1,6 +1,17 @@
-import type { Decoration } from "@milkdown/kit/prose/view";
+import {
+  type Decoration,
+  DecorationSet,
+  type EditorView,
+  type MarkViewConstructor,
+  type NodeViewConstructor,
+} from "@milkdown/kit/prose/view";
 import { beforeAll, describe, expect, it } from "vitest";
-import { type Node as PMNode, type NodeType, Schema } from "@milkdown/kit/prose/model";
+import {
+  type DOMOutputSpec,
+  type Node as PMNode,
+  type NodeType,
+  Schema,
+} from "@milkdown/kit/prose/model";
 import {
   type Command,
   EditorState,
@@ -9,17 +20,23 @@ import {
 } from "@milkdown/kit/prose/state";
 import { softBreakSchema } from "@/lib/milkdown-hardbreak-schema";
 import { untitledImageSchema } from "@/lib/milkdown-image-schema";
-import { customProtocolLinkSchema } from "@/lib/milkdown-link-schema";
+import { customProtocolLinkSchema, linkView } from "@/lib/milkdown-link-schema";
 import { mentionQueryRange } from "@/lib/milkdown-mention";
 import {
+  createRefPillContextPlugin,
   deleteAdjacentRefPill,
+  fileLinksInert,
   foreignRefPillDecorations,
+  inertFilePillDecorations,
+  inertRefPillDOM,
   REF_PILL,
   refPillPlugins,
   refPillSpec,
   refPillsTransaction,
+  refPillView,
   refsMarkdown,
   removedRefs,
+  setFileLinksInert,
   uploadRefs,
 } from "@/lib/milkdown-ref-pill";
 import { headlessMilkdown, type HeadlessMilkdown } from "../helpers/milkdown-headless";
@@ -302,6 +319,217 @@ describe("milkdown-ref-pill", () => {
         (refPillSpec.toDOM?.(node) as [string, Record<string, string>])[1];
       expect(attrsOf(labeled)["data-ref-project"]).toBe("hub");
       expect(attrsOf(bare)["data-ref-project"]).toBeUndefined();
+    });
+  });
+
+  describe("inert file references", () => {
+    /**
+     * The editor view needs a DOM, which vitest's node environment lacks, so
+     * the views run against a minimal document and a view stand-in that keeps
+     * what ProseMirror would: the state, the plugin decorations, and the view
+     * constructors `setProps` hands over. The e2e spec clicks the real thing.
+     */
+    interface FakeElement {
+      nodeType: number;
+      nodeName: string;
+      attributes: Map<string, string>;
+      childNodes: FakeElement[];
+      text?: string;
+      setAttribute: (name: string, value: string) => void;
+      setAttributeNS: (ns: string, name: string, value: string) => void;
+      appendChild: (child: FakeElement) => FakeElement;
+    }
+    const element = (nodeName: string): FakeElement => {
+      const node: FakeElement = {
+        nodeType: 1,
+        nodeName: nodeName.toUpperCase(),
+        attributes: new Map(),
+        childNodes: [],
+        setAttribute: (name, value) => {
+          node.attributes.set(name, value);
+        },
+        setAttributeNS: (_ns, name, value) => {
+          node.attributes.set(name, value);
+        },
+        appendChild: (child) => {
+          node.childNodes.push(child);
+          return child;
+        },
+      };
+      return node;
+    };
+    const fakeDocument = {
+      createElement: element,
+      createElementNS: (_ns: string, name: string) => element(name),
+      createTextNode: (text: string) => ({ ...element("#text"), nodeType: 3, text }),
+    };
+    const textOf = (node: FakeElement): string =>
+      node.text ?? node.childNodes.map((child) => textOf(child)).join("");
+
+    const markdown =
+      "See [README](file://README.md), [*README*](file://README.md) and [Plan](unc://p/task/7).";
+
+    interface ViewConstructors {
+      nodeViews: Record<string, NodeViewConstructor>;
+      markViews: Record<string, MarkViewConstructor>;
+    }
+    interface FakeView {
+      isDestroyed: boolean;
+      composing: boolean;
+      state: EditorState;
+      dom: {
+        ownerDocument: typeof fakeDocument;
+        addEventListener: (type: string, listener: () => void) => void;
+      };
+      props: ViewConstructors;
+      setProps: (next: Partial<ViewConstructors>) => void;
+      dispatch: (tr: Transaction) => void;
+    }
+    /** The fake DOM a view constructor drew into. */
+    const drawnElement = (dom: Node | undefined): FakeElement => dom as never;
+
+    function mountedView() {
+      const plugin = createRefPillContextPlugin();
+      const listeners = new Map<string, () => void>();
+      const view: FakeView = {
+        isDestroyed: false,
+        composing: false,
+        state: EditorState.create({ doc: md.parse(markdown), plugins: [plugin] }),
+        dom: {
+          ownerDocument: fakeDocument,
+          addEventListener: (type: string, listener: () => void) => {
+            listeners.set(type, listener);
+          },
+        },
+        props: { nodeViews: { [REF_PILL]: refPillView }, markViews: { link: linkView } },
+        setProps(next) {
+          view.props = { ...view.props, ...next };
+        },
+        dispatch(tr) {
+          view.state = view.state.apply(tr);
+        },
+      };
+      const asView = (): EditorView => view as never;
+      /** Every file reference as the view's current constructors draw it. */
+      const render = () => {
+        const decorations = plugin.props.decorations?.call(plugin, view.state) as
+          | DecorationSet
+          | undefined;
+        const out: { pill: FakeElement[]; link: FakeElement[]; linkText: string[] } = {
+          pill: [],
+          link: [],
+          linkText: [],
+        };
+        view.state.doc.descendants((node, pos) => {
+          if (node.type.name === REF_PILL) {
+            const pillView = view.props.nodeViews[REF_PILL];
+            const found = decorations?.find(pos, pos + node.nodeSize) ?? [];
+            const drawn = pillView?.(node, asView(), () => pos, found, DecorationSet.empty);
+            if (drawn && String(node.attrs.href).startsWith("file:"))
+              out.pill.push(drawnElement(drawn.dom));
+            return false;
+          }
+          const link = node.marks.find((mark) => mark.type.name === "link");
+          if (link) {
+            const drawn = view.props.markViews.link?.(link, asView(), true);
+            out.link.push(drawnElement(drawn?.dom));
+            out.linkText.push(
+              `${node.text ?? ""}:${node.marks.map((mark) => mark.type.name).join("+")}`,
+            );
+          }
+          return true;
+        });
+        return out;
+      };
+      return { view, asView, render, listeners };
+    }
+
+    it("draws file pills and formatted file links as spans while inert, as links otherwise", () => {
+      const { view, asView, render } = mountedView();
+      const saved = md.serialize(view.state.doc);
+      const live = render();
+      expect(live.pill.map((dom) => [dom.nodeName, dom.attributes.get("href")])).toEqual([
+        ["A", "file://README.md"],
+      ]);
+      expect(live.link.map((dom) => [dom.nodeName, dom.attributes.get("href")])).toEqual([
+        ["A", "file://README.md"],
+      ]);
+
+      const constructors = view.props;
+      setFileLinksInert(asView(), true);
+      expect(fileLinksInert(asView())).toBe(true);
+      // New constructors are what makes ProseMirror redraw the mark views.
+      expect(view.props.nodeViews).not.toBe(constructors.nodeViews);
+      expect(view.props.markViews.link).not.toBe(constructors.markViews.link);
+      const inert = render();
+      const [pill] = inert.pill;
+      const [link] = inert.link;
+      expect(pill?.nodeName).toBe("SPAN");
+      expect(Object.fromEntries(pill?.attributes ?? [])).toEqual({
+        class: "md-ref",
+        "data-ref-kind": "file",
+        contenteditable: "false",
+        "data-ref-inert": "",
+      });
+      expect(textOf(pill ?? element("x"))).toBe("README");
+      expect(link?.nodeName).toBe("SPAN");
+      expect(Object.fromEntries(link?.attributes ?? [])).toEqual({ "data-ref-inert": "" });
+      // The emphasis is its own mark inside the link: it keeps rendering.
+      expect(inert.linkText).toEqual(["README:emphasis+link"]);
+      // No href, role or tab stop: a span is neither a link nor focusable.
+      for (const dom of [pill, link]) {
+        expect(dom?.attributes.has("href")).toBe(false);
+        expect(dom?.attributes.has("role")).toBe(false);
+        expect(dom?.attributes.has("tabindex")).toBe(false);
+      }
+      expect(md.serialize(view.state.doc)).toBe(saved);
+
+      setFileLinksInert(asView(), false);
+      const again = render();
+      expect(again.pill.map((dom) => dom.nodeName)).toEqual(["A"]);
+      expect(again.link.map((dom) => dom.attributes.get("href"))).toEqual(["file://README.md"]);
+      expect(md.serialize(view.state.doc)).toBe(saved);
+    });
+
+    it("rebuilds a pill whose inertness changed and keeps every other pill's DOM", () => {
+      const doc = md.parse(markdown);
+      const positions: { node: PMNode; pos: number }[] = [];
+      doc.descendants((node, pos) => {
+        if (node.type.name === REF_PILL) positions.push({ node, pos });
+        return node.type.name !== REF_PILL;
+      });
+      const view: EditorView = { dom: { ownerDocument: fakeDocument } } as never;
+      const inert = inertFilePillDecorations(doc);
+      const [file, task] = positions;
+      if (!file || !task) throw new Error("Expected a file pill and a task pill");
+      const drawn = refPillView(file.node, view, () => file.pos, [], DecorationSet.empty);
+      expect(drawn.update?.(file.node, inert, DecorationSet.empty)).toBe(false);
+      expect(drawn.update?.(file.node, [], DecorationSet.empty)).toBe(true);
+      const plan = refPillView(task.node, view, () => task.pos, [], DecorationSet.empty);
+      expect(
+        inert.map((decoration) => doc.nodeAt(decoration.from)?.attrs.href as string | undefined),
+      ).toEqual(["file://README.md"]);
+      expect(plan.update?.(task.node, [], DecorationSet.empty)).toBe(true);
+      expect(inertRefPillDOM(file.node)).toEqual([
+        "span",
+        {
+          class: "md-ref",
+          "data-ref-kind": "file",
+          contenteditable: "false",
+          "data-ref-inert": "",
+        },
+        ...(refPillSpec.toDOM?.(file.node) as readonly DOMOutputSpec[]).slice(2),
+      ]);
+    });
+
+    it("waits for a composition to end before redrawing", () => {
+      const { view, asView, listeners } = mountedView();
+      view.composing = true;
+      setFileLinksInert(asView(), true);
+      expect(fileLinksInert(asView())).toBe(false);
+      view.composing = false;
+      listeners.get("compositionend")?.();
+      expect(fileLinksInert(asView())).toBe(true);
     });
   });
 

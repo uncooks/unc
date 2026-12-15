@@ -78,12 +78,47 @@ import {
   type TaskIdentityType,
 } from "@/lib/task-identity-options";
 import { PICKER_EDGE_END, PickerButton, PickerPencil } from "@/components/ui/picker-trigger";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
+  defaultRepositoryPair,
+  goalBaseProvisionCandidate,
+  missingBranchMessage,
+  REPOSITORY_CHANGED,
+  REPOSITORY_UNAVAILABLE,
+  REPOSITORY_UNVERIFIED,
+  repositoryAccessMessage,
+  repositoryAccessProblem,
+  repositoryCheckInput,
+  repositoryErrorCode,
+  repositoryFileLinkTarget,
+  repositoryReadScope,
+  repositoryRemote,
+  repositoryResponseMatches,
+  repositoryRowLayout,
+  resolveRepositoryPair,
+  samePair,
+  savedRepositoryPair,
+  type RepositoryFileLinks,
+  type RepositoryFileSource,
+  type RepositoryPair,
+  type RepositoryPairDraft,
+  type RepositoryRemote,
+  type RepositorySetup,
+  type TypedBaseIntent,
+} from "@/lib/task-repository-pair";
 import { isChildConfigKey } from "@/lib/child-workflow-keys";
 import type { AgentConfig } from "@/server/db/json-types";
 import { defaultAgentPrefs, resolveSetupAgentPrefs, type AgentPrefs } from "@/lib/agent-prefs";
 import { useFileDrop } from "@/hooks/use-file-drop";
 import { useTaskCommand } from "@/hooks/use-task-command";
 import { useTaskDetailReadiness } from "@/hooks/use-task-detail-readiness";
+import { freshRead, useTaskRepositorySetup } from "@/hooks/use-task-repository-setup";
 import { useTaskHeavySlices } from "@/hooks/use-task-heavy-slices";
 import { FileDropOverlay } from "@/components/file-drop-overlay";
 import {
@@ -131,6 +166,13 @@ class SetupGeneration {
 interface BranchDraft {
   value: string;
   typeIntent: number;
+  /**
+   * A project with remotes: the remote the draft selects, the saved pair the
+   * edit started from, and how many own repository writes had been
+   * acknowledged then. A later acknowledgement moves the basis to that
+   * write's expected pair.
+   */
+  repository?: { remoteId: string; basis: RepositoryPair | null; acks: number };
 }
 
 interface BranchSubmission extends BranchDraft {
@@ -138,8 +180,20 @@ interface BranchSubmission extends BranchDraft {
 }
 
 function sameBranchDraft(a: BranchDraft | undefined, b: BranchDraft): boolean {
-  return a?.value === b.value && a.typeIntent === b.typeIntent;
+  return (
+    a?.value === b.value &&
+    a.typeIntent === b.typeIntent &&
+    a.repository?.remoteId === b.repository?.remoteId
+  );
 }
+
+/**
+ * How Go's repository step ended: `scalar` leaves the project-level checks to
+ * the start itself, `verified` read the task's pair fresh and found nothing
+ * blocking, `restart` saw the state move under it, and `stop` reported why
+ * Go cannot start.
+ */
+type RepositoryGate = "scalar" | "verified" | "restart" | "stop";
 
 const TASK_SETUP_SLICES = ["taskMeta", "validation", "projectSetup"] as const;
 const PINNED_RUNTIME_UNAVAILABLE =
@@ -394,6 +448,11 @@ function SetupRow({
   );
 }
 
+// 16px below `md`: iOS Safari zooms into any smaller field on focus.
+const BRANCH_INPUT =
+  "h-7 w-45 max-w-full min-w-0 rounded-[var(--radius-8)] async-border border border-[var(--line-strong)] bg-content px-2 font-mono text-16 text-t1 outline-none md:text-13 placeholder:text-t3 focus-visible:[outline:var(--focus-ring)] focus-visible:[outline-offset:-1px] disabled:cursor-not-allowed disabled:opacity-50";
+const BRANCH_INPUT_INVALID = "border-[var(--tone-error)] text-[var(--tone-error)]";
+
 /**
  * The base branch: a typed value, so at rest it is the picker look with a
  * pencil, showing the branch the task will actually be cut from. A click opens
@@ -479,12 +538,204 @@ function BaseBranchField({
           event.currentTarget.blur();
         }
       }}
-      className={cn(
-        "h-7 w-45 max-w-full min-w-0 rounded-[var(--radius-8)] async-border border border-[var(--line-strong)] bg-content px-2 font-mono text-16 text-t1 outline-none md:text-13 placeholder:text-t3 focus-visible:[outline:var(--focus-ring)] focus-visible:[outline-offset:-1px] disabled:cursor-not-allowed disabled:opacity-50",
-        invalid && "border-[var(--tone-error)] text-[var(--tone-error)]",
-      )}
+      className={cn(BRANCH_INPUT, invalid && BRANCH_INPUT_INVALID)}
     />
   );
+}
+
+/**
+ * The base branch of a task in a project with several remotes: `remote/branch`
+ * at rest, in the picker look with a pencil. A click opens one group: the
+ * shared remote picker, then the inline branch input. Choosing a remote takes
+ * its default branch, and a blank branch means that default. The pair is
+ * committed on Enter or when focus leaves the group; the open remote popup is
+ * portaled but counts as inside. Escape restores the pair the group opened
+ * with and writes nothing; inside the popup it only closes the popup.
+ */
+function RepositoryPairField({
+  remotes,
+  value,
+  disabled,
+  invalid,
+  asyncState,
+  onOpen,
+  onChange,
+  onCommit,
+  onCancel,
+}: {
+  remotes: readonly RepositoryRemote[];
+  /** The pair shown: the draft, a pending Type change's preview, or the saved pair. */
+  value: RepositoryPairDraft;
+  disabled: boolean;
+  invalid: boolean;
+  asyncState: AsyncState;
+  onOpen: () => void;
+  /** `typed` is a branch edit; a remote pick is not. */
+  onChange: (next: RepositoryPairDraft, typed: boolean) => void;
+  onCommit: () => void;
+  onCancel: () => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const groupRef = useRef<HTMLDivElement>(null);
+  const popupRef = useRef<HTMLDivElement>(null);
+  const restRef = useRef<HTMLButtonElement>(null);
+  const selectOpen = useRef(false);
+  const focusRest = useRef(false);
+  const remote = remotes.find((candidate) => candidate.id === value.remoteId);
+  const branch = value.branch.trim() || (remote?.defaultBranch ?? "");
+  const remoteName = remote?.name ?? "unavailable remote";
+  useEffect(() => {
+    if (editing || !focusRest.current) return;
+    focusRest.current = false;
+    restRef.current?.focus();
+  }, [editing]);
+  const open = () => {
+    if (editing) return;
+    onOpen();
+    setEditing(true);
+  };
+  const close = (commit: boolean, returnFocus: boolean) => {
+    if (commit) onCommit();
+    else onCancel();
+    focusRest.current = returnFocus;
+    setEditing(false);
+  };
+  const inside = (node: EventTarget | null) =>
+    node instanceof Node &&
+    (groupRef.current?.contains(node) === true || popupRef.current?.contains(node) === true);
+
+  if (!editing && !invalid) {
+    return (
+      <PickerButton
+        ref={restRef}
+        disabled={disabled}
+        aria-label={`Base branch: ${remoteName}/${branch}`}
+        data-testid="task-setup-base-branch"
+        data-async={asyncState}
+        className={cn(PICKER_EDGE_END, "font-mono text-13")}
+        onClick={open}
+      >
+        <span className="min-w-0 truncate">
+          {remote ? remote.name : <span className="text-t3">unavailable</span>}/{branch}
+        </span>
+        <PickerPencil />
+      </PickerButton>
+    );
+  }
+  return (
+    <>
+      <div
+        ref={groupRef}
+        data-testid="task-setup-base-pair"
+        className="flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1.5"
+        onFocus={open}
+        onBlur={(event) => {
+          if (!editing || selectOpen.current || inside(event.relatedTarget)) return;
+          close(true, false);
+        }}
+        onKeyDown={(event) => {
+          // The popup is portaled: its keys bubble here through React but
+          // belong to the popup.
+          if (!(event.target instanceof Node) || !groupRef.current?.contains(event.target)) return;
+          if (event.key === "Escape") {
+            event.preventDefault();
+            close(false, true);
+          } else if (
+            event.key === "Enter" &&
+            event.target instanceof HTMLInputElement &&
+            !event.nativeEvent.isComposing
+          ) {
+            event.preventDefault();
+            close(true, true);
+          }
+        }}
+      >
+        <Select
+          value={value.remoteId}
+          disabled={disabled}
+          onOpenChange={(next) => {
+            selectOpen.current = next;
+          }}
+          onValueChange={(next) => {
+            if (typeof next !== "string" || next === value.remoteId) return;
+            const picked = remotes.find((candidate) => candidate.id === next);
+            if (picked) onChange({ remoteId: picked.id, branch: picked.defaultBranch }, false);
+          }}
+        >
+          <SelectTrigger
+            variant="picker"
+            aria-label="Remote"
+            data-testid="task-setup-base-remote"
+            data-async={asyncState}
+            className="font-mono text-13"
+          >
+            <SelectValue className="min-w-0">
+              {() =>
+                remote ? (
+                  <span className="min-w-0 truncate">{remote.name}</span>
+                ) : (
+                  <span className="text-t3">Remote unavailable</span>
+                )
+              }
+            </SelectValue>
+          </SelectTrigger>
+          <SelectContent ref={popupRef} align="end">
+            {remotes.map((candidate) => (
+              <SelectItem key={candidate.id} value={candidate.id} className="font-mono text-13">
+                {candidate.name}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        <input
+          // A click on the value means "edit it"; the field takes focus as it opens.
+          // eslint-disable-next-line jsx-a11y/no-autofocus
+          autoFocus={editing}
+          type="text"
+          spellCheck={false}
+          autoComplete="off"
+          aria-label="Base branch"
+          aria-invalid={invalid}
+          data-testid="task-setup-base-branch"
+          disabled={disabled}
+          data-async={asyncState}
+          value={value.branch}
+          placeholder={remote?.defaultBranch ?? "default"}
+          onChange={(event) => {
+            onChange({ remoteId: value.remoteId, branch: event.target.value }, true);
+          }}
+          className={cn(BRANCH_INPUT, invalid && BRANCH_INPUT_INVALID)}
+        />
+      </div>
+      {editing && (
+        <span className="text-right text-12 text-t3" data-testid="task-setup-base-pair-caption">
+          Push and open PR against {remoteName}/{branch}.
+        </span>
+      )}
+    </>
+  );
+}
+
+/**
+ * The `#` tree source and file-link destination the setup editors get, stable
+ * while their serialized inputs are: a new object would re-run the editors'
+ * link handling on every render.
+ */
+function useEditorFileSources(
+  filesKey: string | null,
+  linkWebUrl: string | null,
+  linkRef: string | null,
+): { repoFiles: RepositoryFileSource | null; fileLinks: RepositoryFileLinks } {
+  const repoFiles = useMemo(
+    () => (filesKey ? (JSON.parse(filesKey) as RepositoryFileSource) : null),
+    [filesKey],
+  );
+  const fileLinks = useMemo<RepositoryFileLinks>(
+    () =>
+      linkWebUrl !== null && linkRef !== null ? { webUrl: linkWebUrl, ref: linkRef } : "inert",
+    [linkWebUrl, linkRef],
+  );
+  return { repoFiles, fileLinks };
 }
 
 function SetupChildEffort({
@@ -669,6 +920,73 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   // instead of surfacing as an opaque failure once the task actually starts.
   const [editBaseBranch, setEditBaseBranch] = useState<BranchDraft | null>(null);
   const scope = { projectId, taskId };
+
+  // -- Repository pair ---------------------------------------------------------
+  // `task.repositorySetup` decides the mode. A project without remotes keeps
+  // the scalar branch above; one with remotes reads and saves the task's
+  // (remote, branch) pair against the card revision. Until the read confirms
+  // which, the row is disabled and the editors offer no files and open no file
+  // references.
+  const repository = useTaskRepositorySetup({
+    projectId,
+    taskId,
+    cardVersion: snapshot?.task.version,
+  });
+  const repositorySetup = repository.data;
+  const repositoryMode: "unknown" | "legacy" | "converted" =
+    repositorySetup === undefined
+      ? "unknown"
+      : !repositorySetup.legacy
+        ? "converted"
+        : repository.current
+          ? "legacy"
+          : "unknown";
+  const converted = repositoryMode === "converted" ? (repositorySetup ?? null) : null;
+  const repositoryLayout = converted ? repositoryRowLayout(converted) : null;
+  // A branch the user typed for this pair, kept for the goal provisioning
+  // consent; see `goalBaseProvisionCandidate`.
+  const [typedIntent, setTypedIntent] = useState<TypedBaseIntent | null>(null);
+  const [repositoryNotice, setRepositoryNotice] = useState<string | null>(null);
+  // The last own write that changed the pair: how many were acknowledged, the
+  // pair it leaves saved, and whether a setup read has observed it since.
+  const repositoryWrites = useRef<{
+    acks: number;
+    expected: RepositoryPair | null;
+    observed: boolean;
+    draft?: BranchDraft;
+  }>({ acks: 0, expected: null, observed: true });
+  const pairEditOpened = useRef<BranchDraft | null>(null);
+  const retiredDrafts = useRef(new WeakSet<BranchDraft>());
+  /** The pair saved as far as this view knows: its own unobserved write wins. */
+  const acknowledgedPair = (setup: RepositorySetup) => {
+    const writes = repositoryWrites.current;
+    return writes.observed ? savedRepositoryPair(setup) : writes.expected;
+  };
+  const draftBasis = (draft: NonNullable<BranchDraft["repository"]>) => {
+    const writes = repositoryWrites.current;
+    return writes.acks > draft.acks ? writes.expected : draft.basis;
+  };
+  const recordRepositoryWrite = (expected: RepositoryPair | null, draft?: BranchDraft) => {
+    const writes = repositoryWrites.current;
+    repositoryWrites.current = { acks: writes.acks + 1, expected, observed: false, draft };
+  };
+  const observeRepositoryWrite = async () => {
+    const writes = repositoryWrites.current;
+    try {
+      await repository.fetchFresh();
+      if (repositoryWrites.current === writes) writes.observed = true;
+    } catch {
+      // The next write reads the setup again before it is sent.
+    }
+  };
+  /** Every write on a pair starts from the setup as the server has it now. */
+  const readRepositoryForWrite = async () => {
+    try {
+      return await repository.fetchFresh();
+    } catch {
+      throw new Error(REPOSITORY_UNVERIFIED);
+    }
+  };
   const settings = useTaskSettingSources(projectId, taskId);
   const branchMeta = settings.meta(() => {
     const meta = settings.readMeta();
@@ -825,12 +1143,30 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       if (identityEditable && (kind === "regular" || kind === "goal" || kind === "collab")) {
         if (deliveryCode === "required" && current.deliveryCode !== "required" && !codeReady)
           throw new Error(codeBlockedReason ?? "Code tasks need a repository");
-        await setTaskKind.mutateAsync({
-          ...scope,
-          kind,
-          workflowId: id,
-          deliverable: deliveryCode === "required" ? "code" : "answer",
-        });
+        const deliverable = deliveryCode === "required" ? "code" : "answer";
+        // A Type change moves the task's pair, so a project with remotes
+        // writes it against the card revision; the mode is read first when
+        // it is not known yet.
+        const setup = repositoryMode === "legacy" ? null : await readRepositoryForWrite();
+        if (setup && !setup.legacy) {
+          const expected =
+            deliverable === "answer"
+              ? null
+              : current.deliveryCode === "required"
+                ? savedRepositoryPair(setup)
+                : defaultRepositoryPair(setup);
+          await setTaskKind.mutateAsync({
+            ...scope,
+            kind,
+            workflowId: id,
+            deliverable,
+            expectedCardChangeSeq: setup.cardChangeSeq,
+          });
+          recordRepositoryWrite(expected);
+          await observeRepositoryWrite();
+        } else {
+          await setTaskKind.mutateAsync({ ...scope, kind, workflowId: id, deliverable });
+        }
       } else {
         if (kind !== current.kind || deliveryCode !== current.deliveryCode)
           throw new Error("This task keeps its kind and type");
@@ -854,6 +1190,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     // A choice landing on Other clears the branch once it lands; branch drafts
     // typed before that must not be retired as unchanged meanwhile.
     if (next.deliveryCode === "not_required") pendingAnswers.current.add(intent);
+    setTypedIntent(null);
     void identityCtl.set({ ...next, intent }).then(() => pendingAnswers.current.delete(intent));
   };
 
@@ -947,13 +1284,79 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   const showCodeSetup = identityCtl.value.deliveryCode === "required" && codeDeliverableAvailable;
   const connectionBlocksStart =
     identityCtl.value.deliveryCode === "required" && codeBlockedReason !== null;
+
+  // The pair the row shows. While a Type change is written, the editor waits
+  // and shows what the server will save: Code from Other takes the default
+  // remote at its default branch.
+  const identityPending = identityCtl.pending;
+  const savedPair = converted ? savedRepositoryPair(converted) : null;
+  const typePreview =
+    converted && identityPending && identityCtl.getAcknowledged().deliveryCode !== "required"
+      ? defaultRepositoryPair(converted)
+      : null;
+  const restingPair = converted
+    ? (typePreview ?? savedPair ?? defaultRepositoryPair(converted))
+    : null;
+  const shownPairDraft: RepositoryPairDraft | null = editBaseBranch?.repository
+    ? { remoteId: editBaseBranch.repository.remoteId, branch: editBaseBranch.value }
+    : restingPair
+      ? { remoteId: restingPair.remoteId, branch: restingPair.baseBranch }
+      : null;
+  const shownPair =
+    converted && shownPairDraft ? resolveRepositoryPair(converted, shownPairDraft) : null;
+  const repositoryProblem =
+    converted && shownPairDraft && !converted.local
+      ? repositoryAccessProblem(converted, shownPairDraft.remoteId)
+      : null;
+  const shownPairKey = shownPair ? `${shownPair.remoteId}\n${shownPair.baseBranch}` : "";
+  const [debouncedPairKey, setDebouncedPairKey] = useState(shownPairKey);
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setDebouncedPairKey(shownPairKey);
+    }, 400);
+    return () => {
+      clearTimeout(t);
+    };
+  }, [shownPairKey]);
+  // The pair the branch check and the `#` tree read: settled, confirmed
+  // against the card and the project's last repository signal, ready, and on
+  // the forge (a goal child's base lives on the goal's runtime).
+  const readablePair =
+    converted &&
+    shownPair &&
+    showCodeSetup &&
+    repository.confirmed &&
+    !converted.local &&
+    !identityPending &&
+    repositoryProblem === null &&
+    (!editBaseBranch?.repository || debouncedPairKey === shownPairKey)
+      ? shownPair
+      : null;
+  const legacyCheck = repositoryMode === "legacy";
   const { data: baseBranchCheck, error: baseBranchCheckError } =
     trpc.project.checkBranchExists.useQuery(
-      { projectId, branch: debouncedBaseBranch },
+      converted && readablePair
+        ? repositoryCheckInput(projectId, taskId, converted, readablePair)
+        : { projectId, branch: debouncedBaseBranch },
       // A repo-less project has no origin to check against and the procedure
       // refuses with PRECONDITION_FAILED — don't ask.
-      { enabled: debouncedBaseBranch.length > 0 && showCodeSetup && !goalChild },
+      {
+        enabled:
+          readablePair !== null ||
+          (legacyCheck && debouncedBaseBranch.length > 0 && showCodeSetup && !goalChild),
+      },
     );
+  // A stale card revision answers CONFLICT: the setup is read again, and the
+  // check follows the new revision.
+  const checkConflict =
+    readablePair !== null && repositoryErrorCode(baseBranchCheckError) === "CONFLICT";
+  const repositorySetupUtils = utils.task.repositorySetup;
+  useEffect(() => {
+    if (checkConflict) void repositorySetupUtils.invalidate({ projectId, taskId });
+  }, [checkConflict, repositorySetupUtils, projectId, taskId]);
+  const pairCheckMatches =
+    readablePair !== null && repositoryResponseMatches(baseBranchCheck, readablePair);
+  const pairCheckError = readablePair !== null && !checkConflict ? baseBranchCheckError : null;
   // Only trust the result once the debounced value has caught up with the
   // current input — otherwise a stale "missing" from a prior keystroke would
   // flash while the user is still typing.
@@ -963,6 +1366,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   // `ensureBaseBranchAvailable`, so a goal's base branch is CREATED on origin
   // off the project default when absent, and only a regular task hard-rejects.
   const baseBranchMissing =
+    legacyCheck &&
     !goalChild &&
     trimmedBaseBranch.length > 0 &&
     trimmedBaseBranch === debouncedBaseBranch &&
@@ -1094,18 +1498,85 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     const answerMayClear = [...pendingAnswers.current].some(
       (intent) => intent > baseline.clearedThrough && intent < draft.typeIntent,
     );
-    return (
-      !baseline.submitted && !answerMayClear && draft.value.trim() === readAcknowledgedBranch()
-    );
+    if (baseline.submitted || answerMayClear) return false;
+    if (draft.repository) {
+      const setup = repository.readCached() ?? repositorySetup;
+      if (!setup || setup.legacy) return false;
+      return samePair(
+        resolveRepositoryPair(setup, { remoteId: draft.repository.remoteId, branch: draft.value }),
+        acknowledgedPair(setup),
+      );
+    }
+    return draft.value.trim() === readAcknowledgedBranch();
   };
   const savedBranchDraft = () => {
     // An acknowledged mutation keeps its own draft visible through read-back.
-    return branchBaseline.current.acked?.draft ?? null;
+    const writes = repositoryWrites.current;
+    return branchBaseline.current.acked?.draft ?? (writes.observed ? null : writes.draft) ?? null;
   };
   const retireBranchDraft = (draft: BranchDraft) => {
     const saved = savedBranchDraft();
     if (draft === saved) return;
+    retiredDrafts.current.add(draft);
     setEditBaseBranch((current) => (current === draft ? saved : current));
+    publishBranchChange();
+  };
+  const dropRepositoryDraft = (draft: BranchDraft) => {
+    retiredDrafts.current.add(draft);
+    setEditBaseBranch((current) => (current === draft ? null : current));
+    setTypedIntent(null);
+    setRepositoryNotice(REPOSITORY_CHANGED);
+    publishBranchChange();
+  };
+
+  /**
+   * One committed pair, written against the card revision the setup has now.
+   * A saved pair other than the one the draft was edited against was changed
+   * elsewhere: the draft is dropped unwritten. The acknowledged draft stays on
+   * screen until a setup read observes it.
+   */
+  const writeRepositoryPair = async (
+    submission: BranchSubmission,
+    draft: NonNullable<BranchDraft["repository"]>,
+  ) => {
+    const baseline = branchBaseline.current;
+    const setup = await readRepositoryForWrite();
+    if (submission.typeIntent <= baseline.clearedThrough)
+      throw new Error("The Type change discarded this base branch edit");
+    validateCode();
+    const saved = savedRepositoryPair(setup);
+    if (setup.legacy || !samePair(saved, draftBasis(draft))) {
+      if (branchActive.current) dropRepositoryDraft(submission.draft);
+      throw new Error(REPOSITORY_CHANGED);
+    }
+    const pair = resolveRepositoryPair(setup, {
+      remoteId: draft.remoteId,
+      branch: submission.value,
+    });
+    if (!pair) throw new Error(REPOSITORY_UNAVAILABLE);
+    if (samePair(pair, saved)) {
+      if (branchActive.current) retireBranchDraft(submission.draft);
+      return;
+    }
+    try {
+      await updateBaseBranchMut.mutateAsync({
+        ...scope,
+        baseBranch: submission.value,
+        expectedCardChangeSeq: setup.cardChangeSeq,
+        // One remote is implied; several need the choice.
+        ...(repositoryRowLayout(setup) === "multi" ? { remoteId: pair.remoteId } : {}),
+      });
+    } catch (error) {
+      // The draft stays for the next commit or Go, against a fresh revision.
+      if (error instanceof Error && repositoryErrorCode(error) === "CONFLICT")
+        void repository.fetchFresh().catch(() => undefined);
+      throw error;
+    }
+    recordRepositoryWrite(pair, submission.draft);
+    await observeRepositoryWrite();
+    if (!branchActive.current) return;
+    retiredDrafts.current.add(submission.draft);
+    setEditBaseBranch((current) => (current === submission.draft ? null : current));
     publishBranchChange();
   };
 
@@ -1114,6 +1585,8 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     key: "base-branch",
     queue: configQueue,
     write: async (submission: BranchSubmission) => {
+      if (submission.draft.repository)
+        return writeRepositoryPair(submission, submission.draft.repository);
       const baseline = branchBaseline.current;
       if (submission.value === readAcknowledgedBranch()) {
         if (branchActive.current) retireBranchDraft(submission.draft);
@@ -1166,13 +1639,67 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   useEffect(() => {
     // Recheck on metadata and readiness changes as well as on keystrokes;
     // the submission baseline keeps repeated commits from issuing the write.
-    if (editBaseBranch !== null && debouncedBaseBranch === trimmedBaseBranch)
+    // Several remotes commit on Enter, on leaving the group, or at Go.
+    if (
+      editBaseBranch !== null &&
+      debouncedBaseBranch === trimmedBaseBranch &&
+      repositoryLayout !== "multi"
+    )
       saveBaseBranch(editBaseBranch, (draft) => {
         queueMicrotask(() => {
           if (branchActive.current) retireBranchDraft(draft);
         });
       });
   });
+
+  /** A pair edit: a typed branch, or a remote pick that takes its default. */
+  const changeRepositoryDraft = (next: RepositoryPairDraft, typed: boolean) => {
+    if (!converted) return;
+    setRepositoryNotice(null);
+    const current = editBaseBranch?.repository;
+    if (next.branch.trim() !== editBaseBranch?.value.trim() || next.remoteId !== current?.remoteId)
+      delete branchBaseline.current.attempted;
+    bumpGeneration();
+    const remote = repositoryRemote(converted, next.remoteId);
+    const branch = next.branch.trim();
+    setTypedIntent(
+      typed && remote && branch && branch !== remote.defaultBranch
+        ? { remoteId: remote.id, branch, sourceDefault: remote.defaultBranch }
+        : null,
+    );
+    const draft: BranchDraft = {
+      value: next.branch,
+      typeIntent: latestTypeIntent,
+      repository: {
+        remoteId: next.remoteId,
+        basis: current ? current.basis : acknowledgedPair(converted),
+        acks: current ? current.acks : repositoryWrites.current.acks,
+      },
+    };
+    if (unchangedBranch(draft)) {
+      configQueue.clearFailure("base-branch");
+      setEditBaseBranch(savedBranchDraft());
+    } else {
+      setEditBaseBranch(draft);
+    }
+  };
+  const openRepositoryEdit = () => {
+    pairEditOpened.current = editBaseBranch;
+    setRepositoryNotice(null);
+  };
+  const commitRepositoryEdit = () => {
+    pairEditOpened.current = null;
+    if (editBaseBranch?.repository) saveBaseBranch(editBaseBranch, retireBranchDraft, true);
+  };
+  /** Escape: the pair the editor opened with, unless that draft is settled. */
+  const cancelRepositoryEdit = () => {
+    const opened = pairEditOpened.current;
+    pairEditOpened.current = null;
+    setTypedIntent(null);
+    bumpGeneration();
+    setEditBaseBranch(opened && !retiredDrafts.current.has(opened) ? opened : savedBranchDraft());
+    publishBranchChange();
+  };
 
   const flushEdits = () => {
     if (!readiness.canEditSettings || !task) return false;
@@ -1306,12 +1833,90 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   const baseValidation = baseBranchValidation({
     branch: trimmedBaseBranch,
     checkedBranch: debouncedBaseBranch,
-    exists: baseBranchCheck?.exists,
-    error: baseBranchCheckError,
+    exists: legacyCheck ? baseBranchCheck?.exists : undefined,
+    error: legacyCheck ? baseBranchCheckError : null,
     allowMissing: isGoal,
   });
   const baseBranchError = goalChild ? null : baseValidation.message;
-  const baseBranchBlocksStart = showCodeSetup && !goalChild && baseValidation.blocking;
+  const baseBranchBlocksStart =
+    legacyCheck && showCodeSetup && !goalChild && baseValidation.blocking;
+  // With remotes, a missing branch holds Go back for goals too: provisioning
+  // waits for explicit consent (see `goalBaseProvisionCandidate`). An
+  // unavailable or not ready remote blocks without a check.
+  const pairValidation =
+    converted && readablePair
+      ? baseBranchValidation({
+          branch: readablePair.baseBranch,
+          checkedBranch: pairCheckMatches || pairCheckError ? readablePair.baseBranch : "",
+          exists: pairCheckMatches ? baseBranchCheck?.exists : undefined,
+          error: pairCheckError,
+          remoteName: repositoryRemote(converted, readablePair.remoteId)?.name,
+          blockingCodes: ["BAD_REQUEST", "PRECONDITION_FAILED"],
+        })
+      : { message: null, blocking: false };
+  const showRepositoryRow = showCodeSetup && repositoryLayout !== "none";
+  const repositoryMessage =
+    converted && showRepositoryRow
+      ? repositoryProblem
+        ? repositoryAccessMessage(repositoryProblem)
+        : (pairValidation.message ?? repositoryNotice)
+      : null;
+  const repositoryBlocksStart =
+    converted !== null &&
+    showRepositoryRow &&
+    !converted.local &&
+    (repositoryProblem !== null || pairValidation.blocking);
+  const branchBlocksStart = converted ? repositoryBlocksStart : baseBranchBlocksStart;
+  // Locked targets, a goal child's inherited base, a pin with no remote left,
+  // and a Type change being written keep the pair as it is.
+  const pairDisabled =
+    !readiness.canEditSettings ||
+    !converted ||
+    converted.fixed ||
+    converted.local ||
+    identityPending ||
+    repositoryLayout === "unavailable";
+  // With remotes, Go follows the selected remote's readiness instead of the
+  // project's scalar connection.
+  const connectionHoldsStart = !converted && connectionBlocksStart;
+  const activeIntent =
+    typedIntent &&
+    shownPair &&
+    typedIntent.remoteId === shownPair.remoteId &&
+    typedIntent.branch === shownPair.baseBranch
+      ? typedIntent
+      : null;
+  const provisionCandidate = goalBaseProvisionCandidate({
+    kind: effectiveKind,
+    goalChild,
+    intent: activeIntent,
+    pair: readablePair,
+    exists: pairCheckMatches ? baseBranchCheck?.exists : undefined,
+  });
+  // The setup editors search the readable pair's tree and open path-only file
+  // references on the saved pair's remote, only while nothing about the pair
+  // is pending. A project without remotes keeps the project repository; an
+  // unknown mode offers neither.
+  const repoFilesKey =
+    converted && readablePair
+      ? JSON.stringify({
+          scope: repositoryReadScope(taskId, converted, readablePair),
+          pair: readablePair,
+        })
+      : null;
+  const linkTarget =
+    converted && showCodeSetup
+      ? repositoryFileLinkTarget({
+          setup: converted,
+          pair: savedPair,
+          confirmed: repository.confirmed && editBaseBranch === null && !identityPending,
+        })
+      : null;
+  const { repoFiles, fileLinks } = useEditorFileSources(
+    repoFilesKey,
+    linkTarget?.webUrl ?? null,
+    linkTarget?.ref ?? null,
+  );
   const displayedType = identityType(identityCtl.value);
   const answerOnly = identityCtl.value.deliveryCode === "not_required";
   // Type choices the project can satisfy (its workflows, a ready repository);
@@ -1514,6 +2119,86 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   });
   const chain = useRelatedTaskChain(projectId, task ?? { id: taskId, relatedTaskId: null });
 
+  /**
+   * Go's repository step for a Code task in a project with remotes, or one
+   * whose mode is not known yet: the setup and then the branch check for the
+   * exact saved pair, both read from the server now. A result is used only
+   * while nothing it depends on moved: the configuration, the branch draft,
+   * the project's repository signal, and the setup's revision, pair and
+   * readiness.
+   */
+  const repositoryGate = async (): Promise<RepositoryGate> => {
+    const witness = {
+      generation: configGeneration.current(),
+      branch: branchVersion.current,
+      signal: repository.readSignal(),
+    };
+    const holds = () =>
+      witness.generation === configGeneration.current() &&
+      witness.branch === branchVersion.current &&
+      witness.signal === repository.readSignal();
+    let setup: RepositorySetup;
+    try {
+      setup = await repository.fetchFresh();
+    } catch {
+      if (!holds()) return "restart";
+      toast.error(REPOSITORY_UNVERIFIED);
+      return "stop";
+    }
+    if (!holds()) return "restart";
+    if (setup.legacy || setup.local) return setup.legacy ? "scalar" : "verified";
+    const layout = repositoryRowLayout(setup);
+    if (layout === "none") return "verified";
+    if (layout === "unavailable") {
+      toast.error(REPOSITORY_UNAVAILABLE);
+      return "stop";
+    }
+    const pair = savedRepositoryPair(setup) ?? defaultRepositoryPair(setup);
+    if (!pair) return "verified";
+    const problem = repositoryAccessProblem(setup, pair.remoteId);
+    if (problem) {
+      toast.error(repositoryAccessMessage(problem));
+      return "stop";
+    }
+    const input = repositoryCheckInput(projectId, taskId, setup, pair);
+    let outcome: Awaited<ReturnType<typeof utils.project.checkBranchExists.fetch>> | Error;
+    try {
+      outcome = await freshRead(
+        () => utils.project.checkBranchExists.cancel(input),
+        () => utils.project.checkBranchExists.fetch(input, { staleTime: 0 }),
+      );
+    } catch (error) {
+      outcome = error instanceof Error ? error : new Error(REPOSITORY_UNVERIFIED);
+    }
+    const cached = repository.readCached();
+    if (
+      !holds() ||
+      !cached ||
+      cached.cardChangeSeq !== setup.cardChangeSeq ||
+      !samePair(savedRepositoryPair(cached), savedRepositoryPair(setup)) ||
+      repositoryRemote(cached, pair.remoteId)?.ready !== true
+    )
+      return "restart";
+    if (outcome instanceof Error) {
+      const code = repositoryErrorCode(outcome);
+      if (code === "CONFLICT") return "restart";
+      // A provider that does not answer in time is advice: the start checks again.
+      if (code === "TIMEOUT") return "verified";
+      toast.error(
+        code === "BAD_REQUEST" || code === "PRECONDITION_FAILED"
+          ? outcome.message
+          : REPOSITORY_UNVERIFIED,
+      );
+      return "stop";
+    }
+    if (!repositoryResponseMatches(outcome, pair)) return "restart";
+    if (!outcome.exists) {
+      toast.error(missingBranchMessage(setup, pair));
+      return "stop";
+    }
+    return "verified";
+  };
+
   // Publish every committed render to the barrier. This also wakes waiters
   // when the workflow changes or is cancelled while its query is held.
   const currentStart = {
@@ -1524,7 +2209,14 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     identityCtl,
     renderedBranchVersion,
     flushEdits,
-    enqueue: () => {
+    // A project without remotes keeps today's start, decided by the render.
+    repositoryGate:
+      repositoryMode !== "legacy" &&
+      identityCtl.value.deliveryCode === "required" &&
+      codeDeliverableAvailable
+        ? repositoryGate
+        : null,
+    enqueue: (gate: "scalar" | "verified") => {
       const action = renderedTaskAction(utils.task.actions.getData(scope), "start_task");
       if (
         !action ||
@@ -1536,8 +2228,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
             adapter.id === prefs.adapterId &&
             adapter.models.some((model) => model.id === prefs.model),
         ) ||
-        baseBranchBlocksStart ||
-        connectionBlocksStart ||
+        (gate === "scalar" && (baseBranchBlocksStart || connectionBlocksStart)) ||
         setupUploading
       ) {
         toast.error("Task cannot start with the current settings");
@@ -1585,6 +2276,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     barrier.preparing = true;
     setPreparingStart(true);
     const failureRevision = () => configQueue.failureRevision() + textWriter.failureRevision();
+    const mounted = () => barrier.current !== null;
     const initialFailures = failureRevision();
     try {
       for (;;) {
@@ -1611,7 +2303,11 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
           continue;
         }
         if (current.flushEdits() || generation !== configGeneration.current()) continue;
-        current.enqueue();
+        const gate = current.repositoryGate ? await current.repositoryGate() : "scalar";
+        // The gate awaited the server: the view may have unmounted meanwhile.
+        if (gate === "stop" || !mounted()) return;
+        if (gate === "restart" || generation !== configGeneration.current()) continue;
+        barrier.current.enqueue(gate);
         return;
       }
     } finally {
@@ -1665,6 +2361,11 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       return;
     setEditDesc(markdown);
   };
+
+  const editorRepository =
+    repositoryMode === "legacy"
+      ? { repoUrl: project?.repoUrl, defaultBranch: baseBranchValue || project?.defaultBranch }
+      : { repoFiles, fileLinks };
 
   const hasBriefOnly = nextFieldsShown.brief && !nextFieldsShown.content;
   const hasBothBriefAndDetails = nextFieldsShown.brief && nextFieldsShown.content;
@@ -1791,8 +2492,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                 variant="bare"
                 projectId={projectId}
                 taskId={taskId}
-                repoUrl={project?.repoUrl}
-                defaultBranch={baseBranchValue || project?.defaultBranch}
+                {...editorRepository}
                 uploads={briefUploads}
                 onDocumentSelect={selectDocument}
                 onRefsRemoved={dropRemovedDocumentRefs}
@@ -1833,8 +2533,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                   variant="bare"
                   projectId={projectId}
                   taskId={taskId}
-                  repoUrl={project?.repoUrl}
-                  defaultBranch={baseBranchValue || project?.defaultBranch}
+                  {...editorRepository}
                   uploads={contentUploads}
                   onDocumentSelect={selectDocument}
                   onRefsRemoved={dropRemovedDocumentRefs}
@@ -2095,31 +2794,75 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                 actually make, and the branch is the one you usually leave at
                 its default. It also grows a second line when the branch is
                 missing, so a row that can change height sits at the end. */}
-            {showCodeSetup && (
+            {showCodeSetup && repositoryLayout !== "none" && (
               <SetupRow label="Base branch" stack="never" compact>
-                <div className="flex min-w-0 flex-col items-end gap-1">
+                <div
+                  className="flex min-w-0 max-w-full flex-col items-end gap-1"
+                  data-goal-base-intent={provisionCandidate ? "typed" : undefined}
+                >
                   {/* Controlled: every keystroke lands in `editBaseBranch`, so
                       the existence check runs live and `flushEdits` sees a
                       branch typed just before Go blurs the field. */}
-                  <BaseBranchField
-                    value={replacementStart?.branch ?? baseBranchValue}
-                    defaultBranch={project?.defaultBranch ?? null}
-                    disabled={!readiness.canEditSettings || goalChild}
-                    invalid={baseBranchBlocksStart}
-                    asyncState={baseWrite.state}
-                    onChange={(value) => {
-                      if (value.trim() !== editBaseBranch?.value.trim())
-                        delete branchBaseline.current.attempted;
-                      bumpGeneration();
-                      const next = { value, typeIntent: latestTypeIntent };
-                      if (unchangedBranch(next)) {
-                        configQueue.clearFailure("base-branch");
-                        setEditBaseBranch(savedBranchDraft());
-                      } else {
-                        setEditBaseBranch(next);
+                  {converted &&
+                  repositoryLayout === "multi" &&
+                  !converted.local &&
+                  shownPairDraft ? (
+                    <RepositoryPairField
+                      remotes={converted.remotes}
+                      value={shownPairDraft}
+                      disabled={pairDisabled}
+                      invalid={pairValidation.blocking}
+                      asyncState={baseWrite.state}
+                      onOpen={openRepositoryEdit}
+                      onChange={changeRepositoryDraft}
+                      onCommit={commitRepositoryEdit}
+                      onCancel={cancelRepositoryEdit}
+                    />
+                  ) : (
+                    <BaseBranchField
+                      value={
+                        replacementStart?.branch ??
+                        (converted
+                          ? (shownPairDraft?.branch ?? converted.baseBranch ?? "")
+                          : baseBranchValue)
                       }
-                    }}
-                  />
+                      defaultBranch={
+                        converted
+                          ? ((shownPairDraft &&
+                              repositoryRemote(converted, shownPairDraft.remoteId)
+                                ?.defaultBranch) ??
+                            null)
+                          : (project?.defaultBranch ?? null)
+                      }
+                      disabled={
+                        repositoryMode === "legacy"
+                          ? !readiness.canEditSettings || goalChild
+                          : pairDisabled
+                      }
+                      invalid={converted ? pairValidation.blocking : baseBranchBlocksStart}
+                      asyncState={baseWrite.state}
+                      onChange={(value) => {
+                        if (converted) {
+                          if (shownPairDraft)
+                            changeRepositoryDraft(
+                              { remoteId: shownPairDraft.remoteId, branch: value },
+                              true,
+                            );
+                          return;
+                        }
+                        if (value.trim() !== editBaseBranch?.value.trim())
+                          delete branchBaseline.current.attempted;
+                        bumpGeneration();
+                        const next = { value, typeIntent: latestTypeIntent };
+                        if (unchangedBranch(next)) {
+                          configQueue.clearFailure("base-branch");
+                          setEditBaseBranch(savedBranchDraft());
+                        } else {
+                          setEditBaseBranch(next);
+                        }
+                      }}
+                    />
+                  )}
                   {goalChild && (
                     <span
                       className="text-right text-12 text-t3"
@@ -2130,9 +2873,22 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                         : "From the goal"}
                     </span>
                   )}
+                  {converted && repositoryMessage !== null && (
+                    <span
+                      className={cn(
+                        "text-right text-12",
+                        repositoryBlocksStart || repositoryNotice === repositoryMessage
+                          ? "text-[var(--tone-error)]"
+                          : "text-t3",
+                      )}
+                      data-testid="task-setup-base-branch-error"
+                    >
+                      {repositoryMessage}
+                    </span>
+                  )}
                   {/* A missing branch is an ERROR for a regular task and a plain
                       statement of fact for a goal, which provisions it. */}
-                  {(baseBranchError !== null || baseBranchMissing) && (
+                  {!converted && (baseBranchError !== null || baseBranchMissing) && (
                     <span
                       className={cn(
                         "text-right text-12",
@@ -2207,11 +2963,19 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                     !readiness.canEditSettings ||
                     !selectedRuntimePlaceable ||
                     startTaskMutation.isPending ||
-                    baseBranchBlocksStart ||
-                    connectionBlocksStart ||
+                    branchBlocksStart ||
+                    connectionHoldsStart ||
                     setupUploading
                   }
-                  title={connectionBlocksStart ? codeBlockedReason : undefined}
+                  title={
+                    converted
+                      ? repositoryBlocksStart
+                        ? (repositoryMessage ?? undefined)
+                        : undefined
+                      : connectionBlocksStart
+                        ? codeBlockedReason
+                        : undefined
+                  }
                   onClick={() => void start()}
                 >
                   <PendingIcon

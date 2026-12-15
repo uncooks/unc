@@ -56,6 +56,7 @@ import { existingTaskSliceFreshness, getTaskSliceFreshness } from "@/lib/task-sl
 import { taskEntitySchema } from "@/lib/task-state/entity";
 import type { TaskEntityCache, TaskCacheValue } from "@/lib/task-entity-cache";
 import type { AppRouter } from "@/server/trpc/router";
+import { bumpRepositorySignal } from "@/lib/repository-signal-generation";
 
 export interface ProjectChange {
   projectId: string;
@@ -164,23 +165,32 @@ function searchInputFromQueryKey(queryKey: QueryKey): SearchEverythingInput | un
   return second?.input;
 }
 
-function invalidateProjectDefaultRefFileLists(queryClient: QueryClient, projectId: string) {
-  return queryClient.invalidateQueries({
-    predicate: (query) => {
+const REPOSITORY_READ_PATHS = new Set([
+  "task.repositorySetup",
+  "project.checkBranchExists",
+  "project.listRepoFiles",
+]);
+
+/**
+ * Drop every repository read of a project (all projects when none is named):
+ * the task repository setup, branch checks and file trees at any ref or scope.
+ * A project change can retire a remote, move its default or revoke its
+ * integration coverage, and a membership change can revoke access, so nothing
+ * these reads cached may be shown again; mounted readers fetch anew.
+ */
+export async function resetRepositoryReads(queryClient: QueryClient, projectId?: string) {
+  const filters = {
+    predicate: (query: { queryKey: QueryKey }) => {
       const head = query.queryKey[0];
-      if (
-        !Array.isArray(head) ||
-        (head as readonly string[]).join(".") !== "project.listRepoFiles"
-      ) {
+      if (!Array.isArray(head) || !REPOSITORY_READ_PATHS.has((head as string[]).join(".")))
         return false;
-      }
-      const second = query.queryKey[1] as
-        | { input?: { projectId?: string; ref?: string } }
-        | undefined;
-      const input = second?.input;
-      return input?.projectId === projectId && input.ref === undefined;
+      if (projectId === undefined) return true;
+      const second = query.queryKey[1] as { input?: { projectId?: string } } | undefined;
+      return second?.input?.projectId === projectId;
     },
-  });
+  };
+  await queryClient.cancelQueries(filters);
+  await queryClient.resetQueries(filters);
 }
 
 /**
@@ -842,6 +852,7 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
     if (p.projectList) {
       p.projectList = false;
       add(refreshProjectMembershipThenDoneReads(queryClient));
+      add(resetRepositoryReads(queryClient));
       add(utils.user.listProjectGitEmails.invalidate());
       add(utils.project.listForAccount.invalidate());
       add(utils.account.listMine.invalidate());
@@ -935,7 +946,7 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       // may be one of them (rename) or a source (link added or removed).
       add(utils.project.listLinks.invalidate());
       for (const projectId of projectIds) {
-        add(invalidateProjectDefaultRefFileLists(queryClient, projectId));
+        add(resetRepositoryReads(queryClient, projectId));
         add(utils.project.get.invalidate({ id: projectId }));
         add(utils.project.getWebhookStatus.invalidate({ id: projectId }));
         add(utils.playbook.listForProject.invalidate({ projectId }));
@@ -994,6 +1005,8 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       if (isRealtimeShutdown()) return;
       switch (signal.type) {
         case "projectListChanged":
+          // Before the batch: a read answered after this point may predate it.
+          bumpRepositorySignal();
           void markProjectMembershipChanged(queryClient);
           pendingRef.current.projectList = true;
           scheduleFlush();
@@ -1121,6 +1134,7 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
           break;
 
         case "projectChanged":
+          bumpRepositorySignal(signal.projectId);
           void trackResourceRead(observeClientWork(invalidateListedProjectDoneReads(queryClient)));
           setLatestProjectChange({ projectId: signal.projectId, slug: signal.slug });
           pendingRef.current.projectProjects.add(signal.projectId);

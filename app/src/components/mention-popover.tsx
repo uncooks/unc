@@ -6,6 +6,7 @@ import { editorViewCtx } from "@milkdown/kit/core";
 import { SlashProvider } from "@milkdown/kit/plugin/slash";
 import type { EditorView } from "@milkdown/kit/prose/view";
 import { trpc } from "@/components/providers";
+import { repositoryResponseMatches, type RepositoryFileSource } from "@/lib/task-repository-pair";
 import {
   isNoopViewUpdate,
   MenuDismissal,
@@ -84,6 +85,7 @@ export function MentionPopover({
   attachesDocuments = false,
   offerJoinableRoles = false,
   attachesChannels = false,
+  repoFiles,
 }: {
   getEditor: () => Editor | undefined;
   mentionBridge: MentionBridge;
@@ -98,6 +100,8 @@ export function MentionPopover({
   /** Task chat only: list roles that a mention adds to the task. */
   offerJoinableRoles?: boolean;
   attachesChannels?: boolean;
+  /** The file tree to search, scoped to one repository pair; null offers no files. */
+  repoFiles?: RepositoryFileSource | null;
 }) {
   const menuRef = useRef<HTMLDivElement>(null);
   const [show, setShow] = useState(false);
@@ -122,7 +126,10 @@ export function MentionPopover({
 
   const { data: projects } = trpc.project.list.useQuery();
   const project = projects?.find((p) => p.id === projectId);
-  const hasRepo = !!project?.repoUrl;
+  // A scoped editor searches only its repository pair's tree, and none while
+  // the pair is unconfirmed.
+  const scopedFiles = repoFiles !== undefined;
+  const hasRepo = scopedFiles ? repoFiles !== null : !!project?.repoUrl;
   const hasForge = attachesChannels && !!project?.connection?.kind;
   const accountId = project?.accountId;
   const atOpen = show && trigger === "@";
@@ -150,7 +157,17 @@ export function MentionPopover({
     data: filesData,
     isFetching: filesFetching,
     isError: filesError,
-  } = trpc.project.listRepoFiles.useQuery({ projectId }, { enabled: referenceOpen && hasRepo });
+  } = trpc.project.listRepoFiles.useQuery(
+    repoFiles
+      ? { projectId, scope: repoFiles.scope, ref: repoFiles.pair.baseBranch }
+      : { projectId },
+    { enabled: referenceOpen && hasRepo },
+  );
+  // A scoped answer names the pair it listed; one for another pair is dropped.
+  const repoFileRows =
+    !scopedFiles || (repoFiles && repositoryResponseMatches(filesData, repoFiles.pair))
+      ? (filesData?.files ?? [])
+      : [];
   const uploadListInput = uploadScope
     ? uploadScope.type === "task"
       ? { projectId, taskId: uploadScope.taskId }
@@ -235,7 +252,7 @@ export function MentionPopover({
           forgeItems: forgeOpen && forgeQuerySettled ? (forgeItems.data?.items ?? []) : [],
           hasForge,
           uploads: uploadsData ?? [],
-          files: (filesData?.files ?? []).filter((f) => f.type === "blob"),
+          files: repoFileRows.filter((f) => f.type === "blob"),
           query,
           category,
           hasRepo,

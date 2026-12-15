@@ -7,6 +7,7 @@ import type { AppDb } from "@/server/db/client";
 import { projectGitRemotes as remotes, tasks, taskStates } from "@/server/db/schema";
 import { taskVisibleToUserSql } from "@/server/db/task-visibility";
 import { remoteConnections } from "@/server/git/remote-connection";
+import { effectiveGitRepoUrl } from "@/server/git/repo-url";
 import {
   repositoryFixed,
   selectTaskRepository,
@@ -107,17 +108,37 @@ export function repositorySetup(
         ...pair,
         local: localBase(task),
         fixed: phase !== "setup" || (await repositoryFixed(tx, task)),
-        remotes: attached.map(({ id, name, defaultBranch, isDefault }, i) => ({
+        remotes: attached.map(({ id, name, defaultBranch, isDefault, repoUrl }, i) => ({
           id,
           name,
           defaultBranch,
           isDefault,
           ready: connections[i]?.ready ?? false,
+          webUrl: remoteWebUrl(repoUrl),
         })),
       };
     },
     { isolationLevel: "repeatable read" },
   );
+}
+
+/**
+ * The browser address of a remote: the verified HTTPS endpoint Git and the
+ * provider proof use, without the clone suffix or any credentials. Null when
+ * the stored URL no longer parses, so no link is built from it.
+ */
+function remoteWebUrl(repoUrl: string): string | null {
+  try {
+    const url = new URL(effectiveGitRepoUrl(repoUrl));
+    url.username = "";
+    url.password = "";
+    url.search = "";
+    url.hash = "";
+    url.pathname = url.pathname.replace(/\/+$/, "").replace(/\.git$/i, "");
+    return url.href.replace(/\/+$/, "");
+  } catch {
+    return null;
+  }
 }
 
 function stale(): never {
