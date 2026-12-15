@@ -273,12 +273,12 @@ describe("remote hook jobs", () => {
       }),
     );
     const resetRows = await db.select().from(projectHookCleanups);
-    expect(
+    const resetDelete = must(
       resetRows.find((row) => row.remoteId === b.remoteId && !row.registrationId),
-    ).toMatchObject({
-      dueAt: expect.any(Date),
-      retryGaveUpAt: null,
-    });
+      "rearmed deletion",
+    );
+    expect(resetDelete.dueAt).toBeInstanceOf(Date);
+    expect(resetDelete.retryGaveUpAt).toBeNull();
     expect(resetRows.find((row) => row.registrationId === "other")).toMatchObject({
       dueAt: null,
       retryGaveUpAt: aged,
