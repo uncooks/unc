@@ -1,7 +1,11 @@
+import {
+  executionFetchCredentialWitnessSchema,
+  type ExecutionFetchCredentialWitness,
+} from "./remote-credential-contract";
+export type { ExecutionFetchCredentialWitness } from "./remote-credential-contract";
 import { createHash } from "node:crypto";
 import type { BaseBranchProvisionPayload } from "@/lib/task-state/first-start-provision";
 import { and, eq } from "drizzle-orm";
-import { z } from "zod";
 import { normalizeBranchName } from "@/lib/git-ref";
 import type { SealedEnvelope } from "@/lib/sealed-secret";
 import type { AppDb } from "@/server/db/client";
@@ -24,14 +28,12 @@ import {
   finishRemoteFence,
   lockRemoteCoverage,
   requireRemoteSelection,
-  remoteAnchorSchema,
   type RemoteAnchor,
   type RemoteRef,
   type SetupRequest,
 } from "./remote-connection";
 import { effectiveGitRepoUrl, repositoryCoordinates, sameRepositoryUrl } from "./repo-url";
 import type { PinnedExecutionRepository } from "./task-repository";
-import { effectiveGitRepoUrlSchema } from "./verified-repository-owner";
 import { assertUserCredentialFence } from "./user-credential-fence";
 
 async function issue(
@@ -225,22 +227,6 @@ export async function assertRemoteCredential(tx: Tx, { anchor, credential }: Pre
 
 const branchIndependent = { branchIndependent: true } as const;
 
-/** @public Retained evidence, not selection. Restore the id from the exact task or frozen checkout. */
-export const executionFetchCredentialWitnessSchema = z.strictObject({
-  anchor: remoteAnchorSchema.omit({ remoteId: true }).extend({
-    projectId: z.string().min(1),
-    forgeRepoId: remoteAnchorSchema.shape.forgeRepoId.unwrap(),
-    purpose: z.literal("automation"),
-  }),
-  transportUrl: effectiveGitRepoUrlSchema,
-  kid: z.string().min(1),
-  expiresAt: z.iso.datetime().nullable(),
-  taskBinding: z
-    .string()
-    .regex(/^[0-9a-f]{64}$/)
-    .optional(),
-});
-export type ExecutionFetchCredentialWitness = z.infer<typeof executionFetchCredentialWitnessSchema>;
 
 export interface ExecutionFetchCredential {
   anchor: RemoteAnchor;

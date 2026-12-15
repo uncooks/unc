@@ -1,3 +1,5 @@
+import { executionGitRepository } from "@/server/git/verified-repository-owner";
+import { sameRepositoryUrl } from "@/server/git/repo-url";
 import { lockExecutionCredentialCoverage } from "@/server/git/remote-credentials";
 import {
   assertLegacyLinkedSpawnAllowed,
@@ -261,6 +263,7 @@ import {
 import { buildCoordinatorReviewPrompt, buildWorkerReviewPrompt } from "@/server/engine/messages";
 import { readPinnedRepositoryReadiness } from "@/server/git/task-repository";
 import {
+  gitOwnersMatch,
   isForgeBrowsable,
   projectRepoSelection,
   type RepoConfig,
@@ -1878,6 +1881,7 @@ async function assertForkDispatchUnpaused(
       runtimeId: agents.runtimeId,
       sessionId: agents.sessionId,
       sessionProvisional: agents.sessionProvisional,
+      executionRepo: agents.executionRepo,
     })
     .from(agents)
     .where(eq(agents.id, attempt.sourceAgentId))
@@ -1891,6 +1895,19 @@ async function assertForkDispatchUnpaused(
         source.runtimeId !== args.expectedRuntimeId))
   )
     throw new SessionSupersededError("Fork source session changed before dispatch");
+  if (!args.reuseCapture && hasBoundMainCredential(args.repoExpiries)) {
+    const sourceRepo = executionGitRepository(source?.executionRepo ?? null);
+    const destination = args.gitRepoOwner;
+    if (
+      !sourceRepo ||
+      !destination?.verifiedOwner ||
+      !gitOwnersMatch(sourceRepo.verifiedOwner, destination.verifiedOwner) ||
+      !sameRepositoryUrl(sourceRepo.repoUrl, destination.repoUrl, destination.verifiedOwner.provider)
+    )
+      throw new SessionSupersededError(
+        "Fork source and destination do not share the verified repository",
+      );
+  }
   const batch = attempt.batchId ? await readForkBatch(tx, attempt.batchId) : undefined;
   if (
     batch?.batch.sourceAssignmentCancelled ||
