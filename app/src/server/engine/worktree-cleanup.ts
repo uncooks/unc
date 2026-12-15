@@ -327,7 +327,6 @@ export async function cleanupTaskWorktrees(
   const agentRows = await db.select().from(agents).where(eq(agents.taskId, taskId));
 
   for (const agent of agentRows) {
-    await opts.beforeCleanup?.();
     const agentRepoUrl =
       agent.executionRepo?.kind === "git"
         ? agent.executionRepo.repoUrl
@@ -365,6 +364,7 @@ export async function cleanupTaskWorktrees(
       continue;
     }
     if (agent.dreamingQueuedAt !== null) {
+      await opts.beforeCleanup?.();
       await retainQueuedShutdownIntent(db, {
         taskId: agent.taskId,
         agentId: agent.id,
@@ -385,6 +385,7 @@ export async function cleanupTaskWorktrees(
           `[worktree-cleanup] interrupting mid-dream agent ${String(agent.id)} for task terminal cleanup`,
         );
       }
+      await opts.beforeCleanup?.();
       try {
         const ack = await sendRuntimeCommand(
           agent.runtimeId ?? "",
@@ -420,6 +421,7 @@ export async function cleanupTaskWorktrees(
       // (`worktree-sweep.ts`), which reclaims it once that host reconnects.
       const owner = agent.runtimeId;
       if (owner != null && agent.turnIncarnationId != null && isRuntimeConnected(owner)) {
+        await opts.beforeCleanup?.();
         try {
           await sendRuntimeCommand(
             owner,
