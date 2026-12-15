@@ -1487,6 +1487,8 @@ export function createSlackClient(options: SlackClientOptions): SlackClient {
       beforeAttempt?: () => Promise<void>;
       signal?: AbortSignal;
       dispatch?: ProviderAttemptOptions["dispatch"];
+      /** Codes the caller normalizes to success; they are not outbox rejections. */
+      quietErrors?: readonly string[];
     },
   ): Promise<SlackEnvelope> {
     let attempt = 0;
@@ -1566,12 +1568,10 @@ export function createSlackClient(options: SlackClientOptions): SlackClient {
       const body = parsed == null ? null : obj(parsed);
       if (!body) throw new SlackApiError(method, "malformed_response", response.status);
       if (body.ok !== true) {
-        if (options.outbox) logOutboxRejection(options.outbox, method, body, options.token);
-        throw new SlackApiError(
-          method,
-          normalizeSlackProviderErrorCode(body.error),
-          response.status,
-        );
+        const code = normalizeSlackProviderErrorCode(body.error);
+        if (options.outbox && !callOpts?.quietErrors?.includes(code))
+          logOutboxRejection(options.outbox, method, body, options.token);
+        throw new SlackApiError(method, code, response.status);
       }
       return body;
     }
@@ -2564,6 +2564,7 @@ export function createSlackClient(options: SlackClientOptions): SlackClient {
             signal: attempt?.signal,
             beforeAttempt: attempt?.beforeAttempt,
             dispatch: attempt?.dispatch,
+            quietErrors: ["already_reacted"],
           },
         );
       } catch (error) {
@@ -2588,6 +2589,7 @@ export function createSlackClient(options: SlackClientOptions): SlackClient {
             signal: attempt?.signal,
             beforeAttempt: attempt?.beforeAttempt,
             dispatch: attempt?.dispatch,
+            quietErrors: ["no_reaction", "not_reacted"],
           },
         );
       } catch (error) {

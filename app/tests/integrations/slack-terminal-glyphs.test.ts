@@ -1,11 +1,22 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
-import type { ChannelStatusSnapshot } from "@/server/db/json-types";
-import { agents, integrationOutbox, taskChannels, tasks, taskStates } from "@/server/db/schema";
+import type { ChannelStatusPresentation, ChannelStatusSnapshot } from "@/server/db/json-types";
+import {
+  agents,
+  integrationOutbox,
+  integrationStatusRefreshes,
+  taskChannels,
+  tasks,
+  taskStates,
+} from "@/server/db/schema";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { createSlackOutbound } from "@/server/integrations/slack/outbox-handlers";
-import { refreshChannelStatusSnapshots } from "@/server/integrations/outbound/status-snapshot";
+import {
+  markChannelAddressedAnswered,
+  refreshChannelStatusSnapshots,
+} from "@/server/integrations/outbound/status-snapshot";
+import { createIntegrationOutboxDispatchJob } from "@/server/integrations/outbound/processor";
 import {
   runGuardedTerminalCommand,
   runGuardedReopenCommand,
@@ -14,14 +25,16 @@ import { resolveTaskState } from "@/server/task-state/resolve";
 import type { TaskClosure } from "@/lib/task-state/axes";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
-import { seedSlackIntegration } from "../helpers/slack";
+import { seedSlackIntegration, withClaimedOutboxRow } from "../helpers/slack";
 import {
   createSlackCoreOffers,
   createSlackCoreHarness,
+  runSlackCoreJobPass,
   slackCoreMessage,
   requireFixtureValue as required,
   SLACK_CORE,
 } from "../helpers/slack-core";
+import { isJsonObject } from "@/lib/json-value";
 import { setSlackRoutingClientFactory } from "@/server/integrations/slack/routing-provider";
 import { enqueueOutboxOp } from "@/server/integrations/outbound/enqueue";
 import { insertPendingAgentInput } from "@/server/engine/pending-input-insert";
@@ -83,17 +96,18 @@ async function fixture(options: FakeSlackOptions = {}) {
     return op;
   }
   async function apply(input?: typeof integrationOutbox.$inferSelect) {
-    const op = input ?? (await latest());
-    return outbound.handlers.status.dispatch(
-      op,
-      {
-        subject: "task_channel",
-        accountId: s.accountId,
-        projectId: s.projectId,
-        channelRow: channel,
-        outboxRow: op,
-      },
-      { db, signal: new AbortController().signal, checkpoint: () => Promise.resolve() },
+    return withClaimedOutboxRow(db, input ?? (await latest()), (op) =>
+      outbound.handlers.status.dispatch(
+        op,
+        {
+          subject: "task_channel",
+          accountId: s.accountId,
+          projectId: s.projectId,
+          channelRow: channel,
+          outboxRow: op,
+        },
+        { db, signal: new AbortController().signal, checkpoint: () => Promise.resolve() },
+      ),
     );
   }
   async function close(closure: TaskClosure) {
@@ -1287,6 +1301,382 @@ describe("task-channel access revision repair", () => {
         (await f.db.select().from(taskChannels).where(eq(taskChannels.id, channel.id)))[0]?.status,
       ).toBe("closed");
     } finally {
+      await destroyTestDatabase(f.pglite);
+    }
+  });
+});
+
+describe("status reaction presentation", () => {
+  const vocabulary = ["hourglass_flowing_sand", "eyes", "x"];
+  async function ready(f: Awaited<ReturnType<typeof fixture>>) {
+    setSlackRoutingClientFactory(() => f.client);
+    await f.db
+      .update(taskChannels)
+      .set({
+        accessRevision: f.integration.integration.accessRevision,
+        bindingRevision: f.integration.binding.bindingRevision,
+      })
+      .where(eq(taskChannels.id, f.channel.id));
+    await f.db
+      .delete(integrationStatusRefreshes)
+      .where(eq(integrationStatusRefreshes.taskId, f.s.taskId));
+  }
+  async function pass(f: Awaited<ReturnType<typeof fixture>>) {
+    return runSlackCoreJobPass(f.db, createIntegrationOutboxDispatchJob(f.db));
+  }
+  /** Reach a row's not-before on the database clock the processor reads. */
+  async function due(f: Awaited<ReturnType<typeof fixture>>, id: string) {
+    await f.db
+      .update(integrationOutbox)
+      .set({
+        dueAt: sql`date_trunc('milliseconds', now()) - interval '1 second'`,
+        retryAfter: null,
+      })
+      .where(eq(integrationOutbox.id, id));
+  }
+  async function outboxRow(f: Awaited<ReturnType<typeof fixture>>, id: string) {
+    return required(
+      (await f.db.select().from(integrationOutbox).where(eq(integrationOutbox.id, id)))[0],
+    );
+  }
+  /** `method target glyph` for each reaction call after `from`. */
+  function reactionCalls(f: Awaited<ReturnType<typeof fixture>>, from = 0) {
+    return f.client.calls
+      .slice(from)
+      .flatMap((call) =>
+        (call.method === "reactions.add" || call.method === "reactions.remove") &&
+        isJsonObject(call.args) &&
+        typeof call.args.timestamp === "string" &&
+        typeof call.args.name === "string"
+          ? [`${call.method} ${call.args.timestamp} ${call.args.name}`]
+          : [],
+      );
+  }
+  function physical(f: Awaited<ReturnType<typeof fixture>>) {
+    return {
+      "1.1": [...(f.client.reactions.get("C1:1.1") ?? [])].sort(),
+      "1.2": [...(f.client.reactions.get("C1:1.2") ?? [])].sort(),
+    };
+  }
+  async function presentation(f: Awaited<ReturnType<typeof fixture>>) {
+    const [channel] = await f.db
+      .select({ value: taskChannels.statusPresentation })
+      .from(taskChannels)
+      .where(eq(taskChannels.id, f.channel.id));
+    return channel?.value ?? null;
+  }
+  async function seedPresentation(
+    f: Awaited<ReturnType<typeof fixture>>,
+    value: ChannelStatusPresentation,
+  ) {
+    await f.db
+      .update(taskChannels)
+      .set({ statusPresentation: value })
+      .where(eq(taskChannels.id, f.channel.id));
+  }
+  async function converge(f: Awaited<ReturnType<typeof fixture>>, trustPresentation: boolean) {
+    const status = await f.latest();
+    const [row] = await f.db
+      .insert(integrationOutbox)
+      .values({
+        accountId: status.accountId,
+        projectId: status.projectId,
+        taskId: status.taskId,
+        channelId: f.channel.id,
+        destination: status.destination,
+        accessRevision: status.accessRevision,
+        bindingRevision: status.bindingRevision,
+        op: "status",
+        payload: trustPresentation
+          ? { converge: true, trustPresentation: true }
+          : { converge: true },
+        actor: { kind: "system" },
+        idempotencyKey: `converge:${f.channel.id}:${randomUUID()}`,
+        laneRole: "converge",
+        dueAt: new Date(0),
+      })
+      .returning();
+    return required(row);
+  }
+  async function pendingConverge(f: Awaited<ReturnType<typeof fixture>>) {
+    const [row] = await f.db
+      .select()
+      .from(integrationOutbox)
+      .where(
+        and(
+          eq(integrationOutbox.channelId, f.channel.id),
+          eq(integrationOutbox.laneRole, "converge"),
+          eq(integrationOutbox.status, "pending"),
+        ),
+      );
+    return required(row);
+  }
+  const scope = (f: Awaited<ReturnType<typeof fixture>>) => `${f.integration.integration.id}:C1`;
+  const painted = { "1.1": ["eyes"], "1.2": ["hourglass_flowing_sand"] };
+
+  it("replays an unchanged snapshot without calls and clears an answered receipt once", async () => {
+    const f = await fixture();
+    try {
+      await ready(f);
+      await f.refresh();
+      await pass(f);
+      expect(physical(f)).toEqual(painted);
+      expect(reactionCalls(f)).toHaveLength(6);
+      expect(await presentation(f)).toEqual({
+        scope: scope(f),
+        reactions: { "1.1": "eyes", "1.2": "hourglass_flowing_sand" },
+      });
+      let from = f.client.calls.length;
+      await f.refresh();
+      await pass(f);
+      expect((await f.latest()).status).toBe("sent");
+      expect(reactionCalls(f, from)).toEqual([]);
+      from = f.client.calls.length;
+      await f.db.transaction((tx) => markChannelAddressedAnswered(tx, f.channel.id, ["1.2"]));
+      await pass(f);
+      expect(reactionCalls(f, from)).toEqual(["reactions.remove 1.2 hourglass_flowing_sand"]);
+      from = f.client.calls.length;
+      await f.refresh();
+      await pass(f);
+      expect(reactionCalls(f, from)).toEqual([]);
+      expect(physical(f)).toEqual({ "1.1": ["eyes"], "1.2": [] });
+      for (const call of f.client.callsTo("reactions.remove"))
+        expect(vocabulary).toContain(isJsonObject(call.args) ? call.args.name : null);
+    } finally {
+      setSlackRoutingClientFactory();
+      await destroyTestDatabase(f.pglite);
+    }
+  });
+
+  it("keeps a Result origin's activity glyph once answered while a repair sweeps every target", async () => {
+    const f = await fixture();
+    try {
+      await ready(f);
+      await f.refresh();
+      await pass(f);
+      let from = f.client.calls.length;
+      await f.db.transaction((tx) =>
+        markChannelAddressedAnswered(tx, f.channel.id, ["1.1", "1.2"]),
+      );
+      await pass(f);
+      const [answered] = await f.db
+        .select({ snapshot: taskChannels.statusSnapshot })
+        .from(taskChannels)
+        .where(eq(taskChannels.id, f.channel.id));
+      expect(answered?.snapshot?.targets.every((target) => target.answered)).toBe(true);
+      expect(reactionCalls(f, from)).toEqual(["reactions.remove 1.2 hourglass_flowing_sand"]);
+      expect(physical(f)).toEqual({ "1.1": ["eyes"], "1.2": [] });
+      from = f.client.calls.length;
+      await converge(f, false);
+      await pass(f);
+      expect(reactionCalls(f, from)).toEqual([
+        "reactions.remove 1.1 hourglass_flowing_sand",
+        "reactions.remove 1.1 x",
+        "reactions.add 1.1 eyes",
+        "reactions.remove 1.2 hourglass_flowing_sand",
+        "reactions.remove 1.2 eyes",
+        "reactions.remove 1.2 x",
+      ]);
+      expect(physical(f)).toEqual({ "1.1": ["eyes"], "1.2": [] });
+    } finally {
+      setSlackRoutingClientFactory();
+      await destroyTestDatabase(f.pglite);
+    }
+  });
+
+  it("retries a throttled dispatch only for the target it did not complete", async () => {
+    const f = await fixture({ reactionsAddErrors: [undefined, "rate_limited"] });
+    try {
+      await ready(f);
+      await f.refresh();
+      await pass(f);
+      const op = await f.latest();
+      expect(op.status).toBe("pending");
+      expect(op.retryAfter).not.toBeNull();
+      expect(await presentation(f)).toEqual({ scope: scope(f), reactions: { "1.1": "eyes" } });
+      const from = f.client.calls.length;
+      await due(f, op.id);
+      await pass(f);
+      expect((await f.latest()).status).toBe("sent");
+      expect(reactionCalls(f, from)).toEqual([
+        "reactions.remove 1.2 eyes",
+        "reactions.remove 1.2 x",
+        "reactions.add 1.2 hourglass_flowing_sand",
+      ]);
+      expect(physical(f)).toEqual(painted);
+    } finally {
+      setSlackRoutingClientFactory();
+      await destroyTestDatabase(f.pglite);
+    }
+  });
+
+  it("paints the newest snapshot from an older op with only the changed glyphs", async () => {
+    const f = await fixture();
+    try {
+      await ready(f);
+      await f.refresh();
+      await pass(f);
+      await f.refresh();
+      const older = await f.latest();
+      await f.close({ outcome: "abandoned", cause: "user" });
+      const from = f.client.calls.length;
+      expect(await f.apply(older)).toMatchObject({ sent: true });
+      expect(reactionCalls(f, from)).toEqual([
+        "reactions.remove 1.1 eyes",
+        "reactions.remove 1.2 hourglass_flowing_sand",
+      ]);
+      expect(physical(f)).toEqual({ "1.1": [], "1.2": [] });
+    } finally {
+      setSlackRoutingClientFactory();
+      await destroyTestDatabase(f.pglite);
+    }
+  });
+
+  it("paints and records nothing without a live claim", async () => {
+    const f = await fixture();
+    try {
+      await f.refresh();
+      const op = await f.latest();
+      const outbound = createSlackOutbound(() => f.client);
+      await outbound.handlers.status.dispatch(
+        op,
+        {
+          subject: "task_channel",
+          accountId: f.s.accountId,
+          projectId: f.s.projectId,
+          channelRow: f.channel,
+          outboxRow: op,
+        },
+        { db: f.db, signal: new AbortController().signal, checkpoint: () => Promise.resolve() },
+      );
+      expect(reactionCalls(f)).toEqual([]);
+      expect(await presentation(f)).toBeNull();
+    } finally {
+      await destroyTestDatabase(f.pglite);
+    }
+  });
+
+  it("sweeps every target when the recorded scope is another destination", async () => {
+    const f = await fixture();
+    try {
+      await ready(f);
+      await seedPresentation(f, {
+        scope: "another-installation:C1",
+        reactions: { "1.1": "eyes", "1.2": "hourglass_flowing_sand" },
+      });
+      await f.refresh();
+      await pass(f);
+      expect(reactionCalls(f)).toHaveLength(6);
+      expect(physical(f)).toEqual(painted);
+      expect((await presentation(f))?.scope).toBe(scope(f));
+    } finally {
+      setSlackRoutingClientFactory();
+      await destroyTestDatabase(f.pglite);
+    }
+  });
+
+  it("repairs drift after an ambiguous outcome once the repair is due", async () => {
+    const f = await fixture({ reactionsAddErrors: ["timeout"] });
+    try {
+      await ready(f);
+      await f.refresh();
+      const ambiguous = await f.latest();
+      await pass(f);
+      expect((await outboxRow(f, ambiguous.id)).status).toBe("unconfirmed");
+      const repair = await pendingConverge(f);
+      expect(repair.payload).toEqual({ converge: true });
+      await f.refresh();
+      await pass(f);
+      expect(physical(f)).toEqual(painted);
+      // The timed-out add lands after the transition recorded its outcome.
+      f.client.reactions.get("C1:1.1")?.delete("eyes");
+      f.client.reactions.get("C1:1.2")?.add("x");
+      let from = f.client.calls.length;
+      await f.refresh();
+      await pass(f);
+      expect(reactionCalls(f, from)).toEqual([]);
+      expect((await outboxRow(f, repair.id)).status).toBe("pending");
+      from = f.client.calls.length;
+      await due(f, repair.id);
+      await pass(f);
+      expect(await outboxRow(f, repair.id)).toMatchObject({
+        status: "sent",
+        payload: { converge: true, trustPresentation: true },
+      });
+      expect(reactionCalls(f, from)).toHaveLength(6);
+      expect(physical(f)).toEqual(painted);
+    } finally {
+      setSlackRoutingClientFactory();
+      await destroyTestDatabase(f.pglite);
+    }
+  });
+
+  it("keeps a throttled repair's completed targets on retry", async () => {
+    const f = await fixture({ reactionsAddErrors: ["timeout", undefined, "rate_limited"] });
+    try {
+      await ready(f);
+      await f.refresh();
+      await pass(f);
+      const repair = await pendingConverge(f);
+      await due(f, repair.id);
+      await pass(f);
+      expect(await outboxRow(f, repair.id)).toMatchObject({
+        status: "pending",
+        payload: { converge: true, trustPresentation: true },
+      });
+      expect(await presentation(f)).toEqual({ scope: scope(f), reactions: { "1.1": "eyes" } });
+      const from = f.client.calls.length;
+      await due(f, repair.id);
+      await pass(f);
+      expect((await outboxRow(f, repair.id)).status).toBe("sent");
+      expect(reactionCalls(f, from)).toEqual([
+        "reactions.remove 1.2 eyes",
+        "reactions.remove 1.2 x",
+        "reactions.add 1.2 hourglass_flowing_sand",
+      ]);
+      expect(physical(f)).toEqual(painted);
+    } finally {
+      setSlackRoutingClientFactory();
+      await destroyTestDatabase(f.pglite);
+    }
+  });
+
+  it("an unmarked converge row repairs a populated stale record", async () => {
+    const f = await fixture();
+    try {
+      await ready(f);
+      await seedPresentation(f, {
+        scope: scope(f),
+        reactions: { "1.1": "eyes", "1.2": "hourglass_flowing_sand" },
+      });
+      await f.refresh();
+      await pass(f);
+      expect(reactionCalls(f)).toEqual([]);
+      expect(physical(f)).toEqual({ "1.1": [], "1.2": [] });
+      const legacy = await converge(f, false);
+      await pass(f);
+      expect((await outboxRow(f, legacy.id)).status).toBe("sent");
+      expect(physical(f)).toEqual(painted);
+    } finally {
+      setSlackRoutingClientFactory();
+      await destroyTestDatabase(f.pglite);
+    }
+  });
+
+  it("a keepalive converge with an unchanged snapshot makes no reaction calls", async () => {
+    const f = await fixture();
+    try {
+      await ready(f);
+      await f.refresh();
+      await pass(f);
+      const keepalive = await converge(f, true);
+      const from = f.client.calls.length;
+      await pass(f);
+      expect((await outboxRow(f, keepalive.id)).status).toBe("sent");
+      expect(reactionCalls(f, from)).toEqual([]);
+      expect(physical(f)).toEqual(painted);
+    } finally {
+      setSlackRoutingClientFactory();
       await destroyTestDatabase(f.pglite);
     }
   });

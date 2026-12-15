@@ -433,6 +433,8 @@ describePostgres("core DM decision protocol", () => {
       const taskA = (await row(first.id)).taskId;
       if (!taskA) throw new Error("missing A task");
       await flushBackgroundWork();
+      // A's own status sends record their reaction presentation on A's channel; settle them first.
+      for (let n = 0; n < 4; n++) await f.outboxPass();
       const beforeInputsA = await activeInputs(taskA);
       const beforeA = await seed.db.select().from(tasks).where(eq(tasks.id, taskA));
       const beforeChannels = await seed.db

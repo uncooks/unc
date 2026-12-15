@@ -1,16 +1,78 @@
-import { eq } from "drizzle-orm";
+import { and, eq, exists, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
-import type { ChannelStatusSnapshot } from "@/server/db/json-types";
-import { taskChannels, tasks } from "@/server/db/schema";
+import type { ChannelStatusPresentation, ChannelStatusSnapshot } from "@/server/db/json-types";
+import { integrationOutbox, taskChannels, tasks } from "@/server/db/schema";
 import { listSlackProjectBindingProjections } from "./provider-storage";
 import type { SlackClient } from "./client";
 import { SlackApiError } from "./client";
-import type { OutboxHandlerContext, OutboundDestinationInput } from "../routing/registry";
+import type {
+  OutboxHandlerContext,
+  OutboundDestinationInput,
+  OutboxRow,
+} from "../routing/registry";
 import { slackOutboxCoordinates } from "./outbox-reconcile";
 
 const GLYPHS = ["hourglass_flowing_sand", "eyes", "x"] as const;
+type Glyph = (typeof GLYPHS)[number];
 
-/** Each request acts only as our bot user; Slack never removes another user's reaction. */
+function isGlyph(value: string | null | undefined): value is Glyph {
+  return GLYPHS.some((glyph) => glyph === value);
+}
+
+/**
+ * Replace the confirmed presentation only while the dispatching row still holds
+ * a live claim. Locks follow settlement order (channel, then outbox), and the
+ * lease is checked against wall time once both are held.
+ */
+async function writePresentation(
+  db: AppDb,
+  row: OutboxRow,
+  channelId: string,
+  value: ChannelStatusPresentation,
+): Promise<boolean> {
+  const token = row.claimToken;
+  if (!token) return false;
+  return db.transaction(async (tx) => {
+    await tx
+      .select({ id: taskChannels.id })
+      .from(taskChannels)
+      .where(eq(taskChannels.id, channelId))
+      .for("update");
+    await tx
+      .select({ id: integrationOutbox.id })
+      .from(integrationOutbox)
+      .where(eq(integrationOutbox.id, row.id))
+      .for("update");
+    const [written] = await tx
+      .update(taskChannels)
+      .set({ statusPresentation: value })
+      .where(
+        and(
+          eq(taskChannels.id, channelId),
+          exists(
+            tx
+              .select({ id: integrationOutbox.id })
+              .from(integrationOutbox)
+              .where(
+                and(
+                  eq(integrationOutbox.id, row.id),
+                  eq(integrationOutbox.status, "sending"),
+                  eq(integrationOutbox.claimToken, token),
+                  sql`${integrationOutbox.claimExpiresAt} > clock_timestamp()`,
+                ),
+              ),
+          ),
+        ),
+      )
+      .returning({ id: taskChannels.id });
+    return Boolean(written);
+  });
+}
+
+/**
+ * Each request acts only as our bot user; Slack never removes another user's reaction.
+ * Targets whose confirmed glyph already matches are skipped; unknown targets are swept.
+ */
 export async function applySlackStatusSnapshot(
   db: AppDb,
   client: SlackClient,
@@ -32,8 +94,15 @@ export async function applySlackStatusSnapshot(
   );
   const enabled =
     policy?.disabledAt === null && policy.taskNotificationsEnabled && channel?.status !== "closed";
+  const scope = `${coordinates.installationId}:${coordinates.channel}`;
+  const stored = channel?.statusPresentation?.scope === scope ? channel.statusPresentation : null;
+  const known = new Map<string, Glyph | null>();
   for (const target of snapshot.targets) {
-    const desired = !enabled
+    const glyph = stored?.reactions[target.messageId];
+    if (glyph === null || isGlyph(glyph)) known.set(target.messageId, glyph);
+  }
+  const plan = snapshot.targets.flatMap((target) => {
+    const desired: Glyph | null = !enabled
       ? null
       : target.role === "origin" && origin && channel?.result
         ? snapshot.activity === "queued"
@@ -48,39 +117,77 @@ export async function applySlackStatusSnapshot(
           : target.state === "queued"
             ? GLYPHS[0]
             : GLYPHS[1];
-    for (const glyph of GLYPHS) {
-      if (glyph === desired) continue;
-      try {
-        await client.reactionsRemove(
-          { channel: coordinates.channel, timestamp: target.messageId, name: glyph, maxRetries: 0 },
-          { signal: ctx.signal },
-        );
-      } catch (error) {
-        if (
-          !(error instanceof SlackApiError) ||
-          !["no_reaction", "not_reacted", "message_not_found"].includes(error.code)
-        )
-          throw error;
+    const current = known.get(target.messageId);
+    if (current === desired) return [];
+    const removals =
+      current === undefined
+        ? GLYPHS.filter((glyph) => glyph !== desired)
+        : current === null
+          ? []
+          : [current];
+    return [{ messageId: target.messageId, desired, removals }];
+  });
+  if (channel && plan.length) {
+    const row = destination.outboxRow;
+    const settled = new Map(known);
+    for (const step of plan) settled.delete(step.messageId);
+    const presentation = (): ChannelStatusPresentation => ({
+      scope,
+      reactions: Object.fromEntries(settled),
+    });
+    // Planned targets stay unknown until their calls succeed, so a lost outcome forces a sweep.
+    if (!(await writePresentation(db, row, channel.id, presentation()))) return snapshot;
+    let reached = 0;
+    try {
+      for (const step of plan) {
+        reached += 1;
+        for (const glyph of step.removals) {
+          try {
+            await client.reactionsRemove(
+              {
+                channel: coordinates.channel,
+                timestamp: step.messageId,
+                name: glyph,
+                maxRetries: 0,
+              },
+              { signal: ctx.signal },
+            );
+          } catch (error) {
+            if (
+              !(error instanceof SlackApiError) ||
+              !["no_reaction", "not_reacted", "message_not_found"].includes(error.code)
+            )
+              throw error;
+          }
+        }
+        if (step.desired) {
+          try {
+            await client.reactionsAdd(
+              {
+                channel: coordinates.channel,
+                timestamp: step.messageId,
+                name: step.desired,
+                maxRetries: 0,
+              },
+              { signal: ctx.signal },
+            );
+          } catch (error) {
+            if (
+              !(error instanceof SlackApiError) ||
+              !["already_reacted", "message_not_found"].includes(error.code)
+            )
+              throw error;
+          }
+        }
+        settled.set(step.messageId, step.desired);
       }
-    }
-    if (desired) {
-      try {
-        await client.reactionsAdd(
-          {
-            channel: coordinates.channel,
-            timestamp: target.messageId,
-            name: desired,
-            maxRetries: 0,
-          },
-          { signal: ctx.signal },
-        );
-      } catch (error) {
-        if (
-          !(error instanceof SlackApiError) ||
-          !["already_reacted", "message_not_found"].includes(error.code)
-        )
-          throw error;
+    } finally {
+      // Targets this attempt never reached keep the glyph confirmed before it.
+      for (const step of plan.slice(reached)) {
+        const previous = known.get(step.messageId);
+        if (previous !== undefined) settled.set(step.messageId, previous);
       }
+      await writePresentation(db, row, channel.id, presentation());
     }
   }
   if (destination.channelRow.kind === "dm" && coordinates.thread_ts) {

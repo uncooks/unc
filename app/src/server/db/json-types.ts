@@ -2002,6 +2002,17 @@ export interface ChannelStatusSnapshot {
   } | null;
 }
 
+/**
+ * Bot status reactions the provider confirmed on each status target, written
+ * only under the dispatching row's live claim. A missing key is unknown state.
+ */
+export interface ChannelStatusPresentation {
+  /** Provider destination the reactions belong to; any other scope is unknown state. */
+  scope: string;
+  /** Confirmed bot glyph per target message id; null is confirmed absent. */
+  reactions: Record<string, string | null>;
+}
+
 /** The compacted arm retains identity without retaining message prose. */
 export type OutboxOpPayload = (
   | {
@@ -2051,7 +2062,8 @@ export type OutboxOpPayload = (
   | { op: "identity_prompt"; holdId: string; reason: string }
   | { op: "user_notice"; noticeId: string }
   | { op: "open_private_channel"; intentId: string }
-  | { converge: true }
+  /** Unmarked rows repair: they discard the confirmed presentation before repainting. */
+  | { converge: true; trustPresentation?: true }
   | { compacted: true }
 ) & {
   notice?: { kind: string; data: JsonValue };
