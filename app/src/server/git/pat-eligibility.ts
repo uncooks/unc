@@ -157,12 +157,14 @@ interface CandidateScope {
   origin: string;
 }
 
-type CandidateTarget = CandidateScope &
-  (
-    | { forgeRepoId: string; repoUrlKey?: never }
-    /** URL discovery is for setup; an attached remote always passes its immutable id. */
-    | { forgeRepoId?: never; repoUrlKey: string }
-  );
+type CandidateTarget =
+  | (CandidateScope & { forgeRepoId: string; repoUrlKey?: never })
+  /** URL discovery is for pre-project setup; pinned remotes require the immutable id. */
+  | (Omit<CandidateScope, "projectId"> & {
+      projectId: null;
+      forgeRepoId?: never;
+      repoUrlKey: string;
+    });
 
 interface AccountPatCandidate {
   integrationId: string;
@@ -176,6 +178,7 @@ interface AccountPatCandidate {
 
 /** Explicit internal lookup only. Does not choose a winner or authorize dispatch. */
 export async function readEligibleAccountPats(db: AppDbOrTx, input: CandidateTarget) {
+  if (input.forgeRepoId === undefined && input.projectId !== null) return [];
   const rows = await readPatRows(db, {
     accountId: input.accountId,
     projectId: input.projectId,
