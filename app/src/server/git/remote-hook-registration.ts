@@ -47,6 +47,7 @@ import {
   type RemoteHookStatus,
   type RemoteHookTarget,
 } from "./remote-hook-contracts";
+import { armRemoteHookReconcile } from "./remote-hook-jobs";
 import { UPGRADE_RETRY_MS } from "./webhook-registration";
 import { WEBHOOK_EVENTS_VERSION } from "./webhook-setup";
 import { classifyWebhookSetupFailure } from "./webhook-setup-failure";
@@ -347,7 +348,17 @@ function botDenied(error: Error, prepared: PreparedRemoteHookAdmin) {
     error instanceof GitProviderError &&
     error.statusCode === 403 &&
     !error.mutationUnsent &&
-    error.errorClass !== "ambiguous"
+    !rateLimited(error) &&
+    !["ambiguous", "deadline", "transient"].some((kind) => kind === error.errorClass)
+  );
+}
+
+function rateLimited(error: GitProviderError) {
+  return (
+    error.statusCode === 429 ||
+    error.wireDetail?.httpStatus === 429 ||
+    error.errorClass === "rate_limited" ||
+    error.wireDetail?.providerClass === "rate_limited"
   );
 }
 
@@ -816,11 +827,21 @@ export function createRemoteHookRegistration(
     fence: RemoteHookRegistrationFence,
     hookId: string,
     error: Error,
+    deniedMarker?: string | null,
   ) {
     const ref = fence.target;
     return db.transaction(async (tx) => {
-      await lockAccountDeletionAuthority(tx, ref.accountId);
-      const live = await lockRemote(tx, ref, true);
+      const account = await lockAccountDeletionAuthority(tx, ref.accountId);
+      const attachedOwner =
+        deniedMarker !== undefined && !account.deletionStartedAt ? await lockRemote(tx, ref) : null;
+      const live = attachedOwner ?? (await lockRemote(tx, ref, true));
+      const denialCurrent =
+        attachedOwner?.state === "attached" &&
+        sameTarget(attachedOwner, ref) &&
+        attachedOwner.webhookId === fence.expectedHookId &&
+        attachedOwner.webhookInstalledGeneration === fence.expectedInstalledGeneration &&
+        attachedOwner.webhookCutoverIntegrationId === deniedMarker &&
+        (await holdsRestore(tx, attachedOwner, fence.restore));
       const current = await lockAttempt(tx, ref, fence.attemptId);
       if (live?.webhookId === hookId) {
         // IDs may overlap with a concurrent winner. Never compensate its installed pointer.
@@ -833,7 +854,7 @@ export function createRemoteHookRegistration(
               manualBlock: manual("registration_unconfirmed"),
             })
             .where(remoteAttempt(ref, fence.attemptId));
-        return;
+        return false;
       }
       if (callbackChanged(error) && current && current.attempt.state !== "retired") {
         await tx
@@ -844,7 +865,7 @@ export function createRemoteHookRegistration(
             manualBlock: manual("callback_changed"),
           })
           .where(remoteAttempt(ref, fence.attemptId));
-        return;
+        return false;
       }
       await cleanup.recordTarget(tx, {
         target: ref,
@@ -854,6 +875,27 @@ export function createRemoteHookRegistration(
         hookId,
       });
       if (current) await retireAttempt(tx, ref, fence.attemptId);
+      if (
+        denialCurrent &&
+        current?.attempt.state === "ready" &&
+        current.attempt.purpose === "register" &&
+        current.attempt.webhookId === hookId &&
+        current.attempt.callbackUrl === fence.callback.url &&
+        current.attempt.expectedWebhookId === fence.expectedHookId &&
+        current.attempt.expectedInstalledGeneration === fence.expectedInstalledGeneration &&
+        isDeepStrictEqual(witnessOf(current.attempt), {
+          credentialWitness: fence.credentialWitness,
+          restore: fence.restore,
+        })
+      ) {
+        const { integrationId, lifecycleRevision } = fence.credentialWitness;
+        await tx
+          .update(remotes)
+          .set({ webhookBotDenied: { integrationId, lifecycleRevision } })
+          .where(owner(ref));
+        return true;
+      }
+      return false;
     });
   }
 
@@ -869,6 +911,7 @@ export function createRemoteHookRegistration(
     const tokenSecret = randomBytes(32).toString("hex");
     const signingSecret = `whsec_${randomBytes(32).toString("base64")}`;
     let hookId: string | null = null;
+    let activating = false;
     try {
       const created = await dispatch.send(db, {
         fence,
@@ -903,6 +946,7 @@ export function createRemoteHookRegistration(
       });
       if (ref.provider === "gitlab" && created.pendingActivation) {
         for (const disabled of [true, false]) {
+          activating = true;
           await dispatch.send(db, {
             fence,
             operation: {
@@ -914,6 +958,7 @@ export function createRemoteHookRegistration(
               ...(disabled ? { disabled } : {}),
             },
           });
+          activating = false;
           if (disabled)
             await db.transaction(async (tx) => {
               const live = await currentPrepared(tx, prepared, restore);
@@ -966,7 +1011,14 @@ export function createRemoteHookRegistration(
     } catch (error) {
       if (!(error instanceof Error)) throw error;
       if (hookId !== null) {
-        await compensate(db, fence, hookId, error);
+        const denied = await compensate(
+          db,
+          fence,
+          hookId,
+          error,
+          activating && botDenied(error, prepared) ? row.webhookCutoverIntegrationId : undefined,
+        );
+        if (denied) return "bot_denied" as const;
         if (callbackChanged(error)) return "manual" as const;
       } else {
         const outcome = await recordCreateFailure(db, row, journal, prepared, error, restore);
@@ -1205,9 +1257,20 @@ export function createRemoteHookRegistration(
   return { status, register, upgrade, acknowledgeManualResolution };
 }
 
+async function rearmRestoreDemand(tx: Tx, row: Remote, ref: RemoteRef) {
+  if (row.state !== "attached" || !row.webhookCutoverIntegrationId || (await appDelivery(tx, ref)))
+    return;
+  const [existing] = await tx
+    .select({ remoteId: demands.remoteId })
+    .from(demands)
+    .where(and(eq(demands.remoteId, ref.remoteId), eq(demands.projectId, ref.projectId)))
+    .for("update");
+  if (existing) await armRemoteHookReconcile(tx, ref);
+}
+
 async function acknowledgeManualResolution(db: AppDb, input: RemoteHookManualResolutionInput) {
   return db.transaction(async (tx) => {
-    await lockAccountDeletionAuthority(tx, input.accountId);
+    const account = await lockAccountDeletionAuthority(tx, input.accountId);
     const [actor] = await tx
       .select({ role: members.role })
       .from(members)
@@ -1243,6 +1306,7 @@ async function acknowledgeManualResolution(db: AppDb, input: RemoteHookManualRes
           updatedAt: sql`clock_timestamp()`,
         })
         .where(remoteAttempt(input, input.attemptId));
+      if (!account.deletionStartedAt) await rearmRestoreDemand(tx, row, input);
       return true;
     }
 
@@ -1298,6 +1362,8 @@ async function acknowledgeManualResolution(db: AppDb, input: RemoteHookManualRes
           webhookReplacementPendingAt: sql`clock_timestamp()`,
         })
         .where(owner(input));
+    if (!account.deletionStartedAt && !current.cleanup.deletionRequestId)
+      await rearmRestoreDemand(tx, row, input);
     return true;
   });
 }
