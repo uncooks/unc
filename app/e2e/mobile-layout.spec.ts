@@ -480,8 +480,9 @@ test.describe("mobile layout", () => {
       }
     }
 
-    /** A stray overflow widens a phone's layout viewport without any resize
-     *  event, so only sampling `innerWidth` every frame shows it. */
+    /** In Chromium mobile emulation a stray overflow widens the layout
+     *  viewport, and window resize notifications can miss it; sampling
+     *  `innerWidth` every frame records every width the page took. */
     async function recordLayoutWidths(page: Page) {
       await page.evaluate(() => {
         const widths = new Set<number>();
