@@ -363,8 +363,9 @@ export const ChatComposer = memo(function ChatComposer({
     uploadOwnership,
   ]);
 
-  // After a pointer press the editor still holds focus (see the Send button's
-  // mousedown), and a sent message ends the editing session, as before. A
+  // A primary Send press leaves focus in the editor (see the Send button's
+  // mousedown); the click attempts submission, then blurs the editor whether
+  // or not the send was accepted, ending the editing session. A
   // keyboard-focused Send keeps its focus.
   const sendClick = useCallback(() => {
     submit();
@@ -548,11 +549,12 @@ export const ChatComposer = memo(function ChatComposer({
               disabled={!hasContent || sending || uploads.pending || Boolean(sendDisabledReason)}
               sending={sending}
               onClick={sendClick}
-              // WebKit never focuses a pressed button, so an uncancelled press
-              // would blur the editor, end editing and move Send before the
-              // release. Keeping the editor's focus until the click means the
-              // press can only send or do nothing. Focus held elsewhere keeps
-              // the default, so a field such as the task title still commits.
+              // Safari by default never focuses a pressed plain button, so an
+              // uncancelled press would blur the editor, end editing and move
+              // Send before the release. Keeping the editor's focus until the
+              // click means the press either reaches Send's click or does
+              // nothing. Focus held elsewhere keeps the default, so a field
+              // such as the task title still blurs and commits.
               onMouseDown={(event) => {
                 if (
                   event.button === 0 &&

@@ -208,7 +208,7 @@ test.describe("mobile layout", () => {
    *  carries the agent menu, the Validated chip and the Review plan split. */
   let planActionsTaskId = "";
   let planSendTaskId = "";
-  let planWebkitSendTaskId = "";
+  let planSafariSendTaskId = "";
 
   test.beforeAll(async ({ request, browser }, testInfo) => {
     test.setTimeout(120_000);
@@ -454,7 +454,7 @@ test.describe("mobile layout", () => {
       }
       planActionsTaskId = await seedPendingPlan("mobile-plan", "Mobile plan actions");
       planSendTaskId = await seedPendingPlan("mobile-send", "Mobile send focus");
-      planWebkitSendTaskId = await seedPendingPlan("mobile-wksend", "Mobile WebKit send");
+      planSafariSendTaskId = await seedPendingPlan("mobile-safari-send", "Mobile Safari send");
     } finally {
       await context.close();
     }
@@ -503,9 +503,10 @@ test.describe("mobile layout", () => {
       return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
     }
 
-    /** WebKit never focuses a pressed button; an uncancelled press clears
-     *  focus instead. Runs after every page handler, as a default action. */
-    async function emulateWebkitButtonFocus(page: Page) {
+    /** Safari, by default, never focuses a pressed plain button; an
+     *  uncancelled press clears focus instead. Runs after every page handler,
+     *  as a default action. */
+    async function emulateSafariButtonFocus(page: Page) {
       await page.evaluate(() => {
         window.addEventListener("mousedown", (event) => {
           if (event.defaultPrevented) return;
@@ -689,21 +690,21 @@ test.describe("mobile layout", () => {
         name: "task chat: a native Send returns an empty unfocused composer to its resting row",
         taskId: () => planSendTaskId,
         message: "Native mobile send focus regression",
-        webkit: false,
+        safari: false,
         press: "tap",
       },
       {
-        name: "task chat: a Send tap that clears focus (WebKit) sends once",
-        taskId: () => planWebkitSendTaskId,
-        message: "WebKit mobile send tap regression",
-        webkit: true,
+        name: "task chat: a Send tap that clears focus (Safari) sends once",
+        taskId: () => planSafariSendTaskId,
+        message: "Safari mobile send tap regression",
+        safari: true,
         press: "tap",
       },
       {
-        name: "task chat: a Send press held across frames (WebKit) sends once",
-        taskId: () => planWebkitSendTaskId,
-        message: "WebKit held send press regression",
-        webkit: true,
+        name: "task chat: a Send press held across frames (Safari) sends once",
+        taskId: () => planSafariSendTaskId,
+        message: "Safari held send press regression",
+        safari: true,
         press: "held",
       },
     ] as const;
@@ -737,7 +738,8 @@ test.describe("mobile layout", () => {
         await expect(editor).toHaveAttribute("data-empty");
         await expect(composer).not.toHaveAttribute("data-editing");
         await expect(attention).toBeVisible();
-        await stableCentre(trigger, "empty composer attachment");
+        if (sendCase.safari) await frameCentre(page, trigger);
+        else await stableCentre(trigger, "empty composer attachment");
         const resting = await trigger.boundingBox();
         if (!resting) throw new Error("Missing resting composer geometry");
 
@@ -753,7 +755,7 @@ test.describe("mobile layout", () => {
         const editingRow = await composer.boundingBox();
         if (!editingToolbar || !editingRow) throw new Error("Missing editing toolbar geometry");
         expect(editingToolbar.y + editingToolbar.height).toBeLessThan(editingRow.y);
-        if (sendCase.webkit) await emulateWebkitButtonFocus(page);
+        if (sendCase.safari) await emulateSafariButtonFocus(page);
 
         // Send goes through the real browser command/outbox; prove server
         // admission and a settled transcript row, not just an optimistic clear.
@@ -780,7 +782,7 @@ test.describe("mobile layout", () => {
           ).toBeLessThanOrEqual(1);
           await page.mouse.up();
         } else {
-          const point = sendCase.webkit
+          const point = sendCase.safari
             ? await frameCentre(page, send)
             : await stableCentre(send, "native Send");
           await page.touchscreen.tap(point.x, point.y);
@@ -827,12 +829,12 @@ test.describe("mobile layout", () => {
       });
     }
 
-    test("task chat: a Send press released off Send (WebKit) sends nothing and keeps editing", async ({
+    test("task chat: a Send press released off Send (Safari) sends nothing and keeps editing", async ({
       page,
     }) => {
       test.setTimeout(90_000);
       await loginViaApi(page, seed);
-      await gotoResolved(page, `${projectBaseURL()}/api/go/task/${planWebkitSendTaskId}`);
+      await gotoResolved(page, `${projectBaseURL()}/api/go/task/${planSafariSendTaskId}`);
       await expect(page.getByText("Plan pending approval")).toBeVisible();
       await suppressToastPointerEvents(page);
       const collapse = page.getByRole("button", { name: "Collapse", exact: true });
@@ -846,13 +848,13 @@ test.describe("mobile layout", () => {
       const composer = page.getByTestId("chat-composer");
       const editor = composer.locator(".ProseMirror[contenteditable=true]");
       const send = composer.getByTestId("task-chat-send");
-      const draft = "WebKit aborted send press keeps this draft";
+      const draft = "Safari aborted send press keeps this draft";
       await editor.tap();
       await page.keyboard.insertText(draft);
       await expect(editor).toHaveText(draft);
       await expect(composer).toHaveAttribute("data-editing", "true");
       await expect(send).toBeEnabled();
-      await emulateWebkitButtonFocus(page);
+      await emulateSafariButtonFocus(page);
       let sends = 0;
       page.on("request", (request) => {
         if (
