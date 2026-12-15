@@ -5,6 +5,7 @@ import { projectGitRemotes as remotes, tasks, type GitProvider } from "@/server/
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import type { Tx } from "@/server/task-state/tx";
 import { effectiveGitRepoUrl, repositoryCoordinates, sameRepositoryUrl } from "./repo-url";
+import { canonicalVerifiedForgeOrigin } from "./verified-repository-owner";
 
 type Route = { gitProvider: GitProvider; repoUrl: string };
 export type RepositoryObservation = Route & { repoId: string };
@@ -22,12 +23,22 @@ function coordinates(route: Route) {
 
 /** Folded URL keys locate candidates only; they are not exact GitLab path evidence. */
 export function matchesRepositoryRoute(remote: Route & { origin: string }, candidate: Route) {
-  const repo = coordinates(candidate);
+  const stored = coordinates(remote);
+  const observed = coordinates(candidate);
+  if (
+    !stored ||
+    !observed ||
+    stored.origin !== remote.origin ||
+    stored.gitProvider !== observed.gitProvider
+  )
+    return false;
+  const storedUrl = effectiveGitRepoUrl(stored.repoUrl);
+  const observedUrl = effectiveGitRepoUrl(observed.repoUrl);
+  const origin = canonicalVerifiedForgeOrigin(storedUrl, stored.gitProvider);
   return (
-    !!repo &&
-    repo.gitProvider === remote.gitProvider &&
-    repo.origin === remote.origin &&
-    sameRepositoryUrl(remote.repoUrl, repo.repoUrl, remote.gitProvider)
+    origin !== null &&
+    origin === canonicalVerifiedForgeOrigin(observedUrl, observed.gitProvider) &&
+    sameRepositoryUrl(storedUrl, observedUrl, stored.gitProvider)
   );
 }
 
