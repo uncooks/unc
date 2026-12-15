@@ -4537,23 +4537,20 @@ export const taskOrchestrationRouter = router({
       );
       return runBrowserCommand(ctx, input, "answerUserQuestion", async () => {
         try {
-          const state = await withReadConnection(ctx.db, async (db) => {
-            await getProjectForUser(db, ctx.session.user.id, input.projectId);
-            const snapshot = await resolveTaskStateSnapshot(db, input.taskId);
-            if (snapshot?.task.projectId !== input.projectId)
-              throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
-            const state = snapshot.state;
-            return state;
-          });
-          const action = bindExactTaskAction(state, input.action);
           return await runBrowserQuestionAction(
             ctx.db,
             {
               taskId: input.taskId,
               todoSeq: input.todoSeq,
-              command: {
-                commandId: input.commandId,
-                action,
+              async command(reader) {
+                await getProjectForUser(reader, ctx.session.user.id, input.projectId);
+                const snapshot = await resolveTaskStateSnapshot(reader, input.taskId);
+                if (snapshot?.task.projectId !== input.projectId)
+                  throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
+                return {
+                  commandId: input.commandId,
+                  action: bindExactTaskAction(snapshot.state, input.action),
+                };
               },
             },
             async (browserAction) => {
@@ -4591,13 +4588,7 @@ export const taskOrchestrationRouter = router({
                     : {}),
                   expectedChannelAttachmentVersion: input.expectedChannelAttachmentVersion,
                   attachChannelRefs: input.attachChannelRefs,
-                  browserAction: {
-                    ...browserAction,
-                    command: {
-                      commandId: input.commandId,
-                      action,
-                    },
-                  },
+                  browserAction,
                 }),
               );
               routeMentionsAfterCommit(ctx.db, input.taskId, input.answers.join("\n\n"));

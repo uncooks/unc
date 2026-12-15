@@ -3527,6 +3527,7 @@ async function materializeValidationSettlement(
 
   const bridge = goalBridgeModule;
   if (
+    (target.taskId !== payload.taskId && goaliePass?.requesterTaskId !== target.taskId) ||
     !(await bridge.goalSettlementRecipientAllowedInTransaction(tx, payload.taskId, target.taskId))
   ) {
     return { event: undefined, companion: undefined, goalPlanReview: null, notice: undefined };

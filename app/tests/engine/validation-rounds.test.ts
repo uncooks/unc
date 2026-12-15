@@ -740,52 +740,67 @@ describe("validation rounds", () => {
     }
   });
 
-  it("delivers a goalie-requested user-managed child round to the goalie with full content", async () => {
-    const value = await fixture(1);
-    try {
-      const goal = await scaffoldTask(value.db, {
-        accountId: value.s.accountId,
-        userId: value.s.userId,
-        withWorker: false,
-        taskNumber: 2,
-        taskSlug: "requesting-goal",
-        taskStatus: "running",
-        coordinatorState: "idle",
-      });
-      await updateTaskPolicy(value.db, goal.taskId, { kind: "goal", projectId: value.s.projectId });
-      await updateTaskPolicy(value.db, value.s.taskId, {
-        goalTaskId: goal.taskId,
-        relatedTaskId: goal.taskId,
-        userManaged: true,
-      });
-      goal.projectId = value.s.projectId;
-      const topology = await createValidatorTopology(value.db, goal, { count: 1 });
-      const validator = topology.validators[0];
-      if (!validator) throw new Error("validator missing");
-      const opened = await openRound(value.db, {
-        target: { kind: "result", taskId: value.s.taskId, ...value.result },
-        requester: {
-          kind: "goalie",
-          validatorOwnerTaskId: goal.taskId,
-          requesterTaskId: goal.taskId,
-          requestedByAgentId: goal.coordinator.id,
-        },
-        passes: [{ roleSlug: slug(validator.roleName), assignment: "Private detailed review" }],
-      });
-      const pass = opened.validations[0];
-      if (!pass) throw new Error("pass missing");
-      await settleRoundIfTerminal(value.db, {
-        validationId: pass.validationId,
-        status: "completed",
-        summary: "Full goalie-requested validation content",
-      });
-      const notice = await pendingRow(value.db, `validation-round:${opened.roundId}:settlement`);
-      expect(notice).toMatchObject({ taskId: goal.taskId, targetAgentId: goal.coordinator.id });
-      expect(notice?.payload).toContain("Full goalie-requested validation content");
-    } finally {
-      await destroyTestDatabase(value.pglite);
-    }
-  });
+  it.each(["current", "stale"] as const)(
+    "routes a goalie-requested user-managed child round with a %s parent",
+    async (relation) => {
+      const value = await fixture(1);
+      try {
+        const goal = await scaffoldTask(value.db, {
+          accountId: value.s.accountId,
+          userId: value.s.userId,
+          withWorker: false,
+          taskNumber: 2,
+          taskSlug: "requesting-goal",
+          taskStatus: "running",
+          coordinatorState: "idle",
+        });
+        await updateTaskPolicy(value.db, goal.taskId, {
+          kind: "goal",
+          projectId: value.s.projectId,
+        });
+        await updateTaskPolicy(value.db, value.s.taskId, {
+          parentTaskId: goal.taskId,
+          goalTaskId: goal.taskId,
+          relatedTaskId: goal.taskId,
+          userManaged: true,
+        });
+        goal.projectId = value.s.projectId;
+        const topology = await createValidatorTopology(value.db, goal, { count: 1 });
+        const validator = topology.validators[0];
+        if (!validator) throw new Error("validator missing");
+        const opened = await openRound(value.db, {
+          target: { kind: "result", taskId: value.s.taskId, ...value.result },
+          requester: {
+            kind: "goalie",
+            validatorOwnerTaskId: goal.taskId,
+            requesterTaskId: goal.taskId,
+            requestedByAgentId: goal.coordinator.id,
+          },
+          passes: [{ roleSlug: slug(validator.roleName), assignment: "Private detailed review" }],
+        });
+        const pass = opened.validations[0];
+        if (!pass) throw new Error("pass missing");
+        if (relation === "stale")
+          await updateTaskPolicy(value.db, value.s.taskId, { parentTaskId: null });
+        await expect(
+          settleRoundIfTerminal(value.db, {
+            validationId: pass.validationId,
+            status: "completed",
+            summary: "Full goalie-requested validation content",
+          }),
+        ).resolves.toMatchObject({ roundId: opened.roundId, settled: true });
+        const notice = await pendingRow(value.db, `validation-round:${opened.roundId}:settlement`);
+        if (relation === "current") {
+          expect(notice).toMatchObject({ taskId: goal.taskId, targetAgentId: goal.coordinator.id });
+          expect(notice?.payload).toContain("Full goalie-requested validation content");
+        } else {
+          expect(notice).toBeUndefined();
+        }
+      } finally {
+        await destroyTestDatabase(value.pglite);
+      }
+    },
+  );
 
   it("gives every validator assignment a transcript row of its own", async () => {
     const value = await fixture(2);
