@@ -167,9 +167,12 @@ import {
 import { hasRuntimeDueWork, isRuntimeQuiet, markRuntimeIdleIfQuiet } from "@/server/runtime/idle";
 import {
   FORGE_CI_ELIGIBILITY_TTL_MS,
+  isRepositoryRuntimeWaitable,
   repositoryEffectNotHeldSql,
+  repositoryServingRuntimeSql,
   runtimeRepositoryDemandSql,
 } from "@/server/runtime/repository-reach";
+import { REPOSITORY_BOUND_BRANCHES_CAPABILITY } from "@/server/runtime/protocol";
 import { claimEffects } from "@/server/task-state/effects/claim";
 import { runSocketFreeEffects } from "@/server/task-state/effects/dispatcher";
 import { sweepExpiredLeases } from "@/server/task-state/effects/recovery";
@@ -3309,6 +3312,86 @@ describe("repository reach claim gates", () => {
     await closeTask(f.taskId);
     expect(await held()).toBe(false);
     expect(await demand(runtimeId)).toBe(false);
+  });
+
+  it("holds bound provision for a capable host even when an older peer is live", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    try {
+      const { f, runtimeId: sleeper } = await servedTask();
+      const { runtimeId: incumbent } = await createTestRuntime(db, { accountId: f.accountId });
+      await connect(incumbent);
+      const capability = REPOSITORY_BOUND_BRANCHES_CAPABILITY;
+      await db
+        .update(runtimes)
+        .set({ capabilities: [capability] })
+        .where(eq(runtimes.id, sleeper));
+      const state = must(
+        (await db.select().from(taskStates).where(eq(taskStates.taskId, f.taskId)))[0],
+        "task state",
+      );
+      const id = ulid();
+      await db.insert(taskEffects).values({
+        id,
+        taskId: f.taskId,
+        originCycle: state.cycle,
+        effectKind: "base_branch_provision",
+        target: "topic",
+        payload: {
+          projectId: f.projectId,
+          branch: "topic",
+          defaultBranch: "main",
+          repoUrl: "https://github.com/o/r",
+          bound: {
+            remoteId: "test-remote",
+            intentEventId: ulid(),
+            repositoryOwner: {
+              provider: "github",
+              forgeOrigin: "https://github.com",
+              repositoryId: "7",
+            },
+          },
+        },
+        availableAt: now,
+      });
+      const claim = () =>
+        claimEffects(db, {
+          lane: "db",
+          effectIds: [id],
+          kinds: ["base_branch_provision"],
+          now,
+          limit: 1,
+        });
+      expect(await isRepositoryRuntimeWaitable(db, f.accountId, capability)).toBe(true);
+      expect(await demand(incumbent)).toBe(false);
+      expect(await demand(sleeper)).toBe(true);
+      expect(await hasRuntimeDueWork(db, sleeper, now)).toBe(true);
+      const [ranked] = (
+        await db.execute<{ id: string }>(
+          sql`SELECT ${repositoryServingRuntimeSql(sql`${f.accountId}`, sql`${incumbent}`, now, capability)} AS id`,
+        )
+      ).rows;
+      expect(ranked?.id).toBe(sleeper);
+      expect(await claim()).toEqual([]);
+
+      // Reconnecting with a binary that lacks the capability is not progress.
+      await connect(sleeper);
+      await db.update(runtimes).set({ capabilities: [] }).where(eq(runtimes.id, sleeper));
+      expect(await isRepositoryRuntimeWaitable(db, f.accountId, capability)).toBe(false);
+      expect(await claim()).toEqual([]);
+      expect((await db.select().from(taskEffects).where(eq(taskEffects.id, id)))[0]).toMatchObject({
+        attempts: 0,
+        retryFirstFailedAt: null,
+        state: "pending",
+      });
+
+      await db
+        .update(runtimes)
+        .set({ capabilities: [capability] })
+        .where(eq(runtimes.id, sleeper));
+      expect(await claim()).toMatchObject([{ id, attempts: 1, state: "leased" }]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
 
