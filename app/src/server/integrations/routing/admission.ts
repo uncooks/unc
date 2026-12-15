@@ -364,7 +364,7 @@ export async function admitFrozenForgeOccurrence(
         integrationReceipts.occurrenceId,
       ],
     })
-    .returning({ id: integrationReceipts.id });
+    .returning();
   if (!receipt) {
     const [existing] = await tx
       .select({ payloadHash: integrationReceipts.payloadHash })
