@@ -20,6 +20,16 @@ const KEY_PREFIX: &str = "unc-store-v2-";
 const MAX_METADATA: u64 = 256 * 1024;
 type Inode = (u64, u64);
 
+struct StoreLock(File);
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        // Release the open-file-description lock even if a concurrent fork
+        // inherited the descriptor and has not reached close-on-exec yet.
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
 fn key_leaf(endpoint_key: &str) -> String {
     format!("{KEY_PREFIX}{}", sha256_hex(endpoint_key.as_bytes()))
 }
@@ -135,6 +145,11 @@ impl ResolvedRepo {
     pub fn marker(&self) -> &StoreOwnerMarker {
         &self.marker
     }
+
+    pub(crate) fn matches_endpoint(&self, repo_url: &str) -> io::Result<bool> {
+        Ok(endpoint_key(&effective_git_endpoint(repo_url)?)? == self.marker.endpoint_key)
+    }
+
 }
 
 #[derive(Clone, Default)]
@@ -255,6 +270,7 @@ impl RepoStore {
     pub fn verified_retention_scope(&self) -> io::Result<Vec<StoreOwnerMarker>> {
         let lock = self.private.open_regular(Path::new("volume.lock"))?;
         FileExt::try_lock_shared(&lock)?;
+        let _lock = StoreLock(lock);
         let index = self.scan(false)?;
         if !index.quarantined.is_empty() || !index.unproven.is_empty() {
             return Err(invalid("Git store retention scope is not fully proven"));
@@ -280,7 +296,7 @@ impl RepoStore {
         Ok(owners)
     }
 
-    fn lock(&self, relative: &str) -> io::Result<File> {
+    fn lock(&self, relative: &str) -> io::Result<StoreLock> {
         // Only a private path composed from fixed strings or a validated bucket.
         let file = OpenOptions::new()
             .read(true)
@@ -294,7 +310,7 @@ impl RepoStore {
             return Err(invalid("Git store lock is not a private regular file"));
         }
         FileExt::lock_exclusive(&file)?;
-        Ok(file)
+        Ok(StoreLock(file))
     }
 
     fn layout(&self, bucket: &str) -> RepoLayout {
@@ -346,8 +362,18 @@ impl RepoStore {
     /// alone without the separate workspace/owner witness.
     pub fn lookup_bucket(&self, bucket: &str) -> io::Result<Option<ResolvedRepo>> {
         validate_bucket(bucket)?;
+        if self.quarantine_marker(bucket)?.is_some() {
+            return Err(invalid("Git store bucket is quarantined"));
+        }
         let marker = self.owner_marker(bucket)?;
         let Some(marker) = marker else {
+            if self
+                .root
+                .directory_identity(&self.layout(bucket).bare_relative())?
+                .is_some()
+            {
+                return Err(invalid("Git store has no offline ownership proof"));
+            }
             return Ok(None);
         };
         let binding = marker_binding(&marker)?;
@@ -1006,6 +1032,40 @@ impl RepoStore {
         Ok(workspace)
     }
 
+    /// Remove only the reciprocal registration for this absent workspace.
+    /// Global Git prune can discard an unrelated, partially unlinked checkout.
+    /// The caller holds the same physical store lock used for checkout creation.
+    pub fn prune_absent_workspace(&self, store: &ResolvedRepo, path: &Path) -> io::Result<()> {
+        self.check_marker(&store.layout, &store.bare, &store.marker)?;
+        if self.quarantine_marker(store.bucket())?.is_some() {
+            return Err(invalid("Git store bucket is quarantined"));
+        }
+        let rel = self.workspace_relative(&store.layout, path)?;
+        if self.root.directory_identity(&rel)?.is_some() {
+            return Err(invalid(
+                "workspace reappeared before Git registration cleanup",
+            ));
+        }
+        let Some(regs) = optional_dir(&store.bare, Path::new("worktrees"))? else {
+            return Ok(());
+        };
+        for entry in fs::read_dir(regs.descriptor_path())? {
+            let name = entry?.file_name();
+            let registration = regs.child(Path::new(&name), false)?;
+            if self.registration_workspace(&store.layout, &registration)? != rel {
+                continue;
+            }
+            match fs::symlink_metadata(registration.descriptor_path().join("locked")) {
+                Ok(_) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            let (device, inode) = registration.identity()?;
+            return regs.remove_dir_all_if_identity(Path::new(&name), device, inode);
+        }
+        Ok(())
+    }
+
     /// Take exact pre-unlink evidence while the original checkout and Git
     /// link are both still pinned. The caller must hold its execution claim
     /// and resolved physical store lock and must retain the witness until
@@ -1041,6 +1101,58 @@ impl RepoStore {
         }
         write_json(&self.private, &path, &proof)?;
         Ok(proof)
+    }
+
+    /// Return the durable witness by workspace key. This is not authorization:
+    /// the caller must compare the original execution tuple before replay.
+    pub fn partial_unlink_proof(&self, path: &Path) -> io::Result<Option<PartialUnlinkProof>> {
+        let rel = path
+            .strip_prefix(self.root.path())
+            .map_err(|_| invalid("workspace is outside the admitted volume"))?;
+        let parts = path_parts(rel)?;
+        if !matches!(parts.as_slice(), ["worktrees", _, _]) {
+            return Err(invalid("invalid partial unlink workspace"));
+        }
+        let proof: Option<PartialUnlinkProof> = read_json(&self.private, &partial_path(rel))?;
+        if proof
+            .as_ref()
+            .is_some_and(|p| p.version != 1 || p.workspace_relative != rel)
+        {
+            return Err(invalid("invalid durable pre-unlink proof"));
+        }
+        Ok(proof)
+    }
+
+    /// Check that an orphan contains no checkout metadata and is not in an
+    /// owned or quarantined store. Never infer this from a missing pointer alone.
+    pub fn verify_unbacked_orphan(&self, path: &Path) -> io::Result<Option<PinnedRoot>> {
+        let rel = path
+            .strip_prefix(self.root.path())
+            .map_err(|_| invalid("workspace is outside the admitted volume"))?;
+        let parts = path_parts(rel)?;
+        let ["worktrees", bucket, _] = parts.as_slice() else {
+            return Err(invalid("invalid orphan workspace"));
+        };
+        let layout = self.layout(bucket);
+        if bucket.starts_with(KEY_PREFIX)
+            || self.quarantine_marker(bucket)?.is_some()
+            || self.owner_marker(bucket)?.is_some()
+            || self
+                .root
+                .directory_identity(&layout.bare_relative())?
+                .is_some()
+            || self.partial_unlink_proof(path)?.is_some()
+        {
+            return Err(invalid("orphan path has a conflicting Git store witness"));
+        }
+        let Some(workspace) = optional_dir(&self.root, rel)? else {
+            return Ok(None);
+        };
+        match fs::symlink_metadata(workspace.descriptor_path().join(".git")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Some(workspace)),
+            Err(e) => Err(e),
+            Ok(_) => Err(invalid("orphan has unverified Git metadata")),
+        }
     }
 
     /// Reopen a partially removed workspace without treating its absent
@@ -1119,8 +1231,9 @@ impl RepoStore {
                 if !witnessed.insert(relative.clone()) {
                     return Err(invalid("duplicate Git registration for workspace"));
                 }
-                self.verify_linked_claim(&relative, marker)?;
-                let Some(workspace) = optional_dir(&self.root, &relative)? else {
+                let workspace = optional_dir(&self.root, &relative)?;
+                self.check_linked_claim(&relative, marker, workspace.is_some())?;
+                let Some(workspace) = workspace else {
                     // A confined, positively absent stale target is not new
                     // cleanup authority but does not strand healthy siblings.
                     continue;
@@ -1275,27 +1388,94 @@ impl RepoStore {
         read_path_file(workspace, ".git", "gitdir: ")
     }
 
+    pub(crate) fn linked_checkout_bucket(&self, workspace: &PinnedRoot) -> io::Result<String> {
+        let registration = self
+            .read_checkout_pointer(workspace)?
+            .ok_or_else(|| invalid("linked checkout lacks its Git pointer"))?;
+        let relative = registration
+            .strip_prefix(self.root.path())
+            .map_err(|_| invalid("linked checkout points outside the volume"))?;
+        let parts = path_parts(relative)?;
+        let [bare, "worktrees", _] = parts.as_slice() else {
+            return Err(invalid("linked checkout has an unconfined Git pointer"));
+        };
+        let bucket = bare
+            .strip_suffix(".git")
+            .ok_or_else(|| invalid("linked checkout has an invalid Git store name"))?;
+        validate_bucket(bucket)?;
+        Ok(bucket.into())
+    }
+
+    /// Retire only the reciprocal registration for this exact linked
+    /// destination after its absence is proven. The caller holds its
+    /// workspace claim and the store lock, and keeps the private claim until
+    /// this is durable.
+    pub(crate) fn prune_absent_linked(
+        &self,
+        store: &ResolvedRepo,
+        path: &Path,
+    ) -> io::Result<()> {
+        self.check_marker(&store.layout, &store.bare, &store.marker)?;
+        if self.quarantine_marker(store.bucket())?.is_some() {
+            return Err(invalid("Git store bucket is quarantined"));
+        }
+        let relative = self.workspace_relative(&store.layout, path)?;
+        if !matches!(path_parts(&relative)?.as_slice(), ["agents", _, "scratch", _])
+            || optional_dir(&self.root, &relative)?.is_some()
+        {
+            return Err(invalid("linked prune requires a positively absent checkout"));
+        }
+        self.check_linked_claim(&relative, &store.marker, true)?;
+        let Some(regs) = optional_dir(&store.bare, Path::new("worktrees"))? else {
+            return Ok(());
+        };
+        let mut matched = None;
+        for entry in fs::read_dir(regs.descriptor_path())? {
+            let name = PathBuf::from(entry?.file_name());
+            let registration = regs.child(&name, false)?;
+            if self.registration_workspace(&store.layout, &registration)? == relative {
+                if matched.is_some() {
+                    return Err(invalid("duplicate linked checkout registration"));
+                }
+                matched = Some((name, registration.identity()?));
+            }
+        }
+        if let Some((name, (dev, ino))) = matched {
+            regs.remove_dir_all_if_identity(&name, dev, ino)?;
+            File::open(regs.descriptor_path())?.sync_all()?;
+        }
+        Ok(())
+    }
+
     fn verify_linked_claim(&self, relative: &Path, marker: &StoreOwnerMarker) -> io::Result<()> {
+        self.check_linked_claim(relative, marker, true)
+    }
+
+    fn check_linked_claim(
+        &self,
+        relative: &Path,
+        marker: &StoreOwnerMarker,
+        required: bool,
+    ) -> io::Result<()> {
         let parts = path_parts(relative)?;
         let ["agents", agent, "scratch", dirname] = parts.as_slice() else {
             return Ok(());
         };
-        let manifest = Path::new("runtime").join(agent).join("linked-repos.json");
-        // An absent manifest cannot prove a linked path is safe to open. C
-        // writes the claim before creating the checkout; legacy recovery
-        // restores a proven manifest on the offline copy first.
-        let manifest: LinkedManifest = read_json(&self.root, &manifest)?
-            .ok_or_else(|| invalid("linked Git registration has no private ownership claim"))?;
-        let mut claims = manifest.repos.iter().filter(|entry| entry.dir == *dirname);
-        let claim = claims
-            .next()
-            .ok_or_else(|| invalid("linked Git registration lacks an exact private claim"))?;
-        if claims.next().is_some()
-            || endpoint_key(&effective_git_endpoint(&claim.repo_url)?)? != marker.endpoint_key
+        let manifest = crate::linked_repos::read_manifest(&self.root, agent)?;
+        let Some(claim) = manifest.get(*dirname) else {
+            return if required {
+                Err(invalid("linked Git registration lacks an exact private claim"))
+            } else {
+                Ok(())
+            };
+        };
+        if endpoint_key(&effective_git_endpoint(&claim.repo_url)?)? != marker.endpoint_key
+            || match &claim.claim {
+                Some(claim) => claim.store != *marker || claim.workspace_relative != relative,
+                None => !marker.legacy,
+            }
         {
-            return Err(invalid(
-                "linked Git registration conflicts with the private claim",
-            ));
+            return Err(invalid("linked Git registration conflicts with the private claim"));
         }
         Ok(())
     }
@@ -1309,17 +1489,6 @@ struct CaptureClaim {
     commit: String,
     #[serde(default)]
     store: Option<StoreOwnerMarker>,
-}
-
-#[derive(Deserialize)]
-struct LinkedManifest {
-    repos: Vec<LinkedClaim>,
-}
-
-#[derive(Deserialize)]
-struct LinkedClaim {
-    dir: String,
-    repo_url: String,
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

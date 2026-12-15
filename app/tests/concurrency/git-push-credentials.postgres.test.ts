@@ -147,6 +147,11 @@ describePostgres("Git push credential row locking", () => {
           command: gitPushCommand(String(s.coordinator.id), project.repoUrl, credential, "b1", {
             pushId,
             prePushHookTimeoutSecs: 600,
+            verifiedOwner: {
+              provider: "github",
+              forgeOrigin: new URL(project.repoUrl).origin,
+              repositoryId: "7",
+            },
           }),
         })
         .where(eq(gitPushRequests.id, pushId));

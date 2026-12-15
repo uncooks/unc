@@ -75,6 +75,11 @@ import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtur
 import { seedSlackIntegration, seedSlackTaskChannel } from "../helpers/slack";
 import { runSlackCoreJobPass } from "../helpers/slack-core";
 import { readTaskStatus } from "../helpers/task-lifecycle";
+import {
+  FIXTURE_GIT_ROUTE,
+  scaffoldVerifiedGitTask,
+  seedVerifiedGitCoordinator,
+} from "../helpers/verified-git-execution";
 type DeliveryMock = (
   db: AppDb,
   opts: {
@@ -414,7 +419,7 @@ describe("canonical first-start assignment outbox", () => {
     async (failurePoint) => {
       const { db, pglite } = await createTestDatabase();
       try {
-        const s = await scaffoldTask(db, {
+        const s = await scaffoldVerifiedGitTask(db, {
           taskStatus: "created",
           withWorker: false,
           coordinatorState: "unknown",
@@ -615,7 +620,7 @@ describe("canonical first-start assignment outbox", () => {
 it("rolls back first-start admission when worker precreation fails", async () => {
   const { db, pglite } = await createTestDatabase();
   try {
-    const s = await scaffoldTask(db, {
+    const s = await scaffoldVerifiedGitTask(db, {
       taskStatus: "created",
       withWorker: false,
       coordinatorState: "unknown",
@@ -653,7 +658,7 @@ it.each([false, true])(
     const { db, pglite } = await createTestDatabase();
     try {
       registerFixtureProvider();
-      const s = await scaffoldTask(db, {
+      const s = await scaffoldVerifiedGitTask(db, {
         taskStatus: "created",
         withWorker: false,
         coordinatorState: "unknown",
@@ -840,11 +845,16 @@ it.each([
           resultRequirement: "optional",
           requirePlanApproval: false,
         });
+        await db
+          .update(projects)
+          .set({ gitProvider: provider, repoUrl: `https://${host}/acme/api`, forgeRepoId: "7" })
+          .where(eq(projects.id, s.projectId));
+      } else {
+        await seedVerifiedGitCoordinator(db, s, {
+          repoUrl: `https://${host}/acme/api`,
+          verifiedOwner: { provider, forgeOrigin: `https://${host}`, repositoryId: "7" },
+        });
       }
-      await db
-        .update(projects)
-        .set({ gitProvider: provider, repoUrl: `https://${host}/acme/api`, forgeRepoId: "7" })
-        .where(eq(projects.id, s.projectId));
       await db
         .insert(credentialAccounts)
         .values({ id: randomUUID(), providerId: provider, accountId: "1", userId: s.userId });
@@ -1000,7 +1010,7 @@ it("rechecks a code target added during prelaunch under the first-start task loc
   const originalPrompt = lifecycle.buildCoordinatorInitialPrompt;
   const prompt = vi.spyOn(lifecycle, "buildCoordinatorInitialPrompt");
   try {
-    const s = await scaffoldTask(db, {
+    const s = await scaffoldVerifiedGitTask(db, {
       taskStatus: "created",
       withWorker: false,
       coordinatorState: "unknown",
@@ -1066,7 +1076,7 @@ it.each(["supported", "repointed", "read-only"] as const)(
   async (scenario) => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, {
+      const s = await scaffoldVerifiedGitTask(db, {
         taskStatus: "created",
         withWorker: false,
         coordinatorState: "unknown",
@@ -1171,7 +1181,10 @@ it.each([true, false])(
       });
       await db
         .update(projects)
-        .set({ branchNameTemplate: "{label}/{number}-{channel}-{slug}" })
+        .set({
+          branchNameTemplate: "{label}/{number}-{channel}-{slug}",
+          forgeRepoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+        })
         .where(eq(projects.id, s.projectId));
       if (labeled) {
         const labelId = randomUUID();
@@ -1209,7 +1222,17 @@ it.each([true, false])(
       await flushBackgroundWork();
       const expected = labeled ? "feature-work/7-45-login" : "unc/7-login";
       const started = await db.select().from(agents).where(eq(agents.taskId, taskId));
-      expect(started).toMatchObject([{ wireName: "coordinator", branchName: expected }]);
+      expect(started).toMatchObject([
+        {
+          wireName: "coordinator",
+          branchName: expected,
+          executionRepo: {
+            kind: "git",
+            effectiveRepoUrl: FIXTURE_GIT_ROUTE.repoUrl,
+            verifiedOwner: FIXTURE_GIT_ROUTE.verifiedOwner,
+          },
+        },
+      ]);
       expect(started[0]?.promptSnapshot).toContain("Current branch: " + expected + "\n");
     } finally {
       await destroyTestDatabase(pglite);

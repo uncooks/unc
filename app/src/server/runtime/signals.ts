@@ -3219,6 +3219,35 @@ export async function handleRuntimeSignal(
   );
 }
 
+/** An authenticated terminal body, not the command/transport receipt, settles a push. */
+function settleGitPushFinished(
+  tx: AppDbOrTx,
+  runtimeId: string,
+  signal: Extract<RuntimeSignal, { type: "GitPushFinished" }>,
+  receiptReplay?: true,
+) {
+  // If both are present the error wins: there is no vouched-for landed head.
+  const outcome =
+    signal.error === undefined && signal.headSha !== undefined
+      ? { state: "succeeded" as const, headSha: signal.headSha }
+      : {
+          state: "failed" as const,
+          error: signal.error ?? "push reported no result",
+          attemptedHeadSha: signal.attemptedHeadSha,
+          errorClass: signal.mergeConflict ? ("conflict" as const) : (signal.errorClass ?? null),
+        };
+  return settleGitPush(
+    getDb(),
+    {
+      pushId: signal.pushId,
+      runtimeId,
+      authenticatedReport: { branch: signal.branch, receiptReplay },
+      outcome,
+    },
+    tx,
+  );
+}
+
 async function handleRuntimeSignalReceipt(
   signal: RuntimeSignal,
   ctx: RuntimeSignalContext,
@@ -3407,7 +3436,21 @@ async function handleRuntimeSignalReceipt(
                 ctx.signalId,
                 receiptIdentity,
               );
-              if (admission.kind !== "claimed") return admission.kind;
+              if (admission.kind !== "claimed") {
+                if (admission.kind === "replayed" && signal.type === "GitPushFinished") {
+                  // The exact receipt digest was checked above. A previous app
+                  // could acknowledge this terminal body without settling a
+                  // reservation whose deadline already passed.
+                  const { ownerEffectId } = await settleGitPushFinished(
+                    tx,
+                    runtimeId,
+                    signal,
+                    true,
+                  );
+                  if (ownerEffectId) defer(() => runOwnerEffects(db, [ownerEffectId]));
+                }
+                return admission.kind;
+              }
               const ownerLocks = await lockRuntimeSignalOwners(
                 tx,
                 signal,
@@ -5579,25 +5622,7 @@ async function handleRuntimeSignalCore(
           break;
         }
         case "GitPushFinished": {
-          // A runtime that reports both a head and an error pushed nothing it
-          // vouches for: the error wins.
-          const outcome =
-            signal.error === undefined && signal.headSha !== undefined
-              ? { state: "succeeded" as const, headSha: signal.headSha }
-              : {
-                  state: "failed" as const,
-                  error: signal.error ?? "push reported no result",
-                  attemptedHeadSha: signal.attemptedHeadSha,
-                  // An unclassified failure is never retried.
-                  errorClass: signal.mergeConflict
-                    ? ("conflict" as const)
-                    : (signal.errorClass ?? null),
-                };
-          const settled = await settleGitPush(
-            getDb(),
-            { pushId: signal.pushId, runtimeId, outcome },
-            db,
-          );
+          const settled = await settleGitPushFinished(db, runtimeId, signal);
           const ownerEffectId = settled.ownerEffectId;
           if (ownerEffectId !== null) {
             await runRuntimeEffect(() => runOwnerEffects(getDb(), [ownerEffectId]));

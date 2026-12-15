@@ -97,6 +97,10 @@ import {
   type RepoRuntimeTarget,
 } from "@/server/engine/repo-runtime";
 import { sendTaskFetchRepo } from "@/server/engine/repo-fetch";
+import {
+  executionGitRepository,
+  type VerifiedGitRepository,
+} from "@/server/git/verified-repository-owner";
 import { dispatchValidationCancellationNotices } from "@/server/engine/validation-cancellation-notice";
 import {
   MEMBER_VALIDATION_CANCEL_REASONS,
@@ -742,14 +746,13 @@ async function fetchGitActionRepo(
   db: AppDb,
   target: RepoRuntimeTarget,
   agentId: number,
-  repo: RepoConfig & {
-    credential: ResolvedGitCredential;
-  },
+  repository: VerifiedGitRepository,
+  credential: ResolvedGitCredential,
 ) {
   return sendTaskFetchRepo(db, target, {
     agentId: String(agentId),
-    repoUrl: repo.repoUrl,
-    credential: repo.credential,
+    repository,
+    credential,
   });
 }
 
@@ -822,7 +825,10 @@ async function runGitFetchStage(
   let ack;
   try {
     admission = await resolveGitActionTarget(db, project, task);
-    const { coord, repo } = admission;
+    const { coord } = admission;
+    const repository = executionGitRepository(coord.executionRepo);
+    if (!repository)
+      throw new RepoRuntimeTargetError("unavailable", "Repository execution identity unavailable");
     const resolution = await resolveRepoRuntimeTarget(db, task, coord);
     if (resolution.outcome !== "available") {
       throw new RepoRuntimeTargetError(resolution.outcome, resolution.reason);
@@ -832,7 +838,7 @@ async function runGitFetchStage(
       op: "fetch",
       actor,
     });
-    ack = await fetchGitActionRepo(db, resolution.target, coord.id, { ...repo, credential });
+    ack = await fetchGitActionRepo(db, resolution.target, coord.id, repository, credential);
   } catch (error) {
     let cause: PublicFailureCause | null = null;
     if (error instanceof RepoRuntimeTargetError) cause = "runtime_unavailable";

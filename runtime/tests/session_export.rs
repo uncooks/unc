@@ -211,6 +211,8 @@ async fn exports_a_dead_agents_session_as_one_zip() {
 #[tokio::test]
 async fn a_failed_event_download_reports_through_the_upload_url() {
     let repos = tempfile::tempdir().unwrap();
+    let cwd = repos.path().canonicalize().unwrap().join("agents/56/scratch");
+    std::fs::create_dir_all(&cwd).unwrap();
     let (base, shared) = serve("boom", StatusCode::INTERNAL_SERVER_ERROR).await;
     let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
 
@@ -221,7 +223,7 @@ async fn a_failed_event_download_reports_through_the_upload_url() {
             session_id: None,
             repo_url: None,
             verified_owner: None,
-            worktree_path: None,
+            worktree_path: Some(cwd.to_str().unwrap().into()),
             export_id: "01JEXPORTTWO".into(),
             events_url: format!("{base}/events"),
             upload_url: format!("{base}/upload"),

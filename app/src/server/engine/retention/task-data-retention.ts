@@ -37,7 +37,11 @@ import {
   prepareTaskDocumentsForRetention,
   preDeleteTaskRetentionResults,
 } from "@/server/db/wave1-deletion";
-import { cleanupTaskWorktrees } from "@/server/engine/worktree-cleanup";
+import {
+  cleanupTaskWorktrees,
+  CleanupAuthorityLostError,
+  WorktreeCleanupPendingError,
+} from "@/server/engine/worktree-cleanup";
 import { archiveTaskAnalytics } from "@/server/db/analytics-archive";
 import { deleteUnretainedWireframesForTask } from "@/server/engine/retention/wireframes";
 import { lockCanvasTasksInTransaction } from "@/server/integrations/slack/canvas-lock";
@@ -451,13 +455,25 @@ export async function runTaskDataRetention(
       if (!(await gatePasses())) await fullRecheck();
     };
     await fullRecheck();
+    let cleanupPending = false;
     for (const member of candidate.members) {
-      await cleanupTaskWorktrees(db, member.id, candidate.project.repoUrl, {
-        deleteAllUploads: true,
-        purgeSessions: true,
-        beforeCleanup,
-      });
+      try {
+        await cleanupTaskWorktrees(db, member.id, candidate.project.repoUrl, {
+          deleteAllUploads: true,
+          purgeSessions: true,
+          beforeCleanup,
+          retentionClaim: { ownerTaskId: row.id, token, clock: now },
+        });
+      } catch (error) {
+        if (
+          !(error instanceof WorktreeCleanupPendingError) ||
+          error instanceof CleanupAuthorityLostError
+        )
+          throw error;
+        cleanupPending = true;
+      }
     }
+    if (cleanupPending) return { retryable: "Runtime cleanup is pending" };
     const deleted = await withDbRetry(
       () =>
         withNotificationPublicationTransaction(db, async (tx) => {

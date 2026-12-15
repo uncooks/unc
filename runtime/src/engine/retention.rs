@@ -75,36 +75,17 @@ fn snapshot(
     })
 }
 
-fn remove_observed(
-    root: &PinnedRoot,
-    path: &Path,
-    expected: &RetainedDirectory,
-    bare: Option<&PinnedRoot>,
-) -> Result<()> {
+fn remove_observed(root: &PinnedRoot, path: &Path, expected: &RetainedDirectory) -> Result<()> {
     if identity(root.identity()?) != expected.root {
         return Err(RuntimeError::Other(
             "retained filesystem root changed".into(),
         ));
     }
     if let Some(id) = root.directory_identity(path)? {
-        // The authorized target has already gone when the directory differs.
-        // Never unlink the replacement, even on an interrupted cleanup replay.
+        // A replaced directory is not the authorized target, even on replay.
         if expected.target.as_ref() == Some(&identity(id)) {
-            if let Some(repo) = bare {
-                worktree::reclaim_worktree_beneath_if_identity(
-                    &repo.descriptor_path(),
-                    root,
-                    path,
-                    id.0,
-                    id.1,
-                )?;
-            } else {
-                root.remove_dir_all_if_identity(path, id.0, id.1)?;
-            }
+            root.remove_dir_all_if_identity(path, id.0, id.1)?;
         }
-    } else if let Some(repo) = bare {
-        // Crash recovery can see an absent directory before its git registration is pruned.
-        worktree::prune_worktrees(&repo.descriptor_path());
     }
     Ok(())
 }
@@ -212,34 +193,55 @@ impl RuntimeEngine {
                 ));
             }
             let done = store.advance_retirement(entry.clone(), scope, 0).await?;
+            let key = CleanupExecutionKey {
+                agent_id: id.clone(),
+                execution_generation: r.execution_generation,
+                spawn_incarnation_id: r.spawn_incarnation_id,
+            };
+            if done == 0 && workspace.target.is_some() {
+                // Refuse ambiguous linked state before publishing any locator
+                // for a workspace that cannot be retired.
+                if r.bare_repo.is_none() {
+                    let roots = roots.clone();
+                    let relative = resources[0].1.clone();
+                    blocking_phase(move || {
+                        workspace_removal::verify_agent_subtree(&roots, &relative)
+                    })
+                    .await?;
+                }
+                self.persist_session_locator_before_removal(&r, None)
+                    .await?;
+            }
             for (i, (root, path, witness)) in resources.into_iter().enumerate().skip(done) {
+                let roots = roots.clone();
                 let check_scratch = i == 1 && r.bare_repo.is_none();
                 if let Some(bare) = r.bare_repo.as_ref().filter(|_| i == 0) {
-                    let bucket = bare
-                        .relative
-                        .strip_suffix(".git")
-                        .ok_or_else(|| RuntimeError::Other("invalid retained repo".into()))?;
+                    let bucket = workspace_removal::bucket(&path)?;
                     let guard = self.repo_locks.acquire_normalized(bucket).await;
                     let bare = bare.clone();
-                    let repos = roots.repos.clone();
+                    let key = key.clone();
                     git_blocking_phase(move || {
                         let _guard = guard;
-                        if !Self::durable_root_matches(&repos, &bare) {
-                            // The old record cannot authorize pruning this repository.
-                            // The workspace has its own current, CP-authorized witness.
-                            return remove_observed(&root, &path, &witness, None);
+                        if identity(root.identity()?) != witness.root {
+                            return Err(RuntimeError::Other(
+                                "retained workspace root changed".into(),
+                            ));
                         }
-                        let repo = match repos.child(Path::new(&bare.relative), false) {
-                            Ok(child) => Some(child),
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                            Err(error) => {
-                                // Repo metadata is optional; the independent workspace
-                                // witness still fences every destructive operation.
-                                tracing::warn!(%error,"bare repository unavailable for retained worktree prune");
-                                None
-                            }
-                        };
-                        remove_observed(&root, &path, &witness, repo.as_ref())
+                        let target = root.directory_identity(&path)?;
+                        if target.is_some_and(|id| witness.target.as_ref() != Some(&identity(id))) {
+                            return Err(RuntimeError::Other(
+                                "retained workspace target changed".into(),
+                            ));
+                        }
+                        workspace_removal::unlink_git_workspace(
+                            &roots,
+                            &path,
+                            None,
+                            Some(&bare),
+                            target,
+                            Some(&key),
+                        )?;
+                        Ok(())
                     })
                     .await?;
                 } else {
@@ -249,9 +251,13 @@ impl RuntimeEngine {
                         if check_scratch
                             && root.directory_identity(&path.join("scratch"))?.is_some()
                         {
+                            workspace_removal::verify_agent_subtree(&roots, &path)?;
                             return Ok(());
                         }
-                        remove_observed(&root, &path, &witness, None)
+                        if root.path() == roots.agents.path() {
+                            workspace_removal::verify_agent_subtree(&roots, &path)?;
+                        }
+                        remove_observed(&root, &path, &witness)
                     })
                     .await?;
                 }

@@ -57,7 +57,11 @@ import {
   captureValidationEntityPublication,
   enclosedValidationEntityPublication,
 } from "@/server/engine/validation-entity-publication";
-import { cleanupProjectWorktrees } from "@/server/engine/worktree-cleanup";
+import {
+  cleanupProjectWorktrees,
+  CleanupAuthorityLostError,
+  WorktreeCleanupPendingError,
+} from "@/server/engine/worktree-cleanup";
 import { invalidateAgentExecutionTargets } from "@/server/engine/agent-execution-repo";
 import {
   CanvasCleanupError,
@@ -156,6 +160,7 @@ export function classifyHardDeletionError(error: Error): Disposition {
     return { kind: "deferred", message, notBefore: error.notBefore };
   if (
     error instanceof HardDeleteCleanupPending ||
+    error instanceof WorktreeCleanupPendingError ||
     error instanceof LockContentionBusyError ||
     error instanceof ResultCardDrainError ||
     (error instanceof CanvasCleanupError && error.disposition === "transient")
@@ -788,11 +793,8 @@ async function runProjectDeletion(
     // than inventing a failure mode that cannot occur.
     await drainSlackProjectBindingsForDeletion(db, input.projectId, new Date());
     await invalidateAgentExecutionTargets(db, { executionProjectId: input.projectId });
-    // Reclaim every task's worktrees (and stop live agents) BEFORE the rows are
-    // deleted — the delete below cascade-drops `agents` with no runtime teardown,
-    // orphaning worktrees and leaving live processes running. Best-effort: a
-    // disconnected owning runtime falls through to the retention sweeper, never
-    // blocking the delete. Runs OUTSIDE the transaction (sends runtime commands).
+    // Keep the owning rows until runtime cleanup has settled; an unavailable
+    // runtime does not authorize the tenant cascade.
     await cleanupProjectWorktrees(db, input.projectId, project.repoUrl);
     await deleteProjectRows(db, { accountId: input.accountId, projectId: input.projectId });
   } finally {
@@ -828,12 +830,7 @@ async function runAccountDeletion(
     .limit(1);
   if (!account) return;
 
-  // Reclaim every project's task worktrees (and stop live agents) BEFORE any
-  // rows are deleted — the account cascade drops `agents` with no runtime
-  // teardown, orphaning worktrees and leaving live processes running. Runs
-  // with connections intact and rows still joinable; it is best-effort:
-  // a disconnected owning runtime falls through to the retention sweeper and
-  // never blocks the delete.
+  // Keep runtime connections and ownership rows intact through reclamation.
   const projectsToReclaim = await db
     .select({ id: projects.id, repoUrl: projects.repoUrl })
     .from(projects)
@@ -873,10 +870,21 @@ async function runAccountDeletion(
       { accountId: input.accountId, requestId: input.accountId },
       projectIdsToReclaim,
     );
+    let worktreeCleanupPending = false;
     for (const project of projectsToReclaim) {
       await drainSlackProjectBindingsForDeletion(db, project.id, new Date());
-      await cleanupProjectWorktrees(db, project.id, project.repoUrl);
+      try {
+        await cleanupProjectWorktrees(db, project.id, project.repoUrl);
+      } catch (error) {
+        if (
+          !(error instanceof WorktreeCleanupPendingError) ||
+          error instanceof CleanupAuthorityLostError
+        )
+          throw error;
+        worktreeCleanupPending = true;
+      }
     }
+    if (worktreeCleanupPending) throw new WorktreeCleanupPendingError();
     // The drain is local-only; recheck the same complete scope before credential teardown.
     await preflightHardDelete(db, deletionScope);
 

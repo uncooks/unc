@@ -175,6 +175,8 @@ const exactTaskExecutionFields = {
   ...exactAgentCommandIdentitySchema,
   expectedSpawnIncarnationId: z.uuid().lowercase(),
 } as const;
+// Repository-scoped inspection can outlive an agent row and never selects a checkout.
+const repositoryInspectionAgentIdSchema = z.union([wireAgentIdSchema, z.literal("repository")]);
 
 /** Correlates streaming `AgentResponseDelta` chunks with final `AgentMessage` (Rust `u64`). */
 export const wireResponseIdSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
@@ -1782,18 +1784,12 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
       expectedSpawnIncarnationId: z.uuid(),
     })
     .strict(),
-  // Only a verified repository binding can select a store for prune. With
-  // neither repoUrl nor verifiedOwner the runtime may remove only an
-  // independently proven confined orphan, never guess a store.
-  //
-  // SECURITY: with `repoUrl` omitted this is "delete this absolute path", so the
-  // RUNTIME must canonicalise `worktreePath` (resolving symlinks) and REJECT —
-  // as a CommandAck error, not a silent skip — anything that does not land
-  // strictly under `<repos_dir>/worktrees/`, whether or not `repoUrl` was given.
-  // That prefix confinement is what bounds an otherwise unbounded primitive.
-  // The control plane additionally refuses to send a path that is inconsistent
-  // with the `repo`/`agentId` it was enumerated under (see `worktree-sweep.ts`),
-  // but that is defense in depth — the runtime also has to prove ownership.
+  // A qualified request supplies the effective endpoint and its verified
+  // owner together. Without them the runtime must independently prove the
+  // opaque path, the workspace and any associated store before mutating.
+  // The enumerating runtime is authoritative for the path and its confinement;
+  // the control plane corroborates the path with the reported bucket/agent and
+  // any surviving owner before sending.
   z
     .object({
       type: z.literal("RemoveWorktree"),
@@ -1896,7 +1892,7 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("InspectGitMerge"),
-      agentId: wireAgentIdSchema,
+      agentId: repositoryInspectionAgentIdSchema,
       ...verifiedGitRepositoryFields,
       submittedSha: z.string().regex(/^[0-9a-f]{7,64}$/i),
       acceptedHeadSha: z
@@ -2055,7 +2051,7 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("FetchRepo"),
-      agentId: wireAgentIdSchema,
+      agentId: repositoryInspectionAgentIdSchema,
       ...verifiedGitRepositoryFields,
       ...gitCredentialFields,
       branch: z.string().min(1).max(256).optional(),
