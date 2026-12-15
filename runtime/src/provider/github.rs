@@ -301,32 +301,56 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
         VerifyGitPatRepository {
             bot: None,
             expected_repository_id,
-        } => Ok(super::pat::github(
-            t,
-            expected_repository_id.as_deref(),
-            super::pat::GITHUB_PUBLIC_PROOF_ENABLED,
-        )
-        .await
-        .unwrap_or_else(super::pat::Denial::value)),
+        } => {
+            let mut observed = None;
+            let result = super::pat::github(
+                t,
+                expected_repository_id.as_deref(),
+                super::pat::GITHUB_PUBLIC_PROOF_ENABLED,
+                &mut observed,
+            )
+            .await;
+            Ok(result.unwrap_or_else(|denial| super::pat::denied_value(denial, observed)))
+        }
         Probe {
-            expected_repository_id,
+            expected_repository_id: Some(expected),
+        } => {
+            use super::pat::{denied_value, verified_repository, Denial};
+            let reply = t
+                .request(Method::GET, "", &[], None, false, None, false)
+                .await?;
+            if reply.status.as_u16() != 200 {
+                reply.check()?;
+                return Ok(Denial::Unverified.value());
+            }
+            let data = reply.json()?;
+            let mut observed = None;
+            let (repo_id, repo_url) = match verified_repository(
+                t,
+                &data,
+                Some(&expected),
+                "html_url",
+                "full_name",
+                &mut observed,
+            ) {
+                Ok(route) => route,
+                Err(denial) => return Ok(denied_value(denial, observed)),
+            };
+            let Ok(default_branch) = string(&data, "default_branch") else {
+                return Ok(denied_value(Denial::Unverified, observed));
+            };
+            if data["archived"] != false || data["disabled"] != false {
+                return Ok(denied_value(Denial::Unverified, observed));
+            }
+            Ok(json!({
+                "gitProvider":"github", "defaultBranch":default_branch, "repoId":repo_id,
+                "repoUrl":repo_url
+            }))
+        }
+        Probe {
+            expected_repository_id: None,
         } => {
             let data = t.get("", &[]).await?;
-            if let Some(expected) = expected_repository_id {
-                if data["archived"] != false
-                    || data["disabled"] != false
-                    || super::pat::verified_repository(
-                        t,
-                        &data,
-                        Some(&expected),
-                        "html_url",
-                        "full_name",
-                    )
-                    .is_err()
-                {
-                    return Err(ProviderError::invalid("repository write access unverified"));
-                }
-            }
             Ok(
                 json!({"gitProvider":"github","defaultBranch":string(&data,"default_branch")?,"repoId":repository_id(&data)?}),
             )
