@@ -141,7 +141,9 @@
         "newState": "working"
       },
       "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
-      "turnEpoch": 4
+      "turnEpoch": 4,
+      "rssBytes": 432013312,
+      "cpuPercent": 37.5
     }
   },
   {

@@ -1,3 +1,4 @@
+import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { dispatchValidatorRestartLoss } from "./manual-agent-replacement";
 import {
   applyParentAgentTaskRefsInTransaction,
@@ -2104,6 +2105,7 @@ export async function markForkSetupFailed(
           state: "errored",
           pid: null,
           intentionalStopAt: new Date(),
+          ...clearResourceUsageOnProcessChange({ pid: null }),
           stopReason: FORK_SETUP_FAILED_STOP_REASON,
           ...stoppedAtFor("errored"),
         })

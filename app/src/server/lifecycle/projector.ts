@@ -1374,6 +1374,7 @@ export async function appendAndProjectAgentLifecycle<TApplied = never>(
     .update(agents)
     .set({
       ...(projectionChanged ? projectedState : {}),
+      ...(agentProcessChanged(stored, projectedState) ? { resourceUsage: null } : {}),
       ...(clearsProcessServices ? clearedProcessServiceValues : {}),
       // Process-evidence revocation also applies to observation-only facts.
       ...(reduction.applied &&
@@ -1648,6 +1649,7 @@ export async function rebuildAgentLifecycleProjection(
     .update(agents)
     .set({
       ...replay.state,
+      ...(agentProcessChanged(stored, replay.state) ? { resourceUsage: null } : {}),
       lastLifecycleEventId: replay.head.id,
       projectionUpdatedAt: dbNow(),
     })
@@ -1664,6 +1666,17 @@ export interface AgentStopBatchInput {
   payload: Extract<AgentLifecycleEventPayload, { type: "AgentLifecycleStopRequested" }>;
   lockedTaskPrefix: LockedLifecycleTaskPrefix;
   stopReason: "task_paused" | "retired";
+}
+
+function agentProcessChanged(
+  before: Pick<AgentLifecycleProjection, "pid" | "executionGeneration" | "turnIncarnationId">,
+  after: Pick<AgentLifecycleProjection, "pid" | "executionGeneration" | "turnIncarnationId">,
+): boolean {
+  return (
+    before.pid !== after.pid ||
+    before.executionGeneration !== after.executionGeneration ||
+    before.turnIncarnationId !== after.turnIncarnationId
+  );
 }
 
 /** Narrow canonical stop batch. All exact agents were acquired after their task prefixes. */
@@ -1772,6 +1785,7 @@ export async function appendAndProjectAgentStopBatch(
     const due = reduction.applied && fields.some((field) => agentDueWorkDependencies[field]);
     const changes = {
       ...reduction.state,
+      ...(agentProcessChanged(stored, reduction.state) ? { resourceUsage: null } : {}),
       ...(reduction.applied
         ? { intentionalStopAt: event.createdAt, stopReason: input.stopReason }
         : {}),

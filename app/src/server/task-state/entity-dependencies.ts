@@ -641,6 +641,7 @@ export const AGENT_COLUMN_SOURCES = {
   lastErrorMessage: ["agents.status"],
   lastErrorAt: [],
   tokenUsage: ["agents.usage"],
+  resourceUsage: ["agents.status"],
   stoppedAt: [],
   lastSpawnAt: [],
   sessionStartedAt: [],

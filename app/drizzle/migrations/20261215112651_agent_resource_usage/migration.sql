@@ -1,0 +1,1 @@
+ALTER TABLE "agents" ADD COLUMN "resource_usage" jsonb;

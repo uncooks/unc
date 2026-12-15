@@ -1,3 +1,4 @@
+import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { armValidatorRestartLoss } from "./manual-agent-replacement";
 import { projectGitEmailSql } from "@/server/engine/git-identity";
 import {
@@ -2496,6 +2497,7 @@ export async function claimForkAgentSpawn(
       branchName,
       turnIncarnationId: spawnIncarnationId,
       forkCleanupAttemptId: attemptId,
+      ...clearResourceUsageOnProcessChange({ turnIncarnationId: spawnIncarnationId }),
     })
     .where(and(eq(agents.id, fork.id), eq(agents.executionGeneration, fork.executionGeneration)));
   const [requirement] = await db
@@ -2870,6 +2872,7 @@ export async function settleForkAgentSpawn(
           state: "errored",
           pid: null,
           shutdownRequestedAt: new Date(),
+          ...clearResourceUsageOnProcessChange({ pid: null }),
           intentionalStopAt: new Date(),
           ...strandedRepairEpisodeValues({ intentionalStopAt: new Date() }),
           stopReason: FORK_SETUP_FAILED_STOP_REASON,

@@ -22,6 +22,8 @@ import type { WireSignal } from "@/server/db/json-types";
 import { handleRuntimeSignal } from "@/server/runtime/signals";
 import { verifyAgentLifecycleProjection } from "@/server/lifecycle/projector";
 import type { RuntimeSignalContext } from "@/server/runtime/connection";
+import type { RuntimeSignal } from "@/server/runtime/protocol";
+import type { TaskEntityChangeFrame } from "@/lib/task-entity-frame";
 import { registerUiTaskSubscriber, resetUiHubForTests } from "@/server/ui/hub";
 import {
   SYSTEM_INPUT_LOOP_THRESHOLD,
@@ -440,7 +442,7 @@ describe("immutable runtime working AgentStateChanged history", () => {
 describe("redundant runtime working reports", () => {
   async function sendState(
     runtimeId: string,
-    payload: Extract<WireSignal, { type: "AgentStateChanged" }>,
+    payload: Extract<RuntimeSignal, { type: "AgentStateChanged" }>,
     overrides: Partial<RuntimeSignalContext> = {},
   ) {
     const signal = orderedStatePayload(payload);
@@ -449,6 +451,40 @@ describe("redundant runtime working reports", () => {
     await outcome.effects?.();
     return { signal, ctx, outcome };
   }
+
+  it("publishes only a changed resource sample on the redundant-working path", async () => {
+    const { db, runtimeId, taskId, workerAgentId, membershipId, accountId, userId, projectId } =
+      await setup("idle");
+    const socket = new MockWebSocket();
+    const unsubscribe = registerUiTaskSubscriber(taskId, asWs(socket), "verbose", {
+      membershipId,
+      accountId,
+      userId,
+      projectId,
+    });
+    const working = bareWorkingPayload(workerAgentId);
+    await sendState(runtimeId, working);
+    const facts = await runtimeLifecycleStateRows(db, taskId, workerAgentId);
+    const sample = { rssBytes: 256, cpuPercent: 0 };
+    const received = () =>
+      socket.sentMessages
+        .map((message) => JSON.parse(message) as Pick<TaskEntityChangeFrame, "agentPatch">)
+        .flatMap((message) => message.agentPatch?.agents ?? [])
+        .filter((patch) => patch.resourceUsage != null);
+    socket.sentMessages.length = 0;
+    await sendState(runtimeId, { ...working, ...sample });
+    expect(await agentRow(db, workerAgentId)).toMatchObject({ resourceUsage: sample });
+    expect(received()).toContainEqual(
+      expect.objectContaining({ id: workerAgentId, resourceUsage: sample }),
+    );
+    const sent = received().length;
+    await sendState(runtimeId, { ...working, ...sample });
+    await sendState(runtimeId, working);
+    expect(received()).toHaveLength(sent);
+    expect(await runtimeLifecycleStateRows(db, taskId, workerAgentId)).toEqual(facts);
+    expect(await agentRow(db, workerAgentId)).toMatchObject({ resourceUsage: sample });
+    unsubscribe();
+  });
 
   it.each([false, true])(
     "add a UI row and advance the stream watermark without a lifecycle fact (deferred effects: %s)",

@@ -14,6 +14,10 @@ fn normalize_signals(path: &Path) -> Result<String, String> {
     for seed in &mut seeds {
         seed["v"] = json!(unc_runtime::wire::PROTOCOL_VERSION);
         seed["emittedAt"] = json!(1_798_905_600_000u64);
+        if seed["signal"]["type"] == "AgentStateChanged" {
+            seed["signal"]["rssBytes"] = json!(432_013_312u64);
+            seed["signal"]["cpuPercent"] = json!(37.5);
+        }
         // Process-memory status and other outbox-free signals have no disk ordinal.
         if matches!(
             seed["signal"]["type"].as_str(),

@@ -1,3 +1,4 @@
+import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { readTaskExecutionPaused } from "@/server/task-state/pause-policy";
 import { TaskExecutionPausedBeforeDispatchError } from "@/server/runtime/command-errors";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
@@ -281,6 +282,7 @@ export async function prepareAgentLaunch(
             : {}),
           ...clearedSpawnReservationValues,
           turnIncarnationId: spawnIncarnationId,
+          ...clearResourceUsageOnProcessChange({ turnIncarnationId: spawnIncarnationId }),
           turnEpoch: 0,
         })
         .where(

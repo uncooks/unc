@@ -2378,6 +2378,9 @@ async fn publish_state(
             spawn_incarnation_id: crate::engine::signal_identity(status_tx).0,
             turn_epoch: Some(crate::engine::signal_identity(status_tx).1),
             started_delivery_id,
+            rss_bytes: None,
+            cpu_percent: None,
+            resource_refresh: None,
         })
         .await;
 
@@ -3865,6 +3868,7 @@ async fn run_supervisor_with_git(
     let evidence = mcp_readiness.as_ref().map(|barrier| barrier.receiver());
     MCP_IDLE_EVIDENCE.scope(evidence, async move {
     let signal_tx = signal_tx.ordered_publisher();
+    let resource_refresh_stop = signal_tx.resource_refresh_stop_guard();
     let pid = session.child.id().unwrap_or(0);
     // The PTY agent CLI is a session leader (pty_process calls setsid), so its
     // process-group id equals its pid. Read it from /proc while the child is
@@ -4193,6 +4197,7 @@ async fn run_supervisor_with_git(
         let mcp_open = mcp_readiness.as_ref().is_none_or(|barrier| barrier.is_open());
         let mcp_evidence = mcp_readiness.as_ref().map(|barrier| barrier.evidence());
         if let Some(error) = mcp_readiness.as_mut().and_then(|barrier| barrier.failure(mcp_now)) {
+            signal_tx.stop_resource_refresh();
             mcp_failed = true;
             let state = detector.note_operational_error(error);
             emit_state(&signal_tx, &agent_id, execution_generation, &state, &mut last_emitted, &mut session_tailer, &status_tx).await;
@@ -5152,6 +5157,7 @@ async fn run_supervisor_with_git(
                         let _ = reply.send(result);
                     }
                     SupervisorMsg::Stop { reason: _ } => {
+                        signal_tx.stop_resource_refresh();
                         stop_received = true;
                         // An agent being torn down has no state worth publishing:
                         // a cap it is not going to sit out is not a fact anyone
@@ -6352,6 +6358,7 @@ async fn run_supervisor_with_git(
         }
     }
 
+    drop(resource_refresh_stop);
     // Terminal subagent finalization. The screen-transition finalize defers
     // subagents whose last seen turn is still `tool_use` (their `end_turn` turn
     // is racing the JSONL flush). At true shutdown that race is over: any

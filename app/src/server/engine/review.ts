@@ -1,3 +1,4 @@
+import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { terminalTeardownBackfillKey } from "./terminal-teardown-backfill";
 import { isTerminalTeardownBackfillProjectionOrigin } from "@/server/task-state/effects/pre-execution";
 import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
@@ -2770,6 +2771,7 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
           state: "unknown",
           pid: null,
           ...stoppedAtFor("unknown"),
+          ...clearResourceUsageOnProcessChange({ pid: null }),
           ...runningTimeFor("unknown"),
         })
         .where(
@@ -3071,6 +3073,7 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
         .update(agents)
         .set({
           ...conversationLiveValues,
+          ...clearResourceUsageOnProcessChange(conversationLiveValues),
           ...(initialState.phase !== "closed" && restartBudget === "none"
             ? { restartAttempts: lockedAgent.restartAttempts }
             : {}),
@@ -3249,6 +3252,7 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
             state: "errored",
             pid: null,
             ...stoppedAtFor("errored"),
+            ...clearResourceUsageOnProcessChange({ pid: null }),
             ...runningTimeFor("errored"),
             ...(marker ? spawnFailureMarkerFields(marker) : {}),
           })

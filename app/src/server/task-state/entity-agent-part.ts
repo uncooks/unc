@@ -37,6 +37,10 @@ type LoadedAgentParts = Partial<TaskEntityAgentPartSnapshot>;
 function statusPatch(row: AgentSliceStatusRow): TaskEntityAgentStatusPatch {
   return {
     ...row,
+    resourceUsage: row.resourceUsage && {
+      rssBytes: row.resourceUsage.rssBytes,
+      cpuPercent: row.resourceUsage.cpuPercent,
+    },
     startRequestedAt: row.startRequestedAt?.toISOString() ?? null,
     retryNotBefore: row.retryNotBefore?.toISOString() ?? null,
     runningSince: row.runningSince?.toISOString() ?? null,

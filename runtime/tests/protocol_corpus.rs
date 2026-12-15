@@ -179,6 +179,78 @@ fn corpus_round_trips_and_covers_every_signal_fixture_once() {
 }
 
 #[test]
+fn agent_state_resource_refresh_round_trips_and_requires_its_witness() {
+    let mut entry = corpus()
+        .into_iter()
+        .find(|entry| entry["signal"]["type"] == "AgentStateChanged")
+        .unwrap();
+    assert_eq!(entry["signal"]["rssBytes"], 432_013_312);
+    assert_eq!(entry["signal"]["cpuPercent"], 37.5);
+
+    entry["signal"]["state"] = serde_json::json!({ "newState": "idle" });
+    entry["signal"]["rssBytes"] = 0.into();
+    entry["signal"]["cpuPercent"] = 0.0.into();
+    entry["signal"]["resourceRefresh"] = true.into();
+    let envelope: SignalEnvelope = serde_json::from_value(entry.clone()).unwrap();
+    validate_signal_envelope(&envelope).unwrap();
+    assert_eq!(serde_json::to_value(envelope).unwrap(), entry);
+
+    for field in ["rssBytes", "cpuPercent", "resourceRefresh"] {
+        let mut malformed = entry.clone();
+        malformed["signal"][field] = Value::Null;
+        assert!(
+            serde_json::from_value::<SignalEnvelope>(malformed).is_err(),
+            "{field} must be omitted rather than null"
+        );
+    }
+
+    for (field, invalid) in [
+        ("cpuPercent", (-1.0).into()),
+        ("rssBytes", 9_007_199_254_740_992u64.into()),
+        ("resourceRefresh", false.into()),
+        (
+            "startedDeliveryId",
+            "11111111-1111-4111-8111-111111111111".into(),
+        ),
+    ] {
+        let mut malformed = entry.clone();
+        malformed["signal"][field] = invalid;
+        let envelope = serde_json::from_value(malformed).unwrap();
+        assert!(validate_signal_envelope(&envelope).is_err(), "{field}");
+    }
+
+    for field in [
+        "rssBytes",
+        "turnEpoch",
+        "executionGeneration",
+        "spawnIncarnationId",
+        "streamEpoch",
+        "stateSequence",
+    ] {
+        let mut malformed = entry.clone();
+        malformed["signal"].as_object_mut().unwrap().remove(field);
+        assert!(
+            serde_json::from_value::<SignalEnvelope>(malformed)
+                .map_or(true, |envelope| validate_signal_envelope(&envelope)
+                    .is_err()),
+            "{field}"
+        );
+    }
+    let signal = entry["signal"].as_object_mut().unwrap();
+    signal.remove("resourceRefresh");
+    signal.remove("rssBytes");
+    let cpu_only = serde_json::from_value(entry.clone()).unwrap();
+    assert!(validate_signal_envelope(&cpu_only).is_err());
+    entry["signal"]
+        .as_object_mut()
+        .unwrap()
+        .remove("cpuPercent");
+    let previous: SignalEnvelope = serde_json::from_value(entry.clone()).unwrap();
+    validate_signal_envelope(&previous).unwrap();
+    assert_eq!(serde_json::to_value(previous).unwrap(), entry);
+}
+
+#[test]
 fn rejects_wrong_protocol_version() {
     let mut entry = corpus().remove(0);
     entry["v"] = 4.into();
@@ -562,6 +634,9 @@ fn generate_errored_envelopes() -> Vec<SignalEnvelope> {
                 spawn_incarnation_id: Some(uuid(0x6ba7_b810_9dad_11d1_80b4_00c0_4fd4_30c8)),
                 turn_epoch: Some(4),
                 started_delivery_id: None,
+                rss_bytes: None,
+                cpu_percent: None,
+                resource_refresh: None,
             };
             SignalEnvelope {
                 emitted_at: None,

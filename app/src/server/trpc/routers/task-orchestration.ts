@@ -1302,7 +1302,7 @@ async function fenceResetIncarnations(
       for (const agent of opts.agents) {
         await tx
           .update(agents)
-          .set({ executionGeneration: agent.executionGeneration + 1 })
+          .set({ executionGeneration: agent.executionGeneration + 1, resourceUsage: null })
           .where(
             and(
               eq(agents.id, agent.id),

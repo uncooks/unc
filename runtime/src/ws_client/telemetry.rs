@@ -441,6 +441,9 @@ mod tests {
             spawn_incarnation_id: Some(Uuid::nil()),
             turn_epoch: Some(1),
             started_delivery_id: None,
+            rss_bytes: None,
+            cpu_percent: None,
+            resource_refresh: None,
         }
     }
 

@@ -493,6 +493,74 @@ describe("TaskEntityMutationBoundary", () => {
   });
 
   describe("agent slice patches", () => {
+    it("publishes resource usage without arming work or reconciling degraded task notifications", async () => {
+      const { db, pglite, fixture, boundary, frames, store } = await setup();
+      const taskId = fixture.taskId;
+      const agentId = fixture.coordinator.id;
+      const agentPredicate = eq(agents.id, agentId);
+      const observed = observeTestDatabase(pglite);
+      await writeAgent(db, boundary, taskId, agentId, { state: "errored", pid: 1234 }, [
+        "agents.live",
+        "agents.status",
+      ]);
+      expect(store.get(taskId)?.entity.degraded).toBe(true);
+      await db.delete(userNotifications);
+      await db.update(tasks).set({ redNotifiedAt: null }).where(eq(tasks.id, taskId));
+      const taskRow = async () => (await db.select().from(tasks).where(eq(tasks.id, taskId)))[0];
+      const before = await taskRow();
+      const sample = { rssBytes: 512, cpuPercent: 123.45 };
+      const send = async (value: typeof sample) => {
+        await boundary.settle(
+          observed.db.transaction(async (tx) => {
+            await tx.update(agents).set({ resourceUsage: value }).where(agentPredicate);
+            return boundary.publishAgentStatusInTransaction(tx, taskId);
+          }),
+          [taskId],
+        );
+      };
+      frames.length = 0;
+      await send(sample);
+      expect(frames).toMatchObject([
+        {
+          taskId,
+          entity: {},
+          lazySlices: [],
+          actions: [],
+          agentPatch: {
+            replace: false,
+            agents: [{ id: agentId, resourceUsage: sample }],
+            usage: [],
+          },
+        },
+      ]);
+      expect(await taskRow()).toMatchObject({
+        redNotifiedAt: null,
+        updatedAt: before?.updatedAt,
+        conditionCheckDueAt: before?.conditionCheckDueAt,
+      });
+      expect(await db.select().from(userNotifications)).toHaveLength(0);
+      expect(
+        observed.queries.some(({ sql }) => /user_notifications|scheduler_wakeups/.test(sql)),
+      ).toBe(false);
+      const version = (await taskRow())?.cardChangeSeq;
+      await send({ cpuPercent: sample.cpuPercent, rssBytes: sample.rssBytes });
+      expect(frames).toHaveLength(1);
+      expect((await taskRow())?.cardChangeSeq).toBe(version);
+      const composed = await db.transaction((tx) =>
+        recomputeTaskEntityFields(tx, taskId, {
+          entityFields: [],
+          internalFields: [],
+          includeAgentParts: true,
+        }),
+      );
+      expect(composed?.agentParts?.agents.find(({ id }) => id === agentId)?.resourceUsage).toEqual(
+        sample,
+      );
+      expect(
+        (await resolveAgentSliceRows(db, taskId)).find(({ id }) => id === agentId)?.resourceUsage,
+      ).toEqual(sample);
+    });
+
     it("patches slotWait into the agent slice and clears it when admission resumes", async () => {
       const { db, fixture, boundary, frames } = await setup();
       const runtimeId = ulid();
