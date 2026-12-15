@@ -86,11 +86,6 @@ vi.mock("@/server/runtime/connection", async () => {
   });
 });
 
-vi.mock("@/server/git/credentials", async (original) => ({
-  ...(await original<typeof import("@/server/git/credentials")>()),
-  verifyGitTransportOwner: () => Promise.resolve(repository.verifiedOwner),
-}));
-
 // `amendGoalBase` fetches and messages the coordinator first; the arm under
 // test happens in the base write that follows.
 const { requestGitRebase } = vi.hoisted(() => ({
@@ -393,7 +388,14 @@ async function replaceStreamEpoch(db: TestDb, runtimeId: string, epoch: string) 
   nextStateSequence = 0;
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+  const { RuntimeGitProvider } =
+    await vi.importActual<typeof import("@/server/git/provider")>("@/server/git/provider");
+  vi.spyOn(RuntimeGitProvider.prototype, "probe").mockResolvedValue({
+    gitProvider: "github",
+    defaultBranch: "main",
+    repoId: repository.verifiedOwner.repositoryId,
+  });
   nextStateSequence = 10;
   reply = null;
   repliesByBranch.clear();
@@ -599,7 +601,9 @@ describe("commit artifact reconcile", () => {
                     executionRepo: {
                       kind: "git",
                       projectId: ctx.projectId,
-                      repoUrl: "https://github.com/o/r",
+                      repoUrl: repository.repoUrl,
+                      effectiveRepoUrl: repository.repoUrl,
+                      verifiedOwner: repository.verifiedOwner,
                       defaultBranch: "main",
                       gitProvider: "github",
                       readOnly: true,
@@ -678,8 +682,6 @@ describe("commit artifact reconcile", () => {
       .update(projects)
       .set({
         slug: "ff-reconcile",
-        repoUrl: "https://example.test/org/repo.git",
-        gitProvider: "github",
       })
       .where(eq(projects.id, ctx.projectId));
     await updateTaskPolicy(ctx.db, ctx.taskId, {
