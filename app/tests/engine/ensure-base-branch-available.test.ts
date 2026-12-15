@@ -33,10 +33,8 @@ import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { GitProviderError } from "@/server/git/errors";
 
 const mockRules = vi.fn<(branch: string) => Promise<{ requiresSignedCommits: boolean | null }>>();
-vi.mock("@/server/git/remote-credentials", async (original) => {
-  const actual = await original<typeof import("@/server/git/remote-credentials")>();
+vi.mock("@/server/git/remote-credentials", () => {
   return {
-    ...actual,
     createSelectedBranchProvider: vi.fn(() =>
       Promise.resolve({
         branchRules: mockRules,
@@ -215,10 +213,32 @@ describe("pinned base branch policy", () => {
     await ensureSelectedBaseBranchAvailable(db, selected, recipe);
     expect(mockPushBranch).toHaveBeenCalledExactlyOnceWith({
       branchName: "topic",
-      baseShaOrRef: "frozen-source",
+      baseShaOrRef: "refs/heads/frozen-source",
     });
     expect(mockCheckBranch).toHaveBeenCalledTimes(2);
   });
+
+  it.each(["a".repeat(40), "refs/tags/same-name"])(
+    "passes the frozen source %s as a literal branch, not a SHA or tag",
+    async (sourceRef) => {
+      mockCheckBranch.mockResolvedValue({ exists: false });
+      await ensureSelectedBaseBranchAvailable(db, selected, {
+        ...recipe,
+        defaultBranch: sourceRef,
+      });
+      expect(mockPushBranch).toHaveBeenLastCalledWith({
+        branchName: "topic",
+        baseShaOrRef: `refs/heads/${sourceRef}`,
+      });
+      const sha = "b".repeat(40);
+      await ensureSelectedBaseBranchAvailable(db, selected, {
+        ...recipe,
+        defaultBranch: sourceRef,
+        bound: { ...recipe.bound, sourceSha: sha },
+      });
+      expect(mockPushBranch).toHaveBeenLastCalledWith({ branchName: "topic", baseShaOrRef: sha });
+    },
+  );
 
   it("does not create after an unauthorized lookup", async () => {
     mockCheckBranch.mockRejectedValueOnce(new GitProviderError("token rejected", 401));
@@ -298,6 +318,7 @@ it("persists explicit goal consent at setup save, freezes the source, and revoke
       },
     });
     const granted = await read();
+    expect(granted.row.cardChangeSeq).not.toBe(before.row.cardChangeSeq);
     expect(granted.recipe).toMatchObject({
       branch: "topic",
       defaultBranch: "main",

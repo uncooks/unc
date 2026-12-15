@@ -1,7 +1,9 @@
 import { signedCommitsBaseMessage } from "@/lib/connection-label";
 import { normalizeBranchName } from "@/lib/git-ref";
-import type { BaseBranchProvisionPayload } from "@/lib/task-state/first-start-provision";
-import { createSelectedBranchProvider } from "@/server/git/remote-credentials";
+import {
+  boundBaseProvisionSource,
+  type BaseBranchProvisionPayload,
+} from "@/lib/task-state/first-start-provision";
 import type { PinnedExecutionRepository } from "@/server/git/task-repository";
 import { assertBranchRules } from "@/server/git/branch-rules";
 import { readyRuntimeSessions, runtimeHasCapability } from "@/server/runtime/connection";
@@ -30,8 +32,8 @@ import {
   runtimeConnectedSql,
   runtimePlaceableSql,
 } from "@/server/runtime/presence";
-import { GitProviderError } from "@/server/git/errors";
-import { createGitProviderForProject } from "@/server/git/provider";
+import { GitProviderError, GithubAppAdministrationReadRequiredError } from "@/server/git/errors";
+import { createGitProviderForProject, type RuntimeGitProvider } from "@/server/git/provider";
 import { skipE2EBranchOperations } from "@/server/git/e2e-branch-operations";
 import type { AppDbOrTx, SessionAuthority } from "@/server/runtime/session-authority";
 import { productionTaskEntityMutationBoundary } from "@/server/engine/user-signals";
@@ -154,16 +156,17 @@ export async function ensureBaseBranchAvailable(
 
 /** Advisory rules are read live in the selected remote; known signing requirements block. */
 async function checkSelectedBranch(
-  provider: Pick<
-    Awaited<ReturnType<typeof createSelectedBranchProvider>>,
-    "branchRules" | "checkBranch"
-  >,
+  provider: Pick<RuntimeGitProvider, "branchRules" | "checkBranch">,
   branch: string,
 ) {
   const normalized = normalizeBranchName(branch);
   if (!normalized.ok || normalized.value !== branch)
     throw new GitProviderError("Invalid base branch.");
-  const { requiresSignedCommits } = await provider.branchRules(branch);
+  const { requiresSignedCommits } = await provider.branchRules(branch).catch((error: Error) => {
+    if (error instanceof GithubAppAdministrationReadRequiredError)
+      return { requiresSignedCommits: null };
+    throw error;
+  });
   if (requiresSignedCommits === true) throw new GitProviderError(signedCommitsBaseMessage(branch));
   return provider.checkBranch(branch);
 }
@@ -173,6 +176,7 @@ export async function checkSelectedBaseBranch(
   selected: PinnedExecutionRepository,
   opts?: { branch?: string },
 ): Promise<{ exists: boolean }> {
+  const { createSelectedBranchProvider } = await import("@/server/git/remote-credentials");
   return checkSelectedBranch(
     await createSelectedBranchProvider(db, selected),
     opts?.branch ?? selected.baseBranch,
@@ -187,11 +191,12 @@ export async function ensureSelectedBaseBranchAvailable(
 ) {
   if (!recipe.bound || !selected.taskWitness || recipe.branch !== selected.baseBranch)
     throw new GitProviderError("Base branch provisioning authority is missing.");
+  const { createSelectedBranchProvider } = await import("@/server/git/remote-credentials");
   const provider = await createSelectedBranchProvider(db, selected, recipe);
   if ((await checkSelectedBranch(provider, recipe.branch)).exists) return;
   await provider.pushBranch({
     branchName: recipe.branch,
-    baseShaOrRef: recipe.bound.sourceSha ?? recipe.defaultBranch,
+    baseShaOrRef: boundBaseProvisionSource(recipe),
   });
 }
 

@@ -1,6 +1,5 @@
 import { assertSelectedBaseProvisionRecipe } from "@/server/task-state/goal-base-provision-intent";
 import { readTaskExecutionRepository } from "@/server/git/task-repository";
-import { REPOSITORY_BOUND_BRANCHES_CAPABILITY } from "@/server/runtime/protocol";
 import { forgeFailureNotice } from "@/server/engine/chat-failure-stages/forge";
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 import {
@@ -84,11 +83,7 @@ async function handleBrowserFollowupInner(
       }
       if (
         isRuntimeAbsentError(error) &&
-        (await isRepositoryRuntimeWaitable(
-          db,
-          project.accountId,
-          payload.bound ? REPOSITORY_BOUND_BRANCHES_CAPABILITY : undefined,
-        ))
+        (payload.bound !== undefined || (await isRepositoryRuntimeWaitable(db, project.accountId)))
       )
         return { outcome: "waiting", reason: "base branch provisioning waits for a runtime" };
       const external = await effectExternalFailure(error, "checkBranch");

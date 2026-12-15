@@ -597,6 +597,8 @@ export type ControlEvent =
       command?: Readonly<{ actorId: string; requestHash: string }>;
       userId: string;
       text: string;
+      /** Durable replay receipt for an atomic browser Git sync. */
+      gitSync?: Readonly<{ requestHash: string; baseBranch: string }>;
       followupIntent?: Readonly<{ kind: "closed_success_followup"; cycle: number }>;
       attachedChannelIds?: string[];
       channelAttachmentNotice?: string;
@@ -1790,7 +1792,10 @@ const codeTargetLaunchIdentity = {
   branch: z.string().min(1).max(256),
   repositoryUrl: z.string().min(1),
   repositoryProvider: z.enum(["github", "gitlab"]).optional(),
-  expectedRepositoryId: z.string().regex(/^[1-9][0-9]{0,19}$/).optional(),
+  expectedRepositoryId: z
+    .string()
+    .regex(/^[1-9][0-9]{0,19}$/)
+    .optional(),
   epoch: z.number().int().nonnegative(),
 };
 const codeTargetLaunchShaSchema = z

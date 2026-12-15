@@ -849,7 +849,11 @@ async function lockRuntimeStartDispatchOwners(
     now?: Date;
     allowCompatibleSessionAdvance?: boolean;
   },
-): Promise<{ effect: TaskEffectRow; autoStartChargedAt?: SQL; assertBoundCredentials: () => Promise<void> }> {
+): Promise<{
+  effect: TaskEffectRow;
+  autoStartChargedAt?: SQL;
+  assertBoundCredentials: () => Promise<void>;
+}> {
   return withLockSite("runtime start dispatch owners", async () => {
     const [scope] = await tx
       .select({
@@ -863,7 +867,13 @@ async function lockRuntimeStartDispatchOwners(
       .limit(1);
     if (!scope) throw new SessionSupersededError("Task disappeared before spawn dispatch");
     const expiries = input.launch.repoExpiries ?? [];
-    await lockExecutionCredentialCoverage(tx, scope.accountId, spawnCredentialAccounts(expiries), async () => { await input.authority.assertHeld(tx); },
+    await lockExecutionCredentialCoverage(
+      tx,
+      scope.accountId,
+      spawnCredentialAccounts(expiries),
+      async () => {
+        await input.authority.assertHeld(tx);
+      },
     );
     await lockNormalWorkAccounts(tx, { accountIds: [scope.accountId] });
     await assertCoverageFences(tx, input.launch.coverageFences ?? []);
@@ -901,15 +911,16 @@ async function lockRuntimeStartDispatchOwners(
     // Runtime capacity precedes project readers, including queued project writers.
     await lockNormalWorkProjects(tx, [
       scope.projectId,
-      ...expiries.flatMap(({ remote }) => remote ? [remote.witness.anchor.projectId] : []),
+      ...expiries.flatMap(({ remote }) => (remote ? [remote.witness.anchor.projectId] : [])),
     ]);
     if (input.launch.gitRepoOwner && !hasBoundMainCredential(expiries))
       await assertSpawnGitProject(tx, scope.projectId, input.launch.gitRepoOwner);
-    const legacyLinked = (input.launch.linkedRepoOwners ?? []).filter((repo) =>
-      !isBoundLinkedCredential(expiries, repo),
+    const legacyLinked = (input.launch.linkedRepoOwners ?? []).filter(
+      (repo) => !isBoundLinkedCredential(expiries, repo),
     );
     if (legacyLinked.length) {
-      for (const repo of legacyLinked) await assertLegacyLinkedSpawnAllowed(tx, repo.credentialProjectId);
+      for (const repo of legacyLinked)
+        await assertLegacyLinkedSpawnAllowed(tx, repo.credentialProjectId);
       await assertLinkedRepoWorkspaceOwners(tx, {
         taskId: input.attempt.taskId,
         runtimeId: input.attempt.runtimeId,
@@ -1045,7 +1056,8 @@ async function lockRuntimeStartDispatchOwners(
         throw new FirstStartSpawnOwnerStaleError(ownerFence.field);
       }
     }
-    const assertBoundCredentials = () => assertSpawnRepositoryCredentials(tx, task, agent.executionRepo, expiries);
+    const assertBoundCredentials = () =>
+      assertSpawnRepositoryCredentials(tx, task, agent.executionRepo, expiries);
     const committedLaunch = input.attempt.effectiveLaunch;
     if (committedLaunch !== undefined) {
       if (committedLaunch.runtimeId !== runtime.id)
@@ -1095,7 +1107,8 @@ async function lockRuntimeStartDispatchOwners(
         throw new RuntimeSpawnLeaseLostError();
       // Both fences check the locked record: a human reset between the marker
       // and the socket write clears the debit for this attempt.
-      if (currentEffect.autoStartChargedAt !== null) return { effect: currentEffect, assertBoundCredentials };
+      if (currentEffect.autoStartChargedAt !== null)
+        return { effect: currentEffect, assertBoundCredentials };
       const clock = input.now ? sql`${input.now}::timestamptz` : dbNow();
       const [charged] = await tx
         .update(agents)
@@ -1114,7 +1127,8 @@ async function lockRuntimeStartDispatchOwners(
         )
         .returning({ id: agents.id });
       if (charged === undefined) throw new RuntimeSpawnBudgetExhaustedError(agent.autoStartCount);
-      if (input.phase === "mark") return { effect: currentEffect, autoStartChargedAt: clock, assertBoundCredentials };
+      if (input.phase === "mark")
+        return { effect: currentEffect, autoStartChargedAt: clock, assertBoundCredentials };
       // The final fence is already marked; persist any debit after a reset before sending.
       await tx
         .update(taskEffects)
@@ -1174,14 +1188,19 @@ async function dispatchRuntimeStartFenced(
           })
           .onConflictDoNothing();
         if (input.launch.repoExpiries?.some(({ remote }) => remote !== undefined)) {
-          const [original] = await tx.select({ commandId: spawnCredentialWitnesses.commandId })
-            .from(spawnCredentialWitnesses).where(and(
-              eq(spawnCredentialWitnesses.commandId, input.attempt.commandId),
-              eq(spawnCredentialWitnesses.effectId, input.effect.id),
-              eq(spawnCredentialWitnesses.incarnation, input.attempt.spawnIncarnationId),
-              sql`${spawnCredentialWitnesses.repoExpiries} = ${JSON.stringify(input.launch.repoExpiries)}::jsonb`,
-            ));
-          if (!original) throw new SessionSupersededError("Spawn credential witness changed for this command");
+          const [original] = await tx
+            .select({ commandId: spawnCredentialWitnesses.commandId })
+            .from(spawnCredentialWitnesses)
+            .where(
+              and(
+                eq(spawnCredentialWitnesses.commandId, input.attempt.commandId),
+                eq(spawnCredentialWitnesses.effectId, input.effect.id),
+                eq(spawnCredentialWitnesses.incarnation, input.attempt.spawnIncarnationId),
+                sql`${spawnCredentialWitnesses.repoExpiries} = ${JSON.stringify(input.launch.repoExpiries)}::jsonb`,
+              ),
+            );
+          if (!original)
+            throw new SessionSupersededError("Spawn credential witness changed for this command");
         }
         if (
           (
