@@ -1,3 +1,4 @@
+import { effectiveGitRepoUrl } from "@/server/git/repo-url";
 import { createRemoteProvider } from "@/server/git/remote-credentials";
 import { readTaskExecutionRepository } from "@/server/git/task-repository";
 import { resolveFollowupBase } from "@/server/engine/followup-base";
@@ -520,7 +521,7 @@ async function readArchivePullRequestMerge(
       selected.kind === "pinned" &&
       (provider.repository.provider !== providerName ||
         provider.repository.forgeRepoId !== selected.verifiedOwner.repositoryId ||
-        new URL(provider.repository.repoUrl).origin !== selected.verifiedOwner.forgeOrigin)
+        effectiveGitRepoUrl(provider.repository.repoUrl) !== selected.repoUrl)
     )
       throw new Error("Task repository changed before reading pull request status");
     status = await provider.getPullRequestStatus({ number });

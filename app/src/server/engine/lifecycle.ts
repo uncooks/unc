@@ -1211,11 +1211,22 @@ function projectRemotePromptLine(name?: string): string {
   return name ? `Project remote: ${name}. In this checkout it is named origin.` : "";
 }
 
-async function executionTargetForgeBrowsable(db: AppDbOrTx, target: AgentExecutionTarget) {
+async function executionTargetForgeBrowsable(
+  db: AppDbOrTx,
+  target: AgentExecutionTarget,
+  project: RepoProject | undefined,
+) {
   if (target.snapshot.kind === "scratch") return false;
-  return target.pinnedRepository
-    ? (await readPinnedRepositoryReadiness(db, target.pinnedRepository))?.ready === true
-    : isForgeBrowsable(target.project);
+  if (target.pinnedRepository)
+    return (await readPinnedRepositoryReadiness(db, target.pinnedRepository))?.ready === true;
+  return (
+    project?.id === target.snapshot.projectId &&
+    project.repoUrl === target.snapshot.repoUrl &&
+    project.gitProvider === target.snapshot.gitProvider &&
+    (!target.snapshot.verifiedOwner ||
+      project.effectiveForgeRepoId === target.snapshot.verifiedOwner.repositoryId) &&
+    isForgeBrowsable(project)
+  );
 }
 
 export interface CoordinatorPromptInput extends PromptContextInput {
@@ -1671,7 +1682,7 @@ export async function buildCoordinatorInitialPrompt(
       forgeBrowsable:
         !managerAuthority &&
         !promptRole?.isValidator &&
-        (await executionTargetForgeBrowsable(db, target)),
+        (await executionTargetForgeBrowsable(db, target, project)),
       slackDocuments: await slackDocumentsGuidance(db, task, opts.promptChannels),
       uncoverMode: await resolveTaskUncoverMode(db, task, promptRole?.isValidator ?? true),
       descriptionBlock,

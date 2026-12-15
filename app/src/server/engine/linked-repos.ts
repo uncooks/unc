@@ -335,7 +335,7 @@ function linkedManifestParts(payload: CapturedPayload, physical: boolean): Captu
 interface ScratchManagerLinkedRepoInput {
   agent: Pick<
     typeof agents.$inferSelect,
-    "id" | "taskId" | "lastLifecycleEventId" | "executionGeneration"
+    "id" | "taskId" | "lastLifecycleEventId" | "executionGeneration" | "promptSnapshot"
   >;
   hostProject: LinkedRepoHostProject;
   runtimeId: string;
@@ -349,7 +349,13 @@ export async function loadScratchManagerLinkedRepos(
   { agent, hostProject, actor, prepareCredentials }: ScratchManagerLinkedRepoInput,
 ): Promise<LinkedRepoWorkspace[] | null> {
   const agentId = String(agent.id);
-  if (!agent.lastLifecycleEventId) return null;
+  // A historical prompt identifies affected sessions only. Its text never
+  // supplies a directory, branch or credential.
+  const requiresManifest = agent.promptSnapshot?.includes("[linked repositories]") === true;
+  if (!agent.lastLifecycleEventId) {
+    if (requiresManifest) throw missingLinkedManifest();
+    return null;
+  }
   const ancestry = sql`WITH RECURSIVE ancestry AS (
         SELECT id, previous_lifecycle_event_id, dedupe_key, event_type, payload
         FROM events WHERE id = ${agent.lastLifecycleEventId}
@@ -365,7 +371,17 @@ export async function loadScratchManagerLinkedRepos(
   // The canonical effect is keyed by the task lifecycle event. Its counterpart
   // in the agent chain shares the exact first-start command key.
   const effects = await db
-    .select()
+    .select({
+      effect: taskEffects,
+      physical: sql<boolean>`EXISTS (
+        ${ancestry}
+        SELECT 1 FROM ancestry spawned
+        WHERE spawned.event_type = 'AgentLifecycleSpawned'
+          AND spawned.payload->>'spawnIncarnationId' = ${taskEffects.spawnIncarnationId}
+          AND spawned.payload->>'runtimeId' = ${taskEffects.runtimeId}
+          AND spawned.payload->>'executionGeneration' = ${taskEffects.executionGeneration}::text
+      )`,
+    })
     .from(taskEffects)
     .where(
       and(
@@ -398,6 +414,16 @@ export async function loadScratchManagerLinkedRepos(
               AND NOT w.reissued
           )
         )
+      UNION ALL
+      SELECT 1 FROM ancestry requested JOIN ancestry baseline
+        ON baseline.id = requested.previous_lifecycle_event_id
+        AND baseline.event_type = 'AgentLifecycleCreated'
+      WHERE requested.event_type = 'AgentLifecycleSpawnRequested'
+        AND requested.dedupe_key = 'durable-spawn:' || (${taskEffects.payload}->>'requestId')
+        AND ${taskEffects.originKey} = 'durable_spawn:' || (${taskEffects.payload}->>'requestId')
+        AND requested.payload->>'spawnIncarnationId' = ${taskEffects.spawnIncarnationId}
+        AND requested.payload->>'runtimeId' = ${taskEffects.runtimeId}
+        AND requested.payload->>'executionGeneration' = ${taskEffects.executionGeneration}::text
     )`,
       ),
     );
@@ -412,10 +438,11 @@ export async function loadScratchManagerLinkedRepos(
       })
       .from(events)
       .where(eq(events.id, agent.lastLifecycleEventId));
-    if (head?.canonicalBirth) throw missingLinkedManifest();
+    if (head?.canonicalBirth || requiresManifest) throw missingLinkedManifest();
     return null;
   }
-  const [birth] = effects;
+  const [entry] = effects;
+  const birth = entry?.effect;
   if (
     effects.length !== 1 ||
     !birth ||
@@ -424,10 +451,14 @@ export async function loadScratchManagerLinkedRepos(
   )
     throw missingLinkedManifest();
   const payload = manifestPayloadSchema.safeParse(birth.payload);
-  if (!payload.success || payload.data.firstStart !== true) throw missingLinkedManifest();
+  if (
+    !payload.success ||
+    (birth.originKey.startsWith("lifecycle:") && payload.data.firstStart !== true)
+  )
+    throw missingLinkedManifest();
   const parts = linkedManifestParts(
     payload.data,
-    birth.state === "succeeded" && birth.dispatchedAt !== null,
+    birth.state === "succeeded" && birth.dispatchedAt !== null && entry.physical,
   );
   const copies = await db
     .select({
@@ -500,6 +531,7 @@ export async function loadScratchManagerLinkedRepos(
         !repo.credentialProjectId ||
         !repo.gitToken ||
         !repo.authScheme ||
+        repo.expiresAt === undefined ||
         !effectiveGitRepoUrlSchema.safeParse(repo.repoUrl).success
       )
         throw missingLinkedManifest();
