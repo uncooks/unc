@@ -135,7 +135,7 @@ async function readLockedOwner(tx: AppDbOrTx, witness: OwnerWitness, updateAgent
       legacyProjectIdentity(project) !== witness.legacyProjectIdentity)
   )
     throw new ProjectRepositoryMismatchError();
-  const selected = await readTaskExecutionRepository(tx, task, project).catch((error: unknown) => {
+  const selected = await readTaskExecutionRepository(tx, task, project).catch((error) => {
     if (error instanceof TaskRepositoryUnavailable || error instanceof TaskRepositoryExecutionHeld)
       throw new ProjectRepositoryMismatchError();
     throw error;
@@ -256,7 +256,7 @@ async function recordFetchNotice(
       });
       return result.inserted ? result.row : null;
     })
-    .catch((error: unknown) => {
+    .catch((error) => {
       if (error instanceof ProjectRepositoryMismatchError) return null;
       throw error;
     });
