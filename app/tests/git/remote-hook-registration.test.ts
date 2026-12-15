@@ -17,6 +17,7 @@ import {
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import { GitProviderError, GitProviderRateLimitedError } from "@/server/git/errors";
 import { readProjectRemote } from "@/server/git/project-remotes";
+import { RuntimeRequiredError } from "@/server/git/runtime-required";
 import { providerError } from "@/server/git/provider";
 import { createRemoteHookCleanup, remoteHookCleanup } from "@/server/git/remote-hook-cleanup";
 import type {
@@ -617,6 +618,27 @@ describe("remote hook registration", () => {
       send.mock.calls.every(([call]) => call.fence.credentialWitness.kind === "gitlab_bot"),
     ).toBe(true);
     await expect(registration.status(db, first)).resolves.toMatchObject({ manualBlock: null });
+  });
+
+  it("retains an expired dispatch lease on an unsent runtime refusal", async () => {
+    const first = repo("one", "github");
+    await attach(first);
+    const refusal = new RuntimeRequiredError(undefined, { mutationUnsent: true });
+    send.mockImplementationOnce(async ({ fence }) => {
+      if (fence.kind !== "registration") throw new Error("Expected a registration");
+      await db
+        .update(projectWebhookRegistrations)
+        .set({
+          providerDispatchStartedAt: sql`clock_timestamp() - interval '2 minutes'`,
+          providerDispatchLeaseUntil: sql`clock_timestamp() - interval '1 minute'`,
+        })
+        .where(eq(projectWebhookRegistrations.id, fence.attemptId));
+      throw refusal;
+    });
+    await expect(registration.register(db, first)).rejects.toBe(refusal);
+    const [leased] = await db.select().from(projectWebhookRegistrations);
+    expect(leased?.state).toBe("retired");
+    expect(leased?.providerDispatchLeaseUntil).toBeInstanceOf(Date);
   });
 
   it("only retries proven-unsent GitHub POST; lost replies need an exact authorized acknowledgement", async () => {

@@ -27,6 +27,7 @@ import {
   type RemoteRef,
 } from "./remote-connection";
 import { definitiveGitlabHookDenial } from "./remote-hook-cleanup";
+import { RuntimeRequiredError } from "./runtime-required";
 import {
   remoteHookCallbackSchema,
   remoteHookCredentialWitnessSchema,
@@ -867,6 +868,20 @@ export function createRemoteHookRegistration(
         (await holdsRestore(tx, live, restore));
       const current = await lockAttempt(tx, ref, journal.id);
       if (current?.attempt.state !== "creating") return null;
+      // Runtime waits can repeat indefinitely. Only the untouched reservation
+      // has no evidence to retain; even an expired lease counts as dispatch history.
+      if (
+        error instanceof RuntimeRequiredError &&
+        error.mutationUnsent &&
+        current.attempt.purpose === "register" &&
+        current.attempt.webhookId === null &&
+        current.attempt.providerDispatchStartedAt === null &&
+        current.attempt.providerDispatchLeaseUntil === null &&
+        isDeepStrictEqual(current.attempt, journal)
+      ) {
+        await tx.delete(attempts).where(remoteAttempt(ref, journal.id));
+        return null;
+      }
       if (!definitelyNotCreated(error) && !botDenied(error, prepared)) {
         const block = callbackChanged(error)
           ? manual("callback_changed")

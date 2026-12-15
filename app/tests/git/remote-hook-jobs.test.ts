@@ -721,6 +721,7 @@ describe("remote hook jobs", () => {
       }
 
       const first = await run();
+      expect(await db.select().from(projectWebhookRegistrations)).toEqual([]);
       expect(first.retryAttempts).toBe(0);
       expect(first.retryFirstFailedAt).toEqual(scenario === "compatible" ? null : expect.any(Date));
       const due = must(first.dueAt, "runtime retry");
@@ -755,6 +756,11 @@ describe("remote hook jobs", () => {
             retryAttempts: 0,
           });
           resume = must(waiting.dueAt, "wake demand");
+          for (let poll = 0; poll < 3; poll++) {
+            expect(await db.select().from(projectWebhookRegistrations)).toEqual([]);
+            resume = must((await run(resume)).dueAt, "continued wake demand");
+          }
+          expect(await db.select().from(projectWebhookRegistrations)).toEqual([]);
           expect(await reach(resume)).toBe(true);
           expect(transport).not.toHaveBeenCalled();
         }
@@ -782,6 +788,9 @@ describe("remote hook jobs", () => {
           }));
           const failed = await run(due);
           expect(failed.retryAttempts).toBe(1);
+          const leased = await db.select().from(projectWebhookRegistrations);
+          expect(leased).toHaveLength(1);
+          expect(leased[0]?.providerDispatchLeaseUntil).toBeInstanceOf(Date);
           const providerStart = must(failed.retryFirstFailedAt, "provider episode");
           expect(providerStart.getTime()).toBeGreaterThan(localStart.getTime());
           resume = new Date(localStart.getTime() + RETRY_GIVE_UP_MS + 1);
@@ -791,6 +800,7 @@ describe("remote hook jobs", () => {
             retryAttempts: 1,
             retryFirstFailedAt: providerStart,
           });
+          expect(await db.select().from(projectWebhookRegistrations)).toEqual(leased);
           await connectTestRuntime(db, runtimeId);
         }
         transport.mockImplementationOnce(async (...args) => ({
