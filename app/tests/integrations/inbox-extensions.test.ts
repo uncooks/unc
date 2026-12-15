@@ -3377,11 +3377,17 @@ describe("forge frozen ownership and enrichment seams", () => {
       expect(copy.payloadHash, fixture.event).toBe(next.payloadHash);
     }
   });
-  it.each(["deployment", "tag", "release"] as const)(
-    "routes normalized %s of a merge commit to its recorded owner",
-    async (kind) => {
+  it.each([
+    { kind: "deployment", evidence: "merge", owned: true },
+    { kind: "tag", evidence: "merge", owned: false },
+    { kind: "release", evidence: "merge", owned: false },
+    { kind: "tag", evidence: "tag", owned: true },
+    { kind: "release", evidence: "tag", owned: true },
+  ] as const)(
+    "routes normalized $kind of a commit with a $evidence record to its owner: $owned",
+    async ({ kind, evidence, owned }) => {
       const sha = "d".repeat(40);
-      await record();
+      await record(evidence === "tag" ? { kind: "tag", refName: "v1" } : {});
       client.resolveTagCommit.mockResolvedValue({ sha, annotated: true });
       if (kind === "release") await tag(sha);
       const raw: JsonObject =
@@ -3401,7 +3407,7 @@ describe("forge frozen ownership and enrichment seams", () => {
             kind === "tag" ? "push" : kind === "deployment" ? "deployment_status" : "release",
           ),
         ),
-      ).toEqual({ taskId: s.taskId });
+      ).toEqual(owned ? { taskId: s.taskId } : null);
     },
   );
   it.each(["ambiguous", "foreign repository", "foreign host", "unknown repository"] as const)(
@@ -3475,6 +3481,9 @@ describe("forge frozen ownership and enrichment seams", () => {
     });
     await record({ taskId: second.taskId });
     expect(await owner(lookup)).toEqual({ kind: "ambiguous", reason: "ambiguous_owner" });
+    // A merge record at the tagged commit never owns the tag.
+    expect(await owner({ ...lookup, tagName: "v1" })).toEqual({ kind: "owner", taskId: s.taskId });
+    expect(await owner({ ...lookup, tagName: "v2" })).toEqual({ kind: "none" });
   });
   it("records an applied merge exactly once and rejects a changed frozen repository before receipts", async () => {
     const terminal = await scaffoldTask(db, {
@@ -3698,6 +3707,16 @@ describe("forge frozen ownership and enrichment seams", () => {
       occurrenceKey: expect.any(String) as string,
       claimToken: null,
       dueAt: null,
+    });
+  });
+  it("never confirms a tag on a commit owned only by a merge record", async () => {
+    await record({ commitSha: FORGE_SHA });
+    const { job, claimed } = await tagJob();
+    await job.complete(claimed, await job.run(claimed));
+    expect(await db.select().from(codeOwnershipRecords)).toMatchObject([{ kind: "merge" }]);
+    expect((await db.select().from(forgeTagConfirmations))[0]).toMatchObject({
+      outcome: "unowned",
+      taskId: null,
     });
   });
   it("refuses an annotated event object whose peeled commit differs from the live owned tag", async () => {
