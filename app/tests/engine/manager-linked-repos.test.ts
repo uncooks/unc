@@ -965,7 +965,7 @@ async function convertLinkedFixture(db: TestDb, fixture: Scaffold) {
       );
       await db
         .update(accountIntegrations)
-        .set({ disabledAt: new Date() })
+        .set({ disabledAt: new Date(), disabledReason: "revoked" })
         .where(eq(accountIntegrations.id, oldWinner));
       return install("wake authority", "2020");
     },
