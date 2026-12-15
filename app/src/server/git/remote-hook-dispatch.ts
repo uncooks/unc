@@ -23,7 +23,11 @@ import {
   consumeRemoteHookDispatchLease,
 } from "@/server/db/provider-dispatch-lease";
 import { selectRuntimeForProviderOp } from "@/server/engine/runtime-pinning";
-import { clearExternalFailureCause, withExternalCause } from "@/server/external-failure";
+import {
+  clearExternalFailureCause,
+  ExternalAdmissionSupersededError,
+  withExternalCause,
+} from "@/server/external-failure";
 import { lockRuntimeAuthorityGates } from "@/server/runtime/authority-gate";
 import { CommandAckRejectedError, sendRuntimeCommand } from "@/server/runtime/commands";
 import { authorityForRuntime } from "@/server/runtime/connection";
@@ -382,6 +386,38 @@ async function lockHookAdmission(
         remote.webhookIntegrationId !== fence.credentialWitness.integrationId)
     )
       stale();
+    if (
+      target.provider === "github" &&
+      !deletionOwned &&
+      remote?.state === "attached" &&
+      remote.webhookId === op.webhookId &&
+      remote.webhookCutoverIntegrationId &&
+      remote.webhookSecret &&
+      !remote.webhookReplacementPendingAt &&
+      fence.credentialWitness.kind === "git_pat" &&
+      remote.webhookCredentialWitness?.kind === "git_pat" &&
+      remote.webhookCredentialWitness.integrationId === fence.credentialWitness.integrationId &&
+      !cleanup.providerDispatchStartedAt &&
+      (phase === "prepare" || phase === "reserve") &&
+      !(await remoteHasAppDelivery(tx, target))
+    ) {
+      const current = await requireRemoteSelection(tx, target, "webhook_admin").catch(
+        (error: Error) => {
+          if (!(error instanceof CoverageChangedError)) throw error;
+          return null;
+        },
+      );
+      if (
+        current?.anchor.kind === "pat" &&
+        current.anchor.slot &&
+        current.anchor.integrationId === fence.credentialWitness.integrationId
+      ) {
+        // Coverage can change after the job's DB-only check. Don't create a
+        // dispatch high-water for a hook that the same PAT can still own.
+        // An existing reservation conservatively requires normal cleanup.
+        throw new ExternalAdmissionSupersededError("owner");
+      }
+    }
   } else stale();
 
   const current = await remoteHookCredential(

@@ -1,5 +1,7 @@
 import { and, asc, eq, gt, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
+import { AccountDeletionStartedError } from "@/server/db/account-deletion-authority";
+import { describeDbError } from "@/server/db/error";
 import {
   accounts,
   integrationChangeEvents,
@@ -29,12 +31,17 @@ import {
 } from "@/server/scheduler/taskless-expiry";
 import { repositoryRuntimeWaitableSql } from "@/server/runtime/repository-reach";
 import { githubAppCandidatesSql, gitlabBotCandidatesSql } from "./connection-candidates";
-import { expireRemoteHookCleanup, type RemoteHookCleanupWorker } from "./remote-hook-cleanup";
+import {
+  cancelRestoredRemoteHookCleanup,
+  expireRemoteHookCleanup,
+  type RemoteHookCleanupWorker,
+} from "./remote-hook-cleanup";
 import { CoverageChangedError } from "./coverage-changed-error";
 import { isRuntimeAbsentError } from "./runtime-required";
 import { lockRemoteCoverage, requireRemoteSelection, type RemoteRef } from "./remote-connection";
 import type {
   RemoteHookCleanupApi,
+  RemoteHookCleanupTarget,
   RemoteHookCredentialWitness,
   RemoteHookRegistrationApi,
   RemoteHookTarget,
@@ -104,7 +111,7 @@ function refPredicate(ref: RemoteRef) {
   );
 }
 
-async function liveRemote(tx: Tx, ref: RemoteRef) {
+async function liveRemote(tx: Tx, ref: RemoteRef, lock: "share" | "no key update" = "share") {
   // Retirement/default writers take the project before the remote.
   const [project] = await tx
     .select({ id: projects.id })
@@ -116,7 +123,7 @@ async function liveRemote(tx: Tx, ref: RemoteRef) {
         isNull(projects.canvasDeletionStartedAt),
       ),
     )
-    .for("share");
+    .for(lock);
   if (!project) return null;
   const [remote] = await tx.select().from(remotes).where(refPredicate(ref)).for("no key update");
   return remote ?? null;
@@ -495,6 +502,106 @@ function liveClaim(row: Reconcile, now: Date) {
   );
 }
 
+function hookCleanupTarget(
+  remote: Remote,
+  target: RemoteHookTarget,
+): RemoteHookCleanupTarget | null {
+  const { webhookId, webhookCallbackUrl, webhookInstalledGeneration, webhookCredentialWitness } =
+    remote;
+  if (!webhookId || !webhookCallbackUrl || !webhookInstalledGeneration || !webhookCredentialWitness)
+    return null;
+  return {
+    target,
+    hookId: webhookId,
+    credentialWitness: webhookCredentialWitness,
+    installedGeneration: webhookInstalledGeneration,
+    callback: {
+      url: webhookCallbackUrl,
+      route:
+        new URL(webhookCallbackUrl).pathname ===
+        `/api/webhooks/${encodeURIComponent(target.projectId)}`
+          ? "legacy"
+          : "remote",
+    },
+  };
+}
+
+/** Coverage, project and remote are locked by the caller. Never take another worker's claim. */
+async function retainPatHook(
+  tx: Tx,
+  remote: Remote,
+  target: RemoteHookTarget,
+  credential: RemoteHookCredentialWitness,
+  claim?: Pick<Cleanup, "id" | "claimToken">,
+) {
+  if (
+    target.provider !== "github" ||
+    !remote.webhookCutoverIntegrationId ||
+    remote.webhookReplacementPendingAt ||
+    !remote.webhookSecret ||
+    credential.kind !== "git_pat" ||
+    remote.webhookRegistrarKind !== credential.kind ||
+    remote.webhookIntegrationId !== credential.integrationId
+  )
+    return false;
+  const installed = hookCleanupTarget(remote, target);
+  if (
+    !installed ||
+    installed.credentialWitness.kind !== credential.kind ||
+    installed.credentialWitness.integrationId !== credential.integrationId
+  )
+    return false;
+  // The cleanup helper also supports a conclusively denied bot delete. App
+  // restoration needs the stronger proof that no delete was ever reserved.
+  const [unsent] = await tx
+    .select({ id: cleanups.id })
+    .from(cleanups)
+    .where(
+      and(
+        eq(cleanups.accountId, target.accountId),
+        eq(cleanups.projectId, target.projectId),
+        eq(cleanups.remoteId, target.remoteId),
+        eq(cleanups.provider, target.provider),
+        eq(cleanups.hookId, installed.hookId),
+        eq(cleanups.forgeRepoId, target.forgeRepoId),
+        eq(cleanups.repoUrl, target.repoUrl),
+        eq(cleanups.callbackUrl, installed.callback.url),
+        sql`${cleanups.installedGeneration} = ${installed.installedGeneration}::uuid`,
+        sql`${cleanups.credentialWitness}->>'integrationId' = ${credential.integrationId}`,
+        sql`${cleanups.credentialWitness}->>'kind' = ${credential.kind}`,
+        isNull(cleanups.registrationId),
+        isNull(cleanups.providerDispatchStartedAt),
+        sql`(${cleanups.providerDispatchLeaseUntil} IS NULL OR ${cleanups.providerDispatchLeaseUntil} <= clock_timestamp())`,
+        isNull(cleanups.completedAt),
+        isNull(cleanups.deletionRequestId),
+        claim
+          ? and(
+              eq(cleanups.id, claim.id),
+              eq(cleanups.claimToken, claim.claimToken ?? ""),
+              sql`${cleanups.claimUntil} > clock_timestamp()`,
+            )
+          : undefined,
+      ),
+    )
+    .for("update");
+  if (!unsent) return false;
+  if (claim)
+    await tx
+      .update(cleanups)
+      .set({ claimToken: null, claimUntil: null })
+      .where(eq(cleanups.id, unsent.id));
+  if (!(await cancelRestoredRemoteHookCleanup(tx, installed))) {
+    // The claim release must never commit without the exact cancellation.
+    if (claim) throw new CoverageChangedError();
+    return false;
+  }
+  await tx
+    .update(remotes)
+    .set({ webhookCutoverIntegrationId: null, webhookSetupFailure: null })
+    .where(refPredicate(target));
+  return true;
+}
+
 async function prepareReconcile(
   db: AppDb,
   item: ClaimItem<Reconcile>,
@@ -514,11 +621,11 @@ async function prepareReconcile(
   if (!snapshot) return null;
   return db.transaction(async (tx) => {
     await lockRemoteCoverage(tx, snapshot.accountId);
-    const remote = await liveRemote(tx, {
-      ...snapshot,
-      projectId: row.projectId,
-      remoteId: row.remoteId,
-    });
+    const remote = await liveRemote(
+      tx,
+      { ...snapshot, projectId: row.projectId, remoteId: row.remoteId },
+      "no key update",
+    );
     const target = remote && targetOf(remote);
     if (!remote || !target) return null;
     const [current] = await tx
@@ -528,7 +635,10 @@ async function prepareReconcile(
       .for("update");
     if (!current) return null;
     const desired = await desiredHook(tx, remote, target);
-    if (desired.kind === "register") return { target, ...desired };
+    if (desired.kind === "register")
+      return (await retainPatHook(tx, remote, target, desired.credential))
+        ? null
+        : { target, ...desired };
     if (desired.kind === "none") return null;
     if (remote.webhookId) {
       const [owned] = await tx
@@ -536,26 +646,9 @@ async function prepareReconcile(
         .from(cleanups)
         .where(and(eq(cleanups.remoteId, remote.id), eq(cleanups.hookId, remote.webhookId)));
       if (!remote.webhookCutoverIntegrationId || !owned) {
-        if (
-          !remote.webhookCredentialWitness ||
-          !remote.webhookCallbackUrl ||
-          !remote.webhookInstalledGeneration
-        )
-          return { kind: "missing_hook_evidence" as const };
-        const url = remote.webhookCallbackUrl;
-        await cleanup.recordTarget(tx, {
-          target,
-          hookId: remote.webhookId,
-          credentialWitness: remote.webhookCredentialWitness,
-          installedGeneration: remote.webhookInstalledGeneration,
-          callback: {
-            url,
-            route:
-              new URL(url).pathname === `/api/webhooks/${encodeURIComponent(target.projectId)}`
-                ? "legacy"
-                : "remote",
-          },
-        });
+        const installed = hookCleanupTarget(remote, target);
+        if (!installed) return { kind: "missing_hook_evidence" as const };
+        await cleanup.recordTarget(tx, installed);
         wakeDueWorkJobs([jobs[2]]);
       }
     }
@@ -764,6 +857,36 @@ function cleanupTarget(row: Cleanup): RemoteHookTarget | null {
     : null;
 }
 
+async function retainBeforeCleanup(db: AppDb, row: Cleanup) {
+  if (
+    row.provider !== "github" ||
+    row.credentialWitness?.kind !== "git_pat" ||
+    !row.installedGeneration ||
+    row.providerDispatchStartedAt ||
+    row.registrationId ||
+    row.deletionRequestId
+  )
+    return false;
+  const target = cleanupTarget(row);
+  if (!target) return false;
+  return db.transaction(async (tx) => {
+    await lockRemoteCoverage(tx, row.accountId);
+    const remote = await liveRemote(tx, target, "no key update");
+    if (
+      !remote?.webhookCutoverIntegrationId ||
+      remote.gitProvider !== target.provider ||
+      remote.repoUrl !== target.repoUrl ||
+      remote.origin !== target.origin ||
+      remote.forgeRepoId !== target.forgeRepoId
+    )
+      return false;
+    const desired = await desiredHook(tx, remote, target);
+    return (
+      desired.kind === "register" && retainPatHook(tx, remote, target, desired.credential, row)
+    );
+  });
+}
+
 /** @public Installed only by the post-cutover scheduler. */
 export function createRemoteHookCleanupJob(
   db: AppDb,
@@ -776,7 +899,20 @@ export function createRemoteHookCleanupJob(
     concurrency: 2,
     planCases: () => [],
     claim: (connection, { limit, now }) => claimCleanup(connection, limit, now),
-    run: ({ row, now, expired }) => worker.run(db, row, now, expired),
+    async run({ row, now, expired }) {
+      try {
+        if (await retainBeforeCleanup(db, row)) return { next: null };
+      } catch (error) {
+        if (
+          error instanceof CoverageChangedError ||
+          error instanceof AccountDeletionStartedError ||
+          describeDbError(error)?.code === "55P03"
+        )
+          return wait(now);
+        throw error;
+      }
+      return worker.run(db, row, now, expired);
+    },
     async complete({ row, now }, outcome) {
       await worker.complete(db, row, outcome, now);
       // A token can rotate after dispatch but before the old failure parks its row.
