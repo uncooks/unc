@@ -6,6 +6,7 @@ import { outgoingWebhooksRouter } from "@/server/trpc/routers/outgoing-webhooks"
 import { linkedAccountsRouter } from "@/server/trpc/routers/linked-accounts";
 import { authRouter } from "@/server/trpc/routers/auth";
 import { accountGithubAppRouter } from "@/server/trpc/routers/account-github-app";
+import { accountGitPatRouter } from "@/server/trpc/routers/account-git-pat";
 import { accountGitlabBotRouter } from "@/server/trpc/routers/account-gitlab-bot";
 import { accountGitlabInstanceRouter } from "@/server/trpc/routers/account-gitlab-instance";
 import { loopRouter } from "@/server/trpc/routers/loop";
@@ -74,6 +75,7 @@ export const appRouter = router({
   accountMcp: accountMcpRouter,
   accountGithubApp: accountGithubAppRouter,
   accountGitlabBot: accountGitlabBotRouter,
+  accountGitPat: accountGitPatRouter,
   accountGitlabInstance: accountGitlabInstanceRouter,
   projectTransfer: projectTransferRouter,
   role: roleRouter,
