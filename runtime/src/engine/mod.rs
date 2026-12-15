@@ -17515,28 +17515,26 @@ esac
     async fn clean_worktree_captures_only_a_retained_context_at_its_generation() {
         for (retained_generation, queued) in [(2, 0), (3, 1)] {
             let repos = tempfile::tempdir().unwrap();
-            let (engine, wt) = clean_worktree_fixture(&repos, "agent-1");
-            for args in [
-                &["init", "-q", "-b", "main"][..],
-                &[
-                    "-c",
-                    "user.name=t",
-                    "-c",
-                    "user.email=t@example.test",
-                    "commit",
-                    "-q",
-                    "--allow-empty",
-                    "-m",
-                    "base",
-                ],
-            ] {
-                let status = std::process::Command::new("git")
-                    .args(args)
-                    .current_dir(&wt)
-                    .status()
-                    .unwrap();
-                assert!(status.success());
-            }
+            let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
+            let (source, base) = init_expected_parent_repo();
+            let selected = initialize_command_test_store(
+                &engine,
+                "https://example.com/o/clean-capture",
+                source.path(),
+            );
+            let wt = selected.worktree_path(&AgentId::new("agent-1")).unwrap();
+            let branch = "cleanup-fixture";
+            std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+            worktree::worktree_add_exact_start_branch(
+                &selected.layout.bare_path(),
+                &wt,
+                branch,
+                &base,
+                false,
+            )
+            .unwrap();
+            std::fs::create_dir(wt.join("target")).unwrap();
+            std::fs::write(wt.join("target/huge.rlib"), b"artifact").unwrap();
             let snapshots = engine.signal_sender().snapshots.clone();
             snapshots
                 .configure(
@@ -17553,7 +17551,7 @@ esac
                     Some(retained_generation),
                     Some(uuid::Uuid::new_v4()),
                     Some(&wt.canonicalize().unwrap()),
-                    Some("main"),
+                    Some(branch),
                     None,
                 )
                 .unwrap();
