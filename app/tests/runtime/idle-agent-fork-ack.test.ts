@@ -32,6 +32,7 @@ import {
 } from "@/server/runtime/protocol";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { buildMcpSession } from "../helpers/fixtures";
+import { seedVerifiedGitTaskAgents } from "../helpers/verified-git-execution";
 import { seedIdleDreamTask, restDreamAgents, dreamAgent } from "../helpers/idle-dream-wake";
 import { startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
 import { signalEnvelope, activeAgentsSignal, TEST_STREAM_EPOCH } from "../helpers/runtime-signal";
@@ -62,6 +63,7 @@ describe("rested fork source Idle receipt ACK", () => {
       const acked = new Set<string>();
       const live = new Set([String(s.coordinator.id)]);
       try {
+        await seedVerifiedGitTaskAgents(db, s);
         await db
           .update(runtimes)
           .set({
