@@ -267,6 +267,7 @@ export const inputInterruptPayloadSchema = z
   .object({
     pendingInputId: z.string().min(1),
     nudgeKind: z.string().min(1).optional(),
+    /** Ignored. Effects already armed may carry it, and the schema is strict. */
     consultationOnly: z.boolean().optional(),
   })
   .strict();

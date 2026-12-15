@@ -1976,7 +1976,7 @@ export const e2eRouter = router({
             targetAgentId: coordinator.id,
             kind: input.kind,
             payload: input.text,
-            dispatchGuard: { kind: "nudge", nudgeKind: input.kind, consultationOnly: true },
+            dispatchGuard: { kind: "nudge", nudgeKind: input.kind },
           },
           { emit: { kind: input.kind } },
         ),

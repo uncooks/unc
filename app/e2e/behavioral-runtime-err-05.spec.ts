@@ -17,7 +17,7 @@ import { PLAN_APPROVED } from "./helpers/behavioral-programs";
 import { withBehavioralRuntime } from "./helpers/behavioral-runtime";
 
 const WORKER = "dev_2";
-const REMINDER = /^You have \d+ incomplete todo\(s\) and appear idle\./;
+const REMINDER = "You have incomplete todos and appear idle.";
 const NOTICE = "Worker dev_2 state → errored: Stuck in a loop";
 
 test("ERR-05 Nudge loops", async ({ page }, info) => {
@@ -28,7 +28,7 @@ test("ERR-05 Nudge loops", async ({ page }, info) => {
     await client.project.update.mutate({ id: projectId, memoryEnabled: false });
     const reminders = async (handle: string) =>
       (await readAgentPrompts(fixture.fakeAgentDir, fixture.branch(handle))).filter((row) =>
-        REMINDER.test(row.promptText ?? ""),
+        (row.promptText ?? "").startsWith(REMINDER),
       );
     const todos = async () => (await client.task.todoSlice.query(evidence.state.owner)).todos;
     const tripped = async (handle: string) => {
