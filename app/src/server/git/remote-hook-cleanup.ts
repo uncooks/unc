@@ -84,6 +84,7 @@ export type RemoteHookRetirementStatus =
 
 const CLEANUP_LEASE_MS = 180_000;
 const WAIT_RUNTIME_MS = 5000;
+const MARKER_UNCONFIRMED = "hook_registration_unconfirmed";
 const clock = sql`date_trunc('milliseconds', clock_timestamp())`;
 const expired = (until: typeof cleanups.claimUntil) =>
   or(isNull(until), lte(until, sql`clock_timestamp()`));
@@ -584,6 +585,7 @@ export async function cancelRestoredRemoteHookCleanup(
         sql`${cleanups.installedGeneration} IS NOT DISTINCT FROM ${input.installedGeneration}::uuid`,
         sql`${cleanups.credentialWitness}->>'integrationId' = ${input.credentialWitness.integrationId}`,
         sql`${cleanups.credentialWitness}->>'kind' = ${input.credentialWitness.kind}`,
+        isNull(cleanups.registrationId),
         isNull(cleanups.deletionRequestId),
         isNull(cleanups.completedAt),
         expired(cleanups.claimUntil),
@@ -629,7 +631,7 @@ function frozenTarget(remote: Remote, row: RemoteHookCleanupRow): RemoteHookClea
 }
 
 // A resolved marker must be persisted as a separate exact known-ID target before deleting.
-type CleanupOutcome = DueWorkOutcome & { recoveredHookId?: string | null };
+type CleanupOutcome = DueWorkOutcome & { recoveredHookId?: string };
 
 function accessError(error: Error) {
   return (
@@ -714,7 +716,10 @@ export function createRemoteHookCleanup(deps: {
       }
       if (operation.type === "findWebhookRegistration") {
         const result = await deps.dispatch.send(db, { fence, operation });
-        return { next: null, recoveredHookId: result.id };
+        // The editable registration marker can disappear without the hook disappearing.
+        return result.id
+          ? { next: null, recoveredHookId: result.id }
+          : { retryable: MARKER_UNCONFIRMED };
       }
       const result = await deps.dispatch.send(db, { fence, operation });
       // A 404 or callback mismatch is not proof of deletion, even for hard deletion.
@@ -792,9 +797,9 @@ export function createRemoteHookCleanup(deps: {
           return;
         }
         if (current.registrationId) {
-          if (outcome.recoveredHookId === undefined)
-            throw new Error("Marker recovery requires a confirmed result");
-          if (outcome.recoveredHookId && outcome.recoveredHookId !== owner.remote.webhookId) {
+          if (!outcome.recoveredHookId)
+            throw new Error("Marker recovery requires a confirmed hook ID");
+          if (outcome.recoveredHookId !== owner.remote.webhookId) {
             await recordRemoteHookCleanupTarget(
               tx,
               {
@@ -839,7 +844,12 @@ export function createRemoteHookCleanup(deps: {
       const decision = report
         ? await failure.settle(tx, report, cleanupWorkOwner(current), state, at)
         : retryAfterFailure(state, at);
-      const refusal = outcome.error ? failureOf(outcome.error, current).manual : null;
+      const refusal =
+        current.registrationId && outcome.retryable === MARKER_UNCONFIRMED
+          ? "registration_unconfirmed"
+          : outcome.error
+            ? failureOf(outcome.error, current).manual
+            : null;
       // Preserve unfinished ownership without demanding a runtime. Exact credential
       // changes or an explicit cause reset can rearm this row; manual refusals cannot.
       const externallyParked =
@@ -863,7 +873,9 @@ export function createRemoteHookCleanup(deps: {
           ref.remoteId,
           current.repoUrl,
           current.hookId,
-          outcome.retryable,
+          outcome.retryable === MARKER_UNCONFIRMED
+            ? "Hook registration is unconfirmed: no exact marker found"
+            : outcome.retryable,
           at,
         );
         await clearInstalled(tx, ref, current);
@@ -1002,7 +1014,12 @@ export function createRemoteHookCleanup(deps: {
       if (claim) {
         const { row, now } = claim;
         const outcome = row.manualBlock
-          ? { retryable: "hook_cleanup_exhausted" }
+          ? {
+              retryable:
+                row.registrationId && row.manualBlock.code === "registration_unconfirmed"
+                  ? MARKER_UNCONFIRMED
+                  : "hook_cleanup_exhausted",
+            }
           : await run(db, row, now);
         await complete(db, row, outcome, now);
       }

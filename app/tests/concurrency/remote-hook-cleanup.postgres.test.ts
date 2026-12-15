@@ -147,7 +147,7 @@ describePostgres("remote hook cleanup and retirement", () => {
     });
   }
 
-  async function tick(remoteId: string) {
+  async function tick(remoteId: string, hookId?: string) {
     const now = await dueWorkTime(owner.db);
     const [claimed] = await owner.db
       .update(projectHookCleanups)
@@ -156,12 +156,34 @@ describePostgres("remote hook cleanup and retirement", () => {
         claimUntil: new Date(now.getTime() + 180_000),
       })
       .where(
-        and(eq(projectHookCleanups.remoteId, remoteId), isNull(projectHookCleanups.completedAt)),
+        and(
+          eq(projectHookCleanups.remoteId, remoteId),
+          isNull(projectHookCleanups.completedAt),
+          hookId ? eq(projectHookCleanups.hookId, hookId) : undefined,
+        ),
       )
       .returning();
     if (!claimed) throw new Error("Expected cleanup claim");
     const result = await service.worker.run(owner.db, claimed, now);
     await service.worker.complete(owner.db, claimed, result, now);
+  }
+
+  async function seedUnknownGitlabAttempt(input: RemoteHookCleanupTarget) {
+    const id = randomUUID();
+    const { target } = input;
+    await owner.db.insert(projectWebhookRegistrations).values({
+      id,
+      projectId,
+      remoteId: target.remoteId,
+      forgeRepoId: target.forgeRepoId,
+      repoUrl: target.repoUrl,
+      provider: target.provider,
+      callbackUrl: input.callback.url,
+      credentialWitness,
+      state: "unknown",
+      providerDispatchStartedAt: dbNow(),
+    });
+    return id;
   }
 
   beforeEach(async () => {
@@ -394,10 +416,21 @@ describePostgres("remote hook cleanup and retirement", () => {
       { registrationId: attemptId, hookId: `registration:${attemptId}` },
     ]);
 
+    recovered = "39";
     await tick(ref.remoteId);
     expect(attempts.at(-1)?.operation).toMatchObject({
       type: "findWebhookRegistration",
       registrationId: attemptId,
+    });
+    expect(await owner.db.transaction((tx) => service.retirementStatus(tx, ref))).toEqual({
+      kind: "pending",
+      notBefore: null,
+    });
+    await tick(ref.remoteId, "39");
+    expect(attempts.at(-1)?.operation).toMatchObject({
+      type: "deleteWebhook",
+      webhookId: "39",
+      expectedRepositoryId: "71",
     });
     await owner.db.transaction(async (tx) => {
       expect(await service.retirementStatus(tx, ref)).toEqual({ kind: "settled" });
@@ -408,6 +441,92 @@ describePostgres("remote hook cleanup and retirement", () => {
       .from(projectGitRemotes)
       .where(eq(projectGitRemotes.id, ref.remoteId));
     expect(remote?.state).toBe("retired");
+  });
+
+  it("keeps retirement blocked when an unconfirmed GitLab create has no marker match", async () => {
+    const attemptId = await seedUnknownGitlabAttempt(a);
+    const marker = `registration:${attemptId}`;
+    await owner.db.transaction((tx) => service.beginRetirement(tx, a.target));
+    await tick(a.target.remoteId, a.hookId);
+    await tick(a.target.remoteId, marker);
+
+    const [row] = await owner.db
+      .select()
+      .from(projectHookCleanups)
+      .where(
+        and(
+          eq(projectHookCleanups.remoteId, a.target.remoteId),
+          eq(projectHookCleanups.hookId, marker),
+        ),
+      );
+    expect(row).toMatchObject({
+      completedAt: null,
+      outcome: null,
+      dueAt: null,
+      registrationId: attemptId,
+      retryLastError: "hook_registration_unconfirmed",
+      manualBlock: { code: "registration_unconfirmed" },
+    });
+    expect(await owner.db.transaction((tx) => service.retirementStatus(tx, a.target))).toEqual({
+      kind: "manual",
+      block: row?.manualBlock,
+      owner: { kind: "cleanup", cleanupId: row?.id },
+    });
+    expect(attempts.map(({ operation }) => operation.type)).toEqual([
+      "deleteWebhook",
+      "findWebhookRegistration",
+    ]);
+  });
+
+  it("audits an unconfirmed GitLab create on hard deletion rather than cancelling its marker", async () => {
+    const attemptId = await seedUnknownGitlabAttempt(a);
+    const marker = `registration:${attemptId}`;
+    await owner.db
+      .insert(hardDeletionRequests)
+      .values({ id: projectId, kind: "project", projectId, accountId });
+    await owner.db
+      .update(projects)
+      .set({ canvasDeletionStartedAt: dbNow() })
+      .where(eq(projects.id, projectId));
+    const input = { accountId, projectId, requestId: projectId };
+    expect((await service.teardownForDeletion(owner.db, input)).settled).toBe(false);
+    expect((await service.teardownForDeletion(owner.db, input)).settled).toBe(true);
+    expect((await service.teardownForDeletion(owner.db, input)).settled).toBe(true);
+    const [row] = await owner.db
+      .select()
+      .from(projectHookCleanups)
+      .where(
+        and(
+          eq(projectHookCleanups.remoteId, a.target.remoteId),
+          eq(projectHookCleanups.hookId, marker),
+        ),
+      );
+    expect(row).toMatchObject({
+      outcome: "gave_up",
+      deletionRequestId: projectId,
+      registrationId: attemptId,
+      retryLastError: "hook_registration_unconfirmed",
+    });
+    expect(row?.orphanReportedAt).toBeInstanceOf(Date);
+    const [request] = await owner.db
+      .select()
+      .from(hardDeletionRequests)
+      .where(eq(hardDeletionRequests.id, projectId));
+    expect(request?.abandonedHooks).toMatchObject([
+      {
+        projectId,
+        remoteId: a.target.remoteId,
+        hookId: marker,
+        repoUrl: a.target.repoUrl,
+        reason: "Hook registration is unconfirmed: no exact marker found",
+      },
+    ]);
+    expect(
+      attempts.filter(({ operation }) => operation.type === "findWebhookRegistration"),
+    ).toHaveLength(1);
+    expect(await owner.db.transaction((tx) => service.settledForDeletion(tx, [projectId]))).toBe(
+      true,
+    );
   });
 
   it("transfers a reconcile restore attempt without granting restore authority to cleanup", async () => {
