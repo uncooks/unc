@@ -21,6 +21,7 @@ import {
   runtimes,
   tasks,
   taskEffects,
+  schedulerWakeups,
   accountIntegrations,
   accountIntegrationProjects,
   mcpConfigDeliveries,
@@ -287,6 +288,197 @@ describe("durable runtime signal receipts", () => {
       .leftJoin(runtimeStateStreamCursors, eq(runtimeStateStreamCursors.runtimeId, runtimes.id))
       .where(eq(runtimes.id, runtimeId));
     expect(afterCollision?.sequence).toBe(1);
+  });
+
+  it("clears resource usage on a new PID and on exit, but keeps it on same-PID confirmation", async () => {
+    const { db, scaffold, streamEpoch, spawnIncarnationId, turnEpoch, ctx } = await setup();
+    const id = scaffold.coordinator.id;
+    const owner = { agentId: String(id), streamEpoch, executionGeneration: 0, spawnIncarnationId };
+    const send = (signal: RuntimeSignal) =>
+      handleRuntimeSignal(signal, { ...ctx, signalId: crypto.randomUUID() });
+    const row = async () => (await db.select().from(agents).where(eq(agents.id, id)))[0];
+    const spawn = {
+      ...owner,
+      type: "AgentSpawned",
+      stateSequence: 1,
+      pid: 1234,
+      worktreePath: "/tmp/receipt",
+    } as const;
+    expect(await send(spawn)).toMatchObject({ ack: "completed" });
+    expect(
+      await send({
+        ...owner,
+        turnEpoch,
+        type: "AgentStateChanged",
+        stateSequence: 2,
+        state: { newState: "working" },
+        rssBytes: 100,
+      }),
+    ).toMatchObject({ ack: "completed" });
+    expect(await row()).toMatchObject({ resourceUsage: { rssBytes: 100, cpuPercent: null } });
+    expect(await send({ ...spawn, stateSequence: 3 })).toMatchObject({ ack: "completed" });
+    expect(await row()).toMatchObject({
+      pid: 1234,
+      resourceUsage: { rssBytes: 100, cpuPercent: null },
+    });
+    expect(await send({ ...spawn, stateSequence: 4, pid: 4321 })).toMatchObject({
+      ack: "completed",
+    });
+    expect(await row()).toMatchObject({ pid: 4321, resourceUsage: null });
+    await db
+      .update(agents)
+      .set({ resourceUsage: { rssBytes: 200, cpuPercent: 0 } })
+      .where(eq(agents.id, id));
+    expect(
+      await send({
+        ...owner,
+        type: "AgentExited",
+        stateSequence: 5,
+        exitCode: 0,
+        signal: null,
+        exitReason: "stopped",
+      }),
+    ).toMatchObject({ ack: "completed" });
+    expect(await row()).toMatchObject({ pid: null, resourceUsage: null });
+  });
+
+  it.each([
+    ["working", { newState: "working" }],
+    ["idle", { newState: "idle" }],
+    ["errored", { newState: "errored", errorType: "overloaded" }],
+  ] as const)(
+    "treats a marked %s state as only a sample, even from a past turn",
+    async (state, reported) => {
+      const { db, scaffold, runtimeId, streamEpoch, spawnIncarnationId, turnEpoch, ctx } =
+        await setup();
+      const agentId = scaffold.coordinator.id;
+      const agentWhere = eq(agents.id, agentId);
+      const taskWhere = eq(tasks.id, scaffold.taskId);
+      await db.update(agents).set({ pid: 1234, state }).where(agentWhere);
+      await seedAgentLifecycleProjection(db, agentId);
+      const row = async () => (await db.select().from(agents).where(agentWhere))[0];
+      const task = async () => (await db.select().from(tasks).where(taskWhere))[0];
+      const journal = () => db.select().from(events).where(eq(events.taskId, scaffold.taskId));
+      const before = await row();
+      const beforeTask = await task();
+      const beforeEvents = await journal();
+      const beforeEffects = await db
+        .select()
+        .from(taskEffects)
+        .where(eq(taskEffects.taskId, scaffold.taskId));
+      const beforeWakeups = await db.select().from(schedulerWakeups);
+      const signal = {
+        type: "AgentStateChanged",
+        agentId: String(agentId),
+        state: reported,
+        streamEpoch,
+        stateSequence: 1,
+        executionGeneration: 0,
+        spawnIncarnationId,
+        turnEpoch: turnEpoch - 1,
+        resourceRefresh: true,
+        rssBytes: 0,
+        cpuPercent: 0,
+      } as const;
+      expect(await handleRuntimeSignal(signal, ctx)).toMatchObject({ ack: "completed" });
+      expect(await row()).toEqual({
+        ...before,
+        resourceUsage: { rssBytes: 0, cpuPercent: 0 },
+        runtimeStreamEpoch: streamEpoch,
+        runtimeStreamSequence: 1,
+      });
+      const after = await task();
+      expect(after?.updatedAt).toEqual(beforeTask?.updatedAt);
+      expect(await journal()).toEqual(beforeEvents);
+      expect(
+        await db.select().from(taskEffects).where(eq(taskEffects.taskId, scaffold.taskId)),
+      ).toEqual(beforeEffects);
+      expect(await db.select().from(schedulerWakeups)).toEqual(beforeWakeups);
+      expect(await handleRuntimeSignal(signal, ctx)).toMatchObject({ ack: "replayed" });
+      const [receipt] = await db
+        .select()
+        .from(runtimeSignalReceipts)
+        .where(
+          and(
+            eq(runtimeSignalReceipts.signalId, ctx.signalId),
+            eq(runtimeSignalReceipts.runtimeId, runtimeId),
+          ),
+        );
+      expect(receipt).toMatchObject({ result: "completed", stateSequence: 1 });
+      for (const [sequence, change] of [
+        [2, { executionGeneration: 1 }],
+        [3, { spawnIncarnationId: crypto.randomUUID() }],
+      ] as const) {
+        expect(
+          await handleRuntimeSignal(
+            { ...signal, ...change, stateSequence: sequence, rssBytes: 9 },
+            {
+              ...ctx,
+              signalId: crypto.randomUUID(),
+            },
+          ),
+        ).toMatchObject({ ack: "completed" });
+      }
+      expect(await row()).toMatchObject({
+        resourceUsage: { rssBytes: 0, cpuPercent: 0 },
+        runtimeStreamSequence: 1,
+      });
+      await db.update(agents).set({ pid: null, resourceUsage: null }).where(agentWhere);
+      expect(
+        await handleRuntimeSignal(
+          { ...signal, stateSequence: 4, rssBytes: 99 },
+          {
+            ...ctx,
+            signalId: crypto.randomUUID(),
+          },
+        ),
+      ).toMatchObject({ ack: "completed" });
+      expect(await row()).toMatchObject({ resourceUsage: null, runtimeStreamSequence: 1 });
+    },
+  );
+
+  it("rolls back a refresh sample and its watermark with the receipt", async () => {
+    const { db, scaffold, streamEpoch, spawnIncarnationId, turnEpoch, ctx } = await setup();
+    const whereAgent = eq(agents.id, scaffold.coordinator.id);
+    await db.update(agents).set({ pid: 1234 }).where(whereAgent);
+    const signal = {
+      type: "AgentStateChanged",
+      streamEpoch,
+      stateSequence: 1,
+      agentId: String(scaffold.coordinator.id),
+      executionGeneration: 0,
+      spawnIncarnationId,
+      turnEpoch,
+      state: { newState: "idle" },
+      resourceRefresh: true,
+      rssBytes: 128,
+    } as const;
+    const transaction = db.transaction.bind(db);
+    const failed = vi.spyOn(db, "transaction").mockImplementationOnce((run, config) =>
+      transaction(async (tx) => {
+        await run(tx);
+        const [row] = await tx.select().from(agents).where(whereAgent);
+        expect(row).toMatchObject({
+          resourceUsage: { rssBytes: 128, cpuPercent: null },
+          runtimeStreamSequence: 1,
+        });
+        throw new Error("force receipt rollback");
+      }, config),
+    );
+    try {
+      await expect(handleRuntimeSignal(signal, ctx)).rejects.toThrow("force receipt rollback");
+    } finally {
+      failed.mockRestore();
+    }
+    const [row] = await db.select().from(agents).where(whereAgent);
+    expect(row).toMatchObject({ resourceUsage: null, runtimeStreamSequence: null });
+    expect(
+      await db
+        .select()
+        .from(runtimeSignalReceipts)
+        .where(eq(runtimeSignalReceipts.signalId, ctx.signalId)),
+    ).toHaveLength(0);
+    expect(await handleRuntimeSignal(signal, ctx)).toMatchObject({ ack: "completed" });
   });
 
   it.each([
@@ -672,6 +864,7 @@ describe("durable runtime signal receipts", () => {
         spawnIncarnationId,
         turnEpoch,
         state: { newState: "working" },
+        rssBytes: 42,
       },
       { ...ctx, signalId: crypto.randomUUID() },
     );
@@ -683,7 +876,7 @@ describe("durable runtime signal receipts", () => {
         .where(and(eq(events.taskId, scaffold.taskId), eq(events.eventType, "SubagentMessage"))),
     ).toHaveLength(0);
     const [agent] = await db.select().from(agents).where(eq(agents.id, scaffold.coordinator.id));
-    expect(agent?.state).toBe("idle");
+    expect(agent).toMatchObject({ state: "idle", resourceUsage: null });
   });
 
   it("reclaims a pending nonordered receipt before completing transcript and usage atomically", async () => {

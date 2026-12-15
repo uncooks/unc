@@ -540,6 +540,22 @@ export class TaskEntityMutationBoundary {
 
   /** Usage patches only the agent slice, while preserving the entity fence. */
   async publishUsageInTransaction(tx: Tx, taskId: string): Promise<TaskEntityMutationCommit<null>> {
+    return this.#publishAgentPartInTransaction(tx, taskId, "usage");
+  }
+
+  /** A process sample only patches agent status, without running task work. */
+  async publishAgentStatusInTransaction(
+    tx: Tx,
+    taskId: string,
+  ): Promise<TaskEntityMutationCommit<null>> {
+    return this.#publishAgentPartInTransaction(tx, taskId, "status");
+  }
+
+  async #publishAgentPartInTransaction(
+    tx: Tx,
+    taskId: string,
+    part: "usage" | "status",
+  ): Promise<TaskEntityMutationCommit<null>> {
     const [owner] = await tx
       .select({ projectId: tasks.projectId, cardChangeSeq: tasks.cardChangeSeq })
       .from(tasks)
@@ -558,7 +574,7 @@ export class TaskEntityMutationBoundary {
       taskId,
       before.entity.kind,
       before.agentPart,
-      ["usage"],
+      [part],
     );
     // Nothing a subscriber renders moved: no version, no frame.
     if (patch === null) return { value: null, installs: [] };
@@ -585,7 +601,7 @@ export class TaskEntityMutationBoundary {
     ];
     for (const install of installs)
       this.#prepareInstall(tx, install, version, staged?.version ?? before.entity.version, before, [
-        "agents.usage",
+        `agents.${part}`,
       ]);
     this.#collectInstalls(tx, installs);
     return { value: null, installs };

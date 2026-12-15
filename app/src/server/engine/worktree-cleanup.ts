@@ -1,3 +1,4 @@
+import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { endedSpawnReservationValues } from "@/server/engine/spawn-reservation";
 import { z } from "zod";
 import { defineDispatchPolicy } from "@/server/runtime/dispatch-policy";
@@ -487,6 +488,7 @@ export async function cleanupTaskWorktrees(
             state: "unknown",
             pid: null,
             worktreePath: "",
+            ...clearResourceUsageOnProcessChange({ pid: null }),
             devServerId: null,
             devServerUrl: null,
             playwrightSessions: null,
@@ -850,6 +852,7 @@ export async function cleanupTaskWorktreeEffect(
           ...endedSpawnReservationValues(),
           state: "unknown",
           pid: null,
+          ...clearResourceUsageOnProcessChange({ pid: null }),
           // Blanking the path is a statement that the directory is gone, which is
           // what every closure that arms this effect means to do.
           worktreePath: "",

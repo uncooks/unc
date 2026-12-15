@@ -310,12 +310,18 @@ async function fixture(
 let nextSignalSequence = 1;
 
 /** Deliver one `AgentStateChanged` exactly as a runtime would. */
-async function signal(f: Fixture, state: Record<string, string | number>, agentId?: number) {
+async function signal(
+  f: Fixture,
+  state: Record<string, string | number>,
+  agentId?: number,
+  sample?: { rssBytes: number; cpuPercent?: number },
+) {
   await handleRuntimeSignal(
     identifiedRuntimeSignal({
       type: "AgentStateChanged",
       agentId: String(agentId ?? f.agentId),
       state,
+      ...sample,
     }),
     testSignalContext({
       runtimeId: f.runtimeId,
@@ -2470,10 +2476,22 @@ describe("a classification that improves mid-failure", () => {
 
     // A third frame repeating the same kind is a repaint or a reconnect. It
     // charges nothing, so a flapping runtime stays bounded by the cap.
-    await signal(f, OVERLOADED);
+    const readTask = async () =>
+      (await f.db.select().from(tasks).where(eq(tasks.id, f.s.taskId)))[0];
+    const presentation = () =>
+      f.db
+        .select()
+        .from(events)
+        .where(and(eq(events.taskId, f.s.taskId), eq(events.eventType, "AgentStateChanged")));
+    const taskBefore = await readTask();
+    const eventsBefore = await presentation();
+    await signal(f, OVERLOADED, undefined, { rssBytes: 1024 });
     const repeated = await row(f);
     expect(repeated.restartAttempts).toBe(1);
     expect(repeated.retryNotBefore?.getTime()).toBe(marker.getTime());
+    expect(repeated.resourceUsage).toEqual({ rssBytes: 1024, cpuPercent: null });
+    expect(await presentation()).toEqual(eventsBefore);
+    expect((await readTask())?.updatedAt).toEqual(taskBefore?.updatedAt);
   });
 });
 
