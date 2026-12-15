@@ -1,4 +1,7 @@
 import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
+import { terminalTeardownBackfillKey } from "./terminal-teardown-backfill";
+import { isTerminalTeardownBackfillProjectionOrigin } from "@/server/task-state/effects/pre-execution";
+import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
 import { isSpawnFailureFence } from "@/lib/agent-error-kind";
 import { settlePendingAcceptanceOnAttemptExit } from "@/server/engine/result-accept-outcome-notice";
 import { readTaskExecutionPaused } from "@/server/task-state/pause-policy";
@@ -190,7 +193,7 @@ import {
   type TaskLifecycleCommandResult,
 } from "@/server/task-state/terminal-writers";
 import type { Tx } from "@/server/task-state/tx";
-import { and, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import crypto from "node:crypto";
 import { ulid } from "ulid";
 import {
@@ -1236,14 +1239,21 @@ async function successfulFollowupDisposition(
   closureEventId: string,
   task: typeof tasks.$inferSelect,
   agent: typeof agents.$inferSelect,
+  recovery: Awaited<ReturnType<typeof readCodeTargetRecoveryClosedOwner>> = null,
 ): Promise<{
   ready: boolean;
   reuseRetainedScratch: boolean;
 }> {
   const taskId = task.id;
-  const [effects, taskAgents, terminationEvents] = await Promise.all([
+  const originKey = `lifecycle:${closureEventId}`;
+  const recoveryCycle = recovery?.closedEventId === closureEventId ? recovery.cycle : null;
+  const [rows, taskAgents, terminationEvents] = await Promise.all([
     db
       .select({
+        taskId: taskEffects.taskId,
+        originKey: taskEffects.originKey,
+        originCycle: taskEffects.originCycle,
+        lastError: taskEffects.lastError,
         target: taskEffects.target,
         effectKind: taskEffects.effectKind,
         state: taskEffects.state,
@@ -1255,9 +1265,27 @@ async function successfulFollowupDisposition(
       .from(taskEffects)
       .where(
         and(
-          eq(taskEffects.originKey, `lifecycle:${closureEventId}`),
           eq(taskEffects.taskId, taskId),
-          inArray(taskEffects.effectKind, ["runtime_stop", "worktree_cleanup"]),
+          or(
+            and(
+              eq(taskEffects.originKey, originKey),
+              inArray(taskEffects.effectKind, ["runtime_stop", "worktree_cleanup"]),
+            ),
+            recoveryCycle === null
+              ? undefined
+              : and(
+                  eq(taskEffects.originCycle, recoveryCycle),
+                  or(
+                    and(
+                      eq(taskEffects.originKey, originKey),
+                      eq(taskEffects.effectKind, "db_repair"),
+                      eq(taskEffects.target, taskId),
+                      sql`${taskEffects.payload}->>'repairKey' = ${terminalTeardownBackfillKey(taskId)}`,
+                    ),
+                    eq(taskEffects.effectKind, "worktree_cleanup"),
+                  ),
+                ),
+          ),
         ),
       ),
     db.select().from(agents).where(eq(agents.taskId, taskId)),
@@ -1271,6 +1299,16 @@ async function successfulFollowupDisposition(
         ),
       ),
   ]);
+  const continuation = rows.find((row) => row.effectKind === "db_repair");
+  if (continuation && continuation.state !== "succeeded") {
+    return { ready: false, reuseRetainedScratch: false };
+  }
+  const effects = rows.filter(
+    (row) =>
+      row.effectKind !== "db_repair" &&
+      (row.originKey === originKey ||
+        (continuation && isTerminalTeardownBackfillProjectionOrigin(row))),
+  );
   const effectsByOwner = new Map<string, typeof effects>();
   const ownersById = new Map(taskAgents.map((owner) => [String(owner.id), owner]));
   for (const effect of effects) {
@@ -1309,13 +1347,35 @@ async function successfulFollowupDisposition(
     owner.worktreePath.length > 0 ||
     owner.pid !== null ||
     (owner.state !== "unknown" && owner.state !== "errored");
-  const everyOwnerReady = taskAgents.every((owner) => {
-    const ownerEffects = effectsByOwner.get(String(owner.id)) ?? [];
-    if (ownerEffects.length === 0) return !ownerNeedsDisposition(owner);
-    return ownerEffects.every((effect) => effect.state === "succeeded");
-  });
+  // A deleted runtime cannot supply a removal receipt. Only the witnessed
+  // code-target recovery can start fresh after this exact owner retires.
+  const settledForFollowup = (effect: (typeof effects)[number]) => {
+    if (effect.state === "succeeded") return true;
+    if (
+      recoveryCycle === null ||
+      effect.originCycle !== recoveryCycle ||
+      effect.effectKind !== "worktree_cleanup" ||
+      effect.state !== "dead" ||
+      effect.lastError !== "source_runtime_deleted"
+    )
+      return false;
+    const owner = ownersById.get(effect.target);
+    const payload = EFFECT_INTENT_SPECS.worktree_cleanup.payloadSchema.safeParse(effect.payload);
+    return (
+      owner?.runtimeId === null &&
+      owner.state === "unknown" &&
+      owner.pid === null &&
+      payload.success &&
+      owner.worktreePath === payload.data.worktreePath &&
+      owner.executionGeneration === payload.data.executionGeneration &&
+      owner.turnIncarnationId === payload.data.spawnIncarnationId
+    );
+  };
+  const everyOwnerCovered = taskAgents.every(
+    (owner) => effectsByOwner.has(String(owner.id)) || !ownerNeedsDisposition(owner),
+  );
   const everyEffectReady = effects.every((effect) => {
-    if (effect.state !== "succeeded") return false;
+    if (!settledForFollowup(effect)) return false;
     if (effect.effectKind !== "runtime_stop") return true;
     const { runtimeId, executionGeneration, spawnIncarnationId } = resolveRuntimeOwner(effect);
     if (runtimeId === null || executionGeneration === null || spawnIncarnationId === null) {
@@ -1355,7 +1415,7 @@ async function successfulFollowupDisposition(
         );
   if (effects.length === 0) {
     return {
-      ready: everyOwnerReady,
+      ready: everyOwnerCovered,
       reuseRetainedScratch: false,
     };
   }
@@ -1363,7 +1423,7 @@ async function successfulFollowupDisposition(
   // example, stop the process and then remove the worktree. Every effect for
   // this exact owner and closure must settle before a new generation can make
   // the old cleanup stale.
-  const ready = everyOwnerReady && everyEffectReady && coordinatorExitReady;
+  const ready = everyOwnerCovered && everyEffectReady && coordinatorExitReady;
   const reopenedOwnerEffects = effectsByOwner.get(String(agent.id)) ?? [];
   const cleanupRequired = reopenedOwnerEffects.some(
     (effect) => effect.effectKind === "worktree_cleanup",
@@ -1854,6 +1914,7 @@ async function reopenCompletedTaskForAgentInOutboxBoundary(
     closedWitness.closedEventId,
     task,
     agent,
+    recoveryClosedOwner,
   );
   if (!disposition.ready) {
     return (
@@ -3391,6 +3452,7 @@ export async function maybeReopenCoordinatorForFollowup(
       closedOwner?.closedEventId ?? closedLifecycle.head,
       task,
       coord,
+      recoveryClosedOwner,
     );
     if (!disposition.ready) {
       const racedOwner = await getFollowupCycleOwner(db, task.id, stateBefore.cycle + 1);

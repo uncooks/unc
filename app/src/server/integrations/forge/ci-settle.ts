@@ -142,6 +142,8 @@ import { RoutingDeferred, RoutingRefusal, RoutingRetry } from "../routing/settle
 import { eligibleForgeProjects, freezeForgeConnection } from "./authority";
 import {
   aggregateCiOutcome,
+  CI_FAILED_FINGERPRINT_PREFIX,
+  ciGenerationFingerprint,
   ciInventoryFingerprint,
   type CiSettledOutcome,
   isCurrentCiRead,
@@ -953,22 +955,38 @@ async function settledGeneration(
 ): Promise<number> {
   if (row.pendingAttempts.length && row.lastOutcome === outcome) return row.generation + 1;
   const branch = row.observedBranches.length === 1 ? (row.observedBranches[0] ?? null) : null;
-  const fingerprint = ciInventoryFingerprint(read.items, branch);
-  if (row.lastOutcome === outcome && row.lastFingerprint === ciInventoryFingerprint(read.items)) {
-    const [previous] = await db
-      .select({ payload: integrationInbox.payload })
-      .from(integrationInbox)
-      .where(
-        and(
-          eq(integrationInbox.accountId, row.accountId),
-          eq(integrationInbox.provider, row.provider),
-          ciOutcomeOccurrenceSql(row, row.generation),
-        ),
-      )
-      .limit(1);
-    const payload = forgeCiPayloadSchema.safeParse(previous?.payload);
-    if (payload.success && payload.data.branch === branch) return row.generation;
-  }
+  const fingerprint = ciGenerationFingerprint(outcome, read.items, branch);
+  if (row.lastOutcome !== outcome || row.lastFingerprint === fingerprint)
+    return nextCiGeneration(row, outcome, fingerprint);
+  // A failed-items identity that changed is a new generation without legacy lookups.
+  if (row.lastFingerprint?.startsWith(CI_FAILED_FINGERPRINT_PREFIX))
+    return nextCiGeneration(row, outcome, fingerprint);
+  // An unprefixed failed fingerprint represents the full inventory and its observed branch.
+  const failed = outcome === "failed";
+  if (failed && row.lastFingerprint === ciInventoryFingerprint(read.items, branch))
+    return row.generation;
+  const branchless = row.lastFingerprint === ciInventoryFingerprint(read.items);
+  if (!failed && !branchless) return nextCiGeneration(row, outcome, fingerprint);
+  const [previous] = await db
+    .select({ payload: integrationInbox.payload })
+    .from(integrationInbox)
+    .where(
+      and(
+        eq(integrationInbox.accountId, row.accountId),
+        eq(integrationInbox.provider, row.provider),
+        ciOutcomeOccurrenceSql(row, row.generation),
+      ),
+    )
+    .limit(1);
+  const payload = forgeCiPayloadSchema.safeParse(previous?.payload);
+  if (
+    payload.success &&
+    ((branchless && payload.data.branch === branch) ||
+      // Only the observed branch changed since that failure.
+      (failed &&
+        row.lastFingerprint === ciInventoryFingerprint(read.items, payload.data.branch ?? null)))
+  )
+    return row.generation;
   return nextCiGeneration(row, outcome, fingerprint);
 }
 
@@ -1357,7 +1375,8 @@ async function runEligibleForgeCiHead(
     return pending;
   }
   if (read.status !== "ok") return { retryable: "ci_inventory_unknown" };
-  const fingerprint = ciInventoryFingerprint(
+  const fingerprint = ciGenerationFingerprint(
+      outcome,
       read.items,
       row.observedBranches.length === 1 ? row.observedBranches[0] : null,
     ),

@@ -2,7 +2,7 @@ import { context, trace } from "@opentelemetry/api";
 import { NodeSDK } from "@opentelemetry/sdk-node";
 import { InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { randomUUID } from "node:crypto";
 import type { PGlite } from "@electric-sql/pglite";
@@ -42,6 +42,8 @@ import {
   refreshChunkNeighborGraph,
   buildChunkNeighborGraph,
 } from "@/server/engine/memory/embedding/graph";
+import { applyMemoryIndex } from "@/server/engine/memory/embedding/incremental";
+import { CHUNK_NEIGHBOR_K_MAX } from "@/server/engine/memory/embedding/config";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 
 // DB-backed graph demand and job execution.
@@ -108,7 +110,14 @@ describe("markGraphDirty / memory-graph-refresh", () => {
     return v.map((x) => x / mag);
   }
 
-  async function seedMemoryWithChunk(seq: number, axis: number): Promise<void> {
+  /** Unit vector at `angle` on the first two axes: cosine order is the angular distance. */
+  function circleVec(angle: number): number[] {
+    return Array.from({ length: 384 }, (_, i) =>
+      i === 0 ? Math.cos(angle) : i === 1 ? Math.sin(angle) : 0,
+    );
+  }
+
+  async function insertMemoryRow(seq: number): Promise<string> {
     const memoryId = ulid();
     const now = new Date();
     await db.insert(memories).values({
@@ -124,16 +133,104 @@ describe("markGraphDirty / memory-graph-refresh", () => {
       createdAt: now,
       updatedAt: now,
     });
+    return memoryId;
+  }
+
+  /** The memory write path: replace `memoryId`'s chunks with one chunk at `vector`. */
+  async function indexMemory(memoryId: string, vector: number[]): Promise<string> {
+    await db.transaction((tx) =>
+      applyMemoryIndex(tx, memoryId, {
+        chunks: [
+          {
+            chunkIndex: 0,
+            kind: "entity",
+            text: `indexed ${memoryId}`,
+            charStart: 0,
+            charEnd: 5,
+            vector,
+          },
+        ],
+        descriptionVector: null,
+      }),
+    );
+    const [chunk] = await db
+      .select({ id: memoryChunks.id })
+      .from(memoryChunks)
+      .where(eq(memoryChunks.memoryId, memoryId));
+    if (!chunk) throw new Error("indexed memory has no chunk");
+    return chunk.id;
+  }
+
+  /** Eligible chunks of the project whose fan-out is short of `LEAST(K, total - own)`. */
+  async function deficientCount(): Promise<number> {
+    const result = await db.execute<{ short: number }>(sql`
+      WITH eligible AS (
+        SELECT c.id, c.memory_id FROM memory_chunks c JOIN memories m ON m.id = c.memory_id
+        WHERE m.project_id = ${projectId} AND m.migrated_to_rule_at IS NULL
+      )
+      SELECT count(*)::int AS short FROM eligible e
+      WHERE (SELECT count(*) FROM memory_chunk_neighbors n WHERE n.chunk_id = e.id)
+        < LEAST(${CHUNK_NEIGHBOR_K_MAX}, (SELECT count(*) FROM eligible)
+                - (SELECT count(*) FROM eligible o WHERE o.memory_id = e.memory_id))
+    `);
+    return result.rows[0]?.short ?? 0;
+  }
+
+  async function outgoing(chunkId: string): Promise<string[]> {
+    const rows = await db
+      .select({ id: memoryChunkNeighbors.neighborChunkId })
+      .from(memoryChunkNeighbors)
+      .where(eq(memoryChunkNeighbors.chunkId, chunkId));
+    return rows.map((row) => row.id);
+  }
+
+  function lastRefreshAttributes() {
+    return exporter
+      .getFinishedSpans()
+      .filter((span) => span.name === "memory.graph.refresh")
+      .at(-1)?.attributes;
+  }
+
+  async function armDue(): Promise<void> {
+    await armMemoryGraphWork(db, projectId, { now: new Date(Date.now() - 60_000) });
+  }
+
+  async function claimedMemoryIds(): Promise<string[]> {
+    return (await readChunkGraphClaim(db, projectId)).map((row) => row.memoryId).sort();
+  }
+
+  async function seedMemoryWithChunk(
+    seq: number,
+    axis: number,
+    vector: number[] = makeVec(axis),
+  ): Promise<{ memoryId: string; chunkId: string }> {
+    const memoryId = ulid();
+    const chunkId = randomUUID();
+    const now = new Date();
+    await db.insert(memories).values({
+      id: memoryId,
+      projectId,
+      seq,
+      description: `mem ${String(seq)}`,
+      kindId: entityKindId,
+      content: `content ${String(seq)}`,
+      readOnly: false,
+      visibility: MEMORY_VISIBILITY_ALL,
+      createdByAgentId: null,
+      createdAt: now,
+      updatedAt: now,
+    });
     await db.insert(memoryChunks).values({
-      id: randomUUID(),
+      id: chunkId,
       memoryId,
       chunkIndex: 0,
       kind: "entity",
       text: `chunk ${String(seq)}`,
       charStart: 0,
       charEnd: 5,
-      vector: makeVec(axis),
+      vector,
     });
+    return { memoryId, chunkId };
   }
 
   async function readDemand() {
@@ -167,7 +264,7 @@ describe("markGraphDirty / memory-graph-refresh", () => {
   async function drainRefresh(
     opts: {
       now?: number;
-      rebuild?: typeof buildChunkNeighborGraph;
+      rebuild?: typeof refreshChunkNeighborGraph;
     } = {},
   ) {
     const now = new Date(opts.now ?? Date.now());
@@ -513,5 +610,148 @@ describe("markGraphDirty / memory-graph-refresh", () => {
       "memory.chunk_count": 0,
       "memory.edge_count": 0,
     });
+  });
+  async function seedAxes(count: number) {
+    const seeded: { memoryId: string; chunkId: string }[] = [];
+    for (let i = 0; i < count; i++) seeded.push(await seedMemoryWithChunk(i + 1, i));
+    await buildChunkNeighborGraph(db, projectId);
+    return seeded;
+  }
+
+  const circleAngle = (i: number) => (i * 2 * Math.PI) / 40;
+
+  /** 40 single-chunk memories on a circle: expected fan-out is K, and one more chunk keeps it K. */
+  async function seedCircle() {
+    const seeded: { memoryId: string; chunkId: string }[] = [];
+    for (let i = 0; i < 40; i++)
+      seeded.push(await seedMemoryWithChunk(i + 1, 0, circleVec(circleAngle(i))));
+    await buildChunkNeighborGraph(db, projectId);
+    expect(await deficientCount()).toBe(0);
+    return seeded;
+  }
+
+  it("finishes a pass whose repaired source loses an edge to a later write, then repairs it", async () => {
+    const [, s, x] = await seedAxes(4);
+    if (!s || !x) throw new Error("missing race fixtures");
+    expect(await outgoing(s.chunkId)).toContain(x.chunkId);
+    await recordMemoryGraphDirty(db, projectId, [s.memoryId]);
+    await armDue();
+    let sourceWrites = 0;
+    let replaced = false;
+    const first = await drainRefresh({
+      rebuild: (graphDb, graphProjectId, opts) =>
+        refreshChunkNeighborGraph(graphDb, graphProjectId, {
+          ...opts,
+          hooks: {
+            afterBatchWrite: async (ids, tx) => {
+              if (!ids.includes(s.chunkId)) return;
+              sourceWrites++;
+              // S's ANN batch commits without edges, so the scoped check sends S to exact repair.
+              if (sourceWrites === 1)
+                await tx
+                  .delete(memoryChunkNeighbors)
+                  .where(eq(memoryChunkNeighbors.chunkId, s.chunkId));
+            },
+          },
+          onBatch: async () => {
+            await opts.onBatch?.();
+            if (sourceWrites !== 2 || replaced) return;
+            replaced = true;
+            // After S's exact repair commits, the write path replaces X and the cascade drops S→X.
+            await indexMemory(x.memoryId, makeVec(2));
+          },
+        }),
+    });
+    expect(replaced).toBe(true);
+    const refreshSpan = exporter
+      .getFinishedSpans()
+      .filter((span) => span.name === "memory.graph.refresh")
+      .at(-1);
+    expect(refreshSpan?.status.message ?? "").toBe("");
+    expect(first.rebuilt).toBe(1);
+    expect(await outgoing(s.chunkId)).toHaveLength(2);
+    expect(await claimedMemoryIds()).toEqual([x.memoryId]);
+    expect((await drainRefresh()).rebuilt).toBe(1);
+    expect(await deficientCount()).toBe(0);
+    expect(await claimedMemoryIds()).toEqual([]);
+  });
+
+  it("repairs the sources a replaced memory took edges from without dirtying them", async () => {
+    const seeded = await seedAxes(4);
+    const x = seeded[2];
+    if (!x) throw new Error("missing replaced memory");
+    for (const memory of seeded)
+      if (memory !== x) expect(await outgoing(memory.chunkId)).toContain(x.chunkId);
+    await indexMemory(x.memoryId, makeVec(2));
+    expect(await claimedMemoryIds()).toEqual([x.memoryId]);
+    await armDue();
+    expect((await drainRefresh()).rebuilt).toBe(1);
+    expect(lastRefreshAttributes()).toMatchObject({ "memory.deficient_source_count": 3 });
+    expect(await deficientCount()).toBe(0);
+    expect(await claimedMemoryIds()).toEqual([]);
+  });
+
+  it("repairs a short chunk outside the claim", async () => {
+    const [short, , , unrelated] = await seedAxes(4);
+    if (!short || !unrelated) throw new Error("missing short fixtures");
+    const [dropped] = await outgoing(short.chunkId);
+    if (!dropped) throw new Error("short chunk has no edges");
+    await db
+      .delete(memoryChunkNeighbors)
+      .where(
+        and(
+          eq(memoryChunkNeighbors.chunkId, short.chunkId),
+          eq(memoryChunkNeighbors.neighborChunkId, dropped),
+        ),
+      );
+    expect(await deficientCount()).toBe(1);
+    await recordMemoryGraphDirty(db, projectId, [unrelated.memoryId]);
+    await armDue();
+    expect((await drainRefresh()).rebuilt).toBe(1);
+    expect(await outgoing(short.chunkId)).toHaveLength(3);
+    expect(await deficientCount()).toBe(0);
+  });
+
+  it("leaves a memory written after the claim edgeless for its own fresh pass", async () => {
+    const seeded = await seedCircle();
+    const n = seeded[10];
+    const a = seeded[30];
+    if (!n || !a) throw new Error("missing circle fixtures");
+    await recordMemoryGraphDirty(db, projectId, [a.memoryId]);
+    const claim = await readChunkGraphClaim(db, projectId);
+    const xId = await insertMemoryRow(41);
+    const xChunk = await indexMemory(xId, circleVec(circleAngle(10) + 0.01));
+    expect(await deficientCount()).toBe(1);
+    await refreshChunkNeighborGraph(db, projectId, {
+      memoryIds: claim.map((row) => row.memoryId),
+    });
+    await clearChunkGraphRefresh(db, projectId, { claim });
+    expect(await outgoing(xChunk)).toEqual([]);
+    expect(await outgoing(n.chunkId)).not.toContain(xChunk);
+    expect(await claimedMemoryIds()).toEqual([xId]);
+    await armDue();
+    expect((await drainRefresh()).rebuilt).toBe(1);
+    expect(lastRefreshAttributes()).toMatchObject({ "memory.fresh_dirty_chunk_count": 1 });
+    expect(await outgoing(n.chunkId)).toContain(xChunk);
+    expect(await deficientCount()).toBe(0);
+  });
+
+  it("does not expand a fresh claim into a memory written after the claim", async () => {
+    await seedCircle();
+    const fId = await insertMemoryRow(41);
+    const fChunk = await indexMemory(fId, circleVec(circleAngle(10) + 0.01));
+    const claim = await readChunkGraphClaim(db, projectId);
+    expect(claim.map((row) => row.memoryId)).toEqual([fId]);
+    const xId = await insertMemoryRow(42);
+    const xChunk = await indexMemory(xId, circleVec(circleAngle(10) + 0.02));
+    await refreshChunkNeighborGraph(db, projectId, { memoryIds: [fId] });
+    await clearChunkGraphRefresh(db, projectId, { claim });
+    expect(await outgoing(fChunk)).toContain(xChunk);
+    expect(await outgoing(xChunk)).toEqual([]);
+    expect(await claimedMemoryIds()).toEqual([xId]);
+    await armDue();
+    expect((await drainRefresh()).rebuilt).toBe(1);
+    expect(lastRefreshAttributes()).toMatchObject({ "memory.fresh_dirty_chunk_count": 1 });
+    expect(await deficientCount()).toBe(0);
   });
 });
