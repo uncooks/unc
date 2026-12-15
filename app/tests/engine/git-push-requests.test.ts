@@ -1,3 +1,5 @@
+import { canonicalVerifiedForgeOrigin } from "@/server/git/verified-repository-owner";
+import { gitTokenBinding } from "@/lib/sealed-secret";
 import { uiEventWireSchema } from "@/lib/ui-event-wire";
 import { uiEventWireFromRow } from "@/server/ui/event-wire";
 import { GithubAppTokenRefusedError } from "@/server/git/errors";
@@ -30,6 +32,7 @@ import { newWireCommandId } from "@/server/runtime/command-id";
 import * as prHooks from "@/server/git/pr-hooks";
 import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
 import { InstallationTokenCache } from "@/server/git/github-app/installation-token-cache";
+import * as gitCredentials from "@/server/git/credentials";
 import { resolveGitCredential, setGitCredentialResolverForTests } from "@/server/git/credentials";
 import { handleRepoFetchDue } from "@/server/engine/repo-fetch-due";
 import { createGitProviderForProject } from "@/server/git/provider";
@@ -210,6 +213,15 @@ import {
 const HEAD = fullGitShaSchema.parse("a".repeat(40));
 
 beforeEach(() => {
+  vi.spyOn(gitCredentials, "verifyGitTransportOwner").mockImplementation((_db, proof) => {
+    const forgeOrigin = canonicalVerifiedForgeOrigin(proof.repoUrl, proof.provider);
+    if (!forgeOrigin || !proof.forgeRepoId) throw new Error("Missing verified owner fixture");
+    return Promise.resolve({
+      provider: proof.provider,
+      forgeOrigin,
+      repositoryId: proof.forgeRepoId,
+    });
+  });
   readySessions.clear();
   vi.mocked(runtimeHasCapability).mockImplementation(
     (_runtimeId, capability) => capability === "mcp-stdio-v1",
@@ -251,6 +263,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.mocked(gitCredentials.verifyGitTransportOwner).mockRestore();
   setMockGitPushOutcome(null);
   setGitCredentialResolverForTests(null);
 });
@@ -282,7 +295,31 @@ async function setup(db: AppDb) {
     connectionId: TEST_CONNECTION_ID,
     activeConnectionSeq: 1,
   });
-  await db.update(agents).set({ runtimeId }).where(eq(agents.taskId, s.taskId));
+  await db
+    .update(agents)
+    .set({
+      runtimeId,
+      turnIncarnationId: crypto.randomUUID(),
+      ...(project.repoUrl && project.defaultBranch && project.gitProvider
+        ? {
+            executionRepo: {
+              kind: "git",
+              projectId: project.id,
+              repoUrl: project.repoUrl,
+              defaultBranch: project.defaultBranch,
+              gitProvider: project.gitProvider,
+              readOnly: false,
+              effectiveRepoUrl: project.repoUrl,
+              verifiedOwner: {
+                provider: project.gitProvider,
+                forgeOrigin: new URL(project.repoUrl).origin,
+                repositoryId: "7",
+              },
+            },
+          }
+        : {}),
+    })
+    .where(eq(agents.taskId, s.taskId));
   await db.update(tasks).set({ dirty: true }).where(eq(tasks.id, s.taskId));
   return { ...s, runtimeId };
 }
@@ -357,6 +394,242 @@ function webRepoSpelling(url: string): string {
 }
 
 describe("git push requests", () => {
+  it("separates the linked GitLab writer from a project-only probe through renewal and refuses a revoked probe", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const verify = vi.mocked(gitCredentials.verifyGitTransportOwner);
+    try {
+      const fixture = await setup(db);
+      const repoUrl = "https://gitlab.example/o/r";
+      const verifiedOwner = {
+        provider: "gitlab",
+        forgeOrigin: new URL(repoUrl).origin,
+        repositoryId: "7",
+      } as const;
+      await db
+        .update(projects)
+        .set({ repoUrl, gitProvider: "gitlab" })
+        .where(eq(projects.id, fixture.projectId));
+      await db.delete(secrets).where(eq(secrets.scopeId, fixture.projectId));
+      await seedProjectGitToken(db, { projectId: fixture.projectId, accountId: fixture.accountId });
+      const readCredential = await resolveGitCredential(db, {
+        projectId: fixture.projectId,
+        op: "provider_read",
+        actor: null,
+      });
+      const userFence = await seedTestUserCredentialFence(db, fixture.userId);
+      const writeCredential = {
+        ...(await sealTestSecret(db, fixture.accountId, "linked-gitlab", gitTokenBinding(repoUrl))),
+        authScheme: "gitlab_oauth" as const,
+        principal: "user:link" as const,
+        expiresAt: new Date(Date.now() + 60_000),
+        authority: null,
+        coverageFence: null,
+        userFence,
+      };
+      setGitCredentialResolverForTests((_db, input) =>
+        Promise.resolve(input.op === "push" ? writeCredential : readCredential),
+      );
+      verify.mockResolvedValue(verifiedOwner);
+      const started = await startCoordinatorPush(db, {
+        taskId: fixture.taskId,
+        origin: "manual",
+        actorUserId: fixture.userId,
+      });
+      if (!started.started) throw new Error(started.reason);
+      await driveGitPush(db, started.pushId, { credential: { kind: "token" } });
+      expect(verify).toHaveBeenCalledWith(
+        db,
+        expect.objectContaining({ credential: readCredential }),
+      );
+      const start = gitPushCalls()[0]?.[1];
+      expect(start).toMatchObject({
+        gitToken: writeCredential.envelope,
+        verifiedOwner,
+        probeCredential: { gitToken: readCredential.envelope, authScheme: "gitlab_private_token" },
+      });
+      expect(start).not.toHaveProperty("probeAuthority");
+      expect(await onlyRow(db)).toMatchObject({
+        credentialUserFence: userFence,
+        command: { probeAuthority: readCredential.authority },
+      });
+      const input = {
+        runtimeId: fixture.runtimeId,
+        pushId: started.pushId,
+        renewalId: crypto.randomUUID(),
+      };
+      expect(await db.transaction((tx) => prepareGitPushCredentialRenewal(tx, input))).toBe(true);
+      await sendGitPushCredentialRenewal(db, input);
+      expect((await onlyRow(db)).renewalCommand?.body).toMatchObject({
+        gitToken: writeCredential.envelope,
+        probeCredential: { gitToken: readCredential.envelope, authScheme: "gitlab_private_token" },
+      });
+      // Replaying the same sealed renewal cannot reacquire an authority the project removed.
+      await db.delete(secrets).where(eq(secrets.scopeId, fixture.projectId));
+      const wire = vi.fn();
+      vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+        await runSendBoundary(args, () => {
+          wire(args[1]);
+        });
+        return {
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck",
+          commandId: "test",
+          accepted: true,
+        };
+      });
+      await sendGitPushCredentialRenewal(db, input);
+      expect(wire).not.toHaveBeenCalled();
+      expect((await onlyRow(db)).credentialPrincipal).toBe("user:link");
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("lifts only the proven-unsent v35 body, preserving the existing command and owner IDs", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const fixture = await setup(db);
+      const started = await startCoordinatorPush(db, { taskId: fixture.taskId, origin: "manual" });
+      if (!started.started) throw new Error(started.reason);
+      const row = await onlyRow(db);
+      const credential = await resolveGitCredential(db, {
+        projectId: row.projectId,
+        op: "push",
+        actor: null,
+      });
+      const legacy = {
+        type: "GitPush",
+        pushId: row.id,
+        agentId: String(row.coordinatorAgentId),
+        repoUrl: row.repoUrl,
+        branch: row.branch,
+        prePushHookTimeoutSecs: row.timeoutSeconds,
+        credentialExpiresAt: null,
+        gitToken: credential.envelope,
+        authScheme: credential.authScheme,
+      };
+      await db
+        .update(gitPushRequests)
+        .set({
+          command: sql`${JSON.stringify(legacy)}::jsonb`,
+          credentialPrincipal: credential.principal,
+        })
+        .where(eq(gitPushRequests.id, row.id));
+      await driveGitPush(db, row.id, { credential: { kind: "token" } });
+      expect(await onlyRow(db)).toMatchObject({
+        id: row.id,
+        ownerEffectId: row.ownerEffectId,
+        sendAttempts: 1,
+        command: {
+          ...legacy,
+          verifiedOwner: {
+            provider: "github",
+            forgeOrigin: "https://github.com",
+            repositoryId: "7",
+          },
+        },
+      });
+      expect(gitPushCalls()).toHaveLength(1);
+      expect(gitPushCalls()[0]?.[4]).toBe(row.id);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("never rewrites or resends a counted v35 body with a missing dispatch stamp", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const fixture = await setup(db);
+      const started = await startCoordinatorPush(db, { taskId: fixture.taskId, origin: "manual" });
+      if (!started.started) throw new Error(started.reason);
+      const row = await onlyRow(db);
+      const legacy = { type: "GitPush", pushId: row.id };
+      await db
+        .update(gitPushRequests)
+        .set({ sendAttempts: 1, command: sql`${JSON.stringify(legacy)}::jsonb` })
+        .where(eq(gitPushRequests.id, row.id));
+      await driveGitPush(db, row.id, { credential: { kind: "token" } });
+      expect(await onlyRow(db)).toMatchObject({
+        id: row.id,
+        state: "awaiting_result",
+        sendAttempts: 1,
+        dispatchInstanceId: null,
+        command: legacy,
+      });
+      expect(gitPushCalls()).toHaveLength(0);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("records late exact SSH results after a deadline without coverage or a reusable artifact URL", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const fixture = await setup(db);
+      await db
+        .update(projects)
+        .set({ forgeRepoId: null })
+        .where(eq(projects.id, fixture.projectId));
+      await db.delete(secrets).where(eq(secrets.scopeId, fixture.projectId));
+      await pushCoordinatorWithSshKey(
+        db,
+        fixture.taskId,
+        (await sealTestSecret(db, fixture.accountId, "ssh-key")).envelope,
+      );
+      const row = await onlyRow(db);
+      expect(row).toMatchObject({
+        state: "running",
+        origin: "ssh",
+        forgeRepoId: "7",
+        command: null,
+      });
+      await db
+        .update(gitPushRequests)
+        .set({ deadlineAt: new Date(0), dispatchInstanceId: null })
+        .where(eq(gitPushRequests.id, row.id));
+      await sweepGitPushDeadlines(db);
+      await runDueEffects(db, ["git_push"]);
+      expect(await onlyRow(db)).toMatchObject({
+        state: "failed",
+        failureCause: "runtime_no_report",
+      });
+      await signal(fixture.runtimeId, {
+        type: "GitPushFinished",
+        pushId: row.id,
+        branch: "not-b1",
+        headSha: HEAD,
+      });
+      expect((await onlyRow(db)).state).toBe("failed");
+      await signal(fixture.runtimeId, {
+        type: "GitPushFinished",
+        pushId: row.id,
+        branch: "b1",
+        headSha: HEAD,
+      });
+      expect(await onlyRow(db)).toMatchObject({
+        state: "succeeded",
+        headSha: HEAD,
+        failureCause: null,
+      });
+      expect(await branchPushed(db, fixture.taskId)).toMatchObject([
+        {
+          refData: {
+            branch: "b1",
+            sha: HEAD,
+            repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
+          },
+        },
+      ]);
+      const history = await taskEvents(db, fixture.taskId, "ArtifactCreated");
+      expect(history).toHaveLength(1);
+      expect(history[0]?.payload).not.toHaveProperty("url");
+      expect(await prArtifacts(db, fixture.taskId)).toEqual([]);
+      expect((await ownerEffect(db, row.ownerEffectId)).state).toBe("succeeded");
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it.each(["local", "descriptor"] as const)(
     "refunds only the unsent invocation through the %s owner fence and reuses frozen bytes",
     async (mode) => {
@@ -638,7 +911,10 @@ describe("git push requests", () => {
           attemptedHeadSha: attempted,
         });
         expect((await onlyRow(db)).attemptedHeadSha).toBe(attempted);
-        const retry = await startCoordinatorPush(db, { taskId: s.taskId, origin: "manual" });
+        const retry = await startCoordinatorPush(db, {
+          taskId: s.taskId,
+          origin: transport === "ssh" ? "ssh" : "manual",
+        });
         if (!retry.started) throw new Error(retry.reason);
         await driveGitPush(db, retry.pushId, {
           credential:
@@ -2758,6 +3034,12 @@ async function fetchFixture(db: AppDb, existing?: Awaited<ReturnType<typeof setu
     gitProvider: project.gitProvider,
     defaultBranch: project.defaultBranch,
     readOnly: false,
+    effectiveRepoUrl: project.repoUrl,
+    verifiedOwner: {
+      provider: project.gitProvider,
+      forgeOrigin: new URL(project.repoUrl).origin,
+      repositoryId: project.forgeRepoId ?? "7",
+    },
   };
   const hint = {
     type: "RepoFetchDue" as const,
@@ -3142,7 +3424,10 @@ describe("coverage-backed pushes and fetches", () => {
       await expect(
         sendTaskFetchRepo(db, resolution.target, {
           agentId: f.hint.agentId,
-          repoUrl: f.executionRepo.repoUrl,
+          repository: {
+            repoUrl: f.executionRepo.effectiveRepoUrl,
+            verifiedOwner: f.executionRepo.verifiedOwner,
+          },
           credential,
         }),
       ).rejects.toThrow(CONNECTION_CHANGED_MESSAGE);
@@ -3274,7 +3559,18 @@ describe("task FetchRepo credential reissue", () => {
       await sendTaskFetchRepo(
         db,
         resolution.target,
-        { agentId: String(s.coordinator.id), repoUrl, credential },
+        {
+          agentId: String(s.coordinator.id),
+          repository: {
+            repoUrl,
+            verifiedOwner: {
+              provider: "github",
+              forgeOrigin: new URL(repoUrl).origin,
+              repositoryId: "17",
+            },
+          },
+          credential,
+        },
         { commandId: newWireCommandId(), timeoutMs: 10_000, lockOwners },
       );
       const sends = vi
@@ -3346,7 +3642,14 @@ describe("task FetchRepo credential reissue", () => {
         await expect(
           sendTaskFetchRepo(db, resolution.target, {
             agentId: String(s.coordinator.id),
-            repoUrl: project.repoUrl,
+            repository: {
+              repoUrl: project.repoUrl,
+              verifiedOwner: {
+                provider: "github",
+                forgeOrigin: new URL(project.repoUrl).origin,
+                repositoryId: "7",
+              },
+            },
             credential,
           }),
         ).rejects.toThrow();

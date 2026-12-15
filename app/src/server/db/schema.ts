@@ -24,6 +24,7 @@ import type {
   GitCredentialPrincipal,
   CoverageFence,
 } from "@/lib/connection-label";
+import type { GitCredentialAuthority } from "@/server/git/credentials";
 import type { RuntimeCommandBody } from "@/server/runtime/protocol";
 import type { WireCommandId } from "@/server/runtime/command-id";
 import type { VerifiedRepositoryOwner } from "@/server/git/verified-repository-owner";
@@ -7836,6 +7837,10 @@ export const forgeTagConfirmations = pgTable(
  * unknown or not failed. `merge_check_base` (publication rows only, frozen at
  * insert) is the base branch the runtime merges the head with before pushing.
  */
+type StoredPushProbeAuthority = Extract<GitCredentialAuthority, { kind: "pat" | "bot" }>;
+type StoredTokenPushCommand = Extract<RuntimeCommandBody, { type: "GitPush" }>;
+type StoredPushRenewal = Extract<RuntimeCommandBody, { type: "RenewGitPushCredential" }>;
+
 export const gitPushRequests = pgTable(
   "git_push_requests",
   {
@@ -7859,7 +7864,11 @@ export const gitPushRequests = pgTable(
       onDelete: "set null",
     }),
     actorUserId: text("actor_user_id").references(() => users.id, { onDelete: "set null" }),
-    command: jsonb("command").$type<Extract<RuntimeCommandBody, { type: "GitPush" }>>(),
+    command: jsonb("command").$type<
+      StoredTokenPushCommand & {
+        probeAuthority?: StoredPushProbeAuthority;
+      }
+    >(),
     credentialReissueOf: text("credential_reissue_of")
       .unique()
       .references((): AnyPgColumn => gitPushRequests.id, { onDelete: "cascade" }),
@@ -7883,7 +7892,8 @@ export const gitPushRequests = pgTable(
     renewalRequestId: text("renewal_request_id"),
     renewalCommand: jsonb("renewal_command").$type<{
       commandId: WireCommandId;
-      body: Extract<RuntimeCommandBody, { type: "RenewGitPushCredential" }>;
+      body: StoredPushRenewal;
+      probeAuthority?: StoredPushProbeAuthority;
     }>(),
     /** Coverage revisions `renewalCommand` was issued under, written with it. */
     renewalCredentialFence: jsonb("renewal_credential_fence").$type<CoverageFence>(),

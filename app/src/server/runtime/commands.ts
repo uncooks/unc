@@ -387,7 +387,8 @@ export function gitPushCommand(
   repoUrl: string,
   credential: ResolvedGitCredential,
   branch: string,
-  start: GitPushStart,
+  start: GitPushStart &
+    Pick<Extract<RuntimeCommandBody, { type: "GitPush" }>, "verifiedOwner" | "probeCredential">,
 ): Extract<RuntimeCommandBody, { type: "GitPush" }> {
   const { mergeCheckBase, ...rest } = start;
   return {
@@ -414,7 +415,15 @@ export function gitPushSshCommand(
   repoUrl: string,
   sshPrivateKey: SealedEnvelope,
   branch: string,
-  start: Omit<GitPushStart, "mergeCheckBase">,
+  start: Omit<GitPushStart, "mergeCheckBase"> &
+    Pick<
+      Extract<RuntimeCommandBody, { type: "GitPushSsh" }>,
+      | "taskId"
+      | "worktreePath"
+      | "expectedExecutionGeneration"
+      | "expectedSpawnIncarnationId"
+      | "verifiedOwner"
+    >,
 ): Extract<RuntimeCommandBody, { type: "GitPushSsh" }> {
   return { type: "GitPushSsh", agentId, repoUrl, sshPrivateKey, branch, ...start };
 }

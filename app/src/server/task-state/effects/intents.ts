@@ -1,3 +1,4 @@
+import { sshPushExecutionSchema } from "./git-push-witness";
 import {
   purgeRepositorySchema,
   sessionPurgeAddressSchema,
@@ -506,7 +507,15 @@ export const EFFECT_INTENT_SPECS = {
       })
       .strict(),
   ),
-  git_push: intentSpec("git_push", z.object({ pushId: z.string().min(1).max(128) }).strict()),
+  git_push: intentSpec(
+    "git_push",
+    z
+      .object({
+        pushId: z.string().min(1).max(128),
+        sshExecution: sshPushExecutionSchema.optional(),
+      })
+      .strict(),
+  ),
   result_publish: intentSpec(
     "result_publish",
     z

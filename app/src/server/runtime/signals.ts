@@ -5595,7 +5595,12 @@ async function handleRuntimeSignalCore(
                 };
           const settled = await settleGitPush(
             getDb(),
-            { pushId: signal.pushId, runtimeId, outcome },
+            {
+              pushId: signal.pushId,
+              runtimeId,
+              authenticatedReport: { branch: signal.branch },
+              outcome,
+            },
             db,
           );
           const ownerEffectId = settled.ownerEffectId;
