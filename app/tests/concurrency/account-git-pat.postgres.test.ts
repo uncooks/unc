@@ -1,0 +1,510 @@
+import { eq } from "drizzle-orm";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { gitTokenBinding } from "@/lib/sealed-secret";
+import { getAuth } from "@/server/auth/auth";
+import { setTestDb } from "@/server/db/client";
+import {
+  accountIntegrationProjects,
+  accountIntegrations,
+  accounts,
+  members,
+  projects,
+  secrets,
+} from "@/server/db/schema";
+import {
+  createGitPat,
+  editGitPatRepositories,
+  refreshGitPat,
+  removeGitPat,
+  replaceGitPat,
+  setGitPatAccess,
+} from "@/server/git/pat-lifecycle";
+import { verifiedPatCoverage } from "@/server/git/pat-storage";
+import { insertProjectRemote } from "@/server/git/project-remotes";
+import { LocalKbsBroker } from "@/server/kbs/key-broker";
+import { getEnvelopeWithIdentity, SECRET_NAMES } from "@/server/kbs/secrets-store";
+import { sendRuntimeCommand } from "@/server/runtime/commands";
+import { createTRPCContext } from "@/server/trpc/context";
+import { appRouter } from "@/server/trpc/router";
+import { awaitGateBeforeSettle, makeGate } from "../helpers/db-gate";
+import { signUpAndCreateOrganization } from "../helpers/fixtures";
+import {
+  assertSessionConnectionFree,
+  createPostgresTestEnv,
+  describePostgres,
+  type PostgresSession,
+  type PostgresTestEnv,
+} from "../helpers/postgres";
+import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
+import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
+import { openTestSecret, sealTestSecret } from "../helpers/secrets";
+
+vi.mock("@/server/runtime/commands", async (original) => {
+  const actual = await original<typeof import("@/server/runtime/commands")>();
+  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
+  return { ...actual, sendRuntimeCommand: checkedRuntimeCommandMock() };
+});
+
+const ORIGIN = "https://github.com";
+const REPO = `${ORIGIN}/team/app`;
+const OTHER_REPO = `${ORIGIN}/team/other`;
+const PROJECT = "pat-project";
+const OTHER_PROJECT = "pat-other-project";
+const TOKEN = "synthetic-pat-first";
+const REPLACEMENT = "synthetic-pat-second";
+const conflict = { code: "CONFLICT", message: "git_pat_changed" };
+const forbidden = { code: "FORBIDDEN", message: "git_pat_admin_required" };
+
+type Denial = "write_denied" | "public_write_unverified";
+type Verification = { denied: Denial } | { expiresAt: string | null };
+
+describePostgres("account Git PAT authority races", () => {
+  let env: PostgresTestEnv;
+  let reader: PostgresSession;
+  let writer: PostgresSession;
+  let holder: PostgresSession;
+  let accountId: string;
+  let actorUserId: string;
+  let caller: ReturnType<typeof appRouter.createCaller>["accountGitPat"];
+  let nextProof: ((reply: Verification) => Promise<Verification>) | undefined;
+  let expiresAt: string | null;
+
+  function sign(value: string) {
+    return sealTestSecret(writer.db, accountId, value, gitTokenBinding(ORIGIN));
+  }
+
+  beforeEach(async () => {
+    env = await createPostgresTestEnv({ label: "git_pat_races", schema: { kind: "app" } });
+    reader = await env.session("PAT verifier / reader");
+    writer = await env.session("concurrent PAT writer");
+    holder = await env.session("lock holder");
+    setTestDb(writer.db);
+    const fixture = await signUpAndCreateOrganization({
+      auth: await getAuth(),
+      email: "pat-admin@fixtures.test",
+      password: "fixture-password-123",
+      handle: "pat-admin",
+      organizationHandle: "pat-org",
+    });
+    ({ organizationId: accountId, userId: actorUserId } = fixture);
+    await writer.db.update(members).set({ role: "admin" }).where(eq(members.userId, actorUserId));
+    await writer.db
+      .insert(projects)
+      .values([PROJECT, OTHER_PROJECT].map((id) => ({ id, slug: id, accountId })));
+    caller = appRouter.createCaller({
+      ...(await createTRPCContext(fixture.headers)),
+      db: reader.db,
+    }).accountGitPat;
+
+    const { runtimeId } = await createTestRuntime(writer.db, { accountId });
+    await connectTestRuntime(writer.db, runtimeId);
+    nextProof = undefined;
+    expiresAt = null;
+    vi.mocked(sendRuntimeCommand).mockReset();
+    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      const command = args[1];
+      if (command.type !== "ProviderOp" || command.op.type !== "verifyGitPatRepository") {
+        throw new Error(`Unexpected runtime command: ${command.type}`);
+      }
+      const ack = await acceptRuntimeCommand(...args);
+      const repoId = command.repoUrl === REPO ? "41" : command.repoUrl === OTHER_REPO ? "42" : null;
+      if (!repoId) throw new Error("No fixture for requested repository");
+      if (command.op.expectedRepositoryId !== undefined)
+        expect(command.op.expectedRepositoryId).toBe(repoId);
+      const pause = nextProof;
+      nextProof = undefined;
+      const reply = pause ? await pause({ expiresAt }) : { expiresAt };
+      return {
+        ...ack,
+        result: {
+          ok: true,
+          value:
+            "denied" in reply
+              ? reply
+              : {
+                  gitProvider: "github",
+                  repoId,
+                  repoUrl: command.repoUrl,
+                  owner: { userId: "100", login: "operator", email: null },
+                  expiresAt: reply.expiresAt,
+                },
+        },
+      };
+    });
+  }, 120_000);
+
+  afterEach(async () => {
+    vi.useRealTimers();
+    nextProof = undefined;
+    setTestDb(null);
+    await env.destroy();
+  });
+
+  function slot(integrationId: string) {
+    return {
+      accountId,
+      scope: "account" as const,
+      scopeId: integrationId,
+      name: SECRET_NAMES.gitPatToken,
+    };
+  }
+
+  async function snapshot(id: string) {
+    const [row] = await writer.db
+      .select()
+      .from(accountIntegrations)
+      .where(eq(accountIntegrations.id, id));
+    const [secret] = await writer.db.select().from(secrets).where(eq(secrets.scopeId, id));
+    const grants = await writer.db
+      .select({ projectId: accountIntegrationProjects.projectId })
+      .from(accountIntegrationProjects)
+      .where(eq(accountIntegrationProjects.accountIntegrationId, id))
+      .orderBy(accountIntegrationProjects.projectId);
+    return { row, secret, grants };
+  }
+
+  async function create() {
+    const { integrationId } = await createGitPat(writer.db, {
+      accountId,
+      actorUserId,
+      gitProvider: "github",
+      repoUrls: [REPO],
+      token: await sign(TOKEN),
+      access: { mode: "selected_projects", projectIds: [PROJECT] },
+    });
+    const { row } = await snapshot(integrationId);
+    if (!row) throw new Error("PAT creation did not publish an integration");
+    expect(row.coverage).toEqual([expect.objectContaining({ forgeRepoId: "41" })]);
+    return {
+      accountId,
+      actorUserId,
+      integrationId,
+      lifecycleRevision: row.lifecycleRevision,
+      accessRevision: row.accessRevision,
+    };
+  }
+
+  type Baseline = Awaited<ReturnType<typeof create>>;
+
+  async function withPendingRefresh(
+    baseline: Baseline,
+    compete: (finishProof: () => void, refresh: ReturnType<typeof refreshGitPat>) => Promise<void>,
+    denial?: Denial,
+  ) {
+    const gate = makeGate();
+    nextProof = async (defaultReply) => {
+      gate.arrive();
+      await gate.released;
+      return denial ? { denied: denial } : defaultReply;
+    };
+    const refresh = refreshGitPat(reader.db, baseline);
+    try {
+      await awaitGateBeforeSettle(gate, refresh, "PAT proof");
+      expect(vi.mocked(sendRuntimeCommand).mock.lastCall?.[1]).toMatchObject({
+        op: { type: "verifyGitPatRepository", expectedRepositoryId: "41" },
+      });
+      await assertSessionConnectionFree(reader);
+      await compete(gate.release, refresh);
+    } finally {
+      gate.release();
+      await refresh.catch(() => undefined);
+    }
+  }
+
+  it.each([undefined, "write_denied", "public_write_unverified"] as const)(
+    "rejects a late refresh (%s) after token replacement without altering the winner",
+    async (denial) => {
+      const baseline = await create();
+      const before = await snapshot(baseline.integrationId);
+      await withPendingRefresh(
+        baseline,
+        async (finishProof, refresh) => {
+          await replaceGitPat(writer.db, { ...baseline, token: await sign(REPLACEMENT) });
+          const winner = await snapshot(baseline.integrationId);
+          expect(winner.row).toMatchObject({
+            lifecycleRevision: baseline.lifecycleRevision + 1,
+            accessRevision: baseline.accessRevision,
+            healthError: null,
+          });
+          expect(winner.secret?.updatedAt).not.toEqual(before.secret?.updatedAt);
+          const stored = await getEnvelopeWithIdentity(writer.db, slot(baseline.integrationId));
+          if (!stored) throw new Error("Replacement did not write the sealed slot");
+          expect(await openTestSecret(writer.db, accountId, stored.envelope)).toBe(REPLACEMENT);
+          expect(winner.grants).toEqual(before.grants);
+          finishProof();
+          await expect(refresh).rejects.toMatchObject(conflict);
+          expect(await snapshot(baseline.integrationId)).toEqual(winner);
+        },
+        denial,
+      );
+    },
+  );
+
+  it.each(["refresh", "edit", "grants"] as const)(
+    "rejects a refresh overtaken by a committed %s",
+    async (winnerKind) => {
+      const baseline = await create();
+      await withPendingRefresh(baseline, async (finishProof, refresh) => {
+        if (winnerKind === "refresh") {
+          await refreshGitPat(writer.db, baseline);
+        } else if (winnerKind === "edit") {
+          await editGitPatRepositories(writer.db, { ...baseline, repoUrls: [REPO, OTHER_REPO] });
+        } else {
+          await setGitPatAccess(writer.db, {
+            ...baseline,
+            access: { mode: "selected_projects", projectIds: [] },
+          });
+        }
+        const winner = await snapshot(baseline.integrationId);
+        if (winnerKind === "grants") {
+          expect(winner.grants).toEqual([]);
+          expect(winner.row?.accessRevision).toBe(baseline.accessRevision + 1);
+        } else if (winnerKind === "edit") {
+          expect(winner.row?.coverage).toEqual([
+            expect.objectContaining({ forgeRepoId: "41" }),
+            expect.objectContaining({ forgeRepoId: "42" }),
+          ]);
+        }
+        finishProof();
+        await expect(refresh).rejects.toMatchObject(conflict);
+        expect(await snapshot(baseline.integrationId)).toEqual(winner);
+      });
+    },
+  );
+
+  it("waits behind an uncommitted admin demotion before checking final publication authority", async () => {
+    const baseline = await create();
+    const before = await snapshot(baseline.integrationId);
+    await withPendingRefresh(baseline, async (finishProof, refresh) => {
+      await holder.query("BEGIN");
+      try {
+        await holder.query("UPDATE members SET role = 'member' WHERE user_id = $1", [actorUserId]);
+        finishProof();
+        expect(await env.waitUntilBlocked(reader, { operation: refresh })).toContain(holder.pid);
+        await holder.query("COMMIT");
+        await expect(refresh).rejects.toMatchObject(forbidden);
+        expect(await snapshot(baseline.integrationId)).toEqual(before);
+      } finally {
+        await holder.query("ROLLBACK");
+      }
+    });
+  });
+
+  it("rechecks the grant revision after waiting on its integration row", async () => {
+    const baseline = await create();
+    const { integrationId } = baseline;
+    await withPendingRefresh(
+      baseline,
+      async (finishProof, refresh) => {
+        await holder.query("BEGIN");
+        try {
+          await holder.query(
+            "UPDATE account_integrations SET access_revision = access_revision + 1 WHERE id = $1",
+            [integrationId],
+          );
+          await holder.query(
+            "DELETE FROM account_integration_projects WHERE account_integration_id = $1",
+            [integrationId],
+          );
+          finishProof();
+          expect(await env.waitUntilBlocked(reader, { operation: refresh })).toContain(holder.pid);
+          await holder.query("COMMIT");
+          await expect(refresh).rejects.toMatchObject(conflict);
+          const current = await snapshot(integrationId);
+          expect(current.grants).toEqual([]);
+          expect(current.row).toMatchObject({
+            accessRevision: baseline.accessRevision + 1,
+            lifecycleRevision: baseline.lifecycleRevision,
+            healthError: null,
+          });
+        } finally {
+          await holder.query("ROLLBACK");
+        }
+      },
+      "write_denied",
+    );
+  });
+
+  it("does not settle a definitive denial after account deletion starts", async () => {
+    const baseline = await create();
+    await withPendingRefresh(
+      baseline,
+      async (finishProof, refresh) => {
+        await writer.db
+          .update(accounts)
+          .set({ deletionStartedAt: new Date() })
+          .where(eq(accounts.id, accountId));
+        const deleting = await snapshot(baseline.integrationId);
+        finishProof();
+        await expect(refresh).rejects.toThrow();
+        expect(await snapshot(baseline.integrationId)).toEqual(deleting);
+      },
+      "write_denied",
+    );
+  });
+
+  it.each([false, true])(
+    "rejects a proof from a rotated key (slot resealed: %s)",
+    async (reseal) => {
+      const baseline = await create();
+      const before = await snapshot(baseline.integrationId);
+      await withPendingRefresh(baseline, async (finishProof, refresh) => {
+        const broker = new LocalKbsBroker(writer.db);
+        const key = await writer.db.transaction((tx) => broker.rotateAccountKey(tx, accountId));
+        expect(key.kid).not.toBe(before.secret?.kid);
+        if (reseal) {
+          const { envelope } = await sign(TOKEN);
+          // Model rewrap: change only the sealing key and envelope, not logical token generation.
+          await writer.db
+            .update(secrets)
+            .set({ kid: envelope.kid, ciphertext: `${envelope.enc}.${envelope.ct}` })
+            .where(eq(secrets.scopeId, baseline.integrationId));
+        }
+        const rotated = await snapshot(baseline.integrationId);
+        expect(rotated.secret?.updatedAt).toEqual(before.secret?.updatedAt);
+        expect(await verifiedPatCoverage(writer.db, accountId, baseline.integrationId)).toEqual(
+          rotated.row?.coverage,
+        );
+        finishProof();
+        await expect(refresh).rejects.toMatchObject(conflict);
+        expect(await snapshot(baseline.integrationId)).toEqual(rotated);
+      });
+    },
+  );
+
+  it("does not extend eligibility from a refresh still in flight at expiry", async () => {
+    const now = new Date();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(now);
+    expiresAt = new Date(now.getTime() + 60_000).toISOString();
+    const baseline = await create();
+    const before = await snapshot(baseline.integrationId);
+    // A provider reply without an expiry cannot erase the prior known expiry.
+    expiresAt = null;
+    await withPendingRefresh(baseline, async (finishProof, refresh) => {
+      vi.setSystemTime(new Date(now.getTime() + 60_001));
+      finishProof();
+      await expect(refresh).rejects.toMatchObject({
+        code: "PRECONDITION_FAILED",
+        message: "git_pat_expired",
+      });
+      expect(await snapshot(baseline.integrationId)).toEqual(before);
+    });
+  });
+
+  it("does not resurrect a removed integration, slot or grant after a late success", async () => {
+    const baseline = await create();
+    await withPendingRefresh(baseline, async (finishProof, refresh) => {
+      await removeGitPat(writer.db, baseline);
+      const removed = { row: undefined, secret: undefined, grants: [] };
+      expect(await snapshot(baseline.integrationId)).toEqual(removed);
+      finishProof();
+      await expect(refresh).rejects.toThrow();
+      expect(await snapshot(baseline.integrationId)).toEqual(removed);
+    });
+  });
+
+  async function attach(projectId: string) {
+    return writer.db.transaction((tx) =>
+      insertProjectRemote(tx, {
+        accountId,
+        projectId,
+        gitProvider: "github",
+        origin: ORIGIN,
+        repoUrl: REPO,
+        forgeRepoId: "41",
+        defaultBranch: "main",
+        state: "attached",
+      }),
+    );
+  }
+
+  async function raceSnapshotRead<T>(
+    read: () => Promise<T>,
+    commitWhileReadIsBlocked: () => Promise<void>,
+  ) {
+    await holder.query("BEGIN");
+    let operation: Promise<T> | undefined;
+    try {
+      // The projection reads account/actor first, then hits this relation.
+      // Delay that second statement with a real relation lock; the same backend
+      // can change integration data before allowing the reader to proceed.
+      await holder.query("LOCK TABLE account_integrations IN ACCESS EXCLUSIVE MODE");
+      operation = read();
+      expect(await env.waitUntilBlocked(reader, { operation })).toContain(holder.pid);
+      await commitWhileReadIsBlocked();
+      await holder.query("COMMIT");
+      return await operation;
+    } finally {
+      await holder.query("ROLLBACK");
+      await operation?.catch(() => undefined);
+    }
+  }
+
+  it("returns old grants and old revisions together and refuses a stale save", async () => {
+    const baseline = await create();
+    const { integrationId } = baseline;
+    await attach(PROJECT);
+    const detail = await raceSnapshotRead(
+      () => caller.get({ accountId, integrationId }),
+      async () => {
+        await holder.query(
+          "DELETE FROM account_integration_projects WHERE account_integration_id = $1",
+          [integrationId],
+        );
+        await holder.query(
+          "UPDATE account_integrations SET access_revision = access_revision + 1 WHERE id = $1",
+          [integrationId],
+        );
+      },
+    );
+    expect(detail).toMatchObject({
+      accessMode: "selected_projects",
+      grantedProjectIds: [PROJECT],
+      lifecycleRevision: baseline.lifecycleRevision,
+      accessRevision: baseline.accessRevision,
+      impact: [expect.objectContaining({ projectId: PROJECT })],
+    });
+    await expect(
+      caller.setAccess({
+        accountId,
+        integrationId,
+        lifecycleRevision: detail.lifecycleRevision,
+        accessRevision: detail.accessRevision,
+        access: { mode: "selected_projects", projectIds: detail.grantedProjectIds },
+      }),
+    ).rejects.toMatchObject(conflict);
+    expect(await caller.get({ accountId, integrationId })).toMatchObject({
+      grantedProjectIds: [],
+      impact: [],
+      accessRevision: baseline.accessRevision + 1,
+    });
+  });
+
+  it.each(["detail", "impact"] as const)(
+    "does not expose new private %s to a demoted admin using an older snapshot",
+    async (projection) => {
+      const { integrationId } = await create();
+      await attach(PROJECT);
+      await attach(OTHER_PROJECT);
+      const input = { accountId, integrationId };
+      const read =
+        projection === "detail"
+          ? async () => (await caller.get(input)).impact
+          : async () => (await caller.previewImpact(input)).current;
+      const impact = await raceSnapshotRead(read, async () => {
+        await holder.query("UPDATE members SET role = 'member' WHERE user_id = $1", [actorUserId]);
+        await holder.query(
+          "UPDATE account_integrations SET access_mode = 'all_projects', access_revision = access_revision + 1 WHERE id = $1",
+          [integrationId],
+        );
+        await holder.query(
+          "DELETE FROM account_integration_projects WHERE account_integration_id = $1",
+          [integrationId],
+        );
+      });
+      expect(impact.map((row) => row.projectId)).toEqual([PROJECT]);
+      await expect(read()).rejects.toMatchObject({ code: "FORBIDDEN" });
+    },
+  );
+});
