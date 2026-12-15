@@ -2,7 +2,10 @@ import { storageMaintenancePlanCases } from "@/server/storage/maintenance";
 import { retainedDocumentApplicationCandidatesQuery } from "@/server/engine/results/document-application-owner";
 import { runtimeEffectDueSql } from "./runtime-probes";
 import { pendingInputCancellationDeadlineSql } from "@/server/engine/pending-input-cancellations";
-import { taskRepositoryLaunchAllowedSql } from "@/server/git/task-repository";
+import {
+  taskRepositoryExecutionEnabled,
+  taskRepositoryLaunchAllowedSql,
+} from "@/server/git/task-repository";
 import {
   runUncCloudCapabilities,
   UNC_CLOUD_SYNC_LEASE_MS,
@@ -950,7 +953,7 @@ const runtimeSafetyStatement = compiledSql(
       args.runtimeId,
       clock === "bound" ? compiledClockArg(args.now) : undefined,
     ),
-  (clock) => clock,
+  (clock) => `${clock}:${String(taskRepositoryExecutionEnabled())}`,
 );
 
 const runtimeServiceSafetyStatement = compiledSql(

@@ -8,7 +8,10 @@ import {
 } from "./runtime-occupancy-sql";
 export { runtimeForkSlotRequirementSql, runtimeCommittedAgentSql } from "./runtime-occupancy-sql";
 import { sql, type SQL } from "drizzle-orm";
-import { taskRepositoryLaunchAllowedSql } from "@/server/git/task-repository";
+import {
+  taskRepositoryExecutionEnabled,
+  taskRepositoryLaunchAllowedSql,
+} from "@/server/git/task-repository";
 import {
   spawnRequestConversionEligibilitySql,
   spawnRequestRuntimeEligibleSql,
@@ -63,12 +66,16 @@ export function eligibleRuntimeStartDemandSql(input: {
       AND ${runtimeUnsentStartOwnerSql({ effect: sql`e`, agent: sql`a`, state: sql`s` })}
       AND ${agentOwnTaskUnpausedSql(sql`a`, sql`s`)}
       AND ${taskRepositoryLaunchAllowedSql(sql`e.task_id`)}
-      AND NOT EXISTS (SELECT 1 FROM task_effects provision
+      ${
+        taskRepositoryExecutionEnabled()
+          ? sql`AND NOT EXISTS (SELECT 1 FROM task_effects provision
         WHERE provision.id = e.payload->>'firstStartProvisionEffectId'
           AND provision.task_id = e.task_id
           AND provision.effect_kind = 'base_branch_provision'
           AND provision.payload ? 'bound'
-          AND provision.state IN ('pending','leased','ambiguous'))
+          AND provision.state IN ('pending','leased','ambiguous'))`
+          : sql``
+      }
       ${input.includeCommittedReplacements ? sql`` : sql`AND a.process_unconfirmed_at IS NULL`}
       ${ordinaryReady}
     `,

@@ -84,7 +84,9 @@ import {
   assertLockedTaskExecutionRepository,
   assertPinnedRepositoryReady,
   pinnedRepositoryMatchesSnapshot,
+  readPinnedRepositoryReadiness,
   readTaskExecutionRepository,
+  taskRepositoryExecutionEnabled,
   TaskRepositoryUnavailable,
 } from "@/server/git/task-repository";
 import { readSelectedBaseProvisionIntent } from "@/server/task-state/goal-base-provision-intent";
@@ -993,11 +995,6 @@ async function prepareFirstStart(
     workflowId: input.task.workflowId,
   });
   const canBrowseForge = !managerAuthority && !preparation?.coordinatorRole?.isValidator;
-  const firstStartForgeAvailable =
-    canBrowseForge &&
-    (taskRepository?.kind === "pinned" ||
-      (input.task.remoteId !== null && recordedLaunchOwner?.agent.executionRepo?.kind === "git") ||
-      isForgeBrowsable(project));
   const taskRef = formatTaskRef(project.slug, input.task.number);
   const resultPolicy = await resolveResultPolicy(
     db,
@@ -1017,12 +1014,6 @@ async function prepareFirstStart(
     preparation?.task.integrationOriginChannelKey ?? null,
     preparation?.promptChannelRows ?? [],
   );
-  let assignmentPayload = buildTaskAssignment({
-    ...input.task,
-    ref: taskRef,
-    channelSection: renderChannelSection(promptChannels.descriptions, firstStartForgeAvailable),
-    resultContract,
-  });
   const assignmentNotificationId = `first-start-assignment:${input.task.id}:${action.commandId}`;
   // A replay must use the immutable launch snapshot owned by the committed
   // first-start effect/agent. Building the prompt again after the winning
@@ -1089,6 +1080,22 @@ async function prepareFirstStart(
   } else if (!recordedLaunchOwner) {
     assertCodeTargetRepository(input.task, executionTarget);
   }
+  const firstStartForgeAvailable =
+    canBrowseForge &&
+    (recordedLaunchOwner || !taskRepositoryExecutionEnabled()
+      ? (input.task.remoteId !== null && executionTarget.snapshot.kind === "git") ||
+        isForgeBrowsable(project)
+      : executionTarget.snapshot.kind === "git" &&
+        (executionTarget.pinnedRepository
+          ? (await readPinnedRepositoryReadiness(db, executionTarget.pinnedRepository))?.ready ===
+            true
+          : isForgeBrowsable(executionTarget.project)));
+  let assignmentPayload = buildTaskAssignment({
+    ...input.task,
+    ref: taskRef,
+    channelSection: renderChannelSection(promptChannels.descriptions, firstStartForgeAvailable),
+    resultContract,
+  });
   const codeTargetLaunch = recordedPayload?.success
     ? recordedPayload.data.codeTargetLaunch
     : freezeCodeTargetLaunch(input.task);
