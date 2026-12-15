@@ -5122,6 +5122,7 @@ export const todos = pgTable(
     index("todos_parent_todo_id_idx").on(t.parentTodoId),
     index("todos_task_id_idx").on(t.taskId),
     uniqueIndex("todos_task_seq_uidx").on(t.taskId, t.seq),
+    unique("todos_task_id_id_uidx").on(t.taskId, t.id),
     index("todos_task_kind_completed_created_idx").on(t.taskId, t.kind, t.completed, t.createdAt),
     index("todos_open_user_question_idx")
       .on(t.targetUser)
@@ -5779,6 +5780,7 @@ export const artifacts = pgTable(
     index("artifacts_blob_idx").on(t.blobId),
     index("artifacts_task_id_idx").on(t.taskId),
     unique("artifacts_task_id_id_uidx").on(t.taskId, t.id),
+    unique("artifacts_project_task_id_uidx").on(t.projectId, t.taskId, t.id),
     uniqueIndex("artifacts_project_seq_uidx")
       .on(t.projectId, t.seq)
       .where(sql`${t.projectId} IS NOT NULL AND ${t.seq} IS NOT NULL`),
@@ -9074,6 +9076,7 @@ export const documentObservations = pgTable(
   (t) => [
     unique("document_observations_project_id_uidx").on(t.projectId, t.id),
     unique("document_observations_document_id_uidx").on(t.documentId, t.id),
+    unique("document_observations_project_document_id_uidx").on(t.projectId, t.documentId, t.id),
     unique("document_observations_project_number_uidx").on(t.projectId, t.number),
     unique("document_observations_binding_id_uidx").on(
       t.projectId,
@@ -10647,6 +10650,7 @@ export const validationFindings = pgTable(
   },
   (t) => [
     unique("validation_findings_validation_position_uidx").on(t.validationId, t.position),
+    unique("validation_findings_project_validation_id_uidx").on(t.projectId, t.validationId, t.id),
     unique("validation_findings_project_id_uidx").on(t.projectId, t.id),
     unique("validation_findings_validation_command_uidx").on(t.validationId, t.commandId),
     unique("validation_findings_supersedes_uidx").on(t.supersedesFindingId),
@@ -10669,6 +10673,367 @@ export const validationFindings = pgTable(
       "validation_findings_decision_status_check",
       sql`${t.decisionStatus} IS NULL OR ${t.decisionStatus} IN ('none', 'suggested', 'pending', 'resolved')`,
     ),
+  ],
+);
+
+export const taskAttachmentKindEnum = [
+  "document",
+  "wireframe",
+  "wireframeRevision",
+  "task",
+  "todo",
+  "plan",
+  "planRevision",
+  "result",
+  "resultAttempt",
+  "resultItem",
+  "validation",
+  "validationFinding",
+  "artifact",
+  "observation",
+] as const;
+export type TaskAttachmentKind = (typeof taskAttachmentKindEnum)[number];
+export type TaskAttachmentWireframeRole = "participation" | "citation";
+
+/** A task grant, its exact attachment target, and independent retention provenance. */
+export const taskAttachments = pgTable(
+  "task_attachments",
+  {
+    id: text("id").primaryKey(),
+    accountId: text("account_id").notNull(),
+    taskProjectId: text("task_project_id").notNull(),
+    taskId: text("task_id").notNull(),
+    sourceProjectId: text("source_project_id").notNull(),
+    kind: text("kind").$type<TaskAttachmentKind>().notNull(),
+    setup: boolean("setup").notNull().default(false),
+    independent: boolean("independent").notNull().default(false),
+    /** An inert persisted legacy row awaiting setup provenance classification. */
+    originPending: boolean("origin_pending").notNull().default(false),
+    citationUserId: text("citation_user_id").references(() => users.id, { onDelete: "set null" }),
+    citationAgentId: integer("citation_agent_id").references(() => agents.id, {
+      onDelete: "set null",
+    }),
+    createdAt: timestamp("created_at", { mode: "date", withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { mode: "date", withTimezone: true }).notNull().defaultNow(),
+    revokedAt: timestamp("revoked_at", { mode: "date", withTimezone: true }),
+
+    /** Only task-owned targets pin the owning task; documents and wireframes pin identities. */
+    retentionSourceTaskId: text("retention_source_task_id"),
+    documentId: text("document_id"),
+    wireframeId: text("wireframe_id"),
+    wireframeRevisionId: text("wireframe_revision_id"),
+    todoId: text("todo_id"),
+    planCycle: integer("plan_cycle"),
+    planId: text("plan_id"),
+    resultId: text("result_id"),
+    resultAttemptId: text("result_attempt_id"),
+    resultItemId: text("result_item_id"),
+    validationId: text("validation_id"),
+    validationFindingId: text("validation_finding_id"),
+    artifactId: text("artifact_id"),
+    observationDocumentId: text("observation_document_id"),
+    observationId: text("observation_id"),
+    wireframeRole: text("wireframe_role").$type<TaskAttachmentWireframeRole>(),
+
+    // Document grants carry consumption state and permission independently of citation provenance.
+    role: text("role").$type<TaskDocumentAttachmentRole>(),
+    agentAccess: text("agent_access").$type<TaskDocumentAgentAccess>(),
+    consumedRevisionId: text("consumed_revision_id"),
+    firstConsumedRevisionId: text("first_consumed_revision_id"),
+    grantedByUserId: text("granted_by_user_id").references(() => users.id, {
+      onDelete: "restrict",
+    }),
+    grantedByAgentId: integer("granted_by_agent_id").references(() => agents.id, {
+      onDelete: "restrict",
+    }),
+    revokedByUserId: text("revoked_by_user_id").references(() => users.id, {
+      onDelete: "restrict",
+    }),
+    revokedByAgentId: integer("revoked_by_agent_id").references(() => agents.id, {
+      onDelete: "restrict",
+    }),
+  },
+  (t) => [
+    index("task_attachments_recipient_idx").on(t.taskProjectId, t.taskId),
+    index("task_attachments_task_idx").on(t.taskId),
+    index("task_attachments_source_project_idx").on(t.sourceProjectId),
+    index("task_attachments_account_recipient_fk_idx").on(t.accountId, t.taskProjectId),
+    index("task_attachments_account_source_fk_idx").on(t.accountId, t.sourceProjectId),
+    index("task_attachments_source_task_fk_idx").on(t.sourceProjectId, t.retentionSourceTaskId),
+    index("task_attachments_active_inbound_idx")
+      .on(t.retentionSourceTaskId, t.taskId)
+      .where(
+        sql`${t.revokedAt} IS NULL AND NOT ${t.originPending} AND ${t.retentionSourceTaskId} IS NOT NULL`,
+      ),
+    index("task_attachments_citation_user_idx").on(t.citationUserId),
+    index("task_attachments_citation_agent_idx").on(t.citationAgentId),
+    index("task_attachments_granted_user_idx").on(t.grantedByUserId),
+    index("task_attachments_granted_agent_idx").on(t.grantedByAgentId),
+    index("task_attachments_revoked_user_idx").on(t.revokedByUserId),
+    index("task_attachments_revoked_agent_idx").on(t.revokedByAgentId),
+    // Identity lookups for release and pin probes do not carry the source project.
+    index("task_attachments_document_idx").on(t.documentId),
+    index("task_attachments_wireframe_idx").on(t.wireframeId),
+    index("task_attachments_observation_document_idx").on(t.observationDocumentId),
+    index("task_attachments_document_fk_idx").on(t.sourceProjectId, t.documentId),
+    index("task_attachments_revision_fk_idx").on(t.documentId, t.consumedRevisionId),
+    index("task_attachments_first_revision_fk_idx").on(t.documentId, t.firstConsumedRevisionId),
+    index("task_attachments_wireframe_fk_idx").on(t.sourceProjectId, t.wireframeId),
+    index("task_attachments_wireframe_rev_fk_idx").on(t.wireframeId, t.wireframeRevisionId),
+    index("task_attachments_todo_fk_idx").on(t.retentionSourceTaskId, t.todoId),
+    index("task_attachments_plan_cycle_fk_idx").on(t.retentionSourceTaskId, t.planCycle),
+    index("task_attachments_plan_fk_idx").on(t.retentionSourceTaskId, t.planId),
+    index("task_attachments_result_fk_idx").on(
+      t.sourceProjectId,
+      t.retentionSourceTaskId,
+      t.resultId,
+    ),
+    index("task_attachments_attempt_fk_idx").on(
+      t.sourceProjectId,
+      t.retentionSourceTaskId,
+      t.resultId,
+      t.resultAttemptId,
+    ),
+    index("task_attachments_item_fk_idx").on(t.resultAttemptId, t.resultItemId),
+    index("task_attachments_validation_fk_idx").on(t.retentionSourceTaskId, t.validationId),
+    index("task_attachments_finding_fk_idx").on(
+      t.sourceProjectId,
+      t.validationId,
+      t.validationFindingId,
+    ),
+    index("task_attachments_artifact_fk_idx").on(
+      t.sourceProjectId,
+      t.retentionSourceTaskId,
+      t.artifactId,
+    ),
+    index("task_attachments_observation_fk_idx").on(
+      t.sourceProjectId,
+      t.observationDocumentId,
+      t.observationId,
+    ),
+    uniqueIndex("task_attachments_active_document_uidx")
+      .on(t.taskId, t.documentId)
+      .where(sql`${t.kind} = 'document' AND ${t.revokedAt} IS NULL`),
+    uniqueIndex("task_attachments_active_wireframe_uidx")
+      .on(t.taskId, t.wireframeId, t.wireframeRole)
+      .where(sql`${t.kind} = 'wireframe' AND ${t.revokedAt} IS NULL`),
+    uniqueIndex("task_attachments_active_wireframe_revision_uidx")
+      .on(t.taskId, t.wireframeRevisionId)
+      .where(sql`${t.kind} = 'wireframeRevision' AND ${t.revokedAt} IS NULL`),
+    uniqueIndex("task_attachments_active_task_uidx")
+      .on(t.taskId, t.retentionSourceTaskId)
+      .where(sql`${t.kind} = 'task' AND ${t.revokedAt} IS NULL`),
+    uniqueIndex("task_attachments_active_todo_uidx")
+      .on(t.taskId, t.todoId)
+      .where(sql`${t.kind} = 'todo' AND ${t.revokedAt} IS NULL`),
+    uniqueIndex("task_attachments_active_plan_uidx")
+      .on(t.taskId, t.retentionSourceTaskId, t.planCycle)
+      .where(sql`${t.kind} = 'plan' AND ${t.revokedAt} IS NULL`),
+    uniqueIndex("task_attachments_active_plan_revision_uidx")
+      .on(t.taskId, t.planId)
+      .where(sql`${t.kind} = 'planRevision' AND ${t.revokedAt} IS NULL`),
+    uniqueIndex("task_attachments_active_result_uidx")
+      .on(t.taskId, t.resultId)
+      .where(sql`${t.kind} = 'result' AND ${t.revokedAt} IS NULL`),
+    uniqueIndex("task_attachments_active_result_attempt_uidx")
+      .on(t.taskId, t.resultAttemptId)
+      .where(sql`${t.kind} = 'resultAttempt' AND ${t.revokedAt} IS NULL`),
+    uniqueIndex("task_attachments_active_result_item_uidx")
+      .on(t.taskId, t.resultItemId)
+      .where(sql`${t.kind} = 'resultItem' AND ${t.revokedAt} IS NULL`),
+    uniqueIndex("task_attachments_active_validation_uidx")
+      .on(t.taskId, t.validationId)
+      .where(sql`${t.kind} = 'validation' AND ${t.revokedAt} IS NULL`),
+    uniqueIndex("task_attachments_active_validation_finding_uidx")
+      .on(t.taskId, t.validationFindingId)
+      .where(sql`${t.kind} = 'validationFinding' AND ${t.revokedAt} IS NULL`),
+    uniqueIndex("task_attachments_active_artifact_uidx")
+      .on(t.taskId, t.artifactId)
+      .where(sql`${t.kind} = 'artifact' AND ${t.revokedAt} IS NULL`),
+    uniqueIndex("task_attachments_active_observation_uidx")
+      .on(t.taskId, t.observationId)
+      .where(sql`${t.kind} = 'observation' AND ${t.revokedAt} IS NULL`),
+    foreignKey({
+      columns: [t.accountId, t.taskProjectId],
+      foreignColumns: [projects.accountId, projects.id],
+      name: "task_attachments_account_recipient_fkey",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.accountId, t.sourceProjectId],
+      foreignColumns: [projects.accountId, projects.id],
+      name: "task_attachments_account_source_fkey",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.taskProjectId, t.taskId],
+      foreignColumns: [tasks.projectId, tasks.id],
+      name: "task_attachments_recipient_fkey",
+    }).onDelete("cascade"),
+    foreignKey({
+      columns: [t.sourceProjectId, t.retentionSourceTaskId],
+      foreignColumns: [tasks.projectId, tasks.id],
+      name: "task_attachments_source_task_fkey",
+    }).onDelete("cascade"),
+    foreignKey({
+      columns: [t.sourceProjectId, t.documentId],
+      foreignColumns: [documents.projectId, documents.id],
+      name: "task_attachments_document_target_fkey",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.documentId, t.consumedRevisionId],
+      foreignColumns: [documentRevisions.documentId, documentRevisions.id],
+      name: "task_attachments_revision_target_fkey",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.documentId, t.firstConsumedRevisionId],
+      foreignColumns: [documentRevisions.documentId, documentRevisions.id],
+      name: "task_attachments_first_revision_target_fkey",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.sourceProjectId, t.wireframeId],
+      foreignColumns: [wireframes.projectId, wireframes.id],
+      name: "task_attachments_wireframe_target_fkey",
+    }).onDelete("cascade"),
+    foreignKey({
+      columns: [t.wireframeId, t.wireframeRevisionId],
+      foreignColumns: [wireframeRevisions.wireframeId, wireframeRevisions.id],
+      name: "task_attachments_wireframe_rev_target_fkey",
+    }).onDelete("cascade"),
+    foreignKey({
+      columns: [t.retentionSourceTaskId, t.todoId],
+      foreignColumns: [todos.taskId, todos.id],
+      name: "task_attachments_todo_target_fkey",
+    }).onDelete("cascade"),
+    foreignKey({
+      columns: [t.retentionSourceTaskId, t.planCycle],
+      foreignColumns: [taskPlanCycleClaims.taskId, taskPlanCycleClaims.cycle],
+      name: "task_attachments_plan_cycle_target_fkey",
+    }).onDelete("cascade"),
+    foreignKey({
+      columns: [t.retentionSourceTaskId, t.planId],
+      foreignColumns: [plans.taskId, plans.id],
+      name: "task_attachments_plan_target_fkey",
+    }).onDelete("cascade"),
+    foreignKey({
+      columns: [t.sourceProjectId, t.retentionSourceTaskId, t.resultId],
+      foreignColumns: [taskResults.projectId, taskResults.taskId, taskResults.id],
+      name: "task_attachments_result_target_fkey",
+    }).onDelete("cascade"),
+    foreignKey({
+      columns: [t.sourceProjectId, t.retentionSourceTaskId, t.resultId, t.resultAttemptId],
+      foreignColumns: [
+        resultAttempts.projectId,
+        resultAttempts.taskId,
+        resultAttempts.resultId,
+        resultAttempts.id,
+      ],
+      name: "task_attachments_attempt_target_fkey",
+    }).onDelete("cascade"),
+    foreignKey({
+      columns: [t.resultAttemptId, t.resultItemId],
+      foreignColumns: [resultItems.attemptId, resultItems.id],
+      name: "task_attachments_item_target_fkey",
+    }).onDelete("cascade"),
+    foreignKey({
+      columns: [t.retentionSourceTaskId, t.validationId],
+      foreignColumns: [validations.taskId, validations.id],
+      name: "task_attachments_validation_target_fkey",
+    }).onDelete("cascade"),
+    foreignKey({
+      columns: [t.sourceProjectId, t.validationId, t.validationFindingId],
+      foreignColumns: [
+        validationFindings.projectId,
+        validationFindings.validationId,
+        validationFindings.id,
+      ],
+      name: "task_attachments_finding_target_fkey",
+    }).onDelete("cascade"),
+    foreignKey({
+      columns: [t.sourceProjectId, t.retentionSourceTaskId, t.artifactId],
+      foreignColumns: [artifacts.projectId, artifacts.taskId, artifacts.id],
+      name: "task_attachments_artifact_target_fkey",
+    }).onDelete("cascade"),
+    foreignKey({
+      columns: [t.sourceProjectId, t.observationDocumentId, t.observationId],
+      foreignColumns: [
+        documentObservations.projectId,
+        documentObservations.documentId,
+        documentObservations.id,
+      ],
+      name: "task_attachments_observation_target_fkey",
+    }).onDelete("cascade"),
+    check(
+      "task_attachments_target_check",
+      sql`num_nonnulls(${t.documentId}, ${t.wireframeId}, ${t.wireframeRevisionId}, ${t.todoId}, ${t.planCycle}, ${t.planId}, ${t.resultId}, ${t.resultAttemptId}, ${t.resultItemId}, ${t.validationId}, ${t.validationFindingId}, ${t.artifactId}, ${t.observationDocumentId}, ${t.observationId}) =
+        CASE ${t.kind}
+          WHEN 'document' THEN CASE WHEN ${t.documentId} IS NOT NULL THEN 1 ELSE -1 END
+          WHEN 'wireframe' THEN CASE WHEN ${t.wireframeId} IS NOT NULL THEN 1 ELSE -1 END
+          WHEN 'wireframeRevision' THEN CASE WHEN ${t.wireframeId} IS NOT NULL AND ${t.wireframeRevisionId} IS NOT NULL THEN 2 ELSE -1 END
+          WHEN 'task' THEN 0
+          WHEN 'todo' THEN CASE WHEN ${t.todoId} IS NOT NULL THEN 1 ELSE -1 END
+          WHEN 'plan' THEN CASE WHEN ${t.planCycle} IS NOT NULL THEN 1 ELSE -1 END
+          WHEN 'planRevision' THEN CASE WHEN ${t.planId} IS NOT NULL THEN 1 ELSE -1 END
+          WHEN 'result' THEN CASE WHEN ${t.resultId} IS NOT NULL THEN 1 ELSE -1 END
+          WHEN 'resultAttempt' THEN CASE WHEN ${t.resultId} IS NOT NULL AND ${t.resultAttemptId} IS NOT NULL THEN 2 ELSE -1 END
+          WHEN 'resultItem' THEN CASE WHEN ${t.resultId} IS NOT NULL AND ${t.resultAttemptId} IS NOT NULL AND ${t.resultItemId} IS NOT NULL THEN 3 ELSE -1 END
+          WHEN 'validation' THEN CASE WHEN ${t.validationId} IS NOT NULL THEN 1 ELSE -1 END
+          WHEN 'validationFinding' THEN CASE WHEN ${t.validationId} IS NOT NULL AND ${t.validationFindingId} IS NOT NULL THEN 2 ELSE -1 END
+          WHEN 'artifact' THEN CASE WHEN ${t.artifactId} IS NOT NULL THEN 1 ELSE -1 END
+          WHEN 'observation' THEN CASE WHEN ${t.observationDocumentId} IS NOT NULL AND ${t.observationId} IS NOT NULL THEN 2 ELSE -1 END
+          ELSE -1
+        END`,
+    ),
+    check(
+      "task_attachments_source_task_check",
+      sql`(${t.kind} NOT IN ('document', 'wireframe', 'wireframeRevision', 'observation'))
+        = (${t.retentionSourceTaskId} IS NOT NULL)`,
+    ),
+    check(
+      "task_attachments_wireframe_role_check",
+      sql`CASE ${t.kind}
+        WHEN 'wireframe' THEN ${t.wireframeRole} IS NOT NULL
+          AND (${t.wireframeRole} = 'citation' OR
+            (${t.wireframeRole} = 'participation' AND ${t.sourceProjectId} = ${t.taskProjectId}))
+        WHEN 'wireframeRevision' THEN ${t.wireframeRole} IS NOT NULL AND ${t.wireframeRole} = 'citation'
+        ELSE ${t.wireframeRole} IS NULL
+      END`,
+    ),
+    check(
+      "task_attachments_origin_check",
+      sql`(${t.revokedAt} IS NOT NULL OR ${t.setup} OR ${t.independent} OR ${t.originPending})
+        AND (NOT ${t.originPending} OR (
+          ${t.revokedAt} IS NULL AND NOT ${t.setup} AND NOT ${t.independent}
+          AND (${t.kind} = 'document' OR (${t.kind} = 'wireframe' AND ${t.wireframeRole} = 'participation'))
+        ))`,
+    ),
+    check(
+      "task_attachments_document_fields_check",
+      sql`CASE WHEN ${t.kind} = 'document' THEN
+        ${t.role} IS NOT NULL AND ${t.role} IN ('reference', 'dependency')
+        AND ${t.agentAccess} IS NOT NULL AND ${t.agentAccess} IN ('read', 'edit')
+        AND ${t.consumedRevisionId} IS NOT NULL AND ${t.firstConsumedRevisionId} IS NOT NULL
+        AND num_nonnulls(${t.grantedByUserId}, ${t.grantedByAgentId}) = 1
+        AND num_nonnulls(${t.revokedByUserId}, ${t.revokedByAgentId}) =
+          CASE WHEN ${t.revokedAt} IS NULL THEN 0 ELSE 1 END
+        AND ${t.citationUserId} IS NULL AND ${t.citationAgentId} IS NULL
+      ELSE num_nonnulls(${t.role}, ${t.agentAccess}, ${t.consumedRevisionId},
+        ${t.firstConsumedRevisionId}, ${t.grantedByUserId}, ${t.grantedByAgentId},
+        ${t.revokedByUserId}, ${t.revokedByAgentId}) = 0 END`,
+    ),
+  ],
+);
+
+/** Expiring scheduler hints; the cited live external edge must be rechecked before deferral. */
+export const taskRetentionBlockedWitnesses = pgTable(
+  "task_retention_blocked_witnesses",
+  {
+    accountId: text("account_id").notNull(),
+    taskId: text("task_id").notNull(),
+    attachmentId: text("attachment_id").notNull(),
+    expiresAt: timestamp("expires_at", { mode: "date", withTimezone: true }).notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.accountId, t.taskId] }),
+    index("task_retention_blocked_witnesses_expiry_idx").on(t.expiresAt, t.accountId, t.taskId),
   ],
 );
 
@@ -13654,6 +14019,8 @@ export const fullSchema = {
   documentProposals,
   goalDocumentHeads,
   taskDocumentAttachments,
+  taskAttachments,
+  taskRetentionBlockedWitnesses,
   events,
   pendingAgentInputs,
   pendingInputCancellations,

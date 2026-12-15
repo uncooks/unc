@@ -890,6 +890,7 @@ const taskCrudRouter = router({
             await associateWireframeReferencesInTransaction(ownerTx, {
               kind: "author_controlled_wireframe_text",
               markdown: normalizeMarkdown(input.content),
+              participationOrigin: "setup",
               taskId: id,
               actor: { kind: "human", userId: ctx.session.user.id },
             });
@@ -1073,6 +1074,15 @@ const taskCrudRouter = router({
             commandId,
             ingress: "browser",
             receipt: { scope: "project", scopeId: input.projectId },
+            beforeLifecycleEvent: async (ownerTx) => {
+              await associateWireframeReferencesInTransaction(ownerTx, {
+                kind: "author_controlled_wireframe_text",
+                markdown: brief,
+                participationOrigin: "setup",
+                taskId: id,
+                actor: { kind: "human", userId },
+              });
+            },
             resultInvalidationPostcommit,
           };
           if ((input.documentRefs?.length ?? 0) > 0) {
@@ -1284,15 +1294,18 @@ const taskCrudRouter = router({
                 marked.seenSeq = finalTask.textSeq;
               }
               const nextText = setupAuthorText(finalTask);
-              await associateWireframeReferencesInTransaction(tx, {
-                kind: "author_controlled_wireframe_text",
-                markdown: nextText,
-                taskId: input.taskId,
-                actor: { kind: "human", userId: ctx.session.user.id },
-              });
+              const previousText = setupAuthorText(previousTask);
               const normalizedText = normalizeMarkdown(
                 [input.brief, input.content].filter((value) => value !== undefined).join("\n"),
               );
+              await associateWireframeReferencesInTransaction(tx, {
+                kind: "author_controlled_wireframe_text",
+                markdown: normalizedText,
+                previousSetupMarkdown: previousText,
+                participationOrigin: "setup",
+                taskId: input.taskId,
+                actor: { kind: "human", userId: ctx.session.user.id },
+              });
               const editsText = input.brief !== undefined || input.content !== undefined;
               if (!editsText) {
                 attachmentNotices = await attachDirectHumanDocumentRefsInTransaction(tx, {
@@ -1308,7 +1321,6 @@ const taskCrudRouter = router({
                 return;
               }
               // Removing a pill from brief/content detaches what it referenced.
-              const previousText = setupAuthorText(previousTask);
               attachmentNotices = await reconcileDirectHumanDocumentRefsInTransaction(tx, {
                 prepared: preparedRefs.get(tx),
                 emitted,

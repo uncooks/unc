@@ -1,3 +1,5 @@
+import { projectAccessSql } from "@/server/db/normal-work-authority";
+import { wireframeParticipationSql } from "@/server/engine/wireframe-attachments";
 import { and, eq, exists } from "drizzle-orm";
 import { jwtVerify, SignJWT } from "jose";
 import { ulid } from "ulid";
@@ -8,7 +10,7 @@ import {
   projectLinks,
   projects,
   tasks,
-  taskWireframeAttachments,
+  taskAttachments,
   wireframeRevisions,
   wireframes,
 } from "@/server/db/schema";
@@ -268,9 +270,9 @@ export async function authorizeWireframeSource(
         );
   const attached = exists(
     db
-      .select({ taskId: taskWireframeAttachments.taskId })
-      .from(taskWireframeAttachments)
-      .where(eq(taskWireframeAttachments.wireframeId, wireframes.id)),
+      .select({ taskId: taskAttachments.taskId })
+      .from(taskAttachments)
+      .where(and(eq(taskAttachments.wireframeId, wireframes.id), wireframeParticipationSql())),
   );
   const [source] = await db
     .select({
@@ -291,6 +293,8 @@ export async function authorizeWireframeSource(
         eq(wireframeRevisions.projectId, authority.targetProjectId),
         eq(wireframeRevisions.contentHash, authority.contentHash),
         eq(projects.accountId, authority.accountId),
+        projectAccessSql(authority.hostProjectId),
+        projectAccessSql(authority.targetProjectId),
         attached,
         linked,
       ),

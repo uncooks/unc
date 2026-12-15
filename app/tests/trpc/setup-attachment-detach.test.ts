@@ -15,7 +15,7 @@ import {
   documentRevisions,
   taskDocumentAttachments,
   tasks,
-  taskWireframeAttachments,
+  taskAttachments,
   uploads,
 } from "@/server/db/schema";
 import { createDocumentAsHuman } from "@/server/engine/documents";
@@ -165,9 +165,9 @@ describe("setup edits detach removed pills", () => {
     });
     const rows = () =>
       db
-        .select({ wireframeId: taskWireframeAttachments.wireframeId })
-        .from(taskWireframeAttachments)
-        .where(eq(taskWireframeAttachments.taskId, f.host.taskId));
+        .select({ wireframeId: taskAttachments.wireframeId })
+        .from(taskAttachments)
+        .where(eq(taskAttachments.taskId, f.host.taskId));
 
     await update(f, { content: `Layout [Detach](${wireframe.ref})` });
     expect(await rows()).toEqual([{ wireframeId: wireframe.wireframeId }]);
