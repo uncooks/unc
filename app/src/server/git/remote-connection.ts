@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { sql } from "drizzle-orm";
-import { z } from "zod";
+import { remoteAnchorSchema, type RemoteAnchor } from "./remote-anchor";
+export { remoteAnchorSchema, type RemoteAnchor } from "./remote-anchor";
 import {
   AMBIGUOUS_COVERAGE_MESSAGE,
   AMBIGUOUS_COVERAGE_PROBLEM,
@@ -54,34 +55,7 @@ export interface SetupRequest {
   repoUrl: string;
 }
 type Request = RemoteRef | (SetupRequest & { forgeRepoId?: string });
-const id = z.string().regex(/^[1-9][0-9]{0,19}$/);
-export const remoteAnchorSchema = z.strictObject({
-  accountId: z.string(),
-  projectId: z.string().nullable(),
-  remoteId: z.string().nullable(),
-  repoUrl: z.string(),
-  provider: z.enum(["github", "gitlab"]),
-  forgeRepoId: id.nullable(),
-  defaultBranch: z.string().nullable(),
-  purpose: z.enum(["automation", "webhook_admin"]),
-  kind: z.enum(["github_app", "gitlab_bot", "pat"]),
-  integrationId: z.string(),
-  lifecycleRevision: z.number().int(),
-  accessRevision: z.number().int(),
-  installationId: id.nullable(),
-  slot: z.strictObject({ secretId: z.string(), updatedAt: z.string(), kid: z.string() }).nullable(),
-  patMembershipExpiresAt: z.iso.datetime().nullable(),
-  grant: z
-    .strictObject({
-      kind: z.enum(["group", "project"]),
-      path: z.string(),
-      userId: id,
-      expiry: z.string().nullable(),
-    })
-    .nullable(),
-  expiresAt: z.string().nullable(),
-});
-export type RemoteAnchor = z.infer<typeof remoteAnchorSchema>;
+const id = remoteAnchorSchema.shape.forgeRepoId.unwrap();
 type Target = Pick<
   RemoteAnchor,
   "accountId" | "projectId" | "remoteId" | "repoUrl" | "provider" | "forgeRepoId" | "defaultBranch"
@@ -614,6 +588,13 @@ export async function currentRemoteSelection(db: AppDbOrTx, anchor: RemoteAnchor
 
 // Account UPDATE excludes FK inserts. A refresh can own any integration and need
 // the account FK for its event; never wait on those rows while holding the account.
+const coverageLocks = new WeakMap<Tx, Set<string>>();
+
+/** A composed caller can reuse the complete coverage prefix on this exact transaction. */
+export function assertRemoteCoverageHeld(tx: Tx, accountId: string): void {
+  if (!coverageLocks.get(tx)?.has(accountId)) throw new Error("Remote coverage is not held");
+}
+
 export async function lockRemoteCoverage(
   tx: Tx,
   accountId: string,
@@ -630,6 +611,9 @@ export async function lockRemoteCoverage(
   await tx.execute(sql`SELECT id FROM secrets WHERE account_id=${accountId} AND scope='account'
  AND name IN (${SECRET_NAMES.gitPatToken},${SECRET_NAMES.gitlabBotToken}) FOR SHARE NOWAIT`);
   await tx.execute(sql`SELECT id FROM account_keys WHERE account_id=${accountId} FOR SHARE NOWAIT`);
+  const held = coverageLocks.get(tx) ?? new Set<string>();
+  held.add(accountId);
+  coverageLocks.set(tx, held);
   return account;
 }
 

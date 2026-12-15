@@ -8,6 +8,7 @@ import type {
   readForgeItemResultSchema,
 } from "@/server/git/forge-schemas";
 import { fullGitShaSchema } from "@/server/db/json-types";
+import { remoteAnchorSchema } from "@/server/git/remote-anchor";
 import { canonicalizeGitlabHost } from "../gitlab-instance/host";
 export const forgeProviderSchema = z.enum(["github", "gitlab"]);
 export type ForgeProvider = z.infer<typeof forgeProviderSchema>;
@@ -25,10 +26,23 @@ export const forgeAuthorityConfigSchema = z.discriminatedUnion("via", [
   z.strictObject({ via: z.literal("pat"), projectId: z.string().min(1) }),
 ]);
 export type ForgeAuthorityConfig = z.infer<typeof forgeAuthorityConfigSchema>;
+const forgeAccountPatConfigSchema = z.strictObject({
+  via: z.literal("account_pat"),
+  integrationId: z.string().min(1),
+});
+export const forgeRemoteAuthorityConfigSchema = z.discriminatedUnion("via", [
+  ...forgeAuthorityConfigSchema.options,
+  forgeAccountPatConfigSchema,
+]);
+export type ForgeRemoteAuthorityConfig = z.infer<typeof forgeRemoteAuthorityConfigSchema>;
 export function forgeAuthorityKind(provider: ForgeProvider): string {
   return `${provider}_repository`;
 }
-export function forgeConnectionKey(provider: ForgeProvider, config: ForgeAuthorityConfig): string {
+export function forgeConnectionKey(
+  provider: ForgeProvider,
+  config: ForgeRemoteAuthorityConfig,
+): string {
+  if (config.via === "account_pat") return `git_pat:${config.integrationId}`;
   return config.via === "pat"
     ? `pat:${config.projectId}`
     : `${provider === "github" ? "github_app" : "gitlab_bot"}:${config.integrationId}`;
@@ -41,6 +55,14 @@ export function parseForgeConnectionKey(
   if (key.startsWith(prefix) && key.length > prefix.length)
     return { via: "installation", integrationId: key.slice(prefix.length) };
   return key.startsWith("pat:") && key.length > 4 ? { via: "pat", projectId: key.slice(4) } : null;
+}
+export function parseForgeRemoteConnectionKey(
+  provider: ForgeProvider,
+  key: string,
+): ForgeRemoteAuthorityConfig | null {
+  if (key.startsWith("git_pat:") && key.length > 8)
+    return { via: "account_pat", integrationId: key.slice(8) };
+  return parseForgeConnectionKey(provider, key);
 }
 export const forgeRepositorySchema = z.strictObject({
   host: forgeHostSchema,
@@ -67,6 +89,11 @@ export const forgeSubscriptionConfigSchema = z.discriminatedUnion("via", [
   forgeAuthorityConfigSchema.options[0].extend({ repository: forgeRepositoryPinSchema }),
   forgeAuthorityConfigSchema.options[1].extend({ repository: forgeRepositoryPinSchema }),
 ]);
+export const forgeRemoteSubscriptionConfigSchema = z.discriminatedUnion("via", [
+  ...forgeSubscriptionConfigSchema.options,
+  forgeAccountPatConfigSchema.extend({ repository: forgeRepositoryPinSchema }),
+]);
+export type ForgeRemoteSubscriptionConfig = z.infer<typeof forgeRemoteSubscriptionConfigSchema>;
 export function forgeSubscriptionConnection(
   config: z.infer<typeof forgeSubscriptionConfigSchema>,
 ): ForgeAuthorityConfig {
@@ -93,6 +120,7 @@ export function parseForgeSeedSystemKey(
   provider: ForgeProvider,
   repository: Pick<ForgeRepository, "host" | "id">,
   systemKey: string,
+  mode: "scalar" | "remote" = "scalar",
 ): { connectionKey: string; suffix: string } | null {
   const prefix = `forge:${provider}:`;
   const marker = `:repo:${forgeSeedRepositoryIdentity(repository)}:`;
@@ -100,9 +128,11 @@ export function parseForgeSeedSystemKey(
   if (!systemKey.startsWith(prefix) || at <= prefix.length) return null;
   const connectionKey = systemKey.slice(prefix.length, at);
   const suffix = systemKey.slice(at + marker.length);
-  return parseForgeConnectionKey(provider, connectionKey) && suffix
-    ? { connectionKey, suffix }
-    : null;
+  const config =
+    mode === "remote"
+      ? parseForgeRemoteConnectionKey(provider, connectionKey)
+      : parseForgeConnectionKey(provider, connectionKey);
+  return config && suffix ? { connectionKey, suffix } : null;
 }
 export const forgeTargetSchema = z.strictObject({
   kind: z.enum(["issue", "pr"]),
@@ -121,6 +151,44 @@ export const forgeFrozenAuthoritySchema = z.strictObject({
 });
 export type ForgeFrozenAuthority = z.infer<typeof forgeFrozenAuthoritySchema>;
 
+/** Separate wire shape: a scalar reader cannot accept an attached-remote witness. */
+export const forgeRemoteAuthoritySchema = z
+  .strictObject({
+    mode: z.literal("remote"),
+    accountId: z.string().min(1),
+    provider: forgeProviderSchema,
+    config: forgeRemoteAuthorityConfigSchema,
+    repository: forgeRepositorySchema,
+    anchor: remoteAnchorSchema.extend({
+      purpose: z.literal("automation"),
+      projectId: z.string().min(1),
+      remoteId: z.string().min(1),
+      forgeRepoId: forgeIdSchema,
+    }),
+    activationEpoch: z.string().min(1),
+  })
+  .refine(({ accountId, provider, repository, config, anchor }) => {
+    if (
+      anchor.accountId !== accountId ||
+      anchor.provider !== provider ||
+      anchor.forgeRepoId !== repository.id ||
+      anchor.repoUrl !== repository.url
+    )
+      return false;
+    if (config.via === "pat") return anchor.kind === "pat" && config.projectId === anchor.projectId;
+    return (
+      anchor.integrationId === config.integrationId &&
+      anchor.kind ===
+        (config.via === "account_pat" ? "pat" : provider === "github" ? "github_app" : "gitlab_bot")
+    );
+  }, "Repository and credential evidence disagree");
+export type ForgeRemoteAuthority = z.infer<typeof forgeRemoteAuthoritySchema>;
+export const forgeRoutingAuthoritySchema = z.union([
+  forgeFrozenAuthoritySchema,
+  forgeRemoteAuthoritySchema,
+]);
+export type ForgeRoutingAuthority = z.infer<typeof forgeRoutingAuthoritySchema>;
+
 export const forgeCoordinatesSchema = z.strictObject({
   connectionKey: z.string().min(1),
   host: forgeHostSchema,
@@ -132,6 +200,9 @@ export const forgeCoordinatesSchema = z.strictObject({
   confidential: z.boolean().default(false),
 });
 export type ForgeCoordinates = z.infer<typeof forgeCoordinatesSchema>;
+export const forgeRemoteCoordinatesSchema = forgeCoordinatesSchema.extend({
+  authority: forgeRemoteAuthoritySchema,
+});
 /** Public identity accepts public destination DTOs as well as full frozen channel coordinates. */
 export const forgeLogicalCoordinatesSchema = z.object({
   host: forgeHostSchema,

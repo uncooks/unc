@@ -47,6 +47,7 @@ import {
   type ForgeFrozenAuthority,
   type ForgeProvider,
   type ForgeRepository,
+  type ForgeRoutingAuthority,
 } from "./contracts";
 
 type Reader = AppDb | Tx;
@@ -885,8 +886,9 @@ export function createForgeRepositoryAuthority(provider: ForgeProvider): Authori
 }
 
 /** Forge channels have no project_integrations binding; lifecycle is their binding fence. */
-export function forgeChannelRevisions(frozen: ForgeFrozenAuthority) {
-  return { accessRevision: frozen.accessRevision, bindingRevision: frozen.lifecycleRevision };
+export function forgeChannelRevisions(frozen: ForgeRoutingAuthority) {
+  const revisions = "mode" in frozen ? frozen.anchor : frozen;
+  return { accessRevision: revisions.accessRevision, bindingRevision: revisions.lifecycleRevision };
 }
 
 /** Resolve the public conversation from the durable authenticated hold, not caller coordinates. */
