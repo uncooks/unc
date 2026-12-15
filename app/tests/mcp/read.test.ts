@@ -117,6 +117,23 @@ import { seedSlackIntegration } from "../helpers/slack";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 
 const journalMetaHook = vi.hoisted(() => ({ enabled: false }));
+const wireframePreflight = vi.hoisted(() => ({
+  after: undefined as (() => Promise<void>) | undefined,
+}));
+
+vi.mock("@/server/engine/wireframe-ref-ingress", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/server/engine/wireframe-ref-ingress")>();
+  const resolveMcpWireframeReadAuthority: typeof actual.resolveMcpWireframeReadAuthority = async (
+    ...args
+  ) => {
+    const authority = await actual.resolveMcpWireframeReadAuthority(...args);
+    if (args[1].source === "client_mcp" && args[3] === undefined) {
+      await wireframePreflight.after?.();
+    }
+    return authority;
+  };
+  return { ...actual, resolveMcpWireframeReadAuthority };
+});
 
 vi.mock("@/server/mcp/tools/read", async () => {
   const actual =
@@ -927,7 +944,14 @@ describe("read(ref)", () => {
           managerAuthority: true,
         },
       });
+
+      // Remove the exact citation after preflight succeeds, before the inline body is served.
+      wireframePreflight.after = async () => {
+        await db.delete(taskAttachments).where(eq(taskAttachments.id, "wireframe-citation"));
+      };
+      await expect(directRead(db, manager, linked.wire)).rejects.toThrow("Ref not found");
     } finally {
+      wireframePreflight.after = undefined;
       await destroyTestDatabase(pglite);
     }
   });

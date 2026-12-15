@@ -652,7 +652,7 @@ export async function reviseWireframe(input: {
 }
 
 export async function getWireframeRevision(
-  db: AppDb,
+  db: Db,
   input: { projectId: string; ref: string },
 ): Promise<WireframeRevisionView> {
   const resolved = await resolveIdentity(db, input.projectId, input.ref, false);

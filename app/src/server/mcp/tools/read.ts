@@ -1177,30 +1177,55 @@ async function readArtifact(
 
 async function readWireframe(db: AppDb, session: ResolvedMcpSession, requestedRef: string) {
   const authority = await resolveMcpWireframeReadAuthority(db, session, requestedRef);
-  const revision = await getWireframeRevision(db, {
-    projectId: authority.wireframeProjectId,
-    ref: authority.exactRef,
-  });
-  if (revision.id !== authority.revisionId) {
-    throw new McpToolError(
-      `Cannot read ${requestedRef}: revision ${revision.id} does not match authorized revision ${authority.revisionId}`,
-    );
-  }
-  const metadata = { ref: revision.ref, title: revision.title };
+  const loadAuthorizedRevision = async (
+    reader: Parameters<typeof getWireframeRevision>[0],
+    current: typeof authority,
+  ) => {
+    const revision = await getWireframeRevision(reader, {
+      projectId: current.wireframeProjectId,
+      ref: current.exactRef,
+    });
+    if (revision.id !== current.revisionId) {
+      throw new McpToolError(
+        `Cannot read ${requestedRef}: revision ${revision.id} does not match authorized revision ${current.revisionId}`,
+      );
+    }
+    return revision;
+  };
   const initialReadAuthority = authority.readAuthority;
   if (session.source === "client_mcp") {
+    // Serve the inline body from the same snapshot that rechecks its exact grant.
+    const { current, revision } = await db.transaction(
+      async (tx) => {
+        const current = await resolveMcpWireframeReadAuthority(
+          tx,
+          session,
+          requestedRef,
+          initialReadAuthority,
+        );
+        return { current, revision: await loadAuthorizedRevision(tx, current) };
+      },
+      { isolationLevel: "repeatable read" },
+    );
     const previewUrl = await mintClientWireframePreviewUrl({
       accountId: session.accountId,
       hostProjectId: session.projectId,
-      targetProjectId: authority.wireframeProjectId,
+      targetProjectId: current.wireframeProjectId,
       revisionId: revision.id,
       contentHash: revision.contentHash,
       taskId: session.taskId,
       agentId: session.agentId,
-      readScope: authority.readScope,
+      readScope: current.readScope,
     });
-    return { ...metadata, json: revision.document, preview_url: previewUrl };
+    return {
+      ref: revision.ref,
+      title: revision.title,
+      json: revision.document,
+      preview_url: previewUrl,
+    };
   }
+  const revision = await loadAuthorizedRevision(db, authority);
+  const metadata = { ref: revision.ref, title: revision.title };
   try {
     const paths = await withRuntimeMcpIoMutationPhases(
       db,
