@@ -21,14 +21,19 @@ import {
   forgeFrozenAuthoritySchema,
   forgePayloadSchema,
   forgeConnectionKey,
-  type ForgeFrozenAuthority,
+  forgeAuthorityKind,
+  forgeIdSchema,
+  forgeRoutingAuthoritySchema,
+  type ForgeRoutingAuthority,
 } from "./contracts";
 import { revalidateForgeConnection } from "./authority";
+import { lockForgeRemoteAuthority } from "./remote-authority";
+import { forgeRoutingEvidenceSchema } from "./remote-ingress-contracts";
 import type { ForgeRoutingClientFactory } from "./client";
 
 export const FORGE_WITNESS_TTL_MS = 60_000;
 export const forgePermissionWitnessSchema = z.strictObject({
-  authority: forgeFrozenAuthoritySchema,
+  authority: forgeRoutingAuthoritySchema,
   expectedRepositoryId: z.string().regex(/^[1-9][0-9]{0,19}$/),
   providerUserId: z.string().min(1),
   login: z.string(),
@@ -47,7 +52,7 @@ export type ForgePermissionWitness = z.infer<typeof forgePermissionWitnessSchema
 
 export async function resolveForgeIdentity(
   db: AppDb | Tx,
-  frozen: ForgeFrozenAuthority,
+  frozen: ForgeRoutingAuthority,
   providerUserId: string,
   lock = false,
 ) {
@@ -73,9 +78,9 @@ export async function resolveForgeIdentity(
 export async function readOccurrenceAuthority(
   db: AppDb,
   occurrence: NormalizedOccurrence,
-): Promise<ForgeFrozenAuthority | null> {
-  const immediate = forgeFrozenAuthoritySchema.safeParse(occurrence.authorityEvidence);
-  if (immediate.success) return immediate.data;
+): Promise<ForgeRoutingAuthority | null> {
+  const immediate = readForgeAuthority(occurrence.authorityEvidence);
+  if (immediate) return matchesInboxAuthority(occurrence, immediate) ? immediate : null;
   const [inbox] = await db
     .select({ accessTarget: integrationInbox.accessTarget })
     .from(integrationInbox)
@@ -88,38 +93,69 @@ export async function readOccurrenceAuthority(
       ),
     )
     .limit(1);
-  const parsed = forgeFrozenAuthoritySchema.safeParse(inbox?.accessTarget.frozen);
-  return parsed.success ? parsed.data : null;
+  const frozen = readForgeAuthority(inbox?.accessTarget.frozen);
+  return frozen &&
+    matchesInboxAuthority(occurrence, frozen) &&
+    (!("mode" in frozen) || inbox?.accessTarget.kind === forgeAuthorityKind(frozen.provider))
+    ? frozen
+    : null;
 }
-export function inboxForgeAuthority(inbox: InboxOccurrence): ForgeFrozenAuthority | null {
+
+function readForgeAuthority(
+  evidence: NormalizedOccurrence["authorityEvidence"] | InboxOccurrence["accessTarget"]["frozen"],
+): ForgeRoutingAuthority | null {
+  const remote = forgeRoutingEvidenceSchema.safeParse(evidence);
+  if (remote.success) return remote.data.authority;
+  return forgeFrozenAuthoritySchema.safeParse(evidence).data ?? null;
+}
+
+export function inboxForgeAuthority(inbox: InboxOccurrence) {
   const parsed = forgeFrozenAuthoritySchema.safeParse(inbox.accessTarget.frozen);
+  return parsed.success && matchesInboxAuthority(inbox, parsed.data) ? parsed.data : null;
+}
+
+function matchesInboxAuthority(
+  inbox: Pick<InboxOccurrence, "accountId" | "provider" | "connectionKey">,
+  authority: ForgeRoutingAuthority,
+) {
+  return (
+    authority.accountId === inbox.accountId &&
+    authority.provider === inbox.provider &&
+    forgeConnectionKey(authority.provider, authority.config) === inbox.connectionKey
+  );
+}
+
+/** Remote-aware stages opt in; scalar consumers cannot pick up a staged witness. */
+export function inboxForgeRoutingAuthority(inbox: InboxOccurrence): ForgeRoutingAuthority | null {
+  const frozen = readForgeAuthority(inbox.accessTarget.frozen);
   if (
-    !parsed.success ||
-    parsed.data.accountId !== inbox.accountId ||
-    parsed.data.provider !== inbox.provider ||
-    forgeConnectionKey(parsed.data.provider, parsed.data.config) !== inbox.connectionKey
+    !frozen ||
+    !matchesInboxAuthority(inbox, frozen) ||
+    ("mode" in frozen && inbox.accessTarget.kind !== forgeAuthorityKind(frozen.provider))
   )
     return null;
-  return parsed.data;
+  return frozen;
 }
 export const resolveForgeSender: NonNullable<IntegrationProvider["resolveSender"]> = async (
   tx,
   inbox,
 ) => {
   if (inbox.actor.isBot || inbox.actor.machine) return null;
-  const frozen = inboxForgeAuthority(inbox);
+  const frozen = inboxForgeRoutingAuthority(inbox);
   if (!frozen) return null;
   const identity = await resolveForgeIdentity(tx, frozen, inbox.actor.providerUserId);
   return identity?.userId ?? { pending_identity: true };
 };
 export async function prepareForgeWriteWitness(
   db: AppDb,
-  frozen: ForgeFrozenAuthority,
+  frozen: ForgeRoutingAuthority,
   providerUserId: string,
   login: string,
   clientFactory: ForgeRoutingClientFactory,
   options?: { signal?: AbortSignal },
 ): Promise<ForgePermissionWitness> {
+  if ("mode" in frozen && !forgeIdSchema.safeParse(providerUserId).success)
+    throw new RoutingRefusal("context_only");
   const link = await resolveForgeIdentity(db, frozen, providerUserId);
   const verifiedLogin = link?.forgeLogin ?? login;
   ensureInboundFailureRegistry();
@@ -175,7 +211,7 @@ export async function prepareForgeWriteWitness(
 export async function verifyForgeWriteWitness(
   tx: Tx,
   witness: ForgePermissionWitness,
-  frozen: ForgeFrozenAuthority,
+  frozen: ForgeRoutingAuthority,
   providerUserId: string,
   projectId?: string,
   userId?: string,
@@ -188,7 +224,11 @@ export async function verifyForgeWriteWitness(
     age > FORGE_WITNESS_TTL_MS ||
     witness.providerUserId !== providerUserId ||
     !isDeepStrictEqual(witness.authority, frozen) ||
-    !(await revalidateForgeConnection(tx, frozen, projectId))
+    !("mode" in frozen
+      ? // The source proves actor permission on this repository. Routing separately
+        // fences the chosen destination, which can be a different attachment.
+        await lockForgeRemoteAuthority(tx, frozen, { coverageHeld: true, activation: "epoch" })
+      : await revalidateForgeConnection(tx, frozen, projectId))
   )
     return false;
   const link = await resolveForgeIdentity(tx, frozen, providerUserId, true);
@@ -242,7 +282,7 @@ export const revalidateForgePermission: NonNullable<
   IntegrationProvider["revalidatePermission"]
 > = async (tx, { inbox, projectId, userId, witness }) => {
   const parsed = forgePermissionWitnessSchema.safeParse(witness),
-    frozen = inboxForgeAuthority(inbox);
+    frozen = inboxForgeRoutingAuthority(inbox);
   return parsed.success &&
     frozen &&
     (await verifyForgeWriteWitness(
@@ -260,7 +300,7 @@ export const armForgeIdentityPending: NonNullable<
   IntegrationProvider["armIdentityPending"]
 > = async (tx, input) => {
   const parsed = forgePermissionWitnessSchema.safeParse(input.witness),
-    frozen = inboxForgeAuthority(input.inbox);
+    frozen = inboxForgeRoutingAuthority(input.inbox);
   if (frozen && (await resolveForgeIdentity(tx, frozen, input.inbox.actor.providerUserId)))
     throw new RoutingRetry("identity_changed");
   if (
