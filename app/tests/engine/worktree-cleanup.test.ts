@@ -716,6 +716,18 @@ describe("cleanupTaskWorktreeEffect: reclaims, never cleans in place", () => {
       const original = send.mock.calls[1];
       expect(original?.[1]).toMatchObject({ ...repository, worktreePath });
 
+      send.mockClear();
+      await expect(
+        cleanupTaskWorktreeEffect(db, {
+          ...input,
+          repository: {
+            ...repository,
+            verifiedOwner: { ...repository.verifiedOwner, repositoryId: "28" },
+          },
+        }),
+      ).resolves.toEqual({ outcome: "unrecoverable", code: "source_cleanup_owner_changed" });
+      expect(send).not.toHaveBeenCalled();
+
       failure = new CommandAckRejectedError("remove", "replacement store");
       send.mockClear();
       await expect(cleanupTaskWorktreeEffect(db, input)).rejects.toThrow("replacement store");

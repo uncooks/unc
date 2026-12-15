@@ -1,4 +1,3 @@
-import { seedProjectGitToken } from "../helpers/secrets";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 /**
  * Integration tests for the worktree retention sweeper's IO-touching paths and
@@ -686,7 +685,7 @@ describe("sweepWorktrees: owner rechecked at the send", () => {
 });
 
 describe("sweepWorktrees: scoped agent workspace", () => {
-  it("passes the exact reported workspace without deriving a repository from host metadata", async () => {
+  it("qualifies the exact reported workspace with the scoped agent’s frozen repository", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, {
@@ -704,26 +703,30 @@ describe("sweepWorktrees: scoped agent workspace", () => {
         defaultBranch: "target-main",
         gitProvider: "github",
       });
-      await seedProjectGitToken(db, {
-        accountId: s.accountId,
-        projectId: targetId,
-        plaintext: "target-token",
-      });
-      await db.execute(sql`alter table agents add column if not exists execution_repo jsonb`);
-      await db.execute(sql`alter table agents add column if not exists execution_project_id text`);
-      await db.execute(sql`
-        update agents
-        set execution_repo = ${JSON.stringify({
-          kind: "git",
-          projectId: targetId,
-          repoUrl: "https://github.com/target/sweep",
-          defaultBranch: "target-main",
-          gitProvider: "github",
-          readOnly: true,
-        })}::jsonb,
-        execution_project_id = ${targetId}
-        where id = ${s.coordinator.id}
-      `);
+      const repository = {
+        repoUrl: "https://www.github.com/target/sweep",
+        verifiedOwner: {
+          provider: "github" as const,
+          forgeOrigin: "https://github.com",
+          repositoryId: "73",
+        },
+      };
+      await db
+        .update(agents)
+        .set({
+          executionProjectId: targetId,
+          executionRepo: {
+            kind: "git",
+            projectId: targetId,
+            repoUrl: "https://github.com/target/sweep",
+            effectiveRepoUrl: repository.repoUrl,
+            verifiedOwner: repository.verifiedOwner,
+            defaultBranch: "target-main",
+            gitProvider: "github",
+            readOnly: true,
+          },
+        })
+        .where(eq(agents.id, s.coordinator.id));
 
       const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
       await assignSweepOwner(db, s.taskId, runtimeId, "sweep");
@@ -749,8 +752,8 @@ describe("sweepWorktrees: scoped agent workspace", () => {
         type: "RemoveWorktree",
         worktreePath: entry.path,
         expectedAgentId: String(entry.agentId),
+        ...repository,
       });
-      expect(removes[0]?.command).not.toHaveProperty("repoUrl");
     } finally {
       await destroyTestDatabase(pglite);
     }
