@@ -154,7 +154,10 @@ impl DurableSignalOutbox {
                 git: r.bare_repo.is_some(),
                 cwd: r.worktree.clone(),
                 rollout: r.live_session_facts.codex_rollout.clone(),
-                execution: None,
+                execution: self.exited.sidecars.session_journal.execution(&r.agent_id)
+                    .filter(|e| Some(e.key.generation) == r.execution_generation
+                        && Some(e.key.incarnation) == r.spawn_incarnation_id)
+                    .cloned(),
             }))?;
         }
         Ok(())
@@ -165,6 +168,15 @@ impl DurableSignalOutbox {
         self.exited.sidecars.insert(c);
         Ok(())
     }
+    pub(super) fn retire_session_locator(&mut self, agent: &str, expected: Uuid) -> io::Result<()> {
+        if let Some(l) = self.exited.sidecars.sessions.get(agent)
+            .filter(|l| l.revision == expected).cloned()
+        {
+            self.unlink_sidecar(Sidecar::Session(l))?;
+        }
+        Ok(())
+    }
+
     fn unlink_sidecar(&mut self, c: Sidecar) -> io::Result<()> {
         match unlink_name(&self.dir, c.name()) {
             Ok(()) => {}
@@ -420,19 +432,7 @@ impl DurableSignalStore {
     }
     pub(crate) async fn retire_locator(&self, id: String, expected: Uuid) -> io::Result<()> {
         self.writer
-            .run(move |o| {
-                if let Some(l) = o
-                    .exited
-                    .sidecars
-                    .sessions
-                    .get(&id)
-                    .filter(|l| l.revision == expected)
-                    .cloned()
-                {
-                    o.unlink_sidecar(Sidecar::Session(l))?
-                }
-                Ok(())
-            })
+            .run(move |o| o.retire_session_locator(&id, expected))
             .await
             .map_err(|_| redacted_error("session locator retirement failed"))?
     }
