@@ -985,9 +985,26 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
                         assert!(success["expiresAt"].is_null());
                         assert_eq!(success.get("membershipExpiresAt"), Some(&Value::Null));
                     }
+                    let membership_denials: Vec<_> = acks
+                        .iter()
+                        .map(|ack| &ack["result"]["value"])
+                        .filter(|value| value["denied"] == "membership_expired")
+                        .collect();
+                    if provider == "gitlab" {
+                        assert_eq!(
+                            membership_denials,
+                            vec![&serde_json::json!({
+                                "denied":"membership_expired","repoId":"17",
+                                "membershipExpiresAt":"2020-12-01T00:00:00Z"
+                            })]
+                        );
+                    } else {
+                        assert!(membership_denials.is_empty());
+                    }
                     let denied = acks
                         .iter()
                         .filter_map(|ack| ack["result"]["value"]["denied"].as_str())
+                        .filter(|denied| *denied != "membership_expired")
                         .collect::<std::collections::BTreeSet<_>>();
                     assert_eq!(
                         denied,
