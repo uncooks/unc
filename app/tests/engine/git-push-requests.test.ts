@@ -1,3 +1,4 @@
+import { sshKeyBinding } from "@/lib/sealed-secret";
 import { isDeepStrictEqual } from "node:util";
 import { runtimeSignalReceiptIdentity } from "@/server/runtime/signal-receipt-identity";
 import { canonicalVerifiedForgeOrigin } from "@/server/git/verified-repository-owner";
@@ -668,7 +669,14 @@ describe("git push requests", () => {
       const row = await driveGitPush(db, started.pushId, {
         credential: {
           kind: "ssh",
-          privateKey: (await sealTestSecret(db, fixture.accountId, "ssh-key")).envelope,
+          privateKey: (
+            await sealTestSecret(
+              db,
+              fixture.accountId,
+              "ssh-key",
+              sshKeyBinding("https://github.com/o/r"),
+            )
+          ).envelope,
         },
       });
       expect(wire).not.toHaveBeenCalled();
@@ -694,7 +702,14 @@ describe("git push requests", () => {
       await pushCoordinatorWithSshKey(
         db,
         fixture.taskId,
-        (await sealTestSecret(db, fixture.accountId, "ssh-key")).envelope,
+        (
+          await sealTestSecret(
+            db,
+            fixture.accountId,
+            "ssh-key",
+            sshKeyBinding("https://github.com/o/r"),
+          )
+        ).envelope,
       );
       const row = await onlyRow(db);
       expect(row).toMatchObject({
@@ -1054,7 +1069,14 @@ describe("git push requests", () => {
             transport === "ssh"
               ? {
                   kind: "ssh",
-                  privateKey: (await sealTestSecret(db, s.accountId, "ssh-key")).envelope,
+                  privateKey: (
+                    await sealTestSecret(
+                      db,
+                      s.accountId,
+                      "ssh-key",
+                      sshKeyBinding("https://github.com/o/r"),
+                    )
+                  ).envelope,
                 }
               : { kind: "token" },
         });
@@ -2945,7 +2967,8 @@ describe("short-lived push credentials", () => {
       await pushCoordinatorWithSshKey(
         db,
         s.taskId,
-        (await sealTestSecret(db, s.accountId, "ssh-key")).envelope,
+        (await sealTestSecret(db, s.accountId, "ssh-key", sshKeyBinding("https://github.com/o/r")))
+          .envelope,
         alice,
       );
       await runDueEffects(db, ["git_push"]);
