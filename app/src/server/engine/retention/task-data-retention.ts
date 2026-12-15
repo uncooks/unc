@@ -18,6 +18,7 @@ import { Pool } from "pg";
 import type { AppDb } from "@/server/db/client";
 import {
   tasks,
+  accounts,
   agents,
   taskStates,
   projects,
@@ -63,14 +64,17 @@ import {
   type TaskRetentionComponentDiscovery,
 } from "@/server/db/task-retention-components";
 import {
-  acquireCleanupGateFences,
+  acquireTaskRetentionEnrollmentGuards,
+  insertTaskRetentionCleanupWitness,
+  removeTaskRetentionCleanupWitness,
+} from "@/server/db/task-retention-witness";
+import {
   mergeBlocksSql,
   outboxBlocksSql,
   receiptBlocksSql,
   reconcileBlocksSql,
   renewThroughCleanupGate,
   timestampAt,
-  type CapturedGroup,
   type RetentionBlocker,
 } from "@/server/engine/retention/task-retention-gate";
 
@@ -81,12 +85,19 @@ const RETRY_OPTIONS = {
   extraRetryableCodes: new Set(["55P03"]),
   ...LONG_LOCK_TIMEOUT_CONTENTION_RETRY,
 };
+interface CapturedState {
+  cycle: number;
+  phase: string;
+  outcome: string | null;
+  finishedAt: Date | null;
+  archiveAt: Date | null;
+}
+type CapturedGroup = Map<string, CapturedState>;
 type Candidate = Extract<TaskRetentionComponentDiscovery, { kind: "candidate" }>;
 type TaskRow = typeof tasks.$inferSelect;
 /** The claimed owner row: the `taskDataRetentionColumns` fields. */
 type RetentionClaimRow = Pick<TaskRow, "id" | "projectId" | "taskDataRetentionClaimToken">;
 class RetentionAuthorityChanged extends Error {}
-class CleanupGateRefused extends Error {}
 class RetentionAttachmentPinned extends Error {}
 const sameDate = (a: Date | null, b: Date | null): boolean => a?.getTime() === b?.getTime();
 
@@ -237,7 +248,14 @@ async function checkLockedRetentionInspection(
   const policyRows = await tx
     .select({ id: projects.id, days: projects.taskDataRetentionDays, repoUrl: projects.repoUrl })
     .from(projects)
-    .where(inArray(projects.id, projectIds));
+    .innerJoin(accounts, eq(accounts.id, projects.accountId))
+    .where(
+      and(
+        inArray(projects.id, projectIds),
+        isNull(projects.canvasDeletionStartedAt),
+        isNull(accounts.deletionStartedAt),
+      ),
+    );
   const policies = new Map(policyRows.map((policy) => [policy.id, policy]));
   const statesByTask = new Map(states.map((state) => [state.taskId, state]));
   let deadline = new Date(0);
@@ -430,7 +448,7 @@ async function capturePendingInputRelease(tx: Tx, taskIds: string[]) {
   return sources;
 }
 
-/** Reclaim one complete Result- and goal-linked component under the incoming due-work lease. */
+/** Reclaim one complete retention component under the incoming due-work lease. */
 export async function runTaskDataRetention(
   db: AppDb,
   row: RetentionClaimRow,
@@ -496,11 +514,27 @@ export async function runTaskDataRetention(
       return discovery.kind === "missing" ? null : discovery.nextAt;
     const candidate = await withDbRetry(
       () =>
-        db.transaction(async (tx) => {
-          const locked = await lockRetentionInspection(tx, discovery);
-          const checked = await checkLockedRetentionInspection(tx, row, discovery, locked, now);
-          if (!checked?.mature || !checked.unpinned || checked.blocker) return checked;
-          const active = await tx.execute<{ task_id: string }>(sql`
+        db.transaction(
+          async (tx) => {
+            const locked = await lockRetentionInspection(tx, discovery);
+            // A claim replacement locks its claim row before its task guard.
+            // Take existing claims in the same tier, before taking any guards.
+            await tx
+              .select({ taskId: taskRetentionClaims.taskId })
+              .from(taskRetentionClaims)
+              .where(inArray(taskRetentionClaims.taskId, discovery.taskIds))
+              .orderBy(taskRetentionClaims.taskId)
+              .for("update");
+            if (
+              !(await acquireTaskRetentionEnrollmentGuards(tx, {
+                taskIds: discovery.taskIds,
+                projectIds: locked.projectIds,
+              }))
+            )
+              throw new RetentionAuthorityChanged("task retention enrollment guard missing");
+            const checked = await checkLockedRetentionInspection(tx, row, discovery, locked, now);
+            if (!checked?.mature || !checked.unpinned || checked.blocker) return checked;
+            const active = await tx.execute<{ task_id: string }>(sql`
         SELECT c.task_id FROM task_retention_claims c
         JOIN tasks owner ON owner.id = coalesce(c.lease_owner_task_id, c.task_id)
         WHERE ${inArray(sql`c.task_id`, checked.taskIds)}
@@ -508,17 +542,28 @@ export async function runTaskDataRetention(
           AND owner.task_data_retention_claim_until > ${await leaseTime(tx, now)}
           AND (owner.id <> ${row.id} OR c.token <> ${token})
       `);
-          if (active.rows.length > 0)
-            throw new RetentionAuthorityChanged("retention group cleanup is in progress");
-          await tx
-            .insert(taskRetentionClaims)
-            .values(checked.taskIds.map((taskId) => ({ taskId, token, leaseOwnerTaskId: row.id })))
-            .onConflictDoUpdate({
-              target: taskRetentionClaims.taskId,
-              set: { token, leaseOwnerTaskId: row.id },
+            if (active.rows.length > 0)
+              throw new RetentionAuthorityChanged("retention group cleanup is in progress");
+            await tx
+              .insert(taskRetentionClaims)
+              .values(
+                checked.taskIds.map((taskId) => ({ taskId, token, leaseOwnerTaskId: row.id })),
+              )
+              .onConflictDoUpdate({
+                target: taskRetentionClaims.taskId,
+                set: { token, leaseOwnerTaskId: row.id },
+              });
+            const enrolled = await insertTaskRetentionCleanupWitness(tx, {
+              ownerId: row.id,
+              token,
+              expiresAt: new Date((await leaseTime(tx, now)).getTime() + LEASE_MS),
             });
-          return checked;
-        }),
+            if (!enrolled)
+              throw new RetentionAuthorityChanged("task retention cleanup proof already exists");
+            return checked;
+          },
+          { isolationLevel: "read committed" },
+        ),
       RETRY_OPTIONS,
     );
     if (!candidate?.mature || !candidate.unpinned)
@@ -532,53 +577,25 @@ export async function runTaskDataRetention(
       return { retryable: candidate.blocker };
     }
     claimed = true;
-    const fullRecheck = async (): Promise<void> => {
-      const valid = await withDbRetry(
-        () =>
-          db.transaction(async (tx) => {
-            const checked = await inspect(tx, row, discovery, now, candidate.snapshots);
-            if (!checked?.mature || !checked.unpinned || checked.blocker) return false;
-            if (!(await ownsGroupClaims(tx, checked.taskIds, row.id, token))) return false;
-            return renewRetentionLease(tx, taskDataRetentionColumns, {
-              id: row.id,
+    const beforeCleanup = async (memberId: string): Promise<void> => {
+      const passed = await db
+        .transaction(
+          (tx) =>
+            renewThroughCleanupGate(tx, {
+              ownerId: row.id,
+              memberId,
               token,
               leaseMs: LEASE_MS,
-              now: await leaseTime(tx, now),
-            });
-          }),
-        RETRY_OPTIONS,
-      );
-      if (!valid) throw new RetentionAuthorityChanged("task retention authority changed");
-    };
-    // Each cleanup step passes the fenced gate: its locks first, then the checks on a
-    // snapshot taken under them. Contention or any change falls back to the full check.
-    const soloProject =
-      candidate.policies.size === 1 ? candidate.policies.get(row.projectId) : undefined;
-    const gatePasses = (): Promise<boolean> => {
-      if (!soloProject || discovery.retainedByAttachments) return Promise.resolve(false);
-      const group = { ...candidate, project: soloProject };
-      return db
-        .transaction(async (tx) => {
-          if (!(await acquireCleanupGateFences(tx, group))) throw new CleanupGateRefused();
-          // Recheck local connectivity and directed incoming edges under the
-          // same reference fences used by the legacy renewal.
-          if ((await proveTaskRetentionComponent(tx, discovery)) !== "complete") return false;
-          return renewThroughCleanupGate(
-            tx,
-            { ownerId: row.id, token, leaseMs: LEASE_MS, now },
-            group,
-          );
-        })
+              now,
+            }),
+          { isolationLevel: "read committed" },
+        )
         .catch((error: Error) => {
-          if (error instanceof CleanupGateRefused || isRetryableDbError(error, new Set(["55P03"])))
-            return false;
+          if (isRetryableDbError(error, RETRY_OPTIONS.extraRetryableCodes)) return false;
           throw error;
         });
+      if (!passed) throw new RetentionAuthorityChanged("task retention cleanup proof refused");
     };
-    const beforeCleanup = async (): Promise<void> => {
-      if (!(await gatePasses())) await fullRecheck();
-    };
-    await fullRecheck();
     for (const member of candidate.members) {
       await cleanupTaskWorktrees(
         db,
@@ -587,7 +604,7 @@ export async function runTaskDataRetention(
         {
           deleteAllUploads: true,
           purgeSessions: true,
-          beforeCleanup,
+          beforeCleanup: () => beforeCleanup(member.id),
         },
       );
     }
@@ -622,6 +639,13 @@ export async function runTaskDataRetention(
             !isDeepStrictEqual(await capturePendingInputRelease(tx, scope.taskIds), pending)
           )
             throw new HardDeletePreparationChanged();
+          // Cascades invalidate this proof. Take its lock without waiting:
+          // a policy writer can already own it while queueing on our task locks.
+          await tx.execute(sql`
+            SELECT owner_id FROM task_retention_cleanup_witnesses
+            WHERE owner_id = ${row.id} AND token = ${token}
+            FOR UPDATE NOWAIT
+          `);
           if ((await settleExactTaskDeletion(tx, checked.taskIds)).status === "deferred")
             return false;
           await markCanvasMirrorsForTasksDirty(tx, checked.taskIds);
@@ -655,11 +679,16 @@ export async function runTaskDataRetention(
           // The cascade below removes agents and events; keep their analytics.
           await archiveTaskAnalytics(tx, checked.taskIds, { validatedTaskIds, now: checked.at });
           await tx.delete(tasks).where(inArray(tasks.id, checked.taskIds));
+          await removeTaskRetentionCleanupWitness(tx, { ownerId: row.id, token });
           return true;
         }),
       RETRY_OPTIONS,
     );
-    return deleted ? null : await nextEvaluation();
+    if (deleted) {
+      claimed = false;
+      return null;
+    }
+    return await nextEvaluation();
   } catch (error) {
     if (error instanceof RetentionLeaseExpiredError) throw error;
     if (error instanceof RetentionAttachmentPinned) return attachmentRecheck();
@@ -669,13 +698,20 @@ export async function runTaskDataRetention(
     return { retryable: publicErrorMessage(cause), error: cause };
   } finally {
     if (claimed)
-      await db
-        .delete(taskRetentionClaims)
-        .where(
-          and(
-            eq(taskRetentionClaims.leaseOwnerTaskId, row.id),
-            eq(taskRetentionClaims.token, token),
-          ),
-        );
+      await withDbRetry(
+        () =>
+          db.transaction(async (tx) => {
+            await tx
+              .delete(taskRetentionClaims)
+              .where(
+                and(
+                  eq(taskRetentionClaims.leaseOwnerTaskId, row.id),
+                  eq(taskRetentionClaims.token, token),
+                ),
+              );
+            await removeTaskRetentionCleanupWitness(tx, { ownerId: row.id, token });
+          }),
+        RETRY_OPTIONS,
+      );
   }
 }
