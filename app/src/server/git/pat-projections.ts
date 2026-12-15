@@ -53,7 +53,10 @@ export function listAccountGitPats(db: AppDb, input: Actor) {
 
 async function readAdminPat(tx: Tx, input: Target) {
   await assertAccountActor(tx, input, true);
-  const [row] = await readPatRows(tx, input);
+  const [row] = await readPatRows(tx, {
+    accountId: input.accountId,
+    integrationId: input.integrationId,
+  });
   if (!row) throw new TRPCError({ code: "NOT_FOUND", message: "integration_not_found" });
   const grantedProjectIds =
     row.accessMode === "selected_projects"

@@ -178,7 +178,11 @@ interface AccountPatCandidate {
 
 /** Explicit internal lookup only. Does not choose a winner or authorize dispatch. */
 export async function readEligibleAccountPats(db: AppDbOrTx, input: CandidateTarget) {
-  if (input.forgeRepoId === undefined && input.projectId !== null) return [];
+  if (
+    (input.projectId !== null && (typeof input.projectId !== "string" || !input.projectId)) ||
+    (input.forgeRepoId === undefined && input.projectId !== null)
+  )
+    return [];
   const rows = await readPatRows(db, {
     accountId: input.accountId,
     projectId: input.projectId,
