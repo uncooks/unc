@@ -170,8 +170,10 @@ export async function stageForgeRepositoryFact(
       receivedAt: occurrence.receivedAt,
       accessTarget: { kind: FORGE_STAGED_FACT_CONNECTION_KEY, frozen },
     })
-    .onConflictDoNothing()
-    .returning({ id: inbox.id });
+    .onConflictDoNothing({
+      target: [inbox.accountId, inbox.provider, inbox.connectionKey, inbox.occurrenceId],
+    })
+    .returning();
   if (inserted) return "admitted";
   const [row] = await tx
     .select({ payloadHash: inbox.payloadHash })
