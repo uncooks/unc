@@ -1,5 +1,5 @@
 import { insertProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
-import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
+import { RUNTIME_PROTOCOL_VERSION, type RuntimeCommandBody } from "@/server/runtime/protocol";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
 import { respawnAgent, dispatchSpawnFenced } from "@/server/engine/lifecycle";
@@ -1274,7 +1274,11 @@ describe("manager start on an idle runtime", () => {
         vi.mocked(sendRuntimeCommand).mockClear();
         const { acceptRuntimeCommand } = await import("../helpers/runtime-command-mocks");
         let acceptedSpawns = 0;
-        const transmitted: { id: string; incarnation: string; linked: unknown }[] = [];
+        const transmitted: {
+          id: string;
+          incarnation: string;
+          linked: Extract<RuntimeCommandBody, { type: "SpawnAgent" }>["linkedRepos"];
+        }[] = [];
         vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
           const ack = await acceptRuntimeCommand(...args);
           if (args[1].type === "SpawnAgent") {
