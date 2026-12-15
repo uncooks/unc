@@ -535,10 +535,11 @@ describePostgres("SSH final permission against repository replacement and signed
         const settledTask = await readTask();
         expect(settledTask).toMatchObject({
           dirty: ownership === "current",
-          code_target_push_refused_at: refused ? expect.any(Date) : null,
           code_target_remote_head_sha:
             ownership === "changed lease" ? newerHeadSha : branchMoved ? initialHeadSha : null,
         });
+        if (refused) expect(settledTask?.code_target_push_refused_at).toBeInstanceOf(Date);
+        else expect(settledTask?.code_target_push_refused_at).toBeNull();
         if (branchMoved) {
           const readNotices = () =>
             seed.db
@@ -552,19 +553,12 @@ describePostgres("SSH final permission against repository replacement and signed
                 ),
               );
           const notices = await readNotices();
-          expect(notices).toEqual(
-            refused
-              ? [
-                  {
-                    id: expect.any(String),
-                    payload: expect.objectContaining({
-                      type: "SystemInput",
-                      kind: "git_push_request",
-                    }),
-                  },
-                ]
-              : [],
-          );
+          expect(notices).toHaveLength(refused ? 1 : 0);
+          if (refused)
+            expect(notices[0]?.payload).toMatchObject({
+              type: "SystemInput",
+              kind: "git_push_request",
+            });
           await signal(f, report, reportId);
           await signal(f, report); // The same terminal result may arrive in a new receipt.
           expect(await readTask()).toEqual(settledTask);
