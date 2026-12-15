@@ -67,7 +67,7 @@ function slot(integrationId: string) {
   return { scope: "account" as const, scopeId: integrationId, name: SECRET_NAMES.gitPatToken };
 }
 
-function expectNoEnvelope(value: unknown, envelope: { enc: string; ct: string; kid: string }) {
+function expectNoEnvelope<T>(value: T, envelope: { enc: string; ct: string; kid: string }) {
   const serialized = JSON.stringify(value);
   for (const hidden of [envelope.enc, envelope.ct, envelope.kid, firstToken, secondToken]) {
     expect(serialized).not.toContain(hidden);
@@ -529,6 +529,42 @@ describe("account Git PAT administration", () => {
       }
     },
   );
+
+  it("fences confirmed write loss even when an earlier repository in the same verification batch is transient", async () => {
+    await connect();
+    await seedProject(p1);
+    const { integrationId } = await caller.accountGitPat.create({
+      ...(await input([alpha, beta])),
+      access: { mode: "selected_projects", projectIds: [p1] },
+    });
+    const revisions = await baseline(integrationId);
+    const coverage = await verifiedPatCoverage(db, accountId, integrationId);
+    expect(await eligible(p1)).toMatchObject([{ integrationId }]);
+    expect(await eligible(p1, "43")).toMatchObject([{ integrationId }]);
+
+    send.mockClear();
+    evidence.set(alpha, { denied: "transient" });
+    evidence.set(beta, { denied: "write_denied" });
+    await expect(caller.accountGitPat.refresh(revisions)).rejects.toMatchObject({
+      message: "write_denied",
+    });
+    expect(send.mock.calls.map((call) => call[1])).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ repoUrl: alpha, op: { expectedRepositoryId: "42" } }),
+        expect.objectContaining({ repoUrl: beta, op: { expectedRepositoryId: "43" } }),
+      ]),
+    );
+    expect(await rows()).toMatchObject([
+      {
+        healthError: "write_denied",
+        lifecycleRevision: revisions.lifecycleRevision + 1,
+        accessRevision: revisions.accessRevision,
+      },
+    ]);
+    expect(await verifiedPatCoverage(db, accountId, integrationId)).toEqual(coverage);
+    expect(await eligible(p1)).toEqual([]);
+    expect(await eligible(p1, "43")).toEqual([]);
+  });
 
   it("preserves the earliest known expiry and refuses verification for disabled and expired rows", async () => {
     await connect();
