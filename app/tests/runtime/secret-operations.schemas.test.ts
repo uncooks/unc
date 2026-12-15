@@ -12,6 +12,8 @@ import {
   providerOperationCapability,
   REPOSITORY_BOUND_BRANCHES_CAPABILITY,
   REPOSITORY_EDITOR_READS_CAPABILITY,
+  REPOSITORY_BOUND_HOOKS_CAPABILITY,
+  HOOK_CALLBACK_MISMATCH,
   RUNTIME_PROTOCOL_VERSION,
   RUNTIME_SIGNAL_EXECUTION_IDENTITY,
   RUNTIME_SIGNAL_PROJECTION_STREAM,
@@ -1041,11 +1043,11 @@ describe("repository-bound webhook protocol", () => {
       ...(legacy.type === "deleteWebhook" ? { url } : {}),
     };
     expect(providerOperationSchema.parse(op)).toEqual(op);
-    expect(repositoryHookCapability(providerOperationSchema.parse(op))).toBe(
+    expect(providerOperationCapability(providerOperationSchema.parse(op))).toBe(
       REPOSITORY_BOUND_HOOKS_CAPABILITY,
     );
     expect(providerOperationSchema.parse(legacy)).toEqual(legacy);
-    expect(repositoryHookCapability(legacy)).toBeUndefined();
+    expect(providerOperationCapability(legacy)).toBeUndefined();
     for (const id of ["", "0", "01", "-1", "1/path", "1\n", "1".repeat(21), 1, null])
       expect(providerOperationSchema.safeParse({ ...op, expectedRepositoryId: id }).success).toBe(
         false,
