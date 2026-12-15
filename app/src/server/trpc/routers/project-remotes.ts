@@ -1,0 +1,523 @@
+import { lockRemoteActor, type SetupActor } from "@/server/git/setup-actor";
+import { eq } from "drizzle-orm";
+import { dbNow } from "@/server/db/sql-clock";
+import { TRPCError } from "@trpc/server";
+import { z } from "zod";
+import { normalizeBranchName } from "@/lib/git-ref";
+import { sealedSecretInputSchema, type SealedSecretInput } from "@/lib/sealed-secret";
+import { projectSlugFieldSchema } from "@/lib/slug-regex";
+import type { AppDb } from "@/server/db/client";
+import { projectGitRemotes, PROJECT_DESCRIPTION_MAX } from "@/server/db/schema";
+import {
+  publishProjectChanged,
+  publishProjectListChanged,
+  publishNoticesToConnectedMembers,
+} from "@/server/engine/user-signals";
+import { CoverageChangedError } from "@/server/git/coverage-changed-error";
+import { GitProviderError } from "@/server/git/errors";
+import {
+  confirmOnboardingPat,
+  insertVerifiedPat,
+  prepareVerifiedPat,
+  onboardingRepository,
+} from "@/server/git/pat-lifecycle";
+import { requirePatToken } from "@/server/git/pat-verification";
+import { probeProjectRepository } from "@/server/git/probe-repository";
+import {
+  setDefaultProjectRemote,
+  retireProjectRemote,
+  insertProjectRemote,
+} from "@/server/git/project-remotes";
+import {
+  lockRemoteCoverage,
+  remoteConnections,
+  type SetupRequest,
+} from "@/server/git/remote-connection";
+import { confirmRemoteProbe, probeRemote } from "@/server/git/remote-credentials";
+import {
+  remoteViews,
+  removalBlockers,
+  lockRemoteSettings,
+  stale,
+} from "@/server/git/remote-settings";
+import { repositoryCoordinates } from "@/server/git/repo-url";
+import { isRuntimeAbsentError } from "@/server/git/runtime-required";
+import { lockOnboarding, writeOnboarding } from "@/server/onboarding/progress";
+import type { Tx } from "@/server/task-state/tx";
+import { getProjectForAccount } from "@/server/trpc/access";
+import { protectedProcedure, router } from "@/server/trpc/init";
+import { setupAccountProject } from "./project";
+
+const id = z.string().min(1);
+const url = z
+  .string()
+  .max(4096)
+  .transform((value, ctx) => {
+    try {
+      const repo = repositoryCoordinates(value);
+      if (repo.repoUrl.startsWith("https://")) return repo.repoUrl;
+    } catch {
+      /* Do not echo a credential-bearing URL. */
+    }
+    ctx.addIssue({ code: "custom", message: "Enter an HTTPS repository URL." });
+    return z.NEVER;
+  });
+const discovery = z.strictObject({ accountId: id, projectId: id.optional(), repoUrl: url });
+const preview = z.strictObject({
+  repoUrl: url,
+  gitProvider: z.enum(["github", "gitlab"]),
+  origin: id,
+  forgeRepoId: z.string().regex(/^[1-9][0-9]{0,19}$/),
+  defaultBranch: id,
+});
+const creation = z.strictObject({
+  accountId: id,
+  slug: projectSlugFieldSchema(),
+  description: z.string().max(PROJECT_DESCRIPTION_MAX).optional(),
+  memoryEnabled: z.boolean().optional(),
+  playbookIds: z.array(z.string().min(1).max(64)).max(20).optional(),
+  defaultKinds: z.boolean().optional(),
+  preview: preview.optional(),
+});
+const onboarding = {
+  revision: z.number().int().nonnegative(),
+  gitToken: sealedSecretInputSchema.optional(),
+};
+interface FirstRun {
+  revision: number;
+  step: "git" | "project";
+  gitToken?: SealedSecretInput;
+}
+interface Winner {
+  kind: string | null;
+  integrationId: string | null;
+}
+
+async function guard(
+  tx: Tx,
+  userId: string,
+  accountId: string,
+  repoUrl?: string,
+  first?: FirstRun,
+) {
+  await lockRemoteActor(tx, accountId, userId, !!first);
+  if (!first) return;
+  const { draft, sources } = await lockOnboarding(
+    tx,
+    userId,
+    first.revision,
+    accountId,
+    first.step,
+  );
+  if (first.step === "project" && draft.connectRepository !== !!repoUrl) stale();
+  if (!repoUrl) {
+    if (first.gitToken) stale();
+    return;
+  }
+  if (
+    !sources[draft.source] ||
+    url.safeParse(draft.repoUrl).data !== repoUrl ||
+    (draft.source === "pat") !== !!first.gitToken
+  )
+    stale();
+  if (draft.source !== "pat")
+    return {
+      kind: draft.source === "github" ? "github_app" : "gitlab_bot",
+      integrationId: draft.integrationId,
+    };
+  return;
+}
+
+async function discover(db: AppDb, userId: string, request: SetupRequest) {
+  return db.transaction(async (tx) => {
+    await lockRemoteActor(tx, request.accountId, userId);
+    if (request.projectId) await getProjectForAccount(tx, request.projectId, request.accountId);
+    const [view] = await remoteConnections(tx, [request]);
+    if (!view) stale();
+    return view;
+  });
+}
+
+function setupError(error: Error): never {
+  if (
+    error instanceof Error &&
+    (isRuntimeAbsentError(error) || error.message === "git_pat_runtime_required")
+  )
+    throw new TRPCError({ code: "PRECONDITION_FAILED", message: "repository_runtime_required" });
+  if (error instanceof CoverageChangedError) stale();
+  if (error instanceof TRPCError) {
+    if (error.code === "PRECONDITION_FAILED")
+      throw new TRPCError({ code: "BAD_REQUEST", message: error.message });
+    throw error;
+  }
+  throw new TRPCError({
+    code: "BAD_REQUEST",
+    message:
+      error instanceof GitProviderError && error.errorClass === "git_pat_refresh_required"
+        ? "Refresh the account PAT in Integrations before retrying."
+        : "Could not verify repository access. Check Integrations and retry.",
+  });
+}
+
+type Preview = z.infer<typeof preview>;
+function compare(actual: Preview, expected?: Preview) {
+  if (
+    expected &&
+    (actual.repoUrl !== expected.repoUrl ||
+      actual.gitProvider !== expected.gitProvider ||
+      actual.origin !== expected.origin ||
+      actual.forgeRepoId !== expected.forgeRepoId ||
+      actual.defaultBranch !== expected.defaultBranch)
+  )
+    stale();
+}
+
+async function prepare(
+  db: AppDb,
+  userId: string,
+  request: SetupRequest,
+  first?: FirstRun,
+  expected?: Preview,
+) {
+  const { accountId, repoUrl, projectId } = request;
+  const repo = repositoryCoordinates(repoUrl);
+  const actor: SetupActor = {
+    userId,
+    onboarding: first ? { revision: first.revision, step: first.step } : undefined,
+  };
+  const check = async (tx: Tx, winner?: Winner) => {
+    const choice = await guard(tx, userId, accountId, repoUrl, first);
+    if (projectId) await getProjectForAccount(tx, projectId, accountId);
+    if (
+      choice &&
+      winner &&
+      (winner.kind !== choice.kind || winner.integrationId !== choice.integrationId)
+    )
+      stale();
+  };
+  try {
+    if (first?.gitToken) {
+      const admit = () => db.transaction((tx) => check(tx));
+      await admit();
+      const token = requirePatToken(first.gitToken, repo.origin);
+      const probe = await probeProjectRepository(
+        accountId,
+        repoUrl,
+        token.envelope,
+        db,
+        {
+          userId,
+        },
+        undefined,
+        actor,
+      );
+      const branch = normalizeBranchName(probe.defaultBranch);
+      if (!branch.ok || !branch.value || probe.gitProvider !== repo.gitProvider || !probe.repoId)
+        stale();
+      const witness = await prepareVerifiedPat(
+        db,
+        {
+          accountId,
+          actorUserId: userId,
+          setupActor: actor,
+          gitProvider: repo.gitProvider,
+          repoUrls: [repoUrl],
+          token,
+        },
+        admit,
+      );
+      const identity = onboardingRepository(witness, { ...repo, forgeRepoId: probe.repoId });
+      const result = { ...identity, defaultBranch: branch.value };
+      await db.transaction(async (tx) => {
+        await guard(tx, userId, accountId, repoUrl, first);
+        await confirmOnboardingPat(tx, witness);
+      });
+      compare(result, expected);
+      return { preview: result, witness, accountId };
+    }
+    const connection = await discover(db, userId, request);
+    if (!connection.ready)
+      throw new TRPCError({
+        code: "BAD_REQUEST",
+        message: connection.problems[0]?.message ?? "Check repository coverage in Integrations.",
+      });
+    const handle = await probeRemote(
+      db,
+      request,
+      async (tx, winner) => {
+        if (winner.kind !== connection.kind || winner.integrationId !== connection.integrationId)
+          stale();
+        await check(tx, winner);
+      },
+      actor,
+    );
+    const result = { ...handle, origin: repo.origin };
+    compare(result, expected);
+    return { preview: result, handle, request };
+  } catch (error) {
+    setupError(error as Error);
+  }
+}
+
+async function confirm(
+  tx: Tx,
+  prepared: Awaited<ReturnType<typeof prepare>>,
+  lock?: () => Promise<void>,
+) {
+  if (!prepared.handle) {
+    await lockRemoteCoverage(tx, prepared.accountId, lock);
+    return prepared.preview;
+  }
+  try {
+    return await confirmRemoteProbe(tx, prepared.request, prepared.handle, lock);
+  } catch (error) {
+    if (error instanceof TRPCError) throw error;
+    throw new TRPCError({
+      code: "CONFLICT",
+      message: "Repository setup changed. Reload and verify again.",
+    });
+  }
+}
+
+async function create(
+  db: AppDb,
+  userId: string,
+  input: z.infer<typeof creation>,
+  first?: FirstRun,
+) {
+  const { accountId, preview, ...fields } = input;
+  const check = async (tx: Tx) => {
+    await guard(tx, userId, accountId, preview?.repoUrl, first);
+  };
+  const prepared = preview
+    ? await prepare(
+        db,
+        userId,
+        { accountId, projectId: null, repoUrl: preview.repoUrl },
+        first,
+        preview,
+      )
+    : null;
+  if (!prepared) await db.transaction(check);
+  let confirmed: Preview | undefined;
+  let remoteId: string | undefined;
+  const projectId = await setupAccountProject(
+    db,
+    accountId,
+    { ...fields, createdBy: userId },
+    {
+      hasRepository: !!prepared,
+      async lock(tx) {
+        if (prepared) confirmed = await confirm(tx, prepared, () => check(tx));
+        else await check(tx);
+      },
+      async attach(tx, projectId) {
+        if (confirmed)
+          remoteId = (
+            await insertProjectRemote(tx, { accountId, projectId, ...confirmed, state: "attached" })
+          ).id;
+      },
+      async finish(tx, projectId) {
+        if (first) await writeOnboarding(tx, { completedAt: new Date() });
+        if (prepared?.witness) {
+          if (!remoteId) stale();
+          const { integrationId } = await insertVerifiedPat(tx, prepared.witness, {
+            actorUserId: userId,
+            requireOwner: true,
+            access: { mode: "selected_projects", projectIds: [projectId] },
+          });
+          const [winner] = await remoteConnections(tx, [{ accountId, projectId, remoteId }]);
+          // The saved PAT proves setup; a unique native connection takes operational priority.
+          if (!winner?.ready || (winner.kind === "pat" && winner.integrationId !== integrationId))
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: "The repository needs one active connection. Check Integrations.",
+            });
+        } else if (prepared) await confirm(tx, prepared);
+      },
+    },
+  );
+  await publishProjectListChanged(db, accountId);
+  await publishNoticesToConnectedMembers(db, accountId);
+  return { id: projectId, slug: input.slug, accountId };
+}
+
+const owner = z.strictObject({ accountId: id, projectId: id });
+const edit = owner.extend({ version: id });
+const target = edit.extend({ remoteId: id });
+async function readViews(db: AppDb, userId: string, accountId: string, projectId?: string) {
+  return db.transaction(
+    async (tx) => {
+      await lockRemoteActor(tx, accountId, userId);
+      return remoteViews(tx, accountId, projectId);
+    },
+    { isolationLevel: "repeatable read" },
+  );
+}
+
+async function change(
+  db: AppDb,
+  userId: string,
+  input: z.infer<typeof target>,
+  action: { kind: "branch"; branch: string } | { kind: "default" | "remove" | "preflight" },
+) {
+  const { accountId, projectId, remoteId, version } = input;
+  const blockers = await db.transaction(async (tx) => {
+    const lock = () => lockRemoteActor(tx, accountId, userId);
+    if (action.kind === "branch") await lockRemoteCoverage(tx, accountId, lock);
+    else await lock();
+    const settings = await lockRemoteSettings(tx, input, version);
+    const row = settings.rows.find((r) => r.id === remoteId);
+    if (row?.state !== "attached") stale();
+    const ref = { accountId, projectId, id: remoteId };
+    if (action.kind === "default") await setDefaultProjectRemote(tx, ref);
+    else if (action.kind === "branch") {
+      const branch = normalizeBranchName(action.branch);
+      if (!branch.ok || !branch.value)
+        throw new TRPCError({ code: "BAD_REQUEST", message: "Invalid default branch." });
+      // Release gate: a pinned branch-existence proof must precede this write.
+      await tx
+        .update(projectGitRemotes)
+        .set({ defaultBranch: branch.value, updatedAt: dbNow() })
+        .where(eq(projectGitRemotes.id, remoteId));
+      const [connection] = await remoteConnections(tx, [{ accountId, projectId, remoteId }]);
+      if (!connection?.ready) stale();
+    } else {
+      const reasons = await removalBlockers(tx, settings, row);
+      if (action.kind === "preflight") return reasons;
+      if (reasons.length)
+        throw new TRPCError({ code: "PRECONDITION_FAILED", message: reasons.join(" ") });
+      await retireProjectRemote(tx, ref, "retiring");
+      await retireProjectRemote(tx, ref, "retired");
+    }
+    return [];
+  });
+  if (action.kind !== "preflight") await publishProjectChanged(db, projectId);
+  return { blockers };
+}
+
+/** @public Offline cutover only. See remote-coverage.md before mounting. */
+export const projectRemotesRouter = router({
+  list: protectedProcedure
+    .input(z.strictObject({ accountId: id }))
+    .query(({ ctx, input }) => readViews(ctx.db, ctx.session.user.id, input.accountId)),
+  get: protectedProcedure.input(owner).query(async ({ ctx, input }) => {
+    const [view] = await readViews(ctx.db, ctx.session.user.id, input.accountId, input.projectId);
+    if (!view) throw new TRPCError({ code: "NOT_FOUND" });
+    return view;
+  }),
+  setDefault: protectedProcedure
+    .input(target)
+    .mutation(({ ctx, input }) => change(ctx.db, ctx.session.user.id, input, { kind: "default" })),
+  updateBranch: protectedProcedure
+    .input(target.extend({ defaultBranch: id.max(256) }))
+    .mutation(({ ctx, input }) =>
+      change(ctx.db, ctx.session.user.id, input, { kind: "branch", branch: input.defaultBranch }),
+    ),
+  removalPreflight: protectedProcedure
+    .input(target)
+    .query(({ ctx, input }) => change(ctx.db, ctx.session.user.id, input, { kind: "preflight" })),
+  remove: protectedProcedure
+    .input(target)
+    .mutation(({ ctx, input }) => change(ctx.db, ctx.session.user.id, input, { kind: "remove" })),
+  coverage: protectedProcedure
+    .input(discovery)
+    .query(({ ctx, input }) =>
+      discover(ctx.db, ctx.session.user.id, { ...input, projectId: input.projectId ?? null }),
+    ),
+  probe: protectedProcedure.input(discovery).mutation(
+    async ({ ctx, input }) =>
+      (
+        await prepare(ctx.db, ctx.session.user.id, {
+          ...input,
+          projectId: input.projectId ?? null,
+        })
+      ).preview,
+  ),
+  probeOnboarding: protectedProcedure
+    .input(
+      z.strictObject({
+        accountId: id,
+        repoUrl: url,
+        ...onboarding,
+        step: z.enum(["git", "project"]),
+      }),
+    )
+    .mutation(
+      async ({ ctx, input }) =>
+        (
+          await prepare(
+            ctx.db,
+            ctx.session.user.id,
+            { accountId: input.accountId, repoUrl: input.repoUrl, projectId: null },
+            input,
+          )
+        ).preview,
+    ),
+  createForAccount: protectedProcedure
+    .input(creation)
+    .mutation(({ ctx, input }) => create(ctx.db, ctx.session.user.id, input)),
+  createOnboarding: protectedProcedure
+    .input(creation.extend(onboarding))
+    .mutation(({ ctx, input }) => {
+      const { revision, gitToken, ...fields } = input;
+      return create(ctx.db, ctx.session.user.id, fields, { revision, gitToken, step: "project" });
+    }),
+  add: protectedProcedure
+    .input(
+      edit.extend({
+        preview,
+        name: z
+          .string()
+          .trim()
+          .toLowerCase()
+          .regex(/^[a-z0-9][a-z0-9._-]*$/)
+          .optional(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const { accountId, projectId, name, version, preview } = input;
+      const userId = ctx.session.user.id;
+      const prepared = await prepare(
+        ctx.db,
+        userId,
+        { accountId, projectId, repoUrl: preview.repoUrl },
+        undefined,
+        preview,
+      );
+      const remoteId = await ctx.db.transaction(async (tx) => {
+        const proof = await confirm(tx, prepared, () => lockRemoteActor(tx, accountId, userId));
+        const settings = await lockRemoteSettings(tx, input, version);
+        const { rows, history } = settings;
+        const { repoUrlKey } = repositoryCoordinates(proof.repoUrl);
+        if (rows.length && !name)
+          throw new TRPCError({ code: "BAD_REQUEST", message: "Enter a remote name." });
+        const matches = (r: typeof projectGitRemotes.$inferSelect) =>
+          r.repoUrlKey === repoUrlKey ||
+          (r.origin === proof.origin &&
+            r.gitProvider === proof.gitProvider &&
+            r.forgeRepoId === proof.forgeRepoId);
+        if (rows.some((r) => r.name === name || matches(r)))
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: "Remote name or repository already in use.",
+          });
+        for (const prior of history.filter(matches)) {
+          const reasons = await removalBlockers(tx, settings, prior);
+          if (reasons.length)
+            throw new TRPCError({ code: "PRECONDITION_FAILED", message: reasons.join(" ") });
+        }
+        const row = await insertProjectRemote(tx, {
+          accountId,
+          projectId,
+          ...proof,
+          name,
+          state: "attached",
+        });
+        await confirm(tx, prepared);
+        return row.id;
+      });
+      await publishProjectChanged(ctx.db, projectId);
+      return { remoteId };
+    }),
+});

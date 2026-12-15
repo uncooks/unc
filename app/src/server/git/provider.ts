@@ -1,3 +1,4 @@
+import { setupActorSchema, lockSetupDispatch, type SetupActor } from "./setup-actor";
 import {
   createSendWitness,
   withUnsentDispatchContention,
@@ -160,6 +161,7 @@ export interface HookCleanupLeaseOwner {
 }
 interface ProviderSnapshot {
   remote?: RemoteAnchor;
+  setupActor?: SetupActor;
   frozenForgeAuthority?: ForgeFrozenAuthority;
   webhookFence?: WebhookRegistrationFence;
   hookCleanup?: HookCleanupLeaseOwner;
@@ -465,6 +467,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
           ? remoteDispatchPolicy.fence(context, {
               ...common,
               anchor: remote,
+              setupActor: this.snapshot.setupActor,
               kid: credential.envelope.kid,
               expiresAt: credential.expiresAt?.getTime() ?? null,
             })
@@ -1142,6 +1145,7 @@ interface SnapshotProviderInput {
   forgeRepoId?: string | null;
   taskId?: string;
   actor: GitActor;
+  setupActor?: SetupActor;
   credential?: ResolvedGitCredential;
 }
 
@@ -1162,6 +1166,7 @@ export async function createGitProviderForSnapshot(
     webhookFence: snapshot.webhookFence,
     hookCleanup: snapshot.hookCleanup,
     verificationEnvelope: snapshot.envelope,
+    setupActor: snapshot.setupActor,
     resolve: (op, operation, fresh, targetKind) => {
       if (
         snapshot.provider === "github" &&
@@ -1456,6 +1461,7 @@ const providerDispatchPolicy = defineDispatchPolicy(
       id: z.string(),
     }),
     snapshot: z.object({
+      setupActor: setupActorSchema.optional(),
       frozenForgeAuthority: forgeFrozenAuthoritySchema.optional(),
       accountId: z.string(),
       provider: z.enum(["github", "gitlab"]),
@@ -1519,6 +1525,8 @@ const providerDispatchPolicy = defineDispatchPolicy(
         withLockSite("provider dispatch fence", () =>
           db.transaction(async (tx) => {
             await prepareProviderDispatchAccount(tx, snapshot.accountId);
+            if (snapshot.setupActor)
+              await lockSetupDispatch(tx, snapshot.accountId, snapshot.setupActor);
             await authority.assertHeld(tx);
             // Only installation/grant authority precedes runtime ownership. Frozen
             // project and credential locks belong after runtime admission.
@@ -1738,6 +1746,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
   z.strictObject({
     runtime: z.strictObject({ id: z.string() }),
     anchor: z.lazy(() => remoteAnchorSchema),
+    setupActor: setupActorSchema.optional(),
     kid: z.string(),
     expiresAt: z.number().nullable(),
     op: providerOperationSchema,
@@ -1746,7 +1755,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
   }),
   async (
     { db, authority },
-    { runtime, anchor, kid, expiresAt, op, deadlineAt, nonWaiting },
+    { runtime, anchor, setupActor, kid, expiresAt, op, deadlineAt, nonWaiting },
     dispatch,
   ) => {
     if (!dispatch) return;
@@ -1759,6 +1768,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
         withLockSite("remote provider dispatch", () =>
           db.transaction(async (tx) => {
             await lockRemoteCoverage(tx, anchor.accountId, async () => {
+              if (setupActor) await lockSetupDispatch(tx, anchor.accountId, setupActor);
               await lockRuntimeAuthorityGates(tx, [runtime.id], "share", { noWait: true });
               await authority.assertHeld(tx);
             });

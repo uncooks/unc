@@ -270,58 +270,32 @@ async function loadBrowserProject(db: AppDb, project: typeof projects.$inferSele
   );
 }
 
-export async function createProjectInAccount(
+type SetupTx = import("@/server/task-state/tx").Tx;
+export async function setupAccountProject(
   db: AppDb,
   accountId: string,
-  input: CreateProjectInAccountInput,
-  actor: GitActor = null,
+  input: Omit<
+    CreateProjectInAccountInput,
+    "repoUrl" | "defaultBranch" | "gitProvider" | "connection" | "gitToken" | "onboarding"
+  >,
+  setup: {
+    hasRepository: boolean;
+    legacy?: Pick<
+      typeof projects.$inferInsert,
+      | "repoUrl"
+      | "defaultBranch"
+      | "gitProvider"
+      | "forgeRepoId"
+      | "gitTokenLogin"
+      | "gitTokenEmail"
+    >;
+    lock(tx: SetupTx): Promise<void>;
+    attach(tx: SetupTx, id: string): Promise<void>;
+    finish?(tx: SetupTx, id: string): Promise<void>;
+  },
 ) {
+  const hasRepository = setup.hasRepository;
   const description = input.description?.trim();
-  // A repo-less project has nothing to validate — and must not be sent through
-  // the provider at all, which is why this is keyed on the input rather than on
-  // a "skip validation" flag a caller could get wrong.
-  const repo =
-    input.repoUrl && input.defaultBranch && input.gitProvider
-      ? {
-          repoUrl: canonicalRepoUrl(input.repoUrl),
-          gitToken: input.gitToken ?? null,
-          defaultBranch: input.defaultBranch,
-          gitProvider: input.gitProvider,
-        }
-      : null;
-  // Resolved during validation so the round trip is paid once, here, rather than
-  // by anything that later wants to know who the token is. Only a PAT names an
-  // owner; App or bot validation leaves it null.
-  let tokenOwner: GitTokenOwner | null = null;
-  let forgeRepoId: string | null = null;
-  if (repo) {
-    if (repo.gitToken)
-      requireSecretBinding(repo.gitToken.envelope, gitTransportTokenBinding(repo.repoUrl));
-    try {
-      const selection = await selectValidationCredential(
-        db,
-        { accountId, projectId: null, repoUrl: repo.repoUrl, gitProvider: repo.gitProvider },
-        { connection: input.connection, newPat: repo.gitToken?.envelope ?? null, actor },
-        (credential) =>
-          validateProjectGitCredentials(
-            {
-              accountId,
-              repoUrl: repo.repoUrl,
-              gitProvider: repo.gitProvider,
-              defaultBranch: repo.defaultBranch,
-              actor,
-              ...credential,
-            },
-            db,
-          ),
-      );
-      tokenOwner = selection.patResult;
-      forgeRepoId = selection.forgeRepoId;
-    } catch (e) {
-      rethrowGitValidation(e as Error);
-    }
-  }
-  const hasRepository = repo !== null;
   const memoryEnabled = input.memoryEnabled ?? true;
   const playbooks = await resolvePlaybooks(
     playbookSource(),
@@ -340,41 +314,17 @@ export async function createProjectInAccount(
     .where(eq(projects.accountId, accountId));
   const nextPosition = (maxRows[0]?.value ?? -1) + 1;
   await withNotificationPublicationTransaction(db, async (tx) => {
-    await lockAccountNotDeleting(tx, accountId);
-    if (input.onboarding) {
-      if (!actor?.userId)
-        throw new TRPCError({
-          code: "FORBIDDEN",
-          message: "Creating the onboarding project needs a signed-in user",
-        });
-      await lockOnboarding(tx, actor.userId, input.onboarding.revision, accountId, "project");
-      await writeOnboarding(tx, { completedAt: new Date() });
-    }
+    await setup.lock(tx);
     await tx.insert(projects).values({
       id,
       accountId,
       slug: input.slug,
-      repoUrl: repo?.repoUrl ?? null,
-      defaultBranch: repo?.defaultBranch ?? null,
-      gitProvider: repo?.gitProvider ?? null,
-      forgeRepoId,
-      gitTokenLogin: tokenOwner?.login ?? null,
-      gitTokenEmail: tokenOwner?.email?.toLowerCase() ?? null,
+      ...setup.legacy,
       description: description && description.length > 0 ? description : null,
       position: nextPosition,
       memoryEnabled,
     });
-    if (repo?.gitToken)
-      await putSealedSecret(tx, {
-        accountId,
-        scope: "project",
-        scopeId: id,
-        name: SECRET_NAMES.gitToken,
-        ...repo.gitToken,
-      });
-    if (repo) {
-      await armProjectHookReconcile(tx, [id]);
-    }
+    await setup.attach(tx, id);
     await tx.insert(roles).values({
       id: managerRoleId,
       projectId: id,
@@ -447,6 +397,96 @@ export async function createProjectInAccount(
         code: hasRepository,
         memoryEnabled,
       });
+    await setup.finish?.(tx, id);
+  });
+  return id;
+}
+
+export async function createProjectInAccount(
+  db: AppDb,
+  accountId: string,
+  input: CreateProjectInAccountInput,
+  actor: GitActor = null,
+) {
+  // A repo-less project has nothing to validate — and must not be sent through
+  // the provider at all, which is why this is keyed on the input rather than on
+  // a "skip validation" flag a caller could get wrong.
+  const repo =
+    input.repoUrl && input.defaultBranch && input.gitProvider
+      ? {
+          repoUrl: canonicalRepoUrl(input.repoUrl),
+          gitToken: input.gitToken ?? null,
+          defaultBranch: input.defaultBranch,
+          gitProvider: input.gitProvider,
+        }
+      : null;
+  // Resolved during validation so the round trip is paid once, here, rather than
+  // by anything that later wants to know who the token is. Only a PAT names an
+  // owner; App or bot validation leaves it null.
+  let tokenOwner: GitTokenOwner | null = null;
+  let forgeRepoId: string | null = null;
+  if (repo) {
+    if (repo.gitToken)
+      requireSecretBinding(repo.gitToken.envelope, gitTransportTokenBinding(repo.repoUrl));
+    try {
+      const selection = await selectValidationCredential(
+        db,
+        { accountId, projectId: null, repoUrl: repo.repoUrl, gitProvider: repo.gitProvider },
+        { connection: input.connection, newPat: repo.gitToken?.envelope ?? null, actor },
+        (credential) =>
+          validateProjectGitCredentials(
+            {
+              accountId,
+              repoUrl: repo.repoUrl,
+              gitProvider: repo.gitProvider,
+              defaultBranch: repo.defaultBranch,
+              actor,
+              ...credential,
+            },
+            db,
+          ),
+      );
+      tokenOwner = selection.patResult;
+      forgeRepoId = selection.forgeRepoId;
+    } catch (e) {
+      rethrowGitValidation(e as Error);
+    }
+  }
+  const id = await setupAccountProject(db, accountId, input, {
+    hasRepository: repo !== null,
+    legacy: {
+      repoUrl: repo?.repoUrl,
+      defaultBranch: repo?.defaultBranch,
+      gitProvider: repo?.gitProvider,
+      forgeRepoId,
+      gitTokenLogin: tokenOwner?.login,
+      gitTokenEmail: tokenOwner?.email?.toLowerCase(),
+    },
+    async lock(tx) {
+      await lockAccountNotDeleting(tx, accountId);
+      if (input.onboarding) {
+        if (!actor?.userId)
+          throw new TRPCError({
+            code: "FORBIDDEN",
+            message: "Creating the onboarding project needs a signed-in user",
+          });
+        await lockOnboarding(tx, actor.userId, input.onboarding.revision, accountId, "project");
+        await writeOnboarding(tx, { completedAt: new Date() });
+      }
+    },
+    async attach(tx, id) {
+      if (repo?.gitToken)
+        await putSealedSecret(tx, {
+          accountId,
+          scope: "project",
+          scopeId: id,
+          name: SECRET_NAMES.gitToken,
+          ...repo.gitToken,
+        });
+      if (repo) {
+        await armProjectHookReconcile(tx, [id]);
+      }
+    },
   });
   if (repo) {
     // Await bounded admission, not the runtime's background repository preparation.
