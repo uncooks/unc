@@ -1099,6 +1099,12 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
                         "17"
                     );
                 }
+                if name == "pushBranch" {
+                    assert_eq!(
+                        case["message"]["command"]["op"]["baseShaOrRef"],
+                        "refs/heads/main"
+                    );
+                }
                 if matches!(
                     name,
                     "findPullRequests"

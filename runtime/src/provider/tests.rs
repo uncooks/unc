@@ -5788,7 +5788,7 @@ async fn bound_publication_operations_use_only_immutable_repository_endpoints() 
 fn branch_operations() -> [Value; 2] {
     [
         json!({"type":"checkBranch","branch":"team/topic"}),
-        json!({"type":"pushBranch","branchName":"team/topic","baseShaOrRef":"release/main"}),
+        json!({"type":"pushBranch","branchName":"team/topic","baseShaOrRef":"refs/heads/release/main"}),
     ]
 }
 
@@ -5868,7 +5868,17 @@ async fn bound_branch_uses_immutable_lookup_source_and_create_only_endpoints() {
         } else {
             "/api/v4/projects/17/repository/branches/team%2Ftopic"
         };
-        let source = "/repositories/17/git/ref/heads/release/main";
+        let (source_branch, source) = if github {
+            (
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "/repositories/17/git/ref/heads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            )
+        } else {
+            (
+                "refs/tags/release/main",
+                "/api/v4/projects/17/repository/branches/refs%2Ftags%2Frelease%2Fmain",
+            )
+        };
         let create = if github {
             "/repositories/17/git/refs"
         } else {
@@ -5886,17 +5896,24 @@ async fn bound_branch_uses_immutable_lookup_source_and_create_only_endpoints() {
                 ("GET", path) if path == root => response(200, json!({"id":17})),
                 ("GET", path) if path == branch && previously_created => response(200, json!({})),
                 ("GET", path) if path == branch => response(404, json!({})),
-                ("GET", path) if github && path == source => response(
+                ("GET", path) if path == source => response(
                     200,
-                    json!({"object":{"type":"commit","sha":"a".repeat(40)}}),
+                    if github {
+                        json!({
+                            "ref":format!("refs/heads/{source_branch}"),
+                            "object":{"type":"commit","sha":"b".repeat(40)}
+                        })
+                    } else {
+                        json!({"name":source_branch,"commit":{"id":"b".repeat(40)}})
+                    },
                 ),
                 ("POST", path) if path == create => {
                     assert_eq!(
                         event.body,
                         if github {
-                            json!({"ref":"refs/heads/team/topic","sha":"a".repeat(40)})
+                            json!({"ref":"refs/heads/team/topic","sha":"b".repeat(40)})
                         } else {
-                            json!({"branch":"team/topic","ref":"release/main"})
+                            json!({"branch":"team/topic","ref":"b".repeat(40)})
                         }
                     );
                     if previously_created {
@@ -5904,7 +5921,7 @@ async fn bound_branch_uses_immutable_lookup_source_and_create_only_endpoints() {
                     } else {
                         response(
                             201,
-                            json!({"name":"team/topic","commit":{"id":"a".repeat(40)}}),
+                            json!({"name":"team/topic","commit":{"id":"b".repeat(40)}}),
                         )
                     }
                 }
@@ -5917,6 +5934,7 @@ async fn bound_branch_uses_immutable_lookup_source_and_create_only_endpoints() {
         let [mut check, mut push] = branch_operations();
         check["expectedRepositoryId"] = json!("17");
         push["expectedRepositoryId"] = json!("17");
+        push["baseShaOrRef"] = json!(format!("refs/heads/{source_branch}"));
         let run = |op| {
             let t = &t;
             async move {
@@ -5930,19 +5948,13 @@ async fn bound_branch_uses_immutable_lookup_source_and_create_only_endpoints() {
         assert_eq!(run(check.clone()).await.unwrap(), json!({"exists":false}));
         assert_eq!(
             run(push.clone()).await.unwrap(),
-            json!({"branchName":"team/topic","tipSha":"a".repeat(40)})
+            json!({"branchName":"team/topic","tipSha":"b".repeat(40)})
         );
         assert_eq!(run(check).await.unwrap(), json!({"exists":true}));
         assert_eq!(run(push).await.unwrap_err().http_status, Some(409));
-        let mut expected = vec![root, branch, root];
-        if github {
-            expected.push(source);
-        }
-        expected.extend([create, root, branch, root]);
-        if github {
-            expected.push(source);
-        }
-        expected.push(create);
+        let expected = vec![
+            root, branch, root, source, create, root, branch, root, source, create,
+        ];
         assert_eq!(
             seen.lock()
                 .unwrap()
@@ -5950,6 +5962,97 @@ async fn bound_branch_uses_immutable_lookup_source_and_create_only_endpoints() {
                 .map(|e| e.uri.as_str())
                 .collect::<Vec<_>>(),
             expected
+        );
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn bound_branch_rejects_missing_or_unproven_source_before_create() {
+    for provider in [GitProviderKind::Github, GitProviderKind::Gitlab] {
+        let github = provider == GitProviderKind::Github;
+        let root = if github {
+            "/repos/o/r"
+        } else {
+            "/api/v4/projects/g%2Fp"
+        };
+        let source = if github {
+            "/repositories/17/git/ref/heads/release/main"
+        } else {
+            "/api/v4/projects/17/repository/branches/release%2Fmain"
+        };
+        for (status, name, sha, error) in [
+            (404, "release/main", "a".repeat(40), "not_found"),
+            (200, "release/other", "a".repeat(40), "invalid"),
+            (200, "release/main", "abbrev".into(), "invalid"),
+            (200, "release/main", "0".repeat(40), "invalid"),
+        ] {
+            let (t, task) = fake(provider, move |event| {
+                assert_eq!(event.method, "GET", "unproven source may not create a branch");
+                match event.uri.as_str() {
+                    path if path == root => response(200, json!({"id":17})),
+                    path if path == source => response(
+                        status,
+                        if github {
+                            json!({"ref":format!("refs/heads/{name}"),"object":{"type":"commit","sha":sha}})
+                        } else {
+                            json!({"name":name,"commit":{"id":sha}})
+                        },
+                    ),
+                    _ => panic!("unexpected source request or ref fallback: {event:?}"),
+                }
+            })
+            .await;
+            let [_, mut push] = branch_operations();
+            push["expectedRepositoryId"] = json!("17");
+            let result = if github {
+                gh(&t, push).await
+            } else {
+                gl(&t, push).await
+            };
+            assert_eq!(result.unwrap_err().class, error);
+            assert!(!t.mutation_started());
+            task.abort();
+        }
+    }
+}
+
+#[tokio::test]
+async fn bound_branch_explicit_sha_requires_no_ref_lookup() {
+    for provider in [GitProviderKind::Github, GitProviderKind::Gitlab] {
+        let github = provider == GitProviderKind::Github;
+        let (t, task) = fake(provider, move |event| {
+            match (event.method.as_str(), event.uri.as_str()) {
+                ("GET", "/repos/o/r") | ("GET", "/api/v4/projects/g%2Fp") => {
+                    response(200, json!({"id":17}))
+                }
+                ("POST", "/repositories/17/git/refs") if github => {
+                    assert_eq!(event.body["sha"], "a".repeat(40));
+                    response(201, json!({}))
+                }
+                ("POST", "/api/v4/projects/17/repository/branches") if !github => {
+                    assert_eq!(event.body["ref"], "a".repeat(40));
+                    response(
+                        201,
+                        json!({"name":"team/topic","commit":{"id":"a".repeat(40)}}),
+                    )
+                }
+                _ => panic!("explicit SHA must not look up a ref: {event:?}"),
+            }
+        })
+        .await;
+        let [_, mut push] = branch_operations();
+        push["expectedRepositoryId"] = json!("17");
+        push["baseShaOrRef"] = json!("a".repeat(40));
+        let result = if github {
+            gh(&t, push).await
+        } else {
+            gl(&t, push).await
+        }
+        .unwrap();
+        assert_eq!(
+            result,
+            json!({"branchName":"team/topic","tipSha":"a".repeat(40)})
         );
         task.abort();
     }

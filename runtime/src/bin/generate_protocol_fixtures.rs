@@ -514,7 +514,7 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
         PushBranch {
             expected_repository_id: Some("17".into()),
             branch_name: "feature".into(),
-            base_sha_or_ref: "main".into(),
+            base_sha_or_ref: "refs/heads/main".into(),
         },
         RegisterWebhook {
             webhook_url: "https://control.example/webhook".into(),
