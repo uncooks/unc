@@ -29,13 +29,12 @@ import {
   resolveStoredReadOnlyExecutionTarget,
 } from "@/server/engine/agent-execution-repo";
 import {
-  assertPinnedRepositoryReady,
   pinnedRepositoryMatchesSnapshot,
+  readPinnedRepositoryReadiness,
   readTaskExecutionRepository,
   TaskRepositoryExecutionHeld,
   TaskRepositoryUnavailable,
 } from "@/server/git/task-repository";
-import { isRepoNotReadyError } from "@/server/git/repo-not-ready";
 import { isFinalDeliberateStop } from "@/server/engine/agent-input-capability";
 import { RESUME_CONTINUE_NUDGE } from "@/server/engine/messages";
 import { recordRetryContinueTranscript } from "@/server/engine/recovery-continue";
@@ -130,22 +129,28 @@ async function retryCheckoutEntitled(
 ) {
   try {
     const repository = await readTaskExecutionRepository(tx, task);
-    if (repository.kind === "pinned") await assertPinnedRepositoryReady(tx, repository);
+    if (
+      repository.kind === "pinned" &&
+      !(await readPinnedRepositoryReadiness(tx, repository))?.ready
+    )
+      return false;
     if (snapshot?.readOnly) {
       const target = await resolveStoredReadOnlyExecutionTarget(tx, task.projectId, snapshot);
-      if (target.pinnedRepository) await assertPinnedRepositoryReady(tx, target.pinnedRepository);
-      return true;
+      return (
+        !target.pinnedRepository ||
+        (await readPinnedRepositoryReadiness(tx, target.pinnedRepository))?.ready === true
+      );
     }
     return (
       repository.kind !== "pinned" ||
       (snapshot !== null && pinnedRepositoryMatchesSnapshot(repository, snapshot))
     );
+    // oxlint-disable-next-line unc/no-swallowed-tx-catch -- Only typed checkout refusals become a hold; SQL errors escape.
   } catch (error) {
     if (
       error instanceof TaskRepositoryExecutionHeld ||
       error instanceof TaskRepositoryUnavailable ||
-      error instanceof ExecutionRepoUnavailableError ||
-      (error instanceof Error && isRepoNotReadyError(error))
+      error instanceof ExecutionRepoUnavailableError
     )
       return false;
     throw error;
