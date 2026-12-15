@@ -517,6 +517,7 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
             default_branch: "main".into(),
         },
         CheckBranch {
+            expected_repository_id: None,
             branch: "main".into(),
         },
         PushBranch {
@@ -538,6 +539,7 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
             webhook_id: "17".into(),
         },
         ListRepoFiles {
+            expected_repository_id: None,
             r#ref: "main".into(),
         },
         FindPullRequests {
