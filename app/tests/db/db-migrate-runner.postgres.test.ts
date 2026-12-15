@@ -1,6 +1,7 @@
 import { POST as postProjectWebhook } from "@/app/api/webhooks/[projectId]/route";
 import { setTestDb } from "@/server/db/client";
 import { RuntimeGitProvider } from "@/server/git/provider";
+import { offlineSignedPolicy } from "@/server/git/offline-signed-policy";
 import { WEBHOOK_EVENTS_VERSION } from "@/server/git/webhook-setup";
 import { projectRouter } from "@/server/trpc/routers/project";
 import { taskActionsContext } from "../helpers/action-envelope";
@@ -11,6 +12,8 @@ import { runMigrations } from "../../scripts/db-migrate";
 import {
   appRelations,
   projects,
+  projectBranchRules,
+  remoteBranchRules,
   accountIntegrations,
   users,
   members,
@@ -23,7 +26,7 @@ import { LOOP_SEED_INVALIDATION_SQL } from "@/server/db/loop-seed-invalidation";
 import { TEST_APP_SECRETS_KEYRING } from "../fixtures/app-secrets";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { access, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -268,10 +271,28 @@ describePostgres("migration runner", () => {
       FROM projects p CROSS JOIN account_integrations i CROSS JOIN secrets s CROSS JOIN tasks t
     `)
       ).rows;
+    const timestamp = new Date("2025-01-01T00:00:00.000Z");
+    const affirmative = {
+      accountId,
+      projectId,
+      gitProvider: "github",
+      repoUrl: "https://github.com/team/repo",
+      branch: "release/next",
+      forgeRepoId: "42",
+      checkedAt: "2025-01-01T00:00:00.000000Z",
+    } as const;
+    await db.insert(projectBranchRules).values({
+      ...affirmative,
+      requiresSignedCommits: true,
+      checkedAt: timestamp,
+    });
+    const capture = await offlineSignedPolicy(db, [affirmative], "capture");
     const before = await snapshot();
     expect(before).toHaveLength(1);
     await runMigrations({ databaseUrl });
     expect(await snapshot()).toEqual(before);
+    expect(await db.select().from(remoteBranchRules)).toEqual([]);
+    expect(await offlineSignedPolicy(db, [affirmative], "capture")).toEqual(capture);
     setTestDb(db);
     vi.stubEnv("UNC_E2E_REAL_GIT", "1");
     const validate = vi
@@ -320,11 +341,96 @@ describePostgres("migration runner", () => {
     ).toEqual([]);
   }, 120_000);
 
+  it("preserves exact SSH vetoes when hook storage upgrades an already-attached installation", async () => {
+    const prefix = join(directory, "before-hook-storage");
+    const pivot = migrations.indexOf("20261215181045_remote_hook_storage");
+    expect(pivot).toBeGreaterThan(0);
+    for (const name of migrations.slice(0, pivot))
+      await cp(join(MIGRATIONS, name), join(prefix, name), { recursive: true });
+    await runMigrations({ databaseUrl, migrationsFolder: prefix });
+    const db = drizzle({ client: appPool, relations: appRelations });
+    const { id: accountId } = await seedAccount(db, { slug: "attached" });
+    const projectId = "bound-project";
+    const repoUrl = "https://github.com/team/repo";
+    await db.insert(projects).values({ id: projectId, accountId, slug: "repo" });
+    await client.query(
+      `INSERT INTO project_git_remotes
+         (id, account_id, project_id, name, repo_url, repo_url_key, default_branch,
+          git_provider, origin, forge_repo_id, state, is_default)
+       VALUES ('remote',$1,$2,'origin',$3,$3,'main','github','https://github.com','42','attached',true)`,
+      [accountId, projectId, repoUrl],
+    );
+    const branch = "release/stable";
+    const checkedAt = "2025-01-01T00:00:00.123456Z";
+    await client.query(
+      `INSERT INTO project_branch_rules
+         (project_id,repo_url,git_provider,branch,requires_signed_commits,checked_at)
+       VALUES ($1,$2,'github',$3,true,$4)`,
+      [projectId, repoUrl, branch, checkedAt],
+    );
+    const capture = await offlineSignedPolicy(
+      db,
+      [
+        {
+          accountId,
+          projectId,
+          repoUrl,
+          gitProvider: "github",
+          forgeRepoId: "42",
+          branch,
+          checkedAt,
+        },
+      ],
+      "capture",
+    );
+    await runMigrations({ databaseUrl });
+    const transfer = await offlineSignedPolicy(db, { kind: "attached", capture }, "preflight");
+    await offlineSignedPolicy(db, transfer, "apply");
+    expect(await offlineSignedPolicy(db, transfer, "verify")).toEqual({ verified: 1 });
+    expect(
+      (
+        await client.query(
+          `SELECT project_id, remote_id, forge_repo_id, branch, requires_signed_commits,
+         to_char(checked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS stamp
+         FROM remote_branch_rules`,
+        )
+      ).rows,
+    ).toEqual([
+      {
+        project_id: projectId,
+        remote_id: "remote",
+        forge_repo_id: "42",
+        branch,
+        requires_signed_commits: true,
+        stamp: checkedAt,
+      },
+    ]);
+  }, 120_000);
+
   it("migrates a bare fresh database with only the database URL and both root keys", async () => {
     const result = await cli(MASTER, {}, true).done;
     expect(result.code, result.output).toBe(0);
     const ledger = await journal();
     expect(ledger.map((row) => row.name)).toEqual(migrations);
+    const hook = "20261215181045_remote_hook_storage";
+    const marker = migrations[migrations.indexOf(hook) + 1];
+    if (!marker) throw new Error("Missing conflict marker migration");
+    expect(marker).toMatch(/_repository_conflict_revision$/);
+    const snapshotHeader = z.object({ id: z.string(), prevIds: z.array(z.string()) });
+    const hookSnapshot = snapshotHeader.parse(
+      JSON.parse(await readFile(join(MIGRATIONS, hook, "snapshot.json"), "utf8")),
+    );
+    const markerSnapshot = snapshotHeader.parse(
+      JSON.parse(await readFile(join(MIGRATIONS, marker, "snapshot.json"), "utf8")),
+    );
+    expect(markerSnapshot.prevIds).toEqual([hookSnapshot.id]);
+    expect(
+      (
+        await client.query(
+          "SELECT data_type, is_nullable FROM information_schema.columns WHERE table_name='project_git_remotes' AND column_name='repository_conflict_revision'",
+        )
+      ).rows,
+    ).toEqual([{ data_type: "uuid", is_nullable: "YES" }]);
     const storageTables = await client.query(
       "SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND table_name IN ('file_blobs','session_exports','storage_maintenance') ORDER BY table_name",
     );
