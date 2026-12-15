@@ -8312,6 +8312,53 @@ async fn git_pat_github_fine_grained_does_not_make_requests() {
 }
 
 #[tokio::test]
+async fn git_pat_github_public_with_missing_scope_or_role_cannot_keep_prior_proof() {
+    for (visibility, push, scopes, denied) in [
+        ("public", None, Some("repo"), "public_write_unverified"),
+        ("public", Some(true), None, "public_write_unverified"),
+        ("public", None, None, "public_write_unverified"),
+        ("public", Some(false), None, "write_denied"),
+        ("private", None, Some("repo"), "unverified"),
+        ("private", Some(true), None, "unverified"),
+        ("unknown", None, None, "unverified"),
+    ] {
+        let (t, task) = fake_with_token(
+            GitProviderKind::Github,
+            GitAuthScheme::GithubToken,
+            "ghp_example-pat",
+            move |event| match event.uri.as_str() {
+                "/user" => response(200, json!({"id":42,"login":"writer"})),
+                "/repos/o/r" => {
+                    let mut repo = github_pat_repo(visibility);
+                    if let Some(push) = push {
+                        repo["permissions"]["push"] = json!(push);
+                    } else {
+                        repo.as_object_mut().unwrap().remove("permissions");
+                    }
+                    let reply = response(200, repo);
+                    match scopes {
+                        Some(value) => with_header(reply, "x-oauth-scopes", value),
+                        None => reply,
+                    }
+                }
+                other => panic!("unexpected {other}"),
+            },
+        )
+        .await;
+        assert_eq!(
+            gh(
+                &t,
+                json!({"type":"verifyGitPatRepository","expectedRepositoryId":"17"})
+            )
+            .await
+            .unwrap(),
+            json!({"denied":denied})
+        );
+        task.abort();
+    }
+}
+
+#[tokio::test]
 async fn git_pat_statuses_ignore_diagnostics_and_never_follow_redirects() {
     use tracing::instrument::WithSubscriber;
     #[derive(Clone)]
