@@ -719,12 +719,19 @@ export async function dismissQuestionAsUser(
         taskId: opts.taskId,
         writerKind: "question",
         beforeTaskLock: async (tx) => {
-          if (opts.userId)
-            await prepareHumanTextReferencesInTransaction(tx, {
-              userId: opts.userId,
-              taskId: opts.taskId,
-              markdown: opts.message,
-            });
+          if (
+            opts.userId &&
+            !(await browserQuestionCommandCommitted(tx, opts.taskId, null, commandId))
+          )
+            await prepareHumanTextReferencesInTransaction(
+              tx,
+              {
+                userId: opts.userId,
+                taskId: opts.taskId,
+                markdown: opts.message,
+              },
+              { extraTaskIds: t.parentTaskId ? [opts.taskId, t.parentTaskId] : [] },
+            );
           await acquireGoalChildEntry(tx, opts.taskId, t.parentTaskId);
         },
         entitySources: ["todos.questions"],
@@ -1326,17 +1333,29 @@ export async function answerQuestionCore(
         projectId: opts.projectId,
         writerKind: "question",
         beforeTaskLock: async (tx) => {
-          if (opts.senderUserId) {
-            channelProofs = await acquireForgeAttachmentAuthorities(
+          if (
+            opts.senderUserId &&
+            !(await browserQuestionCommandCommitted(tx, opts.taskId, null, commandId))
+          ) {
+            const userId = opts.senderUserId;
+            await prepareHumanTextReferencesInTransaction(
               tx,
-              preparedChannelAttachments.map(({ prepared }) => prepared),
-              opts.senderUserId,
+              {
+                userId,
+                taskId: opts.taskId,
+                markdown: authoredQuestionAnswers(t, opts.answers).join("\n"),
+              },
+              {
+                extraTaskIds: t.parentTaskId ? [opts.taskId, t.parentTaskId] : [],
+                async acquireProviderAuthority() {
+                  channelProofs = await acquireForgeAttachmentAuthorities(
+                    tx,
+                    preparedChannelAttachments.map(({ prepared }) => prepared),
+                    userId,
+                  );
+                },
+              },
             );
-            await prepareHumanTextReferencesInTransaction(tx, {
-              userId: opts.senderUserId,
-              taskId: opts.taskId,
-              markdown: opts.answers.join("\n"),
-            });
           }
           await acquireGoalChildEntry(tx, opts.taskId, t.parentTaskId);
         },
@@ -1490,7 +1509,7 @@ export async function answerQuestionCore(
             {
               userId: opts.senderUserId,
               taskId: opts.taskId,
-              markdown: opts.answers.join("\n"),
+              markdown: authoredQuestionAnswers(question, opts.answers).join("\n"),
             },
             question.documentAccess === null
               ? { deferNotices: true }

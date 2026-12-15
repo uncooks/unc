@@ -117,15 +117,21 @@ export async function submitPlanComments(
   const settled = await boundary.settleForPublication(
     db.transaction(async (tx) => {
       attachments = emptyHumanTextAttachments();
-      await prepareHumanTextReferencesInTransaction(tx, {
-        userId: input.userId,
-        taskId: input.taskId,
-        markdown: input.comments.map((comment) => comment.body).join("\n\n"),
-      });
+      const dedupeKey = `plan-comments:${input.commandId}`;
+      const [replayHint] = await tx
+        .select({ id: events.id })
+        .from(events)
+        .where(and(eq(events.taskId, input.taskId), eq(events.dedupeKey, dedupeKey)))
+        .limit(1);
+      if (!replayHint)
+        await prepareHumanTextReferencesInTransaction(tx, {
+          userId: input.userId,
+          taskId: input.taskId,
+          markdown: input.comments.map((comment) => comment.body).join("\n\n"),
+        });
       const { projectSlug } = await lockTaskAccess(tx, input);
       return boundary.mutateInTransaction(tx, input.taskId, async (tx) => {
         const value = await (async () => {
-          const dedupeKey = `plan-comments:${input.commandId}`;
           const [existing] = await tx
             .select()
             .from(events)
