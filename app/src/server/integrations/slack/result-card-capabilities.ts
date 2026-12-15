@@ -142,7 +142,10 @@ async function prepare(
   return {
     review: true,
     beforeAuthority: (ownerTx) => prelockResultReviewReferenceParticipants(ownerTx, prepared),
-    fences: await resultReviewTransactionAuthorityFences(tx, prepared),
+    fences: await resultReviewTransactionAuthorityFences(tx, prepared, {
+      updateInstallationIds:
+        context.target.kind === "result.request_changes" ? [context.occurrence.connectionKey] : [],
+    }),
     async prelock(ownerTx: Tx) {
       try {
         await prelockResultReviewTransaction(ownerTx, prepared);

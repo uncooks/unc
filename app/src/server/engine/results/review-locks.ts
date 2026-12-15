@@ -404,22 +404,28 @@ export async function assertResultReviewTransactionPrelocksCurrent(
 export async function resultReviewTransactionAuthorityFences(
   db: AppDb | Tx,
   prepared: PreparedResultReviewTransaction,
+  options: { updateInstallationIds?: readonly string[] } = {},
 ) {
   const fences: RoutingAuthorityFence[] = prepared.publicationPreparation
     ? await resultPublicationAuthorityFences(db, prepared.publicationPreparation)
     : [];
   const humanRefs = reviewReferences.get(prepared);
-  if (humanRefs) {
+  const updateInstallationIds = [...new Set(options.updateInstallationIds ?? [])].sort();
+  if (humanRefs || updateInstallationIds.length) {
     fences.push({
       leading: true,
       identity: {
         authorityKind: "result_review_bindings",
-        lockOwner: prepared.bindingAuthorityIds.join(","),
+        lockOwner: JSON.stringify([prepared.bindingAuthorityIds, updateInstallationIds]),
         projectId: prepared.projectId ?? "",
       },
       async acquire(tx) {
-        await lockDocumentBindingAuthorities(tx, prepared.bindingAuthorityIds);
-        await lockHumanTextReferenceAuthorityInTransaction(tx, humanRefs);
+        // The routing destination can take UPDATE on an installation of its own.
+        // Lock it in the same order and final mode as the reviewed document bindings.
+        await lockDocumentBindingAuthorities(tx, prepared.bindingAuthorityIds, {
+          updateInstallationIds,
+        });
+        if (humanRefs) await lockHumanTextReferenceAuthorityInTransaction(tx, humanRefs);
         reviewBindingAuthorityHeld.set(prepared, tx);
       },
     });

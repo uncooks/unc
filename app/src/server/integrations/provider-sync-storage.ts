@@ -83,7 +83,10 @@ export type ReceiptStepRow = typeof integrationActionReceiptSteps.$inferSelect;
 export async function lockDocumentBindingAuthorities(
   tx: SyncDb,
   bindingIds: readonly string[],
-  options: { sharedInstallationIds?: readonly string[] } = {},
+  options: {
+    sharedInstallationIds?: readonly string[];
+    updateInstallationIds?: readonly string[];
+  } = {},
 ): Promise<void> {
   const owners = bindingIds.length
     ? await tx
@@ -95,7 +98,10 @@ export async function lockDocumentBindingAuthorities(
         .where(inArray(documentBindings.id, [...bindingIds]))
     : [];
   const installationIds = [
-    ...new Set(owners.flatMap((row) => (row.installationId === null ? [] : [row.installationId]))),
+    ...new Set([
+      ...owners.flatMap((row) => (row.installationId === null ? [] : [row.installationId])),
+      ...(options.updateInstallationIds ?? []),
+    ]),
   ].sort();
   const projectBindingIds = [
     ...new Set(
