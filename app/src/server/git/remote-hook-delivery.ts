@@ -131,6 +131,7 @@ async function validateSource(
   tx: Tx,
   input: RemoteHookRetryEnvelope,
   liveOwner: Awaited<ReturnType<typeof lockRemoteOwner>>,
+  selectAutomation = true,
 ) {
   const { source, target } = input;
   if (!liveOwner || liveOwner.projectDeleting) return null;
@@ -145,10 +146,12 @@ async function validateSource(
   )
     return null;
   let automation: RemoteAnchor | null = null;
-  try {
-    automation = (await requireRemoteSelection(tx, target)).anchor;
-  } catch (error) {
-    if (!(error instanceof CoverageChangedError)) throw error;
+  if (source.kind === "installation" || selectAutomation) {
+    try {
+      automation = (await requireRemoteSelection(tx, target)).anchor;
+    } catch (error) {
+      if (!(error instanceof CoverageChangedError)) throw error;
+    }
   }
   if (source.kind === "direct") {
     if (
@@ -295,7 +298,8 @@ async function claimDirect(
       .where(remoteReceipt(target, input.deliveryId))
       .for("update");
     const now = await receiptClock(tx, at);
-    if (!scheduled && !(await validateSource(tx, input, locked))) return { outcome: "rejected" };
+    const accepted = scheduled ? null : await validateSource(tx, input, locked, !existing);
+    if (!scheduled && !accepted) return { outcome: "rejected" };
     if (existing) {
       if (expectedReceiptId && existing.id !== expectedReceiptId) return { outcome: "rejected" };
       checkEnvelope(existing, input.event, input.bodySha256);
@@ -303,7 +307,8 @@ async function claimDirect(
       if (!claimAvailable(existing, now, scheduled)) return { outcome: "in_progress" };
       return { claimed: await claimReceipt(tx, existing, now) };
     }
-    if (scheduled || locked.remote.state !== "attached") return { outcome: "rejected" };
+    if (!accepted) return { outcome: "rejected" };
+    const winner = accepted.automation;
     // A project-scoped historical receipt is not evidence that this remote admitted it.
     const [row] = await tx
       .insert(receipts)
@@ -317,7 +322,16 @@ async function claimDirect(
         action: input.action,
         bodySha256: input.bodySha256,
         status: "failed",
-        remoteRetry: input,
+        remoteRetry: {
+          ...input,
+          automationWitness: winner && {
+            kind: winner.kind,
+            integrationId: winner.integrationId,
+            installationId: winner.installationId,
+            lifecycleRevision: winner.lifecycleRevision,
+            accessRevision: winner.accessRevision,
+          },
+        },
         createdAt: now,
         updatedAt: now,
       })
@@ -346,8 +360,21 @@ async function runDirect(
         await finish(tx, row.id, "exhausted", now);
         return "rejected";
       }
-      const accepted = await validateSource(tx, input, owner);
-      const outcome = accepted ? await consumer(tx, accepted) : "rejected";
+      const witness = input.automationWitness;
+      const accepted = await validateSource(tx, input, owner, witness != null);
+      const current = accepted?.automation;
+      // Old unbound evidence cannot discover authority on retry. An explicitly
+      // empty witness still admits machine facts without automation.
+      const matching =
+        witness === null ||
+        (witness !== undefined &&
+          current?.kind === witness.kind &&
+          current.integrationId === witness.integrationId &&
+          current.installationId === witness.installationId);
+      const outcome =
+        accepted && matching
+          ? await consumer(tx, { input, automation: witness === null ? null : accepted.automation })
+          : "rejected";
       await finish(tx, row.id, outcome, await receiptClock(tx, at));
       return outcome;
     });
@@ -394,15 +421,14 @@ async function claimFanout(
     );
     const [seen] = await tx.select().from(receipts).where(installationKey(input));
     if (seen) checkEnvelope(seen, envelope.event, envelope.bodySha256);
+    // Installation receipts already identify this exact provider delivery, even
+    // without an attached fanout envelope or original remote designation.
+    if (seen?.status === "done") return { outcome: doneOutcome(seen) };
     if (seen?.installationFanout) {
       const [row] = await tx.select().from(receipts).where(eq(receipts.id, seen.id)).for("update");
       if (row) return claimBoundFanout(tx, row, input, false);
       // A retained terminal receipt can expire between the read and row lock.
-    } else if (
-      seen &&
-      seen.status !== "done" &&
-      !claimAvailable(seen, await receiptClock(tx), false)
-    ) {
+    } else if (seen && !claimAvailable(seen, await receiptClock(tx), false)) {
       return { outcome: "in_progress" };
     }
 
@@ -461,9 +487,8 @@ async function claimFanout(
     if (row) {
       checkEnvelope(row, envelope.event, envelope.bodySha256);
       if (row.installationFanout) return claimBoundFanout(tx, row, input, false);
-      if (row.status !== "done" && !claimAvailable(row, now, false))
-        return { outcome: "in_progress" };
-      // A scalar receipt is only a namespace reservation, not remote admission.
+      if (row.status === "done") return { outcome: doneOutcome(row) };
+      if (!claimAvailable(row, now, false)) return { outcome: "in_progress" };
       [row] = await tx
         .update(receipts)
         .set({
