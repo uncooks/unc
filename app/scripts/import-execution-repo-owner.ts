@@ -1,3 +1,4 @@
+import type { JsonValue } from "@/lib/json-value";
 import { open } from "node:fs/promises";
 import { parseArgs } from "node:util";
 import { closeProdPool, getDb } from "@/server/db/client";
@@ -23,18 +24,26 @@ async function main() {
     const bytes = Buffer.alloc(info.size + 1);
     const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
     if (bytesRead !== info.size) throw new Error("Evidence file changed while reading");
-    const evidence = JSON.parse(bytes.toString("utf8", 0, bytesRead)) as unknown;
+    const evidence = JSON.parse(bytes.toString("utf8", 0, bytesRead)) as JsonValue;
     console.info(await importExecutionRepoOwner(getDb(), evidence, values["verify-only"]));
   } finally {
     await file.close();
   }
 }
 
-void main()
-  .catch(() => {
+async function run() {
+  try {
+    try {
+      await main();
+    } finally {
+      await closeProdPool();
+    }
+  } catch {
     console.error(
       "Execution owner import failed. Check offline confirmation, evidence and exact database owner.",
     );
     process.exitCode = 1;
-  })
-  .finally(closeProdPool);
+  }
+}
+
+void run();

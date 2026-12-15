@@ -152,7 +152,11 @@ export function spawnRepoOwner(repo: LinkedRepoOwner): LinkedRepoOwner {
   };
 }
 
-export async function assertSpawnGitProject(tx: AppDbOrTx, repo: LinkedRepoOwner): Promise<void> {
+export async function assertSpawnGitProject(
+  tx: AppDbOrTx,
+  hostProjectId: string,
+  repo: LinkedRepoOwner,
+): Promise<void> {
   if (!repo.credentialProjectId || !repo.verifiedOwner)
     throw new SessionSupersededError("Spawn repository owner is missing");
   const [project] = await tx

@@ -175,6 +175,7 @@ describe("offline execution owner evidence", () => {
         volume: {
           bucket,
           repoUrl: "https://github.com/o/r",
+          originUrl: "https://github.com/o/r",
           ...verifiedOwner,
           worktreePaths: [worktreePath],
         },
@@ -192,6 +193,10 @@ describe("offline execution owner evidence", () => {
         { ...evidence, volume: { ...evidence.volume, repoUrl: evidence.volume.repoUrl + ".git" } },
         { ...evidence, volume: { ...evidence.volume, repoUrl: "https://token@github.com/o/r" } },
         { ...evidence, volume: { ...evidence.volume, provider: "gitlab" } },
+        {
+          ...evidence,
+          volume: { ...evidence.volume, originUrl: "https://github.com/o/elsewhere" },
+        },
         { ...evidence, volume: { ...evidence.volume, forgeOrigin: "https://elsewhere.test" } },
       ]) {
         await expect(importExecutionRepoOwner(db, other)).rejects.toThrow(refused);

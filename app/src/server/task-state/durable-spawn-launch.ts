@@ -27,7 +27,7 @@ const credentialMetadata = {
 function retainedCredential(input: {
   repoUrl: string;
   verifiedOwner?: z.infer<typeof verifiedRepositoryOwnerSchema>;
-  gitToken?: unknown;
+  gitToken?: object | null;
   authScheme: string | null;
 }): boolean {
   return (input.gitToken == null) === (input.authScheme === null);

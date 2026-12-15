@@ -1,10 +1,12 @@
+import type { JsonValue } from "@/lib/json-value";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
 import type { AppDb } from "@/server/db/client";
 import { agents } from "@/server/db/schema";
-import { effectiveGitRepoUrl } from "@/server/git/repo-url";
+import { assertGitTransportProvider, effectiveGitRepoUrl } from "@/server/git/repo-url";
 import {
   canonicalVerifiedForgeOrigin,
+  effectiveGitRepoUrlSchema,
   savedGitRepoUrlSchema,
   verifiedRepositoryOwnerSchema,
   type VerifiedRepositoryOwner,
@@ -25,6 +27,7 @@ const importEvidenceSchema = z.strictObject({
       .max(255)
       .regex(/^[^/\\\u0000-\u001f\u007f]+$/),
     repoUrl: savedGitRepoUrlSchema,
+    originUrl: effectiveGitRepoUrlSchema,
     worktreePaths: z.array(reportedPath).min(1).max(100_000),
   }),
 });
@@ -40,13 +43,14 @@ function refuse(): never {
  * This checks the database half of the join; it does not authenticate a volume. */
 export async function importExecutionRepoOwner(
   db: AppDb,
-  evidence: unknown,
+  evidence: JsonValue,
   verifyOnly = false,
 ): Promise<"imported" | "verified"> {
   const parsed = importEvidenceSchema.safeParse(evidence);
   if (!parsed.success) refuse();
   const input = parsed.data;
-  const { bucket, repoUrl, worktreePaths, provider, forgeOrigin, repositoryId } = input.volume;
+  const { bucket, repoUrl, originUrl, worktreePaths, provider, forgeOrigin, repositoryId } =
+    input.volume;
   const owner: VerifiedRepositoryOwner = { provider, forgeOrigin, repositoryId };
   const path = input.worktreePath;
   if (
@@ -63,7 +67,12 @@ export async function importExecutionRepoOwner(
   let effectiveRepoUrl: string;
   try {
     effectiveRepoUrl = effectiveGitRepoUrl(repoUrl);
-    if (canonicalVerifiedForgeOrigin(effectiveRepoUrl, provider) !== forgeOrigin) refuse();
+    assertGitTransportProvider(effectiveRepoUrl, provider);
+    if (
+      effectiveGitRepoUrl(originUrl) !== effectiveRepoUrl ||
+      canonicalVerifiedForgeOrigin(effectiveRepoUrl, provider) !== forgeOrigin
+    )
+      refuse();
   } catch {
     refuse();
   }
@@ -71,8 +80,7 @@ export async function importExecutionRepoOwner(
     const [row] = await tx.select().from(agents).where(eq(agents.id, input.agentId)).for("update");
     const snapshot = row?.executionRepo;
     if (
-      !row ||
-      row.source !== "runtime" ||
+      row?.source !== "runtime" ||
       row.pid !== null ||
       row.runtimeId !== input.runtimeId ||
       row.taskId !== input.taskId ||
