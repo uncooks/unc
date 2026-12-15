@@ -80,6 +80,9 @@ function externalEffectKeysFromOwnerSql(
   forcePat = credentialKey?.startsWith("pat:") ?? false,
 ): SQL {
   const userRequested = credentialKey?.startsWith("user:");
+  // The actual remote credential (including its slot generation) is chosen
+  // by remote authority. Never project a scalar credential for bound provision.
+
   const target = {
     projectId: sql`ep.id`,
     accountId: sql`ep.account_id`,
@@ -112,7 +115,9 @@ function externalEffectKeysFromOwnerSql(
           SELECT id, account_id, git_provider, repo_url, forge_repo_id
           FROM projects WHERE id = et.project_id LIMIT 1
         ) project
-        WHERE et.id = ee.task_id LIMIT 1
+        WHERE et.id = ee.task_id
+          AND NOT (ee.effect_kind = 'base_branch_provision' AND et.remote_id IS NOT NULL)
+        LIMIT 1
       ) owner_project LIMIT 1) ep
     JOIN (VALUES ${sql.join(
       operations.map(
@@ -255,16 +260,32 @@ export function externalEffectRecordedKeySql(
     ${credentialKey}::text AS credential_key, ep.id AS project_id,
     CASE WHEN ${credentialKey}::text ~ '^(app|gitlab_bot):' THEN split_part(${credentialKey}::text, ':', 2) END
       AS integration_id, NULL::jsonb AS credential_fingerprint
-    FROM (SELECT p.id, p.account_id, p.git_provider, p.repo_url, p.forge_repo_id, ee.effect_kind
+    FROM (SELECT p.id, p.account_id,
+      CASE WHEN pinned.bound THEN r.git_provider ELSE p.git_provider END AS git_provider,
+      CASE WHEN pinned.bound THEN r.repo_url ELSE p.repo_url END AS repo_url,
+      CASE WHEN pinned.bound THEN r.forge_repo_id ELSE p.forge_repo_id END AS forge_repo_id,
+      ee.effect_kind, pinned.bound
       FROM task_effects ee JOIN tasks et ON et.id = ee.task_id JOIN projects p ON p.id = et.project_id
+      CROSS JOIN LATERAL (SELECT ee.effect_kind = 'base_branch_provision' AND et.remote_id IS NOT NULL AS bound) pinned
+      LEFT JOIN project_git_remotes r ON pinned.bound
+        AND r.id = et.remote_id AND r.account_id = p.account_id AND r.project_id = p.id AND r.state = 'attached'
+        AND r.id = ee.payload->'bound'->>'remoteId'
+        AND r.repo_url = ee.payload->>'repoUrl' AND et.base_branch = ee.payload->>'branch'
+        AND r.git_provider::text = ee.payload->'bound'->'repositoryOwner'->>'provider'
+        AND r.origin = ee.payload->'bound'->'repositoryOwner'->>'forgeOrigin'
+        AND r.forge_repo_id = ee.payload->'bound'->'repositoryOwner'->>'repositoryId'
       WHERE ee.id = ${effectId} LIMIT 1) ep
     JOIN (VALUES ${sql.join(
-      operations.map(
+      [
+        ...operations,
+        ["base_branch_provision", "forge_branch_write", "branch_rules", false] as const,
+      ].map(
         ([kind, audit, op, raw]) => sql`(${kind}::text,${audit}::text,${op}::text,${raw}::boolean)`,
       ),
       sql`, `,
     )}) ops(effect_kind,audit,operation,raw_git) ON ops.effect_kind = ep.effect_kind
-    WHERE ops.operation = ${operation} AND ep.repo_url IS NOT NULL AND ep.git_provider IS NOT NULL OFFSET 0`;
+    WHERE ops.operation = ${operation} AND ep.repo_url IS NOT NULL AND ep.git_provider IS NOT NULL
+      AND (ops.operation <> 'branch_rules' OR ep.bound) OFFSET 0`;
 }
 
 /** Whether the recorded credential's own cause blocks sending a command sealed for it. */

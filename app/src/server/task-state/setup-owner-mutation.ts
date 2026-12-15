@@ -1,3 +1,8 @@
+import {
+  revokeGoalBaseProvisionIntent,
+  saveGoalBaseProvisionIntent,
+  type GoalBaseProvisionRequest,
+} from "./goal-base-provision-intent";
 import { setupRepositoryPatch } from "@/server/git/task-repository";
 import { lockNormalTaskCreation } from "@/server/db/normal-work-authority";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
@@ -40,6 +45,7 @@ type SetupTaskPatch = Partial<
 
 export interface SetupTaskMutationHooks {
   /** Root preparation precedes the entity/card and task owners. */
+  goalBaseProvision?: { actor: { userId: string }; request: GoalBaseProvisionRequest };
   rootPrelock?: (tx: Tx) => Promise<void>;
   afterEligibility?: () => void | Promise<void>;
   /** `previous` is the locked row before this edit's patch. */
@@ -185,12 +191,16 @@ export async function commitSetupTaskEdit(
   const settlement = await boundary.settleForPublication(
     db.transaction(async (tx) => {
       await hooks.rootPrelock?.(tx);
-      if (editsRepository) await lockNormalTaskCreation(tx, input.projectId);
+      if (editsRepository || hooks.goalBaseProvision)
+        await lockNormalTaskCreation(tx, input.projectId);
       return boundary.mutateInTransaction(tx, input.taskId, async (ownerTx) => {
         const task = await lockAuthoritativeTask(ownerTx, {
           projectId: input.projectId,
           taskId: input.taskId,
-          requireSetup: editsRepository || (input.requireSetup ?? editsSetupOnlyFields),
+          requireSetup:
+            editsRepository ||
+            !!hooks.goalBaseProvision ||
+            (input.requireSetup ?? editsSetupOnlyFields),
         });
         if (input.requireBrief && !task.brief) {
           throw new SetupTaskMutationRejectedError(
@@ -293,11 +303,26 @@ export async function commitSetupTaskEdit(
           )
             patch.baseBranch = task.codeTarget.baseBranch;
         }
+        async function saveProvision(next: TaskRow) {
+          if (hooks.goalBaseProvision) {
+            const { actor, request } = hooks.goalBaseProvision;
+            await saveGoalBaseProvisionIntent(ownerTx, next, actor, request);
+          } else if (
+            task.kind === "goal" &&
+            (task.remoteId !== next.remoteId ||
+              task.baseBranch !== next.baseBranch ||
+              task.deliveryCode !== next.deliveryCode)
+          ) {
+            await revokeGoalBaseProvisionIntent(ownerTx, task.id);
+          }
+        }
         if (Object.keys(patch).length === 0) {
+          await saveProvision(task);
           await hooks.beforeCommit?.(ownerTx, task, task);
           return { value: { task, changed: false }, sources: [] };
         }
         const updated = await writeExactTaskPatch(ownerTx, task, patch);
+        await saveProvision(updated);
         await hooks.beforeCommit?.(ownerTx, updated, task);
         return {
           value: { task: updated, changed: true },
