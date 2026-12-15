@@ -20275,7 +20275,9 @@ esac
         let (incarnation, _) = f.retire(0, true).await;
         test_session_witness(&f.engine, &f.agent_id, 0, incarnation, &f.worktree).await;
         let unexplained = f.worktree.join("unexplained-checkout");
-        std::fs::create_dir_all(unexplained.join(".git")).unwrap();
+        std::fs::create_dir_all(&unexplained).unwrap();
+        std::fs::write(unexplained.join(".git"), b"gitdir: /unverified/worktrees/checkout
+").unwrap();
         std::fs::write(unexplained.join("dirty"), b"keep me").unwrap();
         let direct = f.engine.handle_command(Command::RemoveWorktree {
             repo_url: None,
@@ -20285,12 +20287,14 @@ esac
             expected_execution_generation: None,
             expected_spawn_incarnation_id: None,
         }).await;
-        assert!(direct.is_err());
+        let error = direct.expect_err("an unexplained linked pointer fences scratch cleanup");
+        assert!(error.to_string().contains("unexplained linked Git checkout"));
         let entry = retained_inventory(&f.engine).await.into_iter()
             .find(|e| matches!(e, crate::types::RetainedEntry::Workspace { .. }))
             .unwrap();
         let retained = f.engine.reconcile_retained(entry, crate::types::RetainedScope::Agent).await;
-        assert!(retained.is_err());
+        let error = retained.expect_err("an unexplained linked pointer fences retained cleanup");
+        assert!(error.to_string().contains("unexplained linked Git checkout"));
         assert_eq!(std::fs::read(unexplained.join("dirty")).unwrap(), b"keep me");
         assert!(f.agent_dir().exists());
     }
@@ -20312,15 +20316,9 @@ esac
         assert!(recording.exists());
         let f = f.reopen().await;
         let roots = f.engine.cleanup_roots.as_ref().unwrap();
-        assert_eq!(
-            f.engine
-                .exited_export_metadata(&f.agent_id, roots)
-                .await
-                .unwrap()
-                .worktree
-                .as_deref(),
-            Some(f.worktree.as_path())
-        );
+        let metadata = f.engine.exited_export_metadata(&f.agent_id, roots).await.unwrap();
+        assert!(metadata.from_locator);
+        assert_eq!(metadata.worktree.as_deref(), Some(f.worktree.as_path()));
         assert!(f.store.pending_exited_agents().await.unwrap().is_empty());
         std::fs::create_dir(&f.worktree).unwrap();
         f.engine
