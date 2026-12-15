@@ -112,9 +112,17 @@ pnpm db:migrate
 pnpm dev
 ```
 
-The control plane comes up on `http://localhost:3000`. Restart `pnpm dev` after changing the custom server so it recompiles.
+The control plane comes up on `http://localhost:3000`.
 
-To run a production build from source, run `pnpm build` followed by `pnpm start`.
+To run a production build from source, install Playwright's headless Chromium first:
+
+```bash
+pnpm exec playwright install --only-shell chromium
+pnpm build
+pnpm start
+```
+
+If the host needs Chromium's system libraries, add `--with-deps` to the install command.
 
 ## Run the runtime without Docker
 
