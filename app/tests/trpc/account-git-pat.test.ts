@@ -918,6 +918,121 @@ describe("account Git PAT administration", () => {
     }
   });
 
+  it.each([
+    {
+      scenario: "a GitHub credential is rejected across a fifty-repository list",
+      mode: "rejected",
+      count: 50,
+      checked: 4,
+    },
+    {
+      scenario: "GitLab reports a token expiry after other denials in the same batch",
+      mode: "expired",
+      count: 5,
+      checked: 4,
+    },
+    {
+      scenario: "GitHub repository-specific losses precede a later credential rejection",
+      mode: "scoped",
+      count: 6,
+      checked: 6,
+    },
+  ] as const)("settles Git PAT refresh when $scenario", async ({ mode, count, checked }) => {
+    await connect();
+    const gitProvider = mode === "expired" ? "gitlab" : "github";
+    const repoOrigin = gitProvider === "gitlab" ? gitlabOrigin : origin;
+    const elapsed = "2000-01-01T00:00:00Z";
+    const repos = Array.from({ length: count }, (_, i) =>
+      proof(
+        `${repoOrigin}/Team/Terminal-${String(i).padStart(2, "0")}`,
+        String(100 + i),
+        gitProvider,
+      ),
+    );
+    for (const repo of repos) evidence.set(repo.repoUrl, repo);
+    const { integrationId } = await caller.accountGitPat.create({
+      ...(await input(
+        repos.map((repo) => repo.repoUrl),
+        gitProvider,
+      )),
+      access: { mode: "all_projects" },
+    });
+    const starting = await baseline(integrationId);
+    const stored = await verifiedPatCoverage(db, accountId, integrationId);
+    const last = repos.at(-1);
+    if (!last) throw new Error("Missing Git PAT last repository fixture");
+    const lastCandidate = () =>
+      readEligibleAccountPats(db, {
+        accountId,
+        provider: gitProvider,
+        origin: repoOrigin,
+        projectId: null,
+        repoUrlKey: repositoryCoordinates(last.repoUrl).repoUrlKey,
+      });
+    expect(await lastCandidate()).toMatchObject([{ integrationId }]);
+
+    for (const [i, repo] of repos.entries()) {
+      if (mode === "expired") {
+        if (i === 0) evidence.set(repo.repoUrl, { denied: "credential_rejected" });
+        if (i === 1)
+          evidence.set(repo.repoUrl, {
+            denied: "membership_expired",
+            repoId: repo.repoId,
+            membershipExpiresAt: elapsed,
+          });
+        if (i === 3) evidence.set(repo.repoUrl, { ...repo, expiresAt: elapsed });
+      } else {
+        const denied =
+          i === 0
+            ? "public_write_unverified"
+            : i === 1 && mode === "scoped"
+              ? "write_denied"
+              : i === 2
+                ? "repository_identity_mismatch"
+                : i === 3
+                  ? "transient"
+                  : "credential_rejected";
+        evidence.set(repo.repoUrl, { denied });
+      }
+    }
+
+    send.mockClear();
+    const expectedDenial = mode === "expired" ? "git_pat_expired" : "credential_rejected";
+    await expect(caller.accountGitPat.refresh(starting)).rejects.toMatchObject({
+      code: "PRECONDITION_FAILED",
+      message: expectedDenial,
+    });
+    const requests = send.mock.calls.map(([, command]) => {
+      if (command.type !== "ProviderOp" || command.op.type !== "verifyGitPatRepository") {
+        throw new Error("Unexpected refresh command");
+      }
+      return { repoUrl: command.repoUrl, repoId: command.op.expectedRepositoryId };
+    });
+    expect(requests.sort((a, b) => a.repoUrl.localeCompare(b.repoUrl))).toEqual(
+      repos.slice(0, checked).map(({ repoUrl, repoId }) => ({ repoUrl, repoId })),
+    );
+    expect(await rows()).toMatchObject([
+      {
+        healthError: expectedDenial,
+        lifecycleRevision: starting.lifecycleRevision + 1,
+        accessRevision: starting.accessRevision,
+      },
+    ]);
+    expect(await detail(integrationId)).toMatchObject(
+      mode === "expired"
+        ? { status: "expired", expiresAt: elapsed }
+        : { status: "unhealthy", expiresAt: null },
+    );
+    expect(await verifiedPatCoverage(db, accountId, integrationId)).toEqual(
+      stored.map((entry) =>
+        mode === "expired" && entry.forgeRepoId === "101"
+          ? { ...entry, membershipExpiresAt: elapsed }
+          : entry,
+      ),
+    );
+    expect(await lastCandidate()).toEqual([]);
+  });
+
   it("stops starting GitLab refresh batches at the budget and settles completed evidence", async () => {
     await connect();
     const repos = Array.from({ length: 5 }, (_, i) =>
