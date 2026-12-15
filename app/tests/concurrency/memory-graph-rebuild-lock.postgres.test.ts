@@ -1006,9 +1006,9 @@ describePostgres("memory chunk-graph rebuild vs incremental reindex", () => {
       foreground: foreground.length,
       perWriter: writerSql.map((q) => q.length),
     }).toEqual({
-      firstPassSql: 46,
-      secondPassSql: 53,
-      total: 99,
+      firstPassSql: 47,
+      secondPassSql: 54,
+      total: 101,
       // Sixty index replacements at eight statements each, plus ten post-commit arms.
       foreground: 490,
       perWriter: [98, 98, 98, 98, 98],
