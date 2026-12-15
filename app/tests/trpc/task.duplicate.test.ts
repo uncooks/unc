@@ -20,7 +20,7 @@ import {
   workflows,
 } from "@/server/db/schema";
 import { NO_CREDENTIAL_MESSAGE } from "@/lib/connection-label";
-import { fileBlobs, taskDocumentAttachments } from "@/server/db/schema";
+import { fileBlobs, taskAttachments } from "@/server/db/schema";
 import { taskRouter } from "@/server/trpc/routers/task";
 import { must } from "../helpers/assert";
 import type { TestDb } from "../helpers/db";
@@ -569,8 +569,8 @@ describe("task.duplicate", () => {
       expect(frame?.lazySlices).toContain("documents");
       const rows = await db
         .select()
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.taskId, duplicate.id));
+        .from(taskAttachments)
+        .where(eq(taskAttachments.taskId, duplicate.id));
       expect(rows).toHaveLength(1);
       expect(rows[0]).toMatchObject({
         documentId: document.id,

@@ -1,3 +1,4 @@
+import { wireframeParticipationSql } from "@/server/engine/wireframe-attachments";
 import { isManagerKind } from "@/lib/manager-task";
 import { productionTaskEntityMutationBoundary } from "@/server/engine/user-signals";
 import { recordHumanTaskAction } from "@/server/engine/task-participants";
@@ -16,7 +17,7 @@ import {
   runtimes,
   tasks,
   taskStates,
-  taskWireframeAttachments,
+  taskAttachments,
   wireframeRevisions,
   wireframes,
 } from "@/server/db/schema";
@@ -195,11 +196,12 @@ async function resolveCommentTarget(
       ),
     )
     .innerJoin(
-      taskWireframeAttachments,
+      taskAttachments,
       and(
-        eq(taskWireframeAttachments.projectId, wireframes.projectId),
-        eq(taskWireframeAttachments.taskId, input.taskId),
-        eq(taskWireframeAttachments.wireframeId, wireframes.id),
+        eq(taskAttachments.taskProjectId, wireframes.projectId),
+        eq(taskAttachments.taskId, input.taskId),
+        eq(taskAttachments.wireframeId, wireframes.id),
+        wireframeParticipationSql(),
       ),
     )
     .where(
@@ -263,15 +265,21 @@ export async function submitWireframeComments(
   const settled = await boundary.settleForPublication(
     db.transaction(async (tx) => {
       attachments = emptyHumanTextAttachments();
-      await prepareHumanTextReferencesInTransaction(tx, {
-        userId: input.userId,
-        taskId: input.taskId,
-        markdown,
-      });
+      const dedupeKey = `wireframe-comments:${input.commandId}`;
+      const [replayHint] = await tx
+        .select({ id: events.id })
+        .from(events)
+        .where(and(eq(events.taskId, input.taskId), eq(events.dedupeKey, dedupeKey)))
+        .limit(1);
+      if (!replayHint)
+        await prepareHumanTextReferencesInTransaction(tx, {
+          userId: input.userId,
+          taskId: input.taskId,
+          markdown,
+        });
       const owner = await lockTaskAccess(tx, input);
       return boundary.mutateInTransaction(tx, input.taskId, async (tx) => {
         const value = await (async () => {
-          const dedupeKey = `wireframe-comments:${input.commandId}`;
           const [existing] = await tx
             .select()
             .from(events)

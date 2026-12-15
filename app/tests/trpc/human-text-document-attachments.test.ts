@@ -1,10 +1,12 @@
+import { formatTaskRef } from "@/lib/unc-ref";
+import { activeDocumentTaskAttachmentSql } from "@/server/db/task-attachment-rows";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import { createHash } from "node:crypto";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import { mintTaskEventId } from "@/server/engine/events";
-import { events, taskDocumentAttachments, taskEffects, todos } from "@/server/db/schema";
+import { events, taskAttachments, taskEffects, todos } from "@/server/db/schema";
 import { grantDocumentAttachmentAsHuman } from "@/server/engine/document-attachments";
 import { mcpAskUser, mcpRequestDocumentAccess } from "@/server/engine/todo-create";
 import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestration";
@@ -67,6 +69,27 @@ describe("TUI free-text answers", () => {
       { type: "freeText", text: `Use ${cited.wire}` },
     ]);
     expect(await attachedDocumentIds(db, s.taskId)).toEqual([cited.id]);
+  });
+
+  it("retains a cited task in another project without a project link, but ignores quoted choices", async () => {
+    const { db, s, witness } = await setup();
+    const source = await scaffoldTask(db, { accountId: s.accountId, userId: s.userId });
+    const skipped = await scaffoldTask(db, { accountId: s.accountId, userId: s.userId });
+    const { ws } = fakeSocket();
+    await forwardProvideAnswersForTests(db, ws, witness, s.userId, crypto.randomUUID(), [
+      {
+        type: "freeText",
+        text: `Use ${formatTaskRef(source.projectSlug, 1)} and ignore \`${formatTaskRef(skipped.projectSlug, 1)}\`.`,
+      },
+    ]);
+    const refs = await db
+      .select({
+        source: taskAttachments.retentionSourceTaskId,
+        independent: taskAttachments.independent,
+      })
+      .from(taskAttachments)
+      .where(and(eq(taskAttachments.taskId, s.taskId), eq(taskAttachments.kind, "task")));
+    expect(refs).toEqual([{ source: source.taskId, independent: true }]);
   });
 
   it("refuse an unresolvable document ref without granting or dispatching", async () => {
@@ -241,12 +264,12 @@ describe("document access request answers", () => {
     const attachment = async (documentId: string) => {
       const [row] = await db
         .select()
-        .from(taskDocumentAttachments)
+        .from(taskAttachments)
         .where(
           and(
-            eq(taskDocumentAttachments.taskId, s.taskId),
-            eq(taskDocumentAttachments.documentId, documentId),
-            isNull(taskDocumentAttachments.revokedAt),
+            eq(taskAttachments.taskId, s.taskId),
+            eq(taskAttachments.documentId, documentId),
+            activeDocumentTaskAttachmentSql(taskAttachments),
           ),
         );
       return row;
@@ -371,6 +394,22 @@ describe("document access request answers", () => {
     await w.answer(asked, `Use ${cited.wire}`);
 
     expect(await w.attachment(cited.id)).toMatchObject({ agentAccess: "read" });
+  });
+
+  it("does not grant a task ref copied from an agent-authored answer choice", async () => {
+    const w = await world();
+    const source = await scaffoldTask(w.db, { accountId: w.s.accountId, userId: w.s.userId });
+    const ref = formatTaskRef(source.projectSlug, 1);
+    const asked = await mcpAskUser(w.db, buildMcpSession(w.s, "coordinator"), {
+      user: "user_testuser",
+      questions: [{ content: "Which task?", choices: [ref, "None"] }],
+    });
+    await w.answer(asked, ref);
+    const rows = await w.db
+      .select()
+      .from(taskAttachments)
+      .where(and(eq(taskAttachments.taskId, w.s.taskId), eq(taskAttachments.kind, "task")));
+    expect(rows).toEqual([]);
   });
 
   it("refuses an answer to a request the agent grew since it was rendered", async () => {

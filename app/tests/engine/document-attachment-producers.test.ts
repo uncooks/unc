@@ -12,7 +12,7 @@ import {
   events,
   members,
   projectIntegrations,
-  taskDocumentAttachments,
+  taskAttachments,
 } from "@/server/db/schema";
 import {
   advanceTaskDocumentAttachmentsForFollowupInTransaction,
@@ -271,8 +271,8 @@ describe("task document attachment producers", () => {
 
         const targetRows = await db
           .select()
-          .from(taskDocumentAttachments)
-          .where(eq(taskDocumentAttachments.taskId, target.taskId));
+          .from(taskAttachments)
+          .where(eq(taskAttachments.taskId, target.taskId));
         expect(targetRows).toHaveLength(1);
         const targetEvents = await db
           .select({ source: events.source, payload: events.payload })
@@ -335,8 +335,8 @@ describe("task document attachment producers", () => {
       });
       const [source] = await db
         .select()
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.id, fixture.attachmentId));
+        .from(taskAttachments)
+        .where(eq(taskAttachments.id, fixture.attachmentId));
       expect(source?.firstConsumedRevisionId).toBe(fixture.document.revision.id);
     } finally {
       await destroyTestDatabase(pglite);
@@ -389,10 +389,7 @@ describe("task document attachment producers", () => {
         ),
       ).rejects.toThrow(/not authorized/i);
       expect(
-        await db
-          .select()
-          .from(taskDocumentAttachments)
-          .where(eq(taskDocumentAttachments.taskId, target.taskId)),
+        await db.select().from(taskAttachments).where(eq(taskAttachments.taskId, target.taskId)),
       ).toEqual([]);
     } finally {
       await destroyTestDatabase(pglite);
@@ -502,8 +499,8 @@ describe("task document attachment producers", () => {
       );
       const [attachment] = await db
         .select()
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.id, fixture.attachmentId));
+        .from(taskAttachments)
+        .where(eq(taskAttachments.id, fixture.attachmentId));
       expect(attachment?.consumedRevisionId).toBe(fixture.current.revision.id);
     } finally {
       await destroyTestDatabase(pglite);
@@ -534,8 +531,8 @@ describe("task document attachment producers", () => {
         expect(result).toEqual({ attachments: [], notices: [] });
         const [attachment] = await db
           .select()
-          .from(taskDocumentAttachments)
-          .where(eq(taskDocumentAttachments.id, fixture.attachmentId));
+          .from(taskAttachments)
+          .where(eq(taskAttachments.id, fixture.attachmentId));
         expect(attachment?.consumedRevisionId).toBe(fixture.document.revision.id);
       } finally {
         await destroyTestDatabase(pglite);
@@ -584,8 +581,8 @@ describe("task document attachment producers", () => {
       ).rejects.toThrow(/not authorized/i);
       const [attachment] = await db
         .select()
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.id, fixture.attachmentId));
+        .from(taskAttachments)
+        .where(eq(taskAttachments.id, fixture.attachmentId));
       expect(attachment?.consumedRevisionId).toBe(fixture.document.revision.id);
     } finally {
       await destroyTestDatabase(pglite);

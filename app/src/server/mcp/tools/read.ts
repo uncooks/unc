@@ -1,6 +1,4 @@
-import { collabDraftReadProject } from "@/server/engine/collab-drafts";
 import { projectLinkedChildTodo } from "@/server/engine/linked-child-content";
-import { projectAccessSql } from "@/server/db/normal-work-authority";
 import { mcpTaskVisibleSql } from "@/lib/manager-task-mcp-visibility";
 import { hasManagerAuthority } from "@/lib/manager-authority";
 import { renderRead } from "../render/reads";
@@ -10,7 +8,7 @@ import {
   composeTaskTitleSnapshotForAgent,
 } from "@/server/integrations/routing/agent-text";
 import { RuntimeMaterializationBuilder } from "@/server/mcp/runtime-materialization";
-import { and, asc, eq, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import * as z from "zod";
 import {
@@ -38,8 +36,6 @@ import {
   formatTodoRef,
   formatValidationFindingRef,
   formatValidationRef,
-  formatWireframeRef,
-  formatWireframeRevisionRef,
   parseDocumentTaskRefSource,
   parseUncRef,
   type UncRef,
@@ -59,7 +55,6 @@ import {
   projects,
   resultAttempts,
   resultItems,
-  taskChildAdmissions,
   taskHandoffs,
   taskPlanCycleClaims,
   taskResults,
@@ -71,7 +66,11 @@ import {
 } from "@/server/db/schema";
 import { McpToolError } from "@/server/engine/delivery";
 import { loadFindingDecisionAudits } from "@/server/engine/findings";
-import { MemoryReadScopeError, resolveMemoryReadProject } from "@/server/engine/memory/read-scope";
+import {
+  assertRefReadableInTransaction,
+  prelockExactRefHandoffAuthority,
+  type RefReadAuthority,
+} from "@/server/engine/ref-read-scope";
 import {
   attachArtifactRefToRuntime,
   TaskRefUnavailableError,
@@ -185,6 +184,7 @@ async function readTask(
   projectSlug: string,
   ref: UncRef,
   session: ResolvedMcpSession,
+  proof: RefReadAuthority,
 ) {
   if (ref.kind !== "task") throw new Error("unreachable");
   const [row] = await db
@@ -193,6 +193,7 @@ async function readTask(
     .where(
       and(
         eq(tasks.projectId, projectId),
+        eq(tasks.id, proof.target.ownerTaskId ?? ""),
         eq(tasks.number, ref.taskNumber),
         mcpTaskVisibleSql(session.taskId, tasks),
       ),
@@ -391,10 +392,13 @@ async function readTask(
   const builder = new RuntimeMaterializationBuilder(
     await loadRuntimeMcpIoAuthoritySnapshot(db, session),
   );
-  const resolved = await resolveUploadRefs(db, {
-    taskId: row.task.id,
-    uploadIds: extractUploadIds(`${row.task.content}\n${row.task.brief}`),
-  });
+  const resolved =
+    proof.branch === "attachment"
+      ? { uploads: [], unresolvedIds: [] }
+      : await resolveUploadRefs(db, {
+          taskId: row.task.id,
+          uploadIds: extractUploadIds(`${row.task.content}\n${row.task.brief}`),
+        });
   const uploadPaths = builder.uploadPaths(resolved.uploads);
   const base = `${projectSlug}/task/${String(row.task.number)}`;
   lines.push(
@@ -435,6 +439,7 @@ async function readTodo(
   projectSlug: string,
   ref: UncRef,
   session: ResolvedMcpSession,
+  proof: RefReadAuthority,
 ) {
   if (ref.kind !== "todo") throw new Error("unreachable");
   const [task] = await db
@@ -443,17 +448,24 @@ async function readTodo(
     .where(
       and(
         eq(tasks.projectId, projectId),
+        eq(tasks.id, proof.target.ownerTaskId ?? ""),
         eq(tasks.number, ref.taskNumber),
         mcpTaskVisibleSql(session.taskId, tasks),
       ),
     )
     .limit(1);
   const named = formatTodoRef(projectSlug, ref.taskNumber, ref.todoSequence);
-  if (!task) throw unavailable(named);
+  if (!task || proof.target.key?.kind !== "todo") throw unavailable(named);
   const [saved] = await db
     .select()
     .from(todos)
-    .where(and(eq(todos.taskId, task.id), eq(todos.seq, ref.todoSequence)))
+    .where(
+      and(
+        eq(todos.id, proof.target.key.todoId),
+        eq(todos.taskId, task.id),
+        eq(todos.seq, ref.todoSequence),
+      ),
+    )
     .limit(1);
   if (!saved) throw unavailable(named);
   const row = await projectLinkedChildTodo(db, saved);
@@ -461,7 +473,11 @@ async function readTodo(
   const builder = new RuntimeMaterializationBuilder(
     await loadRuntimeMcpIoAuthoritySnapshot(db, session),
   );
-  const materialized = await prepareTodoFiles(db, builder, { todo: row, force: true });
+  const materialized = await prepareTodoFiles(db, builder, {
+    todo: row,
+    force: true,
+    allowUploads: proof.branch !== "attachment",
+  });
   const lines = [
     `todo: ${named}`,
     `task: ${formatTaskRef(projectSlug, task.number)}`,
@@ -518,8 +534,11 @@ async function readPlan(
   projectSlug: string,
   ref: UncRef,
   session: ResolvedMcpSession,
+  proof: RefReadAuthority,
 ) {
   if (ref.kind !== "plan" && ref.kind !== "planRevision") throw new Error("unreachable");
+  const key = proof.target.key;
+  if (key?.kind !== "plan" && key?.kind !== "planRevision") throw new Error("unreachable");
   const sequence = ref.planSequence;
   const [claim] = await db
     .select({
@@ -536,6 +555,8 @@ async function readPlan(
       and(
         eq(taskPlanCycleClaims.projectId, projectId),
         eq(taskPlanCycleClaims.number, sequence),
+        eq(taskPlanCycleClaims.taskId, key.retentionSourceTaskId),
+        key.kind === "plan" ? eq(taskPlanCycleClaims.cycle, key.planCycle) : undefined,
         mcpTaskVisibleSql(session.taskId, tasks),
       ),
     )
@@ -562,7 +583,10 @@ async function readPlan(
       note: revisionRows.length === 0 ? "This plan cycle has no submitted revisions yet." : null,
     };
   }
-  const revision = revisionRows.find((candidate) => candidate.revision === ref.revision);
+  const revision =
+    key.kind === "planRevision"
+      ? revisionRows.find((candidate) => candidate.id === key.planId)
+      : undefined;
   if (!revision) throw unavailable(named);
   const inline = bodyResponse(
     [
@@ -600,8 +624,11 @@ async function readResult(
   projectSlug: string,
   ref: UncRef,
   session: ResolvedMcpSession,
+  proof: RefReadAuthority,
 ) {
   if (ref.kind !== "result") throw new Error("unreachable");
+  const key = proof.target.key;
+  if (key?.kind !== "result") throw new Error("unreachable");
   const [result] = await db
     .select({ result: taskResults, taskNumber: tasks.number })
     .from(taskResults)
@@ -610,6 +637,7 @@ async function readResult(
       and(
         eq(taskResults.projectId, projectId),
         eq(taskResults.number, ref.resultSequence),
+        eq(taskResults.id, key.resultId),
         mcpTaskVisibleSql(session.taskId, tasks),
       ),
     )
@@ -660,7 +688,10 @@ async function loadAttemptForRef(
   projectSlug: string,
   ref: Extract<UncRef, { kind: "resultAttempt" | "resultItem" }>,
   session: ResolvedMcpSession,
+  proof: RefReadAuthority,
 ) {
+  const key = proof.target.key;
+  if (key?.kind !== "resultAttempt" && key?.kind !== "resultItem") throw new Error("unreachable");
   const [attempt] = await db
     .select({
       id: resultAttempts.id,
@@ -674,6 +705,7 @@ async function loadAttemptForRef(
     .where(
       and(
         eq(resultAttempts.projectId, projectId),
+        eq(resultAttempts.id, key.resultAttemptId),
         mcpTaskVisibleSql(session.taskId, tasks),
         eq(taskResults.number, ref.resultSequence),
         eq(resultAttempts.attemptNumber, ref.attempt),
@@ -699,8 +731,9 @@ async function readResultAttempt(
   projectSlug: string,
   ref: Extract<UncRef, { kind: "resultAttempt" }>,
   session: ResolvedMcpSession,
+  proof: RefReadAuthority,
 ) {
-  const { view } = await loadAttemptForRef(db, projectId, projectSlug, ref, session);
+  const { view } = await loadAttemptForRef(db, projectId, projectSlug, ref, session, proof);
   return {
     ref: view.attemptRef,
     result_ref: view.resultRef,
@@ -723,8 +756,9 @@ async function readResultItem(
   projectSlug: string,
   ref: Extract<UncRef, { kind: "resultItem" }>,
   session: ResolvedMcpSession,
+  proof: RefReadAuthority,
 ) {
-  const { view } = await loadAttemptForRef(db, projectId, projectSlug, ref, session);
+  const { view } = await loadAttemptForRef(db, projectId, projectSlug, ref, session, proof);
   const named = formatResultItemRef(projectSlug, ref.resultSequence, ref.attempt, ref.itemPosition);
   const item = view.items.find((candidate) => candidate.position === ref.itemPosition - 1);
   if (!item) throw unavailable(named);
@@ -765,16 +799,75 @@ async function loadValidation(
   return validation;
 }
 
+/** Capture exact audit roots before the session-task fence acquires owner locks. */
+async function prepareFindingAuditRoots(db: AppDb, proof: RefReadAuthority) {
+  const key = proof.target.key;
+  if (key?.kind !== "validation" && key?.kind !== "validationFinding")
+    return new Map<string, string>();
+  const root = alias(validationFindings, "read_decision_root");
+  const rows = await db
+    .select({
+      id: root.id,
+      position: root.position,
+      sequence: validations.number,
+      slug: projects.slug,
+    })
+    .from(validationFindings)
+    .innerJoin(root, eq(root.id, validationFindings.lineageRootFindingId))
+    .innerJoin(validations, eq(validations.id, root.validationId))
+    .innerJoin(projects, eq(projects.id, validations.projectId))
+    .where(
+      and(
+        eq(validationFindings.validationId, key.validationId),
+        key.kind === "validationFinding"
+          ? eq(validationFindings.id, key.validationFindingId)
+          : undefined,
+      ),
+    )
+    .orderBy(asc(root.id));
+  return new Map(
+    rows.map((root) => [
+      root.id,
+      formatValidationFindingRef(root.slug, root.sequence, root.position + 1),
+    ]),
+  );
+}
+
+async function canReadFindingAuditRoot(
+  db: AppDb,
+  session: ResolvedMcpSession,
+  rootId: string,
+  rootRef: string,
+) {
+  try {
+    const authority = await assertRefReadableInTransaction(db, session, rootRef);
+    const target = authority.target.key;
+    return target?.kind === "validationFinding" && target.validationFindingId === rootId;
+  } catch (error) {
+    // oxlint-disable-next-line unc/no-swallowed-tx-catch -- Only business denials are redacted; SQL failures propagate.
+    if (!(error instanceof McpToolError)) throw error;
+    return false;
+  }
+}
+
 async function loadFindingViews(
   db: AppDb,
   projectSlug: string,
   validationId: string,
   validationSequence: number,
+  session: ResolvedMcpSession,
+  roots: ReadonlyMap<string, string>,
+  findingId?: string,
 ) {
   const rows = await db
     .select({ finding: validationFindings })
     .from(validationFindings)
-    .where(eq(validationFindings.validationId, validationId))
+    .where(
+      and(
+        eq(validationFindings.validationId, validationId),
+        findingId === undefined ? undefined : eq(validationFindings.id, findingId),
+      ),
+    )
     .orderBy(asc(validationFindings.position));
   const artifactRefs = await formatArtifactIds(
     db,
@@ -784,10 +877,18 @@ async function loadFindingViews(
     db,
     rows.map((row) => row.finding.id),
   );
-  return rows.map((row) => {
-    const finding = row.finding;
+  const allowedRoots = new Map<string, string>();
+  for (const rootId of new Set([...audits.values()].map((audit) => audit.lineageRootFindingId))) {
+    const rootRef = roots.get(rootId);
+    // A changed lineage cannot add a new handoff lock after the session-task fence.
+    if (rootRef && (await canReadFindingAuditRoot(db, session, rootId, rootRef))) {
+      allowedRoots.set(rootId, rootRef);
+    }
+  }
+  return rows.map(({ finding }) => {
     const audit = audits.get(finding.id);
-    if (!audit) throw new Error(`finding ${finding.id} has no lineage audit`);
+    const decisionOwnerRef = audit ? (allowedRoots.get(audit.lineageRootFindingId) ?? null) : null;
+    const visible = decisionOwnerRef ? audit : undefined;
     return {
       row: finding,
       ref: formatValidationFindingRef(projectSlug, validationSequence, finding.position + 1),
@@ -795,17 +896,13 @@ async function loadFindingViews(
         const formatted = artifactRefs.get(id);
         return formatted ? [formatted] : [];
       }),
-      disposition: audit.disposition,
-      decisionStatus: audit.decisionStatus ?? "none",
-      decisionOwnerRef: formatValidationFindingRef(
-        projectSlug,
-        audit.lineageRootValidationNumber,
-        audit.lineageRootPosition + 1,
-      ),
-      proposal: audit.proposal,
-      decisionOptions: audit.decisionOptions ?? [],
-      authorizedChange: audit.authorizedChange,
-      decisionHistory: audit.decisionHistory,
+      disposition: visible?.disposition ?? null,
+      decisionStatus: visible?.decisionStatus ?? "none",
+      decisionOwnerRef,
+      proposal: visible?.proposal ?? null,
+      decisionOptions: visible?.decisionOptions ?? [],
+      authorizedChange: visible?.authorizedChange ?? null,
+      decisionHistory: visible?.decisionHistory ?? [],
     };
   });
 }
@@ -816,16 +913,24 @@ async function readValidation(
   projectSlug: string,
   ref: Extract<UncRef, { kind: "validation" }>,
   session: ResolvedMcpSession,
+  proof: RefReadAuthority,
+  roots: ReadonlyMap<string, string>,
 ) {
+  const key = proof.target.key;
+  if (key?.kind !== "validation") throw new Error("unreachable");
   const loaded = await loadValidation(db, projectId, projectSlug, ref.validationSequence, session);
+  if (loaded.validation.id !== key.validationId)
+    throw unavailable(formatValidationRef(projectSlug, ref.validationSequence));
   const findings = await loadFindingViews(
     db,
     projectSlug,
     loaded.validation.id,
     ref.validationSequence,
+    session,
+    roots,
   );
   const findingLines = findings.map((finding) => {
-    return `finding: ${finding.ref} | severity=${finding.row.severity} | status=${finding.row.status ?? "open"} | disposition=${finding.disposition ?? "unresolved"} | decision_owner=${finding.decisionOwnerRef} | decision_status=${finding.decisionStatus} | title=${oneLine(finding.row.title)}`;
+    return `finding: ${finding.ref} | severity=${finding.row.severity} | status=${finding.row.status ?? "open"} | disposition=${finding.disposition ?? "unresolved"} | decision_owner=${finding.decisionOwnerRef ?? "null"} | decision_status=${finding.decisionStatus} | title=${oneLine(finding.row.title)}`;
   });
   return bodyResponse(
     [
@@ -864,13 +969,22 @@ async function readValidationFinding(
   projectSlug: string,
   ref: Extract<UncRef, { kind: "validationFinding" }>,
   session: ResolvedMcpSession,
+  proof: RefReadAuthority,
+  roots: ReadonlyMap<string, string>,
 ) {
+  const key = proof.target.key;
+  if (key?.kind !== "validationFinding") throw new Error("unreachable");
   const loaded = await loadValidation(db, projectId, projectSlug, ref.validationSequence, session);
+  if (loaded.validation.id !== key.validationId)
+    throw unavailable(formatValidationRef(projectSlug, ref.validationSequence));
   const findings = await loadFindingViews(
     db,
     projectSlug,
     loaded.validation.id,
     ref.validationSequence,
+    session,
+    roots,
+    key.validationFindingId,
   );
   const named = formatValidationFindingRef(
     projectSlug,
@@ -888,7 +1002,7 @@ async function readValidationFinding(
   const uploadIds = extractUploadIds(texts.filter((text) => text !== null).join("\n"));
   // Inline findings need a materialization owner only when they reference uploads.
   const builder =
-    session.source === "runtime" && uploadIds.length > 0
+    session.source === "runtime" && proof.branch !== "attachment" && uploadIds.length > 0
       ? new RuntimeMaterializationBuilder(await loadRuntimeMcpIoAuthoritySnapshot(db, session))
       : null;
   const uploads = builder
@@ -915,7 +1029,7 @@ async function readValidationFinding(
         `status: ${finding.row.status ?? "open"}`,
         `closed_reason: ${finding.row.closedReason ?? "null"}`,
         `disposition: ${finding.disposition ?? "unresolved"}`,
-        `decision_owner: ${finding.decisionOwnerRef}`,
+        `decision_owner: ${finding.decisionOwnerRef ?? "null"}`,
         `decision_status: ${finding.decisionStatus}`,
         ...fencedField("proposal", rewrite(finding.proposal)),
         ...finding.decisionOptions.map(
@@ -941,7 +1055,10 @@ async function readObservation(
   projectId: string,
   projectSlug: string,
   ref: Extract<UncRef, { kind: "observation" }>,
+  proof: RefReadAuthority,
 ) {
+  const { key } = proof.target;
+  if (key?.kind !== "observation") throw new Error("unreachable");
   const named = formatObservationRef(projectSlug, ref.provider, ref.observationSequence);
   const [row] = await db
     .select({
@@ -961,6 +1078,7 @@ async function readObservation(
     .where(
       and(
         eq(documentObservations.projectId, projectId),
+        eq(documentObservations.id, key.observationId),
         eq(documentObservations.number, ref.observationSequence),
       ),
     )
@@ -983,22 +1101,34 @@ async function readObservation(
 
 async function readArtifact(
   db: AppDb,
-  projectId: string,
-  projectSlug: string,
   ref: Extract<UncRef, { kind: "artifact" }>,
   session: ResolvedMcpSession,
+  proof: RefReadAuthority,
+  rawRef: string,
 ) {
+  const {
+    project: { id: projectId, slug: projectSlug },
+    key,
+  } = proof.target;
+  if (key?.kind !== "artifact") throw new Error("unreachable");
   const named = formatArtifactRef(projectSlug, ref.artifactSequence);
   const [row] = await db
     .select({ artifact: artifacts, taskNumber: tasks.number })
     .from(artifacts)
     .innerJoin(tasks, eq(tasks.id, artifacts.taskId))
-    .where(and(eq(artifacts.projectId, projectId), eq(artifacts.seq, ref.artifactSequence)))
+    .where(
+      and(
+        eq(artifacts.projectId, projectId),
+        eq(artifacts.id, key.artifactId),
+        eq(artifacts.seq, ref.artifactSequence),
+      ),
+    )
     .limit(1);
   if (!row) throw unavailable(named);
   const owner = formatTaskRef(projectSlug, row.taskNumber);
   if (!isStoredFileArtifact(row.artifact.type)) {
     const projected = await projectHandoffArtifact(db, row.artifact, session.userId);
+    await assertRefReadableInTransaction(db, session, rawRef, proof);
     return {
       ref: named,
       title: projected.title,
@@ -1015,8 +1145,9 @@ async function readArtifact(
       db,
       session,
       "read",
-      async (ioDb, authority) =>
-        attachArtifactRefToRuntime(ioDb, {
+      async (ioDb, authority) => {
+        await assertRefReadableInTransaction(ioDb, session, rawRef, proof);
+        return attachArtifactRefToRuntime(ioDb, {
           callingAgentId: authority.agentId,
           callingTaskId: authority.taskId,
           callingRuntimeId: authority.runtimeId,
@@ -1024,8 +1155,10 @@ async function readArtifact(
           sourceProjectId: projectId,
           sourceProjectSlug: projectSlug,
           seq: ref.artifactSequence,
-        }),
-      { beforeTaskLock: (tx) => prelockHandoffReadAuthority(tx, session, ref) },
+          readProof: proof.branch === "attachment" ? proof : undefined,
+        });
+      },
+      { beforeTaskLock: (tx) => prelockExactRefHandoffAuthority(tx, session, rawRef) },
     );
     return { ref: named, title: row.artifact.title, owner, path };
   } catch (error) {
@@ -1054,6 +1187,7 @@ async function readWireframe(db: AppDb, session: ResolvedMcpSession, requestedRe
     );
   }
   const metadata = { ref: revision.ref, title: revision.title };
+  const initialReadAuthority = authority.readAuthority;
   if (session.source === "client_mcp") {
     const previewUrl = await mintClientWireframePreviewUrl({
       accountId: session.accountId,
@@ -1063,6 +1197,7 @@ async function readWireframe(db: AppDb, session: ResolvedMcpSession, requestedRe
       contentHash: revision.contentHash,
       taskId: session.taskId,
       agentId: session.agentId,
+      readScope: authority.readScope,
     });
     return { ...metadata, json: revision.document, preview_url: previewUrl };
   }
@@ -1075,7 +1210,8 @@ async function readWireframe(db: AppDb, session: ResolvedMcpSession, requestedRe
         const currentAuthority = await resolveMcpWireframeReadAuthority(
           ioDb,
           session,
-          revision.ref,
+          requestedRef,
+          initialReadAuthority,
         );
         const current = await getWireframeRevision(ioDb, {
           projectId: currentAuthority.wireframeProjectId,
@@ -1099,8 +1235,10 @@ async function readWireframe(db: AppDb, session: ResolvedMcpSession, requestedRe
           runtimeId: authority.runtimeId,
           executionGeneration: authority.executionGeneration,
           revision: current,
+          readScope: currentAuthority.readScope,
         });
       },
+      { beforeTaskLock: (tx) => prelockExactRefHandoffAuthority(tx, session, requestedRef) },
     );
     return { ...metadata, ...paths };
   } catch (error) {
@@ -1120,41 +1258,37 @@ async function dispatchRead(
   db: AppDb,
   session: ResolvedMcpSession,
   ref: UncRef,
-  project: { id: string; slug: string },
+  proof: RefReadAuthority,
+  roots: ReadonlyMap<string, string>,
 ) {
+  const { project } = proof.target;
   switch (ref.kind) {
     case "document":
     case "documentRevision":
       throw new Error("document reads resolve before project-link scope");
     case "task":
-      return readTask(db, project.id, project.slug, ref, session);
+      return readTask(db, project.id, project.slug, ref, session, proof);
     case "todo":
-      return readTodo(db, project.id, project.slug, ref, session);
+      return readTodo(db, project.id, project.slug, ref, session, proof);
     case "plan":
     case "planRevision":
-      return readPlan(db, project.id, project.slug, ref, session);
+      return readPlan(db, project.id, project.slug, ref, session, proof);
     case "result":
-      return readResult(db, project.id, project.slug, ref, session);
+      return readResult(db, project.id, project.slug, ref, session, proof);
     case "resultAttempt":
-      return readResultAttempt(db, project.id, project.slug, ref, session);
+      return readResultAttempt(db, project.id, project.slug, ref, session, proof);
     case "resultItem":
-      return readResultItem(db, project.id, project.slug, ref, session);
+      return readResultItem(db, project.id, project.slug, ref, session, proof);
     case "validation":
-      return readValidation(db, project.id, project.slug, ref, session);
+      return readValidation(db, project.id, project.slug, ref, session, proof, roots);
     case "validationFinding":
-      return readValidationFinding(db, project.id, project.slug, ref, session);
+      return readValidationFinding(db, project.id, project.slug, ref, session, proof, roots);
     case "observation":
-      return readObservation(db, project.id, project.slug, ref);
+      return readObservation(db, project.id, project.slug, ref, proof);
     case "artifact":
-      return readArtifact(db, project.id, project.slug, ref, session);
     case "wireframe":
-      return readWireframe(db, session, formatWireframeRef(ref.projectSlug, ref.wireframeSequence));
     case "wireframeRevision":
-      return readWireframe(
-        db,
-        session,
-        formatWireframeRevisionRef(ref.projectSlug, ref.wireframeSequence, ref.revision),
-      );
+      throw new Error("file sources resolve before structural reads");
   }
 }
 
@@ -1236,79 +1370,6 @@ async function assertHandoffReadAccess(
   await checkHandoffReadAuthority(tx, session, ref, false);
 }
 
-const OWNED_CHILD_READ_KINDS: ReadonlySet<UncRef["kind"]> = new Set([
-  "task",
-  "todo",
-  "plan",
-  "planRevision",
-  "result",
-  "resultAttempt",
-  "resultItem",
-  "validation",
-  "validationFinding",
-]);
-
-/** An admission grants this parent access to exactly one child's refs. */
-async function resolveOwnedChildReadProject(db: AppDb, session: ResolvedMcpSession, ref: UncRef) {
-  if (!OWNED_CHILD_READ_KINDS.has(ref.kind)) return null;
-  const owner = await resolveCanonicalRefTaskOwner(db, ref, session.accountId);
-  if (!owner?.taskId || !owner.projectId || owner.projectId === session.projectId) return null;
-  const [project] = await db
-    .select({ id: projects.id, slug: projects.slug })
-    .from(tasks)
-    .innerJoin(projects, eq(projects.id, tasks.projectId))
-    .innerJoin(taskChildAdmissions, eq(taskChildAdmissions.childTaskId, tasks.id))
-    .where(
-      and(
-        eq(tasks.id, owner.taskId),
-        eq(tasks.parentTaskId, session.taskId),
-        eq(projects.id, owner.projectId),
-        eq(projects.slug, ref.projectSlug),
-        eq(projects.accountId, session.accountId),
-        eq(taskChildAdmissions.accountId, session.accountId),
-        eq(taskChildAdmissions.parentTaskId, session.taskId),
-        eq(taskChildAdmissions.parentTaskIdentity, session.taskId),
-        eq(taskChildAdmissions.childTaskIdentity, tasks.id),
-        eq(taskChildAdmissions.childNumber, tasks.number),
-        eq(taskChildAdmissions.sourceProjectIdentity, session.projectId),
-        eq(taskChildAdmissions.sourceProjectId, session.projectId),
-        eq(taskChildAdmissions.targetProjectIdentity, projects.id),
-        eq(taskChildAdmissions.targetProjectId, projects.id),
-        isNull(taskChildAdmissions.tombstoneState),
-        projectAccessSql(session.projectId),
-        projectAccessSql(projects.id),
-      ),
-    )
-    .limit(1);
-  if (project) return { ...project, ownedChildTaskId: owner.taskId };
-  if (ref.kind !== "task") return null;
-  const draft = await collabDraftReadProject(db, session, owner.taskId);
-  return draft?.slug === ref.projectSlug ? { ...draft, ownedChildTaskId: owner.taskId } : null;
-}
-
-async function resolveReadProject(
-  db: AppDb,
-  session: ResolvedMcpSession,
-  ref: UncRef,
-  value: string,
-  expectedChildTaskId?: string,
-) {
-  try {
-    const project = await resolveMemoryReadProject(db, {
-      hostProjectId: session.projectId,
-      accountId: session.accountId,
-      requestedSlug: ref.projectSlug,
-    });
-    if (!expectedChildTaskId) return { ...project, ownedChildTaskId: undefined };
-  } catch (error) {
-    if (!(error instanceof MemoryReadScopeError)) throw error;
-  }
-  const owned = await resolveOwnedChildReadProject(db, session, ref);
-  if (!owned || (expectedChildTaskId && expectedChildTaskId !== owned.ownedChildTaskId))
-    throw unavailable(value);
-  return owned;
-}
-
 /** Resolve any canonical project ref. Child entities stay as refs until named directly. */
 export function registerReadTool(
   server: ToolRegistrar,
@@ -1321,7 +1382,7 @@ export function registerReadTool(
     "read",
     {
       description:
-        "Read one canonical unc:// ref. Runtime agents receive absolute agent-directory paths for task bodies, exact Plan revisions, filed todos, documents, artifacts, and wireframes. External MCP clients receive body text inline. Container refs list their child refs. Reads may target this project, a directly linked project while its grant is active, or task, Plan, Result, todo, and validation refs of a linked child directly owned by this task.",
+        "Read one canonical unc:// ref. Runtime agents receive absolute agent-directory paths for task bodies, exact Plan revisions, filed todos, documents, artifacts, and wireframes. External MCP clients receive body text inline. Container refs list their child refs. Reads may target this project, a directly linked project while its grant is active, task, Plan, Result, todo, and validation refs of a linked child directly owned by this task, or refs covered by a task attachment. Attachments can allow reads across projects in the same account without granting access to the project itself.",
       inputSchema: {
         ref: z.string().describe("Canonical unc://<project>/<type>/<number> ref"),
       },
@@ -1383,47 +1444,41 @@ export function registerReadTool(
           );
         }
         if (!ref) throw new McpToolError(`Invalid UNC ref: ${input.ref}`);
-        const project = await resolveReadProject(db, session, ref, input.ref);
-        if (hasManagerAuthority(session) && project.id !== session.projectId) {
-          throw unavailable(input.ref);
+        if (ref.kind === "wireframe" || ref.kind === "wireframeRevision") {
+          return readWireframe(db, session, input.ref);
         }
-        if (
-          [
-            "task",
-            "todo",
-            "plan",
-            "planRevision",
-            "validationFinding",
-            "result",
-            "resultAttempt",
-            "resultItem",
-            "validation",
-            "observation",
-          ].includes(ref.kind)
-        ) {
-          return withRuntimeMcpMaterializationFence(
-            db,
-            session,
-            "read",
-            async (tx) => {
-              const currentProject = await resolveReadProject(
-                tx,
-                session,
-                ref,
-                input.ref,
-                project.ownedChildTaskId,
-              );
-              if (currentProject.id !== project.id) throw unavailable(input.ref);
-              await assertHandoffReadAccess(tx, session, ref);
-              return dispatchRead(tx, session, ref, currentProject);
+        const prepared = await assertRefReadableInTransaction(db, session, input.ref);
+        if (ref.kind === "artifact") {
+          return readArtifact(db, ref, session, prepared, input.ref);
+        }
+        const roots = await prepareFindingAuditRoots(db, prepared);
+        let fencedRoots: ReadonlyMap<string, string> = roots;
+        return withRuntimeMcpMaterializationFence(
+          db,
+          session,
+          "read",
+          async (tx) => {
+            const current = await assertRefReadableInTransaction(tx, session, input.ref, prepared);
+            return dispatchRead(tx, session, ref, current, fencedRoots);
+          },
+          {
+            beforeTaskLock: async (tx) => {
+              await prelockExactRefHandoffAuthority(tx, session, input.ref);
+              const availableRoots = new Map<string, string>();
+              for (const [rootId, rootRef] of roots) {
+                try {
+                  await prelockExactRefHandoffAuthority(tx, session, rootRef);
+                  availableRoots.set(rootId, rootRef);
+                } catch (error) {
+                  // Inaccessible auxiliary audit roots do not refuse the requested finding.
+                  // oxlint-disable-next-line unc/no-swallowed-tx-catch -- Only business denials are redacted; SQL failures propagate.
+                  if (!(error instanceof McpToolError)) throw error;
+                }
+              }
+              fencedRoots = availableRoots;
             },
-            { beforeTaskLock: (tx) => prelockHandoffReadAuthority(tx, session, ref) },
-          );
-        }
-        await db.transaction((tx) => assertHandoffReadAccess(tx, session, ref));
-        const result = await dispatchRead(db, session, ref, project);
-        await db.transaction((tx) => assertHandoffReadAccess(tx, session, ref));
-        return result;
+          },
+        );
       }),
   );
 }

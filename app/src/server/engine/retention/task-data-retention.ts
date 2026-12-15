@@ -1,7 +1,7 @@
 import { isManagerKind } from "@/lib/manager-task";
 import { isRetryableDbError } from "@/server/db/error";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
-import { prepareHardDelete } from "@/server/engine/hard-delete";
+import { HardDeletePreparationChanged, prepareHardDelete } from "@/server/engine/hard-delete";
 import { settleExactTaskDeletion } from "@/server/engine/hard-deletion";
 import { prelockTaskHandoffDeletion } from "@/server/engine/handoff-return";
 import { LONG_LOCK_TIMEOUT_CONTENTION_RETRY, withDbRetry } from "@/server/db/retry";
@@ -12,7 +12,9 @@ import {
   RetentionLeaseExpiredError,
 } from "@/server/scheduler/retention-lease";
 /* oxlint-disable unc/no-owner-write-outside-task-boundary */
-import { and, eq, inArray, isNull, lte, notExists, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, lte, notExists, notInArray, or, sql } from "drizzle-orm";
+import { isDeepStrictEqual } from "node:util";
+import { Pool } from "pg";
 import type { AppDb } from "@/server/db/client";
 import {
   tasks,
@@ -33,13 +35,14 @@ import {
   collectDeletedTaskNotificationKeys,
 } from "@/server/notifications/notifications";
 import {
+  applyTaskAttachmentRelease,
+  captureTaskAttachmentRelease,
   wave1TaskRetentionUnpinnedSql,
   prepareTaskDocumentsForRetention,
   preDeleteTaskRetentionResults,
 } from "@/server/db/wave1-deletion";
 import { cleanupTaskWorktrees } from "@/server/engine/worktree-cleanup";
 import { archiveTaskAnalytics } from "@/server/db/analytics-archive";
-import { deleteUnretainedWireframesForTask } from "@/server/engine/retention/wireframes";
 import { lockCanvasTasksInTransaction } from "@/server/integrations/slack/canvas-lock";
 import { markCanvasMirrorsForTasksDirty } from "@/server/integrations/slack/canvas-mirror";
 import { registerTaskCardDelete } from "@/server/task-state/card-cursor";
@@ -53,11 +56,12 @@ import { settleFencedClosedTaskReceipt } from "@/server/engine/results/provider-
 import { closedTaskReceiptFenced } from "@/server/scheduler/due-owner-liveness";
 import { taskDataRetentionColumns } from "@/server/scheduler/due-work-jobs";
 
+import { lockTaskRetentionGroup, RetentionGroupChanged } from "@/server/db/task-retention-group";
 import {
-  discoverTaskRetentionGroup,
-  lockTaskRetentionGroup,
-  RetentionGroupChanged,
-} from "@/server/db/task-retention-group";
+  discoverTaskRetentionComponent,
+  proveTaskRetentionComponent,
+  type TaskRetentionComponentDiscovery,
+} from "@/server/db/task-retention-components";
 import {
   acquireCleanupGateFences,
   mergeBlocksSql,
@@ -72,11 +76,18 @@ import {
 
 const DAY_MS = 86_400_000;
 const LEASE_MS = 10 * 60_000;
+const ATTACHMENT_RECHECK_MS = 15 * 60_000;
+const RETRY_OPTIONS = {
+  extraRetryableCodes: new Set(["55P03"]),
+  ...LONG_LOCK_TIMEOUT_CONTENTION_RETRY,
+};
+type Candidate = Extract<TaskRetentionComponentDiscovery, { kind: "candidate" }>;
 type TaskRow = typeof tasks.$inferSelect;
 /** The claimed owner row: the `taskDataRetentionColumns` fields. */
 type RetentionClaimRow = Pick<TaskRow, "id" | "projectId" | "taskDataRetentionClaimToken">;
 class RetentionAuthorityChanged extends Error {}
 class CleanupGateRefused extends Error {}
+class RetentionAttachmentPinned extends Error {}
 const sameDate = (a: Date | null, b: Date | null): boolean => a?.getTime() === b?.getTime();
 
 async function leaseTime(tx: Tx, now?: Date): Promise<Date> {
@@ -153,60 +164,88 @@ async function providerWorkBlocker(
   return outbox ? outboxWork : null;
 }
 
-/** Lock and prove the complete component under the initiating due-work lease. */
-async function inspect(
+interface InspectionOptions {
+  authorityProjectIds?: readonly string[];
+  authorityTaskIds?: readonly string[];
+  final?: boolean;
+}
+
+/** Acquire all ordinary owners before reading the proof on a fresh snapshot. */
+async function lockRetentionInspection(
   tx: Tx,
-  row: RetentionClaimRow,
-  now?: Date,
-  captured?: CapturedGroup,
-  final = false,
+  discovery: Candidate,
+  options: InspectionOptions = {},
 ) {
-  const [project] = await tx
-    .select()
-    .from(projects)
-    .where(eq(projects.id, row.projectId))
-    .for("key share");
-  if (!project) return null;
-  const [owner] = await tx
-    .select()
+  const { taskIds } = discovery;
+  const scope = await tx
+    .select({ id: tasks.id, projectId: tasks.projectId })
     .from(tasks)
-    .where(
-      and(
-        eq(tasks.id, row.id),
-        eq(tasks.taskDataRetentionClaimToken, row.taskDataRetentionClaimToken ?? ""),
-      ),
-    );
-  if (!owner) return null;
-  const taskIds = captured
-    ? [...captured.keys()]
-    : await discoverTaskRetentionGroup(tx, row.projectId, row.id);
-  if (final) await lockCanvasTasksInTransaction(tx, taskIds);
-  // The revalidating inspections (captured snapshots) precede file cleanup and
-  // deletion, so only they fence references to the members.
-  const members = await lockTaskRetentionGroup(tx, row.projectId, taskIds, {
-    fenceReferences: captured !== undefined,
+    .where(inArray(tasks.id, taskIds));
+  const projectIds = [
+    ...new Set([...scope.map((task) => task.projectId), ...(options.authorityProjectIds ?? [])]),
+  ].sort();
+  if (scope.length !== taskIds.length) throw new RetentionGroupChanged();
+  const heldProjects = await tx
+    .select({ id: projects.id })
+    .from(projects)
+    .where(inArray(projects.id, projectIds))
+    .orderBy(projects.id)
+    .for("key share");
+  if (heldProjects.length !== projectIds.length) throw new RetentionGroupChanged();
+  if (options.final) await lockCanvasTasksInTransaction(tx, taskIds);
+  const members = await lockTaskRetentionGroup(tx, taskIds, {
+    authorityTaskIds: options.authorityTaskIds,
+    fenceReferences: true,
   });
-  const task = members.find((member) => member.id === row.id);
-  if (!task || task.taskDataRetentionClaimToken !== row.taskDataRetentionClaimToken) return null;
-  await assertRetentionLease(tx, "task-data-retention", task.taskDataRetentionClaimUntil, now);
+  const expectedProjects = new Map(scope.map((task) => [task.id, task.projectId]));
+  if (members.some((task) => expectedProjects.get(task.id) !== task.projectId))
+    throw new RetentionGroupChanged();
   const states = await tx
     .select()
     .from(taskStates)
     .where(inArray(taskStates.taskId, taskIds))
     .orderBy(taskStates.taskId)
     .for("update");
-  // A policy change locks every closed task of the project, so the held
-  // members freeze the policy from here; the earlier project read may be stale.
-  const [policy] = await tx
-    .select({ taskDataRetentionDays: projects.taskDataRetentionDays })
+  return { members, states, projectIds };
+}
+
+/** Prove the captured component under the initiating lease and ordinary owner fences. */
+async function checkLockedRetentionInspection(
+  tx: Tx,
+  row: RetentionClaimRow,
+  discovery: Candidate,
+  locked: Awaited<ReturnType<typeof lockRetentionInspection>>,
+  now?: Date,
+  captured?: CapturedGroup,
+  final = false,
+) {
+  const { taskIds } = discovery;
+  const { members, states, projectIds } = locked;
+  const owner = members.find((member) => member.id === row.id);
+  if (
+    !owner ||
+    owner.projectId !== row.projectId ||
+    owner.taskDataRetentionClaimToken !== row.taskDataRetentionClaimToken
+  )
+    return null;
+  await assertRetentionLease(tx, "task-data-retention", owner.taskDataRetentionClaimUntil, now);
+  const component = await proveTaskRetentionComponent(tx, discovery);
+  if (component === "changed") throw new RetentionGroupChanged();
+  if (component === "pinned") throw new RetentionAttachmentPinned();
+  // Policy writers lock every closed task of the project. Read the policy again
+  // after these locks, rather than taking an earlier snapshot of the owner rows.
+  const policyRows = await tx
+    .select({ id: projects.id, days: projects.taskDataRetentionDays, repoUrl: projects.repoUrl })
     .from(projects)
-    .where(eq(projects.id, row.projectId));
-  const retentionDays = policy?.taskDataRetentionDays ?? null;
-  if (retentionDays === null || retentionDays <= 0) return null;
+    .where(inArray(projects.id, projectIds));
+  const policies = new Map(policyRows.map((policy) => [policy.id, policy]));
+  const statesByTask = new Map(states.map((state) => [state.taskId, state]));
   let deadline = new Date(0);
   const snapshots: CapturedGroup = new Map();
   for (const member of members) {
-    const state = states.find((entry) => entry.taskId === member.id);
+    const state = statesByTask.get(member.id);
+    const retentionDays = policies.get(member.projectId)?.days ?? null;
+    if (retentionDays === null || retentionDays <= 0) return null;
     if (
       !state?.finishedAt ||
       state.phase !== "closed" ||
@@ -255,7 +294,7 @@ async function inspect(
   const blocker =
     deadline <= at && unpinned ? await providerWorkBlocker(tx, taskIds, at, final) : null;
   return {
-    project,
+    policies,
     members,
     taskIds,
     snapshots,
@@ -265,6 +304,18 @@ async function inspect(
     unpinned,
     blocker,
   };
+}
+
+async function inspect(
+  tx: Tx,
+  row: RetentionClaimRow,
+  discovery: Candidate,
+  now?: Date,
+  captured?: CapturedGroup,
+  options: InspectionOptions = {},
+) {
+  const locked = await lockRetentionInspection(tx, discovery, options);
+  return checkLockedRetentionInspection(tx, row, discovery, locked, now, captured, options.final);
 }
 
 const LIVE_EFFECT_STATES = ["pending", "leased", "ambiguous"] as const;
@@ -357,6 +408,28 @@ async function ownsGroupClaims(tx: Tx, taskIds: string[], ownerId: string, token
   );
 }
 
+/** Capture surviving handoff sources before entering the ordered task owner batch. */
+async function capturePendingInputRelease(tx: Tx, taskIds: string[]) {
+  const sources = await tx
+    .selectDistinct({ id: tasks.id, projectId: tasks.projectId })
+    .from(pendingAgentInputs)
+    .innerJoin(tasks, eq(tasks.id, pendingAgentInputs.sourceChildTaskId))
+    .where(
+      and(
+        notInArray(tasks.id, taskIds),
+        or(
+          inArray(pendingAgentInputs.taskId, taskIds),
+          inArray(
+            pendingAgentInputs.targetAgentId,
+            tx.select({ id: agents.id }).from(agents).where(inArray(agents.taskId, taskIds)),
+          ),
+        ),
+      ),
+    )
+    .orderBy(tasks.id);
+  return sources;
+}
+
 /** Reclaim one complete Result- and goal-linked component under the incoming due-work lease. */
 export async function runTaskDataRetention(
   db: AppDb,
@@ -366,23 +439,66 @@ export async function runTaskDataRetention(
   const token = row.taskDataRetentionClaimToken;
   if (!token) return null;
   let claimed = false;
-  const nextEvaluation = async (): Promise<Date | null | DueWorkOutcome> => {
-    const checked = await withDbRetry(() => db.transaction((tx) => inspect(tx, row, now)), {
-      extraRetryableCodes: new Set(["55P03"]),
-      ...LONG_LOCK_TIMEOUT_CONTENTION_RETRY,
+  const componentChanged = async (): Promise<DueWorkOutcome | null> => {
+    const [owner] = await db
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(and(eq(tasks.id, row.id), eq(tasks.taskDataRetentionClaimToken, token)));
+    return owner ? { retryable: "retention_group_changed" } : null;
+  };
+  const attachmentRecheck = () => new Date((now ?? new Date()).getTime() + ATTACHMENT_RECHECK_MS);
+  const discover = () =>
+    discoverTaskRetentionComponent(db, {
+      projectId: row.projectId,
+      taskId: row.id,
+      now,
+      // Cold traversal holds a dedicated PostgreSQL connection. PGlite and
+      // session-bound test connections cannot renew on a separate connection.
+      renewLease:
+        db.$client instanceof Pool
+          ? async () => {
+              if (
+                !(await renewRetentionLease(db, taskDataRetentionColumns, {
+                  id: row.id,
+                  token,
+                  leaseMs: LEASE_MS,
+                  now,
+                }))
+              )
+                throw new RetentionLeaseExpiredError("task-data-retention");
+            }
+          : undefined,
     });
-    if (!checked) return null;
-    if (!checked.mature) return checked.deadline;
-    if (!checked.unpinned) return null;
-    if (!checked.blocker) return { retryable: "retention_authority_changed" };
-    await healOrphanedRetentionWork(db, checked.taskIds);
-    return { retryable: checked.blocker };
+  const nextEvaluation = async (): Promise<Date | null | DueWorkOutcome> => {
+    try {
+      const discovery = await discover();
+      if (discovery.kind !== "candidate")
+        return discovery.kind === "missing" ? null : discovery.nextAt;
+      const checked = await withDbRetry(
+        () => db.transaction((tx) => inspect(tx, row, discovery, now)),
+        RETRY_OPTIONS,
+      );
+      if (!checked) return discovery.retainedByAttachments ? attachmentRecheck() : null;
+      if (!checked.mature) return checked.deadline;
+      if (!checked.unpinned) return discovery.retainedByAttachments ? attachmentRecheck() : null;
+      if (!checked.blocker) return { retryable: "retention_authority_changed" };
+      await healOrphanedRetentionWork(db, checked.taskIds);
+      return { retryable: checked.blocker };
+    } catch (error) {
+      if (error instanceof RetentionAttachmentPinned) return attachmentRecheck();
+      if (error instanceof RetentionGroupChanged) return await componentChanged();
+      throw error;
+    }
   };
   try {
+    const discovery = await discover();
+    if (discovery.kind !== "candidate")
+      return discovery.kind === "missing" ? null : discovery.nextAt;
     const candidate = await withDbRetry(
       () =>
         db.transaction(async (tx) => {
-          const checked = await inspect(tx, row, now);
+          const locked = await lockRetentionInspection(tx, discovery);
+          const checked = await checkLockedRetentionInspection(tx, row, discovery, locked, now);
           if (!checked?.mature || !checked.unpinned || checked.blocker) return checked;
           const active = await tx.execute<{ task_id: string }>(sql`
         SELECT c.task_id FROM task_retention_claims c
@@ -403,10 +519,14 @@ export async function runTaskDataRetention(
             });
           return checked;
         }),
-      { extraRetryableCodes: new Set(["55P03"]), ...LONG_LOCK_TIMEOUT_CONTENTION_RETRY },
+      RETRY_OPTIONS,
     );
     if (!candidate?.mature || !candidate.unpinned)
-      return candidate && !candidate.mature ? candidate.deadline : null;
+      return candidate && !candidate.mature
+        ? candidate.deadline
+        : discovery.retainedByAttachments
+          ? attachmentRecheck()
+          : null;
     if (candidate.blocker) {
       await healOrphanedRetentionWork(db, candidate.taskIds);
       return { retryable: candidate.blocker };
@@ -416,7 +536,7 @@ export async function runTaskDataRetention(
       const valid = await withDbRetry(
         () =>
           db.transaction(async (tx) => {
-            const checked = await inspect(tx, row, now, candidate.snapshots);
+            const checked = await inspect(tx, row, discovery, now, candidate.snapshots);
             if (!checked?.mature || !checked.unpinned || checked.blocker) return false;
             if (!(await ownsGroupClaims(tx, checked.taskIds, row.id, token))) return false;
             return renewRetentionLease(tx, taskDataRetentionColumns, {
@@ -426,20 +546,27 @@ export async function runTaskDataRetention(
               now: await leaseTime(tx, now),
             });
           }),
-        { extraRetryableCodes: new Set(["55P03"]), ...LONG_LOCK_TIMEOUT_CONTENTION_RETRY },
+        RETRY_OPTIONS,
       );
       if (!valid) throw new RetentionAuthorityChanged("task retention authority changed");
     };
     // Each cleanup step passes the fenced gate: its locks first, then the checks on a
     // snapshot taken under them. Contention or any change falls back to the full check.
-    const gatePasses = (): Promise<boolean> =>
-      db
+    const soloProject =
+      candidate.policies.size === 1 ? candidate.policies.get(row.projectId) : undefined;
+    const gatePasses = (): Promise<boolean> => {
+      if (!soloProject || discovery.retainedByAttachments) return Promise.resolve(false);
+      const group = { ...candidate, project: soloProject };
+      return db
         .transaction(async (tx) => {
-          if (!(await acquireCleanupGateFences(tx, candidate))) throw new CleanupGateRefused();
+          if (!(await acquireCleanupGateFences(tx, group))) throw new CleanupGateRefused();
+          // Recheck local connectivity and directed incoming edges under the
+          // same reference fences used by the legacy renewal.
+          if ((await proveTaskRetentionComponent(tx, discovery)) !== "complete") return false;
           return renewThroughCleanupGate(
             tx,
             { ownerId: row.id, token, leaseMs: LEASE_MS, now },
-            candidate,
+            group,
           );
         })
         .catch((error: Error) => {
@@ -447,35 +574,60 @@ export async function runTaskDataRetention(
             return false;
           throw error;
         });
+    };
     const beforeCleanup = async (): Promise<void> => {
       if (!(await gatePasses())) await fullRecheck();
     };
     await fullRecheck();
     for (const member of candidate.members) {
-      await cleanupTaskWorktrees(db, member.id, candidate.project.repoUrl, {
-        deleteAllUploads: true,
-        purgeSessions: true,
-        beforeCleanup,
-      });
+      await cleanupTaskWorktrees(
+        db,
+        member.id,
+        candidate.policies.get(member.projectId)?.repoUrl ?? null,
+        {
+          deleteAllUploads: true,
+          purgeSessions: true,
+          beforeCleanup,
+        },
+      );
     }
     const deleted = await withDbRetry(
       () =>
         withNotificationPublicationTransaction(db, async (tx) => {
           await tx.execute(sql`SELECT set_config('statement_timeout', '300000', true)`);
-          await prepareHardDelete(tx, { taskIds: [...candidate.snapshots.keys()], projectIds: [] });
-          await prelockTaskHandoffDeletion(tx, [...candidate.snapshots.keys()]);
-          const checked = await inspect(tx, row, now, candidate.snapshots, true);
+          const scope = { taskIds: candidate.taskIds };
+          const release = await captureTaskAttachmentRelease(tx, scope);
+          const pending = await capturePendingInputRelease(tx, scope.taskIds);
+          const authorityProjectIds = [
+            ...release.projectIds,
+            ...pending.map((source) => source.projectId),
+          ];
+          const authorityTaskIds = [...release.rearmTaskIds, ...pending.map((source) => source.id)];
+          await prepareHardDelete(tx, {
+            ...scope,
+            projectIds: [],
+            authorityProjectIds,
+            authorityTaskIds,
+          });
+          await prelockTaskHandoffDeletion(tx, scope.taskIds);
+          const checked = await inspect(tx, row, discovery, now, candidate.snapshots, {
+            authorityProjectIds,
+            authorityTaskIds,
+            final: true,
+          });
           if (!checked?.mature || !checked.unpinned || checked.blocker) return false;
           if (!(await ownsGroupClaims(tx, checked.taskIds, row.id, token))) return false;
+          if (
+            !isDeepStrictEqual(await captureTaskAttachmentRelease(tx, scope), release) ||
+            !isDeepStrictEqual(await capturePendingInputRelease(tx, scope.taskIds), pending)
+          )
+            throw new HardDeletePreparationChanged();
           if ((await settleExactTaskDeletion(tx, checked.taskIds)).status === "deferred")
             return false;
+          await markCanvasMirrorsForTasksDirty(tx, checked.taskIds);
+          await applyTaskAttachmentRelease(tx, scope, release, checked.at);
           const { validatedTaskIds } = await preDeleteTaskRetentionResults(tx, checked.taskIds);
           for (const member of checked.members) {
-            await deleteUnretainedWireframesForTask(tx, {
-              projectId: member.projectId,
-              taskId: member.id,
-              deletingTaskIds: checked.taskIds,
-            });
             registerTaskCardDelete(tx, {
               privateDelete: isManagerKind(member),
               projectId: member.projectId,
@@ -487,30 +639,11 @@ export async function runTaskDataRetention(
               deletingTaskIds: checked.taskIds,
             });
           }
-          await markCanvasMirrorsForTasksDirty(tx, checked.taskIds);
           await tx
             .delete(canvasImportRequests)
             .where(inArray(canvasImportRequests.hostTaskId, checked.taskIds));
-          const outgoing = await tx
-            .select({ sourceChildTaskId: pendingAgentInputs.sourceChildTaskId })
-            .from(pendingAgentInputs)
-            .where(
-              or(
-                inArray(pendingAgentInputs.taskId, checked.taskIds),
-                inArray(
-                  pendingAgentInputs.targetAgentId,
-                  tx
-                    .select({ id: agents.id })
-                    .from(agents)
-                    .where(inArray(agents.taskId, checked.taskIds)),
-                ),
-              ),
-            );
-          for (const childId of [
-            ...new Set(outgoing.map((input) => input.sourceChildTaskId)),
-          ].sort())
-            if (childId && !checked.taskIds.includes(childId))
-              await armTaskDataRetention(tx, childId, { now });
+          for (const { id } of pending)
+            await armTaskDataRetention(tx, id, { taskAlreadyLocked: true, now: checked.at });
           await collectDeletedTaskNotificationKeys(tx, checked.taskIds);
           const leaseOwner = checked.members.find((member) => member.id === row.id);
           await assertRetentionLease(
@@ -524,12 +657,13 @@ export async function runTaskDataRetention(
           await tx.delete(tasks).where(inArray(tasks.id, checked.taskIds));
           return true;
         }),
-      { extraRetryableCodes: new Set(["55P03"]), ...LONG_LOCK_TIMEOUT_CONTENTION_RETRY },
+      RETRY_OPTIONS,
     );
     return deleted ? null : await nextEvaluation();
   } catch (error) {
     if (error instanceof RetentionLeaseExpiredError) throw error;
-    if (error instanceof RetentionGroupChanged) return { retryable: error.message };
+    if (error instanceof RetentionAttachmentPinned) return attachmentRecheck();
+    if (error instanceof RetentionGroupChanged) return await componentChanged();
     if (error instanceof RetentionAuthorityChanged) return await nextEvaluation();
     const cause = error instanceof Error ? error : new Error(String(error));
     return { retryable: publicErrorMessage(cause), error: cause };

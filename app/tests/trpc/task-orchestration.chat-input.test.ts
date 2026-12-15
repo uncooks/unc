@@ -23,7 +23,7 @@ import {
   projects,
   runtimes,
   taskChannels,
-  taskDocumentAttachments,
+  taskAttachments,
   taskDormantEpisodeOwners,
   taskEffects,
   tasks,
@@ -2096,8 +2096,8 @@ describe("sendCoordinatorInput", () => {
       expect(followupInput?.payload).toContain(current.resultRef);
       const [advancedAttachment] = await db
         .select()
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.id, grant.attachment.id));
+        .from(taskAttachments)
+        .where(eq(taskAttachments.id, grant.attachment.id));
       expect(advancedAttachment?.consumedRevisionId).toBe(current.revision.id);
 
       const newer = await saveDocumentAsHuman(db, actor, {

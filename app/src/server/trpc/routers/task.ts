@@ -152,15 +152,11 @@ import {
 } from "@/lib/task-state/presentation-dto";
 import { formatPlanRef, formatResultRef } from "@/lib/unc-ref";
 import {
-  attachDirectHumanDocumentRefsInTransaction,
-  prepareNormalDirectHumanDocumentRefsInTransaction,
-  type PreparedDirectHumanDocumentRefs,
-  reconcileDirectHumanDocumentRefsInTransaction,
+  applyDirectHumanTaskRefsInTransaction,
+  discoverDirectHumanTaskRefsInTransaction,
+  prelockDirectHumanTaskRefsInTransaction,
+  type PreparedDirectHumanTaskRefs,
 } from "@/server/engine/document-ref-ingress";
-import {
-  associateWireframeReferencesInTransaction,
-  detachRemovedWireframeReferencesInTransaction,
-} from "@/server/engine/wireframe-ref-ingress";
 import { reconcileSetupTaskUploadsInTransaction } from "@/server/engine/upload-detach";
 import { extractUploadIds } from "@/lib/upload-refs";
 import { EmittedSystemInputs } from "@/server/engine/pending-input-insert";
@@ -787,16 +783,17 @@ const taskCrudRouter = router({
       const resultInvalidationPostcommit: import("@/server/engine/results/invalidation").FrozenResultInvalidationPostcommitCollector =
         [];
       await ctx.db.transaction(async (tx) => {
-        const preparedRefs = await prepareNormalDirectHumanDocumentRefsInTransaction(tx, {
+        const preparedRefs = await discoverDirectHumanTaskRefsInTransaction(tx, {
           kind: "direct_human_message",
-          taskId: id,
-          projectId: input.projectId,
+          host: { projectId: project.id, accountId: project.accountId },
           userId: ctx.session.user.id,
+          origin: "setup",
           normalizedText: normalizeMarkdown(input.content),
           selectedDocumentRefs: input.documentRefs,
           urlPolicy,
           unresolvable: "throw",
         });
+        await prelockDirectHumanTaskRefsInTransaction(tx, preparedRefs);
         await lockProjectInsertFence(tx, input.projectId);
         if (input.relatedTaskId !== undefined && input.relatedTaskId !== null) {
           const [related] = await tx
@@ -886,25 +883,12 @@ const taskCrudRouter = router({
           commandId,
           ingress: "browser",
           receipt: { scope: "project", scopeId: input.projectId },
-          beforeLifecycleEvent: async (ownerTx) => {
-            await associateWireframeReferencesInTransaction(ownerTx, {
-              kind: "author_controlled_wireframe_text",
-              markdown: normalizeMarkdown(input.content),
-              taskId: id,
-              actor: { kind: "human", userId: ctx.session.user.id },
-            });
-          },
           resultInvalidationPostcommit,
         });
-        attachmentNotices = await attachDirectHumanDocumentRefsInTransaction(tx, {
+        attachmentNotices = await applyDirectHumanTaskRefsInTransaction(tx, {
           prepared: preparedRefs,
-          emitted,
-          kind: "direct_human_message",
-          normalizedText: normalizeMarkdown(input.content),
-          selectedDocumentRefs: input.documentRefs,
-          urlPolicy,
-          userId: ctx.session.user.id,
           taskId: id,
+          emitted,
         });
       });
       await emitted.publish(ctx.db);
@@ -962,16 +946,17 @@ const taskCrudRouter = router({
         [];
       try {
         await ctx.db.transaction(async (tx) => {
-          const preparedRefs = await prepareNormalDirectHumanDocumentRefsInTransaction(tx, {
+          const preparedRefs = await discoverDirectHumanTaskRefsInTransaction(tx, {
             kind: "direct_human_message",
-            taskId: id,
-            projectId: input.projectId,
+            host: { projectId: project.id, accountId: project.accountId },
             userId,
+            origin: "setup",
             normalizedText: brief,
             selectedDocumentRefs: input.documentRefs,
             urlPolicy,
             unresolvable: "throw",
           });
+          await prelockDirectHumanTaskRefsInTransaction(tx, preparedRefs);
           await lockProjectInsertFence(tx, input.projectId);
           if (input.relatedTaskId !== undefined && input.relatedTaskId !== null) {
             const [related] = await tx
@@ -1083,15 +1068,10 @@ const taskCrudRouter = router({
             });
           }
           await createTaskWithLifecycle(tx, createRequest);
-          attachmentNotices = await attachDirectHumanDocumentRefsInTransaction(tx, {
+          attachmentNotices = await applyDirectHumanTaskRefsInTransaction(tx, {
             prepared: preparedRefs,
-            emitted,
-            kind: "direct_human_message",
-            normalizedText: brief,
-            selectedDocumentRefs: input.documentRefs,
-            urlPolicy,
-            userId,
             taskId: id,
+            emitted,
           });
           // Promote the draft uploads the brief references. The rest lost
           // their pill before create; the draft persists across reopen, so
@@ -1219,7 +1199,13 @@ const taskCrudRouter = router({
           throw new TRPCError({ code: "PRECONDITION_FAILED", message: notReady.message });
       }
       const urlPolicy = getExternalDocumentUrlPolicy();
-      const preparedRefs = new WeakMap<Tx, PreparedDirectHumanDocumentRefs>();
+      const editsText = input.brief !== undefined || input.content !== undefined;
+      const normalizedBrief =
+        input.brief === undefined ? undefined : normalizeMarkdown(input.brief);
+      const normalizedContent =
+        input.content === undefined ? undefined : normalizeMarkdown(input.content);
+      let preparedRefs: PreparedDirectHumanTaskRefs | undefined;
+      let observedText: { brief: string | null; content: string } | undefined;
       let attachmentNotices: DocumentAttachmentNoticeTrigger[] = [];
       const emitted = new EmittedSystemInputs();
       // The editor has seen their own text: marked in the edit's transaction,
@@ -1237,31 +1223,36 @@ const taskCrudRouter = router({
           },
           {
             rootPrelock: async (tx) => {
-              // Read-only: the task lock follows, and a text changed since
-              // fails the revoke guard instead of locking late.
-              const [current] =
-                input.brief !== undefined || input.content !== undefined
-                  ? await tx
-                      .select({ brief: tasks.brief, content: tasks.content })
-                      .from(tasks)
-                      .where(and(eq(tasks.id, input.taskId), eq(tasks.projectId, input.projectId)))
-                      .limit(1)
-                  : [];
-              preparedRefs.set(
-                tx,
-                await prepareNormalDirectHumanDocumentRefsInTransaction(tx, {
-                  kind: "direct_human_message",
-                  taskId: input.taskId,
-                  userId: ctx.session.user.id,
-                  normalizedText: normalizeMarkdown(
-                    [input.brief, input.content].filter((value) => value !== undefined).join("\n"),
-                  ),
-                  selectedDocumentRefs: input.documentRefs,
-                  urlPolicy,
-                  unresolvable: "throw",
-                  ...(current ? { revocableText: setupAuthorText(current) } : {}),
+              if (!editsText && input.documentRefs === undefined) return;
+              if (editsText) {
+                [observedText] = await tx
+                  .select({ brief: tasks.brief, content: tasks.content })
+                  .from(tasks)
+                  .where(and(eq(tasks.id, input.taskId), eq(tasks.projectId, input.projectId)))
+                  .limit(1);
+                if (!observedText) return; // The owner check returns NOT_FOUND.
+              }
+              preparedRefs = await discoverDirectHumanTaskRefsInTransaction(tx, {
+                kind: "direct_human_message",
+                taskId: input.taskId,
+                host: { projectId: project.id, accountId: project.accountId },
+                userId: ctx.session.user.id,
+                origin: "setup",
+                normalizedText: setupAuthorText({
+                  brief: normalizedBrief ?? null,
+                  content: normalizedContent ?? "",
                 }),
-              );
+                selectedDocumentRefs: input.documentRefs,
+                urlPolicy,
+                unresolvable: "throw",
+                retainedSetupText: observedText
+                  ? setupAuthorText({
+                      brief: normalizedBrief ?? observedText.brief,
+                      content: normalizedContent ?? observedText.content,
+                    })
+                  : undefined,
+              });
+              await prelockDirectHumanTaskRefsInTransaction(tx, preparedRefs);
             },
             beforeCommit: async (tx, finalTask, previousTask) => {
               await recordHumanTaskAction(tx, {
@@ -1283,49 +1274,21 @@ const taskCrudRouter = router({
                 });
                 marked.seenSeq = finalTask.textSeq;
               }
-              const nextText = setupAuthorText(finalTask);
-              await associateWireframeReferencesInTransaction(tx, {
-                kind: "author_controlled_wireframe_text",
-                markdown: nextText,
-                taskId: input.taskId,
-                actor: { kind: "human", userId: ctx.session.user.id },
-              });
-              const normalizedText = normalizeMarkdown(
-                [input.brief, input.content].filter((value) => value !== undefined).join("\n"),
-              );
-              const editsText = input.brief !== undefined || input.content !== undefined;
-              if (!editsText) {
-                attachmentNotices = await attachDirectHumanDocumentRefsInTransaction(tx, {
-                  prepared: preparedRefs.get(tx),
-                  emitted,
-                  kind: "direct_human_message",
-                  normalizedText,
-                  selectedDocumentRefs: input.documentRefs,
-                  urlPolicy,
-                  userId: ctx.session.user.id,
-                  taskId: input.taskId,
-                });
-                return;
-              }
-              // Removing a pill from brief/content detaches what it referenced.
+              if (
+                observedText &&
+                (observedText.brief !== previousTask.brief ||
+                  observedText.content !== previousTask.content)
+              )
+                throw new NormalWorkPreparationChangedError();
               const previousText = setupAuthorText(previousTask);
-              attachmentNotices = await reconcileDirectHumanDocumentRefsInTransaction(tx, {
-                prepared: preparedRefs.get(tx),
-                emitted,
-                kind: "direct_human_message",
-                normalizedText,
-                selectedDocumentRefs: input.documentRefs,
-                urlPolicy,
-                userId: ctx.session.user.id,
-                taskId: input.taskId,
-                previousText,
-                nextText,
-              });
-              await detachRemovedWireframeReferencesInTransaction(tx, {
-                taskId: input.taskId,
-                previousMarkdown: previousText,
-                nextMarkdown: nextText,
-              });
+              const nextText = setupAuthorText(finalTask);
+              if (preparedRefs)
+                attachmentNotices = await applyDirectHumanTaskRefsInTransaction(tx, {
+                  prepared: preparedRefs,
+                  taskId: input.taskId,
+                  emitted,
+                });
+              if (!editsText) return;
               await reconcileSetupTaskUploadsInTransaction(tx, {
                 projectId: finalTask.projectId,
                 taskId: input.taskId,

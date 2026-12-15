@@ -1,3 +1,10 @@
+import {
+  applyTaskRefAttachmentsInTransaction,
+  discoverTaskRefAttachmentsInTransaction,
+  prelockTaskRefAttachmentsInTransaction,
+  validateTaskRefAttachmentsInTransaction,
+} from "@/server/engine/task-ref-attachments";
+import { discoverTaskRetentionComponent } from "@/server/db/task-retention-components";
 import { claimConversationRetentionForE2e } from "@/server/trpc/e2e-scheduler-drivers";
 import { randomBytes } from "node:crypto";
 import {
@@ -66,7 +73,9 @@ import {
   artifacts,
   pendingAgentInputs,
   taskEffects,
+  taskAttachments,
   taskRetentionClaims,
+  taskRetentionBlockedWitnesses,
   validations,
   events,
   providerEventReceipts,
@@ -118,6 +127,244 @@ describePostgres("task-owned retention concurrency", () => {
   afterEach(async () => {
     vi.restoreAllMocks();
     await env.destroy();
+  });
+
+  it("coalesces cold attachment discovery and publishes disk SCC witnesses across sessions", async () => {
+    const source = await scaffoldTask(seed.db, { withWorker: false });
+    const holder = await scaffoldTask(seed.db, {
+      accountId: source.accountId,
+      userId: source.userId,
+      withWorker: false,
+    });
+    const second = await scaffoldTask(seed.db, {
+      accountId: source.accountId,
+      userId: source.userId,
+      withWorker: false,
+    });
+    await seed.db.insert(taskAttachments).values([
+      {
+        id: "first-retention-edge",
+        accountId: source.accountId,
+        taskId: holder.taskId,
+        taskProjectId: holder.projectId,
+        sourceProjectId: source.projectId,
+        retentionSourceTaskId: source.taskId,
+        kind: "task",
+        independent: true,
+      },
+      {
+        id: "second-retention-edge",
+        accountId: source.accountId,
+        taskId: second.taskId,
+        taskProjectId: second.projectId,
+        sourceProjectId: holder.projectId,
+        retentionSourceTaskId: holder.taskId,
+        kind: "task",
+        independent: true,
+      },
+    ]);
+    const locked = await env.session("retention graph discovery already active");
+    const reader = await env.session("retention graph discovery contender");
+    await locked.query("SELECT pg_advisory_lock(hashtextextended($1, 63519681))", [
+      source.accountId,
+    ]);
+    try {
+      await expect(discoverTaskRetentionComponent(reader.db, source)).resolves.toMatchObject({
+        kind: "contended",
+      });
+      expect(await seed.db.select().from(taskRetentionBlockedWitnesses)).toEqual([]);
+    } finally {
+      await locked.query("SELECT pg_advisory_unlock(hashtextextended($1, 63519681))", [
+        source.accountId,
+      ]);
+    }
+    await expect(
+      discoverTaskRetentionComponent(reader.db, {
+        ...source,
+        memoryBudget: { nodes: 1, edges: 1 },
+      }),
+    ).resolves.toMatchObject({ kind: "blocked" });
+    expect(
+      await seed.db
+        .select({
+          taskId: taskRetentionBlockedWitnesses.taskId,
+          accountId: taskRetentionBlockedWitnesses.accountId,
+          attachmentId: taskRetentionBlockedWitnesses.attachmentId,
+        })
+        .from(taskRetentionBlockedWitnesses),
+    ).toEqual(
+      expect.arrayContaining([
+        {
+          taskId: source.taskId,
+          accountId: source.accountId,
+          attachmentId: "first-retention-edge",
+        },
+        {
+          taskId: holder.taskId,
+          accountId: source.accountId,
+          attachmentId: "second-retention-edge",
+        },
+      ]),
+    );
+  });
+
+  function directedCitation(holder: ScaffoldResult, source: ScaffoldResult, setup = false) {
+    return {
+      id: ulid(),
+      accountId: holder.accountId,
+      taskId: holder.taskId,
+      taskProjectId: holder.projectId,
+      sourceProjectId: source.projectId,
+      retentionSourceTaskId: source.taskId,
+      kind: "task" as const,
+      setup,
+      independent: !setup,
+    };
+  }
+
+  it("keeps the first scheduler lease on a cross-project attachment cycle when a later lease competes", async () => {
+    const a = await seedArchivedRetentionTask(seed.db);
+    const b = await seedArchivedRetentionTask(seed.db, "completed", {
+      accountId: a.accountId,
+      userId: a.userId,
+    });
+    const [rival, owner] = a.taskId < b.taskId ? [a, b] : [b, a];
+    await seed.db.insert(taskAttachments).values([directedCitation(a, b), directedCitation(b, a)]);
+    const started = barrier(),
+      proceed = barrier();
+    vi.spyOn(worktree, "cleanupTaskWorktrees").mockImplementation(
+      async (_db, _id, _repo, options) => {
+        await options?.beforeCleanup?.();
+        started.release();
+        await proceed.wait;
+      },
+    );
+    await armForTest(seed.db, taskDataRetentionColumns, owner.taskId);
+    const lease = await claimRetention(seed.db, taskDataRetentionColumns, owner.taskId);
+    const ownerConnection = await env.session("cross-project cycle owner");
+    const rivalConnection = await env.session("cross-project cycle competitor");
+    const pending = runTaskDataRetention(ownerConnection.db, lease, now);
+    try {
+      await waitForRetentionPause({ entered: started }, pending);
+      const claims = await seed.db.select().from(taskRetentionClaims);
+      expect(claims).toHaveLength(2);
+      expect(
+        claims.every(
+          (claim) =>
+            claim.leaseOwnerTaskId === owner.taskId &&
+            claim.token === lease.taskDataRetentionClaimToken,
+        ),
+      ).toBe(true);
+      await armForTest(seed.db, taskDataRetentionColumns, rival.taskId);
+      const later = await claimRetention(seed.db, taskDataRetentionColumns, rival.taskId);
+      await expect(runTaskDataRetention(rivalConnection.db, later, now)).resolves.toEqual({
+        retryable: "retention_authority_changed",
+      });
+      expect(await seed.db.select().from(taskRetentionClaims)).toEqual(claims);
+    } finally {
+      proceed.release();
+      await pending;
+    }
+    await expect(pending).resolves.toBeNull();
+    expect(await seed.db.select().from(tasks)).toEqual([]);
+    expect(await seed.db.select().from(taskAttachments)).toEqual([]);
+  });
+
+  it("refuses the next cleanup step after a new directed attachment commits under its reference fence", async () => {
+    const source = await seedArchivedRetentionTask(seed.db);
+    const holder = await scaffoldTask(seed.db, {
+      accountId: source.accountId,
+      userId: source.userId,
+      withWorker: false,
+    });
+    const cleaner = await env.session("directed source cleaner");
+    const writer = await env.session("directed attachment writer");
+    const inserted = barrier();
+    let cleanupSteps = 0;
+    vi.spyOn(worktree, "cleanupTaskWorktrees").mockImplementation(
+      async (_db, _id, _repo, options) => {
+        await options?.beforeCleanup?.();
+        await writer.query("BEGIN");
+        await writer.db.insert(taskAttachments).values(directedCitation(holder, source));
+        inserted.release();
+        await options?.beforeCleanup?.();
+        cleanupSteps += 1;
+      },
+    );
+    await armForTest(seed.db, taskDataRetentionColumns, source.taskId);
+    const lease = await claimRetention(seed.db, taskDataRetentionColumns, source.taskId);
+    const pending = runTaskDataRetention(cleaner.db, lease, now);
+    try {
+      await waitForRetentionPause({ entered: inserted }, pending);
+      expect(await env.waitUntilBlocked(cleaner)).toContain(writer.pid);
+    } finally {
+      await writer.query("COMMIT");
+      await pending;
+    }
+    expect(await pending).toBeInstanceOf(Date);
+    expect(cleanupSteps).toBe(0);
+    expect(await seed.db.select().from(tasks)).toHaveLength(2);
+    expect(await seed.db.select().from(taskRetentionClaims)).toEqual([]);
+  });
+
+  it("refuses setup detachment during a one-way holder's cleanup and rearms its surviving source", async () => {
+    const holder = await seedArchivedRetentionTask(seed.db);
+    const source = await seedArchivedRetentionTask(seed.db, "completed", {
+      accountId: holder.accountId,
+      userId: holder.userId,
+    });
+    await seed.db.insert(taskAttachments).values(directedCitation(holder, source, true));
+    const cleaner = await env.session("one-way holder cleaner");
+    const author = await env.session("setup citation editor");
+    const started = barrier(),
+      proceed = barrier();
+    vi.spyOn(worktree, "cleanupTaskWorktrees").mockImplementation(
+      async (_db, _id, _repo, options) => {
+        await options?.beforeCleanup?.();
+        started.release();
+        await proceed.wait;
+      },
+    );
+    // Use the real clock for both the scheduler lease and G's endpoint check.
+    const at = new Date();
+    await seed.db
+      .update(taskStates)
+      .set({ finishedAt: new Date(at.getTime() - 40 * DAY_MS) })
+      .where(eq(taskStates.taskId, holder.taskId));
+    await armForTest(seed.db, taskDataRetentionColumns, holder.taskId, at);
+    const lease = await claimRetention(seed.db, taskDataRetentionColumns, holder.taskId, at);
+    const pending = runTaskDataRetention(cleaner.db, lease, at);
+    try {
+      await waitForRetentionPause({ entered: started }, pending);
+      await expect(
+        author.db.transaction(async (tx) => {
+          const prepared = await discoverTaskRefAttachmentsInTransaction(tx, {
+            accountId: holder.accountId,
+            projectId: holder.projectId,
+            taskId: holder.taskId,
+            actor: { kind: "human", userId: holder.userId },
+            refs: [],
+            retainedSetupRefs: [],
+            origin: "setup",
+          });
+          await prelockTaskRefAttachmentsInTransaction(tx, prepared);
+          const admission = await validateTaskRefAttachmentsInTransaction(
+            tx,
+            prepared,
+            holder.taskId,
+          );
+          await applyTaskRefAttachmentsInTransaction(tx, admission);
+        }),
+      ).rejects.toThrow("Attachment endpoint is being retained");
+      expect(await seed.db.select().from(taskAttachments)).toHaveLength(1);
+    } finally {
+      proceed.release();
+      await pending;
+    }
+    expect(await pending).toBeNull();
+    expect(await seed.db.select().from(taskAttachments)).toEqual([]);
+    const [survivor] = await seed.db.select().from(tasks);
+    expect(survivor).toMatchObject({ id: source.taskId, taskDataRetentionDueAt: at });
   });
 
   it("waits for a scheduler task-row holder before the exact E2E retention claim", async () => {

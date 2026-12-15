@@ -6,7 +6,10 @@ import { ulid } from "ulid";
 import { createWireframe as createNeutralElements, wireframeCopy } from "@/lib/wireframe/model";
 import { tasks, taskStates } from "@/server/db/schema";
 import { drainRetentionJobs } from "../helpers/drain-due-job";
-import { associateWireframeReferencesInTransaction } from "@/server/engine/wireframe-ref-ingress";
+import {
+  associateWireframeReferencesInTransaction,
+  detachRemovedWireframeReferencesInTransaction,
+} from "@/server/engine/wireframe-ref-ingress";
 import {
   createWireframe,
   reviseWireframe,
@@ -225,6 +228,61 @@ describePostgres("wireframe revisions under real concurrency", () => {
     expect(new Set(created.map((item) => item.ref)).size).toBe(2);
   });
 
+  it("locks a removed setup identity before a newly cited one in identity order", async () => {
+    const create = (id: string) =>
+      createWireframe({
+        db: seeder.db,
+        actor: actor(),
+        document: document(id),
+        command: { id, requestHash: "d".repeat(64) },
+        rationale: "Setup reconciliation lock order",
+      });
+    const [old, next] = [await create("setup-a"), await create("setup-b")].sort((a, b) =>
+      a.wireframeId.localeCompare(b.wireframeId),
+    );
+    if (!old || !next) throw new Error("Missing setup fixtures");
+    const citation = {
+      kind: "author_controlled_wireframe_text" as const,
+      actor: { kind: "human" as const, userId: fixture.userId },
+      participationOrigin: "setup" as const,
+      taskId: fixture.taskId,
+    };
+    await seeder.db.transaction((tx) =>
+      associateWireframeReferencesInTransaction(tx, { ...citation, markdown: old.ref }),
+    );
+    const holder = await env.session("old setup identity holder");
+    const writer = await env.session("setup identity reconciler");
+    const prober = await env.session("new setup identity probe");
+    await holder.query("BEGIN");
+    await holder.query("SELECT id FROM wireframes WHERE id = $1 FOR NO KEY UPDATE", [
+      old.wireframeId,
+    ]);
+    const save = writer.db.transaction(async (tx) => {
+      await associateWireframeReferencesInTransaction(tx, {
+        ...citation,
+        previousSetupMarkdown: old.ref,
+        markdown: next.ref,
+      });
+      return detachRemovedWireframeReferencesInTransaction(tx, {
+        taskId: fixture.taskId,
+        previousMarkdown: old.ref,
+        nextMarkdown: next.ref,
+      });
+    });
+    try {
+      expect(await env.waitUntilBlocked(writer)).toContain(holder.pid);
+      await expect(
+        prober.query("SELECT id FROM wireframes WHERE id = $1 FOR NO KEY UPDATE NOWAIT", [
+          next.wireframeId,
+        ]),
+      ).resolves.toEqual([{ id: next.wireframeId }]);
+    } finally {
+      await holder.query("COMMIT");
+      await save;
+    }
+    await expect(save).resolves.toBe(true);
+  });
+
   it("preserves the identity when a racing task association locks it first", async () => {
     const race = await retentionFixture("attach-wins");
     const writer = await env.session("wireframe retention attach winner");
@@ -261,7 +319,7 @@ describePostgres("wireframe revisions under real concurrency", () => {
     ).toHaveLength(1);
     expect(
       await env.readCommitted<{ task_id: string }>(
-        "SELECT task_id FROM task_wireframe_attachments WHERE wireframe_id = $1",
+        "SELECT task_id FROM task_attachments WHERE wireframe_id = $1",
         [race.wireframe.wireframeId],
       ),
     ).toEqual([{ task_id: race.targetTaskId }]);

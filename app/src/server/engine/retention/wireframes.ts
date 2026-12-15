@@ -1,57 +1,44 @@
-import { and, asc, eq, exists, notInArray, or } from "drizzle-orm";
-import { wireframes, taskWireframeAttachments } from "@/server/db/schema";
+import { and, asc, eq, exists, inArray, isNull, not, notInArray, or } from "drizzle-orm";
+import { activeTaskAttachmentSql } from "@/server/db/task-attachment-rows";
+import { wireframes, taskAttachments } from "@/server/db/schema";
 import type { Tx } from "@/server/task-state/tx";
 
-/** Caller holds the task row before these identity locks, matching association writers. */
-export async function deleteUnretainedWireframesForTask(
+/** Caller fences candidate projects and deleting tasks before locking the wireframe identities. */
+export async function deleteUnretainedWireframes(
   tx: Tx,
-  input: { projectId: string; taskId: string; deletingTaskIds?: string[] },
+  input: { wireframeIds: readonly string[]; deletingTaskIds: readonly string[] },
 ): Promise<void> {
-  const deletingTaskIds = input.deletingTaskIds ?? [input.taskId];
+  if (!input.wireframeIds.length) return;
   const candidates = await tx
-    .select({
-      id: wireframes.id,
-      sourceTaskId: wireframes.sourceTaskId,
-    })
+    .select({ id: wireframes.id })
     .from(wireframes)
-    .where(
-      and(
-        eq(wireframes.projectId, input.projectId),
-        or(
-          eq(wireframes.sourceTaskId, input.taskId),
-          exists(
-            tx
-              .select({ taskId: taskWireframeAttachments.taskId })
-              .from(taskWireframeAttachments)
-              .where(
-                and(
-                  eq(taskWireframeAttachments.taskId, input.taskId),
-                  eq(taskWireframeAttachments.wireframeId, wireframes.id),
-                ),
-              ),
-          ),
-        ),
-      ),
-    )
+    .where(inArray(wireframes.id, input.wireframeIds))
     .orderBy(asc(wireframes.id))
     .for("update", { of: wireframes });
-
-  for (const candidate of candidates) {
-    if (candidate.sourceTaskId !== null && !deletingTaskIds.includes(candidate.sourceTaskId))
-      continue;
-    const [otherAssociation] = await tx
-      .select({ taskId: taskWireframeAttachments.taskId })
-      .from(taskWireframeAttachments)
-      .where(
-        and(
-          eq(taskWireframeAttachments.wireframeId, candidate.id),
-          notInArray(taskWireframeAttachments.taskId, deletingTaskIds),
+  if (!candidates.length) return;
+  // This fresh snapshot is taken after the identity locks: a concurrent citation
+  // that won the identity fence must count, including exact revision citations.
+  await tx.delete(wireframes).where(
+    and(
+      inArray(
+        wireframes.id,
+        candidates.map(({ id }) => id),
+      ),
+      or(isNull(wireframes.sourceTaskId), inArray(wireframes.sourceTaskId, input.deletingTaskIds)),
+      not(
+        exists(
+          tx
+            .select({ id: taskAttachments.id })
+            .from(taskAttachments)
+            .where(
+              and(
+                eq(taskAttachments.wireframeId, wireframes.id),
+                activeTaskAttachmentSql(taskAttachments),
+                notInArray(taskAttachments.taskId, [...input.deletingTaskIds]),
+              ),
+            ),
         ),
-      )
-      .limit(1);
-    if (otherAssociation) continue;
-    await tx
-      .delete(wireframes)
-      .where(and(eq(wireframes.projectId, input.projectId), eq(wireframes.id, candidate.id)));
-  }
+      ),
+    ),
+  );
 }
