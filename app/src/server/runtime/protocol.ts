@@ -858,8 +858,18 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
     .extend({
       type: z.literal("pushBranch"),
       expectedRepositoryId: forgeWireIdSchema.optional(),
+      baseShaOrRef: z.string().min(1).max(267),
     })
-    .strict(),
+    .strict()
+    .refine(
+      ({ baseShaOrRef, expectedRepositoryId }) =>
+        baseShaOrRef.length <= 256 ||
+        (expectedRepositoryId !== undefined && baseShaOrRef.startsWith("refs/heads/")),
+      {
+        path: ["baseShaOrRef"],
+        message: "Expected a branch name, commit SHA, or bound branch ref",
+      },
+    ),
   z
     .object({
       type: z.literal("registerWebhook"),

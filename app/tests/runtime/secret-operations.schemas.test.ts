@@ -688,6 +688,22 @@ describe("secret-consuming runtime operation schemas", () => {
     },
   );
 
+  it("admits a full-length literal branch ref only with an immutable repository ID", () => {
+    const source = `refs/heads/${"a".repeat(256)}`;
+    const op = { ...samples.pushBranch[0], baseShaOrRef: source };
+    expect(providerOperationSchema.safeParse(op).success).toBe(false);
+    expect(providerOperationSchema.safeParse({ ...op, expectedRepositoryId: "7" }).success).toBe(
+      true,
+    );
+    expect(
+      providerOperationSchema.safeParse({
+        ...op,
+        expectedRepositoryId: "7",
+        baseShaOrRef: "b".repeat(267),
+      }).success,
+    ).toBe(false);
+  });
+
   it("validates OAuth refresh envelopes and bounded result classes", () => {
     const accessToken = {
       ...TEST_SEALED_ENVELOPE,
