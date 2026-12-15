@@ -966,6 +966,79 @@ describe("runtime command dispatch", () => {
     }
   });
 
+  it("derives the bound webhook requirement from the command on the physical socket owner", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const { port, close } = await startRuntimeWsTestServer();
+    try {
+      const { runtimeId, apiKey } = await createTestRuntime(db, {
+        accountId: crypto.randomUUID(),
+      });
+      const command = {
+        type: "ProviderOp",
+        provider: "github",
+        repoUrl: "https://github.com/o/r",
+        token: TEST_SEALED_ENVELOPE,
+        authScheme: "github_token",
+        deadlineMs: 10000,
+        op: {
+          type: "deleteWebhook",
+          webhookId: "17",
+          expectedRepositoryId: "7",
+          url: "https://unc.example.test/api/webhooks/project/remote",
+        },
+      } as const;
+      const received: ControlPlaneToRuntimeMessage["command"][] = [];
+      const attachAck = (ws: WebSocket) => {
+        ws.on("message", (raw) => {
+          const parsed = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(wsRawToUtf8(raw)));
+          if (!parsed.success) return;
+          received.push(parsed.data.command);
+          ws.send(
+            JSON.stringify({
+              v: RUNTIME_PROTOCOL_VERSION,
+              kind: "commandAck",
+              commandId: parsed.data.commandId,
+              accepted: true,
+              result: { ok: true, value: null },
+            }),
+          );
+        });
+      };
+      attachAck(await connect(port, runtimeId, apiKey, ["repository-bound-reads-v1"]));
+      const beforeDispatch = vi.fn(() => Promise.resolve());
+      // The relay can omit requiredCapabilities; operation semantics still gate the owner.
+      await expect(
+        sendCommandWithAckLocal(
+          runtimeId,
+          { v: RUNTIME_PROTOCOL_VERSION, kind: "command", commandId: newWireCommandId(), command },
+          5_000,
+          [],
+          undefined,
+          beforeDispatch,
+        ),
+      ).rejects.toMatchObject({
+        name: "CommandNotDispatchedError",
+        missingCapabilities: [REPOSITORY_BOUND_HOOKS_CAPABILITY],
+      });
+      expect(beforeDispatch).not.toHaveBeenCalled();
+
+      const legacy = { ...command, op: { type: "deleteWebhook", webhookId: "17" } } as const;
+      await expect(sendRuntimeCommand(runtimeId, legacy, 5_000)).resolves.toMatchObject({
+        accepted: true,
+      });
+      expect(received).toEqual([legacy]);
+
+      attachAck(await connect(port, runtimeId, apiKey, [REPOSITORY_BOUND_HOOKS_CAPABILITY]));
+      await expect(sendRuntimeCommand(runtimeId, command, 5_000)).resolves.toMatchObject({
+        accepted: true,
+      });
+      expect(received).toEqual([legacy, command]);
+    } finally {
+      await close();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("retains the socket-owned bounded fetch beyond ACK budgets and releases on terminal ACK", async () => {
     const { db, pglite } = await createTestDatabase();
     const { port, close } = await startRuntimeWsTestServer();

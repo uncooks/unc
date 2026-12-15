@@ -629,7 +629,6 @@ export async function lockRemoteFenceTarget(
   tx: Tx,
   { accountId, projectId, remoteId }: Pick<RemoteAnchor, "accountId" | "projectId" | "remoteId">,
   mode: "read" | "attach" = "read",
-  options?: { branchIndependent?: true },
 ) {
   if (projectId !== null) {
     // Match insertProjectRemote up front: a later SHARE → UPDATE upgrade can wait past expiry.
@@ -642,6 +641,17 @@ export async function lockRemoteFenceTarget(
     await tx.execute(
       sql`SELECT id FROM project_git_remotes WHERE account_id=${accountId} AND project_id=${projectId} AND id=${remoteId} FOR SHARE NOWAIT`,
     );
+}
+
+/** Call after lockRemoteCoverage, immediately before the synchronous send or commit. */
+export async function finishRemoteFence(
+  tx: Tx,
+  anchor: RemoteAnchor,
+  pinnedId?: string,
+  mode: "read" | "attach" = "read",
+  options?: { branchIndependent?: true },
+) {
+  await lockRemoteFenceTarget(tx, anchor, mode);
   const current = await currentRemoteSelection(tx, anchor, options);
   if (pinnedId === undefined) return current.nowMs;
   const { accountId, projectId, repoUrl } = anchor;

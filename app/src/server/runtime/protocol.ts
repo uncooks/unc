@@ -1066,6 +1066,8 @@ export function repositoryHookCapability(op: ProviderOperation) {
 
 /** Shared by runtime preference and the last physical-socket check. */
 export function providerOperationCapability(op: ProviderOperation) {
+  const hook = repositoryHookCapability(op);
+  if (hook) return hook;
   if (op.type === "checkBranch" || op.type === "pushBranch") {
     return op.expectedRepositoryId === undefined ? undefined : REPOSITORY_BOUND_BRANCHES_CAPABILITY;
   }
