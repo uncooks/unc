@@ -1,3 +1,4 @@
+import { bestEffortInSavepoint } from "@/server/db/best-effort-savepoint";
 import { extractAgentTaskRefs } from "@/lib/document-ref-ingress";
 import type { z } from "zod";
 import type { goalAnswerPropagationPayloadSchema } from "@/server/task-state/effects/intents";
@@ -258,6 +259,8 @@ export async function verifyCommittedCollabAnswerInTransaction(
     mirror.kind !== "question" ||
     mirror.targetType !== "agent" ||
     !mirror.completed ||
+    answer.answers.length !== 1 ||
+    mirror.resolution !== answer.answers[0] ||
     mirror.linkedTodoId !== childTodo.id ||
     mirror.childAdmissionId !== recipient.childAdmissionId ||
     childTodo.linkedTodoId !== mirror.id ||
@@ -1146,6 +1149,26 @@ export async function propagateGoalieAnswerToChild(
     if (wireName) goalieWire = wireName;
   }
 
+  // Every collab propagation is read-only with respect to attachments, even
+  // when its accepted effect carries no local skips.
+  if (parent.kind === "collab" && !collab) {
+    const [project] = await db
+      .select({ accountId: projects.accountId })
+      .from(projects)
+      .where(and(eq(projects.id, child.projectId), projectAccessSql(projects.id)))
+      .limit(1);
+    if (!project) return;
+    collab = {
+      recipient: {
+        childTodoId,
+        childTaskId: child.id,
+        childProjectId: child.projectId,
+        childAdmissionId: goalSideTodo.childAdmissionId,
+        accountId: project.accountId,
+      },
+      localWireframeSkips: [],
+    };
+  }
   try {
     await answerQuestionCore(db, {
       todoId: childTodoId,
@@ -1172,6 +1195,44 @@ export async function propagateGoalieAnswerToChild(
     if (!(error instanceof LinkedChildInputRefusedError)) throw error;
     // Stale ancestry settles the durable reply; the child keeps its own question.
   }
+}
+
+/** Forwarding checks present authority; forwarded prose cannot create new claims. */
+export async function forwardedWireframesReadableInTransaction(
+  tx: Tx,
+  ingress: Pick<AssociateWireframeReferencesInput, "taskId" | "markdown" | "selectedWireframeRefs">,
+): Promise<boolean> {
+  const result = await bestEffortInSavepoint(
+    tx,
+    "forwarded wireframe citation",
+    (writer) =>
+      validateWireframeReferencesInTransaction(writer, {
+        kind: "author_controlled_wireframe_text",
+        ...ingress,
+        actor: { kind: "agent" },
+        acceptHeldWireframeCitations: true,
+      }),
+    {
+      isExpected: (error) =>
+        error instanceof McpToolError && error.cause === undefined && !error.failure,
+    },
+  );
+  return result.ok;
+}
+
+/** A delayed notice must still belong to the same parent and admitted child. */
+export async function goalSettlementRecipientAllowedInTransaction(
+  tx: Tx,
+  childTaskId: string,
+  recipientTaskId: string,
+): Promise<boolean> {
+  if (recipientTaskId === childTaskId) return true;
+  if (!(await resolveDirectGoalBridgePair(tx, recipientTaskId, childTaskId))) return false;
+  const permission = await childInputAdmission(tx, {
+    taskId: recipientTaskId,
+    sourceChildTaskId: childTaskId,
+  });
+  return linkedChildInputAllowed(tx, permission);
 }
 
 /** Render a settled goalie round as a ref-only review message. */
@@ -1209,20 +1270,27 @@ export async function composeGoalieValidationSettlementNotice(
     .innerJoin(validations, eq(validations.id, validationFindings.validationId))
     .where(eq(validations.taskId, payload.taskId))
     .orderBy(findingDecisions.createdAt);
-  const changes = decisionRows.filter((decision) => decision.authorizedChange);
-  if (deliveryTaskId !== undefined) {
-    for (const change of changes) {
-      const ingress = {
-        kind: "author_controlled_wireframe_text" as const,
-        taskId: deliveryTaskId,
-        actor: { kind: "agent" as const },
-        markdown: change.authorizedChange ?? "",
-      };
-      await ("$client" in db
-        ? db.transaction((tx) => associateWireframeReferencesInTransaction(tx, ingress))
-        : associateWireframeReferencesInTransaction(db, ingress));
+  const changes: typeof decisionRows = [];
+  const collectChanges = async (tx: Tx) => {
+    if (
+      deliveryTaskId !== undefined &&
+      !(await goalSettlementRecipientAllowedInTransaction(tx, payload.taskId, deliveryTaskId))
+    )
+      return;
+    for (const change of decisionRows) {
+      if (
+        change.authorizedChange &&
+        (deliveryTaskId === undefined ||
+          (await forwardedWireframesReadableInTransaction(tx, {
+            taskId: deliveryTaskId,
+            markdown: change.authorizedChange,
+          })))
+      )
+        changes.push(change);
     }
-  }
+  };
+  if ("$client" in db) await db.transaction(collectChanges);
+  else await collectChanges(db);
   const [attempt] = payload.attemptId
     ? await db
         .select({ id: resultAttempts.id, resultId: resultAttempts.resultId })
@@ -1398,39 +1466,7 @@ export async function flushGoalieOwnerNotificationIntents(
     const goalie = await getCoordinatorAgentForTask(db, goalTaskId);
     if (!goalie) continue;
     const refs = await formatValidationFindingIds(db, [row.finding.id]);
-    const referencesAllowed = await db.transaction(async (tx) => {
-      const permission = await childInputAdmission(tx, {
-        taskId: goalTaskId,
-        sourceChildTaskId: row.intent.taskId,
-      });
-      await lockLinkedChildInputParent(tx, permission);
-      if (!(await linkedChildInputAllowed(tx, permission))) return false;
-      await associateWireframeReferencesInTransaction(tx, {
-        kind: "author_controlled_wireframe_text",
-        taskId: goalTaskId,
-        actor: { kind: "agent" },
-        markdown: [row.finding.title, row.finding.detail, row.finding.path, row.finding.proposal]
-          .filter(Boolean)
-          .join("\n\n"),
-        selectedWireframeRefs: (row.finding.refs ?? []).flatMap((ref) =>
-          ref.ref ? [ref.ref] : [],
-        ),
-      });
-      return true;
-    });
-    if (!referencesAllowed) {
-      await db
-        .update(ownerNotificationIntents)
-        .set({
-          consumedAt: input.now ?? dbNow(),
-          settlementReason: "pair_mismatch",
-          materializeAt: null,
-          materializeClaimToken: null,
-          materializeClaimUntil: null,
-        })
-        .where(eq(ownerNotificationIntents.id, row.intent.id));
-      continue;
-    }
+    const production = { refused: false };
     const delivery = await deliverOrQueueToAgent(db, {
       taskId: goalTaskId,
       targetAgentId: goalie.id,
@@ -1450,32 +1486,64 @@ export async function flushGoalieOwnerNotificationIntents(
       kind: "goal_child_notice",
       sourceChildTaskId: row.intent.taskId,
       forceQueue: true,
-      reservePendingInputProduction: input.claimToken
-        ? async (tx) => {
-            const claimed = await tx
-              .update(ownerNotificationIntents)
-              .set({
-                consumedAt: input.now ?? dbNow(),
-                materializeRetryAttempts: 0,
-                materializeRetryFirstFailedAt: null,
-                materializeRetryNotBefore: null,
-                materializeRetryGaveUpAt: null,
-                materializeRetryLastError: null,
-                materializeAt: null,
-                materializeClaimToken: null,
-                materializeClaimUntil: null,
-              })
-              .where(
-                and(
-                  eq(ownerNotificationIntents.id, row.intent.id),
-                  eq(ownerNotificationIntents.materializeClaimToken, input.claimToken ?? ""),
-                  isNull(ownerNotificationIntents.consumedAt),
-                ),
-              )
-              .returning({ id: ownerNotificationIntents.id });
-            return claimed.length > 0;
-          }
-        : undefined,
+      reservePendingInputProduction: async (tx) => {
+        const subject = {
+          taskId: goalTaskId,
+          sourceChildTaskId: row.intent.taskId,
+          refId: `finding-decision:${row.intent.decisionId}`,
+        };
+        const permission = await childInputAdmission(tx, subject);
+        if (
+          !(await linkedChildInputAllowed(tx, permission)) ||
+          !(await applicableGoalChildInput(tx, subject))
+        ) {
+          production.refused = true;
+          return false;
+        }
+        if (
+          !(await forwardedWireframesReadableInTransaction(tx, {
+            taskId: goalTaskId,
+            markdown: [
+              row.finding.title,
+              row.finding.detail,
+              row.finding.path,
+              claimed.question ?? row.finding.proposal,
+              ...(claimed.options ?? []),
+            ]
+              .filter(Boolean)
+              .join("\n\n"),
+            selectedWireframeRefs: (row.finding.refs ?? []).flatMap((ref) =>
+              ref.ref ? [ref.ref] : [],
+            ),
+          }))
+        ) {
+          production.refused = true;
+          return false;
+        }
+        if (!input.claimToken) return true;
+        const consumed = await tx
+          .update(ownerNotificationIntents)
+          .set({
+            consumedAt: input.now ?? dbNow(),
+            materializeRetryAttempts: 0,
+            materializeRetryFirstFailedAt: null,
+            materializeRetryNotBefore: null,
+            materializeRetryGaveUpAt: null,
+            materializeRetryLastError: null,
+            materializeAt: null,
+            materializeClaimToken: null,
+            materializeClaimUntil: null,
+          })
+          .where(
+            and(
+              eq(ownerNotificationIntents.id, row.intent.id),
+              eq(ownerNotificationIntents.materializeClaimToken, input.claimToken),
+              isNull(ownerNotificationIntents.consumedAt),
+            ),
+          )
+          .returning({ id: ownerNotificationIntents.id });
+        return consumed.length > 0;
+      },
       companionTranscriptEvent: childTransitionCompanion(
         row.intent.taskId,
         `finding-decision:${row.intent.decisionId}`,
@@ -1484,6 +1552,7 @@ export async function flushGoalieOwnerNotificationIntents(
       refId: `finding-decision:${row.intent.decisionId}`,
       notificationId: `finding-decision:${row.intent.decisionId}`,
     });
+    if (production.refused) continue;
     // An unconsumed intent is retried on the next flush, once the goalie can read it.
     if (delivery.outcome === "dropped") {
       if (claimed.parentKind === "collab" && delivery.cause === "refused") {

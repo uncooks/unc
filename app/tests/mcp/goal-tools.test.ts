@@ -8867,6 +8867,25 @@ describe("collab child document references", () => {
     });
     return { ...f, session, library, own };
   }
+  async function citationWireframe(db: TestDb, host: ScaffoldResult, commandId: string) {
+    const wireframe = await createWireframe({
+      db,
+      actor: { kind: "human", projectId: host.projectId, userId: host.userId },
+      document: wireframeCopy(createNeutralElements()),
+      command: { id: commandId, requestHash: "a".repeat(64) },
+      rationale: "Cited by the collab.",
+      sourceTaskId: host.taskId,
+    });
+    await db.transaction((tx) =>
+      associateWireframeWithTask(tx, {
+        projectId: host.projectId,
+        taskId: host.taskId,
+        ref: wireframe.ref,
+      }),
+    );
+    return wireframe;
+  }
+
   async function childAttachments(db: TestDb, taskId: string) {
     return db
       .select()
@@ -9408,6 +9427,8 @@ describe("collab child document references", () => {
           rationale: "Cited by a decision option.",
         },
       );
+      const valid = await citationWireframe(db, replacement.child, "finding-wireframe");
+      const missing = `unc://${replacement.child.projectSlug}/wireframe/99999`;
       const submitted = await seedSubmittedResult(db, source.child.taskId, "Carried outcome");
       const serial = await allocateTaskOwnedProjectSerial(db, source.child.taskId, "validation");
       const validationId = ulid();
@@ -9425,7 +9446,10 @@ describe("collab child document references", () => {
       const finding = await seedPendingDecisionFinding(db, source.child, {
         validationId,
         validatorAgentId: source.child.coordinator.id,
-        options: ["Keep the current scope.", `Follow ${bareDocumentRef(spec)}.`],
+        options: [
+          "Keep the current scope.",
+          `Follow ${bareDocumentRef(spec)} and ${valid.ref}. Replace ${missing}.`,
+        ],
       });
       await db
         .update(validationFindings)
@@ -9454,64 +9478,125 @@ describe("collab child document references", () => {
       );
       expect(await childAttachments(db, source.child.taskId)).toEqual([]);
       expect(
-        (await childAttachments(db, replacement.child.taskId)).map((row) => row.documentId).sort(),
+        (await childAttachments(db, replacement.child.taskId))
+          .filter((row) => row.kind === "document")
+          .map((row) => row.documentId)
+          .sort(),
       ).toEqual([spec.id, note.id].sort());
+      expect(await childAttachments(db, replacement.child.taskId)).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            kind: "wireframeRevision",
+            wireframeRevisionId: valid.id,
+            independent: true,
+          }),
+        ]),
+      );
+      const [notice] = await db
+        .select()
+        .from(pendingAgentInputs)
+        .where(
+          and(
+            eq(pendingAgentInputs.taskId, replacement.child.taskId),
+            eq(pendingAgentInputs.kind, "finding_notice"),
+          ),
+        );
+      expect(notice?.payload).toContain(missing);
     } finally {
       await destroyTestDatabase(pglite);
     }
   });
 
-  it.each(["result", "plan"])("grants documents a %s change request cites", async (kind) => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const f = await scaffoldCollabChildAdmission(db, false, kind === "plan");
-      const spec = await createDocumentAsHuman(
-        db,
-        { projectId: f.parent.projectId, userId: f.parent.userId },
-        {
-          placement: "library",
-          title: "Review spec",
-          kind: GENERAL_DOCUMENT_KIND_NAME,
-          body: "# Review",
-          rationale: "Cited by a change request.",
-        },
-      );
-      let ref: string;
-      if (kind === "plan") {
-        const plan = await mcpSubmitPlan(
+  it.each(["result", "plan"])(
+    "grants documents a %s change request cites and validates exact wireframes atomically",
+    async (kind) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const f = await scaffoldCollabChildAdmission(db, false, kind === "plan");
+        const spec = await createDocumentAsHuman(
           db,
-          buildMcpSession(f.child, "coordinator", { requirePlanApproval: true }),
-          "Other child plan",
-          { commandId: "docs-plan" },
+          { projectId: f.parent.projectId, userId: f.parent.userId },
+          {
+            placement: "library",
+            title: "Review spec",
+            kind: GENERAL_DOCUMENT_KIND_NAME,
+            body: "# Review",
+            rationale: "Cited by a change request.",
+          },
         );
-        ref = await formatPlanRevisionRefById(db, {
-          projectId: f.child.projectId,
-          projectSlug: f.child.projectSlug,
-          taskId: f.child.taskId,
-          planId: plan.planId,
-        });
-      } else {
-        const result = await seedSubmittedResult(db, f.child.taskId, "Child review");
-        ref = await resultAttemptRefFor(db, f.child.projectSlug, result.attemptId);
+        let ref: string;
+        if (kind === "plan") {
+          const plan = await mcpSubmitPlan(
+            db,
+            buildMcpSession(f.child, "coordinator", { requirePlanApproval: true }),
+            "Other child plan",
+            { commandId: "docs-plan" },
+          );
+          ref = await formatPlanRevisionRefById(db, {
+            projectId: f.child.projectId,
+            projectSlug: f.child.projectSlug,
+            taskId: f.child.taskId,
+            planId: plan.planId,
+          });
+        } else {
+          const result = await seedSubmittedResult(db, f.child.taskId, "Child review");
+          ref = await resultAttemptRefFor(db, f.child.projectSlug, result.attemptId);
+        }
+        const wireframe = await citationWireframe(db, f.parent, `changes-wireframe:${kind}`);
+        const local = await citationWireframe(db, f.child, `changes-local-wireframe:${kind}`);
+        const missing = `unc://${f.child.projectSlug}/wireframe/99999`;
+        const assignment = `Align with ${bareDocumentRef(spec)}, ${wireframe.ref}, and ${local.ref}. Replace ${missing}.`;
+        const before = await childAttachments(db, f.child.taskId);
+        await expect(
+          mcpRequestCollabChildChanges(
+            db,
+            f.session,
+            {
+              ref,
+              assignment: `${assignment} Also use unc://${f.parent.projectSlug}/wireframe/99999.`,
+            },
+            { commandId: `refused-changes:${kind}` },
+          ),
+        ).rejects.toThrow("not readable");
+        expect(await childAttachments(db, f.child.taskId)).toEqual(before);
+
+        const token = await coordinatorToken(f.parent.projectId, f.parent.taskNumber);
+        const response = await callTool(
+          token,
+          "request_changes",
+          { ref, assignment },
+          `docs-changes:${kind}`,
+        );
+        expect(response.result?.isError, JSON.stringify(response)).not.toBe(true);
+        const childSession = buildMcpSession(f.child, "coordinator");
+        expect(await assertRefReadableInTransaction(db, childSession, wireframe.ref)).toMatchObject(
+          {
+            branch: "attachment",
+          },
+        );
+        expect(await childAttachments(db, f.child.taskId)).toEqual(
+          expect.arrayContaining(
+            [wireframe, local].map((frame) =>
+              expect.objectContaining({
+                kind: "wireframeRevision",
+                wireframeRevisionId: frame.id,
+                independent: true,
+              }),
+            ),
+          ),
+        );
+        expect(
+          (await childAttachments(db, f.child.taskId))
+            .filter((row) => row.kind === "document")
+            .map((row) => [row.documentId, row.agentAccess]),
+        ).toEqual([[spec.id, "read"]]);
+      } finally {
+        await flushBackgroundWork();
+        vi.restoreAllMocks();
+        await destroyTestDatabase(pglite);
       }
-      await mcpRequestCollabChildChanges(
-        db,
-        f.session,
-        { ref, assignment: `Align with ${bareDocumentRef(spec)}` },
-        { commandId: `docs-changes:${kind}` },
-      );
-      expect(
-        (await childAttachments(db, f.child.taskId)).map((row) => [
-          row.documentId,
-          row.agentAccess,
-        ]),
-      ).toEqual([[spec.id, "read"]]);
-    } finally {
-      await flushBackgroundWork();
-      vi.restoreAllMocks();
-      await destroyTestDatabase(pglite);
-    }
-  });
+    },
+  );
 
   it("keeps a child's member-issued read attachment and grants on ask_child and follow-ups", async () => {
     const { db, pglite } = await createTestDatabase();

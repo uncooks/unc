@@ -583,7 +583,11 @@ export async function prepareChildQuestionAnswerRefsInTransaction(
     prefix = { witness: { ...row, accountId: session.accountId }, refs };
   }
   let entries = collabQuestionAnswerPrefixes.get(tx);
-  if (!entries) collabQuestionAnswerPrefixes.set(tx, (entries = new Map()));
+  if (!entries)
+    collabQuestionAnswerPrefixes.set(
+      tx,
+      (entries = new Map<string, CollabQuestionAnswerPrefix | null>()),
+    );
   entries.set(key, prefix);
   return prefix;
 }
@@ -1822,6 +1826,8 @@ async function commitLocalQuestionAnswerInTransaction(
   if (
     !current ||
     current.completed ||
+    current.linkedTodoId !== t.linkedTodoId ||
+    current.childAdmissionId !== t.childAdmissionId ||
     questionRevision(current) !== questionRevision(t) ||
     JSON.stringify(current.pendingAnswer) !== JSON.stringify(t.pendingAnswer)
   )

@@ -1,14 +1,14 @@
 import { and, eq } from "drizzle-orm";
 
 import { extractAgentTaskRefs } from "@/lib/document-ref-ingress";
-import { formatDocumentRevisionRef, formatTaskRef } from "@/lib/unc-ref";
+import { formatDocumentRevisionRef } from "@/lib/unc-ref";
 import type { AppDb } from "@/server/db/client";
 import {
   lockNormalWorkAccounts,
   lockNormalWorkProjects,
   NormalWorkPreparationChangedError,
 } from "@/server/db/normal-work-authority";
-import { documentKinds, documents, tasks } from "@/server/db/schema";
+import { documentKinds, documentRevisions, documents, tasks } from "@/server/db/schema";
 import {
   dispatchDocumentAttachmentNotices,
   insertParentAgentDocumentAttachmentInTransaction,
@@ -177,6 +177,8 @@ export async function validateParentAgentTaskRefsInTransaction(
   if (!prepared) return undefined;
   const input = parentTaskRefs.get(prepared);
   if (!input) throw new Error("Missing collab citation preparation");
+  if (input.taskId !== undefined && input.taskId !== childTaskId)
+    throw new McpToolError("attachment recipient changed; retry");
   const admission = await validateTaskRefAttachmentsInTransaction(
     tx,
     prepared.attachmentRefs,

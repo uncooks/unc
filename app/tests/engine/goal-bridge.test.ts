@@ -1,3 +1,6 @@
+import { createWireframe as createNeutralElements, wireframeCopy } from "@/lib/wireframe/model";
+import { associateWireframeWithTask, createWireframe } from "@/server/engine/wireframes";
+import { assertRefReadableInTransaction } from "@/server/engine/ref-read-scope";
 import { mcpSubmitPlan } from "@/server/engine/plan";
 import { createDocumentAsHuman } from "@/server/engine/documents";
 import { GENERAL_DOCUMENT_KIND_NAME } from "@/lib/document-markdown";
@@ -3738,6 +3741,27 @@ describe("collab linked child content transport", () => {
             rationale: "Cited by the collab's answer.",
           },
         );
+        const makeWireframe = async (host: ScaffoldResult) => {
+          const wireframe = await createWireframe({
+            db,
+            actor: { kind: "human", projectId: host.projectId, userId: host.userId },
+            document: wireframeCopy(createNeutralElements()),
+            command: { id: `mirror-wireframe:${host.taskId}`, requestHash: "0".repeat(64) },
+            rationale: "Cited in the answer",
+            sourceTaskId: host.taskId,
+          });
+          await db.transaction((tx) =>
+            associateWireframeWithTask(tx, {
+              projectId: host.projectId,
+              taskId: host.taskId,
+              ref: wireframe.ref,
+            }),
+          );
+          return wireframe;
+        };
+        const foreign = await makeWireframe(parent);
+        const local = await makeWireframe(child);
+        const missing = `unc://${child.projectSlug}/wireframe/99999`;
         await mcpAskUser(
           db,
           buildMcpSession(child, "coordinator", { contentParentTaskId: parent.taskId }),
@@ -3750,19 +3774,43 @@ describe("collab linked child content transport", () => {
             .update(todos)
             .set({ completed: true, resolution: "Answered elsewhere" })
             .where(eq(todos.id, mirror.linkedTodoId));
+        const text = `Use ${spec.resultRef.replace(/-\d+$/, "")}, ${foreign.ref}, and ${local.ref}. Replace ${missing}.`;
         await mcpAnswerQuestion(
           db,
           buildMcpSession(parent, "coordinator", { taskKind: "collab", childParent: "collab" }),
-          { id: mirror.seq, answer: `Use ${spec.resultRef.replace(/-\d+$/, "")}` },
+          { id: mirror.seq, answer: text },
         );
         await flushBackgroundWork();
+        await dispatchGoalAnswerPropagation(db, parent.taskId, mirror.id);
         const attached = await db
           .select()
           .from(taskAttachments)
           .where(eq(taskAttachments.taskId, child.taskId));
-        expect(attached.map((row) => [row.documentId, row.agentAccess])).toEqual(
-          stale ? [] : [[spec.id, "read"]],
-        );
+        expect(
+          attached
+            .filter((row) => row.kind === "document")
+            .map((row) => [row.documentId, row.agentAccess]),
+        ).toEqual(stale ? [] : [[spec.id, "read"]]);
+        expect(
+          attached
+            .filter((row) => row.kind === "wireframeRevision")
+            .map((row) => row.wireframeRevisionId)
+            .sort(),
+        ).toEqual(stale ? [] : [foreign.id, local.id].sort());
+        const [question] = await db.select().from(todos).where(eq(todos.id, mirror.linkedTodoId));
+        expect(question).toMatchObject({
+          completed: true,
+          resolution: stale ? "Answered elsewhere" : text,
+        });
+        if (!stale) {
+          expect(
+            await assertRefReadableInTransaction(
+              db,
+              buildMcpSession(child, "coordinator"),
+              foreign.ref,
+            ),
+          ).toMatchObject({ branch: "attachment" });
+        }
       } finally {
         await destroyTestDatabase(pglite);
       }

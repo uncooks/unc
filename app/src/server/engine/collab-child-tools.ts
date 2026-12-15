@@ -374,7 +374,8 @@ async function prepareCollabChildToolRefs(
   });
   if (prepared && review) await prelockResultReviewTransaction(tx, review);
   let entries = collabTextPrefixes.get(tx);
-  if (!entries) collabTextPrefixes.set(tx, (entries = new Map()));
+  if (!entries)
+    collabTextPrefixes.set(tx, (entries = new Map<string, PreparedParentAgentTaskRefs | null>()));
   entries.set(key, prepared ?? null);
   return prepared;
 }
@@ -549,14 +550,19 @@ export async function mcpRequestCollabChildChanges(
   identity: { commandId: string },
 ) {
   const target = await resolveCollabChildTarget(db, session, input.ref, true);
-  const prepareParentTaskRefs = (tx: Tx) =>
-    prepareCollabChildToolRefs(
+  const prepareParentTaskRefs = async (tx: Tx) => {
+    const prepared = await prepareCollabChildToolRefs(
       tx,
       session,
       target,
       { kind: "text", text: input.assignment },
       identity.commandId,
     );
+    const markdown = target.kind === "result" ? input.assignment.trim() : input.assignment;
+    if (parentAgentTaskCitationsChanged(prepared, [markdown]))
+      throw new McpToolError("cited refs changed; retry");
+    return prepared;
+  };
   if (target.kind === "result") {
     await requestResultChangesAs(
       db,

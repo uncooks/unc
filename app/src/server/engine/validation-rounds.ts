@@ -3473,10 +3473,10 @@ async function materializeValidationSettlement(
   round: typeof validationRounds.$inferSelect,
   outcome: { targetSettled: boolean; cancellationReason?: string },
 ): Promise<{
-  event: EventRow;
+  event: EventRow | undefined;
   companion: EventRow | undefined;
   goalPlanReview: { childTaskId: string; planId: string } | null;
-  notice: SettlementNoticeTarget;
+  notice: SettlementNoticeTarget | undefined;
 }> {
   const payload = await deliveryPayload(tx, round);
   const [targetTask] = await tx
@@ -3525,21 +3525,28 @@ async function materializeValidationSettlement(
     !recipientState ||
     closedTaskAdmitsPendingInput(recipientState, { kind: "validation_settlement" });
 
+  const bridge = goalBridgeModule;
+  if (
+    !(await bridge.goalSettlementRecipientAllowedInTransaction(tx, payload.taskId, target.taskId))
+  ) {
+    return { event: undefined, companion: undefined, goalPlanReview: null, notice: undefined };
+  }
   for (const pass of payload.passes) {
     for (const finding of pass.findings) {
-      await associateWireframeReferencesInTransaction(tx, {
-        kind: "author_controlled_wireframe_text",
-        taskId: target.taskId,
-        actor: { kind: "agent" },
-        markdown: [finding.title, finding.detail, finding.path, finding.proposal]
-          .filter(Boolean)
-          .join("\n\n"),
-        selectedWireframeRefs: finding.refs.flatMap((ref) => (ref.ref ? [ref.ref] : [])),
-      });
+      if (
+        !(await bridge.forwardedWireframesReadableInTransaction(tx, {
+          taskId: target.taskId,
+          markdown: [finding.title, finding.detail, finding.path, finding.proposal]
+            .filter(Boolean)
+            .join("\n\n"),
+          selectedWireframeRefs: finding.refs.flatMap((ref) => (ref.ref ? [ref.ref] : [])),
+        }))
+      ) {
+        return { event: undefined, companion: undefined, goalPlanReview: null, notice: undefined };
+      }
     }
   }
 
-  const bridge = goalBridgeModule;
   // A goal's own round reports to its goalie in goalie format, whichever
   // origin requested it.
   const report =
