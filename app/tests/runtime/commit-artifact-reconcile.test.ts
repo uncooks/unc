@@ -94,16 +94,22 @@ const { checkAmendBranch, fetchAmend } = vi.hoisted(() => ({
   checkAmendBranch: vi.fn(),
   fetchAmend: vi.fn(),
 }));
-vi.mock("@/server/git/provider", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/server/git/provider")>();
+vi.mock("@/server/git/branch-rules", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/server/git/branch-rules")>();
   return {
     ...actual,
     assertBranchRules: (...args: Parameters<typeof actual.assertBranchRules>) =>
       mockAmendExternalIo ? Promise.resolve() : actual.assertBranchRules(...args),
+  };
+});
+vi.mock("@/server/engine/runtime-pinning", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/server/engine/runtime-pinning")>();
+  return {
+    ...actual,
     checkSelectedBaseBranch: (...args: Parameters<typeof actual.checkSelectedBaseBranch>) => {
       if (!mockAmendExternalIo) return actual.checkSelectedBaseBranch(...args);
       checkAmendBranch(...args);
-      return Promise.resolve({ exists: true, requiresSignedCommits: null });
+      return Promise.resolve({ exists: true });
     },
   };
 });
@@ -2368,7 +2374,7 @@ describe("commit artifact reconcile after a base change at a standing head", () 
         capabilities: {
           events: null,
           appPermissions: null,
-          permissions: { contents: "write" },
+          permissions: { contents: "write", workflows: "write", metadata: "read" },
           checkedAt,
         },
       },
