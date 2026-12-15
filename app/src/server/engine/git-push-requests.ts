@@ -3304,7 +3304,7 @@ function sshPermissionPending(row: GitPushRequestRow, input: SshPermissionReques
     row.runtimeId === input.runtimeId &&
     row.sendAttempts === 1 &&
     row.dispatchInstanceId !== null &&
-    (row.state === "dispatching" || row.state === "awaiting_result")
+    isActiveGitPushState(row.state)
   );
 }
 
