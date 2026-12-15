@@ -388,7 +388,10 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       const credential =
         (attempt === 0 ? initialCredential : undefined) ??
         (await this.resolveOperationCredential(op, attempt > 0));
-      const repoUrl = effectiveGitRepoUrl(this.snapshot.repoUrl);
+      const endpoint = new URL(effectiveGitRepoUrl(this.snapshot.repoUrl));
+      // Host-scoped operations carry a bare origin; repository operations
+      // carry the full effective route.
+      const repoUrl = endpoint.pathname === "/" ? endpoint.origin : endpoint.href;
       const sendAttempt = async (): Promise<T> => {
         const matchesProvider =
           this.snapshot.provider === "github"

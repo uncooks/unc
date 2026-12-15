@@ -1,7 +1,6 @@
-import { effectiveGitRepoUrl } from "./repo-url";
 import type { UserCredentialFence } from "@/lib/connection-label";
 import { and, eq } from "drizzle-orm";
-import { gitTransportTokenBinding, sealSecret } from "@/lib/sealed-secret";
+import { gitTokenBinding, sealSecret, normalizeGitHubRepoUrl } from "@/lib/sealed-secret";
 import { getForgeUserToken } from "@/server/auth/forge-user-token";
 import { credentialAccounts } from "@/server/db/schema";
 import type { AppDb } from "@/server/db/client";
@@ -22,12 +21,8 @@ interface Repository {
 /** A link's provider registration binds its identity and token to one HTTPS origin. */
 export async function findLinkedForgeActor(db: AppDbOrTx, project: Repository, actor: GitActor) {
   if (!actor) return null;
-  let url: URL;
-  try {
-    url = new URL(effectiveGitRepoUrl(project.repoUrl));
-  } catch {
-    return null;
-  }
+  const url = new URL(normalizeGitHubRepoUrl(project.repoUrl));
+  if (url.protocol !== "https:" || url.username || url.password) return null;
   const providerId = await forgeIdentityProviderId(db, {
     accountId: project.accountId,
     provider: project.gitProvider,
@@ -95,7 +90,7 @@ async function resolveLinkedUserPushFromRoot(
         key.publicKey,
         key.kid,
         token.accessToken,
-        gitTransportTokenBinding(project.repoUrl),
+        gitTokenBinding(project.repoUrl),
       ),
       authScheme: project.gitProvider === "github" ? "github_token" : "gitlab_oauth",
       principal: `user:${link.id}`,
