@@ -677,7 +677,7 @@ describePostgres("Git push credential row locking", () => {
     }
   });
 
-  it("freezes one candidate under two first drives and sends identical bytes", async () => {
+  it("freezes and sends only one candidate under concurrent first drives", async () => {
     const f = await fixture(false);
     const replacement = await sealTestSecret(
       seed.db,
@@ -694,18 +694,13 @@ describePostgres("Git push credential row locking", () => {
       .fn<() => Promise<ResolvedGitCredential>>(() => Promise.resolve(other))
       .mockResolvedValueOnce(f.credential);
     setGitCredentialResolverForTests(resolver);
-    const ack = barrier();
     const sent: Parameters<typeof sendRuntimeCommand>[1][] = [];
     const ids: (string | undefined)[] = [];
-    const wireBytes: string[] = [];
     vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
       await runSendBoundary(args, () => {
         sent.push(args[1]);
         ids.push(args[4]);
-        wireBytes.push(serializeControlPlaneMessage(wireEnvelopeOf(args)));
       });
-      if (sent.length === 2) ack.release();
-      await ack.wait;
       return {
         v: RUNTIME_PROTOCOL_VERSION,
         kind: "commandAck",
@@ -724,10 +719,8 @@ describePostgres("Git push credential row locking", () => {
       expect(resolver).toHaveBeenCalledTimes(2);
       await holder.query("COMMIT");
       await Promise.all([a, b]);
-      expect(sent).toHaveLength(2);
-      expect(wireBytes[0]).toBe(wireBytes[1]);
-      expect(sent[0]).toEqual(sent[1]);
-      expect(ids).toEqual([f.pushId, f.pushId]);
+      expect(sent).toHaveLength(1);
+      expect(ids).toEqual([f.pushId]);
       const [stored] = await env.readCommitted<{
         command: typeof gitPushRequests.$inferSelect.command;
         send_attempts: number;
@@ -737,10 +730,9 @@ describePostgres("Git push credential row locking", () => {
         [f.pushId],
       );
       expect(stored?.command).toEqual(sent[0]);
-      expect(stored?.send_attempts).toBe(2);
+      expect(stored?.send_attempts).toBe(1);
       expect(stored?.credential_expires_at).toBeNull();
     } finally {
-      ack.release();
       await holder.query("ROLLBACK");
       await Promise.allSettled([a, b]);
     }

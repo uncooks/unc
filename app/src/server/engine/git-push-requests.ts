@@ -787,7 +787,6 @@ async function assertPushEnvelopes(
     .select({ accountId: projects.accountId })
     .from(projects)
     .where(eq(projects.id, row.projectId))
-    .for("share")
     .limit(1);
   if (
     !project ||
@@ -1211,7 +1210,8 @@ async function driveGitPushInner(
         row.command ? row.credentialPrincipal : candidateCredential?.principal,
         row.command ? row.credentialUserFence : candidateCredential?.userFence,
       );
-      await lockProjectRow(tx, row.projectId, "share");
+      if (liftLegacy || preparedProbe || row.command?.probeAuthority)
+        await lockProjectRow(tx, row.projectId, "share");
       if (liftLegacy) {
         await tx
           .select({ id: tasks.id })
@@ -3100,7 +3100,7 @@ async function resolveGitPushRenewal(
         probeCoverage(reply.probeAuthority) ?? credential.coverageFence,
       );
       await assertUserCredentialFence(tx, credential.principal, credential.userFence);
-      await lockProjectRow(tx, row.projectId, "share");
+      if (reply.probeAuthority) await lockProjectRow(tx, row.projectId, "share");
       const [locked] = await tx
         .select()
         .from(gitPushRequests)
@@ -3236,9 +3236,10 @@ export async function sendGitPushCredentialRenewal(
     () => true,
     async (error: Error) => {
       if (
-        error instanceof GitPushFenceError ||
-        error instanceof CoverageChangedError ||
-        error instanceof PushCredentialMismatchError
+        isLinkedGitLabPush(row) &&
+        (error instanceof GitPushFenceError ||
+          error instanceof CoverageChangedError ||
+          error instanceof PushCredentialMismatchError)
       ) {
         await sendGitPushRenewalRefusal(db, input, true);
         return false;
