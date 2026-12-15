@@ -269,14 +269,28 @@ pub(crate) fn verify_git_repository(
     ca: Option<&std::path::Path>,
     budget: std::time::Duration,
     shared_write_token: bool,
+    control: Option<&crate::git_transport::OperationControl>,
 ) -> Result<(), git2::Error> {
     let handle = tokio::runtime::Handle::try_current().map_err(|_| {
         git2::Error::from_str("repository identity probe requires the runtime executor")
     })?;
     handle
-        .block_on(transport::verify_git_repository(
-            binding, token, auth, ca, budget,
-        ))
+        .block_on(async {
+            let probe = transport::verify_git_repository(binding, token, auth, ca, budget);
+            tokio::pin!(probe);
+            loop {
+                if control.is_some_and(|control| !control.active()) {
+                    return Err(transport::ProviderError::class(
+                        "deadline",
+                        "repository identity probe cancelled",
+                    ));
+                }
+                tokio::select! {
+                    result = &mut probe => return result,
+                    () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                }
+            }
+        })
         .map_err(|error| {
             let mismatch = error.class == "repository_identity_mismatch";
             if shared_write_token && matches!(error.http_status, Some(401 | 403)) {
