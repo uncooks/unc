@@ -60,7 +60,7 @@ export function taskRepositoryExecutionEnabled(): boolean {
 }
 
 /** Keeps the legacy effect lane from claiming work that requires converted Git. */
-function legacyTaskRepositoryLaunchAllowedSql(taskId: SQLWrapper) {
+export function legacyTaskRepositoryLaunchAllowedSql(taskId: SQLWrapper) {
   return sql<boolean>`NOT EXISTS (
     SELECT 1 FROM tasks pin WHERE pin.id = ${taskId} AND (
       pin.remote_id IS NOT NULL OR (

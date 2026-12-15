@@ -11,6 +11,7 @@ import { sanitizeEffectDiagnostic } from "./sanitize";
 import {
   assertEffectExternalOperation,
   externalEffectAdmissionSql,
+  ExternalEffectLeaseLostError,
   captureEffectExternalOperation,
   withExternalEffect,
   runEffectExternalOperation,
@@ -26,7 +27,6 @@ import {
   ExternalAdmissionSupersededError,
   withExternalCause,
 } from "@/server/external-failure";
-import { ExternalEffectLeaseLostError } from "./external";
 import {
   observeRemoteAutomationAnchor,
   type RemoteAnchor,
@@ -36,6 +36,7 @@ import {
   readTaskExecutionRepository,
   TaskRepositoryExecutionHeld,
   TaskRepositoryUnavailable,
+  taskRepositoryExecutionEnabled,
   type PinnedExecutionRepository,
 } from "@/server/git/task-repository";
 import { ProjectRepositoryMismatchError } from "@/server/git/errors";
@@ -206,7 +207,9 @@ async function readReconcileAgent(
 
 async function readReconcileSelection(db: AppDbOrTx, task: ReconcileTask) {
   try {
-    return await readTaskExecutionRepository(db, task);
+    const selected = await readTaskExecutionRepository(db, task);
+    return selected.kind === "scratch" && taskRepositoryExecutionEnabled() ? null : selected;
+    // oxlint-disable-next-line unc/no-swallowed-tx-catch -- Only application-level selection refusals are converted to unavailable; SQL errors escape.
   } catch (error) {
     if (error instanceof TaskRepositoryUnavailable || error instanceof TaskRepositoryExecutionHeld)
       return null;
@@ -216,7 +219,7 @@ async function readReconcileSelection(db: AppDbOrTx, task: ReconcileTask) {
 
 function credentialKeyForAnchor(anchor: RemoteAnchor | null) {
   if (!anchor) return "none";
-  if (anchor.kind === "pat") return `pat:${anchor.slot?.secretId ?? ""}`;
+  if (anchor.kind === "pat") return anchor.slot ? `pat:${anchor.slot.secretId}` : "none";
   return `${anchor.kind === "github_app" ? "app" : "gitlab_bot"}:${anchor.integrationId}`;
 }
 
@@ -1152,6 +1155,8 @@ async function handleCommitArtifactReconcileEffectInner(
           (!applySelection ||
             applySelection.kind !== "pinned" ||
             applySelection.ref.remoteId !== pinned.ref.remoteId ||
+            !sameVerifiedGitRepository(pinned, applySelection) ||
+            !isDeepStrictEqual(pinned.taskWitness, applySelection.taskWitness) ||
             !matchesPinnedReconcileAgent(applySelection, currentAgent, payload.branch) ||
             !isDeepStrictEqual(currentAgent, agent) ||
             applyTask?.runtimeId !== owner.task.runtimeId)
@@ -1441,7 +1446,7 @@ async function handleCommitArtifactReconcileEffectInner(
       }
       return apply(tx);
     })
-    .catch((error: unknown) => {
+    .catch((error: Error) => {
       if (error instanceof SessionSupersededError || error instanceof CommitReconcileChangedError)
         return null;
       throw error;
