@@ -146,9 +146,8 @@ Complete activation, including the exact branch-rule refreshes in the hook
 switch, while ingress is still held. Choose how to perform the final exact
 refresh for the captured tuples:
 
-- **Single app without Redis (including local file storage).** On the app host,
-  as its service OS user, stage the verified transfer in a private directory
-  before starting the matched app for activation:
+- **Single native app without Redis.** On the app host, as its service OS
+  user, stage the verified transfer before starting the matched app:
 
   ```sh
   umask 077
@@ -157,30 +156,109 @@ refresh for the captured tuples:
   export UNC_SIGNED_POLICY_ACTIVATION_DIR="$ACTIVATION_DIR"
   ```
 
-  Launch the normal matched app process with this environment variable through
-  the usual service manager (for containers, mount that private directory and
-  use its canonical path **inside** the app). Keep ingress held. Wait for the
-  app's activation log line and for an eligible v36 runtime with repository-bound
-  reads to be connected and ready on that app. Set `APP_PID` to the actual Node
-  app PID in that log, not the pnpm launcher or supervisor. While still held:
+  Pass that variable through the native service manager when starting the app.
+  Keep ingress held. Wait for the activation log line and for an eligible v36
+  runtime with repository-bound reads to be ready on the app. Set `APP_PID`
+  to the logged Node PID **in the host PID namespace**, not the launcher or
+  supervisor. Use the same host/service user:
 
   ```sh
   kill -s USR2 "$APP_PID"
   ```
 
-  Wait for `[signed-policy] activation receipt ready` in the app log. Then copy
-  the atomically published result into the protected working directory:
+  Wait for `[signed-policy] activation receipt ready`, then copy the result:
 
   ```sh
   install -m 600 "$ACTIVATION_DIR/activation-false-receipts.json" activation-false-receipts.json
   ```
 
-  A blocked log without a new receipt is not success. For a retry, wait for the
-  preceding attempt to finish, move any existing receipt to a protected audit
-  file, and send the signal again under the hold. Stop the app to freeze writers
-  for release and remove `UNC_SIGNED_POLICY_ACTIVATION_DIR` from its next
-  startup; normal serving installs no activation handler. No Redis or storage
-  change is needed.
+  Stop the app to freeze writers for release. Remove the variable from the
+  service manager and shell before the next start.
+
+- **Supplied single-app Docker Compose stack without Redis.** Work from the
+  checkout root on the Docker daemon host with the same project and `.env`
+  used by the deployment. Set `BASE_COMPOSE=docker-compose.prod.yml` for the
+  production stack, or `BASE_COMPOSE=docker-compose.yml` for the evaluation
+  stack. Both name the service `app` and use the `app` image built by
+  `Dockerfile.app`: Node is container PID 1 and runs as UID/GID `1001:1001`.
+  Use the matched v36 image tag; if the deployment uses
+  `docker-compose.build.yml` or another overlay, keep it in the same order
+  after the base and before the temporary override below. Keep ingress held
+  and confirm the DB is up and the schema migration has completed before
+  recreating the app. Stop on any failed command.
+
+  Set `TRANSFER` to the path to the saved `transfer.json`. Make a temporary,
+  writable bind mount on a filesystem that supports hard links, and inject
+  the **container** path in the temporary Compose override (exporting the host
+  path alone does not pass the activation variable through):
+
+  ```sh
+  umask 077
+  export SIGNED_POLICY_HOST_DIR="$(realpath "$(mktemp -d)")"
+  install -m 600 "$TRANSFER" "$SIGNED_POLICY_HOST_DIR/transfer.json"
+  ACTIVATION_OVERRIDE="$(mktemp)"
+  cat > "$ACTIVATION_OVERRIDE" <<'YAML'
+  services:
+    app:
+      environment:
+        UNC_SIGNED_POLICY_ACTIVATION_DIR: /run/unc-signed-policy
+      volumes:
+        - type: bind
+          source: ${SIGNED_POLICY_HOST_DIR:?stage the protected transfer directory}
+          target: /run/unc-signed-policy
+          read_only: false
+          bind:
+            create_host_path: false
+  YAML
+
+  cutover_compose() {
+    docker compose -f "$BASE_COMPOSE" -f "$ACTIVATION_OVERRIDE" "$@"
+  }
+
+  # Set ownership from inside the container's user namespace. This one-shot
+  # container only sets file permissions; the serving app still runs as nextjs.
+  cutover_compose run --rm --no-deps -T --user 0:0 --entrypoint /bin/sh app -ec '
+    d=/run/unc-signed-policy
+    chmod 0700 "$d"
+    chmod 0600 "$d/transfer.json"
+    chown 1001:1001 "$d/transfer.json" "$d"
+  '
+  cutover_compose up -d --no-deps --force-recreate app
+  ```
+
+  Wait for the activation log line and an eligible v36 runtime to be ready
+  on the app. Signal the **container**, never run host `kill` on a PID logged
+  inside it (PID 1 in the supplied image):
+
+  ```sh
+  docker compose -f "$BASE_COMPOSE" -f "$ACTIVATION_OVERRIDE" kill -s USR2 app
+  cutover_compose logs -f app
+  ```
+
+  After `[signed-policy] activation receipt ready`, exit log following and
+  copy the result through the app user's access to the mount. Use the private
+  working directory for the destination:
+
+  ```sh
+  cutover_compose exec -T app cat /run/unc-signed-policy/activation-false-receipts.json \
+    > activation-false-receipts.json
+  cutover_compose stop app
+  ```
+
+  To retry while the app is still running under the hold, wait for the attempt
+  to finish and, if a receipt exists, archive it inside the mount with a unique
+  audit name before signaling again:
+
+  ```sh
+  cutover_compose exec -T app mv /run/unc-signed-policy/activation-false-receipts.json \
+    "/run/unc-signed-policy/activation-false-receipts.$(date -u +%Y%m%dT%H%M%SZ).json"
+  ```
+
+  Then repeat the signal and receipt copy.
+  Do not use the activation override on normal startup. After the stopped
+  release check below passes, recreate `app` using the original Compose files
+  **without** the temporary override, so neither the mount nor the activation
+  variable survives. Keep ingress held until the rest of the release gates pass.
 
 - **Existing Redis replica deployment.** Run the operator CLI from `app/` on
   a trusted deployment host with the matched v36 app environment, including
@@ -194,28 +272,53 @@ refresh for the captured tuples:
   pnpm exec tsx scripts/git-signed-policy-cutover.ts activate transfer.json --activation-ingress-held > activation-false-receipts.json
   ```
 
-Neither path exposes an HTTP route, a browser token or repository credentials.
+None of these paths exposes an HTTP route, a browser token or repository credentials.
 Restrict files, process signaling and the app environment to trusted deployment
 operators; the HTTP allowlist remains runtime WebSockets and the three admin
 observer operations above.
+
+A blocked log without a newly published receipt is not success. For a native
+retry, wait for the attempt to finish and move any existing receipt to a
+protected audit file before signaling again. No Redis or storage migration is
+needed for either single-app path.
 
 The output includes only completed exact false receipts, not credentials.
 A retained exact true does not require a receipt; if no captured rules were
 refreshed and all remain true, `[]` is sufficient for the stopped release check.
 Unknown or unselectable authority does not produce a receipt; a credential-less
 route may instead retain its transferred true without acquiring a grant. A
-reservation timestamp or successful inventory is not a completion receipt. If the command fails, keep the gate
-closed and retry under the hold (don't use a partial or empty output from a
+reservation timestamp or successful inventory is not a completion receipt. If
+the command fails, keep the gate closed and retry under the hold (don't use
+a partial or empty output from a
 failed invocation). Do not run any further branch refresh after collecting
 receipts; another reservation or settlement can invalidate them.
 
 Drain and freeze writers again after the **last** activation refresh and
-before opening ingress. Run the separate final check using the saved transfer:
+before opening ingress. Build the final check input using the saved transfer:
 
 ```sh
-jq -n --slurpfile transfer transfer.json --slurpfile receipts activation-false-receipts.json \
+jq -n --slurpfile transfer "${TRANSFER:-transfer.json}" --slurpfile receipts activation-false-receipts.json \
   '{transfer:$transfer[0],receipts:$receipts[0]}' > release.json
+```
+
+For a native app, run the check from `app/` with the deployment DB environment
+(and use the path to `release.json` if it is in a separate working directory):
+
+```sh
 pnpm exec tsx scripts/git-signed-policy-cutover.ts release release.json --writers-stopped
+```
+
+For the supplied Compose stack, the database normally is not published to
+the host. Build the same protected `release.json`, keep the serving app stopped,
+and run the release check in a one-shot container on the existing Compose
+network (use the original Compose files, not the activation override):
+
+```sh
+docker compose -f "$BASE_COMPOSE" run --rm --no-deps -T \
+  --entrypoint /app/node_modules/.bin/tsx app /app/scripts/git-signed-policy-cutover.ts \
+  release /dev/stdin --writers-stopped < release.json
+# After the release check succeeds, and still under the ingress hold:
+docker compose -f "$BASE_COMPOSE" up -d --no-deps --force-recreate app
 ```
 
 This checks unchanged routes, the original exact tuples, and either retained
