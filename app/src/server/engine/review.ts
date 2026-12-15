@@ -1,3 +1,4 @@
+import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { isSpawnFailureFence } from "@/lib/agent-error-kind";
 import { settlePendingAcceptanceOnAttemptExit } from "@/server/engine/result-accept-outcome-notice";
 import { readTaskExecutionPaused } from "@/server/task-state/pause-policy";
@@ -2709,6 +2710,7 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
           state: "unknown",
           pid: null,
           ...stoppedAtFor("unknown"),
+          ...clearResourceUsageOnProcessChange({ pid: null }),
           ...runningTimeFor("unknown"),
         })
         .where(
@@ -3010,6 +3012,7 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
         .update(agents)
         .set({
           ...conversationLiveValues,
+          ...clearResourceUsageOnProcessChange(conversationLiveValues),
           ...(initialState.phase !== "closed" && restartBudget === "none"
             ? { restartAttempts: lockedAgent.restartAttempts }
             : {}),
@@ -3188,6 +3191,7 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
             state: "errored",
             pid: null,
             ...stoppedAtFor("errored"),
+            ...clearResourceUsageOnProcessChange({ pid: null }),
             ...runningTimeFor("errored"),
             ...(marker ? spawnFailureMarkerFields(marker) : {}),
           })

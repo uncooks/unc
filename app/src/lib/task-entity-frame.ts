@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { agentResourceUsageSchema } from "@/lib/agent-resource-usage";
 import { taskEntityPatchJsonSchema } from "@/lib/task-state/entity";
 
 export const taskEntityLazySliceEnum = [
@@ -35,6 +36,7 @@ export const taskEntityAgentStatusPatchSchema = z
     id: z.number().int(),
     state: z.string().optional(),
     hasProcess: z.boolean().optional(),
+    resourceUsage: agentResourceUsageSchema.nullable().optional(),
     executionPaused: z.boolean().optional(),
     startPending: z.boolean().optional(),
     slotWait: z

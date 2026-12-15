@@ -78,6 +78,7 @@ describe("task entity dependency inversion", () => {
       "retryNotBefore",
       "lastErrorKind",
       "lastErrorMessage",
+      "resourceUsage",
       "devServerUrl",
       "playwrightSessions",
       "runningMs",
