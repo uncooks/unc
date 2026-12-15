@@ -756,6 +756,12 @@ describePostgres("INB-05 integration inbox concurrency", () => {
     expect((await repositoryPreflight(seed)).expiring_holders).toBeGreaterThan(
       before.expiring_holders ?? 0,
     );
+    // Expiry without a subsequent delivery leaves the holder reopenable on disk.
+    await seed.query(
+      "UPDATE task_subscriptions SET status='reopenable', expires_at=now()-interval '1 day' WHERE task_id=$1",
+      [row.id],
+    );
+    expect((await repositoryPreflight(seed)).expiring_holders).toBe(before.expiring_holders);
   });
 
   it("ScheduleTick: racing ticks commit one occurrence and cursor together", async () => {

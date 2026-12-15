@@ -455,12 +455,15 @@ describePostgres("setup task owner mutation authority", () => {
 
   it("keeps historical-only projects scratch, including advisory linked checkouts", async () => {
     const fixture = await scaffoldTask(seeder.db, { taskStatus: "created" });
-    const remote = await attachTestRemote(seeder, fixture);
     const { projectId, userId, workflowId } = fixture;
     const browser = taskRouter.createCaller({
       db: seeder.db,
       session: { user: { id: userId }, session: {} },
     } as never);
+    const scalar = { projectId, workflowId, brief: "Scalar draft", draftId: crypto.randomUUID() };
+    const original = await browser.createQuick(scalar);
+    expect(await saved(original.id)).toMatchObject({ remoteId: null, deliveryCode: "required" });
+    const remote = await attachTestRemote(seeder, fixture);
     const input = { projectId, workflowId, brief: "Converted draft", draftId: crypto.randomUUID() };
     const draft = await browser.createQuick(input);
     const before = await repositoryPreflight(seeder);
@@ -479,6 +482,10 @@ describePostgres("setup task owner mutation authority", () => {
       await retireProjectRemote(tx, remote, "retired");
     });
     expect((await browser.createQuick(input)).id).toBe(draft.id);
+    expect((await browser.createQuick(scalar)).id).toBe(original.id);
+    await expect(browser.createQuick({ ...scalar, brief: "Changed" })).rejects.toThrow(
+      "different payload",
+    );
     expect(await saved(draft.id)).toMatchObject({ remoteId: remote.id, baseBranch: "trunk" });
     const fresh = { projectId, workflowId, brief: "New draft" };
     await expect(browser.createQuick({ ...fresh, deliverable: "code" })).rejects.toThrow(

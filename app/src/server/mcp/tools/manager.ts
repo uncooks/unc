@@ -93,6 +93,7 @@ import { allocateProjectOwnedSerial, lockProjectInsertFence } from "@/server/eng
 import { InvalidRoleScopeError, validateRoleScope } from "@/server/engine/role-scope";
 import {
   createTaskWithLifecycle,
+  withInferredProductReplay,
   DuplicateCreateClaim,
   recoverTaskCreateClaim,
 } from "@/server/task-state/create";
@@ -1302,7 +1303,7 @@ export function registerManagerTools(
                 currentEffort: "off",
                 workflowId: lockedWorkflow.id,
               });
-              createRequest = {
+              createRequest = withInferredProductReplay({
                 task: withTaskExecutionPolicy({
                   id: proposedId,
                   projectId: session.projectId,
@@ -1322,7 +1323,7 @@ export function registerManagerTools(
                 commandId,
                 ingress: "mcp_agent",
                 receipt: { scope: "task", scopeId: session.taskId },
-              };
+              });
               taskId = await createTaskWithLifecycle(tx, createRequest);
               await associateWireframeReferencesInTransaction(tx, {
                 kind: "author_controlled_wireframe_text",

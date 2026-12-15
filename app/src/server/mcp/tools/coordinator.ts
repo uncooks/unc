@@ -125,6 +125,7 @@ import {
 
 import {
   createTaskWithLifecycle,
+  withInferredProductReplay,
   DuplicateCreateClaim,
   recoverTaskCreateClaim,
   type CreateTaskWithLifecycleInput,
@@ -864,7 +865,7 @@ export function registerCoordinatorTools(
                   currentEffort: "off",
                   workflowId: resolvedWorkflowId,
                 });
-                createRequest = {
+                createRequest = withInferredProductReplay({
                   task: withTaskExecutionPolicy({
                     id,
                     projectId: session.projectId,
@@ -915,7 +916,7 @@ export function registerCoordinatorTools(
                     return null;
                   },
                   resultInvalidationPostcommit,
-                };
+                });
                 taskId = await createTaskWithLifecycle(tx, createRequest);
                 // The prelock holds every candidate owner, so a closing owner
                 // either committed first (refuse here) or waits for this draft.

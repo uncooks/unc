@@ -9,7 +9,7 @@ import { lockNormalTaskCreation } from "@/server/db/normal-work-authority";
 import { registerTaskCreationPublication } from "./creation-publication";
 import type { TaskEntityMutationTarget } from "./entity-mutation";
 import { withDispatchCollection } from "@/server/scheduler/dispatch-collection";
-import { taskExecutionPolicySchema } from "@/lib/task-policy";
+import { taskCreationPolicy, taskExecutionPolicySchema } from "@/lib/task-policy";
 import { and, eq, isNull, or, sql } from "drizzle-orm";
 import {
   classifyCommandReplay,
@@ -184,6 +184,29 @@ export function deriveCreateReplayIdentity(input: CreateTaskWithLifecycleInput):
     ),
   );
   return hashTaskStatePayload({ kind: "create_task", ingress: input.ingress, task });
+}
+
+/** MCP create_task infers regular-task product from the project's attachments. */
+export function withInferredProductReplay(
+  input: CreateTaskWithLifecycleInput,
+): CreateTaskWithLifecycleInput {
+  if (input.task.kind !== "regular") return input;
+  return {
+    ...input,
+    replayOmittedFields: [
+      ...(input.replayOmittedFields ?? []),
+      "deliveryCode",
+      "resultRequirement",
+    ],
+    // Earlier receipts include the inferred policy. Compare both encodings
+    // without consulting the task's editable policy or current attachments.
+    legacyReceiptPayloadHashes: (["code", "other"] as const).map((product) =>
+      deriveCreateReplayIdentity({
+        ...input,
+        task: { ...input.task, ...taskCreationPolicy({ product }) },
+      }),
+    ),
+  };
 }
 
 /** Hash only the caller's original request, never the task's mutable current fields. */

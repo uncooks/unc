@@ -1103,23 +1103,36 @@ const taskCrudRouter = router({
             receipt: { scope: "project", scopeId: input.projectId },
             resultInvalidationPostcommit,
           };
-          if ((input.documentRefs?.length ?? 0) > 0) {
-            createRequest.receiptPayloadHash = hashTaskStatePayload({
-              kind: "browser_quick_create_with_documents",
-              taskPayloadHash: deriveCreateReplayIdentity(createRequest),
-              documentRefs: input.documentRefs,
+          const hasDocuments = (input.documentRefs?.length ?? 0) > 0;
+          const convertedDraft = !legacy && input.draftId !== undefined;
+          if (hasDocuments || convertedDraft) {
+            // Scalar drafts encode omitted regular deliverables as Code, even
+            // when the converted project now has only retired repositories.
+            const taskPayloadHash = deriveCreateReplayIdentity({
+              ...createRequest,
+              task:
+                convertedDraft && scratchDefault && input.deliverable === undefined
+                  ? { ...createRequest.task, ...taskCreationPolicy({ product: "code" }) }
+                  : createRequest.task,
             });
-          }
-          if (!legacy && input.draftId) {
-            // The product inferred from attachments can change between draft retries.
-            const originalHash = deriveCreateReplayIdentity(createRequest);
-            createRequest.receiptPayloadHash = hashTaskStatePayload({
-              kind: "browser_repository_draft",
-              ...input,
-              brief,
-              userId,
-            });
-            createRequest.legacyReceiptPayloadHashes = [originalHash];
+            const legacyHash = hasDocuments
+              ? hashTaskStatePayload({
+                  kind: "browser_quick_create_with_documents",
+                  taskPayloadHash,
+                  documentRefs: input.documentRefs,
+                })
+              : taskPayloadHash;
+            if (convertedDraft) {
+              createRequest.receiptPayloadHash = hashTaskStatePayload({
+                kind: "browser_repository_draft",
+                ...input,
+                brief,
+                userId,
+              });
+              createRequest.legacyReceiptPayloadHashes = [legacyHash];
+            } else {
+              createRequest.receiptPayloadHash = legacyHash;
+            }
           }
           await createTaskWithLifecycle(tx, createRequest);
           attachmentNotices = await attachDirectHumanDocumentRefsInTransaction(tx, {

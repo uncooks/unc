@@ -11,7 +11,7 @@ SELECT
       OR decision_claim_token IS NOT NULL OR claim_token IS NOT NULL) AS routing,
   (SELECT count(*)::int FROM task_subscriptions
    WHERE status IN ('open','reopenable')
-     AND (expires_at IS NOT NULL OR hard_expires_at IS NOT NULL)) AS expiring_holders,
+     AND LEAST(expires_at, hard_expires_at) > now()) AS expiring_holders,
   (SELECT count(*)::int FROM fork_spawn_attempts
    WHERE state IN ('waiting_slot','dispatching','reissue_pending')
       OR claim_token IS NOT NULL) AS fork_attempts,

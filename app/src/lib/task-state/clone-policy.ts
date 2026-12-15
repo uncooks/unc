@@ -315,7 +315,7 @@ export const TASK_CLONE_FIELD_POLICY = {
   remoteId: {
     interactive_duplicate: {
       disposition: "copy",
-      note: "Standalone Code keeps its repository, not a local or PR checkout.",
+      note: "Standalone Code clones retain the source repository pin.",
     },
   },
   baseBranch: {

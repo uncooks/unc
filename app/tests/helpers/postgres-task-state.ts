@@ -9,6 +9,7 @@ import { withTaskExecutionPolicy } from "@/lib/task-policy";
  */
 import { sql } from "drizzle-orm";
 import { expect } from "vitest";
+import type { AppDb } from "@/server/db/client";
 import type { Pool, PoolClient } from "pg";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { instrumentPostgresPool } from "./postgres";
@@ -534,7 +535,7 @@ export async function contentionRetryTime(session: PostgresSession, effectId: st
 }
 
 export async function attachTestRemote(
-  session: PostgresSession,
+  session: { db: AppDb },
   { accountId, projectId }: { accountId: string; projectId: string },
   name = "origin",
   defaultBranch = "trunk",
