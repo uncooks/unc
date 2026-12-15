@@ -58,22 +58,29 @@ export async function renewThroughCleanupGate(
 ): Promise<boolean> {
   const { ownerId, memberId, token } = input;
   const at = timestampAt(input.now);
-  const owner = await tx.execute<{ live: boolean }>(sql`
-    SELECT coalesce(task_data_retention_claim_until > ${at}, false) AS live
-    FROM ${tasks} WHERE id = ${ownerId} AND task_data_retention_claim_token = ${token}
-    FOR NO KEY UPDATE
+  // The correlated row-locking subquery can run only after the materialized
+  // lease supplies its owner, so these two probes share a round trip, not a
+  // lock tier. Any lost member claim still fails closed.
+  const ownership = await tx.execute<{ live: boolean; member_id: string | null }>(sql`
+    WITH owner_lease AS MATERIALIZED (
+      SELECT id, coalesce(task_data_retention_claim_until > ${at}, false) AS live
+      FROM ${tasks} WHERE id = ${ownerId} AND task_data_retention_claim_token = ${token}
+      FOR NO KEY UPDATE
+    )
+    SELECT lease.live, member.task_id AS member_id
+    FROM owner_lease lease
+    LEFT JOIN LATERAL (
+      SELECT c.task_id FROM task_retention_claims c
+      WHERE lease.live AND c.task_id = ${memberId}
+        AND c.token = ${token}
+        AND coalesce(c.lease_owner_task_id, c.task_id) = lease.id
+      FOR SHARE NOWAIT
+    ) member ON true
   `);
-  if (!owner.rows[0]) return false;
-  if (!owner.rows[0].live) throw new RetentionLeaseExpiredError("task-data-retention");
-
-  const member = await tx.execute<{ task_id: string }>(sql`
-    SELECT task_id FROM task_retention_claims
-    WHERE task_id = ${memberId}
-      AND token = ${token}
-      AND coalesce(lease_owner_task_id, task_id) = ${ownerId}
-    FOR SHARE NOWAIT
-  `);
-  if (!member.rows.length) return false;
+  const authority = ownership.rows[0];
+  if (!authority) return false;
+  if (!authority.live) throw new RetentionLeaseExpiredError("task-data-retention");
+  if (authority.member_id === null) return false;
 
   const witness = await tx.execute<{ owner_id: string }>(sql`
     SELECT owner_id FROM task_retention_cleanup_witnesses
