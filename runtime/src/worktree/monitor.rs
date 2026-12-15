@@ -1,3 +1,4 @@
+use crate::safe_remove::PassPinnedRoots;
 use crate::timing::{DeadlineCommand, MONITOR_GIT_TIMEOUT};
 use crate::types::{RuntimeError, RuntimeFailureCause};
 use std::collections::{HashMap, HashSet};
@@ -699,12 +700,14 @@ fn patch_id_pass(repo_path: &Path, shas: &[String]) -> Option<String> {
     let mut diff = crate::sandbox::git_worktree_command(repo_path);
     diff.arg("-C")
         .arg(repo_path)
-        .args(["diff-tree", "--stdin", "-p", "--root"]);
+        .args(["diff-tree", "--stdin", "-p", "--root"])
+        .pass_pinned_roots();
     let mut patch = crate::sandbox::git_worktree_command(repo_path);
     patch
         .arg("-C")
         .arg(repo_path)
-        .args(["patch-id", "--stable"]);
+        .args(["patch-id", "--stable"])
+        .pass_pinned_roots();
     // git's line reader requires a terminating newline for the final revision.
     let payload = format!("{}\n", shas.join("\n"));
     let out = crate::timing::run_pipeline_with_deadline(
@@ -904,6 +907,7 @@ fn run_rev_list(repo_path: &Path, args: &[String]) -> Option<Vec<String>> {
         .arg("-C")
         .arg(repo_path)
         .args(args)
+        .pass_pinned_roots()
         .deadline_output(MONITOR_GIT_TIMEOUT)
         .ok()?;
     if !out.status.success() {
@@ -1082,6 +1086,7 @@ fn git_stdout_line(repo_path: &Path, args: &[&str]) -> Option<String> {
         .arg("-C")
         .arg(repo_path)
         .args(args)
+        .pass_pinned_roots()
         .deadline_output(MONITOR_GIT_TIMEOUT)
         .ok()?;
     if !out.status.success() {
@@ -1564,6 +1569,7 @@ pub fn git_stdout(repo_path: &Path, args: &[&str]) -> Option<String> {
         .arg(repo_path)
         .env("LC_ALL", "C")
         .args(args)
+        .pass_pinned_roots()
         .deadline_output(MONITOR_GIT_TIMEOUT)
         .ok()?;
     if !out.status.success() {

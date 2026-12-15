@@ -352,25 +352,28 @@ impl ToolchainState {
     pub(crate) async fn apply(
         &self,
         runtime_dir: PinnedRoot,
+        repos_root: PinnedRoot,
         pins: Vec<ToolchainPin>,
-        repos: RetentionMap,
+        policies: crate::types::RepoRetentionPolicies,
     ) -> Result<ConfigureToolchainsAckResult, String> {
         let mut shutdown = self.inner.shutdown.subscribe();
         tokio::select! {
             biased;
             _ = shutdown.wait_for(|stop| *stop) => Err("toolchain configuration interrupted by shutdown".into()),
             result = self.apply_inner(
-                runtime_dir, pins, repos, crate::mise_gc::write_retention_snapshot, super::config_matches,
+                runtime_dir, pins, policies,
+                |private, policies| crate::mise_gc::write_scoped_retention_snapshot(private, repos_root, policies),
+                super::config_matches,
             ) => result,
         }
     }
 
-    async fn apply_inner<F>(
+    async fn apply_inner<T, F>(
         &self,
         runtime_dir: PinnedRoot,
         mut pins: Vec<ToolchainPin>,
-        repos: RetentionMap,
-        write_snapshot: impl FnOnce(PinnedRoot, RetentionMap) -> F,
+        repos: T,
+        write_snapshot: impl FnOnce(PinnedRoot, T) -> F,
         read_witness: impl FnOnce(PathBuf, String) -> std::io::Result<bool> + Send + 'static,
     ) -> Result<ConfigureToolchainsAckResult, String>
     where
@@ -719,7 +722,14 @@ mod tests {
             &self,
             pins: Vec<ToolchainPin>,
         ) -> Result<ConfigureToolchainsAckResult, String> {
-            self.state.apply(self.private.clone(), pins, policy()).await
+            let mut shutdown = self.state.inner.shutdown.subscribe();
+            tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stop| *stop) => Err("toolchain configuration interrupted by shutdown".into()),
+                result = self.state.apply_inner(
+                    self.private.clone(), pins, policy(), crate::mise_gc::write_retention_snapshot, super::super::config_matches,
+                ) => result,
+            }
         }
 
         fn status(&self) -> Vec<Value> {

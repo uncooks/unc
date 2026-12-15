@@ -55,7 +55,11 @@ const PRIVATE_DIR: Mode = Mode::from_raw_mode(0o700);
 const PRIVATE_FILE: Mode = Mode::from_raw_mode(0o600);
 
 mod retention;
+mod session;
 pub(crate) use retention::RetainedItem;
+pub(crate) use session::{
+    SessionExecution, SessionExecutionKey, SessionPurgeReceipt, SessionPurgeTargets, SessionRepo,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1747,6 +1751,12 @@ impl DurableSignalStore {
             .run(move |outbox| outbox.register_agent_task(agent_id, task_id))
             .await
             .map_err(|_| redacted_error("durable signal outbox writer failed"))?
+    }
+
+    pub(crate) fn agent_has_task(&self, agent_id: &str, task_id: &str) -> bool {
+        read_agent_tasks(&self.agent_tasks)
+            .get(agent_id)
+            .is_some_and(|known| known == task_id)
     }
 
     /// The live agent → task mapping shared with the writer.

@@ -10,8 +10,51 @@
         { "tool": "npm:@unc/example", "version": "2.1.0-rc.1" }
       ],
       "repoRetentionDays": [
-        { "repo": "github.com-owner-repository", "days": 7 },
-        { "repo": "github.com-owner-archive", "days": null }
+        {
+          "repoUrl": "https://github.com/owner/a-b/c",
+          "verifiedOwner": {
+            "provider": "github",
+            "forgeOrigin": "https://github.com",
+            "repositoryId": "17"
+          },
+          "days": 7
+        },
+        {
+          "repoUrl": "https://github.com/owner/a-b/c",
+          "verifiedOwner": {
+            "provider": "github",
+            "forgeOrigin": "https://github.com",
+            "repositoryId": "17"
+          },
+          "days": null
+        },
+        {
+          "repoUrl": "https://github.com/owner/a-b/c",
+          "verifiedOwner": {
+            "provider": "github",
+            "forgeOrigin": "https://github.com",
+            "repositoryId": "18"
+          },
+          "days": 7
+        },
+        {
+          "repoUrl": "https://github.com/owner/a/b-c",
+          "verifiedOwner": {
+            "provider": "github",
+            "forgeOrigin": "https://github.com",
+            "repositoryId": "19"
+          },
+          "days": 30
+        },
+        {
+          "repoUrl": "https://github.com/owner/a/b-c",
+          "verifiedOwner": {
+            "provider": "github",
+            "forgeOrigin": "https://github.com",
+            "repositoryId": "19"
+          },
+          "days": 60
+        }
       ]
     }
   },

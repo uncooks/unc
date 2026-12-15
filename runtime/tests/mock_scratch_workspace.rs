@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use unc_runtime::engine::RuntimeEngine;
 use unc_runtime::types::{
-    AgentId, AgentState, Command, McpConfig, McpServerEntry, Signal, SpawnConfig, SpawnFile,
+    AgentId, AgentState, Command, GitProviderKind, McpConfig, McpServerEntry, Signal, SpawnConfig,
+    SpawnFile, VerifiedRepoOwner,
 };
 
 /// Wait for a specific signal variant to appear, up to `timeout`.
@@ -225,6 +226,7 @@ async fn list_worktrees_reports_agent_scratch_path() {
     let listing = eng
         .handle_command(Command::ListWorktrees {
             repo_url: None,
+            verified_owner: None,
             include_sizes: false,
             page_size: 20,
             cursor: None,
@@ -335,8 +337,8 @@ async fn respawn_reuses_the_same_scratch_workspace_and_its_contents() {
 /// Teardown reaches the scratch workspace under the pinned agents root.
 /// Both teardown routes are covered:
 /// `StopAgent{keepWorktree:false}` for a live agent, and `RemoveWorktree` for
-/// one that is already down (the control plane sends the latter with the
-/// project's `repoUrl` when it has one, and without it for orphans).
+/// one that is already down. A repository hint cannot authorize Git mutations
+/// for an independently proven scratch workspace.
 #[tokio::test]
 async fn teardown_removes_the_scratch_workspace() {
     let repos_dir = tempfile::tempdir().unwrap();
@@ -364,6 +366,7 @@ async fn teardown_removes_the_scratch_workspace() {
     fs::write(orphan.join("sub/file.txt"), b"x").unwrap();
     eng.handle_command(Command::RemoveWorktree {
         repo_url: None,
+        verified_owner: None,
         worktree_path: orphan.to_str().unwrap().to_string(),
         expected_agent_id: None,
         expected_execution_generation: None,
@@ -373,15 +376,18 @@ async fn teardown_removes_the_scratch_workspace() {
     .expect("RemoveWorktree (no repoUrl) on a scratch workspace");
     assert!(!orphan.exists());
 
-    // (c) RemoveWorktree WITH a repoUrl — the shape `cleanupTaskWorktrees`
-    // actually sends, since it always passes the project's repo URL. The bare
-    // repo it names doesn't exist (a repo-less project has none); the delete
-    // must still succeed.
+    // (c) A scratch workspace can be reclaimed even if the command carries
+    // the project's verified repository, which has no local store.
     let dead = unc_runtime::repo::scratch_workspace_dir_for(repos_dir.path(), "1003");
     fs::create_dir_all(&dead).unwrap();
     fs::write(dead.join("file.txt"), b"x").unwrap();
     eng.handle_command(Command::RemoveWorktree {
         repo_url: Some("https://example.com/o/repo".to_string()),
+        verified_owner: Some(VerifiedRepoOwner {
+            provider: GitProviderKind::Gitlab,
+            forge_origin: "https://example.com".into(),
+            repository_id: "17".into(),
+        }),
         worktree_path: dead.to_str().unwrap().to_string(),
         expected_agent_id: None,
         expected_execution_generation: None,
@@ -391,11 +397,8 @@ async fn teardown_removes_the_scratch_workspace() {
     .expect("RemoveWorktree (with repoUrl) on a scratch workspace");
     assert!(!dead.exists());
 
-    // (d) Same, but with the named bare repo actually present on disk — the
-    // usual case on a host that also runs repo-backed tasks. `reclaim_worktree`
-    // then really does run `git worktree prune` + `git worktree remove --force`
-    // against a live bare repo that has never heard of this directory; the
-    // `remove_dir_all` fallback is what must reclaim it.
+    // (d) A bare repository at the legacy path does not own this scratch
+    // workspace. Reclaim the workspace without touching the repository.
     let bare = repos_dir.path().join(format!(
         "{}.git",
         unc_runtime::repo::normalize_repo_name("https://example.com/o/live")
@@ -411,6 +414,11 @@ async fn teardown_removes_the_scratch_workspace() {
     fs::write(with_bare.join("file.txt"), b"x").unwrap();
     eng.handle_command(Command::RemoveWorktree {
         repo_url: Some("https://example.com/o/live".to_string()),
+        verified_owner: Some(VerifiedRepoOwner {
+            provider: GitProviderKind::Gitlab,
+            forge_origin: "https://example.com".into(),
+            repository_id: "17".into(),
+        }),
         worktree_path: with_bare.to_str().unwrap().to_string(),
         expected_agent_id: None,
         expected_execution_generation: None,
@@ -421,10 +429,8 @@ async fn teardown_removes_the_scratch_workspace() {
     assert!(!with_bare.exists());
     assert!(bare.exists(), "the bare repo itself must be untouched");
 
-    // (e) An EMPTY repoUrl — what a nullable repo column sends for a repo-less
-    // project. It must be read as "no repo", not as a URL naming
-    // `<repos_dir>/.git`: `<repos_dir>` may itself be a git repo, and pruning
-    // it is not this command's business.
+    // (e) Wire commands must omit the URL for scratch. An empty URL must
+    // never select <repos_dir>/.git, even if the root is itself a Git repo.
     let repos_git = repos_dir.path().join(".git");
     let st = std::process::Command::new("git")
         .arg("-C")
@@ -435,16 +441,16 @@ async fn teardown_removes_the_scratch_workspace() {
     assert!(st.success());
     let empty_url = unc_runtime::repo::scratch_workspace_dir_for(repos_dir.path(), "1005");
     fs::create_dir_all(&empty_url).unwrap();
-    eng.handle_command(Command::RemoveWorktree {
-        repo_url: Some(String::new()),
-        worktree_path: empty_url.to_str().unwrap().to_string(),
-        expected_agent_id: None,
-        expected_execution_generation: None,
-        expected_spawn_incarnation_id: None,
-    })
-    .await
-    .expect("RemoveWorktree with an empty repoUrl");
-    assert!(!empty_url.exists());
+    let command = serde_json::from_value(serde_json::json!({
+        "type": "RemoveWorktree",
+        "repoUrl": "",
+        "worktreePath": empty_url,
+    }))
+    .expect("decode raw command");
+    let error = unc_runtime::wire::wire_command_to_command(command)
+        .expect_err("an empty repo URL must not be admitted");
+    assert!(error.contains("repoUrl and verifiedOwner must be paired"));
+    assert!(empty_url.exists());
     assert!(
         repos_git.is_dir(),
         "an empty repoUrl must not turn <repos_dir>/.git into the bare repo"
@@ -469,6 +475,7 @@ async fn teardown_still_rejects_paths_outside_the_worktrees_root() {
         let err = eng
             .handle_command(Command::RemoveWorktree {
                 repo_url: None,
+                verified_owner: None,
                 worktree_path: path.to_str().unwrap().to_string(),
                 expected_agent_id: None,
                 expected_execution_generation: None,

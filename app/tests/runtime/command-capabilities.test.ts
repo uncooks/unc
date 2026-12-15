@@ -9,7 +9,7 @@ import { inspect } from "node:util";
 import { InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
 import { NodeSDK } from "@opentelemetry/sdk-node";
 import { createGitProviderForSnapshot } from "@/server/git/provider";
-import { gitTokenBinding } from "@/lib/sealed-secret";
+import { gitTransportTokenBinding } from "@/lib/sealed-secret";
 import { type RawData as WsRawData } from "ws";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "../helpers/runtime-test-websocket";
@@ -159,7 +159,12 @@ describe("runtime command dispatch", () => {
       });
 
       const repoUrl = "https://github.com/o/r";
-      const { envelope } = await sealTestSecret(db, accountId, "sample-verification-pat");
+      const { envelope } = await sealTestSecret(
+        db,
+        accountId,
+        "sample-verification-pat",
+        gitTransportTokenBinding(repoUrl),
+      );
       const provider = await createGitProviderForSnapshot(db, {
         accountId,
         provider: "github",
@@ -186,7 +191,7 @@ describe("runtime command dispatch", () => {
         db,
         accountId,
         "sample-gitlab-pat",
-        gitTokenBinding(gitlabProof.repoUrl),
+        gitTransportTokenBinding(gitlabProof.repoUrl),
       );
       const gitlab = await createGitProviderForSnapshot(db, {
         accountId,
@@ -203,7 +208,7 @@ describe("runtime command dispatch", () => {
         db,
         accountId,
         "sample-http-pat",
-        gitTokenBinding(httpRepoUrl),
+        gitTransportTokenBinding(httpRepoUrl),
       );
       const httpProvider = await createGitProviderForSnapshot(db, {
         accountId,
@@ -262,6 +267,118 @@ describe("runtime command dispatch", () => {
   });
 
   describe("ConfigureToolchains synchronization", () => {
+    const retainedUrl = "https://example.test/org/retained.git";
+    const retainedOwner = {
+      provider: "gitlab",
+      forgeOrigin: "https://example.test",
+      repositoryId: "17",
+    } as const;
+
+    it("aggregates an exact URL and owner without merging colliding paths or replacement repositories", async () => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const a = await scaffoldTask(db, { withWorker: true });
+        const b = await scaffoldTask(db, { withWorker: false });
+        const replacement = await scaffoldTask(db, { withWorker: false });
+        const { runtimeId } = await createTestRuntime(db, { accountId: a.accountId });
+        const first = "https://example.test/org/a-b/c";
+        const second = "https://example.test/org/a/b-c";
+        const scopes = [
+          { task: a, url: first, id: "17", days: null },
+          { task: b, url: second, id: "18", days: 7 },
+          { task: replacement, url: first, id: "19", days: 12 },
+        ];
+        for (const { task, url, id, days } of scopes) {
+          // Project settings may change while a parked agent retains its exact owner.
+          await db
+            .update(projects)
+            .set({ repoUrl: "https://example.test/org/other", taskDataRetentionDays: days })
+            .where(eq(projects.id, task.projectId));
+          await db
+            .update(agents)
+            .set({
+              runtimeId,
+              executionRepo: {
+                kind: "git",
+                projectId: task.projectId,
+                repoUrl: url,
+                effectiveRepoUrl: url,
+                defaultBranch: "main",
+                gitProvider: "gitlab",
+                readOnly: false,
+                verifiedOwner: { ...retainedOwner, repositoryId: id },
+              },
+            })
+            .where(eq(agents.taskId, task.taskId));
+        }
+
+        const config = await toolchainsSync.readToolchainsConfiguration(db, runtimeId);
+        expect(config.repoRetentionDays).toEqual([
+          { repoUrl: first, verifiedOwner: retainedOwner, days: null },
+          { repoUrl: first, verifiedOwner: { ...retainedOwner, repositoryId: "19" }, days: 12 },
+          { repoUrl: second, verifiedOwner: { ...retainedOwner, repositoryId: "18" }, days: 7 },
+        ]);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    });
+
+    it.each([
+      "https://user:fixture-secret@example.test/org/retained",
+      "https://example.test/org/retained?token=fixture-secret",
+    ])("refuses a retention snapshot with unsafe stored URL data", async (repoUrl) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const task = await scaffoldTask(db, { withWorker: false });
+        const { runtimeId } = await createTestRuntime(db, { accountId: task.accountId });
+        await db
+          .update(agents)
+          .set({
+            runtimeId,
+            executionRepo: {
+              kind: "git",
+              projectId: task.projectId,
+              repoUrl,
+              effectiveRepoUrl: repoUrl,
+              defaultBranch: "main",
+              gitProvider: "gitlab",
+              readOnly: false,
+              verifiedOwner: retainedOwner,
+            },
+          })
+          .where(eq(agents.id, task.coordinator.id));
+        try {
+          await toolchainsSync.readToolchainsConfiguration(db, runtimeId);
+        } catch (error) {
+          expect(error).toBeInstanceOf(Error);
+          expect(String(error)).not.toContain("fixture-secret");
+          return;
+        }
+        throw new Error("unsafe retention scope was accepted");
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    });
+
+    it("rejects physical bucket entries and an ownerless repository policy on v36", () => {
+      const envelope = {
+        v: RUNTIME_PROTOCOL_VERSION,
+        kind: "command",
+        commandId: newWireCommandId(),
+      };
+      for (const repoRetentionDays of [
+        [{ repo: "example.test-org-retained", days: 7 }],
+        [{ repoUrl: retainedUrl, days: 7 }],
+      ]) {
+        expect(
+          controlPlaneToRuntimeMessageSchema.safeParse({
+            ...envelope,
+            command: { type: "ConfigureToolchains", toolchains: [], repoRetentionDays },
+          }).success,
+        ).toBe(false);
+      }
+    });
+
     const outcomes = fixture.ackResults.map((result) =>
       configureToolchainsAckResultSchema.parse(result),
     );
@@ -442,7 +559,7 @@ describe("runtime command dispatch", () => {
           await db
             .update(projects)
             .set({
-              repoUrl: "https://example.test/org/retained.git",
+              repoUrl: retainedUrl,
               taskDataRetentionDays: 7,
             })
             .where(eq(projects.id, task.projectId));
@@ -450,7 +567,16 @@ describe("runtime command dispatch", () => {
             .update(agents)
             .set({
               runtimeId,
-              executionRepo: null,
+              executionRepo: {
+                kind: "git",
+                projectId: task.projectId,
+                repoUrl: retainedUrl,
+                effectiveRepoUrl: retainedUrl,
+                defaultBranch: "main",
+                gitProvider: "gitlab",
+                readOnly: false,
+                verifiedOwner: retainedOwner,
+              },
             })
             .where(eq(agents.id, task.coordinator.id));
           await db
@@ -475,7 +601,9 @@ describe("runtime command dispatch", () => {
               {
                 type: "ConfigureToolchains",
                 toolchains: [{ tool: "removed-from-registry", version: "1.2.3" }],
-                repoRetentionDays: [{ repo: "example.test-org-retained", days: 7 }],
+                repoRetentionDays: [
+                  { repoUrl: retainedUrl, verifiedOwner: retainedOwner, days: 7 },
+                ],
               },
             ]);
             const command = sent[0];
@@ -721,6 +849,11 @@ describe("runtime command dispatch", () => {
         type: "FetchRepo" as const,
         agentId: "42",
         repoUrl: "https://example.com/repo",
+        verifiedOwner: {
+          provider: "github" as const,
+          forgeOrigin: "https://example.com",
+          repositoryId: "42",
+        },
         gitToken: null,
         authScheme: null,
         branch: "main",
