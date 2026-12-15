@@ -215,19 +215,19 @@ function sshExecutionFor(task: TaskRow, coordinator: typeof agents.$inferSelect)
   return parsed.success ? { execution: parsed.data, snapshot } : null;
 }
 
-type SshRoute = {
+interface SshRoute {
   remoteId: string | null;
   origin: string | null;
   repoUrl: string;
   gitProvider: GitProvider;
   defaultBranch: string;
   forgeRepoId: string | null;
-};
+}
 
-type SshAdmission = {
+interface SshAdmission {
   binding: SecretBinding;
   expectedRoute?: Pick<SshRoute, "remoteId" | "repoUrl">;
-};
+}
 
 /** Router preflight; push admission rechecks the route under the project and task locks. */
 export async function readSshPushRoute(
