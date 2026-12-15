@@ -16,6 +16,7 @@ import { GitProviderError, ProjectRepositoryMismatchError } from "./errors";
 import { resolveLinkedUserPushCredential } from "./linked-user";
 import { narrowsPatMembership } from "./pat-verification";
 import { RuntimeGitProvider } from "./provider";
+import type { ForgeOperationOptions } from "./provider-types";
 import {
   currentRemoteSelection,
   finishRemoteFence,
@@ -142,6 +143,7 @@ function provider(
   anchor: RemoteAnchor,
   onUsed?: (credential: ResolvedGitCredential) => void,
   setupActor?: SetupActor,
+  options?: Pick<ForgeOperationOptions, "deadlineAt" | "signal">,
 ) {
   return new RuntimeGitProvider(
     db,
@@ -159,7 +161,7 @@ function provider(
           : issue(db, anchor, { op, operation, fresh, actor: null }),
       onCredentialUsed: (_, credential) => onUsed?.(credential),
     },
-    { readOnly: true },
+    { ...options, readOnly: true },
   );
 }
 
@@ -168,6 +170,7 @@ export async function createRemoteProvider(
   db: AppDb,
   ref: RemoteRef,
   expectedAnchor?: RemoteAnchor,
+  options?: Pick<ForgeOperationOptions, "deadlineAt" | "signal">,
 ): Promise<
   Pick<
     RuntimeGitProvider,
@@ -178,6 +181,10 @@ export async function createRemoteProvider(
     | "listFiles"
     | "branchRules"
     | "repository"
+    | "getPullRequestTarget"
+    | "listOpenPullRequestsByHead"
+    | "getCollaboratorPermission"
+    | "getMemberAccessLevel"
   >
 > {
   if (expectedAnchor) {
@@ -189,10 +196,10 @@ export async function createRemoteProvider(
     )
       throw new CoverageChangedError();
     await currentRemoteSelection(db, expectedAnchor);
-    return provider(db, expectedAnchor);
+    return provider(db, expectedAnchor, undefined, undefined, options);
   }
   const { anchor } = await requireRemoteSelection(db, ref);
-  return provider(db, anchor);
+  return provider(db, anchor, undefined, undefined, options);
 }
 
 /** @public Returns a transient repository-scoped branch observation. */

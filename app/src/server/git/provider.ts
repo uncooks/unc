@@ -12,6 +12,7 @@ import { currentProviderSendBinder, runProviderSend } from "./provider-send-bind
 import { ensureProjectRepositoryId } from "./probe-repository";
 import { ProjectRepositoryMismatchError, ProviderCredentialBindingError } from "./errors";
 import { isDeepStrictEqual } from "node:util";
+import { createHash } from "node:crypto";
 import { forgeCheckpointSchema } from "@/server/integrations/forge/outbox-reconcile";
 import {
   leaseCurrentEffectProviderAttempt,
@@ -62,6 +63,7 @@ import {
   remoteAnchorSchema,
   lockRemoteCoverage,
   finishRemoteFence,
+  currentRemoteSelection,
   type RemoteAnchor,
 } from "./remote-connection";
 import { lockRuntimeAuthorityGates } from "@/server/runtime/authority-gate";
@@ -70,6 +72,8 @@ import {
   providerOperationSchema,
   repositoryHookCapability,
   repositoryReadCapability,
+  runtimeCommandBodySchema,
+  type RuntimeCommandBody,
 } from "@/server/runtime/protocol";
 import {
   assertWebhookRegistrationFence,
@@ -420,7 +424,10 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       if (options.signal?.aborted) throw unsentProviderDeadline("Repository operation cancelled");
       const runtime = await selectRuntimeForProviderOp(this.db, {
         ...this.snapshot,
-        requiredCapability: repositoryHookCapability(op) ?? repositoryReadCapability(op),
+        requiredCapability:
+          (this.snapshot.remote && remoteForgeReadCapability(op)) ||
+          repositoryHookCapability(op) ||
+          repositoryReadCapability(op),
       });
       const authority = authorityForRuntime(runtime.id);
       if (
@@ -463,7 +470,17 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
           ),
         );
         if (deadlineMs <= 0) throw unsentProviderDeadline("Repository operation deadline elapsed");
-        const context = { db: this.db as AppDb, authority };
+        const command = {
+          type: "ProviderOp",
+          provider: this.snapshot.provider,
+          repoUrl,
+          token: credential.envelope,
+          authScheme: credential.authScheme,
+          deadlineMs,
+          op,
+          ...(options.resultFeatures ? { resultFeatures: options.resultFeatures } : {}),
+        } satisfies RuntimeCommandBody;
+        const context = { db: this.db as AppDb, authority, command };
         const common = { runtime: { id: runtime.id }, op, deadlineAt, nonWaiting } as const;
         const remote = this.snapshot.remote;
         if (remote && options.dispatchLease) throw new CoverageChangedError();
@@ -474,6 +491,9 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
               setupActor: this.snapshot.setupActor,
               kid: credential.envelope.kid,
               expiresAt: credential.expiresAt?.getTime() ?? null,
+              ...(remoteForgeReadCapability(op)
+                ? { forgeCommandDigest: remoteCommandDigest(command) }
+                : {}),
             })
           : providerDispatchPolicy.fence(context, {
               ...common,
@@ -488,16 +508,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         witness.sendStarted = true;
         const ack = await sendRuntimeCommand(
           runtime.id,
-          {
-            type: "ProviderOp",
-            provider: this.snapshot.provider,
-            repoUrl,
-            token: credential.envelope,
-            authScheme: credential.authScheme,
-            deadlineMs,
-            op,
-            ...(options.resultFeatures ? { resultFeatures: options.resultFeatures } : {}),
-          },
+          command,
           deadlineMs + 5_000,
           authority,
           undefined,
@@ -511,6 +522,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
               }),
             { policy: fence.policy },
           ),
+          remote ? remoteForgeReadCapability(op) : undefined,
         ).catch((error: Error) => {
           if (op.type === "verifyGitPatRepository") {
             if (error instanceof RuntimeRequiredError || error instanceof CommandNotDispatchedError)
@@ -1711,6 +1723,22 @@ export async function assertProviderRuntime(tx: Tx, runtime: { id: string }, acc
   if (!current) throw new RuntimeRequiredError();
 }
 
+function remoteForgeReadCapability(op: ProviderOperation): "repository-bound-reads-v1" | undefined {
+  switch (op.type) {
+    case "getPullRequestTarget":
+    case "listOpenPullRequestsByHead":
+    case "getCollaboratorPermission":
+    case "getMemberAccessLevel":
+      return "repository-bound-reads-v1";
+  }
+  return undefined;
+}
+
+function remoteCommandDigest(command: RuntimeCommandBody): string {
+  return createHash("sha256")
+    .update(JSON.stringify(runtimeCommandBodySchema.parse(command)))
+    .digest("hex");
+}
 function checkRemoteOperation(anchor: RemoteAnchor, op: ProviderOperation) {
   if (anchor.purpose !== "automation") throw new CoverageChangedError();
   if (anchor.remoteId === null) {
@@ -1748,6 +1776,16 @@ function checkRemoteOperation(anchor: RemoteAnchor, op: ProviderOperation) {
     op.expectedRepositoryId === anchor.forgeRepoId
   )
     return;
+  else if (
+    (op.type === "getPullRequestTarget" ||
+      op.type === "listOpenPullRequestsByHead" ||
+      (op.type === "getCollaboratorPermission" && anchor.provider === "github") ||
+      (op.type === "getMemberAccessLevel" && anchor.provider === "gitlab")) &&
+    anchor.forgeRepoId &&
+    /^[1-9][0-9]{0,19}$/.test(anchor.forgeRepoId) &&
+    op.expectedRepositoryId === anchor.forgeRepoId
+  )
+    return;
   throw new CoverageChangedError();
 }
 
@@ -1763,16 +1801,35 @@ const remoteDispatchPolicy = defineDispatchPolicy(
     op: providerOperationSchema,
     deadlineAt: z.number(),
     nonWaiting: z.literal(true).optional(),
+    forgeCommandDigest: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
   }),
   async (
-    { db, authority },
-    { runtime, anchor, setupActor, kid, expiresAt, op, deadlineAt, nonWaiting },
+    { db, authority, command },
+    { runtime, anchor, setupActor, kid, expiresAt, op, deadlineAt, nonWaiting, forgeCommandDigest },
     dispatch,
   ) => {
     if (!dispatch) return;
     checkRemoteOperation(anchor, op);
     if (runtime.id !== authority.runtimeId || (anchor.slot && anchor.slot.kid !== kid))
       throw new CoverageChangedError();
+    const forgeCommand = remoteForgeReadCapability(op)
+      ? (() => {
+          const endpoint = new URL(effectiveGitRepoUrl(anchor.repoUrl));
+          if (
+            command?.type !== "ProviderOp" ||
+            command.provider !== anchor.provider ||
+            command.repoUrl !== (endpoint.pathname === "/" ? endpoint.origin : endpoint.href) ||
+            command.token.kid !== kid ||
+            !isDeepStrictEqual(command.op, op) ||
+            remoteCommandDigest(command) !== forgeCommandDigest
+          )
+            throw new CoverageChangedError();
+          return command;
+        })()
+      : null;
     return withUnsentDispatchContentionRetry(
       "remote provider dispatch",
       (send) =>
@@ -1798,6 +1855,11 @@ const remoteDispatchPolicy = defineDispatchPolicy(
               anchor,
               op.type === "verifyGitPatRepository" ? op.expectedRepositoryId : undefined,
             );
+            if (forgeCommand && anchor.kind !== "github_app") {
+              const { envelope } = await currentRemoteSelection(tx, anchor);
+              if (!isDeepStrictEqual(forgeCommand.token, envelope))
+                throw new CoverageChangedError();
+            }
             if (expiresAt !== null && now >= expiresAt) throw new CoverageChangedError();
             if (Date.now() >= deadlineAt)
               throw unsentProviderDeadline("Repository operation deadline elapsed");

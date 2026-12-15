@@ -141,6 +141,7 @@ import { composeTaskFieldForAgent } from "@/server/integrations/routing/agent-te
 import { resolveAwaitingDecision } from "@/server/integrations/routing/decisions";
 import { publishBlob, releaseBlob, reserveBlob } from "@/server/storage/blobs";
 import { projects, integrationInbox, integrationSubjects } from "@/server/db/schema";
+import { FORGE_STAGED_FACT_CONNECTION_KEY } from "@/server/integrations/forge/staged-fact-namespace";
 import { insertPendingAgentInput } from "@/server/engine/pending-input-insert";
 /* oxlint-disable typescript/no-non-null-assertion -- Fixture rows are asserted through targeted behavior tests. */
 import {
@@ -5484,6 +5485,17 @@ describe("forge frozen ownership and enrichment seams", () => {
     expect(client.resolveTagCommit).toHaveBeenCalledWith({ objectSha: FORGE_SHA });
     expect(client.resolveTagCommit).toHaveBeenCalledWith({ tag: "v1" });
     expect(client.resolveTagCommit).not.toHaveBeenCalledWith({ tag: "mutable-default-branch" });
+  });
+  it("does not use staged tag facts to resolve a scalar release or contact its provider", async () => {
+    const recorded = await tag();
+    await db
+      .update(integrationInbox)
+      .set({ connectionKey: FORGE_STAGED_FACT_CONNECTION_KEY })
+      .where(eq(integrationInbox.id, recorded.id));
+    expect(await enriched(release(), "release")).toMatchObject({
+      routingRefusal: "tag_commit_unverified",
+    });
+    expect(client.resolveTagCommit).not.toHaveBeenCalled();
   });
   it.each(["none", "late", "conflicting", "draft", "created", "edited", "missing_time"])(
     "refuses unverified release %s",
