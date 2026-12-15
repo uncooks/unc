@@ -276,8 +276,18 @@ impl RepoStore {
     /// alone without the separate workspace/owner witness.
     pub fn lookup_bucket(&self, bucket: &str) -> io::Result<Option<ResolvedRepo>> {
         validate_bucket(bucket)?;
+        if self.quarantine_marker(bucket)?.is_some() {
+            return Err(invalid("Git store bucket is quarantined"));
+        }
         let marker = self.owner_marker(bucket)?;
         let Some(marker) = marker else {
+            if self
+                .root
+                .directory_identity(&self.layout(bucket).bare_relative())?
+                .is_some()
+            {
+                return Err(invalid("Git store has no offline ownership proof"));
+            }
             return Ok(None);
         };
         let binding = marker_binding(&marker)?;
@@ -925,6 +935,40 @@ impl RepoStore {
         Ok(workspace)
     }
 
+    /// Remove only the reciprocal registration for this absent workspace.
+    /// Global Git prune can discard an unrelated, partially unlinked checkout.
+    /// The caller holds the same physical store lock used for checkout creation.
+    pub fn prune_absent_workspace(&self, store: &ResolvedRepo, path: &Path) -> io::Result<()> {
+        self.check_marker(&store.layout, &store.bare, &store.marker)?;
+        if self.quarantine_marker(store.bucket())?.is_some() {
+            return Err(invalid("Git store bucket is quarantined"));
+        }
+        let rel = self.workspace_relative(&store.layout, path)?;
+        if self.root.directory_identity(&rel)?.is_some() {
+            return Err(invalid(
+                "workspace reappeared before Git registration cleanup",
+            ));
+        }
+        let Some(regs) = optional_dir(&store.bare, Path::new("worktrees"))? else {
+            return Ok(());
+        };
+        for entry in fs::read_dir(regs.descriptor_path())? {
+            let name = entry?.file_name();
+            let registration = regs.child(Path::new(&name), false)?;
+            if self.registration_workspace(&store.layout, &registration)? != rel {
+                continue;
+            }
+            match fs::symlink_metadata(registration.descriptor_path().join("locked")) {
+                Ok(_) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            let (device, inode) = registration.identity()?;
+            return regs.remove_dir_all_if_identity(Path::new(&name), device, inode);
+        }
+        Ok(())
+    }
+
     /// Take exact pre-unlink evidence while the original checkout and Git
     /// link are both still pinned. The caller must hold its execution claim
     /// and resolved physical store lock and must retain the witness until
@@ -960,6 +1004,57 @@ impl RepoStore {
         }
         write_json(&self.private, &path, &proof)?;
         Ok(proof)
+    }
+
+    /// Return the durable witness by workspace key. This is not authorization:
+    /// the caller must compare the original execution tuple before replay.
+    pub fn partial_unlink_proof(&self, path: &Path) -> io::Result<Option<PartialUnlinkProof>> {
+        let rel = path
+            .strip_prefix(self.root.path())
+            .map_err(|_| invalid("workspace is outside the admitted volume"))?;
+        let parts = path_parts(rel)?;
+        if !matches!(parts.as_slice(), ["worktrees", _, _]) {
+            return Err(invalid("invalid partial unlink workspace"));
+        }
+        let proof: Option<PartialUnlinkProof> = read_json(&self.private, &partial_path(rel))?;
+        if proof
+            .as_ref()
+            .is_some_and(|p| p.version != 1 || p.workspace_relative != rel)
+        {
+            return Err(invalid("invalid durable pre-unlink proof"));
+        }
+        Ok(proof)
+    }
+
+    /// Check that an orphan contains no checkout metadata and is not in an
+    /// owned or quarantined store. Never infer this from a missing pointer alone.
+    pub fn verify_unbacked_orphan(&self, path: &Path) -> io::Result<Option<PinnedRoot>> {
+        let rel = path
+            .strip_prefix(self.root.path())
+            .map_err(|_| invalid("workspace is outside the admitted volume"))?;
+        let parts = path_parts(rel)?;
+        let ["worktrees", bucket, _] = parts.as_slice() else {
+            return Err(invalid("invalid orphan workspace"));
+        };
+        let layout = self.layout(bucket);
+        if self.quarantine_marker(bucket)?.is_some()
+            || self.owner_marker(bucket)?.is_some()
+            || self
+                .root
+                .directory_identity(&layout.bare_relative())?
+                .is_some()
+            || self.partial_unlink_proof(path)?.is_some()
+        {
+            return Err(invalid("orphan path has a conflicting Git store witness"));
+        }
+        let Some(workspace) = optional_dir(&self.root, rel)? else {
+            return Ok(None);
+        };
+        match fs::symlink_metadata(workspace.descriptor_path().join(".git")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Some(workspace)),
+            Err(e) => Err(e),
+            Ok(_) => Err(invalid("orphan has unverified Git metadata")),
+        }
     }
 
     /// Reopen a partially removed workspace without treating its absent

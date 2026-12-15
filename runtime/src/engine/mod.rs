@@ -12,6 +12,7 @@ mod model_resolution_tests;
 pub mod process_tree;
 mod repo_preparation;
 mod retention;
+mod workspace_removal;
 pub mod session_export;
 #[cfg(test)]
 mod shutdown_tests;
@@ -1016,6 +1017,7 @@ struct SpawnParams {
 
 struct FreshAgentRoots {
     agent_id: String,
+    repo_store: Arc<repo::RepoStore>,
     agents: crate::safe_remove::PinnedRoot,
     agent_root: crate::safe_remove::PinnedRoot,
     runtime_private: crate::safe_remove::PinnedRoot,
@@ -1030,6 +1032,21 @@ struct FreshAgentRoots {
 impl FreshAgentRoots {
     fn reclaim(&self) {
         let relative = std::path::Path::new(&self.agent_id);
+        let subtree = if self.created_agent {
+            Some(relative.to_path_buf())
+        } else if self.created_scratch {
+            Some(relative.join("scratch"))
+        } else {
+            None
+        };
+        if let Some(subtree) = subtree {
+            if let Err(error) = crate::linked_repos::verify_linked_subtree(
+                &self.repo_store, &self.agents, &subtree,
+            ) {
+                tracing::warn!(%error, agent = %self.agent_id, "preserving unresolved spawn artifacts");
+                return;
+            }
+        }
         if self.created_agent {
             if let Ok((device, inode)) = self.agent_root.identity() {
                 let _ = self
@@ -1037,9 +1054,10 @@ impl FreshAgentRoots {
                     .remove_dir_all_if_identity(relative, device, inode);
             }
         } else if self.created_scratch {
-            let _ = self
-                .agent_root
-                .remove_dir_all(std::path::Path::new("scratch"));
+            let scratch = std::path::Path::new("scratch");
+            if let Ok(Some((device, inode))) = self.agent_root.directory_identity(scratch) {
+                let _ = self.agent_root.remove_dir_all_if_identity(scratch, device, inode);
+            }
         }
         if self.created_runtime {
             let _ = self.runtime_private.remove_dir_all(relative);
@@ -1054,6 +1072,7 @@ impl Drop for FreshAgentRoots {
         }
         let cleanup = Self {
             agent_id: self.agent_id.clone(),
+            repo_store: self.repo_store.clone(),
             agents: self.agents.clone(),
             agent_root: self.agent_root.clone(),
             runtime_private: self.runtime_private.clone(),
@@ -3319,7 +3338,13 @@ impl RuntimeEngine {
         let cleanup_key = key.clone();
         let cleanup_obligation = obligation.clone();
         let has_git = obligation.bare_relative.is_some();
+        let repo_guard = if has_git {
+            Some(self.repo_locks.acquire_normalized(workspace_removal::bucket(&obligation.worktree_relative)?).await)
+        } else {
+            None
+        };
         let cleanup = move || {
+            let _guard = repo_guard;
             let key = cleanup_key;
             let obligation = cleanup_obligation;
             #[cfg(unix)]
@@ -3343,33 +3368,25 @@ impl RuntimeEngine {
                 )));
                 }
             }
-            let cleanup = match obligation.bare_relative.as_ref() {
-                Some(bare) => worktree::reclaim_worktree_beneath_if_identity(
-                    &roots.repos.descriptor_path().join(bare),
-                    &roots.worktrees,
-                    &obligation.worktree_relative,
-                    obligation.workspace_device,
-                    obligation.workspace_inode,
-                )
-                .map_err(|error| std::io::Error::other(error.to_string())),
-                None => roots.agents.remove_dir_all_if_identity(
-                    &obligation.worktree_relative,
-                    obligation.workspace_device,
-                    obligation.workspace_inode,
-                ),
-            };
-            cleanup
-                .or_else(|error| {
-                    (error.kind() == std::io::ErrorKind::NotFound)
-                        .then_some(())
-                        .ok_or(error)
-                })
-                .map_err(|error| {
-                    RuntimeError::Other(format!(
-                        "StopAgent {}: retained spawn cleanup failed: {error}",
-                        key.agent_id
-                    ))
-                })?;
+            let identity = (obligation.workspace_device, obligation.workspace_inode);
+            match obligation.bare_relative.as_ref() {
+                Some(bare) => {
+                    let bucket = workspace_removal::bucket(&obligation.worktree_relative)?;
+                    if bare != &std::path::PathBuf::from(format!("{bucket}.git")) {
+                        return Err(RuntimeError::Other("retained spawn cleanup bare path changed".into()));
+                    }
+                    workspace_removal::unlink_git_workspace(
+                        &roots, &obligation.worktree_relative, None, None,
+                        Some(identity), Some(&key),
+                    )?;
+                }
+                None => {
+                    workspace_removal::verify_agent_subtree(&roots, &obligation.worktree_relative)?;
+                    roots.agents.remove_dir_all_if_identity(
+                        &obligation.worktree_relative, identity.0, identity.1,
+                    )?;
+                }
+            }
             Ok(())
         };
         if has_git {
@@ -3741,6 +3758,9 @@ impl RuntimeEngine {
             .cleanup_roots
             .clone()
             .ok_or_else(|| RuntimeError::Other("cleanup roots were not admitted".into()))?;
+        if record.worktree.is_some() {
+            self.persist_session_locator_before_removal(&record, None).await?;
+        }
         let mut targets = Vec::new();
         if let Some(path) = record.worktree.as_ref() {
             let root = if record.bare_repo.is_some() {
@@ -3767,7 +3787,15 @@ impl RuntimeEngine {
         }
         let cleanup_record = record;
         let cleanup_agent = agent_id.0.clone();
-        let has_git = cleanup_record.bare_repo.is_some();
+        let cleanup_key = CleanupExecutionKey {
+            agent_id: agent_id.clone(),
+            execution_generation: cleanup_record.execution_generation,
+            spawn_incarnation_id: cleanup_record.spawn_incarnation_id,
+        };
+        let git_bucket = cleanup_record.worktree.as_ref()
+            .filter(|_| cleanup_record.bare_repo.is_some())
+            .map(|w| workspace_removal::bucket(std::path::Path::new(&w.relative)).map(str::to_owned))
+            .transpose()?;
         let cleanup = move || {
             let record = &cleanup_record;
             let path = record.worktree.as_ref();
@@ -3783,32 +3811,15 @@ impl RuntimeEngine {
                     ));
                 }
                 let relative = std::path::Path::new(&path.relative);
-                let cleanup = if let Some(bare) = record.bare_repo.as_ref() {
-                    if !Self::durable_root_matches(&roots.repos, bare) {
-                        return Err(RuntimeError::Other(
-                            "repository cleanup root identity changed".into(),
-                        ));
-                    }
-                    worktree::reclaim_worktree_beneath_if_identity(
-                        &roots.repos.descriptor_path().join(&bare.relative),
-                        root,
-                        relative,
-                        path.target_device,
-                        path.target_inode,
-                    )
-                    .map_err(|error| std::io::Error::other(error.to_string()))
+                if let Some(bare) = record.bare_repo.as_ref() {
+                    workspace_removal::unlink_git_workspace(
+                        &roots, relative, None, Some(bare),
+                        Some((path.target_device, path.target_inode)), Some(&cleanup_key),
+                    )?;
                 } else {
-                    root.remove_dir_all_if_identity(relative, path.target_device, path.target_inode)
-                };
-                cleanup
-                    .or_else(|error| {
-                        (error.kind() == std::io::ErrorKind::NotFound)
-                            .then_some(())
-                            .ok_or(error)
-                    })
-                    .map_err(|error| {
-                        RuntimeError::Other(format!("worktree cleanup failed: {error}"))
-                    })?;
+                    workspace_removal::verify_agent_subtree(&roots, relative)?;
+                    root.remove_dir_all_if_identity(relative, path.target_device, path.target_inode)?;
+                }
             }
             if !agent_dirs {
                 return Ok(());
@@ -3823,6 +3834,9 @@ impl RuntimeEngine {
                             "agent cleanup root identity changed".into(),
                         ));
                     }
+                    if root.path() == roots.agents.path() {
+                        workspace_removal::verify_agent_subtree(&roots, std::path::Path::new(&path.relative))?;
+                    }
                     root.remove_dir_all(std::path::Path::new(&path.relative))
                         .or_else(|error| {
                             (error.kind() == std::io::ErrorKind::NotFound)
@@ -3835,9 +3849,14 @@ impl RuntimeEngine {
         };
         self.with_foreign_reclaim(&agent_id.0, &targets, || {
             let cleanup = cleanup.clone();
+            let git_bucket = git_bucket.as_deref();
             async move {
-                if has_git {
-                    git_blocking_phase(cleanup).await
+                if let Some(bucket) = git_bucket {
+                    let guard = self.repo_locks.acquire_normalized(bucket).await;
+                    git_blocking_phase(move || {
+                        let _guard = guard;
+                        cleanup()
+                    }).await
                 } else {
                     blocking_phase(cleanup).await
                 }
@@ -4262,6 +4281,7 @@ impl RuntimeEngine {
                 gate.wait();
             }
             let relative = std::path::Path::new(&id);
+            workspace_removal::verify_agent_subtree(&roots, relative)?;
             for (name, root) in [
                 ("agents", &roots.agents),
                 ("runtime", &roots.runtime_private),
@@ -4538,6 +4558,11 @@ impl RuntimeEngine {
 
         if cleanup_required {
             if let Some(worktree_path) = worktree_path {
+                self.persist_owned_session_before_removal(
+                    &key.agent_id,
+                    key.execution_generation.zip(key.spawn_incarnation_id),
+                    &worktree_path,
+                ).await?;
                 let roots = self.cleanup_roots.as_ref().ok_or_else(|| {
                     RuntimeError::Other(format!(
                         "StopAgent {}: no pinned cleanup root",
@@ -4566,32 +4591,41 @@ impl RuntimeEngine {
                     pinned_root.clone(),
                     reclaim_boundary(repo_root.is_none(), &relative),
                 )];
-                let cleanup = move || {
-                    match repo_root.as_ref() {
-                        Some(root) => {
-                            worktree::reclaim_worktree_beneath(root, &pinned_root, &relative)
-                        }
-                        None => pinned_root.remove_dir_all(&relative).map_err(|error| {
-                            crate::types::WorktreeCliError::CommandFailed(error.to_string())
-                        }),
+                let roots = roots.clone();
+                let key_for_cleanup = key.clone();
+                let bucket = repo_root.as_ref()
+                    .map(|_| workspace_removal::bucket(&relative).map(str::to_owned))
+                    .transpose()?;
+                if let (Some(bare), Some(bucket)) = (repo_root.as_ref(), bucket.as_deref()) {
+                    if *bare != roots.repos.path().join(format!("{bucket}.git")) {
+                        return Err(RuntimeError::Other("live worktree bare path changed".into()));
                     }
-                    .map_err(|error| {
-                        RuntimeError::Other(format!(
-                            "StopAgent {agent_id}: worktree cleanup failed: {error}"
-                        ))
-                    })
+                }
+                let cleanup = move || {
+                    if repo_root.is_some() {
+                        workspace_removal::unlink_git_workspace(
+                            &roots, &relative, None, None, None, Some(&key_for_cleanup),
+                        )?;
+                    } else {
+                        workspace_removal::verify_agent_subtree(&roots, &relative)?;
+                        if let Some((device, inode)) = pinned_root.directory_identity(&relative)? {
+                            pinned_root.remove_dir_all_if_identity(&relative, device, inode)?;
+                        }
+                    }
+                    Ok(())
                 };
                 self.with_foreign_reclaim(&key.agent_id.0, &targets, || {
                     let cleanup = cleanup.clone();
-                    let agent_id = key.agent_id.clone();
+                    let bucket = bucket.as_deref();
                     async move {
-                        crate::blocking::run_blocking(cleanup)
-                            .await
-                            .map_err(|error| {
-                                RuntimeError::Other(format!(
-                                    "StopAgent {agent_id}: worktree cleanup task panicked: {error}"
-                                ))
-                            })?
+                        let guard = match bucket {
+                            Some(bucket) => Some(self.repo_locks.acquire_normalized(bucket).await),
+                            None => None,
+                        };
+                        git_blocking_phase(move || {
+                            let _guard = guard;
+                            cleanup()
+                        }).await
                     }
                 })
                 .await?;
@@ -7357,6 +7391,7 @@ impl RuntimeEngine {
                         let id = agent_id.clone();
                         let cleanup_result = blocking_phase(move || {
                             if created_agent_root {
+                                workspace_removal::verify_agent_subtree(&roots, std::path::Path::new(&id.0))?;
                                 let (device, inode) = root.identity()?;
                                 roots.agents.remove_dir_all_if_identity(
                                     std::path::Path::new(&id.0),
@@ -7693,6 +7728,7 @@ impl RuntimeEngine {
                     engine.durable_store.clone(),
                     engine.signal_tx.snapshots.clone(),
                     engine.cleanup_roots.clone(),
+                    engine.repo_locks.clone(),
                     agent_id.clone(),
                     execution_generation,
                     spawn_incarnation_id_for_task,
@@ -7923,12 +7959,12 @@ impl RuntimeEngine {
                         "--repos-dir required for CleanWorktree".into(),
                     ));
                 };
-                let pinned_worktrees = self
+                let clean_roots = self
                     .cleanup_roots
                     .as_ref()
                     .ok_or_else(|| RuntimeError::Other("cleanup roots were not admitted".into()))?
-                    .worktrees
                     .clone();
+                let pinned_worktrees = clean_roots.worktrees.clone();
                 let wt = std::path::PathBuf::from(&worktree_path);
                 // Confinement, identical to RemoveWorktree: strip the pinned
                 // root, require the `<bucket>/<agent>` layout, then canonicalise
@@ -8024,6 +8060,19 @@ impl RuntimeEngine {
                         ));
                     }
                 }
+                if canonical.as_os_str() != wt.as_os_str() {
+                    return Err(RuntimeError::Other("CleanWorktree requires the exact worktree path".into()));
+                }
+                if self.cleaning.read().await.contains_key(&expected_agent_id) {
+                    return Err(RuntimeError::Other(format!(
+                        "CleanWorktree refused: agent {expected_agent_id} is already being cleaned"
+                    )));
+                }
+                let bucket = workspace_removal::bucket(&relative)?;
+                let repo_guard = self.repo_locks.acquire_normalized(bucket).await;
+                let workspace_proof = git_blocking_phase(move || {
+                    workspace_removal::verify_checkout(&clean_roots, &relative, None, true)
+                }).await?;
                 self.signal_tx
                     .snapshots
                     .capture_final_owner_snapshot(
@@ -8082,7 +8131,7 @@ impl RuntimeEngine {
                     cmd.envs(crate::agent_env::mise_trust(Some(repos_dir)));
                     cmd.arg("-c")
                         .arg(&command)
-                        .current_dir(&canonical)
+                        .current_dir(workspace_proof.path())
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
                         .stdin(std::process::Stdio::null());
@@ -8132,6 +8181,8 @@ impl RuntimeEngine {
                 let reporter = self.signal_tx.clone();
                 let command_id = command_id.map(str::to_owned);
                 tokio::spawn(async move {
+                    let _repo_guard = repo_guard;
+                    let _workspace_proof = workspace_proof;
                     let outcome = match tokio::time::timeout(clamped, child.wait()).await {
                         Ok(Ok(status)) if status.success() => Ok(()),
                         Ok(Ok(status)) => Err((
@@ -8197,17 +8248,25 @@ impl RuntimeEngine {
             }
             Command::ListWorktrees {
                 repo_url,
+                verified_owner,
                 include_sizes,
                 page_size,
                 cursor,
                 check_paths,
             } => {
-                let Some(repos_dir) = self.repos_dir.as_ref() else {
+                if self.repos_dir.is_none() {
                     return Err(RuntimeError::Other(
                         "--repos-dir required for ListWorktrees".into(),
                     ));
                 };
+                let binding = workspace_removal::verified_binding(repo_url, verified_owner)?;
+                let repo_store = self.repo_store()?.clone();
                 if let Some(paths) = check_paths {
+                    if binding.is_some() {
+                        return Err(RuntimeError::Other(
+                            "ListWorktrees exact path probes cannot be filtered".into(),
+                        ));
+                    }
                     let roots = self.cleanup_roots.as_ref().ok_or_else(|| {
                         RuntimeError::Other("ListWorktrees requires admitted repos root".into())
                     })?;
@@ -8235,9 +8294,17 @@ impl RuntimeEngine {
                         "artifactFreePaths": artifact_free_paths,
                     })));
                 }
-                let root = repo::worktrees_root(repos_dir);
-                let agents_root = repos_dir.join("agents");
-                let filter = repo_url.as_deref().map(repo::normalize_repo_name);
+                let roots = self.cleanup_roots.as_ref().ok_or_else(|| {
+                    RuntimeError::Other("ListWorktrees requires admitted repos root".into())
+                })?;
+                let root = roots.worktrees.clone();
+                let agents_root = roots.agents.clone();
+                let guard = if let Some(binding) = binding.as_ref() {
+                    let bucket = repo_store.provisional(binding)?.bucket().to_owned();
+                    Some(self.repo_locks.acquire_normalized(&bucket).await)
+                } else {
+                    None
+                };
 
                 // With `include_sizes` the walk touches every file in every
                 // worktree — a large, purely blocking stat workload (~155s on
@@ -8246,10 +8313,12 @@ impl RuntimeEngine {
                 // drop the connection and look like a runtime crash rather
                 // than a slow command. Cheap either way, so unconditional.
                 let listing = crate::blocking::run_blocking(move || {
-                    worktree::list_worktrees_with_agents(
+                    let _guard = guard;
+                    worktree::list_worktrees_for_store(
+                        &repo_store,
                         &root,
-                        Some(&agents_root),
-                        filter.as_deref(),
+                        &agents_root,
+                        binding.as_ref(),
                         include_sizes,
                         page_size,
                         cursor.as_deref(),
@@ -8290,7 +8359,7 @@ impl RuntimeEngine {
                 // workspace (see `cleanup_agent_workspace`): a repo-less agent
                 // has a directory but no git, and probing it would resolve
                 // against whatever repository happens to enclose it.
-                let (repo_root, worktree_path, assigned_branch, owner, owner_status) = {
+                let (repo_root, worktree_path, worktree_relative, assigned_branch, owner, owner_status) = {
                     let agents = self.agents.read().await;
                     let handle = agents
                         .get(&agent_id)
@@ -8309,6 +8378,7 @@ impl RuntimeEngine {
                     (
                         handle.repo_root.clone(),
                         handle.worktree_path.clone(),
+                        handle.worktree_relative.clone(),
                         status.worktree_name.clone(),
                         owner,
                         handle.status_rx.clone(),
@@ -8333,10 +8403,25 @@ impl RuntimeEngine {
                         None
                     };
                 let stream_barrier = barrier_started.elapsed();
+                let relative = worktree_relative.ok_or_else(|| {
+                    RuntimeError::Other("WorktreeStatus requires an admitted workspace path".into())
+                })?;
+                let roots = self.cleanup_roots.clone().ok_or_else(|| {
+                    RuntimeError::Other("WorktreeStatus requires admitted roots".into())
+                })?;
+                let repo_guard = self.repo_locks.acquire_normalized(workspace_removal::bucket(&relative)?).await;
+                let expected_bare = repo_root.clone();
                 let assigned_for_probe = assigned_branch.clone();
                 let probe_path = wt.clone();
                 let (status, probe) = crate::blocking::global_executor()
                     .run_timed(move || {
+                        let _repo_guard = repo_guard;
+                        let workspace = workspace_removal::verify_checkout(
+                            &roots, &relative, expected_bare.as_deref(), false,
+                        )?;
+                        if workspace.path() != probe_path {
+                            return Err(RuntimeError::Other("WorktreeStatus workspace path changed".into()));
+                        }
                         let status = worktree::monitor::worktree_status(
                             &probe_path,
                             WORKTREE_STATUS_MAX_PATHS,
@@ -9920,16 +10005,18 @@ impl RuntimeEngine {
         match cmd {
             Command::RemoveWorktree {
                 repo_url,
+                verified_owner,
                 worktree_path,
                 expected_agent_id,
                 expected_execution_generation,
                 expected_spawn_incarnation_id,
             } => {
-                let Some(repos_dir) = self.repos_dir.as_ref() else {
+                if self.repos_dir.is_none() {
                     return Err(RuntimeError::Other(
                         "--repos-dir required for RemoveWorktree".into(),
                     ));
                 };
+                let binding = workspace_removal::verified_binding(repo_url, verified_owner)?;
                 let wt = std::path::PathBuf::from(&worktree_path);
                 match (
                     expected_agent_id.as_ref(),
@@ -10183,28 +10270,18 @@ impl RuntimeEngine {
                         )));
                     }
                 }
-                // The cleanup below is a blocking recursive filesystem delete
-                // (plus `git worktree` subprocesses). Offload it to the blocking
-                // pool so it can't stall the WS session loop or hog a tokio
-                // worker thread.
-                // An EMPTY `repoUrl` is the same as an absent one — a control
-                // plane with a nullable repo column sends `""` for a repo-less
-                // project. Without this, `normalize_repo_name("") == ""` names
-                // `<repos_dir>/.git` as the bare repo, and cleanup would run
-                // `git worktree prune`/`remove` against whatever repository
-                // happens to sit at `<repos_dir>` before falling back to the
-                // plain unlink that was wanted all along. Same rule as
-                // `PurgeAgentSession`.
-                let cleanup_repo_url = repo_url.clone().filter(|url| !url.is_empty() && !agent_scratch);
-                let bare_root = repo_url
-                    .filter(|url| !url.is_empty() && !agent_scratch)
-                    .map(|url| repos_dir.join(format!("{}.git", repo::normalize_repo_name(&url))));
-                // Snapshot the owner before `canonical` moves into the closure.
-                // The CANONICAL leaf, not `wt`'s: a symlinked `wt` can have a
-                // different leaf name than the directory it resolves to, and
-                // only the resolved one has been proven to sit under the
-                // workspace root. Git worktrees end in the agent id; agent
-                // scratch paths keep it in the parent of `scratch`.
+                let expected_workspace = cleanup_record.as_ref().map(|record| {
+                    (record.workspace_device, record.workspace_inode)
+                }).or(current_workspace_identity);
+                if existed {
+                    if let Some(key) = exact_key.as_ref() {
+                        self.persist_owned_session_before_removal(
+                            &key.agent_id,
+                            key.execution_generation.zip(key.spawn_incarnation_id),
+                            &wt,
+                        ).await?;
+                    }
+                }
                 let canonical_owner = existed
                     .then(|| {
                         if agent_scratch {
@@ -10271,82 +10348,56 @@ impl RuntimeEngine {
                     pinned_worktrees.clone(),
                     reclaim_boundary(agent_scratch, &relative),
                 )];
+                let workspace_phase_done = cleanup_record.as_ref().is_some_and(|record| {
+                    record.phase == crate::ws_client::WorktreeCleanupPhase::WorktreeRemoved
+                });
                 let remove_worktree = {
-                    let pinned_worktrees = pinned_worktrees.clone();
+                    let roots = roots.clone();
+                    let key = exact_key.clone();
                     let relative = relative.clone();
-                    move || match bare_root.as_ref() {
-                        Some(bare_root) => {
-                            // Locate the bare repo so git can unregister +
-                            // prune, with `reclaim_worktree`'s
-                            // `remove_dir_all` fallback for worktrees git can
-                            // no longer see.
-                            worktree::reclaim_worktree_beneath_with_prune(
-                                bare_root,
-                                &pinned_worktrees,
-                                &relative,
-                            )
-                            .map_err(|e| {
-                                RuntimeError::Other(format!("RemoveWorktree cleanup failed: {e}"))
-                            })
+                    move || {
+                        if workspace_phase_done {
+                            return Ok(());
                         }
-                        None => {
-                            // Orphan reclaim: there is no bare repo to consult
-                            // (the project row is gone) and nothing for git to
-                            // prune, so unlink the directory directly.
-                            tracing::info!(
-                                path = %canonical.display(),
-                                "RemoveWorktree: no repoUrl, unlinking directly"
-                            );
-                            pinned_worktrees
-                                .remove_dir_all(&relative)
-                                .or_else(|e| {
-                                    if e.kind() == std::io::ErrorKind::NotFound {
-                                        Ok(())
-                                    } else {
-                                        Err(e)
-                                    }
-                                })
-                                .map(|()| None)
-                                .map_err(|e| {
-                                    RuntimeError::Other(format!(
-                                        "RemoveWorktree cleanup failed: {e}"
-                                    ))
-                                })
+                        if agent_scratch {
+                            workspace_removal::verify_agent_subtree(&roots, &relative)?;
+                            if let Some((device, inode)) = expected_workspace {
+                                roots.agents.remove_dir_all_if_identity(&relative, device, inode)?;
+                            } else {
+                                if let Some((device, inode)) = roots.agents.directory_identity(&relative)? {
+                                    roots.agents.remove_dir_all_if_identity(&relative, device, inode)?;
+                                }
+                            }
+                            Ok(())
+                        } else {
+                            workspace_removal::unlink_git_workspace(
+                                &roots, &relative, binding.as_ref(), None,
+                                expected_workspace, key.as_ref(),
+                            )
                         }
                     }
                 };
-                let prune_failure = self.with_foreign_reclaim(&reclaim_owner, &worktree_targets, || {
+                self.with_foreign_reclaim(&reclaim_owner, &worktree_targets, || {
                     let remove_worktree = remove_worktree.clone();
-                    let repo_url = cleanup_repo_url.clone();
+                    let lock_bucket = (!agent_scratch).then(|| workspace_removal::bucket(&relative));
                     async move {
-                        let repo_guard = match repo_url.as_deref() {
-                            Some(url) => Some(self.repo_locks.acquire(url).await),
+                        let repo_guard = match lock_bucket.transpose()? {
+                            Some(bucket) => Some(self.repo_locks.acquire_normalized(bucket).await),
                             None => None,
                         };
                         #[cfg(test)]
                         let gate = self.cleanup_unlink_gate.lock().unwrap().clone();
-                        crate::blocking::run_blocking(move || {
+                        git_blocking_phase(move || {
                             let _repo_guard = repo_guard;
                             #[cfg(test)]
                             if let Some(gate) = gate { gate.wait(); }
                             remove_worktree()
+                        }).await.map_err(|e| {
+                            RuntimeError::Other(format!("RemoveWorktree cleanup failed: {e}"))
                         })
-                            .await
-                            .map_err(|e| {
-                                RuntimeError::Other(format!("RemoveWorktree task panicked: {e}"))
-                            })?
                     }
                 })
                 .await?;
-                if let Some(error) = prune_failure {
-                    let scope = expected_agent_id.as_ref().zip(expected_execution_generation).zip(command_id.as_ref())
-                        .map(|((agent, generation), command)| RuntimeFailureScope::Cleanup {
-                            agent_id: agent.clone(), execution_generation: generation, command_id: command.clone(),
-                        });
-                    self.signal_tx.report_operation_failure_detached(
-                        RuntimeOperation::GitSetup, scope, worktree_failure_cause(&error), error,
-                    );
-                }
                 // The workspace is unlinked: retire its snapshot contexts
                 // before the fallible artifact cleanup below can end the
                 // command. A path an identity-free retry finds already gone
@@ -10393,13 +10444,14 @@ impl RuntimeEngine {
                         std::path::PathBuf::from(&owner_for_agent),
                     )];
                     let remove_agent_dir = {
-                        let pinned_agents = pinned_agents.clone();
+                        let roots = roots.clone();
                         #[cfg(test)]
                         let gate = self.cleanup_artifact_gate.lock().unwrap().clone();
                         move || {
                             #[cfg(test)]
                             if let Some(gate) = gate.as_ref() { gate.wait(); }
-                            pinned_agents
+                            workspace_removal::verify_agent_subtree(&roots, std::path::Path::new(&owner_for_agent))?;
+                            roots.agents
                                 .remove_dir_all(std::path::Path::new(&owner_for_agent))
                                 .or_else(|e| {
                                     if e.kind() == std::io::ErrorKind::NotFound {
@@ -11652,6 +11704,7 @@ async fn supervise_with_panic_guard<F>(
 /// Best-effort: a failure here leaks a directory that the retention sweeper
 /// still finds (both kinds live under the enumerated worktrees root), so it is
 /// logged rather than propagated into the spawn outcome.
+#[cfg(test)]
 fn reclaim_partial_workspace(
     repo_root: Option<&std::path::Path>,
     worktree_path: Option<&std::path::Path>,
@@ -11881,6 +11934,7 @@ fn spawn_cancelled_cleanup_continuation(
     durable_store: Arc<RwLock<Option<Arc<crate::ws_client::DurableSignalStore>>>>,
     snapshots: Arc<crate::snapshot::SnapshotRuntime>,
     roots: Option<CleanupRoots>,
+    repo_locks: Arc<RepoLockMap>,
     agent_id: AgentId,
     generation: Option<u64>,
     incarnation: Option<uuid::Uuid>,
@@ -12013,29 +12067,50 @@ fn spawn_cancelled_cleanup_continuation(
             snapshots
                 .capture_final_snapshot(&agent_id.0, generation, incarnation, None)
                 .await;
-            let agents_root = roots.agents.clone();
-            let runtime_root = roots.runtime_private.clone();
-            let agent_name = agent_id.0.clone();
-            let repos_path = roots.repos.descriptor_path();
-            let result = crate::blocking::run_blocking(move || match bare {
-                Some(bare) => worktree::reclaim_worktree_beneath(
-                    &repos_path.join(bare),
-                    &worktrees,
-                    &relative,
-                )
-                .map_err(|error| std::io::Error::other(error.to_string())),
-                None => worktrees.remove_dir_all(&relative),
-            })
-            .await;
-            let cleaned = matches!(result, Ok(Ok(())))
-                || matches!(result, Ok(Err(ref error)) if error.kind() == std::io::ErrorKind::NotFound);
-            if cleaned {
-                let _ = crate::blocking::run_blocking(move || {
-                    for root in [&agents_root, &runtime_root] {
-                        let _ = root.remove_dir_all(std::path::Path::new(&agent_name));
+            let roots = roots.clone();
+            let key = CleanupExecutionKey {
+                agent_id: agent_id.clone(),
+                execution_generation: generation,
+                spawn_incarnation_id: incarnation,
+            };
+            let guard = if bare.is_some() {
+                let bucket = match workspace_removal::bucket(&relative) {
+                    Ok(bucket) => bucket,
+                    Err(error) => {
+                        tracing::warn!(%error, "invalid cancelled spawn cleanup bucket");
+                        return;
                     }
-                })
-                .await;
+                };
+                Some(repo_locks.acquire_normalized(bucket).await)
+            } else {
+                None
+            };
+            let result = git_blocking_phase(move || {
+                let _guard = guard;
+                let rel_agent = std::path::Path::new(&key.agent_id.0);
+                workspace_removal::verify_agent_subtree(&roots, rel_agent)?;
+                if let Some(bare) = bare {
+                    let bucket = workspace_removal::bucket(&relative)?;
+                    if bare != std::path::PathBuf::from(format!("{bucket}.git")) {
+                        return Err(RuntimeError::Other("cancelled spawn bare path changed".into()));
+                    }
+                    workspace_removal::unlink_git_workspace(
+                        &roots, &relative, None, None, None, Some(&key),
+                    )?;
+                } else {
+                    workspace_removal::verify_agent_subtree(&roots, &relative)?;
+                    if let Some((device, inode)) = worktrees.directory_identity(&relative)? {
+                        worktrees.remove_dir_all_if_identity(&relative, device, inode)?;
+                    }
+                }
+                for root in [&roots.agents, &roots.runtime_private] {
+                    if let Some((device, inode)) = root.directory_identity(rel_agent)? {
+                        root.remove_dir_all_if_identity(rel_agent, device, inode)?;
+                    }
+                }
+                Ok(())
+            }).await;
+            if result.is_ok() {
                 let mut reservations = spawning.write().await;
                 if reservations.get(&agent_id).is_some_and(|reservation| {
                     reservation.record.execution_generation == generation
@@ -12472,6 +12547,7 @@ async fn perform_spawn_inner(
                 !setup_agent_root.is_directory(std::path::Path::new("scratch"))?;
             let fresh_roots = FreshAgentRoots {
                 agent_id: root_agent_id.clone(),
+                repo_store: roots.repo_store.clone(),
                 agents: roots.agents.clone(),
                 agent_root: setup_agent_root.clone(),
                 runtime_private: roots.runtime_private.clone(),
@@ -12912,22 +12988,41 @@ async fn perform_spawn_inner(
                 )
                 .await;
         }
-        let root = repo_root.clone();
-        let wt = worktree_path.clone();
-        let operation = filesystem_operation(&filesystem_ops, &filesystem_notify);
-        crate::blocking::run_blocking(move || {
-            let _operation = operation;
-            let result = reclaim_partial_workspace(
-                root.as_deref(),
-                wt.as_deref(),
-                created_workspace,
-                keep_reused_workspace,
-            );
-            result
-        })
-        .await
-        .map_err(|e| RuntimeError::Other(format!("cancelled spawn cleanup task panicked: {e}")))?
-        .map_err(|e| RuntimeError::Other(format!("cancelled spawn cleanup failed: {e}")))?;
+        if created_workspace || !keep_reused_workspace {
+            if let Some(wt) = worktree_path.clone() {
+                let roots = engine.cleanup_roots.clone().ok_or_else(|| {
+                    RuntimeError::Other("cancelled spawn cleanup requires admitted roots".into())
+                })?;
+                let key = CleanupExecutionKey {
+                    agent_id: agent_id.clone(),
+                    execution_generation,
+                    spawn_incarnation_id: spawn.spawn_incarnation_id,
+                };
+                let root = if git_backed { &roots.worktrees } else { &roots.agents };
+                let relative = wt.strip_prefix(root.path()).map_err(|_| {
+                    RuntimeError::Other("cancelled spawn workspace escaped admitted root".into())
+                })?.to_path_buf();
+                let guard = if git_backed {
+                    Some(repo_locks.acquire_normalized(workspace_removal::bucket(&relative)?).await)
+                } else {
+                    None
+                };
+                let operation = filesystem_operation(&filesystem_ops, &filesystem_notify);
+                git_blocking_phase(move || {
+                    let _operation = operation;
+                    let _guard = guard;
+                    if git_backed {
+                        workspace_removal::unlink_git_workspace(&roots, &relative, None, None, None, Some(&key))?;
+                    } else {
+                        workspace_removal::verify_agent_subtree(&roots, &relative)?;
+                        if let Some((device, inode)) = roots.agents.directory_identity(&relative)? {
+                            roots.agents.remove_dir_all_if_identity(&relative, device, inode)?;
+                        }
+                    }
+                    Ok(())
+                }).await?;
+            }
+        }
         return Ok(SpawnOutcome::Cancelled);
     }
 
@@ -14674,6 +14769,7 @@ mod tests {
             let rejected = engine
                 .handle_command(Command::RemoveWorktree {
                     repo_url: None,
+                    verified_owner: None,
                     worktree_path: target.to_string_lossy().into_owned(),
                     expected_agent_id: None,
                     expected_execution_generation: None,
@@ -16703,7 +16799,8 @@ esac
 
         let result = engine
             .handle_command(Command::RemoveWorktree {
-                repo_url: Some("https://example.com/o/repo".into()),
+                repo_url: None,
+                verified_owner: None,
                 worktree_path: wt.to_str().unwrap().to_string(),
                 expected_agent_id: None,
                 expected_execution_generation: None,
@@ -16717,7 +16814,8 @@ esac
         // Idempotent: the path is already gone, which is a legitimate no-op.
         let again = engine
             .handle_command(Command::RemoveWorktree {
-                repo_url: Some("https://example.com/o/repo".into()),
+                repo_url: None,
+                verified_owner: None,
                 worktree_path: wt.to_str().unwrap().to_string(),
                 expected_agent_id: None,
                 expected_execution_generation: None,
@@ -16755,6 +16853,7 @@ esac
         engine
             .handle_command(Command::RemoveWorktree {
                 repo_url: None,
+                verified_owner: None,
                 worktree_path: wt.to_string_lossy().into_owned(),
                 expected_agent_id: Some(agent_id.clone()),
                 expected_execution_generation: Some(1),
@@ -16809,6 +16908,7 @@ esac
         let result = engine
             .handle_command(Command::RemoveWorktree {
                 repo_url: None,
+                verified_owner: None,
                 worktree_path: wt.to_string_lossy().into_owned(),
                 expected_agent_id: Some(agent_id),
                 // One ahead of anything this runtime ever executed.
@@ -16849,6 +16949,7 @@ esac
         restarted
             .handle_command(Command::RemoveWorktree {
                 repo_url: None,
+                verified_owner: None,
                 worktree_path: wt.to_string_lossy().into_owned(),
                 expected_agent_id: Some(agent_id),
                 expected_execution_generation: Some(1),
@@ -16881,6 +16982,7 @@ esac
         let err = engine
             .handle_command(Command::RemoveWorktree {
                 repo_url: None,
+                verified_owner: None,
                 worktree_path: wt.to_string_lossy().into_owned(),
                 expected_agent_id: Some(AgentId::new("named-agent")),
                 expected_execution_generation: Some(1),
@@ -16978,6 +17080,7 @@ esac
         restarted
             .handle_command(Command::RemoveWorktree {
                 repo_url: None,
+                verified_owner: None,
                 worktree_path: wt.to_string_lossy().into_owned(),
                 expected_agent_id: Some(agent_id),
                 expected_execution_generation: Some(7),
@@ -17016,6 +17119,7 @@ esac
         let first = engine
             .handle_command(Command::RemoveWorktree {
                 repo_url: None,
+                verified_owner: None,
                 worktree_path: wt.to_string_lossy().into_owned(),
                 expected_agent_id: Some(agent_id.clone()),
                 expected_execution_generation: Some(4),
@@ -17038,6 +17142,7 @@ esac
         engine
             .handle_command(Command::RemoveWorktree {
                 repo_url: None,
+                verified_owner: None,
                 worktree_path: wt.to_string_lossy().into_owned(),
                 expected_agent_id: Some(agent_id.clone()),
                 expected_execution_generation: Some(4),
@@ -17079,6 +17184,7 @@ esac
         engine
             .handle_command(Command::RemoveWorktree {
                 repo_url: None,
+                verified_owner: None,
                 worktree_path: wt.to_string_lossy().into_owned(),
                 expected_agent_id: Some(agent_id.clone()),
                 expected_execution_generation: Some(1),
@@ -17115,6 +17221,7 @@ esac
         let error = engine
             .handle_command(Command::RemoveWorktree {
                 repo_url: None,
+                verified_owner: None,
                 worktree_path: wt.to_string_lossy().into_owned(),
                 expected_agent_id: Some(agent_id.clone()),
                 expected_execution_generation: Some(1),
@@ -17189,6 +17296,7 @@ esac
     ) -> Command {
         Command::RemoveWorktree {
             repo_url: None,
+            verified_owner: None,
             worktree_path: wt.to_string_lossy().into_owned(),
             expected_agent_id: Some(agent_id.clone()),
             expected_execution_generation: Some(generation),
@@ -17507,6 +17615,7 @@ esac
     fn remove_worktree_command(wt: &std::path::Path, agent_id: &AgentId, exact: bool) -> Command {
         Command::RemoveWorktree {
             repo_url: None,
+            verified_owner: None,
             worktree_path: wt.to_string_lossy().into_owned(),
             expected_agent_id: exact.then(|| agent_id.clone()),
             expected_execution_generation: exact.then_some(1),
@@ -17655,6 +17764,7 @@ esac
             engine
                 .handle_command(Command::RemoveWorktree {
                     repo_url: None,
+                    verified_owner: None,
                     worktree_path: wt.to_string_lossy().into_owned(),
                     expected_agent_id: Some(agent_id.clone()),
                     expected_execution_generation: Some(8),
@@ -17682,6 +17792,7 @@ esac
         restarted
             .handle_command(Command::RemoveWorktree {
                 repo_url: None,
+                verified_owner: None,
                 worktree_path: wt.to_string_lossy().into_owned(),
                 expected_agent_id: Some(agent_id),
                 expected_execution_generation: Some(8),
@@ -17733,6 +17844,7 @@ esac
             engine
                 .handle_command(Command::RemoveWorktree {
                     repo_url: None,
+                    verified_owner: None,
                     worktree_path: wt.to_string_lossy().into_owned(),
                     expected_agent_id: Some(agent_id.clone()),
                     expected_execution_generation: Some(12),
@@ -17756,6 +17868,7 @@ esac
         restarted
             .handle_command(Command::RemoveWorktree {
                 repo_url: None,
+                verified_owner: None,
                 worktree_path: wt.to_string_lossy().into_owned(),
                 expected_agent_id: Some(agent_id),
                 expected_execution_generation: Some(12),
@@ -17979,6 +18092,7 @@ esac
         let result = engine
             .handle_command(Command::RemoveWorktree {
                 repo_url: None,
+                verified_owner: None,
                 worktree_path: wt.to_string_lossy().into_owned(),
                 expected_agent_id: Some(agent_id),
                 expected_execution_generation: Some(7),
@@ -18327,7 +18441,8 @@ esac
         let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
         let result = engine
             .handle_command(Command::RemoveWorktree {
-                repo_url: Some("https://example.com/o/repo".into()),
+                repo_url: None,
+                verified_owner: None,
                 worktree_path: wt.to_str().unwrap().to_string(),
                 expected_agent_id: None,
                 expected_execution_generation: None,
@@ -18368,6 +18483,7 @@ esac
         let result = engine
             .handle_command(Command::RemoveWorktree {
                 repo_url: None,
+                verified_owner: None,
                 worktree_path: wt.to_str().unwrap().to_string(),
                 expected_agent_id: None,
                 expected_execution_generation: None,
@@ -18382,6 +18498,7 @@ esac
         let again = engine
             .handle_command(Command::RemoveWorktree {
                 repo_url: None,
+                verified_owner: None,
                 worktree_path: wt.to_str().unwrap().to_string(),
                 expected_agent_id: None,
                 expected_execution_generation: None,
@@ -18405,6 +18522,7 @@ esac
         let err = engine
             .handle_command(Command::RemoveWorktree {
                 repo_url: None,
+                verified_owner: None,
                 worktree_path: wt.to_string_lossy().into_owned(),
                 expected_agent_id: None,
                 expected_execution_generation: None,
@@ -18459,6 +18577,7 @@ esac
         let err = engine
             .handle_command(Command::RemoveWorktree {
                 repo_url: None,
+                verified_owner: None,
                 worktree_path: wt.to_string_lossy().into_owned(),
                 expected_agent_id: None,
                 expected_execution_generation: None,
@@ -18489,6 +18608,7 @@ esac
         let err = engine
             .handle_command(Command::RemoveWorktree {
                 repo_url: None,
+                verified_owner: None,
                 worktree_path: alias.to_string_lossy().into_owned(),
                 expected_agent_id: None,
                 expected_execution_generation: None,
@@ -18502,11 +18622,8 @@ esac
         assert!(alias.exists());
     }
 
-    /// `repoUrl` present behaves exactly as before the field became optional:
-    /// a *registered* worktree is unregistered via git (its bare-side metadata
-    /// disappears) as well as removed from disk.
     #[tokio::test]
-    async fn remove_worktree_with_repo_url_still_unregisters_from_git() {
+    async fn remove_worktree_verifies_binding_and_prunes_only_its_registration() {
         fn git(args: &[&str], cwd: &std::path::Path) {
             let ok = std::process::Command::new("git")
                 .arg("-C")
@@ -18520,7 +18637,6 @@ esac
             assert!(ok, "git {args:?} failed");
         }
 
-        let repos = tempfile::tempdir().unwrap();
         let src = tempfile::tempdir().unwrap();
         git(&["init"], src.path());
         git(&["config", "user.email", "t@t.c"], src.path());
@@ -18532,50 +18648,96 @@ esac
         git(&["add", "f.txt"], src.path());
         git(&["commit", "-m", "init"], src.path());
 
-        let repo_url = "https://example.com/o/repo";
-        let bare = repos
-            .path()
-            .join(format!("{}.git", repo::normalize_repo_name(repo_url)));
-        let ok = std::process::Command::new("git")
-            .args(["clone", "--bare"])
-            .arg(src.path())
-            .arg(&bare)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .unwrap()
-            .success();
-        assert!(ok, "bare clone failed");
+        for legacy in [true, false] {
+            let repos = tempfile::tempdir().unwrap();
+            let repo_url = "https://example.com/o/repo-x";
+            let unrelated = "https://example.com/o-repo/x";
+            let owner = crate::types::VerifiedRepoOwner {
+                provider: crate::types::GitProviderKind::Gitlab,
+                forge_origin: "https://example.com".into(),
+                repository_id: "55".into(),
+            };
+            let binding = workspace_removal::verified_binding(Some(repo_url.into()), Some(owner.clone()))
+                .unwrap().unwrap();
+            let create = |bare: &std::path::Path| {
+                git(&["init", "--bare", "-b", "main"], bare);
+                git(&["fetch", src.path().to_str().unwrap(), "HEAD:refs/heads/main"], bare);
+                git(&["remote", "add", "origin", binding.endpoint()], bare);
+            };
+            let root = crate::safe_remove::PinnedRoot::admit(repos.path(), false).unwrap();
+            let store = repo::RepoStore::open(root).unwrap();
+            if legacy {
+                let bucket = repo::normalize_repo_name(repo_url);
+                let bare = repos.path().join(format!("{bucket}.git"));
+                std::fs::create_dir(&bare).unwrap();
+                create(&bare);
+                store.record_legacy_offline(&bucket, &binding, repo_url).unwrap();
+            } else {
+                let layout = store.provisional(&binding).unwrap();
+                store.initialize(&layout, &binding, |bare| {
+                    create(bare.path());
+                    Ok(())
+                }).unwrap();
+            }
+            let resolved = store.lookup(&binding).unwrap().unwrap();
+            let bare = resolved.layout().bare_path();
+            let wt = resolved.layout().worktree_path("55").unwrap();
+            let sibling = resolved.layout().worktree_path("56").unwrap();
+            std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+            worktree::worktree_add_branch(&bare, &wt, "agent-55", "HEAD", false, false).unwrap();
+            worktree::worktree_add_branch(&bare, &sibling, "agent-56", "HEAD", false, false).unwrap();
+            std::fs::write(sibling.join("dirty"), b"keep me").unwrap();
+            let generation = 7;
+            let incarnation = uuid::Uuid::new_v4();
+            store.record_pre_unlink(&resolved, &wt, "55", generation, incarnation).unwrap();
+            std::fs::remove_file(wt.join(".git")).unwrap();
+            drop(store);
+            let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
 
-        let wt = repos.path().join("worktrees").join("repo-a").join("55");
-        std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
-        worktree::worktree_add_branch(&bare, &wt, "agent-55", "HEAD", false, false).unwrap();
-        assert!(wt.join("f.txt").exists(), "worktree should be checked out");
-        assert!(
-            bare.join("worktrees").read_dir().unwrap().next().is_some(),
-            "precondition: git registered the worktree"
-        );
+            let list = |url: &str, cursor| Command::ListWorktrees {
+                repo_url: Some(url.into()),
+                verified_owner: Some(owner.clone()),
+                include_sizes: false,
+                page_size: 1,
+                cursor,
+                check_paths: None,
+            };
+            let first = engine.handle_command(list(repo_url, None)).await.unwrap().unwrap();
+            assert_eq!(first["entries"][0]["path"], wt.to_str().unwrap());
+            let cursor = first["nextCursor"].as_str().unwrap().to_owned();
+            let empty = engine.handle_command(list(unrelated, None)).await.unwrap().unwrap();
+            assert_eq!(empty["entries"].as_array().unwrap().len(), 0);
+            assert!(engine.handle_command(list(unrelated, Some(cursor.clone()))).await.is_err());
+            let second = engine.handle_command(list(repo_url, Some(cursor))).await.unwrap().unwrap();
+            assert_eq!(second["entries"][0]["path"], sibling.to_str().unwrap());
 
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        engine
-            .handle_command(Command::RemoveWorktree {
-                repo_url: Some(repo_url.to_string()),
-                worktree_path: wt.to_str().unwrap().to_string(),
+            let remove = |url: &str| Command::RemoveWorktree {
+                repo_url: Some(url.into()),
+                verified_owner: Some(owner.clone()),
+                worktree_path: wt.to_str().unwrap().to_owned(),
                 expected_agent_id: None,
                 expected_execution_generation: None,
                 expected_spawn_incarnation_id: None,
-            })
-            .await
-            .expect("registered worktree removal should succeed");
-
-        assert!(!wt.exists(), "worktree directory must be removed");
-        assert!(
-            bare.join("worktrees")
-                .read_dir()
-                .map(|mut d| d.next().is_none())
-                .unwrap_or(true),
-            "git-side registration must be gone (unregister + prune still run)"
-        );
+            };
+            assert!(engine.handle_command(remove(unrelated)).await.is_err());
+            assert!(engine.handle_command(remove(repo_url)).await.is_err(),
+                "ownerless commands cannot adopt a pending unlink proof");
+            let roots = engine.cleanup_roots.as_ref().unwrap();
+            let key = CleanupExecutionKey {
+                agent_id: AgentId::new("55"),
+                execution_generation: Some(generation),
+                spawn_incarnation_id: Some(incarnation),
+            };
+            workspace_removal::unlink_git_workspace(
+                roots, wt.strip_prefix(roots.worktrees.path()).unwrap(), Some(&binding),
+                None, None, Some(&key),
+            ).unwrap();
+            assert!(!wt.exists());
+            assert_eq!(std::fs::read(sibling.join("dirty")).unwrap(), b"keep me");
+            assert_eq!(std::fs::read_dir(bare.join("worktrees")).unwrap().count(), 1);
+            let resolved = roots.repo_store.lookup(&binding).unwrap().unwrap();
+            roots.repo_store.verify_workspace(&resolved, &sibling).unwrap();
+        }
     }
 
     /// SECURITY: a path outside `<repos_dir>/worktrees/` is rejected with an
@@ -18600,6 +18762,10 @@ esac
             let err = engine
                 .handle_command(Command::RemoveWorktree {
                     repo_url,
+                    verified_owner: with_url.then(|| crate::types::VerifiedRepoOwner {
+                        provider: crate::types::GitProviderKind::Gitlab,
+                        forge_origin: "https://example.com".into(), repository_id: "55".into(),
+                    }),
                     worktree_path: victim.to_str().unwrap().to_string(),
                     expected_agent_id: None,
                     expected_execution_generation: None,
@@ -18640,6 +18806,7 @@ esac
         let err = engine
             .handle_command(Command::RemoveWorktree {
                 repo_url: None,
+                verified_owner: None,
                 worktree_path: link.to_str().unwrap().to_string(),
                 expected_agent_id: None,
                 expected_execution_generation: None,
@@ -18683,6 +18850,7 @@ esac
         let err = engine
             .handle_command(Command::RemoveWorktree {
                 repo_url: None,
+                verified_owner: None,
                 worktree_path: decoy.to_string_lossy().into_owned(),
                 expected_agent_id: None,
                 expected_execution_generation: None,
@@ -18722,6 +18890,7 @@ esac
         let err = engine
             .handle_command(Command::RemoveWorktree {
                 repo_url: None,
+                verified_owner: None,
                 worktree_path: not_a_dir.to_string_lossy().into_owned(),
                 expected_agent_id: None,
                 expected_execution_generation: None,
@@ -18753,6 +18922,7 @@ esac
         engine
             .handle_command(Command::RemoveWorktree {
                 repo_url: None,
+                verified_owner: None,
                 worktree_path: wt.to_string_lossy().into_owned(),
                 expected_agent_id: None,
                 expected_execution_generation: None,
@@ -18790,6 +18960,7 @@ esac
             let inventory = engine
                 .handle_command(Command::ListWorktrees {
                     repo_url: None,
+                    verified_owner: None,
                     include_sizes: false,
                     page_size: 512,
                     cursor: None,
@@ -18807,6 +18978,7 @@ esac
             engine
                 .handle_command(Command::RemoveWorktree {
                     repo_url: None,
+                    verified_owner: None,
                     worktree_path: entry["path"].as_str().unwrap().to_owned(),
                     expected_agent_id: None,
                     expected_execution_generation: None,
@@ -18839,6 +19011,7 @@ esac
         engine
             .handle_command(Command::RemoveWorktree {
                 repo_url: None,
+                verified_owner: None,
                 worktree_path: vanished.to_string_lossy().into_owned(),
                 expected_agent_id: None,
                 expected_execution_generation: None,
@@ -18857,6 +19030,7 @@ esac
         engine
             .handle_command(Command::RemoveWorktree {
                 repo_url: None,
+                verified_owner: None,
                 worktree_path: vanished2.to_string_lossy().into_owned(),
                 expected_agent_id: Some(AgentId::new("222")),
                 expected_execution_generation: Some(1),
@@ -18878,6 +19052,7 @@ esac
         let err = engine
             .handle_command(Command::RemoveWorktree {
                 repo_url: None,
+                verified_owner: None,
                 worktree_path: root.to_str().unwrap().to_string(),
                 expected_agent_id: None,
                 expected_execution_generation: None,
@@ -19544,6 +19719,31 @@ esac
             .unwrap()
             .unwrap();
         serde_json::from_value(page["entries"].clone()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn linked_conflict_blocks_scratch_and_enclosing_retained_cleanup() {
+        let f = SupersedeFixture::new("4709").await;
+        f.retire(0, true).await;
+        let unexplained = f.worktree.join("unexplained-checkout");
+        std::fs::create_dir_all(unexplained.join(".git")).unwrap();
+        std::fs::write(unexplained.join("dirty"), b"keep me").unwrap();
+        let direct = f.engine.handle_command(Command::RemoveWorktree {
+            repo_url: None,
+            verified_owner: None,
+            worktree_path: f.worktree.to_str().unwrap().to_owned(),
+            expected_agent_id: None,
+            expected_execution_generation: None,
+            expected_spawn_incarnation_id: None,
+        }).await;
+        assert!(direct.is_err());
+        let entry = retained_inventory(&f.engine).await.into_iter()
+            .find(|e| matches!(e, crate::types::RetainedEntry::Workspace { .. }))
+            .unwrap();
+        let retained = f.engine.reconcile_retained(entry, crate::types::RetainedScope::Agent).await;
+        assert!(retained.is_err());
+        assert_eq!(std::fs::read(unexplained.join("dirty")).unwrap(), b"keep me");
+        assert!(f.agent_dir().exists());
     }
 
     #[tokio::test]
@@ -21153,6 +21353,9 @@ esac
             std::fs::write(replacement.join("keep"), b"private").unwrap();
             let cleanup = FreshAgentRoots {
                 agent_id: "1".into(),
+                repo_store: Arc::new(repo::RepoStore::open(
+                    crate::safe_remove::PinnedRoot::admit(repos.path(), false).unwrap()
+                ).unwrap()),
                 agents: agents.clone(),
                 agent_root: root.clone(),
                 runtime_private,
@@ -21754,6 +21957,7 @@ esac
         let remove = engine
             .handle_command(Command::RemoveWorktree {
                 repo_url: None,
+                verified_owner: None,
                 worktree_path: wt.to_string_lossy().into_owned(),
                 expected_agent_id: Some(agent_id.clone()),
                 expected_execution_generation: Some(1),
@@ -23243,6 +23447,7 @@ esac
             let error = engine
                 .handle_command(Command::RemoveWorktree {
                     repo_url: None,
+                    verified_owner: None,
                     worktree_path: scratch.display().to_string(),
                     expected_agent_id: owner,
                     expected_execution_generation: generation,
@@ -24585,6 +24790,7 @@ esac
             engine.durable_store.clone(),
             engine.signal_tx.snapshots.clone(),
             engine.cleanup_roots.clone(),
+            engine.repo_locks.clone(),
             agent_id.clone(),
             Some(7),
             None,
@@ -26897,7 +27103,7 @@ esac
     #[tokio::test]
     async fn list_worktrees_returns_camel_case_result_in_ack() {
         let repos = tempfile::tempdir().unwrap();
-        let live_meta = repos.path().join("bare.git").join("worktrees").join("7");
+        let live_meta = repos.path().join("metadata").join("worktrees").join("7");
         std::fs::create_dir_all(&live_meta).unwrap();
 
         let wt_a = repos.path().join("worktrees").join("repo-a").join("7");
@@ -26916,6 +27122,7 @@ esac
         let result = engine
             .handle_command(Command::ListWorktrees {
                 repo_url: None,
+                verified_owner: None,
                 include_sizes: true,
                 page_size: 512,
                 cursor: None,
@@ -26977,6 +27184,7 @@ esac
         let value = engine
             .handle_command(Command::ListWorktrees {
                 repo_url: None,
+                verified_owner: None,
                 include_sizes: false,
                 page_size: 1,
                 cursor: None,
@@ -27012,6 +27220,7 @@ esac
         let value = engine
             .handle_command(Command::ListWorktrees {
                 repo_url: None,
+                verified_owner: None,
                 include_sizes: false,
                 page_size: 512,
                 cursor: None,
@@ -27046,6 +27255,7 @@ esac
         let err = engine
             .handle_command(Command::ListWorktrees {
                 repo_url: None,
+                verified_owner: None,
                 include_sizes: true,
                 page_size: 512,
                 cursor: None,
