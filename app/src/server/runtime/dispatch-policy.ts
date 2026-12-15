@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { SessionSupersededError } from "./session-superseded-error";
 import { defineDispatchPolicy } from "./dispatch-policy-registry";
+export const REMOTE_HOOK_DISPATCH_POLICY = "git-remote-hook-v1";
+
 export type { DispatchPolicy } from "./dispatch-policy-schema";
 export {
   defineDispatchPolicy,

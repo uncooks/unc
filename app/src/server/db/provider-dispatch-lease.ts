@@ -509,3 +509,103 @@ export async function providerDispatchSignal(
   if (remainingMs === undefined || remainingMs <= 0) throw new ProviderDispatchLeaseExpired();
   return AbortSignal.timeout(Math.max(1, Math.floor(remainingMs)));
 }
+
+type RemoteHookLeaseOwner = Extract<
+  ProviderDispatchOwner,
+  { kind: "hook_cleanup" | "webhook_registration" }
+>;
+
+function remoteHookLeaseTable(owner: RemoteHookLeaseOwner) {
+  return owner.kind === "hook_cleanup" ? projectHookCleanups : projectWebhookRegistrations;
+}
+
+/** The caller holds the exact remote journal and admission locks. Legacy helpers cannot admit these rows. */
+export async function beginRemoteHookDispatchLease(
+  tx: Tx,
+  owner: RemoteHookLeaseOwner,
+  scope: { accountId: string; projectId: string | null },
+  budgetMs: number,
+): Promise<ProviderDispatchLease> {
+  const table = remoteHookLeaseTable(owner);
+  const result = await tx.execute<{ startedAt: string; deadlineAt: string }>(sql`
+    WITH timing AS MATERIALIZED (
+      SELECT greatest(clock_timestamp(), provider_dispatch_started_at + interval '1 microsecond') AS start
+      FROM ${table} WHERE id=${owner.id} AND remote_id IS NOT NULL
+    )
+    SELECT to_char(timing.start AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "startedAt",
+      to_char((timing.start + (${budgetMs} * interval '1 millisecond'))
+        AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "deadlineAt" FROM timing
+  `);
+  const timing = result.rows[0];
+  if (!timing) throw new ProviderDispatchLeaseExpired();
+  const started = sql`${timing.startedAt}::timestamptz`;
+  const until = sql`greatest(provider_dispatch_lease_until, ${timing.deadlineAt}::timestamptz +
+    (${PROVIDER_DISPATCH_MARGIN_MS} * interval '1 millisecond'))`;
+  const row = sql`id=${owner.id} AND remote_id IS NOT NULL`;
+  if (owner.kind === "hook_cleanup") {
+    await tx
+      .update(projectHookCleanups)
+      .set({ providerDispatchStartedAt: started, providerDispatchLeaseUntil: until })
+      .where(row);
+  } else {
+    await tx
+      .update(projectWebhookRegistrations)
+      .set({ providerDispatchStartedAt: started, providerDispatchLeaseUntil: until })
+      .where(row);
+  }
+  return { owner, ...scope, ...timing };
+}
+
+/**
+ * Consume one logical admission in a committed transaction before the physical
+ * send. A repeated relay descriptor cannot consume it again, including if
+ * the subsequent transaction fails after socket I/O. The high-water is unchanged.
+ */
+export async function consumeRemoteHookDispatchLease(
+  tx: Tx,
+  owner: RemoteHookLeaseOwner,
+  lease: ProviderDispatchLease,
+  callBudgetMs: number,
+): Promise<ProviderDispatchLease> {
+  const started = sql`greatest(clock_timestamp(), provider_dispatch_started_at + interval '1 microsecond')`;
+  const row = sql`id=${owner.id} AND remote_id IS NOT NULL
+    AND provider_dispatch_started_at=${lease.startedAt}::timestamptz
+    AND ${remoteHookLeaseBudget(lease, callBudgetMs)}`;
+  const utc = sql<string>`to_char(provider_dispatch_started_at AT TIME ZONE 'UTC',
+      'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
+  const [next] =
+    owner.kind === "hook_cleanup"
+      ? await tx
+          .update(projectHookCleanups)
+          .set({ providerDispatchStartedAt: started })
+          .where(row)
+          .returning({ startedAt: utc })
+      : await tx
+          .update(projectWebhookRegistrations)
+          .set({ providerDispatchStartedAt: started })
+          .where(row)
+          .returning({ startedAt: utc });
+  if (!next) throw new ProviderDispatchLeaseExpired();
+  return { ...lease, ...next };
+}
+
+function remoteHookLeaseBudget(lease: ProviderDispatchLease, callBudgetMs: number) {
+  return sql`provider_dispatch_lease_until >= ${lease.deadlineAt}::timestamptz +
+    (${PROVIDER_DISPATCH_MARGIN_MS} * interval '1 millisecond')
+    AND clock_timestamp() + (${callBudgetMs} * interval '1 millisecond') < ${lease.deadlineAt}::timestamptz`;
+}
+
+export async function assertConsumedRemoteHookDispatchLease(
+  tx: Tx,
+  owner: RemoteHookLeaseOwner,
+  lease: ProviderDispatchLease,
+  callBudgetMs: number,
+): Promise<void> {
+  const table = remoteHookLeaseTable(owner);
+  const result = await tx.execute(sql`
+    SELECT id FROM ${table} WHERE id=${owner.id} AND remote_id IS NOT NULL
+      AND provider_dispatch_started_at=${lease.startedAt}::timestamptz
+      AND ${remoteHookLeaseBudget(lease, callBudgetMs)}
+  `);
+  if (!result.rows.length) throw new ProviderDispatchLeaseExpired();
+}

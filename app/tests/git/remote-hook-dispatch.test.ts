@@ -1,0 +1,405 @@
+import { and, eq, sql } from "drizzle-orm";
+import { describe, expect, it, vi } from "vitest";
+import { gitTokenBinding } from "@/lib/sealed-secret";
+import {
+  accountIntegrations,
+  projectGitRemotes,
+  projectHookCleanups,
+  projects,
+  projectWebhookRegistrations,
+  remoteHookReconciles,
+  secrets,
+} from "@/server/db/schema";
+import { patSecretTimestamp } from "@/server/git/pat-storage";
+import { remoteHookDispatch } from "@/server/git/remote-hook-dispatch";
+import type {
+  RemoteHookCleanupFence,
+  RemoteHookRegistrationFence,
+} from "@/server/git/remote-hook-contracts";
+import { insertProjectRemote } from "@/server/git/project-remotes";
+import { repositoryCoordinates } from "@/server/git/repo-url";
+import { SECRET_NAMES, putSealedSecret } from "@/server/kbs/secrets-store";
+import { authorityForRuntime, markRuntimeReady } from "@/server/runtime/connection";
+import * as commands from "@/server/runtime/commands";
+import { executeDispatchPolicy } from "@/server/runtime/dispatch-policy";
+import {
+  controlPlaneToRuntimeMessageSchema,
+  HOOK_CALLBACK_MISMATCH,
+  REPOSITORY_BOUND_HOOKS_CAPABILITY,
+  RUNTIME_PROTOCOL_VERSION,
+  type ProviderOperation,
+} from "@/server/runtime/protocol";
+import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
+import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { signalEnvelope } from "../helpers/runtime-signal";
+import WebSocket from "../helpers/runtime-test-websocket";
+import { checkedSpyOn } from "../helpers/runtime-command-mocks";
+import { socketOwnerTestReplicas } from "../helpers/replica";
+import { newWireCommandId } from "@/server/runtime/command-id";
+import { socketCheckpoint, startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
+import { seedAccount, sealTestSecret, unverifiedPat } from "../helpers/secrets";
+
+describe("remote hook dispatch", () => {
+  it.each(["github", "gitlab"] as const)(
+    "fences bound hook traffic for %s on the socket and on policy replay",
+    async (provider) => {
+      const { db, pglite } = await createTestDatabase();
+      const server = await startRuntimeWsTestServer();
+      const originalTransport = commands.sendRuntimeCommand;
+      const transport = checkedSpyOn(commands, "sendRuntimeCommand");
+      let replicas: Awaited<ReturnType<typeof socketOwnerTestReplicas>> | undefined;
+      try {
+        const accountId = crypto.randomUUID();
+        const projectId = crypto.randomUUID();
+        const origin = provider === "github" ? "https://github.com" : "https://gitlab.example";
+        await seedAccount(db, { id: accountId, slug: accountId });
+        await db.insert(projects).values({ id: projectId, accountId, slug: "hooks" });
+        const coordinate = (name: string) => repositoryCoordinates(`${origin}/team/${name}`);
+        const left = coordinate("left");
+        const right = coordinate("right");
+        const refs = await db.transaction(async (tx) => {
+          const rows = [];
+          for (const [repo, forgeRepoId] of [
+            [left, "11"],
+            [right, "12"],
+          ] as const) {
+            const row = await insertProjectRemote(tx, {
+              accountId,
+              projectId,
+              repoUrl: repo.repoUrl,
+              name: `repo-${forgeRepoId}`,
+              gitProvider: provider,
+              origin,
+              state: "attached",
+              forgeRepoId,
+              defaultBranch: "main",
+            });
+            rows.push({ accountId, projectId, remoteId: row.id });
+          }
+          return rows;
+        });
+        const [a, b] = refs;
+        if (!a || !b) throw new Error("Missing test remotes");
+        const pat = unverifiedPat(accountId);
+        const config = { ...pat.config, provider, origin };
+        await db.insert(accountIntegrations).values({
+          ...pat,
+          accessMode: "all_projects",
+          config,
+        });
+        await putSealedSecret(db, {
+          accountId,
+          scope: "account",
+          scopeId: pat.id,
+          name: SECRET_NAMES.gitPatToken,
+          ...(await sealTestSecret(db, accountId, "bound-hook-pat", gitTokenBinding(origin))),
+        });
+        const [slot] = await db
+          .select({ id: secrets.id, updatedAt: patSecretTimestamp() })
+          .from(secrets)
+          .where(eq(secrets.scopeId, pat.id));
+        if (!slot) throw new Error("Missing test credential");
+        const verifiedAt = new Date().toISOString();
+        await db
+          .update(accountIntegrations)
+          .set({
+            config: { ...config, verifiedSecret: slot },
+            coverage: [
+              { forgeRepoId: "11", repoUrl: left.repoUrl, repoUrlKey: left.repoUrlKey, verifiedAt },
+              {
+                forgeRepoId: "12",
+                repoUrl: right.repoUrl,
+                repoUrlKey: right.repoUrlKey,
+                verifiedAt,
+              },
+            ],
+          })
+          .where(eq(accountIntegrations.id, pat.id));
+        const [pa, pb] = await Promise.all([
+          remoteHookDispatch.prepare(db, a),
+          remoteHookDispatch.prepare(db, b),
+        ]);
+        const { runtimeId, apiKey } = await createTestRuntime(db, { accountId });
+        const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws/runtime`);
+        await new Promise<void>((resolve, reject) => {
+          ws.once("open", resolve);
+          ws.once("error", reject);
+        });
+        ws.send(
+          JSON.stringify(
+            signalEnvelope({
+              type: "Handshake",
+              store: { encrypted: false, tokenKid: null },
+              connectionId: crypto.randomUUID(),
+              runtimeId,
+              apiKey,
+              version: "test",
+              availableAdapters: [],
+              capabilities: [REPOSITORY_BOUND_HOOKS_CAPABILITY],
+            }),
+          ),
+        );
+        await ws.waitForAdmission();
+        const authority = authorityForRuntime(runtimeId);
+        if (!authority) throw new Error("Missing test socket");
+        markRuntimeReady(runtimeId, authority.connectionId, authority.activeConnectionSeq);
+
+        let reply: Record<string, object | boolean | null> = { ok: true, value: { id: "17" } };
+        const received: ProviderOperation[] = [];
+        ws.on("message", (raw) => {
+          const frame = controlPlaneToRuntimeMessageSchema.safeParse(
+            JSON.parse(
+              Buffer.isBuffer(raw)
+                ? raw.toString("utf8")
+                : Array.isArray(raw)
+                  ? Buffer.concat(raw).toString("utf8")
+                  : Buffer.from(raw).toString("utf8"),
+            ),
+          );
+          if (!frame.success || frame.data.command.type !== "ProviderOp") return;
+          received.push(frame.data.command.op);
+          ws.send(
+            JSON.stringify({
+              v: RUNTIME_PROTOCOL_VERSION,
+              kind: "commandAck",
+              commandId: frame.data.commandId,
+              accepted: true,
+              result: reply,
+            }),
+          );
+        });
+
+        const callback = {
+          route: "remote" as const,
+          url: `https://control.test/api/webhooks/${projectId}/${a.remoteId}`,
+        };
+        const restore = { claimToken: crypto.randomUUID(), demandGeneration: 7, marker: null };
+        const fence: RemoteHookRegistrationFence = {
+          kind: "registration",
+          target: pa.target,
+          callback,
+          attemptId: crypto.randomUUID(),
+          expectedHookId: null,
+          expectedInstalledGeneration: null,
+          credentialWitness: pa.credentialWitness,
+          restore,
+        };
+        await db.insert(remoteHookReconciles).values({
+          remoteId: a.remoteId,
+          projectId,
+          claimToken: restore.claimToken,
+          demandGeneration: 8,
+          claimUntil: sql`clock_timestamp() + interval '2 minutes'`,
+        });
+        await db.insert(projectWebhookRegistrations).values({
+          id: fence.attemptId,
+          projectId,
+          remoteId: a.remoteId,
+          forgeRepoId: "11",
+          repoUrl: left.repoUrl,
+          provider,
+          callbackUrl: callback.url,
+          state: "creating",
+          credentialWitness: { ...fence.credentialWitness, restore },
+        });
+        const register = {
+          type: "registerWebhook" as const,
+          expectedRepositoryId: "11",
+          webhookUrl: callback.url,
+          secret: "token-secret",
+          ...(provider === "gitlab"
+            ? {
+                registrationId: fence.attemptId,
+                deferActivation: true,
+                signingSecret: "signing-secret",
+              }
+            : {}),
+        };
+        await expect(
+          remoteHookDispatch.send(db, { fence, operation: register }),
+        ).rejects.toMatchObject({
+          mutationUnsent: true,
+        });
+        await db
+          .update(remoteHookReconciles)
+          .set({ demandGeneration: 7 })
+          .where(eq(remoteHookReconciles.remoteId, a.remoteId));
+        await expect(
+          remoteHookDispatch.send(db, {
+            fence: { ...fence, restore: undefined },
+            operation: register,
+          }),
+        ).rejects.toMatchObject({ mutationUnsent: true });
+        await expect(
+          remoteHookDispatch.send(db, {
+            fence: { ...fence, target: pb.target },
+            operation: { ...register, expectedRepositoryId: "12" },
+          }),
+        ).rejects.toMatchObject({ mutationUnsent: true });
+        const relay = await socketOwnerTestReplicas(db, runtimeId);
+        replicas = relay;
+        await vi.waitFor(() => {
+          expect(relay.caller.remote(runtimeId)?.connectionId).toBe(authority.connectionId);
+        });
+        // Exercise the real relay request parser and physical socket guard for
+        // GitLab. GitHub traverses the same policy on the local socket.
+        if (provider === "gitlab") {
+          transport.mockImplementationOnce(
+            (id, command, timeoutMs, session, commandId, before, dispatchFence) =>
+              relay.caller.send({
+                runtimeId: id,
+                message: {
+                  v: RUNTIME_PROTOCOL_VERSION,
+                  kind: "command",
+                  commandId: commandId ?? newWireCommandId(),
+                  command,
+                },
+                timeoutMs: timeoutMs ?? 5_000,
+                requiredCapabilities: [],
+                authority: session,
+                beforeDispatch: before,
+                dispatchFence,
+              }),
+          );
+        }
+        await expect(remoteHookDispatch.send(db, { fence, operation: register })).resolves.toEqual({
+          id: "17",
+        });
+        expect(received).toEqual([register]);
+
+        const call = transport.mock.lastCall;
+        const policy = call?.[6]?.policy;
+        const command = call?.[1];
+        if (!policy || command?.type !== "ProviderOp")
+          throw new Error("Missing dispatch descriptor");
+        const replay = vi.fn();
+        await expect(
+          executeDispatchPolicy(
+            {
+              db,
+              authority,
+              command: {
+                ...command,
+                op: { ...register, webhookUrl: callback.url + "/other" },
+              },
+            },
+            policy,
+            replay,
+          ),
+        ).rejects.toMatchObject({ mutationUnsent: true });
+        await expect(
+          executeDispatchPolicy({ db, authority, command }, policy, replay),
+        ).rejects.toMatchObject({
+          name: "ProviderDispatchLeaseExpired",
+        });
+        await expect(
+          relay.caller.send({
+            runtimeId,
+            authority,
+            requiredCapabilities: [],
+            timeoutMs: 5_000,
+            message: {
+              v: RUNTIME_PROTOCOL_VERSION,
+              kind: "command",
+              commandId: newWireCommandId(),
+              command,
+            },
+          }),
+        ).rejects.toMatchObject({ name: "CommandNotDispatchedError" });
+        expect(replay).not.toHaveBeenCalled();
+
+        const cleanup: RemoteHookCleanupFence = {
+          kind: "cleanup",
+          target: pb.target,
+          credentialWitness: pb.credentialWitness,
+          cleanupId: crypto.randomUUID(),
+          claimToken: crypto.randomUUID(),
+          deletionRequestId: null,
+          callback: {
+            route: "remote",
+            url: `https://control.test/api/webhooks/${projectId}/${b.remoteId}`,
+          },
+        };
+        await db
+          .update(projectGitRemotes)
+          .set({ state: "retiring" })
+          .where(
+            and(eq(projectGitRemotes.id, b.remoteId), eq(projectGitRemotes.accountId, accountId)),
+          );
+        await db.insert(projectHookCleanups).values({
+          id: cleanup.cleanupId,
+          accountId,
+          projectId,
+          remoteProjectId: projectId,
+          remoteId: b.remoteId,
+          forgeRepoId: "12",
+          repoUrl: right.repoUrl,
+          provider,
+          hookId: "17",
+          callbackUrl: cleanup.callback.url,
+          credentialWitness: cleanup.credentialWitness,
+          claimToken: cleanup.claimToken,
+          claimUntil: sql`clock_timestamp() + interval '2 minutes'`,
+        });
+        const del = {
+          type: "deleteWebhook" as const,
+          expectedRepositoryId: "12",
+          webhookId: "17",
+          webhookUrl: cleanup.callback.url,
+        };
+        transport.mockImplementationOnce(async (...args) => {
+          await db
+            .update(projectHookCleanups)
+            .set({ claimToken: crypto.randomUUID() })
+            .where(eq(projectHookCleanups.id, cleanup.cleanupId));
+          return originalTransport(...args);
+        });
+        await expect(
+          remoteHookDispatch.send(db, { fence: cleanup, operation: del }),
+        ).rejects.toMatchObject({
+          mutationUnsent: true,
+        });
+        await socketCheckpoint(ws);
+        expect(received).toEqual([register]);
+        await db
+          .update(projectHookCleanups)
+          .set({
+            claimToken: cleanup.claimToken,
+            providerDispatchLeaseUntil: sql`clock_timestamp() - interval '1 second'`,
+          })
+          .where(eq(projectHookCleanups.id, cleanup.cleanupId));
+        await db
+          .update(accountIntegrations)
+          .set({ accessRevision: 7 })
+          .where(eq(accountIntegrations.id, pat.id));
+        reply = {
+          ok: false,
+          error: { class: "invalid", message: HOOK_CALLBACK_MISMATCH, unsent: true },
+        };
+        await expect(
+          remoteHookDispatch.send(db, { fence: cleanup, operation: del }),
+        ).rejects.toMatchObject({
+          errorClass: "invalid",
+          message: HOOK_CALLBACK_MISMATCH,
+          mutationUnsent: true,
+        });
+        expect(received.at(-1)).toEqual({
+          type: "deleteWebhook",
+          webhookId: "17",
+          url: cleanup.callback.url,
+          expectedRepositoryId: "12",
+        });
+        const [renewed] = await db
+          .select({ witness: projectHookCleanups.credentialWitness })
+          .from(projectHookCleanups)
+          .where(eq(projectHookCleanups.id, cleanup.cleanupId));
+        expect(renewed?.witness).toMatchObject({ integrationId: pat.id, accessRevision: 7 });
+      } finally {
+        transport.mockRestore();
+        await replicas?.close();
+        await server.close();
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+});
