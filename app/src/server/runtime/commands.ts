@@ -238,6 +238,7 @@ export interface GitConfigInput {
   coverageFence?: CoverageFence | null;
   expiresAt?: Date | null;
   credentialProjectId?: string;
+  remoteCredential?: import("@/server/git/remote-credentials").ExecutionFetchCredentialWitness;
 }
 
 /**
@@ -261,6 +262,7 @@ export interface LinkedRepoInput {
   coverageFence?: CoverageFence | null;
   expiresAt?: Date | null;
   credentialProjectId?: string;
+  remoteCredential?: import("@/server/git/remote-credentials").ExecutionFetchCredentialWitness;
 }
 
 export function spawnAgentCommand(opts: {
@@ -362,6 +364,7 @@ function wireGitConfig(gitConfig: GitConfigInput) {
   delete wire.coverageFence;
   delete wire.expiresAt;
   delete wire.credentialProjectId;
+  delete wire.remoteCredential;
   return wire;
 }
 
@@ -371,6 +374,7 @@ function wireLinkedRepo(repo: LinkedRepoInput) {
   delete wire.coverageFence;
   delete wire.expiresAt;
   delete wire.credentialProjectId;
+  delete wire.remoteCredential;
   return wire;
 }
 

@@ -1,15 +1,29 @@
 import { TRPCError } from "@trpc/server";
-import { eq, desc, sql } from "drizzle-orm";
+import { eq, desc, sql, and, type SQLWrapper } from "drizzle-orm";
+import { isDeepStrictEqual } from "node:util";
 import { normalizeBranchName } from "@/lib/git-ref";
 import {
   agents,
   taskEffects,
   taskSubscriptions,
+  projects,
   projectGitRemotes as remotes,
   type tasks,
 } from "@/server/db/schema";
 import type { Tx } from "@/server/task-state/tx";
-import { matchesClone } from "./legacy-authority";
+import type { AppDbOrTx } from "@/server/runtime/session-authority";
+import { legacyOriginId, matchesClone } from "./legacy-authority";
+import { defaultProjectRemote, readProjectRemote } from "./project-remotes";
+import { remoteConnections, type RemoteRef } from "./remote-connection";
+import { effectiveGitRepoUrl, sameRepositoryUrl } from "./repo-url";
+import { RepoNotReadyError } from "./repo-not-ready";
+import {
+  canonicalVerifiedForgeOrigin,
+  executionGitRepository,
+  verifiedRepositoryOwnerSchema,
+  type VerifiedRepositoryOwner,
+} from "./verified-repository-owner";
+import type { AgentExecutionRepo } from "@/server/db/schema";
 
 /** Read under the creation/setup root's project share lock. No rows means pre-cutover. */
 export async function taskRepositoryMode(tx: Tx, projectId: string) {
@@ -29,6 +43,254 @@ export class TaskRepositoryUnavailable extends TRPCError {
       message: "Task repository or base branch is unavailable",
     });
   }
+}
+
+export class TaskRepositoryExecutionHeld extends TRPCError {
+  constructor() {
+    super({
+      code: "PRECONDITION_FAILED",
+      message: "Pinned task repositories require upgraded Git consumers",
+    });
+  }
+}
+
+/** Enabled only after the offline checks and coordinated consumer cutover. */
+export function taskRepositoryExecutionEnabled(): boolean {
+  return process.env.UNC_TASK_REPOSITORY_EXECUTION === "1";
+}
+
+/** Keeps the legacy effect lane from claiming work that requires converted Git. */
+export function legacyTaskRepositoryLaunchAllowedSql(taskId: SQLWrapper) {
+  return sql<boolean>`NOT EXISTS (
+    SELECT 1 FROM tasks pin WHERE pin.id = ${taskId} AND (
+      pin.remote_id IS NOT NULL OR (
+        (pin.delivery_code = 'required' OR pin.code_target IS NOT NULL)
+        AND EXISTS (SELECT 1 FROM project_git_remotes r WHERE r.project_id = pin.project_id)
+      )
+    )
+  )`;
+}
+
+/** @public Shared claim/demand gate; validated selection still owns each converted send. */
+export function taskRepositoryLaunchAllowedSql(taskId: SQLWrapper) {
+  return taskRepositoryExecutionEnabled()
+    ? sql<boolean>`true`
+    : legacyTaskRepositoryLaunchAllowedSql(taskId);
+}
+
+export type TaskExecutionRepositoryInput = Pick<
+  typeof tasks.$inferSelect,
+  "id" | "projectId" | "remoteId" | "baseBranch" | "deliveryCode" | "codeTarget"
+>;
+type ExecutionProject = Pick<typeof projects.$inferSelect, "id" | "accountId" | "repoUrl">;
+
+export interface PinnedExecutionRepository {
+  kind: "pinned";
+  ref: RemoteRef;
+  remoteName: string;
+  savedUrl: string;
+  repoUrl: string;
+  verifiedOwner: VerifiedRepositoryOwner;
+  baseBranch: string;
+  remoteDefaultBranch: string;
+  taskWitness?: Pick<TaskExecutionRepositoryInput, "id" | "deliveryCode" | "codeTarget">;
+}
+
+export type TaskExecutionRepository =
+  | { kind: "legacy" }
+  | { kind: "scratch" }
+  | PinnedExecutionRepository;
+
+type Remote = NonNullable<Awaited<ReturnType<typeof readProjectRemote>>>;
+
+function pinnedRepository(row: Remote, baseBranch: string): PinnedExecutionRepository {
+  const parsed = normalizeBranchName(baseBranch);
+  const owner = verifiedRepositoryOwnerSchema.safeParse({
+    provider: row.gitProvider,
+    forgeOrigin: row.origin,
+    repositoryId: row.forgeRepoId,
+  });
+  if (row.state !== "attached" || !owner.success || !parsed.ok || parsed.value !== baseBranch)
+    throw new TaskRepositoryUnavailable();
+  const repoUrl = effectiveGitRepoUrl(row.repoUrl);
+  if (canonicalVerifiedForgeOrigin(repoUrl, owner.data.provider) !== owner.data.forgeOrigin)
+    throw new TaskRepositoryUnavailable();
+  return {
+    kind: "pinned",
+    ref: { accountId: row.accountId, projectId: row.projectId, remoteId: row.id },
+    remoteName: row.name,
+    savedUrl: row.repoUrl,
+    repoUrl,
+    verifiedOwner: owner.data,
+    baseBranch,
+    remoteDefaultBranch: row.defaultBranch,
+  };
+}
+
+export async function projectHasRepositoryRows(db: AppDbOrTx, projectId: string): Promise<boolean> {
+  const [row] = await db
+    .select({ id: remotes.id })
+    .from(remotes)
+    .where(eq(remotes.projectId, projectId))
+    .limit(1);
+  return row !== undefined;
+}
+
+async function executionProject(db: AppDbOrTx, projectId: string, project?: ExecutionProject) {
+  if (project?.id === projectId) return project;
+  const [row] = await db
+    .select({ id: projects.id, accountId: projects.accountId, repoUrl: projects.repoUrl })
+    .from(projects)
+    .where(eq(projects.id, projectId))
+    .limit(1);
+  if (!row) throw new TaskRepositoryUnavailable();
+  return row;
+}
+
+/** Existing work supplies its own pair. Defaults are never read to repair it. */
+export async function readTaskExecutionRepository(
+  db: AppDbOrTx,
+  task: TaskExecutionRepositoryInput,
+  project?: ExecutionProject,
+): Promise<TaskExecutionRepository> {
+  const target = task.codeTarget;
+  const needsGit = target !== null || task.deliveryCode === "required";
+  if (task.remoteId === null) {
+    if (!needsGit) return { kind: "scratch" };
+    const owner = await executionProject(db, task.projectId, project);
+    if (await projectHasRepositoryRows(db, task.projectId)) {
+      if (!taskRepositoryExecutionEnabled()) throw new TaskRepositoryExecutionHeld();
+      throw new TaskRepositoryUnavailable();
+    }
+    if (taskRepositoryExecutionEnabled() && (owner.repoUrl !== null || target !== null))
+      throw new TaskRepositoryUnavailable();
+    return { kind: "legacy" };
+  }
+  if (!taskRepositoryExecutionEnabled()) throw new TaskRepositoryExecutionHeld();
+  if (!needsGit || !task.baseBranch) throw new TaskRepositoryUnavailable();
+  const owner = await executionProject(db, task.projectId, project);
+  const row = await readProjectRemote(db, {
+    accountId: owner.accountId,
+    projectId: owner.id,
+    id: task.remoteId,
+  });
+  if (!row) throw new TaskRepositoryUnavailable();
+  const selected = pinnedRepository(row, task.baseBranch);
+  if (
+    target &&
+    (target.baseBranch !== task.baseBranch ||
+      !matchesClone(row, target.repository.repoUrl, target.repository.provider) ||
+      (target.repository.forgeRepoId === null
+        ? row.id !== legacyOriginId(ownerForRemote(row))
+        : target.repository.forgeRepoId !== selected.verifiedOwner.repositoryId))
+  )
+    throw new TaskRepositoryUnavailable();
+  return {
+    ...selected,
+    taskWitness: { id: task.id, deliveryCode: task.deliveryCode, codeTarget: task.codeTarget },
+  };
+}
+
+function ownerForRemote(row: Remote) {
+  return { accountId: row.accountId, projectId: row.projectId };
+}
+
+/** @public Caller already owns project SHARE and the current task row. */
+export async function assertLockedTaskExecutionRepository(
+  tx: Tx,
+  lockedTask: TaskExecutionRepositoryInput,
+  prepared: TaskExecutionRepository,
+  project?: ExecutionProject,
+) {
+  const current = await readTaskExecutionRepository(tx, lockedTask, project);
+  if (!isDeepStrictEqual(current, prepared))
+    throw new TRPCError({ code: "CONFLICT", message: "Task repository changed; reload and retry" });
+  return current;
+}
+
+/** New advisory checkout only; retained advisory work must use its frozen evidence. */
+export async function readProjectDefaultExecutionRepository(
+  db: AppDbOrTx,
+  project: ExecutionProject,
+): Promise<TaskExecutionRepository> {
+  const owner = { accountId: project.accountId, projectId: project.id };
+  const row = await defaultProjectRemote(db, owner);
+  if (row) {
+    if (!taskRepositoryExecutionEnabled()) throw new TaskRepositoryExecutionHeld();
+    return pinnedRepository(row, row.defaultBranch);
+  }
+  if (await projectHasRepositoryRows(db, project.id)) return { kind: "scratch" };
+  if (taskRepositoryExecutionEnabled() && project.repoUrl !== null)
+    throw new TaskRepositoryUnavailable();
+  return { kind: "legacy" };
+}
+
+export function pinnedRepositoryMatchesSnapshot(
+  selected: PinnedExecutionRepository,
+  snapshot: AgentExecutionRepo,
+): boolean {
+  const owner = executionGitRepository(snapshot)?.verifiedOwner;
+  if (snapshot.kind !== "git" || snapshot.projectId !== selected.ref.projectId || !owner)
+    return false;
+  return (
+    isDeepStrictEqual(owner, selected.verifiedOwner) &&
+    sameRepositoryUrl(snapshot.repoUrl, selected.savedUrl, owner.provider) &&
+    snapshot.effectiveRepoUrl === effectiveGitRepoUrl(snapshot.repoUrl)
+  );
+}
+
+/** Find a retained advisory checkout by immutable owner and saved route, never default. */
+export async function readFrozenProjectExecutionRepository(
+  db: AppDbOrTx,
+  project: ExecutionProject,
+  snapshot: AgentExecutionRepo,
+): Promise<TaskExecutionRepository> {
+  if (!(await projectHasRepositoryRows(db, project.id))) {
+    if (taskRepositoryExecutionEnabled() && (project.repoUrl !== null || snapshot.kind === "git"))
+      throw new TaskRepositoryUnavailable();
+    return { kind: "legacy" };
+  }
+  if (snapshot.kind === "scratch") return { kind: "scratch" };
+  if (!taskRepositoryExecutionEnabled()) throw new TaskRepositoryExecutionHeld();
+  if (!snapshot.readOnly) throw new TaskRepositoryUnavailable();
+  const owner = executionGitRepository(snapshot)?.verifiedOwner;
+  if (!owner) throw new TaskRepositoryUnavailable();
+  const rows = await db
+    .select()
+    .from(remotes)
+    .where(
+      and(
+        eq(remotes.projectId, project.id),
+        eq(remotes.accountId, project.accountId),
+        eq(remotes.state, "attached"),
+        eq(remotes.gitProvider, owner.provider),
+        eq(remotes.origin, owner.forgeOrigin),
+        eq(remotes.forgeRepoId, owner.repositoryId),
+      ),
+    );
+  const [row] = rows;
+  if (rows.length !== 1 || !row) throw new TaskRepositoryUnavailable();
+  const selected = pinnedRepository(row, snapshot.defaultBranch);
+  if (!pinnedRepositoryMatchesSnapshot(selected, snapshot)) throw new TaskRepositoryUnavailable();
+  return selected;
+}
+
+/** Credential readiness only. Signed rules belong to the exact operation branch. */
+export async function readPinnedRepositoryReadiness(
+  db: AppDbOrTx,
+  target: PinnedExecutionRepository,
+) {
+  const [connection] = await remoteConnections(db, [target.ref]);
+  return connection ?? null;
+}
+
+export async function assertPinnedRepositoryReady(
+  db: AppDbOrTx,
+  target: PinnedExecutionRepository,
+) {
+  const connection = await readPinnedRepositoryReadiness(db, target);
+  if (!connection) throw new TaskRepositoryUnavailable();
+  if (!connection.ready) throw new RepoNotReadyError(target.ref.projectId, connection.problems);
 }
 
 type Selection = Pick<
