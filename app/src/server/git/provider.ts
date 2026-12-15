@@ -65,7 +65,11 @@ import {
 } from "./remote-connection";
 import { lockRuntimeAuthorityGates } from "@/server/runtime/authority-gate";
 import { accountKeys } from "@/server/db/schema";
-import { providerOperationSchema, repositoryReadCapability } from "@/server/runtime/protocol";
+import {
+  providerOperationSchema,
+  repositoryHookCapability,
+  repositoryReadCapability,
+} from "@/server/runtime/protocol";
 import {
   assertWebhookRegistrationFence,
   type WebhookRegistrationFence,
@@ -409,7 +413,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       if (options.signal?.aborted) throw unsentProviderDeadline("Repository operation cancelled");
       const runtime = await selectRuntimeForProviderOp(this.db, {
         ...this.snapshot,
-        requiredCapability: repositoryReadCapability(op),
+        requiredCapability: repositoryHookCapability(op) ?? repositoryReadCapability(op),
       });
       const authority = authorityForRuntime(runtime.id);
       if (
@@ -585,6 +589,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
               cause: failure,
               wireDetail: failure.wireDetail,
               wireProvider: failure.wireProvider,
+              mutationUnsent: failure.mutationUnsent,
             });
           throw failure;
         }

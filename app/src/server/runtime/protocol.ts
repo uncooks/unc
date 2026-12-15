@@ -100,6 +100,8 @@ export const SPAWN_CONTINUE_INPUT_CAPABILITY = "spawn-continue-input-v1" as cons
 
 export const TOOLCHAINS_CAPABILITY = "toolchains-v1" as const;
 
+export const REPOSITORY_BOUND_HOOKS_CAPABILITY = "repository-bound-hooks-v1" as const;
+
 /** Feature availability varies by runtime host. */
 export const HOST_RUNTIME_CAPABILITIES: readonly string[] = [
   MCP_STDIO_CAPABILITY,
@@ -773,6 +775,7 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("registerWebhook"),
+      expectedRepositoryId: forgeWireIdSchema.optional(),
       webhookUrl: z.url(),
       secret: z.string(),
       signingSecret: z.string().optional(),
@@ -783,6 +786,7 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("findWebhookRegistration"),
+      expectedRepositoryId: forgeWireIdSchema.optional(),
       registrationId: z.uuid(),
       webhookUrl: z.url(),
     })
@@ -790,13 +794,24 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("updateWebhookEvents"),
+      expectedRepositoryId: forgeWireIdSchema.optional(),
       webhookId: z.string(),
       webhookUrl: z.url(),
       secret: z.string(),
       disabled: z.boolean().optional(),
     })
     .strict(),
-  z.object({ type: z.literal("deleteWebhook"), webhookId: z.string() }).strict(),
+  z
+    .strictObject({
+      type: z.literal("deleteWebhook"),
+      expectedRepositoryId: forgeWireIdSchema.optional(),
+      webhookId: z.string(),
+      url: z.url().optional(),
+    })
+    .refine((op) => op.expectedRepositoryId === undefined || op.url !== undefined, {
+      path: ["url"],
+      message: "Repository-bound webhook deletion requires the frozen callback URL",
+    }),
   z.object({ type: z.literal("listRepoFiles"), ref: z.string() }).strict(),
   z
     .object({
@@ -919,6 +934,23 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
 ]);
 export type ProviderOperation = z.infer<typeof providerOperationSchema>;
 
+/** A known hook ID now points at a different callback and requires manual resolution. */
+export const HOOK_CALLBACK_MISMATCH = "HOOK_CALLBACK_MISMATCH" as const;
+
+/** Shared by runtime preference and the last physical-socket check. */
+export function repositoryHookCapability(op: ProviderOperation) {
+  if (
+    (op.type === "registerWebhook" ||
+      op.type === "findWebhookRegistration" ||
+      op.type === "updateWebhookEvents" ||
+      op.type === "deleteWebhook") &&
+    op.expectedRepositoryId !== undefined
+  ) {
+    return REPOSITORY_BOUND_HOOKS_CAPABILITY;
+  }
+  return undefined;
+}
+
 /** Shared by runtime preference and the last physical-socket check. */
 export function repositoryReadCapability(op: ProviderOperation) {
   const required =
@@ -981,7 +1013,7 @@ export const providerOpErrorSchema = z
     httpStatus: z.number().int().min(100).max(599).optional(),
     publicCode: z.enum(providerPublicFailureCodes).optional(),
     diagnostic: utf8Text(1, 2048).optional(),
-    /** A merge that failed before any mutating request was sent. */
+    /** The runtime certifies that this operation sent no mutating request. */
     unsent: z.literal(true).optional(),
   })
   .strict();
