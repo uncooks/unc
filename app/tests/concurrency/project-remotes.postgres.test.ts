@@ -112,7 +112,9 @@ import {
   integrationChangeEvents,
   integrationInbox,
   integrationInboxDeliveries,
+  integrationOutbox,
   integrationReceipts,
+  pendingAgentInputs,
   projectGitRemotes,
   projectLoops,
   projectLoopRevisions,
@@ -122,6 +124,7 @@ import {
   roles,
   runtimes,
   secrets,
+  taskInputMailbox,
   tasks,
   users,
   webhookDeliveries,
@@ -1492,7 +1495,19 @@ describePostgres("project remote storage", () => {
     });
   }
 
-  async function processFreshForge(eventType: string, historicalReplay = false) {
+  const historicalReplay = {
+    status: "settled",
+    decision: "deduped",
+    reason: "forge_semantic_duplicate",
+  } as const;
+
+  async function processFreshForge(
+    eventType: string,
+    settlement?: Pick<
+      typeof integrationInboxDeliveries.$inferSelect,
+      "status" | "decision" | "reason"
+    >,
+  ) {
     const { db } = first;
     const pending = await db
       .select({ id: integrationInboxDeliveries.id })
@@ -1508,16 +1523,12 @@ describePostgres("project remote storage", () => {
       .orderBy(integrationInboxDeliveries.id);
     for (const { id } of pending) {
       await processIntegrationDelivery(db, id);
-      if (historicalReplay) {
+      if (settlement) {
         const [settled] = await db
           .select()
           .from(integrationInboxDeliveries)
           .where(eq(integrationInboxDeliveries.id, id));
-        expect(settled).toMatchObject({
-          status: "settled",
-          decision: "deduped",
-          reason: "forge_semantic_duplicate",
-        });
+        expect(settled).toMatchObject(settlement);
       }
     }
     return pending.length;
@@ -1727,7 +1738,7 @@ describePostgres("project remote storage", () => {
       );
       const { nativePrior } = fixture;
       expect((await native("issues", nativePrior.body, nativePrior.deliveryId)).status).toBe(200);
-      expect(await processFreshForge("github.issue.updated", true)).toBe(1);
+      expect(await processFreshForge("github.issue.updated", historicalReplay)).toBe(1);
       const nativeTasks = await db.select().from(tasks).where(eq(tasks.projectId, empty.projectId));
       expect(nativeTasks).toHaveLength(1);
       expect(nativeTasks[0]).toMatchObject({
@@ -1810,14 +1821,27 @@ describePostgres("project remote storage", () => {
         "unconfigured sibling",
       );
       expect(unconfigured.status).toMatchObject({ state: "unconfigured" });
+      const readInputsAndReplies = async () => ({
+        mailboxInputs: await db.$count(taskInputMailbox),
+        pendingInputs: await db.$count(pendingAgentInputs),
+        outboundOperations: await db.$count(integrationOutbox),
+      });
+      const beforeDisabled = await readInputsAndReplies();
       expect((await native("pull_request", siblingPr, "disabled-sibling")).status).toBe(200);
       expect(await db.transaction((tx) => hasPendingForgeRepositoryFacts(tx, siblingRef))).toBe(
         true,
       );
-      await processFreshForge("github.pr.updated");
+      expect(
+        await processFreshForge("github.pr.updated", {
+          status: "settled",
+          decision: "ignored",
+          reason: "forge_automation_not_configured",
+        }),
+      ).toBe(1);
       expect(
         await db.select().from(tasks).where(eq(tasks.projectId, owner.projectId)),
       ).toHaveLength(1);
+      expect(await readInputsAndReplies()).toEqual(beforeDisabled);
 
       const patBinding = must(
         fixture.bindings.find((binding) => binding.projectId === owner.projectId),
@@ -1907,7 +1931,7 @@ describePostgres("project remote storage", () => {
       expect((await direct("issues", fixture.prior.body, fixture.prior.deliveryId)).status).toBe(
         200,
       );
-      expect(await processFreshForge("github.issue.updated", true)).toBe(1);
+      expect(await processFreshForge("github.issue.updated", historicalReplay)).toBe(1);
       expect(
         await db.select().from(tasks).where(eq(tasks.projectId, owner.projectId)),
       ).toHaveLength(3);
