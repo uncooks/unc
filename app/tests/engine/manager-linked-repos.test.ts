@@ -680,7 +680,7 @@ describe("manager linked workspace final dispatch fence", () => {
 });
 
 describe("the manager spawn", () => {
-  it("carries the checkouts, and the prompt names the directories they land in", async () => {
+  it("carries the checkouts on legacy firstStart and names both directories in the prompt", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffold(db);
@@ -688,7 +688,7 @@ describe("the manager spawn", () => {
         db,
         session: { user: { id: s.userId }, session: {} },
       } as never);
-      await startManagerAndFlush(caller, {
+      const started = await startManagerAndFlush(caller, {
         projectId: s.hostId,
         slug: "manager",
         commandId: crypto.randomUUID(),
@@ -697,6 +697,27 @@ describe("the manager spawn", () => {
         effort: undefined,
         runtimeId: s.runtimeId,
       });
+
+      const [effect] = await db
+        .select()
+        .from(taskEffects)
+        .where(
+          and(eq(taskEffects.taskId, started.task.id), eq(taskEffects.effectKind, "runtime_spawn")),
+        );
+      expect(effect?.payload).toMatchObject({
+        firstStart: true,
+        firstStartLinkedRepos: frozenLinkedRoutes(s),
+      });
+      expect(vi.mocked(respawnAgent)).toHaveBeenCalledWith(
+        expect.anything(),
+        started.agentId,
+        expect.objectContaining({
+          firstStart: true,
+          firstStartLinkedRepos: expect.arrayContaining(
+            frozenLinkedRoutes(s).map((repo) => expect.objectContaining(repo)),
+          ),
+        }),
+      );
 
       const spawn = vi
         .mocked(commands.sendRuntimeCommand)
@@ -723,8 +744,12 @@ describe("the manager spawn", () => {
       // Repo-less host: still no git config, still a scratch workspace.
       expect(spawn?.gitConfig ?? null).toBeNull();
       expect(spawn?.initialPrompt).toContain("[linked repositories]");
-      expect(spawn?.initialPrompt).toContain("./be");
-      expect(spawn?.initialPrompt).toContain("./fe");
+      expect(spawn?.initialPrompt).toContain(
+        "- ./be — project be, https://github.com/o/be, branch main",
+      );
+      expect(spawn?.initialPrompt).toContain(
+        "- ./fe — project fe, https://github.com/o/fe, branch main",
+      );
 
       const prompt = await buildManagerContext(db, {
         projectId: s.hostId,
