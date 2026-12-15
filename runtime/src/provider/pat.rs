@@ -187,6 +187,7 @@ fn success(
     repo_url: Url,
     owner: Owner,
     expires_at: Option<DateTime<Utc>>,
+    membership_expires_at: Option<DateTime<Utc>>,
 ) -> Value {
     json!({
         "gitProvider": t.provider,
@@ -194,6 +195,7 @@ fn success(
         "repoUrl": repo_url.as_str(),
         "owner": owner,
         "expiresAt": expires_at.map(|time| time.to_rfc3339_opts(SecondsFormat::Secs, true)),
+        "membershipExpiresAt": membership_expires_at.map(|time| time.to_rfc3339_opts(SecondsFormat::Secs, true)),
     })
 }
 
@@ -279,7 +281,7 @@ pub(super) async fn github(
         )
         .await?;
     }
-    Ok(success(t, repo_id, repo_url, owner, expires_at))
+    Ok(success(t, repo_id, repo_url, owner, expires_at, None))
 }
 
 fn gitlab_date(value: Option<&Value>) -> Proof<Option<DateTime<Utc>>> {
@@ -390,5 +392,12 @@ pub(super) async fn gitlab(t: &Transport, expected: Option<&str>) -> Proof<Value
     if member_expiry.is_some_and(|date| date <= Utc::now()) {
         return Err(Denial::WriteDenied);
     }
-    Ok(success(t, repo_id, repo_url, owner, expires_at))
+    Ok(success(
+        t,
+        repo_id,
+        repo_url,
+        owner,
+        expires_at,
+        member_expiry,
+    ))
 }

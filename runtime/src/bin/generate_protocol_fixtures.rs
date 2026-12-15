@@ -803,16 +803,17 @@ fn provider_success(op: &unc_runtime::types::ProviderOperation) -> Value {
 fn verification_provider_cases() -> impl Iterator<Item = Value> {
     use unc_runtime::{types::ProviderOperation, wire::CommandAckMessage};
     [
-        ("github", "github_token", None, Value::Null),
+        ("github", "github_token", None, Value::Null, Value::Null),
         (
             "gitlab",
             "gitlab_private_token",
             Some("17".into()),
             json!("2030-01-01T00:00:00Z"),
+            json!("2029-12-01T00:00:00Z"),
         ),
     ]
     .into_iter()
-    .map(|(provider, scheme, expected_repository_id, expires_at)| {
+    .map(|(provider, scheme, expected_repository_id, expires_at, membership_expires_at)| {
         let name = format!("provider-verifyGitPatRepository-{provider}");
         let id = format!("01ARZ3NDEKTSV4RRFFQ69G5FAV:{name}");
         let repo_url = "https://github.com/owner/repo";
@@ -828,7 +829,8 @@ fn verification_provider_cases() -> impl Iterator<Item = Value> {
             id.clone(),
             json!({"ok":true,"value":{
                 "gitProvider":provider,"repoId":"17","repoUrl":repo_url,
-                "owner":{"userId":"42","login":"repo-owner","email":null},"expiresAt":expires_at
+                "owner":{"userId":"42","login":"repo-owner","email":null},"expiresAt":expires_at,
+                "membershipExpiresAt":membership_expires_at
             }}),
         )];
         for denied in [

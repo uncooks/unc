@@ -8156,7 +8156,8 @@ async fn git_pat_github_proves_private_and_internal_with_one_token() {
             .await
             .unwrap(),
             json!({"gitProvider":"github","repoId":"17","repoUrl":"https://github.com/O/R",
-                "owner":{"userId":"42","login":"writer","email":null},"expiresAt":"2999-01-02T03:04:05Z"}),
+                "owner":{"userId":"42","login":"writer","email":null},"expiresAt":"2999-01-02T03:04:05Z",
+                "membershipExpiresAt":null}),
         );
         task.abort();
     }
@@ -8537,9 +8538,23 @@ async fn fake_gitlab_pat(proof: Value) -> (Transport, tokio::task::JoinHandle<()
 
 #[tokio::test]
 async fn git_pat_gitlab_matches_project_and_token_owner_and_accepts_api_or_git_write_scopes() {
-    for scopes in [json!(["api"]), json!(["read_api", "write_repository"])] {
+    for (scopes, membership_date, membership_deadline) in [
+        (
+            json!(["api"]),
+            json!("2998-12-01"),
+            json!("2998-12-01T00:00:00Z"),
+        ),
+        (
+            json!(["read_api", "write_repository"]),
+            Value::Null,
+            Value::Null,
+        ),
+    ] {
         let mut responses = gitlab_pat_responses();
         responses["token"]["scopes"] = scopes;
+        // The effective /members/all reply can represent membership
+        // inherited from a group with its own deadline.
+        responses["membership"]["expires_at"] = membership_date;
         let (t, task) = fake_gitlab_pat(responses).await;
         assert_eq!(
             gl(
@@ -8549,7 +8564,8 @@ async fn git_pat_gitlab_matches_project_and_token_owner_and_accepts_api_or_git_w
             .await
             .unwrap(),
             json!({"gitProvider":"gitlab","repoId":"17","repoUrl":"https://forge.example:444/g/p",
-                "owner":{"userId":"42","login":"writer","email":null},"expiresAt":"2999-01-02T00:00:00Z"}),
+                "owner":{"userId":"42","login":"writer","email":null},"expiresAt":"2999-01-02T00:00:00Z",
+                "membershipExpiresAt":membership_deadline}),
         );
         task.abort();
     }

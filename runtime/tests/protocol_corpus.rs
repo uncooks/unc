@@ -977,11 +977,13 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
                     if provider == "gitlab" {
                         assert_eq!(expected_id, "17");
                         assert_eq!(success["expiresAt"], "2030-01-01T00:00:00Z");
+                        assert_eq!(success["membershipExpiresAt"], "2029-12-01T00:00:00Z");
                     } else {
                         assert!(case["message"]["command"]["op"]
                             .get("expectedRepositoryId")
                             .is_none());
                         assert!(success["expiresAt"].is_null());
+                        assert_eq!(success.get("membershipExpiresAt"), Some(&Value::Null));
                     }
                     let denied = acks
                         .iter()
