@@ -195,6 +195,7 @@ import {
   spawnRepoOwner,
   spawnRepoOwnerSchema,
   refreshFrozenLinkedRepoCredentials,
+  loadScratchManagerLinkedRepos,
   resolveLinkedRepoWorkspaces,
   type LinkedRepoOwner,
   type LinkedRepoWorkspace,
@@ -2617,7 +2618,7 @@ export async function claimForkAgentSpawn(
     executionTarget,
     branchName,
     sourceAgentId: reissue?.sourceAgentId ?? source?.id ?? -1,
-    sourceSessionId: currentSource.sessionId,
+    sourceSessionId: existing?.sourceSessionId ?? currentSource.sessionId,
     attemptId,
     rootAttemptId: existing?.rootAttemptId ?? attemptId,
     runtimeCommandId,
@@ -5006,6 +5007,7 @@ export async function respawnAgent(
         project.id,
         agent.roleId,
         task.codeTarget ? "required" : task.deliveryCode,
+        task,
       );
       freshExecutionReset = true;
     }
@@ -5168,18 +5170,20 @@ export async function respawnAgent(
   let linkedRepos: LinkedRepoWorkspace[] = [];
 
   const managerAuthority = snapshot.managerAuthority;
+  const reissueAttempt = opts?.spawnAttempt;
   if (managerAuthority && executionTarget.snapshot.kind === "scratch") {
-    linkedRepos = opts?.firstStartLinkedRepos
-      ? [...opts.firstStartLinkedRepos]
-      : await resolveLinkedRepoWorkspaces(db, {
-          hostProject: project,
-          runtimeId: rt.id,
-          fresh: opts?.spawnAttempt?.credentialReissueRoot !== undefined,
-          actor: { userId: task.createdBy },
-        });
+    const actor = { userId: task.createdBy };
+    if (opts?.firstStartLinkedRepos !== undefined) linkedRepos = [...opts.firstStartLinkedRepos];
+    else {
+      const frozen = await loadScratchManagerLinkedRepos(db, {
+        agent, hostProject: project, runtimeId: rt.id, actor,
+        prepareCredentials: reissueAttempt?.credentialReissueRoot === undefined,
+      });
+      if (frozen !== null) linkedRepos = frozen;
+      else linkedRepos = await resolveLinkedRepoWorkspaces(db, { hostProject: project, runtimeId: rt.id, actor });
+    }
   }
 
-  const reissueAttempt = opts?.spawnAttempt;
   const reissueRepo = reissueAttempt?.credentialReissueRepo;
   const reissueExpiries = reissueAttempt?.credentialReissueRoot
     ? await readSpawnReissueExpiries(db, reissueAttempt)
