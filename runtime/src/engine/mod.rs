@@ -13332,15 +13332,20 @@ async fn perform_spawn_inner(
                     ));
                 }
                 let replace_checkout = || {
+                    let Some(prior) = prior_workspace.as_ref() else {
+                        if stores.root().directory_identity(&replacement_relative)?.is_some() {
+                            return Err(RuntimeError::Other(
+                                "unreserved Git workspace appeared before checkout".into(),
+                            ));
+                        }
+                        return Ok(());
+                    };
                     workspace_removal::unlink_git_workspace(
                         &cleanup_roots,
                         &checkout_relative,
                         Some(&selection.binding),
                         None,
-                        prior_workspace
-                            .as_ref()
-                            .map(|root| root.identity())
-                            .transpose()?,
+                        Some(prior.identity()?),
                         prior_execution.as_ref(),
                     )
                 };
@@ -13430,7 +13435,9 @@ async fn perform_spawn_inner(
                             debug_assert!(!adopt_remote_head);
                             // A spawn owns its own workspace claim, never a sibling's.
                             // Displacing another checkout would lose its saved cwd and files.
-                            worktree::require_branch_available(&bare_path, &wt_path, &branch)?;
+                            if !healthy {
+                                worktree::require_branch_available(&bare_path, &wt_path, &branch)?;
+                            }
                             // Preservation verifies the destination before any cleanup and
                             // retains the configured parent for branch-status monitoring.
                             let start_point = if preserve_existing_branch {
