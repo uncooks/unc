@@ -20,7 +20,7 @@ import {
   type Evidence,
   type Tx,
 } from "./backfill-evidence";
-import { checkPending, fence } from "./backfill-fence";
+import { checkPending, fence, frozenInventory } from "./backfill-fence";
 import { planPat } from "./backfill-pat";
 import { digest, legacyOriginId, matchesClone } from "./legacy-authority";
 
@@ -148,6 +148,11 @@ async function prepare(tx: Tx, evidence: Evidence) {
         p.repoUrl,
         p.gitProvider,
         p.defaultBranch,
+        p.branchNameTemplate,
+        p.prePushHookTimeoutSeconds,
+        p.nudgeOnMergeConflict,
+        p.cleanupCommand,
+        p.flags,
         p.forgeRepoId,
         p.gitTokenLogin,
         p.gitTokenEmail,
@@ -239,6 +244,7 @@ async function inspect(db: AppDb, manifest: ReturnType<typeof evidenceSchema.par
       "unexpected PAT slots or integrations",
       "database",
     );
+    const frozen = await frozenInventory(tx);
     // Current health is not part of the immutable backup inventory.
     const now = Date.now();
     const expiredPatProjects = pats.flatMap(({ proof, projectId }) => {
@@ -250,7 +256,7 @@ async function inspect(db: AppDb, manifest: ReturnType<typeof evidenceSchema.par
       throw new BackfillBlock(JSON.stringify({ reason: "PAT expired", id: expired }));
     const report = {
       expiredPatProjects,
-      baseline: digest([manifest, checks.map((c) => c.hash)]),
+      baseline: digest([manifest, checks.map((c) => c.hash), frozen]),
       projects: checks.length,
       pats: pats.length,
       tasks: checks.reduce((n, c) => n + c.tasks, 0),

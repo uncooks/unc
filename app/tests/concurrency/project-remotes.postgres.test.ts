@@ -794,6 +794,73 @@ describePostgres("project remote storage", () => {
     }
   });
 
+  it("blocks scheduled Forge resends and binds settled dedupe evidence to restore and retry", async () => {
+    const { db } = first;
+    const { manifest } = await populated();
+    await first.query("update projects set branch_name_template='custom/{slug}' where id='one'");
+    await first.query(`insert into integration_inbox(account_id,provider,connection_key,occurrence_id,payload_hash,
+       event_class,event_type,actor,envelope,payload,access_target,received_at)
+       select 'account','github','pat:one',occurrence,repeat('a',64),'fresh','issue_comment',
+       '{}','{}','{"body":"private-comment"}','{}',now() from (values ('original'),('duplicate')) t(occurrence)`);
+    await first.query(`insert into integration_inbox_deliveries(inbox_id,account_id,status)
+       select id,account_id,'settled' from integration_inbox`);
+    await first.query(`insert into integration_outbox(account_id,project_id,subject_kind,delivery_id,destination,op,payload,
+       idempotency_key,status,resolution,resend_count,due_at)
+       select 'account','one','pre_task',d.id,'{"provider":"github"}','post','{}','send','pending','resent',1,now()
+       from integration_inbox_deliveries d join integration_inbox i on i.id=d.inbox_id where i.occurrence_id='original'`);
+    await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("unresolved forge send");
+    await first.query(
+      "update integration_outbox set status='unconfirmed',resolution='dismissed',due_at=null",
+    );
+    await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("unresolved forge send");
+    await first.query("update integration_outbox set resolved_at=now()");
+    await first.query(`insert into webhook_deliveries(id,scope,project_id,delivery_id,body_sha256,event,status,completed_at)
+       values ('receipt','project','one','original',repeat('a',64),'issue_comment','done',now())`);
+    const report = await offlineBackfill(db, manifest, dry);
+    expect(JSON.stringify(report)).not.toContain("private-comment");
+    const restore = { ...dry, baseline: report.baseline };
+    const apply = { mode: "apply", cutoverReady: true, baseline: report.baseline } as const;
+    await first.query(
+      "update integration_inbox set payload=payload where occurrence_id='original'",
+    );
+    expect(await offlineBackfill(db, manifest, restore)).toEqual(report);
+    await first.query("update webhook_deliveries set delivery_id='other'");
+    await expect(offlineBackfill(db, manifest, restore)).rejects.toThrow("baseline");
+    await first.query("update webhook_deliveries set delivery_id='original'");
+    await first.query("update projects set branch_name_template=null where id='one'");
+    await expect(offlineBackfill(db, manifest, restore)).rejects.toThrow("baseline");
+    await expect(offlineBackfill(db, manifest, apply)).rejects.toThrow("baseline");
+    await first.query("update projects set branch_name_template='custom/{slug}' where id='one'");
+    await first.query("update project_webhook_registrations set webhook_id='18'");
+    await expect(offlineBackfill(db, manifest, restore)).rejects.toThrow("baseline");
+    await first.query("update project_webhook_registrations set webhook_id='17'");
+    await first.query(
+      "create temporary table saved_occurrence as select * from integration_inbox where occurrence_id='duplicate'",
+    );
+    await first.query(
+      "create temporary table saved_delivery as select * from integration_inbox_deliveries where inbox_id in (select id from saved_occurrence)",
+    );
+    await first.query("delete from integration_inbox where occurrence_id='duplicate'");
+    await expect(offlineBackfill(db, manifest, restore)).rejects.toThrow("baseline");
+    await first.query("insert into integration_inbox select * from saved_occurrence");
+    await expect(offlineBackfill(db, manifest, restore)).rejects.toThrow("baseline");
+    await first.query("insert into integration_inbox_deliveries select * from saved_delivery");
+    expect(await offlineBackfill(db, manifest, restore)).toEqual(report);
+    await expect(
+      offlineBackfill(db, manifest, {
+        ...apply,
+        onCommit() {
+          throw new Error("interrupted");
+        },
+      }),
+    ).rejects.toThrow("interrupted");
+    await first.query("delete from integration_inbox where occurrence_id='duplicate'");
+    await expect(offlineBackfill(db, manifest, apply)).rejects.toThrow("baseline");
+    await expect(
+      offlineBackfill(db, manifest, { mode: "verify", baseline: report.baseline }),
+    ).rejects.toThrow("baseline");
+  });
+
   it("requires settled CI demand, not a cleared stall clock", async () => {
     const { manifest } = await populated();
     await first.query(`insert into forge_ci_head_states(account_id,provider,host,forge_repo_id,head_sha,authority,project_ids,inventory_status,covered_demand_revision,pending_since)
@@ -804,7 +871,13 @@ describePostgres("project remote storage", () => {
     );
     await expect(offlineBackfill(first.db, manifest, dry)).rejects.toThrow("forge CI");
     await first.query("update forge_ci_head_states set terminal_demand=false");
-    await expect(offlineBackfill(first.db, manifest, dry)).resolves.toMatchObject({ pats: 1 });
+    const { baseline } = await offlineBackfill(first.db, manifest, dry);
+    await first.query(
+      `update forge_ci_head_states set candidate_authorities='[{"secretId":"another"}]'`,
+    );
+    await expect(offlineBackfill(first.db, manifest, { ...dry, baseline })).rejects.toThrow(
+      "baseline",
+    );
   });
 
   it("blocks old cleanup, stale or read-only PAT proof, cross-account changes and invalid clone roots", async () => {
