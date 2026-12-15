@@ -143,18 +143,36 @@ Record successful full-scan responses and re-run the inventory. Check the same i
 ### Mandatory post-activation policy release check
 
 Complete activation, including the exact branch-rule refreshes in the hook
-switch, while ingress is still held. For a captured branch whose policy is
-refreshed for the switch, run the server-only
-`refreshTransferredBranchRule(db, ref, { forgeRepoId, branch })` as the final
-activation policy refresh for that tuple, with the exact ref from
-`transfer.json`. This is an operator invocation within the matched app (with
-runtime dispatch available), not a public route or a database update. Save
-only its completed `requiresSignedCommits: false` receipts in protected
-`activation-false-receipts.json` (array, or `[]` if none); do not synthesize
-receipts from cache timestamps. A reservation can advance a timestamp without
-settling. If the completion receipt cannot be obtained, the affected SSH lane
-can only pass with its exact true still retained. Do not use an inventory
-success as a branch-policy receipt.
+switch, while ingress is still held. Run the operator CLI as the final exact
+policy refresh for the captured tuples:
+
+```sh
+umask 077
+pnpm exec tsx scripts/git-signed-policy-cutover.ts activate transfer.json --activation-ingress-held > activation-false-receipts.json
+```
+
+Run it from `app/` on a trusted deployment host with the matched v36 app
+environment (including `DATABASE_URL`, keyring, and the same `UNC_REDIS_URL` and
+`UNC_REDIS_PREFIX` as the socket-owning app; use the supported Redis/S3 replica
+configuration). At least one eligible v36 runtime with repository-bound reads
+must be connected and ready on a matched app replica. The CLI starts an
+outbound replica peer, discovers the socket owner, and uses the existing
+authenticated relay and repository dispatch fence. It neither listens for
+HTTP nor accepts a browser token or repository credential argument. Restrict
+shell, environment, database and Redis access to trusted deployment operators;
+the HTTP allowlist remains runtime WebSockets and the three admin observer
+operations above. An installation without the replica transport must configure
+the supported deployment transport before using this command; a bare CLI cannot
+reach an app's local socket. Do not open general ingress to work around that.
+
+The output includes only completed exact false receipts, not credentials.
+Unknown or unselectable authority does not produce a receipt; a credential-less
+route may instead retain its transferred true without acquiring a grant. A
+reservation timestamp or successful
+inventory is not a completion receipt. If the command fails, keep the gate
+closed and retry under the hold (don't use a partial or empty output from a
+failed invocation). Do not run any further branch refresh after collecting
+receipts; another reservation or settlement can invalidate them.
 
 Drain and freeze writers again after the **last** activation refresh and
 before opening ingress. Run the separate final check using the saved transfer:

@@ -1,6 +1,6 @@
 import { createHash, createHmac } from "node:crypto";
 import { lockRemoteSettings, removalBlockers } from "@/server/git/remote-settings";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
@@ -11,8 +11,10 @@ import { importExecutionRepoOwner } from "@/server/engine/execution-repo-owner-i
 import { requestHardDeletion } from "@/server/engine/hard-deletion";
 import { offlineBackfill } from "@/server/git/offline-backfill";
 import { offlineSignedPolicy } from "@/server/git/offline-signed-policy";
-import { refreshTransferredBranchRule } from "@/server/git/remote-branch-rules";
-import { RuntimeGitProvider } from "@/server/git/provider";
+import { activateSignedPolicy } from "@/server/git/activate-signed-policy";
+import { RuntimeReplicaRouter } from "@/server/replica/runtime";
+import { ReplicaTransport } from "@/server/replica/transport";
+import { replicaTestNetwork } from "../helpers/replica";
 import { digest, originalPatAuthority, originalWebhookRemote } from "@/server/git/legacy-authority";
 import { rotateAppSecrets } from "@/server/app-secrets/rotate";
 import { fullGitShaSchema } from "@/server/db/json-types";
@@ -992,31 +994,111 @@ describePostgres("project remote storage", () => {
     ]);
     await expect(offlineBackfill(db, manifest, verify)).rejects.toThrow("baseline");
 
-    const ref = { ...owner, remoteId: remote.id };
-    const branchRead = vi.spyOn(RuntimeGitProvider.prototype, "branchRules");
-    try {
-      branchRead.mockResolvedValueOnce({ requiresSignedCommits: null });
-      expect(await refreshTransferredBranchRule(db, ref, originalProof)).toMatchObject({
-        requiresSignedCommits: null,
-      });
-      await expect(offlineSignedPolicy(db, { transfer, receipts: [] }, "release")).rejects.toThrow(
-        "not definitively superseded",
+    const { runtimeId } = await createTestRuntime(db, owner);
+    const presence = {
+      runtimeId,
+      connectionId: crypto.randomUUID(),
+      activeConnectionSeq: 1,
+      ready: true,
+      capabilities: ["repository-bound-reads-v1"],
+    };
+    await db
+      .update(runtimes)
+      .set({
+        status: "connected",
+        activeConnectionId: presence.connectionId,
+        activeConnectionSeq: presence.activeConnectionSeq,
+        connectionLeaseAt: new Date(),
+      })
+      .where(eq(runtimes.id, runtimeId));
+    const network = replicaTestNetwork();
+    const socketOwnerTransport = new ReplicaTransport(network.endpoint().io);
+    const ops: ProviderOperation[] = [];
+    let observed: boolean | null = null;
+    const ownerReplica = new RuntimeReplicaRouter(db, socketOwnerTransport, {
+      sessions: () => [presence],
+      validate: () => Promise.resolve(true),
+      async send(request) {
+        const { command, commandId } = request.message;
+        if (command.type !== "ProviderOp") throw new Error("Unexpected activation command");
+        // Execute the real relayed owner fence at the socket send boundary, then
+        // supply the provider response. The operator process has no local socket.
+        await request.dispatchFence?.(() => ops.push(command.op));
+        return {
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck",
+          commandId,
+          accepted: true,
+          result: { ok: true, value: { requiresSignedCommits: observed } },
+        };
+      },
+    });
+    const activate = () =>
+      activateSignedPolicy(
+        db,
+        JSON.parse(JSON.stringify(transfer)),
+        new ReplicaTransport(network.endpoint().io),
       );
-      branchRead.mockResolvedValueOnce({ requiresSignedCommits: false });
-      const receipt = await refreshTransferredBranchRule(db, ref, originalProof);
-      expect(receipt).toMatchObject({
-        ...ref,
-        forgeRepoId: "42",
-        branch: originalProof.branch,
-        requiresSignedCommits: false,
-      });
-      expect(await offlineSignedPolicy(db, { transfer, receipts: [receipt] }, "release")).toEqual({
-        verified: 1,
-      });
+    const scratch = mkdtempSync(join(tmpdir(), "signed-policy-release-"));
+    const release = (receipts: Awaited<ReturnType<typeof activateSignedPolicy>>) => {
+      const file = join(scratch, "release.json");
+      writeFileSync(file, JSON.stringify({ transfer, receipts }), { mode: 0o600 });
+      return new Promise<{ status: number | string | null; stdout: string; stderr: string }>(
+        (resolve) => {
+          execFile(
+            "pnpm",
+            [
+              "exec",
+              "tsx",
+              "scripts/git-signed-policy-cutover.ts",
+              "release",
+              file,
+              "--writers-stopped",
+            ],
+            { encoding: "utf8", timeout: 30_000, env: { ...process.env, DATABASE_URL: env.url } },
+            (error, stdout, stderr) => {
+              resolve({ status: error ? (error.code ?? null) : 0, stdout, stderr });
+            },
+          );
+        },
+      );
+    };
+    try {
+      await socketOwnerTransport.start();
+      await ownerReplica.start();
+      const unknown = await activate();
+      expect(unknown).toEqual([]);
+      const held = await release(unknown);
+      expect(held.status, held.stderr).toBe(1);
+      expect(held.stderr).toContain("not definitively superseded");
+
+      observed = false;
+      const receipts = await activate();
+      expect(receipts).toMatchObject([
+        {
+          ...owner,
+          remoteId: remote.id,
+          forgeRepoId: "42",
+          branch: originalProof.branch,
+          requiresSignedCommits: false,
+        },
+      ]);
+      const allowed = await release(receipts);
+      expect(allowed.status, allowed.stderr).toBe(0);
+      expect(JSON.parse(allowed.stdout)).toEqual({ verified: 1 });
+      expect(ops).toEqual(
+        Array.from({ length: 2 }, () => ({
+          type: "branch_rules",
+          branch: originalProof.branch,
+          expectedRepositoryId: "42",
+        })),
+      );
     } finally {
-      branchRead.mockRestore();
+      rmSync(scratch, { recursive: true, force: true });
+      await ownerReplica.close();
+      await socketOwnerTransport.close();
     }
-  });
+  }, 120_000);
 
   it("validates the stopped attached entry and holds SSH on unknown post-activation policy", async () => {
     const { db } = first;
