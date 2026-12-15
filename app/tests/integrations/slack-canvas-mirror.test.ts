@@ -2036,11 +2036,15 @@ describe("Slack canvas document mirror", () => {
       const ref = document.wire;
       const first = await genuineMention(db, source, document.id, ref, 1);
       expect(
-        await db.select().from(taskAttachments).where(eq(taskAttachments.documentId, document.id)),
+        (
+          await db.select().from(taskAttachments).where(eq(taskAttachments.documentId, document.id))
+        ).map(asDocumentTaskAttachment),
       ).toEqual([attachment]);
       const second = await genuineMention(db, source, document.id, ref, 2);
       expect(
-        await db.select().from(taskAttachments).where(eq(taskAttachments.documentId, document.id)),
+        (
+          await db.select().from(taskAttachments).where(eq(taskAttachments.documentId, document.id))
+        ).map(asDocumentTaskAttachment),
       ).toEqual([attachment]);
       expect(second.inboxId).not.toBe(first.inboxId);
       expect(second.deliveryId).not.toBe(first.deliveryId);
@@ -2173,7 +2177,9 @@ describe("Slack canvas document mirror", () => {
       const ref = document.wire;
       const first = await genuineMention(db, source, document.id, ref, 1);
       expect(
-        await db.select().from(taskAttachments).where(eq(taskAttachments.documentId, document.id)),
+        (
+          await db.select().from(taskAttachments).where(eq(taskAttachments.documentId, document.id))
+        ).map(asDocumentTaskAttachment),
       ).toEqual([attachment]);
       expect(first.channel.id).toBe(source.core.channel.id);
       expect(
@@ -2201,9 +2207,10 @@ describe("Slack canvas document mirror", () => {
       if (!revokedAttachment) throw new Error("genuine revoked attachment missing");
       expect(revokedAttachment.revokedAt).toBeInstanceOf(Date);
       expect(revokedAttachment.updatedAt).toBeInstanceOf(Date);
-      expect(revokedAttachments).toEqual([
+      expect(revokedAttachments.map(asDocumentTaskAttachment)).toEqual([
         {
           ...attachment,
+          independent: false,
           revokedAt: revokedAttachment.revokedAt,
           revokedByUserId: scaffold.userId,
           updatedAt: revokedAttachment.updatedAt,
