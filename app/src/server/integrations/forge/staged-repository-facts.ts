@@ -1,5 +1,6 @@
 import { and, eq, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import {
   hardDeletionRequests as requests,
   integrationInbox as inbox,
@@ -118,6 +119,8 @@ export async function stageForgeRepositoryFact(
   if (
     occurrence.accountId !== target.accountId ||
     occurrence.provider !== target.provider ||
+    occurrence.envelope.provider !== target.provider ||
+    payload.repository.host !== new URL(target.origin).host ||
     payload.repository.id !== target.forgeRepoId ||
     !matchesClone(repositoryCoordinates(target.repoUrl), payload.repository.url, target.provider)
   )
@@ -200,7 +203,7 @@ export async function hasPendingForgeRepositoryFacts(tx: Tx, ref: RemoteRef): Pr
   return !!row;
 }
 
-/** @public Validate the intended task under the handoff's task-owner lock before applying a fact. */
+/** @public Lock the intended task and validate its pin before applying a fact. */
 export async function stagedForgeFactMatchesTaskPin(
   tx: Tx,
   target: RemoteHookTarget,
@@ -208,7 +211,7 @@ export async function stagedForgeFactMatchesTaskPin(
 ): Promise<boolean> {
   assertRemoteCoverageHeld(tx, target.accountId);
   const [task] = await tx
-    .select({ id: tasks.id })
+    .select({ deliveryCode: tasks.deliveryCode, codeTarget: tasks.codeTarget })
     .from(tasks)
     .where(
       and(
@@ -216,11 +219,25 @@ export async function stagedForgeFactMatchesTaskPin(
         eq(tasks.projectId, target.projectId),
         eq(tasks.remoteId, target.remoteId),
       ),
-    );
-  return !!task && (await liveTarget(tx, target));
+    )
+    .for(TASK_ROW_LOCK);
+  if (!task || (task.deliveryCode !== "required" && !task.codeTarget)) return false;
+  const repo = task.codeTarget?.repository;
+  try {
+    if (
+      repo &&
+      (repo.provider !== target.provider ||
+        repo.forgeRepoId !== target.forgeRepoId ||
+        !matchesClone(repositoryCoordinates(target.repoUrl), repo.repoUrl, target.provider))
+    )
+      return false;
+  } catch {
+    return false;
+  }
+  return liveTarget(tx, target);
 }
 
-/** @public Unmounted DB-only handoff. The sink and a successful apply share a commit. */
+/** @public Unmounted DB-only handoff. Applying downstream state and settling the fact share a commit. */
 export async function handoffStagedForgeRepositoryFact(
   tx: Tx,
   ref: RemoteRef,
@@ -231,14 +248,30 @@ export async function handoffStagedForgeRepositoryFact(
     frozen: FrozenFact;
     payload: z.infer<typeof forgePayloadSchema>;
   }) => Promise<void>,
+  options: { taskId?: string } = {},
 ): Promise<boolean> {
   await lockRemoteCoverage(tx, ref.accountId);
   await lockForgeRemoteTargets(tx, [ref]);
-  const [row] = await tx
-    .select()
-    .from(inbox)
-    .where(and(ownership(ref), pending(), eq(inbox.id, factId)))
-    .for("update");
+  const select = () =>
+    tx
+      .select()
+      .from(inbox)
+      .where(and(ownership(ref), pending(), eq(inbox.id, factId)));
+  // Repository-only sinks do not touch task state. Task-backed sinks take the
+  // task lock before the inbox lock, so their effect and settlement are atomic.
+  if (options.taskId) {
+    const [candidate] = await select();
+    if (
+      !candidate ||
+      !(await stagedForgeFactMatchesTaskPin(
+        tx,
+        frozenSchema.parse(candidate.accessTarget.frozen).target,
+        options.taskId,
+      ))
+    )
+      return false;
+  }
+  const [row] = await select().for("update");
   if (!row) return false;
   const frozen = frozenSchema.parse(row.accessTarget.frozen);
   if (frozen.completion || !(await liveTarget(tx, frozen.target))) return false;
