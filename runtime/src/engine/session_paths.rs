@@ -897,7 +897,7 @@ mod tests {
             .exited_export_metadata(&f.agent, engine.cleanup_roots.as_ref().unwrap())
             .await
             .unwrap();
-        assert_eq!(metadata.worktree, Some(cwd));
+        assert_eq!(metadata.execution.unwrap().cwd.as_deref(), cwd.to_str());
         engine
             .handle_command_with_id(f.command("task"), Some("invalidation"))
             .await
