@@ -502,7 +502,24 @@ export async function cleanupTaskWorktrees(
     // in-flight spawn, or returns a (tolerated) error for an unknown id. The
     // StopAgent is sent BEFORE we mark the row `unknown`, preserving the
     // stop-before-unknown ordering the AgentExited cascade relies on.
-    const runtimeConnected = agent.runtimeId != null && isRuntimeConnected(agent.runtimeId);
+    const authority =
+      agent.runtimeId !== null && isRuntimeConnected(agent.runtimeId)
+        ? authorityForRuntime(agent.runtimeId)
+        : null;
+    const runtimeConnected = authority !== null;
+    const ownerFence = authority
+      ? worktreeStopPolicy.fence(
+          { db, authority },
+          {
+            agentId: agent.id,
+            taskId,
+            runtimeId: authority.runtimeId,
+            executionGeneration: agent.executionGeneration,
+            spawnIncarnationId: agent.turnIncarnationId,
+            worktreePath: agent.worktreePath,
+          },
+        )
+      : undefined;
     const mayOwnLiveProcess =
       agent.state !== "unknown" ||
       agent.pid !== null ||
@@ -530,7 +547,7 @@ export async function cleanupTaskWorktrees(
         spawnIncarnationId: agent.turnIncarnationId,
       });
     }
-    if (mayOwnLiveProcess && runtimeConnected) {
+    if (mayOwnLiveProcess && authority) {
       if (agent.turnIncarnationId === null) {
         // The durable effect owns the authority-fenced legacy compatibility
         // stop. This eager compatibility path cannot prove the live owner at
@@ -552,6 +569,11 @@ export async function cleanupTaskWorktrees(
             agent.executionGeneration,
             agent.turnIncarnationId,
           ),
+          undefined,
+          authority,
+          undefined,
+          undefined,
+          ownerFence,
         );
         if (stopAgentReplacementOwned(ack)) {
           // A later execution of this agent holds the tree. Its row, path and
@@ -576,7 +598,7 @@ export async function cleanupTaskWorktrees(
       // do nothing and leave the directory for the retention sweeper
       // (`worktree-sweep.ts`), which reclaims it once that host reconnects.
       const owner = agent.runtimeId;
-      if (owner != null && agent.turnIncarnationId != null && isRuntimeConnected(owner)) {
+      if (owner !== null && agent.turnIncarnationId !== null && authority) {
         try {
           await sendRuntimeCommand(
             owner,
@@ -585,6 +607,11 @@ export async function cleanupTaskWorktrees(
               executionGeneration: agent.executionGeneration,
               spawnIncarnationId: agent.turnIncarnationId,
             }),
+            undefined,
+            authority,
+            undefined,
+            undefined,
+            ownerFence,
           );
         } catch (err) {
           console.warn(`[worktree-cleanup] remove worktree for agent ${String(agent.id)}:`, err);
@@ -596,6 +623,7 @@ export async function cleanupTaskWorktrees(
           `[worktree-cleanup] agent ${String(agent.id)}: owning runtime ${owner ?? "(none)"} ` +
             `unavailable — leaving ${agent.worktreePath} for the retention sweeper`,
         );
+        continue;
       }
     }
 
@@ -642,6 +670,8 @@ export async function cleanupTaskWorktrees(
           .where(
             and(
               eq(agents.id, agent.id),
+              eq(agents.taskId, taskId),
+              eq(agents.worktreePath, agent.worktreePath),
               eq(agents.executionGeneration, agent.executionGeneration),
               agent.turnIncarnationId == null
                 ? isNull(agents.turnIncarnationId)
