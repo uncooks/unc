@@ -176,7 +176,10 @@ interface AccountPatCandidate {
   expiresAt: string | null;
 }
 
-/** Explicit internal lookup only. Does not choose a winner or authorize dispatch. */
+/**
+ * @public Internal reader for repository setup and account PAT credential policy.
+ * Does not choose a winner or authorize dispatch.
+ */
 export async function readEligibleAccountPats(db: AppDbOrTx, input: CandidateTarget) {
   if (
     input.projectId !== null &&
