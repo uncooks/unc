@@ -21503,6 +21503,30 @@ esac
             self.retire_at(generation, keep_worktree, None, self.worktree.clone())
                 .await
         }
+        async fn retire_with_session(
+            &self,
+            generation: u64,
+            keep_worktree: bool,
+        ) -> (uuid::Uuid, Vec<crate::ws_client::ExitedAgentKey>) {
+            let incarnation = uuid::Uuid::new_v4();
+            test_session_witness(
+                &self.engine,
+                &self.agent_id,
+                generation,
+                incarnation,
+                &self.worktree,
+            )
+            .await;
+            self.retire_execution(
+                generation,
+                keep_worktree,
+                None,
+                self.worktree.clone(),
+                incarnation,
+            )
+            .await
+        }
+
         async fn retire_at(
             &self,
             generation: u64,
@@ -21510,7 +21534,18 @@ esac
             bare: Option<std::path::PathBuf>,
             path: std::path::PathBuf,
         ) -> (uuid::Uuid, Vec<crate::ws_client::ExitedAgentKey>) {
-            let incarnation = uuid::Uuid::new_v4();
+            self.retire_execution(generation, keep_worktree, bare, path, uuid::Uuid::new_v4())
+                .await
+        }
+
+        async fn retire_execution(
+            &self,
+            generation: u64,
+            keep_worktree: bool,
+            bare: Option<std::path::PathBuf>,
+            path: std::path::PathBuf,
+            incarnation: uuid::Uuid,
+        ) -> (uuid::Uuid, Vec<crate::ws_client::ExitedAgentKey>) {
             self.engine.agents.write().await.insert(
                 self.agent_id.clone(),
                 fake_supervisor_handle_for_identity(
@@ -21768,9 +21803,9 @@ esac
     #[tokio::test]
     async fn superseded_key_stop_removes_paths_and_leaves_successor_intact() {
         let fixture = SupersedeFixture::new("superseded-stop").await;
-        let (old, superseded) = fixture.retire(2, true).await;
+        let (old, superseded) = fixture.retire_with_session(2, true).await;
         assert!(superseded.is_empty());
-        let (successor, superseded) = fixture.retire(3, true).await;
+        let (successor, superseded) = fixture.retire_with_session(3, true).await;
         assert_eq!(superseded, vec![fixture.store_key(2, old)]);
         // The ACK teardown forgot the superseded record.
         assert!(!fixture
@@ -21942,7 +21977,7 @@ esac
     #[tokio::test]
     async fn old_stop_with_matching_tree_removes_it_without_a_result() {
         let fixture = SupersedeFixture::new("matching-tree").await;
-        let (old, _) = fixture.retire(2, true).await;
+        let (old, _) = fixture.retire_with_session(2, true).await;
         assert_eq!(fixture.stop_result(2, old, false).await.unwrap(), None);
         assert!(!fixture.worktree.exists());
         assert!(!fixture.agent_dir().exists());
@@ -22023,7 +22058,7 @@ esac
     #[tokio::test]
     async fn old_stop_under_a_live_replacement_elsewhere_keeps_agent_dirs() {
         let fixture = SupersedeFixture::new("replacement-elsewhere").await;
-        let (old, _) = fixture.retire(2, true).await;
+        let (old, _) = fixture.retire_with_session(2, true).await;
         std::fs::create_dir_all(fixture.runtime_dir()).unwrap();
         std::fs::write(fixture.agent_dir().join("live-file"), b"live").unwrap();
         let elsewhere = fixture
@@ -26242,6 +26277,7 @@ esac
         engine: &RuntimeEngine,
         agent_id: &AgentId,
         cancel: bool,
+        incarnation: Option<uuid::Uuid>,
     ) -> (
         Arc<AtomicUsize>,
         Arc<tokio::sync::Notify>,
@@ -26271,7 +26307,7 @@ esac
                 record: AgentRecord {
                     id: agent_id.clone(),
                     execution_generation: Some(7),
-                    spawn_incarnation_id: None,
+                    spawn_incarnation_id: incarnation,
                     turn_epoch: None,
                     last_turn_epoch: 0,
                     pending_delivery_ids: Vec::new(),
@@ -26298,7 +26334,7 @@ esac
             engine.repo_locks.clone(),
             agent_id.clone(),
             Some(7),
-            None,
+            incarnation,
             notify.clone(),
         );
         (filesystem_ops, notify, workspace)
@@ -26310,7 +26346,8 @@ esac
         let repos = tempfile::tempdir().unwrap();
         let engine = durable_cleanup_engine(repos.path(), disk.path()).await;
         let agent = AgentId::new("cancelled-parked");
-        let (ops, notice, workspace) = install_finished_retained_spawn(&engine, &agent, true).await;
+        let (ops, notice, workspace) =
+            install_finished_retained_spawn(&engine, &agent, true, None).await;
         std::fs::create_dir_all(&workspace).unwrap();
         std::fs::write(workspace.join("preserve"), b"parked data").unwrap();
         engine
@@ -26766,7 +26803,7 @@ esac
         let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
         let agent_id = AgentId::new("timeout-retain-release");
         let (filesystem_ops, notify, workspace) =
-            install_finished_retained_spawn(&engine, &agent_id, false).await;
+            install_finished_retained_spawn(&engine, &agent_id, false, None).await;
         std::fs::create_dir_all(&workspace).unwrap();
         let released = cleanup_change_barrier(engine.spawn_cleanup_changed.clone()).await;
         filesystem_ops.store(0, Ordering::SeqCst);
@@ -26847,9 +26884,11 @@ esac
         );
         engine.install_durable_signal_store(store).await.unwrap();
         let agent_id = AgentId::new("shutdown-retained-spawn");
+        let incarnation = uuid::Uuid::new_v4();
         let (_filesystem_ops, _notify, workspace) =
-            install_finished_retained_spawn(&engine, &agent_id, false).await;
+            install_finished_retained_spawn(&engine, &agent_id, false, Some(incarnation)).await;
         std::fs::create_dir_all(&workspace).unwrap();
+        test_session_witness(&engine, &agent_id, 7, incarnation, &workspace).await;
         engine.stop_all_agents().await;
         drop(engine);
 
@@ -26869,7 +26908,7 @@ esac
         let key = CleanupExecutionKey {
             agent_id: agent_id.clone(),
             execution_generation: Some(7),
-            spawn_incarnation_id: None,
+            spawn_incarnation_id: Some(incarnation),
         };
         assert!(reopened
             .spawn_cleanup_tombstones
@@ -26882,7 +26921,7 @@ esac
                 reason: Some("terminal cleanup after restart".into()),
                 keep_worktree: false,
                 expected_execution_generation: Some(7),
-                expected_spawn_incarnation_id: None,
+                expected_spawn_incarnation_id: Some(incarnation),
             })
             .await
             .unwrap();
@@ -27093,7 +27132,7 @@ esac
         engine.install_durable_signal_store(store).await.unwrap();
         let agent_id = AgentId::new("root-replacement-agent");
         let (filesystem_ops, notify, old_workspace) =
-            install_finished_retained_spawn(&engine, &agent_id, false).await;
+            install_finished_retained_spawn(&engine, &agent_id, false, None).await;
         std::fs::create_dir_all(&old_workspace).unwrap();
         let released = cleanup_change_barrier(engine.spawn_cleanup_changed.clone()).await;
         filesystem_ops.store(0, Ordering::SeqCst);
@@ -27174,7 +27213,7 @@ esac
         let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
         let agent_id = AgentId::new("stop-retain-release");
         let (filesystem_ops, notify, workspace) =
-            install_finished_retained_spawn(&engine, &agent_id, false).await;
+            install_finished_retained_spawn(&engine, &agent_id, false, None).await;
         let (completion, finished, cancel) = {
             let spawning = engine.spawning.read().await;
             let reservation = &spawning[&agent_id];
@@ -28514,6 +28553,33 @@ esac
         assert!(missing.to_string().contains("no verified bare clone"));
     }
 
+    fn install_disconnected_git_stop_fixture(
+        engine: &RuntimeEngine,
+        agent: &AgentId,
+        generation: Option<u64>,
+        incarnation: Option<uuid::Uuid>,
+    ) -> (SupervisorHandle, std::path::PathBuf) {
+        let stores = engine.repo_store().unwrap();
+        let origin = stores.root().path().join("test-origin");
+        let binding = repo::RepoBinding::local(&origin).unwrap();
+        let (resolved, _) = fork_capture::tests::fixture_store(stores, &binding);
+        let worktree_path = resolved.layout().worktree_path(&agent.0).unwrap();
+        std::fs::create_dir_all(worktree_path.parent().unwrap()).unwrap();
+        let bare = resolved.layout().bare_path();
+        worktree::worktree_add_branch(&bare, &worktree_path, "stop-fixture", "HEAD", false, false)
+            .unwrap();
+        let mut handle = fake_supervisor_handle_for_identity(
+            agent,
+            Some(bare),
+            Some(worktree_path.clone()),
+            generation,
+            incarnation,
+        );
+        handle.repo_binding = Some(binding);
+        handle.workspace_root = Some(stores.verify_workspace(&resolved, &worktree_path).unwrap());
+        (handle, worktree_path)
+    }
+
     #[tokio::test]
     async fn stop_agent_rejects_worktree_path_outside_worktrees_root() {
         let repos = tempfile::tempdir().unwrap();
@@ -28526,14 +28592,11 @@ esac
 
         let agent_id = AgentId("agent-outside".to_string());
         let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        engine.agents.write().await.insert(
-            agent_id.clone(),
-            fake_supervisor_handle(
-                &agent_id,
-                Some(repos.path().to_path_buf()),
-                Some(victim.clone()),
-            ),
-        );
+        let (mut handle, retry_worktree) =
+            install_disconnected_git_stop_fixture(&engine, &agent_id, None, None);
+        let retry_relative = handle.worktree_relative.take();
+        handle.worktree_path = Some(victim.clone());
+        engine.agents.write().await.insert(agent_id.clone(), handle);
 
         let err = engine
             .handle_command(Command::StopAgent {
@@ -28563,18 +28626,12 @@ esac
         // The supervisor has already consumed Stop, so this specifically
         // proves the retained ownership record makes filesystem recovery
         // independent of process liveness.
-        let retry_worktree = repos
-            .path()
-            .join("worktrees")
-            .join("repo-a")
-            .join(agent_id.0.as_str());
-        std::fs::create_dir_all(&retry_worktree).unwrap();
+        assert!(retry_worktree.join(".git").is_file());
         {
             let mut agents = engine.agents.write().await;
             let handle = agents.get_mut(&agent_id).unwrap();
             handle.worktree_path = Some(retry_worktree.clone());
-            handle.worktree_relative =
-                Some(std::path::PathBuf::from("repo-a").join(agent_id.0.as_str()));
+            handle.worktree_relative = retry_relative;
         }
         engine
             .handle_command(Command::StopAgent {
@@ -28594,10 +28651,12 @@ esac
     async fn stop_agent_captures_final_snapshot_before_reclaiming_disconnected_owner() {
         let disk = tempfile::tempdir().unwrap();
         let repos = disk.path().join("repos");
-        let wt = repos.join("worktrees/repo/1");
-        std::fs::create_dir_all(&wt).unwrap();
+        let engine = RuntimeEngine::new().with_repos_dir(Some(repos));
+        let agent_id = AgentId::new("1");
+        let incarnation = uuid::Uuid::new_v4();
+        let (handle, wt) =
+            install_disconnected_git_stop_fixture(&engine, &agent_id, Some(7), Some(incarnation));
         for args in [
-            vec!["init", "-b", "main"],
             vec!["config", "user.name", "snapshot"],
             vec!["config", "user.email", "snapshot@example.test"],
         ] {
@@ -28626,7 +28685,6 @@ esac
                 .success());
         }
         std::fs::write(wt.join("a"), "final on stop\n").unwrap();
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.clone()));
         engine
             .signal_tx
             .snapshots
@@ -28638,7 +28696,6 @@ esac
                 engine.max_agent_file_bytes.clone(),
             )
             .unwrap();
-        let incarnation = uuid::Uuid::new_v4();
         engine
             .signal_tx
             .snapshots
@@ -28647,21 +28704,11 @@ esac
                 Some(7),
                 Some(incarnation),
                 Some(&wt),
-                Some("main"),
+                Some("stop-fixture"),
                 Some("base"),
             )
             .unwrap();
-        let agent_id = AgentId::new("1");
-        engine.agents.write().await.insert(
-            agent_id.clone(),
-            fake_supervisor_handle_for_identity(
-                &agent_id,
-                Some(repos.join("repo.git")),
-                Some(wt.clone()),
-                Some(7),
-                Some(incarnation),
-            ),
-        );
+        engine.agents.write().await.insert(agent_id.clone(), handle);
         engine
             .handle_command(Command::StopAgent {
                 agent_id,
@@ -28708,19 +28755,10 @@ esac
     async fn stop_agent_reclaims_worktree_within_root() {
         let repos = tempfile::tempdir().unwrap();
         let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        let wt = repos.path().join("worktrees").join("repo-a").join("1");
+        let agent_id = AgentId::new("agent-inside");
+        let (handle, wt) = install_disconnected_git_stop_fixture(&engine, &agent_id, None, None);
         std::fs::create_dir_all(wt.join("src")).unwrap();
-        std::fs::write(wt.join(".git"), "gitdir: /gone/worktrees/1").unwrap();
-
-        let agent_id = AgentId("agent-inside".to_string());
-        engine.agents.write().await.insert(
-            agent_id.clone(),
-            fake_supervisor_handle(
-                &agent_id,
-                Some(repos.path().to_path_buf()),
-                Some(wt.clone()),
-            ),
-        );
+        engine.agents.write().await.insert(agent_id.clone(), handle);
 
         let result = engine
             .handle_command(Command::StopAgent {
