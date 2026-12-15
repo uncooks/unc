@@ -2446,9 +2446,9 @@ struct CodexState {
     /// `item/completed`, mapped to their label (see [`item_label`]) so a turn
     /// that ends with items still open can name them. Scoped to one turn:
     /// [`retire_open_items`] reports what is left once and clears it, because
-    /// the stale-turn guard drops every later frame of a finished turn, so a
-    /// leftover entry could never close and would be re-reported at every
-    /// later turn end.
+    /// the stale-turn guard drops the later frames of a turn remembered as
+    /// finished, so a leftover entry could never close and would be
+    /// re-reported at every later turn end.
     active_items: HashMap<String, String>,
     /// The subset of `active_items` that produced a `WorkingActivity`, in start
     /// order. The last entry is what the UI is currently showing.
@@ -2966,16 +2966,17 @@ fn reconcile_resumed_turn(
 /// End the open-item tracking of a turn that is over.
 ///
 /// Items listed in the turn's finalized payload completed there. Whatever else
-/// is still open is reported once. A live `turn/completed` (`turn_status` set)
-/// saw every frame of the turn, so those items never completed. A turn retired
-/// on reconnect (`turn_status` absent) missed the frames sent while the socket
-/// was down, and the resume view cannot settle it either: legacy history
-/// renames agent messages and does not persist every command completion. Such
-/// items are unobserved, not orphaned.
+/// is still open is reported once, as a completion the adapter did not observe:
+/// it was never sent, or it was sent while the socket was down and a reconnect
+/// kept the same turn running. A live `turn/completed` (`turn_status` set)
+/// reports them as a warning. A turn retired on reconnect (`turn_status`
+/// absent) missed the frames sent during the drop, and the resume view cannot
+/// settle it either: legacy history renames agent messages and does not
+/// persist every command completion. That report is informational.
 ///
 /// The entries, their activities and their response-id mappings are dropped
-/// either way: the stale-turn guard discards every later frame of a finished
-/// turn, so nothing could close them.
+/// either way: the turn is remembered as finished, so the stale-turn guard
+/// discards its later frames and nothing could close them.
 fn retire_open_items(
     state: &mut CodexState,
     ctx: &HttpProtocolCtx,
@@ -12061,10 +12062,23 @@ mod tests {
             item_frame("item/started", "b", ls),
         )
         .await;
+        // A repeat-wait episode for b that any processed tool completion would
+        // excuse, so a late frame leaking into normal handling would erase it.
+        let finished_child = json!({ "type": "collabAgentToolCall", "id": "w", "tool": "wait",
+            "agentsStates": { "sub-1": { "status": "completed", "message": "done" } } });
+        let turn_b = IssuingTurn {
+            thread_id: "th".into(),
+            turn_id: "b".into(),
+        };
+        state
+            .wait_tracker
+            .observe_collab_item(Some(&turn_b), &finished_child);
+        assert_eq!(state.wait_tracker.episode_count(), 1);
         let _ = drain_signals(&mut rx);
         let before = snapshot(&state, &ctx);
         feed_frame(&ctx, &mut state, &mut sink, late).await;
         assert_eq!(snapshot(&state, &ctx), before);
+        assert_eq!(state.wait_tracker.episode_count(), 1);
         assert!(drain_signals(&mut rx).is_empty());
 
         let dropped = capture.named(DROPPED_COMPLETION);
@@ -12177,8 +12191,10 @@ mod tests {
         }
     }
 
-    /// Reconnecting into the same running turn keeps its open items: their
-    /// completions are still on the way.
+    /// Reconnecting into the same running turn keeps its open items: a
+    /// completion sent after the reconnect still closes one. A completion sent
+    /// while the socket was down is never observed, and the item is reported
+    /// when the turn ends.
     #[tokio::test]
     async fn reconnect_into_the_same_turn_keeps_open_items() {
         let capture = EventCapture::default();
