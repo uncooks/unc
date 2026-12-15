@@ -787,7 +787,6 @@ async function assertPushEnvelopes(
     .select({ accountId: projects.accountId })
     .from(projects)
     .where(eq(projects.id, row.projectId))
-    .for("share")
     .limit(1);
   if (
     !project ||
@@ -944,24 +943,11 @@ async function driveGitPushInner(
 
   if ((row.origin === "ssh") !== (options.credential.kind === "ssh")) return row;
   const liftLegacy = legacyPushCommand(row);
-  if (row.sendAttempts > 0) {
+  if (row.sendAttempts > 0 && (row.origin === "ssh" || liftLegacy || !row.command)) {
     // Counted legacy starts (including null dispatch stamps) cannot acquire a
     // v36 identity. SSH keys are single-use even for current-version starts.
-    const [runtime] = await db
-      .select({ instanceId: runtimes.activeInstanceId })
-      .from(runtimes)
-      .where(eq(runtimes.id, row.runtimeId))
-      .limit(1);
-    if (
-      row.origin === "ssh" ||
-      liftLegacy ||
-      !row.command ||
-      !row.dispatchInstanceId ||
-      row.dispatchInstanceId !== runtime?.instanceId
-    ) {
-      await setRowState(db, row, ["dispatching"], "awaiting_result");
-      return loadGitPushRequest(db, pushId);
-    }
+    await setRowState(db, row, ["dispatching"], "awaiting_result");
+    return loadGitPushRequest(db, pushId);
   }
 
   const fenceFailed = async (reason: string) => {
@@ -1211,7 +1197,8 @@ async function driveGitPushInner(
         row.command ? row.credentialPrincipal : candidateCredential?.principal,
         row.command ? row.credentialUserFence : candidateCredential?.userFence,
       );
-      await lockProjectRow(tx, row.projectId, "share");
+      if (liftLegacy || preparedProbe || row.command?.probeAuthority)
+        await lockProjectRow(tx, row.projectId, "share");
       if (liftLegacy) {
         await tx
           .select({ id: tasks.id })
@@ -1227,13 +1214,12 @@ async function driveGitPushInner(
         .for("update")
         .limit(1);
       const current = locked[0];
-      if (
-        current?.state !== "dispatching" ||
-        current.sendAttempts !== row.sendAttempts ||
-        current.ownerEffectId !== row.ownerEffectId
-      )
+      if (current?.state !== "dispatching" || current.ownerEffectId !== row.ownerEffectId)
         return null;
-      if (current.sendAttempts > 0 && current.dispatchInstanceId !== row.dispatchInstanceId)
+      if (
+        current.sendAttempts > 0 &&
+        (current.origin === "ssh" || !current.command || legacyPushCommand(current))
+      )
         return null;
       if (
         liftLegacy &&
@@ -1460,7 +1446,7 @@ async function driveGitPushInner(
         },
       });
     } else if (error instanceof CommandAckLostError) {
-      // SSH keys cannot be replayed. A token command may retry only on the same runtime process.
+      // SSH keys cannot be replayed. A v36 token retries only its exact frozen command.
       if (row.origin === "ssh") await setRowState(db, row, ["dispatching"], "awaiting_result");
     } else if (error instanceof CommandAckRejectedError) {
       if (error.errorCode === "redaction_capacity_exceeded")
@@ -3100,7 +3086,7 @@ async function resolveGitPushRenewal(
         probeCoverage(reply.probeAuthority) ?? credential.coverageFence,
       );
       await assertUserCredentialFence(tx, credential.principal, credential.userFence);
-      await lockProjectRow(tx, row.projectId, "share");
+      if (reply.probeAuthority) await lockProjectRow(tx, row.projectId, "share");
       const [locked] = await tx
         .select()
         .from(gitPushRequests)
@@ -3236,9 +3222,10 @@ export async function sendGitPushCredentialRenewal(
     () => true,
     async (error: Error) => {
       if (
-        error instanceof GitPushFenceError ||
-        error instanceof CoverageChangedError ||
-        error instanceof PushCredentialMismatchError
+        isLinkedGitLabPush(row) &&
+        (error instanceof GitPushFenceError ||
+          error instanceof CoverageChangedError ||
+          error instanceof PushCredentialMismatchError)
       ) {
         await sendGitPushRenewalRefusal(db, input, true);
         return false;
@@ -3328,7 +3315,7 @@ async function lockGitPushStartOwner(
     .limit(1);
   if (
     locked?.state !== "dispatching" ||
-    locked.sendAttempts !== sendAttempts ||
+    locked.sendAttempts < sendAttempts ||
     locked.origin !== expected.origin ||
     locked.runtimeId !== expected.runtimeId ||
     locked.projectId !== expected.projectId ||
@@ -3346,7 +3333,7 @@ async function lockGitPushStartOwner(
   if (!(await gitPushOwnerMatches(tx, locked, true, { sentExecution: sshExecution ?? undefined })))
     throw new GitPushFenceError(GIT_PUSH_OBSOLETE_REASON);
   if (locked.origin === "ssh") {
-    if (!sshExecution || sendAttempts !== 1)
+    if (!sshExecution || sendAttempts !== 1 || locked.sendAttempts !== sendAttempts)
       throw new GitPushFenceError("SSH push witness changed");
   } else {
     if (!locked.command || legacyPushCommand(locked))
@@ -3367,11 +3354,6 @@ async function lockGitPushStartOwner(
     .from(runtimes)
     .where(eq(runtimes.id, locked.runtimeId))
     .limit(1);
-  if (
-    sendAttempts > 1 &&
-    (!locked.dispatchInstanceId || locked.dispatchInstanceId !== runtime?.instanceId)
-  )
-    throw new GitPushFenceError("Previously counted push belongs to another runtime process");
   await tx
     .update(gitPushRequests)
     .set({ dispatchInstanceId: runtime?.instanceId ?? null })

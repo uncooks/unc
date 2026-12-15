@@ -275,12 +275,6 @@ fn git_config_get(repo_path: &Path, key: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// The `remote.origin.url` a bare clone records, `None` when it has none or
-/// git cannot read it.
-pub(crate) fn bare_origin_url(bare_path: &Path) -> Option<String> {
-    git_config_get(bare_path, "remote.origin.url")
-}
-
 /// Write `key` only when it does not already hold `value`.
 ///
 /// Every linked worktree shares the bare clone's `config`, so each write takes

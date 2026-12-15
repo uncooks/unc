@@ -372,7 +372,7 @@ pub enum Command {
     /// - `ssh_private_key` must NEVER appear in logs and must NEVER be
     ///   persisted. libgit2 authenticates with it from runtime memory (no
     ///   on-disk keyfile, no ssh-agent socket, no child process); see
-    ///   `git_transport::push_branch_ssh_url`.
+    ///   `repo::PushTarget::ssh_verified`.
     /// - Use the frozen task execution and its existing verified store. Do
     ///   not allocate a store, perform a REST probe, or fall back to token push.
     /// - Require a provisioned host-key pin for the exact SSH destination.
