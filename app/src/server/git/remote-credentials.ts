@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { BaseBranchProvisionPayload } from "@/lib/task-state/first-start-provision";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
@@ -234,6 +235,7 @@ export const executionFetchCredentialWitnessSchema = z.strictObject({
   transportUrl: effectiveGitRepoUrlSchema,
   kid: z.string().min(1),
   expiresAt: z.iso.datetime().nullable(),
+  taskBinding: z.string().regex(/^[0-9a-f]{64}$/).optional(),
 });
 export type ExecutionFetchCredentialWitness = z.infer<typeof executionFetchCredentialWitnessSchema>;
 
@@ -264,6 +266,14 @@ function assertExecutionAnchor(
     throw new CoverageChangedError();
 }
 
+// Authority evidence, not a second repository selector. Project defaults are
+// deliberately absent: only the saved task pair binds a converted launch.
+function executionTaskBinding(target: PinnedExecutionRepository): string | undefined {
+  return target.taskWitness === undefined ? undefined : createHash("sha256")
+    .update(JSON.stringify([target.ref.remoteId, target.baseBranch, target.taskWitness]))
+    .digest("hex");
+}
+
 /** @public Rebuild the original anchor using independently resolved checkout ownership. */
 export function restoreExecutionFetchCredential(
   target: PinnedExecutionRepository,
@@ -275,6 +285,7 @@ export function restoreExecutionFetchCredential(
   const anchor = { ...parsed.anchor, remoteId: target.ref.remoteId };
   assertExecutionAnchor(target, anchor, transportUrl);
   if (
+    parsed.taskBinding !== executionTaskBinding(target) ||
     parsed.transportUrl !== transportUrl ||
     parsed.kid !== envelope.kid ||
     (anchor.slot !== null && anchor.slot.kid !== envelope.kid)
@@ -302,6 +313,7 @@ function retainExecutionFetchCredential(
     kid: credential.envelope.kid,
     transportUrl,
     expiresAt: credential.expiresAt?.toISOString() ?? null,
+    taskBinding: executionTaskBinding(target),
   });
   if (credential.principal !== anchor.kind) throw new CoverageChangedError();
   return restoreExecutionFetchCredential(target, witness, credential.envelope, transportUrl);
@@ -342,7 +354,7 @@ export async function renewExecutionFetchCredential(
 export async function lockExecutionCredentialCoverage(
   tx: Tx,
   accountId: string,
-  credentials: readonly ExecutionFetchCredential[],
+  credentials: readonly { anchor: { accountId: string } }[],
   assertSessionGate: () => Promise<void>,
 ) {
   if (credentials.some(({ anchor }) => anchor.accountId !== accountId))

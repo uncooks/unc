@@ -1,3 +1,8 @@
+import {
+  readSpawnReissueExpiries,
+  renewSpawnRepoCredential,
+  restoreLinkedSpawnCredentials,
+} from "./spawn-repository-credentials";
 import { automaticRestartBudget } from "@/server/engine/idle-agent-rest";
 import { NORMAL_RUNTIME_EFFECT_KINDS } from "@/server/task-state/effects/lanes";
 import { spawnRepoOwner } from "./linked-repos";
@@ -278,6 +283,7 @@ export async function dispatchDurableSpawnLaunch(
       agentId: agent.id,
       runtimeId: attempt.runtimeId,
       generation: attempt.executionGeneration,
+      spawnIncarnationId: attempt.spawnIncarnationId,
       snapshot: executionTarget.snapshot,
       worktreePath: agent.worktreePath,
       authority,
@@ -304,8 +310,24 @@ export async function dispatchDurableSpawnLaunch(
       worktree: codeTargetWorktree(codeTargetLaunch, task.codeTarget.baseBranch),
     };
   }
-  if (attempt.credentialReissueRoot !== undefined) {
+  if (attempt.credentialReissueRoot !== undefined && attempt.credentialReissueRepo !== undefined) {
     const identity = attempt.credentialReissueRepo;
+    const original = await readSpawnReissueExpiries(db, attempt);
+    if (gitConfig?.remoteCredential && credentialRepoIdentity(gitConfig.repoUrl) === identity) {
+      const entry = original.find((expiry) => expiry.repoUrl === identity);
+      if (!entry?.remote || entry.remote.envelope.ct !== gitConfig.gitToken?.ct)
+        throw new Error("Durable spawn credential evidence changed");
+      const credential = await renewSpawnRepoCredential(db, executionTarget, entry);
+      gitConfig = {
+        ...gitConfig,
+        gitToken: credential.envelope,
+        remoteCredential: credential.witness,
+        authScheme: credential.authScheme,
+        expiresAt: credential.expiresAt,
+      };
+    } else if (linkedRepos.some((repo) => repo.remoteCredential && credentialRepoIdentity(repo.repoUrl) === identity)) {
+      linkedRepos = await restoreLinkedSpawnCredentials(db, task.projectId, linkedRepos, original, identity);
+    } else {
     const matches = [...(gitConfig ? [gitConfig] : []), ...linkedRepos].filter(
       (repo) => credentialRepoIdentity(repo.repoUrl) === identity,
     );
@@ -348,6 +370,7 @@ export async function dispatchDurableSpawnLaunch(
         : repo;
     gitConfig = gitConfig ? replace(gitConfig) : null;
     linkedRepos = linkedRepos.map(replace);
+    }
   }
   const mcpSessionToken = await signMcpJwt(
     {
