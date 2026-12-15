@@ -1132,6 +1132,9 @@ impl OpenCodeHttpProtocol {
                         turn_epoch: None,
                         started_delivery_id: None,
                         new_state: AgentState::Idle,
+                        rss_bytes: None,
+                        cpu_percent: None,
+                        resource_refresh: None,
                     },
                 )
                 .await;
@@ -1395,6 +1398,9 @@ async fn dispatch_pending_input(
                     spawn_incarnation_id: crate::engine::signal_identity(&ctx.status_tx).0,
                     turn_epoch: Some(crate::engine::signal_identity(&ctx.status_tx).1),
                     started_delivery_id: delivery_attempt_id,
+                    rss_bytes: None,
+                    cpu_percent: None,
+                    resource_refresh: None,
                 })
                 .await;
             true
@@ -2324,6 +2330,9 @@ mod tests {
             spawn_incarnation_id: None,
             turn_epoch: None,
             started_delivery_id: None,
+            rss_bytes: None,
+            cpu_percent: None,
+            resource_refresh: None,
         }
     }
 
@@ -4210,6 +4219,9 @@ mod tests {
                 turn_epoch: None,
                 started_delivery_id: None,
                 new_state,
+                rss_bytes: None,
+                cpu_percent: None,
+                resource_refresh: None,
             })
         };
         let mut actions = vec![

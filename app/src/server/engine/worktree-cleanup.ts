@@ -1,3 +1,4 @@
+import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { endedSpawnReservationValues } from "@/server/engine/spawn-reservation";
 import { z } from "zod";
 import { defineDispatchPolicy } from "@/server/runtime/dispatch-policy";
@@ -487,6 +488,7 @@ export async function cleanupTaskWorktrees(
             state: "unknown",
             pid: null,
             worktreePath: "",
+            ...clearResourceUsageOnProcessChange({ pid: null }),
             devServerId: null,
             devServerUrl: null,
             playwrightSessions: null,
@@ -658,6 +660,7 @@ async function projectCleanupOwner(
           ...endedSpawnReservationValues(),
           state: "unknown",
           pid: null,
+          ...clearResourceUsageOnProcessChange({ pid: null }),
           ...(lost ? {} : { worktreePath: "" }),
           devServerId: null,
           devServerUrl: null,

@@ -13226,7 +13226,7 @@ async fn perform_spawn_inner(
             let hb = Duration::from_secs(spawn.inactivity_idle_secs.max(1));
             let (sup_tx, sup_rx) = mpsc::unbounded_channel();
             let pid = session.child.id().unwrap_or(0);
-            crate::priority::register_harness(pid, program.as_str());
+            let start_time = crate::priority::register_harness(pid, program.as_str());
             let panic_guard_pgid = verify_process_group_leader(pid, pid).await;
             let initial_record = AgentRecord {
                 id: agent_id.clone(),
@@ -13246,6 +13246,13 @@ async fn perform_spawn_inner(
             let (status_tx, status_rx) = watch::channel(initial_record);
 
             let (supervisor_signal, mut terminal_rx) = signal_tx.capture_terminal();
+            let supervisor_signal = supervisor_signal.with_agent_resource_root(
+                agent_id.clone(),
+                execution_generation,
+                spawn.spawn_incarnation_id,
+                pid,
+                start_time,
+            );
             let (repository_flush_tx, repository_flush_rx) = mpsc::unbounded_channel();
             let sig = supervisor_signal.clone();
             let id = agent_id.clone();
@@ -13402,7 +13409,7 @@ async fn perform_spawn_inner(
 
             let (sup_tx, sup_rx) = mpsc::unbounded_channel();
             let pid = child.id().unwrap_or(0);
-            crate::priority::register_harness(pid, program.as_str());
+            let start_time = crate::priority::register_harness(pid, program.as_str());
             // Phase two, now that the child exists. If the record cannot be
             // completed, or its reservation has been cleared under us, the
             // child is killed and reaped rather than left running behind a
@@ -13439,6 +13446,13 @@ async fn perform_spawn_inner(
             let (status_tx, status_rx) = watch::channel(initial_record);
 
             let (supervisor_signal, mut terminal_rx) = signal_tx.capture_terminal();
+            let supervisor_signal = supervisor_signal.with_agent_resource_root(
+                agent_id.clone(),
+                execution_generation,
+                spawn.spawn_incarnation_id,
+                pid,
+                start_time,
+            );
             let (repository_flush_tx, repository_flush_rx) = mpsc::unbounded_channel();
             let sig = supervisor_signal.clone();
             let id = agent_id.clone();

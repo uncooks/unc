@@ -16,6 +16,7 @@ export const agentSliceStatusSelect = {
   executionPaused: agentExecutionPausedSql(sql`${agents.id}`),
   slotWait: agentSlotWaitSql(),
   hasProcess: sql<boolean>`(${agents.pid} IS NOT NULL)`,
+  resourceUsage: agents.resourceUsage,
   // A requested spawn incarnation that has neither a process nor a terminal
   // outcome: the agent is starting, though its state is `unknown`.
   startPending: sql<boolean>`(${agents.state} = 'unknown'

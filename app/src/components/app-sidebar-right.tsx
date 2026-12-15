@@ -5,6 +5,14 @@ import { useToolchainsPreparing } from "@/hooks/use-toolchains-preparing";
 import { getVerifiedSealingKey } from "@/lib/kbs-account-key";
 import { isManagerKind } from "@/lib/manager-task";
 import { errorText } from "@/lib/error-text";
+import { formatBytes } from "@/lib/format-bytes";
+import {
+  formatCpuPercent,
+  shownResourceUsage,
+  sumResourceUsage,
+  type AgentResourceUsage,
+  type AgentResourceUsageRow,
+} from "@/lib/agent-resource-usage";
 import { sshKeyBinding, sealSecret } from "@/lib/sealed-secret";
 
 import { TaskLink, useTaskNavigate } from "@/components/task-link";
@@ -1508,17 +1516,20 @@ export function agentTooltipHasBody({
   subagentRuns,
   executionMs,
   compactions,
+  hasResourceUsage,
 }: {
   usageTotal?: number;
   subagentRuns?: number;
   executionMs?: number;
   compactions?: number;
+  hasResourceUsage?: boolean;
 }): boolean {
   return (
     (usageTotal ?? 0) > 0 ||
     (subagentRuns ?? 0) > 0 ||
     (executionMs ?? 0) > 0 ||
-    (compactions ?? 0) > 0
+    (compactions ?? 0) > 0 ||
+    (hasResourceUsage ?? false)
   );
 }
 
@@ -1533,6 +1544,7 @@ export function TokenUsageTooltip({
   subagentUsage,
   agentLabel,
   executionMs,
+  resourceUsage,
 }: TokenBreakdown & {
   contextTokensUsed?: number;
   contextTokensMax?: number;
@@ -1540,6 +1552,7 @@ export function TokenUsageTooltip({
   subagentUsage?: TokenBreakdown & { runs: number };
   agentLabel?: { type: string; model: string; effort?: string };
   executionMs?: number;
+  resourceUsage?: AgentResourceUsage;
 }) {
   // When subagent usage is supplied, the totals (`inputTokens` etc.) are the
   // cumulative spend that already includes folded subagent contributions.
@@ -1606,6 +1619,20 @@ export function TokenUsageTooltip({
           <span className="text-right font-medium">{formatDuration(executionMs)}</span>
         </div>
       ) : null}
+      {resourceUsage != null ? (
+        <div className="mt-1.5 grid grid-cols-[auto_1fr] items-baseline gap-x-4 gap-y-0.5 border-t border-current/20 pt-1.5">
+          {resourceUsage.cpuPercent !== null && (
+            <>
+              <span className="opacity-70">cpu</span>
+              <span className="text-right font-medium">
+                {formatCpuPercent(resourceUsage.cpuPercent)}
+              </span>
+            </>
+          )}
+          <span className="opacity-70">ram</span>
+          <span className="text-right font-medium">{formatBytes(resourceUsage.rssBytes)}</span>
+        </div>
+      ) : null}
       {hasSubagentTokens ? (
         <div className="mt-1.5 border-t border-current/20 pt-1.5">
           <div className="opacity-70">
@@ -1628,6 +1655,36 @@ export function TokenUsageTooltip({
         </div>
       ) : null}
     </div>
+  );
+}
+
+export function SidebarAgentsHeading({
+  agents,
+  usageTotal,
+  ...usage
+}: TokenBreakdown & {
+  agents: readonly AgentResourceUsageRow[];
+  usageTotal: number;
+  subagentUsage?: TokenBreakdown & { runs: number };
+  executionMs: number;
+}) {
+  const resourceUsage = sumResourceUsage(agents.map(shownResourceUsage));
+  return (
+    <TooltipProvider>
+      <Tooltip>
+        <TooltipTrigger render={<h3 className={cn(sectionLabel, "cursor-default")} />}>
+          Agents
+        </TooltipTrigger>
+        {(usageTotal > 0 ||
+          (usage.subagentUsage?.runs ?? 0) > 0 ||
+          usage.executionMs > 0 ||
+          resourceUsage !== null) && (
+          <TooltipContent side="left">
+            <TokenUsageTooltip {...usage} resourceUsage={resourceUsage ?? undefined} />
+          </TooltipContent>
+        )}
+      </Tooltip>
+    </TooltipProvider>
   );
 }
 
@@ -3033,27 +3090,16 @@ function TaskRightSidebar() {
       {(agentsLoading || agents.length > 0) && (
         <section>
           <div className="flex items-center justify-between">
-            <TooltipProvider>
-              <Tooltip>
-                <TooltipTrigger render={<h3 className={cn(sectionLabel, "cursor-default")} />}>
-                  Agents
-                </TooltipTrigger>
-                {(taskTokenTotal.total > 0 ||
-                  taskSubagentTotal.runs > 0 ||
-                  taskExecutionMs > 0) && (
-                  <TooltipContent side="left">
-                    <TokenUsageTooltip
-                      inputTokens={taskTokenTotal.input}
-                      outputTokens={taskTokenTotal.output}
-                      cacheReadTokens={taskTokenTotal.cacheRead}
-                      cacheWriteTokens={taskTokenTotal.cacheWrite}
-                      subagentUsage={taskSubagentTotal.runs > 0 ? taskSubagentTotal : undefined}
-                      executionMs={taskExecutionMs}
-                    />
-                  </TooltipContent>
-                )}
-              </Tooltip>
-            </TooltipProvider>
+            <SidebarAgentsHeading
+              agents={agents}
+              usageTotal={taskTokenTotal.total}
+              inputTokens={taskTokenTotal.input}
+              outputTokens={taskTokenTotal.output}
+              cacheReadTokens={taskTokenTotal.cacheRead}
+              cacheWriteTokens={taskTokenTotal.cacheWrite}
+              subagentUsage={taskSubagentTotal.runs > 0 ? taskSubagentTotal : undefined}
+              executionMs={taskExecutionMs}
+            />
             {projectId && taskId && (
               <SidebarAddColleague
                 projectId={projectId}
@@ -3082,6 +3128,7 @@ function TaskRightSidebar() {
                   const usage = tokenUsageMap.get(a.id);
                   const subUsage = subagentUsageMap.get(a.id);
                   const executionMs = liveExecutionMs(a.runningMs, a.runningSince);
+                  const resourceUsage = shownResourceUsage(a);
                   const executionPaused = a.executionPaused;
                   const commandLabel = executionPaused
                     ? undefined
@@ -3189,6 +3236,7 @@ function TaskRightSidebar() {
                                 subagentRuns: subUsage?.runs,
                                 executionMs,
                                 compactions: contextLengthMap.get(a.id)?.compactions,
+                                hasResourceUsage: resourceUsage !== null,
                               }) && (
                                 <TokenUsageTooltip
                                   inputTokens={usage?.inputTokens ?? 0}
@@ -3205,6 +3253,7 @@ function TaskRightSidebar() {
                                     effort: a.agentConfig.effort,
                                   }}
                                   executionMs={executionMs}
+                                  resourceUsage={resourceUsage ?? undefined}
                                 />
                               )}
                             </div>

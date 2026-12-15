@@ -1,3 +1,4 @@
+import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { resolveCommitEmail } from "@/server/engine/git-identity";
 import { insertChatFailureEvent } from "@/server/engine/chat-failure-events";
 import { publicFailureReason, type PublicFailureCause } from "@/server/engine/chat-failure-copy";
@@ -484,6 +485,7 @@ export async function claimAgentRowWithFence(
           .set({
             ...values,
             ...strandedRepairEpisodeValues(values),
+            ...clearResourceUsageOnProcessChange(values),
             ...(values.pid === null ? endedSpawnReservationValues() : {}),
           })
           .where(
@@ -559,17 +561,20 @@ async function claimAgentRowForRuntimeSwitch(
       if (!observed) return { changed: false, value: undefined };
       const invalidated = observed.errorType === EXECUTION_REPO_INVALIDATED;
       const values = input.values({ observed, invalidated });
+      // A fenced row already sits at its superseding generation, which its
+      // teardown gate checks exactly.
+      const generation =
+        input.bumpGeneration && !invalidated
+          ? { executionGeneration: observed.executionGeneration + 1 }
+          : {};
       const [updated] = await tx
         .update(agents)
         .set({
           ...values,
           ...strandedRepairEpisodeValues(values),
           ...(values.pid === null ? endedSpawnReservationValues() : {}),
-          // A fenced row already sits at its superseding generation, which its
-          // teardown gate checks exactly.
-          ...(input.bumpGeneration && !invalidated
-            ? { executionGeneration: observed.executionGeneration + 1 }
-            : {}),
+          ...generation,
+          ...clearResourceUsageOnProcessChange({ ...values, ...generation }),
         })
         .where(
           and(

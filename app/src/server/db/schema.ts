@@ -6,6 +6,7 @@ import {
 } from "./effective-due";
 import { pendingNotificationSubjectSql } from "./notification-keys";
 import { notDetachedTombstone } from "./task-channel-identity";
+import type { AgentResourceUsage } from "@/lib/agent-resource-usage";
 import { resultAcceptOutcomeStatuses } from "@/lib/result-accept-outcome";
 import type { ChatFailureNotice, StoredFailureNotice } from "@/server/engine/chat-failure-events";
 import type { CollabParentAcceptance } from "@/server/engine/results/parent-acceptance-schema";
@@ -3770,6 +3771,7 @@ export const agents = pgTable(
      * Used by analytics and task sidebar instead of querying the events table.
      */
     tokenUsage: jsonb("token_usage").$type<AgentTokenUsageJson>(),
+    resourceUsage: jsonb("resource_usage").$type<AgentResourceUsage>(),
     /**
      * Set when the agent transitions to a terminal/non-live state
      * (`unknown`, `errored`); cleared when it transitions back to a live

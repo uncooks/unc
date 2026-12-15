@@ -80,4 +80,14 @@ describe("Rust redacted signal corpus", () => {
       expect(decoded).toMatch(/^(\[redacted\])+$/);
     }
   });
+
+  it("preserves the resource sample on the working state report", () => {
+    const source = original.find((entry) => entry.signal.type === "AgentStateChanged");
+    const sanitized = redacted.find((entry) => entry.signal.type === "AgentStateChanged");
+    if (!source || !sanitized) throw new Error("Missing AgentStateChanged fixture");
+    expect(source.signal).toMatchObject({ rssBytes: 432_013_312, cpuPercent: 37.5 });
+    expect(parseInboundFromRuntime(JSON.stringify(sanitized))).toMatchObject({
+      signal: { rssBytes: source.signal.rssBytes, cpuPercent: source.signal.cpuPercent },
+    });
+  });
 });

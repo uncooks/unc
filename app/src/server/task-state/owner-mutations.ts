@@ -1,4 +1,5 @@
 import { forgeItemIntentSchema, forgeProviderSchema } from "@/server/integrations/forge/contracts";
+import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { TaskOwnerMutationConflictError } from "./owner-mutation-conflict-error";
 export { TaskOwnerMutationConflictError } from "./owner-mutation-conflict-error";
 import { forgeSourceSchema } from "@/server/git/source-authority-schema";
@@ -1235,6 +1236,7 @@ export async function applyTaskOwnerMutations(
           .set({
             ...mutation.changes,
             ...strandedRepairEpisodeValues(mutation.changes),
+            ...clearResourceUsageOnProcessChange(mutation.changes),
             // These transport columns only revoke permission and deliberately stay out
             // of immutable expected/changes payloads. Reset and ACK installation lock
             // the same agent row: reset-first defeats the install CAS, install-first
