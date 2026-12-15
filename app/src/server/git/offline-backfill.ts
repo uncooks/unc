@@ -85,7 +85,14 @@ async function prepare(tx: Tx, evidence: Evidence) {
   const existing = await tx.select().from(remotes).where(eq(remotes.projectId, projectId));
   const moved = existing.length > 0;
   const pat = await planPat(tx, evidence, moved, p.gitTokenLogin, p.gitTokenEmail);
-  const hookMetadata = await planLegacyHook(tx, owner, root, current, p, pat?.hookWitness ?? null);
+  const { metadata: hookMetadata, getBotExpiryBlocker } = await planLegacyHook(
+    tx,
+    owner,
+    root,
+    current,
+    p,
+    pat?.hookWitness ?? null,
+  );
   const expected: (typeof remotes.$inferInsert)[] = [];
   if (root)
     expected.push({
@@ -152,6 +159,7 @@ async function prepare(tx: Tx, evidence: Evidence) {
       pinned: pins.size,
       remotes: expected.length,
       pat: !!pat,
+      getBotExpiryBlocker,
       hash: digest([
         evidence,
         p.repoUrl,
@@ -260,11 +268,18 @@ async function inspect(db: AppDb, manifest: ReturnType<typeof evidenceSchema.par
       const pat = proof.current?.pat;
       return pat && patProofExpired(pat, now) ? [projectId] : [];
     });
+    const integrityOnly = mode === "preflight" && run.baseline !== undefined;
     const [expired] = expiredPatProjects;
-    if (expired !== undefined && !(mode === "preflight" && run.baseline !== undefined))
-      throw new BackfillBlock(JSON.stringify({ reason: "PAT expired", id: expired }));
+    requireEvidence(integrityOnly || expired === undefined, "PAT expired", expired ?? "database");
+    const expiredBotProjects = checks.flatMap(({ projectId, getBotExpiryBlocker }) => {
+      const reason = getBotExpiryBlocker?.(now);
+      if (!reason) return [];
+      requireEvidence(integrityOnly, reason, projectId);
+      return [projectId];
+    });
     const report = {
       expiredPatProjects,
+      expiredBotProjects,
       baseline: digest([INVENTORY_VERSION, manifest, checks.map((c) => c.hash), frozen]),
       inventoryVersion: INVENTORY_VERSION,
       projects: checks.length,
@@ -324,6 +339,8 @@ export async function offlineBackfill(db: AppDb, input: unknown, run: Run) {
         "source changed",
         check.projectId,
       );
+      const beforeExpiry = live.info.getBotExpiryBlocker?.(Date.now());
+      if (beforeExpiry) requireEvidence(false, beforeExpiry, check.projectId);
       await live.write();
       const after = await checkpoint(tx, check.proof);
       requireEvidence(
@@ -331,6 +348,8 @@ export async function offlineBackfill(db: AppDb, input: unknown, run: Run) {
         "checkpoint failed",
         check.projectId,
       );
+      const afterExpiry = after.info.getBotExpiryBlocker?.(Date.now());
+      if (afterExpiry) requireEvidence(false, afterExpiry, check.projectId);
     });
     run.onCommit?.(check.projectId);
   }

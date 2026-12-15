@@ -1331,12 +1331,36 @@ describePostgres("project remote storage", () => {
     expect(await db.select().from(projectGitRemotes)).toEqual([]);
   });
 
-  it("binds a GitLab hook to its recorded bot and exact sealed generation", async () => {
+  async function installedBotHook(expiry?: {
+    kind: "token" | "membership";
+    deadline: string;
+    sooner: string;
+  }) {
     const { db } = first;
     const accountId = owner.accountId;
     const integrationId = await seedGitlabBot(db, {
       accountId,
-      memberships: [{ kind: "project", path: "team/app", projectId: "77", accessLevel: 40 }],
+      memberships: [
+        {
+          kind: "project",
+          path: "team/app",
+          projectId: "77",
+          accessLevel: 40,
+          membershipExpiresAt: expiry?.kind === "membership" ? expiry.deadline : null,
+        },
+        ...(expiry?.kind === "membership"
+          ? [
+              {
+                kind: "group" as const,
+                path: "team",
+                accessLevel: 40,
+                membershipExpiresAt: expiry.sooner,
+              },
+              { kind: "project" as const, path: "team/app", projectId: "78", accessLevel: 40 },
+            ]
+          : []),
+      ],
+      tokenExpiresAt: expiry?.kind === "token" ? expiry.deadline : null,
       grants: ["one"],
     });
     const slot = await getEnvelopeWithIdentity(
@@ -1395,6 +1419,13 @@ describePostgres("project remote storage", () => {
         ),
       })
       .where(eq(projects.id, "one"));
+    return { manifest, current, integrationId, slot };
+  }
+
+  it("binds a GitLab hook to its recorded bot and exact sealed generation", async () => {
+    const { db } = first;
+    const { accountId } = owner;
+    const { manifest, current, integrationId, slot } = await installedBotHook();
     await db.update(secrets).set({ accountId: "other" }).where(eq(secrets.id, slot.secretId));
     await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("unproven hook bot registrar");
     await db.update(secrets).set({ accountId }).where(eq(secrets.id, slot.secretId));
@@ -1418,6 +1449,47 @@ describePostgres("project remote storage", () => {
     });
     expect(await db.select().from(accountIntegrations)).toHaveLength(1);
   });
+
+  it.each(["token", "membership"] as const)(
+    "keeps frozen GitLab bot proof intact but blocks apply and verify after %s expiry",
+    async (kind) => {
+      const { db } = first;
+      const sooner = Date.now() + 5 * 60_000;
+      const deadline = sooner + 5 * 60_000;
+      const { manifest } = await installedBotHook({
+        kind,
+        deadline: new Date(deadline).toISOString(),
+        sooner: new Date(sooner).toISOString(),
+      });
+      const clock = vi.spyOn(Date, "now").mockReturnValue(sooner);
+      try {
+        const report = await offlineBackfill(db, manifest, dry);
+        expect(report.expiredBotProjects).toEqual([]);
+        const { baseline } = report;
+        const apply = { mode: "apply", baseline, cutoverReady: true } as const;
+        const verify = { mode: "verify", baseline } as const;
+        const failure = `hook bot registrar ${kind} expired`;
+
+        clock.mockReturnValue(deadline);
+        expect(await offlineBackfill(db, manifest, { ...dry, baseline })).toEqual({
+          ...report,
+          expiredBotProjects: ["one"],
+        });
+        await expect(offlineBackfill(db, manifest, apply)).rejects.toThrow(failure);
+        expect(await db.select().from(projectGitRemotes)).toEqual([]);
+
+        clock.mockReturnValue(sooner);
+        expect(await offlineBackfill(db, manifest, apply)).toEqual(report);
+        expect(await offlineBackfill(db, manifest, verify)).toEqual(report);
+        clock.mockReturnValue(deadline);
+        await expect(offlineBackfill(db, manifest, verify)).rejects.toThrow(failure);
+        await expect(offlineBackfill(db, manifest, apply)).rejects.toThrow(failure);
+        expect(await originalWebhookRemote(db, owner)).toMatchObject({ webhookId: "17" });
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
 
   it("rejects a PAT root incompatible with account refresh and replacement", async () => {
     const { manifest } = await populated(null, {
