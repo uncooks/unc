@@ -419,6 +419,8 @@ describe("wireframe private source routes", () => {
         capabilityId: "replacement-manager-capability",
         readScope: replacement.readScope,
       };
+      await resetWireframeCaptureForTests();
+      setWireframeCaptureRendererForTests(() => Promise.resolve(Buffer.from("png")));
       expect((await png(newAuthority)).status).toBe(200);
       await db.delete(members).where(eq(members.id, host.membershipId));
       expect((await png(newAuthority)).status).toBe(404);
