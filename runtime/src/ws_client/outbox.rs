@@ -5357,7 +5357,7 @@ fn read_valid_envelope(dir: &OwnedFd, name: &str, limit: u64) -> io::Result<Read
 
 /// Only the immediately preceding wire protocol and the live protocol are
 /// accepted from disk. A bump must preserve the preceding decoder.
-const PERSISTED_SIGNAL_VERSIONS: &[u8] = &[34, wire::PROTOCOL_VERSION];
+const PERSISTED_SIGNAL_VERSIONS: &[u8] = &[35, wire::PROTOCOL_VERSION];
 
 const _: () = assert!(
     PERSISTED_SIGNAL_VERSIONS.len() == 2
@@ -8222,11 +8222,11 @@ mod tests {
     #[test]
     fn previous_protocol_fixture_lifts_without_changing_signal_or_delivery_metadata() {
         let fixtures: Vec<serde_json::Value> = serde_json::from_str(include_str!(
-            "../../tests/fixtures/persisted_signals_v34.json"
+            "../../tests/fixtures/persisted_signals_v35.json"
         ))
         .unwrap();
         for mut previous in fixtures {
-            assert_eq!(previous["v"], 34);
+            assert_eq!(previous["v"], 35);
             let (lifted, envelope) = decode_persisted_envelope(&previous.to_string()).unwrap();
             assert!(lifted);
             wire::validate_signal_envelope(&envelope).unwrap();

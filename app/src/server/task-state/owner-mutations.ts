@@ -3,6 +3,11 @@ import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-res
 import { TaskOwnerMutationConflictError } from "./owner-mutation-conflict-error";
 export { TaskOwnerMutationConflictError } from "./owner-mutation-conflict-error";
 import { forgeSourceSchema } from "@/server/git/source-authority-schema";
+import {
+  effectiveGitRepoUrlSchema,
+  repositoryOwnerMatchesEndpoint,
+  verifiedRepositoryOwnerSchema,
+} from "@/server/git/verified-repository-owner";
 import { taskExecutionPolicySchema } from "@/lib/task-policy";
 import {
   clearedSpawnReservationValues,
@@ -212,8 +217,20 @@ const executionRepoSchema = z.discriminatedUnion("kind", [
       defaultBranch: z.string().min(1),
       gitProvider: z.enum(["github", "gitlab"]),
       readOnly: z.boolean(),
+      effectiveRepoUrl: effectiveGitRepoUrlSchema.optional(),
+      verifiedOwner: verifiedRepositoryOwnerSchema.optional(),
     })
-    .strict(),
+    .strict()
+    .refine(({ effectiveRepoUrl, verifiedOwner, gitProvider }) => {
+      // Historical intents can have neither field. A partial or contradictory
+      // binding never qualifies as historical evidence.
+      if (effectiveRepoUrl === undefined || verifiedOwner === undefined)
+        return effectiveRepoUrl === undefined && verifiedOwner === undefined;
+      return (
+        verifiedOwner.provider === gitProvider &&
+        repositoryOwnerMatchesEndpoint({ repoUrl: effectiveRepoUrl, verifiedOwner })
+      );
+    }, "Expected a matching effective repository URL and owner"),
   z
     .object({ kind: z.literal("scratch"), projectId: nonblankIdSchema, readOnly: z.boolean() })
     .strict(),
