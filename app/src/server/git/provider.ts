@@ -425,8 +425,8 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       const runtime = await selectRuntimeForProviderOp(this.db, {
         ...this.snapshot,
         requiredCapability:
-          (this.snapshot.remote && remoteForgeReadCapability(op)) ||
-          repositoryHookCapability(op) ||
+          (this.snapshot.remote ? remoteForgeReadCapability(op) : undefined) ??
+          repositoryHookCapability(op) ??
           repositoryReadCapability(op),
       });
       const authority = authorityForRuntime(runtime.id);
