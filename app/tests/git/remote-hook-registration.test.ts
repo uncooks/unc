@@ -1,0 +1,549 @@
+import { randomUUID } from "node:crypto";
+import { eq, and, isNotNull, sql } from "drizzle-orm";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { gitTokenBinding } from "@/lib/sealed-secret";
+import { decryptAppSecret } from "@/server/app-secrets";
+import type { AppDb } from "@/server/db/client";
+import {
+  members,
+  projectGitRemotes,
+  projectHookCleanups,
+  projects,
+  projectWebhookRegistrations,
+  remoteHookReconciles,
+  users,
+} from "@/server/db/schema";
+import { CoverageChangedError } from "@/server/git/coverage-changed-error";
+import { GitProviderError } from "@/server/git/errors";
+import { readProjectRemote } from "@/server/git/project-remotes";
+import type {
+  PreparedRemoteHookAdmin,
+  RemoteHookCleanupApi,
+  RemoteHookCredentialWitness,
+  RemoteHookDispatchApi,
+  RemoteHookDispatchInput,
+  RemoteHookOperation,
+  RemoteHookOperationResults,
+  RemoteHookRetryEnvelope,
+  RemoteHookTarget,
+} from "@/server/git/remote-hook-contracts";
+import { createRemoteHookRegistration } from "@/server/git/remote-hook-registration";
+import { currentRemoteSelection, remoteConnections } from "@/server/git/remote-connection";
+import { WEBHOOK_EVENTS_VERSION } from "@/server/git/webhook-setup";
+import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
+import { sealTestSecret, seedAccount } from "../helpers/secrets";
+import { must as assertPresent } from "../helpers/assert";
+
+vi.mock("@/server/git/remote-connection", async (actual) => ({
+  ...(await actual<typeof import("@/server/git/remote-connection")>()),
+  currentRemoteSelection: vi.fn(),
+  remoteConnections: vi.fn(),
+}));
+
+function must<T>(value: T | null | undefined): T {
+  return assertPresent(value, "Missing hook fixture evidence");
+}
+
+const ACCOUNT = "org";
+const PROJECT = "project";
+const BASE_URL = "https://unc.example";
+const repo = (id: string, provider: "github" | "gitlab"): RemoteHookTarget => {
+  const origin = provider === "github" ? "https://github.com" : "https://gitlab.example";
+  return {
+    accountId: ACCOUNT,
+    projectId: PROJECT,
+    remoteId: id,
+    provider,
+    origin,
+    forgeRepoId: id === "one" ? "11" : "12",
+    repoUrl: `${origin}/org/${id}`,
+  };
+};
+
+const witness = (
+  kind: RemoteHookCredentialWitness["kind"],
+  revision = 1,
+): RemoteHookCredentialWitness => ({
+  kind,
+  integrationId: kind === "gitlab_bot" ? "bot" : "pat",
+  lifecycleRevision: revision,
+  accessRevision: 1,
+  slot: {
+    secretId: `${kind}-slot`,
+    updatedAt: `2026-01-0${String(revision)}T00:00:00.000000Z`,
+    kid: "key",
+  },
+});
+
+type MockResult = RemoteHookOperationResults[keyof RemoteHookOperationResults];
+
+describe("remote hook registration", () => {
+  let db: AppDb;
+  let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
+  const send = vi.fn<(input: RemoteHookDispatchInput) => Promise<MockResult>>();
+  const prepared = new Map<string, PreparedRemoteHookAdmin>();
+
+  const cleanup: RemoteHookCleanupApi = {
+    async recordTarget(tx, input) {
+      const { target, callback, credentialWitness, installedGeneration, hookId, registrationId } =
+        input;
+      await tx
+        .insert(projectHookCleanups)
+        .values({
+          id: randomUUID(),
+          accountId: target.accountId,
+          projectId: target.projectId,
+          remoteProjectId: target.projectId,
+          remoteId: target.remoteId,
+          repoUrl: target.repoUrl,
+          provider: target.provider,
+          forgeRepoId: target.forgeRepoId,
+          callbackUrl: callback.url,
+          credentialWitness,
+          installedGeneration,
+          hookId,
+          registrationId,
+          dueAt: new Date(),
+        })
+        .onConflictDoNothing();
+    },
+    retirementStatus: () => Promise.resolve({ kind: "settled" }),
+  };
+
+  const dispatch: RemoteHookDispatchApi = {
+    prepare: (_db, ref) => Promise.resolve(must(prepared.get(ref.remoteId))),
+    async send<Op extends RemoteHookOperation>(
+      _db: AppDb,
+      input: RemoteHookDispatchInput & { operation: Op },
+    ) {
+      return (await send(input)) as RemoteHookOperationResults[Op["type"]];
+    },
+  };
+  const registration = createRemoteHookRegistration(dispatch, cleanup);
+
+  async function attach(ref: RemoteHookTarget, credentialWitness = witness("git_pat")) {
+    await db.insert(projectGitRemotes).values({
+      id: ref.remoteId,
+      accountId: ref.accountId,
+      projectId: ref.projectId,
+      name: ref.remoteId,
+      repoUrl: ref.repoUrl,
+      repoUrlKey: new URL(ref.repoUrl).host + new URL(ref.repoUrl).pathname,
+      defaultBranch: "main",
+      gitProvider: ref.provider,
+      origin: ref.origin,
+      forgeRepoId: ref.forgeRepoId,
+      state: "attached",
+    });
+    const { envelope } = await sealTestSecret(
+      db,
+      ref.accountId,
+      "integration-token",
+      gitTokenBinding(ref.repoUrl),
+    );
+    prepared.set(ref.remoteId, {
+      target: ref,
+      credentialWitness,
+      anchor: {
+        ...ref,
+        defaultBranch: "main",
+        purpose: "webhook_admin",
+        kind: credentialWitness.kind === "git_pat" ? "pat" : "gitlab_bot",
+        integrationId: credentialWitness.integrationId,
+        lifecycleRevision: credentialWitness.lifecycleRevision,
+        accessRevision: credentialWitness.accessRevision,
+        installationId: null,
+        slot: credentialWitness.slot,
+        patMembershipExpiresAt: null,
+        grant: null,
+        expiresAt: null,
+      },
+      credential: {
+        envelope,
+        authScheme: ref.provider === "github" ? "github_token" : "gitlab_private_token",
+        principal: credentialWitness.kind === "git_pat" ? "pat" : "gitlab_bot",
+        authority: null,
+        expiresAt: null,
+        coverageFence: null,
+      },
+    });
+  }
+
+  async function installed(ref: RemoteHookTarget) {
+    return must(await readProjectRemote(db, { ...ref, id: ref.remoteId }));
+  }
+
+  beforeEach(async () => {
+    ({ db, pglite } = await createTestDatabase());
+    vi.stubEnv("UNC_PUBLIC_URL", BASE_URL);
+    vi.mocked(remoteConnections).mockResolvedValue([null]);
+    send.mockReset();
+    prepared.clear();
+    await seedAccount(db, { id: ACCOUNT, slug: ACCOUNT });
+    await db.insert(projects).values({ id: PROJECT, slug: PROJECT, accountId: ACCOUNT });
+    await db.insert(users).values([
+      { id: "owner", name: "Owner", email: "owner@example.test" },
+      { id: "member", name: "Member", email: "member@example.test" },
+    ]);
+    await db.insert(members).values([
+      {
+        id: "owner-membership",
+        organizationId: ACCOUNT,
+        userId: "owner",
+        role: "owner",
+        createdAt: new Date(),
+      },
+      {
+        id: "member-membership",
+        organizationId: ACCOUNT,
+        userId: "member",
+        role: "member",
+        createdAt: new Date(),
+      },
+    ]);
+    vi.mocked(currentRemoteSelection).mockImplementation((_db, anchor) =>
+      Promise.resolve({
+        anchor,
+        candidate: null,
+        envelope: null,
+        nowMs: Date.now(),
+      }),
+    );
+  }, 120_000);
+
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    await destroyTestDatabase(pglite);
+  });
+
+  it("binds GitLab negotiation to one owned attempt; rotation and a stale signed delivery cannot change it", async () => {
+    const first = repo("one", "gitlab"),
+      sibling = repo("two", "gitlab");
+    await attach(first);
+    await attach(sibling);
+    const claimToken = randomUUID();
+    await db.insert(remoteHookReconciles).values({
+      remoteId: first.remoteId,
+      projectId: first.projectId,
+      claimToken,
+      demandGeneration: 3,
+      claimUntil: sql`clock_timestamp() + interval '1 minute'`,
+    });
+    const restore = { claimToken, demandGeneration: 3, marker: null };
+    send.mockImplementation(async ({ operation, fence }) => {
+      expect(fence.target).toEqual(first);
+      expect(fence.kind).toBe("registration");
+      if (fence.kind !== "registration") throw new Error("Wrong fence");
+      expect(fence.restore).toEqual(restore);
+      const [attempt] = await db
+        .select()
+        .from(projectWebhookRegistrations)
+        .where(eq(projectWebhookRegistrations.id, fence.attemptId));
+      expect(attempt?.credentialWitness).toMatchObject({ restore });
+      if (operation.type === "registerWebhook") {
+        expect(operation.registrationId).toBe(fence.attemptId);
+        return { id: "9", signed: true, pendingActivation: true };
+      }
+      expect(attempt).toMatchObject({ state: "ready", webhookId: "9" });
+      expect(operation).toMatchObject({
+        type: "updateWebhookEvents",
+        webhookId: "9",
+      });
+      if (operation.type !== "updateWebhookEvents") throw new Error("Wrong operation");
+      expect(operation.secret).toMatch(/^whsec_/);
+      return null;
+    });
+    await expect(registration.register(db, first, restore)).resolves.toBe("registered");
+    const row = await installed(first);
+    const secret = decryptAppSecret(
+      { table: "project_git_remotes", column: "webhook_secret_ciphertext", rowId: first.remoteId },
+      must(row.webhookSecret),
+    );
+    expect(secret).toMatch(/^whsec_/);
+    expect(await registration.status(db, first)).toMatchObject({
+      isSet: true,
+      source: "remote",
+      authentication: "signed",
+    });
+    expect(await installed(sibling)).toMatchObject({ webhookId: null });
+    expect(send.mock.calls.map(([call]) => call.operation.type)).toEqual([
+      "registerWebhook",
+      "updateWebhookEvents",
+      "updateWebhookEvents",
+    ]);
+    const selected = must(prepared.get(first.remoteId));
+    selected.credentialWitness = witness("git_pat", 2);
+    selected.anchor.lifecycleRevision = 2;
+    selected.anchor.slot = selected.credentialWitness.slot;
+    await expect(registration.register(db, first, restore)).resolves.toBe("registered");
+
+    await db
+      .update(projectGitRemotes)
+      .set({ webhookEventsVersion: 1 })
+      .where(eq(projectGitRemotes.id, first.remoteId));
+    const input = {
+      version: 1,
+      target: first,
+      source: {
+        kind: "direct",
+        hookId: "9",
+        installedGeneration: randomUUID(),
+        callback: { route: "remote", url: must(row.webhookCallbackUrl) },
+      },
+      deliveryId: "d",
+      event: "Push Hook",
+      action: null,
+      bodySha256: "0".repeat(64),
+      receivedAt: new Date().toISOString(),
+      payload: {},
+    } satisfies RemoteHookRetryEnvelope;
+    await registration.upgrade(db, input);
+    expect(send).toHaveBeenCalledTimes(3);
+    send.mockResolvedValueOnce(null);
+    await registration.upgrade(db, {
+      ...input,
+      source: {
+        ...input.source,
+        installedGeneration: must(row.webhookInstalledGeneration),
+      },
+    });
+    expect(send).toHaveBeenCalledTimes(4);
+    expect(await installed(first)).toMatchObject({
+      webhookEventsVersion: WEBHOOK_EVENTS_VERSION,
+      webhookInstalledGeneration: row.webhookInstalledGeneration,
+    });
+  });
+
+  it("only retries proven-unsent GitHub POST; lost replies need an exact authorized acknowledgement", async () => {
+    const first = repo("one", "github"),
+      second = repo("two", "github");
+    await attach(first);
+    await attach(second);
+    send.mockRejectedValueOnce(
+      new GitProviderError("Bind timeout", null, "deadline", { mutationUnsent: true }),
+    );
+    await expect(registration.register(db, first)).rejects.toThrow("Bind timeout");
+    send.mockRejectedValueOnce(new GitProviderError("Lost ack", null, "deadline"));
+    await expect(registration.register(db, first)).resolves.toBe("manual");
+    await expect(registration.register(db, first)).resolves.toBe("manual");
+    expect(send).toHaveBeenCalledTimes(2);
+    const [unknown] = await db
+      .select()
+      .from(projectWebhookRegistrations)
+      .where(
+        and(
+          eq(projectWebhookRegistrations.remoteId, first.remoteId),
+          isNotNull(projectWebhookRegistrations.manualBlock),
+        ),
+      );
+    const attempt = must(unknown);
+    const ack = {
+      ...first,
+      kind: "registration" as const,
+      attemptId: attempt.id,
+      generation: must(attempt.manualBlock).generation,
+      evidence: "Verified in repository hook settings",
+      actorUserId: "owner",
+    };
+    await expect(
+      registration.acknowledgeManualResolution(db, { ...ack, actorUserId: "member" }),
+    ).resolves.toBe(false);
+    await expect(
+      registration.acknowledgeManualResolution(db, { ...ack, generation: randomUUID() }),
+    ).resolves.toBe(false);
+    await expect(
+      registration.acknowledgeManualResolution(db, { ...ack, remoteId: second.remoteId }),
+    ).resolves.toBe(false);
+    await db
+      .update(projectWebhookRegistrations)
+      .set({ providerDispatchLeaseUntil: sql`clock_timestamp() + interval '1 minute'` })
+      .where(eq(projectWebhookRegistrations.id, attempt.id));
+    await expect(registration.acknowledgeManualResolution(db, ack)).resolves.toBe(false);
+    await db
+      .update(projectWebhookRegistrations)
+      .set({ providerDispatchLeaseUntil: sql`clock_timestamp() - interval '1 minute'` })
+      .where(eq(projectWebhookRegistrations.id, attempt.id));
+    await expect(registration.acknowledgeManualResolution(db, ack)).resolves.toBe(true);
+    await expect(registration.acknowledgeManualResolution(db, ack)).resolves.toBe(false);
+    send.mockResolvedValueOnce({ id: "new" });
+    await expect(registration.register(db, first)).resolves.toBe("registered");
+    expect(send.mock.calls.every(([call]) => call.operation.type === "registerWebhook")).toBe(true);
+    expect(await installed(second)).toMatchObject({ webhookId: null });
+  });
+
+  it("keeps denied old GitLab hook cleanup with its bot across PAT fallback and acknowledgement", async () => {
+    const first = repo("one", "gitlab"),
+      second = repo("two", "gitlab");
+    await attach(first, witness("gitlab_bot"));
+    await attach(second, witness("gitlab_bot"));
+    send.mockResolvedValueOnce({ id: "9" }).mockResolvedValueOnce({ id: "9" });
+    await registration.register(db, first);
+    await registration.register(db, second);
+    await db
+      .update(projectGitRemotes)
+      .set({ webhookReplacementPendingAt: new Date() })
+      .where(eq(projectGitRemotes.id, first.remoteId));
+    await expect(registration.register(db, first)).rejects.toHaveProperty(
+      "name",
+      "RemoteHookRegistrationPendingError",
+    );
+    const [old] = await db.select().from(projectHookCleanups);
+    const oldTarget = must(old);
+    expect(oldTarget).toMatchObject({
+      remoteId: first.remoteId,
+      hookId: "9",
+      credentialWitness: witness("gitlab_bot"),
+    });
+    const generation = randomUUID();
+    await db
+      .update(projectHookCleanups)
+      .set({
+        retryLastError: "hook_admin_denied",
+        completedAt: new Date(),
+        outcome: "gave_up",
+        manualBlock: { code: "credential_unavailable", generation },
+      })
+      .where(eq(projectHookCleanups.id, oldTarget.id));
+
+    const original = must(prepared.get(first.remoteId));
+    const pat = witness("git_pat");
+    const spied = vi
+      .spyOn(dispatch, "prepare")
+      .mockResolvedValueOnce(original)
+      .mockResolvedValueOnce({
+        ...original,
+        credentialWitness: pat,
+        anchor: {
+          ...original.anchor,
+          kind: "pat",
+          integrationId: pat.integrationId,
+          slot: pat.slot,
+        },
+      });
+    try {
+      send.mockResolvedValueOnce({ id: "10" });
+      await expect(registration.register(db, first)).resolves.toBe("registered");
+    } finally {
+      spied.mockRestore();
+    }
+
+    expect(await installed(first)).toMatchObject({
+      webhookId: "10",
+      webhookRegistrarKind: "git_pat",
+      webhookBotDenied: { integrationId: "bot", lifecycleRevision: 1 },
+    });
+    expect(await installed(second)).toMatchObject({
+      webhookId: "9",
+      webhookRegistrarKind: "gitlab_bot",
+      webhookBotDenied: null,
+    });
+    expect(send.mock.calls.every(([call]) => call.operation.type === "registerWebhook")).toBe(true);
+    const ack = {
+      ...first,
+      kind: "cleanup" as const,
+      cleanupId: oldTarget.id,
+      generation,
+      evidence: "Verified removal of old hook",
+      actorUserId: "owner",
+    };
+    await expect(
+      registration.acknowledgeManualResolution(db, { ...ack, remoteId: second.remoteId }),
+    ).resolves.toBe(false);
+    await db
+      .update(projectHookCleanups)
+      .set({
+        claimToken: randomUUID(),
+        claimUntil: sql`clock_timestamp() + interval '1 minute'`,
+      })
+      .where(eq(projectHookCleanups.id, oldTarget.id));
+    await expect(registration.acknowledgeManualResolution(db, ack)).resolves.toBe(false);
+    await db
+      .update(projectHookCleanups)
+      .set({
+        claimUntil: sql`clock_timestamp() - interval '1 minute'`,
+      })
+      .where(eq(projectHookCleanups.id, oldTarget.id));
+    await expect(registration.acknowledgeManualResolution(db, ack)).resolves.toBe(true);
+    expect(await installed(first)).toMatchObject({ webhookId: "10" });
+  });
+
+  it("recovers only an owned GitLab marker before allowing another create", async () => {
+    const first = repo("one", "gitlab");
+    await attach(first);
+    send.mockRejectedValueOnce(new GitProviderError("Lost ack", null, "ambiguous"));
+    await expect(registration.register(db, first)).rejects.toThrow("Lost ack");
+    const [ambiguous] = await db.select().from(projectWebhookRegistrations);
+    expect(ambiguous).toMatchObject({ state: "unknown", manualBlock: null });
+    await db
+      .update(projectWebhookRegistrations)
+      .set({ createdAt: sql`clock_timestamp() - interval '10 minutes'` })
+      .where(eq(projectWebhookRegistrations.id, must(ambiguous).id));
+    send.mockResolvedValueOnce({ id: "9" });
+    await expect(registration.register(db, first)).rejects.toHaveProperty(
+      "name",
+      "RemoteHookRegistrationPendingError",
+    );
+    expect(send.mock.calls[1]?.[0].operation).toMatchObject({
+      type: "findWebhookRegistration",
+      registrationId: ambiguous?.id,
+      expectedRepositoryId: "11",
+      webhookUrl: `${BASE_URL}/api/webhooks/${PROJECT}/one`,
+    });
+    const [target] = await db.select().from(projectHookCleanups);
+    expect(target).toMatchObject({
+      hookId: "9",
+      remoteId: "one",
+      credentialWitness: witness("git_pat"),
+    });
+    await expect(registration.register(db, first)).rejects.toHaveProperty(
+      "name",
+      "RemoteHookRegistrationPendingError",
+    );
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
+  it("fences stale reconcile demand before send and refuses a prepared sibling", async () => {
+    const first = repo("one", "github"),
+      second = repo("two", "github");
+    await attach(first);
+    await attach(second);
+    const claimToken = randomUUID();
+    await db.insert(remoteHookReconciles).values({
+      remoteId: first.remoteId,
+      projectId: first.projectId,
+      claimToken,
+      demandGeneration: 3,
+      claimUntil: sql`clock_timestamp() + interval '1 minute'`,
+    });
+    await expect(
+      registration.register(db, first, { claimToken, demandGeneration: 2, marker: null }),
+    ).rejects.toHaveProperty("name", "WebhookRegistrationChangedError");
+    const spy = vi
+      .spyOn(dispatch, "prepare")
+      .mockResolvedValueOnce(must(prepared.get(second.remoteId)));
+    try {
+      await expect(registration.register(db, first)).rejects.toBeInstanceOf(CoverageChangedError);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(send).not.toHaveBeenCalled();
+    expect(await db.select().from(projectWebhookRegistrations)).toEqual([]);
+  });
+
+  it("transfers a late create to cleanup instead of activating under changed coverage", async () => {
+    const first = repo("one", "github");
+    await attach(first);
+    send.mockImplementationOnce(() => {
+      vi.mocked(currentRemoteSelection).mockRejectedValue(new CoverageChangedError());
+      return Promise.resolve({ id: "late" });
+    });
+    await expect(registration.register(db, first)).rejects.toBeInstanceOf(CoverageChangedError);
+    expect(await installed(first)).toMatchObject({ webhookId: null });
+    const [target] = await db.select().from(projectHookCleanups);
+    expect(target).toMatchObject({
+      hookId: "late",
+      remoteId: "one",
+      credentialWitness: witness("git_pat"),
+    });
+  });
+});
