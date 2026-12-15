@@ -18,7 +18,7 @@ import {
   durableSpawnLaunchSchema,
 } from "@/server/task-state/durable-spawn-launch";
 import { z } from "zod";
-import { verifiedRepositoryOwnerSchema } from "@/server/git/verified-repository-owner";
+import type { LinkedRepoOwner } from "@/server/task-state/spawn-dispatch-contract";
 import { credentialRepoIdentity } from "./credential-expiry";
 import {
   resolveGitCredential,
@@ -184,16 +184,6 @@ export async function resolveLinkedRepoWorkspaces(
   }
   return result;
 }
-
-/** Token-free frozen identities retained by a final dispatch policy. */
-export const spawnRepoOwnerSchema = z.strictObject({
-  credentialProjectId: z.string().optional(),
-  dirName: z.string().optional(),
-  defaultBranch: z.string().optional(),
-  repoUrl: z.string().min(1).max(4096),
-  verifiedOwner: verifiedRepositoryOwnerSchema.optional(),
-});
-export type LinkedRepoOwner = z.infer<typeof spawnRepoOwnerSchema>;
 
 export function spawnRepoOwner(repo: LinkedRepoOwner): LinkedRepoOwner {
   return {
