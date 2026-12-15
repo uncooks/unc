@@ -18,7 +18,7 @@ import {
   durableSpawnLaunchSchema,
 } from "@/server/task-state/durable-spawn-launch";
 import { z } from "zod";
-import { spawnRepoOwner, type LinkedRepoOwner } from "./spawn-repo-owner";
+import type { LinkedRepoOwner } from "@/server/task-state/spawn-dispatch-contract";
 import { credentialRepoIdentity } from "./credential-expiry";
 import {
   resolveGitCredential,
@@ -183,6 +183,16 @@ export async function resolveLinkedRepoWorkspaces(
     });
   }
   return result;
+}
+
+export function spawnRepoOwner(repo: LinkedRepoOwner): LinkedRepoOwner {
+  return {
+    credentialProjectId: repo.credentialProjectId,
+    repoUrl: repo.repoUrl,
+    verifiedOwner: repo.verifiedOwner,
+    ...(repo.dirName === undefined ? {} : { dirName: repo.dirName }),
+    ...(repo.defaultBranch === undefined ? {} : { defaultBranch: repo.defaultBranch }),
+  };
 }
 
 export async function assertSpawnGitProject(

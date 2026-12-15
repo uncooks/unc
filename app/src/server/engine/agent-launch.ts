@@ -1,4 +1,4 @@
-import type { LinkedRepoOwner } from "./spawn-repo-owner";
+import type { LinkedRepoOwner } from "@/server/task-state/spawn-dispatch-contract";
 import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { readTaskExecutionPaused } from "@/server/task-state/pause-policy";
 import { TaskExecutionPausedBeforeDispatchError } from "@/server/runtime/command-errors";

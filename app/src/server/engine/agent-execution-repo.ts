@@ -1,5 +1,5 @@
 import { purgeRepository, type PurgeRepository } from "@/server/engine/session-purge-owner";
-import type { LinkedRepoOwner } from "./spawn-repo-owner";
+import type { LinkedRepoOwner } from "@/server/task-state/spawn-dispatch-contract";
 import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { resolveCommitEmail } from "@/server/engine/git-identity";
 import { insertChatFailureEvent } from "@/server/engine/chat-failure-events";

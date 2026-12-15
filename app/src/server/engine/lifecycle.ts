@@ -1,11 +1,12 @@
-import {
-  spawnRepoOwnerSchema,
-  spawnRepoOwner,
-  type LinkedRepoOwner,
-} from "@/server/engine/spawn-repo-owner";
 import { executionGitRepository } from "@/server/git/verified-repository-owner";
 import { sameRepositoryUrl } from "@/server/git/repo-url";
 import { lockExecutionCredentialCoverage } from "@/server/git/remote-credentials";
+import {
+  spawnCoverageSchema,
+  spawnRepoExpiriesSchema,
+  spawnRepoOwnerSchema,
+  type LinkedRepoOwner,
+} from "@/server/task-state/spawn-dispatch-contract";
 import {
   assertLegacyLinkedSpawnAllowed,
   assertSpawnRepositoryCredentials,
@@ -15,7 +16,6 @@ import {
   restoreLinkedSpawnCredentials,
   restoreSpawnRepoCredential,
   spawnCredentialAccounts,
-  spawnRepoExpiriesSchema,
   spawnRepoExpiry,
 } from "@/server/engine/spawn-repository-credentials";
 import type { SpawnRepoExpiry } from "@/server/db/json-types";
@@ -69,7 +69,6 @@ import { runningReviewHeadShaForValidator } from "./validation-review-checkout";
 import { derivedWireCommandId } from "@/server/runtime/derived-command-id";
 import {
   defineDispatchPolicy,
-  spawnCoverageSchema,
   type BeforeRuntimeDispatch,
   type DispatchPolicy,
 } from "@/server/runtime/dispatch-policy";
@@ -199,6 +198,7 @@ import { formatOrgDirectoryBlock, loadOrgDirectory } from "@/server/engine/direc
 import {
   assertLinkedRepoWorkspaceOwners,
   assertSpawnGitProject,
+  spawnRepoOwner,
   refreshFrozenLinkedRepoCredentials,
   loadScratchManagerLinkedRepos,
   resolveLinkedRepoWorkspaces,

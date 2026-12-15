@@ -1,12 +1,14 @@
-import { executionFetchCredentialWitnessSchema } from "@/server/git/remote-credential-contract";
 import type { RuntimeSpawnAttempt } from "@/server/task-state/effects/runtime-spawn-contract";
 import { and, eq } from "drizzle-orm";
-import { z } from "zod";
-import { sealedEnvelopeSchema } from "@/lib/sealed-secret";
 import type { AppDb } from "@/server/db/client";
 import type { SpawnRepoExpiry } from "@/server/db/json-types";
 import type { AgentExecutionRepo } from "@/server/db/schema";
-import type { LinkedRepoOwner } from "./spawn-repo-owner";
+import {
+  spawnRepoExpiriesSchema,
+  spawnRepoExpirySchema,
+  type LinkedRepoOwner,
+  type SpawnRemoteCredential,
+} from "@/server/task-state/spawn-dispatch-contract";
 import { gitOwnersMatch } from "./repo";
 import { projectLinks, spawnCredentialWitnesses } from "@/server/db/schema";
 import type { GitConfigInput, LinkedRepoInput } from "@/server/runtime/commands";
@@ -21,7 +23,6 @@ import {
   taskRepositoryExecutionEnabled,
   type TaskExecutionRepositoryInput,
 } from "@/server/git/task-repository";
-import { verifiedRepositoryOwnerSchema } from "@/server/git/verified-repository-owner";
 import {
   assertSpawnGitExecution,
   resolveAgentSnapshotTarget,
@@ -31,23 +32,6 @@ import {
 import { attributedCredentialExpired, credentialRepoIdentity } from "./credential-expiry";
 
 type Tx = Parameters<Parameters<AppDb["transaction"]>[0]>[0];
-
-const spawnRemoteCredentialSchema = z.strictObject({
-  witness: executionFetchCredentialWitnessSchema,
-  envelope: sealedEnvelopeSchema,
-  owner: verifiedRepositoryOwnerSchema,
-  linkedBranch: z.string().min(1).optional(),
-  linkedDirectory: z.string().min(1).optional(),
-});
-
-export type SpawnRemoteCredential = z.infer<typeof spawnRemoteCredentialSchema>;
-
-export const spawnRepoExpirySchema = z.strictObject({
-  repoUrl: z.string(),
-  expiresAt: z.iso.datetime().nullable(),
-  remote: spawnRemoteCredentialSchema.optional(),
-});
-export const spawnRepoExpiriesSchema = z.array(spawnRepoExpirySchema).max(65);
 
 export function spawnRepoExpiry(repo: GitConfigInput | LinkedRepoInput): SpawnRepoExpiry {
   const expiry = {
