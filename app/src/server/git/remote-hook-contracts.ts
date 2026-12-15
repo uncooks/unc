@@ -159,11 +159,15 @@ export const remoteHookManualResolutionSchema = z.strictObject({
 });
 export type RemoteHookManualResolution = z.infer<typeof remoteHookManualResolutionSchema>;
 
+export type RemoteHookManualOwner =
+  | { kind: "registration"; attemptId: string }
+  | { kind: "cleanup"; cleanupId: string };
+
 export type RemoteHookManualResolutionInput = RemoteRef & {
   actorUserId: string;
   generation: string;
   evidence: string;
-} & ({ kind: "registration"; attemptId: string } | { kind: "cleanup"; cleanupId: string });
+} & RemoteHookManualOwner;
 
 /** Frozen cleanup coordinates are independent of a live remote/project FK. */
 export interface RemoteHookCleanupTarget {
@@ -180,7 +184,7 @@ export interface RemoteHookStatus {
   source: "github_app" | "remote" | null;
   authentication?: "signed" | "secret_token";
   registrar: RemoteHookRegistrar | null;
-  manualBlock: RemoteHookManualBlock | null;
+  manualBlock: (RemoteHookManualBlock & { owner: RemoteHookManualOwner }) | null;
 }
 
 export type RemoteHookSetupOutcome =

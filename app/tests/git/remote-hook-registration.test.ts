@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq, and, isNotNull, sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { gitTokenBinding } from "@/lib/sealed-secret";
 import { decryptAppSecret } from "@/server/app-secrets";
@@ -30,6 +30,7 @@ import type {
 import { createRemoteHookRegistration } from "@/server/git/remote-hook-registration";
 import { currentRemoteSelection, remoteConnections } from "@/server/git/remote-connection";
 import { WEBHOOK_EVENTS_VERSION } from "@/server/git/webhook-setup";
+import { HOOK_CALLBACK_MISMATCH } from "@/server/runtime/protocol";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { sealTestSecret, seedAccount } from "../helpers/secrets";
 import { must as assertPresent } from "../helpers/assert";
@@ -327,21 +328,13 @@ describe("remote hook registration", () => {
     await expect(registration.register(db, first)).resolves.toBe("manual");
     await expect(registration.register(db, first)).resolves.toBe("manual");
     expect(send).toHaveBeenCalledTimes(2);
-    const [unknown] = await db
-      .select()
-      .from(projectWebhookRegistrations)
-      .where(
-        and(
-          eq(projectWebhookRegistrations.remoteId, first.remoteId),
-          isNotNull(projectWebhookRegistrations.manualBlock),
-        ),
-      );
-    const attempt = must(unknown);
+    const block = must((await registration.status(db, first)).manualBlock);
+    expect(block.code).toBe("registration_unconfirmed");
+    if (block.owner.kind !== "registration") throw new Error("Wrong manual owner");
     const ack = {
       ...first,
-      kind: "registration" as const,
-      attemptId: attempt.id,
-      generation: must(attempt.manualBlock).generation,
+      ...block.owner,
+      generation: block.generation,
       evidence: "Verified in repository hook settings",
       actorUserId: "owner",
     };
@@ -357,13 +350,14 @@ describe("remote hook registration", () => {
     await db
       .update(projectWebhookRegistrations)
       .set({ providerDispatchLeaseUntil: sql`clock_timestamp() + interval '1 minute'` })
-      .where(eq(projectWebhookRegistrations.id, attempt.id));
+      .where(eq(projectWebhookRegistrations.id, ack.attemptId));
     await expect(registration.acknowledgeManualResolution(db, ack)).resolves.toBe(false);
     await db
       .update(projectWebhookRegistrations)
       .set({ providerDispatchLeaseUntil: sql`clock_timestamp() - interval '1 minute'` })
-      .where(eq(projectWebhookRegistrations.id, attempt.id));
+      .where(eq(projectWebhookRegistrations.id, ack.attemptId));
     await expect(registration.acknowledgeManualResolution(db, ack)).resolves.toBe(true);
+    expect(await registration.status(db, first)).toMatchObject({ manualBlock: null });
     await expect(registration.acknowledgeManualResolution(db, ack)).resolves.toBe(false);
     send.mockResolvedValueOnce({ id: "new" });
     await expect(registration.register(db, first)).resolves.toBe("registered");
@@ -438,11 +432,14 @@ describe("remote hook registration", () => {
       webhookBotDenied: null,
     });
     expect(send.mock.calls.every(([call]) => call.operation.type === "registerWebhook")).toBe(true);
+    const block = must((await registration.status(db, first)).manualBlock);
+    expect(block.code).toBe("credential_unavailable");
+    expect(await registration.status(db, second)).toMatchObject({ manualBlock: null });
+    if (block.owner.kind !== "cleanup") throw new Error("Wrong manual owner");
     const ack = {
       ...first,
-      kind: "cleanup" as const,
-      cleanupId: oldTarget.id,
-      generation,
+      ...block.owner,
+      generation: block.generation,
       evidence: "Verified removal of old hook",
       actorUserId: "owner",
     };
@@ -455,15 +452,16 @@ describe("remote hook registration", () => {
         claimToken: randomUUID(),
         claimUntil: sql`clock_timestamp() + interval '1 minute'`,
       })
-      .where(eq(projectHookCleanups.id, oldTarget.id));
+      .where(eq(projectHookCleanups.id, ack.cleanupId));
     await expect(registration.acknowledgeManualResolution(db, ack)).resolves.toBe(false);
     await db
       .update(projectHookCleanups)
       .set({
         claimUntil: sql`clock_timestamp() - interval '1 minute'`,
       })
-      .where(eq(projectHookCleanups.id, oldTarget.id));
+      .where(eq(projectHookCleanups.id, ack.cleanupId));
     await expect(registration.acknowledgeManualResolution(db, ack)).resolves.toBe(true);
+    expect(await registration.status(db, first)).toMatchObject({ manualBlock: null });
     expect(await installed(first)).toMatchObject({ webhookId: "10" });
   });
 
@@ -500,6 +498,49 @@ describe("remote hook registration", () => {
       "RemoteHookRegistrationPendingError",
     );
     expect(send).toHaveBeenCalledTimes(2);
+  });
+
+  it("parks a retargeted GitLab marker after lost POST without adopting or deleting it", async () => {
+    const first = repo("one", "gitlab"),
+      sibling = repo("two", "gitlab");
+    await attach(first);
+    await attach(sibling);
+    send.mockRejectedValueOnce(new GitProviderError("Lost ack", null, "ambiguous"));
+    await expect(registration.register(db, first)).rejects.toThrow("Lost ack");
+    const [unknown] = await db.select().from(projectWebhookRegistrations);
+    expect(unknown).toMatchObject({ state: "unknown", manualBlock: null });
+    await db
+      .update(projectWebhookRegistrations)
+      .set({ createdAt: sql`clock_timestamp() - interval '10 minutes'` })
+      .where(eq(projectWebhookRegistrations.id, must(unknown).id));
+    send.mockRejectedValueOnce(
+      new GitProviderError(HOOK_CALLBACK_MISMATCH, null, "invalid", {
+        mutationUnsent: true,
+      }),
+    );
+    await expect(registration.register(db, first)).resolves.toBe("manual");
+    const block = must((await registration.status(db, first)).manualBlock);
+    expect(block.code).toBe("callback_changed");
+    if (block.owner.kind !== "registration") throw new Error("Wrong manual owner");
+    expect(block.owner.attemptId).toBe(unknown?.id);
+    expect(await registration.status(db, sibling)).toMatchObject({ manualBlock: null });
+    await expect(registration.register(db, first)).resolves.toBe("manual");
+    expect(send.mock.calls.map(([call]) => call.operation.type)).toEqual([
+      "registerWebhook",
+      "findWebhookRegistration",
+    ]);
+    expect(await db.select().from(projectHookCleanups)).toEqual([]);
+    expect(await installed(first)).toMatchObject({ webhookId: null });
+    await expect(
+      registration.acknowledgeManualResolution(db, {
+        ...first,
+        ...block.owner,
+        generation: block.generation,
+        actorUserId: "owner",
+        evidence: "Verified retargeted hook in repository settings",
+      }),
+    ).resolves.toBe(true);
+    expect(await registration.status(db, first)).toMatchObject({ manualBlock: null });
   });
 
   it("fences stale reconcile demand before send and refuses a prepared sibling", async () => {

@@ -393,9 +393,12 @@ async function currentPrepared(tx: Tx, prepared: PreparedRemoteHookAdmin, restor
   return row;
 }
 
-async function readManualBlock(db: AppDbOrTx, ref: RemoteRef) {
+async function readManualBlock(
+  db: AppDbOrTx,
+  ref: RemoteRef,
+): Promise<RemoteHookStatus["manualBlock"]> {
   const [attempt] = await db
-    .select({ block: attempts.manualBlock })
+    .select({ id: attempts.id, block: attempts.manualBlock })
     .from(attempts)
     .where(
       and(
@@ -408,9 +411,10 @@ async function readManualBlock(db: AppDbOrTx, ref: RemoteRef) {
     )
     .orderBy(desc(attempts.createdAt))
     .limit(1);
-  if (attempt?.block) return attempt.block;
+  if (attempt?.block)
+    return { ...attempt.block, owner: { kind: "registration", attemptId: attempt.id } };
   const [cleanup] = await db
-    .select({ block: cleanups.manualBlock })
+    .select({ id: cleanups.id, block: cleanups.manualBlock })
     .from(cleanups)
     .where(
       and(
@@ -423,7 +427,9 @@ async function readManualBlock(db: AppDbOrTx, ref: RemoteRef) {
     )
     .orderBy(desc(cleanups.createdAt))
     .limit(1);
-  return cleanup?.block ?? null;
+  return cleanup?.block
+    ? { ...cleanup.block, owner: { kind: "cleanup", cleanupId: cleanup.id } }
+    : null;
 }
 
 async function captureFailure(
@@ -691,15 +697,23 @@ export function createRemoteHookRegistration(
   async function recover(db: AppDb, admission: Extract<Admission, { kind: "recover" }>) {
     const { row, journal, restore } = admission;
     const fence = mutateFence(row, journal, restore);
-    const found = await dispatch.send(db, {
-      fence,
-      operation: {
-        type: "findWebhookRegistration",
-        expectedRepositoryId: fence.target.forgeRepoId,
-        registrationId: journal.id,
-        webhookUrl: fence.callback.url,
-      },
-    });
+    let foundId: string | null = null;
+    let blockCode: RemoteHookManualBlock["code"] = "registration_unconfirmed";
+    try {
+      const found = await dispatch.send(db, {
+        fence,
+        operation: {
+          type: "findWebhookRegistration",
+          expectedRepositoryId: fence.target.forgeRepoId,
+          registrationId: journal.id,
+          webhookUrl: fence.callback.url,
+        },
+      });
+      foundId = found.id;
+    } catch (error) {
+      if (!(error instanceof Error) || !callbackChanged(error)) throw error;
+      blockCode = "callback_changed";
+    }
     const recovered = await db.transaction(async (tx) => {
       await lockAccountDeletionAuthority(tx, fence.target.accountId);
       const live = await lockRemote(tx, fence.target, true);
@@ -708,16 +722,27 @@ export function createRemoteHookRegistration(
         !live ||
         !sameTarget(live, fence.target) ||
         current?.attempt.state !== "unknown" ||
-        current.attempt.manualBlock ||
+        current.attempt.purpose !== "register" ||
+        current.attempt.webhookId !== null ||
+        current.attempt.manualResolution ||
+        current.attempt.provider !== fence.target.provider ||
+        current.attempt.repoUrl !== fence.target.repoUrl ||
+        current.attempt.forgeRepoId !== fence.target.forgeRepoId ||
         current.attempt.callbackUrl !== fence.callback.url ||
-        !isDeepStrictEqual(witnessOf(current.attempt).credentialWitness, fence.credentialWitness)
+        current.attempt.expectedWebhookId !== fence.expectedHookId ||
+        current.attempt.expectedInstalledGeneration !== fence.expectedInstalledGeneration ||
+        !isDeepStrictEqual(witnessOf(current.attempt), {
+          credentialWitness: fence.credentialWitness,
+          restore,
+        })
       )
-        return false;
+        throw new WebhookRegistrationChangedError();
+      if (current.attempt.manualBlock) return false;
       // A lookup with no match does not establish that an unconfirmed POST never took effect.
-      if (!found.id || live.webhookId === found.id) {
+      if (!foundId || live.webhookId === foundId) {
         await tx
           .update(attempts)
-          .set({ manualBlock: manual("registration_unconfirmed") })
+          .set({ manualBlock: manual(blockCode), updatedAt: sql`clock_timestamp()` })
           .where(remoteAttempt(fence.target, journal.id));
         return false;
       }
@@ -726,7 +751,7 @@ export function createRemoteHookRegistration(
         callback: fence.callback,
         credentialWitness: fence.credentialWitness,
         installedGeneration: null,
-        hookId: found.id,
+        hookId: foundId,
       });
       await retireAttempt(tx, fence.target, journal.id);
       return true;
