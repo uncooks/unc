@@ -88,7 +88,7 @@ import {
   type PostgresTestEnv,
 } from "../helpers/postgres";
 import { must } from "../helpers/assert";
-import { FAKE_GITHUB_APP_CREDENTIALS } from "../helpers/fake-github-app";
+import { FAKE_GITHUB_APP_CREDENTIALS, stubFakeGithubAppEnv } from "../helpers/fake-github-app";
 import { installTriggerGate } from "../helpers/postgres-lock-probes";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { signalEnvelope } from "../helpers/runtime-signal";
@@ -746,6 +746,7 @@ describePostgres("remote webhook transport", () => {
 
     beforeEach(async () => {
       ensureRoutingProviders();
+      stubFakeGithubAppEnv(vi.stubEnv);
       consumer = createForgeRemoteIngress();
       operations = [];
       await first.db.insert(users).values({
@@ -877,6 +878,7 @@ describePostgres("remote webhook transport", () => {
       } finally {
         closeRuntime = undefined;
         vi.restoreAllMocks();
+        vi.unstubAllEnvs();
         setTestDb(null);
       }
     });
@@ -1117,7 +1119,7 @@ describePostgres("remote webhook transport", () => {
       return handleGithubAppWebhook(
         signed(
           "https://unc.example/api/webhooks/github-app",
-          FAKE_GITHUB_APP_CREDENTIALS.webhookSecret,
+          must(FAKE_GITHUB_APP_CREDENTIALS.webhookSecret, "fixture App webhook secret"),
           id,
           "issue_comment",
           { ...payload, installation: { id: installationId } },
@@ -1192,14 +1194,31 @@ describePostgres("remote webhook transport", () => {
         .where(like(integrationReceipts.connectionKey, "forge-routing-repo-v1:%"));
     }
 
+    async function reportDeliveries(db = first.db) {
+      return JSON.stringify(
+        await db
+          .select({
+            id: integrationInboxDeliveries.id,
+            projectId: integrationInboxDeliveries.createProjectId,
+            status: integrationInboxDeliveries.status,
+            decision: integrationInboxDeliveries.decision,
+            reason: integrationInboxDeliveries.reason,
+            retryLastError: integrationInboxDeliveries.retryLastError,
+            trace: integrationInboxDeliveries.routingTrace,
+          })
+          .from(integrationInboxDeliveries),
+      );
+    }
+
     async function assertCreated(binding: Awaited<ReturnType<typeof activate>>) {
       const { target, revisionId, workflowId, choices } = binding;
       const [task] = await first.db
         .select()
         .from(tasks)
         .where(eq(tasks.projectId, target.projectId));
-      const row = must(task, "persisted routed task");
-      expect(row).toMatchObject({
+      if (!task)
+        throw new Error(`missing routed task for ${target.projectId}: ${await reportDeliveries()}`);
+      expect(task).toMatchObject({
         projectId: target.projectId,
         remoteId: target.remoteId,
         loopRevisionId: revisionId,
@@ -1208,7 +1227,7 @@ describePostgres("remote webhook transport", () => {
         createdBy: choices.runAsUserId,
         deliveryCode: "required",
       });
-      return row;
+      return task;
     }
 
     async function preparePinnedPrOwner(
@@ -1272,6 +1291,7 @@ describePostgres("remote webhook transport", () => {
             number: 1,
             slug: "pinned-b-pr-owner",
             title: "Existing ordinary B task",
+            content: "Pinned repository owner fixture",
             kind: "regular",
             workflowId: b.workflowId,
             runtimeId,
@@ -1296,7 +1316,7 @@ describePostgres("remote webhook transport", () => {
                 branchName: headBranch,
                 wireName: "coordinator",
               })
-              .returning({ id: agents.id });
+              .returning();
             const agentId = must(agent, "B coordinator").id;
             await ownerTx.insert(artifacts).values({
               id: artifactId,
@@ -1341,9 +1361,9 @@ describePostgres("remote webhook transport", () => {
         { taskId, status: "settled", decision: "followup", selectedRevisionId: revisionId },
       ]);
       expect(await first.db.select().from(tasks)).toMatchObject([{ id: taskId, remoteId: "b" }]);
-      expect(await first.db.select().from(taskInputMailbox)).toMatchObject([
-        { taskId, payload: expect.stringContaining(text) },
-      ]);
+      const inputs = await first.db.select().from(taskInputMailbox);
+      expect(inputs).toMatchObject([{ taskId }]);
+      expect(inputs[0]?.payload).toContain(text);
     }
 
     it("attaches a number-only signed B PR comment to an ordinary pinned B owner", async () => {
@@ -1448,9 +1468,9 @@ describePostgres("remote webhook transport", () => {
         status: "settled",
         decision: "followup",
       });
-      expect(await first.db.select().from(taskInputMailbox)).toMatchObject([
-        { taskId: task.id, payload: expect.stringContaining("the second comment") },
-      ]);
+      const inputs = await first.db.select().from(taskInputMailbox);
+      expect(inputs).toMatchObject([{ taskId: task.id }]);
+      expect(inputs[0]?.payload).toContain("the second comment");
       expect(await aliases()).toMatchObject([{ taskId: task.id }, { taskId: task.id }]);
     });
 
@@ -1480,8 +1500,8 @@ describePostgres("remote webhook transport", () => {
         scope: "remote",
         remoteId: source.target.remoteId,
         status: "failed",
-        remoteRetry: { forgeRouting: expect.any(Object) },
       });
+      expect(bound.remoteRetry?.forgeRouting).toBeDefined();
       expect(await first.db.select().from(integrationInbox)).toEqual([]);
       expect(await deliveries()).toEqual([]);
       expect(await aliases()).toEqual([]);
@@ -1506,14 +1526,15 @@ describePostgres("remote webhook transport", () => {
           repository: { forgeRepoId: repoId },
         },
       });
-      expect(operations).toContainEqual({
-        repoUrl,
-        op: expect.objectContaining({
-          type: "getPullRequestTarget",
-          expectedRepositoryId: repoId,
-          number: 39,
-        }),
-      });
+      expect(
+        operations.some(
+          ({ repoUrl: url, op }) =>
+            url === repoUrl &&
+            op.type === "getPullRequestTarget" &&
+            op.expectedRepositoryId === repoId &&
+            op.number === 39,
+        ),
+      ).toBe(true);
       expect(await aliases()).toMatchObject([{ ownerTaskId: task.id }]);
       expect(await first.db.select().from(tasks)).toHaveLength(1);
       expect(await (await signedDirect(source, id, payload, "pull_request")).json()).toEqual({
@@ -1552,9 +1573,10 @@ describePostgres("remote webhook transport", () => {
           .orderBy(webhookInstallationTargets.remoteId);
       const originalTargets = await targets();
       expect(originalTargets).toMatchObject([
-        { remoteId: "ra", outcome: "admitted", source: { forgeRouting: expect.any(Object) } },
-        { remoteId: "rb", outcome: null, source: { forgeRouting: expect.any(Object) } },
+        { remoteId: "ra", outcome: "admitted" },
+        { remoteId: "rb", outcome: null },
       ]);
+      for (const recipient of originalTargets) expect(recipient.source.forgeRouting).toBeDefined();
       const [alreadyAdmitted] = await deliveries();
       const settledSibling = must(alreadyAdmitted, "settled sibling's sole admitted inbox");
       expect(settledSibling.createProjectId).toBe("a");
@@ -1654,10 +1676,8 @@ describePostgres("remote webhook transport", () => {
           await native();
         }
         const allTasks = await first.db.select().from(tasks);
-        const winningTask = must(
-          allTasks.find((row) => row.title === `Issue ${number}`),
-          "authorized B task",
-        );
+        const winningTask = allTasks.find((row) => row.title === `Issue ${number}`);
+        if (!winningTask) throw new Error(`missing authorized B task: ${await reportDeliveries()}`);
         expect(allTasks).toHaveLength(previousTasks.length + (owner ? 0 : 1));
         expect(winningTask).toMatchObject({
           projectId: "b",
@@ -1712,6 +1732,10 @@ describePostgres("remote webhook transport", () => {
             .from(integrationReceipts)
             .where(like(integrationReceipts.connectionKey, "forge-routing-repo-v1:%")),
         ).toEqual([]);
+      } catch (error) {
+        throw new Error(`expected alias contention: ${await reportDeliveries(keeper.db)}`, {
+          cause: error,
+        });
       } finally {
         await gate.open();
         const results = await Promise.allSettled(running);
