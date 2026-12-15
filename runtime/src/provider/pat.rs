@@ -309,6 +309,226 @@ async fn get(t: &Transport, suffix: &str, root: bool, purpose: PatRequest) -> Pr
     read_json(&t.pat_get(suffix, root, purpose).await?)
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct GitlabGroup {
+    id: String,
+    path: String,
+    parent_id: Option<String>,
+}
+
+impl GitlabGroup {
+    fn parse(value: &Value, path: &str) -> Proof<Self> {
+        if value["full_path"] != path {
+            return Err(Denial::Unverified);
+        }
+        let parent_id = match (value.get("parent_id"), path.rsplit_once('/')) {
+            (Some(Value::Null), None) => None,
+            (Some(_), Some(_)) => Some(positive_id(value, "parent_id")?),
+            _ => return Err(Denial::Unverified),
+        };
+        Ok(Self {
+            id: positive_id(value, "id")?,
+            path: path.into(),
+            parent_id,
+        })
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum GitlabNamespace {
+    Group(GitlabGroup),
+    User(String),
+}
+
+#[derive(PartialEq, Eq)]
+struct GitlabProject {
+    id: String,
+    url: Url,
+    namespace: GitlabNamespace,
+    repository_private: bool,
+}
+
+async fn gitlab_project(t: &Transport, expected: Option<&str>) -> Proof<GitlabProject> {
+    let repo = get(t, "", false, PatRequest::Repository).await?;
+    let (id, url) = verified_repository(t, &repo, expected, "web_url", "path_with_namespace")?;
+    if repo["archived"] == true || repo["repository_access_level"] == "disabled" {
+        return Err(Denial::WriteDenied);
+    }
+    if repo["archived"] != false {
+        return Err(Denial::Unverified);
+    }
+    let repository_private = match repo["repository_access_level"].as_str() {
+        Some("private") => true,
+        Some("enabled") => false,
+        _ => return Err(Denial::Unverified),
+    };
+    let (path, _) = url
+        .path()
+        .trim_start_matches('/')
+        .rsplit_once('/')
+        .ok_or(Denial::Unverified)?;
+    let namespace = &repo["namespace"];
+    let namespace = match namespace["kind"].as_str() {
+        Some("group") => GitlabNamespace::Group(GitlabGroup::parse(namespace, path)?),
+        Some("user") if !path.contains('/') && namespace["full_path"] == path => {
+            GitlabNamespace::User(positive_id(namespace, "id")?)
+        }
+        _ => return Err(Denial::Unverified),
+    };
+    Ok(GitlabProject {
+        id,
+        url,
+        namespace,
+        repository_private,
+    })
+}
+
+fn gitlab_role(member: &Value, user_id: &str) -> Proof<u64> {
+    if positive_id(member, "id")? != user_id {
+        return Err(Denial::Unverified);
+    }
+    match member["access_level"].as_u64() {
+        Some(role @ (0 | 5 | 10 | 15 | 20 | 25 | 30 | 40 | 50 | 60)) => Ok(role),
+        _ => Err(Denial::Unverified),
+    }
+}
+
+async fn gitlab_effective_role(t: &Transport, project_id: &str, user_id: &str) -> Proof<u64> {
+    let member = get(
+        t,
+        &format!("/projects/{project_id}/members/all/{user_id}"),
+        true,
+        PatRequest::Identity,
+    )
+    .await?;
+    let role = gitlab_role(&member, user_id)?;
+    match member["state"].as_str() {
+        Some("active") => Ok(role),
+        Some(
+            "blocked"
+            | "ldap_blocked"
+            | "deactivated"
+            | "banned"
+            | "blocked_pending_approval"
+            | "awaiting",
+        ) => Err(Denial::WriteDenied),
+        _ => Err(Denial::Unverified),
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct GitlabGrant {
+    source: String,
+    ancestors: Vec<GitlabGroup>,
+    created_at: DateTime<Utc>,
+    expiry: Option<DateTime<Utc>>,
+    // The base member response can omit this separate EE seat state.
+    awaiting: Option<bool>,
+}
+
+impl GitlabGrant {
+    fn is_live(&self, now: DateTime<Utc>) -> bool {
+        self.awaiting != Some(true) && self.expiry.is_none_or(|date| date > now)
+    }
+}
+
+async fn gitlab_grant(
+    t: &Transport,
+    scope: &str,
+    id: &str,
+    ancestors: &[GitlabGroup],
+    user_id: &str,
+    effective_role: u64,
+) -> Proof<Option<GitlabGrant>> {
+    let source = format!("/{scope}/{id}/members/{user_id}");
+    let reply = t
+        .pat_get(&source, true, PatRequest::GitlabDirectMember)
+        .await?;
+    if reply.status.as_u16() == 404 {
+        return Ok(None);
+    }
+    let member = read_json(&reply)?;
+    let role = gitlab_role(&member, user_id)?;
+    if role < effective_role {
+        return Ok(None);
+    }
+    if role != effective_role || member["state"] != "active" {
+        return Err(Denial::Unverified);
+    }
+    let awaiting = match member.get("membership_state") {
+        None => None,
+        Some(value) => match value.as_str() {
+            Some("active") => Some(false),
+            Some("awaiting") => Some(true),
+            _ => return Err(Denial::Unverified),
+        },
+    };
+    let created_at = member["created_at"]
+        .as_str()
+        .and_then(|date| DateTime::parse_from_rfc3339(date).ok())
+        .ok_or(Denial::Unverified)?
+        .to_utc();
+    Ok(Some(GitlabGrant {
+        source,
+        ancestors: ancestors.to_vec(),
+        created_at,
+        expiry: gitlab_date(member.get("expires_at"))?,
+        awaiting,
+    }))
+}
+
+async fn gitlab_select_grant(
+    t: &Transport,
+    project: &GitlabProject,
+    user_id: &str,
+    role: u64,
+) -> Proof<GitlabGrant> {
+    let now = Utc::now();
+    let mut inactive = match gitlab_grant(t, "projects", &project.id, &[], user_id, role).await? {
+        Some(grant) if grant.is_live(now) => return Ok(grant),
+        other => other,
+    };
+    if let GitlabNamespace::Group(group) = &project.namespace {
+        const MAX_GROUPS: usize = 20;
+        let mut ancestors = vec![group.clone()];
+        let mut ambiguous_inactive = false;
+        loop {
+            let group = ancestors.last().ok_or(Denial::Unverified)?;
+            if let Some(grant) =
+                gitlab_grant(t, "groups", &group.id, &ancestors, user_id, role).await?
+            {
+                if grant.is_live(now) {
+                    return Ok(grant);
+                }
+                ambiguous_inactive |= inactive.replace(grant).is_some();
+            }
+            let Some(parent_id) = &group.parent_id else {
+                break;
+            };
+            if ancestors.len() >= MAX_GROUPS || ancestors.iter().any(|g| &g.id == parent_id) {
+                return Err(Denial::Unverified);
+            }
+            let (path, _) = group.path.rsplit_once('/').ok_or(Denial::Unverified)?;
+            let parent = get(
+                t,
+                &format!("/groups/{parent_id}"),
+                true,
+                PatRequest::GitlabGroup,
+            )
+            .await?;
+            let parent = GitlabGroup::parse(&parent, path)?;
+            if &parent.id != parent_id {
+                return Err(Denial::Unverified);
+            }
+            ancestors.push(parent);
+        }
+        if ambiguous_inactive {
+            return Err(Denial::Unverified);
+        }
+    }
+    inactive.ok_or(Denial::Unverified)
+}
+
 pub(super) async fn gitlab(t: &Transport, expected: Option<&str>) -> Proof<Value> {
     let user = get(t, "/user", true, PatRequest::Identity).await?;
     if user["bot"] != false {
@@ -343,72 +563,39 @@ pub(super) async fn gitlab(t: &Transport, expected: Option<&str>) -> Proof<Value
     if !(has("api") || has("read_api") && has("write_repository")) {
         return Err(Denial::WriteDenied);
     }
-    let repo = get(t, "", false, PatRequest::Repository).await?;
-    let (repo_id, repo_url) =
-        verified_repository(t, &repo, expected, "web_url", "path_with_namespace")?;
-    if repo["archived"] == true || repo["repository_access_level"] == "disabled" {
+    let project = gitlab_project(t, expected).await?;
+    let role = gitlab_effective_role(t, &project.id, &owner.user_id).await?;
+    if role < 30 {
         return Err(Denial::WriteDenied);
     }
-    if repo["archived"] != false
-        || !matches!(
-            repo["repository_access_level"].as_str(),
-            Some("private" | "enabled")
-        )
+    // /members/all can combine effective access_level with another row's
+    // state and expiry. Only direct project/ancestor rows attest a grant.
+    let grant = gitlab_select_grant(t, &project, &owner.user_id, role).await?;
+    if gitlab_project(t, Some(&project.id)).await? != project
+        || gitlab_effective_role(t, &project.id, &owner.user_id).await? != role
+        || gitlab_select_grant(t, &project, &owner.user_id, role).await? != grant
     {
         return Err(Denial::Unverified);
     }
-    let membership = get(
-        t,
-        &format!("/projects/{repo_id}/members/all/{}", owner.user_id),
-        true,
-        PatRequest::Identity,
-    )
-    .await?;
-    if positive_id(&membership, "id")? != owner.user_id {
-        return Err(Denial::Unverified);
+    let now = Utc::now();
+    if expires_at.is_some_and(|date| date <= now) {
+        return Err(Denial::CredentialRejected);
     }
-    match membership["access_level"].as_u64() {
-        Some(30 | 40 | 50 | 60) => {}
-        Some(0 | 5 | 10 | 15 | 20 | 25) => return Err(Denial::WriteDenied),
-        _ => return Err(Denial::Unverified),
+    if grant.awaiting == Some(true) {
+        return Err(Denial::WriteDenied);
     }
-    match membership["state"].as_str() {
-        Some("active") => {}
-        Some(
-            "blocked"
-            | "ldap_blocked"
-            | "deactivated"
-            | "banned"
-            | "blocked_pending_approval"
-            | "awaiting",
-        ) => {
-            return Err(Denial::WriteDenied);
-        }
-        _ => return Err(Denial::Unverified),
-    }
-    // GitLab's user state does not establish that the membership has a seat.
-    // The base member response can omit the separate membership state.
-    match membership.get("membership_state") {
-        None => {}
-        Some(state) => match state.as_str() {
-            Some("active") => {}
-            Some("awaiting") => return Err(Denial::WriteDenied),
-            _ => return Err(Denial::Unverified),
-        },
-    }
-    let member_expiry = gitlab_date(membership.get("expires_at"))?;
-    if let Some(membership_expires_at) = member_expiry.filter(|date| *date <= Utc::now()) {
+    if let Some(membership_expires_at) = grant.expiry.filter(|date| *date <= now) {
         return Err(Denial::MembershipExpired {
-            repo_id,
+            repo_id: project.id,
             membership_expires_at,
         });
     }
     Ok(success(
         t,
-        repo_id,
-        repo_url,
+        project.id,
+        project.url,
         owner,
         expires_at,
-        member_expiry,
+        grant.expiry,
     ))
 }
