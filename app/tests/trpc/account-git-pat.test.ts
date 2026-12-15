@@ -222,7 +222,10 @@ describe("account Git PAT administration", () => {
         createdAt: new Date(),
       });
     }
-    return appRouter.createCaller(await createTRPCContext(user.headers));
+    return {
+      caller: appRouter.createCaller(await createTRPCContext(user.headers)),
+      organizationId: user.organizationId,
+    };
   }
 
   it.each([
@@ -282,6 +285,18 @@ describe("account Git PAT administration", () => {
           ciphertext: `${request.token.envelope.enc}.${request.token.envelope.ct}`,
         },
       ]);
+      send.mockClear();
+      await caller.accountGitPat.refresh(await baseline(integrationId));
+      expect(send.mock.calls.map((call) => call[1])).toEqual(
+        expect.arrayContaining(
+          repoUrls.map((repoUrl, i) =>
+            expect.objectContaining({
+              repoUrl,
+              op: { type: "verifyGitPatRepository", expectedRepositoryId: repoIds[i] },
+            }),
+          ),
+        ),
+      );
     },
   );
 
@@ -601,7 +616,7 @@ describe("account Git PAT administration", () => {
 
   it("lets a member see coarse inventory and project-scoped matches, not admin details or writes", async () => {
     await connect();
-    const viewer = await otherActor(true);
+    const { caller: viewer } = await otherActor(true);
     await seedProject(p1);
     await seedProject(p2);
     const matched = await attach(p1, "42");
@@ -643,7 +658,7 @@ describe("account Git PAT administration", () => {
 
   it("rejects cross-account writes, lookup-by-ID and project discovery", async () => {
     await connect();
-    const outsider = await otherActor();
+    const { caller: outsider, organizationId } = await otherActor();
     await seedProject(p1);
     await attach(p1, "42");
     const request = await input();
@@ -663,7 +678,17 @@ describe("account Git PAT administration", () => {
     await expect(outsider.accountGitPat.listForProject({ projectId: p1 })).rejects.toMatchObject({
       code: "NOT_FOUND",
     });
+    await expect(
+      outsider.accountGitPat.get({ accountId: organizationId, integrationId }),
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
+    await expect(
+      outsider.accountGitPat.remove({
+        ...(await baseline(integrationId)),
+        accountId: organizationId,
+      }),
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
     expect(send).not.toHaveBeenCalled();
+    expect(await rows()).toMatchObject([{ id: integrationId }]);
   });
 
   it("projects impact only for granted attached repository identities and previews narrowing without writing", async () => {
