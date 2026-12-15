@@ -1,4 +1,5 @@
 import { armCanvasImportsInTransaction, extractSlackCanvasRefs } from "./canvas-import";
+import { slackAuthoredReferenceText } from "./blocks";
 import { and, eq, inArray } from "drizzle-orm";
 import { isJsonObject } from "@/lib/json-value";
 import { integrationInbox, integrationInboxDeliveries, taskChannels } from "@/server/db/schema";
@@ -57,7 +58,10 @@ export async function readOriginalCanvasIngress(
   const refs = await prepareDirectHumanDocumentRefsInTransaction(tx, {
     kind: "direct_human_message",
     taskId: input.taskId,
-    normalizedText: original.envelope.text ?? "",
+    normalizedText: slackAuthoredReferenceText({
+      text: typeof message.text === "string" ? message.text : undefined,
+      blocks: message.blocks,
+    }),
     urlPolicy: getExternalDocumentUrlPolicy(),
   });
   return {
