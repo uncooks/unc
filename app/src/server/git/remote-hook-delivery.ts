@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { and, asc, eq, isNull, ne, or, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { isJsonObject, type JsonValue } from "@/lib/json-value";
@@ -284,6 +285,7 @@ async function claimDirect(
   scheduled: boolean,
   at?: Date,
   expectedReceiptId?: string,
+  firstBind?: RemoteHookConsumer["firstBind"],
 ): Promise<Admission> {
   return db.transaction(async (tx) => {
     const { target } = input;
@@ -309,6 +311,10 @@ async function claimDirect(
     }
     if (!accepted) return { outcome: "rejected" };
     const winner = accepted.automation;
+    const forgeRouting = await firstBind?.(tx, {
+      input: { ...input, forgeRouting: undefined, automationWitness: undefined },
+      automation: winner,
+    });
     // A project-scoped historical receipt is not evidence that this remote admitted it.
     const [row] = await tx
       .insert(receipts)
@@ -324,12 +330,14 @@ async function claimDirect(
         status: "failed",
         remoteRetry: {
           ...input,
+          forgeRouting,
           automationWitness: winner && {
             kind: winner.kind,
             integrationId: winner.integrationId,
             installationId: winner.installationId,
             lifecycleRevision: winner.lifecycleRevision,
             accessRevision: winner.accessRevision,
+            slot: winner.slot,
           },
         },
         createdAt: now,
@@ -370,10 +378,14 @@ async function runDirect(
         (witness !== undefined &&
           current?.kind === witness.kind &&
           current.integrationId === witness.integrationId &&
-          current.installationId === witness.installationId);
+          current.installationId === witness.installationId &&
+          (witness.slot === undefined || isDeepStrictEqual(current.slot, witness.slot)));
       const outcome =
-        accepted && matching
-          ? await consumer(tx, { input, automation: witness === null ? null : accepted.automation })
+        accepted && (matching || input.forgeRouting !== undefined)
+          ? await consumer(tx, {
+              input,
+              automation: matching && witness !== null ? accepted.automation : null,
+            })
           : "rejected";
       await finish(tx, row.id, outcome, await receiptClock(tx, at));
       return outcome;
@@ -396,7 +408,7 @@ async function ingest(
   const input = remoteHookRetryEnvelopeSchema.parse(value);
   if (input.source.kind !== "direct")
     throw new Error("Installation delivery requires a fanout receipt");
-  const admission = await claimDirect(db, input, false);
+  const admission = await claimDirect(db, input, false, undefined, undefined, consumer.firstBind);
   return "claimed" in admission ? runDirect(db, admission.claimed, consumer) : admission.outcome;
 }
 
@@ -412,6 +424,7 @@ async function claimFanout(
   db: AppDb,
   input: InstallationInput,
   candidates: InitialTargets,
+  firstBind?: RemoteHookConsumer["firstBind"],
 ): Promise<Admission> {
   return db.transaction(async (tx) => {
     const { deliveryId, ...envelope } = input;
@@ -462,13 +475,15 @@ async function claimFanout(
           a.target.remoteId.localeCompare(b.target.remoteId),
       );
       for (const entry of ordered) {
+        if (entry.source.kind !== "installation") continue;
+        const source = { ...entry.source, forgeRouting: undefined };
         const accepted = await validateSource(
           tx,
-          { ...deliveryEnvelope, deliveryId, target: entry.target, source: entry.source },
+          { ...deliveryEnvelope, deliveryId, target: entry.target, source },
           await lockRemoteOwner(tx, entry.target),
         );
-        if (accepted?.input.source.kind !== "installation" || entry.source.kind !== "installation")
-          continue;
+        if (accepted?.input.source.kind !== "installation") continue;
+        const forgeRouting = await firstBind?.(tx, accepted);
         rows.push({
           receiptId: "",
           installationId,
@@ -476,7 +491,7 @@ async function claimFanout(
           projectId: entry.target.projectId,
           remoteId: entry.target.remoteId,
           target: entry.target,
-          source: entry.source,
+          source: { ...source, forgeRouting },
           sourceWitness: accepted.input.source,
         });
       }
@@ -586,8 +601,6 @@ async function runFanout(
   let failure: Error | null = null;
   for (const item of pending) {
     const target = remoteHookTargetSchema.parse(item.target);
-    const source = remoteHookInstallationSourceSchema.parse(item.source);
-    const input = { ...envelope, deliveryId: claim.receipt.deliveryId, target, source };
     try {
       await db.transaction(async (tx) => {
         if (!(await lockCoverage(tx, target.accountId))) return;
@@ -598,6 +611,14 @@ async function runFanout(
         const key = and(eq(targets.receiptId, item.receiptId), pendingTarget(target));
         const [live] = await tx.select().from(targets).where(key).for("update");
         if (!live || (live.claimUntil && live.claimUntil > now)) return;
+        const source = remoteHookInstallationSourceSchema.parse(live.source);
+        const input = {
+          ...envelope,
+          deliveryId: claim.receipt.deliveryId,
+          target,
+          source,
+          forgeRouting: source.forgeRouting,
+        };
         const accepted = await validateSource(tx, input, owner);
         const outcome = accepted ? await consumer(tx, accepted) : "rejected";
         await tx
@@ -609,7 +630,7 @@ async function runFanout(
             claimToken: null,
             claimUntil: null,
             ...(accepted?.input.source.kind === "installation"
-              ? { sourceWitness: accepted.input.source }
+              ? { sourceWitness: { ...accepted.input.source, forgeRouting: undefined } }
               : {}),
           })
           .where(key);
@@ -672,7 +693,7 @@ async function fanout(
   const { deliveryId, ...fields } = value;
   if (!deliveryId || deliveryId.length > 1024) throw new WebhookDeliveryConflictError();
   const input = { ...remoteHookInstallationEnvelopeSchema.parse(fields), deliveryId };
-  const admission = await claimFanout(db, input, candidates);
+  const admission = await claimFanout(db, input, candidates, consumer.firstBind);
   return "claimed" in admission ? runFanout(db, admission.claimed, consumer) : admission.outcome;
 }
 

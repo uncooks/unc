@@ -1,3 +1,10 @@
+import { createHash } from "node:crypto";
+import { assertRemoteCoverageHeld } from "@/server/git/remote-connection";
+import { forgeAuthorityKind, forgeConnectionKey } from "../forge/contracts";
+import {
+  forgeRoutingEvidenceSchema,
+  type ForgeRoutingEvidence,
+} from "../forge/remote-ingress-contracts";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import {
   gateInboundDelivery,
@@ -314,6 +321,93 @@ export async function prepareInboxAdmissionAccount(tx: Tx, accountId: string): P
 
 export interface BacklogFullRefusal {
   refused: "backlog_full";
+}
+
+/** The transport already owns the account; persist the first-bound decision without selecting again. */
+export async function admitFrozenForgeOccurrence(
+  tx: Tx,
+  occurrence: NormalizedOccurrence,
+  evidence: ForgeRoutingEvidence,
+  liveCandidates: CandidateSnapshot[],
+): Promise<{ duplicate: boolean; conflict: boolean }> {
+  const { authority, routing } = forgeRoutingEvidenceSchema.parse(evidence);
+  assertRemoteCoverageHeld(tx, occurrence.accountId);
+  const account = await assertAccountDeletionAuthorityHeld(tx, occurrence.accountId);
+  if (
+    account.deletionStartedAt ||
+    authority.accountId !== occurrence.accountId ||
+    authority.provider !== occurrence.provider ||
+    forgeConnectionKey(authority.provider, authority.config) !== occurrence.connectionKey
+  )
+    throw new IntegrationAdmissionRefused("connection_changed");
+  const type = getIntegrationProvider(occurrence.provider).eventTypes[occurrence.envelope.type];
+  if (!type || !acceptsEventClass(type, occurrence.eventClass))
+    throw new IntegrationAdmissionRefused("unsupported_class");
+
+  const [receipt] = await tx
+    .insert(integrationReceipts)
+    .values({
+      accountId: occurrence.accountId,
+      provider: occurrence.provider,
+      connectionKey: occurrence.connectionKey,
+      occurrenceId: occurrence.occurrenceId,
+      payloadHash: occurrence.payloadHash,
+      eventClass: occurrence.eventClass,
+      subjectKey: occurrence.subjectKey,
+      tombstone: occurrence.isDelete ?? false,
+    })
+    .onConflictDoNothing({
+      target: [
+        integrationReceipts.accountId,
+        integrationReceipts.provider,
+        integrationReceipts.connectionKey,
+        integrationReceipts.occurrenceId,
+      ],
+    })
+    .returning({ id: integrationReceipts.id });
+  if (!receipt) {
+    const [existing] = await tx
+      .select({ payloadHash: integrationReceipts.payloadHash })
+      .from(integrationReceipts)
+      .where(
+        and(
+          eq(integrationReceipts.accountId, occurrence.accountId),
+          eq(integrationReceipts.provider, occurrence.provider),
+          eq(integrationReceipts.connectionKey, occurrence.connectionKey),
+          eq(integrationReceipts.occurrenceId, occurrence.occurrenceId),
+        ),
+      )
+      .limit(1);
+    const duplicate = existing?.payloadHash === occurrence.payloadHash;
+    return { duplicate, conflict: !duplicate };
+  }
+
+  const inbox = inboxRowFromOccurrence(occurrence, {
+    kind: forgeAuthorityKind(authority.provider),
+    frozen: evidence,
+  });
+  assertJsonbSafe(evidence);
+  assertJsonbSafe(inbox.payload);
+  assertJsonbSafe(inbox.envelope);
+  await tx.insert(integrationInbox).values(inbox);
+  await tx.insert(integrationInboxDeliveries).values({
+    inboxId: inbox.id,
+    accountId: occurrence.accountId,
+    receiptId: receipt.id,
+    createProjectId: routing.createProjectId,
+    candidates: liveCandidates,
+    subjectKey: inbox.subjectKey,
+    routingTrace: routing.projectRefusal
+      ? [{ step: "project_selection", reason: routing.projectRefusal }]
+      : [],
+    dueAt: dbNow(),
+  });
+  return { duplicate: false, conflict: false };
+}
+
+/** Source-specific delivery attempts and repository-wide semantic winners have different keys. */
+export function forgeRoutingAttemptId(parts: readonly string[]): string {
+  return `forge-remote-v1:${createHash("sha256").update(JSON.stringify(parts)).digest("hex")}`;
 }
 
 /**

@@ -1,5 +1,10 @@
 import { z } from "zod";
 import { jsonValueSchema } from "@/lib/json-value";
+import {
+  forgeRoutingSnapshotSchema,
+  type ForgeRoutingSnapshot,
+} from "@/server/integrations/forge/remote-ingress-contracts";
+import { remoteAnchorSchema } from "./remote-anchor";
 import type { AppDb } from "@/server/db/client";
 import type { Tx } from "@/server/task-state/tx";
 import type { ResolvedGitCredential } from "./credentials";
@@ -221,6 +226,7 @@ export const remoteHookInstallationSourceSchema = z.strictObject({
   integrationId: id,
   lifecycleRevision: revision,
   accessRevision: revision,
+  forgeRouting: forgeRoutingSnapshotSchema.optional(),
 });
 export type RemoteHookInstallationSource = z.infer<typeof remoteHookInstallationSourceSchema>;
 export const remoteHookDeliverySourceSchema = z.discriminatedUnion("kind", [
@@ -250,6 +256,8 @@ export const remoteHookRetryEnvelopeSchema = fanoutInput.extend({
   deliveryId: z.string().min(1).max(1024),
   target: remoteHookTargetSchema,
   source: remoteHookDeliverySourceSchema,
+  /** Written by first binding, never accepted from the webhook caller. */
+  forgeRouting: forgeRoutingSnapshotSchema.optional(),
   /** Written only by transport at first direct binding; null records no winner. */
   automationWitness: z
     .strictObject({
@@ -258,6 +266,7 @@ export const remoteHookRetryEnvelopeSchema = fanoutInput.extend({
       installationId: repositoryId.nullable(),
       lifecycleRevision: revision,
       accessRevision: revision,
+      slot: remoteAnchorSchema.shape.slot.optional(),
     })
     .nullable()
     .optional(),
@@ -279,10 +288,11 @@ export interface RemoteHookAdmittedDelivery {
   automation: RemoteAnchor | null;
 }
 
-export type RemoteHookConsumer = (
-  tx: Tx,
-  delivery: RemoteHookAdmittedDelivery,
-) => Promise<"admitted" | "duplicate" | "rejected">;
+export interface RemoteHookConsumer {
+  (tx: Tx, delivery: RemoteHookAdmittedDelivery): Promise<"admitted" | "duplicate" | "rejected">;
+  /** DB-only, after transport authentication and once per initially bound target. */
+  firstBind?: (tx: Tx, delivery: RemoteHookAdmittedDelivery) => Promise<ForgeRoutingSnapshot>;
+}
 
 export type RemoteHookAdmissionOutcome = "admitted" | "duplicate" | "rejected" | "in_progress";
 

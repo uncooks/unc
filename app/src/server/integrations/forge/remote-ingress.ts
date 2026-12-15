@@ -1,0 +1,573 @@
+import { and, arrayContains, asc, eq, inArray, isNull } from "drizzle-orm";
+import {
+  accountIntegrations,
+  integrationInbox,
+  integrationInboxDeliveries,
+  integrationReceipts,
+  projectGitRemotes,
+  projectLoops,
+  projectRoutingKeys,
+  projectSubscriptions,
+  projects,
+  tasks,
+} from "@/server/db/schema";
+import { parseGitlabBotConfig } from "@/server/git/gitlab-bot/config";
+import { legacyOriginId } from "@/server/git/legacy-authority";
+import { assertRemoteCoverageHeld } from "@/server/git/remote-connection";
+import type {
+  RemoteHookAdmittedDelivery,
+  RemoteHookConsumer,
+  RemoteHookRetryEnvelope,
+} from "@/server/git/remote-hook-contracts";
+import { parseGitLabRepoUrl } from "@/server/git/repo-url";
+import { WebhookDeliveryConflictError } from "@/server/git/webhook-deliveries";
+import type { Tx } from "@/server/task-state/tx";
+import {
+  admitFrozenForgeOccurrence,
+  forgeRoutingAttemptId,
+  readForgeRepositoryDefaultProject,
+} from "../routing/admission";
+import type { NormalizedOccurrence } from "../routing/registry";
+import {
+  forgeConnectionKey,
+  forgeFrozenAuthoritySchema,
+  forgePayloadSchema,
+  forgeRemoteSubscriptionConfigSchema,
+  forgeRepositorySchema,
+  type ForgeRemoteAuthority,
+} from "./contracts";
+import { normalizeCredentiallessForgeFacts } from "./core-facts";
+import { normalizeGithub } from "./github/normalize";
+import { normalizeGitlab } from "./gitlab/normalize";
+import { resolveRemoteForgeProjectDesignation } from "./project-designation";
+import {
+  isForgeRemoteActivated,
+  matchesForgeRemoteSubscription,
+  prepareForgeRemoteAuthority,
+  resolveRetainedForgeRemoteAuthority,
+  revalidateForgeRemoteAuthority,
+} from "./remote-authority";
+import {
+  forgeRoutingEvidenceSchema,
+  forgeRoutingSnapshotSchema,
+  type ForgeRoutingEvidence,
+  type ForgeRoutingSnapshot,
+} from "./remote-ingress-contracts";
+import { lockForgeCanonicalRouting, readForgeCanonicalOwner } from "./remote-routing-owner";
+import { identifyForgePrOwner } from "./routing-types";
+import { stageForgeRepositoryFact } from "./state-facts";
+
+type Routing = ForgeRoutingEvidence["routing"];
+
+function connectionOf(authority: ForgeRemoteAuthority) {
+  return {
+    accountId: authority.accountId,
+    provider: authority.provider,
+    connectionKey: forgeConnectionKey(authority.provider, authority.config),
+  };
+}
+
+function sameRepository(
+  left: Pick<ForgeRemoteAuthority, "provider" | "repository">,
+  right: Pick<ForgeRemoteAuthority, "provider" | "repository">,
+) {
+  return (
+    left.provider === right.provider &&
+    left.repository.id === right.repository.id &&
+    new URL(left.repository.url).origin === new URL(right.repository.url).origin
+  );
+}
+
+/** Discovery uses the retained account prefix, never locks another destination out of order. */
+async function discoverDestinations(
+  tx: Tx,
+  input: RemoteHookRetryEnvelope,
+  source: ForgeRemoteAuthority,
+) {
+  const { target } = input;
+  const rows = await tx
+    .select({
+      remoteId: projectGitRemotes.id,
+      projectId: projectGitRemotes.projectId,
+      accountId: projectGitRemotes.accountId,
+      provider: projectGitRemotes.gitProvider,
+      repoUrl: projectGitRemotes.repoUrl,
+      origin: projectGitRemotes.origin,
+      forgeRepoId: projectGitRemotes.forgeRepoId,
+      defaultBranch: projectGitRemotes.defaultBranch,
+      slug: projects.slug,
+      forgeAutomation: projectGitRemotes.forgeAutomation,
+      activationEpoch: projectGitRemotes.forgeAutomationEpoch,
+    })
+    .from(projectGitRemotes)
+    .innerJoin(projects, eq(projects.id, projectGitRemotes.projectId))
+    .where(
+      and(
+        eq(projectGitRemotes.accountId, target.accountId),
+        eq(projectGitRemotes.origin, target.origin),
+        eq(projectGitRemotes.gitProvider, target.provider),
+        eq(projectGitRemotes.forgeRepoId, target.forgeRepoId),
+        eq(projectGitRemotes.state, "attached"),
+        isNull(projects.canvasDeletionStartedAt),
+      ),
+    )
+    .orderBy(asc(projectGitRemotes.projectId), asc(projectGitRemotes.id))
+    .limit(513);
+  const authorized = new Map<string, string>();
+  const destinations = new Map<string, ForgeRemoteAuthority>();
+  if (rows.length > 512) return { authorized, destinations, overflow: true };
+  const expectedKey = connectionOf(source).connectionKey;
+  for (const row of rows) {
+    const authority =
+      row.remoteId === target.remoteId ? source : await prepareForgeRemoteAuthority(tx, row);
+    if (
+      !authority ||
+      connectionOf(authority).connectionKey !== expectedKey ||
+      authority.anchor.integrationId !== source.anchor.integrationId ||
+      !sameRepository(source, authority)
+    )
+      continue;
+    authorized.set(row.projectId, row.slug);
+    if (isForgeRemoteActivated(row, authority)) destinations.set(row.projectId, authority);
+  }
+  return { authorized, destinations, overflow: false };
+}
+
+async function selectCreationProject(
+  tx: Tx,
+  occurrence: NormalizedOccurrence,
+  authority: ForgeRemoteAuthority,
+  designated: Routing["designation"],
+  eligibleProjectIds: ReadonlySet<string>,
+): Promise<Pick<Routing, "createProjectId" | "projectRefusal">> {
+  if (designated) {
+    if (designated.status !== "valid")
+      return {
+        createProjectId: null,
+        projectRefusal: designated.status === "ambiguous" ? "ambiguous_project" : "invalid_project",
+      };
+    return { createProjectId: designated.projectId, projectRefusal: null };
+  }
+  const connection = connectionOf(authority);
+  for (const key of occurrence.routingKeys) {
+    const [row] = await tx
+      .select({ projectId: projectRoutingKeys.projectId })
+      .from(projectRoutingKeys)
+      .where(
+        and(
+          eq(projectRoutingKeys.accountId, connection.accountId),
+          eq(projectRoutingKeys.provider, connection.provider),
+          eq(projectRoutingKeys.connectionKey, connection.connectionKey),
+          eq(projectRoutingKeys.routingKey, key.key),
+        ),
+      );
+    if (row && eligibleProjectIds.has(row.projectId))
+      return { createProjectId: row.projectId, projectRefusal: null };
+  }
+  const fallback = await readForgeRepositoryDefaultProject(tx, connection, {
+    origin: new URL(authority.repository.url).origin,
+    id: authority.repository.id,
+  });
+  if (fallback && eligibleProjectIds.has(fallback))
+    return { createProjectId: fallback, projectRefusal: null };
+  if (eligibleProjectIds.size === 1)
+    return { createProjectId: [...eligibleProjectIds][0] ?? null, projectRefusal: null };
+  return {
+    createProjectId: null,
+    projectRefusal: eligibleProjectIds.size > 1 ? "ambiguous_project" : null,
+  };
+}
+
+async function frozenSubscriptions(
+  tx: Tx,
+  occurrence: NormalizedOccurrence,
+  route: Pick<Routing, "createProjectId" | "destinations">,
+): Promise<Routing["candidates"]> {
+  const destinations = new Map(
+    route.destinations.map((destination) => [destination.anchor.projectId, destination]),
+  );
+  if (!destinations.size) return [];
+  const rows = await tx
+    .select({ subscription: projectSubscriptions, loop: projectLoops })
+    .from(projectSubscriptions)
+    .innerJoin(projectLoops, eq(projectLoops.id, projectSubscriptions.loopId))
+    .where(
+      and(
+        eq(projectSubscriptions.accountId, occurrence.accountId),
+        eq(projectSubscriptions.provider, occurrence.provider),
+        eq(projectSubscriptions.connectionKey, occurrence.connectionKey),
+        inArray(projectSubscriptions.projectId, [...destinations.keys()]),
+        arrayContains(projectSubscriptions.eventTypes, [occurrence.envelope.type]),
+        isNull(projectLoops.deletedAt),
+      ),
+    )
+    .orderBy(asc(projectLoops.priority), asc(projectSubscriptions.id))
+    .limit(2049);
+  if (rows.length > 2048) return [];
+  return rows.flatMap(({ subscription, loop }) => {
+    const destination = destinations.get(subscription.projectId);
+    const config = forgeRemoteSubscriptionConfigSchema.safeParse(subscription.authorityConfig);
+    if (
+      !destination ||
+      !config.success ||
+      !matchesForgeRemoteSubscription(destination, config.data) ||
+      !loop.currentRevisionId ||
+      (loop.action === "create" && subscription.projectId !== route.createProjectId) ||
+      (subscription.routingKey &&
+        !occurrence.routingKeys.some((key) => key.key === subscription.routingKey))
+    )
+      return [];
+    return [
+      {
+        subscriptionId: subscription.id,
+        projectId: subscription.projectId,
+        loopId: loop.id,
+        revisionId: loop.currentRevisionId,
+        action: loop.action,
+        priority: loop.priority,
+        enabled: subscription.enabled && loop.enabled,
+      },
+    ];
+  });
+}
+
+async function readOriginalProject(
+  tx: Tx,
+  source: ForgeRemoteAuthority,
+  occurrence: NormalizedOccurrence,
+) {
+  if (occurrence.eventClass !== "input_mutation" || !occurrence.subjectKey) return null;
+  const rows = await tx
+    .select({
+      frozen: integrationInbox.accessTarget,
+      selected: integrationInboxDeliveries.createProjectId,
+      destination: integrationInboxDeliveries.destinationProjectId,
+    })
+    .from(integrationInboxDeliveries)
+    .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
+    .where(
+      and(
+        eq(integrationInbox.accountId, source.accountId),
+        eq(integrationInbox.provider, source.provider),
+        eq(integrationInbox.subjectKey, occurrence.subjectKey),
+        inArray(integrationInbox.eventClass, ["fresh", "state_fact"]),
+      ),
+    )
+    .orderBy(asc(integrationInboxDeliveries.admittedAt), asc(integrationInboxDeliveries.id));
+  const selected = new Set<string>();
+  for (const row of rows) {
+    const prior = forgeRoutingEvidenceSchema.safeParse(row.frozen.frozen);
+    const projectId = row.destination ?? row.selected;
+    if (projectId && prior.success && sameRepository(prior.data.authority, source))
+      selected.add(projectId);
+  }
+  return selected.size > 1 ? { refused: "ambiguous_owner" } : ([...selected][0] ?? null);
+}
+
+async function freezeRouting(
+  tx: Tx,
+  occurrence: NormalizedOccurrence,
+  source: ForgeRemoteAuthority,
+  discovery: Awaited<ReturnType<typeof discoverDestinations>>,
+): Promise<Routing> {
+  const { authorized, destinations, overflow } = discovery;
+  const payload = forgePayloadSchema.parse(occurrence.payload);
+  const slug = "command" in payload ? payload.command?.projectSlug : undefined;
+  const eligibleProjectIds = new Set(authorized.keys());
+  const designation = slug
+    ? await resolveRemoteForgeProjectDesignation(tx, {
+        accountId: source.accountId,
+        projectSlug: slug,
+        eligibleProjectIds,
+      })
+    : null;
+  const semanticId = occurrence.occurrenceId;
+  await lockForgeCanonicalRouting(tx, source, {
+    conversationKey: occurrence.conversationKey,
+    subjectKey: occurrence.subjectKey,
+    semanticId,
+  });
+  const conversationOwner = await readForgeCanonicalOwner(tx, source, occurrence);
+  const discovered = conversationOwner ?? (await identifyForgePrOwner(tx, source, payload));
+  let owner: Routing["owner"] = null;
+  let ownerRefusal = discovered && "refused" in discovered ? discovered.refused : null;
+  if (discovered && "taskId" in discovered) {
+    const [task] = await tx
+      .select({
+        id: tasks.id,
+        projectId: tasks.projectId,
+        remoteId: tasks.remoteId,
+        deliveryCode: tasks.deliveryCode,
+        codeTarget: tasks.codeTarget,
+      })
+      .from(tasks)
+      .innerJoin(projects, eq(projects.id, tasks.projectId))
+      .where(and(eq(tasks.id, discovered.taskId), eq(projects.accountId, source.accountId)));
+    const dest = task ? destinations.get(task.projectId) : null;
+    if (
+      !task ||
+      !dest ||
+      (task.remoteId !== dest.anchor.remoteId &&
+        (task.remoteId !== null || task.deliveryCode === "required" || task.codeTarget !== null))
+    ) {
+      ownerRefusal = "owner_unauthorized";
+    } else {
+      owner = {
+        taskId: task.id,
+        projectId: task.projectId,
+        remoteId: dest.anchor.remoteId,
+        headPending:
+          ("headPending" in discovered && discovered.headPending) ||
+          (payload.kind === "pr" && occurrence.envelope.type !== "gitlab.review.submitted"),
+      };
+    }
+  }
+
+  let { createProjectId, projectRefusal } = overflow
+    ? { createProjectId: null, projectRefusal: "too_many_forge_destinations" }
+    : await selectCreationProject(tx, occurrence, source, designation, eligibleProjectIds);
+  if (owner || ownerRefusal) {
+    createProjectId =
+      occurrence.eventClass === "input_mutation" ? (owner?.projectId ?? null) : null;
+  } else {
+    const original = await readOriginalProject(tx, source, occurrence);
+    if (typeof original === "string") {
+      createProjectId = original;
+      projectRefusal = null;
+    } else if (original) {
+      createProjectId = null;
+      ownerRefusal = original.refused;
+    }
+  }
+  if (createProjectId && !destinations.has(createProjectId)) {
+    createProjectId = null;
+    projectRefusal = "forge_automation_not_configured";
+  }
+  const base = {
+    semanticId,
+    designation,
+    destinations: [...destinations.values()],
+    createProjectId,
+    projectRefusal,
+    ownerRefusal,
+    owner,
+  };
+  return { ...base, candidates: await frozenSubscriptions(tx, occurrence, base) };
+}
+
+async function firstBind(
+  tx: Tx,
+  { input, automation }: RemoteHookAdmittedDelivery,
+): Promise<ForgeRoutingSnapshot> {
+  assertRemoteCoverageHeld(tx, input.target.accountId);
+  const authority = automation
+    ? await prepareForgeRemoteAuthority(tx, input.target, automation)
+    : null;
+  if (!authority) return { version: 1, authority: null, occurrences: [] };
+  const discovery = await discoverDestinations(tx, input, authority);
+  const bots =
+    input.target.provider === "gitlab"
+      ? await tx
+          .select({ config: accountIntegrations.config })
+          .from(accountIntegrations)
+          .where(
+            and(
+              eq(accountIntegrations.accountId, authority.accountId),
+              eq(accountIntegrations.provider, "gitlab_bot"),
+            ),
+          )
+      : [];
+  const context = {
+    authority,
+    receivedAt: new Date(input.receivedAt),
+    deliveryId: input.deliveryId,
+    appSlug: input.appSlug,
+    projectSlugs: [...discovery.authorized.values()],
+    botUserIds: bots.flatMap(({ config }) => {
+      const bot = parseGitlabBotConfig(config);
+      return bot?.host === authority.repository.host ? [bot.botUserId] : [];
+    }),
+  };
+  const normalized = (authority.provider === "github" ? normalizeGithub : normalizeGitlab)(
+    input.event,
+    input.payload,
+    context,
+  ).sort((a, b) => a.occurrenceId.localeCompare(b.occurrenceId));
+  const occurrences: ForgeRoutingSnapshot["occurrences"] = [];
+  for (const item of normalized) {
+    if (
+      item.eventClass !== "fresh" &&
+      item.eventClass !== "input_mutation" &&
+      item.eventClass !== "state_fact"
+    )
+      continue;
+    const payload = forgePayloadSchema.parse(item.payload);
+    // Exact tag confirmation and any dependent release routing have their own downstream gate.
+    if (payload.kind === "tag" || payload.kind === "release") continue;
+    const binding =
+      input.source.kind === "direct"
+        ? ["direct", input.target.remoteId]
+        : ["installation", input.source.installationId];
+    occurrences.push({
+      occurrenceId: forgeRoutingAttemptId([
+        input.target.accountId,
+        input.target.projectId,
+        input.target.remoteId,
+        ...binding,
+        input.deliveryId,
+        item.occurrenceId,
+      ]),
+      payloadHash: item.payloadHash,
+      eventClass: item.eventClass,
+      envelope: { ...item.envelope, provider: authority.provider },
+      payload,
+      routingKeys: item.routingKeys,
+      subjectKey: item.subjectKey,
+      conversationKey: item.conversationKey,
+      parentSubjectKey: item.parentSubjectKey,
+      subjectRevision: item.subjectRevision,
+      isDelete: item.isDelete,
+      reopenAuthority: item.reopenAuthority,
+      routing: await freezeRouting(tx, item, authority, discovery),
+    });
+  }
+  return forgeRoutingSnapshotSchema.parse({ version: 1, authority, occurrences });
+}
+
+async function stageFacts(tx: Tx, input: RemoteHookRetryEnvelope) {
+  const { target, source } = input;
+  const repository = forgeRepositorySchema.parse({
+    host: new URL(target.origin).host,
+    id: target.forgeRepoId,
+    url: target.repoUrl,
+    fullPath: parseGitLabRepoUrl(target.repoUrl).projectPath,
+  });
+  const facts = normalizeCredentiallessForgeFacts(input.event, input.payload, {
+    authority: { provider: target.provider, accountId: target.accountId, repository },
+    receivedAt: new Date(input.receivedAt),
+  });
+  let admitted = false;
+  for (const occurrence of facts)
+    if ((await stageForgeRepositoryFact(tx, { target, source, occurrence })) === "admitted")
+      admitted = true;
+  return { admitted, hasFacts: facts.length > 0 };
+}
+
+async function consume(
+  tx: Tx,
+  { input, automation }: RemoteHookAdmittedDelivery,
+): ReturnType<RemoteHookConsumer> {
+  const { target, forgeRouting: snapshot } = input;
+  assertRemoteCoverageHeld(tx, target.accountId);
+  if (!snapshot) return "rejected";
+  const { admitted: factsAdmitted, hasFacts } = await stageFacts(tx, input);
+  const source = snapshot.authority;
+  if (
+    !source ||
+    !automation ||
+    source.anchor.remoteId !== target.remoteId ||
+    source.anchor.projectId !== target.projectId ||
+    source.accountId !== target.accountId ||
+    !(await revalidateForgeRemoteAuthority(tx, source))
+  ) {
+    return factsAdmitted ? "admitted" : hasFacts ? "duplicate" : source ? "rejected" : "admitted";
+  }
+  let admitted = factsAdmitted;
+  let hasAttempts = hasFacts;
+  const connection = connectionOf(source);
+  const liveProjects = new Map<string, boolean>();
+  for (const { routing, ...occurrence } of snapshot.occurrences) {
+    hasAttempts = true;
+    for (const destination of routing.destinations) {
+      const { projectId } = destination.anchor;
+      if (!liveProjects.has(projectId))
+        liveProjects.set(
+          projectId,
+          await revalidateForgeRemoteAuthority(tx, destination, { activation: "enabled" }),
+        );
+    }
+    // Keep the original route evidence for owner checks and retirement; a
+    // disappeared candidate can never gain permission by waiting for recovery.
+    const candidates = routing.candidates.filter((candidate) =>
+      liveProjects.get(candidate.projectId),
+    );
+    const result = await admitFrozenForgeOccurrence(
+      tx,
+      {
+        ...connection,
+        ...occurrence,
+        receivedAt: new Date(occurrence.envelope.receivedAt),
+      },
+      {
+        mode: "remote_ingress",
+        authority: source,
+        routing,
+      },
+      candidates,
+    );
+    if (result.conflict) throw new WebhookDeliveryConflictError();
+    admitted ||= !result.duplicate;
+  }
+  return admitted || !hasAttempts ? "admitted" : "duplicate";
+}
+
+/** @public Staged receiver and recovery share this exact first-bind and admission pair. */
+export function createForgeRemoteIngress(): RemoteHookConsumer {
+  return Object.assign(consume, { firstBind });
+}
+
+/** @public Historical webhook transport receipts alone are not Forge success evidence. */
+export async function readHistoricalForgeRoutingWinner(
+  tx: Tx,
+  evidence: ForgeRoutingEvidence,
+  payloadHash: string,
+) {
+  const { authority, routing } = evidence;
+  assertRemoteCoverageHeld(tx, authority.accountId);
+  const rows = await tx
+    .select({
+      receiptId: integrationReceipts.id,
+      taskId: tasks.id,
+      projectId: tasks.projectId,
+      remoteId: tasks.remoteId,
+      accessTarget: integrationInbox.accessTarget,
+      connectionKey: integrationInbox.connectionKey,
+    })
+    .from(integrationReceipts)
+    .innerJoin(
+      integrationInboxDeliveries,
+      eq(integrationInboxDeliveries.receiptId, integrationReceipts.id),
+    )
+    .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
+    .innerJoin(tasks, eq(tasks.id, integrationReceipts.taskId))
+    .innerJoin(projects, eq(projects.id, tasks.projectId))
+    .where(
+      and(
+        eq(projects.accountId, authority.accountId),
+        eq(integrationReceipts.accountId, authority.accountId),
+        eq(integrationReceipts.provider, authority.provider),
+        eq(integrationReceipts.occurrenceId, routing.semanticId),
+        eq(integrationReceipts.payloadHash, payloadHash),
+        eq(integrationInbox.occurrenceId, routing.semanticId),
+        eq(integrationInbox.payloadHash, payloadHash),
+        eq(integrationInboxDeliveries.status, "settled"),
+        inArray(integrationReceipts.decision, ["created", "followup"]),
+      ),
+    )
+    .orderBy(asc(integrationReceipts.createdAt), asc(integrationReceipts.id));
+  for (const row of rows) {
+    const legacy = forgeFrozenAuthoritySchema.safeParse(row.accessTarget.frozen);
+    if (
+      !legacy.success ||
+      !sameRepository(legacy.data, authority) ||
+      forgeConnectionKey(legacy.data.provider, legacy.data.config) !== row.connectionKey
+    )
+      continue;
+    const owner = { accountId: authority.accountId, projectId: row.projectId };
+    const remoteId = legacyOriginId(owner);
+    if (row.remoteId !== null && row.remoteId !== remoteId) continue;
+    if (await resolveRetainedForgeRemoteAuthority(tx, { ...owner, remoteId }, legacy.data))
+      return { receiptId: row.receiptId, taskId: row.taskId };
+  }
+  return null;
+}
