@@ -1,3 +1,4 @@
+import { lockTaskBatch, parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
 import { acquireGoalChildEntry } from "./goal-child-entry";
 import { TRPCError } from "@trpc/server";
 import { eq, inArray } from "drizzle-orm";
@@ -68,6 +69,32 @@ export async function assertFoldInTarget(
 
 type FoldInTarget = Awaited<ReturnType<typeof assertFoldInTarget>>;
 
+/**
+ * Enter the follow-up's parent state before fencing its child row. Owners
+ * ordered before the parent must precede that entry, including citation sources.
+ */
+export async function prelockFoldInParentInTransaction(
+  tx: Tx,
+  taskIds: readonly string[],
+  followUpTaskId: string,
+  { goalParentTaskId }: FoldInTarget,
+): Promise<void> {
+  if (goalParentTaskId === null) return;
+  const ordered = await tx
+    .select({ id: tasks.id })
+    .from(tasks)
+    .where(inArray(tasks.id, [...taskIds]))
+    .orderBy(...parentFirstTaskOrder);
+  const parentIndex = ordered.findIndex(({ id }) => id === goalParentTaskId);
+  if (parentIndex < 0 || ordered.findIndex(({ id }) => id === followUpTaskId) <= parentIndex)
+    throw new NormalWorkPreparationChangedError();
+  await lockTaskBatch(
+    tx,
+    ordered.slice(0, parentIndex).map(({ id }) => id),
+  );
+  await acquireGoalChildEntry(tx, followUpTaskId, goalParentTaskId);
+}
+
 export interface FoldInClose {
   followUpTaskId: string;
   /** Null when the follow-up was already abandoned before this fold-in. */
@@ -77,8 +104,8 @@ export interface FoldInClose {
 
 /**
  * Close the follow-up after the chat root locks the complete owner batch.
- * The close allocates the project card cursor, which stays held until commit. A follow-up that already
- * closed abandoned (archived meanwhile) is left as it is; one that started is
+ * The close allocates the project card cursor, which stays held until commit.
+ * An abandoned follow-up is left as it is; one that started is
  * refused, which rolls the whole admission back.
  */
 export async function closeFoldedFollowUpInTransaction(
@@ -111,9 +138,6 @@ export async function closeFoldedFollowUpInTransaction(
   ) {
     throw new NormalWorkPreparationChangedError();
   }
-  // The root's physical fences hold the parent and child in order; the normal
-  // lifecycle writer still needs its exact parent entry before logical ownership.
-  await acquireGoalChildEntry(tx, input.followUpTaskId, lockedFollowUp.parentTaskId);
   const validatorTaskIds = await readCancelRoundOwnerTaskIds(tx, input.followUpTaskId);
   if (validatorTaskIds.some((id) => !input.target.validatorTaskIds.includes(id)))
     throw new NormalWorkPreparationChangedError();
