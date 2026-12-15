@@ -86,6 +86,7 @@ const forbidden = { code: "FORBIDDEN", message: "git_pat_admin_required" };
 type Denial = "write_denied" | "public_write_unverified";
 type Verification =
   | { denied: Denial }
+  | { denied: "membership_expired"; repoId: string; membershipExpiresAt: string }
   | {
       expiresAt: string | null;
       membershipExpiresAt: string | null;
@@ -1149,6 +1150,85 @@ describePostgres("account Git PAT authority races", () => {
       [bot],
     );
     expect((await requireRemoteSelection(reader.db, ref)).anchor.integrationId).toBe(rival);
+  });
+
+  it("requires PAT refresh before attaching a permanent grant with a new deadline", async () => {
+    const now = Date.now();
+    const expiry = now + 3_600_000;
+    const moveClock = await installReadClock(now);
+    expiresAt = new Date(expiry + 3_600_000).toISOString();
+    const pat = await create("gitlab");
+    const target = { accountId, projectId: PROJECT, repoUrl: GITLAB_REPO };
+    const before = await snapshot(pat.integrationId);
+    membershipExpiresAt = new Date(expiry).toISOString();
+    vi.mocked(sendRuntimeCommand).mockClear();
+    await expect(probeRemote(reader.db, target)).rejects.toMatchObject({
+      errorClass: "git_pat_refresh_required",
+    });
+    expect(sendRuntimeCommand).toHaveBeenCalledTimes(2);
+    expect(await snapshot(pat.integrationId)).toEqual(before);
+
+    await refreshGitPat(writer.db, pat);
+    const handle = await probeRemote(reader.db, target);
+    await reader.db.transaction((tx) => confirmRemoteProbe(tx, target, handle));
+    const ref = await attachRemote(GITLAB_REPO);
+    const sibling = await attachRemote(GITLAB_SIBLING, "42");
+    const prepared = await prepareRemoteCredential(reader.db, ref, "fetch");
+    expect(prepared.credential.expiresAt?.getTime()).toBe(expiry);
+    expect(
+      await remoteConnections(reader.db, [
+        ref,
+        sibling,
+        { ...target, projectId: null },
+        { ...target, projectId: OTHER_PROJECT },
+      ]),
+    ).toMatchObject([
+      { ready: true, integrationId: pat.integrationId },
+      { ready: true, integrationId: pat.integrationId },
+      { ready: false },
+      { ready: false },
+    ]);
+    await reader.db.transaction((tx) => assertRemoteCredential(tx, prepared));
+
+    await moveClock(expiry);
+    const batch = await remoteConnections(reader.db, [ref, sibling]);
+    expect(batch).toMatchObject([
+      { ready: false },
+      { ready: true, integrationId: pat.integrationId },
+    ]);
+    expect(await remoteConnections(reader.db, [ref])).toEqual([batch[0]]);
+    await expect(prepareRemoteCredential(reader.db, ref, "fetch")).rejects.toThrow();
+    await expect(
+      reader.db.transaction((tx) => assertRemoteCredential(tx, prepared)),
+    ).rejects.toThrow();
+    expect(
+      (
+        await prepareRemoteCredential(reader.db, sibling, "fetch")
+      ).credential.expiresAt?.toISOString(),
+    ).toBe(expiresAt);
+  });
+
+  it("compares the matched grant even when the PAT token expires first", async () => {
+    const now = Date.now();
+    expiresAt = new Date(now + 3_600_000).toISOString();
+    membershipExpiresAt = new Date(now + 10_800_000).toISOString();
+    await create("gitlab");
+    const target = { accountId, projectId: PROJECT, repoUrl: GITLAB_REPO };
+    membershipExpiresAt = new Date(now + 7_200_000).toISOString();
+    const refresh = { errorClass: "git_pat_refresh_required" };
+    await expect(probeRemote(reader.db, target)).rejects.toMatchObject(refresh);
+    nextProof = {
+      repoUrl: GITLAB_REPO,
+      resolve: () =>
+        Promise.resolve({
+          denied: "membership_expired",
+          repoId: "41",
+          membershipExpiresAt: "2001-01-01T00:00:00Z",
+        }),
+    };
+    await expect(probeRemote(reader.db, target)).rejects.toMatchObject(refresh);
+    membershipExpiresAt = null;
+    await expect(probeRemote(reader.db, target)).resolves.toMatchObject({ forgeRepoId: "41" });
   });
 
   it("keeps matched PAT membership expiry independent from token and sibling", async () => {

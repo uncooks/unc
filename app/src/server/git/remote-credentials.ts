@@ -11,8 +11,9 @@ import {
   type ResolvedGitCredential,
   type GitActor,
 } from "./credentials";
-import { ProjectRepositoryMismatchError } from "./errors";
+import { GitProviderError, ProjectRepositoryMismatchError } from "./errors";
 import { resolveLinkedUserPushCredential } from "./linked-user";
+import { narrowsPatMembership } from "./pat-verification";
 import { RuntimeGitProvider } from "./provider";
 import {
   currentRemoteSelection,
@@ -197,6 +198,21 @@ interface VerifiedSetup {
 }
 const proofs = new WeakMap<object, VerifiedSetup>();
 
+// Only account PAT refresh publishes membership changes for readiness and later issuance.
+function checkPatMembership(anchor: RemoteAnchor, observed: string | null) {
+  if (
+    anchor.kind === "pat" &&
+    anchor.provider === "gitlab" &&
+    observed !== null &&
+    narrowsPatMembership(anchor.patMembershipExpiresAt, observed)
+  )
+    throw new GitProviderError(
+      "GitLab membership expires earlier than recorded. Refresh the account PAT before retrying setup.",
+      null,
+      "git_pat_refresh_required",
+    );
+}
+
 /** @public Server-owned handle; never reconstruct verification from browser fields. */
 export async function probeRemote(db: AppDb, request: SetupRequest) {
   const { anchor, nowMs } = await requireRemoteSelection(db, request);
@@ -219,8 +235,12 @@ export async function probeRemote(db: AppDb, request: SetupRequest) {
     throw new ProjectRepositoryMismatchError();
   if (anchor.kind !== "github_app") {
     const proof = await runtime.verifyGitPatRepository(repoId);
+    if ("denied" in proof) {
+      if (proof.denied === "membership_expired" && proof.repoId === repoId)
+        checkPatMembership(anchor, proof.membershipExpiresAt);
+      throw new CoverageChangedError();
+    }
     if (
-      "denied" in proof ||
       proof.gitProvider !== gitProvider ||
       proof.repoId !== repoId ||
       repositoryCoordinates(proof.repoUrl).origin !==
@@ -231,6 +251,7 @@ export async function probeRemote(db: AppDb, request: SetupRequest) {
           proof.membershipExpiresAt !== anchor.grant.expiry))
     )
       throw new CoverageChangedError();
+    checkPatMembership(anchor, proof.membershipExpiresAt);
     for (const limit of [proof.expiresAt, proof.membershipExpiresAt])
       if (limit) deadline = Math.min(deadline, Date.parse(limit));
   }

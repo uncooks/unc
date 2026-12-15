@@ -57,6 +57,7 @@ export const remoteAnchorSchema = z.strictObject({
   accessRevision: z.number().int(),
   installationId: id.nullable(),
   slot: z.strictObject({ secretId: z.string(), updatedAt: z.string(), kid: z.string() }).nullable(),
+  patMembershipExpiresAt: z.iso.datetime().nullable(),
   grant: z
     .strictObject({
       kind: z.enum(["group", "project"]),
@@ -193,6 +194,7 @@ function eligible(
     installationId: null,
     grant: null,
     slot: null,
+    patMembershipExpiresAt: null,
     expiresAt: null,
   };
   let envelope: SealedEnvelope | null = null;
@@ -249,7 +251,8 @@ function eligible(
       );
       if (!config || !entry) return null;
       anchor.forgeRepoId = entry.forgeRepoId;
-      anchor.expiresAt = earliest(config.expiresAt, entry.membershipExpiresAt ?? null);
+      anchor.patMembershipExpiresAt = entry.membershipExpiresAt ?? null;
+      anchor.expiresAt = earliest(config.expiresAt, anchor.patMembershipExpiresAt);
     } else {
       const config = gitlabBotConfigSchema.safeParse(row.config);
       if (!config.success || labelParts.kind !== "gitlab_bot") return null;
