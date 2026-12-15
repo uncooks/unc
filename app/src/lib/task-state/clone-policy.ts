@@ -776,7 +776,8 @@ function materializeFields(source: TaskCloneSource, purpose: TaskClonePurpose): 
   if (source.deliveryCode !== "required") {
     fields.remoteId = null;
     fields.baseBranch = null;
-  } else if (source.goalTaskId) {
+  } else if (source.goalTaskId && source.remoteId != null) {
+    // Only a pinned child can resolve an ordinary base on its own remote.
     fields.baseBranch = null;
   }
   if (fields.integrationProvenance === null && source.loopRevisionId != null) {

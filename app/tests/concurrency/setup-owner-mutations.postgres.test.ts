@@ -232,8 +232,6 @@ describePostgres("setup task owner mutation authority", () => {
   it("drops PR Other and local goal checkout authority on standalone clones", async () => {
     const fixture = await scaffoldTask(seeder.db, { taskStatus: "created" });
     const { projectId, userId, workflowId } = fixture;
-    await attachTestRemote(seeder, fixture);
-    const remote = await attachTestRemote(seeder, fixture, "other", "ordinary/base");
     const caller = taskRouter.createCaller({
       db: seeder.db,
       session: { user: { id: userId }, session: {} },
@@ -246,6 +244,36 @@ describePostgres("setup task owner mutation authority", () => {
       title: "Work",
       slug: "target",
     };
+    async function duplicateChild(number: number, remoteId: string | null) {
+      const child = await createTaskWithLifecycle(seeder.db, {
+        task: withTaskExecutionPolicy({
+          ...common,
+          id: ulid(),
+          number,
+          goalTaskId: fixture.taskId,
+          parentTaskId: fixture.taskId,
+          remoteId,
+          baseBranch: "local/only",
+        }),
+        commandId: ulid(),
+        receipt: { scope: "task", scopeId: fixture.taskId },
+        ingress: "mcp_agent",
+      });
+      return caller.duplicate({ projectId, sourceTaskId: child });
+    }
+    await seeder.query("UPDATE tasks SET kind='goal',base_branch='main' WHERE id=$1", [
+      fixture.taskId,
+    ]);
+    const legacy = await duplicateChild(199, null);
+    expect(await saved(legacy.id)).toMatchObject({
+      remoteId: null,
+      baseBranch: "local/only",
+      goalTaskId: null,
+      parentTaskId: null,
+    });
+
+    await attachTestRemote(seeder, fixture);
+    const remote = await attachTestRemote(seeder, fixture, "other", "ordinary/base");
     const pr = await createTaskWithLifecycle(seeder.db, {
       task: withTaskExecutionPolicy({
         ...common,
@@ -279,25 +307,8 @@ describePostgres("setup task owner mutation authority", () => {
       baseBranch: null,
       codeTarget: null,
     });
-    await seeder.query("UPDATE tasks SET kind='goal',remote_id=$2,base_branch='main' WHERE id=$1", [
-      fixture.taskId,
-      remote.id,
-    ]);
-    const child = await createTaskWithLifecycle(seeder.db, {
-      task: withTaskExecutionPolicy({
-        ...common,
-        id: ulid(),
-        number: 201,
-        goalTaskId: fixture.taskId,
-        parentTaskId: fixture.taskId,
-        remoteId: remote.id,
-        baseBranch: "local/only",
-      }),
-      commandId: ulid(),
-      receipt: { scope: "task", scopeId: fixture.taskId },
-      ingress: "mcp_agent",
-    });
-    const clone = await caller.duplicate({ projectId, sourceTaskId: child });
+    await seeder.query("UPDATE tasks SET remote_id=$2 WHERE id=$1", [fixture.taskId, remote.id]);
+    const clone = await duplicateChild(201, remote.id);
     expect(await saved(clone.id)).toMatchObject({
       remoteId: remote.id,
       baseBranch: "ordinary/base",

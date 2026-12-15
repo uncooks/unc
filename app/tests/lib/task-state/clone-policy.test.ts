@@ -239,9 +239,13 @@ describe("TASK_CLONE_FIELD_POLICY", () => {
 /* ------------------------------------------------------------------------ */
 
 describe("buildTaskCloneSpec field materialization", () => {
-  it("drops local goal branches and clears the repository for standalone Other", () => {
+  it("resets goal-local bases only for pinned children and clears the repository for standalone Other", () => {
     const clone = (patch: Partial<typeof regularUiSource>) =>
       asSpec(buildTaskCloneSpec(interactiveRequest({ ...regularUiSource, ...patch }))).fields;
+    expect(clone({ goalTaskId: "goal", remoteId: null, baseBranch: "local/only" })).toMatchObject({
+      remoteId: null,
+      baseBranch: "local/only",
+    });
     expect(clone({ goalTaskId: "goal", baseBranch: "local/only" })).toMatchObject({
       remoteId: "repo-1",
       baseBranch: null,
