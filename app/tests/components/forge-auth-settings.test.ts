@@ -4455,6 +4455,28 @@ describe("Git personal access tokens", () => {
       expect(refused.focus).not.toHaveBeenCalled();
     });
 
+    it("leaves a form reopened while Save was on its way where it is when that Save is lost", async () => {
+      mocks.pat.probe.mockResolvedValue(proof);
+      const created = deferred<{ integrationId: string }>();
+      mocks.pat.create.mockReturnValue(created.promise);
+      const first = mountAdd();
+      await verifyDraft(first);
+      first.submit();
+      // Back while it is on its way, then Add again.
+      first.unmount();
+      const reopened = mountAdd();
+      expect(reopened.html()).toContain('data-testid="settings-git-pat-create-pending"');
+      reopened.effects();
+      created.reject(transportFailure());
+      await drain();
+      expect(plain(reopened.html())).toContain(lostWarning);
+      // Only the form whose own Save was lost takes the admin to the warning.
+      const shown = attachFence(reopened);
+      reopened.effects();
+      expect(shown.scrollIntoView).not.toHaveBeenCalled();
+      expect(shown.focus).not.toHaveBeenCalled();
+    });
+
     it("keeps the warning when Add anyway is abandoned before a send, across Cancel and a reload", async () => {
       const storage = memoryStorage();
       vi.stubGlobal("window", { sessionStorage: storage });
