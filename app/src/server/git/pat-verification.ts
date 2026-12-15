@@ -203,7 +203,7 @@ export async function verifyPatRepositories(
     origin: string;
     repositories: readonly Repository[];
     retained?: Coverage;
-    refresh?: boolean;
+    refresh?: { knownTokenExpiry: string | null };
     start: number;
     verifiedAt: Date;
   },
@@ -284,10 +284,24 @@ export async function verifyPatRepositories(
         verifiedAt: input.verifiedAt.toISOString(),
       });
     }
-    if (patExpired(expiresAt, input.verifiedAt)) denials.push("git_pat_expired");
+    const tokenExpiredAtSnapshot = patExpired(expiresAt, input.verifiedAt);
+    if (tokenExpiredAtSnapshot) denials.push("git_pat_expired");
+    // Neither another repository nor a fresh path can repair this token.
+    // Keep every observation from the batch that is already in flight.
+    if (tokenExpiredAtSnapshot || denials.includes("credential_rejected")) break;
     // A refresh may learn independent losses from later repositories. Only
     // an entirely successful scan can publish or renew coverage.
     if (!input.refresh && denials.length > 0) break;
+    if (input.refresh) {
+      const expiry = earliestPatExpiry(input.refresh.knownTokenExpiry, expiresAt);
+      // The monotonic estimate only limits scheduling. At settlement the
+      // locked database wall clock decides whether the token really expired.
+      const estimatedNow = new Date(input.verifiedAt.getTime() + performance.now() - input.start);
+      if (patExpired(expiry, estimatedNow)) {
+        denials.push("transient");
+        break;
+      }
+    }
   }
   const [denied] = denials.sort((a, b) => denialPriority[b] - denialPriority[a]);
   if (denied) return { denied, expiresAt, observedCoverage };
