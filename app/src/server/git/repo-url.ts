@@ -229,10 +229,12 @@ export function repositoryCoordinates(input: string) {
     repoUrl.length > 4096 ||
     /[?#@]/.test(input) ||
     segments.length < 2 ||
-    segments.some(
-      (part) =>
-        !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(part) || part.endsWith(".") || /\.git$/i.test(part),
-    ) ||
+    segments.some((part, index) => {
+      const name = gitProvider === "github" && index === 1 ? part.replace(/^\./, "") : part;
+      return (
+        !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(name) || part.endsWith(".") || /\.git$/i.test(part)
+      );
+    }) ||
     (gitProvider === "github" && (url.origin !== "https://github.com" || segments.length !== 2))
   )
     throw new GitProviderError("Expected a credential-free repository clone URL");

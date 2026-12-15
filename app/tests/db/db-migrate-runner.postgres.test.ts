@@ -1,9 +1,23 @@
+import { POST as postProjectWebhook } from "@/app/api/webhooks/[projectId]/route";
+import { setTestDb } from "@/server/db/client";
+import { RuntimeGitProvider } from "@/server/git/provider";
+import { WEBHOOK_EVENTS_VERSION } from "@/server/git/webhook-setup";
+import { projectRouter } from "@/server/trpc/routers/project";
+import { taskActionsContext } from "../helpers/action-envelope";
+import { githubWebhookPayload, signGithubWebhook } from "../helpers/fake-forge-webhooks";
 import { cp } from "node:fs/promises";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { runMigrations } from "../../scripts/db-migrate";
-import { appRelations, projects, accountIntegrations, users } from "@/server/db/schema";
+import {
+  appRelations,
+  projects,
+  accountIntegrations,
+  users,
+  members,
+  integrationInbox,
+} from "@/server/db/schema";
 import { seedAccount, seedProjectGitToken } from "../helpers/secrets";
-import { encryptAppSecret, decryptAppSecret } from "@/server/app-secrets/aead";
+import { encryptAppSecret } from "@/server/app-secrets/aead";
 import { resolveGitCredential } from "@/server/git/credentials";
 import { LOOP_SEED_INVALIDATION_SQL } from "@/server/db/loop-seed-invalidation";
 import { TEST_APP_SECRETS_KEYRING } from "../fixtures/app-secrets";
@@ -16,7 +30,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { sql } from "drizzle-orm";
 import { Client, Pool } from "pg";
 import { z } from "zod";
-import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import {
   describePostgres,
   createPostgresTestEnv,
@@ -228,9 +242,17 @@ describePostgres("migration runner", () => {
       defaultBranch: "main",
       forgeRepoId: "42",
       webhookId: "123",
+      webhookEventsVersion: WEBHOOK_EVENTS_VERSION,
       webhookSecret,
     });
     await db.insert(users).values({ id: "owner", name: "Owner", email: "owner@example.test" });
+    await db.insert(members).values({
+      id: randomUUID(),
+      organizationId: accountId,
+      userId: "owner",
+      role: "owner",
+      createdAt: new Date(),
+    });
     await client.query(
       "INSERT INTO tasks(id,project_id,slug,number,title,content,execution_policy,created_by) VALUES ('task',$1,'work',1,'Work','','{}','owner')",
       [projectId],
@@ -250,10 +272,41 @@ describePostgres("migration runner", () => {
     expect(before).toHaveLength(1);
     await runMigrations({ databaseUrl });
     expect(await snapshot()).toEqual(before);
-    const [saved] = await db.update(projects).set({ defaultBranch: "release/next" }).returning();
-    if (!saved) throw new Error("Missing legacy project");
-    expect(saved.defaultBranch).toBe("release/next");
-    expect(decryptAppSecret(ref, saved.webhookSecret ?? "")).toBe("legacy-hook");
+    setTestDb(db);
+    vi.stubEnv("UNC_E2E_REAL_GIT", "1");
+    const validate = vi
+      .spyOn(RuntimeGitProvider.prototype, "validateCredentials")
+      .mockResolvedValue({ login: "owner", email: "owner@example.test", repoId: "42" });
+    const rules = vi
+      .spyOn(RuntimeGitProvider.prototype, "branchRules")
+      .mockResolvedValue({ requiresSignedCommits: false });
+    try {
+      const caller = projectRouter.createCaller(taskActionsContext(db, "owner", accountId));
+      const saved = await caller.update({ id: projectId, defaultBranch: "release/next" });
+      expect(validate).toHaveBeenCalledWith("release/next");
+      expect(saved).toMatchObject({ defaultBranch: "release/next" });
+      const payload = githubWebhookPayload("pull_request", {
+        repoId: 42,
+        fullName: "team/repo",
+        action: "opened",
+      });
+      const deliver = (secret: string) =>
+        postProjectWebhook(
+          signGithubWebhook({ event: "pull_request", projectId, payload, secret }).request(),
+          { params: Promise.resolve({ projectId }) },
+        );
+      expect((await deliver("invalid")).status).toBe(401);
+      const response = await deliver("legacy-hook");
+      expect(response.status).toBe(200);
+      expect(
+        await db.select({ provider: integrationInbox.provider }).from(integrationInbox),
+      ).toContainEqual({ provider: "github" });
+    } finally {
+      rules.mockRestore();
+      validate.mockRestore();
+      vi.unstubAllEnvs();
+      setTestDb(null);
+    }
     expect(
       await resolveGitCredential(db, { projectId, actor: null, op: "webhook_admin" }),
     ).toMatchObject({ envelope: token.envelope, principal: "pat" });

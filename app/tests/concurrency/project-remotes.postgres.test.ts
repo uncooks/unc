@@ -217,6 +217,67 @@ describePostgres("project remote storage", () => {
     expect(decryptAppSecret(ref, encryptAppSecret(ref, "hook"))).toBe("hook");
   });
 
+  it("attaches and repairs GitHub dot repositories without invalidating mixed PAT coverage", async () => {
+    const { db } = first;
+    const dot = { ...repo, repoUrl: "https://github.com/octo-org/.github" };
+    const privateDot = { ...other, repoUrl: "https://github.com/octo-org/.github-private.git" };
+    const attached = await db.transaction((tx) => insertProjectRemote(tx, dot));
+    const quarantined = await db.transaction((tx) =>
+      insertProjectRemote(tx, { ...privateDot, state: "quarantined" }),
+    );
+    await db.transaction((tx) => repairProjectRemote(tx, quarantined, privateDot));
+    expect(attached.repoUrlKey).toBe("github.com/octo-org/.github");
+    expect(await readProjectRemote(db, quarantined)).toMatchObject({
+      state: "attached",
+      repoUrlKey: "github.com/octo-org/.github-private",
+    });
+    for (const path of [
+      "../repo",
+      "%2e%2e/repo",
+      ".github/tree/main",
+      ".github?token=private",
+      ".github#private",
+    ]) {
+      expect(() => repositoryCoordinates("https://github.com/octo-org/" + path)).toThrow();
+    }
+    const pat = unverifiedPat(owner.accountId);
+    const config = { ...pat.config, provider: repo.gitProvider, origin: repo.origin };
+    await db.insert(accountIntegrations).values({ ...pat, config });
+    const slot = {
+      accountId: owner.accountId,
+      scope: "account" as const,
+      scopeId: pat.id,
+      name: SECRET_NAMES.gitPatToken,
+    };
+    await putSealedSecret(db, {
+      ...slot,
+      ...(await sealTestSecret(db, owner.accountId, "github-token")),
+    });
+    const stored = await getEnvelopeWithIdentity(db, slot);
+    if (!stored) throw new Error("Missing GitHub PAT");
+    const coverage = [
+      dot,
+      privateDot,
+      { repoUrl: "https://github.com/octo-org/app", forgeRepoId: "44" },
+    ].map(({ repoUrl, forgeRepoId }) => ({
+      repoUrl,
+      forgeRepoId,
+      repoUrlKey: repositoryCoordinates(repoUrl).repoUrlKey,
+      verifiedAt: new Date().toISOString(),
+    }));
+    await db
+      .update(accountIntegrations)
+      .set({
+        config: {
+          ...config,
+          verifiedSecret: { id: stored.secretId, updatedAt: stored.secretUpdatedAt },
+        },
+        coverage,
+      })
+      .where(eq(accountIntegrations.id, pat.id));
+    expect(await verifiedPatCoverage(db, owner.accountId, pat.id)).toEqual(coverage);
+  });
+
   it("binds sealed PAT coverage to a single owner, origin and exact persisted generation", async () => {
     const { db } = first;
     const pat = unverifiedPat(owner.accountId);
