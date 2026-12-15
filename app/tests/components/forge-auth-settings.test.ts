@@ -4349,6 +4349,12 @@ describe("Git personal access tokens", () => {
         expect(form.saveDisabled()).toBe(true);
 
         // A confirmed reload lists every token for review; no row settles anything.
+        // Reload keeps its focus while it checks, and a second press sends nothing.
+        clickFence(form, "settings-git-pat-check-list");
+        expect(buttonDisabled(form.html(), "settings-git-pat-check-list")).toBe(false);
+        expect(form.html()).toMatch(
+          /aria-disabled="true"[^>]*data-testid="settings-git-pat-check-list"/,
+        );
         clickFence(form, "settings-git-pat-check-list");
         await drain();
         expect(mocks.pat.confirmList).toHaveBeenCalledTimes(3);
@@ -4363,6 +4369,9 @@ describe("Git personal access tokens", () => {
 
         clickFence(form, "settings-git-pat-add-anyway");
         html = form.html();
+        // Pressed, not disabled: keyboard focus stays on it, ahead of its note.
+        expect(anywayDisabled(form)).toBe(false);
+        expect(html).toMatch(/aria-pressed="true"[^>]*data-testid="settings-git-pat-add-anyway"/);
         // Forward order: why the form is locked comes before the fields it
         // locks, then reload, the reviewed list, the override and its note.
         const at = (id: string) => html.indexOf(`data-testid="${id}"`);

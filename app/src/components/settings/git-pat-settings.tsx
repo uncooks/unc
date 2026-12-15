@@ -856,6 +856,9 @@ function useCreateFence(accountId: string) {
 /**
  * A ghost button on the attention callout: the callout's own ink, since the
  * ghost's muted ink falls below 4.5:1 on the composited amber fill in dark.
+ * Pressed actions stay enabled (Reload ignores presses while it checks, Add
+ * anyway stays pressed): disabling the focused control would drop keyboard
+ * focus to the page right before the list or note it reveals.
  */
 const CALLOUT_ACTION = "btn btn-ghost text-tone-attention-text";
 
@@ -905,7 +908,7 @@ function GitPatCreateFenceCallout({ fence }: { fence: ReturnType<typeof useCreat
         <button
           type="button"
           className={CALLOUT_ACTION}
-          disabled={fence.checking}
+          aria-disabled={fence.checking || undefined}
           onClick={() => {
             void fence.reloadList();
           }}
@@ -940,7 +943,7 @@ function GitPatCreateFenceCallout({ fence }: { fence: ReturnType<typeof useCreat
         <button
           type="button"
           className={CALLOUT_ACTION}
-          disabled={!reviewed || fence.checking || fence.overriding}
+          disabled={!reviewed || fence.checking}
           aria-pressed={fence.overriding}
           onClick={fence.addAnyway}
           data-testid="settings-git-pat-add-anyway"
@@ -988,7 +991,7 @@ export function GitPatCreateFenceNotice({ accountId }: { accountId: string }) {
           <button
             type="button"
             className={CALLOUT_ACTION}
-            disabled={fence.checking}
+            aria-disabled={fence.checking || undefined}
             onClick={() => {
               void fence.reloadList();
             }}
