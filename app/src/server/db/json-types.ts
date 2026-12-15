@@ -1789,6 +1789,8 @@ export type TaskCodeTarget = z.infer<typeof taskCodeTargetSchema>;
 const codeTargetLaunchIdentity = {
   branch: z.string().min(1).max(256),
   repositoryUrl: z.string().min(1),
+  repositoryProvider: z.enum(["github", "gitlab"]).optional(),
+  expectedRepositoryId: z.string().regex(/^[1-9][0-9]{0,19}$/).optional(),
   epoch: z.number().int().nonnegative(),
 };
 const codeTargetLaunchShaSchema = z

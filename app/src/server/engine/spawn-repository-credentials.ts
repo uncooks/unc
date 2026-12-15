@@ -6,6 +6,7 @@ import type { AppDb } from "@/server/db/client";
 import type { SpawnRepoExpiry } from "@/server/db/json-types";
 import type { AgentExecutionRepo } from "@/server/db/schema";
 import type { LinkedRepoOwner } from "./linked-repos";
+import { gitOwnersMatch } from "./repo";
 import { projectLinks, spawnCredentialWitnesses } from "@/server/db/schema";
 import type { GitConfigInput, LinkedRepoInput } from "@/server/runtime/commands";
 import { SessionSupersededError } from "@/server/runtime/session-authority";
@@ -20,7 +21,7 @@ import {
   taskRepositoryExecutionEnabled,
   type TaskExecutionRepositoryInput,
 } from "@/server/git/task-repository";
-import { gitOwnersMatch, verifiedRepositoryOwnerSchema } from "@/server/git/verified-repository-owner";
+import { verifiedRepositoryOwnerSchema } from "@/server/git/verified-repository-owner";
 import {
   assertSpawnGitExecution,
   resolveAgentSnapshotTarget,
