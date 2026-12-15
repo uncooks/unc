@@ -7,7 +7,14 @@ import * as commands from "@/server/runtime/commands";
 import { checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { setRuntimeStateStream } from "../helpers/runtime-fixtures";
 import { TEST_STREAM_EPOCH } from "../helpers/runtime-signal";
-import { pendingAgentInputs, taskEffects, taskStates, tasks } from "@/server/db/schema";
+import {
+  events,
+  pendingAgentInputs,
+  spawnCredentialWitnesses,
+  taskEffects,
+  taskStates,
+  tasks,
+} from "@/server/db/schema";
 import { resolveAgentSliceRows } from "@/server/engine/task-views";
 import { findTaskCoordinator as selectManagerAgent } from "@/lib/task-status-agent";
 import { actionCredentials } from "../helpers/action-envelope";
@@ -348,33 +355,39 @@ async function reportSpawn(
   failedRepoUrl?: string,
   worktreePath?: string,
 ) {
-  const { handleRuntimeSignal } = await import("@/server/runtime/signals");
-  const { identifiedRuntimeSignal, testSignalContext } = await import("../helpers/runtime-signal");
-  const [agent] = await db
-    .select()
-    .from(agents)
-    .where(eq(agents.id, Number(command.agentId)));
-  const [runtime] = agent?.runtimeId
-    ? await db.select().from(runtimes).where(eq(runtimes.id, agent.runtimeId))
-    : [];
-  if (!runtime?.activeConnectionId) throw new Error("Runtime missing");
   const identity = {
     agentId: command.agentId,
     executionGeneration: command.executionGeneration,
     spawnIncarnationId: command.spawnIncarnationId,
   };
+  await reportManagerSignal(
+    db,
+    command.agentId,
+    success
+      ? { type: "AgentSpawned", ...identity, pid: 4242, turnEpoch: 0, worktreePath }
+      : {
+          type: "SpawnFailed",
+          ...identity,
+          error: "expired",
+          errorClass: "auth_rejected",
+          failedRepoUrl,
+        },
+  );
+}
+
+async function reportManagerSignal(db: TestDb, agentId: string, signal: object) {
+  const { handleRuntimeSignal } = await import("@/server/runtime/signals");
+  const { identifiedRuntimeSignal, testSignalContext } = await import("../helpers/runtime-signal");
+  const [agent] = await db
+    .select()
+    .from(agents)
+    .where(eq(agents.id, Number(agentId)));
+  const [runtime] = agent?.runtimeId
+    ? await db.select().from(runtimes).where(eq(runtimes.id, agent.runtimeId))
+    : [];
+  if (!runtime?.activeConnectionId) throw new Error("Runtime missing");
   await handleRuntimeSignal(
-    identifiedRuntimeSignal(
-      success
-        ? { type: "AgentSpawned", ...identity, pid: 4242, turnEpoch: 0, worktreePath }
-        : {
-            type: "SpawnFailed",
-            ...identity,
-            error: "expired",
-            errorClass: "auth_rejected",
-            failedRepoUrl,
-          },
-    ),
+    identifiedRuntimeSignal(signal),
     testSignalContext({
       runtimeId: runtime.id,
       connectionId: runtime.activeConnectionId,
@@ -1106,6 +1119,7 @@ describe("manager first-start credential reissue", () => {
     "restart_second_expiry",
   ] as const)("bounds manager checkout expiry: %s", async (outcome) => {
     const { db, pglite } = await createTestDatabase();
+    const errors = vi.spyOn(console, "error");
     try {
       const s = await scaffold(db);
       const restart = outcome.startsWith("restart_");
@@ -1166,6 +1180,21 @@ describe("manager first-start credential reissue", () => {
       >[] = [];
       const { sendRuntimeCommand } = await import("@/server/runtime/commands");
       const { acceptRuntimeCommand } = await import("../helpers/runtime-command-mocks");
+      const { runEffectSweep } = await import("@/server/task-state/effects/dispatcher");
+      let firstOwner: typeof taskEffects.$inferSelect | undefined;
+      let rearmedBeforeAck: typeof taskEffects.$inferSelect | undefined;
+      let rootBeforeAck: typeof spawnCredentialWitnesses.$inferSelect | undefined;
+      let assignmentBeforeAck: (typeof pendingAgentInputs.$inferSelect)[] = [];
+      let ownerAfterStaleSignal: typeof taskEffects.$inferSelect | undefined;
+      const immediate = outcome === "success" || outcome === "second_expiry";
+      const readSpawnEffect = async () =>
+        (await db.select().from(taskEffects).where(eq(taskEffects.effectKind, "runtime_spawn")))[0];
+      const pendingAssignment = () =>
+        db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.kind, "task_assignment"));
+      const assignmentSends = () =>
+        vi
+          .mocked(sendRuntimeCommand)
+          .mock.calls.flatMap(([, command]) => (command.type === "SendInput" ? [command] : []));
       vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
         const command = args[1];
         const ack = await acceptRuntimeCommand(...args);
@@ -1184,17 +1213,36 @@ describe("manager first-start credential reissue", () => {
             message: "ACK lost",
           });
         if (restart && calls === 1) return ack;
+        const first = calls === 1;
+        if (immediate && first) firstOwner = await readSpawnEffect();
+        const original = commands[0];
+        if (immediate && !first && original) {
+          await reportSpawn(db, original, true);
+          await reportSpawn(db, original, false, failedRoute.repoUrl);
+          ownerAfterStaleSignal = await readSpawnEffect();
+        }
         const succeeds =
           outcome === "success" || outcome === "restart_linked" || outcome === "restart_main";
         await reportSpawn(
           db,
           command,
-          calls === 2 && succeeds,
+          !first && succeeds,
           main
             ? command.gitConfig?.repoUrl
             : command.linkedRepos?.find((repo) => repo.dirName === "be")?.repoUrl,
           main ? "/tmp/repos/host/manager" : undefined,
         );
+        if (immediate && first) {
+          // The original socket ACK cannot return until SpawnFailed has
+          // committed the rotated owner and its original witness.
+          rearmedBeforeAck = await readSpawnEffect();
+          [rootBeforeAck] = await db.select().from(spawnCredentialWitnesses);
+          assignmentBeforeAck = await pendingAssignment();
+          if (outcome === "second_expiry" && rearmedBeforeAck) {
+            // Exercise the terminal retry racing ahead of the first ACK.
+            await runEffectSweep(db, { effectIds: [rearmedBeforeAck.id], limit: 1 });
+          }
+        }
         return ack;
       });
       const caller = taskOrchestrationRouter.createCaller({
@@ -1276,7 +1324,7 @@ describe("manager first-start credential reissue", () => {
         expect(calls).toBe(2);
         expect(linkedBytes[0]).toBe(linkedBytes[1]);
       } else if (outcome === "success") {
-        await operation;
+        const admitted = await operation;
         expect(calls).toBe(2);
         const [retryOwner] = await db
           .select()
@@ -1289,6 +1337,40 @@ describe("manager first-start credential reissue", () => {
         expect(retryPayload.credentialReissueRoot).toBeTypeOf("string");
         expect(retryPayload.credentialReissueRepo).toBeTypeOf("string");
         expect(linkedBytes[0]).toBe(linkedBytes[1]);
+        const secondCommand = commands[1];
+        const [send] = assignmentSends();
+        expect(assignmentSends()).toHaveLength(1);
+        if (!secondCommand || !send?.deliveryAttemptId) throw new Error("Missing assignment send");
+        expect(send.expectedSpawnIncarnationId).toBe(secondCommand.spawnIncarnationId);
+        expect(await pendingAssignment()).toMatchObject([
+          {
+            id: assignmentBeforeAck[0]?.id,
+            deliveryAttemptId: send.deliveryAttemptId,
+            sentSpawnIncarnationId: secondCommand.spawnIncarnationId,
+          },
+        ]);
+        await reportManagerSignal(db, secondCommand.agentId, {
+          type: "AgentStateChanged",
+          agentId: secondCommand.agentId,
+          executionGeneration: secondCommand.executionGeneration,
+          spawnIncarnationId: secondCommand.spawnIncarnationId,
+          turnEpoch: 0,
+          state: { newState: "working" },
+          startedDeliveryId: send.deliveryAttemptId,
+        });
+        await reportSpawn(db, secondCommand, true);
+        if (retryOwner) await runEffectSweep(db, { effectIds: [retryOwner.id], limit: 1 });
+        await flushBackgroundWork();
+        expect(calls).toBe(2);
+        expect(assignmentSends()).toHaveLength(1);
+        expect(await pendingAssignment()).toEqual([]);
+        const [task] = await db.select().from(tasks).where(eq(tasks.id, admitted.task.id));
+        expect(task?.initialAssignmentHandedOffAt).toBeInstanceOf(Date);
+        const transcript = await db
+          .select()
+          .from(events)
+          .where(and(eq(events.taskId, admitted.task.id), eq(events.eventType, "SystemInput")));
+        expect(transcript).toHaveLength(1);
       } else if (outcome === "ambiguous") {
         await expect(operation).resolves.toMatchObject({ spawned: true });
         expect(calls).toBe(1);
@@ -1300,6 +1382,36 @@ describe("manager first-start credential reissue", () => {
           .from(taskEffects)
           .where(eq(taskEffects.effectKind, "runtime_spawn"));
         expect(terminal?.state).toBe("dead");
+        expect(terminal?.lastError).toContain("expired");
+        expect(assignmentSends()).toEqual([]);
+      }
+      if (immediate) {
+        expect(firstOwner?.spawnIncarnationId).toBe(commands[0]?.spawnIncarnationId);
+        expect(rearmedBeforeAck).toMatchObject({
+          id: firstOwner?.id,
+          state: "pending",
+          spawnIncarnationId: commands[1]?.spawnIncarnationId,
+          executionGeneration: commands[0]?.executionGeneration,
+        });
+        expect(rootBeforeAck).toMatchObject({
+          effectId: firstOwner?.id,
+          incarnation: firstOwner?.spawnIncarnationId,
+          reissued: true,
+        });
+        expect(ownerAfterStaleSignal).toMatchObject({
+          id: firstOwner?.id,
+          state: "leased",
+          spawnIncarnationId: commands[1]?.spawnIncarnationId,
+        });
+        expect(assignmentBeforeAck).toHaveLength(1);
+        expect(assignmentBeforeAck[0]?.dispatchClaimedAt).toBeNull();
+        const postludeErrors = errors.mock.calls.flatMap(([label, error]) =>
+          label === "[background] first start spawn and assignment:" && error instanceof Error
+            ? [error.message]
+            : [],
+        );
+        if (outcome === "success") expect(postludeErrors).toEqual([]);
+        else expect(postludeErrors).toEqual(["expired"]);
       }
       expect(requests.filter((request) => request.endsWith(":true"))).toHaveLength(
         outcome === "ambiguous" ? 0 : 1,
@@ -1396,6 +1508,7 @@ describe("manager first-start credential reissue", () => {
         expect(state?.phase).toBe("execute");
       }
     } finally {
+      errors.mockRestore();
       setGitCredentialResolverForTests(null);
       await destroyTestDatabase(pglite);
     }
