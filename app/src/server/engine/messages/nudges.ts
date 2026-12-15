@@ -8,15 +8,16 @@ import { formatSubmissionOutlook, type SubmissionOutlook } from "./validation";
 // Incomplete-todos nudge (runtime/signals.ts)
 // ---------------------------------------------------------------------------
 
-export function formatIncompleteTodosNudge(
-  count: number,
-  opts?: { isCoordinator?: boolean; isValidator?: boolean },
-): string {
+// Count-free: a queued reminder can outlive some of the todos it was queued for.
+export function formatIncompleteTodosNudge(opts?: {
+  isCoordinator?: boolean;
+  isValidator?: boolean;
+}): string {
   // A validator completes its validation assignment with complete_validation.
   if (opts?.isValidator) {
-    return `You have ${String(count)} incomplete todo(s) and appear idle. Finish your validation pass: report findings with report_finding, then complete_validation. If you're blocked, raise_blocker.`;
+    return `You have incomplete todos and appear idle. Finish your validation pass: report findings with report_finding, then complete_validation. If you're blocked, raise_blocker.`;
   }
-  const head = `You have ${String(count)} incomplete todo(s) and appear idle. Use list_todos to review them.`;
+  const head = `You have incomplete todos and appear idle. Use list_todos to review them.`;
   if (opts?.isCoordinator) {
     return `${head} Act on work you can do and complete resolved todos. Use ask_user for unrelated blockers.\n${FINDING_DECISION_WAIT_GUIDANCE}`;
   }

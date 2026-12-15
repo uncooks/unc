@@ -128,11 +128,12 @@ export async function maybeQueueIncompleteTodosNudge(
 ): Promise<IncompleteTodosNudgeOutcome> {
   const { agent, idle, authority } = input;
   const rested = input.wake === "rested";
-  const incomplete = await db
-    .select({ id: todos.id, kind: todos.kind })
+  const [incomplete] = await db
+    .select({ id: todos.id })
     .from(todos)
-    .where(and(eq(todos.targetAgentId, agent.id), eq(todos.completed, false)));
-  if (incomplete.length === 0) return "no_todos";
+    .where(and(eq(todos.targetAgentId, agent.id), eq(todos.completed, false)))
+    .limit(1);
+  if (!incomplete) return "no_todos";
   // A pending input runs before this synthetic reminder. This unlocked read
   // spares the settlement transaction; the locked recheck below decides.
   const [pendingInput] = await db
@@ -212,11 +213,12 @@ export async function maybeQueueIncompleteTodosNudge(
       .where(eq(pendingAgentInputs.targetAgentId, agent.id))
       .limit(1);
     if (pending) return "deferred";
-    const open = await tx
-      .select({ id: todos.id, kind: todos.kind })
+    const [open] = await tx
+      .select({ id: todos.id })
       .from(todos)
-      .where(and(eq(todos.targetAgentId, agent.id), eq(todos.completed, false)));
-    if (open.length === 0) return "no_todos";
+      .where(and(eq(todos.targetAgentId, agent.id), eq(todos.completed, false)))
+      .limit(1);
+    if (!open) return "no_todos";
     charge = await incrementSystemInputCounterLocked(tx, {
       taskId: agent.taskId,
       agentId: agent.id,
@@ -237,7 +239,7 @@ export async function maybeQueueIncompleteTodosNudge(
         id: ulid(),
         taskId: agent.taskId,
         targetAgentId: agent.id,
-        payload: formatIncompleteTodosNudge(open.length, {
+        payload: formatIncompleteTodosNudge({
           isCoordinator: agent.wireName === "coordinator",
           isValidator: owner.isValidator,
         }),
