@@ -36,6 +36,7 @@ import {
   readTaskExecutionRepository,
   TaskRepositoryExecutionHeld,
   TaskRepositoryUnavailable,
+  taskRepositoryExecutionEnabled,
   type PinnedExecutionRepository,
 } from "@/server/git/task-repository";
 import { ProjectRepositoryMismatchError } from "@/server/git/errors";
@@ -206,7 +207,8 @@ async function readReconcileAgent(
 
 async function readReconcileSelection(db: AppDbOrTx, task: ReconcileTask) {
   try {
-    return await readTaskExecutionRepository(db, task);
+    const selected = await readTaskExecutionRepository(db, task);
+    return selected.kind === "scratch" && taskRepositoryExecutionEnabled() ? null : selected;
     // oxlint-disable-next-line unc/no-swallowed-tx-catch -- Only application-level selection refusals are converted to unavailable; SQL errors escape.
   } catch (error) {
     if (error instanceof TaskRepositoryUnavailable || error instanceof TaskRepositoryExecutionHeld)
