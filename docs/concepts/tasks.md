@@ -80,4 +80,6 @@ unc permanently deletes old tasks. **Clear stale tasks**, in the project's **Lim
 
 Deletion takes the task's worktrees, uploads, agent transcripts, and the documents that belong only to it. To keep a document, promote it to the Library first. A goal and its children are deleted together, once the last of them is due.
 
+A ref attached to another task keeps its source available. A one-way attachment delays deletion of the source, not the holder. Tasks that keep each other alive are deleted together once all are due and no other task still holds an attachment to them. Deleting a project overrides its attachment pins.
+
 A resting [collab](/concepts/collab#rest-and-completion), or a resting task that an integration such as Slack started, completes on its own after 90 days. Its deletion countdown starts then. If you close it earlier, the countdown starts when you close it.
