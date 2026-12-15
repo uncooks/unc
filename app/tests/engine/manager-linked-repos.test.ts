@@ -621,7 +621,7 @@ describe("manager linked workspace final dispatch fence", () => {
           sourceProjectId: s.projectId,
           targetProjectId: targetId,
         });
-        const owners = [{ credentialProjectId: targetId, ...fixtureRoute("be") }];
+        const owners = [{ credentialProjectId: targetId, dirName: "be", ...fixtureRoute("be") }];
         if (change === "link")
           await db.delete(projectLinks).where(eq(projectLinks.sourceProjectId, s.projectId));
         if (change === "repository")
@@ -1111,6 +1111,8 @@ describe("manager start on an idle runtime", () => {
 
   it.each([
     "legacy",
+    "legacy_cleanup_busy",
+    "legacy_reissue_cleanup_busy",
     "legacy_cutover",
     "legacy_cutover_conflicting_proof",
     "legacy_cutover_attempted",
@@ -1135,7 +1137,10 @@ describe("manager start on an idle runtime", () => {
         const migrating = variant.startsWith("legacy_cutover");
         const shared =
           variant === "legacy_cutover_shared_repo" || variant === "legacy_cutover_ambiguous_expiry";
-        const reissuing = variant === "legacy_cutover_reissue_cleanup_busy";
+        const opaqueSuccessor = variant === "legacy_reissue_cleanup_busy";
+        const reissuing = variant === "legacy_cutover_reissue_cleanup_busy" || opaqueSuccessor;
+        const cleanupBusy =
+          variant === "legacy_cutover_cleanup_busy" || variant === "legacy_cleanup_busy";
         if (migrating) {
           if (!shared)
             await db
@@ -1175,6 +1180,36 @@ describe("manager start on an idle runtime", () => {
         if (!firstOwner) throw new Error("First spawn missing");
         const [originalAgent] = await db.select().from(agents).where(eq(agents.id, first.agentId));
         expect(firstOwner.state).toBe("succeeded");
+        const freshLegacyToken =
+          variant === "legacy_cleanup_busy"
+            ? await seedProjectGitToken(db, {
+                accountId: s.accountId,
+                projectId: s.linkedIds.be ?? "",
+                plaintext: "current-wake-token",
+              })
+            : undefined;
+        let freshLegacyRequests = 0;
+        if (opaqueSuccessor) {
+          const projectId = s.linkedIds.be ?? "";
+          const credentials = await fixtureCredentials(db, Object.values(s.linkedIds));
+          const rotated = await sealTestSecret(
+            db,
+            s.accountId,
+            "rotated-legacy-token",
+            gitTokenBinding(fixtureRoute("be").repoUrl),
+          );
+          setGitCredentialResolverForTests((_db, request) => {
+            const base = credentials.get(request.projectId ?? "");
+            if (!base) throw new Error("Missing legacy credential fixture");
+            if (request.projectId !== projectId) return Promise.resolve(base);
+            if (request.fresh) freshLegacyRequests++;
+            return Promise.resolve({
+              ...base,
+              expiresAt: new Date(Date.now() + 30_000),
+              envelope: request.fresh ? rotated.envelope : base.envelope,
+            });
+          });
+        }
         if (migrating) {
           const [oldWitness] = await db
             .select()
@@ -1259,7 +1294,7 @@ describe("manager start on an idle runtime", () => {
               return ack;
             }
             if (
-              (variant === "legacy_cutover_cleanup_busy" && transmitted.length === 1) ||
+              (cleanupBusy && transmitted.length === 1) ||
               (reissuing && transmitted.length === 2)
             ) {
               throw new commands.CommandAckRejectedError(
@@ -1372,9 +1407,15 @@ describe("manager start on an idle runtime", () => {
           expect(transmitted[1]?.incarnation).not.toBe(transmitted[0]?.incarnation);
           expect(transmitted[1]?.linked).not.toEqual(transmitted[0]?.linked);
         }
-        if (variant === "legacy_cutover_cleanup_busy" || reissuing) {
+        if (cleanupBusy || reissuing) {
           const rejected = transmitted.at(-1);
           await retryWake();
+          if (opaqueSuccessor) {
+            expect(transmitted).toHaveLength(2);
+            expect(freshLegacyRequests).toBe(1);
+            expect(acceptedSpawns).toBe(0);
+            return;
+          }
           expect(transmitted.at(-1)).toEqual(rejected);
         }
         if (variant === "legacy_cutover_ambiguous_expiry") {
@@ -1407,9 +1448,7 @@ describe("manager start on an idle runtime", () => {
           if (migrating) expect(converted?.fake.issued).toHaveLength(afterMark ? 1 : 0);
           return;
         }
-        expect(spawns).toHaveLength(
-          reissuing ? 3 : variant === "legacy_cutover_cleanup_busy" ? 2 : 1,
-        );
+        expect(spawns).toHaveLength(reissuing ? 3 : cleanupBusy ? 2 : 1);
         expect(acceptedSpawns).toBe(1);
         expect(spawns[0]?.[0]).toBe(s.runtimeId);
         const command = spawns.at(-1)?.[1];
@@ -1418,6 +1457,8 @@ describe("manager start on an idle runtime", () => {
         expect(command.linkedRepos ?? []).toMatchObject(
           converted?.expected ?? (variant === "explicit_empty" ? [] : linkedRouteFixtures),
         );
+        if (freshLegacyToken)
+          expect(command.linkedRepos?.[0]?.gitToken).toEqual(freshLegacyToken.envelope);
         if (converted) {
           expect(
             converted.fake.issued.map((issue) => [issue.integrationId, issue.forgeRepoId]),
@@ -1433,6 +1474,7 @@ describe("manager start on an idle runtime", () => {
         ).toBe("succeeded");
       } finally {
         uninstallFakeCoverage();
+        setGitCredentialResolverForTests(null);
         vi.unstubAllEnvs();
         await destroyTestDatabase(pglite);
       }
