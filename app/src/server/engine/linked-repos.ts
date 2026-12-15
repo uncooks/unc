@@ -458,7 +458,7 @@ export async function loadScratchManagerLinkedRepos(
     throw missingLinkedManifest();
   const parts = linkedManifestParts(
     payload.data,
-    birth.state === "succeeded" && birth.dispatchedAt !== null && entry.physical,
+    birth.state === "succeeded" && birth.dispatchedAt !== null && entry?.physical === true,
   );
   const copies = await db
     .select({
