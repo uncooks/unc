@@ -47,6 +47,7 @@ export async function recordRepositoryObservationsInTransaction(
   accountId: string,
   observations: readonly RepositoryObservation[],
   assertFresh?: (tx: Tx) => Promise<void>,
+  options: { noWait?: boolean } = {},
 ): Promise<number> {
   const byKey = new Map<string, RepositoryObservation[]>();
   for (const observation of observations) {
@@ -76,7 +77,7 @@ export async function recordRepositoryObservationsInTransaction(
       ),
     )
     .orderBy(remotes.id)
-    .for("no key update");
+    .for("no key update", { noWait: options.noWait ?? false });
 
   await assertFresh?.(tx);
   let count = 0;
@@ -163,9 +164,7 @@ export function historicalRepositoryCoordinates(
     !matchesRepositoryRoute(remote, current)
   )
     return null;
-  return {
-    gitProvider: remote.gitProvider,
-    repoId: remote.forgeRepoId,
-    repoUrl: effectiveGitRepoUrl(remote.repoUrl),
-  };
+  const webUrl = new URL(effectiveGitRepoUrl(current.repoUrl));
+  webUrl.pathname = webUrl.pathname.replace(/\/+$/, "").replace(/\.git$/i, "");
+  return { gitProvider: remote.gitProvider, repoId: remote.forgeRepoId, repoUrl: webUrl.href };
 }
