@@ -156,7 +156,11 @@ fn gate_settlement(run: &Value) -> Value {
 }
 pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Value> {
     use ProviderOperation::*;
-    let bound = super::bind_operation(t, &op).await?;
+    let bound = if matches!(op, VerifyGitPatRepository { .. }) {
+        None
+    } else {
+        super::bind_operation(t, &op).await?
+    };
     let t = bound.as_ref().unwrap_or(t);
     match op {
         ResolveUser { login } => super::resolve_user(t, &login).await,
@@ -293,6 +297,15 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             Ok(Value::Null)
         }
         BranchRules { branch } => branch_rules(t, &branch).await,
+        VerifyGitPatRepository {
+            expected_repository_id,
+        } => Ok(super::pat::github(
+            t,
+            expected_repository_id.as_deref(),
+            super::pat::GITHUB_PUBLIC_PROOF_ENABLED,
+        )
+        .await
+        .unwrap_or_else(super::pat::Denial::value)),
         Probe => {
             let data = t.get("", &[]).await?;
             Ok(

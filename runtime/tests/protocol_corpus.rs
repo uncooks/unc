@@ -787,6 +787,7 @@ fn provider_operation_name(op: &unc_runtime::types::ProviderOperation) -> &'stat
         BranchRules { .. } => "branch_rules",
         Probe => "probe",
         ValidateCredentials { .. } => "validateCredentials",
+        VerifyGitPatRepository { .. } => "verifyGitPatRepository",
         CheckBranch { .. } => "checkBranch",
         PushBranch { .. } => "pushBranch",
         RegisterWebhook { .. } => "registerWebhook",
@@ -843,6 +844,7 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
     )
     .unwrap();
     let mut operations = std::collections::BTreeSet::new();
+    let mut verification_providers = std::collections::BTreeSet::new();
     let mut error_classes = std::collections::BTreeSet::new();
     let mut renewal_count = 0;
     let mut refusal_count = 0;
@@ -963,7 +965,42 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
                 ..
             } => {
                 let name = provider_operation_name(&op);
-                assert!(operations.insert(name), "duplicate {name}");
+                let new_operation = operations.insert(name);
+                if name == "verifyGitPatRepository" {
+                    let provider = case["message"]["command"]["provider"].as_str().unwrap();
+                    assert!(verification_providers.insert(provider.to_owned()));
+                    let expected_id = &case["message"]["command"]["op"]["expectedRepositoryId"];
+                    let success = &acks[0]["result"]["value"];
+                    assert_eq!(success["gitProvider"], provider);
+                    assert_eq!(success["repoId"], "17");
+                    assert_eq!(success["owner"]["userId"], "42");
+                    if provider == "gitlab" {
+                        assert_eq!(expected_id, "17");
+                        assert_eq!(success["expiresAt"], "2030-01-01T00:00:00Z");
+                    } else {
+                        assert!(case["message"]["command"]["op"]
+                            .get("expectedRepositoryId")
+                            .is_none());
+                        assert!(success["expiresAt"].is_null());
+                    }
+                    let denied = acks
+                        .iter()
+                        .filter_map(|ack| ack["result"]["value"]["denied"].as_str())
+                        .collect::<std::collections::BTreeSet<_>>();
+                    assert_eq!(
+                        denied,
+                        std::collections::BTreeSet::from([
+                            "credential_rejected",
+                            "repository_identity_mismatch",
+                            "write_denied",
+                            "public_write_unverified",
+                            "unverified",
+                            "transient",
+                        ])
+                    );
+                } else {
+                    assert!(new_operation, "duplicate {name}");
+                }
                 if matches!(
                     name,
                     "findPullRequests"
@@ -1139,6 +1176,7 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
             "branch_rules",
             "probe",
             "validateCredentials",
+            "verifyGitPatRepository",
             "checkBranch",
             "pushBranch",
             "registerWebhook",
@@ -1180,6 +1218,10 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
             "listOpenPullRequestsByHead",
             "getPullRequestTarget",
         ])
+    );
+    assert_eq!(
+        verification_providers,
+        std::collections::BTreeSet::from(["github".to_owned(), "gitlab".to_owned()])
     );
     assert_eq!(
         error_classes,
