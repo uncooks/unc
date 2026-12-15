@@ -10,7 +10,11 @@ import {
   remoteHookReconciles,
 } from "@/server/db/schema";
 import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
-import { createRemoteHookCleanup, expireRemoteHookCleanup } from "@/server/git/remote-hook-cleanup";
+import {
+  createRemoteHookCleanup,
+  expireRemoteHookCleanup,
+  remoteHookCleanup,
+} from "@/server/git/remote-hook-cleanup";
 import { remoteHookDelivery } from "@/server/git/remote-hook-delivery";
 import { createRemoteHookRegistration } from "@/server/git/remote-hook-registration";
 import { resolveRemoteHookCleanupWitness } from "@/server/git/remote-hook-dispatch";
@@ -484,6 +488,112 @@ describe("remote hook jobs", () => {
       webhookCredentialWitness: witness,
     });
   });
+
+  it.each(["untouched", "live claim", "possibly sent", "different PAT"] as const)(
+    "keeps the original callback on App coverage loss (%s cleanup)",
+    async (stage) => {
+      const { db } = instance;
+      const originalHook = {
+        webhookId: "original-hook",
+        webhookSecret: "sealed",
+        webhookIntegrationId: witness.integrationId,
+        webhookRegistrarKind: witness.kind,
+        webhookCredentialWitness: witness,
+        webhookInstalledGeneration: generation,
+        webhookCallbackUrl: "https://unc.example/api/webhooks/project",
+      };
+      await db
+        .update(projectGitRemotes)
+        .set(originalHook)
+        .where(eq(projectGitRemotes.id, a.remoteId));
+      let appCovered = true;
+      mocks.select.mockImplementation((_db, _ref, purpose: string) =>
+        Promise.resolve({
+          anchor:
+            appCovered && purpose === "automation"
+              ? { kind: "github_app", integrationId: "app" }
+              : {
+                  ...witness,
+                  kind: "pat",
+                  integrationId: stage === "different PAT" ? "another-pat" : witness.integrationId,
+                  lifecycleRevision: 2,
+                },
+        }),
+      );
+      const deps = dependencies();
+      const job = createRemoteHookReconcileJob(db, { ...deps, cleanup: remoteHookCleanup });
+      await db.transaction((tx) => armRemoteHookReconcile(tx, a));
+      const [covered] = await job.claim(db, { limit: 1 });
+      const initial = must(covered, "App coverage claim");
+      await job.complete(initial, await job.run(initial));
+      expect(deps.registration.register).not.toHaveBeenCalled();
+
+      const [queued] = await db.select().from(projectHookCleanups);
+      const cleanup = must(queued, "App cleanup");
+      const evidence =
+        stage === "live claim"
+          ? {
+              claimToken: generation,
+              claimUntil: new Date(Date.now() + 180_000),
+            }
+          : stage === "possibly sent"
+            ? {
+                providerDispatchStartedAt: past,
+                providerDispatchLeaseUntil: past,
+              }
+            : null;
+      if (evidence)
+        await db
+          .update(projectHookCleanups)
+          .set(evidence)
+          .where(eq(projectHookCleanups.id, cleanup.id));
+      appCovered = false;
+      await db.insert(integrationChangeEvents).values({
+        accountId: a.accountId,
+        integrationId: "app",
+        provider: "github_app",
+        kind: "removed",
+        lifecycleRevision: 2,
+      });
+      expect(await consumeRemoteHookChanges(db, 10)).toBe(1);
+      const [claimed] = await job.claim(db, { limit: 2 });
+      const restore = must(claimed, "App removal claim");
+      await job.complete(restore, await job.run(restore));
+
+      const [retained] = await db
+        .select()
+        .from(projectGitRemotes)
+        .where(eq(projectGitRemotes.id, a.remoteId));
+      const [journal] = await db.select().from(projectHookCleanups);
+      expect(retained).toMatchObject(originalHook);
+      expect(journal).toMatchObject({
+        id: cleanup.id,
+        callbackUrl: originalHook.webhookCallbackUrl,
+        installedGeneration: generation,
+        hookId: originalHook.webhookId,
+      });
+      if (stage === "untouched") {
+        expect(retained?.webhookCutoverIntegrationId).toBeNull();
+        expect(journal?.outcome).toBe("cancelled");
+        expect(journal?.dueAt).toBeNull();
+        expect(deps.registration.register).not.toHaveBeenCalled();
+        const worker = { run: vi.fn(), complete: vi.fn() };
+        const cleanupJob = createRemoteHookCleanupJob(db, worker, {
+          resolveCleanupWitness: resolveRemoteHookCleanupWitness,
+        });
+        expect(await cleanupJob.claim(db, { limit: 1 })).toEqual([]);
+      } else {
+        expect(retained?.webhookCutoverIntegrationId).toBe("app");
+        expect(journal?.outcome).toBeNull();
+        expect(journal).toMatchObject(evidence ?? {});
+        expect(deps.registration.register).toHaveBeenCalledWith(db, a, {
+          claimToken: restore.row.claimToken,
+          demandGeneration: restore.row.demandGeneration,
+          marker: "app",
+        });
+      }
+    },
+  );
 
   it("parks a permanent operation failure without suppressing a sibling or rotated generation", async () => {
     const { db } = instance;
