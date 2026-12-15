@@ -312,6 +312,12 @@ export const TASK_CLONE_FIELD_POLICY = {
       note: "Per-goal-child validation policy survives duplicate/restart.",
     },
   },
+  remoteId: {
+    interactive_duplicate: {
+      disposition: "exclude",
+      note: "Remote selection is not part of task creation.",
+    },
+  },
   baseBranch: {
     interactive_duplicate: {
       disposition: "copy",

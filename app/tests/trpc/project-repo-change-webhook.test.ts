@@ -60,7 +60,7 @@ import {
   NO_CREDENTIAL_MESSAGE,
   UNCOVERED_REPOSITORY_MESSAGE,
 } from "@/lib/connection-label";
-import { sealTestSecret, seedAccount } from "../helpers/secrets";
+import { sealTestSecret, seedAccount, unverifiedPat } from "../helpers/secrets";
 import { readProjectPat, setGitCredentialResolverForTests } from "@/server/git/credentials";
 import type { ConnectionInput } from "@/server/git/select-validation-credential";
 import {
@@ -2745,6 +2745,25 @@ describe("repo re-point unregisters the old repository's webhook", () => {
         problems: [],
         warnings: [],
       });
+    });
+
+    it("does not distinguish an account PAT from an unknown installation on probe", async () => {
+      const dormant = unverifiedPat(accountId);
+      await db.insert(accountIntegrations).values(dormant);
+      const repoUrl = repo();
+      for (const integrationId of [dormant.id, crypto.randomUUID()]) {
+        await expect(
+          caller.project.probeRepository({
+            accountId,
+            repoUrl,
+            connection: { kind: "github_app", integrationId },
+          }),
+        ).rejects.toMatchObject({
+          code: "BAD_REQUEST",
+          message: "The selected integration does not cover this repository.",
+        });
+      }
+      expect(fake.issued).toEqual([]);
     });
 
     it("honours an integration assertion only when that integration covers the repository", async () => {

@@ -1,3 +1,4 @@
+import { visibleIntegrationProvider } from "@/server/integrations/visible-provider";
 import { listProjectWakeBots } from "@/server/integrations/wake-bot-settings";
 import { MAX_INPUT_IDS } from "@/server/trpc/input-bounds";
 import { latestResultCardObservation } from "@/server/integrations/slack/result-card-projections";
@@ -144,6 +145,10 @@ interface AccessProjectInput {
 interface AccessRuleInput {
   mode: "all_projects" | "selected_projects";
   projects: AccessProjectInput[];
+}
+
+function visibleIntegrationId(id: string) {
+  return and(visibleIntegrationProvider(), eq(accountIntegrations.id, id));
 }
 
 async function getAccountIntegrationForAdmin(
@@ -811,7 +816,7 @@ export const directoryRouter = router({
       const [owner] = await ctx.db
         .select({ accountId: accountIntegrations.accountId })
         .from(accountIntegrations)
-        .where(eq(accountIntegrations.id, input.id))
+        .where(visibleIntegrationId(input.id))
         .limit(1);
       if (!owner) {
         throw new TRPCError({ code: "NOT_FOUND", message: "integration_not_found" });
@@ -911,7 +916,7 @@ export const directoryRouter = router({
             totalAccountIntegrations: sql<number>`(
               SELECT count(*)::int FROM ${accountIntegrations}
               WHERE ${accountIntegrations.accountId} = ${project.accountId}
-                AND ${accountIntegrations.provider} <> 'gitlab_instance'
+                AND ${visibleIntegrationProvider()} AND ${accountIntegrations.provider} <> 'gitlab_instance'
             )`,
           })
           .from(accounts)
@@ -998,10 +1003,10 @@ export const directoryRouter = router({
         const [integration] = await tx
           .select()
           .from(accountIntegrations)
-          .where(eq(accountIntegrations.id, input.accountIntegrationId))
+          .where(visibleIntegrationId(input.accountIntegrationId))
           .limit(1)
           .for("update");
-        if (!integration) {
+        if (!integration || integration.provider === "git_pat") {
           throw new TRPCError({ code: "NOT_FOUND", message: "integration_not_found" });
         }
         if (integration.provider === "gitlab_instance") {
@@ -1164,7 +1169,7 @@ export const directoryRouter = router({
           const [integration] = await tx
             .select()
             .from(accountIntegrations)
-            .where(eq(accountIntegrations.id, input.accountIntegrationId))
+            .where(visibleIntegrationId(input.accountIntegrationId))
             .limit(1)
             .for("update");
           if (!integration) {
@@ -1492,7 +1497,7 @@ export const directoryRouter = router({
         const [integration] = await tx
           .select()
           .from(accountIntegrations)
-          .where(eq(accountIntegrations.id, input.accountIntegrationId))
+          .where(visibleIntegrationId(input.accountIntegrationId))
           .limit(1)
           .for("update");
         if (!integration) {
@@ -1651,7 +1656,7 @@ export const directoryRouter = router({
         const [integration] = await tx
           .select()
           .from(accountIntegrations)
-          .where(eq(accountIntegrations.id, input.accountIntegrationId))
+          .where(visibleIntegrationId(input.accountIntegrationId))
           .limit(1)
           .for("update");
         if (!integration) {
@@ -1807,7 +1812,7 @@ export const directoryRouter = router({
           const [integration] = await tx
             .select()
             .from(accountIntegrations)
-            .where(eq(accountIntegrations.id, input.accountIntegrationId))
+            .where(visibleIntegrationId(input.accountIntegrationId))
             .limit(1)
             .for("update");
           if (!integration) {
@@ -2325,7 +2330,7 @@ export const directoryRouter = router({
         const [integration] = await tx
           .select()
           .from(accountIntegrations)
-          .where(eq(accountIntegrations.id, original.id))
+          .where(visibleIntegrationId(original.id))
           .limit(1)
           .for("update");
         if (!integration) {
@@ -2388,7 +2393,7 @@ export const directoryRouter = router({
         const [integration] = await tx
           .select()
           .from(accountIntegrations)
-          .where(eq(accountIntegrations.id, input.accountIntegrationId))
+          .where(visibleIntegrationId(input.accountIntegrationId))
           .limit(1)
           .for("update");
         if (!integration) {

@@ -1,3 +1,4 @@
+import { visibleIntegrationProvider } from "@/server/integrations/visible-provider";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import {
@@ -234,7 +235,11 @@ async function integrationName(
     .select({ displayName: accountIntegrations.displayName })
     .from(accountIntegrations)
     .where(
-      and(eq(accountIntegrations.id, integrationId), eq(accountIntegrations.accountId, accountId)),
+      and(
+        visibleIntegrationProvider(),
+        eq(accountIntegrations.id, integrationId),
+        eq(accountIntegrations.accountId, accountId),
+      ),
     )
     .limit(1);
   return row ? `"${row.displayName}"` : "The selected integration";

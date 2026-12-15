@@ -48,7 +48,12 @@ import {
   unsavedBotCredential,
 } from "@/server/git/gitlab-bot/host-ops";
 import { currentCredentialAuthority, resolveGitCredential } from "@/server/git/credentials";
-import { canonicalRepoUrl, parseGitHubRepoUrl, parseGitLabRepoUrl } from "@/server/git/repo-url";
+import {
+  canonicalRepoUrl,
+  parseGitHubRepoUrl,
+  parseGitLabRepoUrl,
+  repositoryCoordinates,
+} from "@/server/git/repo-url";
 import { canonicalGitlabBotHost } from "@/server/git/gitlab-bot/config";
 import { gitTokenBinding } from "@/lib/sealed-secret";
 import {
@@ -861,6 +866,48 @@ describe("GitLab bot coverage source", () => {
 });
 
 describe("canonical forge repository URLs", () => {
+  it("rejects GitLab project routes at any nesting depth", () => {
+    for (const path of [
+      "gitlab-org/gitlab/tree/master",
+      "group/subgroup/project/tree/main",
+      "group/subgroup/project/-/tree/main",
+      "team/app/BloB/main/file.ts",
+      "team/app/raw/main/file.ts",
+      "team/app/commits/main",
+      "team/app/badges/main/build.svg",
+      "team/app/environments/folders/test",
+      "team/app/gitlab-lfs/objects/oid",
+      "team/app/info/lfs/objects/batch",
+    ]) {
+      expect(() => repositoryCoordinates("https://gitlab.com/" + path), path).toThrow(
+        "Expected a credential-free repository clone URL",
+      );
+    }
+  });
+  it("allows GitLab namespaces and names that do not identify reserved routes", () => {
+    for (const path of [
+      "tree/subgroup/project.git",
+      "team/sub/tree-tools",
+      "team/sub/environments",
+      "team/sub/info/lfs/client",
+      "team/sub/issues/543293",
+    ]) {
+      const repoUrl = "https://gitlab.com/" + path;
+      expect(repositoryCoordinates(repoUrl).repoUrl).toBe(repoUrl);
+    }
+  });
+  it.each(["", "/", ".git", ".git/"])(
+    "resolves clone suffix %j to the same API paths",
+    (suffix) => {
+      expect(parseGitHubRepoUrl(`https://github.com/team/app${suffix}`)).toEqual({
+        owner: "team",
+        repo: "app",
+      });
+      expect(parseGitLabRepoUrl(`https://gitlab.example/team/sub/app${suffix}`).projectPath).toBe(
+        "team/sub/app",
+      );
+    },
+  );
   it("normalizes the GitHub alias and default HTTPS port together", () => {
     expect(canonicalRepoUrl(" https://WWW.GITHUB.com:443/Acme/Platform.git ")).toBe(
       "https://github.com/Acme/Platform.git",

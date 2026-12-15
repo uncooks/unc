@@ -139,6 +139,16 @@ describe("secrets-store", () => {
       await expect(openTestSecret(db, "other", sealed.envelope)).rejects.toThrow("belong");
     });
 
+    it("keeps runtime env names independent from account PAT slots", async () => {
+      const slot = {
+        scope: "runtime" as const,
+        scopeId: "runtime",
+        name: SECRET_NAMES.gitPatToken,
+      };
+      const value = await seedSecret(db, { ...slot, accountId: "owner", plaintext });
+      expect(await getEnvelope(db, slot)).toEqual(value.envelope);
+    });
+
     it("binds an account gitlab_bot_token as a git token and refuses an MCP binding", async () => {
       const botIdentity = {
         scope: "account",

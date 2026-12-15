@@ -142,7 +142,7 @@ async function collectAccounts(db: AppDbOrTx, from: string, to: string) {
       FROM (
         SELECT i.account_id, i.provider, count(*) AS n
         FROM ${accountIntegrations} i JOIN selected_accounts a ON a.id = i.account_id
-        WHERE i.disabled_at IS NULL AND i.teardown_pending_at IS NULL
+        WHERE i.disabled_at IS NULL AND i.teardown_pending_at IS NULL AND i.provider <> 'git_pat'
         GROUP BY i.account_id, i.provider
       ) g GROUP BY account_id
     ), recent_selected_tasks AS MATERIALIZED (

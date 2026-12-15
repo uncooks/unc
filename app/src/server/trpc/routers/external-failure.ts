@@ -1,3 +1,4 @@
+import { visibleIntegrationProvider } from "@/server/integrations/visible-provider";
 import {
   externalMutationTransaction,
   lockExternalCauseMutation,
@@ -52,6 +53,7 @@ export const externalFailureRouter = router({
         .where(
           and(
             eq(accountIntegrations.id, input.integrationId),
+            visibleIntegrationProvider(),
             eq(accountIntegrations.accountId, accountId),
           ),
         );

@@ -180,9 +180,10 @@ function handshakeFrame(
   admissionToken: string,
   connectionId: string,
   draining = false,
+  protocolVersion: number = RUNTIME_PROTOCOL_VERSION,
 ): string {
-  return JSON.stringify(
-    signalEnvelope({
+  return JSON.stringify({
+    ...signalEnvelope({
       type: "Handshake",
       store: { encrypted: false, tokenKid: null },
       ...(draining ? { draining: true } : {}),
@@ -199,7 +200,8 @@ function handshakeFrame(
       availableAdapters: CLAUDE,
       capabilities: [],
     }),
-  );
+    v: protocolVersion,
+  });
 }
 
 function durableFrame(signalId: string = crypto.randomUUID()): string {
@@ -383,6 +385,50 @@ async function waitReleased(admission: RuntimeWsAdmission): Promise<void> {
 }
 
 describe("unauthenticated runtime WebSocket budgets", () => {
+  it("refuses a v35 peer before admission and readies a current reconnect", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const proof = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    const h = await startServer({}, { observeAdmissionProof: proof });
+    try {
+      const runtime = await seedRuntime(db);
+      const runtimeRow = () => db.select().from(runtimes).where(eq(runtimes.id, runtime.runtimeId));
+      const token = await issueTestAdmissionToken(
+        db,
+        runtime,
+        must(admissionPublicKey, "admission public key"),
+      );
+      const before = await runtimeRow();
+      const old = await openSocket(h.port);
+      const receive = vi.fn();
+      old.on("message", receive);
+      const disconnected = closed(old);
+      old.send(handshakeFrame(runtime.runtimeId, token, crypto.randomUUID(), false, 35));
+      await disconnected;
+      await waitReleased(h.admission);
+
+      expect(receive).not.toHaveBeenCalled();
+      expect(proof).not.toHaveBeenCalled();
+      expect(await runtimeRow()).toEqual(before);
+      expect(authorityForRuntime(runtime.runtimeId)).toBeNull();
+      expect(localReadySessions()).toEqual([]);
+
+      const current = await authenticate(db, h.port, runtime);
+      const connectionId = must(
+        authorityForRuntime(runtime.runtimeId),
+        "current authority",
+      ).connectionId;
+      expect(proof).toHaveBeenCalledTimes(1);
+      expect(localReadySessions()).toEqual([]);
+      current.send(JSON.stringify(signalEnvelope(activeAgentsSignal([], connectionId))));
+      await waitFor(() =>
+        localReadySessions().some((session) => session.connectionId === connectionId),
+      );
+    } finally {
+      await h.close();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("exposes replacement routing only after proof acceptance, not handshake ACK", async () => {
     const { db, pglite } = await createTestDatabase();
     let release: () => void = () => undefined;

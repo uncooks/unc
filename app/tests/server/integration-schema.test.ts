@@ -1,3 +1,4 @@
+import { unverifiedPat } from "../helpers/secrets";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { encryptSlackInstallationSecrets } from "@/server/app-secrets";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -128,6 +129,29 @@ describe("collab integration schema constraints", () => {
       }),
       "account_integrations_provider_shape_v2_check",
     );
+
+    const pat = unverifiedPat(a.accountId);
+    for (const invalid of [
+      { ...pat, externalId: "42" },
+      { ...pat, alias: "invalid" },
+      { ...pat, config: null },
+      {
+        ...pat,
+        coverage: [
+          {
+            forgeRepoId: "42",
+            repoUrl: "https://gitlab.example/team/app",
+            repoUrlKey: "gitlab.example/team/app",
+            verifiedAt: new Date().toISOString(),
+          },
+        ],
+      },
+    ]) {
+      await expectConstraint(
+        db.insert(accountIntegrations).values(invalid),
+        "account_integrations_provider_shape_v2_check",
+      );
+    }
 
     const mcpId = crypto.randomUUID();
     await db.insert(accountIntegrations).values({
