@@ -65,7 +65,7 @@ import {
 } from "./remote-connection";
 import { lockRuntimeAuthorityGates } from "@/server/runtime/authority-gate";
 import { accountKeys } from "@/server/db/schema";
-import { providerOperationSchema, repositoryReadCapability } from "@/server/runtime/protocol";
+import { providerOperationSchema, providerOperationCapability } from "@/server/runtime/protocol";
 import {
   assertWebhookRegistrationFence,
   type WebhookRegistrationFence,
@@ -414,7 +414,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       if (options.signal?.aborted) throw unsentProviderDeadline("Repository operation cancelled");
       const runtime = await selectRuntimeForProviderOp(this.db, {
         ...this.snapshot,
-        requiredCapability: repositoryReadCapability(op),
+        requiredCapability: providerOperationCapability(op),
       });
       const authority = authorityForRuntime(runtime.id);
       if (
