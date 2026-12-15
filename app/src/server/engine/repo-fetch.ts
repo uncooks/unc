@@ -7,7 +7,7 @@ import {
   verifyGitTransportOwner,
   type ResolvedGitCredential,
 } from "@/server/git/credentials";
-import { ProjectRepositoryMismatchError } from "@/server/git/errors";
+import { GitProviderError, ProjectRepositoryMismatchError } from "@/server/git/errors";
 import { effectiveGitRepoUrl } from "@/server/git/repo-url";
 import {
   sameVerifiedGitRepository,
@@ -86,12 +86,15 @@ export async function sendTaskFetchRepo(
   };
   const { repository } = input;
   let credential = input.credential;
+  let commandId = options.commandId;
   let ack;
   for (let attempt = 0; ; attempt += 1) {
-    assertBeforeDeadline();
-    await verifyFetchRepository(db, target, repository, credential);
-    assertBeforeDeadline();
+    let ownerVerified = false;
     try {
+      assertBeforeDeadline();
+      await verifyFetchRepository(db, target, repository, credential);
+      ownerVerified = true;
+      assertBeforeDeadline();
       ack = await sendRepoRuntimeCommand(
         db,
         target,
@@ -99,17 +102,28 @@ export async function sendTaskFetchRepo(
         {
           ...options,
           timeoutMs: Math.max(1, deadline - Date.now()),
-          ...(attempt === 0 ? {} : { commandId: derivedWireCommandId(crypto.randomUUID()) }),
+          commandId,
           coverageFence: credential.coverageFence,
           userCredential: { principal: credential.principal, fence: credential.userFence ?? null },
         },
       );
       break;
     } catch (error) {
+      // Only a definitive refusal of the probed installation token shares the
+      // FetchRepo retry budget. Owner, admission and uncertain transport errors
+      // must not authorize minting a replacement.
+      const credentialRefused = ownerVerified
+        ? error instanceof CommandAckRejectedError && error.errorClass === "auth_rejected"
+        : credential.principal === "github_app" &&
+          credential.authority?.kind === "app" &&
+          error instanceof GitProviderError &&
+          error.wireProvider === repository.verifiedOwner.provider &&
+          error.wireDetail?.providerClass === "unauthorized" &&
+          error.errorClass === "unauthorized" &&
+          error.statusCode === 401;
       if (
         attempt !== 0 ||
-        !(error instanceof CommandAckRejectedError) ||
-        error.errorClass !== "auth_rejected" ||
+        !credentialRefused ||
         !attributedCredentialExpired(
           [{ repoUrl: repository.repoUrl, expiresAt: credential.expiresAt?.toISOString() ?? null }],
           repository.repoUrl,
@@ -125,10 +139,16 @@ export async function sendTaskFetchRepo(
       });
       if (
         credential.principal !== reissued.principal ||
-        !isDeepStrictEqual(credential.authority, reissued.authority)
+        credential.authScheme !== reissued.authScheme ||
+        !isDeepStrictEqual(credential.authority, reissued.authority) ||
+        !isDeepStrictEqual(credential.coverageFence, reissued.coverageFence) ||
+        !isDeepStrictEqual(credential.userFence ?? null, reissued.userFence ?? null)
       )
         throw error;
       credential = reissued;
+      // A refused FetchRepo already used its command id. A refused proof did
+      // not dispatch until the repository owner could be verified.
+      if (ownerVerified) commandId = derivedWireCommandId(crypto.randomUUID());
     }
   }
   try {
