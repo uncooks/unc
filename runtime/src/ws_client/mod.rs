@@ -3039,6 +3039,9 @@ mod tests {
             spawn_incarnation_id: Some(Uuid::from_u128(0xabc)),
             turn_epoch: None,
             started_delivery_id: None,
+            rss_bytes: None,
+            cpu_percent: None,
+            resource_refresh: None,
         }
     }
 

@@ -950,6 +950,9 @@ async fn emit_state(
             spawn_incarnation_id: crate::engine::signal_identity(status_tx).0,
             turn_epoch: Some(crate::engine::signal_identity(status_tx).1),
             started_delivery_id: None,
+            rss_bytes: None,
+            cpu_percent: None,
+            resource_refresh: None,
         })
         .await;
     status_tx.send_modify(|rec| {

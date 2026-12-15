@@ -8186,6 +8186,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reopening_keeps_agent_resource_readings_and_ordered_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let store = DurableSignalStore::open(root.path(), RUNTIME_ID)
+            .await
+            .unwrap();
+        for resource_refresh in [None, Some(true)] {
+            store
+                .persist(Signal::AgentStateChanged {
+                    agent_id: crate::types::AgentId::new("41"),
+                    execution_generation: Some(7),
+                    new_state: crate::types::AgentState::Idle,
+                    spawn_incarnation_id: Some(Uuid::new_v4()),
+                    turn_epoch: Some(4),
+                    started_delivery_id: None,
+                    rss_bytes: Some(4096),
+                    cpu_percent: Some(101.25),
+                    resource_refresh,
+                })
+                .await
+                .unwrap();
+        }
+        let before = store.pending_after(None, 4).await.unwrap();
+        assert_eq!(before.len(), 2);
+        drop(store);
+        let reopened = DurableSignalStore::open(root.path(), RUNTIME_ID)
+            .await
+            .unwrap();
+        let after = reopened.pending_after(None, 4).await.unwrap();
+        assert_eq!(after.len(), before.len());
+        for (old, replayed) in before.iter().zip(&after) {
+            assert_eq!(replayed.ordinal, old.ordinal);
+            assert_eq!(replayed.signal_id, old.signal_id);
+            assert_eq!(replayed.json, old.json);
+            let value: serde_json::Value = serde_json::from_str(&replayed.json).unwrap();
+            assert_eq!(value["signal"]["rssBytes"], 4096);
+            assert_eq!(value["signal"]["cpuPercent"], 101.25);
+        }
+        let marked: serde_json::Value = serde_json::from_str(&after[1].json).unwrap();
+        assert_eq!(marked["signal"]["resourceRefresh"], true);
+    }
+
+    #[tokio::test]
     async fn reopen_quarantines_unsupported_protocol_and_uncommitted_files() {
         let root = tempfile::tempdir().unwrap();
         let store = DurableSignalStore::open(root.path(), RUNTIME_ID)

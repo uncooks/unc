@@ -1,10 +1,12 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tracing::Instrument;
 
 use tokio::sync::{broadcast, mpsc, watch};
 use uuid::Uuid;
 
-use crate::types::{AgentRecord, Signal, SignalEmission};
+use crate::priority::ResourceSample;
+use crate::types::{AgentId, AgentRecord, Signal, SignalEmission};
 use crate::ws_client::{DurableSignalStore, TelemetryBuffer};
 
 pub(crate) fn signal_identity(status: &watch::Sender<AgentRecord>) -> (Option<Uuid>, u64) {
@@ -43,6 +45,67 @@ struct Publisher {
     done: watch::Receiver<bool>,
 }
 
+#[derive(Clone)]
+struct AgentResourceRoot {
+    agent_id: AgentId,
+    generation: Option<u64>,
+    incarnation: Option<Uuid>,
+    pid: u32,
+    start_time: u64,
+    lookup: fn(u32, u64) -> Option<ResourceSample>,
+}
+
+impl AgentResourceRoot {
+    fn attach(&self, signal: &mut Signal) -> Option<ResourceSample> {
+        let Signal::AgentStateChanged {
+            agent_id,
+            execution_generation,
+            spawn_incarnation_id,
+            rss_bytes,
+            cpu_percent,
+            resource_refresh: None,
+            ..
+        } = signal
+        else {
+            return None;
+        };
+        if *agent_id != self.agent_id
+            || *execution_generation != self.generation
+            || *spawn_incarnation_id != self.incarnation
+        {
+            return None;
+        }
+        let sample = (self.lookup)(self.pid, self.start_time)?;
+        *rss_bytes = Some(sample.rss_bytes);
+        *cpu_percent = sample.cpu_percent;
+        Some(sample)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct PersistedResourceSample {
+    sample: ResourceSample,
+    connection_epoch: u64,
+}
+
+struct PublisherResources {
+    root: AgentResourceRoot,
+    last_persisted: Option<PersistedResourceSample>,
+}
+
+impl PublisherResources {
+    fn note_persisted(&mut self, reference: PersistedResourceSample) {
+        if self.last_persisted != Some(reference) {
+            self.last_persisted = Some(reference);
+        }
+    }
+}
+
+pub(super) struct DirectPublication {
+    observer_count: usize,
+    persisted: bool,
+}
+
 /// The engine's single signal creation path.
 ///
 /// Durable signals are serialized and fsynced by the installed store before
@@ -61,9 +124,30 @@ pub struct SignalSender {
     terminal_capture: Option<mpsc::UnboundedSender<SignalEmission>>,
     ordered: Option<mpsc::Sender<Publication>>,
     publishers: Arc<Mutex<Vec<Publisher>>>,
+    resource_root: Option<AgentResourceRoot>,
+    connection_epoch: Arc<AtomicU64>,
 }
 
 impl SignalSender {
+    pub(super) fn with_agent_resource_root(
+        mut self,
+        agent_id: AgentId,
+        generation: Option<u64>,
+        incarnation: Option<Uuid>,
+        pid: u32,
+        start_time: Option<u64>,
+    ) -> Self {
+        self.resource_root = start_time.map(|start_time| AgentResourceRoot {
+            agent_id,
+            generation,
+            incarnation,
+            pid,
+            start_time,
+            lookup: crate::priority::resource_sample,
+        });
+        self
+    }
+
     /// A per-agent publisher. Durable emissions wait for capacity only after
     /// 1024 queued signals. Terminal emissions also wait for the accepted queue
     /// to drain. PTY output bypasses disk publication.
@@ -80,6 +164,13 @@ impl SignalSender {
         }
         let mut destination = self.clone();
         destination.ordered = None;
+        let mut resources = destination
+            .resource_root
+            .take()
+            .map(|root| PublisherResources {
+                root,
+                last_persisted: None,
+            });
         tokio::spawn(
             async move {
                 while let Some(publication) = rx.recv().await {
@@ -91,13 +182,32 @@ impl SignalSender {
                                 }
                             }
                         }
-                        Publication::Signal(signal, done) => {
-                            let result = destination.send_direct(signal).await;
+                        Publication::Signal(mut emission, done) => {
+                            let reference = resources.as_ref().and_then(|state| {
+                                let sample = state.root.attach(&mut emission.signal)?;
+                                Some(PersistedResourceSample {
+                                    sample,
+                                    connection_epoch: destination
+                                        .connection_epoch
+                                        .load(Ordering::Acquire),
+                                })
+                            });
+                            let result = destination.send_direct(emission).await;
+                            if result
+                                .as_ref()
+                                .is_ok_and(|publication| publication.persisted)
+                            {
+                                if let (Some(state), Some(reference)) = (&mut resources, reference)
+                                {
+                                    state.note_persisted(reference);
+                                }
+                            }
                             if let Err(error) = &result {
                                 tracing::error!(%error, "ordered signal publication failed");
                             }
                             if let Some(done) = done {
-                                let _ = done.send(result);
+                                let _ =
+                                    done.send(result.map(|publication| publication.observer_count));
                             }
                         }
                         Publication::CodexCandidate(signal, relative, reply) => {
@@ -362,6 +472,8 @@ impl SignalSender {
             terminal_capture: None,
             ordered: None,
             publishers: Arc::new(Mutex::new(Vec::new())),
+            resource_root: None,
+            connection_epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -465,10 +577,12 @@ impl SignalSender {
             }
             return Ok(0);
         }
-        self.send_direct(emission).await
+        self.send_direct(emission)
+            .await
+            .map(|publication| publication.observer_count)
     }
 
-    async fn send_direct(&self, emission: SignalEmission) -> Result<usize, String> {
+    async fn send_direct(&self, emission: SignalEmission) -> Result<DirectPublication, String> {
         if let Signal::AgentExited {
             agent_id,
             spawn_incarnation_id: Some(incarnation),
@@ -484,7 +598,10 @@ impl SignalSender {
 
     // Artifact jobs bypass their owner's ordered queue so a terminal barrier
     // can join them without waiting on a publication behind that barrier.
-    pub(super) async fn publish_direct(&self, emission: SignalEmission) -> Result<usize, String> {
+    pub(super) async fn publish_direct(
+        &self,
+        emission: SignalEmission,
+    ) -> Result<DirectPublication, String> {
         let SignalEmission { signal, emitted_at } = emission;
         if matches!(
             signal,
@@ -503,9 +620,13 @@ impl SignalSender {
                 capture
                     .send(SignalEmission { signal, emitted_at })
                     .map_err(|_| "terminal signal capture closed".to_owned())?;
-                return Ok(0);
+                return Ok(DirectPublication {
+                    observer_count: 0,
+                    persisted: false,
+                });
             }
         }
+        let mut persisted = false;
         if !matches!(signal, Signal::PtyOutput { .. }) {
             let durable = self
                 .durable
@@ -533,19 +654,131 @@ impl SignalSender {
                     tracing::error!(%error, signal_type = %signal.to_log(), "durable signal persistence failed");
                     error.to_string()
                 })?;
+                persisted = true;
             }
         }
 
         // There may be no diagnostic/harness observer. That is not an emission
         // failure once the durable copy is safely on disk.
-        Ok(self.observers.send(signal).unwrap_or(0))
+        Ok(DirectPublication {
+            observer_count: self.observers.send(signal).unwrap_or(0),
+            persisted,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::AgentId;
+
+    #[tokio::test]
+    async fn ordered_state_enriches_only_the_leader_execution_without_changing_order() {
+        let work = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            DurableSignalStore::open(work.path(), "01TEST00000000000000000000")
+                .await
+                .unwrap(),
+        );
+        let incarnation = Uuid::new_v4();
+        let agent_id = AgentId::new("41");
+        let mut sender = SignalSender::new(8).with_agent_resource_root(
+            agent_id.clone(),
+            Some(7),
+            Some(incarnation),
+            42,
+            Some(99),
+        );
+        sender.resource_root.as_mut().unwrap().lookup = |pid, start_time| {
+            ((pid, start_time) == (42, 99)).then(|| ResourceSample {
+                rss_bytes: 4096,
+                cpu_percent: Some(0.0),
+                sampled_at: std::time::Instant::now(),
+            })
+        };
+        sender.install_durable_store(store.clone());
+        let publisher = sender.ordered_publisher();
+        let delivery = Uuid::new_v4().to_string();
+        let state = |state_incarnation| Signal::AgentStateChanged {
+            agent_id: agent_id.clone(),
+            execution_generation: Some(7),
+            new_state: crate::types::AgentState::Working(None),
+            spawn_incarnation_id: Some(state_incarnation),
+            turn_epoch: Some(1),
+            started_delivery_id: Some(delivery.clone()),
+            rss_bytes: None,
+            cpu_percent: None,
+            resource_refresh: None,
+        };
+        publisher.send(state(Uuid::new_v4())).await.unwrap();
+        publisher
+            .send_emission(SignalEmission {
+                signal: state(incarnation),
+                emitted_at: 123,
+            })
+            .await
+            .unwrap();
+        publisher
+            .send(Signal::AgentExited {
+                agent_id,
+                execution_generation: Some(7),
+                spawn_incarnation_id: Some(incarnation),
+                exit_code: Some(0),
+                signal: None,
+                exit_reason: crate::types::ExitReason::Stopped,
+            })
+            .await
+            .unwrap();
+        let pending = store.pending_after(None, 4).await.unwrap();
+        assert_eq!(publisher.barrier().await, Some(3));
+        assert_eq!(pending.len(), 3);
+        let frames: Vec<serde_json::Value> = pending
+            .iter()
+            .map(|entry| serde_json::from_str(&entry.json).unwrap())
+            .collect();
+        assert!(frames[0]["signal"].get("rssBytes").is_none());
+        assert_eq!(frames[1]["signal"]["rssBytes"], 4096);
+        assert_eq!(frames[1]["signal"]["cpuPercent"], 0.0);
+        assert_eq!(frames[1]["signal"]["startedDeliveryId"], delivery);
+        assert_eq!(frames[1]["emittedAt"], 123);
+        assert_eq!(frames[2]["signal"]["type"], "AgentExited");
+        for (index, frame) in frames.iter().enumerate() {
+            assert_eq!(frame["ordinal"], index);
+            assert_eq!(frame["signal"]["stateSequence"], index + 1);
+        }
+    }
+
+    #[test]
+    fn missing_leader_sample_leaves_the_original_state_unchanged() {
+        let agent_id = AgentId::new("42");
+        let root = AgentResourceRoot {
+            agent_id: agent_id.clone(),
+            generation: None,
+            incarnation: None,
+            pid: 7,
+            start_time: 11,
+            lookup: |_, _| None,
+        };
+        let mut signal = Signal::AgentStateChanged {
+            agent_id,
+            execution_generation: None,
+            new_state: crate::types::AgentState::Idle,
+            spawn_incarnation_id: None,
+            turn_epoch: None,
+            started_delivery_id: None,
+            rss_bytes: None,
+            cpu_percent: None,
+            resource_refresh: None,
+        };
+        assert!(root.attach(&mut signal).is_none());
+        assert!(matches!(
+            signal,
+            Signal::AgentStateChanged {
+                rss_bytes: None,
+                cpu_percent: None,
+                ..
+            }
+        ));
+    }
 
     #[tokio::test]
     async fn terminal_joins_artifact_job_before_publication() {

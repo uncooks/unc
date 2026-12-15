@@ -133,7 +133,7 @@ fn prepare_rewrap(
 /// already holds this runtime id. Must match
 /// `RUNTIME_ALREADY_CONNECTED_CLOSE_CODE` in protocol.ts.
 pub const RUNTIME_ALREADY_CONNECTED_CLOSE_CODE: u16 = 4409;
-const MAX_JAVASCRIPT_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+pub(crate) const MAX_JAVASCRIPT_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 fn canonical_uuid<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -278,6 +278,36 @@ fn validate_toolchain_run_id(id: &str) -> Result<(), String> {
     }
 }
 
+pub(crate) fn validate_agent_resource_sample(
+    rss_bytes: Option<u64>,
+    cpu_percent: Option<f64>,
+    resource_refresh: Option<bool>,
+    has_execution_and_turn: bool,
+    has_delivery_proof: bool,
+) -> Result<(), &'static str> {
+    if rss_bytes.is_some_and(|rss| rss > MAX_JAVASCRIPT_SAFE_INTEGER) {
+        return Err("rssBytes exceeds JavaScript safe integer");
+    }
+    if cpu_percent.is_some_and(|cpu| rss_bytes.is_none() || !cpu.is_finite() || cpu < 0.0) {
+        return Err("cpuPercent requires rssBytes and a finite nonnegative value");
+    }
+    match resource_refresh {
+        Some(false) => Err("resourceRefresh must be true or absent"),
+        Some(true) if rss_bytes.is_none() || !has_execution_and_turn || has_delivery_proof => {
+            Err("resourceRefresh requires RSS and execution identity, without a delivery proof")
+        }
+        _ => Ok(()),
+    }
+}
+
+fn optional_resource_field<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
 /// Validate the fixed fields of an inbound signal envelope.
 pub fn validate_signal_envelope(env: &SignalEnvelope) -> Result<(), String> {
     if env.v != PROTOCOL_VERSION {
@@ -300,6 +330,27 @@ pub fn validate_signal_envelope(env: &SignalEnvelope) -> Result<(), String> {
             "invalid runtime message kind {:?} (expected \"signal\")",
             env.kind
         ));
+    }
+    if let WireSignal::AgentStateChanged {
+        execution_generation,
+        spawn_incarnation_id,
+        turn_epoch,
+        started_delivery_id,
+        rss_bytes,
+        cpu_percent,
+        resource_refresh,
+        ..
+    } = &env.signal
+    {
+        validate_agent_resource_sample(
+            *rss_bytes,
+            *cpu_percent,
+            *resource_refresh,
+            execution_generation.is_some()
+                && spawn_incarnation_id.is_some()
+                && turn_epoch.is_some(),
+            started_delivery_id.is_some(),
+        )?;
     }
     match &env.signal {
         WireSignal::ToolchainsInstallStarted(started) => {
@@ -2241,6 +2292,31 @@ pub enum WireSignal {
         /// `SendInput` — absent on every ordinary transition.
         #[serde(rename = "startedDeliveryId", skip_serializing_if = "Option::is_none")]
         started_delivery_id: Option<String>,
+        /// Deploy the accepting control plane and migration everywhere first.
+        /// Before downgrading either side, quiesce producers and drain enriched
+        /// entries with both sides still able to interpret these fields.
+        #[serde(
+            default,
+            rename = "rssBytes",
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "optional_resource_field"
+        )]
+        rss_bytes: Option<u64>,
+        #[serde(
+            default,
+            rename = "cpuPercent",
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "optional_resource_field"
+        )]
+        cpu_percent: Option<f64>,
+        /// Apply only the resource sample, not the accompanying state.
+        #[serde(
+            default,
+            rename = "resourceRefresh",
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "optional_resource_field"
+        )]
+        resource_refresh: Option<bool>,
     },
     InputSent {
         #[serde(rename = "agentId")]
@@ -3335,6 +3411,9 @@ pub fn signal_to_wire(signal: &Signal, state_order: Option<StateStreamOrder>) ->
             spawn_incarnation_id,
             turn_epoch,
             started_delivery_id,
+            rss_bytes,
+            cpu_percent,
+            resource_refresh,
         } => {
             let order = state_order.expect("AgentStateChanged requires state stream order");
             WireSignal::AgentStateChanged {
@@ -3346,6 +3425,9 @@ pub fn signal_to_wire(signal: &Signal, state_order: Option<StateStreamOrder>) ->
                 spawn_incarnation_id: spawn_incarnation_id.map(|id| id.to_string()),
                 turn_epoch: *turn_epoch,
                 started_delivery_id: started_delivery_id.clone(),
+                rss_bytes: *rss_bytes,
+                cpu_percent: *cpu_percent,
+                resource_refresh: *resource_refresh,
             }
         }
         Signal::InputDeliveryDropped {
@@ -7385,6 +7467,9 @@ mod tests {
                 provider_code: None,
                 error_message: None,
             },
+            rss_bytes: None,
+            cpu_percent: None,
+            resource_refresh: None,
         };
         let json = serde_json::to_value(&sig).unwrap();
         assert_eq!(json["state"]["newState"], "errored");
@@ -7426,6 +7511,9 @@ mod tests {
             turn_epoch: None,
             started_delivery_id: None,
             state: WireAgentState::Idle,
+            rss_bytes: None,
+            cpu_percent: None,
+            resource_refresh: None,
         };
         let json2 = serde_json::to_value(&sig2).unwrap();
         assert_eq!(json2["state"]["newState"], "idle");
@@ -7444,6 +7532,9 @@ mod tests {
             state: WireAgentState::Working {
                 activity: Some(WireWorkingActivity::Subagent("Exploring codebase".into())),
             },
+            rss_bytes: None,
+            cpu_percent: None,
+            resource_refresh: None,
         };
         let json3 = serde_json::to_value(&sig3).unwrap();
         assert_eq!(json3["state"]["newState"], "working");
@@ -7460,6 +7551,9 @@ mod tests {
             turn_epoch: None,
             started_delivery_id: None,
             state: WireAgentState::Working { activity: None },
+            rss_bytes: None,
+            cpu_percent: None,
+            resource_refresh: None,
         };
         let json4 = serde_json::to_value(&sig4).unwrap();
         assert_eq!(json4["state"]["newState"], "working");
@@ -7477,6 +7571,9 @@ mod tests {
             state: WireAgentState::Working {
                 activity: Some(WireWorkingActivity::Compacting),
             },
+            rss_bytes: None,
+            cpu_percent: None,
+            resource_refresh: None,
         };
         let json5 = serde_json::to_value(&sig5).unwrap();
         assert_eq!(json5["state"]["newState"], "working");
@@ -7913,6 +8010,26 @@ mod tests {
     }
 
     #[test]
+    fn agent_state_resource_sample_rejects_nonfinite_cpu_before_serializing() {
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.5] {
+            let signal = Signal::AgentStateChanged {
+                agent_id: AgentId::new("41"),
+                execution_generation: Some(7),
+                new_state: AgentState::Idle,
+                spawn_incarnation_id: Some(test_uuid(5)),
+                turn_epoch: Some(4),
+                started_delivery_id: None,
+                rss_bytes: Some(4096),
+                cpu_percent: Some(value),
+                resource_refresh: Some(true),
+            };
+            assert!(signal.validate_durable_execution_identity().is_err());
+            let envelope = signal_to_wire(&signal).into_envelope(test_uuid(6));
+            assert!(validate_signal_envelope(&envelope).is_err());
+        }
+    }
+
+    #[test]
     fn agent_artifact_signal_requires_present_id() {
         let mut raw = serde_json::json!({
             "type": "AgentArtifact",
@@ -7936,6 +8053,9 @@ mod tests {
             spawn_incarnation_id: None,
             turn_epoch: None,
             started_delivery_id: None,
+            rss_bytes: None,
+            cpu_percent: None,
+            resource_refresh: None,
         };
         let wire = signal_to_wire(&signal);
         match wire {
@@ -8277,6 +8397,9 @@ mod tests {
             spawn_incarnation_id: Some(incarnation),
             turn_epoch: Some(11),
             started_delivery_id: None,
+            rss_bytes: None,
+            cpu_percent: None,
+            resource_refresh: None,
         });
         let json = serde_json::to_value(wire).unwrap();
         assert_eq!(

@@ -2378,6 +2378,9 @@ async fn publish_state(
             spawn_incarnation_id: crate::engine::signal_identity(status_tx).0,
             turn_epoch: Some(crate::engine::signal_identity(status_tx).1),
             started_delivery_id,
+            rss_bytes: None,
+            cpu_percent: None,
+            resource_refresh: None,
         })
         .await;
 
