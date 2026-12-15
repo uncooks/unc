@@ -1,7 +1,19 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { normalizeBranchName } from "@/lib/git-ref";
 import type { AppDb } from "@/server/db/client";
-import { accountKeys } from "@/server/db/schema";
+import {
+  assertAccountNotDeleting,
+  lockAccountDeletionAuthority,
+} from "@/server/db/account-deletion-authority";
+import {
+  accountIntegrations,
+  accountKeys,
+  members,
+  projectGitRemotes,
+  secrets,
+} from "@/server/db/schema";
+import { assertRuntimeIoOutsideTransaction } from "@/server/db/transaction-scope";
+import { SECRET_NAMES } from "@/server/kbs/secret-names";
 import type { Tx } from "@/server/task-state/tx";
 import { coverageSource } from "./connection";
 import { CoverageChangedError } from "./coverage-changed-error";
@@ -12,6 +24,10 @@ import {
   type GitActor,
 } from "./credentials";
 import { GitProviderError, ProjectRepositoryMismatchError } from "./errors";
+import {
+  lockGithubAppCredentialGeneration,
+  readGithubAppCredentialGeneration,
+} from "./github-app/config";
 import { resolveLinkedUserPushCredential } from "./linked-user";
 import { narrowsPatMembership } from "./pat-verification";
 import { RuntimeGitProvider } from "./provider";
@@ -24,7 +40,14 @@ import {
   type RemoteRef,
   type SetupRequest,
 } from "./remote-connection";
-import { repositoryCoordinates, sameRepositoryUrl } from "./repo-url";
+import { repositoryCoordinates } from "./repo-url";
+import {
+  historicalRepositoryCoordinates,
+  matchesRepositoryRoute,
+  readTaskPinnedRepository,
+  recordRepositoryObservationsInTransaction,
+  type RepositoryObservation,
+} from "./repository-conflict";
 import { assertUserCredentialFence } from "./user-credential-fence";
 
 async function issue(
@@ -193,10 +216,14 @@ interface VerifiedSetup {
   anchor: RemoteAnchor;
   kid: string;
   deadline: number;
+  started: number;
   repoId: string;
   defaultBranch: string;
+  observation: RepositoryObservation;
+  appGeneration: string | null;
 }
 const proofs = new WeakMap<object, VerifiedSetup>();
+const SETUP_PROOF_TTL_MS = 120_000;
 
 // Only account PAT refresh publishes membership changes for readiness and later issuance.
 function checkPatMembership(anchor: RemoteAnchor, observed: string | null) {
@@ -213,39 +240,180 @@ function checkPatMembership(anchor: RemoteAnchor, observed: string | null) {
     );
 }
 
-/** @public Server-owned handle; never reconstruct verification from browser fields. */
-export async function probeRemote(db: AppDb, request: SetupRequest) {
+function exactObservation(
+  anchor: RemoteAnchor,
+  observed: {
+    gitProvider: RepositoryObservation["gitProvider"];
+    repoUrl?: string;
+    repoId?: string | null;
+  },
+): RepositoryObservation | null {
+  if (
+    !observed.repoUrl?.startsWith("https://") ||
+    !observed.repoId ||
+    !/^[1-9][0-9]{0,19}$/.test(observed.repoId)
+  )
+    return null;
+  const route = repositoryCoordinates(anchor.repoUrl);
+  const observation = {
+    gitProvider: observed.gitProvider,
+    repoUrl: observed.repoUrl,
+    repoId: observed.repoId,
+  };
+  return matchesRepositoryRoute(route, observation) ? observation : null;
+}
+
+async function settleSetupObservation(
+  db: AppDb,
+  anchor: RemoteAnchor,
+  credential: ResolvedGitCredential,
+  observation: RepositoryObservation,
+  appGeneration: string | null,
+  deadline: number,
+  started: number,
+) {
+  const { accountId, integrationId, installationId, kind, slot } = anchor;
+  await db.transaction(async (tx) => {
+    assertAccountNotDeleting(await lockAccountDeletionAuthority(tx, accountId, "share"));
+    if (kind === "github_app" && (await lockGithubAppCredentialGeneration(tx)) !== appGeneration)
+      throw new CoverageChangedError();
+    const [key] = await tx
+      .select({ id: accountKeys.id })
+      .from(accountKeys)
+      .where(
+        and(
+          eq(accountKeys.accountId, accountId),
+          eq(accountKeys.id, credential.envelope.kid),
+          sql`${accountKeys.status} IN ('active', 'retiring') AND ${accountKeys.retireRequestedAt} IS NULL`,
+        ),
+      )
+      .for("share");
+    if (!key) throw new CoverageChangedError();
+    const [integration] = await tx
+      .select({ externalId: accountIntegrations.externalId })
+      .from(accountIntegrations)
+      .where(
+        and(
+          eq(accountIntegrations.id, integrationId),
+          eq(accountIntegrations.accountId, accountId),
+          eq(accountIntegrations.provider, kind === "pat" ? "git_pat" : kind),
+        ),
+      )
+      .for("share");
+    if (!integration || (kind === "github_app" && integration.externalId !== installationId))
+      throw new CoverageChangedError();
+    if (slot) {
+      const expectedName = kind === "pat" ? SECRET_NAMES.gitPatToken : SECRET_NAMES.gitlabBotToken;
+      const envelope = credential.envelope;
+      const [stored] = await tx
+        .select({ id: secrets.id })
+        .from(secrets)
+        .where(
+          and(
+            eq(secrets.id, slot.secretId),
+            eq(secrets.accountId, accountId),
+            eq(secrets.scope, "account"),
+            eq(secrets.scopeId, integrationId),
+            eq(secrets.name, expectedName),
+            eq(secrets.kid, slot.kid),
+            eq(secrets.ciphertext, `${envelope.enc}.${envelope.ct}`),
+            eq(secrets.bindPurpose, envelope.bind.purpose),
+            eq(secrets.bindTarget, envelope.bind.target),
+            eq(secrets.bindLabel, envelope.bind.label),
+            sql`to_char(${secrets.updatedAt} AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') = ${slot.updatedAt}`,
+          ),
+        )
+        .for("share");
+      if (!stored || envelope.kid !== slot.kid) throw new CoverageChangedError();
+    } else if (kind !== "github_app") {
+      throw new CoverageChangedError();
+    }
+    await recordRepositoryObservationsInTransaction(
+      tx,
+      accountId,
+      [observation],
+      async (locked) => {
+        if (
+          (await wallClockMs(locked)) >= deadline ||
+          performance.now() - started >= SETUP_PROOF_TTL_MS
+        )
+          throw new CoverageChangedError();
+      },
+    );
+  });
+}
+
+async function wallClockMs(tx: Tx) {
+  const { rows } = await tx.execute<{ nowMs: number }>(
+    sql`SELECT (extract(epoch from clock_timestamp()) * 1000)::float8 AS "nowMs"`,
+  );
+  return rows[0]?.nowMs ?? Infinity;
+}
+
+async function prepareRemoteProbe(db: AppDb, request: SetupRequest) {
+  assertRuntimeIoOutsideTransaction("ProviderOp");
+  const started = performance.now();
   const { anchor, nowMs } = await requireRemoteSelection(db, request);
-  let deadline = nowMs + 120_000;
-  let kid = "";
+  const appGeneration =
+    anchor.kind === "github_app" ? await readGithubAppCredentialGeneration(db) : null;
+  const observationDeadline = nowMs + SETUP_PROOF_TTL_MS;
+  let deadline = observationDeadline;
+  let credentialUsed: ResolvedGitCredential | undefined;
   const runtime = provider(db, anchor, (credential) => {
-    kid = credential.envelope.kid;
+    credentialUsed = credential;
     if (credential.expiresAt) deadline = Math.min(deadline, credential.expiresAt.getTime());
   });
-  const { repoId, gitProvider, defaultBranch } = await runtime.probe();
-  const branch = normalizeBranchName(defaultBranch);
-  if (
-    !repoId ||
-    !/^[1-9][0-9]{0,19}$/.test(repoId) ||
-    gitProvider !== anchor.provider ||
-    (anchor.forgeRepoId !== null && anchor.forgeRepoId !== repoId) ||
-    !branch.ok ||
-    branch.value !== defaultBranch
-  )
-    throw new ProjectRepositoryMismatchError();
-  if (anchor.kind !== "github_app") {
-    const proof = await runtime.verifyGitPatRepository(repoId);
+  const settle = async (observation: RepositoryObservation | null) => {
+    if (!observation) return;
+    if (!credentialUsed) throw new CoverageChangedError();
+    await settleSetupObservation(
+      db,
+      anchor,
+      credentialUsed,
+      observation,
+      appGeneration,
+      observationDeadline,
+      started,
+    );
+  };
+
+  let metadata: Awaited<ReturnType<RuntimeGitProvider["probeRepositoryIdentity"]>> | undefined;
+  let metadataError: unknown;
+  try {
+    metadata = await runtime.probeRepositoryIdentity();
+  } catch (error) {
+    // When the admitted credential is already pinned, a failed branch probe
+    // must not suppress a separately authenticated exact repository fact.
+    if (anchor.kind === "github_app" || !anchor.forgeRepoId) throw error;
+    metadataError = error;
+  }
+  let observation: RepositoryObservation | null;
+  if (anchor.kind === "github_app") {
+    observation = metadata
+      ? (("denied" in metadata
+          ? metadata.repositoryObservation &&
+            exactObservation(anchor, metadata.repositoryObservation)
+          : exactObservation(anchor, metadata)) ?? null)
+      : null;
+    await settle(observation);
+  } else {
+    const expected =
+      anchor.forgeRepoId ?? (metadata && !("denied" in metadata) ? metadata.repoId : null);
+    if (!expected || !/^[1-9][0-9]{0,19}$/.test(expected))
+      throw new ProjectRepositoryMismatchError();
+    const proof = await runtime.verifyGitPatRepository(expected);
     if ("denied" in proof) {
-      if (proof.denied === "membership_expired" && proof.repoId === repoId)
+      if (proof.repositoryObservation)
+        await settle(exactObservation(anchor, proof.repositoryObservation));
+      if (proof.denied === "membership_expired" && proof.repoId === expected)
         checkPatMembership(anchor, proof.membershipExpiresAt);
       throw new CoverageChangedError();
     }
+    observation = exactObservation(anchor, proof);
+    await settle(observation);
     if (
-      proof.gitProvider !== gitProvider ||
-      proof.repoId !== repoId ||
-      repositoryCoordinates(proof.repoUrl).origin !==
-        repositoryCoordinates(anchor.repoUrl).origin ||
-      !sameRepositoryUrl(proof.repoUrl, anchor.repoUrl, gitProvider) ||
+      !observation ||
+      proof.repoId !== expected ||
       (anchor.grant &&
         (proof.owner.userId !== anchor.grant.userId ||
           proof.membershipExpiresAt !== anchor.grant.expiry))
@@ -255,13 +423,41 @@ export async function probeRemote(db: AppDb, request: SetupRequest) {
     for (const limit of [proof.expiresAt, proof.membershipExpiresAt])
       if (limit) deadline = Math.min(deadline, Date.parse(limit));
   }
+  if (metadataError !== undefined) throw metadataError;
+  if (!metadata || "denied" in metadata || !observation || !credentialUsed)
+    throw new ProjectRepositoryMismatchError();
+  const { repoId, gitProvider, defaultBranch } = metadata;
+  const branch = normalizeBranchName(defaultBranch);
+  if (
+    observation.repoId !== repoId ||
+    gitProvider !== observation.gitProvider ||
+    (anchor.forgeRepoId !== null && anchor.forgeRepoId !== repoId) ||
+    !branch.ok ||
+    branch.value !== defaultBranch
+  )
+    throw new ProjectRepositoryMismatchError();
   const result = Object.freeze({
     repoUrl: anchor.repoUrl,
     gitProvider,
-    forgeRepoId: repoId,
+    forgeRepoId: observation.repoId,
     defaultBranch,
   });
-  proofs.set(result, { anchor, kid, deadline, repoId, defaultBranch });
+  proofs.set(result, {
+    anchor,
+    kid: credentialUsed.envelope.kid,
+    deadline,
+    started,
+    repoId: observation.repoId,
+    defaultBranch,
+    observation,
+    appGeneration,
+  });
+  return result;
+}
+
+/** @public Server-owned handle; never reconstruct verification from browser fields. */
+export async function probeRemote(db: AppDb, request: SetupRequest) {
+  const result = await prepareRemoteProbe(db, request);
   await db.transaction((tx) => confirmRemoteProbe(tx, request, result));
   return result;
 }
@@ -271,6 +467,7 @@ export async function confirmRemoteProbe(
   tx: Tx,
   request: SetupRequest,
   handle: Awaited<ReturnType<typeof probeRemote>>,
+  options: { nonWaiting?: true } = {},
 ) {
   const proof = proofs.get(handle);
   if (!proof) throw new CoverageChangedError();
@@ -282,7 +479,18 @@ export async function confirmRemoteProbe(
     repo.repoUrl !== anchor.repoUrl
   )
     throw new CoverageChangedError();
-  await lockRemoteCoverage(tx, anchor.accountId);
+  const locks = { noWait: options.nonWaiting };
+  // Match observation writers: account, App generation, integration/keys,
+  // then project and remote. A link read never waits for a concurrent writer.
+  assertAccountNotDeleting(
+    await lockAccountDeletionAuthority(tx, anchor.accountId, "update", locks),
+  );
+  if (
+    anchor.kind === "github_app" &&
+    (await lockGithubAppCredentialGeneration(tx, locks)) !== proof.appGeneration
+  )
+    throw new CoverageChangedError();
+  await lockRemoteCoverage(tx, anchor.accountId, undefined, options.nonWaiting);
   const [key] = await tx
     .select({ status: accountKeys.status, retire: accountKeys.retireRequestedAt })
     .from(accountKeys)
@@ -291,8 +499,106 @@ export async function confirmRemoteProbe(
     !key ||
     key.status === "retired" ||
     key.retire ||
-    (await finishRemoteFence(tx, anchor, repoId, "attach")) >= deadline
+    (await finishRemoteFence(tx, anchor, repoId, options.nonWaiting ? "read" : "attach")) >=
+      deadline ||
+    performance.now() - proof.started >= SETUP_PROOF_TTL_MS
   )
     throw new CoverageChangedError();
   return { ...repo, defaultBranch, forgeRepoId: repoId };
+}
+
+async function recoveryMembership(db: AppDb | Tx, accountId: string, userId: string, tx?: Tx) {
+  const query = db
+    .select({ id: members.id, role: members.role })
+    .from(members)
+    .where(and(eq(members.organizationId, accountId), eq(members.userId, userId)));
+  const [row] = tx ? await query.for("share", { noWait: true }) : await query;
+  if (!row || (row.role !== "admin" && row.role !== "owner")) throw new CoverageChangedError();
+  return row.id;
+}
+
+/** Reverify one exact marked remote; a regular setup proof never clears a conflict. */
+export async function recoverRemoteRepository(db: AppDb, ref: RemoteRef & { actorUserId: string }) {
+  const { accountId, projectId, remoteId, actorUserId } = ref;
+  const memberId = await recoveryMembership(db, accountId, actorUserId);
+  const ownership = and(
+    eq(projectGitRemotes.id, remoteId),
+    eq(projectGitRemotes.accountId, accountId),
+    eq(projectGitRemotes.projectId, projectId),
+    eq(projectGitRemotes.state, "attached"),
+  );
+  const [start] = await db.select().from(projectGitRemotes).where(ownership);
+  if (!start?.forgeRepoId || !start.repositoryConflictRevision) throw new CoverageChangedError();
+  const revision = start.repositoryConflictRevision;
+  const request = { accountId, projectId, repoUrl: start.repoUrl };
+  const handle = await prepareRemoteProbe(db, request);
+  const proof = proofs.get(handle);
+  if (
+    !proof ||
+    proof.repoId !== start.forgeRepoId ||
+    !matchesRepositoryRoute(start, proof.observation)
+  )
+    throw new CoverageChangedError();
+
+  await db.transaction(async (tx) => {
+    assertAccountNotDeleting(
+      await lockAccountDeletionAuthority(tx, accountId, "update", { noWait: true }),
+    );
+    if ((await recoveryMembership(tx, accountId, actorUserId, tx)) !== memberId)
+      throw new CoverageChangedError();
+    await confirmRemoteProbe(tx, request, handle, { nonWaiting: true });
+    const [remote] = await tx
+      .select()
+      .from(projectGitRemotes)
+      .where(ownership)
+      .for("no key update", { noWait: true });
+    if (
+      !remote ||
+      remote.repositoryConflictRevision !== revision ||
+      remote.forgeRepoId !== proof.repoId ||
+      !matchesRepositoryRoute(remote, start) ||
+      !matchesRepositoryRoute(remote, proof.observation) ||
+      (await wallClockMs(tx)) >= proof.deadline
+    )
+      throw new CoverageChangedError();
+    await tx
+      .update(projectGitRemotes)
+      .set({ repositoryConflictRevision: null })
+      .where(and(ownership, eq(projectGitRemotes.repositoryConflictRevision, revision)));
+  });
+}
+
+/** Caller has already authorized reading the historical owner's task/artifact. */
+export async function currentHistoricalRepositorySource(
+  db: AppDb,
+  target: { accountId: string; projectId: string; taskId: string },
+  frozen: RepositoryObservation,
+): Promise<RepositoryObservation | null> {
+  try {
+    const remote = await readTaskPinnedRepository(db, target);
+    if (
+      !remote ||
+      remote.repositoryConflictRevision !== null ||
+      remote.forgeRepoId !== frozen.repoId ||
+      !matchesRepositoryRoute(remote, frozen)
+    )
+      return null;
+    const request = {
+      accountId: target.accountId,
+      projectId: target.projectId,
+      repoUrl: remote.repoUrl,
+    };
+    const handle = await prepareRemoteProbe(db, request);
+    const proof = proofs.get(handle);
+    if (!proof) return null;
+    return await db.transaction(async (tx) => {
+      await confirmRemoteProbe(tx, request, handle, { nonWaiting: true });
+      const current = await readTaskPinnedRepository(tx, target, { lock: "nowait" });
+      if (current?.id !== remote.id || (await wallClockMs(tx)) >= proof.deadline) return null;
+      return historicalRepositoryCoordinates(current, frozen, proof.observation);
+    });
+  } catch {
+    // Refusal, unavailable proof and contention all leave history intact.
+    return null;
+  }
 }
