@@ -249,7 +249,7 @@ async function handleRepositoryLineageProbeInner(
   )
     return { outcome: "failed", error: "repository lineage publication binding unavailable" };
   const publication = EFFECT_INTENT_SPECS.result_publish.payloadSchema.safeParse(binding.payload);
-  const operation = binding?.operation;
+  const operation = binding.operation;
   const request = operation?.prEvidence?.request;
   const fromExecution = executionGitRepository(owner.agent?.executionRepo ?? null);
   const sameExecution = publication.success
