@@ -18,6 +18,9 @@ mod codex_live;
 #[path = "support/execution_identity.rs"]
 mod execution_identity;
 
+#[path = "support/repo_owner.rs"]
+mod repo_owner;
+
 use std::time::Duration;
 
 use codex_live::{codex_model, live_enabled, CodexHome, LiveEngine};
@@ -125,6 +128,7 @@ async fn codex_worktree_lifecycle() {
         mcp: McpConfig::default(),
         git: Some(GitConfig {
             repo_url: repo_url.clone(),
+            verified_owner: repo_owner::local(),
             git_token: Default::default(),
             auth_scheme: None,
             worktree: WorktreeKind::Branch {

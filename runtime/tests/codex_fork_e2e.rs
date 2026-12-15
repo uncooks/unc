@@ -5,6 +5,9 @@
 #[path = "support/codex_live.rs"]
 mod codex_live;
 
+#[path = "support/repo_owner.rs"]
+mod repo_owner;
+
 use std::time::Duration;
 
 use codex_live::{codex_model, live_enabled, CodexHome, LiveEngine};
@@ -79,6 +82,7 @@ async fn next_matching(
 fn git(repo_url: &str, branch: &str) -> GitConfig {
     GitConfig {
         repo_url: repo_url.into(),
+        verified_owner: repo_owner::local(),
         git_token: Default::default(),
         auth_scheme: None,
         worktree: WorktreeKind::Branch {
