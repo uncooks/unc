@@ -18,7 +18,7 @@ vi.mock("@/server/runtime/connection", async (importOriginal) => {
         runtimeId,
         connectionId: "test-runtime",
         activeConnectionSeq: 1,
-        assertHeld: async () => {},
+        assertHeld: () => Promise.resolve(),
         runFenced: (db, callback) => db.transaction(callback),
       }) satisfies import("@/server/runtime/session-authority").SessionAuthority,
   };
