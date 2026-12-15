@@ -318,6 +318,7 @@ it("persists explicit goal consent at setup save, freezes the source, and revoke
       },
     });
     const granted = await read();
+    expect(granted.row.cardChangeSeq).not.toBe(before.row.cardChangeSeq);
     expect(granted.recipe).toMatchObject({
       branch: "topic",
       defaultBranch: "main",

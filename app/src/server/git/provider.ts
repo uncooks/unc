@@ -1,3 +1,4 @@
+import { remoteAnchorSchema } from "./remote-credential-contract";
 import { TRPCError } from "@trpc/server";
 import {
   baseBranchProvisionPayloadSchema,
@@ -66,7 +67,6 @@ import { resolveProjectRepositoryId } from "@/server/git/connection";
 import { CoverageChangedError } from "@/server/git/connection";
 import { WebhookRegistrationChangedError } from "@/server/git/errors";
 import {
-  remoteAnchorSchema,
   lockRemoteCoverage,
   finishRemoteFence,
   type RemoteAnchor,

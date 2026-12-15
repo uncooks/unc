@@ -13,6 +13,7 @@ import {
 } from "@/server/git/task-repository";
 import type { VerifiedRepositoryOwner } from "@/server/git/verified-repository-owner";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
+import { registerTaskCardUpsert } from "./card-cursor";
 import type { Tx } from "./tx";
 
 type Goal = typeof tasks.$inferSelect;
@@ -79,8 +80,11 @@ export async function saveGoalBaseProvisionIntent(
       message: "Only a standalone goal in setup can authorize creating a base branch",
     });
 
-  if (request.kind === "revoke")
-    return revokeGoalBaseProvisionIntent(tx, lockedGoal.id, actor.userId);
+  if (request.kind === "revoke") {
+    if (await revokeGoalBaseProvisionIntent(tx, lockedGoal.id, actor.userId))
+      advanceConsentRevision(tx, lockedGoal);
+    return;
+  }
 
   const selected = await readTaskExecutionRepository(tx, lockedGoal);
   if (
@@ -103,15 +107,29 @@ export async function saveGoalBaseProvisionIntent(
     branch: request.branch,
     sourceRef: request.sourceRef,
   });
+  advanceConsentRevision(tx, lockedGoal);
+}
+
+function advanceConsentRevision(tx: Tx, goal: Pick<Goal, "id" | "projectId">) {
+  // A grant or explicit revoke changes what a confirmation means even if its card text is unchanged.
+  registerTaskCardUpsert(
+    tx,
+    { taskId: goal.id, projectId: goal.projectId },
+    {
+      armDueWork: false,
+      touchUpdatedAt: false,
+    },
+  );
 }
 
 /** An actual selection edit invalidates consent, including a later A → B → A edit. */
 export async function revokeGoalBaseProvisionIntent(tx: Tx, taskId: string, userId?: string) {
   const [existing] = await latest(tx, taskId);
-  if (!existing) return;
+  if (!existing) return false;
   const parsed = goalBaseProvisionIntentSchema.safeParse(existing.payload);
-  if (parsed.success && parsed.data.intent.kind === "revoke") return;
+  if (parsed.success && parsed.data.intent.kind === "revoke") return false;
   await appendIntent(tx, taskId, userId ?? null, { kind: "revoke" });
+  return true;
 }
 
 async function appendIntent(

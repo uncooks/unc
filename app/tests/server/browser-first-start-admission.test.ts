@@ -199,7 +199,7 @@ describe("first-start durable admission", () => {
           capabilities: {
             events: null,
             appPermissions: null,
-            permissions: { metadata: "read", contents: "write" },
+            permissions: { metadata: "read", contents: "write", workflows: "write" },
             checkedAt: new Date().toISOString(),
           },
         },
@@ -293,6 +293,27 @@ describe("first-start durable admission", () => {
           ref: { ...owned, remoteId: b.id },
         }),
       );
+      expect(await db.select().from(taskEffects).where(eq(taskEffects.taskId, regularId))).toEqual(
+        [],
+      );
+      vi.mocked(checkSelectedBaseBranch).mockResolvedValue({ exists: true });
+      await expect(
+        executeCanonicalFirstStart(db, {
+          ...regularStart,
+          hooks: {
+            afterPromptPreparation: async () => {
+              await commitSetupTaskEdit(db, {
+                projectId: s.projectId,
+                taskId: regularId,
+                remoteId: a.id,
+                baseBranch: "topic",
+                expectedCardChangeSeq: regularStart.task.cardChangeSeq ?? undefined,
+                projectSupportsDeliverable: () => true,
+              });
+            },
+          },
+        }),
+      ).rejects.toThrow(/changed before first start/);
       expect(await db.select().from(taskEffects).where(eq(taskEffects.taskId, regularId))).toEqual(
         [],
       );

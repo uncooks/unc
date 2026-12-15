@@ -31,7 +31,7 @@ export const goalBaseProvisionIntentSchema = z
   .refine(({ actorId, intent }) => intent.kind === "revoke" || actorId !== null);
 export type GoalBaseProvisionIntent = z.infer<typeof goalBaseProvisionIntentSchema>;
 
-export const boundProvisionWitnessSchema = z.strictObject({
+const boundProvisionWitnessSchema = z.strictObject({
   remoteId: z.string().min(1),
   repositoryOwner,
   intentEventId: z.string().min(1),

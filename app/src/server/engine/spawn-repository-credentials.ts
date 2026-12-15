@@ -1,3 +1,4 @@
+import { executionFetchCredentialWitnessSchema } from "@/server/git/remote-credential-contract";
 import type { RuntimeSpawnAttempt } from "@/server/task-state/effects/runtime-spawn-contract";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
@@ -12,7 +13,6 @@ import type { GitConfigInput, LinkedRepoInput } from "@/server/runtime/commands"
 import { SessionSupersededError } from "@/server/runtime/session-authority";
 import {
   assertExecutionCredentialFences,
-  executionFetchCredentialWitnessSchema,
   renewExecutionFetchCredential,
   restoreExecutionFetchCredential,
 } from "@/server/git/remote-credentials";
@@ -61,13 +61,15 @@ export function spawnRepoExpiry(repo: GitConfigInput | LinkedRepoInput): SpawnRe
       witness: repo.remoteCredential,
       envelope: repo.gitToken,
       owner: repo.verifiedOwner,
-      ...("defaultBranch" in repo ? { linkedBranch: repo.defaultBranch, linkedDirectory: repo.dirName } : {}),
+      ...("defaultBranch" in repo
+        ? { linkedBranch: repo.defaultBranch, linkedDirectory: repo.dirName }
+        : {}),
     },
   });
 }
 
 export function spawnCredentialAccounts(expiries: readonly SpawnRepoExpiry[]) {
-  return expiries.flatMap(({ remote }) => remote ? [{ anchor: remote.witness.anchor }] : []);
+  return expiries.flatMap(({ remote }) => (remote ? [{ anchor: remote.witness.anchor }] : []));
 }
 
 export function hasBoundMainCredential(expiries: readonly SpawnRepoExpiry[]) {
@@ -78,21 +80,30 @@ export function isBoundLinkedCredential(
   expiries: readonly SpawnRepoExpiry[],
   repo: LinkedRepoOwner,
 ) {
-  return expiries.some(({ remote }) =>
-    remote?.linkedBranch !== undefined &&
-    remote.linkedBranch === repo.defaultBranch && remote.linkedDirectory === repo.dirName &&
-    remote.witness.anchor.projectId === repo.credentialProjectId &&
-    remote.witness.transportUrl === repo.repoUrl && gitOwnersMatch(remote.owner, repo.verifiedOwner),
+  return expiries.some(
+    ({ remote }) =>
+      remote?.linkedBranch !== undefined &&
+      remote.linkedBranch === repo.defaultBranch &&
+      remote.linkedDirectory === repo.dirName &&
+      remote.witness.anchor.projectId === repo.credentialProjectId &&
+      remote.witness.transportUrl === repo.repoUrl &&
+      gitOwnersMatch(remote.owner, repo.verifiedOwner),
   );
 }
 
 async function lockScopedLink(tx: Tx, hostId: string, projectId: string, accountId: string) {
   if (hostId === projectId) return;
-  const [link] = await tx.select({ id: projectLinks.id }).from(projectLinks).where(and(
-    eq(projectLinks.sourceProjectId, hostId),
-    eq(projectLinks.targetProjectId, projectId),
-    eq(projectLinks.accountId, accountId),
-  )).for("share");
+  const [link] = await tx
+    .select({ id: projectLinks.id })
+    .from(projectLinks)
+    .where(
+      and(
+        eq(projectLinks.sourceProjectId, hostId),
+        eq(projectLinks.targetProjectId, projectId),
+        eq(projectLinks.accountId, accountId),
+      ),
+    )
+    .for("share");
   if (!link) throw new SessionSupersededError("Spawn repository scope link changed");
 }
 
@@ -100,7 +111,8 @@ function assertExpiryMatchesWitness(expiry: SpawnRepoExpiry, remote: SpawnRemote
   if (
     expiry.expiresAt !== remote.witness.expiresAt ||
     expiry.repoUrl !== credentialRepoIdentity(remote.witness.transportUrl)
-  ) throw new SessionSupersededError("Spawn credential evidence changed");
+  )
+    throw new SessionSupersededError("Spawn credential evidence changed");
 }
 
 export async function assertSpawnRepositoryCredentials(
@@ -120,15 +132,23 @@ export async function assertSpawnRepositoryCredentials(
         throw new SessionSupersededError("Bound spawn repository credential is missing");
       const { remote } = entry;
       assertExpiryMatchesWitness(entry, remote);
-      assertSpawnGitExecution({
-        credentialProjectId: remote.witness.anchor.projectId,
-        repoUrl: remote.witness.transportUrl,
-        verifiedOwner: remote.owner,
-      }, snapshot);
+      assertSpawnGitExecution(
+        {
+          credentialProjectId: remote.witness.anchor.projectId,
+          repoUrl: remote.witness.transportUrl,
+          verifiedOwner: remote.owner,
+        },
+        snapshot,
+      );
       await lockScopedLink(tx, task.projectId, snapshot.projectId, target.project.accountId);
-      credentials.push(restoreExecutionFetchCredential(
-        target.pinnedRepository, remote.witness, remote.envelope, remote.witness.transportUrl,
-      ));
+      credentials.push(
+        restoreExecutionFetchCredential(
+          target.pinnedRepository,
+          remote.witness,
+          remote.envelope,
+          remote.witness.transportUrl,
+        ),
+      );
     } else if (hasBoundMainCredential(bound)) {
       throw new SessionSupersededError("Spawn repository no longer has a verified bound route");
     }
@@ -153,35 +173,49 @@ export async function assertSpawnRepositoryCredentials(
       readOnly: true,
     });
     if (!target.pinnedRepository || target.project.slug !== remote.linkedDirectory)
-      throw new SessionSupersededError("Linked spawn repository no longer has a verified bound route or directory");
+      throw new SessionSupersededError(
+        "Linked spawn repository no longer has a verified bound route or directory",
+      );
     await lockScopedLink(tx, task.projectId, target.project.id, target.project.accountId);
-    credentials.push(restoreExecutionFetchCredential(
-      target.pinnedRepository, remote.witness, remote.envelope, remote.witness.transportUrl,
-    ));
+    credentials.push(
+      restoreExecutionFetchCredential(
+        target.pinnedRepository,
+        remote.witness,
+        remote.envelope,
+        remote.witness.transportUrl,
+      ),
+    );
   }
   await assertExecutionCredentialFences(tx, credentials);
 }
 
 export async function assertLegacyLinkedSpawnAllowed(tx: Tx, projectId?: string) {
-  if (!projectId || taskRepositoryExecutionEnabled() || await projectHasRepositoryRows(tx, projectId))
+  if (
+    !projectId ||
+    taskRepositoryExecutionEnabled() ||
+    (await projectHasRepositoryRows(tx, projectId))
+  )
     throw new SessionSupersededError("Linked spawn repository requires bound credential evidence");
 }
 
-export function restoreSpawnRepoCredential(
-  target: AgentExecutionTarget,
-  expiry: SpawnRepoExpiry,
-) {
+export function restoreSpawnRepoCredential(target: AgentExecutionTarget, expiry: SpawnRepoExpiry) {
   const { remote } = spawnRepoExpirySchema.parse(expiry);
   if (!target.pinnedRepository || !remote)
     throw new SessionSupersededError("Original bound spawn credential is missing");
   assertExpiryMatchesWitness(expiry, remote);
-  assertSpawnGitExecution({
-    credentialProjectId: remote.witness.anchor.projectId,
-    repoUrl: remote.witness.transportUrl,
-    verifiedOwner: remote.owner,
-  }, target.snapshot);
+  assertSpawnGitExecution(
+    {
+      credentialProjectId: remote.witness.anchor.projectId,
+      repoUrl: remote.witness.transportUrl,
+      verifiedOwner: remote.owner,
+    },
+    target.snapshot,
+  );
   return restoreExecutionFetchCredential(
-    target.pinnedRepository, remote.witness, remote.envelope, remote.witness.transportUrl,
+    target.pinnedRepository,
+    remote.witness,
+    remote.envelope,
+    remote.witness.transportUrl,
   );
 }
 
@@ -192,25 +226,37 @@ export async function renewSpawnRepoCredential(
 ) {
   if (!target.pinnedRepository)
     throw new SessionSupersededError("Original bound spawn repository is missing");
-  return renewExecutionFetchCredential(db, target.pinnedRepository, restoreSpawnRepoCredential(target, expiry));
+  return renewExecutionFetchCredential(
+    db,
+    target.pinnedRepository,
+    restoreSpawnRepoCredential(target, expiry),
+  );
 }
 
 export async function readSpawnReissueExpiries(db: AppDb, attempt: RuntimeSpawnAttempt) {
   const root = attempt.credentialReissueRoot;
   if (!root || !attempt.credentialReissueRepo || root === attempt.commandId)
     throw new SessionSupersededError("Credential reissue owner is missing");
-  const [original] = await db.select().from(spawnCredentialWitnesses).where(and(
-    eq(spawnCredentialWitnesses.commandId, root),
-    eq(spawnCredentialWitnesses.rootCommandId, root),
-    eq(spawnCredentialWitnesses.effectId, attempt.effectId),
-    eq(spawnCredentialWitnesses.taskId, attempt.taskId),
-    eq(spawnCredentialWitnesses.agentId, attempt.agentId),
-    eq(spawnCredentialWitnesses.runtimeId, attempt.runtimeId),
-    eq(spawnCredentialWitnesses.generation, attempt.executionGeneration),
-    eq(spawnCredentialWitnesses.reissued, true),
-  ));
-  if (!original || original.incarnation === attempt.spawnIncarnationId ||
-      !attributedCredentialExpired(original.repoExpiries, attempt.credentialReissueRepo))
+  const [original] = await db
+    .select()
+    .from(spawnCredentialWitnesses)
+    .where(
+      and(
+        eq(spawnCredentialWitnesses.commandId, root),
+        eq(spawnCredentialWitnesses.rootCommandId, root),
+        eq(spawnCredentialWitnesses.effectId, attempt.effectId),
+        eq(spawnCredentialWitnesses.taskId, attempt.taskId),
+        eq(spawnCredentialWitnesses.agentId, attempt.agentId),
+        eq(spawnCredentialWitnesses.runtimeId, attempt.runtimeId),
+        eq(spawnCredentialWitnesses.generation, attempt.executionGeneration),
+        eq(spawnCredentialWitnesses.reissued, true),
+      ),
+    );
+  if (
+    !original ||
+    original.incarnation === attempt.spawnIncarnationId ||
+    !attributedCredentialExpired(original.repoExpiries, attempt.credentialReissueRepo)
+  )
     throw new SessionSupersededError("Original spawn credential evidence is missing");
   return spawnRepoExpiriesSchema.parse(original.repoExpiries);
 }
@@ -222,37 +268,41 @@ export async function restoreLinkedSpawnCredentials(
   expiries: readonly SpawnRepoExpiry[],
   failedRepo: string,
 ) {
-  return Promise.all(repos.map(async (repo) => {
-    const matches = expiries.filter(({ remote }) =>
-      remote?.linkedBranch === repo.defaultBranch &&
-      remote.linkedDirectory === repo.dirName &&
-      remote.witness.anchor.projectId === repo.credentialProjectId &&
-      remote.witness.transportUrl === repo.repoUrl,
-    );
-    const entry = matches[0];
-    if (!entry || matches.length !== 1 || !entry.remote)
-      throw new SessionSupersededError("Original linked spawn credential evidence is missing");
-    const { remote } = entry;
-    const target = await resolveStoredReadOnlyExecutionTarget(db, taskProjectId, {
-      kind: "git",
-      projectId: remote.witness.anchor.projectId,
-      repoUrl: repo.repoUrl,
-      effectiveRepoUrl: repo.repoUrl,
-      defaultBranch: repo.defaultBranch,
-      gitProvider: remote.owner.provider,
-      verifiedOwner: remote.owner,
-      readOnly: true,
-    });
-    assertSpawnGitExecution(repo, target.snapshot);
-    const credential = entry.repoUrl === failedRepo
-      ? await renewSpawnRepoCredential(db, target, entry)
-      : restoreSpawnRepoCredential(target, entry);
-    return {
-      ...repo,
-      remoteCredential: credential.witness,
-      gitToken: credential.envelope,
-      authScheme: credential.authScheme,
-      expiresAt: credential.expiresAt,
-    };
-  }));
+  return Promise.all(
+    repos.map(async (repo) => {
+      const matches = expiries.filter(
+        ({ remote }) =>
+          remote?.linkedBranch === repo.defaultBranch &&
+          remote.linkedDirectory === repo.dirName &&
+          remote.witness.anchor.projectId === repo.credentialProjectId &&
+          remote.witness.transportUrl === repo.repoUrl,
+      );
+      const entry = matches[0];
+      if (!entry || matches.length !== 1 || !entry.remote)
+        throw new SessionSupersededError("Original linked spawn credential evidence is missing");
+      const { remote } = entry;
+      const target = await resolveStoredReadOnlyExecutionTarget(db, taskProjectId, {
+        kind: "git",
+        projectId: remote.witness.anchor.projectId,
+        repoUrl: repo.repoUrl,
+        effectiveRepoUrl: repo.repoUrl,
+        defaultBranch: repo.defaultBranch,
+        gitProvider: remote.owner.provider,
+        verifiedOwner: remote.owner,
+        readOnly: true,
+      });
+      assertSpawnGitExecution(repo, target.snapshot);
+      const credential =
+        entry.repoUrl === failedRepo
+          ? await renewSpawnRepoCredential(db, target, entry)
+          : restoreSpawnRepoCredential(target, entry);
+      return {
+        ...repo,
+        remoteCredential: credential.witness,
+        gitToken: credential.envelope,
+        authScheme: credential.authScheme,
+        expiresAt: credential.expiresAt,
+      };
+    }),
+  );
 }

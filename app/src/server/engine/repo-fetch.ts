@@ -1,3 +1,6 @@
+import { prepareExecutionFetchCredential } from "@/server/git/remote-credentials";
+import type { PinnedExecutionRepository } from "@/server/git/task-repository";
+import type { GitActor } from "@/server/git/credentials";
 import { eq } from "drizzle-orm";
 import { isDeepStrictEqual } from "node:util";
 import { projects } from "@/server/db/schema";
@@ -62,6 +65,44 @@ export async function verifyFetchRepository(
 }
 
 /**
+ * A selected task fetch uses only its selected remote's credential. The
+ * command reads the frozen checkout URL (including a supported alias), while
+ * the dispatch fence rechecks the credential winner and pinned owner.
+ */
+export async function sendPinnedTaskFetchRepo(
+  db: AppDb,
+  target: RepoRuntimeTarget,
+  input: {
+    agentId: string;
+    selected: PinnedExecutionRepository;
+    repository: VerifiedGitRepository;
+    actor: GitActor;
+    branch?: string;
+    deferReconcile?: boolean;
+  },
+  options: Pick<RepoRuntimeDispatchOptions, "lockOwners">,
+) {
+  const credential = await prepareExecutionFetchCredential(
+    db,
+    input.selected,
+    input.actor,
+    input.repository.repoUrl,
+  );
+  const ack = await sendRepoRuntimeCommand(
+    db,
+    target,
+    fetchRepoCommand(input.agentId, input.repository, credential, input.branch),
+    {
+      ...options,
+      pinnedRepository: input.selected,
+      executionFetchCredential: credential,
+    },
+  );
+  if (!input.deferReconcile) await rearmFetchedTaskReconciles(db, target.taskId);
+  return ack;
+}
+
+/**
  * Send `FetchRepo` and, once the runtime acknowledges it, re-arm the task's
  * commit artifact reconciles that may hold a baseless answer: the fetch can
  * restore a base ref that was missing. A re-arm failure is logged and never
@@ -76,6 +117,7 @@ export async function sendTaskFetchRepo(
     credential: ResolvedGitCredential;
     branch?: string;
     deadlineMs?: number;
+    deferReconcile?: boolean;
   },
   options: RepoRuntimeDispatchOptions = {},
 ) {
@@ -151,13 +193,17 @@ export async function sendTaskFetchRepo(
       if (ownerVerified) commandId = derivedWireCommandId(crypto.randomUUID());
     }
   }
+  if (!input.deferReconcile) await rearmFetchedTaskReconciles(db, target.taskId);
+  return ack;
+}
+
+export async function rearmFetchedTaskReconciles(db: AppDb, taskId: string): Promise<void> {
   try {
-    await rearmPartialCommitArtifactReconciles(db, target.taskId);
+    await rearmPartialCommitArtifactReconciles(db, taskId);
   } catch (error) {
     console.warn(
-      `[repo-fetch] re-arming commit artifact reconciles for task ${target.taskId} failed:`,
+      `[repo-fetch] re-arming commit artifact reconciles for task ${taskId} failed:`,
       error,
     );
   }
-  return ack;
 }

@@ -1,3 +1,4 @@
+import type { FollowupBase } from "@/server/engine/followup-base";
 import { isDeepStrictEqual } from "node:util";
 import { loadAgentManagerAuthority } from "@/server/engine/manager-authority";
 import { loadScratchManagerLinkedRepos } from "@/server/engine/linked-repos";
@@ -54,6 +55,7 @@ import {
   gitPushRequests,
   pendingAgentInputs,
   plans,
+  projectLinks,
   projects,
   resultAttempts,
   taskEffects,
@@ -1663,10 +1665,32 @@ export async function getFollowupCycleOwner(db: AppDb | Tx, taskId: string, cycl
   return state && reopenedOwnerMatchesState(reopened, state, cycle) ? owner : null;
 }
 
-async function lockReopenProject(tx: Tx, projectId: string) {
-  const [project] = await tx.select({ id: projects.id }).from(projects)
-    .where(eq(projects.id, projectId)).for("share");
-  if (!project) throw new CodeTargetRepositoryMismatchError("The task project no longer exists");
+async function lockReopenProjects(tx: Tx, hostId: string, target: AgentExecutionTarget) {
+  const targetId = target.snapshot.projectId;
+  const ids = hostId === targetId ? [hostId] : [hostId, targetId];
+  const locked = await tx
+    .select({ id: projects.id })
+    .from(projects)
+    .where(and(inArray(projects.id, ids), eq(projects.accountId, target.project.accountId)))
+    .orderBy(projects.id)
+    .for("share");
+  if (locked.length !== ids.length)
+    throw new CodeTargetRepositoryMismatchError("The task or checkout project no longer exists");
+  if (hostId !== targetId) {
+    const [link] = await tx
+      .select({ id: projectLinks.id })
+      .from(projectLinks)
+      .where(
+        and(
+          eq(projectLinks.accountId, target.project.accountId),
+          eq(projectLinks.sourceProjectId, hostId),
+          eq(projectLinks.targetProjectId, targetId),
+        ),
+      )
+      .for("share");
+    if (!link)
+      throw new CodeTargetRepositoryMismatchError("The checkout project link changed before reopen");
+  }
 }
 
 async function assertLockedReopenRepository(
@@ -1676,27 +1700,37 @@ async function assertLockedReopenRepository(
   prepared: AgentExecutionTarget,
   lockedTask?: typeof tasks.$inferSelect,
 ) {
-  const task = lockedTask ?? (await tx.select().from(tasks)
-    .where(eq(tasks.id, expectedTask.id)).limit(1))[0];
+  const task =
+    lockedTask ?? (await tx.select().from(tasks).where(eq(tasks.id, expectedTask.id)).limit(1))[0];
   const snapshot = agent.executionRepo;
-  if (!task || task.projectId !== expectedTask.projectId || !snapshot ||
-      !snapshotsMatch(prepared.snapshot, snapshot) ||
-      agent.executionProjectId !== snapshot.projectId) {
+  if (
+    !task ||
+    task.projectId !== expectedTask.projectId ||
+    !snapshot ||
+    !snapshotsMatch(prepared.snapshot, snapshot) ||
+    agent.executionProjectId !== snapshot.projectId
+  ) {
     throw new CodeTargetRepositoryMismatchError("The frozen agent checkout changed before reopen");
   }
   const scopedCodeTarget = agent.wireName === "coordinator";
-  if (scopedCodeTarget && (
-    !isDeepStrictEqual(task.codeTarget, expectedTask.codeTarget) ||
-    task.codeTargetEpoch !== expectedTask.codeTargetEpoch ||
-    task.codeTargetRemoteHeadSha !== expectedTask.codeTargetRemoteHeadSha ||
-    task.codeTargetAdoptFromSha !== expectedTask.codeTargetAdoptFromSha
-  )) throw new CodeTargetRepositoryMismatchError("The code target changed before reopen");
+  if (
+    scopedCodeTarget &&
+    (!isDeepStrictEqual(task.codeTarget, expectedTask.codeTarget) ||
+      task.codeTargetEpoch !== expectedTask.codeTargetEpoch ||
+      task.codeTargetRemoteHeadSha !== expectedTask.codeTargetRemoteHeadSha ||
+      task.codeTargetAdoptFromSha !== expectedTask.codeTargetAdoptFromSha)
+  )
+    throw new CodeTargetRepositoryMismatchError("The code target changed before reopen");
   const current = await resolveCodeTargetExecutionTarget(task, () =>
     resolveAgentSnapshotTarget(tx, task, snapshot),
   );
-  if (current.pinnedRepository?.ref.remoteId !== prepared.pinnedRepository?.ref.remoteId ||
-      current.pinnedRepository?.baseBranch !== prepared.pinnedRepository?.baseBranch) {
-    throw new CodeTargetRepositoryMismatchError("The selected repository or branch changed before reopen");
+  if (
+    current.pinnedRepository?.ref.remoteId !== prepared.pinnedRepository?.ref.remoteId ||
+    current.pinnedRepository?.baseBranch !== prepared.pinnedRepository?.baseBranch
+  ) {
+    throw new CodeTargetRepositoryMismatchError(
+      "The selected repository or branch changed before reopen",
+    );
   }
   if (scopedCodeTarget) assertCodeTargetRepository(task, current, freezeCodeTargetLaunch(task));
 }
@@ -2379,7 +2413,7 @@ async function reopenCompletedTaskForAgentInOutboxBoundary(
             reviewPrelock: opts.reviewPrelock,
             reopenParticipants: opts.reopenParticipants,
           });
-          await lockReopenProject(tx, task.projectId);
+          await lockReopenProjects(tx, task.projectId, executionTarget);
         },
       },
     );
@@ -2612,15 +2646,22 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
             ...opts,
             beforeTaskLock: followupPrelock(opts, taskId, agent.runtimeId ?? task.runtimeId),
           });
-          await lockReopenProject(tx, task.projectId);
+          await lockReopenProjects(tx, task.projectId, executionTarget);
         },
         assertReopenOwners: async (tx, lockedTask) => {
-          const [lockedAgent] = await tx.select().from(agents)
+          const [lockedAgent] = await tx
+            .select()
+            .from(agents)
             .where(and(eq(agents.id, agent.id), eq(agents.taskId, task.id)))
             .for("share");
-          if (!lockedAgent || lockedAgent.executionGeneration !== agent.executionGeneration ||
-              lockedAgent.turnIncarnationId !== agent.turnIncarnationId)
-            throw new CodeTargetRepositoryMismatchError("Agent execution owner changed before reopen");
+          if (
+            !lockedAgent ||
+            lockedAgent.executionGeneration !== agent.executionGeneration ||
+            lockedAgent.turnIncarnationId !== agent.turnIncarnationId
+          )
+            throw new CodeTargetRepositoryMismatchError(
+              "Agent execution owner changed before reopen",
+            );
           await assertLockedReopenRepository(tx, task, lockedAgent, executionTarget, lockedTask);
         },
         taskId,
@@ -3106,7 +3147,7 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
           reviewPrelock: opts.reviewPrelock,
           reopenParticipants: opts.reopenParticipants,
         });
-        await lockReopenProject(tx, task.projectId);
+        await lockReopenProjects(tx, task.projectId, executionTarget);
       },
     },
   );
@@ -3199,16 +3240,17 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
             .where(eq(users.id, task.createdBy))
         : [];
 
-    const linkedRepos = executionTarget.snapshot.kind === "scratch" &&
-      await loadAgentManagerAuthority(db, claimedAgent.id)
-      ? await loadScratchManagerLinkedRepos(db, {
-          agent: claimedAgent,
-          hostProject: project,
-          runtimeId: rt.id,
-          actor: { userId: task.createdBy },
-          prepareCredentials: true,
-        }) ?? []
-      : [];
+    const linkedRepos =
+      executionTarget.snapshot.kind === "scratch" &&
+      (await loadAgentManagerAuthority(db, claimedAgent.id))
+        ? ((await loadScratchManagerLinkedRepos(db, {
+            agent: claimedAgent,
+            hostProject: project,
+            runtimeId: rt.id,
+            actor: { userId: task.createdBy },
+            prepareCredentials: true,
+          })) ?? [])
+        : [];
     await executeDurableSpawn({
       db,
       coordinatorRuntimeId: rt.id,
@@ -3361,12 +3403,11 @@ export async function maybeReopenCoordinatorForFollowup(
   opts: {
     userId: string;
     source: EventSource;
-    pendingUserChat?: {
+    pendingUserChat?: FollowupBase & {
       id: string;
       notificationId: string;
       triggeringEventId: string;
       userText: string;
-      defaultBranch: string | null;
     };
     atomicInput?: AtomicFollowupInput;
   },
@@ -3407,6 +3448,8 @@ export async function maybeReopenCoordinatorForFollowup(
               prUrl: prArt?.prUrl ?? undefined,
               newBranch: owner.branchName,
               defaultBranch: pendingUserChat.defaultBranch,
+              projectRemoteName: pendingUserChat.projectRemoteName,
+              localBase: pendingUserChat.localBase,
               userText: pendingUserChat.userText,
             });
       if (pendingUserChat !== undefined) {
@@ -3559,6 +3602,8 @@ export async function maybeReopenCoordinatorForFollowup(
                 prUrl: prArt?.prUrl ?? undefined,
                 newBranch: branch,
                 defaultBranch: opts.pendingUserChat?.defaultBranch ?? null,
+                projectRemoteName: opts.pendingUserChat?.projectRemoteName,
+                localBase: opts.pendingUserChat?.localBase,
                 userText: opts.pendingUserChat?.userText ?? "",
               }),
           },
@@ -3592,6 +3637,8 @@ export async function maybeReopenCoordinatorForFollowup(
               prUrl: prArt?.prUrl ?? undefined,
               newBranch: reopenResult.newBranch,
               defaultBranch: pendingUserChat.defaultBranch,
+              projectRemoteName: pendingUserChat.projectRemoteName,
+              localBase: pendingUserChat.localBase,
               userText: pendingUserChat.userText,
             });
       if (pendingUserChat !== undefined) {
