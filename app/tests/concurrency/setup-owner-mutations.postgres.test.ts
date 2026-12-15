@@ -666,14 +666,14 @@ describePostgres("setup task owner mutation authority", () => {
         session: registerStubRuntimeSocket(capableId, capabilities),
       });
       expect(await runEffectSweep(seeder.db, sweep)).toMatchObject({ claimed: 1 });
-      expect(sent.mock.calls).toEqual(
+      expect(sent.mock.calls).toMatchObject(
         ["branch_rules", "checkBranch"].map((type) => [
           capableId,
-          expect.objectContaining({
+          {
             type: "ProviderOp",
             repoUrl: b.repoUrl,
             op: { type, branch, expectedRepositoryId: b.forgeRepoId },
-          }),
+          },
         ]),
       );
       const [selectedCause] = await seeder.db
@@ -1018,16 +1018,15 @@ describePostgres("setup task owner mutation authority", () => {
             .from(projectGitRemotes)
             .where(eq(projectGitRemotes.id, b.id));
           expect(current?.isDefault).toBe(true);
-          expect(sent).toHaveBeenCalledExactlyOnceWith(
-            expect.objectContaining({
-              type: "SpawnAgent",
-              gitConfig: expect.objectContaining({
-                repoUrl: a.repoUrl,
-                verifiedOwner: expect.objectContaining({ repositoryId: a.forgeRepoId }),
-                worktree: expect.objectContaining({ parentBranch: "main" }),
-              }),
-            }),
-          );
+          expect(sent).toHaveBeenCalledTimes(1);
+          expect(sent.mock.calls[0]?.[0]).toMatchObject({
+            type: "SpawnAgent",
+            gitConfig: {
+              repoUrl: a.repoUrl,
+              verifiedOwner: { repositoryId: a.forgeRepoId },
+              worktree: { parentBranch: "main" },
+            },
+          });
         } else expect(sent).not.toHaveBeenCalled();
         expect(await saved(task.id)).toMatchObject({ remoteId: a.id, baseBranch: "main" });
       } finally {
