@@ -44,7 +44,7 @@ import { behavioralScenario, withBehavioralRuntime } from "./helpers/behavioral-
 import { behavioralState } from "./helpers/behavioral-state";
 import { renderedTaskActionCredentials } from "./helpers/task-action";
 
-const INCOMPLETE_TODOS = /^You have \d+ incomplete todo\(s\) and appear idle\./;
+const INCOMPLETE_TODOS = /^You have incomplete todos and appear idle\./;
 
 test("RES-06 Worker work is not integrated", async ({ page }, testInfo) => {
   test.setTimeout(360_000);
