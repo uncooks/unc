@@ -7,10 +7,12 @@ import type { AppDb } from "@/server/db/client";
 import { agents, projects, runtimes, tasks } from "@/server/db/schema";
 import { LIVE_AGENT_STATES } from "@/server/task-state/runtime-capacity";
 import {
+  CommandAckRejectedError,
   listWorktreesCommand,
   queryClaudeUsageCommand,
   sendRuntimeCommand,
 } from "@/server/runtime/commands";
+import { CommandNotDispatchedError } from "@/server/runtime/command-errors";
 import {
   LIST_WORKTREES_MAX_CHECK_PATHS,
   parseWorktreePathCheckResult,
@@ -143,32 +145,54 @@ export async function runUsageProbeStage(
       )
     : null;
   if (!cwd) return { more: false, nextDueAt: new Date(context.now.getTime() + 60_000) };
-  // Witness the probe before any frame can leave, in its own commit: only the
-  // probe this session sent may block further probes with its result, and a
-  // frame can reach the runtime even when the fence transaction rolls back.
+  // Witness the probe and start its cooldown before any frame can leave, in
+  // their own commit. Only the probe this session sent may block further
+  // probes with its result, and a frame can reach the runtime even when the
+  // send fails or its fence transaction rolls back. The cooldown holds any
+  // follow-up intent, so nothing re-witnesses before that result lands.
   await db.transaction(async (tx) => {
     await tx
       .update(runtimes)
-      .set({ usageProbeSentSeq: intent.usageProbeSeq })
+      .set({ usageProbeSentSeq: intent.usageProbeSeq, lastUsageProbeAt: context.now })
       .where(and(eq(runtimes.id, context.runtimeId), isNull(runtimes.usageProbeBlockedAt)));
   });
-  await sendRuntimeCommand(
-    context.runtimeId,
-    queryClaudeUsageCommand(cwd),
-    undefined,
-    context.authority,
-    usageProbeCommandId(context.runtimeId, intent.usageProbeSeq),
-    undefined,
-    dispatchFence,
-  );
-  // A sent probe starts the cooldown even when a newer intent arrived during
-  // the send: that intent waits, so the sent probe's result lands while it is
-  // still the witnessed one. Only the sent intent itself is cleared.
+  try {
+    await sendRuntimeCommand(
+      context.runtimeId,
+      queryClaudeUsageCommand(cwd),
+      undefined,
+      context.authority,
+      usageProbeCommandId(context.runtimeId, intent.usageProbeSeq),
+      undefined,
+      dispatchFence,
+    );
+  } catch (error) {
+    // A probe known never to have run returns its cooldown so the retry
+    // follows the scheduler's backoff. Losing this write only delays the
+    // retry until the cooldown ends.
+    if (error instanceof CommandNotDispatchedError || error instanceof CommandAckRejectedError)
+      await db
+        .transaction(async (tx) => {
+          await tx
+            .update(runtimes)
+            .set({ lastUsageProbeAt: intent.lastUsageProbeAt })
+            .where(
+              and(
+                eq(runtimes.id, context.runtimeId),
+                eq(runtimes.usageProbeSentSeq, intent.usageProbeSeq),
+                eq(runtimes.lastUsageProbeAt, context.now),
+              ),
+            );
+        })
+        .catch(() => undefined);
+    throw error;
+  }
+  // The cooldown started at the witness; a newer intent that arrived during
+  // the send waits it out. Only the sent intent itself is cleared.
   const [current] = await db.transaction(async (tx) =>
     tx
       .update(runtimes)
       .set({
-        lastUsageProbeAt: context.now,
         eventsSinceLastUsageProbe: 0,
         usageProbeDueAt: sql`CASE WHEN ${runtimes.usageProbeSeq} = ${intent.usageProbeSeq} THEN NULL ELSE ${runtimes.usageProbeDueAt} END`,
       })

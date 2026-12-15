@@ -20,6 +20,7 @@ import {
 import { testSignalContext } from "../helpers/runtime-signal";
 import { runSendBoundary } from "../helpers/runtime-command-mocks";
 import { usageProbeCommandId } from "@/server/runtime/derived-command-id";
+import { CommandAckLostError, CommandNotDispatchedError } from "@/server/runtime/command-errors";
 import { executeDispatchPolicy } from "@/server/runtime/dispatch-policy-registry";
 import { sessionAuthority, type SessionAuthority } from "@/server/runtime/session-authority";
 import { markReconciledRuntimeReady } from "@/server/runtime/signals/handshake";
@@ -1091,7 +1092,7 @@ describe("maybeProbeClaudeUsage scheduler", () => {
       });
       sendMock.mockImplementationOnce(async () => {
         await aSendGate;
-        throw new Error("ws closed");
+        throw new CommandNotDispatchedError("ws closed");
       });
       // Caller B: succeeds immediately. Pass a minimal valid CommandAckMessage.
       sendMock.mockResolvedValueOnce({
@@ -1160,7 +1161,7 @@ describe("maybeProbeClaudeUsage scheduler", () => {
 
       // Simulate WS dropped between claim and send.
       const sendMock = vi.mocked(sendRuntimeCommand);
-      sendMock.mockRejectedValueOnce(new Error("ws closed"));
+      sendMock.mockRejectedValueOnce(new CommandNotDispatchedError("ws closed"));
 
       const { maybeProbeClaudeUsage } = await import("@/server/runtime/signals");
       const signal: RuntimeSignal = {
@@ -1263,6 +1264,16 @@ describe("usage probe block on access_missing", () => {
     if (!span) throw new Error("signal span missing");
     return span;
   }
+
+  /** The error `sendRuntimeCommand` raises once the frame left without an admissible ACK. */
+  const ackLost = (args: Parameters<typeof sendRuntimeCommand>) =>
+    new CommandAckLostError({
+      runtimeId: args[0],
+      commandId: String(args[4]),
+      commandType: args[1].type,
+      dispatchedAt: new Date(),
+      message: "Runtime command sent before its dispatch transaction failed",
+    });
 
   const sentCommandIds = () =>
     vi
@@ -1468,7 +1479,7 @@ describe("usage probe block on access_missing", () => {
     }
   });
 
-  it("keeps the witness when the frame left and the fence transaction rolled back", async () => {
+  it("holds a follow-up behind the cooldown when the frame left and the fence transaction rolled back", async () => {
     const { db, pglite, runtimeId, taskId, agentRow } = await blockFixture();
     try {
       const { triggerClaudeUsageProbe } = await import("@/server/runtime/signals");
@@ -1476,17 +1487,29 @@ describe("usage probe block on access_missing", () => {
       const sent = (await readRuntime(db, runtimeId)).usageProbeSeq;
       const frames: (string | undefined)[] = [];
       vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
-        await runSendBoundary(args, () => {
-          frames.push(args[4]);
-          throw new Error("fence commit failed after the frame was written");
-        });
+        try {
+          await runSendBoundary(args, () => {
+            frames.push(args[4]);
+            throw new Error("fence commit failed after the frame was written");
+          });
+        } catch {
+          throw ackLost(args);
+        }
         return { v: RUNTIME_PROTOCOL_VERSION, kind: "commandAck", commandId: "x", accepted: true };
       });
-      await driveUsageProbe(db, runtimeId);
+      const now = new Date();
+      await driveUsageProbe(db, runtimeId, now);
       expect(frames).toEqual([usageProbeCommandId(runtimeId, sent)]);
       const afterRollback = await readRuntime(db, runtimeId);
       expect(afterRollback.usageProbeSentSeq).toBe(sent);
       expect(afterRollback.usageProbeDueAt).not.toBeNull();
+      expect(afterRollback.lastUsageProbeAt).toEqual(now);
+
+      // A dream completion queues the next probe; its retry pass sends nothing.
+      await triggerClaudeUsageProbe(db, agentRow, taskId);
+      await driveUsageProbe(db, runtimeId, await usageProbeRetryClock(db, runtimeId));
+      expect(sentCommandIds()).toEqual([usageProbeCommandId(runtimeId, sent)]);
+      expect((await readRuntime(db, runtimeId)).usageProbeSentSeq).toBe(sent);
 
       await deliver(
         probeFailure(usageProbeCommandId(runtimeId, sent), "access_missing"),
@@ -1511,7 +1534,7 @@ describe("usage probe block on access_missing", () => {
         await runSendBoundary(args, () => {
           frames.push(args[4]);
         });
-        throw new Error("ACK lost with the socket");
+        throw ackLost(args);
       });
       await driveUsageProbe(db, runtimeId);
       expect(frames).toEqual([usageProbeCommandId(runtimeId, sent)]);
@@ -1552,6 +1575,11 @@ describe("usage probe block on access_missing", () => {
       );
       expect((await readRuntime(db, runtimeId)).usageProbeBlockedAt).toBeNull();
 
+      // The lost send's cooldown has run out.
+      await db
+        .update(runtimes)
+        .set({ lastUsageProbeAt: new Date(Date.now() - 16 * 60_000) })
+        .where(eq(runtimes.id, runtimeId));
       const [wakeup] = await db
         .select()
         .from(schedulerWakeups)
