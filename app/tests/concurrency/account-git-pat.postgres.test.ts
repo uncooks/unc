@@ -1250,6 +1250,59 @@ describePostgres("account Git PAT authority races", () => {
     ]);
   });
 
+  it("blocks retirement and identity reuse on a retained Slack root without a subscription", async () => {
+    await createGitPat(writer.db, {
+      accountId,
+      actorUserId,
+      gitProvider: "github",
+      repoUrls: [REPO],
+      token: await sign(TOKEN),
+      access: { mode: "all_projects" },
+    });
+    const api = remoteApi();
+    const preview = await api.probe({ accountId, repoUrl: REPO });
+    const { id: projectId } = await api.createForAccount({ accountId, slug: "root", preview });
+    const target = { accountId, projectId };
+    const { defaultRemoteId: remoteId, version } = await api.get(target);
+    if (!remoteId) throw new Error("Missing origin");
+    const edit = { ...target, version, remoteId };
+    await writer.query(
+      `update task_states set phase='closed', outcome='abandoned', closure_cause='user', finished_at=now()
+       where task_id in (select id from tasks where remote_id=$1)`,
+      [remoteId],
+    );
+    expect(await api.removalPreflight(edit)).toEqual({ blockers: [] });
+    await writer.query(
+      `with channel as (
+        insert into task_channels(task_id, provider, kind, logical_key, coordinates)
+        select id, 'slack', 'thread', 'thread', '{}' from tasks where remote_id=$1 limit 1
+        returning id, task_id
+      )
+      insert into integration_outbox(account_id,project_id,task_id,channel_id,destination,op,payload,
+        idempotency_key,marker,root_generation,status)
+      select $2,$3,task_id,id,'{"provider":"slack"}','create_root','{}','root','root',0,'unconfirmed' from channel`,
+      [remoteId, accountId, projectId],
+    );
+    expect((await api.removalPreflight(edit)).blockers).toContainEqual(
+      expect.stringMatching(/pending task/),
+    );
+    await expect(api.remove(edit)).rejects.toThrow(/pending task/);
+    await writer.query("update integration_outbox set status='sent' where idempotency_key='root'");
+    await api.remove(edit);
+    const add = { ...target, version: (await api.get(target)).version, preview };
+    await writer.query(
+      `insert into integration_outbox(account_id,project_id,task_id,channel_id,destination,op,payload,
+        idempotency_key,marker,root_generation,status)
+       select account_id,project_id,task_id,channel_id,destination,op,payload,'retry','retry',1,'unconfirmed'
+       from integration_outbox where idempotency_key='root'`,
+    );
+    await expect(api.add(add)).rejects.toThrow(/pending task/);
+    await writer.query(
+      "update integration_outbox set resolution='dismissed' where idempotency_key='retry'",
+    );
+    expect((await api.add(add)).remoteId).not.toBe(remoteId);
+  });
+
   it("serializes stale removal behind a default change and rolls back an interrupted retirement", async () => {
     const a = await attachRemote();
     const b = await attachRemote(GITLAB_REPO, "42");

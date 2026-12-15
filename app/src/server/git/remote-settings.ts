@@ -256,6 +256,9 @@ async function taskBlocker(tx: Tx, remote: Remote) {
       pending: sql<boolean>`exists(select from git_push_requests where task_id=${tasks.id} and (state not in ('succeeded','failed') or link_change_pending))
       or exists(select from artifacts where task_id=${tasks.id} and
         (ci_next_check_at is not null or ci_claim_token is not null or mergeability_next_check_at is not null or mergeability_claim_token is not null))
+      -- Match task-repository-preflight.sql: a root send can outlive its subscription.
+      or exists(select from integration_outbox where task_id=${tasks.id} and op='create_root'
+        and status not in ('sent','superseded') and resolution is distinct from 'dismissed')
       or exists(select from task_subscriptions where task_id=${tasks.id} and (status='pending_root' or
         (status in ('open','reopenable') and least(expires_at,hard_expires_at)>now())))`,
     })
