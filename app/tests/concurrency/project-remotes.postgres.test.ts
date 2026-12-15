@@ -25,7 +25,17 @@ import {
   seedProjectFixture,
 } from "../helpers/postgres-task-state";
 import { resolveTargetConnection } from "@/server/git/connection";
-import { remoteConnections } from "@/server/git/remote-connection";
+import { lockRemoteCoverage, remoteConnections } from "@/server/git/remote-connection";
+import {
+  handoffStagedForgeRepositoryFact,
+  hasPendingForgeRepositoryFacts,
+  stageForgeRepositoryFact,
+} from "@/server/integrations/forge/state-facts";
+import {
+  readAuthoritativeCiReadiness,
+  readRemoteAuthoritativeCiReadiness,
+} from "@/server/integrations/forge/ci-readiness";
+import { runTasklessExpiry } from "@/server/scheduler/taskless-expiry";
 import { assertRemoteCredential, prepareRemoteCredential } from "@/server/git/remote-credentials";
 import {
   createGitPat,
@@ -229,9 +239,10 @@ describePostgres("project remote storage", () => {
       },
     });
     const blockers = () =>
-      db.transaction(async (tx) =>
-        removalBlockers(tx, await lockRemoteSettings(tx, fixture), remote),
-      );
+      db.transaction(async (tx) => {
+        await lockRemoteCoverage(tx, fixture.accountId);
+        return removalBlockers(tx, await lockRemoteSettings(tx, fixture), remote);
+      });
     expect(await blockers()).toContainEqual(expect.stringMatching(/workspace cleanup/));
     await db.update(agents).set({ worktreePath: "", pid: null }).where(eq(agents.taskId, taskId));
     expect(await blockers()).toEqual([]);
@@ -243,6 +254,7 @@ describePostgres("project remote storage", () => {
     const b = await db.transaction((tx) => insertProjectRemote(tx, other));
     const check = (id: string) =>
       db.transaction(async (tx) => {
+        await lockRemoteCoverage(tx, owner.accountId);
         const settings = await lockRemoteSettings(tx, owner);
         const row = settings.rows.find((r) => r.id === id);
         if (!row) throw new Error("Missing test remote");
@@ -308,6 +320,218 @@ describePostgres("project remote storage", () => {
     );
     expect(await check(b.id)).toEqual([expect.stringMatching(/hook reconcile/)]);
   });
+  it("drains both ends of a frozen route without blocking its unrelated sibling", async () => {
+    const { db } = first;
+    const a = await db.transaction((tx) => insertProjectRemote(tx, repo));
+    const b = await db.transaction((tx) => insertProjectRemote(tx, { ...repo, projectId: "two" }));
+    const c = await db.transaction((tx) => insertProjectRemote(tx, { ...other, projectId: "two" }));
+    const anchor = (r: typeof a) => ({ projectId: r.projectId, remoteId: r.id });
+    const routing = {
+      destinations: [a, b].map((r) => ({ anchor: anchor(r) })),
+      createProjectId: b.projectId,
+      owner: null,
+    };
+    // A disconnected B still has an immutable destination in A's unsettled native receipt.
+    await first.query(`insert into webhook_deliveries(id,scope,installation_id,delivery_id,body_sha256,event,status,installation_fanout)
+      values('app-receipt','installation','17','same-delivery',repeat('a',64),'pull_request','failed','{"version":1}')`);
+    await first.query(
+      `insert into webhook_installation_targets(receipt_id,installation_id,account_id,project_id,remote_id,target,source)
+      values ('app-receipt','17',$1,$2,$3,$4::jsonb,$5::jsonb)`,
+      [
+        a.accountId,
+        a.projectId,
+        a.id,
+        JSON.stringify({ accountId: a.accountId, projectId: a.projectId, remoteId: a.id }),
+        JSON.stringify({
+          kind: "installation",
+          installationId: "17",
+          forgeRouting: { occurrences: [{ routing }] },
+        }),
+      ],
+    );
+    const blockers = () =>
+      db.transaction(async (tx) => {
+        await lockRemoteCoverage(tx, owner.accountId);
+        const settings = await lockRemoteSettings(tx, b);
+        return removalBlockers(tx, settings, b);
+      });
+    expect(await blockers()).toContainEqual(expect.stringMatching(/installation target admission/));
+    await db.transaction(async (tx) => {
+      await lockRemoteCoverage(tx, c.accountId);
+      const settings = await lockRemoteSettings(tx, c);
+      expect(await removalBlockers(tx, settings, c)).toEqual([]);
+      await retireProjectRemote(tx, c, "retiring");
+      await retireProjectRemote(tx, c, "retired");
+    });
+    await db.transaction(async (tx) => {
+      await lockRemoteCoverage(tx, a.accountId);
+      await tx.execute(sql`update webhook_installation_targets set outcome='admitted', completed_at=date_trunc('milliseconds', now())
+        where receipt_id='app-receipt'`);
+      const inserted = await tx.execute<{
+        id: string;
+      }>(sql`insert into integration_inbox(account_id,provider,connection_key,occurrence_id,payload_hash,
+        event_class,event_type,actor,envelope,payload,access_target,received_at)
+        values (${a.accountId},'github','github_app:witness','attempt',repeat('a',64),'fresh','github.pr.updated','{}','{}','{}',
+          ${JSON.stringify({ kind: "github_repository", frozen: { authority: { anchor: anchor(a) }, routing } })}::jsonb,date_trunc('milliseconds', now())) returning id`);
+      const id = must(inserted.rows[0], "frozen route inbox was not inserted").id;
+      await tx.execute(sql`insert into integration_inbox_deliveries(account_id,inbox_id,create_project_id,destination_project_id)
+        values (${a.accountId},${id},${b.projectId},${b.projectId})`);
+    });
+    expect(await blockers()).toEqual([expect.stringMatching(/forge delivery/)]);
+    await first.query(
+      "update integration_inbox_deliveries set status='settled',decision='ignored'",
+    );
+    expect(await blockers()).toEqual([]);
+  });
+
+  it.each(["github", "gitlab"] as const)(
+    "retains staged %s tag facts without arming live routing",
+    async (provider) => {
+      const { db } = first;
+      const origin = provider === "github" ? "https://github.com" : "https://gitlab.com";
+      const remote = await db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          ...repo,
+          gitProvider: provider,
+          origin,
+          repoUrl: origin + "/team/observed",
+        }),
+      );
+      const target = {
+        ...owner,
+        remoteId: remote.id,
+        provider,
+        origin,
+        repoUrl: remote.repoUrl,
+        forgeRepoId: "42",
+      };
+      const source = {
+        kind: "direct" as const,
+        hookId: "71",
+        installedGeneration: "00000000-0000-4000-8000-000000000001",
+        callback: {
+          route: "remote" as const,
+          url: "https://unc.test/api/webhooks/one/" + remote.id,
+        },
+      };
+      const eventTime = new Date();
+      const stage = () =>
+        db.transaction(async (tx) => {
+          await lockRemoteCoverage(tx, owner.accountId);
+          await lockRemoteSettings(tx, owner);
+          return stageForgeRepositoryFact(tx, {
+            target,
+            source,
+            occurrence: {
+              ...owner,
+              provider,
+              occurrenceId: "tag-state",
+              eventClass: "provider_state_fact",
+              receivedAt: eventTime,
+              envelope: {
+                provider,
+                type: provider + ".tag.state",
+                actor: { providerUserId: "", isBot: false, machine: true },
+                subject: {},
+                receivedAt: eventTime.toISOString(),
+              },
+              payload: {
+                kind: "tag",
+                repository: {
+                  host: new URL(origin).host,
+                  id: "42",
+                  fullPath: "team/observed",
+                  url: remote.repoUrl,
+                },
+                action: "created",
+                headSha: "a".repeat(40),
+                branch: null,
+                tag: "v1",
+                title: "",
+                body: "",
+                url: null,
+                publishedAt: null,
+                providerTime: eventTime.toISOString(),
+              },
+            },
+          });
+        });
+      expect(await stage()).toBe("admitted");
+      expect(await stage()).toBe("duplicate");
+      const [{ id } = { id: "" }] = await first.query<{ id: string }>(
+        "update integration_inbox set created_at='2000-01-01' returning id",
+      );
+      expect(id).not.toBe("");
+      expect(await first.query("select id from forge_tag_confirmations")).toEqual([]);
+      expect(await first.query("select id from integration_inbox_deliveries")).toEqual([]);
+      expect(await first.query("select id from pr_reconciles")).toEqual([]);
+      expect(await first.query("select id from forge_ci_head_states")).toEqual([]);
+      const blockers = () =>
+        db.transaction(async (tx) => {
+          await lockRemoteCoverage(tx, owner.accountId);
+          return removalBlockers(tx, await lockRemoteSettings(tx, owner), remote);
+        });
+      expect(await blockers()).toEqual([expect.stringMatching(/pending repository observations/)]);
+      expect((await runTasklessExpiry(db, { tables: ["integration_inbox"] })).deleted).toBe(0);
+      const handoff = (fail: boolean) =>
+        db.transaction((tx) =>
+          handoffStagedForgeRepositoryFact(tx, target, id, async ({ frozen }) => {
+            expect(frozen.target).toEqual(target);
+            if (fail) throw new Error("force handoff rollback");
+            await Promise.resolve();
+          }),
+        );
+      await expect(handoff(true)).rejects.toThrow("force handoff rollback");
+      expect(await db.transaction((tx) => hasPendingForgeRepositoryFacts(tx, target))).toBe(true);
+      expect(await handoff(false)).toBe(true);
+      expect(await handoff(false)).toBe(false);
+      expect(await blockers()).toEqual([]);
+      expect(await stage()).toBe("duplicate");
+      expect((await runTasklessExpiry(db, { tables: ["integration_inbox"] })).deleted).toBe(0);
+      expect(
+        (
+          await runTasklessExpiry(db, {
+            tables: ["integration_inbox"],
+            now: new Date(eventTime.getTime() + 25 * 60 * 60_000),
+          })
+        ).deleted,
+      ).toBe(1);
+    },
+  );
+
+  it("keeps scratch and scalar grace separate from repository verification", async () => {
+    const { db } = first;
+    const fixture = await seedProjectFixture(first);
+    const id = await insertTaskWithBaselineState(first, fixture, { number: 1 });
+    const anchor = new Date(0);
+    const now = new Date();
+    await first.query("update tasks set delivery_code='not_required' where id=$1", [id]);
+    expect(await readRemoteAuthoritativeCiReadiness(db, id, {}, anchor, now)).toBe(true);
+    await first.query("update tasks set delivery_code='required' where id=$1", [id]);
+    expect(await readAuthoritativeCiReadiness(db, id, {}, anchor, now)).toBe(true);
+    expect(await readRemoteAuthoritativeCiReadiness(db, id, {}, anchor, now)).toBe(false);
+    const remote = await db.transaction((tx) =>
+      insertProjectRemote(tx, {
+        ...repo,
+        projectId: fixture.projectId,
+        accountId: fixture.accountId,
+      }),
+    );
+    await first.query("update tasks set remote_id=$2 where id=$1", [id, remote.id]);
+    expect(
+      await readRemoteAuthoritativeCiReadiness(
+        db,
+        id,
+        {
+          repository: { provider: "github", host: "github.com", forgeRepoId: "43" },
+          headSha: "a".repeat(40),
+        },
+        anchor,
+        now,
+      ),
+    ).toBe(false);
+  });
+
   it("serializes first attachments, default switch and retirement while retaining pinned history", async () => {
     const { db } = first;
     const second = await env.session("second");

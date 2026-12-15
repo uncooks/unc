@@ -41,6 +41,13 @@ import {
   stale,
 } from "@/server/git/remote-settings";
 import { repositoryCoordinates } from "@/server/git/repo-url";
+import {
+  createRemoteHookCleanup,
+  type RemoteHookRetirementStatus,
+} from "@/server/git/remote-hook-cleanup";
+import { remoteHookDelivery } from "@/server/git/remote-hook-delivery";
+import { remoteHookDispatch } from "@/server/git/remote-hook-dispatch";
+import { lockForgeRemoteMember } from "@/server/integrations/forge/remote-authority";
 import { isRuntimeAbsentError } from "@/server/git/runtime-required";
 import { lockOnboarding, writeOnboarding } from "@/server/onboarding/progress";
 import type { Tx } from "@/server/task-state/tx";
@@ -355,6 +362,14 @@ async function readViews(db: AppDb, userId: string, accountId: string, projectId
   );
 }
 
+const remoteRemovalCleanup = createRemoteHookCleanup({
+  dispatch: remoteHookDispatch,
+  admission: {
+    hasPending: remoteHookDelivery.hasPending,
+    cancelForDeletion: remoteHookDelivery.cancelForDeletion,
+  },
+});
+
 async function change(
   db: AppDb,
   userId: string,
@@ -362,13 +377,19 @@ async function change(
   action: { kind: "branch"; branch: string } | { kind: "default" | "remove" | "preflight" },
 ) {
   const { accountId, projectId, remoteId, version } = input;
-  const blockers = await db.transaction(async (tx) => {
-    const lock = () => lockRemoteActor(tx, accountId, userId);
-    if (action.kind === "branch") await lockRemoteCoverage(tx, accountId, lock);
+  const result = await db.transaction(async (tx) => {
+    const removal = action.kind === "remove" || action.kind === "preflight";
+    const lock = async () => {
+      if (!removal) return lockRemoteActor(tx, accountId, userId);
+      if (!(await lockForgeRemoteMember(tx, accountId, userId, true)))
+        throw new TRPCError({ code: "FORBIDDEN" });
+    };
+    if (action.kind === "branch" || removal) await lockRemoteCoverage(tx, accountId, lock);
     else await lock();
     const settings = await lockRemoteSettings(tx, input, version);
     const row = settings.rows.find((r) => r.id === remoteId);
-    if (row?.state !== "attached") stale();
+    if (!row || (row.state !== "attached" && !(removal && row.state === "retiring"))) stale();
+    let retirement: RemoteHookRetirementStatus | null = null;
     const ref = { accountId, projectId, id: remoteId };
     if (action.kind === "default") await setDefaultProjectRemote(tx, ref);
     else if (action.kind === "branch") {
@@ -384,16 +405,25 @@ async function change(
       if (!connection?.ready) stale();
     } else {
       const reasons = await removalBlockers(tx, settings, row);
-      if (action.kind === "preflight") return reasons;
+      if (action.kind === "preflight") {
+        const status =
+          row.state === "retiring"
+            ? await remoteRemovalCleanup.retirementStatus(tx, input, { resume: false })
+            : null;
+        return { blockers: reasons, retirement: status };
+      }
       if (reasons.length)
         throw new TRPCError({ code: "PRECONDITION_FAILED", message: reasons.join(" ") });
-      await retireProjectRemote(tx, ref, "retiring");
-      await retireProjectRemote(tx, ref, "retired");
+      retirement =
+        row.state === "retiring"
+          ? await remoteRemovalCleanup.retirementStatus(tx, input)
+          : await remoteRemovalCleanup.beginRetirement(tx, input);
+      if (retirement.kind === "settled") await retireProjectRemote(tx, ref, "retired");
     }
-    return [];
+    return { blockers: [], retirement };
   });
   if (action.kind !== "preflight") await publishProjectChanged(db, projectId);
-  return { blockers };
+  return result;
 }
 
 /** @public Offline cutover only. See remote-coverage.md before mounting. */
