@@ -3387,7 +3387,6 @@ describe("forge frozen ownership and enrichment seams", () => {
     "routes normalized $kind of a commit with a $evidence record to its owner: $owned",
     async ({ kind, evidence, owned }) => {
       const sha = "d".repeat(40);
-      // A release tag on a merged base head is not the merging task's activity.
       await record(evidence === "tag" ? { kind: "tag", refName: "v1" } : {});
       client.resolveTagCommit.mockResolvedValue({ sha, annotated: true });
       if (kind === "release") await tag(sha);

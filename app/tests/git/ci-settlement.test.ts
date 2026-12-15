@@ -692,6 +692,7 @@ describe("repo-url", () => {
 
 import {
   aggregateCiOutcome,
+  CI_FAILED_FINGERPRINT_PREFIX,
   ciGenerationFingerprint,
   ciInventoryFingerprint,
   isCurrentCiRead,
@@ -776,6 +777,7 @@ describe("authoritative CI aggregate", () => {
     const failing = inventoryItem({ id: "47429", conclusion: "failure" });
     const passing = inventoryItem({ id: "50000", conclusion: "success" });
     const failed = ciGenerationFingerprint("failed", [failing], "dev");
+    expect(failed.startsWith(CI_FAILED_FINGERPRINT_PREFIX)).toBe(true);
     expect(ciGenerationFingerprint("failed", [passing, failing], null)).toBe(failed);
     expect(
       ciGenerationFingerprint("failed", [

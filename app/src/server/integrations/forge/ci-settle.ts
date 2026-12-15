@@ -142,6 +142,7 @@ import { RoutingDeferred, RoutingRefusal, RoutingRetry } from "../routing/settle
 import { eligibleForgeProjects, freezeForgeConnection } from "./authority";
 import {
   aggregateCiOutcome,
+  CI_FAILED_FINGERPRINT_PREFIX,
   ciGenerationFingerprint,
   ciInventoryFingerprint,
   type CiSettledOutcome,
@@ -956,6 +957,9 @@ async function settledGeneration(
   const branch = row.observedBranches.length === 1 ? (row.observedBranches[0] ?? null) : null;
   const fingerprint = ciGenerationFingerprint(outcome, read.items, branch);
   if (row.lastOutcome !== outcome || row.lastFingerprint === fingerprint)
+    return nextCiGeneration(row, outcome, fingerprint);
+  // A failed-items identity that changed is a new generation without legacy lookups.
+  if (row.lastFingerprint?.startsWith(CI_FAILED_FINGERPRINT_PREFIX))
     return nextCiGeneration(row, outcome, fingerprint);
   // A failure settled before failed-only identities stored its full inventory and branch.
   const failed = outcome === "failed";

@@ -45,6 +45,9 @@ export function ciInventoryFingerprint(items: Inventory, branch: string | null =
     .digest("hex");
 }
 
+/** Marks a failed-items identity; an unmarked failed fingerprint is a full inventory hash. */
+export const CI_FAILED_FINGERPRINT_PREFIX = "failed:";
+
 /**
  * Identity of a settled generation. A failure is identified by its failing items alone:
  * other pipelines on the same SHA (a tag pipeline, a sync branch) and the observed branch
@@ -60,7 +63,7 @@ export function ciGenerationFingerprint(
     .filter((item) => item.conclusion && CI_FAILED_CONCLUSIONS.has(item.conclusion))
     .map((item) => [item.kind, item.id, item.attempt, item.conclusion]);
   failed.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
-  return createHash("sha256").update(JSON.stringify({ failed })).digest("hex");
+  return `${CI_FAILED_FINGERPRINT_PREFIX}${createHash("sha256").update(JSON.stringify({ failed })).digest("hex")}`;
 }
 
 export function nextCiGeneration(

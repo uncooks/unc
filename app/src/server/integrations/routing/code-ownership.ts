@@ -33,10 +33,7 @@ export interface CodeOwnershipInput {
   repoId: string;
   repoUrl: string;
   headSha?: string;
-  /**
-   * A release/tag ref accepts only tag records of that exact name. Merge records never
-   * own a tag: release tags land on whichever merge commit is base head at the time.
-   */
+  /** A release/tag lookup reads only tag records of that exact name; merge records are skipped. */
   tagName?: string;
   branch?: string;
   pullRequestNumber?: number;
