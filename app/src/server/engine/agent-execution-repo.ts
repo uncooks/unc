@@ -1,3 +1,4 @@
+import { purgeRepository, type PurgeRepository } from "@/server/engine/session-purge-owner";
 import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { resolveCommitEmail } from "@/server/engine/git-identity";
 import { insertChatFailureEvent } from "@/server/engine/chat-failure-events";
@@ -50,10 +51,7 @@ import {
 import { runningTimeFor, stoppedAtFor } from "@/server/db/lifecycle";
 import { authorityForRuntime } from "@/server/runtime/connection";
 import type { AppDbOrTx, SessionAuthority } from "@/server/runtime/session-authority";
-import {
-  mutateTaskPresentation,
-  mutateTaskPresentationInTransaction,
-} from "@/server/task-state/presentation-mutation";
+import { mutateTaskPresentationInTransaction } from "@/server/task-state/presentation-mutation";
 import { serializeProjectionMutationInput } from "@/server/task-state/transition-input";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import { commitOptionalTaskCardMutation } from "@/server/task-state/card-publication";
@@ -64,10 +62,9 @@ import {
 
 export const EXECUTION_REPO_INVALIDATED = "execution_repo_invalidated";
 
-interface ExecutionInvalidationCleanup {
+interface ExecutionInvalidationCleanup extends PurgeRepository {
   supersedingExecutionGeneration: number;
   worktreePath: string;
-  repoUrl: string | null;
   purgeSession: boolean;
   reconciliationWitnessId?: string;
 }
@@ -623,6 +620,70 @@ async function latestInvalidationStopEffect(
   );
 }
 
+/**
+ * Read the original execution from its exact persisted invalidation effect.
+ * The current generation is only a fence; it never becomes the purge target.
+ */
+export async function readInvalidatedSessionOwner(
+  db: AppDbOrTx,
+  agent: Pick<
+    typeof agents.$inferSelect,
+    "id" | "taskId" | "runtimeId" | "executionGeneration" | "turnIncarnationId" | "worktreePath"
+  >,
+) {
+  if (agent.runtimeId === null || agent.turnIncarnationId === null) return null;
+  const rows = await db
+    .select()
+    .from(taskEffects)
+    .where(
+      and(
+        eq(taskEffects.taskId, agent.taskId),
+        eq(taskEffects.effectKind, "runtime_stop"),
+        eq(taskEffects.target, String(agent.id)),
+        eq(taskEffects.agentId, String(agent.id)),
+        eq(taskEffects.runtimeId, agent.runtimeId),
+        eq(taskEffects.spawnIncarnationId, agent.turnIncarnationId),
+        sql`${taskEffects.payload}->'executionInvalidationCleanup'->>'supersedingExecutionGeneration' = ${String(agent.executionGeneration)}`,
+      ),
+    )
+    .limit(33);
+  if (rows.length === 33) return null;
+  const candidates = rows.flatMap((effect) => {
+    const cleanup = invalidationCleanupPayload(effect.payload);
+    if (
+      !cleanup?.purgeSession ||
+      effect.executionGeneration === null ||
+      (effect.executionGeneration !== agent.executionGeneration - 1 &&
+        !(
+          cleanup.reconciliationWitnessId &&
+          effect.executionGeneration === agent.executionGeneration
+        )) ||
+      (agent.worktreePath !== "" && agent.worktreePath !== cleanup.worktreePath)
+    )
+      return [];
+    return [{ effect, cleanup }];
+  });
+  const settled = candidates.filter(({ effect }) => effect.state === "succeeded");
+  const eligible = settled.length > 0 ? settled : candidates;
+  if (eligible.length !== 1) return null;
+  const match = eligible[0];
+  if (!match || match.effect.executionGeneration === null) return null;
+  const { effect, cleanup } = match;
+  const executionGeneration = match.effect.executionGeneration;
+  return {
+    settled: effect.state === "succeeded",
+    owner: {
+      agentId: agent.id,
+      runtimeId: agent.runtimeId,
+      executionGeneration,
+      spawnIncarnationId: agent.turnIncarnationId,
+      worktreePath: cleanup.worktreePath,
+      repoUrl: cleanup.repoUrl,
+      verifiedOwner: cleanup.verifiedOwner,
+    },
+  };
+}
+
 async function armExecutionInvalidationReconciliationStop(
   db: AppDb,
   observed: typeof agents.$inferSelect,
@@ -749,7 +810,7 @@ async function armExecutionInvalidationReconciliationStop(
     const cleanup: ExecutionInvalidationCleanup = {
       supersedingExecutionGeneration: current.executionGeneration,
       worktreePath: witness.worktreePath,
-      repoUrl: current.executionRepo?.kind === "git" ? current.executionRepo.repoUrl : null,
+      ...purgeRepository(current.executionRepo),
       purgeSession: true,
       reconciliationWitnessId: witness.reconciliationId,
     };
@@ -844,70 +905,8 @@ async function armExecutionInvalidationStop(
   if (agent.errorType === EXECUTION_REPO_INVALIDATED) {
     const existing = await latestInvalidationStopEffect(db, agent);
     if (existing) return existing.id;
-    if (
-      agent.runtimeId === null ||
-      agent.turnIncarnationId === null ||
-      agent.executionGeneration === 0
-    ) {
-      return null;
-    }
-    const cleanup: ExecutionInvalidationCleanup = {
-      supersedingExecutionGeneration: agent.executionGeneration,
-      worktreePath: agent.worktreePath,
-      repoUrl: agent.executionRepo?.kind === "git" ? agent.executionRepo.repoUrl : null,
-      purgeSession: true,
-    };
-    const effect = {
-      kind: "runtime_stop" as const,
-      target: String(agent.id),
-      payload: {
-        reason: "execution scope invalidated",
-        executionInvalidationCleanup: cleanup,
-      },
-      runtimeOwner: {
-        runtimeId: agent.runtimeId,
-        agentId: String(agent.id),
-        executionGeneration: agent.executionGeneration - 1,
-        spawnIncarnationId: agent.turnIncarnationId,
-      },
-    };
-    const mutationInput = { ownerMutations: [], effects: [effect] };
-    const command = {
-      taskId: agent.taskId,
-      commandId: `execution-invalidation-recovery:${String(agent.id)}:${String(agent.executionGeneration - 1)}:${agent.turnIncarnationId}`,
-      kind: "recompute_projections" as const,
-      ingress: "effect_callback" as const,
-      payloadHash: hashTaskStatePayload(mutationInput),
-    };
-    const serialized = serializeProjectionMutationInput(mutationInput);
-    const transition = authority
-      ? await db.transaction(async (tx) => {
-          await authority.assertHeld(tx);
-          return mutateTaskPresentationInTransaction(tx, command, serialized);
-        })
-      : await mutateTaskPresentation(db, command, serialized);
-    if (authority && !transition.replayed) {
-      await publishCommittedTaskMutationWithoutPreImage(
-        db,
-        {
-          taskId: transition.taskId,
-          signals: [{ tag: "agentChanged" }, { tag: "taskChanged" }],
-        },
-        authority,
-      );
-    }
-    const [armed] = await db
-      .select({ id: taskEffects.id })
-      .from(taskEffects)
-      .where(
-        and(
-          eq(taskEffects.originKey, transition.originKey),
-          eq(taskEffects.effectKind, "runtime_stop"),
-          eq(taskEffects.target, String(agent.id)),
-        ),
-      )
-      .limit(1);
-    return armed?.id ?? null;
+    // The superseding row cannot reconstruct a missing original effect.
+    return null;
   }
 
   const now = new Date();
@@ -916,11 +915,10 @@ async function armExecutionInvalidationStop(
       ? agent.runningMs + Math.max(0, now.getTime() - agent.runningSince.getTime())
       : agent.runningMs;
   const supersedingExecutionGeneration = agent.executionGeneration + 1;
-  const repoUrl = agent.executionRepo?.kind === "git" ? agent.executionRepo.repoUrl : null;
   const cleanup: ExecutionInvalidationCleanup = {
     supersedingExecutionGeneration,
     worktreePath: agent.worktreePath,
-    repoUrl,
+    ...purgeRepository(agent.executionRepo),
     purgeSession: true,
   };
   const effects =
