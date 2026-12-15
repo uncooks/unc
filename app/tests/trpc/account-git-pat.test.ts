@@ -489,26 +489,36 @@ describe("account Git PAT administration", () => {
     await assertEmpty();
   });
 
-  it.each([
-    { denied: "credential_rejected", unhealthy: true },
-    { denied: "repository_identity_mismatch", unhealthy: true },
-    { denied: "write_denied", unhealthy: true },
-    { denied: "public_write_unverified", unhealthy: true },
-    { denied: "unverified", unhealthy: false },
-    { denied: "transient", unhealthy: false },
-  ] as const satisfies readonly { denied: Denial; unhealthy: boolean }[])(
-    "settles $denied without publishing a verification result",
-    async ({ denied, unhealthy }) => {
+  it.each<{ gitProvider: Provider; denied: Denial; unhealthy: boolean }>([
+    { gitProvider: "github", denied: "credential_rejected", unhealthy: true },
+    { gitProvider: "github", denied: "repository_identity_mismatch", unhealthy: true },
+    { gitProvider: "github", denied: "write_denied", unhealthy: true },
+    { gitProvider: "github", denied: "public_write_unverified", unhealthy: true },
+    { gitProvider: "github", denied: "unverified", unhealthy: false },
+    { gitProvider: "github", denied: "transient", unhealthy: false },
+    { gitProvider: "gitlab", denied: "write_denied", unhealthy: true },
+  ])(
+    "settles $gitProvider $denied without publishing a verification result",
+    async ({ gitProvider, denied, unhealthy }) => {
       await connect();
       await seedProject(p1);
+      const repo = gitProvider === "gitlab" ? proof(nested, "45", gitProvider) : proof(alpha, "42");
+      const candidates = () =>
+        readEligibleAccountPats(db, {
+          accountId,
+          projectId: p1,
+          provider: gitProvider,
+          origin: gitTokenBinding(repo.repoUrl).target,
+          forgeRepoId: repo.repoId,
+        });
       const { integrationId } = await caller.accountGitPat.create({
-        ...(await input()),
+        ...(await input([repo.repoUrl], gitProvider)),
         access: { mode: "selected_projects", projectIds: [p1] },
       });
       const starting = await baseline(integrationId);
       const old = await detail(integrationId);
-      expect(await eligible(p1)).toMatchObject([{ integrationId }]);
-      evidence.set(alpha, { denied });
+      expect(await candidates()).toMatchObject([{ integrationId }]);
+      evidence.set(repo.repoUrl, { denied });
       await expect(caller.accountGitPat.refresh(starting)).rejects.toMatchObject({
         message: denied,
       });
@@ -517,12 +527,12 @@ describe("account Git PAT administration", () => {
       expect(row?.disabledAt).toBeNull();
       expect(row?.lifecycleRevision).toBe(starting.lifecycleRevision + (unhealthy ? 1 : 0));
       expect(await verifiedPatCoverage(db, accountId, integrationId)).toEqual(old.coverage);
-      if (!unhealthy) expect(await eligible(p1)).toMatchObject([{ integrationId }]);
+      if (!unhealthy) expect(await candidates()).toMatchObject([{ integrationId }]);
       if (unhealthy) {
-        expect(await eligible(p1)).toEqual([]);
-        evidence.set(alpha, proof(alpha, "42"));
+        expect(await candidates()).toEqual([]);
+        evidence.set(repo.repoUrl, repo);
         await caller.accountGitPat.refresh(await baseline(integrationId));
-        expect(await eligible(p1)).toMatchObject([{ integrationId }]);
+        expect(await candidates()).toMatchObject([{ integrationId }]);
       }
     },
   );
