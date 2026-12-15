@@ -157,6 +157,8 @@ export async function computeMemoryIndexSafe(
  * Replace one memory's derived index rows inside the caller's transaction:
  * delete its existing chunks, insert the recomputed chunks, and set its
  * description embedding (null for non-indexable). Cheap — no model inference.
+ * One memory per transaction: a transaction writing several memories uses
+ * `applyMemoryIndexes`, whose single edge prelock keeps one lock order.
  */
 export async function applyMemoryIndex(
   tx: Tx,

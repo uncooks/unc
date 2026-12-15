@@ -23,7 +23,7 @@
 import { and, asc, count, eq, gt, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { memories, memoryKinds, projects } from "@/server/db/schema";
-import { applyMemoryIndex, computeMemoryIndex, type ComputedIndex } from "./incremental";
+import { applyMemoryIndexes, computeMemoryIndex, type ComputedIndex } from "./incremental";
 import { buildChunkNeighborGraph } from "./graph";
 import { persistSearchCalibration } from "./epsilon";
 import { resolveMemorySettings } from "./settings";
@@ -126,11 +126,14 @@ export async function reindexProjectBatch(
     chunksWritten += index.chunks.length;
   }
 
-  await db.transaction(async (tx) => {
-    for (const c of computed) {
-      await applyMemoryIndex(tx, c.id, c.index);
-    }
-  });
+  // One set-based write: its single ordered edge prelock covers the whole batch.
+  await db.transaction((tx) =>
+    applyMemoryIndexes(
+      tx,
+      projectId,
+      computed.map((c) => ({ memoryId: c.id, index: c.index, existing: true })),
+    ),
+  );
 
   const done = rows.length < batchSize;
   const lastSeq = rows.length > 0 ? (rows[rows.length - 1]?.seq ?? null) : null;

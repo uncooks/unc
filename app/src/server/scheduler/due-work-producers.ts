@@ -700,11 +700,15 @@ export async function recordMemoryGraphDirty(
 }
 
 /**
- * Call before deleting these memories' chunks (re-chunk or memory delete).
+ * Call before deleting these memories' chunks (re-chunk or memory delete), once
+ * per transaction with every memory it re-chunks or deletes.
  *
- * Locks every edge the delete will cascade, in key order: two writers whose
- * memories are each other's neighbours both cascade the edges between them,
- * and without one lock order their deletes deadlock. Then marks only these
+ * Locks, in key order, the edges into or out of their chunks that this
+ * statement sees: two writers whose memories are each other's neighbours both
+ * cascade the edges between them, and without one lock order their deletes
+ * deadlock. A second call in the same transaction would hold the first call's
+ * locks while taking its own in a separate order. An edge a graph batch commits
+ * after this statement is cascaded without the prelock. Then marks only these
  * memories dirty. Sources that lose edges to the cascade are not recorded: the
  * refresh finds every short chunk in the project itself.
  */

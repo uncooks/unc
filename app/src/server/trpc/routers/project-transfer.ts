@@ -48,7 +48,7 @@ import { maskCode } from "@/server/engine/memory/mask-code";
 import { writeAndSyncConnections } from "@/server/engine/memory/references";
 import { resolveMemorySettings } from "@/server/engine/memory/embedding/settings";
 import {
-  applyMemoryIndex,
+  applyMemoryIndexes,
   computeMemoryIndexSafe,
 } from "@/server/engine/memory/embedding/incremental";
 import { armMemoryGraphWork } from "@/server/scheduler/due-work-producers";
@@ -1319,11 +1319,13 @@ export const projectTransferRouter = router({
         }
         if (computed.length > 0) {
           try {
-            await ctx.db.transaction(async (tx) => {
-              for (const { id, index } of computed) {
-                await applyMemoryIndex(tx, id, index);
-              }
-            });
+            await ctx.db.transaction((tx) =>
+              applyMemoryIndexes(
+                tx,
+                input.projectId,
+                computed.map(({ id, index }) => ({ memoryId: id, index, existing: true })),
+              ),
+            );
             await armMemoryGraphWork(ctx.db, input.projectId);
             summary.memories.indexed = computed.length;
           } catch (err) {

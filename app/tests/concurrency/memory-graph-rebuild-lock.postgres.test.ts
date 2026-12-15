@@ -14,7 +14,7 @@
 // rebuilt graph converges after the conflict.
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { ulid } from "ulid";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
 
 import {
   MEMORY_VISIBILITY_ALL,
@@ -41,6 +41,10 @@ import {
   recordMemoryGraphChunkRemoval,
   recordMemoryGraphDirty,
 } from "@/server/scheduler/due-work-producers";
+import {
+  reindexProjectBatch,
+  type ReindexBatchResult,
+} from "@/server/engine/memory/embedding/reindex";
 import { createMemoryGraphRefreshJob } from "@/server/scheduler/due-work-jobs";
 import { dueWorkOutcome } from "@/server/scheduler/due-work";
 import type { AppDb } from "@/server/db/client";
@@ -62,6 +66,14 @@ import {
   seedMemoryGraphRefreshFixture,
   shortUndirtiedChunkIds,
 } from "../helpers/synthetic-corpus";
+
+// The reindex race re-embeds a batch; no real model, only the vector shape matters.
+vi.mock("@/server/engine/memory/embedding/embed", async (original) => ({
+  ...(await original<typeof import("@/server/engine/memory/embedding/embed")>()),
+  embed: (texts: readonly string[]) =>
+    Promise.resolve(texts.map(() => Array.from({ length: 384 }, (_, i) => (i === 0 ? 1 : 0)))),
+  embedOne: () => Promise.resolve(Array.from({ length: 384 }, (_, i) => (i === 0 ? 1 : 0))),
+}));
 
 /** Memories per seeded project, and chunks per memory. */
 const MEMORY_COUNT = 4;
@@ -901,6 +913,94 @@ describePostgres("memory chunk-graph rebuild vs incremental reindex", () => {
     expect(await deficientChunks(corpus.projectId, fanOut)).toBe(0);
     expect(await deadlockCount()).toBe(deadlocksBefore);
     await Promise.all([refresher.end(), writer.end()]);
+  }, 120_000);
+
+  it("reindexes a batch without deadlocking a live delete of a memory linked into it", async () => {
+    const scaffold = await scaffoldTask(seeder.db, {
+      withWorker: false,
+      taskSlug: "mgl-reindex-race",
+    });
+    const projectId = scaffold.projectId;
+    const kindId = ulid();
+    const kindName = "general-reindex-race";
+    await seeder.db
+      .insert(memoryKinds)
+      .values({ id: kindId, projectId, name: kindName, description: "graph lock spec" });
+    // One chunk per memory; the ids fix the edge key order (b < a < d < c).
+    const prefix = ulid();
+    const chunk = { b: `${prefix}-1`, a: `${prefix}-2`, d: `${prefix}-3`, c: `${prefix}-4` };
+    const id = { a: ulid(), b: ulid(), c: ulid(), d: ulid() };
+    for (const [index, name] of (["a", "b", "c", "d"] as const).entries()) {
+      await seeder.db.insert(memories).values({
+        id: id[name],
+        projectId,
+        kindId,
+        seq: index + 1,
+        description: `memory ${name}`,
+        content: `Reindexed content of memory ${name}, long enough to form one chunk of text.`,
+        visibility: MEMORY_VISIBILITY_ALL,
+      });
+      await seeder.db.insert(memoryChunks).values({
+        id: chunk[name],
+        memoryId: id[name],
+        chunkIndex: 0,
+        kind: kindName,
+        text: `memory ${name}`,
+        charStart: 0,
+        charEnd: 8,
+        vector: vector(index),
+      });
+    }
+    // C links into both reindexed memories; D→B is the edge a third session holds.
+    await seeder.db.insert(memoryChunkNeighbors).values([
+      { chunkId: chunk.c, neighborChunkId: chunk.a, sim: 0.5 },
+      { chunkId: chunk.c, neighborChunkId: chunk.b, sim: 0.5 },
+      { chunkId: chunk.d, neighborChunkId: chunk.b, sim: 0.5 },
+    ]);
+    const deadlocksBefore = await deadlockCount();
+    const blocker = await env.session("reindex-race-blocker");
+    const reindexer = await env.session("reindex-race-batch");
+    const live = await env.session("reindex-race-live");
+    const held = barrier();
+    const release = barrier();
+    const holding = blocker.db.transaction(async (tx) => {
+      await tx.execute(sql`
+        SELECT 1 FROM memory_chunk_neighbors
+        WHERE chunk_id = ${chunk.d} AND neighbor_chunk_id = ${chunk.b} FOR UPDATE`);
+      held.release();
+      await release.wait;
+    });
+    let reindex: Promise<ReindexBatchResult | null> = Promise.resolve(null);
+    try {
+      await held.wait;
+      // The batch (A, B) locks its edges in one key-ordered pass and waits at D→B,
+      // the first of them, before it holds C→A or C→B.
+      reindex = reindexProjectBatch(reindexer.db, projectId, { afterSeq: null, batchSize: 2 });
+      expect(await env.waitUntilBlocked(reindexer, { operation: reindex })).toContain(blocker.pid);
+      // Locking the batch one memory at a time would hold C→A here; this delete
+      // would take C→B, wait on C→A, and close a cycle once D→B is released.
+      await live.db.execute(sql`SET lock_timeout = '5s'`);
+      await live.db.transaction(async (tx) => {
+        await recordMemoryGraphChunkRemoval(tx, projectId, [id.c]);
+        await tx.delete(memories).where(eq(memories.id, id.c));
+      });
+      release.release();
+      await holding;
+      await reindex;
+    } finally {
+      release.release();
+      await Promise.allSettled([holding, reindex]);
+      await live.db.execute(sql`RESET lock_timeout`);
+      await Promise.all([blocker, reindexer, live].map((session) => session.end()));
+    }
+    expect(await deadlockCount()).toBe(deadlocksBefore);
+    const left = await env.readCommitted<{ id: string }>(
+      "SELECT id FROM memory_chunks WHERE id IN ($1, $2, $3, $4) ORDER BY id",
+      [chunk.a, chunk.b, chunk.c, chunk.d],
+    );
+    expect(left.map((row) => row.id)).toEqual([chunk.d]);
+    const dirty = await readChunkGraphClaim(seeder.db, projectId);
+    expect(dirty.map((row) => row.memoryId).sort()).toEqual([id.a, id.b, id.c].sort());
   }, 120_000);
 
   it("coalesces five writers across 30 memories and accounts for every refresh pass", async () => {
