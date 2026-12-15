@@ -1,9 +1,9 @@
 {
   "version": "8",
   "dialect": "postgres",
-  "id": "a0337d0d-07aa-48ca-a812-f89f8318d3e8",
+  "id": "637635b2-29be-4e75-a8dc-ef1cd11832db",
   "prevIds": [
-    "5ac29c47-f474-4a8c-b920-c85c77967656"
+    "419adc9e-8785-4b93-b178-a4455cfbff43"
   ],
   "ddl": [
     {
@@ -1267,6 +1267,12 @@
     },
     {
       "isRlsEnabled": false,
+      "name": "task_document_attachments",
+      "entityType": "tables",
+      "schema": "public"
+    },
+    {
+      "isRlsEnabled": false,
       "name": "task_dormant_episode_owners",
       "entityType": "tables",
       "schema": "public"
@@ -1352,6 +1358,12 @@
     {
       "isRlsEnabled": false,
       "name": "task_subscriptions",
+      "entityType": "tables",
+      "schema": "public"
+    },
+    {
+      "isRlsEnabled": false,
+      "name": "task_wireframe_attachments",
       "entityType": "tables",
       "schema": "public"
     },
@@ -3575,6 +3587,19 @@
       "generated": null,
       "identity": null,
       "name": "token_usage",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "agents"
+    },
+    {
+      "type": "jsonb",
+      "typeSchema": null,
+      "notNull": false,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "resource_usage",
       "entityType": "columns",
       "schema": "public",
       "table": "agents"
@@ -34658,6 +34683,227 @@
       "default": null,
       "generated": null,
       "identity": null,
+      "name": "id",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "account_id",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "document_project_id",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "document_id",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "task_project_id",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "task_id",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "role",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "consumed_revision_id",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "first_consumed_revision_id",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": "'read'",
+      "generated": null,
+      "identity": null,
+      "name": "agent_access",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": false,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "granted_by_user_id",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "type": "integer",
+      "typeSchema": null,
+      "notNull": false,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "granted_by_agent_id",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "type": "timestamp with time zone",
+      "typeSchema": null,
+      "notNull": false,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "revoked_at",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": false,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "revoked_by_user_id",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "type": "integer",
+      "typeSchema": null,
+      "notNull": false,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "revoked_by_agent_id",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "type": "timestamp with time zone",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": "now()",
+      "generated": null,
+      "identity": null,
+      "name": "created_at",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "type": "timestamp with time zone",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": "now()",
+      "generated": null,
+      "identity": null,
+      "name": "updated_at",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
       "name": "task_id",
       "entityType": "columns",
       "schema": "public",
@@ -37551,6 +37797,58 @@
       "entityType": "columns",
       "schema": "public",
       "table": "task_subscriptions"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "project_id",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "task_wireframe_attachments"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "task_id",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "task_wireframe_attachments"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "wireframe_id",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "task_wireframe_attachments"
+    },
+    {
+      "type": "timestamp with time zone",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": "now()",
+      "generated": null,
+      "identity": null,
+      "name": "first_associated_at",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "task_wireframe_attachments"
     },
     {
       "type": "text",
@@ -59380,6 +59678,104 @@
       "nameExplicit": true,
       "columns": [
         {
+          "value": "granted_by_agent_id",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "with": "",
+      "method": "btree",
+      "concurrently": false,
+      "name": "task_document_attachments_granted_by_agent_id_idx",
+      "entityType": "indexes",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        {
+          "value": "revoked_by_agent_id",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "with": "",
+      "method": "btree",
+      "concurrently": false,
+      "name": "task_document_attachments_revoked_by_agent_id_idx",
+      "entityType": "indexes",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        {
+          "value": "task_project_id",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        },
+        {
+          "value": "task_id",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "with": "",
+      "method": "btree",
+      "concurrently": false,
+      "name": "task_document_attachments_task_project_id_task_id_idx",
+      "entityType": "indexes",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        {
+          "value": "task_id",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        },
+        {
+          "value": "document_id",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        }
+      ],
+      "isUnique": true,
+      "where": "\"revoked_at\" IS NULL",
+      "with": "",
+      "method": "btree",
+      "concurrently": false,
+      "name": "task_document_attachments_active_task_document_uidx",
+      "entityType": "indexes",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        {
           "value": "task_id",
           "isExpression": false,
           "asc": true,
@@ -61496,6 +61892,62 @@
       "entityType": "indexes",
       "schema": "public",
       "table": "task_subscriptions"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        {
+          "value": "project_id",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        },
+        {
+          "value": "task_id",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "with": "",
+      "method": "btree",
+      "concurrently": false,
+      "name": "task_wireframe_attachments_project_task_fk_idx",
+      "entityType": "indexes",
+      "schema": "public",
+      "table": "task_wireframe_attachments"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        {
+          "value": "wireframe_id",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        },
+        {
+          "value": "task_id",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "with": "",
+      "method": "btree",
+      "concurrently": false,
+      "name": "task_wireframe_attachments_wireframe_idx",
+      "entityType": "indexes",
+      "schema": "public",
+      "table": "task_wireframe_attachments"
     },
     {
       "nameExplicit": true,
@@ -72141,6 +72593,188 @@
     {
       "nameExplicit": false,
       "columns": [
+        "granted_by_user_id"
+      ],
+      "schemaTo": "public",
+      "tableTo": "users",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "RESTRICT",
+      "name": "task_document_attachments_granted_by_user_id_users_id_fkey",
+      "entityType": "fks",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "nameExplicit": false,
+      "columns": [
+        "granted_by_agent_id"
+      ],
+      "schemaTo": "public",
+      "tableTo": "agents",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "RESTRICT",
+      "name": "task_document_attachments_granted_by_agent_id_agents_id_fkey",
+      "entityType": "fks",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "nameExplicit": false,
+      "columns": [
+        "revoked_by_user_id"
+      ],
+      "schemaTo": "public",
+      "tableTo": "users",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "RESTRICT",
+      "name": "task_document_attachments_revoked_by_user_id_users_id_fkey",
+      "entityType": "fks",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "nameExplicit": false,
+      "columns": [
+        "revoked_by_agent_id"
+      ],
+      "schemaTo": "public",
+      "tableTo": "agents",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "RESTRICT",
+      "name": "task_document_attachments_revoked_by_agent_id_agents_id_fkey",
+      "entityType": "fks",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        "account_id",
+        "document_project_id"
+      ],
+      "schemaTo": "public",
+      "tableTo": "projects",
+      "columnsTo": [
+        "account_id",
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "RESTRICT",
+      "name": "task_document_attachments_account_document_project_fkey",
+      "entityType": "fks",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        "account_id",
+        "task_project_id"
+      ],
+      "schemaTo": "public",
+      "tableTo": "projects",
+      "columnsTo": [
+        "account_id",
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "RESTRICT",
+      "name": "task_document_attachments_account_task_project_fkey",
+      "entityType": "fks",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        "document_project_id",
+        "document_id"
+      ],
+      "schemaTo": "public",
+      "tableTo": "documents",
+      "columnsTo": [
+        "project_id",
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "RESTRICT",
+      "name": "task_document_attachments_document_fkey",
+      "entityType": "fks",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        "task_project_id",
+        "task_id"
+      ],
+      "schemaTo": "public",
+      "tableTo": "tasks",
+      "columnsTo": [
+        "project_id",
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "CASCADE",
+      "name": "task_document_attachments_task_fkey",
+      "entityType": "fks",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        "document_id",
+        "consumed_revision_id"
+      ],
+      "schemaTo": "public",
+      "tableTo": "document_revisions",
+      "columnsTo": [
+        "document_id",
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "RESTRICT",
+      "name": "task_document_attachments_revision_fkey",
+      "entityType": "fks",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        "document_id",
+        "first_consumed_revision_id"
+      ],
+      "schemaTo": "public",
+      "tableTo": "document_revisions",
+      "columnsTo": [
+        "document_id",
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "RESTRICT",
+      "name": "task_document_attachments_first_consumed_revision_fkey",
+      "entityType": "fks",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "nameExplicit": false,
+      "columns": [
         "task_id"
       ],
       "schemaTo": "public",
@@ -72790,6 +73424,44 @@
       "entityType": "fks",
       "schema": "public",
       "table": "task_subscriptions"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        "project_id",
+        "task_id"
+      ],
+      "schemaTo": "public",
+      "tableTo": "tasks",
+      "columnsTo": [
+        "project_id",
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "CASCADE",
+      "name": "task_wireframe_attachments_project_task_fkey",
+      "entityType": "fks",
+      "schema": "public",
+      "table": "task_wireframe_attachments"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        "project_id",
+        "wireframe_id"
+      ],
+      "schemaTo": "public",
+      "tableTo": "wireframes",
+      "columnsTo": [
+        "project_id",
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "CASCADE",
+      "name": "task_wireframe_attachments_project_wireframe_fkey",
+      "entityType": "fks",
+      "schema": "public",
+      "table": "task_wireframe_attachments"
     },
     {
       "nameExplicit": false,
@@ -74443,6 +75115,17 @@
     },
     {
       "columns": [
+        "task_id",
+        "wireframe_id"
+      ],
+      "nameExplicit": false,
+      "name": "task_wireframe_attachments_pkey",
+      "entityType": "pks",
+      "schema": "public",
+      "table": "task_wireframe_attachments"
+    },
+    {
+      "columns": [
         "user_id",
         "project_id"
       ],
@@ -75945,6 +76628,16 @@
       "name": "task_child_admissions_pkey",
       "schema": "public",
       "table": "task_child_admissions",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "task_document_attachments_pkey",
+      "schema": "public",
+      "table": "task_document_attachments",
       "entityType": "pks"
     },
     {
@@ -79563,6 +80256,34 @@
       "entityType": "checks",
       "schema": "public",
       "table": "task_channels"
+    },
+    {
+      "value": "\"role\" IN ('reference', 'dependency')",
+      "name": "task_document_attachments_role_check",
+      "entityType": "checks",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "value": "\"agent_access\" IN ('read', 'edit')",
+      "name": "task_document_attachments_agent_access_check",
+      "entityType": "checks",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "value": "(\"granted_by_user_id\" IS NOT NULL)::int + (\"granted_by_agent_id\" IS NOT NULL)::int = 1",
+      "name": "task_document_attachments_grant_actor_check",
+      "entityType": "checks",
+      "schema": "public",
+      "table": "task_document_attachments"
+    },
+    {
+      "value": "(\"revoked_at\" IS NULL AND \"revoked_by_user_id\" IS NULL AND \"revoked_by_agent_id\" IS NULL)\n        OR (\"revoked_at\" IS NOT NULL AND ((\"revoked_by_user_id\" IS NOT NULL)::int + (\"revoked_by_agent_id\" IS NOT NULL)::int = 1))",
+      "name": "task_document_attachments_revoke_actor_check",
+      "entityType": "checks",
+      "schema": "public",
+      "table": "task_document_attachments"
     },
     {
       "value": "\"return_phase\" IN ('execute', 'assess')",
