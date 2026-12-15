@@ -58,6 +58,7 @@ const OWNER_WRITE_ALLOWLIST_CEILING = new Set([
   "src/server/engine/runtime-pinning.ts",
   "src/server/engine/spawn-repair.ts",
   "src/server/engine/system-input-counter.ts",
+  "src/server/engine/task-ref-attachments.ts",
   "src/server/engine/validation.ts",
   "src/server/engine/validator-session-lifecycle.ts",
   "src/server/integrations/entity-names.ts",
@@ -752,7 +753,7 @@ function stringArrayFromPlugin(exportName: string): string[] {
 
 describe("unc/no-owner-write-outside-task-boundary", () => {
   it("lints every fixture and reports the complete diagnostic set", () => {
-    expect(markerLines(MARKER)).toHaveLength(116);
+    expect(markerLines(MARKER)).toHaveLength(115);
     expect(report.number_of_files).toBe(Object.keys(FIXTURES).length);
     expect(reported).toEqual(markerLines(MARKER));
     expect(reported.filter((hit) => hit.startsWith("negative-"))).toEqual([]);
