@@ -471,8 +471,11 @@ export async function commitGitSync(db: AppDb, opts: GitSyncOptions) {
           const parentRepository = goalie && executionGitRepository(goalie.executionRepo);
           if (
             !goal ||
+            goal.kind !== "goal" ||
             goal.projectId !== project.id ||
+            goal.remoteId !== task.remoteId ||
             !goalie ||
+            isRetiredAgent(goalie) ||
             (goal.runtimeId ?? goalie.runtimeId) !== target.runtime.runtimeId ||
             goalie.runtimeId !== target.runtime.runtimeId ||
             goalie.branchName !== normalized.value ||
