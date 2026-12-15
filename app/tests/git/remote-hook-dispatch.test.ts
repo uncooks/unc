@@ -498,6 +498,7 @@ describe("remote hook dispatch", () => {
 
         if (provider === "github") {
           const appId = crypto.randomUUID();
+          const appCoverage = [{ repoId: "11", fullName: "team/left", key: "team/left" }];
           await db.insert(accountIntegrations).values({
             id: appId,
             accountId,
@@ -505,7 +506,7 @@ describe("remote hook dispatch", () => {
             externalId: "424242",
             displayName: "Hooks App",
             accessMode: "all_projects",
-            coverage: [{ repoId: "11", fullName: "team/left", key: "team/left" }],
+            coverage: appCoverage,
             config: {
               targetLogin: "team",
               targetType: "Organization",
@@ -567,7 +568,7 @@ describe("remote hook dispatch", () => {
             // this repository. Remove coverage before the lease reservation.
             await db
               .update(accountIntegrations)
-              .set({ disabledAt: sql`clock_timestamp()` })
+              .set({ coverage: [] })
               .where(eq(accountIntegrations.id, appId));
             return originalGate(connection, input);
           });
@@ -575,7 +576,7 @@ describe("remote hook dispatch", () => {
           try {
             const outcome = await jobs.run(first);
             expect(gate).toHaveBeenCalledOnce();
-            expect(outcome).toHaveProperty("preserveRetry", true);
+            expect(outcome).toMatchObject({ preserveRetry: true });
             await jobs.complete(first, outcome);
           } finally {
             gate.mockRestore();
@@ -612,7 +613,7 @@ describe("remote hook dispatch", () => {
 
           await db
             .update(accountIntegrations)
-            .set({ disabledAt: null })
+            .set({ coverage: appCoverage })
             .where(eq(accountIntegrations.id, appId));
           await db
             .update(projectGitRemotes)
@@ -635,7 +636,7 @@ describe("remote hook dispatch", () => {
             // send ownership rather than assume that the hook still exists.
             await db
               .update(accountIntegrations)
-              .set({ disabledAt: sql`clock_timestamp()` })
+              .set({ coverage: [] })
               .where(eq(accountIntegrations.id, appId));
             return originalTransport(...args);
           });
