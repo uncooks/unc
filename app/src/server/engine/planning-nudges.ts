@@ -8,7 +8,6 @@ import type { AppDbOrTx, SessionAuthority } from "@/server/runtime/session-autho
 
 /** Planning permits consultation and cleanup, not execution-completion reminders. */
 export const EXECUTION_NUDGE_KINDS = new Set<string>([
-  "incomplete_todos_nudge",
   "worker_work_unintegrated_nudge",
   "long_idle_workers_nudge",
   "workers_idle_unstopped_nudge",
@@ -27,8 +26,8 @@ export const EXECUTION_NUDGE_KINDS = new Set<string>([
  * event of the same kind. The drain re-reads that event and drops the row
  * terminally when its phase no longer admits the kind, e.g. a reminder queued
  * in `assess` that drains after `request_replanning` moved the task to `plan`.
- * `incomplete_todos_nudge` stays out: its consultation exemption is not
- * recorded on the event.
+ * `incomplete_todos_nudge` stays out: its only phase hold is dormancy, which
+ * `retireDormantTodoReminders` and its dispatch-time phase check enforce.
  */
 export const DEFERRED_PHASE_CHECKED_NUDGE_KINDS = new Set<string>([
   "long_idle_workers_nudge",
@@ -36,19 +35,9 @@ export const DEFERRED_PHASE_CHECKED_NUDGE_KINDS = new Set<string>([
   "ci_failure_unfixed_nudge",
 ]);
 
-/**
- * Eligibility options for a nudge whose subject decides which side of the
- * consultation/execution line it falls on.
- */
+/** Task facts beyond the phase that decide whether a nudge kind is admitted. */
 export interface NudgePhaseOptions {
   assessMode?: (typeof taskStates.$inferSelect)["assessMode"];
-  /**
-   * Every open todo behind this nudge is a consultation one — an unanswered
-   * question or an open blocker. Planning permits consultation, and only the
-   * owning agent can clear such a todo: holding the reminder parks the agent
-   * with nothing left to move it.
-   */
-  consultationOnly?: boolean;
   /**
    * The task returned to planning through `request_replanning`. Its worktree
    * holds execution edits the coordinator was told to keep, so a nudge that
@@ -80,10 +69,10 @@ export function nudgePhaseAllows(kind: string, phase: string, opts?: NudgePhaseO
     return opts?.awaitingPlanApproval !== false;
   }
   if (kind === "run_dev_server_nudge") return phase === "assess" && opts?.runDevServer !== false;
-  if (kind === "incomplete_todos_nudge") {
-    if (phase === "assess" && opts?.assessMode === "dormant") return false;
-    if (opts?.consultationOnly === true) return true;
-  }
+  // A todo reminder is not held in planning: only its holder can answer or
+  // finish the todos behind it, and nothing else chases them while the task plans.
+  if (kind === "incomplete_todos_nudge" && phase === "assess" && opts?.assessMode === "dormant")
+    return false;
   return phase !== "plan" || !EXECUTION_NUDGE_KINDS.has(kind);
 }
 

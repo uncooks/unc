@@ -217,19 +217,11 @@ export async function maybeQueueIncompleteTodosNudge(
       .from(todos)
       .where(and(eq(todos.targetAgentId, agent.id), eq(todos.completed, false)));
     if (open.length === 0) return "no_todos";
-    // A question or a blocker addressed to this agent is consultation, not
-    // execution work, so planning still permits the reminder: nothing but this
-    // agent's own answer clears the todo, and during planning no other path
-    // chases it.
-    const consultationOnly = open.every(
-      (todo) => todo.kind === "question" || todo.kind === "blocker",
-    );
     charge = await incrementSystemInputCounterLocked(tx, {
       taskId: agent.taskId,
       agentId: agent.id,
       kind: "incomplete_todos_nudge",
       expectedExecutionGeneration: idle.executionGeneration,
-      consultationOnly,
     });
     if (charge.denied === "paused" || charge.denied === "dormant") return "deferred";
     // The marker is reminder bookkeeping — nothing on the entity or
@@ -253,7 +245,6 @@ export async function maybeQueueIncompleteTodosNudge(
         dispatchGuard: {
           kind: "nudge",
           nudgeKind: "incomplete_todos_nudge",
-          consultationOnly,
           // The Idle can trail a turn the runtime already started, so the
           // reminder answers only it. A rested agent's reminder stays unbound:
           // it is the start demand that wakes the agent.

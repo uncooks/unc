@@ -191,7 +191,7 @@ async function reserve(
     | "review_notice"
     | "incomplete_todos_nudge"
     | "worker_work_unintegrated_nudge" = "review_notice",
-  consultationOnly?: boolean,
+  nudgeGuard = false,
 ) {
   return db.transaction((tx) =>
     insertPendingAgentInput(
@@ -202,9 +202,7 @@ async function reserve(
         taskId: fixture.taskId,
         targetAgentId: fixture.agent.id,
         payload: "durable input",
-        ...(consultationOnly === undefined
-          ? {}
-          : { dispatchGuard: { kind: "nudge", nudgeKind: kind, consultationOnly } }),
+        ...(nudgeGuard ? { dispatchGuard: { kind: "nudge", nudgeKind: kind } } : {}),
       },
       { emit: { kind } },
     ),
@@ -432,7 +430,7 @@ describe("runtime-scoped delivery", () => {
     }
   });
 
-  it("drops an execution nudge after replanning and keeps consultation delivery", async () => {
+  it("drops an execution nudge after replanning and keeps todo reminder delivery", async () => {
     const { db, pglite } = await createTestDatabase();
     const warn = vi.spyOn(console, "warn");
     try {

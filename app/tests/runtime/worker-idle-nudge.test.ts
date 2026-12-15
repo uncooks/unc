@@ -274,7 +274,7 @@ describe("worker idle nudge", () => {
       targetAgentId: agentId,
       payload: "You have an incomplete todo.",
       kind: "incomplete_todos_nudge",
-      dispatchGuard: { kind: "nudge", nudgeKind: "incomplete_todos_nudge", consultationOnly: true },
+      dispatchGuard: { kind: "nudge", nudgeKind: "incomplete_todos_nudge" },
     });
     return id;
   }
@@ -1266,8 +1266,8 @@ describe("worker idle nudge", () => {
     }
   });
 
-  it("chases an unanswered question during planning but holds an execution todo", async () => {
-    for (const todoKind of ["question", "todo"] as const) {
+  it("chases every open todo kind during planning", async () => {
+    for (const todoKind of ["question", "assignment", "todo"] as const) {
       const { db, pglite } = await createTestDatabase();
       const { port, close, settle } = await startRuntimeWsTestServer({
         afterSignal: async (_signal, ctx) => {
@@ -1291,7 +1291,8 @@ describe("worker idle nudge", () => {
           taskId,
           seq: 1,
           content: "Which specs depend on the delivery ledger?",
-          createdByAgentId: coordinatorAgentId,
+          // A tracking todo is the worker's own; questions and assignments come from the coordinator.
+          createdByAgentId: todoKind === "todo" ? workerAgentId : coordinatorAgentId,
           kind: todoKind,
           targetType: "agent",
           targetAgentId: workerAgentId,
@@ -1307,13 +1308,12 @@ describe("worker idle nudge", () => {
         ws.send(agentStateChangedIdleMessage(workerAgentId));
         await settle();
 
-        // A question is consultation — planning permits it, and only this
-        // worker's own answer clears the todo. An execution todo is the
-        // reminder planning holds.
+        // Only this worker can answer or finish its todos, and nothing else
+        // chases them while the task plans, so no kind holds the reminder.
         const nudgeCmds = getSendInputsForAgent(sentCommands, workerAgentId);
-        expect(nudgeCmds.length).toBe(todoKind === "question" ? 1 : 0);
+        expect(nudgeCmds.length).toBe(1);
         const [agent] = await db.select().from(agents).where(eq(agents.id, workerAgentId)).limit(1);
-        expect(agent?.systemInputCount).toBe(todoKind === "question" ? 1 : 0);
+        expect(agent?.systemInputCount).toBe(1);
       } finally {
         if (ws) await closeWs(ws);
         await close();

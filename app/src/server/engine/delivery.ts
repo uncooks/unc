@@ -411,13 +411,7 @@ async function reminderPhaseDenied(
       !(await readReviewReminderOwner(db, row.taskId, row.targetAgentId, row.dispatchGuard.owner))
     )
       return true;
-    return (
-      !facts ||
-      !nudgePhaseAllows(row.dispatchGuard.nudgeKind, facts.phase, {
-        ...facts,
-        consultationOnly: row.dispatchGuard.consultationOnly,
-      })
-    );
+    return !facts || !nudgePhaseAllows(row.dispatchGuard.nudgeKind, facts.phase, facts);
   }
   const listedBlockers = await staleBlockerListedIds(db, row);
   if (listedBlockers !== null) {

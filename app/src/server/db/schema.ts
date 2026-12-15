@@ -6253,7 +6253,6 @@ export type PendingInputDispatchGuard =
       kind: "nudge";
       nudgeKind: string;
       owner?: ReviewReminderOwner;
-      consultationOnly?: boolean;
       /**
        * The Idle observation this reminder answers. Once the agent moves past
        * it the reminder is moot: dispatch drops it, the incarnation's exit
