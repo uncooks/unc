@@ -292,7 +292,7 @@ export async function verifyPatRepositories(
     // A refresh may learn independent losses from later repositories. Only
     // an entirely successful scan can publish or renew coverage.
     if (!input.refresh && denials.length > 0) break;
-    if (input.refresh) {
+    if (input.refresh && offset + PROBE_CONCURRENCY < input.repositories.length) {
       const expiry = earliestPatExpiry(input.refresh.knownTokenExpiry, expiresAt);
       // The monotonic estimate only limits scheduling. At settlement the
       // locked database wall clock decides whether the token really expired.
