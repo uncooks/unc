@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { TRPCError } from "@trpc/server";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { sealedEnvelopeSchema, type SealedSecretInput } from "@/lib/sealed-secret";
@@ -28,7 +29,9 @@ import { patSecretTimestamp } from "./pat-storage";
 import {
   GIT_PAT_PROOF_TTL_MS,
   earliestPatExpiry,
+  narrowPatMembershipDeadlines,
   patExpired,
+  patMembershipExpired,
   patVerificationAffectsHealth,
   requirePatRepositories,
   requirePatToken,
@@ -99,6 +102,11 @@ function invalidGrants() {
 function requireFreshProof(start: number, expiresAt: string | null, now: Date) {
   if (performance.now() - start >= GIT_PAT_PROOF_TTL_MS) throw changed();
   if (patExpired(expiresAt, now)) throw refused("git_pat_expired");
+}
+
+function requirePublishableProof(start: number, proof: PatProof, now: Date) {
+  requireFreshProof(start, proof.expiresAt, now);
+  if (patMembershipExpired(proof.coverage, now)) throw refused("git_pat_membership_expired");
 }
 
 async function wallClock(db: AppDbOrTx): Promise<Date> {
@@ -358,7 +366,7 @@ export async function insertVerifiedPat(
   await lockPreparedActor(tx, prepared, input.requireOwner);
   await lockGrantProjects(tx, actor.accountId, projectIds);
   const now = await wallClock(tx);
-  requireFreshProof(prepared.start, proof.expiresAt, now);
+  requirePublishableProof(prepared.start, proof, now);
   const config = newConfig(proof);
   await tx.insert(integrations).values({
     id: integrationId,
@@ -390,7 +398,7 @@ export async function probeGitPat(db: AppDb, input: NewPatInput): Promise<PatPro
   return db.transaction(async (tx) => {
     await lockPreparedActor(tx, prepared);
     if ("denied" in outcome) throw refused(outcome.denied);
-    requireFreshProof(prepared.start, outcome.proof.expiresAt, await wallClock(tx));
+    requirePublishableProof(prepared.start, outcome.proof, await wallClock(tx));
     return outcome.proof;
   });
 }
@@ -527,6 +535,7 @@ async function lockStoredPat(tx: Tx, input: StoredPatInput, snapshot: StoredSnap
     config.data.verifiedSecret?.updatedAt !== snapshot.config.verifiedSecret?.updatedAt ||
     config.data.refreshSeq !== snapshot.config.refreshSeq ||
     config.data.expiresAt !== snapshot.config.expiresAt ||
+    !isDeepStrictEqual(row.coverage, snapshot.row.coverage) ||
     activeKid !== snapshot.activeKid ||
     !sameSlot(slot, snapshot.slot) ||
     (slot ? await usableKid(tx, input.accountId, slot.kid) : null) !== snapshot.slotKeyStatus
@@ -581,26 +590,43 @@ async function verifyStoredPat(db: AppDb, input: StoredPatInput, change: StoredC
       "proof" in outcome ? outcome.proof.expiresAt : outcome.expiresAt,
     );
     const expired = patExpired(expiresAt, now);
+    const observedCoverage = "proof" in outcome ? outcome.proof.coverage : outcome.observedCoverage;
+    const expiredMembership = patMembershipExpired(observedCoverage, now);
     const owner = integrationOwner(target.accountId, target.integrationId);
     const lifecycleRevision = current.row.lifecycleRevision + 1;
     const refreshSeq = current.config.refreshSeq + (change.kind === "refresh" ? 1 : 0);
-    if ("denied" in outcome || expired) {
-      const denied = !expired && "denied" in outcome ? outcome.denied : "git_pat_expired";
-      if (change.kind === "refresh" && patVerificationAffectsHealth(denied))
-        await tx
-          .update(integrations)
-          .set({
-            config: {
-              ...current.config,
-              refreshSeq,
-              expiresAt: expired ? expiresAt : existingExpiry,
-            },
-            healthCheckedAt: now,
-            healthError: denied,
-            lifecycleRevision,
-            updatedAt: now,
-          })
-          .where(owner);
+    if ("denied" in outcome || expired || expiredMembership) {
+      const denied = expired
+        ? "git_pat_expired"
+        : "denied" in outcome &&
+            (!expiredMembership || patVerificationAffectsHealth(outcome.denied))
+          ? outcome.denied
+          : "git_pat_membership_expired";
+      if (change.kind === "refresh") {
+        const sameGeneration =
+          current.slot !== null &&
+          current.config.verifiedSecret?.id === current.slot.id &&
+          current.config.verifiedSecret.updatedAt === current.slot.updatedAt;
+        const narrowed = sameGeneration
+          ? narrowPatMembershipDeadlines(coverage, observedCoverage)
+          : null;
+        const healthLoss = patVerificationAffectsHealth(denied);
+        if (healthLoss || narrowed)
+          await tx
+            .update(integrations)
+            .set({
+              config: {
+                ...current.config,
+                refreshSeq,
+                expiresAt: expired ? expiresAt : existingExpiry,
+              },
+              ...(narrowed ? { coverage: narrowed } : {}),
+              ...(healthLoss ? { healthCheckedAt: now, healthError: denied } : {}),
+              lifecycleRevision,
+              updatedAt: now,
+            })
+            .where(owner);
+      }
       return denied;
     }
     const verifiedSecret =
