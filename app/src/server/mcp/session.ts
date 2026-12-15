@@ -199,7 +199,7 @@ async function resolveMcpSessionSnapshot(
   if (!row) {
     throw new McpSessionError("task_not_found");
   }
-  const { task, project } = row;
+  const { task } = row;
 
   const agentId = await resolveAgentByWire(db, task.id, wireName);
   if (agentId === null) {
@@ -221,6 +221,58 @@ async function resolveMcpSessionSnapshot(
     throw new McpSessionError("agent_mismatch");
   }
 
+  return hydrateRuntimeMcpSession(db, row, agent, claims);
+}
+
+/** Resolve a verified runtime capability's stable IDs without constructing a session claim. */
+export async function resolveMcpSessionForRuntimeExecution(
+  db: AppDb,
+  identity: {
+    taskId: string;
+    projectId: string;
+    agentId: number;
+    runtimeId: string;
+    executionGeneration: number;
+    spawnIncarnationId: string;
+  },
+): Promise<ResolvedMcpSession> {
+  return db.transaction(async (tx) => {
+    const [row] = await tx
+      .select({ task: tasks, project: projects, agent: agents, solo: soloTaskSql(tasks.id) })
+      .from(tasks)
+      .innerJoin(projects, eq(tasks.projectId, projects.id))
+      .innerJoin(agents, eq(agents.taskId, tasks.id))
+      .where(
+        and(
+          eq(tasks.id, identity.taskId),
+          eq(tasks.projectId, identity.projectId),
+          projectAccessSql(tasks.projectId),
+          eq(agents.id, identity.agentId),
+          eq(agents.runtimeId, identity.runtimeId),
+          eq(agents.executionGeneration, identity.executionGeneration),
+          eq(agents.turnIncarnationId, identity.spawnIncarnationId),
+        ),
+      )
+      .limit(1);
+    if (!row) throw new McpSessionError("stale_execution_generation");
+    // Capability authorization does not confer any privileged MCP role.
+    return hydrateRuntimeMcpSession(
+      // eslint-disable-next-line @typescript-eslint/no-restricted-types -- DB-only session hydration accepts the transaction query surface.
+      tx as unknown as AppDb,
+      row,
+      row.agent,
+      { role: "worker", executionGeneration: identity.executionGeneration },
+    );
+  });
+}
+
+async function hydrateRuntimeMcpSession(
+  db: AppDb,
+  row: { task: typeof tasks.$inferSelect; project: typeof projects.$inferSelect; solo: boolean },
+  agent: typeof agents.$inferSelect,
+  claims: Pick<McpJwtPayload, "role" | "executionGeneration" | "nonce">,
+): Promise<ResolvedMcpSession> {
+  const { task, project } = row;
   const roleRows = await db
     .select({ isValidator: roles.isValidator })
     .from(roles)

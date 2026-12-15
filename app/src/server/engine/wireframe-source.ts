@@ -1,3 +1,4 @@
+import { formatWireframeRevisionRef } from "@/lib/unc-ref";
 import {
   assertExactRefHandoffReadAccess,
   resolveRefAttachmentHolders,
@@ -403,7 +404,7 @@ export async function authorizeWireframeSource(
           row.ownerTaskId,
         );
         return {
-          ref: `unc://${row.projectSlug}/wireframe/${String(row.seq)}-${String(row.version)}`,
+          ref: formatWireframeRevisionRef(row.projectSlug, row.seq, row.version),
           title: row.title,
           canonicalJson: row.canonicalJson,
           contentHash: row.contentHash,
