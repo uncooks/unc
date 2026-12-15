@@ -91,11 +91,11 @@ interface RaceFixture {
   runtimeId: string;
 }
 
-// Current hosts advertise both capabilities; the downgraded host retains read
-// support but cannot perform an identity-bound branch lookup or creation.
-const legacyBranchHostCapabilities = [...HOST_RUNTIME_CAPABILITIES, "repository-bound-reads-v1"];
+// Signing rules and branch lookup have separate immutable-identity capabilities.
+const legacyBranchHostCapabilities = [...HOST_RUNTIME_CAPABILITIES];
 const boundBranchHostCapabilities = [
   ...legacyBranchHostCapabilities,
+  "repository-bound-reads-v1",
   REPOSITORY_BOUND_BRANCHES_CAPABILITY,
 ];
 
