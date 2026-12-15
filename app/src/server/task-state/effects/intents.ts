@@ -58,6 +58,21 @@ export const goalAnswerPropagationPayloadSchema = z
     goalieTodoId: z.string().min(1),
     childTodoId: z.string().min(1),
     answers: z.array(z.string()).min(1),
+    collab: z
+      .object({
+        recipient: z
+          .object({
+            childTodoId: z.string().min(1),
+            childTaskId: z.string().min(1),
+            childProjectId: z.string().min(1),
+            childAdmissionId: z.string().min(1).nullable(),
+            accountId: z.string().min(1),
+          })
+          .strict(),
+        localWireframeSkips: z.array(z.string()),
+      })
+      .strict()
+      .optional(),
   })
   .strict();
 

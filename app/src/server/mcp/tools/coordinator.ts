@@ -505,11 +505,14 @@ export function registerCoordinatorTools(
           {
             ...(decision === "answer" || decision === "reject"
               ? collabChildToolPrelock(session, ref, "accept", {
-                  kind: "finding_decision",
-                  decision,
-                  ...(option === undefined ? {} : { option }),
-                  ...(answer === undefined ? {} : { answer }),
-                  ...(comment === undefined ? {} : { comment }),
+                  commandId: mcpToolCommandId(session, "finding_decision", extra.requestId),
+                  text: {
+                    kind: "finding_decision",
+                    decision,
+                    ...(option === undefined ? {} : { option }),
+                    ...(answer === undefined ? {} : { answer }),
+                    ...(comment === undefined ? {} : { comment }),
+                  },
                 })
               : {}),
             postCommit: (rootDb) =>

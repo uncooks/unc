@@ -32,6 +32,8 @@ import { requestCanvasPulls } from "@/server/integrations/slack/canvas-pull-dema
 import {
   applyTaskRefAttachmentsInTransaction,
   discoverTaskRefAttachmentsInTransaction,
+  lockTaskRefAttachmentAuthorityInTransaction,
+  lockTaskRefAttachmentOwnersInTransaction,
   validateTaskRefAttachmentsInTransaction,
   type PreparedTaskRefAttachments,
   type TaskRefAttachmentAdmission,
@@ -522,6 +524,22 @@ export async function discoverParentAgentTaskRefsInTransaction(
     retainedSetupMarkdown: input.retainedSetupMarkdown && [...input.retainedSetupMarkdown],
   });
   return prepared;
+}
+
+/** Complete the ordered retention prefix before entering an accepting owner. */
+export async function lockParentAgentTaskRefsInTransaction(
+  tx: Tx,
+  prepared: PreparedParentAgentTaskRefs | undefined,
+  beforeProjects?: () => Promise<void>,
+): Promise<void> {
+  if (!prepared) return;
+  const input = parentTaskRefs.get(prepared);
+  if (!input) throw new Error("Missing collab citation preparation");
+  await lockNormalWorkAccounts(tx, { accountIds: [input.session.accountId] });
+  await beforeProjects?.();
+  await lockTaskRefAttachmentAuthorityInTransaction(tx, prepared.attachmentRefs);
+  await lockNormalWorkProjects(tx, prepared.attachmentRefs.projectIds);
+  await lockTaskRefAttachmentOwnersInTransaction(tx, prepared.attachmentRefs);
 }
 
 export interface ParentAgentTaskRefAdmission {

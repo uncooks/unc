@@ -68,6 +68,8 @@ export interface AssociateWireframeReferencesInput extends AuthorControlledWiref
   preparedWireframeCitationsOnly?: boolean;
   /** A verified secondary delivery may validate a citation already committed for this recipient. */
   acceptHeldWireframeCitations?: boolean;
+  /** A replay of admitted collab text requires committed coverage, never a project link alone. */
+  requireHeldWireframeCitations?: boolean;
   /** Prelock local identities removed by this setup edit together with new citations. */
   previousSetupMarkdown?: string;
 }
@@ -285,6 +287,13 @@ async function resolveWireframeReferencesInTransaction(
   if (refs.length === 0) return [];
   const host = await lockHostTask(tx, input.taskId);
   await requireHumanMembership(tx, host.accountId, input.actor);
+  if (input.requireHeldWireframeCitations) {
+    const [available] = await tx
+      .select({ id: projects.id })
+      .from(projects)
+      .where(and(eq(projects.id, host.projectId), projectAccessSql(projects.id)));
+    if (!available) throw unavailable();
+  }
   const prepared = new Map(input.preparedWireframeCitations?.map((proof) => [proof.value, proof]));
 
   if (attach && !input.preparedWireframeCitationsOnly) {
@@ -338,8 +347,17 @@ async function resolveWireframeReferencesInTransaction(
       target = await resolvePreparedRevision(tx, host, ref, proof.target);
     } else {
       const targetProject = await resolveTargetProject(tx, host.accountId, ref.projectSlug);
-      directLink = linked && (await lockDirectLink(tx, host, targetProject.id));
-      if (linked && !directLink && !input.acceptHeldWireframeCitations) throw unavailable();
+      directLink =
+        !input.requireHeldWireframeCitations &&
+        linked &&
+        (await lockDirectLink(tx, host, targetProject.id));
+      if (
+        linked &&
+        !directLink &&
+        !input.acceptHeldWireframeCitations &&
+        !input.requireHeldWireframeCitations
+      )
+        throw unavailable();
       target = await resolveRevision(
         tx,
         targetProject,
@@ -348,7 +366,7 @@ async function resolveWireframeReferencesInTransaction(
       );
     }
     const held =
-      !proof && input.acceptHeldWireframeCitations
+      !proof && (input.acceptHeldWireframeCitations || input.requireHeldWireframeCitations)
         ? await findWireframeCitationInTransaction(tx, {
             accountId: host.accountId,
             taskId: input.taskId,
@@ -359,6 +377,7 @@ async function resolveWireframeReferencesInTransaction(
           })
         : null;
     if (!proof && !held) {
+      if (input.requireHeldWireframeCitations) throw unavailable();
       if (linked && !directLink) throw unavailable();
       if (linked || input.actor.kind !== "human") await requireParticipation(tx, target.identityId);
     }

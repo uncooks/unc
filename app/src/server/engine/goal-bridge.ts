@@ -1,3 +1,8 @@
+import { extractAgentTaskRefs } from "@/lib/document-ref-ingress";
+import type { z } from "zod";
+import type { goalAnswerPropagationPayloadSchema } from "@/server/task-state/effects/intents";
+import { projectAccessSql } from "@/server/db/normal-work-authority";
+import { McpToolError } from "./mcp-tool-error";
 import { childTransitionCompanion } from "./child-transition";
 import { runAfterCommit } from "@/server/task-state/effects/deferred-dispatch";
 import { contentParentTaskIdOf } from "./content-parent";
@@ -87,7 +92,11 @@ import {
   type GoalReviewContextInput,
   type GoalReviewIntegrationHint,
 } from "@/server/engine/messages";
-import { associateWireframeReferencesInTransaction } from "@/server/engine/wireframe-ref-ingress";
+import {
+  associateWireframeReferencesInTransaction,
+  validateWireframeReferencesInTransaction,
+  type AssociateWireframeReferencesInput,
+} from "@/server/engine/wireframe-ref-ingress";
 
 /**
  * Cross-task goal-orchestration bridge.
@@ -208,6 +217,91 @@ export async function loadGoalAnswerPreflight(
     .where(eq(todos.id, childTodoId))
     .limit(1);
   return row ?? null;
+}
+
+type GoalAnswerPayload = z.infer<typeof goalAnswerPropagationPayloadSchema>;
+
+export interface CommittedCollabAnswer extends NonNullable<GoalAnswerPayload["collab"]> {
+  parentTaskId: string;
+  mirrorTodoId: string;
+  answers: string[];
+}
+
+/** Verify the committed delivery against the mirror and the live admission; never grant on replay. */
+export async function verifyCommittedCollabAnswerInTransaction(
+  tx: Tx,
+  childTodo: TodoRow,
+  answer: CommittedCollabAnswer,
+): Promise<void> {
+  const { recipient } = answer;
+  const [authority] = await tx
+    .select({ mirror: todos, parent: tasks })
+    .from(todos)
+    .innerJoin(tasks, eq(tasks.id, todos.taskId))
+    .where(and(eq(todos.id, answer.mirrorTodoId), eq(tasks.id, answer.parentTaskId)))
+    .limit(1);
+  const [destination] = await tx
+    .select({ child: tasks, accountId: projects.accountId })
+    .from(tasks)
+    .innerJoin(projects, eq(projects.id, tasks.projectId))
+    .where(and(eq(tasks.id, childTodo.taskId), projectAccessSql(projects.id)))
+    .limit(1);
+  if (!authority || !destination) throw new LinkedChildInputRefusedError();
+  const { mirror, parent } = authority;
+  const { child, accountId } = destination;
+  if (
+    parent.kind !== "collab" ||
+    childTodo.id !== recipient.childTodoId ||
+    child.id !== recipient.childTaskId ||
+    child.projectId !== recipient.childProjectId ||
+    accountId !== recipient.accountId ||
+    mirror.kind !== "question" ||
+    mirror.targetType !== "agent" ||
+    !mirror.completed ||
+    mirror.linkedTodoId !== childTodo.id ||
+    mirror.childAdmissionId !== recipient.childAdmissionId ||
+    childTodo.linkedTodoId !== mirror.id ||
+    childTodo.targetType !== "user" ||
+    !isDirectGoalBridgePair(parent, child)
+  )
+    throw new LinkedChildInputRefusedError();
+  const permission = await childInputAdmission(tx, {
+    taskId: parent.id,
+    sourceChildTaskId: child.id,
+    notificationId: recipient.childAdmissionId
+      ? childAdmissionMarker(recipient.childAdmissionId, "answer-question").dedupeKey
+      : null,
+  });
+  if (
+    (permission?.admissionId ?? null) !== recipient.childAdmissionId ||
+    !(await linkedChildInputAllowed(tx, permission))
+  )
+    throw new LinkedChildInputRefusedError();
+
+  const selectedWireframeRefs = answer.answers
+    .flatMap((markdown) => extractAgentTaskRefs(markdown))
+    .filter(({ ref }) => ref.kind === "wireframe" || ref.kind === "wireframeRevision")
+    .map(({ value }) => value);
+  try {
+    await validateWireframeReferencesInTransaction(tx, {
+      kind: "author_controlled_wireframe_text",
+      taskId: child.id,
+      markdown: "",
+      actor: { kind: "agent" },
+      selectedWireframeRefs,
+      requireHeldWireframeCitations: true,
+      preparedWireframeCitations: answer.localWireframeSkips.map((value) => ({
+        taskId: child.id,
+        accountId,
+        hostProjectId: child.projectId,
+        value,
+        target: null,
+      })),
+    });
+  } catch (error) {
+    if (!(error instanceof McpToolError)) throw error;
+    throw new LinkedChildInputRefusedError();
+  }
 }
 
 /**
@@ -1013,6 +1107,7 @@ export async function propagateGoalieAnswerToChild(
   answers: string[],
   /** The caller's preflight of `goalSideTodo.linkedTodoId`, when it already holds one. */
   held?: GoalAnswerPreflight,
+  collab?: GoalAnswerPayload["collab"],
 ): Promise<void> {
   const childTodoId = goalSideTodo.linkedTodoId;
   if (childTodoId == null) return;
@@ -1062,6 +1157,16 @@ export async function propagateGoalieAnswerToChild(
       // function just read, so the human allowlist is not the applicable check.
       caller: "system",
       childAdmissionId: goalSideTodo.childAdmissionId ?? undefined,
+      ...(collab
+        ? {
+            committedCollabAnswer: {
+              ...collab,
+              parentTaskId: goalSideTodo.taskId,
+              mirrorTodoId: goalSideTodo.id,
+              answers,
+            },
+          }
+        : {}),
     });
   } catch (error) {
     if (!(error instanceof LinkedChildInputRefusedError)) throw error;

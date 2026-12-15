@@ -1,10 +1,10 @@
 import { dispatchValidatorRestartLoss } from "./manual-agent-replacement";
 import {
-  attachParentAgentDocumentRefsInTransaction,
-  prepareParentAgentDocumentRefsInTransaction,
+  applyParentAgentTaskRefsInTransaction,
+  validateParentAgentTaskRefsInTransaction,
   publishParentAgentDocumentGrants,
   type ParentAgentDocumentGrants,
-  type ParentAgentDocumentRefs,
+  type PreparedParentAgentTaskRefs,
 } from "@/server/engine/parent-agent-document-refs";
 import { isSpawnFailureFence } from "@/lib/agent-error-kind";
 import { childAdmissionMarker } from "./handoff-event";
@@ -2431,8 +2431,7 @@ export async function recordPlanRejection(
      * cites, as chat does. Needs `userId`.
      */
     grantsDocuments?: boolean;
-    /** A collab coordinator's rejection attaches the cross-project documents it cites. */
-    parentDocumentRefs?: ParentAgentDocumentRefs;
+    prepareParentTaskRefs?: (tx: Tx) => Promise<PreparedParentAgentTaskRefs | undefined>;
     commentCount?: number;
     /** The region comments, stored on the audit event for the transcript. */
     comments?: readonly PlanCommentRecord[];
@@ -2468,7 +2467,12 @@ export async function recordPlanRejection(
     opts.grantsDocuments && humanUserId && opts.authorControlledMarkdown !== undefined
       ? { userId: humanUserId, taskId: opts.taskId, markdown: opts.authorControlledMarkdown }
       : null;
-  if (existingCommand === undefined && opts.authorControlledMarkdown !== undefined && !humanText) {
+  if (
+    existingCommand === undefined &&
+    opts.authorControlledMarkdown !== undefined &&
+    !humanText &&
+    !opts.prepareParentTaskRefs
+  ) {
     await withNotificationPublicationTransaction(db, (tx) =>
       validateWireframeReferencesInTransaction(tx, {
         kind: "author_controlled_wireframe_text",
@@ -2487,6 +2491,7 @@ export async function recordPlanRejection(
   let rejectionCancellation: LockedValidationCancellation | null = null;
   // Assigned per transaction attempt: only the committed one publishes.
   let attachments = emptyHumanTextAttachments();
+  let parentTaskRefs: PreparedParentAgentTaskRefs | undefined;
   let documentGrants: ParentAgentDocumentGrants | null = null;
   const rejection = await runTaskOwnerLifecycleMutation<
     RejectionLock,
@@ -2526,7 +2531,7 @@ export async function recordPlanRejection(
           ],
     exactAgentIds: coordinatorCandidate ? [coordinatorCandidate.id] : [],
     beforeTaskLock: async (tx) => {
-      await prepareParentAgentDocumentRefsInTransaction(tx, opts.parentDocumentRefs, db);
+      parentTaskRefs = await opts.prepareParentTaskRefs?.(tx);
       await opts.beforeTaskLock?.(tx);
       const request: ValidationCancellationRequest | null =
         validationRoundId === null
@@ -2610,9 +2615,9 @@ export async function recordPlanRejection(
       const { coordinator } = context.locked;
       const now = new Date();
       attachments = emptyHumanTextAttachments();
-      documentGrants = await attachParentAgentDocumentRefsInTransaction(
+      const admission = await validateParentAgentTaskRefsInTransaction(
         tx,
-        opts.parentDocumentRefs,
+        parentTaskRefs,
         opts.taskId,
       );
       if (opts.authorControlledMarkdown !== undefined && opts.grantsDocuments && humanUserId) {
@@ -2631,8 +2636,11 @@ export async function recordPlanRejection(
           markdown: opts.authorControlledMarkdown,
           taskId: opts.taskId,
           actor: opts.authorControlledActor ?? { kind: "human", userId: opts.userId ?? "" },
+          preparedWireframeCitations: admission?.preparedWireframeCitations,
+          preparedWireframeCitationsOnly: opts.prepareParentTaskRefs !== undefined,
         });
       }
+      documentGrants = await applyParentAgentTaskRefsInTransaction(tx, admission);
       const recorded: { systemInput: Awaited<ReturnType<typeof insertTaskEventRow>> | null } = {
         systemInput: null,
       };
@@ -3254,7 +3262,7 @@ const GOALIE_PLAN_DECISION_GATES: ReadonlySet<string> = new Set([
 
 /** The running Plan round an explicit owner decision cancels, or null. */
 export async function planDecisionRoundWitness(
-  db: AppDb,
+  db: AppDb | Tx,
   input: { taskId: string; planId: string },
 ): Promise<string | null> {
   const state = await readPlanState(db, input.taskId);

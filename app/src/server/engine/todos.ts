@@ -1,12 +1,19 @@
+import { getTransactionParent } from "@/server/db/transaction-scope";
 import { alias } from "drizzle-orm/pg-core";
 import {
-  attachParentAgentDocumentRefsInTransaction,
-  collabParentDocumentRefs,
-  prepareParentAgentDocumentRefsInTransaction,
+  applyParentAgentTaskRefsInTransaction,
+  discoverParentAgentTaskRefsInTransaction,
+  lockParentAgentTaskRefsInTransaction,
+  parentAgentTaskCitationsChanged,
+  validateParentAgentTaskRefsInTransaction,
   publishParentAgentDocumentGrants,
-  type ParentAgentDocumentRefs,
+  type PreparedParentAgentTaskRefs,
 } from "@/server/engine/parent-agent-document-refs";
-import { lockGoalAnswerRecipient } from "@/server/engine/goal-bridge";
+import {
+  lockGoalAnswerRecipient,
+  verifyCommittedCollabAnswerInTransaction,
+  type CommittedCollabAnswer,
+} from "@/server/engine/goal-bridge";
 import {
   acquireForgeAttachmentAuthorities,
   prepareForgeItemAttachment,
@@ -513,27 +520,72 @@ export async function mcpCompleteTodo(
  * Answer a question-kind todo. Delivers the answer verbatim to the asker (createdByAgentId).
  * Works for both agent-asked (ask_agent) and user-asked (ask_user) questions.
  */
-/**
- * A collab coordinator's answer to its mirror of a child's user question:
- * refs destined for that child's project. `undefined` for any other answer.
- */
-export async function childQuestionAnswerDocumentRefs(
-  db: AppDb | Tx,
+interface CollabQuestionAnswerPrefix {
+  witness: CommittedCollabAnswer["recipient"];
+  refs: PreparedParentAgentTaskRefs | undefined;
+}
+
+const collabQuestionAnswerPrefixes = new WeakMap<
+  Tx,
+  Map<string, CollabQuestionAnswerPrefix | null>
+>();
+
+/** Discover and fence the exact open mirror and its recipient before locking either owner. */
+export async function prepareChildQuestionAnswerRefsInTransaction(
+  tx: Tx,
   session: ResolvedMcpSession,
   todoId: string,
-  answer: string,
-): Promise<ParentAgentDocumentRefs | undefined> {
-  if (session.childParent !== "collab") return undefined;
+  answers: readonly string[],
+): Promise<CollabQuestionAnswerPrefix | null> {
+  const key = `${session.taskId}:${todoId}`;
+  for (let holder: Tx | undefined = tx; holder; holder = getTransactionParent(holder)) {
+    const held = collabQuestionAnswerPrefixes.get(holder)?.get(key);
+    if (held !== undefined) return held;
+  }
+  if (session.childParent !== "collab") return null;
   const linked = alias(todos, "answer_linked_todo");
-  const [row] = await db
-    .select({ projectId: tasks.projectId, targetType: linked.targetType })
+  const [row] = await tx
+    .select({
+      childTodoId: linked.id,
+      childTaskId: tasks.id,
+      childProjectId: tasks.projectId,
+      childAdmissionId: todos.childAdmissionId,
+    })
     .from(todos)
     .innerJoin(linked, eq(linked.id, todos.linkedTodoId))
     .innerJoin(tasks, eq(tasks.id, linked.taskId))
-    .where(and(eq(todos.id, todoId), eq(todos.taskId, session.taskId)))
+    .where(
+      and(
+        eq(todos.id, todoId),
+        eq(todos.taskId, session.taskId),
+        eq(todos.kind, "question"),
+        eq(todos.completed, false),
+        eq(todos.targetType, "agent"),
+        eq(todos.targetAgentId, session.agentId),
+        eq(linked.kind, "question"),
+        eq(linked.targetType, "user"),
+        eq(linked.completed, false),
+        eq(linked.linkedTodoId, todos.id),
+        eq(tasks.parentTaskId, session.taskId),
+        eq(tasks.userManaged, false),
+      ),
+    )
     .limit(1);
-  if (row?.targetType !== "user") return undefined;
-  return collabParentDocumentRefs(session, row.projectId, [answer]);
+  let prefix: CollabQuestionAnswerPrefix | null = null;
+  if (row) {
+    const refs = await discoverParentAgentTaskRefsInTransaction(tx, {
+      session,
+      destinationProjectId: row.childProjectId,
+      taskId: row.childTaskId,
+      markdown: answers,
+    });
+    await lockParentAgentTaskRefsInTransaction(tx, refs);
+    prefix = { witness: { ...row, accountId: session.accountId }, refs };
+  }
+  let entries = collabQuestionAnswerPrefixes.get(tx);
+  if (!entries) collabQuestionAnswerPrefixes.set(tx, (entries = new Map()));
+  entries.set(key, prefix);
+  return prefix;
 }
 
 export async function mcpAnswerQuestion(
@@ -546,7 +598,7 @@ export async function mcpAnswerQuestion(
   const todoId = await todoSeqToId(db, session.taskId, input.id);
   return answerQuestionCore(db, {
     todoId,
-    parentDocumentRefs: await childQuestionAnswerDocumentRefs(db, session, todoId, input.answer),
+    collabAnswerSession: session.childParent === "collab" ? session : undefined,
     answers: [input.answer],
     senderWire: session.agentWire,
     senderAgentId: session.agentId,
@@ -1219,11 +1271,8 @@ export async function answerQuestionCore(
      * finally stopped asker instead of being dropped.
      */
     bridgeAsker?: boolean;
-    /**
-     * A collab coordinator answering its child's mirrored question attaches
-     * the cross-project documents the answer cites to that child.
-     */
-    parentDocumentRefs?: ParentAgentDocumentRefs;
+    collabAnswerSession?: ResolvedMcpSession;
+    committedCollabAnswer?: CommittedCollabAnswer;
   },
 ): Promise<{ ok: true; sourceUnavailable?: boolean }> {
   const t = opts.advisoryQuestion ?? (await readQuestionWithGoal(db, opts.todoId));
@@ -1684,7 +1733,14 @@ export async function answerQuestionCore(
   }
 
   const committed = await withQuestionCompletion(db, opts.taskId, t.parentTaskId, async (tx) => {
-    await prepareParentAgentDocumentRefsInTransaction(tx, opts.parentDocumentRefs, db);
+    const collabAnswer = opts.collabAnswerSession
+      ? await prepareChildQuestionAnswerRefsInTransaction(
+          tx,
+          opts.collabAnswerSession,
+          t.id,
+          opts.answers,
+        )
+      : null;
     const admissionId = opts.childAdmissionId ?? t.childAdmissionId;
     const permission = await childInputAdmission(tx, {
       taskId: opts.taskId,
@@ -1699,6 +1755,7 @@ export async function answerQuestionCore(
       deliveryLine,
       resolution,
       completedAt,
+      collabAnswer,
     });
   });
   await publishQuestionAnswerPostcommit(db, committed.postcommit);
@@ -1724,7 +1781,8 @@ type LocalAnswerOptions = Pick<
   | "publishUserQuestionChanged"
   | "childAdmissionId"
   | "bridgeAsker"
-  | "parentDocumentRefs"
+  | "committedCollabAnswer"
+  | "collabAnswerSession"
 >;
 
 function questionRevision(
@@ -1739,7 +1797,12 @@ async function commitLocalQuestionAnswerInTransaction(
   tx: Tx,
   opts: LocalAnswerOptions,
   t: typeof todos.$inferSelect,
-  prepared: { deliveryLine: string; resolution: string; completedAt: Date },
+  prepared: {
+    deliveryLine: string;
+    resolution: string;
+    completedAt: Date;
+    collabAnswer?: CollabQuestionAnswerPrefix | null;
+  },
   clearPending = false,
 ) {
   markOutboxBearingTx(tx);
@@ -1752,10 +1815,6 @@ async function commitLocalQuestionAnswerInTransaction(
   const [task] = await tx.select().from(tasks).where(eq(tasks.id, opts.taskId)).for(TASK_ROW_LOCK);
   if (!task) throw new McpToolError("task not found");
   assertGoalChildEntry(tx, opts.taskId, task.parentTaskId);
-  // The child an answer's cited documents go to: its task follows this one, parent-first.
-  const documentRecipientTaskId = opts.parentDocumentRefs
-    ? await lockGoalAnswerRecipient(tx, t)
-    : null;
   await tx.select().from(taskStates).where(eq(taskStates.taskId, opts.taskId)).for("update");
   if (t.createdByAgentId !== null)
     await tx.select().from(agents).where(eq(agents.id, t.createdByAgentId)).for("update");
@@ -1797,13 +1856,63 @@ async function commitLocalQuestionAnswerInTransaction(
           .where(eq(todos.id, t.linkedTodoId))
           .limit(1)
       : [];
+  const acceptedCollab = prepared.collabAnswer;
+  const collabMirror =
+    opts.collabAnswerSession !== undefined &&
+    linked?.targetType === "user" &&
+    t.linkedTodoId !== null;
+  const documentRecipientTaskId = acceptedCollab
+    ? await lockGoalAnswerRecipient(tx, current)
+    : null;
+  let admission: Awaited<ReturnType<typeof validateParentAgentTaskRefsInTransaction>>;
+  let collabRecipient: CommittedCollabAnswer["recipient"] | undefined;
+  if (collabMirror && documentRecipientTaskId !== null && acceptedCollab) {
+    const witness = acceptedCollab.witness;
+    if (
+      documentRecipientTaskId !== witness.childTaskId ||
+      current.linkedTodoId !== witness.childTodoId ||
+      current.childAdmissionId !== witness.childAdmissionId ||
+      parentAgentTaskCitationsChanged(acceptedCollab.refs, opts.answers)
+    )
+      throw new McpToolError("mirrored answer changed; retry");
+    const permission = await childInputAdmission(tx, {
+      taskId: task.id,
+      sourceChildTaskId: documentRecipientTaskId,
+      notificationId: witness.childAdmissionId
+        ? childAdmissionMarker(witness.childAdmissionId, "answer-question").dedupeKey
+        : null,
+    });
+    if (
+      (permission?.admissionId ?? null) === witness.childAdmissionId &&
+      (await linkedChildInputAllowed(tx, permission))
+    ) {
+      admission = await validateParentAgentTaskRefsInTransaction(
+        tx,
+        acceptedCollab.refs,
+        documentRecipientTaskId,
+      );
+      collabRecipient = witness;
+    }
+  }
+  if (opts.committedCollabAnswer)
+    await verifyCommittedCollabAnswerInTransaction(tx, current, opts.committedCollabAnswer);
   const goalAnswerEffect =
-    linked?.targetType === "user" && t.linkedTodoId != null
+    linked?.targetType === "user" && t.linkedTodoId != null && (!collabMirror || collabRecipient)
       ? goalAnswerPropagationIntent({
           goalTaskId: t.taskId,
           goalieTodoId: t.id,
           childTodoId: t.linkedTodoId,
           answers: opts.answers,
+          ...(collabRecipient
+            ? {
+                collab: {
+                  recipient: collabRecipient,
+                  localWireframeSkips: (admission?.preparedWireframeCitations ?? [])
+                    .filter((proof) => proof.target === null)
+                    .map((proof) => proof.value),
+                },
+              }
+            : {}),
         })
       : null;
   const parentAnswerEffect =
@@ -1850,7 +1959,7 @@ async function commitLocalQuestionAnswerInTransaction(
           ? ({ kind: "human", userId: opts.senderUserId } as const)
           : null
         : ({ kind: "agent" } as const);
-    if (citationActor) {
+    if (citationActor && !collabMirror && !opts.committedCollabAnswer) {
       await associateWireframeReferencesInTransaction(tx, {
         kind: "author_controlled_wireframe_text",
         markdown: opts.answers.join("\n"),
@@ -1942,11 +2051,7 @@ async function commitLocalQuestionAnswerInTransaction(
     }
     const documentGrants =
       !result.replayed && goalAnswerEffect !== null && documentRecipientTaskId !== null
-        ? await attachParentAgentDocumentRefsInTransaction(
-            tx,
-            opts.parentDocumentRefs,
-            documentRecipientTaskId,
-          )
+        ? await applyParentAgentTaskRefsInTransaction(tx, admission)
         : null;
     const source = { sourceUnavailable: false };
     return {

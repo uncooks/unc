@@ -1,3 +1,11 @@
+import { getTransactionParent } from "@/server/db/transaction-scope";
+import { lockDocumentBindingAuthorities } from "@/server/integrations/provider-sync-storage";
+import {
+  prepareResultReviewTransaction,
+  prelockResultReviewTransaction,
+} from "./results/review-locks";
+import { readValidationCancellationOwnerHints } from "./validation-rounds";
+import { validateWireframeReferencesInTransaction } from "./wireframe-ref-ingress";
 import { runAfterCommit } from "@/server/task-state/effects/deferred-dispatch";
 import { goalOwnedDescendantsSql } from "./goal-ownership";
 import { hasExactTerminalCommandReplay } from "@/server/task-state/terminal-writers";
@@ -11,12 +19,15 @@ import {
 } from "@/server/engine/messages/untrusted-input";
 import { archiveFailedTaskClosure } from "./archive-failure";
 import {
-  findingRecipientProjectId,
+  findFindingRecipient,
+  findingDecisionMarkdown,
   recordGoalieFindingDecision,
   prelockCollabFindingDecisionAuthorities,
 } from "./goalie-finding-decision";
 import {
+  events,
   findingDecisions,
+  resultReviews,
   validations,
   validationFindings,
   plans,
@@ -81,11 +92,14 @@ import {
   attachParentAgentDocumentRefsInTransaction,
   collabParentDocumentRefs,
   parentAgentDocumentCitationsChanged,
-  prepareParentAgentDocumentRefParticipantsInTransaction,
   prepareParentAgentDocumentRefsInTransaction,
   publishParentAgentDocumentGrants,
   type ParentAgentDocumentGrants,
-  type ParentAgentDocumentRefs,
+  applyParentAgentTaskRefsInTransaction,
+  discoverParentAgentTaskRefsInTransaction,
+  lockParentAgentTaskRefsInTransaction,
+  validateParentAgentTaskRefsInTransaction,
+  type PreparedParentAgentTaskRefs,
 } from "./parent-agent-document-refs";
 import { ownerAnswerText } from "./findings";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
@@ -112,6 +126,7 @@ async function resolveCollabChildTarget(
   session: ResolvedMcpSession,
   value: string,
   authorityOnly = false,
+  discoveryOnly = false,
 ) {
   const ref = parseUncRef(value);
   if (!ref || !["task", "resultAttempt", "planRevision", "validationFinding"].includes(ref.kind))
@@ -122,7 +137,7 @@ async function resolveCollabChildTarget(
     db,
     session,
     formatTaskRef(ref.projectSlug, owner.taskNumber),
-    { authorityOnly, discoveryOnly: ref.kind === "validationFinding" },
+    { authorityOnly, discoveryOnly: discoveryOnly || ref.kind === "validationFinding" },
   );
   const admission = await loadChildAdmission(db, child.id);
   const authority: CollabParentAcceptance = {
@@ -230,39 +245,180 @@ export type CollabChildToolText =
       comment?: string;
     };
 
-/** Prepare the cited documents' prefix ahead of the tool's task owners. */
-async function prepareCollabChildToolDocuments(
+type CollabChildTarget = Awaited<ReturnType<typeof resolveCollabChildTarget>>;
+const collabTextPrefixes = new WeakMap<Tx, Map<string, PreparedParentAgentTaskRefs | null>>();
+
+function followupNotificationId(target: CollabChildTarget, commandId: string): string {
+  const identity = `collab-child-assignment:${commandId}`;
+  return target.authority.admissionId
+    ? childAdmissionMarker(target.authority.admissionId, identity).dedupeKey
+    : identity;
+}
+
+function followupTranscriptKey(target: CollabChildTarget, commandId: string): string {
+  const pendingId = followupNotificationId(target, commandId);
+  return target.authority.admissionId
+    ? childAdmissionMarker(target.authority.admissionId, `input:${pendingId}`).dedupeKey
+    : pendingId;
+}
+
+async function collabFollowupAlreadyDelivered(
+  tx: Tx,
+  target: CollabChildTarget,
+  commandId: string,
+): Promise<boolean> {
+  const [event] = await tx
+    .select({ id: events.id })
+    .from(events)
+    .where(
+      and(
+        eq(events.taskId, target.child.id),
+        eq(events.dedupeKey, followupTranscriptKey(target, commandId)),
+      ),
+    )
+    .limit(1);
+  return event !== undefined;
+}
+
+/** Collect the exact receiver and review owners before taking any task lock. */
+async function prepareCollabChildToolRefs(
   tx: Tx,
   session: ResolvedMcpSession,
-  ref: string,
-  text: CollabChildToolText | undefined,
-): Promise<void> {
-  if (!text || session.childParent !== "collab") return;
-  const target = await discoverCollabChildRef(tx, session, ref);
-  if (!target) return;
-  const refs =
-    text.kind === "text"
-      ? collabParentDocumentRefs(session, target.projectId, [text.text])
-      : target.findingId
-        ? await collabFindingDecisionDocumentRefs(tx, session, {
-            ...text,
-            findingId: target.findingId,
-          })
-        : undefined;
-  if (target.kind === "resultAttempt")
-    await prepareParentAgentDocumentRefParticipantsInTransaction(tx, refs);
-  else await prepareParentAgentDocumentRefsInTransaction(tx, refs);
+  target: CollabChildTarget,
+  text: CollabChildToolText,
+  commandId: string,
+): Promise<PreparedParentAgentTaskRefs | undefined> {
+  const key = `${session.taskId}:${commandId}`;
+  for (let holder: Tx | undefined = tx; holder; holder = getTransactionParent(holder)) {
+    const held = collabTextPrefixes.get(holder)?.get(key);
+    if (held !== undefined) return held ?? undefined;
+  }
+  if (session.childParent !== "collab") return undefined;
+  let prepared: PreparedParentAgentTaskRefs | undefined;
+  let review: Awaited<ReturnType<typeof prepareResultReviewTransaction>> | undefined;
+  if (target.kind === "finding" && text.kind === "finding_decision") {
+    const [existing] = await tx
+      .select({ id: findingDecisions.id })
+      .from(findingDecisions)
+      .where(
+        and(
+          eq(findingDecisions.commandScopeTaskId, target.child.id),
+          eq(findingDecisions.commandId, commandId),
+        ),
+      )
+      .limit(1);
+    if (!existing) {
+      const recipient = await findFindingRecipient(tx, target.findingId);
+      if (!recipient) throw new McpToolError("finding recipient unavailable");
+      const answer =
+        text.decision === "answer"
+          ? await ownerAnswerText(tx, target.findingId, {
+              option: text.option,
+              answer: text.answer,
+            })
+          : undefined;
+      prepared = await discoverParentAgentTaskRefsInTransaction(tx, {
+        session,
+        destinationProjectId: recipient.projectId,
+        taskId: recipient.taskId,
+        markdown: [findingDecisionMarkdown(answer, text.comment)],
+        extraTaskIds: [target.child.id],
+      });
+    }
+  } else if (text.kind === "text" && target.kind !== "finding") {
+    const existing =
+      target.kind === "result"
+        ? (
+            await tx
+              .select({ id: resultReviews.id })
+              .from(resultReviews)
+              .where(
+                and(
+                  eq(resultReviews.taskId, target.child.id),
+                  eq(resultReviews.commandId, commandId),
+                  eq(resultReviews.goalieAgentId, session.agentId),
+                  ne(resultReviews.state, "pending"),
+                ),
+              )
+              .limit(1)
+          ).length > 0
+        : target.kind === "plan"
+          ? (
+              await tx
+                .select({ id: events.id })
+                .from(events)
+                .where(
+                  and(
+                    eq(events.taskId, target.child.id),
+                    eq(events.dedupeKey, `plan-reject:${commandId}`),
+                  ),
+                )
+                .limit(1)
+            ).length > 0
+          : await collabFollowupAlreadyDelivered(tx, target, commandId);
+    if (!existing) {
+      const extraTaskIds: string[] = [];
+      if (target.kind === "result") {
+        review = await prepareResultReviewTransaction(tx, {
+          taskId: target.child.id,
+          resultId: target.resultId,
+          attemptId: target.attemptId,
+          decision: "changes_requested",
+        });
+        extraTaskIds.push(...review.ownerTaskIds);
+      } else if (target.kind === "plan") {
+        const roundId = await planDecisionRoundWitness(tx, {
+          taskId: target.child.id,
+          planId: target.planId,
+        });
+        if (roundId) {
+          const hints = await readValidationCancellationOwnerHints(tx, {
+            roundId,
+            target: { kind: "plan", taskId: target.child.id, planId: target.planId },
+            reason: "Validation cancelled because the current plan was rejected explicitly.",
+            policy: "plan_decision_exact_round",
+          });
+          extraTaskIds.push(...hints.prefixTaskIds);
+        }
+      }
+      prepared = await discoverParentAgentTaskRefsInTransaction(tx, {
+        session,
+        destinationProjectId: target.child.projectId,
+        taskId: target.child.id,
+        markdown: [target.kind === "result" ? text.text.trim() : text.text],
+        extraTaskIds,
+      });
+    }
+  }
+  await lockParentAgentTaskRefsInTransaction(tx, prepared, async () => {
+    if (review) await lockDocumentBindingAuthorities(tx, review.bindingAuthorityIds);
+    await prelockCollabParentAcceptance(tx, target.child.id, target.authority);
+  });
+  if (prepared && review) await prelockResultReviewTransaction(tx, review);
+  let entries = collabTextPrefixes.get(tx);
+  if (!entries) collabTextPrefixes.set(tx, (entries = new Map()));
+  entries.set(key, prepared ?? null);
+  return prepared;
 }
 
 export function collabChildToolPrelock(
   session: ResolvedMcpSession,
   ref: string,
   decision: "accept" | "changes_requested" = "accept",
-  text?: CollabChildToolText,
+  authored?: { text: CollabChildToolText; commandId: string },
 ) {
   return {
     beforeTaskLock: async (tx: Tx) => {
-      await prepareCollabChildToolDocuments(tx, session, ref, text);
+      if (authored) {
+        const discovered = await resolveCollabChildTarget(tx, session, ref, true, true);
+        await prepareCollabChildToolRefs(
+          tx,
+          session,
+          discovered,
+          authored.text,
+          authored.commandId,
+        );
+      }
       const target = await resolveCollabChildTarget(tx, session, ref, true);
       if (target.kind === "finding")
         await prelockCollabFindingDecisionAuthorities(tx, target.findingId, target.authority);
@@ -415,9 +571,14 @@ export async function mcpRequestCollabChildChanges(
   identity: { commandId: string },
 ) {
   const target = await resolveCollabChildTarget(db, session, input.ref, true);
-  const documentRefs = collabParentDocumentRefs(session, target.child.projectId, [
-    input.assignment,
-  ]);
+  const prepareParentTaskRefs = (tx: Tx) =>
+    prepareCollabChildToolRefs(
+      tx,
+      session,
+      target,
+      { kind: "text", text: input.assignment },
+      identity.commandId,
+    );
   if (target.kind === "result") {
     await requestResultChangesAs(
       db,
@@ -429,9 +590,9 @@ export async function mcpRequestCollabChildChanges(
         parentAcceptance: target.authority,
         feedback: input.assignment,
         commandId: identity.commandId,
-        parentDocumentRefs: documentRefs,
       },
       {
+        prepareParentTaskRefs,
         beforeTaskLock: async (tx) => {
           await prelockCollabParentAcceptance(tx, target.child.id, target.authority);
           await lockParentCommandAuthority(tx, session, session.taskId, target.child.id);
@@ -461,7 +622,7 @@ export async function mcpRequestCollabChildChanges(
       feedback: input.assignment,
       authorControlledMarkdown: input.assignment,
       authorControlledActor: { kind: "agent" },
-      parentDocumentRefs: documentRefs,
+      prepareParentTaskRefs,
       beforeTaskLock: async (tx) => {
         await prelockCollabParentAcceptance(tx, target.child.id, target.authority);
         await lockParentCommandAuthority(tx, session, session.taskId, target.child.id);
@@ -477,30 +638,41 @@ export async function mcpRequestCollabChildChanges(
     let documentGrants: ParentAgentDocumentGrants | null = null;
     const delivered = await withNotificationPublicationTransaction(db, async (tx) => {
       documentGrants = null;
-      await prepareParentAgentDocumentRefsInTransaction(tx, documentRefs, db);
+      if (await collabFollowupAlreadyDelivered(tx, target, identity.commandId))
+        return { outcome: "queued" as const, cause: "queued_for_wake" as const };
+      const parentTaskRefs = await prepareParentTaskRefs(tx);
       await prelockCollabParentAcceptance(tx, target.child.id, target.authority);
       await lockParentCommandAuthority(tx, session, session.taskId, target.child.id);
       await authorizeCollabParentCommand(tx, target.child.id, target.authority);
+      if (await collabFollowupAlreadyDelivered(tx, target, identity.commandId))
+        return { outcome: "queued" as const, cause: "queued_for_wake" as const };
+      const notificationId = followupNotificationId(target, identity.commandId);
       return deliverOrQueueToAgent(tx as never as AppDb, {
         forceQueue: true,
         afterInputInserted: async (writer) => {
-          documentGrants = await attachParentAgentDocumentRefsInTransaction(
+          const admission = await validateParentAgentTaskRefsInTransaction(
             writer,
-            documentRefs,
+            parentTaskRefs,
             target.child.id,
           );
+          await validateWireframeReferencesInTransaction(writer, {
+            kind: "author_controlled_wireframe_text",
+            taskId: target.child.id,
+            markdown: input.assignment,
+            actor: { kind: "agent" },
+            preparedWireframeCitations: admission?.preparedWireframeCitations,
+            preparedWireframeCitationsOnly: true,
+          });
+          documentGrants = await applyParentAgentTaskRefsInTransaction(writer, admission);
         },
         taskId: target.child.id,
         targetAgentId: coordinator.id,
         payload: input.assignment,
         kind: "goal_feedback_notice",
         refId: target.child.id,
-        notificationId: target.authority.admissionId
-          ? childAdmissionMarker(
-              target.authority.admissionId,
-              `collab-child-assignment:${identity.commandId}`,
-            ).dedupeKey
-          : `collab-child-assignment:${identity.commandId}`,
+        pendingInputId: notificationId,
+        notificationId,
+        systemInputDedupeKey: followupTranscriptKey(target, identity.commandId),
         interruptAfterInput: false,
         assessmentOwnershipPrepared: true,
         reservePendingInputProduction: async (tx) => {
@@ -633,31 +805,6 @@ export async function mcpSetCollabProgress(
   };
 }
 
-/** The decision text a collab sends its child: the answer (or chosen option) and the comment. */
-export async function collabFindingDecisionDocumentRefs(
-  db: AppDb | Tx,
-  session: ResolvedMcpSession,
-  input: {
-    findingId: string;
-    decision: "answer" | "reject";
-    option?: number;
-    answer?: string;
-    comment?: string;
-  },
-): Promise<ParentAgentDocumentRefs | undefined> {
-  if (session.childParent !== "collab") return undefined;
-  const destinationProjectId = await findingRecipientProjectId(db, input.findingId);
-  if (destinationProjectId === null) return undefined;
-  const answer =
-    input.decision === "answer"
-      ? await ownerAnswerText(db, input.findingId, {
-          ...(input.option === undefined ? {} : { option: input.option }),
-          ...(input.answer === undefined ? {} : { answer: input.answer }),
-        })
-      : undefined;
-  return collabParentDocumentRefs(session, destinationProjectId, [answer, input.comment]);
-}
-
 export async function mcpCollabFindingDecision(
   db: AppDb,
   session: ResolvedMcpSession,
@@ -673,10 +820,14 @@ export async function mcpCollabFindingDecision(
   const target = await resolveCollabChildTarget(db, session, input.ref, true);
   if (target.kind !== "finding") throw new McpToolError("expected a child finding ref");
   const decided = await recordGoalieFindingDecision(db, {
-    parentDocumentRefs: await collabFindingDecisionDocumentRefs(db, session, {
-      ...input,
-      findingId: target.findingId,
-    }),
+    prepareParentTaskRefs: (tx) =>
+      prepareCollabChildToolRefs(
+        tx,
+        session,
+        target,
+        { ...input, kind: "finding_decision" },
+        identity.commandId,
+      ),
     goalTaskId: session.taskId,
     goalieAgentId: session.agentId,
     parentAuthority: target.authority,
