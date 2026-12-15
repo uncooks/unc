@@ -407,18 +407,19 @@ export async function commitGitSync(db: AppDb, opts: GitSyncOptions) {
   const normalized = normalizeBranchName(baseBranch);
   if (!normalized.ok || normalized.value === null || normalized.value !== baseBranch)
     throw precondition("Invalid base branch.");
+  const normalizedBranch = normalized.value;
 
   try {
     if (!localGoal && target.selected.kind === "pinned") {
       const result = await checkSelectedBaseBranch(db, target.selected, {
-        branch: normalized.value,
+        branch: normalizedBranch,
       });
       if (!result.exists)
         throw precondition(
-          `Base branch "${normalized.value}" does not exist in the selected repository.`,
+          `Base branch "${normalizedBranch}" does not exist in the selected repository.`,
         );
     } else if (amend) {
-      await assertBranchRules(db, project.id, normalized.value, { userId });
+      await assertBranchRules(db, project.id, normalizedBranch, { userId });
     }
   } catch (error) {
     if (error instanceof GitProviderError)
@@ -439,13 +440,17 @@ export async function commitGitSync(db: AppDb, opts: GitSyncOptions) {
     : await fetchTarget(db, target, {
         actor: { userId },
         requestId,
-        branch: normalized.value,
+        branch: normalizedBranch,
         deferReconcile: true,
       });
   const persistedBase =
-    amend && target.selected.kind === "pinned" ? normalized.value : opts.proposedBaseBranch;
-  const text = formatBrowserGitSyncInstruction(mode, normalized.value, localGoal !== null);
-  const result = await commitOptionalTaskCardMutation(
+    amend && target.selected.kind === "pinned" ? normalizedBranch : opts.proposedBaseBranch;
+  const text = formatBrowserGitSyncInstruction(mode, normalizedBranch, localGoal !== null);
+  const result = await commitOptionalTaskCardMutation<{
+    task: Task;
+    baseBranch: string;
+    event: typeof events.$inferSelect | null;
+  }>(
     db,
     {
       taskId: task.id,
@@ -468,7 +473,7 @@ export async function commitGitSync(db: AppDb, opts: GitSyncOptions) {
           const [goalie] = parent
             ? await tx.select().from(agents).where(eq(agents.id, parent.id)).for("share")
             : [];
-          const parentRepository = goalie && executionGitRepository(goalie.executionRepo);
+          const parentRepository = executionGitRepository(goalie?.executionRepo ?? null);
           if (
             !goal ||
             goal.kind !== "goal" ||
@@ -478,7 +483,7 @@ export async function commitGitSync(db: AppDb, opts: GitSyncOptions) {
             isRetiredAgent(goalie) ||
             (goal.runtimeId ?? goalie.runtimeId) !== target.runtime.runtimeId ||
             goalie.runtimeId !== target.runtime.runtimeId ||
-            goalie.branchName !== normalized.value ||
+            goalie.branchName !== normalizedBranch ||
             goalie.errorType === EXECUTION_REPO_INVALIDATED ||
             !parentRepository ||
             !sameVerifiedGitRepository(parentRepository, target.repository)
@@ -511,7 +516,7 @@ export async function commitGitSync(db: AppDb, opts: GitSyncOptions) {
           type: "UserChat",
           userId,
           text,
-          gitSync: { requestHash, baseBranch: normalized.value },
+          gitSync: { requestHash, baseBranch: normalizedBranch },
         },
         publication: "caller",
       });
@@ -541,7 +546,7 @@ export async function commitGitSync(db: AppDb, opts: GitSyncOptions) {
         updated = amended;
         await armCommitArtifactReconcileForBaseChange(tx, {
           taskId: task.id,
-          baseBranch: normalized.value,
+          baseBranch: normalizedBranch,
         });
       }
       if (warning)
@@ -559,7 +564,7 @@ export async function commitGitSync(db: AppDb, opts: GitSyncOptions) {
       await resetCounterForUserActionInTransaction(tx, coord, { commandId: key });
       return {
         changed: true,
-        value: { task: updated, baseBranch: normalized.value, event: event.row },
+        value: { task: updated, baseBranch: normalizedBranch, event: event.row },
       };
     },
   );

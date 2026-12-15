@@ -254,6 +254,7 @@ import { resolveTaskRuntime } from "@/server/engine/runtime-pinning";
 import { hasRepo, requireRepo } from "@/server/engine/repo";
 import { createGitProviderForProject } from "@/server/git/provider";
 import { GitProviderError } from "@/server/git/errors";
+import type { GitActor } from "@/server/git/credentials";
 import type { PullRequestStatus } from "@/server/git/schemas";
 import {
   ingestProviderTerminalEvent,
@@ -4752,7 +4753,11 @@ export const taskOrchestrationRouter = router({
         // applied/queued nuance comes from `result`. Treat a missing or
         // unreadable result as `applied` rather than reporting a success as a
         // failure.
-        await recordAcceptedRuntimeHumanAction(ctx.db, input.taskId, ctx.session.user.id);
+        await commitTaskCardMutation(
+          ctx.db,
+          { taskId: input.taskId, writerKind: "task", entitySources: [], signals: [] },
+          (tx) => recordHumanTaskAction(tx, { taskId: input.taskId, userId: ctx.session.user.id }),
+        );
         const outcome = compactAgentOutcomeSchema.safeParse(ack.result);
         return outcome.success ? outcome.data : { status: "applied" as const };
       } catch (err) {
