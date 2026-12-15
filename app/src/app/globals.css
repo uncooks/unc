@@ -75,9 +75,11 @@
   /* Status tones — fixed across every theme/preset, never follow primary */
   --color-tone-active: var(--tone-active);
   --color-tone-active-soft: var(--tone-active-soft);
+  --color-tone-active-text: var(--tone-active-text);
   --color-tone-done: var(--tone-done);
   --color-tone-attention: var(--tone-attention);
   --color-tone-attention-soft: var(--tone-attention-soft);
+  --color-tone-attention-text: var(--tone-attention-text);
   --color-tone-error: var(--tone-error);
   --color-tone-error-text: var(--tone-error-text);
   --color-tone-error-soft: var(--tone-error-soft);
@@ -185,6 +187,10 @@
   --tone-attention-soft: rgba(245, 158, 11, 0.15);
   --tone-error: #ef4444;
   --tone-error-text: #b91c1c;
+  /* Text on the tone's own soft fill. The raw tones are fill colours: as 11–13px
+     ink on their wash they fall well short of 4.5:1 in light mode. */
+  --tone-active-text: #047857;
+  --tone-attention-text: #92400e;
   /* Error needed a real soft twin once a full-bleed surface (the notice bar)
      took a tone as its background — an opacity suffix on the solid tone is fine
      inside a card, but a band that composites over the SHELL needs a token. */
@@ -374,6 +380,8 @@
   --tone-attention-soft: rgba(251, 191, 36, 0.16);
   --tone-error: #f87171;
   --tone-error-text: #f87171;
+  --tone-active-text: var(--tone-active);
+  --tone-attention-text: var(--tone-attention);
   --tone-error-soft: rgba(248, 113, 113, 0.16);
   /* Twin of the light neutral tone: follows the ramp, not the tones beside it. */
   --tone-inactive: #575551;

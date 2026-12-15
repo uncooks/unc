@@ -353,9 +353,15 @@ export function gitPatStatusPresentation(status: GitPatStatus): {
   }
 }
 
-export function GitPatStatusChip({ status }: { status: GitPatStatus }) {
+export function GitPatStatusChip({
+  status,
+  className,
+}: {
+  status: GitPatStatus;
+  className?: string;
+}) {
   const view = gitPatStatusPresentation(status);
-  return <span className={`chip ${view.tone}`}>{view.label}</span>;
+  return <span className={cn("chip", view.tone, className)}>{view.label}</span>;
 }
 
 export interface AccessRemovalPreview {
@@ -807,12 +813,19 @@ function ProviderIdentity({ integration }: { integration: AccountIntegrationView
     return (
       <div className="flex min-w-0 items-center gap-2.5">
         <GitPatIcon gitProvider={integration.gitProvider} className="size-6 shrink-0" />
-        <span className="flex min-w-0 flex-col">
-          <span className="name truncate">{gitPatName(integration.gitProvider)}</span>
-          <span className="truncate text-12 text-[var(--t3)]">
+        {/* Wraps rather than truncates: the provider and the short ID are the
+            only way to tell two tokens apart, so neither may be cut off. */}
+        <span className="flex min-w-0 flex-col items-start">
+          <span className="name min-w-0 whitespace-normal break-words">
+            {gitPatName(integration.gitProvider)}
+          </span>
+          <span className="min-w-0 whitespace-normal text-12 text-[var(--t3)] wrap-anywhere">
             <span className="hidden sm:inline">Personal access token · </span>
             ID <span className="mono">{gitPatShortId(integration.id)}</span>
           </span>
+          {/* Below `sm` the health chip moves here, so the Health column
+              costs a PAT row no width on a phone. */}
+          <GitPatStatusChip status={integration.status} className="mt-1 sm:hidden" />
         </span>
       </div>
     );
@@ -1061,7 +1074,11 @@ export function AccountIntegrationListView({
           />
         )
       ) : (
-        <SettingsTable columns={ACCOUNT_COLUMNS} data-testid="settings-account-integrations-table">
+        <SettingsTable
+          columns={ACCOUNT_COLUMNS}
+          className="tone-ink"
+          data-testid="settings-account-integrations-table"
+        >
           {/* The row IS the control. A trailing button column cost the table
               more width than it had, and every row had exactly one action, so
               the button was never a choice — it was a second place to click the
@@ -1109,7 +1126,7 @@ export function AccountIntegrationListView({
                   <span className="chip active">Configured</span>
                 ) : integration.provider === "git_pat" ? (
                   // No per-row failure query: the list stays one member-safe read.
-                  <GitPatStatusChip status={integration.status} />
+                  <GitPatStatusChip status={integration.status} className="max-sm:hidden" />
                 ) : (
                   <IntegrationStatus
                     status={integration.status}
@@ -2730,6 +2747,10 @@ export function IntegrationProjectAccessSection({
   useEffect(() => {
     latestProjects.current = projects;
   }, [projects]);
+  const disabledRef = useRef(disabled);
+  useEffect(() => {
+    disabledRef.current = disabled;
+  }, [disabled]);
 
   useEffect(() => {
     live.current = true;
@@ -2811,6 +2832,9 @@ export function IntegrationProjectAccessSection({
           { cause: error },
         );
       });
+      // Strict review decides against what was on screen: once the section
+      // is gone or locked, a write that has not been sent is dropped.
+      if (strictReview && (!live.current || disabledRef.current)) return;
       if (
         preview.accessRevision === baseline.accessRevision &&
         preview.lifecycleRevision === baseline.lifecycleRevision
@@ -2871,6 +2895,8 @@ export function IntegrationProjectAccessSection({
 
   const confirming = confirmation?.stage === "saving";
   const locked = disabled || (strictReview && (pendingEdits.length > 0 || confirmation != null));
+  // Counts only projects the picker can show, so the summary never reads "1 of 0".
+  const selectedShown = projects.filter((project) => selected.has(project.id)).length;
   return (
     <>
       <SettingsSection title="Project access" data-testid={`settings-${provider}-project-access`}>
@@ -2890,7 +2916,7 @@ export function IntegrationProjectAccessSection({
         <p className="mt-3 text-12 text-[var(--t3)]">
           {shown.mode === "all_projects"
             ? "Current and future projects"
-            : `${String(selected.size)} of ${String(projects.length)} selected`}
+            : `${String(selectedShown)} of ${String(projects.length)} selected`}
         </p>
       </SettingsSection>
       <AlertDialog

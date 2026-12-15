@@ -3,7 +3,7 @@
 import { getQueryKey } from "@trpc/react-query";
 import type { inferRouterOutputs } from "@trpc/server";
 import { Plus, RefreshCw, ShieldCheck, Trash2, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 import superjson from "superjson";
 import { trpc } from "@/components/providers";
@@ -47,13 +47,16 @@ import { useSettingSource } from "@/hooks/use-setting-source";
 import { errorText } from "@/lib/error-text";
 import { formatRelativeAgo } from "@/lib/relative-time";
 import type { SealedSecretInput } from "@/lib/sealed-secret";
+import { isTransportError } from "@/lib/server-reachability";
 import { inputErrors } from "@/lib/trpc-input-errors";
+import { cn } from "@/lib/utils";
 import { repositoryCoordinates } from "@/server/git/repo-url";
 import type { AppRouter } from "@/server/trpc/router";
 import {
   formatIntegrationDateTime,
   GitPatIcon,
   gitPatName,
+  gitPatShortId,
   GitPatRemovalEffects,
   ImpactList,
   GitPatStatusChip,
@@ -147,15 +150,25 @@ export function retainedPreviewBatches(
   return batchByEncodedInput(retained, toInput, budget);
 }
 
-/** Server refusals of `accountGitPat`, phrased as what the token or list needs. */
-export function gitPatErrorMessage(code: string, provider: GitPatProvider | null): string {
+/**
+ * Server refusals of `accountGitPat`, phrased as what the token or list needs.
+ * `stored` phrases a refusal of a write on an existing token, `draft` one of
+ * a token being added.
+ */
+export function gitPatErrorMessage(
+  code: string,
+  provider: GitPatProvider | null,
+  scope: "draft" | "stored" = "draft",
+): string {
   switch (code) {
     case "git_pat_invalid_token":
       return "The token could not be sealed for this host. Enter it again and verify.";
     case "git_pat_invalid_repositories":
       return "Check the repository URLs: HTTPS clone URLs on one host, for this provider, without duplicates.";
     case "git_pat_invalid_grants":
-      return "A selected project is not in this organization. Reload and try again.";
+      return scope === "stored"
+        ? "A project in this token's access is being deleted. Remove it under Project access, then try again."
+        : "A selected project is no longer available. Review the project selection, then save again.";
     case "git_pat_changed":
       return "This token changed elsewhere. Review the current state and try again.";
     case "git_pat_admin_required":
@@ -200,16 +213,147 @@ function gitPatFailureText(
   failure: unknown,
   provider: GitPatProvider | null,
   fallback: string,
+  scope: "draft" | "stored" = "draft",
 ): string {
   const refused = Object.values(inputErrors(failure)).find((message) => !!message);
   if (refused) return refused;
-  return errorText(failure, fallback, (code) => gitPatErrorMessage(code, provider));
+  return errorText(failure, fallback, (code) => gitPatErrorMessage(code, provider, scope));
+}
+
+/** A sentence as a clause of a longer one: "…saved: <clause>. Nothing has changed." */
+function asClause(text: string): string {
+  return text.replace(/\.$/, "");
+}
+
+// eslint-disable-next-line @typescript-eslint/no-restricted-types -- reads caught values.
+function failureCode(failure: unknown): string | null {
+  return failure instanceof Error ? failure.message : null;
 }
 
 // eslint-disable-next-line @typescript-eslint/no-restricted-types -- reads caught values.
 function isGitPatChanged(failure: unknown): boolean {
-  return failure instanceof Error && failure.message === "git_pat_changed";
+  return failureCode(failure) === "git_pat_changed";
 }
+
+// eslint-disable-next-line @typescript-eslint/no-restricted-types -- reads caught values.
+function rejectionCode(failure: unknown): string | null {
+  if (typeof failure !== "object" || failure === null || !("data" in failure)) return null;
+  const { data } = failure as { data?: { code?: string } | null };
+  return typeof data?.code === "string" ? data.code : null;
+}
+
+function sameIds(left: readonly string[], right: readonly string[]): boolean {
+  const set = new Set(left);
+  return left.length === right.length && right.every((id) => set.has(id));
+}
+
+// ---------------------------------------------------------------------------
+// Unconfirmed writes
+// ---------------------------------------------------------------------------
+
+/**
+ * A create or remove whose outcome this browser has not seen. It outlives the
+ * form that sent it: leaving and reopening Add, or Detail, must not offer a
+ * second write while the first may still land.
+ *
+ * - `pending`: the create is on its way.
+ * - `unknown`: its response was lost; the server may or may not have it.
+ * - `unresolved`: a list read after the loss showed no new token. That proves
+ *   nothing yet, so only an explicit "Add anyway" lifts it.
+ */
+type GitPatFence =
+  | { kind: "create"; state: "pending" | "unknown" | "unresolved"; knownIds: readonly string[] }
+  | { kind: "remove"; state: "unknown" };
+
+const fences = new Map<string, GitPatFence>();
+const fenceListeners = new Set<() => void>();
+/** A create fence survives a reload of the tab that sent it; a stored one reads as `unknown`. */
+const CREATE_FENCE_STORAGE_PREFIX = "unc.gitPat.createFence:";
+let storedFencesLoaded = false;
+
+function fenceStorage(): Storage | null {
+  try {
+    return typeof window === "undefined" ? null : window.sessionStorage;
+  } catch {
+    return null;
+  }
+}
+
+function loadStoredFences(): void {
+  if (storedFencesLoaded) return;
+  storedFencesLoaded = true;
+  const storage = fenceStorage();
+  if (!storage) return;
+  // Keys first: removing a malformed entry mid-scan would shift the next one past the index.
+  const keys = Array.from({ length: storage.length }, (_, index) => storage.key(index)).filter(
+    (key): key is string => key?.startsWith(CREATE_FENCE_STORAGE_PREFIX) === true,
+  );
+  for (const key of keys) {
+    try {
+      const knownIds = JSON.parse(storage.getItem(key) ?? "null") as readonly string[] | null;
+      if (Array.isArray(knownIds) && knownIds.every((id) => typeof id === "string"))
+        fences.set(key.slice(CREATE_FENCE_STORAGE_PREFIX.length), {
+          kind: "create",
+          state: "unknown",
+          knownIds,
+        });
+    } catch {
+      storage.removeItem(key);
+    }
+  }
+}
+
+function readFence(key: string): GitPatFence | undefined {
+  loadStoredFences();
+  return fences.get(key);
+}
+
+function writeFence(key: string, fence: GitPatFence | null): void {
+  loadStoredFences();
+  if (fence) fences.set(key, fence);
+  else fences.delete(key);
+  const storage = fenceStorage();
+  try {
+    if (fence?.kind === "create")
+      storage?.setItem(CREATE_FENCE_STORAGE_PREFIX + key, JSON.stringify(fence.knownIds));
+    else storage?.removeItem(CREATE_FENCE_STORAGE_PREFIX + key);
+  } catch {
+    // Storage full or blocked: the in-memory fence still holds for this page.
+  }
+  for (const listener of fenceListeners) listener();
+}
+
+/** Takes the fence only when none is held; false means another write is open. */
+function acquireFence(key: string, fence: GitPatFence): boolean {
+  if (readFence(key)) return false;
+  writeFence(key, fence);
+  return true;
+}
+
+function subscribeFences(listener: () => void): () => void {
+  fenceListeners.add(listener);
+  return () => {
+    fenceListeners.delete(listener);
+  };
+}
+
+function useFence(key: string): GitPatFence | undefined {
+  return useSyncExternalStore(
+    subscribeFences,
+    () => readFence(key),
+    () => undefined,
+  );
+}
+
+/** Test seam: forget every fence, in memory and in storage. */
+export function resetGitPatFences(): void {
+  for (const key of [...fences.keys()]) writeFence(key, null);
+  storedFencesLoaded = false;
+}
+
+const createFenceKey = (accountId: string) => `create:${accountId}`;
+const removeFenceKey = (accountId: string, integrationId: string) =>
+  `remove:${accountId}:${integrationId}`;
 
 /** What a token needs before verification can succeed, per provider. */
 export function GitPatRequirements({ provider }: { provider: GitPatProvider }) {
@@ -546,15 +690,23 @@ interface ProjectsRetry {
  * The account's grantable projects, read live: a subview element is stored
  * when it opens, so a list passed in then would stay whatever had loaded by
  * that time. A project pending or blocked in deletion is listed by the read but
- * cannot be granted, so it never reaches the picker. A read that failed before
- * any data arrived is `failed`, never an empty organization.
+ * cannot be granted, so it never reaches the picker. A read in error is
+ * `failed` even with cached data: choices are made against the live list only.
  */
 function useAccountProjects(accountId: string): {
   projects: readonly IntegrationProjectOption[];
   status: "loading" | "failed" | "ready";
   retry: ProjectsRetry;
+  /** A confirmed fresh read; rejects when it does not complete. */
+  confirm: () => Promise<void>;
 } {
-  const query = trpc.project.listForAccount.useQuery({ accountId });
+  const utils = trpc.useUtils();
+  const input = { accountId };
+  const query = trpc.project.listForAccount.useQuery(input);
+  const { confirm } = useSettingSource(
+    getQueryKey(trpc.project.listForAccount, input, "query"),
+    () => utils.project.listForAccount.getData(input),
+  );
   const projects = useMemo(
     () =>
       (query.data ?? [])
@@ -566,7 +718,7 @@ function useAccountProjects(accountId: string): {
         })),
     [query.data],
   );
-  const status = query.data ? "ready" : query.isError ? "failed" : "loading";
+  const status = query.isError ? "failed" : query.data ? "ready" : "loading";
   return {
     projects,
     status,
@@ -576,20 +728,30 @@ function useAccountProjects(accountId: string): {
         void query.refetch();
       },
     },
+    confirm,
   };
 }
 
-function GitPatProjectsFailed({ retrying, onRetry }: ProjectsRetry) {
+/** Attention ink on PAT callouts: the raw tone is a fill colour, too light as light-theme text. */
+const PAT_CALLOUT = "text-13 text-tone-attention-text";
+
+function GitPatProjectsFailed({
+  retrying,
+  onRetry,
+  message = "Projects could not be loaded.",
+  "data-testid": testId = "settings-git-pat-projects-error",
+  retryTestId = "settings-git-pat-projects-retry",
+}: ProjectsRetry & { message?: string; "data-testid"?: string; retryTestId?: string }) {
   return (
-    <SettingsAttentionCallout className="text-13" data-testid="settings-git-pat-projects-error">
+    <SettingsAttentionCallout className={PAT_CALLOUT} data-testid={testId}>
       <span className="flex flex-wrap items-center justify-between gap-2">
-        Projects could not be loaded.
+        {message}
         <button
           type="button"
           className="btn btn-ghost"
           disabled={retrying}
           onClick={onRetry}
-          data-testid="settings-git-pat-projects-retry"
+          data-testid={retryTestId}
         >
           <PendingIcon pending={retrying} icon={RefreshCw} />
           Retry
@@ -599,13 +761,152 @@ function GitPatProjectsFailed({ retrying, onRetry }: ProjectsRetry) {
   );
 }
 
+/**
+ * The account's open create, and the reload that settles a lost one. Only a
+ * token the list did not hold when Save was pressed counts as the lost create
+ * having landed; a list without one leaves the outcome open.
+ */
+function useCreateFence(accountId: string, onAdded?: () => void) {
+  const utils = trpc.useUtils();
+  const key = createFenceKey(accountId);
+  const fence = useFence(key);
+  const input = { accountId };
+  const { confirm } = useSettingSource(getQueryKey(trpc.accountGitPat.list, input, "query"), () =>
+    utils.accountGitPat.list.getData(input),
+  );
+  const [checking, setChecking] = useState(false);
+  const [checkError, setCheckError] = useState<string | null>(null);
+  const live = useRef(true);
+  useEffect(() => {
+    live.current = true;
+    return () => {
+      live.current = false;
+    };
+  }, []);
+
+  const check = async (): Promise<void> => {
+    if (checking) return;
+    setChecking(true);
+    setCheckError(null);
+    try {
+      await confirm();
+      const current = readFence(key);
+      if (current?.kind !== "create" || current.state === "pending") return;
+      const known = new Set(current.knownIds);
+      const rows = utils.accountGitPat.list.getData(input) ?? [];
+      if (rows.some((row) => !known.has(row.id))) {
+        writeFence(key, null);
+        toast.success("A token was added. Check the list before adding another.");
+        if (live.current) onAdded?.();
+      } else {
+        writeFence(key, { ...current, state: "unresolved" });
+      }
+    } catch {
+      if (live.current) setCheckError("The token list could not be loaded.");
+    } finally {
+      if (live.current) setChecking(false);
+    }
+  };
+
+  return {
+    fence: fence?.kind === "create" ? fence : undefined,
+    checking,
+    checkError,
+    check,
+    addAnyway: () => {
+      writeFence(key, null);
+    },
+  };
+}
+
+function GitPatCreateFenceCallout({ fence }: { fence: ReturnType<typeof useCreateFence> }) {
+  const state = fence.fence?.state;
+  if (!state) return null;
+  if (state === "pending")
+    return (
+      <p
+        className="flex items-center gap-2 py-2 text-12 text-[var(--t3)]"
+        role="status"
+        data-testid="settings-git-pat-create-pending"
+      >
+        <Spinner className="size-3" />A token is still being added. Wait for it to finish before
+        adding another.
+      </p>
+    );
+  return (
+    <SettingsAttentionCallout
+      className={PAT_CALLOUT}
+      data-testid={
+        state === "unresolved"
+          ? "settings-git-pat-create-unresolved"
+          : "settings-git-pat-create-unconfirmed"
+      }
+    >
+      <span className="flex flex-col gap-2">
+        <span>
+          {state === "unresolved"
+            ? "No new token is listed yet. The earlier request may still finish and add it. Adding again may create a duplicate token that you'd need to remove."
+            : "A token may have been added, but its response was lost. Reload the token list to check before adding another."}
+        </span>
+        {fence.checkError ? <span role="alert">{fence.checkError}</span> : null}
+        <span className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            className="btn btn-ghost"
+            disabled={fence.checking}
+            onClick={() => {
+              void fence.check();
+            }}
+            data-testid="settings-git-pat-check-list"
+          >
+            <PendingIcon pending={fence.checking} icon={RefreshCw} />
+            {state === "unresolved" ? "Check again" : "Reload the token list"}
+          </button>
+          {state === "unresolved" ? (
+            <button
+              type="button"
+              className="btn btn-ghost"
+              disabled={fence.checking}
+              onClick={fence.addAnyway}
+              data-testid="settings-git-pat-add-anyway"
+            >
+              Add anyway
+            </button>
+          ) : null}
+        </span>
+      </span>
+    </SettingsAttentionCallout>
+  );
+}
+
+/** The Integrations list's view of an open or lost create. */
+export function GitPatCreateFenceNotice({ accountId }: { accountId: string }) {
+  const fence = useCreateFence(accountId);
+  if (fence.fence?.state === "pending")
+    return (
+      <p
+        className="flex items-center gap-2 py-2 text-12 text-[var(--t3)]"
+        role="status"
+        data-testid="settings-git-pat-list-create-pending"
+      >
+        <Spinner className="size-3" />
+        Adding a personal access token…
+      </p>
+    );
+  return <GitPatCreateFenceCallout fence={fence} />;
+}
+
 export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onDone: () => void }) {
   const subview = useSettingsSubview();
   const entryId = subview?.entryId;
   const requestErrorMessage = useRequestErrorMessage();
   const kbsKeyPending = useKbsKeyPending(accountId);
-  const { projects, status: projectsStatus, retry: projectsRetry } = useAccountProjects(accountId);
-  const projectsReady = projectsStatus === "ready";
+  const {
+    projects,
+    status: projectsStatus,
+    retry: projectsRetry,
+    confirm: confirmProjects,
+  } = useAccountProjects(accountId);
   const utils = trpc.useUtils();
   const seal = useSealGitToken(accountId);
   const probe = trpc.accountGitPat.probe.useMutation();
@@ -624,16 +925,43 @@ export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onD
   const [verifyError, setVerifyError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [mode, setMode] = useState<IntegrationAccessMode>("selected_projects");
-  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  // Selected project → slug, so a project that leaves the live list can be named.
+  const [selected, setSelected] = useState<ReadonlyMap<string, string>>(() => new Map());
+  const [dropped, setDropped] = useState<readonly string[]>([]);
+  // After a refusal for grants: Save waits for a confirmed fresh project read.
+  const [recheck, setRecheck] = useState<"idle" | "checking" | "failed">("idle");
   const nextRowId = useRef(1);
   // Bumped on every provider, token or repository edit. A verification
   // applies its outcome only while the generation it started under is current.
   const generation = useRef(0);
+  const live = useRef(true);
+  useEffect(() => {
+    live.current = true;
+    return () => {
+      live.current = false;
+    };
+  }, []);
 
   const done = (): void => {
     if (subview) subview.close(entryId);
     else onDone();
   };
+  const createFence = useCreateFence(accountId, done);
+  const fenced = createFence.fence !== undefined;
+  // The tokens that exist before Save: only a token outside them can settle a lost create.
+  const tokenList = trpc.accountGitPat.list.useQuery({ accountId });
+  const baseline = tokenList.data;
+  const frozen = pending || fenced;
+  const projectsReady = projectsStatus === "ready" && recheck === "idle";
+
+  // The selection follows the live list: a project that left it is dropped
+  // and named, never sent.
+  const liveIds = new Set(projects.map((project) => project.id));
+  if (projectsStatus === "ready" && [...selected.keys()].some((id) => !liveIds.has(id))) {
+    const gone = [...selected].filter(([id]) => !liveIds.has(id)).map(([, slug]) => slug);
+    setSelected(new Map([...selected].filter(([id]) => liveIds.has(id))));
+    setDropped([...dropped, ...gone]);
+  }
 
   const forget = (): void => {
     generation.current += 1;
@@ -645,7 +973,7 @@ export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onD
   };
 
   const verify = async (): Promise<void> => {
-    if (probing || pending) return;
+    if (probing || frozen) return;
     const started = generation.current;
     const plaintext = token.trim();
     const check = validateRepoUrls(
@@ -682,41 +1010,88 @@ export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onD
     }
   };
 
-  if (kbsKeyPending) return <KbsKeyPendingNotice />;
-  return (
-    <form
-      className="settings-col flex flex-col gap-8"
-      data-testid="settings-git-pat-form"
-      onSubmit={(event) => {
-        event.preventDefault();
-        const draft = verified;
-        if (!draft || pending || probing || !projectsReady) return;
-        setError(null);
-        submission.submit(async () => {
-          try {
-            await create.mutateAsync({
-              accountId,
-              gitProvider: draft.provider,
-              repoUrls: draft.repoUrls,
-              token: draft.token,
-              access: accessInput(mode, [...selected]),
-            });
-          } catch (failure) {
-            void utils.accountGitPat.list.invalidate({ accountId });
-            setError(
-              requestErrorMessage(failure, (value) =>
-                gitPatFailureText(value, draft.provider, "Could not add the token"),
-              ),
-            );
-            throw failure;
-          }
-          setToken("");
-          forget();
+  const recheckProjects = async (): Promise<void> => {
+    setRecheck("checking");
+    try {
+      await confirmProjects();
+      if (!live.current) return;
+      setRecheck("idle");
+      setError("Review the project selection, then save again.");
+    } catch {
+      if (live.current) setRecheck("failed");
+    }
+  };
+
+  const save = (): void => {
+    const draft = verified;
+    if (!draft || pending || probing || !projectsReady || !baseline) return;
+    const key = createFenceKey(accountId);
+    const knownIds = baseline.map((row) => row.id);
+    // Taken before the request leaves: a second Add, even a reopened one,
+    // cannot send while this outcome is open.
+    if (!acquireFence(key, { kind: "create", state: "pending", knownIds })) return;
+    setError(null);
+    setDropped([]);
+    const projectIds = [...selected.keys()].filter((id) => liveIds.has(id));
+    // Settles the fence whether or not this form is still open.
+    const outcome = create
+      .mutateAsync({
+        accountId,
+        gitProvider: draft.provider,
+        repoUrls: draft.repoUrls,
+        token: draft.token,
+        access: accessInput(mode, projectIds),
+      })
+      .then(
+        () => {
+          writeFence(key, null);
           toast.success("Personal access token added");
           void utils.accountGitPat.list.invalidate({ accountId });
           void utils.accountGitPat.listForProject.invalidate();
-          done();
-        });
+        },
+        // eslint-disable-next-line @typescript-eslint/no-restricted-types -- reads caught values.
+        (failure: unknown) => {
+          // No structured answer: the server may still add it.
+          writeFence(
+            key,
+            isTransportError(failure) ? { kind: "create", state: "unknown", knownIds } : null,
+          );
+          void utils.accountGitPat.list.invalidate({ accountId });
+          throw failure;
+        },
+      );
+    submission.submit(async () => {
+      try {
+        await outcome;
+      } catch (failure) {
+        if (!live.current) throw failure;
+        if (isTransportError(failure)) throw failure;
+        if (failureCode(failure) === "git_pat_invalid_grants") {
+          void recheckProjects();
+          throw failure;
+        }
+        setError(
+          requestErrorMessage(failure, (value) =>
+            gitPatFailureText(value, draft.provider, "Could not add the token"),
+          ),
+        );
+        throw failure;
+      }
+      if (!live.current) return;
+      setToken("");
+      forget();
+      done();
+    });
+  };
+
+  if (kbsKeyPending) return <KbsKeyPendingNotice />;
+  return (
+    <form
+      className="tone-ink settings-col flex flex-col gap-8"
+      data-testid="settings-git-pat-form"
+      onSubmit={(event) => {
+        event.preventDefault();
+        save();
       }}
     >
       <SettingsSection
@@ -727,7 +1102,7 @@ export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onD
         <SettingsRow label="Provider">
           <ProviderSelect
             value={provider}
-            disabled={pending}
+            disabled={frozen}
             onChange={(value) => {
               setProvider(value);
               forget();
@@ -746,6 +1121,7 @@ export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onD
             placeholder={provider === "github" ? "ghp_…" : "glpat-…"}
             ariaLabel="Personal access token"
             {...submission.asyncProps}
+            disabled={frozen}
             data-testid="settings-git-pat-token"
             error={tokenError}
             onChange={(value) => {
@@ -759,7 +1135,7 @@ export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onD
           rows={rows}
           errors={urlErrors}
           provider={provider}
-          disabled={pending}
+          disabled={frozen}
           onChange={(next) => {
             setRows(next);
             setUrlErrors([]);
@@ -774,7 +1150,7 @@ export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onD
           <button
             type="button"
             className="btn btn-ghost"
-            disabled={probing || pending}
+            disabled={probing || frozen}
             onClick={() => {
               void verify();
             }}
@@ -823,7 +1199,23 @@ export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onD
         description="Only integrations with All projects access can cover a new project during creation."
         data-testid="settings-git-pat-add-access"
       >
-        {projectsStatus === "loading" ? (
+        {recheck === "checking" ? (
+          <p
+            className="flex items-center gap-2 py-2 text-12 text-[var(--t3)]"
+            role="status"
+            data-testid="settings-git-pat-rechecking"
+          >
+            <Spinner className="size-3" />
+            Checking which projects are still available…
+          </p>
+        ) : recheck === "failed" ? (
+          <GitPatProjectsFailed
+            retrying={false}
+            onRetry={() => {
+              void recheckProjects();
+            }}
+          />
+        ) : projectsStatus === "loading" ? (
           <p
             className="flex items-center gap-2 py-2 text-12 text-[var(--t3)]"
             role="status"
@@ -842,22 +1234,39 @@ export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onD
                 submission.changed();
                 setMode(value);
               }}
-              selected={selected}
+              selected={new Set(selected.keys())}
               onSelectedChange={(value) => {
                 submission.changed();
-                setSelected(value);
+                setDropped([]);
+                setSelected(
+                  new Map(
+                    projects
+                      .filter((project) => value.has(project.id))
+                      .map((project) => [project.id, project.slug]),
+                  ),
+                );
               }}
               projects={projects}
-              disabled={pending}
+              disabled={frozen}
               asyncState={submission.asyncProps["data-async"]}
             />
+            {dropped.length > 0 ? (
+              <span
+                className="mt-3 text-12 text-[var(--t2)]"
+                role="status"
+                data-testid="settings-git-pat-dropped"
+              >
+                Removed {dropped.join(", ")} from the selection:{" "}
+                {dropped.length === 1 ? "it is" : "they are"} no longer available.
+              </span>
+            ) : null}
             <span
               className="mt-3 text-12 text-[var(--t3)]"
               data-testid="settings-git-pat-add-count"
             >
               {mode === "all_projects"
                 ? "Current and future projects"
-                : `${String(selected.size)} of ${String(projects.length)} selected`}
+                : `${String(projects.filter((project) => selected.has(project.id)).length)} of ${String(projects.length)} selected`}
             </span>
           </>
         )}
@@ -871,11 +1280,34 @@ export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onD
           {error}
         </p>
       ) : null}
+      {pending ? (
+        <p
+          className="text-12 text-[var(--t3)]"
+          role="status"
+          data-testid="settings-git-pat-dispatched"
+        >
+          Adding the token. Leaving won&apos;t stop it.
+        </p>
+      ) : (
+        <GitPatCreateFenceCallout fence={createFence} />
+      )}
+      {!baseline && tokenList.isError ? (
+        <GitPatProjectsFailed
+          retrying={tokenList.isFetching}
+          onRetry={() => {
+            void tokenList.refetch();
+          }}
+          message="The token list could not be loaded. Load it before adding a token."
+          data-testid="settings-git-pat-baseline-error"
+          retryTestId="settings-git-pat-baseline-retry"
+        />
+      ) : null}
       <SettingsFormActions
         submitLabel="Save"
         submitTestId="settings-git-pat-submit"
         pending={pending}
-        disabled={!verified || probing || !projectsReady}
+        disabled={!verified || probing || !projectsReady || fenced || !baseline}
+        cancelDisabled={pending}
         onCancel={done}
       />
     </form>
@@ -894,7 +1326,10 @@ function GitPatStatusCallout({ detail }: { detail: GitPatDetail }) {
         {text}
       </div>
     ) : (
-      <SettingsAttentionCallout className="text-13" data-testid="settings-git-pat-status-callout">
+      <SettingsAttentionCallout
+        className={PAT_CALLOUT}
+        data-testid="settings-git-pat-status-callout"
+      >
         {text}
       </SettingsAttentionCallout>
     );
@@ -935,6 +1370,254 @@ export interface GitPatDetailActions extends IntegrationAccessActions {
   remove: (pair: RevisionPair) => Promise<void>;
   editRepositories: (detail: GitPatDetail) => void;
   replaceToken: (detail: GitPatDetail) => void;
+  /** A confirmed fresh read of this token; rejects when it does not complete. */
+  confirmLatest: () => Promise<GitPatDetail>;
+  /**
+   * Keeps exactly `projectIds` (Selected) under `pair`, dropping the grants of
+   * projects being deleted. Rejects with StaleIntegrationAccessError on a new pair.
+   */
+  repairAccess: (pair: RevisionPair, projectIds: readonly string[]) => Promise<void>;
+}
+
+/** The repair as the admin saw it when the confirmation opened. */
+interface RepairSnapshot {
+  pair: RevisionPair;
+  grantedProjectIds: readonly string[];
+  unavailable: GitPatDetail["unavailableGrants"];
+}
+
+function listNames(names: readonly string[]): string {
+  if (names.length <= 1) return names.join("");
+  return `${names.slice(0, -1).join(", ")} and ${names.at(-1) ?? ""}`;
+}
+
+/**
+ * Grants on projects being deleted: they block every stored-token write, and
+ * only an explicit, confirmed removal drops them.
+ */
+function GitPatUnavailableGrants({
+  detail,
+  projects,
+  disabled,
+  actions,
+}: {
+  detail: GitPatDetail;
+  projects: readonly IntegrationProjectOption[];
+  disabled: boolean;
+  actions: GitPatDetailActions;
+}) {
+  const [frozen, setFrozen] = useState<RepairSnapshot | null>(null);
+  const [stage, setStage] = useState<"confirming" | "checking" | "saving">("confirming");
+  const [dialogError, setDialogError] = useState<string | null>(null);
+  const [outcome, setOutcome] = useState<string | null>(null);
+  // One per opened confirmation; dismissing it before the write ends that attempt.
+  const attempt = useRef(0);
+  const live = useRef(true);
+  useEffect(() => {
+    live.current = true;
+    return () => {
+      live.current = false;
+      attempt.current += 1;
+    };
+  }, []);
+  const slugs = new Map(projects.map((project) => [project.id, project.slug]));
+  const kept = (frozen?.grantedProjectIds ?? []).map(
+    (id) => slugs.get(id) ?? `project ${gitPatShortId(id)}`,
+  );
+
+  const dismiss = (): void => {
+    attempt.current += 1;
+    setFrozen(null);
+    setStage("confirming");
+    setDialogError(null);
+  };
+
+  const confirm = async (): Promise<void> => {
+    if (!frozen || stage !== "confirming") return;
+    const mine = ++attempt.current;
+    const current = (): boolean => live.current && attempt.current === mine;
+    setStage("checking");
+    setDialogError(null);
+    let fresh: GitPatDetail;
+    try {
+      fresh = await actions.confirmLatest();
+    } catch {
+      if (!current()) return;
+      setStage("confirming");
+      setDialogError("Project access could not be checked. Try again.");
+      return;
+    }
+    if (!current()) return;
+    if (
+      !samePair(revisionPair(fresh), frozen.pair) ||
+      !sameIds(fresh.grantedProjectIds, frozen.grantedProjectIds) ||
+      !sameIds(
+        fresh.unavailableGrants.map((grant) => grant.projectId),
+        frozen.unavailable.map((grant) => grant.projectId),
+      )
+    ) {
+      dismiss();
+      setOutcome("Project access changed elsewhere. Review the updated access and try again.");
+      return;
+    }
+    setStage("saving");
+    try {
+      await actions.repairAccess(frozen.pair, frozen.grantedProjectIds);
+    } catch (failure) {
+      if (!live.current) return;
+      setFrozen(null);
+      setStage("confirming");
+      setOutcome(
+        failure instanceof StaleIntegrationAccessError
+          ? "Project access changed elsewhere. Review the updated access and try again."
+          : `Project access could not be saved: ${asClause(gitPatFailureText(failure, detail.gitProvider, "Save failed", "stored"))}. Nothing has changed.`,
+      );
+      return;
+    }
+    if (!live.current) return;
+    setFrozen(null);
+    setStage("confirming");
+    setOutcome(null);
+  };
+
+  if (detail.unavailableGrants.length === 0 && frozen === null)
+    return outcome ? (
+      <SettingsAttentionCallout
+        className={PAT_CALLOUT}
+        data-testid="settings-git-pat-repair-outcome"
+      >
+        {outcome}
+      </SettingsAttentionCallout>
+    ) : null;
+  const names = detail.unavailableGrants.map((grant) => grant.projectSlug);
+  return (
+    <>
+      <SettingsAttentionCallout
+        className={PAT_CALLOUT}
+        data-testid="settings-git-pat-unavailable-grants"
+      >
+        <span className="flex flex-col gap-2">
+          {outcome ? <span>{outcome}</span> : null}
+          <span>
+            This token still has access to {names.length === 1 ? "a project" : "projects"} being
+            deleted: {listNames(names)}. Refresh, Edit, Replace and access changes stay blocked
+            until you remove {names.length === 1 ? "it" : "them"}.
+          </span>
+          <span>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              disabled={disabled || frozen !== null}
+              onClick={() => {
+                attempt.current += 1;
+                setOutcome(null);
+                setDialogError(null);
+                setStage("confirming");
+                setFrozen({
+                  pair: revisionPair(detail),
+                  grantedProjectIds: detail.grantedProjectIds,
+                  unavailable: detail.unavailableGrants,
+                });
+              }}
+              data-testid="settings-git-pat-remove-unavailable"
+            >
+              Remove from access
+            </button>
+          </span>
+        </span>
+      </SettingsAttentionCallout>
+      <AlertDialog
+        open={frozen !== null}
+        onOpenChange={(open) => {
+          // Once the write is sent, leaving would not stop it.
+          if (!open && stage !== "saving") dismiss();
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Remove projects being deleted from this token?</AlertDialogTitle>
+            <AlertDialogDescription render={<div />}>
+              <span className="flex flex-col gap-3 text-left">
+                <span data-testid="settings-git-pat-repair-removed">
+                  Remove {listNames((frozen?.unavailable ?? []).map((grant) => grant.projectSlug))}{" "}
+                  from this token&apos;s access.
+                </span>
+                <span data-testid="settings-git-pat-repair-kept">
+                  {kept.length > 0
+                    ? `${listNames(kept)} ${kept.length === 1 ? "keeps" : "keep"} access.`
+                    : "No projects will keep access."}
+                </span>
+                {stage === "saving" ? (
+                  <span role="status" className="text-[var(--t3)]">
+                    Removing. Leaving won&apos;t stop it.
+                  </span>
+                ) : null}
+                {dialogError ? (
+                  <SettingsAttentionCallout className={PAT_CALLOUT}>
+                    {dialogError}
+                  </SettingsAttentionCallout>
+                ) : null}
+              </span>
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel
+              disabled={stage === "saving"}
+              data-testid="settings-git-pat-remove-unavailable-cancel"
+            >
+              Cancel
+            </AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              disabled={stage !== "confirming"}
+              data-testid="settings-git-pat-remove-unavailable-confirm"
+              onClick={(event) => {
+                event.preventDefault();
+                void confirm();
+              }}
+            >
+              <PendingIcon pending={stage !== "confirming"} icon={Trash2} />
+              {stage === "checking" ? "Checking…" : "Remove from access"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </>
+  );
+}
+
+/** Project access while the picker cannot show every grant: the scope from the token itself. */
+function GitPatScopeSummary({
+  detail,
+  retry,
+  missing,
+}: {
+  detail: GitPatDetail;
+  retry: ProjectsRetry;
+  /** Grants the loaded project list does not hold; 0 when the read failed. */
+  missing: number;
+}) {
+  const count = detail.grantedProjectIds.length;
+  return (
+    <SettingsSection title="Project access" data-testid="settings-git_pat-project-access">
+      <p className="mb-3 text-13" data-testid="settings-git-pat-scope-summary">
+        {detail.accessMode === "all_projects"
+          ? "All projects: current and future."
+          : count === 0
+            ? "Selected projects: none selected."
+            : `${String(count)} selected ${count === 1 ? "project" : "projects"}; their names could not be loaded.`}
+      </p>
+      {missing > 0 ? (
+        <GitPatProjectsFailed
+          {...retry}
+          message={`${String(missing)} granted ${missing === 1 ? "project isn't" : "projects aren't"} in the loaded project list.`}
+          data-testid="settings-git-pat-missing-projects"
+        />
+      ) : (
+        <GitPatProjectsFailed {...retry} />
+      )}
+    </SettingsSection>
+  );
 }
 
 /** Remove, bound to the snapshot shown when the confirmation opened. */
@@ -1042,17 +1725,23 @@ export function GitPatDetailView({
   detail,
   projects,
   projectsFailed = null,
+  projectsRetry,
   actions,
   busy = false,
+  notice = null,
   now: fixedNow,
 }: {
   detail: GitPatDetail;
   projects: readonly IntegrationProjectOption[];
   /** The project read failed: access cannot be shown or changed until a retry lands. */
   projectsFailed?: ProjectsRetry | null;
+  /** Reloads projects when a grant is missing from the loaded list. */
+  projectsRetry?: ProjectsRetry;
   actions: GitPatDetailActions;
   /** A committed write is reloading: no further writes until it lands. */
   busy?: boolean;
+  /** Why this detail asks for review, above everything else. */
+  notice?: string | null;
   /** Pins the clock for "Checked"; the live view ticks every minute. */
   now?: Date;
 }) {
@@ -1067,6 +1756,14 @@ export function GitPatDetailView({
   const manageable = detail.origin !== null && provider !== null && detail.status !== "disabled";
   const locked = busy || refreshing;
   const name = gitPatName(provider);
+  const projectIds = new Set(projects.map((project) => project.id));
+  // Every grant must be on screen before a write can widen or replace it.
+  const missing = projectsFailed
+    ? 0
+    : detail.grantedProjectIds.filter((id) => !projectIds.has(id)).length;
+  const scopeRetry = projectsFailed ?? (missing > 0 ? projectsRetry : undefined);
+  const accessBlocked = detail.unavailableGrants.length > 0;
+  const writesLocked = locked || accessBlocked || scopeRetry !== undefined;
 
   const refresh = (): void => {
     setRefreshing(true);
@@ -1076,7 +1773,7 @@ export function GitPatDetailView({
       .then(
         () => undefined,
         (failure: Error) => {
-          setRefreshError(gitPatFailureText(failure, provider, "Refresh failed"));
+          setRefreshError(gitPatFailureText(failure, provider, "Refresh failed", "stored"));
         },
       )
       .finally(() => {
@@ -1085,7 +1782,15 @@ export function GitPatDetailView({
   };
 
   return (
-    <div className="flex flex-col gap-8" data-testid="settings-git-pat-detail">
+    <div className="tone-ink flex flex-col gap-8" data-testid="settings-git-pat-detail">
+      {notice ? (
+        <SettingsAttentionCallout
+          className={PAT_CALLOUT}
+          data-testid="settings-git-pat-review-notice"
+        >
+          {notice}
+        </SettingsAttentionCallout>
+      ) : null}
       <GitPatStatusCallout detail={detail} />
       <SettingsSection title="Token">
         <div className="settings-col">
@@ -1115,7 +1820,7 @@ export function GitPatDetailView({
                 <button
                   type="button"
                   className="btn btn-ghost"
-                  disabled={locked}
+                  disabled={writesLocked}
                   onClick={() => {
                     actions.replaceToken(detail);
                   }}
@@ -1147,14 +1852,18 @@ export function GitPatDetailView({
       </SettingsSection>
       <SettingsSection
         title="Repositories"
-        description="Verified repositories. GitLab memberships expire on their own dates."
+        description={
+          provider === "gitlab"
+            ? "Verified repositories. GitLab memberships expire on their own dates."
+            : "Verified repositories."
+        }
         action={
           manageable ? (
             <span className="flex flex-wrap gap-2">
               <button
                 type="button"
                 className="btn btn-ghost"
-                disabled={locked}
+                disabled={writesLocked}
                 onClick={refresh}
                 data-testid="settings-git-pat-refresh"
               >
@@ -1164,7 +1873,7 @@ export function GitPatDetailView({
               <button
                 type="button"
                 className="btn btn-ghost"
-                disabled={locked}
+                disabled={writesLocked}
                 onClick={() => {
                   actions.editRepositories(detail);
                 }}
@@ -1178,15 +1887,21 @@ export function GitPatDetailView({
       >
         {refreshError ? (
           <div className="mb-3" data-testid="settings-git-pat-refresh-error">
-            <SettingsAttentionCallout>Refresh failed. {refreshError}</SettingsAttentionCallout>
+            <SettingsAttentionCallout className={PAT_CALLOUT}>
+              Refresh failed. {refreshError}
+            </SettingsAttentionCallout>
           </div>
         ) : null}
         <VerifiedRepositories coverage={detail.coverage} now={now} />
       </SettingsSection>
-      {projectsFailed ? (
-        <SettingsSection title="Project access" data-testid="settings-git_pat-project-access">
-          <GitPatProjectsFailed {...projectsFailed} />
-        </SettingsSection>
+      <GitPatUnavailableGrants
+        detail={detail}
+        projects={projects}
+        disabled={busy}
+        actions={actions}
+      />
+      {scopeRetry ? (
+        <GitPatScopeSummary detail={detail} retry={scopeRetry} missing={missing} />
       ) : (
         <IntegrationProjectAccessSection
           integrationName={name}
@@ -1198,7 +1913,7 @@ export function GitPatDetailView({
           projects={projects}
           actions={actions}
           strictReview
-          disabled={busy}
+          disabled={busy || accessBlocked}
         />
       )}
       <SettingsSection
@@ -1264,7 +1979,7 @@ function GitPatReloadNotice({
 }) {
   return (
     <div className="flex flex-col items-start gap-3" data-testid="settings-git-pat-reload">
-      <SettingsAttentionCallout className="self-stretch text-13">
+      <SettingsAttentionCallout className={cn("self-stretch", PAT_CALLOUT)}>
         {notice ? `${notice}. ` : "This token could not be loaded. "}
         The latest state could not be loaded.
       </SettingsAttentionCallout>
@@ -1278,6 +1993,48 @@ function GitPatReloadNotice({
         >
           <PendingIcon pending={retrying} icon={RefreshCw} />
           Retry
+        </button>
+        <button type="button" className="btn btn-ghost" onClick={onReturn}>
+          Return to the list
+        </button>
+      </span>
+    </div>
+  );
+}
+
+/** A remove whose response was lost: nothing of the token is shown until a read settles it. */
+function GitPatRemoveUnconfirmed({
+  checking,
+  error,
+  onReload,
+  onReturn,
+}: {
+  checking: boolean;
+  error: string | null;
+  onReload: () => void;
+  onReturn: () => void;
+}) {
+  return (
+    <div
+      className="flex flex-col items-start gap-3"
+      data-testid="settings-git-pat-remove-unconfirmed"
+    >
+      <SettingsAttentionCallout className={cn("self-stretch", PAT_CALLOUT)}>
+        <span className="flex flex-col gap-1">
+          <span>Removal could not be confirmed. The token may already be removed.</span>
+          {error ? <span role="alert">{error}</span> : null}
+        </span>
+      </SettingsAttentionCallout>
+      <span className="flex flex-wrap gap-2">
+        <button
+          type="button"
+          className="btn btn-primary"
+          disabled={checking}
+          onClick={onReload}
+          data-testid="settings-git-pat-remove-reload"
+        >
+          <PendingIcon pending={checking} icon={RefreshCw} />
+          Reload
         </button>
         <button type="button" className="btn btn-ghost" onClick={onReturn}>
           Return to the list
@@ -1314,6 +2071,9 @@ function useGitPatDetail(accountId: string, integrationId: string, always: boole
   return { utils, input, query, source };
 }
 
+const REVIEW_NOTICE =
+  "This token changed elsewhere. Review its repositories and project access before you try again.";
+
 export function GitPatDetailSubview({
   accountId,
   integrationId,
@@ -1324,13 +2084,29 @@ export function GitPatDetailSubview({
   const subview = useSettingsSubview();
   const entryId = subview?.entryId;
   const { utils, input, query, source } = useGitPatDetail(accountId, integrationId, true);
-  const { projects, status: projectsStatus, retry: projectsRetry } = useAccountProjects(accountId);
+  const {
+    projects,
+    status: projectsStatus,
+    confirm: confirmProjects,
+  } = useAccountProjects(accountId);
   const refresh = trpc.accountGitPat.refresh.useMutation();
   const setAccess = trpc.accountGitPat.setAccess.useMutation();
   const remove = trpc.accountGitPat.remove.useMutation();
   // A write that committed; `failed` once its follow-up read did not complete.
   const [committed, setCommitted] = useState<{ notice: string; failed: boolean } | null>(null);
   const [retrying, setRetrying] = useState(false);
+  // Edit or Replace found the token changed: nothing is shown or written until
+  // a confirmed read lands, then the fresh state carries a review notice.
+  const [review, setReview] = useState<"loading" | "failed" | "notice" | null>(null);
+  // A project read that did not confirm: access stays hidden until a retry lands.
+  const [projectsUnconfirmed, setProjectsUnconfirmed] = useState(false);
+  const [projectsRetrying, setProjectsRetrying] = useState(false);
+  const removeKey = removeFenceKey(accountId, integrationId);
+  const removeFence = useFence(removeKey);
+  const [removeCheck, setRemoveCheck] = useState<{ checking: boolean; error: string | null }>({
+    checking: false,
+    error: null,
+  });
   const live = useRef(true);
   useEffect(() => {
     live.current = true;
@@ -1338,6 +2114,7 @@ export function GitPatDetailSubview({
       live.current = false;
     };
   }, []);
+  const provider = query.data?.gitProvider ?? null;
 
   const invalidateAll = (): void => {
     void utils.accountGitPat.get.invalidate(input);
@@ -1346,7 +2123,10 @@ export function GitPatDetailSubview({
 
   /** After a committed write: a confirmed fresh read, never the write again. */
   const reconcile = async (notice: string | null): Promise<void> => {
-    if (notice) setCommitted({ notice, failed: false });
+    if (notice) {
+      setCommitted({ notice, failed: false });
+      setReview(null);
+    }
     void utils.accountGitPat.list.invalidate({ accountId });
     void utils.accountGitPat.listForProject.invalidate();
     try {
@@ -1364,6 +2144,56 @@ export function GitPatDetailSubview({
     });
   };
 
+  const retryProjects = async (): Promise<void> => {
+    setProjectsRetrying(true);
+    try {
+      await confirmProjects();
+      if (live.current) setProjectsUnconfirmed(false);
+    } catch {
+      if (live.current) setProjectsUnconfirmed(true);
+    } finally {
+      if (live.current) setProjectsRetrying(false);
+    }
+  };
+
+  const runReview = async (): Promise<void> => {
+    setReview("loading");
+    const [detailRead, projectsRead] = await Promise.allSettled([
+      source.confirm(),
+      confirmProjects(),
+    ]);
+    if (!live.current) return;
+    setProjectsUnconfirmed(projectsRead.status === "rejected");
+    setReview(detailRead.status === "fulfilled" ? "notice" : "failed");
+  };
+
+  const reloadAfterRemove = async (): Promise<void> => {
+    setRemoveCheck({ checking: true, error: null });
+    let error: string | null = null;
+    try {
+      await source.confirm();
+      writeFence(removeKey, null);
+    } catch (failure) {
+      const code = rejectionCode(failure);
+      if (code === "NOT_FOUND") {
+        // Confirmed missing: the only case that drops the member-safe row.
+        writeFence(removeKey, null);
+        utils.accountGitPat.list.setData({ accountId }, (rows) =>
+          rows?.filter((row) => row.id !== integrationId),
+        );
+        void utils.accountGitPat.list.invalidate({ accountId });
+        void utils.accountGitPat.listForProject.invalidate();
+      } else if (code === "FORBIDDEN") {
+        // The detail is out of reach; whether the row exists is the list's to say.
+        writeFence(removeKey, null);
+        void utils.accountGitPat.list.invalidate({ accountId });
+      } else {
+        error = "The token could not be loaded. Try again.";
+      }
+    }
+    if (live.current) setRemoveCheck({ checking: false, error });
+  };
+
   const returnToList = (): void => {
     subview?.close(entryId);
   };
@@ -1371,6 +2201,17 @@ export function GitPatDetailSubview({
   const committedWrite = (notice: string): void => {
     toast.success(notice);
     void reconcile(notice);
+  };
+
+  const confirmLatest = async (): Promise<GitPatDetail> => {
+    await source.confirm();
+    const fresh = utils.accountGitPat.get.getData(input);
+    if (!fresh) throw new Error("integration_not_found");
+    return fresh;
+  };
+
+  const startReview = (): void => {
+    void runReview();
   };
 
   const actions: GitPatDetailActions = {
@@ -1384,14 +2225,24 @@ export function GitPatDetailSubview({
               ...input,
               access: accessInput("selected_projects", ids),
             }));
-      const previews = await Promise.all(
-        batches.map((ids) =>
-          utils.accountGitPat.previewImpact.fetch(
-            { ...input, access: accessInput(mode, ids) },
-            { staleTime: 0 },
+      let previews: ImpactPreview[];
+      try {
+        previews = await Promise.all(
+          batches.map((ids) =>
+            utils.accountGitPat.previewImpact.fetch(
+              { ...input, access: accessInput(mode, ids) },
+              { staleTime: 0 },
+            ),
           ),
-        ),
-      );
+        );
+      } catch (failure) {
+        throw new Error(
+          asClause(gitPatFailureText(failure, provider, "Preview failed", "stored")),
+          {
+            cause: failure,
+          },
+        );
+      }
       const outcome = lostAcrossBatches(previews);
       // Batches from different snapshots: a lifecycle no baseline carries,
       // so the section reloads and asks for a new decision.
@@ -1400,6 +2251,24 @@ export function GitPatDetailSubview({
     },
     saveAccess: async ({ mode, projectIds, accessRevision, lifecycleRevision }) => {
       if (lifecycleRevision === undefined) throw new StaleIntegrationAccessError();
+      // Deletion can start on a granted project without moving either
+      // revision: the grants are classified again right before the write.
+      const before = utils.accountGitPat.get.getData(input);
+      let fresh: GitPatDetail;
+      try {
+        fresh = await confirmLatest();
+      } catch (failure) {
+        throw new Error("the current access could not be checked", { cause: failure });
+      }
+      if (
+        !samePair(revisionPair(fresh), { accessRevision, lifecycleRevision }) ||
+        (before !== undefined && !sameIds(fresh.grantedProjectIds, before.grantedProjectIds))
+      )
+        throw new StaleIntegrationAccessError();
+      if (fresh.unavailableGrants.length > 0)
+        throw new Error(
+          "a project in this token's access is being deleted; remove it from access first",
+        );
       try {
         await setAccess.mutateAsync({
           ...input,
@@ -1410,7 +2279,9 @@ export function GitPatDetailSubview({
       } catch (failure) {
         invalidateAll();
         if (isGitPatChanged(failure)) throw new StaleIntegrationAccessError();
-        throw failure;
+        throw new Error(asClause(gitPatFailureText(failure, provider, "Save failed", "stored")), {
+          cause: failure,
+        });
       }
       await reconcile("Access saved");
     },
@@ -1428,6 +2299,11 @@ export function GitPatDetailSubview({
       try {
         await remove.mutateAsync({ ...input, ...pair });
       } catch (failure) {
+        if (isTransportError(failure)) {
+          // No answer: it may have been removed. Only a read settles it.
+          writeFence(removeKey, { kind: "remove", state: "unknown" });
+          return;
+        }
         invalidateAll();
         if (isGitPatChanged(failure)) throw new StaleIntegrationAccessError();
         throw failure;
@@ -1441,7 +2317,23 @@ export function GitPatDetailSubview({
       void utils.accountGitPat.list.invalidate({ accountId });
       void utils.accountGitPat.listForProject.invalidate();
     },
+    confirmLatest,
+    repairAccess: async (pair, projectIds) => {
+      try {
+        await setAccess.mutateAsync({
+          ...input,
+          ...pair,
+          access: accessInput("selected_projects", projectIds),
+        });
+      } catch (failure) {
+        invalidateAll();
+        if (isGitPatChanged(failure)) throw new StaleIntegrationAccessError();
+        throw failure;
+      }
+      await reconcile("Projects being deleted removed from access");
+    },
     editRepositories: (detail) => {
+      setReview(null);
       subview?.push({
         title: "Edit repositories",
         content: (
@@ -1450,11 +2342,13 @@ export function GitPatDetailSubview({
             integrationId={integrationId}
             detail={detail}
             onCommitted={committedWrite}
+            onStale={startReview}
           />
         ),
       });
     },
     replaceToken: (detail) => {
+      setReview(null);
       subview?.push({
         title: "Replace token",
         content: (
@@ -1463,12 +2357,24 @@ export function GitPatDetailSubview({
             integrationId={integrationId}
             detail={detail}
             onCommitted={committedWrite}
+            onStale={startReview}
           />
         ),
       });
     },
   };
 
+  if (removeFence)
+    return (
+      <GitPatRemoveUnconfirmed
+        checking={removeCheck.checking}
+        error={removeCheck.error}
+        onReload={() => {
+          void reloadAfterRemove();
+        }}
+        onReturn={returnToList}
+      />
+    );
   const unloaded = committed && (committed.failed || query.isError) ? committed : null;
   if (unloaded)
     return (
@@ -1479,7 +2385,17 @@ export function GitPatDetailSubview({
         onReturn={returnToList}
       />
     );
+  if (review === "loading") return <SettingsLoading />;
   if (query.isError && isDenied(query.error)) return <GitPatUnavailable onReturn={returnToList} />;
+  if (review === "failed")
+    return (
+      <GitPatReloadNotice
+        notice="This token changed elsewhere"
+        retrying={false}
+        onRetry={startReview}
+        onReturn={returnToList}
+      />
+    );
   if (query.isError)
     return (
       <GitPatReloadNotice
@@ -1492,14 +2408,41 @@ export function GitPatDetailSubview({
   // Only this open's own successful read is shown: never a cached earlier one.
   if (!query.isFetchedAfterMount || !query.data || projectsStatus === "loading")
     return <SettingsLoading />;
+  const projectsRetry: ProjectsRetry = {
+    retrying: projectsRetrying,
+    onRetry: () => {
+      void retryProjects();
+    },
+  };
   return (
     <GitPatDetailView
       detail={query.data}
       projects={projects}
-      projectsFailed={projectsStatus === "failed" ? projectsRetry : null}
+      projectsFailed={projectsStatus === "failed" || projectsUnconfirmed ? projectsRetry : null}
+      projectsRetry={projectsRetry}
       actions={actions}
       busy={committed !== null}
+      notice={review === "notice" ? REVIEW_NOTICE : null}
     />
+  );
+}
+
+/** Edit and Replace after the token changed: the only way on is a fresh review in Detail. */
+function GitPatStaleCallout({ onReview }: { onReview: () => void }) {
+  return (
+    <SettingsAttentionCallout className={PAT_CALLOUT} data-testid="settings-git-pat-stale">
+      <span className="flex flex-wrap items-center justify-between gap-2">
+        <span>This token changed elsewhere.</span>
+        <button
+          type="button"
+          className="btn btn-ghost"
+          onClick={onReview}
+          data-testid="settings-git-pat-review-changes"
+        >
+          Review changes
+        </button>
+      </span>
+    </SettingsAttentionCallout>
   );
 }
 
@@ -1540,27 +2483,29 @@ export function GitPatEditRepositoriesSubview({
   integrationId,
   detail,
   onCommitted,
+  onStale,
 }: {
   accountId: string;
   integrationId: string;
   /** The snapshot the admin opened this editor from; its pair fences the save. */
   detail: GitPatDetail;
   onCommitted: (notice: string) => void;
+  /** The token changed elsewhere: Detail reloads it for review. */
+  onStale: () => void;
 }) {
-  const { utils, input, query, source, open, cancel, pop, close } = usePushedSubview(
+  const { utils, input, query, open, cancel, pop, close } = usePushedSubview(
     accountId,
     integrationId,
   );
   const edit = trpc.accountGitPat.editRepositories.useMutation();
-  const [base, setBase] = useState(detail);
+  const base = detail;
   const [rows, setRows] = useState<RepoRow[]>(() =>
     detail.coverage.map((entry, index) => ({ id: index, value: entry.repoUrl })),
   );
   const [errors, setErrors] = useState<(string | null)[]>([]);
   const [error, setError] = useState<string | null>(null);
-  const [stage, setStage] = useState<"editing" | "previewing" | "saving" | "stale" | "loading">(
-    "editing",
-  );
+  // `saving` is the write on its way: from there, leaving no longer stops it.
+  const [stage, setStage] = useState<"editing" | "previewing" | "saving" | "stale">("editing");
   // The previewed list and what it loses, awaiting the admin's decision.
   const [lost, setLost] = useState<{ repoUrls: string[]; impact: GitPatAccessImpact[] } | null>(
     null,
@@ -1585,7 +2530,7 @@ export function GitPatEditRepositoriesSubview({
         return;
       }
       setStage("editing");
-      setError(gitPatFailureText(failure, provider, "Could not save the repositories"));
+      setError(gitPatFailureText(failure, provider, "Could not save the repositories", "stored"));
       return;
     }
     setLost(null);
@@ -1630,7 +2575,7 @@ export function GitPatEditRepositoriesSubview({
       if (!open.current) return;
       setStage("editing");
       setError(
-        `Could not preview the change: ${gitPatFailureText(failure, provider, "Preview failed")} Nothing has changed.`,
+        `Could not preview the change: ${gitPatFailureText(failure, provider, "Preview failed", "stored")} Nothing has changed.`,
       );
       return;
     }
@@ -1648,56 +2593,23 @@ export function GitPatEditRepositoriesSubview({
     await commit(check.repoUrls);
   };
 
-  const loadLatest = async (): Promise<void> => {
-    setStage("loading");
-    try {
-      await source.confirm();
-    } catch {
-      setStage("stale");
-      return;
-    }
-    const latest = utils.accountGitPat.get.getData(input);
-    if (!latest) {
-      setStage("stale");
-      return;
-    }
-    setBase(latest);
-    setRows(latest.coverage.map((entry) => ({ id: nextRowId.current++, value: entry.repoUrl })));
-    setErrors([]);
-    setError(null);
-    setStage("editing");
-  };
-
-  const working = stage === "previewing" || stage === "saving" || stage === "loading";
+  const working = stage === "previewing" || stage === "saving";
   return (
     <form
-      className="settings-col flex flex-col gap-8"
+      className="tone-ink settings-col flex flex-col gap-8"
       data-testid="settings-git-pat-edit-form"
       onSubmit={(event) => {
         event.preventDefault();
         void save();
       }}
     >
-      {stage === "stale" || stage === "loading" ? (
-        <SettingsAttentionCallout data-testid="settings-git-pat-stale">
-          <span className="flex flex-wrap items-center justify-between gap-2">
-            <span>
-              This token changed elsewhere. Load the latest list, review it and save again.
-            </span>
-            <button
-              type="button"
-              className="btn btn-ghost"
-              disabled={stage === "loading"}
-              onClick={() => {
-                void loadLatest();
-              }}
-              data-testid="settings-git-pat-load-latest"
-            >
-              <PendingIcon pending={stage === "loading"} icon={RefreshCw} />
-              Load latest
-            </button>
-          </span>
-        </SettingsAttentionCallout>
+      {stage === "stale" ? (
+        <GitPatStaleCallout
+          onReview={() => {
+            onStale();
+            cancel();
+          }}
+        />
       ) : null}
       <SettingsSection
         title="Repositories"
@@ -1728,11 +2640,21 @@ export function GitPatEditRepositoriesSubview({
           {error}
         </p>
       ) : null}
+      {stage === "saving" ? (
+        <p
+          className="text-12 text-[var(--t3)]"
+          role="status"
+          data-testid="settings-git-pat-dispatched"
+        >
+          Saving the repositories. Leaving won&apos;t stop it.
+        </p>
+      ) : null}
       <SettingsFormActions
         submitLabel="Verify and save"
         submitTestId="settings-git-pat-edit-submit"
         pending={working}
         disabled={stage === "stale"}
+        cancelDisabled={stage === "saving"}
         onCancel={cancel}
       />
       <AlertDialog
@@ -1778,25 +2700,29 @@ export function GitPatReplaceSubview({
   integrationId,
   detail,
   onCommitted,
+  onStale,
 }: {
   accountId: string;
   integrationId: string;
   /** The snapshot the admin opened Replace from; its pair fences the write. */
   detail: GitPatDetail;
   onCommitted: (notice: string) => void;
+  /** The token changed elsewhere: Detail reloads it for review. */
+  onStale: () => void;
 }) {
-  const { utils, input, query, source, open, cancel, pop, close } = usePushedSubview(
+  const { utils, input, query, open, cancel, pop, close } = usePushedSubview(
     accountId,
     integrationId,
   );
   const kbsKeyPending = useKbsKeyPending(accountId);
   const seal = useSealGitToken(accountId);
   const replace = trpc.accountGitPat.replace.useMutation();
-  const [base, setBase] = useState(detail);
+  const base = detail;
   const [token, setToken] = useState("");
   const [tokenError, setTokenError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [stage, setStage] = useState<"editing" | "saving" | "stale" | "loading">("editing");
+  // `sealing` can still be abandoned; `saving` is the replacement on its way.
+  const [stage, setStage] = useState<"editing" | "sealing" | "saving" | "stale">("editing");
   const provider = base.gitProvider;
   const origin = base.origin;
 
@@ -1808,9 +2734,7 @@ export function GitPatReplaceSubview({
   if (kbsKeyPending) return <KbsKeyPendingNotice />;
   // A newer read than the frozen snapshot: this decision was made against old state.
   const stale =
-    stage === "stale" ||
-    stage === "loading" ||
-    (query.data !== undefined && !samePair(revisionPair(query.data), base));
+    stage === "stale" || (query.data !== undefined && !samePair(revisionPair(query.data), base));
 
   const submit = async (): Promise<void> => {
     if (stage !== "editing" || stale) return;
@@ -1818,12 +2742,13 @@ export function GitPatReplaceSubview({
     setTokenError(plaintext ? null : "Enter the token.");
     setError(null);
     if (!plaintext) return;
-    setStage("saving");
+    setStage("sealing");
     try {
       const sealed = await seal(plaintext, origin);
       if (!sealed) throw new Error("Enter the token.");
       // Canceled while sealing: the replacement was never sent.
       if (!open.current) return;
+      setStage("saving");
       await replace.mutateAsync({ ...input, ...revisionPair(base), token: sealed });
     } catch (failure) {
       void utils.accountGitPat.get.invalidate(input);
@@ -1833,7 +2758,7 @@ export function GitPatReplaceSubview({
         return;
       }
       setStage("editing");
-      setError(gitPatFailureText(failure, provider, "Could not replace the token"));
+      setError(gitPatFailureText(failure, provider, "Could not replace the token", "stored"));
       return;
     }
     setToken("");
@@ -1841,26 +2766,10 @@ export function GitPatReplaceSubview({
     pop();
   };
 
-  const loadLatest = async (): Promise<void> => {
-    setStage("loading");
-    try {
-      await source.confirm();
-    } catch {
-      setStage("stale");
-      return;
-    }
-    const latest = utils.accountGitPat.get.getData(input);
-    if (!latest) {
-      setStage("stale");
-      return;
-    }
-    setBase(latest);
-    setStage("editing");
-  };
-
+  const working = stage === "sealing" || stage === "saving";
   return (
     <form
-      className="settings-col flex flex-col gap-8"
+      className="tone-ink settings-col flex flex-col gap-8"
       data-testid="settings-git-pat-replace-form"
       onSubmit={(event) => {
         event.preventDefault();
@@ -1868,23 +2777,13 @@ export function GitPatReplaceSubview({
       }}
     >
       {stale ? (
-        <SettingsAttentionCallout data-testid="settings-git-pat-stale">
-          <span className="flex flex-wrap items-center justify-between gap-2">
-            <span>This token changed elsewhere. Load the latest state and submit again.</span>
-            <button
-              type="button"
-              className="btn btn-ghost"
-              disabled={stage === "loading"}
-              onClick={() => {
-                void loadLatest();
-              }}
-              data-testid="settings-git-pat-load-latest"
-            >
-              <PendingIcon pending={stage === "loading"} icon={RefreshCw} />
-              Load latest
-            </button>
-          </span>
-        </SettingsAttentionCallout>
+        <GitPatStaleCallout
+          onReview={() => {
+            setToken("");
+            onStale();
+            cancel();
+          }}
+        />
       ) : null}
       <SettingsSection title="New token" description={<GitPatRequirements provider={provider} />}>
         <SettingsRow label="Host">
@@ -1901,7 +2800,7 @@ export function GitPatReplaceSubview({
             value={token}
             placeholder={provider === "github" ? "ghp_…" : "glpat-…"}
             ariaLabel="New personal access token"
-            disabled={stage === "saving"}
+            disabled={working || stale}
             data-testid="settings-git-pat-replace-token"
             error={tokenError}
             onChange={(value) => {
@@ -1921,11 +2820,21 @@ export function GitPatReplaceSubview({
           {error}
         </p>
       ) : null}
+      {stage === "saving" ? (
+        <p
+          className="text-12 text-[var(--t3)]"
+          role="status"
+          data-testid="settings-git-pat-dispatched"
+        >
+          Replacing the token. Leaving won&apos;t stop it.
+        </p>
+      ) : null}
       <SettingsFormActions
         submitLabel="Verify and replace"
         submitTestId="settings-git-pat-replace-submit"
-        pending={stage === "saving"}
+        pending={working}
         disabled={stale}
+        cancelDisabled={stage === "saving"}
         onCancel={cancel}
       />
     </form>

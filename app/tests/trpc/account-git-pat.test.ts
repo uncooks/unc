@@ -187,8 +187,8 @@ describe("account Git PAT administration", () => {
     });
   }
 
-  async function seedProject(id: string, org = accountId) {
-    await db.insert(projects).values({ id, slug: id, accountId: org });
+  async function seedProject(id: string, org = accountId, slug = id) {
+    await db.insert(projects).values({ id, slug, accountId: org });
   }
 
   function attach(projectId: string, forgeRepoId: string, repoUrl = alpha, org = accountId) {
@@ -1296,6 +1296,111 @@ describe("account Git PAT administration", () => {
     ).rejects.toMatchObject({ code: "BAD_REQUEST" });
     expect(await baseline(integrationId)).toEqual(original);
     expect(await grants(integrationId)).toEqual([]);
+  });
+
+  it("reports grants of deleting projects separately and repairs them through revision-fenced setAccess", async () => {
+    await connect();
+    const { caller: viewer } = await otherActor(true);
+    await seedProject(p1);
+    await seedProject(p3, accountId, "closing-site");
+    const { integrationId } = await caller.accountGitPat.create({
+      ...(await input([alpha, beta])),
+      access: { mode: "selected_projects", projectIds: [p1, p3] },
+    });
+    const pair = (read: { lifecycleRevision: number; accessRevision: number }) => ({
+      accountId,
+      integrationId,
+      lifecycleRevision: read.lifecycleRevision,
+      accessRevision: read.accessRevision,
+    });
+    const stale = await baseline(integrationId);
+    expect(await detail(integrationId)).toMatchObject({
+      grantedProjectIds: [p3, p1],
+      unavailableGrants: [],
+    });
+    await caller.accountGitPat.refresh(stale);
+
+    const live = await detail(integrationId);
+    await db
+      .update(projects)
+      .set({ canvasDeletionStartedAt: new Date() })
+      .where(eq(projects.id, p3));
+    const blocked = await detail(integrationId);
+    expect(blocked).toEqual({
+      ...live,
+      grantedProjectIds: [p1],
+      unavailableGrants: [{ projectId: p3, projectSlug: "closing-site" }],
+    });
+    expect(pair(blocked)).toEqual({ ...stale, lifecycleRevision: stale.lifecycleRevision + 1 });
+    await expect(viewer.accountGitPat.get({ accountId, integrationId })).rejects.toMatchObject({
+      code: "FORBIDDEN",
+    });
+    expect(await viewer.accountGitPat.list({ accountId })).toEqual([
+      { id: integrationId, gitProvider: "github", status: "verified" },
+    ]);
+
+    const invalidGrants = { code: "BAD_REQUEST", message: "git_pat_invalid_grants" };
+    await expect(caller.accountGitPat.refresh(pair(blocked))).rejects.toMatchObject(invalidGrants);
+    await expect(
+      caller.accountGitPat.editRepositories({ ...pair(blocked), repoUrls: [alpha, gamma] }),
+    ).rejects.toMatchObject(invalidGrants);
+    await expect(
+      caller.accountGitPat.setAccess({
+        ...stale,
+        access: { mode: "selected_projects", projectIds: [p1] },
+      }),
+    ).rejects.toMatchObject({ code: "CONFLICT", message: "git_pat_changed" });
+    expect(await detail(integrationId)).toEqual(blocked);
+    expect(await grants(integrationId)).toEqual([{ projectId: p3 }, { projectId: p1 }]);
+
+    await caller.accountGitPat.setAccess({
+      ...pair(blocked),
+      access: { mode: "selected_projects", projectIds: [p1] },
+    });
+    const repaired = await detail(integrationId);
+    expect(repaired).toMatchObject({
+      accessMode: "selected_projects",
+      grantedProjectIds: [p1],
+      unavailableGrants: [],
+      lifecycleRevision: blocked.lifecycleRevision,
+      accessRevision: blocked.accessRevision + 1,
+    });
+    expect(await grants(integrationId)).toEqual([{ projectId: p1 }]);
+    await expect(caller.accountGitPat.refresh(pair(repaired))).resolves.toEqual({ integrationId });
+
+    await db
+      .update(projects)
+      .set({ canvasDeletionStartedAt: new Date() })
+      .where(eq(projects.id, p1));
+    const sole = await detail(integrationId);
+    expect(sole).toMatchObject({
+      accessMode: "selected_projects",
+      grantedProjectIds: [],
+      unavailableGrants: [{ projectId: p1, projectSlug: p1 }],
+    });
+    await expect(caller.accountGitPat.refresh(pair(sole))).rejects.toMatchObject(invalidGrants);
+    await caller.accountGitPat.setAccess({
+      ...pair(sole),
+      access: { mode: "selected_projects", projectIds: [] },
+    });
+    expect(await detail(integrationId)).toMatchObject({
+      accessMode: "selected_projects",
+      grantedProjectIds: [],
+      unavailableGrants: [],
+      lifecycleRevision: sole.lifecycleRevision,
+      accessRevision: sole.accessRevision + 1,
+    });
+    expect(await grants(integrationId)).toEqual([]);
+
+    await caller.accountGitPat.setAccess({
+      ...(await baseline(integrationId)),
+      access: { mode: "all_projects" },
+    });
+    expect(await detail(integrationId)).toMatchObject({
+      accessMode: "all_projects",
+      grantedProjectIds: [],
+      unavailableGrants: [],
+    });
   });
 
   it("lets a member see coarse inventory and project-scoped matches, not admin details or writes", async () => {

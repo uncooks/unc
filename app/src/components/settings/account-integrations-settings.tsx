@@ -15,7 +15,11 @@ import {
   GitlabBotDetailView,
   type GitlabBotDetailActions,
 } from "@/components/settings/gitlab-bot-settings";
-import { GitPatAddSubview, GitPatDetailSubview } from "@/components/settings/git-pat-settings";
+import {
+  GitPatAddSubview,
+  GitPatCreateFenceNotice,
+  GitPatDetailSubview,
+} from "@/components/settings/git-pat-settings";
 import {
   GithubAppDetailView,
   GithubAppInstallSubview,
@@ -973,6 +977,7 @@ export function AccountIntegrationsSettings({
   useEffect(() => {
     if (!connectFocus || !subview || !canManage) return;
     subview.open({
+      isolateCovered: true,
       title: "Connect existing installation",
       content: (
         <GithubAppConnectSubview
@@ -1021,6 +1026,7 @@ export function AccountIntegrationsSettings({
 
   const openDetail = (integrationId: string, title: string): void => {
     subview?.open({
+      isolateCovered: true,
       title,
       content: (
         <IntegrationDetailSubview
@@ -1036,6 +1042,7 @@ export function AccountIntegrationsSettings({
   // per-step title would rename the pane under the admin five times.
   const openWizard = (start: SlackWizardStart): void => {
     subview?.open({
+      isolateCovered: true,
       title: "Connect Slack",
       content: (
         <SlackSetupWizard
@@ -1057,36 +1064,39 @@ export function AccountIntegrationsSettings({
       isLoading={listQuery.isLoading || projectsQuery.isLoading}
       suppressEmpty={patQuery.isLoading || patQuery.isError}
       patListStatus={
-        patQuery.isLoading ? (
-          <p
-            role="status"
-            className="mt-3 flex items-center gap-2 text-12 text-[var(--t3)]"
-            data-testid="settings-git-pat-list-loading"
-          >
-            <Spinner className="size-3" />
-            Loading personal access tokens…
-          </p>
-        ) : patQuery.isError ? (
-          <SettingsAttentionCallout
-            className="mt-3 text-13"
-            data-testid="settings-git-pat-list-error"
-          >
-            <span className="flex flex-wrap items-center justify-between gap-2">
-              Personal access tokens could not be loaded.
-              <button
-                type="button"
-                className="btn btn-ghost"
-                disabled={patQuery.isFetching}
-                onClick={() => {
-                  void patQuery.refetch();
-                }}
-                data-testid="settings-git-pat-list-retry"
-              >
-                Retry
-              </button>
-            </span>
-          </SettingsAttentionCallout>
-        ) : null
+        <>
+          {canManage ? <GitPatCreateFenceNotice accountId={accountId} /> : null}
+          {patQuery.isLoading ? (
+            <p
+              role="status"
+              className="mt-3 flex items-center gap-2 text-12 text-[var(--t3)]"
+              data-testid="settings-git-pat-list-loading"
+            >
+              <Spinner className="size-3" />
+              Loading personal access tokens…
+            </p>
+          ) : patQuery.isError ? (
+            <SettingsAttentionCallout
+              className="mt-3 text-13 text-tone-attention-text"
+              data-testid="settings-git-pat-list-error"
+            >
+              <span className="flex flex-wrap items-center justify-between gap-2">
+                Personal access tokens could not be loaded.
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  disabled={patQuery.isFetching}
+                  onClick={() => {
+                    void patQuery.refetch();
+                  }}
+                  data-testid="settings-git-pat-list-retry"
+                >
+                  Retry
+                </button>
+              </span>
+            </SettingsAttentionCallout>
+          ) : null}
+        </>
       }
       canManage={canManage}
       highlightedIntegrationId={highlightedId}
@@ -1097,6 +1107,7 @@ export function AccountIntegrationsSettings({
       onAddMcp={() => {
         if (!canManage) return;
         subview?.open({
+          isolateCovered: true,
           title: "Add MCP server",
           content: <McpConnectionSubview accountId={accountId} onDone={closeSubview} />,
         });
@@ -1104,6 +1115,7 @@ export function AccountIntegrationsSettings({
       onAddGithubApp={() => {
         if (!canManage) return;
         subview?.open({
+          isolateCovered: true,
           title: "Install GitHub App",
           content: (
             <GithubAppInstallSubview
@@ -1117,6 +1129,7 @@ export function AccountIntegrationsSettings({
       onAddGitlabInstance={() => {
         if (!canManage) return;
         subview?.open({
+          isolateCovered: true,
           title: "Add GitLab instance",
           content: <GitlabInstanceSubview accountId={accountId} onDone={closeSubview} />,
         });
@@ -1124,6 +1137,7 @@ export function AccountIntegrationsSettings({
       onAddGitlabBot={() => {
         if (!canManage) return;
         subview?.open({
+          isolateCovered: true,
           title: "Add GitLab bot",
           content: (
             <GitlabBotAddSubview accountId={accountId} projects={projects} onDone={closeSubview} />
@@ -1133,6 +1147,7 @@ export function AccountIntegrationsSettings({
       onAddGitPat={() => {
         if (!canManage) return;
         subview?.open({
+          isolateCovered: true,
           title: "Add Git personal access token",
           content: <GitPatAddSubview accountId={accountId} onDone={closeSubview} />,
         });
@@ -1141,6 +1156,7 @@ export function AccountIntegrationsSettings({
         if (!canManage) return;
         if (integration.provider === "git_pat") {
           subview?.open({
+            isolateCovered: true,
             title: `${gitPatName(integration.gitProvider)} · ${gitPatShortId(integration.id)}`,
             content: <GitPatDetailSubview accountId={accountId} integrationId={integration.id} />,
           });
