@@ -266,15 +266,20 @@ describe("pushCoordinator — unconditional push", () => {
     }
   });
 
-  it.each(["manual", "auto", "ssh"] as const)(
-    "pushes the retained repo on the task pin while its coordinator is stopped: %s",
+  it.each(["manual", "auto", "ssh", "ssh-foreign"] as const)(
+    "enforces the retained checkout runtime while its coordinator is stopped: %s",
     async (mode) => {
       const { db, pglite } = await createTestDatabase();
       try {
-        const s = await scaffoldTask(db, { coordinatorState: "idle", withWorker: false });
+        const ssh = mode === "ssh" || mode === "ssh-foreign";
+        const s = await (ssh ? scaffoldVerifiedGitTask : scaffoldTask)(db, {
+          coordinatorState: "idle",
+          withWorker: false,
+        });
         const pinned = await createTestRuntime(db, { accountId: s.accountId });
         await connectTestRuntime(db, pinned.runtimeId);
-        await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
+        if (!ssh)
+          await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
         const foreign = await createTestRuntime(db, {
           accountId: "another-account",
         });
@@ -286,7 +291,8 @@ describe("pushCoordinator — unconditional push", () => {
         await db
           .update(agents)
           .set({
-            runtimeId: foreign.runtimeId,
+            runtimeId: mode === "ssh" ? pinned.runtimeId : foreign.runtimeId,
+            turnIncarnationId: TEST_SPAWN_INCARNATION_ID,
             state: "unknown",
             pid: null,
             intentionalStopAt: new Date(),
@@ -296,13 +302,16 @@ describe("pushCoordinator — unconditional push", () => {
         const { pushCoordinator, pushCoordinatorIfDirty, pushCoordinatorWithSshKey } =
           await import("@/server/engine/push");
         if (mode === "manual") await pushCoordinator(db, s.taskId);
-        else if (mode === "ssh")
-          await pushCoordinatorWithSshKey(
-            db,
-            s.taskId,
-            (await sealTestSecret(db, s.accountId, "TEST-SSH-KEY")).envelope,
-          );
-        else expect(await pushCoordinatorIfDirty(db, s.taskId)).toEqual({ started: true });
+        else if (ssh) {
+          const key = await sealTestSecret(db, s.accountId, "TEST-SSH-KEY");
+          const pushing = pushCoordinatorWithSshKey(db, s.taskId, key.envelope);
+          if (mode === "ssh-foreign") {
+            await expect(pushing).rejects.toThrow("code_target_repository_mismatch");
+            expect(runtimeCommands.sendRuntimeCommand).not.toHaveBeenCalled();
+            return;
+          }
+          await pushing;
+        } else expect(await pushCoordinatorIfDirty(db, s.taskId)).toEqual({ started: true });
         expect(vi.mocked(runtimeCommands.sendRuntimeCommand).mock.calls[0]?.[0]).toBe(
           pinned.runtimeId,
         );

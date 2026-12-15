@@ -25,7 +25,8 @@ import { requestGitRebase } from "@/server/trpc/routers/task-orchestration";
 import { taskRouter } from "@/server/trpc/routers/task";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
-import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
+import * as spawnRepair from "@/server/engine/spawn-repair";
 import type { AppDb } from "@/server/db/client";
 
 vi.mock("@/server/runtime/connection", async (importOriginal) => {
@@ -92,7 +93,7 @@ async function parked(db: AppDb, kind: "regular" | "goal" = "regular") {
     .from(projects)
     .where(eq(projects.id, s.projectId));
   if (!task || !project) throw new Error("missing git action owner");
-  return { s, task, project };
+  return { s, task, project, runtimeId };
 }
 
 async function pinRepository(db: AppDb, s: ScaffoldResult) {
@@ -246,8 +247,12 @@ describe("git actions for a parked coordinator", () => {
 
   it("persists an amended goal base after the parked coordinator input is queued", async () => {
     const { db, pglite } = await createTestDatabase();
+    const dispatch = vi
+      .spyOn(spawnRepair, "dispatchQueuedInputAfterCommit")
+      .mockResolvedValue(undefined);
     try {
-      const { s } = await parked(db, "goal");
+      const { s, runtimeId } = await parked(db, "goal");
+      await connectTestRuntime(db, runtimeId);
       const caller = taskRouter.createCaller(ctx(db, s));
       await expect(
         caller.amendGoalBase({
@@ -256,6 +261,10 @@ describe("git actions for a parked coordinator", () => {
           baseBranch: " new-base ",
         }),
       ).resolves.toMatchObject({ baseBranch: "new-base" });
+      expect(dispatch).toHaveBeenCalledExactlyOnceWith(db, {
+        agentId: s.coordinator.id,
+        armed: null,
+      });
       const input = await queuedChat(db, s);
       expect(input?.payload).toContain("origin/new-base");
       expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, command]) => command.type)).toEqual([
@@ -266,6 +275,7 @@ describe("git actions for a parked coordinator", () => {
         "new-base",
       );
     } finally {
+      dispatch.mockRestore();
       await destroyTestDatabase(pglite);
     }
   });
@@ -359,12 +369,16 @@ describe("git actions for a parked coordinator", () => {
   it("keeps the goal base when coordinator input is refused after the prefetch", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const { s } = await parked(db, "goal");
+      const { s, runtimeId } = await parked(db, "goal");
+      await connectTestRuntime(db, runtimeId);
       await db.update(agents).set({ stopReason: "retired" }).where(eq(agents.id, s.coordinator.id));
       const caller = taskRouter.createCaller(ctx(db, s));
       await expect(
         caller.amendGoalBase({ projectId: s.projectId, taskId: s.taskId, baseBranch: "new-base" }),
-      ).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+      ).rejects.toMatchObject({
+        code: "PRECONDITION_FAILED",
+        message: "Coordinator input refused.",
+      });
       expect((await db.select().from(tasks).where(eq(tasks.id, s.taskId)))[0]?.baseBranch).toBe(
         "old-base",
       );
