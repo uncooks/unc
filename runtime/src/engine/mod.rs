@@ -1949,8 +1949,6 @@ struct ExitedSessionMetadata {
     worktree: Option<std::path::PathBuf>,
     facts: Option<Arc<agent_supervisor::LiveSessionFacts>>,
     execution: Option<crate::ws_client::SessionExecution>,
-    #[cfg(test)]
-    from_locator: bool,
 }
 
 #[derive(Clone)]
@@ -4896,8 +4894,6 @@ impl RuntimeEngine {
                 worktree,
                 facts,
                 execution,
-                #[cfg(test)]
-                from_locator,
             }
         })
         .await
