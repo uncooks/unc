@@ -342,7 +342,7 @@ async function sshPushOwnerMatches(
   lock: boolean,
   options: {
     historical?: true;
-    failedSshSettlement?: true;
+    sshCheckoutOnly?: true;
     sentExecution?: SshPushExecution;
     nonWaiting?: true;
     admission?: SshAdmission;
@@ -392,7 +392,7 @@ async function sshPushOwnerMatches(
     return false;
   if (options.historical) return true;
   if (
-    (!options.failedSshSettlement && codeTargetPushBlockedReason(task)) ||
+    (!options.sshCheckoutOnly && codeTargetPushBlockedReason(task)) ||
     (task.codeTarget === null && row.codeTargetEpoch !== null)
   )
     return false;
@@ -412,7 +412,7 @@ async function sshPushOwnerMatches(
   if (
     !route ||
     route.gitProvider !== row.gitProvider ||
-    (!options.failedSshSettlement && route.conflicted)
+    (!options.sshCheckoutOnly && route.conflicted)
   )
     return false;
   if (
@@ -425,8 +425,8 @@ async function sshPushOwnerMatches(
         !matchesRepositoryRoute(route, row)
   )
     return false;
-  // A refused write still belongs to this checkout even if the current policy blocks another push.
-  if (options.failedSshSettlement) return true;
+  // Terminal bookkeeping checks checkout ownership, not permission for another write.
+  if (options.sshCheckoutOnly) return true;
   const admission = options.admission;
   if (
     admission &&
@@ -726,7 +726,7 @@ export async function gitPushOwnerMatches(
   lock: boolean,
   options?: {
     historical?: true;
-    failedSshSettlement?: true;
+    sshCheckoutOnly?: true;
     sentExecution?: SshPushExecution;
     nonWaiting?: true;
   },
@@ -1975,10 +1975,17 @@ export async function settleGitPush(
           if (failed.inserted) emitted.push(failed.row);
         }
         let targetChanged = false;
+        const authenticatedSshLanding =
+          report !== undefined && terminal?.origin === "ssh" && terminal.state === "succeeded";
         if (
           terminal &&
           terminal.expectedRemoteHeadSha !== null &&
-          (await gitPushOwnerMatches(ownerTx, terminal, true))
+          (await gitPushOwnerMatches(
+            ownerTx,
+            terminal,
+            true,
+            authenticatedSshLanding ? { sshCheckoutOnly: true } : undefined,
+          ))
         ) {
           const task = currentTask;
           if (
@@ -1996,6 +2003,7 @@ export async function settleGitPush(
             if (
               terminal.state === "succeeded" &&
               terminal.headSha &&
+              fullGitShaSchema.safeParse(terminal.headSha).success &&
               currentLease &&
               terminal.headSha.toLowerCase() !== terminal.expectedRemoteHeadSha.toLowerCase()
             ) {
@@ -2284,7 +2292,7 @@ export async function deferUntilGitPushSettles(
 async function isCurrentOwner(
   db: AppDbOrTx,
   row: GitPushRequestRow,
-  options?: { failedSshSettlement?: true },
+  options?: { sshCheckoutOnly?: true },
 ): Promise<boolean> {
   if (!(await gitPushOwnerMatches(db, row, true, options))) return false;
   const [newer] = await db
@@ -2304,7 +2312,7 @@ async function isCurrentOwner(
 
 function failedSshSettlement(row: GitPushRequestRow) {
   return row.origin === "ssh" && row.state === "failed"
-    ? { failedSshSettlement: true as const }
+    ? { sshCheckoutOnly: true as const }
     : undefined;
 }
 
