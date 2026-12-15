@@ -34,6 +34,7 @@ import {
   GENERAL_DOCUMENT_KIND_NAME,
 } from "@/lib/document-markdown";
 import { renderGoalChildFindingPacket } from "@/server/engine/messages";
+import { renderChannelSection } from "@/server/engine/messages/channels";
 import {
   grantDocumentAttachmentAsHuman,
   revokeDocumentAttachmentAsHuman,
@@ -352,7 +353,7 @@ async function expectedFirstBlock(db: TestDb, fixture: ReplacementFixture): Prom
   const fixRef = refs.get(fixture.findings.fix.findingId);
   const approveRef = refs.get(fixture.findings.approveChange.findingId);
   if (!fixRef || !approveRef) throw new Error("replacement finding refs are missing");
-  return renderGoalChildFindingPacket({
+  const packet = renderGoalChildFindingPacket({
     resultAttemptRef: fixture.result.attempt_ref,
     findings: [
       {
@@ -383,6 +384,7 @@ async function expectedFirstBlock(db: TestDb, fixture: ReplacementFixture): Prom
       }),
     ),
   });
+  return `${packet}\n\n${renderChannelSection([], true)}`;
 }
 
 describe("replacement goal-child first start", () => {
