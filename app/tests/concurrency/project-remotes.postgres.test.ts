@@ -21,7 +21,7 @@ import {
   setDefaultProjectRemote,
 } from "@/server/git/project-remotes";
 import { verifiedPatCoverage } from "@/server/git/pat-storage";
-import { repositoryCoordinates } from "@/server/git/repo-url";
+import { repositoryCoordinates, repositoryIdentityKey } from "@/server/git/repo-url";
 import { getEnvelopeWithIdentity, putSealedSecret, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { APP_SECRET_COLUMNS, appSecretColumnRef } from "@/server/app-secrets/columns";
 import { decryptAppSecret, encryptAppSecret } from "@/server/app-secrets/aead";
@@ -167,6 +167,41 @@ describePostgres("project remote storage", () => {
     expect(await db.select().from(projectGitRemotes)).toEqual([elsewhere]);
     await db.delete(accounts).where(eq(accounts.id, owner.accountId));
     expect(await db.select().from(projectGitRemotes)).toEqual([]);
+  });
+
+  it("reserves GitLab path case variants even when quarantine has no forge ID", async () => {
+    const { db } = first;
+    const target = {
+      ...owner,
+      gitProvider: "gitlab" as const,
+      origin: "https://gitlab.com",
+      defaultBranch: "main",
+      repoUrl: "https://gitlab.com/GitLab-Org/GitLab.git",
+    };
+    const row = await db.transaction((tx) =>
+      insertProjectRemote(tx, { ...target, state: "quarantined", forgeRepoId: null }),
+    );
+    expect(row).toMatchObject({
+      name: "origin",
+      repoUrl: target.repoUrl,
+      repoUrlKey: "gitlab.com/gitlab-org/gitlab",
+    });
+    expect(repositoryIdentityKey(target.repoUrl, "gitlab")).toBe("gitlab.com/GitLab-Org/GitLab");
+    await expect(
+      db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          ...target,
+          state: "attached",
+          name: "replacement",
+          repoUrl: target.repoUrl.toLowerCase(),
+          forgeRepoId: "278964",
+        }),
+      ),
+    ).rejects.toMatchObject({
+      cause: { code: "23505", constraint: "project_git_remotes_url_uidx" },
+    });
+    expect(await defaultProjectRemote(db, owner)).toBeNull();
+    expect(await readProjectRemote(db, row)).toEqual(row);
   });
 
   it("keeps quarantine reserved, refuses path reuse and repairs only a known identity", async () => {
@@ -339,7 +374,7 @@ describePostgres("project remote storage", () => {
       verifiedSecret: { id: stored.secretId, updatedAt: stored.secretUpdatedAt },
     };
     const entry = {
-      repoUrl: pat.config.origin + "/team/sub/app.git",
+      repoUrl: pat.config.origin + "/Team/Sub/App.git",
       repoUrlKey: "gitlab.example/team/sub/app",
       forgeRepoId: "42",
       verifiedAt: new Date().toISOString(),
@@ -372,7 +407,7 @@ describePostgres("project remote storage", () => {
       .where(eq(secrets.id, stored.secretId));
     expect(await read()).toEqual([entry]);
     for (const coverage of [
-      [entry, { ...entry, forgeRepoId: "43" }],
+      [entry, { ...entry, repoUrl: entry.repoUrl.toLowerCase(), forgeRepoId: "43" }],
       [entry, { ...entry, repoUrl: entry.repoUrl + "2", repoUrlKey: entry.repoUrlKey + ".git2" }],
       [{ ...entry, repoUrlKey: "wrong" }],
       [{ ...entry, repoUrl: "https://elsewhere/team/app", repoUrlKey: "elsewhere/team/app" }],

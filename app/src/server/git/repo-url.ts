@@ -228,7 +228,9 @@ export function repositoryCoordinates(input: string) {
   const repoUrl = canonicalRepoUrl(raw);
   const url = new URL(repoUrl);
   const gitProvider = inferGitProvider(repoUrl);
-  const repoUrlKey = repositoryIdentityKey(repoUrl, gitProvider);
+  // Reserve case variants together on both forges, even without an immutable ID.
+  // Keep the original path for transport and legacy identity comparisons.
+  const repoUrlKey = repositoryIdentityKey(repoUrl, gitProvider)?.toLowerCase();
   const segments = stripGitSuffix(url.pathname.slice(1).replace(/\/$/, "")).split("/");
   if (
     !repoUrlKey ||
