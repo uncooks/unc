@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { assertCanonicalRepoPath } from "./repo-url";
 import { forgeWireIdSchema } from "./schemas";
+import type { AgentExecutionRepo } from "@/server/db/schema";
 
 type ForgeProvider = "github" | "gitlab";
 
@@ -71,3 +72,30 @@ export const verifiedGitRepositorySchema = z
     verifiedOwner: verifiedRepositoryOwnerSchema,
   })
   .refine(repositoryOwnerMatchesEndpoint, "Repository endpoint and forge origin do not match");
+
+export type VerifiedGitRepository = z.infer<typeof verifiedGitRepositorySchema>;
+
+/** Use immutable execution evidence, never today's owner of the saved URL. */
+export function executionGitRepository(
+  snapshot: AgentExecutionRepo | null,
+): VerifiedGitRepository | null {
+  if (snapshot?.kind !== "git" || snapshot.verifiedOwner?.provider !== snapshot.gitProvider)
+    return null;
+  const parsed = verifiedGitRepositorySchema.safeParse({
+    repoUrl: snapshot.effectiveRepoUrl,
+    verifiedOwner: snapshot.verifiedOwner,
+  });
+  return parsed.success ? parsed.data : null;
+}
+
+export function sameVerifiedGitRepository(
+  expected: VerifiedGitRepository,
+  actual: VerifiedGitRepository,
+): boolean {
+  return (
+    expected.repoUrl === actual.repoUrl &&
+    expected.verifiedOwner.provider === actual.verifiedOwner.provider &&
+    expected.verifiedOwner.forgeOrigin === actual.verifiedOwner.forgeOrigin &&
+    expected.verifiedOwner.repositoryId === actual.verifiedOwner.repositoryId
+  );
+}

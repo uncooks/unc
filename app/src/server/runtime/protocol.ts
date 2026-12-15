@@ -175,6 +175,8 @@ const exactTaskExecutionFields = {
   ...exactAgentCommandIdentitySchema,
   expectedSpawnIncarnationId: z.uuid().lowercase(),
 } as const;
+// Repository-scoped inspection can outlive an agent row and never selects a checkout.
+const repositoryInspectionAgentIdSchema = z.union([wireAgentIdSchema, z.literal("repository")]);
 
 /** Correlates streaming `AgentResponseDelta` chunks with final `AgentMessage` (Rust `u64`). */
 export const wireResponseIdSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
@@ -1896,7 +1898,7 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("InspectGitMerge"),
-      agentId: wireAgentIdSchema,
+      agentId: repositoryInspectionAgentIdSchema,
       ...verifiedGitRepositoryFields,
       submittedSha: z.string().regex(/^[0-9a-f]{7,64}$/i),
       acceptedHeadSha: z
@@ -2055,7 +2057,7 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("FetchRepo"),
-      agentId: wireAgentIdSchema,
+      agentId: repositoryInspectionAgentIdSchema,
       ...verifiedGitRepositoryFields,
       ...gitCredentialFields,
       branch: z.string().min(1).max(256).optional(),

@@ -2342,6 +2342,9 @@ export async function sendCommandWithAckLocal(
       ? JSON.stringify([
           runtimeId,
           dispatchedMessage.command.repoUrl,
+          dispatchedMessage.command.verifiedOwner.provider,
+          dispatchedMessage.command.verifiedOwner.forgeOrigin,
+          dispatchedMessage.command.verifiedOwner.repositoryId,
           dispatchedMessage.command.branch ?? null,
         ])
       : undefined;
