@@ -131,13 +131,24 @@ export async function applySlackStatusSnapshot(
     const row = destination.outboxRow;
     const settled = new Map(known);
     for (const step of plan) settled.delete(step.messageId);
-    const presentation = (): ChannelStatusPresentation => ({
-      scope,
-      reactions: Object.fromEntries(settled),
-    });
-    // Planned targets stay unknown until their calls succeed, so a lost outcome forces a sweep.
-    if (!(await writePresentation(db, row, channel.id, presentation()))) return snapshot;
     let reached = 0;
+    /** Steps from `unreachedFrom` on keep the glyph confirmed before this attempt. */
+    const presentation = (unreachedFrom: number): ChannelStatusPresentation => {
+      const reactions = new Map(settled);
+      for (const step of plan.slice(unreachedFrom)) {
+        const previous = known.get(step.messageId);
+        if (previous !== undefined) reactions.set(step.messageId, previous);
+      }
+      return { scope, reactions: Object.fromEntries(reactions) };
+    };
+    // Planned targets stay unknown until their calls succeed, so a lost outcome forces a sweep.
+    if (!(await writePresentation(db, row, channel.id, presentation(plan.length)))) return snapshot;
+    // A missed final write leaves the planned targets unknown, which costs only a sweep;
+    // it must not replace the provider outcome or hold up the composer.
+    const finalize = async () => {
+      await writePresentation(db, row, channel.id, presentation(reached)).catch(() => false);
+    };
+    if (ctx.beforeSettle) ctx.beforeSettle(finalize);
     try {
       for (const step of plan) {
         reached += 1;
@@ -182,14 +193,7 @@ export async function applySlackStatusSnapshot(
         settled.set(step.messageId, step.desired);
       }
     } finally {
-      // Targets this attempt never reached keep the glyph confirmed before it.
-      for (const step of plan.slice(reached)) {
-        const previous = known.get(step.messageId);
-        if (previous !== undefined) settled.set(step.messageId, previous);
-      }
-      // A missed write leaves the planned targets unknown, which costs only a sweep;
-      // it must not replace the provider outcome or skip the composer.
-      await writePresentation(db, row, channel.id, presentation()).catch(() => false);
+      if (!ctx.beforeSettle) await finalize();
     }
   }
   if (destination.channelRow.kind === "dm" && coordinates.thread_ts) {

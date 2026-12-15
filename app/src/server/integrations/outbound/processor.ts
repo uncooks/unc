@@ -116,6 +116,8 @@ import { retireOutboxOperation } from "./retired-operations";
 
 const LEASE_MS = 60_000;
 const IO_TIMEOUT_MS = 45_000;
+/** Post-I/O bookkeeping budget; with IO_TIMEOUT_MS it stays inside the claim lease. */
+export const BEFORE_SETTLE_TIMEOUT_MS = 2_000;
 const MAX_ATTEMPTS = 8;
 const fixedErrorCodes = new Set([
   "destination_revoked",
@@ -1113,6 +1115,35 @@ async function runAfterSettle(
   }
 }
 
+async function runBeforeSettle(
+  opId: string,
+  work: readonly (() => Promise<void>)[],
+): Promise<void> {
+  for (const run of work) {
+    const done = (async () => {
+      try {
+        await run();
+      } catch (error) {
+        console.warn("[outbox] beforeSettle failed", {
+          opId,
+          error: error instanceof Error ? error.name : typeof error,
+        });
+      }
+    })();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        done,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, BEFORE_SETTLE_TIMEOUT_MS);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+}
+
 async function withIoDeadline<T>(
   work: (signal: AbortSignal) => Promise<T>,
   leaseSignal?: AbortSignal,
@@ -1761,6 +1792,12 @@ export function createIntegrationOutboxDispatchJob(db: AppDb): DueWorkJob<Outbox
         if (!prepared) return { next: null };
         let outcome: DispatchOutcome;
         const physical = { started: false, refused: false };
+        const bookkeeping: (() => Promise<void>)[] = [];
+        let ioEnded = false;
+        // Work registered after the provider deadline belongs to an abandoned attempt.
+        const beforeSettle = (work: () => Promise<void>) => {
+          if (!ioEnded) bookkeeping.push(work);
+        };
         try {
           const leaseSignal = await providerDispatchSignal(db, prepared.dispatchLease);
           const physicalDispatch = outboxPhysicalDispatch(
@@ -1796,6 +1833,7 @@ export function createIntegrationOutboxDispatchJob(db: AppDb): DueWorkJob<Outbox
                       dispatchLease: prepared.dispatchLease,
                       notice: prepared.notice,
                       checkpoint: (value) => writeProviderCheckpoint(db, prepared.op, value),
+                      beforeSettle,
                     },
                   )
                 : (prepared.spec.handlers[prepared.op.op]?.dispatch(
@@ -1808,6 +1846,7 @@ export function createIntegrationOutboxDispatchJob(db: AppDb): DueWorkJob<Outbox
                       dispatchLease: prepared.dispatchLease,
                       notice: prepared.notice,
                       checkpoint: (value) => writeProviderCheckpoint(db, prepared.op, value),
+                      beforeSettle,
                     },
                   ) ??
                   Promise.resolve<DispatchOutcome>({ rejected: true, code: "unsupported_op" })),
@@ -1830,6 +1869,8 @@ export function createIntegrationOutboxDispatchJob(db: AppDb): DueWorkJob<Outbox
                   }
                 : { ambiguous: true, external };
         }
+        ioEnded = true;
+        await runBeforeSettle(prepared.op.id, bookkeeping);
         // Provider adapters may classify a gate's error; the physical witness takes precedence.
         if (physical.refused && !physical.started)
           outcome = {

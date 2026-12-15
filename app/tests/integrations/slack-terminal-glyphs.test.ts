@@ -16,7 +16,10 @@ import {
   markChannelAddressedAnswered,
   refreshChannelStatusSnapshots,
 } from "@/server/integrations/outbound/status-snapshot";
-import { createIntegrationOutboxDispatchJob } from "@/server/integrations/outbound/processor";
+import {
+  BEFORE_SETTLE_TIMEOUT_MS,
+  createIntegrationOutboxDispatchJob,
+} from "@/server/integrations/outbound/processor";
 import {
   runGuardedTerminalCommand,
   runGuardedReopenCommand,
@@ -1590,6 +1593,93 @@ describe("status reaction presentation", () => {
       expect(f.client.callsTo("assistant.threads.setStatus")).toHaveLength(1);
       expect(physical(f)).toEqual(painted);
       expect(await presentation(f)).toEqual({ scope: scope(f), reactions: {} });
+    } finally {
+      await destroyTestDatabase(f.pglite);
+    }
+  });
+
+  it.each(["rejects", "stalls"] as const)(
+    "settles a confirmed dispatch as sent when the final record write %s",
+    async (failure) => {
+      const f = await fixture();
+      const original = f.db.transaction.bind(f.db);
+      const schedule = globalThis.setTimeout;
+      let intercepted = false;
+      const transaction = vi.spyOn(f.db, "transaction").mockImplementation((...args) => {
+        if (intercepted || f.client.callsTo("reactions.add").length < 2) return original(...args);
+        intercepted = true;
+        return failure === "rejects"
+          ? Promise.reject(new Error("connection reset"))
+          : new Promise<never>(() => undefined);
+      });
+      // Only the bookkeeping budget elapses at once; the provider deadline keeps its length.
+      const timer = vi
+        .spyOn(globalThis, "setTimeout")
+        .mockImplementation((callback, delay) =>
+          schedule(callback, intercepted && delay === BEFORE_SETTLE_TIMEOUT_MS ? 0 : delay),
+        );
+      try {
+        await ready(f);
+        await f.refresh();
+        const op = await f.latest();
+        await pass(f);
+        expect(intercepted).toBe(true);
+        expect((await outboxRow(f, op.id)).status).toBe("sent");
+        expect(physical(f)).toEqual(painted);
+        expect(await presentation(f)).toEqual({ scope: scope(f), reactions: {} });
+        const converge = await f.db
+          .select()
+          .from(integrationOutbox)
+          .where(
+            and(
+              eq(integrationOutbox.channelId, f.channel.id),
+              eq(integrationOutbox.laneRole, "converge"),
+            ),
+          );
+        expect(converge).toEqual([]);
+      } finally {
+        timer.mockRestore();
+        transaction.mockRestore();
+        setSlackRoutingClientFactory();
+        await destroyTestDatabase(f.pglite);
+      }
+    },
+  );
+
+  it("calls the composer and returns before the deferred record write runs", async () => {
+    const f = await fixture();
+    try {
+      await f.refresh();
+      const op = await f.latest();
+      const deferred: (() => Promise<void>)[] = [];
+      const outcome = await withClaimedOutboxRow(f.db, op, async (claimed) => {
+        const result = await createSlackOutbound(() => f.client).handlers.status.dispatch(
+          claimed,
+          {
+            subject: "task_channel",
+            accountId: f.s.accountId,
+            projectId: f.s.projectId,
+            channelRow: { ...f.channel, kind: "dm" },
+            outboxRow: claimed,
+          },
+          {
+            db: f.db,
+            signal: new AbortController().signal,
+            checkpoint: () => Promise.resolve(),
+            beforeSettle: (work) => deferred.push(work),
+          },
+        );
+        expect(f.client.callsTo("assistant.threads.setStatus")).toHaveLength(1);
+        expect(await presentation(f)).toEqual({ scope: scope(f), reactions: {} });
+        expect(deferred).toHaveLength(1);
+        for (const work of deferred) await work();
+        return result;
+      });
+      expect(outcome).toMatchObject({ sent: true });
+      expect(await presentation(f)).toEqual({
+        scope: scope(f),
+        reactions: { "1.1": "eyes", "1.2": "hourglass_flowing_sand" },
+      });
     } finally {
       await destroyTestDatabase(f.pglite);
     }
