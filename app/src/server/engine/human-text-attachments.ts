@@ -152,8 +152,9 @@ export async function registerHumanTextReferenceParticipantsInTransaction(
 async function prelockHumanTextReferenceProjectsInTransaction(
   tx: Tx,
   discovered: PreparedHumanTextReferences,
+  extraProjectIds: readonly string[] = [],
 ): Promise<void> {
-  const projectIds = humanTextReferenceProjectIds(discovered);
+  const projectIds = [...extraProjectIds, ...humanTextReferenceProjectIds(discovered)];
   await lockNormalWorkAccounts(tx, { projectIds });
   await lockHumanTextReferenceAuthorityInTransaction(tx, discovered);
   await lockNormalWorkProjects(tx, projectIds);
@@ -164,18 +165,23 @@ export async function prepareHumanTextReferencesInTransaction(
   input: HumanTextReferenceInput | readonly HumanTextReferenceInput[],
   options: {
     extraTaskIds?: readonly string[];
+    extraProjectIds?: readonly string[];
     acquireProviderAuthority?: () => Promise<void>;
   } = {},
 ): Promise<void> {
   const discovered = await discoverHumanTextReferencesInTransaction(tx, input);
   if (options.acquireProviderAuthority) {
-    await registerHumanTextReferenceParticipantsInTransaction(tx, discovered);
+    await registerHumanTextReferenceParticipantsInTransaction(
+      tx,
+      discovered,
+      options.extraProjectIds,
+    );
     await withNormalWorkProviderPrefix(tx, async () => {
       await options.acquireProviderAuthority?.();
       await lockHumanTextReferenceAuthorityInTransaction(tx, discovered);
     });
   } else {
-    await prelockHumanTextReferenceProjectsInTransaction(tx, discovered);
+    await prelockHumanTextReferenceProjectsInTransaction(tx, discovered, options.extraProjectIds);
   }
   await lockHumanTextReferenceOwnersInTransaction(tx, discovered, options.extraTaskIds);
 }
@@ -193,13 +199,15 @@ function requireHumanTextReferencePreparation(tx: Tx, input: HumanTextReferenceI
 export async function lockPreparedHumanTextReferenceResourcesInTransaction(
   tx: Tx,
   inputs: readonly HumanTextReferenceInput[],
+  relatedResources?: Parameters<typeof lockTaskRefAttachmentResourcesInTransaction>[2],
 ): Promise<void> {
   const proofs = inputs.flatMap((input) => {
     if (!input.markdown.trim()) return [];
     const { refs } = requireHumanTextReferencePreparation(tx, input);
     return refs ? [refs] : [];
   });
-  await lockTaskRefAttachmentResourcesInTransaction(tx, proofs);
+  if (proofs.length)
+    await lockTaskRefAttachmentResourcesInTransaction(tx, proofs, relatedResources);
 }
 
 export async function prevalidateHumanTextReferencesInTransaction(
