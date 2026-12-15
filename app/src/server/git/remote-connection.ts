@@ -4,7 +4,13 @@ import { z } from "zod";
 import {
   AMBIGUOUS_COVERAGE_MESSAGE,
   AMBIGUOUS_COVERAGE_PROBLEM,
+  BRANCH_RULES_UNCHECKED,
+  BRANCH_RULES_UNCHECKED_SUFFIX,
+  GITHUB_APP_ADMINISTRATION_READ_MESSAGE,
+  GITHUB_APP_ADMINISTRATION_READ_REQUIRED,
   NO_CREDENTIAL_PROBLEM,
+  SIGNED_COMMITS_REQUIRED,
+  SIGNED_COMMITS_SETTINGS_SUFFIX,
   type ConnectionLabelParts,
   type ProjectConnectionView,
 } from "@/lib/connection-label";
@@ -94,6 +100,9 @@ type Row = PatSnapshotRow &
     specificity: number;
     kid: string | null;
     ciphertext: string | null;
+    branchRulesObserved: boolean;
+    requiresSignedCommits: boolean | null;
+    branchRulesReadError: typeof GITHUB_APP_ADMINISTRATION_READ_REQUIRED | null;
   };
 export interface RemoteSelection {
   anchor: RemoteAnchor;
@@ -105,11 +114,15 @@ interface Result {
   selection: RemoteSelection | null;
   target: Target;
   nowMs: number;
+  defaultRules: {
+    requiresSignedCommits: boolean | null;
+    readError: Row["branchRulesReadError"];
+  } | null;
 }
 
 // Owner admission, candidates and sealed generations share a statement snapshot.
 // Retain every bot match until the matched membership and immutable ID are checked.
-async function readRows(db: AppDbOrTx, requests: readonly Request[]) {
+async function readRows(db: AppDbOrTx, requests: readonly Request[], withDefaultRules: boolean) {
   const values = sql.join(
     requests.map((r, i) => {
       const setup = "remoteId" in r ? null : repositoryCoordinates(r.repoUrl);
@@ -154,7 +167,12 @@ async function readRows(db: AppDbOrTx, requests: readonly Request[]) {
  s.id "secretId",s.kid,s.ciphertext,s.bind_target target,
  to_char(s.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') "updatedAt",
  k.status "keyStatus",k.retire_requested_at "retireRequestedAt",
- (extract(epoch from statement_timestamp())*1000)::float8 "nowMs"
+ (extract(epoch from statement_timestamp())*1000)::float8 "nowMs",
+ ${
+   withDefaultRules
+     ? sql`b.remote_id IS NOT NULL "branchRulesObserved",b.requires_signed_commits "requiresSignedCommits",b.read_error "branchRulesReadError"`
+     : sql`false "branchRulesObserved",NULL::boolean "requiresSignedCommits",NULL::text "branchRulesReadError"`
+ }
  FROM targets t LEFT JOIN LATERAL (
  SELECT 'github_app' kind,h.* FROM (${githubAppCandidatesSql(t)}) h
  UNION ALL SELECT 'gitlab_bot',b.* FROM (${gitlabBotCandidatesSql(t, true)}) b
@@ -167,6 +185,12 @@ async function readRows(db: AppDbOrTx, requests: readonly Request[]) {
  AND s.name=CASE c.kind WHEN 'pat' THEN ${SECRET_NAMES.gitPatToken} WHEN 'gitlab_bot' THEN ${SECRET_NAMES.gitlabBotToken} END
  AND s.bind_purpose='git-token' AND s.bind_label=''
  LEFT JOIN account_keys k ON k.id=s.kid AND k.account_id=t.account_id
+ ${
+   withDefaultRules
+     ? sql`LEFT JOIN remote_branch_rules b ON b.project_id=t.project_id AND b.remote_id=t.remote_id
+     AND b.forge_repo_id=t.forge_repo_id AND b.branch=t.default_branch`
+     : sql``
+ }
  `)
   ).rows;
 }
@@ -392,6 +416,12 @@ function decide(rows: Row[], purpose: RemoteAnchor["purpose"]): Result | null {
     target,
     selection,
     nowMs,
+    defaultRules: first.branchRulesObserved
+      ? {
+          requiresSignedCommits: first.requiresSignedCommits,
+          readError: first.branchRulesReadError,
+        }
+      : null,
     view: {
       kind: selection?.anchor.kind ?? null,
       integrationId: selection?.anchor.integrationId ?? null,
@@ -407,14 +437,15 @@ async function resolve(
   db: AppDbOrTx,
   requests: readonly Request[],
   purpose: RemoteAnchor["purpose"],
+  withDefaultRules = false,
 ) {
   if (!requests.length) return [];
   const groups = requests.map((): Row[] => []);
-  for (const row of await readRows(db, requests)) groups[row.idx]?.push(row);
+  for (const row of await readRows(db, requests, withDefaultRules)) groups[row.idx]?.push(row);
   return groups.map((rows) => decide(rows, purpose));
 }
 
-/** @public Credential readiness only. Never infer branch rules from a scalar project cache. */
+/** @public Credential readiness plus a separate, exact-remote default branch observation. */
 export async function remoteConnections(
   db: AppDbOrTx,
   refs: readonly Request[],
@@ -424,27 +455,46 @@ export async function remoteConnections(
     requiresSignedCommits: boolean | null;
   })[] = [],
 ) {
-  return (await resolve(db, refs, "automation")).map((r) => {
+  return (await resolve(db, refs, "automation", true)).map((r) => {
     if (!r) return null;
     const t = r.target;
-    const rules = observations.find(
-      (o) =>
-        o.accountId === t.accountId &&
-        o.projectId === t.projectId &&
-        o.remoteId === t.remoteId &&
-        o.forgeRepoId === t.forgeRepoId &&
-        o.branch === t.defaultBranch,
-    );
+    const rules =
+      r.defaultRules ??
+      observations.find(
+        (o) =>
+          o.accountId === t.accountId &&
+          o.projectId === t.projectId &&
+          o.remoteId === t.remoteId &&
+          o.forgeRepoId === t.forgeRepoId &&
+          o.branch === t.defaultBranch,
+      );
     const blocked = rules?.requiresSignedCommits === true;
     const problems = blocked
       ? [
           ...r.view.problems,
-          { code: "signed_commits_required", message: "This branch requires signed commits." },
+          {
+            code: SIGNED_COMMITS_REQUIRED,
+            message: `Branch ${t.defaultBranch ?? ""}${SIGNED_COMMITS_SETTINGS_SUFFIX}`,
+          },
         ]
       : r.view.problems;
+    const warnings =
+      rules?.requiresSignedCommits === null
+        ? [
+            ...r.view.warnings,
+            {
+              code: BRANCH_RULES_UNCHECKED,
+              message:
+                r.defaultRules?.readError === GITHUB_APP_ADMINISTRATION_READ_REQUIRED
+                  ? GITHUB_APP_ADMINISTRATION_READ_MESSAGE
+                  : `Couldn't read branch rules for ${t.defaultBranch ?? ""}${BRANCH_RULES_UNCHECKED_SUFFIX}`,
+            },
+          ]
+        : r.view.warnings;
     return {
       ...r.view,
       problems,
+      warnings,
       ready: r.view.ready && !blocked,
       branchRules: rules?.requiresSignedCommits ?? "unchecked",
       sshReady:
@@ -461,6 +511,19 @@ export async function requireRemoteSelection(
   const [result] = await resolve(db, [ref], purpose);
   if (!result?.selection) throw new CoverageChangedError();
   return { ...result.selection, nowMs: result.nowMs };
+}
+
+/** An absent API credential is distinct from an absent target or ambiguous authority. */
+export async function remoteBranchRuleSelection(db: AppDbOrTx, ref: RemoteRef) {
+  const [result] = await resolve(db, [ref], "automation");
+  if (!result?.target.forgeRepoId || !result.target.defaultBranch) throw new CoverageChangedError();
+  return {
+    forgeRepoId: result.target.forgeRepoId,
+    defaultBranch: result.target.defaultBranch,
+    anchor: result.selection?.anchor ?? null,
+    missingCredential:
+      result.view.problems.length === 1 && result.view.problems[0]?.code === NO_CREDENTIAL_PROBLEM,
+  };
 }
 
 export function requestFor(anchor: RemoteAnchor): Request {
@@ -494,14 +557,12 @@ export async function lockRemoteCoverage(
   await tx.execute(sql`SELECT id FROM account_keys WHERE account_id=${accountId} FOR SHARE NOWAIT`);
 }
 
-/** Call after lockRemoteCoverage, immediately before the synchronous send or commit. */
-export async function finishRemoteFence(
+/** Take owner locks before rechecking read or attachment authority. */
+export async function lockRemoteFenceTarget(
   tx: Tx,
-  anchor: RemoteAnchor,
-  pinnedId?: string,
+  { accountId, projectId, remoteId }: Pick<RemoteAnchor, "accountId" | "projectId" | "remoteId">,
   mode: "read" | "attach" = "read",
 ) {
-  const { accountId, projectId, remoteId, repoUrl } = anchor;
   if (projectId !== null) {
     // Match insertProjectRemote up front: a later SHARE → UPDATE upgrade can wait past expiry.
     const lock = mode === "attach" ? sql`FOR UPDATE` : sql`FOR SHARE`;
@@ -513,8 +574,19 @@ export async function finishRemoteFence(
     await tx.execute(
       sql`SELECT id FROM project_git_remotes WHERE account_id=${accountId} AND project_id=${projectId} AND id=${remoteId} FOR SHARE NOWAIT`,
     );
+}
+
+/** Call after lockRemoteCoverage, immediately before the synchronous send or commit. */
+export async function finishRemoteFence(
+  tx: Tx,
+  anchor: RemoteAnchor,
+  pinnedId?: string,
+  mode: "read" | "attach" = "read",
+) {
+  await lockRemoteFenceTarget(tx, anchor, mode);
   const current = await currentRemoteSelection(tx, anchor);
   if (pinnedId === undefined) return current.nowMs;
+  const { accountId, projectId, repoUrl } = anchor;
   const pinned = await requireRemoteSelection(tx, {
     accountId,
     projectId,
