@@ -63,7 +63,7 @@ async function resolve(
       return { refused: "destination_access_revoked" };
     connectionKey = forgeConnectionKey(provider, authority.config);
     const exactTrigger =
-      input.channel.triggerOrigin === true &&
+      input.channel.triggerOrigin &&
       coordinates.connectionKey === input.inbox.connectionKey &&
       input.inbox.conversationKey ===
         `${coordinates.host}:${coordinates.repoId}:${coordinates.targetKind}:${String(coordinates.number)}`;

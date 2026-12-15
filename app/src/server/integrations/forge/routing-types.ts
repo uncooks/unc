@@ -214,8 +214,7 @@ export const resolveForgeFollowUpOwner: NonNullable<EventTypeSpec["resolveFollow
       ...(!mrReview && (value.kind === "pr" || value.kind === "push")
         ? {
             livePullRequestHead: value.livePullRequestHead,
-            requireConfirmedPush:
-              value.kind === "push" || ("mode" in frozen && value.kind === "pr"),
+            requireConfirmedPush: value.kind === "push" || "mode" in frozen,
           }
         : {}),
       ...(headSha ? { headSha } : {}),

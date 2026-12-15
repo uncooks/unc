@@ -283,6 +283,7 @@ export async function prepareForgeNormalizationContext(
   db: AppDb,
   context: ForgeNormalizationContext,
 ): Promise<ForgeNormalizationContext> {
+  if ("mode" in context.authority) return context;
   const ids = await eligibleForgeProjects(db, context.authority);
   const rows = ids.length
     ? await db

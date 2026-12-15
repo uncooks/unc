@@ -1,3 +1,4 @@
+import type { JsonObject } from "@/lib/json-value";
 import {
   checkFrozenForgeDestination,
   frozenForgeDestination,
@@ -45,7 +46,7 @@ export const forgeMutationStaging: NonNullable<IntegrationProvider["mutationStag
       .where(eq(projects.id, delivery.createProjectId));
     return project ?? null;
   },
-  async lock(tx, { inbox, delivery, authority }) {
+  async lock(tx, { inbox, delivery, authority }): Promise<JsonObject> {
     const remote = remoteRoutingEvidence(inbox);
     if (remote) {
       await lockRemoteRouting(tx, inbox);

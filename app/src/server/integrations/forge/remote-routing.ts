@@ -6,7 +6,7 @@ import { integrationReceipts, projectSubscriptions, tasks } from "@/server/db/sc
 import { lockRemoteCoverage } from "@/server/git/remote-connection";
 import { repositoryCoordinates } from "@/server/git/repo-url";
 import type { Tx } from "@/server/task-state/tx";
-import type { InboxDelivery, InboxOccurrence } from "../routing/registry";
+import type { AuthorityCheck, InboxDelivery, InboxOccurrence } from "../routing/registry";
 import { RoutingRefusal, RoutingRetry } from "../routing/settlement-errors";
 import { forgeRoutingEvidenceSchema, type ForgeRoutingEvidence } from "./remote-ingress-contracts";
 import { readHistoricalForgeRoutingWinner } from "./remote-ingress";
@@ -94,7 +94,7 @@ export async function checkFrozenForgeDestination(
   evidence: ForgeRoutingEvidence,
   { projectId, subscriptionId }: { projectId: string; subscriptionId?: string },
   lock = false,
-) {
+): Promise<AuthorityCheck> {
   const destination = frozenForgeDestination(evidence, projectId);
   if (!destination) return { refused: "destination_access_revoked" };
   if (lock) {
@@ -185,10 +185,11 @@ export function forgeTaskPinMatches(
     : true;
 }
 
-const reservation = new WeakMap<
-  Tx,
-  Map<string, { evidence: ForgeRoutingEvidence; hash: string }>
->();
+interface RoutingWinner {
+  evidence: ForgeRoutingEvidence;
+  hash: string;
+}
+const reservation = new WeakMap<Tx, Map<string, RoutingWinner>>();
 const semanticAliasSchema = z.strictObject({
   version: z.literal(1),
   receiptId: z.uuid(),
@@ -242,7 +243,7 @@ export async function prepareForgeRoutingWinner(
   }
   if (await readHistoricalForgeRoutingWinner(tx, evidence, inbox.payloadHash))
     throw new ForgeSemanticDuplicate();
-  const winners = reservation.get(tx) ?? new Map();
+  const winners = reservation.get(tx) ?? new Map<string, RoutingWinner>();
   winners.set(delivery.id, { evidence, hash: inbox.payloadHash });
   reservation.set(tx, winners);
 }
