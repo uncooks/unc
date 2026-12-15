@@ -23,8 +23,10 @@
 //     same-memory predicates are all post-filters on the index scan. Without
 //     iterative scan the measured output on that same corpus was 28932 of 77790
 //     edges with EVERY source chunk under-filled (min fan-out 3) — no error, no
-//     failing test, just a 63%-incomplete graph. The fan-out check below is the
-//     backstop that turns that silent failure into a loud one.
+//     failing test, just a 63%-incomplete graph. The fan-out check below sends
+//     every short source to exact repair, and exact repair throws when its own
+//     snapshot holds more neighbors than it selected, so that silent failure
+//     cannot survive a rebuild quietly.
 //  3. ONE SHORT TRANSACTION PER BATCH, AND THE REBUILD NEVER WAITS FOR A ROW LOCK.
 //     A single `REPEATABLE READ` transaction over the whole project held row
 //     locks for a minute (prod p50 56 s, p90 162 s, p99 292 s over 385 rebuilds)
@@ -100,13 +102,14 @@
 //     Those statements also get a bare `yieldEventLoop()` between them, so they no
 //     longer run back-to-back and their costs no longer ADD.
 //
-// The insert half of the concurrent-write race is NOT fixable here: a write that
-// commits new chunks while this rebuild runs is invisible to the batches already
-// past, and those chunks end up with no edges in either direction. The fan-out
-// check picks up whatever is short at the end, and anything it cannot see is
-// repaired by the `memory_graph_work` revision and its
-// conditional clear — see `graph-refresh.ts`.
-import { and, asc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
+// Concurrent writes are NOT fixable inside one rebuild: a write that commits new
+// chunks while it runs is invisible to the batches already past, and a write
+// that deletes chunks cascades away edges of sources already written. The
+// fan-out check repairs whatever is short when it runs. Anything later is left
+// to the refresh lane: every writer records its own memory dirty, that row
+// outlives this rebuild's exact-pair clear, and the lane's project-wide scan
+// repairs every short chunk — see `graph-refresh.ts`.
+import { and, asc, eq, isNull, sql, type SQL } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { MEMORY_EMBEDDING_DIM, memories, memoryChunks } from "@/server/db/schema";
 import { CHUNK_NEIGHBOR_K_MAX } from "./config";
@@ -130,8 +133,8 @@ export interface BuildGraphResult {
 export interface BuildGraphHooks {
   /** Inside the ineligible-source prune transaction, after its delete. */
   afterPrune?: () => Promise<void>;
-  /** Inside a batch transaction, after its delete and insert. */
-  afterBatchWrite?: (sources: readonly string[]) => Promise<void>;
+  /** Inside a batch transaction, after its delete and insert; `tx` reads its uncommitted rows. */
+  afterBatchWrite?: (sources: readonly string[], tx: Tx) => Promise<void>;
 }
 
 /**
@@ -219,6 +222,15 @@ function boundList(values: readonly string[]) {
   );
 }
 
+/**
+ * Any number of ids as ONE bound `jsonb` parameter, read back as a `text` set
+ * for `IN`. Id lists the refresh lane builds from a claim or from a project scan
+ * have no size bound, and PostgreSQL rejects a statement over 65,535 parameters.
+ */
+function idSet(values: readonly string[]): SQL {
+  return sql`(SELECT jsonb_array_elements_text(${JSON.stringify(values)}::jsonb))`;
+}
+
 /** `ARRAY['a','b']::text[]` as bound parameters. */
 function textArray(values: readonly string[]) {
   return sql`ARRAY[${boundList(values)}]::text[]`;
@@ -277,16 +289,21 @@ export function exactNeighborEdgesSql(projectId: string, sources: readonly strin
       SELECT c.id, c.memory_id, subvector(c.vector, 1, ${MEMORY_EMBEDDING_DIM}) AS vector
       FROM memory_chunks c JOIN memories m ON m.id = c.memory_id
       WHERE m.project_id = ${projectId} AND m.migrated_to_rule_at IS NULL
+    ),
+    per_memory AS (
+      SELECT memory_id, count(*) AS n FROM corpus GROUP BY memory_id
     )
     SELECT s.id AS chunk_id, n.id AS neighbor_chunk_id,
-           GREATEST(-1, LEAST(1, 1 - (s.vector <=> n.vector)))::real AS sim
+           GREATEST(-1, LEAST(1, 1 - (s.vector <=> n.vector)))::real AS sim,
+           LEAST(${CHUNK_NEIGHBOR_K_MAX}, (SELECT count(*) FROM corpus) - pm.n)::int AS expected
     FROM corpus s
-    CROSS JOIN LATERAL (
+    JOIN per_memory pm ON pm.memory_id = s.memory_id
+    LEFT JOIN LATERAL (
       SELECT c.id, c.vector FROM corpus c
       WHERE c.memory_id <> s.memory_id
       ORDER BY c.vector <=> s.vector
       LIMIT ${CHUNK_NEIGHBOR_K_MAX}
-    ) n
+    ) n ON true
     WHERE s.id IN (${boundList(sources)})
       AND EXISTS (SELECT 1 FROM memories source_memory
                   WHERE source_memory.id = s.memory_id
@@ -295,21 +312,80 @@ export function exactNeighborEdgesSql(projectId: string, sources: readonly strin
   `;
 }
 
-/** Read-only batch selection: ANN discovery or exact repair, chosen by the caller. */
+/** Read-only ANN batch selection. */
 async function selectNeighborEdges(
   tx: Tx,
   projectId: string,
   sources: readonly string[],
-  exact: boolean,
 ): Promise<NeighborEdge[]> {
-  const result = exact
-    ? await tx.execute(exactNeighborEdgesSql(projectId, sources))
-    : await tx.execute(neighborEdgesSql(projectId, sources));
+  const result = await tx.execute(neighborEdgesSql(projectId, sources));
   return (result.rows as RawRow[]).map((row) => ({
     chunkId: String(row.chunk_id),
     neighborChunkId: String(row.neighbor_chunk_id),
     sim: Number(row.sim),
   }));
+}
+
+/** One exact selection row: a null neighbor stands for a source with none. */
+export interface ExactSelectionRow {
+  chunkId: string;
+  neighborChunkId: string | null;
+  /** `LEAST(K, corpus - own memory)` in the selecting snapshot. */
+  expected: number;
+}
+
+/**
+ * Sources whose exact selection holds fewer neighbors than the fan-out its own
+ * snapshot can supply. The selection and the count read one snapshot, so a
+ * concurrent write cannot cause this; a non-empty result is a selection defect.
+ */
+export function underfilledExactSources(rows: readonly ExactSelectionRow[]): string[] {
+  const selected = new Map<string, { count: number; expected: number }>();
+  for (const row of rows) {
+    const entry = selected.get(row.chunkId) ?? { count: 0, expected: row.expected };
+    if (row.neighborChunkId !== null) entry.count += 1;
+    selected.set(row.chunkId, entry);
+  }
+  return [...selected]
+    .filter(([, entry]) => entry.count !== entry.expected)
+    .map(([id]) => id)
+    .sort();
+}
+
+/** Exact repair could not fill a source from its own snapshot. */
+export class ExactRepairUnderfillError extends Error {
+  constructor(
+    readonly projectId: string,
+    readonly sources: readonly string[],
+  ) {
+    super(
+      `exact chunk graph repair selected fewer neighbors than its snapshot holds for ` +
+        `${String(sources.length)} sources in ${projectId}`,
+    );
+    this.name = "ExactRepairUnderfillError";
+  }
+}
+
+/** Read-only exact batch selection, checked against its own snapshot's fan-out. */
+async function selectExactNeighborEdges(
+  tx: Tx,
+  projectId: string,
+  sources: readonly string[],
+): Promise<NeighborEdge[]> {
+  const result = await tx.execute(exactNeighborEdgesSql(projectId, sources));
+  const rows = (result.rows as RawRow[]).map((row) => ({
+    chunkId: String(row.chunk_id),
+    neighborChunkId: row.neighbor_chunk_id === null ? null : String(row.neighbor_chunk_id),
+    sim: Number(row.sim),
+    expected: Number(row.expected),
+  }));
+  const underfilled = underfilledExactSources(rows);
+  if (underfilled.length > 0) throw new ExactRepairUnderfillError(projectId, underfilled);
+  return rows.flatMap((row) =>
+    row.neighborChunkId === null
+      ? []
+      : [{ chunkId: row.chunkId, neighborChunkId: row.neighborChunkId, sim: row.sim }],
+  );
 }
 
 /** A closed-union or integer setting value as a quoted SQL literal. */
@@ -436,7 +512,7 @@ async function writeNeighborBatch(
           `);
             let edges = neighborEdgesSql(projectId, sources);
             if (cfg.exact) {
-              const exactEdges = await selectNeighborEdges(tx, projectId, sources, true);
+              const exactEdges = await selectExactNeighborEdges(tx, projectId, sources);
               await tx.execute(sql`SELECT set_config('enable_indexscan', 'on', true)`);
               edges = edgeRowsSql(exactEdges);
             }
@@ -446,7 +522,7 @@ async function writeNeighborBatch(
             if (result.rows[0]?.complete !== true) {
               throw new RowLockBusyError("memory graph batch");
             }
-            await cfg.hooks.afterBatchWrite?.(sources);
+            await cfg.hooks.afterBatchWrite?.(sources, tx);
           },
           { isolationLevel: "repeatable read" },
         ),
@@ -538,24 +614,19 @@ async function pruneIneligibleEdges(
 }
 
 /**
- * Source chunk ids whose stored fan-out is short of what the corpus can supply.
+ * Eligible chunks of a project whose stored fan-out is short of what the corpus
+ * can supply, as `deficient(id, memory_id)` CTEs to append to a `WITH`.
  *
  * Expected fan-out for a chunk is `LEAST(K, eligibleTotal - chunksInItsOwnMemory)` —
  * a small project, or one dominated by a single memory, legitimately cannot reach K.
- * Driven off the eligible chunk set with a LEFT JOIN so a chunk with ZERO edges is
- * counted; an aggregate over `memory_chunk_neighbors` alone would skip it entirely.
- *
- * Runs outside any transaction, against the live eligible set: chunks a memory
- * write committed mid-rebuild are eligible and edgeless, so the repair pass gives
- * them their outgoing edges instead of leaving them to the next refresh claim.
+ * Driven off the eligible chunk set, so a chunk with ZERO edges is counted. Each
+ * chunk's edges are counted by a correlated subquery on the `chunk_id` index: a
+ * join would let the planner hash the whole edge table, which holds every
+ * project's graph.
  */
-async function findDeficientChunks(
-  db: AppDb,
-  projectId: string,
-  sources?: readonly string[],
-): Promise<string[]> {
-  const result = await db.execute(sql`
-    WITH eligible AS (
+function deficientChunksCte(projectId: string, sources?: readonly string[]): SQL {
+  return sql`
+    eligible AS MATERIALIZED (
       SELECT c.id, c.memory_id
       FROM memory_chunks c
       JOIN memories m ON m.id = c.memory_id
@@ -565,18 +636,32 @@ async function findDeficientChunks(
     per_memory AS (
       SELECT memory_id, count(*) AS n FROM eligible GROUP BY memory_id
     ),
-    total AS (
-      SELECT count(*) AS n FROM eligible
+    deficient AS (
+      SELECT e.id, e.memory_id
+      FROM eligible e
+      JOIN per_memory pm ON pm.memory_id = e.memory_id
+      WHERE ${sources ? sql`e.id IN ${idSet(sources)} AND` : sql``}
+        (SELECT count(*) FROM memory_chunk_neighbors nb WHERE nb.chunk_id = e.id)
+          < LEAST(${CHUNK_NEIGHBOR_K_MAX}, (SELECT count(*) FROM eligible) - pm.n)
     )
-    SELECT e.id AS id
-    FROM eligible e
-    JOIN per_memory pm ON pm.memory_id = e.memory_id
-    CROSS JOIN total t
-    LEFT JOIN memory_chunk_neighbors nb ON nb.chunk_id = e.id
-    ${sources ? sql`WHERE e.id IN (${boundList(sources)})` : sql``}
-    GROUP BY e.id, pm.n, t.n
-    HAVING count(nb.neighbor_chunk_id) < LEAST(${CHUNK_NEIGHBOR_K_MAX}, t.n - pm.n)
-    ORDER BY e.id
+  `;
+}
+
+/**
+ * Source chunk ids whose stored fan-out is short, over the whole project or
+ * among `sources`. Runs outside any transaction, against the live eligible set:
+ * chunks a memory write committed mid-rebuild are eligible and edgeless, so the
+ * repair pass gives them their outgoing edges instead of leaving them to the
+ * next refresh claim.
+ */
+async function findDeficientChunks(
+  db: AppDb,
+  projectId: string,
+  sources?: readonly string[],
+): Promise<string[]> {
+  const result = await db.execute(sql`
+    WITH ${deficientChunksCte(projectId, sources)}
+    SELECT id FROM deficient ORDER BY id
   `);
   return (result.rows as RawRow[]).map((row) => String(row.id));
 }
@@ -629,9 +714,13 @@ export async function buildChunkNeighborGraph(
       await writeNeighborsBatched(db, projectId, ids, insertBatchSize, batchConfig, opts.onBatch);
       await yieldEventLoop();
 
-      let deficient = await findDeficientChunks(db, projectId);
+      const deficient = await findDeficientChunks(db, projectId);
       if (deficient.length > 0) {
         deficientCount = deficient.length;
+        // Exact repair checks its fill against its own snapshot and throws on a
+        // shortfall there. A later write that cascades a repaired edge away has
+        // recorded its own memory dirty, outside this rebuild's claim, so the
+        // refresh lane repairs it.
         await writeNeighborsBatched(
           db,
           projectId,
@@ -643,18 +732,6 @@ export async function buildChunkNeighborGraph(
           },
           opts.onBatch,
         );
-        await yieldEventLoop();
-
-        deficient = await findDeficientChunks(db, projectId);
-        if (deficient.length > 0) {
-          // The batches that committed stay committed — they are valid edges.
-          // Throwing retains graph demand for the next due-work retry.
-          throw new Error(
-            `chunk-neighbor graph rebuild left ${String(deficient.length)} chunks ` +
-              `below their expected fan-out after the exact repair pass ` +
-              `(project ${projectId})`,
-          );
-        }
       }
       await yieldEventLoop();
     }
@@ -700,15 +777,32 @@ export async function buildChunkNeighborGraph(
 }
 
 export interface RefreshGraphOptions extends BuildGraphOptions {
+  /** The claimed memories: their current chunks are the dirty sources. */
   memoryIds: readonly string[];
 }
 
 /**
- * Refresh dirty memories and expand only chunks with no outgoing edges.
- * Reverse writes and repair finish before dirty writes so retries cannot lose
- * expansion demand when fresh chunks acquire outgoing edges. All edge writes
- * use the same RR/SKIP LOCKED batch writer as a manual rebuild; neither pruning nor
- * deficiency repair expands to the corpus.
+ * Refresh one claim of dirty memories.
+ *
+ *  1. Dirty sources: the claimed memories' current chunks. A dirty chunk with
+ *     no outgoing edges is fresh.
+ *  2. Reverse discovery: the ANN neighbors of fresh chunks, which may now
+ *     belong in those neighbors' top-K.
+ *  3. One candidate statement: reverse sources plus every short chunk in the
+ *     project, minus chunks of claimed memories and of memories with any
+ *     pending dirty row. Writers record only their own memories, so this scan
+ *     is what repairs sources whose edges a chunk delete cascaded away,
+ *     whenever that happened. A memory written after the claim stays untouched,
+ *     so its chunks are still fresh when its own claim runs reverse discovery.
+ *  4. Candidates are written and repaired before any dirty source, so a failed
+ *     pass leaves fresh chunks edgeless and short chunks short, and the retry
+ *     finds both again.
+ *
+ * Exact repair checks its fill against its own snapshot. A write that commits
+ * after a source's repair and cascades one of its edges away is not re-checked
+ * here: the writer recorded its own memory dirty, that row survives this
+ * claim's exact-pair settlement, and the next pass's project scan repairs the
+ * source.
  */
 export async function refreshChunkNeighborGraph(
   db: AppDb,
@@ -721,6 +815,8 @@ export async function refreshChunkNeighborGraph(
       "memory.fresh_dirty_chunk_count": 0,
       "memory.nonfresh_dirty_chunk_count": 0,
       "memory.expansion_source_count": 0,
+      "memory.deficient_source_count": 0,
+      "memory.exact_repair_count": 0,
       "memory.chunk_count": 0,
       "memory.edge_count": 0,
     });
@@ -735,10 +831,11 @@ export async function refreshChunkNeighborGraph(
       })
       .from(memoryChunks)
       .innerJoin(memories, eq(memories.id, memoryChunks.memoryId))
-      .where(and(eq(memories.projectId, projectId), inArray(memories.id, [...opts.memoryIds])))
+      .where(
+        and(eq(memories.projectId, projectId), sql`${memories.id} IN ${idSet(opts.memoryIds)}`),
+      )
       .orderBy(asc(memoryChunks.id));
     const dirtyIds = sourceRows.map((row) => row.id);
-    const dirty = new Set(dirtyIds);
     const batchSize = Math.max(1, Math.floor(opts.insertBatchSize ?? DEFAULT_INSERT_BATCH_SIZE));
     const cfg: BatchConfig = {
       iterativeScan: opts.iterativeScan ?? DEFAULT_ITERATIVE_SCAN,
@@ -760,45 +857,68 @@ export async function refreshChunkNeighborGraph(
           SELECT set_config('hnsw.iterative_scan', ${settingLiteral(cfg.iterativeScan)}, true),
                  set_config('hnsw.ef_search', ${settingLiteral(cfg.efSearchLiteral)}, true)
         `);
-        return selectNeighborEdges(tx, projectId, freshIds.slice(start, start + batchSize), false);
+        return selectNeighborEdges(tx, projectId, freshIds.slice(start, start + batchSize));
       });
-      for (const edge of edges)
-        if (!dirty.has(edge.neighborChunkId)) reverse.add(edge.neighborChunkId);
+      for (const edge of edges) reverse.add(edge.neighborChunkId);
       await opts.onBatch?.();
     }
-    const reverseIds = [...reverse].sort();
-    span.setAttributes({ "memory.expansion_source_count": reverseIds.length });
+    await yieldEventLoop();
+    // One snapshot decides every exclusion: a memory whose dirty row is visible
+    // here is left whole for its own claim.
+    const candidates = (
+      await db.execute<{ id: string; deficient: boolean; scan_only: boolean }>(sql`
+        WITH ${deficientChunksCte(projectId)},
+        candidates AS (
+          SELECT id, memory_id, true AS deficient FROM deficient
+          UNION ALL
+          SELECT e.id, e.memory_id, false FROM eligible e WHERE e.id IN ${idSet([...reverse])}
+        )
+        SELECT c.id, bool_or(c.deficient) AS deficient, bool_and(c.deficient) AS scan_only
+        FROM candidates c
+        WHERE c.memory_id NOT IN ${idSet(opts.memoryIds)}
+          AND NOT EXISTS (
+            SELECT 1 FROM memory_graph_dirty d
+            WHERE d.project_id = ${projectId} AND d.memory_id = c.memory_id
+          )
+        GROUP BY c.id
+        ORDER BY c.id
+      `)
+    ).rows;
+    const candidateIds = candidates.map((row) => row.id);
+    span.setAttributes({
+      "memory.expansion_source_count": candidates.filter((row) => !row.scan_only).length,
+      "memory.deficient_source_count": candidates.filter((row) => row.deficient).length,
+    });
+    let exactRepairs = 0;
     const writeAndRepair = async (sources: string[]) => {
       if (sources.length === 0) return;
       await yieldEventLoop();
       await writeNeighborsBatched(db, projectId, sources, batchSize, cfg, opts.onBatch);
       const deficient = await findDeficientChunks(db, projectId, sources);
-      if (deficient.length > 0) {
-        await writeNeighborsBatched(
-          db,
-          projectId,
-          deficient,
-          batchSize,
-          { ...cfg, exact: true },
-          opts.onBatch,
-        );
-        if ((await findDeficientChunks(db, projectId, sources)).length > 0) {
-          throw new Error(`incremental chunk graph refresh left deficient sources in ${projectId}`);
-        }
-      }
+      if (deficient.length === 0) return;
+      exactRepairs += deficient.length;
+      await writeNeighborsBatched(
+        db,
+        projectId,
+        deficient,
+        batchSize,
+        { ...cfg, exact: true },
+        opts.onBatch,
+      );
     };
-    // No dirty source may acquire edges until ALL reverse work, including exact
-    // repair, commits. A failed reverse phase therefore remains discoverable.
-    await writeAndRepair(reverseIds);
+    // No dirty source may acquire edges until ALL candidate work, including
+    // exact repair, commits. A failed first phase therefore remains discoverable.
+    await writeAndRepair(candidateIds);
     await writeAndRepair(dirtyIds);
-    const ids = [...dirtyIds, ...reverseIds].sort();
+    span.setAttributes({ "memory.exact_repair_count": exactRepairs });
+    const ids = [...dirtyIds, ...candidateIds].sort();
     const [count] =
       ids.length === 0
         ? []
         : (
             await db.execute<{ edges: string }>(sql`
       SELECT count(*)::text AS edges FROM memory_chunk_neighbors
-      WHERE chunk_id IN (${boundList(ids)})
+      WHERE chunk_id IN ${idSet(ids)}
     `)
           ).rows;
     await opts.onBatch?.();
