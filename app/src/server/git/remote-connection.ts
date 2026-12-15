@@ -24,6 +24,7 @@ import { decideConnection, type CoverageCandidate } from "./connection";
 import { githubAppCandidatesSql, gitlabBotCandidatesSql } from "./connection-candidates";
 import { coverageIntegrationEligibleSql } from "./connection-target";
 import { CoverageChangedError } from "./coverage-changed-error";
+import { freshInstallationPermissions } from "./github-app/capabilities";
 import { hasPushPermissions } from "./github-app/operation-permissions";
 import { readPatSnapshot, type PatSnapshotRow } from "./pat-eligibility";
 import { repositoryCoordinates, sameRepositoryUrl } from "./repo-url";
@@ -199,7 +200,7 @@ function eligible(
     const config = githubAppInstallationConfigSchema.safeParse(row.config);
     if (
       !config.success ||
-      !hasPushPermissions(config.data.capabilities?.permissions) ||
+      !hasPushPermissions(freshInstallationPermissions(config.data.capabilities, row.nowMs)) ||
       !id.safeParse(row.externalId).success ||
       !Number.isSafeInteger(Number(row.externalId)) ||
       !row.matchedId ||

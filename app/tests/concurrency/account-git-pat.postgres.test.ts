@@ -923,6 +923,27 @@ describePostgres("account Git PAT authority races", () => {
     ]);
   });
 
+  it("excludes stale App push permissions before ranking and at the final fence", async () => {
+    const pat = await create();
+    const ref = await attachRemote();
+    await app("90");
+    const { anchor } = await requireRemoteSelection(reader.db, ref);
+    expect(anchor.integrationId).toBe("90");
+    await writer.query(
+      `UPDATE account_integrations SET config=jsonb_set(config,'{capabilities,checkedAt}','"2001-01-01T00:00:00Z"') WHERE id='90'`,
+    );
+    expect(await remoteConnections(reader.db, [ref, setup])).toMatchObject([
+      { kind: "pat", integrationId: pat.integrationId, ready: true },
+      { kind: "pat", integrationId: pat.integrationId, ready: true },
+    ]);
+    await expect(
+      reader.db.transaction(async (tx) => {
+        await lockRemoteCoverage(tx, accountId);
+        await finishRemoteFence(tx, anchor);
+      }),
+    ).rejects.toThrow();
+  });
+
   it("does not promote a read-only App; a partial mint or a new rival never retries as PAT", async () => {
     const pat = await create();
     const ref = await attachRemote();
@@ -1031,6 +1052,11 @@ describePostgres("account Git PAT authority races", () => {
       [bot],
     );
     expect((await requireRemoteSelection(reader.db, ref)).anchor.grant?.kind).toBe("project");
+    const mixedCase = { accountId, projectId: PROJECT, repoUrl: `${GITLAB_REPO}.GiT` };
+    expect((await requireRemoteSelection(reader.db, mixedCase)).anchor).toMatchObject({
+      integrationId: bot,
+      grant: { kind: "project", path: "team/subgroup/app" },
+    });
     await writer.query(
       "UPDATE secrets SET updated_at=updated_at+interval '1 microsecond' WHERE scope_id=$1",
       [bot],

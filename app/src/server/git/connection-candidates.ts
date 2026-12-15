@@ -37,7 +37,7 @@ function repoHostSql(repoUrl: SQL): SQL {
 
 /** Lowercase project path of a repository URL: no leading slash, `.git` or trailing slash. */
 function repoPathSql(repoUrl: SQL): SQL {
-  return sql`lower(regexp_replace(regexp_replace(${repoUrl}, '^https://[^/]+/+', ''), '(\\.git)?/*$', ''))`;
+  return sql`lower(regexp_replace(regexp_replace(${repoUrl}, '^https://[^/]+/+', ''), '(\\.git)?/*$', '', 'i'))`;
 }
 
 /**
