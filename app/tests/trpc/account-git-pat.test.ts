@@ -762,6 +762,45 @@ describe("account Git PAT administration", () => {
         remoteIds: [firstRemote.id, siblingRemote.id].sort(),
       },
     ]);
+    const beforeExplicitExpiry = await baseline(integrationId);
+    evidence.set(nested, {
+      denied: "membership_expired",
+      repoId: first.repoId,
+      membershipExpiresAt: elapsed,
+    });
+    await expect(caller.accountGitPat.refresh(beforeExplicitExpiry)).rejects.toMatchObject({
+      code: "PRECONDITION_FAILED",
+      message: "git_pat_membership_expired",
+    });
+    expect(await rows()).toMatchObject([
+      {
+        healthError: null,
+        lifecycleRevision: beforeExplicitExpiry.lifecycleRevision + 1,
+        accessRevision: beforeExplicitExpiry.accessRevision,
+      },
+    ]);
+    expect(await detail(integrationId)).toMatchObject({
+      status: "partially_verified",
+      coverage: [
+        { forgeRepoId: "45", membershipExpiresAt: elapsed, membershipExpired: true },
+        { forgeRepoId: "46", membershipExpiresAt: siblingDeadline, membershipExpired: false },
+      ],
+    });
+    expect(await pinned("45")).toEqual([]);
+    expect(await pinned("46")).toMatchObject([{ integrationId, expiresAt: tokenExpiresAt }]);
+    expect(await projectMatches()).toEqual([
+      {
+        id: integrationId,
+        gitProvider: "gitlab",
+        remoteIds: [siblingRemote.id],
+      },
+    ]);
+
+    evidence.set(nested, first);
+    await caller.accountGitPat.refresh(await baseline(integrationId));
+    expect(await pinned("45")).toMatchObject([{ integrationId, expiresAt: originalDeadline }]);
+    expect(await pinned("46")).toMatchObject([{ integrationId, expiresAt: tokenExpiresAt }]);
+    expect(await getEnvelopeWithIdentity(db, slot(integrationId))).toEqual(originalSecret);
   });
 
   it("keeps a legacy GitLab coverage entry with no membership deadline eligible", async () => {
