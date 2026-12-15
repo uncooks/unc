@@ -755,7 +755,6 @@ async function deliverFindingsReminder(
         input.taskId,
         input.fenceKind,
         undefined,
-        undefined,
         owner &&
           (async (tx) =>
             (await readReviewReminderOwner(tx, input.taskId, input.coordinator.id, owner)) !==
@@ -933,7 +932,6 @@ export async function maybeFireWorkerWorkUnintegratedNudge(
         db,
         taskId,
         "worker_work_unintegrated_nudge",
-        undefined,
         undefined,
         owner &&
           (async (tx) =>

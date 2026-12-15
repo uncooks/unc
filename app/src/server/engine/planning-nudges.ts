@@ -26,8 +26,9 @@ export const EXECUTION_NUDGE_KINDS = new Set<string>([
  * event of the same kind. The drain re-reads that event and drops the row
  * terminally when its phase no longer admits the kind, e.g. a reminder queued
  * in `assess` that drains after `request_replanning` moved the task to `plan`.
- * `incomplete_todos_nudge` stays out: its only phase hold is dormancy, which
- * `retireDormantTodoReminders` and its dispatch-time phase check enforce.
+ * `incomplete_todos_nudge` stays out: planning admits it, and its dormancy
+ * hold is enforced by `retireDormantTodoReminders` and the dispatch-time
+ * phase check.
  */
 export const DEFERRED_PHASE_CHECKED_NUDGE_KINDS = new Set<string>([
   "long_idle_workers_nudge",
@@ -69,8 +70,7 @@ export function nudgePhaseAllows(kind: string, phase: string, opts?: NudgePhaseO
     return opts?.awaitingPlanApproval !== false;
   }
   if (kind === "run_dev_server_nudge") return phase === "assess" && opts?.runDevServer !== false;
-  // A todo reminder is not held in planning: only its holder can answer or
-  // finish the todos behind it, and nothing else chases them while the task plans.
+  // Planning admits a todo reminder; a dormant task holds it.
   if (kind === "incomplete_todos_nudge" && phase === "assess" && opts?.assessMode === "dormant")
     return false;
   return phase !== "plan" || !EXECUTION_NUDGE_KINDS.has(kind);
@@ -158,7 +158,6 @@ export function planningNudgeDispatchFence(
   taskId: string,
   kind: string,
   authority?: SessionAuthority,
-  opts?: NudgePhaseOptions,
   /**
    * Durable evidence this dispatch owes, written in the fence's own
    * transaction. It commits with an accepted send and rolls back with a
@@ -172,16 +171,7 @@ export function planningNudgeDispatchFence(
       const facts = await readNudgePhaseFacts(tx, taskId);
       if (await readTaskExecutionPaused(tx, { taskId })) return false;
       if (!facts) return false;
-      if (
-        !nudgePhaseAllows(kind, facts.phase, {
-          ...opts,
-          assessMode: facts.assessMode,
-          afterReplanning: facts.afterReplanning,
-          awaitingPlanApproval: facts.awaitingPlanApproval,
-          runDevServer: facts.runDevServer,
-        })
-      )
-        return false;
+      if (!nudgePhaseAllows(kind, facts.phase, facts)) return false;
       if (beforeDispatch && !(await beforeDispatch(tx))) return false;
       dispatch();
       return true;

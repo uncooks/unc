@@ -411,6 +411,16 @@ async function reminderPhaseDenied(
       !(await readReviewReminderOwner(db, row.taskId, row.targetAgentId, row.dispatchGuard.owner))
     )
       return true;
+    // A todo reminder is moot once nothing open targets its recipient, e.g.
+    // replanning cancelled the coordinator's tracking todos after it queued.
+    if (row.dispatchGuard.nudgeKind === "incomplete_todos_nudge") {
+      const [open] = await db
+        .select({ id: todos.id })
+        .from(todos)
+        .where(and(eq(todos.targetAgentId, row.targetAgentId), eq(todos.completed, false)))
+        .limit(1);
+      if (!open) return true;
+    }
     return !facts || !nudgePhaseAllows(row.dispatchGuard.nudgeKind, facts.phase, facts);
   }
   const listedBlockers = await staleBlockerListedIds(db, row);

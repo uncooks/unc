@@ -1308,8 +1308,7 @@ describe("worker idle nudge", () => {
         ws.send(agentStateChangedIdleMessage(workerAgentId));
         await settle();
 
-        // Only this worker can answer or finish its todos, and nothing else
-        // chases them while the task plans, so no kind holds the reminder.
+        // Planning admits the reminder for every todo kind.
         const nudgeCmds = getSendInputsForAgent(sentCommands, workerAgentId);
         expect(nudgeCmds.length).toBe(1);
         const [agent] = await db.select().from(agents).where(eq(agents.id, workerAgentId)).limit(1);

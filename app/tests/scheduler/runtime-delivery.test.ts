@@ -13,6 +13,7 @@ import {
   taskEffects,
   tasks,
   taskStates,
+  todos,
   users,
   workflowRoles,
   workflows,
@@ -88,6 +89,21 @@ beforeEach(() => {
   vi.mocked(sendRuntimeCommand).mockReset();
   vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
 });
+
+async function openTodo(db: TestDb, fixture: Awaited<ReturnType<typeof seed>>) {
+  const id = ulid();
+  await db.insert(todos).values({
+    id,
+    taskId: fixture.taskId,
+    seq: 1,
+    content: "track the delivery ledger",
+    kind: "todo",
+    targetType: "agent",
+    targetAgentId: fixture.agent.id,
+    createdByAgentId: fixture.agent.id,
+  });
+  return id;
+}
 
 async function seed(db: TestDb) {
   const accountId = ulid();
@@ -440,12 +456,30 @@ describe("runtime-scoped delivery", () => {
       expect(await dispatchPendingInputsForAgent(db, fixture.agent.id)).toBe("empty");
       expect(await db.select().from(pendingAgentInputs)).toHaveLength(0);
       expect(sendRuntimeCommand).not.toHaveBeenCalled();
+      await openTodo(db, fixture);
       await reserve(db, fixture, "incomplete_todos_nudge", true);
       expect(await dispatchPendingInputsForAgent(db, fixture.agent.id)).toBe("sent");
       expect(sendRuntimeCommand).toHaveBeenCalledTimes(1);
       expect(warn).not.toHaveBeenCalled();
     } finally {
       warn.mockRestore();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("drops a queued todo reminder once its recipient has no open todo", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const fixture = await seed(db);
+      const todoId = await openTodo(db, fixture);
+      await reserve(db, fixture, "incomplete_todos_nudge", true);
+      // Replanning cancels the tracking todo behind the queued reminder.
+      await db.update(todos).set({ completed: true }).where(eq(todos.id, todoId));
+      await installLegacyTaskStatusPreset(db, fixture.taskId, "planning");
+      expect(await dispatchPendingInputsForAgent(db, fixture.agent.id)).toBe("empty");
+      expect(await db.select().from(pendingAgentInputs)).toHaveLength(0);
+      expect(sendRuntimeCommand).not.toHaveBeenCalled();
+    } finally {
       await destroyTestDatabase(pglite);
     }
   });
