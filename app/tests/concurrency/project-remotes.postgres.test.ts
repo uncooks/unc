@@ -1122,7 +1122,9 @@ describePostgres("project remote storage", () => {
       provider: "github_app",
       displayName: "Legacy GitHub App",
       externalId: String(nativeInstallationId),
-      accessMode: "selected_projects",
+      // The scalar inbox permission read precedes destination selection and
+      // has no project id. Its App must be usable at that account-level seam.
+      accessMode: "all_projects",
       config: {
         targetLogin: "team",
         targetType: "Organization",
@@ -1145,12 +1147,6 @@ describePostgres("project remote storage", () => {
       },
       coverage: [{ fullName: "team/other", key: "team/other", repoId: secondRoot.forgeRepoId }],
     });
-    await db.insert(accountIntegrationProjects).values({
-      accountIntegrationId: nativeIntegrationId,
-      accountId: owner.accountId,
-      projectId: nativeProjectId,
-    });
-
     ensureRoutingProviders();
     const bindings = [];
     for (const [projectId, connectionKey] of [
@@ -1782,8 +1778,8 @@ describePostgres("project remote storage", () => {
         loopRevisionId: nativeTasks[0]?.loopRevisionId,
       });
 
-      // Grant the same installation a second project but only for its own
-      // immutable coverage: the original repository keeps its migrated PAT.
+      // Extend the installation to the sibling repository only. The original
+      // repository keeps the migrated PAT despite All project access.
       const [app] = await db
         .select()
         .from(accountIntegrations)
@@ -1797,11 +1793,6 @@ describePostgres("project remote storage", () => {
           ],
         })
         .where(eq(accountIntegrations.id, nativeIntegrationId));
-      await db.insert(accountIntegrationProjects).values({
-        accountIntegrationId: nativeIntegrationId,
-        accountId: owner.accountId,
-        projectId: owner.projectId,
-      });
       const sibling = await db.transaction((tx) =>
         insertProjectRemote(tx, {
           ...owner,
