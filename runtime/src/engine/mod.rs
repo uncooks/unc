@@ -28920,21 +28920,11 @@ mod cleanup_root_tests {
             }
         }
 
-        fn token_target(
-            selected: &GitStoreSelection,
-            token: &str,
-            read: &str,
-        ) -> GitPushCredential {
+        fn token_target(selected: &GitStoreSelection, token: &str) -> GitPushCredential {
             let scheme = Some(crate::types::GitAuthScheme::GitlabPrivateToken);
             GitPushCredential::Token(
-                repo::RepoTransport::from_binding(
-                    &selected.binding,
-                    token,
-                    scheme,
-                    Some(&probe_token(read)),
-                    None,
-                )
-                .unwrap(),
+                repo::RepoTransport::from_binding(&selected.binding, token, scheme, None, None)
+                    .unwrap(),
                 scheme,
             )
         }
@@ -29047,7 +29037,7 @@ mod cleanup_root_tests {
                         agent_id: AgentId::new("push-owner"),
                         repo_url: url.clone(),
                         verified_owner: test_command_owner(&url),
-                        probe_credential: Some(probe_token(TOKEN)),
+                        probe_credential: None,
                         git_token: TOKEN.into(),
                         auth_scheme: Some(crate::types::GitAuthScheme::GitlabPrivateToken),
                         credential_expires_at: None,
@@ -29171,7 +29161,7 @@ mod cleanup_root_tests {
                 branch: "feature".into(),
                 push_id: "renewal-push".into(),
                 hook_timeout: Duration::from_secs(5),
-                credential: token_target(&selected, TOKEN, TOKEN),
+                credential: token_target(&selected, TOKEN),
                 merge_check_base: Some("main".into()),
                 credential_expires_at: Some(
                     (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339(),
@@ -29321,7 +29311,7 @@ while [ ! -f '{}' ]; do sleep 0.01; done",
                 branch: job.branch.clone(),
                 push_id: "automation-replacement".into(),
                 hook_timeout: job.hook_timeout,
-                credential: token_target(&job.selected, TOKEN, TOKEN),
+                credential: token_target(&job.selected, TOKEN),
                 merge_check_base: job.merge_check_base.clone(),
                 credential_expires_at: None,
             };
@@ -29550,16 +29540,17 @@ while [ ! -f '{}' ]; do sleep 0.01; done",
                     assert!(matches!(event, Event::Served { status: 200, .. }));
                 }
             }
-            for endpoint in [
-                "/repo.git/info/refs?service=git-upload-pack",
-                "/repo.git/info/refs?service=git-receive-pack",
-                "/repo.git/git-receive-pack",
+            for suffix in [
+                "info/refs?service=git-upload-pack",
+                "info/refs?service=git-receive-pack",
+                "git-receive-pack",
             ] {
+                let endpoint = format!("/{PUSH_TEST_REPO}.git/{suffix}");
                 assert!(
                     final_events.iter().any(|event| matches!(
                         event,
                         Event::Served { path, authorization, status: 200, .. }
-                            if path == endpoint && authorization == &expected_auth
+                            if path == &endpoint && authorization == &expected_auth
                     )),
                     "missing renewed authenticated request to {endpoint}: {final_events:?}"
                 );
@@ -29599,7 +29590,7 @@ while [ ! -f '{}' ]; do sleep 0.01; done",
                                     renewal_id,
                                     repo_url: forge.url(PUSH_TEST_REPO),
                                     verified_owner: test_command_owner(&forge.url(PUSH_TEST_REPO)),
-                                    probe_credential: Some(probe_token(TOKEN)),
+                                    probe_credential: None,
                                     git_token: TOKEN.into(),
                                     auth_scheme: crate::types::GitAuthScheme::GitlabPrivateToken,
                                     credential_expires_at: None,
@@ -29656,7 +29647,7 @@ while [ ! -f '{}' ]; do sleep 0.01; done",
                                 renewal_id,
                                 repo_url: forge.url(PUSH_TEST_REPO),
                                 verified_owner: test_command_owner(&forge.url(PUSH_TEST_REPO)),
-                                probe_credential: Some(probe_token(TOKEN)),
+                                probe_credential: None,
                                 git_token: TOKEN.into(),
                                 auth_scheme: crate::types::GitAuthScheme::GitlabPrivateToken,
                                 credential_expires_at: None,
@@ -29717,7 +29708,10 @@ while [ ! -f '{}' ]; do sleep 0.01; done",
             let selected = initialize_command_test_store(&engine, &url, &bare);
             let bare = selected.layout.bare_path();
             let wt = selected.worktree_path(&AgentId::new("owner")).unwrap();
-            git(&bare, &["worktree", "add", wt.to_str().unwrap(), "feature"]);
+            git(
+                &bare,
+                &["worktree", "add", "--detach", wt.to_str().unwrap(), "feature"],
+            );
             let job = |proof: Option<String>| GitPushJob {
                 agent_id: AgentId::new("owner"),
                 repo_url: url.clone(),
@@ -29967,7 +29961,7 @@ while [ ! -f '{}' ]; do sleep 0.01; done",
                                     renewal_id,
                                     repo_url: forge.url(PUSH_TEST_REPO),
                                     verified_owner: test_command_owner(&forge.url(PUSH_TEST_REPO)),
-                                    probe_credential: Some(probe_token(TOKEN)),
+                                    probe_credential: None,
                                     git_token: TOKEN.into(),
                                     auth_scheme: crate::types::GitAuthScheme::GitlabPrivateToken,
                                     credential_expires_at: None,
@@ -30038,7 +30032,7 @@ while [ ! -f '{}' ]; do sleep 0.01; done",
                 agent_id: AgentId::new("push-owner"),
                 repo_url: url.clone(),
                 verified_owner: test_command_owner(&url),
-                probe_credential: Some(probe_token(TOKEN)),
+                probe_credential: None,
                 git_token: TOKEN.into(),
                 auth_scheme: Some(crate::types::GitAuthScheme::GitlabPrivateToken),
                 credential_expires_at: None,
