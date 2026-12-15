@@ -77,7 +77,7 @@ export async function recordRepositoryObservationsInTransaction(
       ),
     )
     .orderBy(remotes.id)
-    .for("no key update", { noWait: options.noWait ?? false });
+    .for("no key update", options.noWait ? { noWait: true } : undefined);
 
   await assertFresh?.(tx);
   let count = 0;
@@ -124,7 +124,7 @@ export async function readTaskPinnedRepository(
   options: { lock?: "share" | "nowait" } = {},
 ): Promise<PinnedRepository | null> {
   const { accountId, projectId, taskId } = target;
-  const lockOptions = { noWait: options.lock === "nowait" };
+  const lockOptions = options.lock === "nowait" ? ({ noWait: true } as const) : undefined;
   const taskQuery = db
     .select({ remoteId: tasks.remoteId })
     .from(tasks)
