@@ -1083,7 +1083,12 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
                             membership_denials,
                             vec![&serde_json::json!({
                                 "denied":"membership_expired","repoId":"17",
-                                "membershipExpiresAt":"2020-12-01T00:00:00Z"
+                                "membershipExpiresAt":"2020-12-01T00:00:00Z",
+                                "repositoryObservation": {
+                                    "gitProvider":"gitlab",
+                                    "repoId":"17",
+                                    "repoUrl":"https://gitlab.example/team/repo",
+                                },
                             })]
                         );
                     } else {
