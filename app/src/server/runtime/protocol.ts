@@ -1118,17 +1118,23 @@ const providerOperationValueSchemas = {
     })
     .strict(),
   verifyGitPatRepository: z.union([
-    z.strictObject({
-      gitProvider: z.enum(["github", "gitlab"]),
-      repoId: forgeWireIdSchema,
-      repoUrl: z.string().min(1).max(4096),
-      owner: z.strictObject({
-        userId: forgeWireIdSchema,
-        login: z.string().min(1).max(256),
-        email: z.string().nullable(),
-      }),
-      expiresAt: z.iso.datetime().nullable(),
-    }),
+    z
+      .strictObject({
+        gitProvider: z.enum(["github", "gitlab"]),
+        repoId: forgeWireIdSchema,
+        repoUrl: z.string().min(1).max(4096),
+        owner: z.strictObject({
+          userId: forgeWireIdSchema,
+          login: z.string().min(1).max(256),
+          email: z.string().nullable(),
+        }),
+        expiresAt: z.iso.datetime().nullable(),
+        membershipExpiresAt: z.iso.datetime().nullable(),
+      })
+      .refine(
+        (proof) => proof.gitProvider === "gitlab" || proof.membershipExpiresAt === null,
+        "GitHub membership expiry must be null",
+      ),
     z.strictObject({
       denied: z.enum([
         "credential_rejected",
