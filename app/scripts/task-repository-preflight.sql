@@ -152,9 +152,13 @@ git_owners AS (
   SELECT o.*, t.project_id
   FROM owners o
   JOIN tasks t ON t.id = o.task_id
+  JOIN projects project ON project.id = t.project_id
   LEFT JOIN agents a ON a.id::text = o.agent_id AND a.task_id = o.task_id
   LEFT JOIN roles role ON role.id = a.role_id
-  WHERE t.remote_id IS NOT NULL OR t.code_target IS NOT NULL OR t.delivery_code = 'required'
+  WHERE t.remote_id IS NOT NULL OR t.code_target IS NOT NULL
+    OR (t.delivery_code = 'required' AND (
+      project.repo_url IS NOT NULL OR EXISTS (
+        SELECT 1 FROM project_git_remotes r WHERE r.project_id = t.project_id)))
     OR a.execution_repo->>'kind' = 'git' OR o.reason = 'base_branch_provision'
     OR o.credential_root_id IS NOT NULL OR o.witness_command_id IS NOT NULL
     OR jsonb_typeof(o.recipe #> '{launch,gitConfig}') = 'object'
@@ -163,7 +167,9 @@ git_owners AS (
     -- Later manager wakes can omit the frozen list from their own payload.
     OR (a.source = 'runtime' AND NOT role.is_validator AND t.kind = 'manager'
       AND t.workflow_id IS NOT NULL AND a.wire_name = 'coordinator' AND (
-        EXISTS (SELECT 1 FROM linked_hosts h WHERE h.project_id = t.project_id)
+        (o.recipe->'firstStartLinkedRepos' IS DISTINCT FROM '[]'::jsonb
+          AND o.recipe #> '{launch,linkedRepos}' IS DISTINCT FROM '[]'::jsonb
+          AND EXISTS (SELECT 1 FROM linked_hosts h WHERE h.project_id = t.project_id))
         OR EXISTS (SELECT 1 FROM task_effects captured WHERE captured.task_id = t.id
           AND captured.agent_id = o.agent_id AND captured.effect_kind = 'runtime_spawn'
           AND (captured.payload @? '$.firstStartLinkedRepos[0]'
@@ -190,6 +196,9 @@ blockers AS (
     AND canonical.effect_kind = 'runtime_spawn' AND canonical.payload->>'firstStart' = 'true'
   LEFT JOIN events original ON COALESCE(canonical.origin_key, o.origin_key) = 'lifecycle:' || original.id
     AND original.task_id = o.task_id AND original.lifecycle_subject_kind = 'task'
+    AND (o.recipe->>'firstStart' = 'true' OR canonical.id IS NOT NULL)
+    AND original.event_type IN ('TaskPlanningStarted','TaskExecutionStarted')
+    AND original.payload->>'cycle' = o.origin_cycle::text
     AND original.dedupe_key LIKE 'task-first-start:%'
   LEFT JOIN pending_agent_inputs assignment ON assignment.task_id = o.task_id
     AND assignment.target_agent_id::text = o.agent_id AND assignment.kind = 'task_assignment'

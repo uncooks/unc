@@ -565,7 +565,7 @@ export async function repositoryPreflight(session: PostgresSession) {
     fork_batches: number;
     missing_bases: number;
     execution_continuations: number;
-    execution_blockers: Array<{
+    execution_blockers: {
       reason: string;
       task_id: string;
       owner_id: string;
@@ -576,7 +576,7 @@ export async function repositoryPreflight(session: PostgresSession) {
       credential_root_id: string | null;
       witness_command_id: string | null;
       assignment_input_id: string | null;
-    }>;
+    }[];
   }>(readFileSync("scripts/task-repository-preflight.sql", "utf8"));
   if (!counts) throw new Error("Missing preflight counts");
   return counts;
