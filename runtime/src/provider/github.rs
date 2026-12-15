@@ -369,7 +369,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                 json!({"repoId":repo_id,"login":owner.as_ref().and_then(|v|v["login"].as_str()),"email":owner.as_ref().and_then(|v|v["email"].as_str())}),
             )
         }
-        CheckBranch { branch } => {
+        CheckBranch { branch, .. } => {
             let response = t
                 .request(
                     Method::GET,
@@ -437,7 +437,12 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             res.check()?;
             Ok(Value::Null)
         }
-        ListRepoFiles { r#ref } => {
+        ListRepoFiles { r#ref, .. } => {
+            let r#ref = if bound.is_some() {
+                format!("refs/heads/{}", r#ref)
+            } else {
+                r#ref
+            };
             let sha = resolve(t, &r#ref).await?;
             let data = t
                 .get(

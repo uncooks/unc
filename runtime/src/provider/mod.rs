@@ -202,6 +202,14 @@ async fn bind_operation(
             expected_repository_id: Some(expected),
             ..
         }
+        | CheckBranch {
+            expected_repository_id: Some(expected),
+            ..
+        }
+        | ListRepoFiles {
+            expected_repository_id: Some(expected),
+            ..
+        }
         | BranchRules {
             expected_repository_id: Some(expected),
             ..
