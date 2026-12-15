@@ -20,7 +20,22 @@ import {
   ForgeAutomationChoicesError,
 } from "@/lib/forge-automation";
 import type { AppDb } from "@/server/db/client";
-import { members, projects, runtimes, users, workflows } from "@/server/db/schema";
+import {
+  members,
+  projectGitRemotes,
+  projects,
+  runtimes,
+  users,
+  workflows,
+} from "@/server/db/schema";
+import { dbNow } from "@/server/db/sql-clock";
+import { digest } from "@/server/git/legacy-authority";
+import {
+  lockRemoteCoverage,
+  remoteConnections,
+  type RemoteRef,
+} from "@/server/git/remote-connection";
+import { lockAccountNotDeleting } from "@/server/db/account-deletion-authority";
 import type { Tx } from "@/server/task-state/tx";
 import { projectRepoSelection } from "@/server/engine/repo";
 import { resolveProjectConnections, resolveProjectRepositoryId } from "@/server/git/connection";
@@ -39,7 +54,16 @@ import {
   discoverForgeLoopAdoptions,
   rebindForgeTaskChannels,
 } from "./connection-migration";
-import { forgeConnectionKey, forgeHostSchema } from "./contracts";
+import { forgeConnectionKey, forgeHostSchema, type ForgeRemoteAuthority } from "./contracts";
+import {
+  isForgeRemoteActivated,
+  lockForgeRemoteMember,
+  lockForgeRemoteTargets,
+  prepareForgeRemoteAuthority,
+  readForgeRemote,
+  revalidateForgeRemoteAuthority,
+} from "./remote-authority";
+import { withForgeRemotePublication } from "./remote-publication";
 
 export const connectForgeAutomationInput = forgeAutomationChoicesSchema.extend({
   projectId: z.string().min(1),
@@ -219,7 +243,7 @@ export async function getForgeAutomationStatus(db: AppDb, projectId: string) {
   };
 }
 export async function forgeAutomationOptions(
-  db: AppDb,
+  db: AppDb | Tx,
   projectId: string,
   accountId: string,
   actorUserId: string,
@@ -420,4 +444,223 @@ export interface ForgeAutomationRuntimeSummary {
   codeWorkflow: string;
   conversationWorkflow: string;
   runAs: string;
+}
+
+export const remoteForgeAutomationRefInput = z.strictObject({
+  accountId: z.string().min(1).max(1024),
+  projectId: z.string().min(1).max(1024),
+  remoteId: z.string().min(1).max(1024),
+});
+export const disconnectRemoteForgeAutomationInput = remoteForgeAutomationRefInput.extend({
+  expectedEpoch: z.string().min(1).max(1024),
+});
+export const connectRemoteForgeAutomationInput = disconnectRemoteForgeAutomationInput.extend({
+  ...forgeAutomationChoicesSchema.shape,
+  expectedAuthorityVersion: z.string().regex(/^[a-f0-9]{64}$/),
+  expectedChoices: storedForgeAutomationChoicesSchema.optional(),
+});
+
+function authorityVersion(frozen: ForgeRemoteAuthority): string {
+  return digest([frozen.anchor, frozen.config, frozen.activationEpoch]);
+}
+
+async function requireForgeSettingsMember(tx: Tx, ref: RemoteRef, userId: string, admin = false) {
+  if (!(await lockForgeRemoteMember(tx, ref.accountId, userId, admin)))
+    throw new TRPCError({ code: "FORBIDDEN" });
+}
+
+function remoteForgeChanged(): never {
+  throw new TRPCError({
+    code: "CONFLICT",
+    message: "Repository or automation changed. Reload and retry.",
+  });
+}
+
+/** Staged member-safe projection. No outbound operation or credential witness is exposed. */
+export function getRemoteForgeAutomationStatus(db: AppDb, ref: RemoteRef, actorUserId: string) {
+  return db.transaction(
+    async (tx) => {
+      await lockAccountNotDeleting(tx, ref.accountId);
+      await requireForgeSettingsMember(tx, ref, actorUserId);
+      const row = await readForgeRemote(tx, ref);
+      if (!row) throw new TRPCError({ code: "NOT_FOUND" });
+      const frozen = await prepareForgeRemoteAuthority(tx, ref);
+      const [connection] = await remoteConnections(tx, [ref]);
+      const choices = forgeAutomationSchema.safeParse(row.forgeAutomation).data ?? null;
+      const applicable = frozen !== null && isForgeRemoteActivated(row, frozen);
+      const invalidFields =
+        choices && applicable ? await forgeAutomationChoiceErrors(tx, ref.projectId, choices) : {};
+      return {
+        status: {
+          epoch: row.activationEpoch,
+          authorityVersion: frozen ? authorityVersion(frozen) : null,
+          ready: frozen !== null,
+          state: choices
+            ? applicable
+              ? Object.keys(invalidFields).length
+                ? ("invalid" as const)
+                : ("configured" as const)
+              : ("suspended" as const)
+            : ("unconfigured" as const),
+          connectionKey: frozen ? forgeConnectionKey(frozen.provider, frozen.config) : null,
+          host: new URL(row.origin).host,
+          repositoryId: row.forgeRepoId,
+          repositoryPath: parseGitLabRepoUrl(row.repoUrl).projectPath,
+          connectionLabel: connection?.label ?? "No connection",
+          invalidFields,
+          choices,
+        },
+        options: await forgeAutomationOptions(tx, ref.projectId, ref.accountId, actorUserId),
+      };
+    },
+    { isolationLevel: "repeatable read" },
+  );
+}
+
+function exactAutomationRemote(ref: RemoteRef, epoch: string) {
+  return and(
+    eq(projectGitRemotes.accountId, ref.accountId),
+    eq(projectGitRemotes.projectId, ref.projectId),
+    eq(projectGitRemotes.id, ref.remoteId),
+    eq(projectGitRemotes.state, "attached"),
+    eq(projectGitRemotes.forgeAutomationEpoch, epoch),
+  );
+}
+
+/** Explicit Connect/Change: save only this activation, in the seed publication transaction. */
+export function connectRemoteForgeAutomation(
+  db: AppDb,
+  raw: z.input<typeof connectRemoteForgeAutomationInput>,
+  actorUserId: string,
+) {
+  const input = connectRemoteForgeAutomationInput.parse(raw);
+  const { accountId, projectId, remoteId } = input;
+  const ref = { accountId, projectId, remoteId };
+  return withRoutingMetadataRetry(() =>
+    db.transaction(async (tx) => {
+      await lockRemoteCoverage(tx, accountId, () =>
+        requireForgeSettingsMember(tx, ref, actorUserId, true),
+      );
+      const frozen = await prepareForgeRemoteAuthority(tx, ref);
+      if (!frozen) remoteForgeChanged();
+      if (
+        frozen.activationEpoch !== input.expectedEpoch ||
+        authorityVersion(frozen) !== input.expectedAuthorityVersion
+      )
+        remoteForgeChanged();
+      const connectionKey = forgeConnectionKey(frozen.provider, frozen.config);
+      const choices = forgeAutomationSchema.parse({
+        runtimeId: input.runtimeId,
+        implementWorkflowId: input.implementWorkflowId,
+        converseWorkflowId: input.converseWorkflowId,
+        runAsUserId: input.runAsUserId,
+        provider: frozen.provider,
+        connectionKey,
+        host: frozen.repository.host,
+        repositoryId: frozen.repository.id,
+      });
+      const target = {
+        projectId,
+        createdBy: input.runAsUserId,
+        connection: { accountId, provider: frozen.provider, connectionKey },
+        remoteAuthority: frozen,
+      };
+      const migration = {
+        projectId,
+        provider: frozen.provider,
+        repository: frozen.repository,
+        connectionKey,
+        remote: frozen,
+      };
+      const adoptions = await discoverForgeLoopAdoptions(tx, migration);
+      await prepareLoopSeed(tx, target, {
+        projectRowLock: "no key update",
+        principals: adoptions.flatMap(({ runAsUserId }) => (runAsUserId ? [runAsUserId] : [])),
+      });
+      const row = await readForgeRemote(tx, ref);
+      if (!row || row.activationEpoch !== input.expectedEpoch) remoteForgeChanged();
+      const saved = forgeAutomationSchema.safeParse(row.forgeAutomation).data;
+      const applicable = isForgeRemoteActivated(row, frozen);
+      if (
+        input.expectedChoices &&
+        (!saved || !sameForgeAutomationChoices(saved, input.expectedChoices))
+      )
+        remoteForgeChanged();
+      const changingChoices = !!saved && !sameForgeAutomationChoices(saved, choices);
+      if (applicable && changingChoices && !input.expectedChoices)
+        refuse("Automation is already configured. Reopen Change to edit its defaults.");
+
+      for (const id of [...new Set([input.implementWorkflowId, input.converseWorkflowId])].sort())
+        await lockWorkflowForKind(tx, id, "share");
+      const runtime = await lockRuntimeForRouting(tx, {
+        runtimeId: input.runtimeId,
+        projectId,
+        accountId,
+        actorUserId,
+        creatorUserId: input.runAsUserId,
+      });
+      if (runtime.kind === "blocked") refuseChoices({ runtime: dispatchMessage(runtime.reason) });
+      const invalid = await forgeAutomationChoiceErrors(tx, projectId, choices);
+      if (Object.keys(invalid).length) refuseChoices(invalid);
+      if (!(await revalidateForgeRemoteAuthority(tx, frozen, { activation: "epoch" })))
+        remoteForgeChanged();
+
+      const activationEpoch = randomUUID();
+      const [updated] = await tx
+        .update(projectGitRemotes)
+        .set({
+          forgeAutomation: choices,
+          forgeAutomationEpoch: activationEpoch,
+          updatedAt: dbNow(),
+        })
+        .where(exactAutomationRemote(ref, input.expectedEpoch))
+        .returning({ id: projectGitRemotes.id });
+      if (!updated) remoteForgeChanged();
+      const active = { ...frozen, activationEpoch };
+      await withForgeRemotePublication(tx, active, async () => {
+        await adoptForgeLoops(tx, {
+          ...migration,
+          config: active.config,
+          createdBy: actorUserId,
+          adoptions,
+        });
+        const seedTarget = {
+          ...target,
+          remoteAuthority: active,
+          refreshUntouched: changingChoices,
+        };
+        await seedLoopsForBinding(tx, seedTarget);
+        await rebindForgeTaskChannels(tx, { ...migration, accountId, frozen: active });
+      });
+      return { configured: true as const, epoch: activationEpoch };
+    }),
+  );
+}
+
+/** Suspended activations disconnect without obtaining or replacing a credential. */
+export function disconnectRemoteForgeAutomation(
+  db: AppDb,
+  raw: z.input<typeof disconnectRemoteForgeAutomationInput>,
+  actorUserId: string,
+) {
+  const input = disconnectRemoteForgeAutomationInput.parse(raw);
+  return withRoutingMetadataRetry(() =>
+    db.transaction(async (tx) => {
+      await lockRemoteCoverage(tx, input.accountId, () =>
+        requireForgeSettingsMember(tx, input, actorUserId, true),
+      );
+      await lockForgeRemoteTargets(tx, [input], { write: true });
+      const row = await readForgeRemote(tx, input);
+      if (!row || row.activationEpoch !== input.expectedEpoch) remoteForgeChanged();
+      if (!row.forgeAutomation) return { disconnected: true as const, epoch: row.activationEpoch };
+      const epoch = randomUUID();
+      const [updated] = await tx
+        .update(projectGitRemotes)
+        .set({ forgeAutomation: null, forgeAutomationEpoch: epoch, updatedAt: dbNow() })
+        .where(exactAutomationRemote(input, input.expectedEpoch))
+        .returning({ id: projectGitRemotes.id });
+      if (!updated) remoteForgeChanged();
+      return { disconnected: true as const, epoch };
+    }),
+  );
 }

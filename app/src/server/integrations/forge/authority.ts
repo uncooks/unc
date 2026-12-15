@@ -3,6 +3,7 @@ import { readNormalWorkProjectOwner } from "@/server/db/normal-work-authority";
 import { acquireRowLocks } from "@/server/db/row-lock-busy";
 import { isDeepStrictEqual } from "node:util";
 import { verifyForgeSendEvidence } from "./send-evidence";
+import { checkForgeRemotePublication } from "./remote-publication";
 import type { JsonValue } from "@/lib/json-value";
 import { and, asc, eq, inArray, type SQL } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
@@ -34,6 +35,7 @@ import {
 } from "../routing/registry";
 import {
   forgeSubscriptionConfigSchema,
+  forgeRemoteSubscriptionConfigSchema,
   forgeSubscriptionConnection,
   forgeHostSchema,
   forgeAuthorityKind,
@@ -661,7 +663,7 @@ export function createForgeRepositoryAuthority(provider: ForgeProvider): Authori
     readSubscriptionInvalidReasons(db, subscriptions) {
       return readForgeSubscriptionInvalidReasons(db, subscriptions, provider);
     },
-    configSchema: forgeSubscriptionConfigSchema,
+    configSchema: forgeRemoteSubscriptionConfigSchema,
     async listConnections(db, input) {
       const [project] = await db
         .select(connectionProjectSelection())
@@ -780,6 +782,8 @@ export function createForgeRepositoryAuthority(provider: ForgeProvider): Authori
         : { refused: "forge_automation_not_configured" };
     },
     async validateSubscriptionConfig(tx, input) {
+      const staged = checkForgeRemotePublication(tx, provider, input);
+      if (staged) return staged;
       const config = forgeSubscriptionConfigSchema.safeParse(input.config);
       if (!config.success) return { refused: "invalid_authority_config" };
       const [repositoryProject] = await tx
@@ -852,7 +856,7 @@ export function createForgeRepositoryAuthority(provider: ForgeProvider): Authori
       return { ok: true, normalized: config.data, connectionKey: key };
     },
     redactConfig(config) {
-      return forgeSubscriptionConfigSchema.safeParse(config).data ?? {};
+      return forgeRemoteSubscriptionConfigSchema.safeParse(config).data ?? {};
     },
     async testMatchAuthority(tx, input) {
       const config = forgeSubscriptionConfigSchema.safeParse(input.config);

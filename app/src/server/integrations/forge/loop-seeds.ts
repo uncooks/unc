@@ -16,9 +16,13 @@ import {
   parseForgeConnectionKey,
   forgeConnectionKey,
   type ForgeProvider,
+  type ForgeRemoteAuthority,
 } from "./contracts";
 import { freezeForgeConnection, revalidateForgeConnection } from "./authority";
+import { forgeRemoteRef, isForgeRemoteActivated, readForgeRemote } from "./remote-authority";
+import { withForgeRemotePublication } from "./remote-publication";
 import { forgeSeedDefinitions } from "./seed-definitions";
+import type { SeedTarget } from "../routing/registry";
 
 /** Advance whenever the authored Forge seed set changes. */
 export const FORGE_SEED_CATALOG_VERSION = 8;
@@ -26,7 +30,38 @@ export const FORGE_SEED_CATALOG_VERSION = 8;
 export function createForgeSeedLoops(
   provider: ForgeProvider,
 ): NonNullable<IntegrationProvider["seedLoops"]> {
-  return async (tx, target) => {
+  return async (tx, target: SeedTarget & { remoteAuthority?: ForgeRemoteAuthority }) => {
+    const remote = target.remoteAuthority;
+    if (remote) {
+      const ref = forgeRemoteRef(remote);
+      if (
+        remote.provider !== provider ||
+        ref.accountId !== target.connection.accountId ||
+        ref.projectId !== target.projectId ||
+        forgeConnectionKey(provider, remote.config) !== target.connection.connectionKey
+      )
+        return "deferred";
+      const row = await readForgeRemote(tx, ref);
+      if (!row?.forgeAutomation || !isForgeRemoteActivated(row, remote)) return "deferred";
+      const choices = row.forgeAutomation;
+      if (choices.runAsUserId !== target.createdBy) return "deferred";
+      await withForgeRemotePublication(tx, remote, () =>
+        seedProjectLoopCatalog(
+          tx,
+          forgeSeedDefinitions(
+            provider,
+            { id: ref.projectId },
+            choices,
+            remote.repository,
+            remote.config,
+            target.connection.connectionKey,
+            target.refreshUntouched,
+          ),
+          choices.runAsUserId,
+        ),
+      );
+      return "published";
+    }
     const config = parseForgeConnectionKey(provider, target.connection.connectionKey);
     const [project] = await tx
       .select({ ...projectRepoSelection(), forgeAutomation: projects.forgeAutomation })
