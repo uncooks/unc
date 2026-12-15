@@ -184,6 +184,8 @@ interface DeadlineOptions {
   resultFeatures?: ("missing_commit" | "component_detail")[];
   /** Read-only reconciliation cannot borrow an effect lease for provider mutation. */
   readOnly?: boolean;
+  /** Historical links fall back to text instead of waiting for dispatch admission. */
+  historicalRead?: true;
   /** Internal existing-journal lease; provenance is revalidated beside the actual socket. */
   dispatchLease?: ProviderDispatchLease;
   deadlineAt?: number;
@@ -468,6 +470,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
               ...common,
               anchor: remote,
               setupActor: this.snapshot.setupActor,
+              historicalRead: options.historicalRead,
               kid: credential.envelope.kid,
               expiresAt: credential.expiresAt?.getTime() ?? null,
             })
@@ -1776,6 +1779,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
     runtime: z.strictObject({ id: z.string() }),
     anchor: z.lazy(() => remoteAnchorSchema),
     setupActor: setupActorSchema.optional(),
+    historicalRead: z.literal(true).optional(),
     kid: z.string(),
     expiresAt: z.number().nullable(),
     op: providerOperationSchema,
@@ -1784,7 +1788,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
   }),
   async (
     { db, authority },
-    { runtime, anchor, setupActor, kid, expiresAt, op, deadlineAt, nonWaiting },
+    { runtime, anchor, setupActor, historicalRead, kid, expiresAt, op, deadlineAt, nonWaiting },
     dispatch,
   ) => {
     if (!dispatch) return;
@@ -1796,11 +1800,16 @@ const remoteDispatchPolicy = defineDispatchPolicy(
       (send) =>
         withLockSite("remote provider dispatch", () =>
           db.transaction(async (tx) => {
-            await lockRemoteCoverage(tx, anchor.accountId, async () => {
-              if (setupActor) await lockSetupDispatch(tx, anchor.accountId, setupActor);
-              await lockRuntimeAuthorityGates(tx, [runtime.id], "share", { noWait: true });
-              await authority.assertHeld(tx);
-            });
+            await lockRemoteCoverage(
+              tx,
+              anchor.accountId,
+              async () => {
+                if (setupActor) await lockSetupDispatch(tx, anchor.accountId, setupActor);
+                await lockRuntimeAuthorityGates(tx, [runtime.id], "share", { noWait: true });
+                await authority.assertHeld(tx);
+              },
+              historicalRead,
+            );
             await assertProviderRuntime(tx, runtime, anchor.accountId);
             const [key] = await tx
               .select({
@@ -1823,7 +1832,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
           }),
         ),
       dispatch,
-      nonWaiting,
+      historicalRead ?? nonWaiting,
     );
   },
 );
