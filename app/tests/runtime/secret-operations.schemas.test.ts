@@ -9,6 +9,8 @@ import {
   providerOperationSchema,
   providerOpErrorSchema,
   providerOpResultSchemas,
+  providerOperationCapability,
+  REPOSITORY_BOUND_BRANCHES_CAPABILITY,
   RUNTIME_PROTOCOL_VERSION,
   RUNTIME_SIGNAL_EXECUTION_IDENTITY,
   RUNTIME_SIGNAL_PROJECTION_STREAM,
@@ -660,6 +662,31 @@ describe("secret-consuming runtime operation schemas", () => {
     ).toBe(false);
     expect(runtimeCommandBodySchema.safeParse({ ...command, deadlineMs: -1 }).success).toBe(false);
   });
+
+  it.each([samples.checkBranch[0], samples.pushBranch[0]])(
+    "keeps $type legacy omission distinct from an explicit repository ID",
+    (op) => {
+      const command = providerCommand(op);
+      expect(runtimeCommandBodySchema.parse(command)).toEqual(command);
+      expect(providerOperationCapability(op)).toBeUndefined();
+
+      const bound = { ...op, expectedRepositoryId: "12345678901234567890" };
+      expect(runtimeCommandBodySchema.parse({ ...command, op: bound })).toEqual({
+        ...command,
+        op: bound,
+      });
+      expect(providerOperationCapability(bound)).toBe(REPOSITORY_BOUND_BRANCHES_CAPABILITY);
+
+      for (const id of [null, 1, "", "0", "01", "-1", "1\n", "1".repeat(21)]) {
+        expect(
+          runtimeCommandBodySchema.safeParse({
+            ...command,
+            op: { ...op, expectedRepositoryId: id },
+          }).success,
+        ).toBe(false);
+      }
+    },
+  );
 
   it("validates OAuth refresh envelopes and bounded result classes", () => {
     const accessToken = {
