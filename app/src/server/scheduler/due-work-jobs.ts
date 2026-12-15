@@ -4,7 +4,7 @@ import { runtimeEffectDueSql } from "./runtime-probes";
 import { pendingInputCancellationDeadlineSql } from "@/server/engine/pending-input-cancellations";
 import {
   taskRepositoryExecutionEnabled,
-  taskRepositoryLaunchAllowedSql,
+  taskRowRepositoryLaunchAllowedSql,
 } from "@/server/git/task-repository";
 import {
   runUncCloudCapabilities,
@@ -819,19 +819,15 @@ export function runtimeDueWorkArmsSql(
       WHERE a.runtime_id = ${runtimeId}
         AND a.state IN ('errored','unknown')
         AND a.retry_not_before IS NOT NULL AND a.retry_not_before <= ${clock}
-        AND ${taskRepositoryLaunchAllowedSql(sql`a.task_id`)}
         AND a.error_type IS DISTINCT FROM 'execution_repo_invalidated'
         AND a.error_type IS DISTINCT FROM 'nudge_loop'
         AND (a.stop_reason IS DISTINCT FROM 'retired' OR a.intentional_stop_at IS NULL)
         AND (a.validator_recycle_token IS NULL OR a.validator_recycle_stop_confirmed_at IS NOT NULL)
         AND (SELECT s.phase IN ('plan','execute','assess')
           FROM task_states s WHERE s.task_id = a.task_id) IS TRUE
-        AND ${isRetryEnabledSql(
-          "a",
-          quotaAutoResumeForProjectSql(
-            sql`(SELECT t.project_id FROM tasks t WHERE t.id = a.task_id)`,
-          ),
-        )}
+        AND (SELECT ${taskRowRepositoryLaunchAllowedSql(sql`t`)}
+          AND ${isRetryEnabledSql("a", quotaAutoResumeForProjectSql(sql`t.project_id`))}
+          FROM tasks t WHERE t.id = a.task_id) IS TRUE
       ORDER BY a.retry_not_before LIMIT 1
     ), false)
 `,
@@ -841,7 +837,7 @@ export function runtimeDueWorkArmsSql(
       SELECT true FROM tasks routed_task
       WHERE routed_task.auto_start_requested_at IS NOT NULL
         AND routed_task.runtime_id = ${runtimeId}
-        AND ${taskRepositoryLaunchAllowedSql(sql`routed_task.id`)}
+        AND ${taskRowRepositoryLaunchAllowedSql(sql`routed_task`)}
         AND (SELECT routed_state.phase = 'setup' FROM task_states routed_state
           WHERE routed_state.task_id = routed_task.id) IS TRUE
         AND (SELECT ${
