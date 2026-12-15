@@ -56,6 +56,7 @@ import {
   isEphemeralRuntimeTelemetrySignal,
   describeInvalidRuntimeFrame,
   parseInboundFromRuntime,
+  repositoryHookCapability,
   RUNTIME_PROTOCOL_VERSION,
   serializeControlPlaneMessage,
   serializeHandshakeAck,
@@ -2303,9 +2304,14 @@ export async function sendCommandWithAckLocal(
     );
   }
   const capabilities = capabilitiesBySocket.get(ws);
-  for (const requiredCapability of typeof requiredCapabilities === "string"
-    ? [requiredCapabilities]
-    : (requiredCapabilities ?? [])) {
+  const required = new Set(
+    typeof requiredCapabilities === "string" ? [requiredCapabilities] : requiredCapabilities,
+  );
+  // Derive the gate from the command at the socket owner, including relay sends.
+  const hookCapability =
+    message.command.type === "ProviderOp" && repositoryHookCapability(message.command.op);
+  if (hookCapability) required.add(hookCapability);
+  for (const requiredCapability of required) {
     if (!capabilities?.has(requiredCapability)) {
       throw new CommandNotDispatchedError(
         `Runtime ${runtimeId} connection does not support required capability: ${requiredCapability}`,

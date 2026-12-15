@@ -9,6 +9,9 @@ import {
   providerOperationSchema,
   providerOpErrorSchema,
   providerOpResultSchemas,
+  HOOK_CALLBACK_MISMATCH,
+  REPOSITORY_BOUND_HOOKS_CAPABILITY,
+  repositoryHookCapability,
   RUNTIME_PROTOCOL_VERSION,
   RUNTIME_SIGNAL_EXECUTION_IDENTITY,
   RUNTIME_SIGNAL_PROJECTION_STREAM,
@@ -978,7 +981,65 @@ describe("credential failure and fork capture protocol", () => {
   });
 });
 
-describe("webhook deletion protocol", () => {
+describe("repository-bound webhook protocol", () => {
+  const url = "https://unc.example.test/api/webhooks/project/remote";
+
+  it.each([
+    samples.registerWebhook[0],
+    samples.findWebhookRegistration[0],
+    samples.updateWebhookEvents[0],
+    samples.deleteWebhook[0],
+  ])("validates the repository ID and gates only the bound $type", (legacy) => {
+    const op = {
+      ...legacy,
+      expectedRepositoryId: "12345678901234567890",
+      ...(legacy.type === "deleteWebhook" ? { url } : {}),
+    };
+    expect(providerOperationSchema.parse(op)).toEqual(op);
+    expect(repositoryHookCapability(providerOperationSchema.parse(op))).toBe(
+      REPOSITORY_BOUND_HOOKS_CAPABILITY,
+    );
+    expect(providerOperationSchema.parse(legacy)).toEqual(legacy);
+    expect(repositoryHookCapability(legacy)).toBeUndefined();
+    for (const id of ["", "0", "01", "-1", "1/path", "1\n", "1".repeat(21), 1, null])
+      expect(providerOperationSchema.safeParse({ ...op, expectedRepositoryId: id }).success).toBe(
+        false,
+      );
+  });
+
+  it("requires the frozen callback for bound deletes", () => {
+    for (const callback of [undefined, null, "", "not a URL"])
+      expect(
+        runtimeCommandBodySchema.safeParse({
+          type: "ProviderOp",
+          provider: "github",
+          repoUrl: "https://github.com/o/r",
+          token: TEST_SEALED_ENVELOPE,
+          authScheme: "github_token",
+          deadlineMs: 10000,
+          op: {
+            ...samples.deleteWebhook[0],
+            expectedRepositoryId: "7",
+            url: callback,
+          },
+        }).success,
+      ).toBe(false);
+  });
+
+  it("preserves stable manual outcomes and distinguishes pre-mutation timeouts", () => {
+    for (const error of [
+      { class: "invalid", message: HOOK_CALLBACK_MISMATCH, unsent: true },
+      { class: "invalid", message: HOOK_CALLBACK_MISMATCH },
+      { class: "deadline", message: "Repository binding deadline elapsed", unsent: true },
+      { class: "ambiguous", message: "Hook mutation outcome is unconfirmed" },
+    ]) {
+      const result = { ok: false, error };
+      expect(providerOpResultSchemas.registerWebhook.parse(result)).toEqual(result);
+      expect(providerOpResultSchemas.updateWebhookEvents.parse(result)).toEqual(result);
+      expect(providerOpResultSchemas.deleteWebhook.parse(result)).toEqual(result);
+    }
+  });
+
   it("accepts legacy null and the provider's missing-hook marker", () => {
     for (const value of [null, {}, { notFound: true }, { notFound: false }])
       expect(providerOpResultSchemas.deleteWebhook.parse({ ok: true, value })).toEqual({

@@ -9130,6 +9130,266 @@ async fn remote_evidence_rejects_archived_apps_and_replaced_paths() {
     server.abort();
 }
 
+const BOUND_HOOK_CALLBACK: &str = "https://control.example/webhook";
+
+#[tokio::test]
+async fn bound_hooks_verify_repository_and_callback_before_writing() {
+    for (provider, mutable, numeric, update) in [
+        (
+            GitProviderKind::Github,
+            "/repos/o/r",
+            "/repositories/8",
+            "PATCH",
+        ),
+        (
+            GitProviderKind::Gitlab,
+            "/api/v4/projects/g%2Fp",
+            "/api/v4/projects/8",
+            "PUT",
+        ),
+    ] {
+        for (forge_id, callback, status) in [
+            (9, BOUND_HOOK_CALLBACK, 200),
+            (8, "https://control.example/sibling", 200),
+            (8, BOUND_HOOK_CALLBACK, 200),
+            (8, BOUND_HOOK_CALLBACK, 404),
+        ] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let history = seen.clone();
+            let (t, task) = fake(provider, move |e| {
+                let result = match (e.method.as_str(), e.uri.as_str()) {
+                    ("GET", path) if path == mutable => response(200, json!({"id":forge_id})),
+                    ("GET", path) if path == format!("{numeric}/hooks/17") => {
+                        let hook = match provider {
+                            GitProviderKind::Github => json!({
+                                "id":17, "config":{"url":callback},
+                                "url":"https://api.github.com/repos/o/r/hooks/17"
+                            }),
+                            GitProviderKind::Gitlab => json!({"id":17,"url":callback}),
+                        };
+                        response(200, hook)
+                    }
+                    ("POST", path) if path == format!("{numeric}/hooks") => {
+                        response(200, json!({"id":17}))
+                    }
+                    ("DELETE", path) if path == format!("{numeric}/hooks/17") => {
+                        response(status, json!({}))
+                    }
+                    (verb, path) if verb == update && path == format!("{numeric}/hooks/17") => {
+                        if provider == GitProviderKind::Gitlab {
+                            assert_eq!(e.body["url"], BOUND_HOOK_CALLBACK);
+                            assert_eq!(e.body["token"], "fixture-hook-secret");
+                        }
+                        response(200, json!({}))
+                    }
+                    _ => panic!("unexpected provider request: {} {}", e.method, e.uri),
+                };
+                history.lock().unwrap().push(e.method);
+                result
+            })
+            .await;
+            for (op, mutation) in [
+                (
+                    json!({"type":"registerWebhook","expectedRepositoryId":"8","webhookUrl":BOUND_HOOK_CALLBACK,"secret":"fixture-hook-secret"}),
+                    "POST",
+                ),
+                (
+                    json!({"type":"updateWebhookEvents","expectedRepositoryId":"8","webhookId":"17","webhookUrl":BOUND_HOOK_CALLBACK,"secret":"fixture-hook-secret"}),
+                    update,
+                ),
+                (
+                    json!({"type":"deleteWebhook","expectedRepositoryId":"8","webhookId":"17","url":BOUND_HOOK_CALLBACK}),
+                    "DELETE",
+                ),
+            ] {
+                let result = match provider {
+                    GitProviderKind::Github => gh(&t, op).await,
+                    GitProviderKind::Gitlab => gl(&t, op).await,
+                };
+                let methods = std::mem::take(&mut *seen.lock().unwrap());
+                if forge_id != 8 {
+                    assert_eq!(result.unwrap_err().class, "repository_identity_mismatch");
+                    assert_eq!(methods, ["GET"]);
+                } else if mutation == "POST" {
+                    assert_eq!(result.unwrap(), json!({"id":"17"}));
+                    assert_eq!(methods, ["GET", "POST"]);
+                } else if callback != BOUND_HOOK_CALLBACK {
+                    assert_eq!(result.unwrap_err().class, HOOK_CALLBACK_MISMATCH);
+                    assert_eq!(methods, ["GET", "GET"]);
+                } else {
+                    if mutation == "DELETE" && status == 404 {
+                        assert_eq!(result.unwrap_err().class, "ambiguous");
+                    } else {
+                        assert_eq!(result.unwrap(), Value::Null);
+                    }
+                    assert_eq!(methods, ["GET", "GET", mutation]);
+                }
+            }
+            task.abort();
+        }
+    }
+}
+
+async fn execute_gitlab_hook(t: &Transport, op: Value, deadline_ms: u64) -> Value {
+    execute(
+        GitProviderKind::Gitlab,
+        t.repository_url.as_str(),
+        "provider-test-pat".into(),
+        GitAuthScheme::GitlabPrivateToken,
+        deadline_ms,
+        Instant::now(),
+        serde_json::from_value(op).unwrap(),
+        Vec::new(),
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn bound_hooks_gitlab_disabled_update_distinguishes_callback_and_put_denials() {
+    for deny_read in [true, false] {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let history = events.clone();
+        let (t, task) = fake(GitProviderKind::Gitlab, move |e| {
+            history.lock().unwrap().push(e.method.clone());
+            match (e.method.as_str(), e.uri.as_str()) {
+                ("GET", "/api/v4/projects/g%2Fp") => response(200, json!({"id":8})),
+                ("GET", "/api/v4/projects/8/hooks/17") if !deny_read => {
+                    response(200, json!({"id":17,"url":BOUND_HOOK_CALLBACK}))
+                }
+                ("GET" | "PUT", "/api/v4/projects/8/hooks/17") => response(403, json!({})),
+                _ => panic!("unexpected provider request: {} {}", e.method, e.uri),
+            }
+        })
+        .await;
+        let op = json!({
+            "type":"updateWebhookEvents", "expectedRepositoryId":"8", "webhookId":"17",
+            "webhookUrl":BOUND_HOOK_CALLBACK, "secret":"stored-secret", "disabled":true
+        });
+        let result = execute_gitlab_hook(&t, op, 5000).await;
+        let error = &result["error"];
+        assert_eq!(error["class"], "forbidden");
+        assert_eq!(error["httpStatus"], 403);
+        if deny_read {
+            assert_eq!(error["unsent"], true);
+            assert_eq!(*events.lock().unwrap(), ["GET", "GET"]);
+        } else {
+            assert!(error.get("unsent").is_none());
+            assert_eq!(*events.lock().unwrap(), ["GET", "GET", "PUT"]);
+        }
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn bound_hooks_certify_only_definite_unsent_and_preserve_manual_marker() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let history = events.clone();
+    let (t, task) = fake(GitProviderKind::Gitlab, move |e| {
+        history.lock().unwrap().push(e.method.clone());
+        match (e.method.as_str(), e.uri.as_str()) {
+            ("GET", "/api/v4/projects/g%2Fp") => response(200, json!({"id":8})),
+            ("GET", "/api/v4/projects/8/hooks/17") => response(
+                200,
+                json!({"id":17,"url":"https://control.example/sibling"}),
+            ),
+            ("POST", "/api/v4/projects/8/hooks") => response(503, json!({})),
+            _ => panic!("unexpected provider request: {} {}", e.method, e.uri),
+        }
+    })
+    .await;
+    let delete = json!({"type":"deleteWebhook","expectedRepositoryId":"8","webhookId":"17","url":BOUND_HOOK_CALLBACK});
+    let mut missing_url = delete.clone();
+    missing_url.as_object_mut().unwrap().remove("url");
+    let invalid = execute_gitlab_hook(&t, missing_url, 5000).await;
+    assert_eq!(invalid["error"]["class"], "invalid");
+    assert_eq!(invalid["error"]["unsent"], true);
+    assert!(events.lock().unwrap().is_empty());
+
+    let expired = execute_gitlab_hook(&t, delete.clone(), 0).await;
+    assert_eq!(expired["error"]["class"], "deadline");
+    assert_eq!(expired["error"]["unsent"], true);
+    assert!(events.lock().unwrap().is_empty());
+
+    let mismatch = execute_gitlab_hook(&t, delete, 5000).await;
+    assert_eq!(mismatch["error"]["class"], "invalid");
+    assert_eq!(mismatch["error"]["message"], HOOK_CALLBACK_MISMATCH);
+    assert_eq!(mismatch["error"]["unsent"], true);
+    assert_eq!(std::mem::take(&mut *events.lock().unwrap()), ["GET", "GET"]);
+
+    let failed = execute_gitlab_hook(&t, json!({"type":"registerWebhook","expectedRepositoryId":"8","webhookUrl":BOUND_HOOK_CALLBACK,"secret":"fixture-hook-secret"}), 5000).await;
+    assert_eq!(failed["ok"], false);
+    assert!(failed["error"].get("unsent").is_none());
+    assert_eq!(*events.lock().unwrap(), ["GET", "POST"]);
+    task.abort();
+}
+
+#[tokio::test]
+async fn bound_hooks_gitlab_compensation_rechecks_callback_and_marker_lookup() {
+    for (retargeted, delete_status) in [(false, 204), (true, 204), (false, 404)] {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let history = events.clone();
+        let (t, task) = fake(GitProviderKind::Gitlab, move |e| {
+            let mut events = history.lock().unwrap();
+            let result = match (e.method.as_str(), e.uri.as_str()) {
+                ("GET", "/api/v4/projects/g%2Fp") => response(200, json!({"id":8})),
+                ("POST", "/api/v4/projects/8/hooks") => {
+                    response(201, json!({"id":17,"signing_token_present":true}))
+                }
+                ("GET", "/api/v4/projects/8/hooks/17") => {
+                    let is_compensation = events.iter().any(|method| method == "PUT");
+                    let url = if retargeted && is_compensation {
+                        "https://control.example/sibling"
+                    } else {
+                        BOUND_HOOK_CALLBACK
+                    };
+                    response(200, json!({"id":17,"url":url}))
+                }
+                ("PUT", "/api/v4/projects/8/hooks/17") => response(403, json!({})),
+                ("DELETE", "/api/v4/projects/8/hooks/17") if !retargeted => raw(delete_status, ""),
+                ("GET", "/api/v4/projects/8/hooks?per_page=100&page=1") => {
+                    let url = if retargeted {
+                        "https://control.example/sibling"
+                    } else {
+                        BOUND_HOOK_CALLBACK
+                    };
+                    response(
+                        200,
+                        json!([{"id":17,"name":"unc-registration:attempt","url":url}]),
+                    )
+                }
+                _ => panic!("unexpected provider request: {} {}", e.method, e.uri),
+            };
+            events.push(e.method);
+            result
+        })
+        .await;
+        let failure = execute_gitlab_hook(&t, json!({"type":"registerWebhook","expectedRepositoryId":"8","webhookUrl":BOUND_HOOK_CALLBACK,"secret":"fixture-hook-secret","signingSecret":"whsec_test-bound-hook","registrationId":"attempt"}), 5000).await;
+        assert!(failure["error"].get("unsent").is_none());
+        let methods = std::mem::take(&mut *events.lock().unwrap());
+        if retargeted {
+            assert_eq!(failure["error"]["message"], HOOK_CALLBACK_MISMATCH);
+            assert_eq!(methods, ["GET", "POST", "GET", "PUT", "GET"]);
+        } else {
+            let class = if delete_status == 204 {
+                "forbidden"
+            } else {
+                "ambiguous"
+            };
+            assert_eq!(failure["error"]["class"], class);
+            assert_eq!(methods, ["GET", "POST", "GET", "PUT", "GET", "DELETE"]);
+        }
+        let found = execute_gitlab_hook(&t, json!({"type":"findWebhookRegistration","expectedRepositoryId":"8","webhookUrl":BOUND_HOOK_CALLBACK,"registrationId":"attempt"}), 5000).await;
+        if retargeted {
+            assert_eq!(found["error"]["message"], HOOK_CALLBACK_MISMATCH);
+        } else {
+            assert_eq!(found["value"]["id"], "17");
+        }
+        assert_eq!(*events.lock().unwrap(), ["GET", "GET"]);
+        task.abort();
+    }
+}
+
 #[tokio::test]
 async fn bound_editor_trees_resolve_sha_shaped_branch_names() {
     for provider in [GitProviderKind::Github, GitProviderKind::Gitlab] {

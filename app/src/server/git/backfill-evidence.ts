@@ -16,6 +16,10 @@ import {
 import { digest, legacyOriginId, matchesClone } from "./legacy-authority";
 import { repositoryCoordinates, pullRequestBelongsToRepository } from "./repo-url";
 import { forgeSourceSchema } from "./source-authority-schema";
+import {
+  remoteHookCallbackSchema,
+  remoteHookCredentialWitnessSchema,
+} from "./remote-hook-contracts";
 
 export type Tx = Parameters<Parameters<AppDb["transaction"]>[0]>[0];
 export class BackfillBlock extends Error {}
@@ -38,6 +42,17 @@ const project = z.strictObject({
     .extend({
       verifiedAt: z.iso.datetime(),
       webhookId: id.nullable(),
+      /** Operator-verified on the exact immutable repository at verifiedAt. */
+      webhook: z
+        .strictObject({
+          callback: remoteHookCallbackSchema.extend({ route: z.literal("legacy") }),
+          registrar: z.discriminatedUnion("kind", [
+            z.strictObject({ kind: z.literal("git_pat") }),
+            remoteHookCredentialWitnessSchema.extend({ kind: z.literal("gitlab_bot") }),
+          ]),
+          administersHook: z.literal(true),
+        })
+        .optional(),
       pat: z
         .strictObject({
           slot: z.literal("project/git_token"),

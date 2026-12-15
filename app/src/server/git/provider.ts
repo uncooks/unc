@@ -66,12 +66,16 @@ import {
 } from "./remote-connection";
 import { lockRuntimeAuthorityGates } from "@/server/runtime/authority-gate";
 import { accountKeys } from "@/server/db/schema";
-import { providerOperationSchema, repositoryReadCapability } from "@/server/runtime/protocol";
+import {
+  providerOperationSchema,
+  repositoryHookCapability,
+  repositoryReadCapability,
+} from "@/server/runtime/protocol";
 import {
   assertWebhookRegistrationFence,
   type WebhookRegistrationFence,
 } from "@/server/git/webhook-registration";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { bindingMatches, gitTransportTokenBinding, type SealedEnvelope } from "@/lib/sealed-secret";
 import {
@@ -213,7 +217,7 @@ function credentialOp(op: ProviderOperation): GitCredentialOp {
   }
 }
 
-function providerError(
+export function providerError(
   error: ProviderError,
   provider: GitProviderError["wireProvider"],
   op: ProviderOperation,
@@ -416,7 +420,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       if (options.signal?.aborted) throw unsentProviderDeadline("Repository operation cancelled");
       const runtime = await selectRuntimeForProviderOp(this.db, {
         ...this.snapshot,
-        requiredCapability: repositoryReadCapability(op),
+        requiredCapability: repositoryHookCapability(op) ?? repositoryReadCapability(op),
       });
       const authority = authorityForRuntime(runtime.id);
       if (
@@ -597,6 +601,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
               cause: failure,
               wireDetail: failure.wireDetail,
               wireProvider: failure.wireProvider,
+              mutationUnsent: failure.mutationUnsent,
             });
           throw failure;
         }
@@ -1445,6 +1450,7 @@ async function assertDeletionHookTeardown(
     .where(
       and(
         eq(projectHookCleanups.id, owner.id),
+        isNull(projectHookCleanups.remoteId),
         eq(projectHookCleanups.projectId, projectId),
         eq(projectHookCleanups.claimToken, owner.claimToken),
         sql`${projectHookCleanups.claimUntil} > clock_timestamp()`,
@@ -1548,7 +1554,12 @@ const providerDispatchPolicy = defineDispatchPolicy(
               const [cleanup] = await tx
                 .select({ projectId: projectHookCleanups.projectId })
                 .from(projectHookCleanups)
-                .where(eq(projectHookCleanups.id, snapshot.hookCleanup.id));
+                .where(
+                  and(
+                    eq(projectHookCleanups.id, snapshot.hookCleanup.id),
+                    isNull(projectHookCleanups.remoteId),
+                  ),
+                );
               if (!cleanup)
                 throw new GitProviderError("Hook cleanup owner changed", null, "forbidden");
               return cleanup.projectId ?? undefined;
@@ -1667,7 +1678,7 @@ const providerDispatchPolicy = defineDispatchPolicy(
   },
 );
 
-async function assertProviderRuntime(tx: Tx, runtime: { id: string }, accountId: string) {
+export async function assertProviderRuntime(tx: Tx, runtime: { id: string }, accountId: string) {
   const runtimePredicate = eq(runtimes.id, runtime.id);
   const [current] = await acquireRowLocks(tx, {
     site: "provider dispatch runtime",

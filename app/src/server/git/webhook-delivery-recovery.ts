@@ -21,7 +21,7 @@ import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import type { WebhookDeliveryScope } from "@/server/db/json-types";
 import { RETRY_GIVE_UP_MS } from "@/server/retry-policy";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
-import { retryColumns } from "./webhook-deliveries";
+import { legacyWebhookDeliverySql, retryColumns } from "./webhook-deliveries";
 import { createAppHookRedeliverer } from "./github-app/hook-redelivery";
 import { GITHUB_APP_ROUTED_EVENTS } from "./github-app/project-fanout";
 
@@ -122,6 +122,7 @@ function expiredWebhookLeaseCandidatesQuery(
     .where(
       and(
         sql`${webhookDeliveries.status} = 'claimed'`,
+        legacyWebhookDeliverySql(),
         lt(webhookDeliveries.leaseUntil, now),
         webhookRecoveryFreeSql(now),
       ),
@@ -157,6 +158,7 @@ function failedWebhookRecoveryCandidatesQuery(
     .where(
       and(
         sql`${webhookDeliveries.status} = 'failed'`,
+        legacyWebhookDeliverySql(),
         isNull(webhookDeliveries.retryGaveUpAt),
         lte(webhookDeliveries.nextAttemptAt, now),
         or(

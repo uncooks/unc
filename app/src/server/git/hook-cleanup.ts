@@ -75,6 +75,7 @@ export const HOOK_CLEANUP_CLAIM_MS = 180_000;
 
 const targetMatches = (target: HookCleanupTarget) =>
   and(
+    isNull(projectHookCleanups.remoteId),
     eq(projectHookCleanups.projectId, target.projectId),
     eq(projectHookCleanups.repoUrl, target.repoUrl),
     eq(projectHookCleanups.hookId, target.hookId),
@@ -113,6 +114,7 @@ export async function recordHookCleanupTarget(
         projectHookCleanups.repoUrl,
         projectHookCleanups.hookId,
       ],
+      targetWhere: sql`${projectHookCleanups.remoteId} IS NULL`,
       set: {
         deletionRequestId,
         completedAt: null,
@@ -284,6 +286,7 @@ export async function completeHookCleanup(
       .from(projectHookCleanups)
       .where(
         and(
+          isNull(projectHookCleanups.remoteId),
           eq(projectHookCleanups.id, row.id),
           eq(projectHookCleanups.claimToken, row.claimToken ?? ""),
           sql`${projectHookCleanups.claimUntil} > greatest(clock_timestamp(), ${at}::timestamptz)`,
@@ -406,7 +409,7 @@ export async function expireProjectHookCleanup(
   const [snapshot] = await tx
     .select()
     .from(projectHookCleanups)
-    .where(eq(projectHookCleanups.id, id));
+    .where(and(isNull(projectHookCleanups.remoteId), eq(projectHookCleanups.id, id)));
   if (!snapshot) return false;
   const [account] = await tx
     .select({ deletionStartedAt: accounts.deletionStartedAt })
@@ -423,7 +426,10 @@ export async function expireProjectHookCleanup(
     : [];
   if (snapshot.projectId && !project) return false;
   if (!(await guards.lock())) return false;
-  const [live] = await tx.select().from(projectHookCleanups).where(eq(projectHookCleanups.id, id));
+  const [live] = await tx
+    .select()
+    .from(projectHookCleanups)
+    .where(and(isNull(projectHookCleanups.remoteId), eq(projectHookCleanups.id, id)));
   if (!live || live.projectId !== snapshot.projectId) return false;
   if (!live.completedAt) {
     // Deletion adopts cleanup rows under these same owner fences.
@@ -612,6 +618,7 @@ async function armDeletionHookTargets(
       .from(projectWebhookRegistrations)
       .where(
         and(
+          isNull(projectWebhookRegistrations.remoteId),
           eq(projectWebhookRegistrations.projectId, projectId),
           ne(projectWebhookRegistrations.state, "retired"),
         ),
@@ -676,6 +683,7 @@ async function armDeletionHookTargets(
       .set({ deletionRequestId: input.requestId, updatedAt: sql`clock_timestamp()` })
       .where(
         and(
+          isNull(projectHookCleanups.remoteId),
           eq(projectHookCleanups.projectId, projectId),
           isNull(projectHookCleanups.completedAt),
           isNull(projectHookCleanups.deletionRequestId),
@@ -687,6 +695,7 @@ async function armDeletionHookTargets(
         .set({ state: "retired", updatedAt: sql`clock_timestamp()` })
         .where(
           and(
+            isNull(projectWebhookRegistrations.remoteId),
             eq(projectWebhookRegistrations.projectId, projectId),
             ne(projectWebhookRegistrations.state, "retired"),
           ),
@@ -729,7 +738,7 @@ async function claimDeletionHookCleanup(
         waiting: sql<boolean>`coalesce(${projectHookCleanups.retryNotBefore} > clock_timestamp(), false)`,
       })
       .from(projectHookCleanups)
-      .where(eq(projectHookCleanups.id, id))
+      .where(and(isNull(projectHookCleanups.remoteId), eq(projectHookCleanups.id, id)))
       .for("update");
     if (current?.completedAt) return { kind: "settled" };
     if (!current || current.claimLive) return { kind: "busy" };
@@ -743,7 +752,7 @@ async function claimDeletionHookCleanup(
         claimUntil: sql`clock_timestamp() + make_interval(secs => ${HOOK_CLEANUP_CLAIM_MS / 1000})`,
         updatedAt: sql`clock_timestamp()`,
       })
-      .where(eq(projectHookCleanups.id, id))
+      .where(and(isNull(projectHookCleanups.remoteId), eq(projectHookCleanups.id, id)))
       .returning();
     return row ? { kind: "claimed", row } : { kind: "busy" };
   });
@@ -880,6 +889,7 @@ export async function teardownProjectHooksForDeletion(
     .from(projectHookCleanups)
     .where(
       and(
+        isNull(projectHookCleanups.remoteId),
         eq(projectHookCleanups.projectId, input.projectId),
         isNull(projectHookCleanups.completedAt),
       ),
@@ -954,6 +964,7 @@ export async function teardownProjectHooksForDeletion(
     .from(projectHookCleanups)
     .where(
       and(
+        isNull(projectHookCleanups.remoteId),
         eq(projectHookCleanups.projectId, input.projectId),
         isNull(projectHookCleanups.completedAt),
       ),
@@ -983,6 +994,7 @@ export async function projectHooksSettledForDeletion(
     .from(projectWebhookRegistrations)
     .where(
       and(
+        isNull(projectWebhookRegistrations.remoteId),
         inArray(projectWebhookRegistrations.projectId, ids),
         ne(projectWebhookRegistrations.state, "retired"),
       ),
@@ -992,7 +1004,11 @@ export async function projectHooksSettledForDeletion(
     .select({ id: projectHookCleanups.id })
     .from(projectHookCleanups)
     .where(
-      and(inArray(projectHookCleanups.projectId, ids), isNull(projectHookCleanups.completedAt)),
+      and(
+        isNull(projectHookCleanups.remoteId),
+        inArray(projectHookCleanups.projectId, ids),
+        isNull(projectHookCleanups.completedAt),
+      ),
     )
     .limit(1);
   return !installed && !registration && !cleanup;
