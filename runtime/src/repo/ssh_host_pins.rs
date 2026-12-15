@@ -22,7 +22,7 @@ impl SshHostPins {
             Err(error) => return Err(error),
         };
         let metadata = file.metadata()?;
-        if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o7077 != 0 {
+        if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o7177 != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "SSH host-key pins must be a private file owned by the runtime user",
@@ -95,5 +95,40 @@ impl<'de> serde::Deserialize<'de> for SshHostPins {
             }
         }
         deserializer.deserialize_map(PinsVisitor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pins_require_exact_authorities_and_unique_canonical_fingerprints() {
+        let fingerprint = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let another = format!("SHA256:{}", STANDARD_NO_PAD.encode([1; 32]));
+        let json = format!(
+            r#"{{"git.example:22":["{fingerprint}","{another}"],"[::1]:2200":["{fingerprint}"]}}"#
+        );
+        let pins: SshHostPins = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            pins.for_authority("git.example:22").unwrap(),
+            &[[0; 32], [1; 32]]
+        );
+        assert!(pins.for_authority("git.example:2200").is_none());
+        for json in [
+            format!(r#"{{"GIT.example:22":["{fingerprint}"]}}"#),
+            format!(r#"{{"git.example":["{fingerprint}"]}}"#),
+            format!(r#"{{"git.example:022":["{fingerprint}"]}}"#),
+            format!(r#"{{"git.example:0":["{fingerprint}"]}}"#),
+            format!(r#"{{"git.example:22":["{fingerprint}="]}}"#),
+            format!(r#"{{"git.example:22":["{fingerprint}","{fingerprint}"]}}"#),
+            format!(r#"{{"git.example:22":["{fingerprint}"],"git.example:22":["{another}"]}}"#),
+            r#"{"git.example:22":[]}"#.to_owned(),
+        ] {
+            assert!(
+                serde_json::from_str::<SshHostPins>(&json).is_err(),
+                "{json}"
+            );
+        }
     }
 }
