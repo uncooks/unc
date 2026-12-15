@@ -182,7 +182,7 @@ function targetForAttempt(remote: Remote, row: Registration): RemoteHookCleanupT
  */
 export async function recordRemoteHookCleanupTarget(
   tx: Tx,
-  input: RemoteHookCleanupTarget,
+  input: Parameters<RemoteHookCleanupApi["recordTarget"]>[1],
   deletionRequestId?: string,
 ): Promise<void> {
   const ref = input.target;
@@ -213,7 +213,9 @@ export async function recordRemoteHookCleanupTarget(
   const [existing] = await tx.select().from(cleanups).where(existingFilter).for("update");
   if (!existing) {
     await tx.insert(cleanups).values({
-      id: randomUUID(),
+      // Share the ID only for a fresh episode. A pre-existing target does not
+      // inherit another registration's proof that its candidate stayed disabled.
+      id: input.disabledCandidateAttemptId ?? randomUUID(),
       ...frozen,
       deletionRequestId: deletionRequestId ?? null,
       dueAt: clock,
@@ -263,6 +265,21 @@ export async function recordRemoteHookCleanupTarget(
     )
     .returning({ id: cleanups.id });
   if (!rearmed) throw new Error("Prior hook cleanup is still draining");
+  // The row ID survives rearming, but any proof attached to the completed
+  // compensation cannot authorize replacement in a new cleanup episode.
+  await tx
+    .update(registrations)
+    .set({ failedAt: null })
+    .where(
+      and(
+        eq(registrations.id, existing.id),
+        eq(registrations.projectId, ref.projectId),
+        eq(registrations.remoteId, ref.remoteId),
+        eq(registrations.purpose, "register"),
+        eq(registrations.state, "retired"),
+        isNotNull(registrations.failedAt),
+      ),
+    );
 }
 
 function block(code: RemoteHookManualBlock["code"]): RemoteHookManualBlock {
@@ -647,6 +664,19 @@ function accessError(error: Error) {
   );
 }
 
+export function definitiveGitlabHookDenial(error: Error) {
+  // A bound callback GET can return a genuine refusal even though no mutation
+  // was sent. A locally synthesized 403 or an ambiguous result is not proof.
+  return (
+    error instanceof GitProviderError &&
+    error.statusCode === 403 &&
+    error.errorClass === "forbidden" &&
+    error.wireProvider === "gitlab" &&
+    error.wireDetail?.httpStatus === 403 &&
+    error.wireDetail.providerClass === "forbidden"
+  );
+}
+
 function failureOf(error: Error, row: RemoteHookCleanupRow) {
   if (
     error instanceof GitProviderError &&
@@ -659,7 +689,8 @@ function failureOf(error: Error, row: RemoteHookCleanupRow) {
     !row.registrationId &&
     row.credentialWitness?.kind === "gitlab_bot" &&
     error instanceof GitProviderError &&
-    error.statusCode === 403
+    error.statusCode === 403 &&
+    (row.installedGeneration !== null || definitiveGitlabHookDenial(error))
   )
     return { reason: "hook_admin_denied", manual: "credential_unavailable" } as const;
   if (
