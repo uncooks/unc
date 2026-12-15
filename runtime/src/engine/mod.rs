@@ -13067,21 +13067,19 @@ async fn perform_spawn_inner(
                 })
                 .await?
             };
-            if let (Some(resolved), Some(_)) =
+            let prior_execution = if let (Some(resolved), Some(_)) =
                 (prior_store.as_ref().filter(|_| !healthy), &prior_workspace)
             {
                 crate::blocking::with_operation_lifetime(repo_guard.clone(), async {
-                    engine
-                        .persist_owned_session_before_removal(&agent_id, None, &wt_path)
-                        .await?;
-                    signal_tx
-                        .snapshots
-                        .capture_replaced_checkout(&wt_path, &stores, resolved, None)
-                        .await;
-                    Ok::<_, RuntimeError>(())
-                })
-                .await?;
-            }
+                    let prior = engine.persist_owned_session_before_replacement(
+                        &agent_id, &selection.binding, &wt_path,
+                    ).await?;
+                    signal_tx.snapshots.capture_replaced_checkout(&wt_path, &stores, resolved, None).await;
+                    Ok::<_, RuntimeError>(prior)
+                }).await?
+            } else {
+                None
+            };
             // Bare initialization populates local heads from the network. A
             // local start must instead have a pre-existing store witness.
             if prior_store.is_none()
@@ -13107,212 +13105,357 @@ async fn perform_spawn_inner(
             let spawn_repo_url = gc.repo_url.clone();
             let capture_id = fork_from.as_ref().and_then(|source| source.capture_id);
             let fork_requested = fork_from.is_some();
+            let cleanup_roots = engine.cleanup_roots.clone().expect("Git spawn has admitted roots");
+            let checkout_relative = selection.layout.worktree_relative(&agent_id.0)?;
             let clone_failed = clone_failed.clone();
             let result = git_blocking_phase(move || {
-            let mut warnings = Vec::new();
-            let _repo_guard = repo_guard;
-            let _filesystem_op = filesystem_op;
-            #[cfg(test)]
-            if let Some(gate) = git_gate { gate.wait(); }
-            let cancelled = || job_cancel.load(Ordering::SeqCst) || job_abort.load(Ordering::SeqCst);
-            if cancelled() { return Ok(None); }
-            SpawnPhase::Clone.set(&git_phase);
-            let transport = repo::RepoTransport::from_binding(&selection.binding, &gc.git_token, gc.auth_scheme, None, ca.as_deref())?;
-            let resolved = stores.initialize(&selection.layout, &selection.binding, |staged| {
-                let clone = transport.clone_into(
-                    staged, crate::git_transport::SPAWN_NETWORK_RETRY, Some(&preparation),
-                );
-                if clone.is_err() {
-                    clone_failed.store(true, Ordering::SeqCst);
+                let mut warnings = Vec::new();
+                let _repo_guard = repo_guard;
+                let _filesystem_op = filesystem_op;
+                #[cfg(test)]
+                if let Some(gate) = git_gate {
+                    gate.wait();
                 }
-                clone
-            })?;
-            let bare_path = resolved.bare().descriptor_path();
-            if prior_store.as_ref().is_some_and(|prior| prior.marker() != resolved.marker())
-                || stores.root().directory_identity(&replacement_relative)?
-                != prior_workspace.as_ref().map(|root| root.identity()).transpose()?
-            {
-                return Err(RuntimeError::Other("Git workspace changed after replacement proof".into()));
-            }
-            if prior_workspace.is_some() {
-                stores.verify_workspace(&resolved, &wt_path)?;
-            }
-            if fork_requested {
-                if capture_store.as_ref() != Some(resolved.marker()) {
-                    return Err(RuntimeError::Other("fork source belongs to a different Git store".into()));
+                let cancelled =
+                    || job_cancel.load(Ordering::SeqCst) || job_abort.load(Ordering::SeqCst);
+                if cancelled() {
+                    return Ok(None);
                 }
-                let commit = fork_commit.as_deref().ok_or_else(|| {
-                    RuntimeError::Other("fork source has no commit proof".into())
-                })?;
-                if let Some(capture_id) = capture_id {
-                    fork_capture::verify_published(&resolved, capture_id, commit)?;
-                } else {
-                    let bare = git2::Repository::open_bare(&bare_path)?;
-                    bare.find_commit(git2::Oid::from_str(commit)?)?;
-                }
-            }
-            if cancelled() { return Ok(None); }
-            let remote_mode = matches!(&gc.worktree, WorktreeKind::Branch { expected_remote_head_sha: Some(_), .. } | WorktreeKind::Branch { adopt_remote_head: true, .. });
-            let local_before_fetch = if remote_mode {
-                let WorktreeKind::Branch { branch, .. } = &gc.worktree else { unreachable!() };
-                worktree::resolve_local_branch_commit(&bare_path, branch).map_err(|error| crate::types::WorktreeCliError::ExpectedRemoteRefResolveFailed(error.to_string()))?
-            } else { None };
-            if let WorktreeKind::Branch { start_point_sha: Some(sha), .. } = &gc.worktree {
-                SpawnPhase::Fetch.set(&git_phase);
-                transport.fetch_start_point_observed(&bare_path, sha, &preparation)?;
-            }
-            if !healthy {
-                SpawnPhase::Fetch.set(&git_phase);
-                transport.fetch_observed(&bare_path, crate::git_transport::SPAWN_NETWORK_RETRY, &preparation)?;
-            }
-            if cancelled() { return Ok(None); }
-            // The namespace must still designate the same admitted bare and
-            // checkout before any script or Git command can replace files.
-            let checked = stores.lookup(&selection.binding)?.ok_or_else(|| {
-                RuntimeError::Other("reserved Git store disappeared before checkout".into())
-            })?;
-            if checked.marker() != resolved.marker()
-                || stores.root().directory_identity(&replacement_relative)?
-                    != prior_workspace.as_ref().map(|root| root.identity()).transpose()?
-            {
-                return Err(RuntimeError::Other("Git workspace changed before checkout".into()));
-            }
-            if prior_workspace.is_some() {
-                stores.verify_workspace(&checked, &wt_path)?;
-            }
-            SpawnPhase::Worktree.set(&git_phase);
-            checkout_progress.send_replace(Some((repo::SpawnProgressPhase::Launching, None)));
-            let created_git_worktree;
-            let mut checked_out_head = None;
-        let user_name = gc.user_name.clone();
-        let user_email = gc.user_email.clone();
-
-        let checkout = match gc.worktree {
-            WorktreeKind::Detached { parent_branch } => {
-                let remote_ref = format!("origin/{parent_branch}");
-                // Force-clean any stale worktree at this path, then create
-                // fresh. Simpler and more reliable than resetting in-place.
-                created_git_worktree = !healthy;
-                if !healthy {
-                    warnings.extend(worktree::force_clean_worktree(&bare_path, &wt_path));
-                    if cancelled() { return Ok(None); }
-                    worktree::worktree_add_detached(&bare_path, &wt_path, &remote_ref)?;
-                }
-                if cancelled() { return Ok(None); }
-                    crate::playwright::ensure_playwright_gitexclude(&bare_path);
-                    if cancelled() { return Ok(None); }
-                configure_git_identity(&wt_path, user_name.as_deref(), user_email.as_deref(), &mut warnings);
-                (Some(bare_path), Some(wt_path), None, None)
-            }
-            WorktreeKind::Branch {
-                parent_branch,
-                branch,
-                local_start_point,
-                preserve_existing_branch,
-                expected_parent_sha,
-                start_point_sha,
-                expected_remote_head_sha,
-                adopt_remote_head,
-                adopt_local_expected_sha,
-                refuse_eviction: _,
-                review_head_sha,
-            } => {
-                if remote_mode {
-                    let existed = worktree::worktree_is_healthy_on_branch(&wt_path, &branch);
-                    checked_out_head = Some(worktree::checkout_remote_branch(&bare_path, &wt_path, &branch,
-                        expected_remote_head_sha.as_deref(), adopt_local_expected_sha.as_deref(), local_before_fetch.as_deref())?);
-                    created_git_worktree = !existed;
-                    crate::playwright::ensure_playwright_gitexclude(&bare_path);
-                    record_branch_upstream(&bare_path, &branch, &parent_branch, local_start_point, &mut warnings);
-                    configure_git_identity(&wt_path, user_name.as_deref(), user_email.as_deref(), &mut warnings);
-                    (Some(bare_path), Some(wt_path), Some(branch), Some(parent_branch))
-                } else if let Some(sha) = start_point_sha.as_deref() {
-                    let existed = worktree::worktree_is_healthy_on_branch(&wt_path, &branch);
-                    worktree::worktree_add_exact_start_branch(&bare_path, &wt_path, &branch, sha, is_resume)?;
-                    created_git_worktree = !existed;
-                    crate::playwright::ensure_playwright_gitexclude(&bare_path);
-                    record_branch_upstream(&bare_path, &branch, &parent_branch, false, &mut warnings);
-                    configure_git_identity(&wt_path, user_name.as_deref(), user_email.as_deref(), &mut warnings);
-                    (Some(bare_path), Some(wt_path), Some(branch), Some(parent_branch))
-                } else {
-                debug_assert!(!adopt_remote_head);
-                // A spawn owns its own workspace claim, never a sibling's.
-                // Displacing another checkout would lose its saved cwd and files.
-                worktree::require_branch_available(&bare_path, &wt_path, &branch)?;
-                // Preservation verifies the destination before any cleanup and
-                // retains the configured parent for branch-status monitoring.
-                let start_point = if preserve_existing_branch {
-                    worktree::resolve_local_branch_commit(&bare_path, &branch)
-                        .map_err(|error| RuntimeError::Other(format!(
-                            "PreserveExistingBranch: cannot resolve local branch 'refs/heads/{branch}': {error}"
-                        )))?
-                        .ok_or_else(|| RuntimeError::Other(format!(
-                            "PreserveExistingBranch: local branch 'refs/heads/{branch}' does not exist in the runtime bare clone"
-                        )))?
-                } else {
-                    // Forks use their source commit or local source branch.
-                    // Local starts require their parent even on session resume.
-                    match (fork_commit.as_deref(), fork_source_branch.as_deref()) {
-                        (Some(commit), _) => commit.to_owned(),
-                        (None, Some(sb)) => worktree::resolve_local_branch_commit(&bare_path, sb)?
-                            .ok_or_else(|| RuntimeError::Other("fork source commit is absent from its verified store".into()))?,
-                        (None, None) if local_start_point => {
-                            if let Some(expected) = expected_parent_sha.as_deref() {
-                                verify_expected_parent_sha(&bare_path, &parent_branch, expected)?
-                            } else {
-                                worktree::resolve_local_branch_commit(&bare_path, &parent_branch)?
-                                    .ok_or_else(|| RuntimeError::Other(format!(
-                                        "local_start_point requested but local branch 'refs/heads/{parent_branch}' does not exist in the verified store"
-                                    )))?
-                            }
+                SpawnPhase::Clone.set(&git_phase);
+                let transport = repo::RepoTransport::from_binding(
+                    &selection.binding,
+                    &gc.git_token,
+                    gc.auth_scheme,
+                    None,
+                    ca.as_deref(),
+                )?;
+                let resolved =
+                    stores.initialize(&selection.layout, &selection.binding, |staged| {
+                        let clone = transport.clone_into(
+                            staged,
+                            crate::git_transport::SPAWN_NETWORK_RETRY,
+                            Some(&preparation),
+                        );
+                        if clone.is_err() {
+                            clone_failed.store(true, Ordering::SeqCst);
                         }
-                        (None, None) => format!("origin/{parent_branch}"),
+                        clone
+                    })?;
+                let bare_path = resolved.bare().descriptor_path();
+                if prior_store
+                    .as_ref()
+                    .is_some_and(|prior| prior.marker() != resolved.marker())
+                    || stores.root().directory_identity(&replacement_relative)?
+                        != prior_workspace
+                            .as_ref()
+                            .map(|root| root.identity())
+                            .transpose()?
+                {
+                    return Err(RuntimeError::Other(
+                        "Git workspace changed after replacement proof".into(),
+                    ));
+                }
+                if prior_workspace.is_some() {
+                    stores.verify_workspace(&resolved, &wt_path)?;
+                }
+                if fork_requested {
+                    if capture_store.as_ref() != Some(resolved.marker()) {
+                        return Err(RuntimeError::Other(
+                            "fork source belongs to a different Git store".into(),
+                        ));
                     }
+                    let commit = fork_commit.as_deref().ok_or_else(|| {
+                        RuntimeError::Other("fork source has no commit proof".into())
+                    })?;
+                    if let Some(capture_id) = capture_id {
+                        fork_capture::verify_published(&resolved, capture_id, commit)?;
+                    } else {
+                        let bare = git2::Repository::open_bare(&bare_path)?;
+                        bare.find_commit(git2::Oid::from_str(commit)?)?;
+                    }
+                }
+                if cancelled() {
+                    return Ok(None);
+                }
+                let remote_mode = matches!(
+                    &gc.worktree,
+                    WorktreeKind::Branch {
+                        expected_remote_head_sha: Some(_),
+                        ..
+                    } | WorktreeKind::Branch {
+                        adopt_remote_head: true,
+                        ..
+                    }
+                );
+                let local_before_fetch = if remote_mode {
+                    let WorktreeKind::Branch { branch, .. } = &gc.worktree else {
+                        unreachable!()
+                    };
+                    worktree::resolve_local_branch_commit(&bare_path, branch).map_err(|error| {
+                        crate::types::WorktreeCliError::ExpectedRemoteRefResolveFailed(
+                            error.to_string(),
+                        )
+                    })?
+                } else {
+                    None
                 };
-                // Session resumes and explicit preservation reuse healthy
-                // worktrees, including their uncommitted and untracked files.
-                let preserve_branch = is_resume || preserve_existing_branch;
-                let reuse = healthy;
-                created_git_worktree = !reuse;
-                if !reuse {
-                    warnings.extend(worktree::force_clean_worktree(&bare_path, &wt_path));
-                    if cancelled() { return Ok(None); }
-                    worktree::worktree_add_branch_with_eviction_policy(
+                if let WorktreeKind::Branch {
+                    start_point_sha: Some(sha),
+                    ..
+                } = &gc.worktree
+                {
+                    SpawnPhase::Fetch.set(&git_phase);
+                    transport.fetch_start_point_observed(&bare_path, sha, &preparation)?;
+                }
+                if !healthy {
+                    SpawnPhase::Fetch.set(&git_phase);
+                    transport.fetch_observed(
                         &bare_path,
-                        &wt_path,
-                        &branch,
-                        &start_point,
-                        preserve_branch,
-                        local_start_point,
-                        true,
+                        crate::git_transport::SPAWN_NETWORK_RETRY,
+                        &preparation,
                     )?;
                 }
-                if cancelled() { return Ok(None); }
-                if let Some(sha) = review_head_sha.as_deref() {
-                    if !worktree::review_head_matches(&wt_path, sha) {
-                        worktree::checkout_review_commit(&wt_path, sha)?;
+                if cancelled() {
+                    return Ok(None);
+                }
+                // The namespace must still designate the same admitted bare and
+                // checkout before any script or Git command can replace files.
+                let checked = stores.lookup(&selection.binding)?.ok_or_else(|| {
+                    RuntimeError::Other("reserved Git store disappeared before checkout".into())
+                })?;
+                if checked.marker() != resolved.marker()
+                    || stores.root().directory_identity(&replacement_relative)?
+                        != prior_workspace
+                            .as_ref()
+                            .map(|root| root.identity())
+                            .transpose()?
+                {
+                    return Err(RuntimeError::Other(
+                        "Git workspace changed before checkout".into(),
+                    ));
+                }
+                if prior_workspace.is_some() {
+                    stores.verify_workspace(&checked, &wt_path)?;
+                }
+                if stores.partial_unlink_proof(&wt_path)?.is_some() {
+                    return Err(RuntimeError::Other(
+                        "pending Git workspace removal must settle before spawn".into(),
+                    ));
+                }
+                let replace_checkout = || {
+                    workspace_removal::unlink_git_workspace(
+                        &cleanup_roots,
+                        &checkout_relative,
+                        Some(&selection.binding),
+                        None,
+                        prior_workspace
+                            .as_ref()
+                            .map(|root| root.identity())
+                            .transpose()?,
+                        prior_execution.as_ref(),
+                    )
+                };
+                SpawnPhase::Worktree.set(&git_phase);
+                checkout_progress.send_replace(Some((repo::SpawnProgressPhase::Launching, None)));
+                let created_git_worktree;
+                let mut checked_out_head = None;
+                let user_name = gc.user_name.clone();
+                let user_email = gc.user_email.clone();
+
+                let (checkout_branch, checkout_parent) = match gc.worktree {
+                    WorktreeKind::Detached { parent_branch } => {
+                        let remote_ref = format!("origin/{parent_branch}");
+                        // Force-clean any stale worktree at this path, then create
+                        // fresh. Simpler and more reliable than resetting in-place.
+                        created_git_worktree = !healthy;
+                        if !healthy {
+                            replace_checkout()?;
+                            if cancelled() {
+                                return Ok(None);
+                            }
+                            worktree::worktree_add_detached(&bare_path, &wt_path, &remote_ref)?;
+                        }
+                        if cancelled() {
+                            return Ok(None);
+                        }
+                        crate::playwright::ensure_playwright_gitexclude(&bare_path);
+                        if cancelled() {
+                            return Ok(None);
+                        }
+
+                        (None, None)
                     }
-                    if cancelled() { return Ok(None); }
-                }
-                    crate::playwright::ensure_playwright_gitexclude(&bare_path);
-                    if cancelled() { return Ok(None); }
-                record_branch_upstream(&bare_path, &branch, &parent_branch, local_start_point, &mut warnings);
-                configure_git_identity(&wt_path, user_name.as_deref(), user_email.as_deref(), &mut warnings);
-                (
-                    Some(bare_path),
+                    WorktreeKind::Branch {
+                        parent_branch,
+                        branch,
+                        local_start_point,
+                        preserve_existing_branch,
+                        expected_parent_sha,
+                        start_point_sha,
+                        expected_remote_head_sha,
+                        adopt_remote_head,
+                        adopt_local_expected_sha,
+                        refuse_eviction: _,
+                        review_head_sha,
+                    } => {
+                        if remote_mode {
+                            let existed =
+                                worktree::worktree_is_healthy_on_branch(&wt_path, &branch);
+                            checked_out_head = Some(worktree::checkout_remote_branch(
+                                &bare_path,
+                                &wt_path,
+                                &branch,
+                                expected_remote_head_sha.as_deref(),
+                                adopt_local_expected_sha.as_deref(),
+                                local_before_fetch.as_deref(),
+                            )?);
+                            created_git_worktree = !existed;
+                            crate::playwright::ensure_playwright_gitexclude(&bare_path);
+                            record_branch_upstream(
+                                &bare_path,
+                                &branch,
+                                &parent_branch,
+                                local_start_point,
+                                &mut warnings,
+                            );
+
+                            (Some(branch), Some(parent_branch))
+                        } else if let Some(sha) = start_point_sha.as_deref() {
+                            let existed =
+                                worktree::worktree_is_healthy_on_branch(&wt_path, &branch);
+                            worktree::worktree_add_exact_start_branch(
+                                &bare_path, &wt_path, &branch, sha, is_resume,
+                            )?;
+                            created_git_worktree = !existed;
+                            crate::playwright::ensure_playwright_gitexclude(&bare_path);
+                            record_branch_upstream(
+                                &bare_path,
+                                &branch,
+                                &parent_branch,
+                                false,
+                                &mut warnings,
+                            );
+
+                            (Some(branch), Some(parent_branch))
+                        } else {
+                            debug_assert!(!adopt_remote_head);
+                            // A spawn owns its own workspace claim, never a sibling's.
+                            // Displacing another checkout would lose its saved cwd and files.
+                            worktree::require_branch_available(&bare_path, &wt_path, &branch)?;
+                            // Preservation verifies the destination before any cleanup and
+                            // retains the configured parent for branch-status monitoring.
+                            let start_point = if preserve_existing_branch {
+                                worktree::resolve_local_branch_commit(&bare_path, &branch)
+                                    .map_err(|error| RuntimeError::Other(format!(
+                                        "PreserveExistingBranch: cannot resolve local branch 'refs/heads/{branch}': {error}"
+                                    )))?
+                                    .ok_or_else(|| RuntimeError::Other(format!(
+                                        "PreserveExistingBranch: local branch 'refs/heads/{branch}' does not exist in the runtime bare clone"
+                                    )))?
+                            } else {
+                                // Forks use their source commit or local source branch.
+                                // Local starts require their parent even on session resume.
+                                match (fork_commit.as_deref(), fork_source_branch.as_deref()) {
+                                    (Some(commit), _) => commit.to_owned(),
+                                    (None, Some(sb)) => worktree::resolve_local_branch_commit(
+                                        &bare_path, sb,
+                                    )?
+                                    .ok_or_else(|| {
+                                        RuntimeError::Other(
+                                            "fork source commit is absent from its verified store"
+                                                .into(),
+                                        )
+                                    })?,
+                                    (None, None) if local_start_point => {
+                                        if let Some(expected) = expected_parent_sha.as_deref() {
+                                            verify_expected_parent_sha(
+                                                &bare_path,
+                                                &parent_branch,
+                                                expected,
+                                            )?
+                                        } else {
+                                            worktree::resolve_local_branch_commit(&bare_path, &parent_branch)?
+                                                .ok_or_else(|| RuntimeError::Other(format!(
+                                                    "local_start_point requested but local branch 'refs/heads/{parent_branch}' does not exist in the verified store"
+                                                )))?
+                                        }
+                                    }
+                                    (None, None) => format!("origin/{parent_branch}"),
+                                }
+                            };
+                            // Session resumes and explicit preservation reuse healthy
+                            // worktrees, including their uncommitted and untracked files.
+                            let preserve_branch = is_resume || preserve_existing_branch;
+                            let reuse = healthy;
+                            created_git_worktree = !reuse;
+                            if !reuse {
+                                replace_checkout()?;
+                                if cancelled() {
+                                    return Ok(None);
+                                }
+                                worktree::worktree_add_branch_with_eviction_policy(
+                                    &bare_path,
+                                    &wt_path,
+                                    &branch,
+                                    &start_point,
+                                    preserve_branch,
+                                    local_start_point,
+                                    true,
+                                )?;
+                            }
+                            if cancelled() {
+                                return Ok(None);
+                            }
+                            if let Some(sha) = review_head_sha.as_deref() {
+                                if !worktree::review_head_matches(&wt_path, sha) {
+                                    worktree::checkout_review_commit(&wt_path, sha)?;
+                                }
+                                if cancelled() {
+                                    return Ok(None);
+                                }
+                            }
+                            crate::playwright::ensure_playwright_gitexclude(&bare_path);
+                            if cancelled() {
+                                return Ok(None);
+                            }
+                            record_branch_upstream(
+                                &bare_path,
+                                &branch,
+                                &parent_branch,
+                                local_start_point,
+                                &mut warnings,
+                            );
+
+                            (Some(branch), Some(parent_branch))
+                        }
+                    }
+                };
+                let checkout_root = stores.verify_workspace(&resolved, &wt_path)?;
+                configure_git_identity(
+                    &wt_path,
+                    user_name.as_deref(),
+                    user_email.as_deref(),
+                    &mut warnings,
+                );
+                // Keep the pinned root for exact-workspace evidence and publish
+                // a persistent display path rather than a process-local fd name.
+                let checkout = (
+                    Some(selection.layout.bare_path()),
                     Some(wt_path),
-                    Some(branch),
-                    Some(parent_branch),
-                )
-                }
-            }
-        };
-            let checkout_root = stores.verify_workspace(&resolved, checkout.1.as_deref().expect("Git checkout path"))?;
-            // Keep the pinned root for exact-workspace evidence and publish
-            // a persistent display path rather than a process-local fd name.
-            let checkout = (Some(selection.layout.bare_path()), checkout.1, checkout.2, checkout.3);
-            Ok(Some((checkout, created_git_worktree, checked_out_head, warnings, checkout_root, resolved.marker().clone())))
-        }).await.map_err(|error| error.with_failed_repo(&spawn_repo_url));
+                    checkout_branch,
+                    checkout_parent,
+                );
+                Ok(Some((
+                    checkout,
+                    created_git_worktree,
+                    checked_out_head,
+                    warnings,
+                    checkout_root,
+                    resolved.marker().clone(),
+                )))
+            })
+            .await
+            .map_err(|error| error.with_failed_repo(&spawn_repo_url));
             result
         };
         let result = match repo_preparation::observe_repo(

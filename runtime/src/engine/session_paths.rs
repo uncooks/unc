@@ -329,6 +329,52 @@ impl RuntimeEngine {
         Err(ambiguous_cwd())
     }
 
+    /// Return the exact prior execution that witnesses a replacement. The
+    /// caller holds the workspace reservation and physical store lock.
+    pub(super) async fn persist_owned_session_before_replacement(
+        &self,
+        agent: &AgentId,
+        binding: &repo::RepoBinding,
+        workspace: &Path,
+    ) -> Result<Option<CleanupExecutionKey>> {
+        let Some(store) = self.signal_tx.durable_store() else {
+            return Ok(None);
+        };
+        let expected_repo = session_repo(binding);
+        let matches = |e: &SessionExecution| {
+            e.key.agent_id == agent.0
+                && e.repo.as_ref() == Some(&expected_repo)
+                && e.cwd
+                    .as_deref()
+                    .is_some_and(|p| Path::new(p).as_os_str() == workspace.as_os_str())
+        };
+
+        // begin_session_attempt retains the last recorded execution separately
+        // from the pending replacement. Never derive authority from the new
+        // attempt, or from the most recent exit of an unrelated workspace.
+        let prior = store.session_execution(agent.0.clone()).await?;
+        if prior.as_ref().is_some_and(|e| !matches(e)) {
+            return Err(ambiguous_cwd());
+        }
+        let expected = prior
+            .as_ref()
+            .map(|e| (e.key.generation, e.key.incarnation));
+        self.persist_owned_session_before_removal(agent, expected, workspace)
+            .await?;
+        let locator = store
+            .session_locator(agent.0.clone())
+            .await?
+            .and_then(|locator| locator.execution)
+            .filter(matches)
+            .filter(|e| expected.is_none_or(|tuple| (e.key.generation, e.key.incarnation) == tuple))
+            .ok_or_else(ambiguous_cwd)?;
+        Ok(Some(CleanupExecutionKey {
+            agent_id: agent.clone(),
+            execution_generation: Some(locator.key.generation),
+            spawn_incarnation_id: Some(locator.key.incarnation),
+        }))
+    }
+
     /// Check the caller's saved original spelling against the current physical
     /// workspace. A present directory alone does not establish a Git checkout.
     pub(super) async fn existing_export_cwd(
