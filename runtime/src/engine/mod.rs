@@ -10970,7 +10970,7 @@ impl RuntimeEngine {
             GitPushCredential::Token(..) => None,
         };
         let stale = || RuntimeError::Other("Git push execution or checkout does not match".into());
-        if let Some(execution) = ssh {
+        let exact_session = if let Some(execution) = ssh {
             if execution.worktree_path != path {
                 return Err(stale());
             }
@@ -10980,14 +10980,23 @@ impl RuntimeEngine {
                     if known.key.task_id == execution.task_id
                         && known.key.generation == execution.execution_generation
                         && known.key.incarnation == execution.spawn_incarnation_id
-                        && known.cwd.as_deref().map(std::path::Path::new) == Some(path) => {}
+                        && known.cwd.as_deref().map(std::path::Path::new) == Some(path)
+                        && known.repo.as_ref().is_some_and(|known_repo| {
+                            known_repo.endpoint_key == job.selected.binding.endpoint_key()
+                                && &known_repo.owner == job.selected.binding.owner()
+                        }) =>
+                {
+                    true
+                }
                 Some(_) => return Err(stale()),
                 // Parked executions without a session locator need exact
                 // exit-inode evidence below as well as a matching task.
-                None if store.agent_has_task(&job.agent_id.0, &execution.task_id) => {}
+                None if store.agent_has_task(&job.agent_id.0, &execution.task_id) => false,
                 None => return Err(stale()),
             }
-        }
+        } else {
+            false
+        };
         let agents = self.agents.read().await;
         let exited = self.exited_agents.read().await;
         let spawning = self.spawning.read().await;
@@ -10999,7 +11008,8 @@ impl RuntimeEngine {
             let workspace = job.selected.check_handle(handle, path)?;
             if let Some(execution) = ssh {
                 let status = handle.status_rx.borrow();
-                if status.execution_generation != Some(execution.execution_generation)
+                if !exact_session
+                    || status.execution_generation != Some(execution.execution_generation)
                     || status.spawn_incarnation_id != Some(execution.spawn_incarnation_id)
                     || handle.repo_binding.as_ref() != Some(&job.selected.binding)
                 {
@@ -28867,10 +28877,26 @@ while [ ! -f '{}' ]; do sleep 0.01; done",
         {
             use crate::git_transport::test_forge::git;
             let _executors = crate::blocking::isolate_test_executors(4, 4);
-            let (engine, _repos, forge, mut job, bare, wt, head) = renewal_fixture().await;
+            let (engine, _repos, forge, mut job, bare, wt, head) =
+                renewal_fixture_with_options(ForgeOptions {
+                    token_username: Some("oauth2".into()),
+                    ..Default::default()
+                })
+                .await;
+            let write_scheme = Some(crate::types::GitAuthScheme::GitlabOauth);
             let initial = "ghs_initial_installation";
             forge.set_token(initial);
-            job.credential = token_target(&job.selected, initial, TOKEN);
+            job.credential = GitPushCredential::Token(
+                repo::RepoTransport::from_binding(
+                    &job.selected.binding,
+                    initial,
+                    write_scheme,
+                    Some(&probe_token(TOKEN)),
+                    None,
+                )
+                .unwrap(),
+                write_scheme,
+            );
             let remote_repo = forge.repo_path(PUSH_TEST_REPO);
             let lease = git(&remote_repo, &["rev-parse", "refs/heads/feature"]);
             job.expected_remote_head_sha = Some(lease.clone());
@@ -28883,11 +28909,7 @@ while [ ! -f '{}' ]; do sleep 0.01; done",
                  while [ ! -f .renewal-hook-release ]; do sleep 0.01; done\n\
                  touch .renewal-hook-completed",
             );
-            let expired_target = repo::PushTarget::token(
-                &job.repo_url,
-                initial,
-                Some(crate::types::GitAuthScheme::GitlabPrivateToken),
-            );
+            let expired_target = repo::PushTarget::token(&job.repo_url, initial, write_scheme);
             let push_id = job.push_id.clone();
             let mut signals = engine.subscribe_signals();
             let renew = async {
@@ -28965,7 +28987,7 @@ while [ ! -f '{}' ]; do sleep 0.01; done",
                         verified_owner: test_command_owner(&forge.url(PUSH_TEST_REPO)),
                         probe_credential: Some(probe_token("new-probe-credential")),
                         git_token: "ghs_renewed_forge_token".into(),
-                        auth_scheme: crate::types::GitAuthScheme::GitlabPrivateToken,
+                        auth_scheme: crate::types::GitAuthScheme::GitlabOauth,
                         credential_expires_at: None,
                     })
                     .await
@@ -28982,8 +29004,7 @@ while [ ! -f '{}' ]; do sleep 0.01; done",
             assert_eq!(git(&bare, &["rev-parse", "refs/remotes/origin/main"]), base);
             let expected_auth = format!(
                 "Basic {}",
-                base64::engine::general_purpose::STANDARD
-                    .encode("x-access-token:ghs_renewed_forge_token")
+                base64::engine::general_purpose::STANDARD.encode("oauth2:ghs_renewed_forge_token")
             );
             let events = forge.events();
             let final_events = &events[final_events_start..];
