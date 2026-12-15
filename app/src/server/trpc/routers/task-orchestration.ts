@@ -1,3 +1,4 @@
+import type { GitActor } from "@/server/git/credentials";
 import { effectiveGitRepoUrl } from "@/server/git/repo-url";
 import { createRemoteProvider } from "@/server/git/remote-credentials";
 import { readTaskExecutionRepository } from "@/server/git/task-repository";
@@ -250,7 +251,7 @@ import { preferredValidationEffort } from "@/server/engine/preferred-validation-
 import { taskSupportsValidation } from "@/lib/validation-effort";
 
 import { pushCoordinator, pushCoordinatorWithSshKey } from "@/server/engine/push";
-import { resolveTaskRuntime, taskBaseBranch } from "@/server/engine/runtime-pinning";
+import { resolveTaskRuntime } from "@/server/engine/runtime-pinning";
 import { hasRepo, requireRepo } from "@/server/engine/repo";
 import { createGitProviderForProject } from "@/server/git/provider";
 import { GitProviderError } from "@/server/git/errors";

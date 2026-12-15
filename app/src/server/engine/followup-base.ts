@@ -1,5 +1,5 @@
 import type { projects, tasks } from "@/server/db/schema";
-import { hasRepo, requireRepo, type MaybeRepoProject } from "@/server/engine/repo";
+import { hasRepo, requireRepo } from "@/server/engine/repo";
 import { taskBaseBranch } from "@/server/engine/runtime-pinning";
 import { readTaskExecutionRepository } from "@/server/git/task-repository";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
@@ -14,7 +14,10 @@ export interface FollowupBase {
 export async function resolveFollowupBase(
   db: AppDbOrTx,
   task: typeof tasks.$inferSelect,
-  project: MaybeRepoProject & Pick<typeof projects.$inferSelect, "id" | "accountId">,
+  project: Pick<
+    typeof projects.$inferSelect,
+    "id" | "accountId" | "slug" | "repoUrl" | "gitProvider" | "defaultBranch"
+  >,
 ): Promise<FollowupBase & Pick<typeof projects.$inferSelect, "gitProvider">> {
   const selected = await readTaskExecutionRepository(db, task, project);
   if (selected.kind === "pinned") {
