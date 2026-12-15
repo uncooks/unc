@@ -3,7 +3,11 @@ import { eq } from "drizzle-orm";
 import { z } from "zod";
 import type { AppDb } from "@/server/db/client";
 import { agents } from "@/server/db/schema";
-import { assertGitTransportProvider, effectiveGitRepoUrl } from "@/server/git/repo-url";
+import {
+  assertGitTransportProvider,
+  effectiveGitRepoUrl,
+  sameRepositoryUrl,
+} from "@/server/git/repo-url";
 import {
   canonicalVerifiedForgeOrigin,
   effectiveGitRepoUrlSchema,
@@ -66,11 +70,15 @@ export async function importExecutionRepoOwner(
     refuse();
   let effectiveRepoUrl: string;
   try {
+    // The marker corroborates identity; the parked row supplies the transport.
     effectiveRepoUrl = effectiveGitRepoUrl(repoUrl);
+    const effectiveOriginUrl = effectiveGitRepoUrl(originUrl);
     assertGitTransportProvider(effectiveRepoUrl, provider);
+    assertGitTransportProvider(effectiveOriginUrl, provider);
     if (
-      effectiveGitRepoUrl(originUrl) !== effectiveRepoUrl ||
-      canonicalVerifiedForgeOrigin(effectiveRepoUrl, provider) !== forgeOrigin
+      canonicalVerifiedForgeOrigin(effectiveRepoUrl, provider) !== forgeOrigin ||
+      canonicalVerifiedForgeOrigin(effectiveOriginUrl, provider) !== forgeOrigin ||
+      !sameRepositoryUrl(effectiveOriginUrl, effectiveRepoUrl, provider)
     )
       refuse();
   } catch {
