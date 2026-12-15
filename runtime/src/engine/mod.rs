@@ -8473,9 +8473,12 @@ impl RuntimeEngine {
                         handle.status_rx.clone(),
                     )
                 };
-                let Some(wt) = worktree_path.filter(|_| repo_root.is_some()) else {
+                if repo_root.is_none() {
                     return Ok(Some(serde_json::json!({ "gitBacked": false })));
-                };
+                }
+                let wt = worktree_path.ok_or_else(|| {
+                    RuntimeError::Other("WorktreeStatus live Git owner has no workspace path".into())
+                })?;
                 // Read the stream cursor before the repository snapshot. Any
                 // repository fact emitted during or after the git probe then
                 // has a greater sequence and can contradict this response.
@@ -10441,7 +10444,10 @@ impl RuntimeEngine {
                 let expected_workspace = cleanup_record.as_ref().map(|record| {
                     (record.workspace_device, record.workspace_inode)
                 }).or(current_workspace_identity);
-                if existed {
+                let workspace_phase_done = cleanup_record.as_ref().is_some_and(|record| {
+                    record.phase == crate::ws_client::WorktreeCleanupPhase::WorktreeRemoved
+                });
+                if existed && !workspace_phase_done {
                     if let Some(key) = exact_key.as_ref() {
                         self.persist_owned_session_before_removal(
                             &key.agent_id,
@@ -10516,9 +10522,6 @@ impl RuntimeEngine {
                     pinned_worktrees.clone(),
                     reclaim_boundary(agent_scratch, &relative),
                 )];
-                let workspace_phase_done = cleanup_record.as_ref().is_some_and(|record| {
-                    record.phase == crate::ws_client::WorktreeCleanupPhase::WorktreeRemoved
-                });
                 let remove_worktree = {
                     let roots = roots.clone();
                     let key = exact_key.clone();
@@ -13538,6 +13541,9 @@ async fn perform_spawn_inner(
         }
         if created_workspace || !keep_reused_workspace {
             if let Some(wt) = worktree_path.clone() {
+                if !created_workspace {
+                    engine.persist_owned_session_before_removal(&agent_id, None, &wt).await?;
+                }
                 let roots = engine.cleanup_roots.clone().ok_or_else(|| {
                     RuntimeError::Other("cancelled spawn cleanup requires admitted roots".into())
                 })?;
@@ -20282,6 +20288,32 @@ esac
             .unwrap()
             .unwrap();
         serde_json::from_value(page["entries"].clone()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn unrelated_verified_repo_does_not_route_scratch_cleanup_through_git() {
+        let repos = tempfile::tempdir().unwrap();
+        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
+        let roots = engine.cleanup_roots.as_ref().unwrap();
+        let scratch = roots.agents.path().join("42/scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(scratch.join("owned"), b"owned").unwrap();
+        let other = roots.worktrees.path().join("other/9");
+        std::fs::create_dir_all(&other).unwrap();
+        engine.handle_command(Command::RemoveWorktree {
+            repo_url: Some("https://example.com/o/elsewhere".into()),
+            verified_owner: Some(crate::types::VerifiedRepoOwner {
+                provider: crate::types::GitProviderKind::Gitlab,
+                forge_origin: "https://example.com".into(),
+                repository_id: "88".into(),
+            }),
+            worktree_path: scratch.to_str().unwrap().to_owned(),
+            expected_agent_id: None,
+            expected_execution_generation: None,
+            expected_spawn_incarnation_id: None,
+        }).await.unwrap();
+        assert!(!scratch.exists());
+        assert!(other.exists());
     }
 
     #[tokio::test]

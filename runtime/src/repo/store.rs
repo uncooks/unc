@@ -1118,7 +1118,8 @@ impl RepoStore {
             return Err(invalid("invalid orphan workspace"));
         };
         let layout = self.layout(bucket);
-        if self.quarantine_marker(bucket)?.is_some()
+        if bucket.starts_with(KEY_PREFIX)
+            || self.quarantine_marker(bucket)?.is_some()
             || self.owner_marker(bucket)?.is_some()
             || self
                 .root
