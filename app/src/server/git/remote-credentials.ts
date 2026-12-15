@@ -197,7 +197,7 @@ export async function assertRemoteCredential(tx: Tx, { anchor, credential }: Pre
 
 const branchIndependent = { branchIndependent: true } as const;
 
-/** Retained evidence, not selection. Restore the id from the live exact task or frozen checkout. */
+/** @public Retained evidence, not selection. Restore the id from the exact task or frozen checkout. */
 export const executionFetchCredentialWitnessSchema = z.strictObject({
   anchor: remoteAnchorSchema.omit({ remoteId: true }).extend({
     projectId: z.string().min(1),
@@ -268,7 +268,8 @@ function retainExecutionFetchCredential(
   credential: ResolvedGitCredential,
   transportUrl: string,
 ) {
-  const { remoteId: _remoteId, ...evidence } = anchor;
+  const { remoteId, ...evidence } = anchor;
+  if (remoteId !== target.ref.remoteId) throw new CoverageChangedError();
   const witness = executionFetchCredentialWitnessSchema.parse({
     anchor: evidence,
     kid: credential.envelope.kid,
