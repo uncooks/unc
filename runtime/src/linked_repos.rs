@@ -264,7 +264,11 @@ impl LinkedRepoReconciler {
                 let checkout = Path::new(dir);
                 let (dev, ino) = pinned.identity()?;
                 // Preserve the Git witness until the rest of the checkout is gone.
-                pinned.clear_children_except(std::ffi::OsStr::new(".git"))?;
+                self.scratch.clear_dir_except_if_identity(
+                    checkout,
+                    std::ffi::OsStr::new(".git"),
+                    (dev, ino),
+                )?;
                 self.scratch
                     .remove_dir_all_if_identity(checkout, dev, ino)?;
             }
@@ -446,6 +450,31 @@ mod tests {
         let mut reconciler = LinkedRepoReconciler::new(stores.clone(), path, "agent").unwrap();
         let agents = root.child(Path::new("agents"), false).unwrap();
         verify_linked_subtree(&stores, &agents, Path::new("agent")).unwrap();
+
+        // Both path-only parent cleanup and revocation refuse a replacement
+        // pointer even though the directory and private claim still exist.
+        let pointer = checkout.join(".git");
+        let original = fs::read(&pointer).unwrap();
+        let original_manifest = fs::read(root.path().join(manifest_path("agent"))).unwrap();
+        fs::write(
+            &pointer,
+            format!(
+                "gitdir: {}/wrong.git/worktrees/linked\n",
+                root.path().display()
+            ),
+        )
+        .unwrap();
+        assert!(verify_linked_subtree(&stores, &agents, Path::new("agent")).is_err());
+        assert!(reconciler
+            .reconcile_existing("linked", Some(resolved.bucket()), None)
+            .is_err());
+        assert_eq!(
+            fs::read(root.path().join(manifest_path("agent"))).unwrap(),
+            original_manifest
+        );
+        assert!(checkout.exists());
+        fs::write(&pointer, original).unwrap();
+
         reconciler
             .reconcile_existing("linked", Some(resolved.bucket()), None)
             .unwrap();
