@@ -888,6 +888,8 @@ mod tests {
                 "stateSequence",
                 "exitReason",
                 "adapterType",
+                "pushId",
+                "permissionId",
                 "errorClass",
                 "sha",
                 "patchId",
