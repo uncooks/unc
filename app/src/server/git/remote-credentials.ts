@@ -14,6 +14,7 @@ import {
   secrets,
 } from "@/server/db/schema";
 import { assertRuntimeIoOutsideTransaction } from "@/server/db/transaction-scope";
+import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 import { SECRET_NAMES } from "@/server/kbs/secret-names";
 import type { Tx } from "@/server/task-state/tx";
 import { coverageSource } from "./connection";
@@ -94,6 +95,7 @@ function provider(
   anchor: RemoteAnchor,
   onUsed?: (credential: ResolvedGitCredential) => void,
   setupActor?: SetupActor,
+  historicalRead?: true,
 ) {
   return new RuntimeGitProvider(
     db,
@@ -111,7 +113,7 @@ function provider(
           : issue(db, anchor, { op, operation, fresh, actor: null }),
       onCredentialUsed: (_, credential) => onUsed?.(credential),
     },
-    { readOnly: true },
+    { readOnly: true, historicalRead },
   );
 }
 
@@ -411,6 +413,7 @@ async function prepareRemoteProbe(
   const observationDeadline = nowMs + SETUP_PROOF_TTL_MS;
   let deadline = observationDeadline;
   let credentialUsed: ResolvedGitCredential | undefined;
+  const historicalRead = options.historicalRepoId === undefined ? undefined : true;
   const runtime = provider(
     db,
     anchor,
@@ -419,6 +422,7 @@ async function prepareRemoteProbe(
       if (credential.expiresAt) deadline = Math.min(deadline, credential.expiresAt.getTime());
     },
     options.setupActor,
+    historicalRead,
   );
   const { admit } = options;
   if (admit) await db.transaction((tx) => admit(tx, anchor));
@@ -470,6 +474,7 @@ async function prepareRemoteProbe(
   try {
     metadata = await runtime.probeRepositoryIdentity();
   } catch (error) {
+    if (historicalRead && error instanceof UnsentDispatchContentionError) throw error;
     // When the admitted credential is already pinned, a failed branch probe
     // must not suppress a separately authenticated exact repository fact.
     if (anchor.kind === "github_app" || !expectedRepoId) throw error;

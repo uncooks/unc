@@ -2916,6 +2916,65 @@ describePostgres("account Git PAT authority races", () => {
     await expect(read()).resolves.toBeNull(); // no current proof
     await create();
     await expect(read()).resolves.toEqual(frozen);
+
+    const sendCommand = vi.mocked(sendRuntimeCommand);
+    const originalSend = sendCommand.getMockImplementation();
+    if (!originalSend) throw new Error("Missing historical runtime mock");
+    for (const channel of ["direct", "relay"] as const) {
+      const sent = vi.fn();
+      const installSendBoundary = () =>
+        sendCommand.mockImplementationOnce(async (...args) => {
+          const authority = args[3];
+          const fence = args[6];
+          if (!authority || !fence?.policy) throw new Error("Missing historical dispatch fence");
+          const descriptor = structuredClone(fence.policy);
+          args[6] = async (send) => {
+            const dispatch = () => {
+              sent();
+              send();
+            };
+            if (channel === "direct") await fence(dispatch);
+            else {
+              validateDispatchPolicy(descriptor);
+              await executeDispatchPolicy({ db: reader.db, authority }, descriptor, dispatch);
+            }
+          };
+          return originalSend(...args);
+        });
+
+      installSendBoundary();
+      await expect(read(), channel).resolves.toEqual(frozen);
+      expect(sent, channel).toHaveBeenCalledOnce();
+      for (const query of [
+        "SELECT id FROM accounts WHERE id=$1 FOR UPDATE",
+        "SELECT id FROM account_keys WHERE account_id=$1 FOR UPDATE",
+        "SELECT g.runtime_id FROM runtime_authority_gates g JOIN runtimes r ON r.id=g.runtime_id WHERE r.account_id=$1 FOR UPDATE OF g",
+        "SELECT id FROM runtimes WHERE account_id=$1 FOR UPDATE",
+      ]) {
+        await holder.query("BEGIN");
+        await holder.query(query, [accountId]);
+        sent.mockClear();
+        installSendBoundary();
+        const commandCount = sendCommand.mock.calls.length;
+        const operation = read();
+        try {
+          const outcome = await Promise.race([
+            operation,
+            env.waitUntilBlocked(reader, { operation }).then(
+              () => "blocked",
+              () => operation,
+            ),
+          ]);
+          expect(outcome, `${channel}: ${query}`).toBeNull();
+          expect(sent, channel).not.toHaveBeenCalled();
+          expect(sendCommand.mock.calls.length - commandCount, channel).toBe(1);
+        } finally {
+          await holder.query("ROLLBACK");
+          await operation;
+        }
+      }
+    }
+
     for (const [sql, id] of [
       ["SELECT id FROM tasks WHERE id=$1 FOR UPDATE", taskId],
       ["SELECT id FROM project_git_remotes WHERE id=$1 FOR SHARE", ref.remoteId],
