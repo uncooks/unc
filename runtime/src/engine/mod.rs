@@ -22164,9 +22164,6 @@ esac
         restarted.stop_all_agents().await;
     }
 
-    fn root_source_worktree(repos: &std::path::Path) -> std::path::PathBuf {
-        repos.join("worktrees/source/source")
-    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn fork_capture_capacity_wait_releases_spawn_guards_for_reconnect_inventory() {
@@ -23997,23 +23994,36 @@ esac
         let root = tempfile::tempdir().unwrap();
         let repos_dir = root.path().join("repos");
         let clone_root = repos_dir.clone();
-        let (forge, bare, source_worktree) = crate::blocking::run_blocking(move || {
-            let forge = TestForge::start(ForgeOptions::default());
-            seed_repo(&forge, "repo");
-            let bare = repo::ensure_bare_clone(
-                &clone_root,
-                &forge.url("repo"),
-                TOKEN,
-                Some(crate::types::GitAuthScheme::GithubToken),
-            )
+        let (forge, owner, binding, resolved, source_worktree) =
+            crate::blocking::run_blocking(move || {
+                let forge = TestForge::start(ForgeOptions::default());
+                std::fs::create_dir(forge.root.path().join("group")).unwrap();
+                seed_repo(&forge, "group/repo");
+                forge.set_repository_identity(1, "group/repo");
+                let url = forge.url("group/repo");
+                let owner = spawn_test_owner(
+                    &url::Url::parse(&url).unwrap().origin().ascii_serialization(),
+                );
+                let binding = repo_binding_for_command(&url, &owner).unwrap();
+                let stores = repo::RepoStore::open(
+                    crate::safe_remove::PinnedRoot::admit(&clone_root, true).unwrap(),
+                ).unwrap();
+                let layout = stores.provisional(&binding).unwrap();
+                let resolved = stores.initialize(&layout, &binding, |staged| {
+                    let cloned = git2::build::RepoBuilder::new().bare(true)
+                        .clone(forge.repo_path("group/repo").to_str().unwrap(), &staged.descriptor_path()).unwrap();
+                    cloned.remote_set_url("origin", binding.endpoint()).unwrap();
+                    Ok(())
+                }).unwrap();
+                let source_worktree = layout.worktree_path("deferred-fork-source").unwrap();
+                worktree::worktree_add_branch(
+                    &layout.bare_path(), &source_worktree, "source", "HEAD", false, false,
+                ).unwrap();
+                (forge, owner, binding, resolved, source_worktree)
+            })
+            .await
             .unwrap();
-            let source_worktree = root_source_worktree(&clone_root);
-            worktree::worktree_add_branch(&bare, &source_worktree, "source", "HEAD", false, false)
-                .unwrap();
-            (forge, bare, source_worktree)
-        })
-        .await
-        .unwrap();
+        let bare = resolved.layout().bare_path();
         let source_id = AgentId::new("deferred-fork-source");
         let source_session = uuid::Uuid::new_v4().to_string();
         let transcript =
@@ -24034,6 +24044,7 @@ esac
                 Some(bare.clone()),
                 Some(source_worktree.clone()),
             );
+            source.repo_binding = Some(binding.clone());
             let mut record = source.status_rx.borrow().clone();
             record.adapter = "claude".into();
             record.worktree_name = Some("source".into());
@@ -24071,9 +24082,10 @@ esac
                     }),
                     mcp: McpConfig::default(),
                     git: Some(GitConfig {
-                        repo_url: forge.url("repo"),
+                        repo_url: forge.url("group/repo"),
+                        verified_owner: owner.clone(),
                         git_token: TOKEN.into(),
-                        auth_scheme: Some(crate::types::GitAuthScheme::GithubToken),
+                        auth_scheme: Some(crate::types::GitAuthScheme::GitlabPrivateToken),
                         worktree: WorktreeKind::Branch {
                             parent_branch: "main".into(),
                             branch: format!("fork-{index}"),
@@ -24130,8 +24142,7 @@ esac
             })
             .await
             .expect("the deferred fork reaches its launch");
-            let destination_worktree =
-                repo::worktree_dir_for(&repos_dir, &forge.url("repo"), &destination.0);
+            let destination_worktree = resolved.layout().worktree_path(&destination.0).unwrap();
             let copied = std::fs::read_to_string(crate::adapter::claude_jsonl::jsonl_path_for(
                 &destination_worktree,
                 &destination_session,

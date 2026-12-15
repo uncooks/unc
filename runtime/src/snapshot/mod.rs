@@ -2922,6 +2922,7 @@ mod tests {
         engine
             .handle_command(crate::types::Command::RemoveWorktree {
                 repo_url: None,
+                verified_owner: None,
                 worktree_path: wt.to_string_lossy().into_owned(),
                 expected_agent_id: None,
                 expected_execution_generation: None,
@@ -2945,6 +2946,7 @@ mod tests {
         assert!(engine
             .handle_command(crate::types::Command::RemoveWorktree {
                 repo_url: None,
+                verified_owner: None,
                 worktree_path: wt.to_string_lossy().into_owned(),
                 expected_agent_id: None,
                 expected_execution_generation: None,
@@ -2970,8 +2972,8 @@ mod tests {
         assert!(stored(&root, "seq").is_empty());
     }
 
-    /// A worktree under `<repos>/worktrees/repo/1` whose agent "1" ran under
-    /// generation 7, and the engine that owns it.
+    /// A verified worktree whose agent "1" ran under generation 7, and the
+    /// engine that owns it.
     fn retained_owner_fixture() -> (
         tempfile::TempDir,
         crate::engine::RuntimeEngine,
@@ -2981,11 +2983,18 @@ mod tests {
     ) {
         let (dir, _runtime, ctx) = fixture();
         let repos = dir.path().join("repos");
-        let wt = repos.join("worktrees/repo/1");
-        fs::create_dir_all(wt.parent().unwrap()).unwrap();
-        fs::rename(&ctx.worktree, &wt).unwrap();
-        fs::write(wt.join("a"), "before remove\n").unwrap();
         let engine = crate::engine::RuntimeEngine::new().with_repos_dir(Some(repos));
+        let stores = engine.repo_store().unwrap();
+        let binding = crate::repo::RepoBinding::local(&ctx.worktree).unwrap();
+        let layout = stores.provisional(&binding).unwrap();
+        let resolved = stores.initialize(&layout, &binding, |staged| {
+            git2::build::RepoBuilder::new().bare(true)
+                .clone(binding.endpoint(), &staged.descriptor_path()).unwrap();
+            Ok(())
+        }).unwrap();
+        let wt = resolved.layout().worktree_path("1").unwrap();
+        git(&layout.bare_path(), &["worktree", "add", wt.to_str().unwrap(), "main"]);
+        fs::write(wt.join("a"), "before remove\n").unwrap();
         let runtime = engine.signal_sender().snapshots.clone();
         runtime
             .configure(
@@ -3012,6 +3021,7 @@ mod tests {
     fn owner_removal(wt: &Path, generation: u64, incarnation: Uuid) -> crate::types::Command {
         crate::types::Command::RemoveWorktree {
             repo_url: None,
+            verified_owner: None,
             worktree_path: wt.to_string_lossy().into_owned(),
             expected_agent_id: Some(crate::types::AgentId::new("1")),
             expected_execution_generation: Some(generation),
