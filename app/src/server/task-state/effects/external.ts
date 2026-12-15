@@ -617,8 +617,7 @@ export function externalEffectTracksOperation(operation: string): boolean {
   return (
     !!kind &&
     externalWorkRegistration(kind).operations.includes(operation) &&
-    (operation !== "branch_rules" ||
-      (current !== undefined && isBoundBaseProvision(current.effect)))
+    (operation !== "branch_rules" || isBoundBaseProvision(current.effect))
   );
 }
 

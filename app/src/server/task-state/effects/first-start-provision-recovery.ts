@@ -1,6 +1,12 @@
-import { TRPCError } from "@trpc/server";
-import { assertSelectedBaseProvisionRecipe } from "@/server/task-state/goal-base-provision-intent";
-import { pinnedRepositoryMatchesSnapshot } from "@/server/git/task-repository";
+import {
+  assertSelectedBaseProvisionRecipe,
+  SelectedBaseProvisionRecipeChanged,
+} from "@/server/task-state/goal-base-provision-intent";
+import {
+  pinnedRepositoryMatchesSnapshot,
+  TaskRepositoryExecutionHeld,
+  TaskRepositoryUnavailable,
+} from "@/server/git/task-repository";
 import { isJsonObject, jsonValueSchema, type JsonObject } from "@/lib/json-value";
 import { and, eq, inArray, isNull, sql, type SQLWrapper } from "drizzle-orm";
 import { agents, events, taskEffects, taskStates, tasks } from "@/server/db/schema";
@@ -209,9 +215,14 @@ async function validateFrozenProvision(
     try {
       const selected = await assertSelectedBaseProvisionRecipe(db, owner.task, parsed.data);
       if (!pinnedRepositoryMatchesSnapshot(selected, owner.repo)) return "unverified" as const;
+      // oxlint-disable-next-line unc/no-swallowed-tx-catch -- Only application-level selection refusals become unverified; SQL errors escape.
     } catch (error) {
-      // Only a refusal of the pinned selection is evidence of a conflicting owner.
-      if (error instanceof TRPCError) return "unverified" as const;
+      if (
+        error instanceof SelectedBaseProvisionRecipeChanged ||
+        error instanceof TaskRepositoryExecutionHeld ||
+        error instanceof TaskRepositoryUnavailable
+      )
+        return "unverified" as const;
       throw error;
     }
   } else if (owner.task.remoteId !== null) return "unverified" as const;

@@ -184,6 +184,12 @@ export async function readSelectedBaseProvisionIntent(
   };
 }
 
+export class SelectedBaseProvisionRecipeChanged extends TRPCError {
+  constructor() {
+    super({ code: "CONFLICT", message: "Base branch provisioning authority changed" });
+  }
+}
+
 export async function assertSelectedBaseProvisionRecipe(
   db: AppDbOrTx,
   task: Goal,
@@ -202,9 +208,6 @@ export async function assertSelectedBaseProvisionRecipe(
     },
   };
   if (!expected || !witness || selected.kind !== "pinned" || !isDeepStrictEqual(witness, expected))
-    throw new TRPCError({
-      code: "CONFLICT",
-      message: "Base branch provisioning authority changed",
-    });
+    throw new SelectedBaseProvisionRecipeChanged();
   return selected;
 }
