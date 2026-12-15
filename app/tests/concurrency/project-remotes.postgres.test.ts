@@ -1059,16 +1059,17 @@ describePostgres("project remote storage", () => {
     expect(await db.select().from(accountIntegrations)).toEqual([]);
     expect(await db.select().from(projectGitRemotes)).toEqual([]);
   });
-  it("blocks retirement only while the applied PR cancellation authorizes recovery", async () => {
+
+  async function archivedPr(projectRoot: typeof root) {
     const { db } = first;
     const fixture = await seedProjectFixture(first);
     const { accountId, projectId } = fixture;
     await db
       .update(projects)
       .set({
-        repoUrl: root.repoUrl,
-        gitProvider: root.gitProvider,
-        forgeRepoId: root.forgeRepoId,
+        repoUrl: projectRoot.repoUrl,
+        gitProvider: projectRoot.gitProvider,
+        forgeRepoId: projectRoot.forgeRepoId,
         defaultBranch: "main",
       })
       .where(eq(projects.id, projectId));
@@ -1107,7 +1108,7 @@ describePostgres("project remote storage", () => {
         }),
       );
     };
-    const current = { ...root, webhookId: null, verifiedAt, pat: null };
+    const current = { ...projectRoot, webhookId: null, verifiedAt, pat: null };
     const code = [{ ...secondRoot, taskId, defaultBranch: "main", settled: true }];
     const manifest = {
       snapshotId: "backup",
@@ -1115,7 +1116,42 @@ describePostgres("project remote storage", () => {
       projects: [{ ...empty, projectId: "one" }, empty, { accountId, projectId, current, code }],
     };
     await cancel(true);
-    expect(await readCodeTargetRecoveryClosedOwner(db, taskId)).not.toBeNull();
+    const recovery = await readCodeTargetRecoveryClosedOwner(db, taskId);
+    if (!recovery) throw new Error("Missing recovery cancellation");
+    return { taskId, manifest, cancel, recovery };
+  }
+
+  it("binds the applied recovery cancellation even when the PR stays attached", async () => {
+    const { db } = first;
+    const { taskId, manifest, recovery } = await archivedPr(secondRoot);
+    const report = await offlineBackfill(db, manifest, dry);
+    const restore = { ...dry, baseline: report.baseline };
+    const apply = { mode: "apply", baseline: report.baseline, cutoverReady: true } as const;
+    const loseRecovery = () =>
+      first.query("update events set payload=payload-'codeTargetRecoveryReopen' where id=$1", [
+        recovery.closedEventId,
+      ]);
+    await loseRecovery();
+    expect(await readCodeTargetRecoveryClosedOwner(db, taskId)).toBeNull();
+    await expect(offlineBackfill(db, manifest, restore)).rejects.toThrow("baseline");
+    await expect(offlineBackfill(db, manifest, apply)).rejects.toThrow("baseline");
+    expect(await db.select().from(projectGitRemotes)).toEqual([]);
+    await first.query(
+      `update events set payload=payload || '{"codeTargetRecoveryReopen":true}'::jsonb where id=$1`,
+      [recovery.closedEventId],
+    );
+    expect(await offlineBackfill(db, manifest, restore)).toEqual(report);
+    expect(await offlineBackfill(db, manifest, apply)).toEqual(report);
+    expect(await readCodeTargetRecoveryClosedOwner(db, taskId)).toEqual(recovery);
+    await loseRecovery();
+    await expect(
+      offlineBackfill(db, manifest, { mode: "verify", baseline: report.baseline }),
+    ).rejects.toThrow("baseline");
+  });
+
+  it("blocks retirement only while the applied PR cancellation authorizes recovery", async () => {
+    const { db } = first;
+    const { taskId, manifest, cancel } = await archivedPr(root);
     await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("reopenable PR recovery");
     expect(await db.select().from(projectGitRemotes)).toEqual([]);
     await cancel(false);

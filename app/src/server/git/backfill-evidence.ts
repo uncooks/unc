@@ -178,6 +178,10 @@ export async function planPins(tx: Tx, evidence: Evidence, current: Root | null)
   }
   if (current) reserve(current, projectId);
   const pins = new Map<string, string>();
+  const recoveryOwners = new Map<
+    string,
+    Awaited<ReturnType<typeof readCodeTargetRecoveryClosedOwner>>
+  >();
   const byAgent = Map.groupBy(executions, (x) => x.taskId);
   const byPush = Map.groupBy(requests, (x) => x.taskId);
   const byArtifact = Map.groupBy(refs, (x) => x.taskId);
@@ -250,6 +254,11 @@ export async function planPins(tx: Tx, evidence: Evidence, current: Root | null)
     }
     if (!repo) continue;
     reserve(repo, id);
+    const recovery =
+      task.phase === "closed" && task.outcome === "abandoned" && task.codeTarget !== null
+        ? await readCodeTargetRecoveryClosedOwner(tx, id)
+        : null;
+    if (recovery) recoveryOwners.set(id, recovery);
     if (current?.repoUrlKey === repo.repoUrlKey) {
       pins.set(id, legacyOriginId(evidence));
       continue;
@@ -264,12 +273,7 @@ export async function planPins(tx: Tx, evidence: Evidence, current: Root | null)
       "unsettled or reopenable old target",
       id,
     );
-    if (task.outcome === "abandoned" && task.codeTarget !== null)
-      requireEvidence(
-        !(await readCodeTargetRecoveryClosedOwner(tx, id)),
-        "reopenable PR recovery on old target",
-        id,
-      );
+    requireEvidence(!recovery, "reopenable PR recovery on old target", id);
     const remoteId = digest([
       "legacy-history-v1",
       accountId,
@@ -290,7 +294,11 @@ export async function planPins(tx: Tx, evidence: Evidence, current: Root | null)
   }
   requireEvidence(!proofs.size, "unknown task", projectId);
   const inventory = digest([
-    rows.map((row) => ({ ...row, remoteId: pins.get(row.id) ?? null })),
+    rows.map((row) => ({
+      ...row,
+      remoteId: pins.get(row.id) ?? null,
+      recoveryOwner: recoveryOwners.get(row.id) ?? null,
+    })),
     executions,
     requests,
     refs,
