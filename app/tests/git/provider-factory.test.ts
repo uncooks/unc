@@ -5227,7 +5227,7 @@ it("binds the selected branch provider to the repository ID and fences mutation 
       op: { type: "checkBranch", expectedRepositoryId: "19" },
     });
     const git = await createSelectedBranchProvider(db, selected, recipe);
-    const input = { branchName: "topic", baseShaOrRef: "main" };
+    const input = { branchName: "topic", baseShaOrRef: "refs/heads/main" };
     vi.mocked(sendRuntimeCommand).mockClear();
     await expect(git.pushBranch(input)).rejects.toMatchObject({ name: "CoverageChangedError" });
     expect(sendRuntimeCommand).not.toHaveBeenCalled();
