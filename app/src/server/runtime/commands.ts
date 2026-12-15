@@ -505,7 +505,7 @@ export function prepareRepoCommand(
 export function fetchRepoCommand(
   agentId: string,
   repository: VerifiedGitRepository,
-  credential: ResolvedGitCredential,
+  credential: Pick<ResolvedGitCredential, "envelope" | "authScheme">,
   branch?: string,
   deadlineMs?: number,
 ): Extract<RuntimeCommandBody, { type: "FetchRepo" }> {

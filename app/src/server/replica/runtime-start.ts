@@ -2,6 +2,7 @@
 import "@/server/engine/delivery";
 import "@/server/engine/memory/conflict-materialization";
 import "@/server/engine/git-push-requests";
+import "@/server/engine/git-sync-action";
 import "@/server/engine/lifecycle";
 import "@/server/engine/pending-input-cancellations";
 import "@/server/engine/planning-nudges";
