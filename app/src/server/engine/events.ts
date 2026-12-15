@@ -305,6 +305,7 @@ export function eventToUserSignals(payload: EventPayloadJson): UserSignalTemplat
     case "ForkContextFailed":
     case "GitPushFinished":
     case "GitPushCredentialRenewalRequested":
+    case "GitPushSshPermissionRequested":
     case "RepoFetchDue":
     case "TaskDocumentAttachmentChanged":
     case "DocumentMutationOutcome":

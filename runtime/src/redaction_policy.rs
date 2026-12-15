@@ -182,6 +182,7 @@ fn signal_content(redactor: &Redactor, value: &mut Value) {
         | WireSignal::RepoFetchDue { .. }
         | WireSignal::BranchStatus { .. }
         | WireSignal::AuthComplete { .. }
+        | WireSignal::GitPushSshPermissionRequested(_)
         | WireSignal::GitPushCredentialRenewalRequested { .. }
         | WireSignal::PrePushHookStarted { .. }
         | WireSignal::SessionStarted { .. }
@@ -299,6 +300,40 @@ pub(crate) fn redact_provider_result(redactor: &Redactor, result: &mut Value) {
         .map(Value::take);
     let missing_commit =
         result.pointer("/value/status").and_then(Value::as_str) == Some("missing_commit");
+    // A redacted route or ID is not a repository observation. Check a copy
+    // without restoring any credential-shaped strings to the ACK.
+    let changed = |observation: &Value| {
+        let mut candidate = observation.clone();
+        redactor.redact_json_strings(&mut candidate);
+        candidate != *observation
+    };
+    if let Some(value) = result.get_mut("value").and_then(Value::as_object_mut) {
+        if value.get("repositoryObservation").is_some_and(changed) {
+            value.remove("repositoryObservation");
+        }
+        if let Some(observations) = value
+            .get_mut("repositoryObservations")
+            .and_then(Value::as_array_mut)
+        {
+            let count = observations.len();
+            observations.retain(|entry| !changed(entry));
+            if count != observations.len() {
+                if observations.is_empty() {
+                    *result = serde_json::json!({"ok":false,"error":{
+                        "class":"invalid","message":"Provider repository observations could not be verified"
+                    }});
+                } else {
+                    *value = serde_json::Map::from_iter([
+                        ("denied".into(), Value::String("unverified".into())),
+                        (
+                            "repositoryObservations".into(),
+                            Value::Array(std::mem::take(observations)),
+                        ),
+                    ]);
+                }
+            }
+        }
+    }
     redactor.redact_json_strings(result);
     if callback_mismatch {
         result["error"]["class"] = Value::String("invalid".into());
@@ -478,6 +513,7 @@ pub(crate) fn command_ack_policy(command: &crate::wire::WireCommand) -> AckConte
         }
         WireCommand::SpawnAgent { .. } => AckContentPolicy::Structural,
         WireCommand::GetGitPushStatus { .. }
+        | WireCommand::SetGitPushSshPermission(_)
         | WireCommand::RefuseGitPushCredentialRenewal { .. }
         | WireCommand::RenewGitPushCredential { .. } => AckContentPolicy::Structural,
         WireCommand::GitPush { .. } => AckContentPolicy::Structural,
@@ -652,6 +688,32 @@ mod tests {
             json!({
                 "class":"invalid","message":marker,"diagnostic":"private [redacted] state","unsent":true
             })
+        );
+    }
+
+    #[test]
+    fn provider_observations_do_not_attest_redacted_coordinates() {
+        let redactor = Redactor::default();
+        redactor.register(b"credential-shaped-project").unwrap();
+        let hidden = json!({"gitProvider":"gitlab","repoId":"8",
+            "repoUrl":"https://gitlab.example/team/credential-shaped-project"});
+        let visible = json!({"gitProvider":"gitlab","repoId":"9",
+            "repoUrl":"https://gitlab.example/team/safe"});
+        let mut single = json!({"ok":true,"value":{
+            "denied":"write_denied","repositoryObservation":hidden
+        }});
+        redact_provider_result(&redactor, &mut single);
+        assert_eq!(single, json!({"ok":true,"value":{"denied":"write_denied"}}));
+
+        let mut inventory = json!({"ok":true,"value":{
+            "memberships":[],"repositoryObservations":[hidden,visible]
+        }});
+        redact_provider_result(&redactor, &mut inventory);
+        assert_eq!(
+            inventory,
+            json!({"ok":true,"value":{
+                "denied":"unverified","repositoryObservations":[visible]
+            }})
         );
     }
 

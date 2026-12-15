@@ -134,10 +134,8 @@ async function lockHookAdmission(
   const { target } = fence;
   assertOperation(fence, op);
   const deletionOwned = fence.kind === "cleanup" && fence.deletionRequestId !== null;
-  const account = await lockRemoteCoverage(
-    tx,
-    target.accountId,
-    authority
+  const account = await lockRemoteCoverage(tx, target.accountId, {
+    sessionGate: authority
       ? async () => {
           await lockRuntimeAuthorityGates(tx, [authority.runtimeId], "share", { noWait: true });
           await authority.assertHeld(tx);
@@ -145,7 +143,7 @@ async function lockHookAdmission(
         }
       : undefined,
     deletionOwned,
-  );
+  });
   const [project] = await tx
     .select({
       accountId: projects.accountId,
