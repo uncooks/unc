@@ -7,7 +7,7 @@ import { armChannelTerminalResult } from "@/server/integrations/outbound/lifecyc
 import { createSlackOutbound } from "@/server/integrations/slack/outbox-handlers";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
-import { seedSlackIntegration, seedSlackTaskChannel } from "../helpers/slack";
+import { seedSlackIntegration, seedSlackTaskChannel, withClaimedOutboxRow } from "../helpers/slack";
 import { createFakeSlackClient } from "../helpers/fake-slack";
 
 describe("address-only outbound: Slack status is non-message progress", () => {
@@ -55,16 +55,18 @@ describe("address-only outbound: Slack status is non-message progress", () => {
         if (!op) throw new Error("missing legacy status");
         const fake = createFakeSlackClient();
         const outbound = createSlackOutbound(() => fake);
-        const result = await outbound.handlers.status.dispatch(
-          op,
-          {
-            subject: "task_channel",
-            accountId: s.accountId,
-            projectId: s.projectId,
-            channelRow: { ...channel, statusSnapshot: snapshot },
-            outboxRow: op,
-          },
-          { db, signal: AbortSignal.timeout(10_000), checkpoint: () => Promise.resolve() },
+        const result = await withClaimedOutboxRow(db, op, (claimed) =>
+          outbound.handlers.status.dispatch(
+            claimed,
+            {
+              subject: "task_channel",
+              accountId: s.accountId,
+              projectId: s.projectId,
+              channelRow: { ...channel, statusSnapshot: snapshot },
+              outboxRow: claimed,
+            },
+            { db, signal: AbortSignal.timeout(10_000), checkpoint: () => Promise.resolve() },
+          ),
         );
         expect(result).toMatchObject({ sent: true });
         expect(fake.callsTo("chat.postMessage")).toEqual([]);

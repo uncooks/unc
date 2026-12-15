@@ -116,6 +116,8 @@ import { retireOutboxOperation } from "./retired-operations";
 
 const LEASE_MS = 60_000;
 const IO_TIMEOUT_MS = 45_000;
+/** Post-I/O bookkeeping budget; with IO_TIMEOUT_MS it stays inside the claim lease. */
+export const BEFORE_SETTLE_TIMEOUT_MS = 2_000;
 const MAX_ATTEMPTS = 8;
 const fixedErrorCodes = new Set([
   "destination_revoked",
@@ -538,8 +540,13 @@ async function wakePendingLane(tx: Tx, channelId: string): Promise<void> {
   wakeDueWorkJobs(["integration-outbox-dispatch"]);
 }
 
-/** Caller holds the task and channel locks before taking any outbox locks. */
-async function armConvergence(tx: Tx, op: OutboxRow, at: Date): Promise<void> {
+/**
+ * Caller holds the task and channel locks before taking any outbox locks.
+ * A keepalive repaints from the confirmed presentation. Anything else is a
+ * repair: an outcome may still land inside the window, so the repaint
+ * discards the confirmed presentation once the row's dueAt has passed.
+ */
+async function armConvergence(tx: Tx, op: OutboxRow, at: Date, keepalive: boolean): Promise<void> {
   if (!op.taskId || !op.channelId || !op.laneRole) return;
   const spec = outboundSpec(op);
   if (!spec?.inPlaceStatus) return;
@@ -564,6 +571,7 @@ async function armConvergence(tx: Tx, op: OutboxRow, at: Date): Promise<void> {
       .update(integrationOutbox)
       .set({
         dueAt: new Date(Math.max(due.getTime(), pending.dueAt?.getTime() ?? 0)),
+        ...(keepalive ? {} : { payload: { converge: true as const } }),
         updatedAt: dbNow(),
       })
       .where(eq(integrationOutbox.id, pending.id));
@@ -578,7 +586,7 @@ async function armConvergence(tx: Tx, op: OutboxRow, at: Date): Promise<void> {
     accessRevision: op.accessRevision,
     bindingRevision: op.bindingRevision,
     op: "status",
-    payload: { converge: true },
+    payload: keepalive ? { converge: true, trustPresentation: true } : { converge: true },
     actor: { kind: "system" },
     idempotencyKey: `converge:${op.channelId}:${randomUUID()}`,
     laneRole: "converge",
@@ -648,7 +656,8 @@ async function recoverExpired(db: AppDb, now: Date, limit: number): Promise<void
           status: ambiguous ? "unconfirmed" : "pending",
           claimToken: null,
           claimExpiresAt: null,
-          dueAt: ambiguous ? null : now,
+          // A claimed row keeps a not-before that moved while it was claimed.
+          dueAt: ambiguous ? null : row.dueAt && row.dueAt > now ? row.dueAt : now,
           lastErrorCode: ambiguous ? "lease_expired" : row.lastErrorCode,
           reconcileDueAt:
             ambiguous && outboundSpec(row)?.reconcile
@@ -659,7 +668,7 @@ async function recoverExpired(db: AppDb, now: Date, limit: number): Promise<void
         .where(eq(integrationOutbox.id, row.id));
       if (ambiguous) {
         if (row.channelId && row.laneRole) await wakePendingLane(tx, row.channelId);
-        await armConvergence(tx, row, now);
+        await armConvergence(tx, row, now, false);
       }
     });
 }
@@ -859,6 +868,15 @@ async function prepareDispatch(
           if (rootClaimId !== claimed.rootClaimId) throw new OutboxError("outbox_failed");
           return null;
         }
+        if (op.laneRole === "converge") {
+          // A repair coalesced into an already claimed row moves its not-before; keep it.
+          const [early] = await tx
+            .update(integrationOutbox)
+            .set({ claimToken: null, claimExpiresAt: null, updatedAt: dbNow() })
+            .where(and(dispatchFence(op), sql`${integrationOutbox.dueAt} > ${dbNow()}`))
+            .returning({ id: integrationOutbox.id });
+          if (early) return null;
+        }
         if (
           destination.subject === "task_channel" &&
           destination.channelRow.status === "closed" &&
@@ -988,6 +1006,19 @@ async function prepareDispatch(
               return null;
             }
             latest = { payload: state.payload, seq: state.lifecycleSeq ?? 0 };
+            if (!("converge" in op.payload && op.payload.trustPresentation)) {
+              // Consumed once, under the channel lock: retries keep their partial progress.
+              await tx
+                .update(taskChannels)
+                .set({ statusPresentation: null })
+                .where(eq(taskChannels.id, op.channelId));
+              const [consumed] = await tx
+                .update(integrationOutbox)
+                .set({ payload: { converge: true, trustPresentation: true }, updatedAt: dbNow() })
+                .where(dispatchFence(op))
+                .returning({ id: integrationOutbox.id });
+              if (!consumed) throw new OutboxError("lease_lost");
+            }
           } else {
             const results = pending
               .filter(isTerminalLaneOp)
@@ -1081,6 +1112,35 @@ async function runAfterSettle(
       opId,
       error: error instanceof Error ? error.name : typeof error,
     });
+  }
+}
+
+async function runBeforeSettle(
+  opId: string,
+  work: readonly (() => Promise<void>)[],
+): Promise<void> {
+  for (const run of work) {
+    const done = (async () => {
+      try {
+        await run();
+      } catch (error) {
+        console.warn("[outbox] beforeSettle failed", {
+          opId,
+          error: error instanceof Error ? error.name : typeof error,
+        });
+      }
+    })();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        done,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, BEFORE_SETTLE_TIMEOUT_MS);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 }
 
@@ -1409,7 +1469,7 @@ async function settleDispatch(db: AppDb, op: OutboxRow, outcome: DispatchOutcome
         })
         .where(dispatchFence(op));
       // Channel lock precedes outbox locks and is already held by this transaction.
-      await armConvergence(tx, live, now);
+      await armConvergence(tx, live, now, false);
     }
     if (live.op === "status" && "sent" in outcome && live.channelId) {
       const [channel] = await tx
@@ -1418,7 +1478,7 @@ async function settleDispatch(db: AppDb, op: OutboxRow, outcome: DispatchOutcome
         .where(eq(taskChannels.id, live.channelId));
       const composer = channel?.statusSnapshot?.composer;
       if (channel?.status !== "closed" && composer && new Date(composer.expiresAt) > now)
-        await armConvergence(tx, live, now);
+        await armConvergence(tx, live, now, true);
     }
     if (live.channelId && live.laneRole) await wakePendingLane(tx, live.channelId);
     await recordBootstrapResultFailures(tx, live);
@@ -1732,6 +1792,12 @@ export function createIntegrationOutboxDispatchJob(db: AppDb): DueWorkJob<Outbox
         if (!prepared) return { next: null };
         let outcome: DispatchOutcome;
         const physical = { started: false, refused: false };
+        const bookkeeping: (() => Promise<void>)[] = [];
+        let ioEnded = false;
+        // Work registered after the provider deadline belongs to an abandoned attempt.
+        const beforeSettle = (work: () => Promise<void>) => {
+          if (!ioEnded) bookkeeping.push(work);
+        };
         try {
           const leaseSignal = await providerDispatchSignal(db, prepared.dispatchLease);
           const physicalDispatch = outboxPhysicalDispatch(
@@ -1767,6 +1833,7 @@ export function createIntegrationOutboxDispatchJob(db: AppDb): DueWorkJob<Outbox
                       dispatchLease: prepared.dispatchLease,
                       notice: prepared.notice,
                       checkpoint: (value) => writeProviderCheckpoint(db, prepared.op, value),
+                      beforeSettle,
                     },
                   )
                 : (prepared.spec.handlers[prepared.op.op]?.dispatch(
@@ -1779,6 +1846,7 @@ export function createIntegrationOutboxDispatchJob(db: AppDb): DueWorkJob<Outbox
                       dispatchLease: prepared.dispatchLease,
                       notice: prepared.notice,
                       checkpoint: (value) => writeProviderCheckpoint(db, prepared.op, value),
+                      beforeSettle,
                     },
                   ) ??
                   Promise.resolve<DispatchOutcome>({ rejected: true, code: "unsupported_op" })),
@@ -1801,6 +1869,8 @@ export function createIntegrationOutboxDispatchJob(db: AppDb): DueWorkJob<Outbox
                   }
                 : { ambiguous: true, external };
         }
+        ioEnded = true;
+        await runBeforeSettle(prepared.op.id, bookkeeping);
         // Provider adapters may classify a gate's error; the physical witness takes precedence.
         if (physical.refused && !physical.started)
           outcome = {

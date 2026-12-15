@@ -12169,6 +12169,8 @@ export const taskChannels = pgTable(
     contextOmittedCount: integer("context_omitted_count").notNull().default(0),
     lifecycleSeq: integer("lifecycle_seq").notNull().default(0),
     statusSnapshot: jsonb("status_snapshot").$type<import("./json-types").ChannelStatusSnapshot>(),
+    statusPresentation:
+      jsonb("status_presentation").$type<import("./json-types").ChannelStatusPresentation>(),
     createdAt: routingTimestamp("created_at").notNull().default(MILLISECOND_NOW),
     closedAt: routingTimestamp("closed_at"),
     closedReason: text("closed_reason"),

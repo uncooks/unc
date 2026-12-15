@@ -1,13 +1,16 @@
 import { notDetachedTombstone } from "@/server/db/task-channel-identity";
 import { updateTaskPolicy } from "./fixtures";
 import { encryptSlackInstallationSecrets } from "@/server/app-secrets";
-import { eq, and, desc, isNull } from "drizzle-orm";
+import { eq, and, desc, isNull, sql } from "drizzle-orm";
+import { randomUUID } from "node:crypto";
+import { dbNowPlus } from "@/server/db/sql-clock";
 import { ulid } from "ulid";
 import type { JsonObject, JsonValue } from "@/lib/json-value";
 import {
   accountIntegrationProjects,
   accountIntegrations,
   externalIdentities,
+  integrationOutbox,
   taskChannels,
   projectIntegrations,
   slackInstallationSecrets,
@@ -28,6 +31,38 @@ import {
   type SlackProjectBindingRuntime,
 } from "@/server/integrations/slack/provider-storage";
 import { seedProviderScope } from "./provider";
+
+type OutboxRow = typeof integrationOutbox.$inferSelect;
+
+/**
+ * Run a handler call on an outbox row the way the processor holds it: sending
+ * under a fresh claim with a live lease. The row's prior claim state is
+ * restored afterwards, since no settlement runs.
+ */
+export async function withClaimedOutboxRow<T>(
+  db: AppDb,
+  op: OutboxRow,
+  run: (row: OutboxRow) => Promise<T>,
+): Promise<T> {
+  const [row] = await db
+    .update(integrationOutbox)
+    .set({
+      status: "sending",
+      claimToken: randomUUID(),
+      claimExpiresAt: dbNowPlus(sql`interval '60 seconds'`),
+    })
+    .where(eq(integrationOutbox.id, op.id))
+    .returning();
+  if (!row) throw new Error("outbox row missing");
+  try {
+    return await run(row);
+  } finally {
+    await db
+      .update(integrationOutbox)
+      .set({ status: op.status, claimToken: op.claimToken, claimExpiresAt: op.claimExpiresAt })
+      .where(eq(integrationOutbox.id, op.id));
+  }
+}
 
 export interface SlackMessageMutationArgs {
   channel?: string;

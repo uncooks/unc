@@ -703,6 +703,7 @@ describe("transactional integration outbox", () => {
       ),
     );
     expect(convergence.status).toBe("pending");
+    expect(convergence.payload).toEqual({ converge: true });
     expect(required(convergence.dueAt).getTime()).toBeGreaterThan(Date.now());
     await dispatch();
     expect((await row(newer.id)).status).toBe("sent");
@@ -1715,11 +1716,64 @@ describe("transactional integration outbox", () => {
       .update(integrationOutbox)
       .set({ dueAt: new Date(0) })
       .where(eq(integrationOutbox.id, convergence.id));
+    await db
+      .update(taskChannels)
+      .set({ statusPresentation: { scope: "stale", reactions: { "1.1": "eyes" } } })
+      .where(eq(taskChannels.id, channelId));
     await dispatch();
     expect(fixtureOutboundControls.applications).toEqual([
       { payload: newest.payload, seq: newest.lifecycleSeq },
     ]);
     expect((await row(first.id)).status).toBe("unconfirmed");
+    // The repair consumed itself with the confirmed presentation, once.
+    expect(await row(convergence.id)).toMatchObject({
+      status: "sent",
+      payload: { converge: true, trustPresentation: true },
+    });
+    const [repaired] = await db.select().from(taskChannels).where(eq(taskChannels.id, channelId));
+    expect(repaired?.statusPresentation).toBeNull();
+  });
+  it("releases a claimed keepalive whose not-before a coalesced repair moved", async () => {
+    channelId = await channel("in_place");
+    const status = await lifecycle("started");
+    const [keepalive] = await db
+      .insert(integrationOutbox)
+      .values({
+        accountId: status.accountId,
+        projectId: status.projectId,
+        taskId: status.taskId,
+        channelId,
+        destination: status.destination,
+        accessRevision: status.accessRevision,
+        bindingRevision: status.bindingRevision,
+        op: "status",
+        payload: { converge: true, trustPresentation: true },
+        actor: { kind: "system" },
+        idempotencyKey: `converge:${channelId}:${randomUUID()}`,
+        laneRole: "converge",
+        dueAt: new Date(0),
+      })
+      .returning();
+    if (!keepalive) throw new Error("keepalive missing");
+    fixtureOutboundControls.dispatch = () => Promise.resolve({ ambiguous: true });
+    const job = createIntegrationOutboxDispatchJob(db);
+    const claims = await job.claim(db, { limit: 32 });
+    const claimedStatus = required(claims.find((claim) => claim.id === status.id));
+    const claimedKeepalive = required(claims.find((claim) => claim.id === keepalive.id));
+    await job.run(claimedStatus);
+    expect((await row(status.id)).status).toBe("unconfirmed");
+    const moved = await row(keepalive.id);
+    expect(moved.payload).toEqual({ converge: true });
+    const notBefore = required(moved.dueAt).getTime();
+    expect(notBefore).toBeGreaterThan(Date.now());
+    await job.run(claimedKeepalive);
+    expect(await row(keepalive.id)).toMatchObject({
+      status: "pending",
+      claimToken: null,
+      payload: { converge: true },
+    });
+    expect(required((await row(keepalive.id)).dueAt).getTime()).toBe(notBefore);
+    expect(fixtureOutboundControls.applications).toEqual([]);
   });
   it("keeps lifecycle departure ahead of composer keepalive and does not rearm", async () => {
     channelId = await channel("in_place");
@@ -1768,6 +1822,7 @@ describe("transactional integration outbox", () => {
         (op) => op.channelId === channelId && op.laneRole === "converge",
       ),
     );
+    expect(convergence.payload).toEqual({ converge: true, trustPresentation: true });
     await db
       .update(integrationOutbox)
       .set({ dueAt: new Date(0) })
@@ -1790,6 +1845,53 @@ describe("transactional integration outbox", () => {
         (op) => op.channelId === channelId && op.laneRole === "converge" && op.status === "pending",
       ),
     ).toEqual([]);
+  });
+  it("keeps a pending repair unmarked when a composer keepalive coalesces into it", async () => {
+    channelId = await channel("in_place");
+    await db.update(taskStates).set({ phase: "execute" }).where(eq(taskStates.taskId, s.taskId));
+    await db.update(agents).set({ state: "working" }).where(eq(agents.taskId, s.taskId));
+    await db
+      .update(taskChannels)
+      .set({ privacy: "private", ownerUserId: s.userId })
+      .where(eq(taskChannels.id, channelId));
+    const composerStatus = (idempotencyKey: string) =>
+      db.transaction((tx) =>
+        enqueueLifecycleOutboxOp(tx, {
+          subject: { taskId: s.taskId, channelId },
+          op: "status",
+          actor: { kind: "system" },
+          idempotencyKey,
+          payload: {
+            op: "status",
+            state: "started",
+            text: "",
+            snapshot: {
+              phase: "execute",
+              outcome: null,
+              activity: "working",
+              messageText: null,
+              targets: [],
+              composer: {
+                text: "is checking the result",
+                ownerUserId: s.userId,
+                rootGeneration: 0,
+                expiresAt: new Date(Date.now() + 120000).toISOString(),
+              },
+            },
+          },
+        }),
+      );
+    await composerStatus("composer-ambiguous");
+    fixtureOutboundControls.dispatch = () => Promise.resolve({ ambiguous: true });
+    await dispatch();
+    delete fixtureOutboundControls.dispatch;
+    const sent = await composerStatus("composer-sent");
+    await dispatch();
+    expect((await row(sent.id)).status).toBe("sent");
+    const pending = (await db.select().from(integrationOutbox)).filter(
+      (op) => op.channelId === channelId && op.laneRole === "converge" && op.status === "pending",
+    );
+    expect(pending.map((op) => op.payload)).toEqual([{ converge: true }]);
   });
   it("settles a legacy exhausted retry before preparation or send", async () => {
     const op = await post();
