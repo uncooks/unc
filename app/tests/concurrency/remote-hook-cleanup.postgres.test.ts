@@ -10,9 +10,10 @@ import {
   projectHookCleanups,
   projectWebhookRegistrations,
   projects,
+  runtimes,
   webhookDeliveries,
 } from "@/server/db/schema";
-import { GitProviderError } from "@/server/git/errors";
+import { GitProviderError, GitProviderRateLimitedError } from "@/server/git/errors";
 import { retireProjectRemote } from "@/server/git/project-remotes";
 import {
   cancelRestoredRemoteHookCleanup,
@@ -27,7 +28,11 @@ import type {
   RemoteHookOperation,
   RemoteHookOperationResults,
 } from "@/server/git/remote-hook-contracts";
-import { HOOK_CALLBACK_MISMATCH } from "@/server/runtime/protocol";
+import { RuntimeRequiredError } from "@/server/git/runtime-required";
+import {
+  HOOK_CALLBACK_MISMATCH,
+  REPOSITORY_BOUND_HOOKS_CAPABILITY,
+} from "@/server/runtime/protocol";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import {
   barrier,
@@ -43,6 +48,7 @@ describePostgres("remote hook cleanup and retirement", () => {
   let actor: PostgresSession;
   let attempts: RemoteHookDispatchInput[];
   let deleteError: Error | null;
+  let failingRepository: string | null;
   let recovered: string | null;
   const accountId = "account";
   const projectId = "project";
@@ -81,7 +87,11 @@ describePostgres("remote hook cleanup and retirement", () => {
       input: RemoteHookDispatchInput & { operation: Op },
     ) {
       attempts.push(input);
-      if (input.operation.type === "deleteWebhook" && deleteError)
+      if (
+        input.operation.type === "deleteWebhook" &&
+        deleteError &&
+        (!failingRepository || input.operation.expectedRepositoryId === failingRepository)
+      )
         return Promise.reject(deleteError);
       const result = input.operation.type === "findWebhookRegistration" ? { id: recovered } : null;
       return Promise.resolve(result as RemoteHookOperationResults[Op["type"]]);
@@ -186,12 +196,37 @@ describePostgres("remote hook cleanup and retirement", () => {
     return id;
   }
 
+  async function seedHardDeletion() {
+    await owner.db
+      .insert(hardDeletionRequests)
+      .values({ id: projectId, kind: "project", projectId, accountId });
+    await owner.db
+      .update(projects)
+      .set({ canvasDeletionStartedAt: dbNow() })
+      .where(eq(projects.id, projectId));
+    return { accountId, projectId, requestId: projectId };
+  }
+
+  const cleanupForA = () => eq(projectHookCleanups.remoteId, a.target.remoteId);
+  const readCleanupForA = async () => {
+    const [row] = await owner.db.select().from(projectHookCleanups).where(cleanupForA());
+    return row;
+  };
+  const readDeletionRequest = async () => {
+    const [row] = await owner.db
+      .select()
+      .from(hardDeletionRequests)
+      .where(eq(hardDeletionRequests.id, projectId));
+    return row;
+  };
+
   beforeEach(async () => {
     env = await createPostgresTestEnv({ label: "remote_hook_cleanup", schema: { kind: "app" } });
     owner = await env.session("cleanup actor");
     actor = await env.session("ingress actor");
     attempts = [];
     deleteError = null;
+    failingRepository = null;
     recovered = null;
     await owner.db
       .insert(accounts)
@@ -240,6 +275,132 @@ describePostgres("remote hook cleanup and retirement", () => {
       "bot-original",
       "bot-original",
     ]);
+  });
+
+  it("retries a classified 403 throttle without abandoning the exact bot hook", async () => {
+    const input = await seedHardDeletion();
+    failingRepository = a.target.forgeRepoId;
+    deleteError = new GitProviderRateLimitedError("throttled", 403);
+
+    expect(await service.teardownForDeletion(owner.db, input)).toEqual({
+      settled: false,
+      notBefore: expect.any(Date) as Date,
+    });
+    expect(await readCleanupForA()).toMatchObject({
+      credentialWitness,
+      deletionRequestId: input.requestId,
+      forgeRepoId: a.target.forgeRepoId,
+      manualBlock: null,
+      outcome: null,
+      retryAttempts: 1,
+      retryLastError: "hook_rate_limited",
+      retryFirstFailedAt: expect.any(Date) as Date,
+      retryNotBefore: expect.any(Date) as Date,
+    });
+    expect((await readDeletionRequest())?.abandonedHooks).toEqual([]);
+    const [remote] = await owner.db
+      .select()
+      .from(projectGitRemotes)
+      .where(eq(projectGitRemotes.id, a.target.remoteId));
+    expect(remote?.webhookId).toBe(a.hookId);
+
+    deleteError = null;
+    await owner.db
+      .update(projectHookCleanups)
+      .set({ retryNotBefore: dbNowMinus(sql`interval '1 second'`) })
+      .where(cleanupForA());
+    expect(await service.teardownForDeletion(owner.db, input)).toEqual({
+      settled: true,
+      notBefore: null,
+    });
+    expect((await readCleanupForA())?.outcome).toBe("deleted");
+    expect((await readDeletionRequest())?.abandonedHooks).toEqual([]);
+    expect(attempts.at(-1)).toMatchObject({
+      fence: { credentialWitness },
+      operation: {
+        type: "deleteWebhook",
+        expectedRepositoryId: a.target.forgeRepoId,
+        webhookId: a.hookId,
+        webhookUrl: a.callback.url,
+      },
+    });
+  });
+
+  it("waits uncharged for compatible runtime wake and audits exact abandonment when unplaceable", async () => {
+    const input = await seedHardDeletion();
+    failingRepository = a.target.forgeRepoId;
+    deleteError = new RuntimeRequiredError();
+    await owner.db.insert(runtimes).values({
+      id: "asleep",
+      name: "asleep",
+      accountId,
+      apiKeyHash: "fixture",
+      type: "unc_cloud",
+      status: "idle",
+      capabilities: [REPOSITORY_BOUND_HOOKS_CAPABILITY],
+    });
+
+    expect(await service.teardownForDeletion(owner.db, input)).toEqual({
+      settled: false,
+      notBefore: expect.any(Date) as Date,
+    });
+    expect(await readCleanupForA()).toMatchObject({
+      retryAttempts: 0,
+      retryFirstFailedAt: null,
+      outcome: null,
+    });
+    await owner.db.update(runtimes).set({ capabilities: [] }).where(eq(runtimes.id, "asleep"));
+    await owner.db
+      .update(projectHookCleanups)
+      .set({ retryNotBefore: dbNowMinus(sql`interval '1 second'`) })
+      .where(cleanupForA());
+    expect(await service.teardownForDeletion(owner.db, input)).toEqual({
+      settled: false,
+      notBefore: expect.any(Date) as Date,
+    });
+    expect(await readCleanupForA()).toMatchObject({
+      retryAttempts: 1,
+      retryFirstFailedAt: expect.any(Date) as Date,
+      retryLastError: "hook_runtime_unavailable",
+      outcome: null,
+    });
+    expect((await readDeletionRequest())?.abandonedHooks).toEqual([]);
+    await owner.db
+      .update(projectHookCleanups)
+      .set({
+        retryFirstFailedAt: dbNowMinus(sql`interval '25 hours'`),
+        retryNotBefore: dbNowMinus(sql`interval '1 second'`),
+      })
+      .where(cleanupForA());
+
+    expect((await service.teardownForDeletion(owner.db, input)).settled).toBe(true);
+    expect((await service.teardownForDeletion(owner.db, input)).settled).toBe(true);
+    expect(await readCleanupForA()).toMatchObject({
+      credentialWitness,
+      deletionRequestId: input.requestId,
+      forgeRepoId: a.target.forgeRepoId,
+      hookId: a.hookId,
+      outcome: "gave_up",
+      orphanReportedAt: expect.any(Date) as Date,
+    });
+    expect((await readDeletionRequest())?.abandonedHooks).toEqual([
+      {
+        projectId,
+        remoteId: a.target.remoteId,
+        repoUrl: a.target.repoUrl,
+        hookId: a.hookId,
+        reason: "hook_runtime_unavailable",
+        at: expect.any(String) as string,
+      },
+    ]);
+    expect(attempts.map(({ operation }) => operation.expectedRepositoryId)).toEqual([
+      a.target.forgeRepoId,
+      b.target.forgeRepoId,
+      a.target.forgeRepoId,
+    ]);
+    expect(await owner.db.transaction((tx) => service.settledForDeletion(tx, [projectId]))).toBe(
+      true,
+    );
   });
 
   it("uses the same project/remote owner locks to arbitrate failed receipt enqueue and retirement", async () => {
