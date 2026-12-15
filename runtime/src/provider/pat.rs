@@ -293,12 +293,16 @@ pub(super) async fn github(
     let owner = owner(&read_json(&user)?, "login")?;
     let reply = t.pat_get("", false, PatRequest::Repository).await?;
     let expires_at = user_expiry.into_iter().chain(github_expiry(&reply)).min();
-    let repo = read_json(&reply)?;
-    let (repo_id, repo_url) =
-        verified_repository(t, &repo, expected, "html_url", "full_name", observed)?;
+    let repo = read_json(&reply);
+    let verified = repo
+        .as_ref()
+        .map_err(|_| Denial::Unverified)
+        .and_then(|repo| verified_repository(t, repo, expected, "html_url", "full_name", observed));
     if expires_at.is_some_and(|date| date <= Utc::now()) {
         return Err(Denial::CredentialRejected);
     }
+    let repo = repo?;
+    let (repo_id, repo_url) = verified?;
     if repo["archived"] == true || repo["disabled"] == true || repo["permissions"]["push"] == false
     {
         return Err(Denial::WriteDenied);

@@ -8259,6 +8259,44 @@ async fn git_pat_github_requires_exact_identity_scope_visibility_and_live_repo()
 }
 
 #[tokio::test]
+async fn git_pat_github_separates_token_expiry_from_observed_identity() {
+    let (t, server) = fake_with_token(
+        GitProviderKind::Github,
+        GitAuthScheme::GithubToken,
+        "ghp_example-pat",
+        |event| match event.uri.as_str() {
+            "/user" => response(200, json!({"id":42,"login":"writer"})),
+            "/repos/o/r" => {
+                let mut repo = github_pat_repo("private");
+                repo["id"] = json!(18);
+                with_header(
+                    response(200, repo),
+                    "github-authentication-token-expiration",
+                    "2000-01-01T00:00:00Z",
+                )
+            }
+            other => panic!("unexpected {other}"),
+        },
+    )
+    .await;
+    assert_eq!(
+        gh(
+            &t,
+            json!({"type":"verifyGitPatRepository","expectedRepositoryId":"17"})
+        )
+        .await
+        .unwrap(),
+        observed_denial(
+            "credential_rejected",
+            "github",
+            "https://github.com/O/R",
+            "18"
+        ),
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn git_pat_github_public_gate_is_off_by_default_and_id_bound_when_exercised() {
     use super::pat::{self, Denial};
     for (scopes, status, expected) in [
