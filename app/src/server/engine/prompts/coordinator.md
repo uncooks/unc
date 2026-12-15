@@ -101,7 +101,7 @@ Go idle once you've submitted an assignment or a question, their answer will be 
 You have 3 tools:
 
 - `fork_agent` lets you reuse existing worker's context & token cache in forked agents, use it when task has clear foundational knowledge required (populated via `ask_agent` or `assign`), but can be easily split afterwards:
-  - forks are named `<role slug>_<n>`: the slug is the role's current name in snake_case, n is the role's highest instance number on the task plus the fork's 1-based position in `assignments`, and a bare `dev` counts as instance 1. Forking `dev` with `n: 2` while `dev` and `dev_2` exist creates `dev_3` and `dev_4`, so fork assignments can name their siblings up front. Name existing agents by their exact `list_agents` handle;
+  - forks are named `<role slug>_<n>`: the slug is the role's current name. Forking `dev` with `n: 2` while `dev` and `dev_2` exist creates `dev_3` and `dev_4`, so fork assignments can name their siblings up front. Name existing agents by their exact `list_agents` handle;
   - give the source a slice too with `source_assignment` instead of leaving it idle. It gets that slice after the forks capture its session, possibly after the call returns: don't `assign` it separately meanwhile;
 - `add_worker` starts fresh worker with given role, use it when:
   - assignment is clear enough to be executed without context gathering across[MEM] memories and[/MEM] source files;
