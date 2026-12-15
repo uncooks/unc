@@ -3,10 +3,26 @@ import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { makeGate } from "../helpers/db-gate";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { RUNTIME_PROTOCOL_VERSION, serializeControlPlaneMessage } from "@/server/runtime/protocol";
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
+import { SpanStatusCode, trace } from "@opentelemetry/api";
+import {
+  BasicTracerProvider,
+  InMemorySpanExporter,
+  SimpleSpanProcessor,
+} from "@opentelemetry/sdk-trace-base";
 import { eq } from "drizzle-orm";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
-import { createTestRuntime, seedWorkflowWithTwoAgents } from "../helpers/runtime-fixtures";
+import {
+  createTestRuntime,
+  seedWorkflowWithTwoAgents,
+  setRuntimeStateStream,
+} from "../helpers/runtime-fixtures";
+import { testSignalContext } from "../helpers/runtime-signal";
+import { runSendBoundary } from "../helpers/runtime-command-mocks";
+import { usageProbeCommandId } from "@/server/runtime/derived-command-id";
+import { executeDispatchPolicy } from "@/server/runtime/dispatch-policy-registry";
+import { sessionAuthority, type SessionAuthority } from "@/server/runtime/session-authority";
+import { markReconciledRuntimeReady } from "@/server/runtime/signals/handshake";
 import { ulid } from "ulid";
 import {
   accounts,
@@ -1187,6 +1203,338 @@ describe("maybeProbeClaudeUsage scheduler", () => {
   });
 });
 
+describe("usage probe block on access_missing", () => {
+  const spanExporter = new InMemorySpanExporter();
+  beforeAll(() => {
+    trace.setGlobalTracerProvider(
+      new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(spanExporter)] }),
+    );
+  });
+  beforeEach(() => {
+    spanExporter.reset();
+    resetRuntimeConnectionsForTests();
+    vi.clearAllMocks();
+  });
+
+  async function blockFixture() {
+    const { db, pglite } = await createTestDatabase();
+    const { runtimeId } = await createTestRuntime(db, { accountId: crypto.randomUUID() });
+    const { workerAgentId, coordinatorAgentId, taskId } = await seedWorkflowWithTwoAgents(db, {
+      workerRuntimeId: runtimeId,
+      coordinatorRuntimeId: runtimeId,
+    });
+    await setupManagerWorktree(db, taskId, coordinatorAgentId);
+    await flushBackgroundWork();
+    const [agentRow] = await db.select().from(agents).where(eq(agents.id, workerAgentId));
+    if (!agentRow) throw new Error("agent row missing");
+    return { db, pglite, runtimeId, workerAgentId, taskId, agentRow };
+  }
+
+  const readRuntime = async (db: TestDb, runtimeId: string) => {
+    const [row] = await db.select().from(runtimes).where(eq(runtimes.id, runtimeId));
+    if (!row) throw new Error("runtime row missing");
+    return row;
+  };
+
+  const probeFailure = (commandId: string, cause: "access_missing" | "timeout") =>
+    ({
+      type: "RuntimeOperationFailed",
+      failureId: crypto.randomUUID(),
+      operation: "usage_probe",
+      scope: { kind: "command", commandId },
+      cause,
+      error: "Claude usage probe returned no parseable windows (SignedOut, 3600ms)",
+    }) as const satisfies RuntimeSignal;
+
+  async function deliver(signal: RuntimeSignal, runtimeId: string, authority?: SessionAuthority) {
+    const { handleRuntimeSignal } = await import("@/server/runtime/signals");
+    spanExporter.reset();
+    await handleRuntimeSignal(
+      signal,
+      testSignalContext({
+        runtimeId,
+        signalId: crypto.randomUUID(),
+        ...(authority ? { connectionId: authority.connectionId, sessionAuthority: authority } : {}),
+      }),
+    );
+    const span = spanExporter
+      .getFinishedSpans()
+      .find((finished) => finished.name === "ws.runtime.signal.handle");
+    if (!span) throw new Error("signal span missing");
+    return span;
+  }
+
+  const sentCommandIds = () =>
+    vi
+      .mocked(sendRuntimeCommand)
+      .mock.calls.filter((call) => call[1].type === "QueryClaudeUsage")
+      .map((call) => call[4]);
+
+  it("blocks on the sent probe's access_missing as a rejection, cancelling an intent queued meanwhile", async () => {
+    const { db, pglite, runtimeId, taskId, agentRow } = await blockFixture();
+    try {
+      const { triggerClaudeUsageProbe } = await import("@/server/runtime/signals");
+      await triggerClaudeUsageProbe(db, agentRow, taskId);
+      const sent = (await readRuntime(db, runtimeId)).usageProbeSeq;
+      await driveUsageProbe(db, runtimeId);
+      expect(sentCommandIds()).toEqual([usageProbeCommandId(runtimeId, sent)]);
+      expect((await readRuntime(db, runtimeId)).usageProbeSentSeq).toBe(sent);
+
+      // A Claude finishing a dream queues the next intent while the probe runs.
+      await triggerClaudeUsageProbe(db, agentRow, taskId);
+      const queued = await readRuntime(db, runtimeId);
+      expect(queued.usageProbeSeq).toBe(sent + 1);
+      expect(queued.usageProbeDueAt).not.toBeNull();
+
+      const timedOut = await deliver(
+        probeFailure(usageProbeCommandId(runtimeId, sent), "timeout"),
+        runtimeId,
+      );
+      expect(timedOut.status.code).toBe(SpanStatusCode.ERROR);
+      expect((await readRuntime(db, runtimeId)).usageProbeBlockedAt).toBeNull();
+
+      const unsent = await deliver(
+        probeFailure(usageProbeCommandId(runtimeId, sent + 1), "access_missing"),
+        runtimeId,
+      );
+      expect(unsent.status.code).toBe(SpanStatusCode.UNSET);
+      expect(unsent.events.map((event) => event.name)).toContain("rejection");
+      expect((await readRuntime(db, runtimeId)).usageProbeBlockedAt).toBeNull();
+
+      const rejected = await deliver(
+        probeFailure(usageProbeCommandId(runtimeId, sent), "access_missing"),
+        runtimeId,
+      );
+      expect(rejected.status.code).toBe(SpanStatusCode.UNSET);
+      expect(rejected.attributes["rejection.reason"]).toBe("usage_probe_access_missing");
+      const blocked = await readRuntime(db, runtimeId);
+      expect(blocked.usageProbeBlockedAt).toBeInstanceOf(Date);
+      expect(blocked.usageProbeDueAt).toBeNull();
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("creates no intent, wakeup or dispatch while blocked", async () => {
+    const { db, pglite, runtimeId, workerAgentId, taskId, agentRow } = await blockFixture();
+    try {
+      const { maybeProbeClaudeUsage, triggerClaudeUsageProbe } =
+        await import("@/server/runtime/signals");
+      await db
+        .update(runtimes)
+        .set({
+          usageProbeBlockedAt: new Date(),
+          usageProbeDueAt: null,
+          lastUsageProbeAt: null,
+          eventsSinceLastUsageProbe: 49,
+        })
+        .where(eq(runtimes.id, runtimeId));
+      await db.delete(schedulerWakeups).where(eq(schedulerWakeups.runtimeId, runtimeId));
+
+      await maybeProbeClaudeUsage(db, runtimeId, workerAgentId, {
+        type: "AgentStateChanged",
+        agentId: String(workerAgentId),
+        state: { newState: "working" },
+      });
+      for (let i = 0; i < 10; i++)
+        await maybeProbeClaudeUsage(db, runtimeId, workerAgentId, {
+          type: "AgentStateChanged",
+          agentId: String(workerAgentId),
+          state: { newState: "idle" },
+        });
+      await triggerClaudeUsageProbe(db, agentRow, taskId);
+      const blocked = await readRuntime(db, runtimeId);
+      expect(blocked.usageProbeDueAt).toBeNull();
+      expect(blocked.eventsSinceLastUsageProbe).toBe(49);
+      expect(
+        await db.select().from(schedulerWakeups).where(eq(schedulerWakeups.runtimeId, runtimeId)),
+      ).toEqual([]);
+
+      // An intent written before the block landed is never dispatched.
+      await db
+        .update(runtimes)
+        .set({ usageProbeDueAt: new Date(Date.now() - 1000) })
+        .where(eq(runtimes.id, runtimeId));
+      await driveUsageProbe(db, runtimeId);
+      expect(sentCommandIds()).toEqual([]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("refuses the send at the fence and the relay policy once blocked", async () => {
+    const { db, pglite, runtimeId, taskId, agentRow } = await blockFixture();
+    try {
+      const { triggerClaudeUsageProbe } = await import("@/server/runtime/signals");
+      await triggerClaudeUsageProbe(db, agentRow, taskId);
+      const frames: string[] = [];
+      vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+        // The block lands between the stage's read and the socket send.
+        await db
+          .update(runtimes)
+          .set({ usageProbeBlockedAt: new Date() })
+          .where(eq(runtimes.id, runtimeId));
+        await runSendBoundary(args, () => {
+          frames.push("local");
+        });
+        const fence = args[6];
+        if (!fence?.policy || !args[3]) throw new Error("usage probe fence policy missing");
+        await executeDispatchPolicy({ db, authority: args[3] }, fence.policy, () => {
+          frames.push("relay");
+        });
+        throw new Error("not dispatched");
+      });
+      await driveUsageProbe(db, runtimeId);
+      expect(sentCommandIds()).toHaveLength(1);
+      expect(frames).toEqual([]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("lifts the block only for a reply from the current Claude incarnation", async () => {
+    const { db, pglite, runtimeId, workerAgentId, taskId, agentRow } = await blockFixture();
+    try {
+      const { maybeProbeClaudeUsage, triggerClaudeUsageProbe } =
+        await import("@/server/runtime/signals");
+      const incarnation = crypto.randomUUID();
+      await db
+        .update(agents)
+        .set({ executionGeneration: 3, turnIncarnationId: incarnation })
+        .where(eq(agents.id, workerAgentId));
+      await db
+        .update(runtimes)
+        .set({ usageProbeBlockedAt: new Date(), lastUsageProbeAt: new Date() })
+        .where(eq(runtimes.id, runtimeId));
+      const reply = (executionGeneration: number, spawnIncarnationId: string) =>
+        ({
+          type: "AgentMessage",
+          agentId: String(workerAgentId),
+          executionGeneration,
+          spawnIncarnationId,
+          responseId: 1,
+          text: "done",
+        }) as const satisfies RuntimeSignal;
+
+      await maybeProbeClaudeUsage(db, runtimeId, workerAgentId, reply(2, incarnation));
+      await maybeProbeClaudeUsage(db, runtimeId, workerAgentId, reply(3, crypto.randomUUID()));
+      expect((await readRuntime(db, runtimeId)).usageProbeBlockedAt).toBeInstanceOf(Date);
+
+      await maybeProbeClaudeUsage(db, runtimeId, workerAgentId, reply(3, incarnation));
+      expect((await readRuntime(db, runtimeId)).usageProbeBlockedAt).toBeNull();
+
+      await db.update(runtimes).set({ lastUsageProbeAt: null }).where(eq(runtimes.id, runtimeId));
+      await triggerClaudeUsageProbe(db, agentRow, taskId);
+      await driveUsageProbe(db, runtimeId);
+      expect(sentCommandIds()).toHaveLength(1);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("keeps the witness when the frame left and the fence transaction rolled back", async () => {
+    const { db, pglite, runtimeId, taskId, agentRow } = await blockFixture();
+    try {
+      const { triggerClaudeUsageProbe } = await import("@/server/runtime/signals");
+      await triggerClaudeUsageProbe(db, agentRow, taskId);
+      const sent = (await readRuntime(db, runtimeId)).usageProbeSeq;
+      const frames: (string | undefined)[] = [];
+      vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+        await runSendBoundary(args, () => {
+          frames.push(args[4]);
+          throw new Error("fence commit failed after the frame was written");
+        });
+        return { v: RUNTIME_PROTOCOL_VERSION, kind: "commandAck", commandId: "x", accepted: true };
+      });
+      await driveUsageProbe(db, runtimeId);
+      expect(frames).toEqual([usageProbeCommandId(runtimeId, sent)]);
+      const afterRollback = await readRuntime(db, runtimeId);
+      expect(afterRollback.usageProbeSentSeq).toBe(sent);
+      expect(afterRollback.usageProbeDueAt).not.toBeNull();
+
+      await deliver(
+        probeFailure(usageProbeCommandId(runtimeId, sent), "access_missing"),
+        runtimeId,
+      );
+      const blocked = await readRuntime(db, runtimeId);
+      expect(blocked.usageProbeBlockedAt).toBeInstanceOf(Date);
+      expect(blocked.usageProbeDueAt).toBeNull();
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("re-keys an ACK-lost probe on reconnect so its late result cannot block", async () => {
+    const { db, pglite, runtimeId, taskId, agentRow } = await blockFixture();
+    try {
+      const { triggerClaudeUsageProbe } = await import("@/server/runtime/signals");
+      await triggerClaudeUsageProbe(db, agentRow, taskId);
+      const sent = (await readRuntime(db, runtimeId)).usageProbeSeq;
+      const frames: (string | undefined)[] = [];
+      vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+        await runSendBoundary(args, () => {
+          frames.push(args[4]);
+        });
+        throw new Error("ACK lost with the socket");
+      });
+      await driveUsageProbe(db, runtimeId);
+      expect(frames).toEqual([usageProbeCommandId(runtimeId, sent)]);
+      const lost = await readRuntime(db, runtimeId);
+      expect(lost.usageProbeDueAt).not.toBeNull();
+      expect(lost.usageProbeSentSeq).toBe(sent);
+
+      const replacement = { connectionId: "replacement", activeConnectionSeq: 1 };
+      await db
+        .update(runtimes)
+        .set({
+          status: "connected",
+          activeConnectionId: replacement.connectionId,
+          activeConnectionSeq: replacement.activeConnectionSeq,
+          connectionLeaseAt: new Date(),
+        })
+        .where(eq(runtimes.id, runtimeId));
+      const authority = sessionAuthority(
+        runtimeId,
+        replacement.connectionId,
+        replacement.activeConnectionSeq,
+      );
+      await setRuntimeStateStream(db, runtimeId, { epoch: "epoch", sequence: 3 });
+      await markReconciledRuntimeReady(
+        db,
+        authority,
+        { connectionId: replacement.connectionId, streamEpoch: "epoch", stateSequenceHighWater: 3 },
+        testSignalContext({ isSocketValid: () => true }),
+      );
+      const ready = await readRuntime(db, runtimeId);
+      expect(ready.usageProbeSentSeq).toBeNull();
+      expect(ready.usageProbeSeq).toBe(sent + 1);
+
+      await deliver(
+        probeFailure(usageProbeCommandId(runtimeId, sent), "access_missing"),
+        runtimeId,
+        authority,
+      );
+      expect((await readRuntime(db, runtimeId)).usageProbeBlockedAt).toBeNull();
+
+      const [wakeup] = await db
+        .select()
+        .from(schedulerWakeups)
+        .where(eq(schedulerWakeups.runtimeId, runtimeId));
+      const retryAt = new Date(Math.max(Date.now(), wakeup?.retryNotBefore?.getTime() ?? 0));
+      await driveUsageProbe(db, runtimeId, retryAt, replacement);
+      const fresh = usageProbeCommandId(runtimeId, sent + 1);
+      expect(fresh).not.toBe(usageProbeCommandId(runtimeId, sent));
+      expect(sentCommandIds()).toEqual([usageProbeCommandId(runtimeId, sent), fresh]);
+      expect((await readRuntime(db, runtimeId)).usageProbeSentSeq).toBe(sent + 1);
+
+      await deliver(probeFailure(fresh, "access_missing"), runtimeId, authority);
+      expect((await readRuntime(db, runtimeId)).usageProbeBlockedAt).toBeInstanceOf(Date);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});
+
 async function usageProbeRetryClock(db: TestDb, runtimeId: string): Promise<Date> {
   const [wakeup] = await db
     .select()
@@ -1197,31 +1545,37 @@ async function usageProbeRetryClock(db: TestDb, runtimeId: string): Promise<Date
   return new Date(Math.max(Date.now(), wakeup.retryNotBefore.getTime()));
 }
 
+/**
+ * Run one usage-probe stage pass. Without `session` it installs a seq-0
+ * session for the runtime; with one it runs as that already-current session.
+ */
 async function driveUsageProbe(
   db: TestDb,
   runtimeId: string | null,
   now = new Date(),
+  session?: { connectionId: string; activeConnectionSeq: number },
 ): Promise<void> {
   if (!runtimeId) return;
-  const connectionId = "probe-" + runtimeId;
-  await db
-    .update(runtimes)
-    .set({
-      status: "connected",
-      activeConnectionId: connectionId,
-      activeConnectionSeq: 0,
-      connectionLeaseAt: now,
-    })
-    .where(eq(runtimes.id, runtimeId));
+  const connectionId = session?.connectionId ?? "probe-" + runtimeId;
+  const activeConnectionSeq = session?.activeConnectionSeq ?? 0;
+  if (!session)
+    await db
+      .update(runtimes)
+      .set({
+        status: "connected",
+        activeConnectionId: connectionId,
+        activeConnectionSeq,
+        connectionLeaseAt: now,
+      })
+      .where(eq(runtimes.id, runtimeId));
   const { requestDispatch, claimDueWakeups, completeWakeup } =
     await import("@/server/scheduler/wakeups");
-  const { sessionAuthority } = await import("@/server/runtime/session-authority");
   const { runUsageProbeStage } = await import("@/server/scheduler/usage-probe");
   await db.transaction((tx) => requestDispatch(tx, runtimeId, { now }));
   const [wakeup] = await claimDueWakeups(db, {
     now,
     limit: 1,
-    localSessions: [{ runtimeId, connectionId, activeConnectionSeq: 0 }],
+    localSessions: [{ runtimeId, connectionId, activeConnectionSeq }],
   });
   if (!wakeup) throw new Error("probe wakeup missing");
   try {
@@ -1232,7 +1586,7 @@ async function driveUsageProbe(
       leaseNow: () => now,
       leaseToken: wakeup.leaseToken,
       passStartedAt: wakeup.claimedAt,
-      authority: sessionAuthority(runtimeId, connectionId, 0),
+      authority: sessionAuthority(runtimeId, connectionId, activeConnectionSeq),
     });
     await completeWakeup(db, runtimeId, wakeup.leaseToken, {
       now,

@@ -42,3 +42,8 @@ export function derivedWireCommandId(seed: string): WireCommandId {
   // that later tightens from the wire regex to `z.ulid()`.
   return `${CROCKFORD.charAt(CROCKFORD.indexOf(out.charAt(0)) & 7)}${out.slice(1)}` as WireCommandId;
 }
+
+/** The command id of the usage probe dispatched for one intent sequence. */
+export function usageProbeCommandId(runtimeId: string, seq: number): WireCommandId {
+  return derivedWireCommandId(`usage-probe:${runtimeId}:${String(seq)}`);
+}

@@ -1,8 +1,8 @@
 import { schedulerAdmissionSchema } from "./admission-context";
 import { defineDispatchPolicy } from "@/server/runtime/dispatch-policy";
 import { schedulerAdmissionFromWitness } from "./admission";
-import { derivedWireCommandId } from "@/server/runtime/derived-command-id";
-import { and, desc, eq, gt, inArray, lt, ne, or, sql } from "drizzle-orm";
+import { usageProbeCommandId } from "@/server/runtime/derived-command-id";
+import { and, desc, eq, gt, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { agents, projects, runtimes, tasks } from "@/server/db/schema";
 import { LIVE_AGENT_STATES } from "@/server/task-state/runtime-capacity";
@@ -94,7 +94,8 @@ export async function runUsageProbeStage(
     .from(runtimes)
     .where(eq(runtimes.id, context.runtimeId))
     .limit(1);
-  if (!intent?.usageProbeDueAt) return { more: false, nextDueAt: null };
+  if (!intent?.usageProbeDueAt || intent.usageProbeBlockedAt)
+    return { more: false, nextDueAt: null };
   const cooldown = intent.lastUsageProbeAt
     ? new Date(intent.lastUsageProbeAt.getTime() + 15 * 60_000)
     : context.now;
@@ -108,7 +109,7 @@ export async function runUsageProbeStage(
           .from(runtimes)
           .where(eq(runtimes.id, context.runtimeId))
           .limit(1);
-        if (!runtime?.usageProbeDueAt) return;
+        if (!runtime?.usageProbeDueAt || runtime.usageProbeBlockedAt) return;
         await admission.beforeCommit?.(tx);
         dispatch();
       });
@@ -139,12 +140,22 @@ export async function runUsageProbeStage(
       )
     : null;
   if (!cwd) return { more: false, nextDueAt: new Date(context.now.getTime() + 60_000) };
+  // Witness the probe before any frame can leave, in its own commit: only the
+  // probe this session sent may block further probes with its result, and a
+  // frame can reach the runtime even when the fence transaction rolls back.
+  await db.transaction(async (tx) => {
+    await tx
+      .update(runtimes)
+      .set({ usageProbeSentSeq: intent.usageProbeSeq })
+      .where(and(eq(runtimes.id, context.runtimeId), isNull(runtimes.usageProbeBlockedAt)));
+    await admission.beforeCommit?.(tx);
+  });
   await sendRuntimeCommand(
     context.runtimeId,
     queryClaudeUsageCommand(cwd),
     undefined,
     context.authority,
-    derivedWireCommandId(`usage-probe:${context.runtimeId}:${String(intent.usageProbeSeq)}`),
+    usageProbeCommandId(context.runtimeId, intent.usageProbeSeq),
     undefined,
     dispatchFence,
   );
@@ -180,7 +191,7 @@ const usageProbeDispatchPolicy = defineDispatchPolicy(
         .from(runtimes)
         .where(eq(runtimes.id, witness.runtimeId))
         .limit(1);
-      if (!runtime?.usageProbeDueAt) return;
+      if (!runtime?.usageProbeDueAt || runtime.usageProbeBlockedAt) return;
       await admission.beforeCommit?.(tx);
       dispatch?.();
     });

@@ -621,9 +621,17 @@ export async function markReconciledRuntimeReady(
           runtime.sequence !== snapshot.stateSequenceHighWater
         )
           return;
+        // A reconnected session starts with probes unblocked. Retiring earlier
+        // probes and re-keying a retained intent keeps an earlier probe's
+        // result or cached ACK from standing in for a fresh one.
         await tx
           .update(runtimes)
-          .set({ worktreeSweepDueAt: dbNow() })
+          .set({
+            worktreeSweepDueAt: dbNow(),
+            usageProbeBlockedAt: null,
+            usageProbeSentSeq: null,
+            usageProbeSeq: sql`${runtimes.usageProbeSeq} + 1`,
+          })
           .where(eq(runtimes.id, authority.runtimeId));
         await requestDispatch(tx, authority.runtimeId);
         await requestDispatch(tx, authority.runtimeId, { lane: "service" });
