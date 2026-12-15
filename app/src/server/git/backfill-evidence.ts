@@ -4,6 +4,7 @@ import { normalizeBranchName } from "@/lib/git-ref";
 import type { AppDb } from "@/server/db/client";
 import { readCodeTargetRecoveryClosedOwner } from "@/server/engine/code-target-launch";
 import { findSuccessfulFollowupClosedOwner } from "@/server/engine/task-owner-state";
+import { loadTaskLifecycleReplay } from "@/server/lifecycle/projector";
 import { taskCodeTargetSchema, gitPatConfigSchema } from "@/server/db/json-types";
 import {
   agents,
@@ -277,7 +278,15 @@ export async function planPins(tx: Tx, evidence: Evidence, current: Root | null)
         closureCause: task.closureCause,
         phaseChangedAt: task.phaseChangedAt,
       });
-      if (completed) followupOwners.set(id, completed);
+      if (completed) {
+        // Provider ordering can leave a cancellation in force despite a matching projection.
+        const { terminalOwner } = (await loadTaskLifecycleReplay(tx, id)).state;
+        if (
+          terminalOwner?.type === "TaskCompleted" &&
+          terminalOwner.eventId === completed.closedEventId
+        )
+          followupOwners.set(id, completed);
+      }
     }
     if (current?.repoUrlKey === repo.repoUrlKey) {
       pins.set(id, legacyOriginId(evidence));

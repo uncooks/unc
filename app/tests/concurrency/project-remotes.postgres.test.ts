@@ -3,7 +3,10 @@ import { offlineBackfill } from "@/server/git/offline-backfill";
 import { digest, originalPatAuthority, originalWebhookRemote } from "@/server/git/legacy-authority";
 import { rotateAppSecrets } from "@/server/app-secrets/rotate";
 import { fullGitShaSchema } from "@/server/db/json-types";
-import { appendAndProjectTaskLifecycle } from "@/server/lifecycle/projector";
+import {
+  appendAndProjectTaskLifecycle,
+  loadTaskLifecycleReplay,
+} from "@/server/lifecycle/projector";
 import { readCodeTargetRecoveryClosedOwner } from "@/server/engine/code-target-launch";
 import {
   insertTaskWithBaselineState,
@@ -1135,13 +1138,35 @@ describePostgres("project remote storage", () => {
     const { db } = first;
     const { taskId, manifest } = await prTask(secondRoot);
     const previousLifecycleEventId = await loadBaselineLifecycleEvent(first, taskId);
-    const completed = await db.transaction((tx) =>
+    const closeTime = "2026-01-02T00:00:00.001Z";
+    const mergeTime = "2026-01-02T00:00:00.002Z";
+    const cancelled = await db.transaction((tx) =>
       appendAndProjectTaskLifecycle(tx, {
         taskId,
         previousLifecycleEventId,
-        dedupeKey: "complete",
-        source: "user",
-        payload: { type: "TaskCompleted", cycle: 1, cause: "user" },
+        dedupeKey: "pr-close",
+        source: "system",
+        payload: {
+          type: "TaskCancelled",
+          cycle: 1,
+          cause: "pr_closed",
+          providerOccurredAt: closeTime,
+        },
+      }),
+    );
+    expect(cancelled.applied).toBe(true);
+    const completed = await db.transaction((tx) =>
+      appendAndProjectTaskLifecycle(tx, {
+        taskId,
+        previousLifecycleEventId: cancelled.event.id,
+        dedupeKey: "pr-merge",
+        source: "system",
+        payload: {
+          type: "TaskCompleted",
+          cycle: 1,
+          cause: "pr_merged",
+          providerOccurredAt: mergeTime,
+        },
       }),
     );
     expect(completed.applied).toBe(true);
@@ -1166,13 +1191,32 @@ describePostgres("project remote storage", () => {
         "update events set created_at=created_at + $1 * interval '1 millisecond' where id=$2",
         [milliseconds, completed.event.id],
       );
+    const setMergeTime = (time: string) =>
+      first.query(
+        "update events set payload=jsonb_set(payload,'{providerOccurredAt}',to_jsonb($1::text)) where id=$2",
+        [time, completed.event.id],
+      );
+    const terminalId = async () =>
+      (await loadTaskLifecycleReplay(db, taskId)).state.terminalOwner?.eventId;
+    expect(await terminalId()).toBe(completed.event.id);
+    // A provider tie leaves the cancellation in force despite the projected success.
+    await setMergeTime(closeTime);
+    expect(await terminalId()).toBe(cancelled.event.id);
+    await expect(offlineBackfill(db, manifest, restore)).rejects.toThrow("baseline");
+    await expect(offlineBackfill(db, manifest, apply)).rejects.toThrow("baseline");
+    await setMergeTime(mergeTime);
+
     await shiftCompletion(1);
+    expect(await terminalId()).toBe(completed.event.id);
     await expect(offlineBackfill(db, manifest, restore)).rejects.toThrow("baseline");
     await expect(offlineBackfill(db, manifest, apply)).rejects.toThrow("baseline");
     await shiftCompletion(-1);
     expect(await offlineBackfill(db, manifest, restore)).toEqual(report);
     expect(await offlineBackfill(db, manifest, apply)).toEqual(report);
     expect(await offlineBackfill(db, manifest, verify)).toEqual(report);
+    await setMergeTime(closeTime);
+    await expect(offlineBackfill(db, manifest, verify)).rejects.toThrow("baseline");
+    await setMergeTime(mergeTime);
     await shiftCompletion(1);
     await expect(offlineBackfill(db, manifest, verify)).rejects.toThrow("baseline");
   });
