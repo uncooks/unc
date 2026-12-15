@@ -362,6 +362,90 @@ describe("permanent session retirement", () => {
     }
   });
 
+  it("uses the frozen closure address after path clearing and refuses a replacement", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { runtimeId } = await createTestRuntime(db, { accountId: "acct-retained-session" });
+      const s = await scaffoldTask(db, {
+        withWorker: false,
+        withRuntime: { coordinatorRuntimeId: runtimeId },
+        coordinatorState: "unknown",
+      });
+      const repoUrl = "https://github.com/org/shared-route";
+      const verifiedOwner = {
+        provider: "github" as const,
+        forgeOrigin: "https://github.com",
+        repositoryId: "44",
+      };
+      const spawnIncarnationId = crypto.randomUUID();
+      const sessionOwner = {
+        runtimeId,
+        agentId: s.coordinator.id,
+        executionGeneration: 5,
+        spawnIncarnationId,
+        repoUrl,
+        verifiedOwner,
+        worktreePath: "/repos/worktrees/historical/1",
+      };
+      await db
+        .update(agents)
+        .set({
+          executionGeneration: 5,
+          turnIncarnationId: spawnIncarnationId,
+          worktreePath: "",
+          sessionId: null,
+          executionRepo: {
+            kind: "git",
+            projectId: s.projectId,
+            readOnly: false,
+            gitProvider: "github",
+            defaultBranch: "main",
+            repoUrl,
+            effectiveRepoUrl: repoUrl,
+            verifiedOwner,
+          },
+        })
+        .where(eq(agents.id, s.coordinator.id));
+      const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
+      if (!state) throw new Error("Missing task state");
+      await db.insert(taskEffects).values({
+        id: ulid(),
+        taskId: s.taskId,
+        target: s.taskId,
+        effectKind: "task_data_purge",
+        originCycle: state.cycle,
+        state: "succeeded",
+        payload: { sessionOwners: [sessionOwner] },
+      });
+      const send = vi.mocked(sendRuntimeCommand);
+      const deletion = () => cleanupTaskWorktrees(db, s.taskId, null, { purgeSessions: true });
+      await deletion();
+      expect(send.mock.calls.map((call) => call[1])).toEqual([
+        {
+          type: "PurgeAgentSession",
+          agentId: String(s.coordinator.id),
+          taskId: s.taskId,
+          expectedExecutionGeneration: 5,
+          expectedSpawnIncarnationId: spawnIncarnationId,
+          worktreePath: sessionOwner.worktreePath,
+          repoUrl,
+          verifiedOwner,
+        },
+      ]);
+
+      // A new execution of the same route must not inherit the original purge.
+      await db
+        .update(agents)
+        .set({ turnIncarnationId: crypto.randomUUID() })
+        .where(eq(agents.id, s.coordinator.id));
+      send.mockClear();
+      await expect(deletion()).rejects.toThrow("unresolved");
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("keeps batch ids stable and continues after one local runtime refusal", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
