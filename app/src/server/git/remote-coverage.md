@@ -12,7 +12,72 @@ The opt-in API is server only. No project, task, hook or Forge route switches im
 
 ## Enable pinned SSH after the stopped cutover
 
-Keep general ingress closed and config edits frozen until these checks pass. Drain old jobs, runtime sockets, app replicas and in-flight credential refreshes; stop the old runtimes so their in-memory SSH jobs cannot resume. Before backfill and again before reopening, require no rows:
+### Stopped database access
+
+Keep general ingress closed and config edits frozen until these checks pass.
+Drain old jobs, runtime sockets, app replicas and in-flight credential refreshes;
+stop the old runtimes so their in-memory SSH jobs cannot resume. Take compatible
+database and runtime-volume backups and retain the keyring and account custody.
+
+Choose a protected host working directory for evidence, commands and output.
+Keep it outside version control and use a new directory so redirections cannot
+reuse files with weaker permissions. Stop if any command fails; do not treat a
+partial output file as evidence.
+
+```sh
+umask 077
+CUTOVER_DIR="$(realpath "$(mktemp -d)")"
+```
+
+Set up exactly one command group for the shell running the cutover. All SQL
+blocks in this runbook are read-only: to run one, paste it into
+`cutover_sql` using a quoted here-document, or save it in the private
+directory and run `cutover_sql < "$CUTOVER_DIR/query.sql"`. Redirect stdout to
+a protected file if the query is evidence to retain. Do not copy DB secrets
+into shell arguments or publish a database port.
+
+**Supplied Compose stacks.** Work from the checkout root on the Docker daemon
+host. Use the existing project, env file and any overlays used by the
+deployment; insert additional `-f` arguments in `base_compose` in the same
+order throughout. Set `BASE_COMPOSE=docker-compose.prod.yml` for production
+or `BASE_COMPOSE=docker-compose.yml` for evaluation. Pin `UNC_VERSION` to the
+matched cutover release; the `app` and `migrate` services use that app image.
+Keep `db` running and healthy and the serving `app` stopped after draining.
+The one-shot app replaces its normal entrypoint with tsx and receives the
+configured keyring and `DATABASE_URL` on the private Compose network; it
+does not start an HTTP server or its dependencies. The supplied `migrate`
+service runs the schema migration without starting app writers.
+
+```sh
+base_compose() { docker compose -f "$BASE_COMPOSE" "$@"; }
+cutover_tsx() {
+  base_compose run --rm --no-deps -T --entrypoint /app/node_modules/.bin/tsx app "$@"
+}
+cutover_migrate() { base_compose run --rm --no-deps -T migrate; }
+cutover_sql() {
+  base_compose exec -T db sh -ec '
+    PGPASSWORD="$POSTGRES_PASSWORD" exec psql -X -v ON_ERROR_STOP=1 \
+      -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+  '
+}
+base_compose stop app
+```
+
+**Native app.** Work from `app/`. Use the intended deployment DB and the
+original app-secret keyring and KBS custody from its protected environment.
+Stop the serving app and configure libpq (such as a protected service and
+password file) for `psql` to connect to the **same** database as
+`DATABASE_URL`.
+
+```sh
+cutover_tsx() { pnpm exec tsx "$@"; }
+cutover_migrate() { pnpm db:migrate; }
+cutover_sql() { psql -X -v ON_ERROR_STOP=1; }
+```
+
+### Capture, migrate and transfer
+
+Before backfill and again before reopening, require no rows from `cutover_sql`:
 
 ```sql
 SELECT id, state
@@ -20,8 +85,8 @@ FROM git_push_requests
 WHERE origin = 'ssh' AND state IN ('dispatching', 'awaiting_result', 'running');
 ```
 
-Take compatible database and runtime-volume backups and retain the keyring and
-account custody. Before migration, record the complete affirmative source set:
+Before migration, record the complete affirmative source set with
+`cutover_sql`:
 
 ```sql
 SELECT p.account_id, r.project_id, r.git_provider, r.repo_url, r.branch,
@@ -31,7 +96,7 @@ WHERE r.requires_signed_commits IS TRUE
 ORDER BY r.project_id, r.branch;
 ```
 
-Build a protected `originals.json` array with one record per row: `accountId`,
+Build a protected `$CUTOVER_DIR/originals.json` array with one record per row: `accountId`,
 `projectId`, `gitProvider`, `repoUrl` (the exact saved string), `branch`,
 `checkedAt` (the UTC string above) and `forgeRepoId` (string). The ID must come from authenticated original repository
 evidence that binds this legacy rule to the same repository at observation, such
@@ -41,29 +106,37 @@ the path. If original evidence is absent, contradictory or ambiguous, do not
 invent an ID or open SSH. Record who validated the evidence and keep the source
 receipts alongside the protected file. An empty source set uses `[]`.
 
-From `app/`, with the stopped deployment's database configured, make the
-files private and capture under the writer hold before applying the schema:
+Capture under the writer hold **before** applying the schema. For both
+command groups the input redirection is on the host: `/dev/stdin` is read by
+the one-shot process, not a path to a host file inside a container. Do not
+copy evidence into the app image or mount it for these stopped commands.
 
 ```sh
-umask 077
-pnpm exec tsx scripts/git-signed-policy-cutover.ts capture originals.json --writers-stopped > capture.json
-pnpm db:migrate
+cutover_tsx scripts/git-signed-policy-cutover.ts capture /dev/stdin --writers-stopped \
+  < "$CUTOVER_DIR/originals.json" > "$CUTOVER_DIR/capture.json"
+cutover_migrate
 ```
 
 Choose one entry path for the database:
 
-- **Legacy conversion (unmoved destination):** configure the app-secret keyring
-  and run these commands with a protected, fresh manifest. Save the first
-  preflight baseline and use it to resume interrupted apply. Set `BASELINE`
-  to the baseline printed by preflight.
+- **Legacy conversion (unmoved destination):** set `MANIFEST` to the host
+  path to the protected, fresh manifest (for example
+  `$CUTOVER_DIR/manifest.json`). Save the first preflight output and reuse the
+  same manifest and baseline to resume interrupted apply; do not take a new
+  preflight after conversion has begun.
 
   ```sh
-  pnpm exec tsx scripts/git-backfill.ts preflight "$MANIFEST"
-  pnpm exec tsx scripts/git-backfill.ts apply "$MANIFEST" "$BASELINE" --fenced-and-cutover-ready
-  pnpm exec tsx scripts/git-backfill.ts verify "$MANIFEST" "$BASELINE"
-  jq -n --slurpfile capture capture.json --slurpfile manifest "$MANIFEST" \
+  cutover_tsx scripts/git-backfill.ts preflight /dev/stdin \
+    < "$MANIFEST" > "$CUTOVER_DIR/manifest-preflight.json"
+  BASELINE="$(jq -er '.baseline' "$CUTOVER_DIR/manifest-preflight.json")"
+  cutover_tsx scripts/git-backfill.ts apply /dev/stdin "$BASELINE" --fenced-and-cutover-ready \
+    < "$MANIFEST" > "$CUTOVER_DIR/manifest-apply.json"
+  cutover_tsx scripts/git-backfill.ts verify /dev/stdin "$BASELINE" \
+    < "$MANIFEST" > "$CUTOVER_DIR/manifest-verify.json"
+  jq -n --slurpfile capture "$CUTOVER_DIR/capture.json" --slurpfile manifest "$MANIFEST" \
     --arg baseline "$BASELINE" \
-    '{kind:"legacy",capture:$capture[0],manifest:$manifest[0],manifestBaseline:$baseline}' > entry.json
+    '{kind:"legacy",capture:$capture[0],manifest:$manifest[0],manifestBaseline:$baseline}' \
+    > "$CUTOVER_DIR/entry.json"
   ```
 
 - **Already attached:** do not run the legacy CLI (it expects an empty
@@ -73,15 +146,17 @@ Choose one entry path for the database:
   legacy baseline, not use this path to pass preflight.
 
   ```sh
-  jq '{kind:"attached",capture:.}' capture.json > entry.json
+  jq '{kind:"attached",capture:.}' "$CUTOVER_DIR/capture.json" > "$CUTOVER_DIR/entry.json"
   ```
 
 For either path, run:
 
 ```sh
-pnpm exec tsx scripts/git-signed-policy-cutover.ts preflight entry.json --writers-stopped > transfer.json
-pnpm exec tsx scripts/git-signed-policy-cutover.ts apply transfer.json --writers-stopped
-pnpm exec tsx scripts/git-signed-policy-cutover.ts verify transfer.json --writers-stopped
+TRANSFER="$CUTOVER_DIR/transfer.json"
+cutover_tsx scripts/git-signed-policy-cutover.ts preflight /dev/stdin --writers-stopped \
+  < "$CUTOVER_DIR/entry.json" > "$TRANSFER"
+cutover_tsx scripts/git-signed-policy-cutover.ts apply /dev/stdin --writers-stopped < "$TRANSFER"
+cutover_tsx scripts/git-signed-policy-cutover.ts verify /dev/stdin --writers-stopped < "$TRANSFER"
 ```
 
 Keep `transfer.json` immutable. Reuse it to resume or verify the exact
@@ -91,7 +166,7 @@ The transfer tools verify each exact tuple, never copy false/unknown, and
 refuse unmatched, ambiguous or changed evidence rather than picking a sibling
 or the current default.
 
-With writers still held, check for missing or invalid pins. Include active repository tasks and any retained writable coordinator checkout that could still request SSH. Settled history without an executable checkout does not need an attached remote. Require no rows; do not enable a legacy scalar lane to work around missing pins.
+With writers still held, use `cutover_sql` to check for missing or invalid pins. Include active repository tasks and any retained writable coordinator checkout that could still request SSH. Settled history without an executable checkout does not need an attached remote. Require no rows; do not enable a legacy scalar lane to work around missing pins.
 
 ```sql
 SELECT t.id, t.project_id, t.remote_id
@@ -117,7 +192,7 @@ AND NOT EXISTS (
 );
 ```
 
-Start only matching protocol-36 app and runtime peers behind the hold. Expose runtime WebSockets and an authenticated operator-only allowlist for the three refresh procedures below. Reject general traffic, direct access to the app listener and mixed tRPC batches; do not merely hide the SSH button. Keep ordinary integration and grant changes frozen. Save this worklist after backfill so it includes migrated PATs, unhealthy integrations and ungranted integrations:
+Start only matching protocol-36 app and runtime peers behind the hold. Expose runtime WebSockets and an authenticated operator-only allowlist for the three refresh procedures below. Reject general traffic, direct access to the app listener and mixed tRPC batches; do not merely hide the SSH button. Keep ordinary integration and grant changes frozen. Save this worklist with `cutover_sql` after backfill so it includes migrated PATs, unhealthy integrations and ungranted integrations:
 
 ```sql
 SELECT account_id, id, provider, lifecycle_revision, access_revision,
@@ -138,7 +213,7 @@ For each worklist row, an account admin invokes the existing refresh action or m
 | GitLab bot  | `accountGitlabBot.refresh`         | `integrationId`                                                     |
 | Account PAT | `accountGitPat.refresh`            | `accountId`, `integrationId`, `lifecycleRevision`, `accessRevision` |
 
-Record successful full-scan responses and re-run the inventory. Check the same integration IDs, accounts, provider and access revisions; credential refresh can change lifecycle revisions. For App, require a non-suspended response and a permissions timestamp advanced past the saved value and staged startup. For bot and PAT, require ordinary success, a greater refresh sequence, a post-start health timestamp and no health error. A generic timestamp alone does not prove a complete scan. A denial, suspension, partial result or failure keeps ingress closed until a full successful retry. If denial persists (even if it correctly recorded a replacement), keep ingress closed until the **reconcile-denied-observers** per-route completion and audited retirement workflow is available. Do not remove an inventoried observer or manipulate SQL to pass reconciliation.
+Record successful full-scan responses and re-run the inventory with `cutover_sql`. Check the same integration IDs, accounts, provider and access revisions; credential refresh can change lifecycle revisions. For App, require a non-suspended response and a permissions timestamp advanced past the saved value and staged startup. For bot and PAT, require ordinary success, a greater refresh sequence, a post-start health timestamp and no health error. A generic timestamp alone does not prove a complete scan. A denial, suspension, partial result or failure keeps ingress closed until a full successful retry. If denial persists (even if it correctly recorded a replacement), keep ingress closed until the **reconcile-denied-observers** per-route completion and audited retirement workflow is available. Do not remove an inventoried observer or manipulate SQL to pass reconciliation.
 
 ### Mandatory post-activation policy release check
 
@@ -152,7 +227,7 @@ refresh for the captured tuples:
   ```sh
   umask 077
   ACTIVATION_DIR="$(realpath "$(mktemp -d)")"
-  install -m 600 transfer.json "$ACTIVATION_DIR/transfer.json"
+  install -m 600 "$TRANSFER" "$ACTIVATION_DIR/transfer.json"
   export UNC_SIGNED_POLICY_ACTIVATION_DIR="$ACTIVATION_DIR"
   ```
 
@@ -169,7 +244,7 @@ refresh for the captured tuples:
   Wait for `[signed-policy] activation receipt ready`, then copy the result:
 
   ```sh
-  install -m 600 "$ACTIVATION_DIR/activation-false-receipts.json" activation-false-receipts.json
+  install -m 600 "$ACTIVATION_DIR/activation-false-receipts.json" "$CUTOVER_DIR/activation-false-receipts.json"
   ```
 
   Stop the app to freeze writers for release. Remove the variable from the
@@ -187,7 +262,7 @@ refresh for the captured tuples:
   and confirm the DB is up and the schema migration has completed before
   recreating the app. Stop on any failed command.
 
-  Set `TRANSFER` to the path to the saved `transfer.json`. Make a temporary,
+  Use `TRANSFER` from the stopped transfer above. Make a temporary,
   writable bind mount on a filesystem that supports hard links, and inject
   the **container** path in the temporary Compose override (exporting the host
   path alone does not pass the activation variable through):
@@ -196,7 +271,7 @@ refresh for the captured tuples:
   umask 077
   export SIGNED_POLICY_HOST_DIR="$(realpath "$(mktemp -d)")"
   install -m 600 "$TRANSFER" "$SIGNED_POLICY_HOST_DIR/transfer.json"
-  ACTIVATION_OVERRIDE="$(mktemp)"
+  ACTIVATION_OVERRIDE="$CUTOVER_DIR/activation.compose.yml"
   cat > "$ACTIVATION_OVERRIDE" <<'YAML'
   services:
     app:
@@ -212,7 +287,7 @@ refresh for the captured tuples:
   YAML
 
   cutover_compose() {
-    docker compose -f "$BASE_COMPOSE" -f "$ACTIVATION_OVERRIDE" "$@"
+    base_compose -f "$ACTIVATION_OVERRIDE" "$@"
   }
 
   # Set ownership from inside the container's user namespace. This one-shot
@@ -231,7 +306,7 @@ refresh for the captured tuples:
   inside it (PID 1 in the supplied image):
 
   ```sh
-  docker compose -f "$BASE_COMPOSE" -f "$ACTIVATION_OVERRIDE" kill -s USR2 app
+  base_compose -f "$ACTIVATION_OVERRIDE" kill -s USR2 app
   cutover_compose logs -f app
   ```
 
@@ -241,7 +316,7 @@ refresh for the captured tuples:
 
   ```sh
   cutover_compose exec -T app cat /run/unc-signed-policy/activation-false-receipts.json \
-    > activation-false-receipts.json
+    > "$CUTOVER_DIR/activation-false-receipts.json"
   cutover_compose stop app
   ```
 
@@ -269,7 +344,8 @@ refresh for the captured tuples:
 
   ```sh
   umask 077
-  pnpm exec tsx scripts/git-signed-policy-cutover.ts activate transfer.json --activation-ingress-held > activation-false-receipts.json
+  pnpm exec tsx scripts/git-signed-policy-cutover.ts activate "$TRANSFER" --activation-ingress-held \
+    > "$CUTOVER_DIR/activation-false-receipts.json"
   ```
 
 None of these paths exposes an HTTP route, a browser token or repository credentials.
@@ -294,31 +370,17 @@ failed invocation). Do not run any further branch refresh after collecting
 receipts; another reservation or settlement can invalidate them.
 
 Drain and freeze writers again after the **last** activation refresh and
-before opening ingress. Build the final check input using the saved transfer:
+before opening ingress. Build the final check input using the saved transfer.
+Run the release check with the same command group as capture; for Compose,
+`cutover_tsx` uses the original Compose files, not the activation override.
+The serving app stays stopped:
 
 ```sh
-jq -n --slurpfile transfer "${TRANSFER:-transfer.json}" --slurpfile receipts activation-false-receipts.json \
-  '{transfer:$transfer[0],receipts:$receipts[0]}' > release.json
-```
-
-For a native app, run the check from `app/` with the deployment DB environment
-(and use the path to `release.json` if it is in a separate working directory):
-
-```sh
-pnpm exec tsx scripts/git-signed-policy-cutover.ts release release.json --writers-stopped
-```
-
-For the supplied Compose stack, the database normally is not published to
-the host. Build the same protected `release.json`, keep the serving app stopped,
-and run the release check in a one-shot container on the existing Compose
-network (use the original Compose files, not the activation override):
-
-```sh
-docker compose -f "$BASE_COMPOSE" run --rm --no-deps -T \
-  --entrypoint /app/node_modules/.bin/tsx app /app/scripts/git-signed-policy-cutover.ts \
-  release /dev/stdin --writers-stopped < release.json
-# After the release check succeeds, and still under the ingress hold:
-docker compose -f "$BASE_COMPOSE" up -d --no-deps --force-recreate app
+jq -n --slurpfile transfer "$TRANSFER" \
+  --slurpfile receipts "$CUTOVER_DIR/activation-false-receipts.json" \
+  '{transfer:$transfer[0],receipts:$receipts[0]}' > "$CUTOVER_DIR/release.json"
+cutover_tsx scripts/git-signed-policy-cutover.ts release /dev/stdin --writers-stopped \
+  < "$CUTOVER_DIR/release.json"
 ```
 
 This checks unchanged routes, the original exact tuples, and either retained
@@ -328,13 +390,22 @@ pass an activation check. Keep scheduled writers held between this check and
 the ingress switch. Rollback uses the compatible database and runtime-volume
 backups as a pair; never reopen on mixed protocol/schema versions.
 
-After all required scans are accounted for, recheck pins and active requests and enumerate blocked routes:
+After all required scans are accounted for, use `cutover_sql` to recheck pins
+and active requests and enumerate blocked routes while still held:
 
 ```sql
 SELECT account_id, project_id, id, repository_conflict_revision
 FROM project_git_remotes
 WHERE state = 'attached' AND repository_conflict_revision IS NOT NULL
 ORDER BY account_id, project_id, id;
+```
+
+After the release and SQL audits pass, remove any native activation opt-in and
+start the matched app under the hold. For Compose, recreate the app with its
+normal configuration, with no activation override:
+
+```sh
+base_compose up -d --no-deps --force-recreate app
 ```
 
 Reopening general ingress does not unblock routes with a conflict revision. A route without an observation after completed reconciliation is unobserved, not a failed reconciliation; it does not need an automation grant to use a verified pinned SSH checkout.
