@@ -106,7 +106,7 @@ export async function createRemoteProvider(
   return provider(db, anchor);
 }
 
-/** @public Transient, not a write to the project/branch cache. */
+/** @public Returns a transient repository-scoped branch observation. */
 export async function checkRemoteBranch(db: AppDb, ref: RemoteRef) {
   const { anchor } = await requireRemoteSelection(db, ref);
   if (!anchor.defaultBranch) throw new CoverageChangedError();
@@ -214,7 +214,11 @@ function checkPatMembership(anchor: RemoteAnchor, observed: string | null) {
 }
 
 /** @public Server-owned handle; never reconstruct verification from browser fields. */
-export async function probeRemote(db: AppDb, request: SetupRequest) {
+export async function probeRemote(
+  db: AppDb,
+  request: SetupRequest,
+  admit?: (winner: Pick<RemoteAnchor, "kind" | "integrationId">) => Promise<void>,
+) {
   const { anchor, nowMs } = await requireRemoteSelection(db, request);
   let deadline = nowMs + 120_000;
   let kid = "";
@@ -222,6 +226,7 @@ export async function probeRemote(db: AppDb, request: SetupRequest) {
     kid = credential.envelope.kid;
     if (credential.expiresAt) deadline = Math.min(deadline, credential.expiresAt.getTime());
   });
+  await admit?.(anchor);
   const { repoId, gitProvider, defaultBranch } = await runtime.probe();
   const branch = normalizeBranchName(defaultBranch);
   if (
@@ -234,6 +239,7 @@ export async function probeRemote(db: AppDb, request: SetupRequest) {
   )
     throw new ProjectRepositoryMismatchError();
   if (anchor.kind !== "github_app") {
+    await admit?.(anchor);
     const proof = await runtime.verifyGitPatRepository(repoId);
     if ("denied" in proof) {
       if (proof.denied === "membership_expired" && proof.repoId === repoId)
@@ -271,6 +277,7 @@ export async function confirmRemoteProbe(
   tx: Tx,
   request: SetupRequest,
   handle: Awaited<ReturnType<typeof probeRemote>>,
+  lockMember?: () => Promise<void>,
 ) {
   const proof = proofs.get(handle);
   if (!proof) throw new CoverageChangedError();
@@ -282,7 +289,7 @@ export async function confirmRemoteProbe(
     repo.repoUrl !== anchor.repoUrl
   )
     throw new CoverageChangedError();
-  await lockRemoteCoverage(tx, anchor.accountId);
+  await lockRemoteCoverage(tx, anchor.accountId, lockMember);
   const [key] = await tx
     .select({ status: accountKeys.status, retire: accountKeys.retireRequestedAt })
     .from(accountKeys)

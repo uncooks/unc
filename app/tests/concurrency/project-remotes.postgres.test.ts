@@ -1,3 +1,4 @@
+import { lockRemoteSettings, removalBlockers } from "@/server/git/remote-settings";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { offlineBackfill } from "@/server/git/offline-backfill";
 import { digest, originalPatAuthority, originalWebhookRemote } from "@/server/git/legacy-authority";
@@ -113,6 +114,63 @@ describePostgres("project remote storage", () => {
     await env.destroy();
   });
 
+  it("blocks only matching linked work, pending effects, hook ownership and suspended Forge", async () => {
+    const { db } = first;
+    const a = await db.transaction((tx) => insertProjectRemote(tx, repo));
+    const b = await db.transaction((tx) => insertProjectRemote(tx, other));
+    const check = (id: string) =>
+      db.transaction(async (tx) => {
+        const settings = await lockRemoteSettings(tx, owner);
+        const row = settings.rows.find((r) => r.id === id);
+        if (!row) throw new Error("Missing test remote");
+        return removalBlockers(tx, settings, row);
+      });
+    const fixture = await seedProjectFixture(first);
+    const taskId = await insertTaskWithBaselineState(first, fixture, { number: 1 });
+    await db.insert(agents).values({
+      taskId,
+      roleId: fixture.roleId,
+      state: "idle",
+      agentConfig: { type: "claude", model: "sonnet" },
+      worktreePath: "",
+      branchName: "local",
+      wireName: "reader",
+      executionProjectId: owner.projectId,
+      executionRepo: {
+        kind: "git",
+        projectId: owner.projectId,
+        repoUrl: a.repoUrl,
+        gitProvider: "github",
+        defaultBranch: "trunk",
+        readOnly: true,
+      },
+    });
+    expect(await check(a.id)).toContainEqual(expect.stringMatching(/linked/));
+    expect(await check(b.id)).toEqual([]);
+    await insertPendingEffect(first, {
+      taskId,
+      lifecycleEventId: await loadBaselineLifecycleEvent(first, taskId),
+      kind: "runtime_wake",
+      target: "reader",
+    });
+    expect(await check(a.id)).toContainEqual(expect.stringMatching(/pending task/));
+    await first.query(
+      "update project_git_remotes set webhook_id='99', forge_automation='{}' where id=$1",
+      [b.id],
+    );
+    expect(await check(b.id)).toEqual([
+      expect.stringMatching(/Disconnect Forge/),
+      expect.stringMatching(/webhook/),
+    ]);
+    await first.query(
+      "update project_git_remotes set webhook_id=null, forge_automation=null where id=$1",
+      [b.id],
+    );
+    await first.query(
+      "insert into project_hook_reconciles(project_id,due_at) values ('one',now())",
+    );
+    expect(await check(b.id)).toEqual([expect.stringMatching(/hook reconcile/)]);
+  });
   it("serializes first attachments, default switch and retirement while retaining pinned history", async () => {
     const { db } = first;
     const second = await env.session("second");

@@ -84,6 +84,16 @@ export function validateRoot(input: z.infer<typeof root>, defaultBranch: string,
 }
 export type Root = ReturnType<typeof validateRoot>;
 
+export const outstandingTaskWork = sql<boolean>`exists(select from task_effects e where e.task_id = ${tasks.id} and e.state <> 'succeeded'
+     -- task-pause.cancelUnsent terminates pending or leased starts without a send.
+     and not (e.state='dead' and e.last_error is not distinct from 'Task paused by user.'
+       and e.effect_kind in ('runtime_spawn','runtime_wake','agent_spawn_request','runtime_input')
+       and e.dispatched_at is null and e.ambiguous_at is null and e.ambiguity_detail is null
+       and e.lease_token is null and e.lease_expires_at is null
+       and (e.attempt_state is null or e.attempt_state='claimed')))
+   or exists(select from task_results r where r.task_id = ${tasks.id} and r.state='open')
+   or exists(select from task_agent_resume_owners o where o.task_id = ${tasks.id})`;
+
 export async function planPins(tx: Tx, evidence: Evidence, current: Root | null) {
   const { accountId, projectId } = evidence;
   const rows = await tx
@@ -106,15 +116,7 @@ export async function planPins(tx: Tx, evidence: Evidence, current: Root | null)
       phaseChangedAt: taskStates.phaseChangedAt,
       phaseChangedAtExact: sql<string | null>`${taskStates.phaseChangedAt}::text`,
       lastLifecycleEventId: taskStates.lastLifecycleEventId,
-      outstanding: sql<boolean>`exists(select from task_effects e where e.task_id = ${tasks.id} and e.state <> 'succeeded'
-     -- task-pause.cancelUnsent terminates pending or leased starts without a send.
-     and not (e.state='dead' and e.last_error is not distinct from 'Task paused by user.'
-       and e.effect_kind in ('runtime_spawn','runtime_wake','agent_spawn_request','runtime_input')
-       and e.dispatched_at is null and e.ambiguous_at is null and e.ambiguity_detail is null
-       and e.lease_token is null and e.lease_expires_at is null
-       and (e.attempt_state is null or e.attempt_state='claimed')))
-   or exists(select from task_results r where r.task_id = ${tasks.id} and r.state='open')
-   or exists(select from task_agent_resume_owners o where o.task_id = ${tasks.id})`,
+      outstanding: outstandingTaskWork,
     })
     .from(tasks)
     .leftJoin(taskStates, eq(taskStates.taskId, tasks.id))

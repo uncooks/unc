@@ -83,6 +83,37 @@ interface PreparedPat extends NewPatAuthority {
 /** Never expose the sealed token or the publication authority on the proof handle. */
 const preparedPats = new WeakMap<VerifiedPatWitness, PreparedPat>();
 
+/** Only the exact singleton coverage may back an onboarding attachment. */
+export function onboardingRepository(
+  witness: VerifiedPatWitness,
+  expected: {
+    repoUrl: string;
+    repoUrlKey: string;
+    gitProvider: GitProvider;
+    origin: string;
+    forgeRepoId: string;
+  },
+) {
+  const proof = preparedPats.get(witness)?.proof;
+  const entry = proof?.coverage[0];
+  if (
+    proof?.coverage.length !== 1 ||
+    !entry ||
+    proof.origin !== expected.origin ||
+    proof.gitProvider !== expected.gitProvider ||
+    entry.repoUrl !== expected.repoUrl ||
+    entry.repoUrlKey !== expected.repoUrlKey ||
+    entry.forgeRepoId !== expected.forgeRepoId
+  )
+    throw changed();
+  return {
+    repoUrl: entry.repoUrl,
+    gitProvider: proof.gitProvider,
+    origin: proof.origin,
+    forgeRepoId: entry.forgeRepoId,
+  };
+}
+
 function changed() {
   return new TRPCError({ code: "CONFLICT", message: "git_pat_changed" });
 }
@@ -176,7 +207,7 @@ async function lockPreparedActor(tx: Tx, prepared: NewPatAuthority, ownerOnly = 
   if ((await readActiveKid(tx, prepared.actor.accountId)) !== prepared.activeKid) throw changed();
 }
 
-async function preparePat(db: AppDb, input: NewPatInput) {
+async function preparePat(db: AppDb, input: NewPatInput, admit?: () => Promise<void>) {
   assertRuntimeIoOutsideTransaction("ProviderOp");
   const actor = { accountId: input.accountId, actorUserId: input.actorUserId };
   const gitProvider = input.gitProvider;
@@ -192,6 +223,7 @@ async function preparePat(db: AppDb, input: NewPatInput) {
     },
     { isolationLevel: "repeatable read", accessMode: "read only" },
   );
+  await admit?.();
   const start = performance.now();
   const outcome = await verifyPatRepositories(db, {
     accountId: actor.accountId,
@@ -209,8 +241,9 @@ async function preparePat(db: AppDb, input: NewPatInput) {
 export async function prepareVerifiedPat(
   db: AppDb,
   input: NewPatInput,
+  admit?: () => Promise<void>,
 ): Promise<VerifiedPatWitness> {
-  const { outcome, ...prepared } = await preparePat(db, input);
+  const { outcome, ...prepared } = await preparePat(db, input, admit);
   if ("denied" in outcome) {
     // Do not return old verification evidence to an actor who lost authority.
     await db.transaction((tx) => lockPreparedActor(tx, prepared));
@@ -390,6 +423,7 @@ export async function insertVerifiedPat(
       updatedAt: now,
     })
     .where(integrationOwner(actor.accountId, integrationId));
+  if (input.requireOwner) requirePublishableProof(prepared.start, proof, await wallClock(tx));
   return { integrationId };
 }
 

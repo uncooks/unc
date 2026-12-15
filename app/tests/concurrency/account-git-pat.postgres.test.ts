@@ -1,3 +1,5 @@
+import { projectRemotesRouter } from "@/server/trpc/routers/project-remotes";
+import { onboardingDraftSchema } from "@/lib/onboarding";
 import {
   remoteConnections,
   requireRemoteSelection,
@@ -23,6 +25,7 @@ import { gitTokenBinding } from "@/lib/sealed-secret";
 import { setTestDb } from "@/server/db/client";
 import { gitPatConfigSchema, gitPatCoverageSchema } from "@/server/db/json-types";
 import {
+  onboardingProgress,
   accountIntegrationProjects,
   accountIntegrations,
   accounts,
@@ -45,7 +48,7 @@ import { getAccountGitPat, previewAccountGitPatImpact } from "@/server/git/pat-p
 import { digest, originalPatAuthority } from "@/server/git/legacy-authority";
 import { offlineBackfill } from "@/server/git/offline-backfill";
 import { patSecretTimestamp, verifiedPatCoverage } from "@/server/git/pat-storage";
-import { insertProjectRemote } from "@/server/git/project-remotes";
+import { setDefaultProjectRemote, insertProjectRemote } from "@/server/git/project-remotes";
 import { LocalKbsBroker } from "@/server/kbs/key-broker";
 import { getEnvelopeWithIdentity, putSealedSecret, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
@@ -866,6 +869,204 @@ describePostgres("account Git PAT authority races", () => {
     if (!call?.[3] || !call[6]?.policy) throw new Error("Missing dispatch fence");
     return { call, ctx: { db: reader.db, authority: call[3] }, descriptor: call[6].policy };
   }
+  function remoteApi() {
+    const now = new Date();
+    return projectRemotesRouter.createCaller({
+      db: reader.db,
+      session: {
+        session: {
+          id: "remote",
+          userId: actorUserId,
+          expiresAt: new Date(now.getTime() + 3600000),
+          token: "test",
+          createdAt: now,
+          updatedAt: now,
+        },
+        user: {
+          id: actorUserId,
+          email: "pat-admin@fixtures.test",
+          name: "admin",
+          emailVerified: true,
+          image: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+      },
+    });
+  }
+
+  it("rolls back project and origin when proof expires after initial confirmation during role seeding", async () => {
+    const now = Date.now();
+    expiresAt = new Date(now + 60000).toISOString();
+    await createGitPat(writer.db, {
+      accountId,
+      actorUserId,
+      gitProvider: "github",
+      repoUrls: [REPO],
+      token: await sign(TOKEN),
+      access: { mode: "all_projects" },
+    });
+    const advance = await installReadClock(now);
+    const api = remoteApi();
+    const preview = await api.probe({ accountId, repoUrl: REPO });
+    await holder.query("BEGIN");
+    await holder.query("LOCK TABLE roles IN SHARE MODE");
+    const operation = api.createForAccount({ accountId, slug: "expiring", preview });
+    try {
+      expect(await env.waitUntilBlocked(reader, { operation })).toContain(holder.pid);
+      await advance(now + 60001);
+    } finally {
+      await holder.query("ROLLBACK");
+    }
+    await expect(operation).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(await writer.query("select id from projects where slug='expiring'")).toEqual([]);
+    expect(await writer.query("select id from project_git_remotes")).toEqual([]);
+    await expect(api.probe({ accountId, repoUrl: REPO })).rejects.toThrow(/Integrations/);
+  });
+
+  it("advertises only the writable App, refuses a PAT substitution and completes the saved App choice", async () => {
+    await writer.db.update(members).set({ role: "owner" });
+    await createGitPat(writer.db, {
+      accountId,
+      actorUserId,
+      gitProvider: "github",
+      repoUrls: [REPO],
+      token: await sign(TOKEN),
+      access: { mode: "all_projects" },
+    });
+    await app("81", false);
+    await app("82");
+    const api = remoteApi();
+    const request = { accountId, repoUrl: REPO };
+    expect(await api.coverage(request)).toMatchObject({ integrationId: "82", kind: "github_app" });
+    await writer.db.insert(onboardingProgress).values({
+      accountId,
+      userId: actorUserId,
+      step: "project",
+      revision: 9,
+      draft: onboardingDraftSchema.parse({
+        source: "github",
+        integrationId: "82",
+        repoUrl: REPO,
+      }),
+      sources: { github: true, gitlab: false, pat: false },
+    });
+    const { runtimeId } = await createTestRuntime(writer.db, { accountId });
+    await connectTestRuntime(writer.db, runtimeId, {
+      session: registerStubRuntimeSocket(runtimeId, ["repository-bound-reads-v1"]),
+    });
+    const mint = vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockResolvedValue({
+      token: "installation-test",
+      expiresAt: new Date(Date.now() + 3600000),
+      permissions: { metadata: "read", contents: "write", workflows: "write" },
+      repositoryIds: [41],
+      repositorySelection: "selected",
+    });
+    try {
+      const probe = { ...request, step: "project" as const, revision: 9 };
+      await expect(
+        api.probeOnboarding({ ...probe, gitToken: await sign(TOKEN) }),
+      ).rejects.toThrow();
+      const preview = await api.probeOnboarding(probe);
+      expect(mint).toHaveBeenCalledWith(82, expect.anything());
+      const save = { accountId, slug: "app-project", preview, revision: 9 };
+      await writer.db
+        .update(accountIntegrations)
+        .set({ disabledAt: new Date(), disabledReason: "uninstalled" })
+        .where(eq(accountIntegrations.id, "82"));
+      expect(await api.coverage(request)).toMatchObject({ kind: "pat" });
+      await expect(api.createOnboarding(save)).rejects.toMatchObject({ code: "CONFLICT" });
+      await writer.db
+        .update(accountIntegrations)
+        .set({ disabledAt: null, disabledReason: null })
+        .where(eq(accountIntegrations.id, "82"));
+      const created = await api.createOnboarding(save);
+      expect((await api.get({ accountId, projectId: created.id })).remotes).toMatchObject([
+        { connection: { integrationId: "82" } },
+      ]);
+      expect((await writer.db.select().from(onboardingProgress))[0]?.completedAt).toBeTruthy();
+    } finally {
+      mint.mockRestore();
+    }
+  });
+
+  it.each(["member", "project", "account"] as const)(
+    "rechecks %s admission under lock after preflight",
+    async (fence) => {
+      const ref = await attachRemote();
+      const api = remoteApi();
+      const edit = { ...ref, version: (await api.get({ accountId, projectId: PROJECT })).version };
+      expect(await api.removalPreflight(edit)).toEqual({ blockers: [] });
+      const operation = await holder.db.transaction(async (tx) => {
+        if (fence === "member") await tx.delete(members).where(eq(members.userId, actorUserId));
+        if (fence === "project")
+          await tx
+            .update(projects)
+            .set({ canvasDeletionStartedAt: new Date() })
+            .where(eq(projects.id, PROJECT));
+        if (fence === "account")
+          await tx
+            .update(accounts)
+            .set({ deletionStartedAt: new Date() })
+            .where(eq(accounts.id, accountId));
+        const pending = api.remove(edit);
+        expect(await env.waitUntilBlocked(reader, { operation: pending })).toContain(holder.pid);
+        return { pending };
+      });
+      await expect(operation.pending).rejects.toThrow();
+      expect(await writer.query("select state from project_git_remotes")).toEqual([
+        { state: "attached" },
+      ]);
+    },
+  );
+
+  it("rechecks a task claim committed behind an advisory removal preview", async () => {
+    const ref = await attachRemote();
+    const api = remoteApi();
+    const edit = { ...ref, version: (await api.get({ accountId, projectId: PROJECT })).version };
+    expect(await api.removalPreflight(edit)).toEqual({ blockers: [] });
+    await holder.query("BEGIN");
+    await holder.query("select id from projects where id=$1 for share", [PROJECT]);
+    const operation = api.remove(edit);
+    try {
+      expect(await env.waitUntilBlocked(reader, { operation })).toContain(holder.pid);
+      await holder.query(
+        "insert into tasks(id,project_id,slug,number,title,content,execution_policy,created_by,remote_id,base_branch) values ('new',$1,'new',1,'new','','{}',$2,$3,'main')",
+        [PROJECT, actorUserId, ref.remoteId],
+      );
+    } finally {
+      await holder.query("COMMIT");
+    }
+    await expect(operation).rejects.toThrow(/resumable tasks/);
+    expect(await writer.query("select state from project_git_remotes")).toEqual([
+      { state: "attached" },
+    ]);
+  });
+
+  it("serializes stale removal behind a default change and rolls back an interrupted retirement", async () => {
+    const a = await attachRemote();
+    const b = await attachRemote(GITLAB_REPO, "42");
+    const api = remoteApi();
+    const view = () => api.get({ accountId, projectId: PROJECT });
+    const { version } = await view();
+    const race = await holder.db.transaction(async (tx) => {
+      await setDefaultProjectRemote(tx, { accountId, projectId: PROJECT, id: b.remoteId });
+      const operation = api.remove({ ...b, version });
+      expect(await env.waitUntilBlocked(reader, { operation })).toContain(holder.pid);
+      return { operation };
+    });
+    await expect(race.operation).rejects.toMatchObject({ code: "CONFLICT" });
+    await writer.query(
+      "alter table project_git_remotes add constraint interrupt_retire check(state <> 'retired')",
+    );
+    const edit = { ...a, version: (await view()).version };
+    await expect(api.remove(edit)).rejects.toThrow();
+    expect((await view()).remotes.find((r) => r.id === a.remoteId)?.state).toBe("attached");
+    await writer.query("alter table project_git_remotes drop constraint interrupt_retire");
+    await api.remove(edit);
+    expect((await view()).remotes).toHaveLength(1);
+  });
+
   const setup = { accountId, projectId: PROJECT, repoUrl: REPO };
   async function attachRemote(repoUrl = REPO, forgeRepoId = "41") {
     const github = repoUrl === REPO;
