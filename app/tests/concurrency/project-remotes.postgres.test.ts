@@ -132,21 +132,31 @@ describePostgres("project remote storage", () => {
   it("latches exact authenticated observations without grants and preserves frozen identity", async () => {
     const { db } = first;
     await db.insert(projects).values({ accountId: "other", id: "foreign", slug: "foreign" });
-    const [remote, siblingProject, foreign, gitlab] = await db.transaction(async (tx) => [
-      await insertProjectRemote(tx, repo),
-      await insertProjectRemote(tx, { ...repo, projectId: "two" }),
-      await insertProjectRemote(tx, { ...repo, accountId: "other", projectId: "foreign" }),
-      await insertProjectRemote(tx, {
-        ...owner,
-        gitProvider: "gitlab",
-        repoUrl: "https://forge.example:8443/Team/gitlab",
-        origin: "https://forge.example:8443",
-        forgeRepoId: "40",
-        defaultBranch: "main",
-        state: "attached",
-        name: "gitlab",
-      }),
-    ]);
+    const [remote, siblingProject, foreign, gitlab, legacyGitlab] = await db.transaction(
+      async (tx) => [
+        await insertProjectRemote(tx, repo),
+        await insertProjectRemote(tx, { ...repo, projectId: "two" }),
+        await insertProjectRemote(tx, { ...repo, accountId: "other", projectId: "foreign" }),
+        await insertProjectRemote(tx, {
+          ...owner,
+          gitProvider: "gitlab",
+          repoUrl: "https://forge.example:8443/Team/gitlab",
+          origin: "https://forge.example:8443",
+          forgeRepoId: "40",
+          defaultBranch: "main",
+          state: "attached",
+          name: "gitlab",
+        }),
+        await insertProjectRemote(tx, {
+          ...owner,
+          ...repositoryCoordinates("http://forge.example:80/Team/legacy"),
+          forgeRepoId: "41",
+          defaultBranch: "main",
+          state: "attached",
+          name: "legacy",
+        }),
+      ],
+    );
     await db.insert(users).values({ id: "owner", name: "Owner", email: "owner@example.test" });
     await first.query(
       "INSERT INTO tasks(id,project_id,slug,number,title,content,execution_policy,created_by) VALUES ('task','one','work',1,'Work','','{}','owner')",
@@ -176,6 +186,7 @@ describePostgres("project remote storage", () => {
         { ...replacement, repoId: "bad" },
         { gitProvider: "gitlab", repoUrl: "https://forge.example:8443/team/gitlab", repoId: "99" },
         { gitProvider: "gitlab", repoUrl: "https://forge.example/Team/gitlab", repoId: "99" },
+        { gitProvider: "gitlab", repoUrl: "https://forge.example/Team/legacy", repoId: "99" },
       ]),
     ).toBe(0);
     expect(await readProjectRemote(db, { ...owner, id: gitlab.id })).toEqual(gitlab);
@@ -218,8 +229,17 @@ describePostgres("project remote storage", () => {
           repoUrl: "https://forge.example:8443/Team/gitlab.git/",
           repoId: "99",
         },
+        {
+          gitProvider: "gitlab",
+          repoUrl: "https://forge.example:80/Team/legacy",
+          repoId: "99",
+        },
       ]),
-    ).toBe(1);
+    ).toBe(2);
+    expect(await readProjectRemote(db, { ...owner, id: legacyGitlab.id })).toMatchObject({
+      repoUrl: "http://forge.example:80/Team/legacy",
+      repositoryConflictRevision: expect.any(String),
+    });
   });
 
   it("serializes first attachments, default switch and retirement while retaining pinned history", async () => {
