@@ -55,6 +55,8 @@ const PRIVATE_DIR: Mode = Mode::from_raw_mode(0o700);
 const PRIVATE_FILE: Mode = Mode::from_raw_mode(0o600);
 
 mod retention;
+mod session;
+pub(crate) use session::{SessionExecution, SessionExecutionKey, SessionPurgeReceipt, SessionPurgeTargets, SessionRepo};
 pub(crate) use retention::RetainedItem;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
