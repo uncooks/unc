@@ -28,6 +28,21 @@ type Verification = Extract<
 type Denial = Extract<Verification, { denied: string }>["denied"];
 export type PatVerificationFailure = Denial | "git_pat_runtime_required" | "git_pat_expired";
 
+const denialPriority = {
+  transient: 0,
+  git_pat_runtime_required: 1,
+  unverified: 2,
+  public_write_unverified: 3,
+  write_denied: 4,
+  repository_identity_mismatch: 5,
+  credential_rejected: 6,
+  git_pat_expired: 7,
+} satisfies Record<PatVerificationFailure, number>;
+
+export function patVerificationAffectsHealth(denied: PatVerificationFailure) {
+  return denialPriority[denied] >= denialPriority.public_write_unverified;
+}
+
 export interface PatProof {
   gitProvider: GitProvider;
   origin: string;
@@ -154,7 +169,7 @@ export async function verifyPatRepositories(
     start: number;
     verifiedAt: Date;
   },
-): Promise<{ proof: PatProof } | { denied: PatVerificationFailure }> {
+): Promise<{ proof: PatProof } | { denied: PatVerificationFailure; expiresAt: string | null }> {
   assertRuntimeIoOutsideTransaction("ProviderOp");
   const expectedIds = new Map(input.retained?.map((row) => [row.repoUrlKey, row.forgeRepoId]));
   const ids = new Set<string>();
@@ -162,23 +177,38 @@ export async function verifyPatRepositories(
   let owner: { userId: string; login: string; email: string | null } | undefined;
   let expiresAt: string | null = null;
   for (let offset = 0; offset < input.repositories.length; offset += PROBE_CONCURRENCY) {
-    if (performance.now() - input.start >= GIT_PAT_PROOF_TTL_MS) return { denied: "transient" };
+    if (performance.now() - input.start >= GIT_PAT_PROOF_TTL_MS)
+      return { denied: "transient", expiresAt };
     const batch = await Promise.all(
       input.repositories.slice(offset, offset + PROBE_CONCURRENCY).map(async (repo) => ({
         repo,
         result: await verifyRepository(db, input, repo, expectedIds.get(repo.repoUrlKey)),
       })),
     );
+    // A completed batch can observe a definitive loss and an inconclusive
+    // response together. Only the strongest evidence may drive settlement.
+    const denials: PatVerificationFailure[] = [];
     for (const { repo, result } of batch) {
-      if ("denied" in result) return result;
+      if ("denied" in result) {
+        denials.push(result.denied);
+        continue;
+      }
       const denied = attestationDenial(repo, result, expectedIds.get(repo.repoUrlKey));
-      if (denied) return { denied };
-      if (ids.has(result.repoId) || (owner !== undefined && owner.userId !== result.owner.userId))
-        return { denied: "unverified" };
-      ids.add(result.repoId);
+      if (denied) {
+        denials.push(denied);
+        continue;
+      }
+      if (owner !== undefined && owner.userId !== result.owner.userId) {
+        denials.push("unverified");
+        continue;
+      }
       owner ??= result.owner;
       expiresAt = earliestPatExpiry(expiresAt, result.expiresAt);
-      if (patExpired(expiresAt, input.verifiedAt)) return { denied: "git_pat_expired" };
+      if (ids.has(result.repoId)) {
+        denials.push("unverified");
+        continue;
+      }
+      ids.add(result.repoId);
       coverage.push({
         forgeRepoId: result.repoId,
         repoUrl: repo.repoUrl,
@@ -186,8 +216,11 @@ export async function verifyPatRepositories(
         verifiedAt: input.verifiedAt.toISOString(),
       });
     }
+    if (patExpired(expiresAt, input.verifiedAt)) return { denied: "git_pat_expired", expiresAt };
+    const [denied] = denials.sort((a, b) => denialPriority[b] - denialPriority[a]);
+    if (denied) return { denied, expiresAt };
   }
-  if (!owner) return { denied: "unverified" };
+  if (!owner) return { denied: "unverified", expiresAt };
   return {
     proof: {
       gitProvider: input.gitProvider,

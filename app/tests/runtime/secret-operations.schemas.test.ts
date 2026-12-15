@@ -443,6 +443,18 @@ describe("secret-consuming runtime operation schemas", () => {
     const [op, value] = samples.verifyGitPatRepository;
     const result = providerOpResultSchemas.verifyGitPatRepository;
     expect(providerOperationSchema.parse({ type: op.type })).toEqual({ type: op.type });
+    const command = providerCommand(op);
+    expect(
+      runtimeCommandBodySchema.safeParse({ ...command, repoUrl: "http://github.com/o/r" }).success,
+    ).toBe(false);
+    expect(
+      runtimeCommandBodySchema.safeParse({
+        ...command,
+        provider: "gitlab",
+        repoUrl: "https://gitlab.example/o/r",
+        authScheme: "gitlab_oauth",
+      }).success,
+    ).toBe(false);
     for (const id of [null, 7, "0", "7".repeat(21)])
       expect(providerOperationSchema.safeParse({ ...op, expectedRepositoryId: id }).success).toBe(
         false,
