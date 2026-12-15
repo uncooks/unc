@@ -13,6 +13,7 @@ import {
 } from "./remote-hook-contracts";
 
 type Current = NonNullable<Evidence["current"]>;
+type BotExpiryCheck = (now: number) => string | null;
 
 function generation(parts: readonly string[]) {
   // A digest-derived UUID keeps independent checkpoints reproducible without storing another mapping.
@@ -27,7 +28,7 @@ async function verifyBotRegistrar(
   root: Root,
   verifiedAt: string,
   witness: RemoteHookCredentialWitness,
-) {
+): Promise<BotExpiryCheck> {
   const { integrationId, lifecycleRevision, accessRevision, slot } = witness;
   const { accountId, projectId } = owner;
   const identity = {
@@ -75,30 +76,35 @@ async function verifyBotRegistrar(
     projectId,
   );
   const config = gitlabBotConfigSchema.safeParse(row.integration.config);
-  const afterProof = (expiry: string | null | undefined) =>
-    expiry == null || Date.parse(expiry) > Date.parse(verifiedAt);
+  const proofTime = Date.parse(verifiedAt);
+  const deadline = (expiry: string | null | undefined) =>
+    expiry == null ? Infinity : Date.parse(expiry);
   requireEvidence(
     config.success &&
       config.data.host === new URL(root.origin).host &&
-      afterProof(config.data.tokenExpiresAt),
+      deadline(config.data.tokenExpiresAt) > proofTime,
     "hook bot registrar host or expiry",
     projectId,
   );
   const paths = await tx.execute<{ kind: string; path: string }>(
     sql`SELECT * FROM (${gitlabBotMatchPathsSql(sql`${root.repoUrl}`)}) hook_match`,
   );
+  let membershipDeadline = -Infinity;
+  for (const entry of row.integration.coverage ?? []) {
+    const membership = gitlabBotMembershipSchema.safeParse(entry);
+    if (!membership.success) continue;
+    const { kind, path, accessLevel, membershipExpiresAt, projectId: repoId } = membership.data;
+    const expiresAt = deadline(membershipExpiresAt);
+    if (
+      accessLevel >= 40 &&
+      expiresAt > proofTime &&
+      (kind !== "project" || repoId === root.forgeRepoId) &&
+      paths.rows.some((candidate) => candidate.kind === kind && candidate.path === path)
+    )
+      membershipDeadline = Math.max(membershipDeadline, expiresAt);
+  }
   requireEvidence(
-    row.integration.coverage?.some((entry) => {
-      const membership = gitlabBotMembershipSchema.safeParse(entry);
-      if (!membership.success) return false;
-      const { kind, path, accessLevel, membershipExpiresAt, projectId: repoId } = membership.data;
-      return (
-        accessLevel >= 40 &&
-        afterProof(membershipExpiresAt) &&
-        (kind !== "project" || repoId === root.forgeRepoId) &&
-        paths.rows.some((candidate) => candidate.kind === kind && candidate.path === path)
-      );
-    }),
+    membershipDeadline > proofTime,
     "hook bot registrar does not cover repository",
     projectId,
   );
@@ -112,6 +118,12 @@ async function verifyBotRegistrar(
     "hook bot registrar credential generation",
     projectId,
   );
+  const tokenDeadline = deadline(config.data.tokenExpiresAt);
+  return (now) => {
+    if (now >= tokenDeadline) return "hook bot registrar token expired";
+    if (now >= membershipDeadline) return "hook bot registrar membership expired";
+    return null;
+  };
 }
 
 /** Produces the exact installed metadata; never select a replacement hook-admin credential. */
@@ -135,11 +147,14 @@ export async function planLegacyHook(
       projectId,
     );
     return {
-      webhookCallbackUrl: null,
-      webhookRegistrarKind: null,
-      webhookIntegrationId: null,
-      webhookCredentialWitness: null,
-      webhookInstalledGeneration: null,
+      getBotExpiryBlocker: null,
+      metadata: {
+        webhookCallbackUrl: null,
+        webhookRegistrarKind: null,
+        webhookIntegrationId: null,
+        webhookCredentialWitness: null,
+        webhookInstalledGeneration: null,
+      },
     };
   }
   requireEvidence(
@@ -159,6 +174,7 @@ export async function planLegacyHook(
     projectId,
   );
   let witness: RemoteHookCredentialWitness;
+  let getBotExpiryBlocker: BotExpiryCheck | null = null;
   if (proof.registrar.kind === "git_pat") {
     requireEvidence(
       project.webhookIntegrationId === null && pat,
@@ -173,20 +189,29 @@ export async function planLegacyHook(
       "hook bot registrar mismatch",
       projectId,
     );
-    await verifyBotRegistrar(tx, owner, root, current.verifiedAt, proof.registrar);
+    getBotExpiryBlocker = await verifyBotRegistrar(
+      tx,
+      owner,
+      root,
+      current.verifiedAt,
+      proof.registrar,
+    );
     witness = proof.registrar;
   }
   return {
-    webhookCallbackUrl: proof.callback.url,
-    webhookRegistrarKind: witness.kind,
-    webhookIntegrationId: witness.integrationId,
-    webhookCredentialWitness: remoteHookCredentialWitnessSchema.parse(witness),
-    webhookInstalledGeneration: generation([
-      "legacy-hook-installed-v1",
-      legacyOriginId(owner),
-      root.forgeRepoId,
-      project.webhookId,
-      proof.callback.url,
-    ]),
+    getBotExpiryBlocker,
+    metadata: {
+      webhookCallbackUrl: proof.callback.url,
+      webhookRegistrarKind: witness.kind,
+      webhookIntegrationId: witness.integrationId,
+      webhookCredentialWitness: remoteHookCredentialWitnessSchema.parse(witness),
+      webhookInstalledGeneration: generation([
+        "legacy-hook-installed-v1",
+        legacyOriginId(owner),
+        root.forgeRepoId,
+        project.webhookId,
+        proof.callback.url,
+      ]),
+    },
   };
 }
