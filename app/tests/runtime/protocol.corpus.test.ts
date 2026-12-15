@@ -29,6 +29,8 @@ interface CorpusSignal {
   connectionId?: string;
   snapshotDigest?: string;
   capacity?: { cpuCores: number; totalRamBytes: number };
+  rssBytes?: number;
+  cpuPercent?: number;
   /** The errored-frame corpus carries a `state` object; the main one may not. */
   state?: Record<string, string | number>;
 }
@@ -160,6 +162,14 @@ function activeAgentsEntry(): CorpusEntry {
 function handshakeEntry(): CorpusEntry {
   const entry = corpus.find(({ signal }) => signal.type === "Handshake");
   if (!entry) throw new Error("protocol corpus has no Handshake entry");
+  return copy(entry);
+}
+
+function workingStateEntry(): CorpusEntry {
+  const entries = corpus.filter(({ signal }) => signal.type === "AgentStateChanged");
+  expect(entries).toHaveLength(1);
+  const entry = entries[0];
+  if (!entry) throw new Error("protocol corpus has no AgentStateChanged entry");
   return copy(entry);
 }
 
@@ -370,6 +380,74 @@ describe("runtime protocol golden corpus", () => {
     if (typeof digest !== "string") throw new Error("fixture digest is not a string");
     entry.signal.snapshotDigest = mutate(digest);
     expect(() => parseInboundFromRuntime(JSON.stringify(entry))).toThrow();
+  });
+});
+
+describe("AgentStateChanged resource samples", () => {
+  it("preserves the Rust-generated sample and accepts reports without a sample", () => {
+    const entry = workingStateEntry();
+    expect(entry.signal).toMatchObject({
+      state: { newState: "working" },
+      rssBytes: 432_013_312,
+      cpuPercent: 37.5,
+    });
+    expect(parseInboundFromRuntime(JSON.stringify(entry))).toEqual(entry);
+
+    delete entry.signal.cpuPercent;
+    expect(parseInboundFromRuntime(JSON.stringify(entry))).toEqual(entry);
+    delete entry.signal.rssBytes;
+    expect(parseInboundFromRuntime(JSON.stringify(entry))).toEqual(entry);
+  });
+
+  it("accepts a marked refresh with zeros and does not cap CPU at one core", () => {
+    const entry = workingStateEntry();
+    const signal = { ...entry.signal, resourceRefresh: true, rssBytes: 0, cpuPercent: 0 };
+    const marked = { ...entry, signal };
+    expect(parseInboundFromRuntime(JSON.stringify(marked))).toEqual(marked);
+    const multicore = {
+      ...entry,
+      signal: { ...signal, rssBytes: Number.MAX_SAFE_INTEGER, cpuPercent: 275.5 },
+    };
+    expect(parseInboundFromRuntime(JSON.stringify(multicore))).toEqual(multicore);
+  });
+
+  it.each([
+    ["negative RSS", { rssBytes: -1 }],
+    ["fractional RSS", { rssBytes: 0.5 }],
+    ["unsafe RSS", { rssBytes: Number.MAX_SAFE_INTEGER + 1 }],
+    ["negative CPU", { cpuPercent: -0.5 }],
+    ["infinite CPU", { cpuPercent: Infinity }],
+    ["NaN CPU", { cpuPercent: NaN }],
+    ["CPU without RSS", { rssBytes: undefined }],
+    ["a false marker", { resourceRefresh: false }],
+    [
+      "a delivery start on a marked refresh",
+      { resourceRefresh: true, startedDeliveryId: "123e4567-e89b-12d3-a456-426614174006" },
+    ],
+  ])("rejects %s", (_label, fields) => {
+    const entry = workingStateEntry();
+    const signal = { ...entry.signal, ...fields };
+    expect(runtimeSignalSchema.safeParse(signal).success).toBe(false);
+    expect(signalEnvelopeSchema.safeParse({ ...entry, signal }).success).toBe(false);
+  });
+
+  it.each([
+    "rssBytes",
+    "executionGeneration",
+    "spawnIncarnationId",
+    "turnEpoch",
+    "streamEpoch",
+    "stateSequence",
+  ])("requires %s on a marked refresh", (field) => {
+    const entry = workingStateEntry();
+    // Drop CPU so missing RSS fails on the marker's own requirement.
+    delete entry.signal.cpuPercent;
+    const signal = {
+      ...Object.fromEntries(Object.entries(entry.signal).filter(([key]) => key !== field)),
+      resourceRefresh: true,
+    };
+    expect(runtimeSignalSchema.safeParse(signal).success).toBe(false);
+    expect(() => parseInboundFromRuntime(JSON.stringify({ ...entry, signal }))).toThrow();
   });
 });
 
