@@ -415,6 +415,18 @@ export class StaleIntegrationAccessError extends Error {
   }
 }
 
+/**
+ * An access write whose outcome is not known, already checked against a
+ * current read. Its message is the whole report: nothing claims the write
+ * failed or did not happen.
+ */
+export class UnconfirmedIntegrationAccessError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "UnconfirmedIntegrationAccessError";
+  }
+}
+
 export class SlackBindingConfigurationError extends Error {
   constructor() {
     super("slack_binding_configuration_required");
@@ -477,12 +489,20 @@ export interface McpDetailActions {
     lifecycleRevision?: number;
     affected: readonly AccessImpact[];
   }>;
-  saveAccess: (input: {
-    mode: IntegrationAccessMode;
-    projectIds: readonly string[];
-    accessRevision: number;
-    lifecycleRevision?: number;
-  }) => Promise<void>;
+  /**
+   * `stillShown`, under strict review, says whether the picker the choice was
+   * made in is still on screen and unlocked; a source that awaits its own
+   * checks reads it again before sending.
+   */
+  saveAccess: (
+    input: {
+      mode: IntegrationAccessMode;
+      projectIds: readonly string[];
+      accessRevision: number;
+      lifecycleRevision?: number;
+    },
+    stillShown?: () => boolean,
+  ) => Promise<void>;
   connectOAuth: () => Promise<void>;
   revokeOAuth: () => Promise<void>;
   reconnectIntegration: () => Promise<void>;
@@ -2751,6 +2771,7 @@ export function IntegrationProjectAccessSection({
   useEffect(() => {
     disabledRef.current = disabled;
   }, [disabled]);
+  const stillShown = strictReview ? (): boolean => live.current && !disabledRef.current : undefined;
 
   useEffect(() => {
     live.current = true;
@@ -2793,7 +2814,7 @@ export function IntegrationProjectAccessSection({
     if (request?.stage !== "ready") return;
     showConfirmation({ ...request, stage: "saving" });
     try {
-      await actions.saveAccess(request.input);
+      await actions.saveAccess(request.input, stillShown);
       finishConfirmation(request);
     } catch (error) {
       if (confirmationRef.current?.resolve !== request.resolve) return;
@@ -2803,6 +2824,8 @@ export function IntegrationProjectAccessSection({
         if (live.current) await actions.accessSource.refresh().catch(() => undefined);
         if (!live.current) finishConfirmation(request);
         else showConfirmation({ ...request, stage: "stale" });
+      } else if (error instanceof UnconfirmedIntegrationAccessError) {
+        finishConfirmation(request, error);
       } else {
         finishConfirmation(
           request,
@@ -2862,9 +2885,10 @@ export function IntegrationProjectAccessSection({
           });
         }
         try {
-          await actions.saveAccess(input);
+          await actions.saveAccess(input, stillShown);
           return;
         } catch (error) {
+          if (error instanceof UnconfirmedIntegrationAccessError) throw error;
           if (!(error instanceof StaleIntegrationAccessError)) {
             throw new Error(
               `Project access could not be saved: ${errorDetail(error)}. Nothing has changed.`,

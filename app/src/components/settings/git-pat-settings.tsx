@@ -6,6 +6,7 @@ import { Plus, RefreshCw, ShieldCheck, Trash2, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 import superjson from "superjson";
+import { z } from "zod";
 import { trpc } from "@/components/providers";
 import {
   KbsKeyPendingNotice,
@@ -63,6 +64,7 @@ import {
   IntegrationProjectAccessSection,
   ProjectAccessControls,
   StaleIntegrationAccessError,
+  UnconfirmedIntegrationAccessError,
   type GitPatAccessImpact,
   type IntegrationAccessActions,
   type IntegrationAccessMode,
@@ -70,6 +72,7 @@ import {
 } from "./integration-settings-views";
 
 type GitPatOutputs = inferRouterOutputs<AppRouter>["accountGitPat"];
+type AccountProjectList = inferRouterOutputs<AppRouter>["project"]["listForAccount"];
 export type GitPatDetail = GitPatOutputs["get"];
 type GitPatProof = GitPatOutputs["probe"];
 type GitPatImpactRow = GitPatDetail["impact"][number];
@@ -247,6 +250,27 @@ function sameIds(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && right.every((id) => set.has(id));
 }
 
+function createIdentity(proof: GitPatProof): CreateIdentity {
+  return {
+    provider: proof.gitProvider,
+    origin: proof.origin,
+    owner: proof.owner.login,
+    repoIds: proof.coverage.map((entry) => entry.forgeRepoId),
+  };
+}
+
+function matchesIdentity(detail: GitPatDetail, identity: CreateIdentity): boolean {
+  return (
+    detail.gitProvider === identity.provider &&
+    detail.origin === identity.origin &&
+    detail.owner?.login === identity.owner &&
+    sameIds(
+      detail.coverage.map((entry) => entry.forgeRepoId),
+      identity.repoIds,
+    )
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Unconfirmed writes
 // ---------------------------------------------------------------------------
@@ -258,12 +282,44 @@ function sameIds(left: readonly string[], right: readonly string[]): boolean {
  *
  * - `pending`: the create is on its way.
  * - `unknown`: its response was lost; the server may or may not have it.
- * - `unresolved`: a list read after the loss showed no new token. That proves
- *   nothing yet, so only an explicit "Add anyway" lifts it.
+ * - `unresolved`: a list read after the loss showed no matching token. That
+ *   proves nothing yet, so only an explicit "Add anyway" lifts it.
+ *
+ * A create settles as added only through a token that is both new against
+ * `knownIds` (a confirmed list read just before sending) and matches
+ * `identity`: another admin's token appearing meanwhile is not this one.
  */
 type GitPatFence =
-  | { kind: "create"; state: "pending" | "unknown" | "unresolved"; knownIds: readonly string[] }
+  | {
+      kind: "create";
+      state: "pending" | "unknown" | "unresolved";
+      knownIds: readonly string[];
+      identity: CreateIdentity;
+    }
   | { kind: "remove"; state: "unknown" };
+
+/** The verified owner, host and repositories of the token a create sends. */
+const createIdentitySchema = z.object({
+  provider: z.string(),
+  origin: z.string(),
+  owner: z.string(),
+  repoIds: z.array(z.string()),
+});
+type CreateIdentity = z.infer<typeof createIdentitySchema>;
+const storedCreateFenceSchema = z.object({
+  knownIds: z.array(z.string()),
+  identity: createIdentitySchema,
+});
+
+/** A stored create fence, or null when the entry does not parse as one. */
+function readStoredCreateFence(raw: string | null): GitPatFence | null {
+  try {
+    const stored = storedCreateFenceSchema.safeParse(JSON.parse(raw ?? "null"));
+    return stored.success ? { kind: "create", state: "unknown", ...stored.data } : null;
+  } catch {
+    return null;
+  }
+}
 
 const fences = new Map<string, GitPatFence>();
 const fenceListeners = new Set<() => void>();
@@ -289,17 +345,9 @@ function loadStoredFences(): void {
     (key): key is string => key?.startsWith(CREATE_FENCE_STORAGE_PREFIX) === true,
   );
   for (const key of keys) {
-    try {
-      const knownIds = JSON.parse(storage.getItem(key) ?? "null") as readonly string[] | null;
-      if (Array.isArray(knownIds) && knownIds.every((id) => typeof id === "string"))
-        fences.set(key.slice(CREATE_FENCE_STORAGE_PREFIX.length), {
-          kind: "create",
-          state: "unknown",
-          knownIds,
-        });
-    } catch {
-      storage.removeItem(key);
-    }
+    const fence = readStoredCreateFence(storage.getItem(key));
+    if (fence) fences.set(key.slice(CREATE_FENCE_STORAGE_PREFIX.length), fence);
+    else storage.removeItem(key);
   }
 }
 
@@ -315,7 +363,10 @@ function writeFence(key: string, fence: GitPatFence | null): void {
   const storage = fenceStorage();
   try {
     if (fence?.kind === "create")
-      storage?.setItem(CREATE_FENCE_STORAGE_PREFIX + key, JSON.stringify(fence.knownIds));
+      storage?.setItem(
+        CREATE_FENCE_STORAGE_PREFIX + key,
+        JSON.stringify({ knownIds: fence.knownIds, identity: fence.identity }),
+      );
     else storage?.removeItem(CREATE_FENCE_STORAGE_PREFIX + key);
   } catch {
     // Storage full or blocked: the in-memory fence still holds for this page.
@@ -699,11 +750,16 @@ function useAccountProjects(accountId: string): {
   retry: ProjectsRetry;
   /** A confirmed fresh read; rejects when it does not complete. */
   confirm: () => Promise<void>;
+  /**
+   * The grantable project IDs as the cache holds them now, or null unless the
+   * latest read succeeded. Read after an await, where the render's list is old.
+   */
+  current: () => ReadonlySet<string> | null;
 } {
   const utils = trpc.useUtils();
   const input = { accountId };
   const query = trpc.project.listForAccount.useQuery(input);
-  const { confirm } = useSettingSource(
+  const { confirm, source } = useSettingSource(
     getQueryKey(trpc.project.listForAccount, input, "query"),
     () => utils.project.listForAccount.getData(input),
   );
@@ -729,6 +785,11 @@ function useAccountProjects(accountId: string): {
       },
     },
     confirm,
+    current: () => {
+      const state = source.queryClient.getQueryState<AccountProjectList>(source.queryKey);
+      if (state?.status !== "success" || !state.data) return null;
+      return new Set(state.data.filter((project) => !project.deletion).map(({ id }) => id));
+    },
   };
 }
 
@@ -740,8 +801,7 @@ function GitPatProjectsFailed({
   onRetry,
   message = "Projects could not be loaded.",
   "data-testid": testId = "settings-git-pat-projects-error",
-  retryTestId = "settings-git-pat-projects-retry",
-}: ProjectsRetry & { message?: string; "data-testid"?: string; retryTestId?: string }) {
+}: ProjectsRetry & { message?: string; "data-testid"?: string }) {
   return (
     <SettingsAttentionCallout className={PAT_CALLOUT} data-testid={testId}>
       <span className="flex flex-wrap items-center justify-between gap-2">
@@ -751,7 +811,7 @@ function GitPatProjectsFailed({
           className="btn btn-ghost"
           disabled={retrying}
           onClick={onRetry}
-          data-testid={retryTestId}
+          data-testid="settings-git-pat-projects-retry"
         >
           <PendingIcon pending={retrying} icon={RefreshCw} />
           Retry
@@ -789,20 +849,44 @@ function useCreateFence(accountId: string, onAdded?: () => void) {
     setChecking(true);
     setCheckError(null);
     try {
-      await confirm();
+      try {
+        await confirm();
+      } catch {
+        if (live.current) setCheckError("The token list could not be loaded.");
+        return;
+      }
       const current = readFence(key);
       if (current?.kind !== "create" || current.state === "pending") return;
       const known = new Set(current.knownIds);
-      const rows = utils.accountGitPat.list.getData(input) ?? [];
-      if (rows.some((row) => !known.has(row.id))) {
+      const added = (utils.accountGitPat.list.getData(input) ?? []).filter(
+        (row) => !known.has(row.id),
+      );
+      let details: (GitPatDetail | null)[];
+      try {
+        details = await Promise.all(
+          added.map((row) =>
+            utils.accountGitPat.get
+              .fetch({ accountId, integrationId: row.id }, { staleTime: 0 })
+              .catch((failure: Error) => {
+                // Removed again since the list read: not a token to compare.
+                if (rejectionCode(failure) === "NOT_FOUND") return null;
+                throw failure;
+              }),
+          ),
+        );
+      } catch {
+        if (live.current) setCheckError("The new tokens in the list could not be checked.");
+        return;
+      }
+      // Settled elsewhere while the tokens were read.
+      if (readFence(key) !== current) return;
+      if (details.some((detail) => detail !== null && matchesIdentity(detail, current.identity))) {
         writeFence(key, null);
-        toast.success("A token was added. Check the list before adding another.");
+        toast.success("The token was added. Check the list before adding another.");
         if (live.current) onAdded?.();
       } else {
         writeFence(key, { ...current, state: "unresolved" });
       }
-    } catch {
-      if (live.current) setCheckError("The token list could not be loaded.");
     } finally {
       if (live.current) setChecking(false);
     }
@@ -810,6 +894,8 @@ function useCreateFence(accountId: string, onAdded?: () => void) {
 
   return {
     fence: fence?.kind === "create" ? fence : undefined,
+    /** A confirmed fresh token list read; rejects when it does not complete. */
+    confirmList: confirm,
     checking,
     checkError,
     check,
@@ -845,7 +931,7 @@ function GitPatCreateFenceCallout({ fence }: { fence: ReturnType<typeof useCreat
       <span className="flex flex-col gap-2">
         <span>
           {state === "unresolved"
-            ? "No new token is listed yet. The earlier request may still finish and add it. Adding again may create a duplicate token that you'd need to remove."
+            ? "No matching token is listed yet. The earlier request may still finish and add it. Adding again may create a duplicate token that you'd need to remove."
             : "A token may have been added, but its response was lost. Reload the token list to check before adding another."}
         </span>
         {fence.checkError ? <span role="alert">{fence.checkError}</span> : null}
@@ -906,6 +992,7 @@ export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onD
     status: projectsStatus,
     retry: projectsRetry,
     confirm: confirmProjects,
+    current: currentProjects,
   } = useAccountProjects(accountId);
   const utils = trpc.useUtils();
   const seal = useSealGitToken(accountId);
@@ -948,10 +1035,9 @@ export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onD
   };
   const createFence = useCreateFence(accountId, done);
   const fenced = createFence.fence !== undefined;
-  // The tokens that exist before Save: only a token outside them can settle a lost create.
-  const tokenList = trpc.accountGitPat.list.useQuery({ accountId });
-  const baseline = tokenList.data;
-  const frozen = pending || fenced;
+  // Save reads the token list before sending; Cancel still drops the draft.
+  const [preparing, setPreparing] = useState(false);
+  const frozen = pending || fenced || preparing;
   const projectsReady = projectsStatus === "ready" && recheck === "idle";
 
   // The selection follows the live list: a project that left it is dropped
@@ -1022,17 +1108,47 @@ export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onD
     }
   };
 
-  const save = (): void => {
+  const save = async (): Promise<void> => {
     const draft = verified;
-    if (!draft || pending || probing || !projectsReady || !baseline) return;
-    const key = createFenceKey(accountId);
-    const knownIds = baseline.map((row) => row.id);
-    // Taken before the request leaves: a second Add, even a reopened one,
-    // cannot send while this outcome is open.
-    if (!acquireFence(key, { kind: "create", state: "pending", knownIds })) return;
+    if (!draft || pending || probing || preparing || fenced || !projectsReady) return;
+    const chosen = [...selected.keys()];
     setError(null);
     setDropped([]);
-    const projectIds = [...selected.keys()].filter((id) => liveIds.has(id));
+    setPreparing(true);
+    // The baseline a lost create is checked against: a confirmed read, never
+    // the cache, which can miss a token added since it last loaded.
+    let knownIds: string[];
+    try {
+      await createFence.confirmList();
+      knownIds = (utils.accountGitPat.list.getData({ accountId }) ?? []).map((row) => row.id);
+    } catch {
+      if (live.current) {
+        setPreparing(false);
+        setError("The token list could not be loaded. Nothing was sent; try again.");
+      }
+      return;
+    }
+    // Closed during the read: nothing was sent.
+    if (!live.current) return;
+    setPreparing(false);
+    // The project list may have moved during the read: a list in error sends
+    // nothing, and a project that left it is named by the render, never sent.
+    const liveProjects = currentProjects();
+    if (!liveProjects) return;
+    const key = createFenceKey(accountId);
+    const identity = createIdentity(draft.proof);
+    // Taken before the request leaves: a second Add, even a reopened one,
+    // cannot send while this outcome is open.
+    if (
+      !acquireFence(key, {
+        kind: "create",
+        state: "pending",
+        knownIds,
+        identity,
+      })
+    )
+      return;
+    const projectIds = chosen.filter((id) => liveProjects.has(id));
     // Settles the fence whether or not this form is still open.
     const outcome = create
       .mutateAsync({
@@ -1054,7 +1170,9 @@ export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onD
           // No structured answer: the server may still add it.
           writeFence(
             key,
-            isTransportError(failure) ? { kind: "create", state: "unknown", knownIds } : null,
+            isTransportError(failure)
+              ? { kind: "create", state: "unknown", knownIds, identity }
+              : null,
           );
           void utils.accountGitPat.list.invalidate({ accountId });
           throw failure;
@@ -1091,7 +1209,7 @@ export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onD
       data-testid="settings-git-pat-form"
       onSubmit={(event) => {
         event.preventDefault();
-        save();
+        void save();
       }}
     >
       <SettingsSection
@@ -1288,25 +1406,22 @@ export function GitPatAddSubview({ accountId, onDone }: { accountId: string; onD
         >
           Adding the token. Leaving won&apos;t stop it.
         </p>
+      ) : preparing ? (
+        <p
+          className="text-12 text-[var(--t3)]"
+          role="status"
+          data-testid="settings-git-pat-preparing"
+        >
+          Checking the token list before adding…
+        </p>
       ) : (
         <GitPatCreateFenceCallout fence={createFence} />
       )}
-      {!baseline && tokenList.isError ? (
-        <GitPatProjectsFailed
-          retrying={tokenList.isFetching}
-          onRetry={() => {
-            void tokenList.refetch();
-          }}
-          message="The token list could not be loaded. Load it before adding a token."
-          data-testid="settings-git-pat-baseline-error"
-          retryTestId="settings-git-pat-baseline-retry"
-        />
-      ) : null}
       <SettingsFormActions
         submitLabel="Save"
         submitTestId="settings-git-pat-submit"
-        pending={pending}
-        disabled={!verified || probing || !projectsReady || fenced || !baseline}
+        pending={pending || preparing}
+        disabled={!verified || probing || !projectsReady || fenced}
         cancelDisabled={pending}
         onCancel={done}
       />
@@ -1410,6 +1525,8 @@ function GitPatUnavailableGrants({
   const [stage, setStage] = useState<"confirming" | "checking" | "saving">("confirming");
   const [dialogError, setDialogError] = useState<string | null>(null);
   const [outcome, setOutcome] = useState<string | null>(null);
+  // A removal without a response: reported only from a current read.
+  const [lost, setLost] = useState<"checking" | "failed" | null>(null);
   // One per opened confirmation; dismissing it before the write ends that attempt.
   const attempt = useRef(0);
   const live = useRef(true);
@@ -1430,6 +1547,25 @@ function GitPatUnavailableGrants({
     setFrozen(null);
     setStage("confirming");
     setDialogError(null);
+  };
+
+  const readAfterLoss = async (): Promise<void> => {
+    setLost("checking");
+    setOutcome(null);
+    let fresh: GitPatDetail;
+    try {
+      fresh = await actions.confirmLatest();
+    } catch {
+      if (live.current) setLost("failed");
+      return;
+    }
+    if (!live.current) return;
+    setLost(null);
+    setOutcome(
+      fresh.unavailableGrants.length === 0
+        ? "The removal's response was lost. The current access no longer includes projects being deleted."
+        : "The removal's response was lost. The current access still includes projects being deleted; remove them again.",
+    );
   };
 
   const confirm = async (): Promise<void> => {
@@ -1467,6 +1603,10 @@ function GitPatUnavailableGrants({
       if (!live.current) return;
       setFrozen(null);
       setStage("confirming");
+      if (isTransportError(failure)) {
+        void readAfterLoss();
+        return;
+      }
       setOutcome(
         failure instanceof StaleIntegrationAccessError
           ? "Project access changed elsewhere. Review the updated access and try again."
@@ -1480,14 +1620,42 @@ function GitPatUnavailableGrants({
     setOutcome(null);
   };
 
-  if (detail.unavailableGrants.length === 0 && frozen === null)
-    return outcome ? (
-      <SettingsAttentionCallout
-        className={PAT_CALLOUT}
+  const report =
+    lost === "checking" ? (
+      <span
+        role="status"
+        className="flex items-center gap-2"
         data-testid="settings-git-pat-repair-outcome"
       >
-        {outcome}
-      </SettingsAttentionCallout>
+        <Spinner className="size-3" />
+        The removal&apos;s response was lost. Checking the current access…
+      </span>
+    ) : lost === "failed" ? (
+      <span className="flex flex-col gap-2" data-testid="settings-git-pat-repair-outcome">
+        <span role="alert">
+          The removal&apos;s response was lost and the current access could not be read, so it may
+          or may not have been saved.
+        </span>
+        <span>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={() => {
+              void readAfterLoss();
+            }}
+            data-testid="settings-git-pat-repair-check"
+          >
+            <RefreshCw />
+            Check again
+          </button>
+        </span>
+      </span>
+    ) : outcome ? (
+      <span data-testid="settings-git-pat-repair-outcome">{outcome}</span>
+    ) : null;
+  if (detail.unavailableGrants.length === 0 && frozen === null)
+    return report ? (
+      <SettingsAttentionCallout className={PAT_CALLOUT}>{report}</SettingsAttentionCallout>
     ) : null;
   const names = detail.unavailableGrants.map((grant) => grant.projectSlug);
   return (
@@ -1497,7 +1665,7 @@ function GitPatUnavailableGrants({
         data-testid="settings-git-pat-unavailable-grants"
       >
         <span className="flex flex-col gap-2">
-          {outcome ? <span>{outcome}</span> : null}
+          {report}
           <span>
             This token still has access to {names.length === 1 ? "a project" : "projects"} being
             deleted: {listNames(names)}. Refresh, Edit, Replace and access changes stay blocked
@@ -1507,9 +1675,10 @@ function GitPatUnavailableGrants({
             <button
               type="button"
               className="btn btn-ghost"
-              disabled={disabled || frozen !== null}
+              disabled={disabled || frozen !== null || lost === "checking"}
               onClick={() => {
                 attempt.current += 1;
+                setLost(null);
                 setOutcome(null);
                 setDialogError(null);
                 setStage("confirming");
@@ -1538,15 +1707,34 @@ function GitPatUnavailableGrants({
             <AlertDialogTitle>Remove projects being deleted from this token?</AlertDialogTitle>
             <AlertDialogDescription render={<div />}>
               <span className="flex flex-col gap-3 text-left">
-                <span data-testid="settings-git-pat-repair-removed">
-                  Remove {listNames((frozen?.unavailable ?? []).map((grant) => grant.projectSlug))}{" "}
-                  from this token&apos;s access.
-                </span>
-                <span data-testid="settings-git-pat-repair-kept">
-                  {kept.length > 0
-                    ? `${listNames(kept)} ${kept.length === 1 ? "keeps" : "keep"} access.`
-                    : "No projects will keep access."}
-                </span>
+                <ImpactList label="Project access changes">
+                  <span
+                    className="flex flex-col gap-1.5"
+                    data-testid="settings-git-pat-repair-removed"
+                  >
+                    <span className="font-semibold text-[var(--t1)]">Removed from access</span>
+                    <ul className="list-disc space-y-1 pl-5">
+                      {(frozen?.unavailable ?? []).map((grant) => (
+                        <li key={grant.projectId}>{grant.projectSlug}</li>
+                      ))}
+                    </ul>
+                  </span>
+                  <span
+                    className="flex flex-col gap-1.5"
+                    data-testid="settings-git-pat-repair-kept"
+                  >
+                    <span className="font-semibold text-[var(--t1)]">Keeps access</span>
+                    {kept.length > 0 ? (
+                      <ul className="list-disc space-y-1 pl-5">
+                        {kept.map((name, index) => (
+                          <li key={frozen?.grantedProjectIds[index]}>{name}</li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <span>No projects will keep access.</span>
+                    )}
+                  </span>
+                </ImpactList>
                 {stage === "saving" ? (
                   <span role="status" className="text-[var(--t3)]">
                     Removing. Leaving won&apos;t stop it.
@@ -2088,6 +2276,7 @@ export function GitPatDetailSubview({
     projects,
     status: projectsStatus,
     confirm: confirmProjects,
+    current: currentProjects,
   } = useAccountProjects(accountId);
   const refresh = trpc.accountGitPat.refresh.useMutation();
   const setAccess = trpc.accountGitPat.setAccess.useMutation();
@@ -2214,6 +2403,25 @@ export function GitPatDetailSubview({
     void runReview();
   };
 
+  /** A grant write without a response: reported against a current read, never as unchanged. */
+  const lostAccessWrite = async (
+    // eslint-disable-next-line @typescript-eslint/no-restricted-types -- reads caught values.
+    failure: unknown,
+  ): Promise<UnconfirmedIntegrationAccessError> => {
+    try {
+      await confirmLatest();
+    } catch {
+      return new UnconfirmedIntegrationAccessError(
+        "The save's response was lost and the current access could not be read, so it may or may not have been saved. Reload this token to check.",
+        { cause: failure },
+      );
+    }
+    return new UnconfirmedIntegrationAccessError(
+      "The save's response was lost. The access shown is the current access; check it before changing it again.",
+      { cause: failure },
+    );
+  };
+
   const actions: GitPatDetailActions = {
     accessSource: { read: source.source.read, refresh: source.confirm },
     previewAccess: async ({ mode, projectIds }) => {
@@ -2249,7 +2457,7 @@ export function GitPatDetailSubview({
       if (!outcome) return { accessRevision: -1, lifecycleRevision: -1, affected: [] };
       return { ...outcome.pair, affected: groupGitPatImpact(outcome.lost) };
     },
-    saveAccess: async ({ mode, projectIds, accessRevision, lifecycleRevision }) => {
+    saveAccess: async ({ mode, projectIds, accessRevision, lifecycleRevision }, stillShown) => {
       if (lifecycleRevision === undefined) throw new StaleIntegrationAccessError();
       // Deletion can start on a granted project without moving either
       // revision: the grants are classified again right before the write.
@@ -2269,6 +2477,13 @@ export function GitPatDetailSubview({
         throw new Error(
           "a project in this token's access is being deleted; remove it from access first",
         );
+      // The picker this choice came from may have gone or locked while the token was read.
+      if (!live.current || (stillShown && !stillShown()))
+        throw new Error("the project access view closed before saving");
+      const liveProjects = currentProjects();
+      if (!liveProjects) throw new Error("the project list could not be confirmed");
+      if (mode === "selected_projects" && projectIds.some((id) => !liveProjects.has(id)))
+        throw new Error("a selected project is no longer available");
       try {
         await setAccess.mutateAsync({
           ...input,
@@ -2279,6 +2494,7 @@ export function GitPatDetailSubview({
       } catch (failure) {
         invalidateAll();
         if (isGitPatChanged(failure)) throw new StaleIntegrationAccessError();
+        if (isTransportError(failure)) throw await lostAccessWrite(failure);
         throw new Error(asClause(gitPatFailureText(failure, provider, "Save failed", "stored")), {
           cause: failure,
         });
