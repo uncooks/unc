@@ -334,7 +334,7 @@ async function freezeRouting(
         projectId: task.projectId,
         remoteId: dest.anchor.remoteId,
         headPending:
-          ("headPending" in discovered && discovered.headPending) ||
+          ("headPending" in discovered && discovered.headPending === true) ||
           (payload.kind === "pr" && occurrence.envelope.type !== "gitlab.review.submitted"),
       };
     }
@@ -395,9 +395,7 @@ async function firstBind(
           )
       : [];
   const context = {
-    // Web and clone URLs can differ. Keep equivalent provider observations
-    // compatible with legacy content hashes, without changing frozen authority.
-    authority: { ...authority, repository: normalizationRepository(input, authority) },
+    authority,
     receivedAt: new Date(input.receivedAt),
     deliveryId: input.deliveryId,
     appSlug: input.appSlug,
@@ -407,11 +405,22 @@ async function firstBind(
       return bot?.host === authority.repository.host ? [bot.botUserId] : [];
     }),
   };
-  const normalized = (authority.provider === "github" ? normalizeGithub : normalizeGitlab)(
-    input.event,
-    input.payload,
-    context,
-  ).sort((a, b) => a.occurrenceId.localeCompare(b.occurrenceId));
+  const normalize = authority.provider === "github" ? normalizeGithub : normalizeGitlab;
+  const normalized = normalize(input.event, input.payload, context).sort((a, b) =>
+    a.occurrenceId.localeCompare(b.occurrenceId),
+  );
+  const observedRepository = normalizationRepository(input, authority);
+  // Hash the legacy-compatible web URL projection, but persist the exact
+  // attached repository for permission checks, enrichment and routing.
+  const observedHashes =
+    observedRepository.url !== authority.repository.url
+      ? new Map(
+          normalize(input.event, input.payload, {
+            ...context,
+            authority: { ...authority, repository: observedRepository },
+          }).map((item) => [item.occurrenceId, item.payloadHash]),
+        )
+      : null;
   const occurrences: ForgeRoutingSnapshot["occurrences"] = [];
   for (const item of normalized) {
     if (
@@ -436,7 +445,7 @@ async function firstBind(
         input.deliveryId,
         item.occurrenceId,
       ]),
-      payloadHash: item.payloadHash,
+      payloadHash: observedHashes?.get(item.occurrenceId) ?? item.payloadHash,
       eventClass: item.eventClass,
       envelope: { ...item.envelope, provider: authority.provider },
       payload,

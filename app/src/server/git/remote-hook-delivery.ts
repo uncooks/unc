@@ -337,7 +337,7 @@ async function claimDirect(
             installationId: winner.installationId,
             lifecycleRevision: winner.lifecycleRevision,
             accessRevision: winner.accessRevision,
-            slot: winner.slot,
+            ...(forgeRouting === undefined ? {} : { slot: winner.slot }),
           },
         },
         createdAt: now,
@@ -379,7 +379,7 @@ async function runDirect(
           current?.kind === witness.kind &&
           current.integrationId === witness.integrationId &&
           current.installationId === witness.installationId &&
-          (witness.slot === undefined || isDeepStrictEqual(current.slot, witness.slot)));
+          (input.forgeRouting === undefined || isDeepStrictEqual(current.slot, witness.slot)));
       const outcome =
         accepted && (matching || input.forgeRouting !== undefined)
           ? await consumer(tx, {
