@@ -209,6 +209,14 @@ pub enum ProviderOperation {
     ValidateCredentials {
         default_branch: String,
     },
+    VerifyGitPatRepository {
+        #[serde(
+            default,
+            deserialize_with = "present_repository_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expected_repository_id: Option<String>,
+    },
     CheckBranch {
         branch: String,
     },
@@ -332,6 +340,23 @@ pub enum ProviderOperation {
     GitlabProjectLookup {
         path: String,
     },
+}
+
+pub(crate) fn valid_git_pat_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 20
+        && !id.starts_with('0')
+        && id.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn present_repository_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let id = String::deserialize(deserializer)?;
+    if !valid_git_pat_id(&id) {
+        return Err(serde::de::Error::custom("invalid expected repository id"));
+    }
+    Ok(Some(id))
 }
 
 impl ProviderOperation {

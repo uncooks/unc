@@ -14,7 +14,7 @@ function patOwner(accountId: string, id: string) {
   );
 }
 
-function parseConfig(raw: (typeof integrations.$inferSelect)["config"] | undefined) {
+export function parsePatConfig(raw: (typeof integrations.$inferSelect)["config"] | undefined) {
   const result = gitPatConfigSchema.safeParse(raw);
   if (!result.success) return null;
   const { provider, origin } = result.data;
@@ -43,7 +43,7 @@ export async function lockPatSlot(
     .from(integrations)
     .where(patOwner(accountId, id))
     .for("update");
-  const config = parseConfig(owner?.config);
+  const config = parsePatConfig(owner?.config);
   return !!config && bindingMatches(bind, gitTokenBinding(config.origin));
 }
 
@@ -88,9 +88,21 @@ export async function verifiedPatCoverage(
       legacyWitness.secretUpdatedAt !== new Date(row.updatedAt).toISOString())
   )
     return [];
-  const config = parseConfig(row.config);
+  return parseVerifiedPatCoverage(row);
+}
+
+/** Pure validation for readers that obtain the slot and its owner in one snapshot. */
+export function parseVerifiedPatCoverage(row: {
+  config: (typeof integrations.$inferSelect)["config"];
+  coverage: (typeof integrations.$inferSelect)["coverage"];
+  secretId: string | null;
+  updatedAt: string | null;
+  target: string | null;
+}) {
+  const config = parsePatConfig(row.config);
   if (
     !config?.verifiedSecret ||
+    !row.target ||
     config.verifiedSecret.id !== row.secretId ||
     config.verifiedSecret.updatedAt !== row.updatedAt ||
     !bindingMatches(

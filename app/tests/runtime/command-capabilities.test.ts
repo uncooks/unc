@@ -4,7 +4,12 @@ import { eq } from "drizzle-orm";
 import { agents, projects, runtimes, runtimeToolchains } from "@/server/db/schema";
 import * as toolchainsSync from "@/server/runtime/toolchains-sync";
 import { newWireCommandId } from "@/server/runtime/command-id";
-import { seedAccount } from "../helpers/secrets";
+import { seedAccount, sealTestSecret } from "../helpers/secrets";
+import { inspect } from "node:util";
+import { InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
+import { NodeSDK } from "@opentelemetry/sdk-node";
+import { createGitProviderForSnapshot } from "@/server/git/provider";
+import { gitTokenBinding } from "@/lib/sealed-secret";
 import { type RawData as WsRawData } from "ws";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "../helpers/runtime-test-websocket";
@@ -87,6 +92,174 @@ describe("runtime command dispatch", () => {
     await ws.waitForAdmission();
     return ws;
   }
+
+  it("removes Git PAT ACK diagnostics before command telemetry or provider errors", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const server = await startRuntimeWsTestServer();
+    const exporter = new InMemorySpanExporter();
+    const sdk = new NodeSDK({
+      autoDetectResources: false,
+      spanProcessors: [new SimpleSpanProcessor(exporter)],
+    });
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const warnLog = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const infoLog = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    sdk.start();
+    try {
+      const accountId = crypto.randomUUID();
+      const { runtimeId, apiKey } = await createTestRuntime(db, { accountId });
+      const ws = await connect(server.port, runtimeId, apiKey, []);
+      const current = authorityForRuntime(runtimeId);
+      if (!current) throw new Error("Missing runtime authority");
+      markRuntimeReady(runtimeId, current.connectionId, current.activeConnectionSeq);
+
+      const secret = "sentinel-must-not-leak-from-verification-ack";
+      const otherDiagnostic = "legacy-probe-ack-error";
+      let commands = 0;
+      const gitlabProof = {
+        gitProvider: "gitlab",
+        repoId: "7",
+        repoUrl: "https://gitlab.example/o/r",
+        owner: { userId: "42", login: "owner", email: null },
+        expiresAt: "2030-01-01T00:00:00Z",
+        membershipExpiresAt: "2029-12-01T00:00:00Z",
+      };
+      let mode: "reject" | "outer" | "typed" | "verified" = "reject";
+      ws.on("message", (raw) => {
+        const parsed = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(wsRawToUtf8(raw)));
+        if (!parsed.success || parsed.data.command.type !== "ProviderOp") return;
+        const { commandId, command } = parsed.data;
+        commands++;
+        const verification = command.op.type === "verifyGitPatRepository";
+        const accepted = verification && mode !== "reject";
+        ws.send(
+          JSON.stringify({
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "commandAck",
+            commandId,
+            accepted,
+            error: verification ? secret : otherDiagnostic,
+            ...(verification
+              ? {
+                  errorClass: "worktree_git_failed",
+                  errorCode: "cleanup_permission_denied",
+                  result:
+                    mode === "typed"
+                      ? { ok: true, value: { denied: "public_write_unverified" } }
+                      : mode === "verified"
+                        ? { ok: true, value: gitlabProof }
+                        : {
+                            ok: false,
+                            error: { class: "unauthorized", message: secret, diagnostic: secret },
+                          },
+                }
+              : {}),
+          }),
+        );
+      });
+
+      const repoUrl = "https://github.com/o/r";
+      const { envelope } = await sealTestSecret(db, accountId, "sample-verification-pat");
+      const provider = await createGitProviderForSnapshot(db, {
+        accountId,
+        provider: "github",
+        repoUrl,
+        envelope,
+        actor: null,
+      });
+      const failures = [];
+      for (const reply of ["reject", "outer"] as const) {
+        mode = reply;
+        const rejected = provider.verifyGitPatRepository("7");
+        await expect(rejected).rejects.toThrow("Git PAT verification did not complete");
+        await expect(rejected).rejects.toMatchObject({ errorClass: "transient" });
+        const failure = await rejected.catch((error: Error) => error);
+        expect(failure).toBeInstanceOf(Error);
+        if (failure instanceof Error) expect(failure.cause).toBeUndefined();
+        failures.push(failure);
+      }
+      mode = "typed";
+      await expect(provider.verifyGitPatRepository("7")).resolves.toEqual({
+        denied: "public_write_unverified",
+      });
+      const { envelope: gitlabEnvelope } = await sealTestSecret(
+        db,
+        accountId,
+        "sample-gitlab-pat",
+        gitTokenBinding(gitlabProof.repoUrl),
+      );
+      const gitlab = await createGitProviderForSnapshot(db, {
+        accountId,
+        provider: "gitlab",
+        repoUrl: gitlabProof.repoUrl,
+        envelope: gitlabEnvelope,
+        actor: null,
+      });
+      mode = "verified";
+      await expect(gitlab.verifyGitPatRepository("7")).resolves.toEqual(gitlabProof);
+
+      const httpRepoUrl = "http://gitlab.example/o/r";
+      const { envelope: httpEnvelope } = await sealTestSecret(
+        db,
+        accountId,
+        "sample-http-pat",
+        gitTokenBinding(httpRepoUrl),
+      );
+      const httpProvider = await createGitProviderForSnapshot(db, {
+        accountId,
+        provider: "gitlab",
+        repoUrl: httpRepoUrl,
+        envelope: httpEnvelope,
+        actor: null,
+      });
+      await expect(httpProvider.verifyGitPatRepository()).rejects.toThrow(
+        "requires an HTTPS repository",
+      );
+      expect(commands).toBe(4);
+
+      await expect(
+        sendRuntimeCommand(runtimeId, {
+          type: "ProviderOp",
+          provider: "github",
+          repoUrl,
+          authScheme: "github_token",
+          token: envelope,
+          deadlineMs: 2000,
+          op: { type: "probe" },
+        }),
+      ).rejects.toThrow(otherDiagnostic);
+      expect(commands).toBe(5);
+
+      const spans = exporter.getFinishedSpans();
+      const sendSpans = spans.filter(
+        (span) =>
+          span.name === "ws.runtime.send" && span.attributes["command.type"] === "ProviderOp",
+      );
+      const commandSpans = spans.filter(
+        (span) =>
+          span.name === "ws.runtime.command" && span.attributes["command.type"] === "ProviderOp",
+      );
+      expect(sendSpans).toHaveLength(5);
+      expect(commandSpans).toHaveLength(5);
+      expect(
+        commandSpans.some((span) => span.status.message?.includes("Git PAT verification rejected")),
+      ).toBe(true);
+      expect(sendSpans.some((span) => span.attributes["ack.error"] === otherDiagnostic)).toBe(true);
+      for (const span of [...sendSpans, ...commandSpans])
+        expect(JSON.stringify([span.attributes, span.status, span.events])).not.toContain(secret);
+      expect(inspect(failures, { depth: null })).not.toContain(secret);
+      expect(
+        inspect([errorLog.mock.calls, warnLog.mock.calls, infoLog.mock.calls], { depth: null }),
+      ).not.toContain(secret);
+    } finally {
+      errorLog.mockRestore();
+      warnLog.mockRestore();
+      infoLog.mockRestore();
+      await sdk.shutdown();
+      await server.close();
+      await destroyTestDatabase(pglite);
+    }
+  });
 
   describe("ConfigureToolchains synchronization", () => {
     const outcomes = fixture.ackResults.map((result) =>

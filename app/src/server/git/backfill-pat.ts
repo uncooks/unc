@@ -14,6 +14,15 @@ import { digest, legacyPatId, originalPatAuthority } from "./legacy-authority";
 import { patSecretTimestamp, verifiedPatCoverage } from "./pat-storage";
 import { requireEvidence, type Evidence, type Tx } from "./backfill-evidence";
 
+export function patProofExpired(
+  proof: NonNullable<NonNullable<Evidence["current"]>["pat"]>,
+  now: number,
+) {
+  return [proof.expiresAt, proof.membershipExpiresAt].some(
+    (expiry) => expiry != null && Date.parse(expiry) <= now,
+  );
+}
+
 export async function planPat(
   tx: Tx,
   evidence: Evidence,
@@ -72,13 +81,14 @@ export async function planPat(
   const sealedDigest = digest([kid, bindPurpose, bindTarget, bindLabel, ciphertext, last4]);
   const stored = await getEnvelopeWithIdentity(tx, slot);
   requireEvidence(
-    sealedDigest === proof.sealedDigest &&
+    current.repoUrl.startsWith("https://") &&
+      sealedDigest === proof.sealedDigest &&
       stored &&
       bindingMatches(stored.envelope.bind, gitTokenBinding(current.origin)) &&
       (login === null || proof.owner.login === login) &&
       (email === null || proof.owner.email === email) &&
       Date.parse(current.verifiedAt) >= Date.parse(row.stamp) &&
-      (!proof.expiresAt || Date.parse(proof.expiresAt) > Date.parse(current.verifiedAt)),
+      !patProofExpired(proof, Date.parse(current.verifiedAt)),
     "PAT proof mismatch or expired",
     projectId,
   );
@@ -97,6 +107,9 @@ export async function planPat(
       repoUrl: current.repoUrl,
       repoUrlKey: repositoryCoordinates(current.repoUrl).repoUrlKey,
       verifiedAt: current.verifiedAt,
+      ...(proof.membershipExpiresAt !== undefined && {
+        membershipExpiresAt: proof.membershipExpiresAt,
+      }),
     },
   ]);
   const integration = {
@@ -139,11 +152,7 @@ export async function planPat(
   return {
     inventory: digest([integration, grant, sealedDigest, row.created]),
     async write() {
-      requireEvidence(
-        !proof.expiresAt || Date.parse(proof.expiresAt) > Date.now(),
-        "PAT expired",
-        projectId,
-      );
+      requireEvidence(!patProofExpired(proof, Date.now()), "PAT expired", projectId);
       await tx.insert(accountIntegrations).values(integration);
       await tx.insert(accountIntegrationProjects).values(grant);
       await tx.update(secrets).set(destination).where(eq(secrets.id, proof.secretId));

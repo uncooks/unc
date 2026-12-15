@@ -40,6 +40,7 @@ import {
   retireProjectRemote,
   setDefaultProjectRemote,
 } from "@/server/git/project-remotes";
+import { readEligibleAccountPats } from "@/server/git/pat-eligibility";
 import { verifiedPatCoverage, patSecretTimestamp } from "@/server/git/pat-storage";
 import { repositoryCoordinates, repositoryIdentityKey } from "@/server/git/repo-url";
 import { getEnvelopeWithIdentity, putSealedSecret, SECRET_NAMES } from "@/server/kbs/secrets-store";
@@ -515,16 +516,27 @@ describePostgres("project remote storage", () => {
   const verifiedAt = new Date().toISOString();
   const empty = { ...owner, projectId: "two", current: null, code: [] };
   const dry = { mode: "preflight" } as const;
-  async function populated(expiresAt: string | null = null) {
+  async function populated(
+    expiresAt: string | null = null,
+    gitlab?: { membershipExpiresAt: string; origin: string },
+  ) {
+    const target = gitlab
+      ? {
+          ...root,
+          gitProvider: "gitlab" as const,
+          origin: gitlab.origin,
+          repoUrl: gitlab.origin + "/team/repo.git",
+        }
+      : root;
     const { db } = first;
     const forgeAutomation = {
       runtimeId: null,
       implementWorkflowId: "implement",
       converseWorkflowId: "converse",
       runAsUserId: "owner",
-      provider: root.gitProvider,
+      provider: target.gitProvider,
       connectionKey: "pat:one",
-      host: "github.com",
+      host: new URL(target.origin).host,
       repositoryId: "42",
     };
     const ciphertext = encryptAppSecret(
@@ -534,8 +546,8 @@ describePostgres("project remote storage", () => {
     await db
       .update(projects)
       .set({
-        repoUrl: root.repoUrl,
-        gitProvider: root.gitProvider,
+        repoUrl: target.repoUrl,
+        gitProvider: target.gitProvider,
         forgeRepoId: "42",
         defaultBranch: "main",
         gitTokenLogin: "member",
@@ -549,8 +561,8 @@ describePostgres("project remote storage", () => {
     await db.insert(projectWebhookRegistrations).values({
       id: "owned",
       projectId: "one",
-      repoUrl: root.repoUrl,
-      provider: "github",
+      repoUrl: target.repoUrl,
+      provider: target.gitProvider,
       webhookId: "17",
       state: "retired",
     });
@@ -560,7 +572,7 @@ describePostgres("project remote storage", () => {
       ...source,
       ...(await sealTestSecret(db, owner.accountId, "legacy-pat", {
         purpose: "git-token",
-        target: "https://www.github.com",
+        target: gitlab ? target.origin : "https://www.github.com",
         label: "",
       })),
     });
@@ -586,11 +598,12 @@ describePostgres("project remote storage", () => {
       sealedDigest: digest([kid, bindPurpose, bindTarget, bindLabel, sealed, last4]),
       owner: { login: "member", email: null },
       expiresAt,
+      ...(gitlab && { membershipExpiresAt: gitlab.membershipExpiresAt }),
       tokenRepository: true,
       tokenWrite: true,
       principalPush: true,
     };
-    const proof = { ...owner, current: { ...root, webhookId: "17", verifiedAt, pat }, code: [] };
+    const proof = { ...owner, current: { ...target, webhookId: "17", verifiedAt, pat }, code: [] };
     const manifest = { snapshotId: "backup", snapshotAt: verifiedAt, projects: [proof, empty] };
     return { proof, manifest, source, stored, ciphertext, forgeAutomation };
   }
@@ -770,38 +783,70 @@ describePostgres("project remote storage", () => {
     expect(await originalPatAuthority(db, witness)).toBeNull();
   });
 
-  it("reports outage expiry separately from restored integrity but refuses live use", async () => {
-    const { db } = first;
-    const start = Date.parse(verifiedAt);
-    const expiry = start + 60_000;
-    const { manifest } = await populated(new Date(expiry).toISOString());
-    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
-    try {
-      const report = await offlineBackfill(db, manifest, dry);
-      expect(report.expiredPatProjects).toEqual([]);
-      const apply = { mode: "apply", baseline: report.baseline, cutoverReady: true } as const;
-      const restore = { ...dry, baseline: report.baseline };
-      clock.mockReturnValue(expiry);
-      expect(await offlineBackfill(db, manifest, restore)).toEqual({
-        ...report,
-        expiredPatProjects: ["one"],
-      });
-      await expect(
-        offlineBackfill(db, manifest, { ...restore, baseline: "invalid" }),
-      ).rejects.toThrow("baseline");
-      await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("PAT expired");
-      await expect(offlineBackfill(db, manifest, apply)).rejects.toThrow("PAT expired");
-      expect(await db.select().from(projectGitRemotes)).toEqual([]);
-      clock.mockReturnValue(start);
-      await offlineBackfill(db, manifest, apply);
-      clock.mockReturnValue(expiry);
-      await expect(
-        offlineBackfill(db, manifest, { mode: "verify", baseline: report.baseline }),
-      ).rejects.toThrow("PAT expired");
-    } finally {
-      clock.mockRestore();
-    }
+  it("rejects a PAT root incompatible with account refresh and replacement", async () => {
+    const { manifest } = await populated(null, {
+      origin: "http://gitlab.example",
+      membershipExpiresAt: new Date(Date.parse(verifiedAt) + 86400000).toISOString(),
+    });
+    await expect(offlineBackfill(first.db, manifest, dry)).rejects.toThrow("PAT proof");
   });
+
+  it.each(["token", "membership"])(
+    "reports outage %s expiry separately from restored integrity but refuses live use",
+    async (kind) => {
+      const { db } = first;
+      const start = Date.parse(verifiedAt);
+      const expiry = start + 10 * 60_000;
+      const deadline = new Date(expiry).toISOString();
+      const { manifest, proof, stored } =
+        kind === "token"
+          ? await populated(deadline)
+          : await populated(null, {
+              origin: "https://gitlab.example",
+              membershipExpiresAt: deadline,
+            });
+      const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+      try {
+        const report = await offlineBackfill(db, manifest, dry);
+        expect(report.expiredPatProjects).toEqual([]);
+        const apply = { mode: "apply", baseline: report.baseline, cutoverReady: true } as const;
+        const restore = { ...dry, baseline: report.baseline };
+        clock.mockReturnValue(expiry);
+        expect(await offlineBackfill(db, manifest, restore)).toEqual({
+          ...report,
+          expiredPatProjects: ["one"],
+        });
+        await expect(
+          offlineBackfill(db, manifest, { ...restore, baseline: "invalid" }),
+        ).rejects.toThrow("baseline");
+        await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("PAT expired");
+        await expect(offlineBackfill(db, manifest, apply)).rejects.toThrow("PAT expired");
+        expect(await db.select().from(projectGitRemotes)).toEqual([]);
+        clock.mockReturnValue(start);
+        await offlineBackfill(db, manifest, apply);
+        const { gitProvider, origin, forgeRepoId } = proof.current;
+        const candidate = { ...owner, provider: gitProvider, origin, forgeRepoId };
+        expect(await readEligibleAccountPats(db, candidate)).toMatchObject([
+          {
+            secretId: stored.secret.id,
+            secretUpdatedAt: stored.stamp,
+            expiresAt: deadline,
+            coverage: kind === "membership" ? { membershipExpiresAt: deadline } : { forgeRepoId },
+          },
+        ]);
+        expect(await readEligibleAccountPats(db, { ...candidate, projectId: "two" })).toEqual([]);
+        expect(
+          await offlineBackfill(db, manifest, { mode: "verify", baseline: report.baseline }),
+        ).toEqual(report);
+        clock.mockReturnValue(expiry);
+        await expect(
+          offlineBackfill(db, manifest, { mode: "verify", baseline: report.baseline }),
+        ).rejects.toThrow("PAT expired");
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
 
   it("blocks scheduled Forge resends and binds settled dedupe evidence to restore and retry", async () => {
     const { db } = first;

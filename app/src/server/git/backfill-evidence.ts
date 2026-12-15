@@ -46,6 +46,7 @@ const project = z.strictObject({
           sealedDigest: z.string().regex(/^[a-f0-9]{64}$/),
           owner: gitPatConfigSchema.shape.owner,
           expiresAt: z.iso.datetime().nullable(),
+          membershipExpiresAt: z.iso.datetime().nullable().optional(),
           tokenRepository: z.literal(true),
           tokenWrite: z.literal(true),
           principalPush: z.literal(true),

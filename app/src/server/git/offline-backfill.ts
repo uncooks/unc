@@ -21,7 +21,7 @@ import {
   type Tx,
 } from "./backfill-evidence";
 import { checkPending, fence, frozenInventory } from "./backfill-fence";
-import { planPat } from "./backfill-pat";
+import { patProofExpired, planPat } from "./backfill-pat";
 import { digest, legacyOriginId, matchesClone } from "./legacy-authority";
 
 function aad(table: "projects" | "project_git_remotes", rowId: string) {
@@ -248,8 +248,8 @@ async function inspect(db: AppDb, manifest: ReturnType<typeof evidenceSchema.par
     // Current health is not part of the immutable backup inventory.
     const now = Date.now();
     const expiredPatProjects = pats.flatMap(({ proof, projectId }) => {
-      const expiry = proof.current?.pat?.expiresAt;
-      return expiry && Date.parse(expiry) <= now ? [projectId] : [];
+      const pat = proof.current?.pat;
+      return pat && patProofExpired(pat, now) ? [projectId] : [];
     });
     const [expired] = expiredPatProjects;
     if (expired !== undefined && !(mode === "preflight" && run.baseline !== undefined))
