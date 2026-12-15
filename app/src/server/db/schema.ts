@@ -26,6 +26,7 @@ import type {
 } from "@/lib/connection-label";
 import type { RuntimeCommandBody } from "@/server/runtime/protocol";
 import type { WireCommandId } from "@/server/runtime/command-id";
+import type { VerifiedRepositoryOwner } from "@/server/git/verified-repository-owner";
 import type { AnyPgColumn, PgTableExtraConfigValue } from "drizzle-orm/pg-core";
 import {
   bigint,
@@ -3503,6 +3504,9 @@ export type AgentExecutionRepo =
       kind: "git";
       projectId: string;
       repoUrl: string;
+      /** Absent on historical snapshots that still require independent ownership proof. */
+      effectiveRepoUrl?: string;
+      verifiedOwner?: VerifiedRepositoryOwner;
       /**
        * The project's default branch when the agent was born. Not part of the
        * repository identity: readers take the current branch from the project.
