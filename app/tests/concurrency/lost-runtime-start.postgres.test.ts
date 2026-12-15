@@ -82,6 +82,15 @@ const ADAPTERS = [
 
 type Db = Awaited<ReturnType<PostgresTestEnv["session"]>>["db"];
 
+const FIXTURE_REPO_PROBE_RESULT = {
+  ok: true,
+  value: {
+    gitProvider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
+    defaultBranch: "main",
+    repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+  },
+};
+
 interface Peer {
   ws: WebSocket;
   instanceId: string;
@@ -89,6 +98,7 @@ interface Peer {
   streamEpoch: string;
   commands: { commandId: string; command: RuntimeCommandBody }[];
   autoAck: boolean;
+  autoAckProbe: boolean;
   ackedCommands: string[];
   ack: (commandId: string, result?: JsonValue) => void;
   signal: (signal: object) => void;
@@ -127,6 +137,7 @@ async function connectPeer(
     streamEpoch: crypto.randomUUID(),
     commands: [],
     autoAck: opts.autoAck,
+    autoAckProbe: true,
     ackedCommands: [],
     ack: (commandId, result) => {
       send({
@@ -169,14 +180,7 @@ async function connectPeer(
       command.provider === FIXTURE_GIT_ROUTE.verifiedOwner.provider &&
       command.repoUrl === FIXTURE_GIT_ROUTE.repoUrl
     ) {
-      peer.ack(commandId, {
-        ok: true,
-        value: {
-          gitProvider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
-          defaultBranch: "main",
-          repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
-        },
-      });
+      if (peer.autoAckProbe) peer.ack(commandId, FIXTURE_REPO_PROBE_RESULT);
     } else if (peer.autoAck) peer.ack(commandId);
   });
   peers.push(peer);
@@ -564,9 +568,22 @@ describePostgres("lost runtime commands", () => {
         });
         let sweep: ReturnType<typeof runEffectSweep> | undefined;
         try {
-          if (phase === "before markDispatched") await hold();
+          if (phase === "before markDispatched") peer.autoAckProbe = false;
           sweep = runEffectSweep(dispatchedDb, { effectIds: [spawn.id] });
           const drained = Promise.allSettled([sweep]);
+          if (phase === "before markDispatched") {
+            // Hold the runtime row after the probe left the socket but before
+            // the start can mark dispatch. This targets the start's lock,
+            // rather than the independent provider dispatch fence.
+            const probe = await waitFor(() =>
+              peer.commands.find(
+                ({ command }) => command.type === "ProviderOp" && command.op.type === "probe",
+              ),
+            );
+            await hold();
+            peer.autoAckProbe = true;
+            peer.ack(probe.commandId, FIXTURE_REPO_PROBE_RESULT);
+          }
           await env.waitUntilBlocked(worker, { operation: sweep });
           expect(await sweep).toMatchObject({ claimed: 1, failed: 0, ambiguous: 0 });
           await drained;
