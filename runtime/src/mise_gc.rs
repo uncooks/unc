@@ -12,16 +12,19 @@ use std::{
 use chrono::{DateTime, Utc};
 use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::{sync::oneshot, time::Instant};
 
 use crate::{
     agent_env::{self, MISE_TRUSTED_CONFIG_PATHS},
+    repo::{RepoBinding, RepoStore, StoreOwnerMarker},
     safe_remove::PinnedRoot,
     sandbox::{Restriction, Sandbox},
     toolchain::{
         DeletionLease, DeletionPass, GcDecision, RetentionMap, ToolchainState,
         TOOLCHAIN_APPLY_TIMEOUT, TOOLCHAIN_INSTALL_TIMEOUT,
     },
+    types::RepoRetentionPolicies,
     ws_client::DrainOutcome,
 };
 
@@ -35,6 +38,8 @@ const MAX_OUTPUT: usize = 1024 * 1024;
 const DATA: &str = "mise-gc.json";
 const MARKER: &str = "mise-gc.complete";
 const RETENTION_FILE: &str = "mise-retention.json";
+const VERIFIED_KEY_PREFIX: &str = "physical-v1:";
+const UNPROVEN_SCOPE: &str = "!unproven-physical-scope";
 const BAKED_RUSTUP: &str = "/usr/local/rustup";
 const GLOBAL_CONFIG: &str = ".config/mise/config.toml";
 const CONFIGS: &[&str] = &[
@@ -180,7 +185,7 @@ impl MiseGc {
                 Ok(retention) => Some(StartupGc {
                     gc: gc.clone(),
                     ledger,
-                    retention: Arc::new(retention),
+                    retention: Arc::new(effective_policies(retention)),
                 }),
                 Err(SnapshotError::Unreadable(error)) => {
                     tracing::warn!(%error, "mise GC: cannot read retention snapshot; skipping deletion");
@@ -542,12 +547,24 @@ impl StartupGc {
 
     async fn delete(self, now: DateTime<Utc>, pass: Option<DeletionPass>) {
         let cancelled = || pass.as_ref().is_some_and(DeletionPass::is_cancelled);
-        if cancelled() {
+        if cancelled() || self.retention.contains_key(UNPROVEN_SCOPE) {
             return;
         }
         // Start the deletion clock with the protection listing, including
         // construction of its tool sandbox.
         let deadline = Instant::now() + crate::toolchain::GC_TIMEOUT;
+        let repos = self.gc.repos.clone();
+        if !matches!(
+            tokio::time::timeout_at(
+                deadline,
+                detached(move || RepoStore::verified_retention_scope_at(repos)),
+            )
+            .await,
+            Ok(Ok(Ok(_)))
+        ) {
+            tracing::warn!("mise GC: physical repository scope is unproven; skipping deletion");
+            return;
+        }
         let source = Arc::clone(&self.gc.sandbox);
         let Ok(Ok(sandbox)) =
             tokio::time::timeout(GC_CALL_TIMEOUT, detached(move || source.tool())).await
@@ -711,44 +728,136 @@ fn read_retention_snapshot(private: &PinnedRoot) -> Result<RetentionMap, Snapsho
     }
 }
 
-/// Persist the app's policy separately from TOML activation. The returned
-/// map includes carried policies and is the map to publish on commit.
-pub(crate) async fn write_retention_snapshot(
+/// Derive an opaque key bound to the exact physical store and owner. Endpoint
+/// aliases only share retention when the resolver proves they reach this store.
+fn physical_key(marker: &StoreOwnerMarker) -> String {
+    let payload = serde_json::to_vec(marker).expect("serializable Git store owner marker");
+    format!(
+        "{VERIFIED_KEY_PREFIX}{}",
+        hex::encode(Sha256::digest(payload))
+    )
+}
+
+fn effective_policies(mut repos: RetentionMap) -> RetentionMap {
+    for (key, days) in &mut repos {
+        // Historical bucket keys retain their ledger history, but without an
+        // origin/owner/inode witness they cannot authorize deletion.
+        if !key.starts_with(VERIFIED_KEY_PREFIX) {
+            *days = None;
+        }
+    }
+    repos
+}
+
+fn resolve_retention_policies(
+    markers: &[StoreOwnerMarker],
+    policies: RepoRetentionPolicies,
+) -> io::Result<RetentionMap> {
+    let by_endpoint = markers
+        .iter()
+        .map(|marker| (marker.endpoint_key.as_str(), marker))
+        .collect::<BTreeMap<_, _>>();
+    let mut resolved = RetentionMap::new();
+    for ((repo_url, owner), days) in policies {
+        let binding = RepoBinding::new(
+            &repo_url,
+            owner.provider,
+            &owner.forge_origin,
+            &owner.repository_id,
+        )?;
+        let Some(marker) = by_endpoint.get(binding.endpoint_key()) else {
+            // No physical store: the policy cannot apply to any ledger key.
+            continue;
+        };
+        if marker.owner != *binding.owner() {
+            return Err(io::Error::other(
+                "retention row does not match the physical repository owner",
+            ));
+        }
+        resolved
+            .entry(physical_key(marker))
+            .and_modify(|prior| *prior = prior.zip(days).map(|(a, b)| a.max(b)))
+            .or_insert(days);
+    }
+    Ok(resolved)
+}
+
+/// Resolve and persist retention without creating stores. An unproven scope
+/// leaves prior protection intact, including policies not yet seen in a ledger.
+pub(crate) async fn write_scoped_retention_snapshot(
     private: PinnedRoot,
-    mut repos: RetentionMap,
+    root: PinnedRoot,
+    policies: RepoRetentionPolicies,
 ) -> io::Result<RetentionMap> {
     detached(move || {
-        match read_retention_snapshot(&private) {
-            Ok(mut prior) => {
-                prior.retain(|key, _| !repos.contains_key(key));
-                if !prior.is_empty() {
-                    match read_ledger(&private) {
-                        Ok(Some(ledger)) => {
-                            for key in ledger.versions.values().flat_map(|usage| &usage.repos) {
-                                if let Some(days) = prior.remove(key) {
-                                    repos.insert(key.clone(), days);
-                                }
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(error) => {
-                            tracing::warn!(%error, "mise GC: cannot read private ledger; carrying all retention policies forward");
-                            repos.append(&mut prior);
-                        }
-                    }
-                }
+        let resolved = RepoStore::verified_retention_scope_at(root)
+            .and_then(|markers| resolve_retention_policies(&markers, policies));
+        let map = match resolved {
+            Ok(map) => persist_retention_snapshot(&private, map, false)?,
+            Err(error) => {
+                tracing::warn!(%error, "mise GC: retaining prior policy because physical scope is unproven");
+                persist_retention_snapshot(
+                    &private,
+                    RetentionMap::from([(UNPROVEN_SCOPE.into(), None)]),
+                    true,
+                )?
             }
-            Err(SnapshotError::Unreadable(error)) => return Err(error),
-            Err(SnapshotError::Corrupt) => {
-                tracing::warn!("mise GC: cannot carry policies forward from corrupt retention snapshot; absent repo policies default to 30 days");
-            }
-        }
-        let snapshot = RetentionSnapshot { version: 1, repos };
-        private.write_regular_atomic(Path::new(RETENTION_FILE), &serde_json::to_vec(&snapshot)?)?;
-        Ok(snapshot.repos)
+        };
+        Ok(effective_policies(map))
     })
     .await
     .map_err(io::Error::other)?
+}
+
+#[cfg(test)]
+pub(crate) async fn write_retention_snapshot(
+    private: PinnedRoot,
+    repos: RetentionMap,
+) -> io::Result<RetentionMap> {
+    detached(move || persist_retention_snapshot(&private, repos, false))
+        .await
+        .map_err(io::Error::other)?
+}
+
+fn persist_retention_snapshot(
+    private: &PinnedRoot,
+    mut repos: RetentionMap,
+    preserve_all: bool,
+) -> io::Result<RetentionMap> {
+    match read_retention_snapshot(private) {
+        Ok(mut prior) => {
+            prior.remove(UNPROVEN_SCOPE);
+            prior.retain(|key, _| !repos.contains_key(key));
+            if preserve_all {
+                repos.append(&mut prior);
+            } else if !prior.is_empty() {
+                match read_ledger(private) {
+                    Ok(Some(ledger)) => {
+                        for key in ledger.versions.values().flat_map(|usage| &usage.repos) {
+                            if let Some(days) = prior.remove(key) {
+                                repos.insert(key.clone(), days);
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "mise GC: cannot read private ledger; carrying all retention policies forward");
+                        repos.append(&mut prior);
+                    }
+                }
+            }
+        }
+        Err(SnapshotError::Unreadable(error)) => return Err(error),
+        Err(SnapshotError::Corrupt) => {
+            // Usage lacking a proven policy is protected independently.
+            tracing::warn!(
+                "mise GC: cannot carry policies forward from corrupt retention snapshot"
+            );
+        }
+    }
+    let snapshot = RetentionSnapshot { version: 1, repos };
+    private.write_regular_atomic(Path::new(RETENTION_FILE), &serde_json::to_vec(&snapshot)?)?;
+    Ok(snapshot.repos)
 }
 
 fn absolute_env(key: &str) -> Option<PathBuf> {
@@ -802,10 +911,7 @@ fn key(tool: &str, version: &str) -> String {
 fn retention(policies: &RetentionMap, repos: &BTreeSet<String>) -> Option<chrono::Duration> {
     let mut longest = None;
     for repo in repos {
-        let keep = match policies.get(repo) {
-            Some(days) => chrono::Duration::days(i64::from((*days)?)),
-            None => RETENTION,
-        };
+        let keep = chrono::Duration::days(i64::from(policies.get(repo).copied().flatten()?));
         longest = Some(longest.map_or(keep, |prior: chrono::Duration| prior.max(keep)));
     }
     Some(longest.unwrap_or(RETENTION))
@@ -893,7 +999,19 @@ fn rust_matches(name: &str, version: &str) -> bool {
 
 fn discover(repos: &PinnedRoot) -> (Vec<Candidate>, bool) {
     let mut out = Vec::new();
-    let mut complete = true;
+    let (keys, mut complete) = match RepoStore::verified_retention_scope_at(repos.clone()) {
+        Ok(markers) => (
+            markers
+                .iter()
+                .map(|marker| (marker.bucket.clone(), physical_key(marker)))
+                .collect::<BTreeMap<_, _>>(),
+            true,
+        ),
+        Err(error) => {
+            tracing::warn!(%error, "mise GC: workspace scope is unproven");
+            (BTreeMap::new(), false)
+        }
+    };
     for (tree, scratch) in [("worktrees", false), ("agents", true)] {
         match optional_child(repos, Path::new(tree)) {
             Ok(Some(root)) => {
@@ -906,7 +1024,12 @@ fn discover(repos: &PinnedRoot) -> (Vec<Candidate>, bool) {
                         let repo = name
                             .into_string()
                             .map_err(|_| io::Error::other("non-UTF-8 repo key"))?;
-                        walk_dirs(&dir, |_, dir| add_candidate(dir, Some(&repo), &mut out))?;
+                        if let Some(key) = keys.get(&repo) {
+                            walk_dirs(&dir, |_, dir| add_candidate(dir, Some(key), &mut out))?;
+                        } else {
+                            // Do not enter a workspace whose repository is unproven.
+                            complete = false;
+                        }
                     }
                     Ok(())
                 }) {
@@ -1018,6 +1141,69 @@ mod tests {
                 before_private_write: None,
             };
             Self { _temp: temp, gc }
+        }
+
+        fn verified_store(&self, bucket: &str, agent_ids: &[&str]) -> StoreOwnerMarker {
+            let url = "https://github.com/team/a-b/c";
+            let root = self.gc.repos.path();
+            let seed = self._temp.path().join("seed");
+            fn git(cwd: &Path, args: &[&str]) {
+                let output = std::process::Command::new("git")
+                    .current_dir(cwd)
+                    .args([
+                        "-c",
+                        "user.name=Fixture",
+                        "-c",
+                        "user.email=fixture@example.test",
+                    ])
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "git fixture: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            git(self._temp.path(), &["init", seed.to_str().unwrap()]);
+            git(&seed, &["commit", "--allow-empty", "-m", "seed"]);
+            let bare = root.join(format!("{bucket}.git"));
+            git(
+                root,
+                &[
+                    "clone",
+                    "--bare",
+                    seed.to_str().unwrap(),
+                    bare.to_str().unwrap(),
+                ],
+            );
+            git(&bare, &["config", "remote.origin.url", url]);
+            for agent in agent_ids {
+                let path = root.join("worktrees").join(bucket).join(agent);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                git(
+                    &bare,
+                    &[
+                        "worktree",
+                        "add",
+                        "--detach",
+                        path.to_str().unwrap(),
+                        "HEAD",
+                    ],
+                );
+            }
+            let store = RepoStore::open(self.gc.repos.clone()).unwrap();
+            let binding = RepoBinding::new(
+                url,
+                crate::types::GitProviderKind::Github,
+                "https://github.com",
+                "17",
+            )
+            .unwrap();
+            store
+                .record_legacy_offline(bucket, &binding, url)
+                .unwrap()
+                .marker
         }
 
         fn now(&self) -> DateTime<Utc> {
@@ -1156,7 +1342,7 @@ mod tests {
         if fx.gc.sandbox.abi().is_some() {
             assert_eq!(
                 fs::read_to_string(log).unwrap(),
-                "ls:--installed\nuninstall:node@3.0.0\nuninstall:node@4.0.0\nuninstall:node@8.0.0\nuninstall:node@9.0.0\n"
+                "ls:--installed\nuninstall:node@3.0.0\nuninstall:node@4.0.0\nuninstall:node@9.0.0\n"
             );
         }
     }
@@ -1214,6 +1400,99 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(written, policy);
+    }
+
+    #[tokio::test]
+    async fn mise_gc_same_endpoint_different_owner_cannot_shorten_retired_policy() {
+        use crate::types::{GitProviderKind, VerifiedRepoOwner};
+        let fx = Fixture::new();
+        let marker = fx.verified_store("legacy", &[]);
+        let physical = physical_key(&marker);
+        let owner = |id: &str| VerifiedRepoOwner {
+            provider: GitProviderKind::Github,
+            forge_origin: "https://github.com".into(),
+            repository_id: id.into(),
+        };
+        let row = |url: &str, id: &str, days| ((url.into(), owner(id)), days);
+        let route = "https://github.com/team/a-b/c";
+        let alias = "https://www.github.com:443/TEAM/A-B/C.git/";
+        let sync = |policies| {
+            write_scoped_retention_snapshot(fx.gc.private.clone(), fx.gc.repos.clone(), policies)
+        };
+        let mut ledger = fx.stale_node_ledger();
+        let a_usage = &mut ledger.versions.get_mut("node@20.0.0").unwrap().repos;
+        *a_usage = BTreeSet::from([physical.clone()]);
+        assert_eq!(
+            retention(&RetentionMap::new(), a_usage),
+            None,
+            "pending policies protect before first sync"
+        );
+        fx.write_ledger(&ledger);
+
+        let map = sync(RepoRetentionPolicies::from([
+            row(route, "17", Some(7)),
+            row(alias, "17", Some(60)),
+        ]))
+        .await
+        .unwrap();
+        assert_eq!(map, RetentionMap::from([(physical.clone(), Some(60))]));
+        let protected = sync(RepoRetentionPolicies::from([
+            row(route, "17", Some(7)),
+            row(alias, "17", None),
+        ]))
+        .await
+        .unwrap();
+        assert_eq!(protected, RetentionMap::from([(physical.clone(), None)]));
+        // A no longer appears in the control plane. B's current policy cannot
+        // change A's recorded history before offline retirement of A's store.
+        let replacement = sync(RepoRetentionPolicies::from([row(route, "18", Some(7))]))
+            .await
+            .unwrap();
+        assert_eq!(replacement.get(&physical), Some(&None));
+        assert!(replacement.contains_key(UNPROVEN_SCOPE));
+        assert_eq!(
+            read_retention_snapshot(&fx.gc.private).unwrap(),
+            replacement
+        );
+        assert_eq!(
+            RepoStore::verified_retention_scope_at(fx.gc.repos.clone()).unwrap(),
+            vec![marker]
+        );
+        assert_eq!(
+            fx.gc.read_ledger().unwrap().versions["node@20.0.0"].repos,
+            BTreeSet::from([physical.clone()])
+        );
+        fs::File::create_new(fx.marker()).unwrap();
+        if let Some(startup) = fx.prepare().unwrap().1 {
+            assert_eq!(startup.retention.get(&physical), Some(&None));
+            assert!(startup.retention.contains_key(UNPROVEN_SCOPE));
+        }
+    }
+
+    #[tokio::test]
+    async fn mise_gc_unproven_scope_carries_previous_policy_without_creating_stores() {
+        let fx = Fixture::new();
+        let mut ledger = fx.stale_node_ledger();
+        ledger.versions.get_mut("node@20.0.0").unwrap().repos = BTreeSet::from(["legacy".into()]);
+        fx.write_ledger(&ledger);
+        let old_policy = RetentionMap::from([("legacy".into(), None)]);
+        write_retention_snapshot(fx.gc.private.clone(), old_policy.clone())
+            .await
+            .unwrap();
+        fx.config("worktrees/legacy/42/.tool-versions");
+        let (candidates, complete) = discover(&fx.gc.repos);
+        assert!(!complete);
+        assert!(candidates.is_empty());
+        let persisted = write_scoped_retention_snapshot(
+            fx.gc.private.clone(),
+            fx.gc.repos.clone(),
+            RepoRetentionPolicies::new(),
+        )
+        .await
+        .unwrap();
+        assert!(persisted.contains_key(UNPROVEN_SCOPE));
+        assert_eq!(persisted.get("legacy"), Some(&None));
+        assert!(!fx.gc.repos.path().join("legacy.git").exists());
     }
 
     #[tokio::test]
@@ -1304,6 +1583,8 @@ mod tests {
         let mut ledger = fx.stale_node_ledger();
         ledger.versions.get_mut("node@20.0.0").unwrap().last_seen =
             fx.now() - chrono::Duration::days(8);
+        let repo = physical_key(&fx.verified_store("legacy", &[]));
+        ledger.versions.get_mut("node@20.0.0").unwrap().repos = BTreeSet::from([repo.clone()]);
         fx.write_ledger(&ledger);
         let listing = serde_json::json!({ "node": [fx.install_fixture("node", "20.0.0")] });
         let log = fx.log_inventory_and_uninstall(&listing);
@@ -1311,7 +1592,7 @@ mod tests {
             if persisted {
                 write_retention_snapshot(
                     fx.gc.private.clone(),
-                    RetentionMap::from([("normalized".into(), Some(7))]),
+                    RetentionMap::from([(repo.clone(), Some(7))]),
                 )
                 .await
                 .unwrap();
@@ -1323,7 +1604,7 @@ mod tests {
                 // Startup uses the map captured at prepare, not this rewrite.
                 write_retention_snapshot(
                     fx.gc.private.clone(),
-                    RetentionMap::from([("normalized".into(), None)]),
+                    RetentionMap::from([(repo.clone(), None)]),
                 )
                 .await
                 .unwrap();
@@ -1416,6 +1697,12 @@ mod tests {
             return;
         }
         let mut ledger = fx.stale_node_ledger();
+        ledger
+            .versions
+            .get_mut("node@20.0.0")
+            .unwrap()
+            .repos
+            .clear();
         ledger.versions.insert(
             "node@21.0.0".into(),
             Usage {
@@ -1566,6 +1853,7 @@ mod tests {
     #[tokio::test]
     async fn mise_gc_collects_both_workspace_layouts_without_enrolling_inventory_only() {
         let fx = Fixture::new();
+        let marker = fx.verified_store("normalized", &["41"]);
         fx.config("worktrees/normalized/41/rust-toolchain.toml");
         fx.config("agents/42/scratch/.mise.toml");
         fs::create_dir_all(fx.gc.repos.path().join("agents/41")).unwrap();
@@ -1622,7 +1910,7 @@ mod tests {
         assert_eq!(pass.versions.len(), 2);
         assert_eq!(
             pass.versions["node@22.0.0"].repos,
-            BTreeSet::from(["normalized".into()])
+            BTreeSet::from([physical_key(&marker)])
         );
         assert!(pass.versions["node@23.0.0"].repos.is_empty());
         assert!(!pass.versions.contains_key("node@24.0.0"));
@@ -1636,12 +1924,12 @@ mod tests {
     #[tokio::test]
     async fn mise_gc_skips_non_directory_config_parents() {
         let fx = Fixture::new();
+        fx.verified_store("r", &["regular", "symlink", "directory", "link-only"]);
         fx.config("worktrees/r/regular/.config");
         fx.config("worktrees/r/regular/.tool-versions");
         fx.config("worktrees/r/symlink/rust-toolchain.toml");
         fx.config("worktrees/r/directory/.config/mise.toml");
         let worktrees = fx.gc.repos.path().join("worktrees/r");
-        fs::create_dir(worktrees.join("link-only")).unwrap();
         let nested = fx._temp.path().join("nested");
         fs::create_dir(&nested).unwrap();
         fs::write(nested.join("mise.toml"), "").unwrap();
@@ -1688,6 +1976,7 @@ mod tests {
     #[tokio::test]
     async fn mise_gc_failed_malformed_and_oversized_candidates_do_not_authorize() {
         let fx = Fixture::new();
+        fx.verified_store("r", &["7"]);
         fx.config("worktrees/r/7/.tool-versions");
         for command in [
             "exit 7",
@@ -1720,6 +2009,7 @@ mod tests {
     async fn mise_gc_candidate_timeout_kills_its_group() {
         use std::io::Read;
         let fx = Fixture::new();
+        fx.verified_store("r", &["42"]);
         fx.config("worktrees/r/42/.mise.toml");
         let ready = fx._temp.path().join("ready");
         let parked = fx._temp.path().join("parked");

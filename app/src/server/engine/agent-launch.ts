@@ -1,3 +1,4 @@
+import type { LinkedRepoOwner } from "./linked-repos";
 import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { readTaskExecutionPaused } from "@/server/task-state/pause-policy";
 import { TaskExecutionPausedBeforeDispatchError } from "@/server/runtime/command-errors";
@@ -45,6 +46,8 @@ export interface PreparedAgentLaunch {
    */
   coverageFences?: readonly CoverageFence[];
   repoExpiries?: SpawnRepoExpiry[];
+  gitRepoOwner?: LinkedRepoOwner;
+  linkedRepoOwners?: LinkedRepoOwner[];
 }
 
 /**

@@ -210,6 +210,76 @@ impl RepoStore {
         &self.root
     }
 
+    /// Attest the whole physical retention scope without initializing store
+    /// metadata, taking an allocation wait, repairing a stage, or writing a
+    /// quarantine record. An inconclusive result must inhibit Git-dependent GC.
+    /// Run off the async lane: although lock acquisition is nonwaiting, local
+    /// metadata verification still does filesystem and Git I/O.
+    pub fn verified_retention_scope_at(root: PinnedRoot) -> io::Result<Vec<StoreOwnerMarker>> {
+        let private = match optional_dir(&root, Path::new(PRIVATE))? {
+            Some(private) => private,
+            None => {
+                for entry in fs::read_dir(root.descriptor_path())? {
+                    if entry?.file_name().as_encoded_bytes().ends_with(b".git") {
+                        return Err(invalid("Git artifacts have no indexed allocation scope"));
+                    }
+                }
+                if let Some(worktrees) = optional_dir(&root, Path::new("worktrees"))? {
+                    if fs::read_dir(worktrees.descriptor_path())?
+                        .next()
+                        .transpose()?
+                        .is_some()
+                    {
+                        return Err(invalid("worktrees have no indexed allocation scope"));
+                    }
+                }
+                // A fresh writer publishes its private root before any Git
+                // allocation. Check again rather than certify a torn scan.
+                if optional_dir(&root, Path::new(PRIVATE))?.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "Git store index is being initialized",
+                    ));
+                }
+                return Ok(vec![]);
+            }
+        };
+        let store = Self {
+            root,
+            private,
+            index: Arc::default(),
+        };
+        store.verified_retention_scope()
+    }
+
+    pub fn verified_retention_scope(&self) -> io::Result<Vec<StoreOwnerMarker>> {
+        let lock = self.private.open_regular(Path::new("volume.lock"))?;
+        FileExt::try_lock_shared(&lock)?;
+        let index = self.scan(false)?;
+        if !index.quarantined.is_empty() || !index.unproven.is_empty() {
+            return Err(invalid("Git store retention scope is not fully proven"));
+        }
+        let mut owners = vec![];
+        for (endpoint, buckets) in index.by_endpoint {
+            if buckets.len() != 1 {
+                return Err(invalid("competing Git store retention reservations"));
+            }
+            let bucket = buckets.first().unwrap();
+            let marker = self
+                .owner_marker(bucket)?
+                .ok_or_else(|| invalid("Git store retention owner is unproven"))?;
+            if marker.endpoint_key != endpoint || self.quarantine_marker(bucket)?.is_some() {
+                return Err(invalid("Git store retention owner changed"));
+            }
+            let layout = self.layout(bucket);
+            let bare = self.root.child(&layout.bare_relative(), false)?;
+            self.check_marker(&layout, &bare, &marker)?;
+            self.validate_registrations(&layout, &bare, &marker)?;
+            owners.push(marker);
+        }
+        Ok(owners)
+    }
+
     fn lock(&self, relative: &str) -> io::Result<File> {
         // Only a private path composed from fixed strings or a validated bucket.
         let file = OpenOptions::new()
@@ -235,7 +305,7 @@ impl RepoStore {
     }
 
     fn refresh(&self) -> io::Result<Index> {
-        let index = self.scan()?;
+        let index = self.scan(true)?;
         *self
             .index
             .write()
@@ -509,9 +579,13 @@ impl RepoStore {
         File::open(self.private.descriptor_path().join("staging"))?.sync_all()
     }
 
-    fn scan(&self) -> io::Result<Index> {
+    fn scan(&self, repair: bool) -> io::Result<Index> {
         let mut index = Index::default();
-        for bucket in metadata_buckets(&self.private, "staging", true)? {
+        let pending = metadata_buckets(&self.private, "staging", true)?;
+        if !repair && !pending.is_empty() {
+            return Err(invalid("Git store publication is incomplete"));
+        }
+        for bucket in pending {
             // Refuse the entire volume if an interrupted publication cannot be
             // resolved; it may reserve an otherwise unknown alias.
             self.finish_publish(
@@ -568,7 +642,9 @@ impl RepoStore {
                 {
                     let marker = self.owner_marker(bucket)?.unwrap();
                     let keys = BTreeSet::from([marker.endpoint_key]);
-                    self.write_quarantine(bucket, keys.clone())?;
+                    if repair {
+                        self.write_quarantine(bucket, keys.clone())?;
+                    }
                     index.quarantined.insert(bucket.into());
                     index.unproven.insert(bucket.into());
                     continue;
@@ -581,11 +657,15 @@ impl RepoStore {
                 if marker.endpoint_key != key || self.check_marker(&layout, &bare, &marker).is_err()
                 {
                     let keys = BTreeSet::from([key, marker.endpoint_key]);
-                    self.write_quarantine(bucket, keys)?;
+                    if repair {
+                        self.write_quarantine(bucket, keys)?;
+                    }
                     index.quarantined.insert(bucket.into());
                 }
             } else if bucket.starts_with(KEY_PREFIX) {
-                self.write_quarantine(bucket, BTreeSet::from([key]))?;
+                if repair {
+                    self.write_quarantine(bucket, BTreeSet::from([key]))?;
+                }
                 index.quarantined.insert(bucket.into());
             }
         }
@@ -638,6 +718,7 @@ impl RepoStore {
     }
 
     fn write_quarantine(&self, bucket: &str, mut keys: BTreeSet<String>) -> io::Result<()> {
+        let _lock = self.lock("quarantine.lock")?;
         if let Some(existing) = self.quarantine_marker(bucket)? {
             keys.extend(existing.endpoint_keys);
         }
@@ -1069,8 +1150,67 @@ impl RepoStore {
                 }
             }
         }
+        self.verify_capture_claims(bare, marker)?;
         present.sort();
         Ok(present)
+    }
+
+    fn verify_capture_claims(
+        &self,
+        bare: &PinnedRoot,
+        marker: &StoreOwnerMarker,
+    ) -> io::Result<()> {
+        // The private capture record and its stay-alive ref are two witnesses:
+        // a record created just before a failed ref write isn't authority over
+        // this store. Conversely, a committed capture ref cannot silently
+        // inherit an origin belonging to a different immutable owner.
+        let repo = git2::Repository::open_bare(bare.descriptor_path()).map_err(io::Error::other)?;
+        let references = repo
+            .references_glob("refs/unc/fork-captures/*")
+            .map_err(io::Error::other)?;
+        for reference in references {
+            let reference = reference.map_err(io::Error::other)?;
+            let id = reference
+                .name()
+                .ok()
+                .and_then(|name| name.strip_prefix("refs/unc/fork-captures/"))
+                .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                .ok_or_else(|| invalid("invalid retained fork capture ref"))?;
+            let path = Path::new("fork-captures")
+                .join("entries")
+                .join(format!("{id}.json"));
+            let file = match self.root.open_regular(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Err(invalid("retained fork ref has no private capture claim"))
+                }
+                Err(error) => return Err(error),
+            };
+            // Valid capture records contain a bounded transcript. Deserialize
+            // only the two fields needed here; serde skips the transcript.
+            if file.metadata()?.len() > 2 * 32 * 1024 * 1024 + 8192 {
+                return Err(invalid("fork capture claim exceeds its size bound"));
+            }
+            let capture: CaptureClaim = serde_json::from_reader(io::BufReader::new(file))
+                .map_err(|_| invalid("malformed retained fork capture claim"))?;
+            let expected = git2::Oid::from_str(&capture.commit)
+                .map_err(|_| invalid("malformed retained fork capture commit"))?;
+            let owner_matches = match (capture.version, capture.store.as_ref()) {
+                (1, None) => marker.legacy,
+                (2, Some(owner)) => owner == marker,
+                _ => false,
+            };
+            if !owner_matches
+                || capture.capture_id != id
+                || reference.target() != Some(expected)
+                || endpoint_key(&effective_git_endpoint(&capture.repo_url)?)? != marker.endpoint_key
+            {
+                return Err(invalid(
+                    "retained fork capture conflicts with the Git store",
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn matches_partial(
@@ -1159,6 +1299,16 @@ impl RepoStore {
         }
         Ok(())
     }
+}
+
+#[derive(Deserialize)]
+struct CaptureClaim {
+    version: u8,
+    capture_id: uuid::Uuid,
+    repo_url: String,
+    commit: String,
+    #[serde(default)]
+    store: Option<StoreOwnerMarker>,
 }
 
 #[derive(Deserialize)]
@@ -1368,6 +1518,103 @@ mod tests {
             ],
         );
         cwd
+    }
+
+    #[test]
+    fn retention_scope_is_read_only_and_refuses_unproven_or_busy_volumes() {
+        let root = tempfile::tempdir().unwrap();
+        let pin = || PinnedRoot::admit(root.path(), false).unwrap();
+        assert!(RepoStore::verified_retention_scope_at(pin())
+            .unwrap()
+            .is_empty());
+        assert!(!root.path().join(PRIVATE).exists());
+        let url = "https://forge.example.test/org/repo";
+        let bucket = "forge.example.test-org-repo";
+        bare_legacy(&root, bucket, url);
+        assert!(RepoStore::verified_retention_scope_at(pin()).is_err());
+        assert!(!root.path().join(PRIVATE).exists());
+
+        let store = open(&root);
+        assert!(store.verified_retention_scope().is_err());
+        let binding = gitlab(url, "11");
+        store.record_legacy_offline(bucket, &binding, url).unwrap();
+        assert_eq!(
+            store.verified_retention_scope().unwrap()[0].owner,
+            *binding.owner()
+        );
+        let lock = store.lock("volume.lock").unwrap();
+        assert_eq!(
+            store.verified_retention_scope().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(lock);
+        RepoStore::quarantine_offline(pin(), bucket, &[url.into()]).unwrap();
+        assert!(store.verified_retention_scope().is_err());
+    }
+
+    #[test]
+    fn preflight_refuses_duplicate_origins_and_replacement_after_recording() {
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://forge.example.test/org/repo";
+        let bucket = "forge.example.test-org-repo";
+        let bare = bare_legacy(&root, bucket, url);
+        let store = open(&root);
+        let binding = gitlab(url, "11");
+        store.record_legacy_offline(bucket, &binding, url).unwrap();
+        fs::rename(&bare, bare.with_extension("displaced")).unwrap();
+        bare_legacy(&root, bucket, url);
+        let later = open(&root);
+        assert!(later.lookup(&binding).is_err());
+        assert!(later.lookup(&gitlab(url, "12")).is_err());
+        assert!(later.quarantine_marker(bucket).unwrap().is_some());
+
+        let duplicates = tempfile::tempdir().unwrap();
+        bare_legacy(&duplicates, bucket, url);
+        bare_legacy(
+            &duplicates,
+            "another-bucket",
+            "https://forge.example.test:443/org/repo.git",
+        );
+        let store = open(&duplicates);
+        assert!(store.provisional(&binding).is_err());
+        assert!(store.record_legacy_offline(bucket, &binding, url).is_err());
+    }
+
+    #[test]
+    fn recovery_finishes_only_the_staged_publication_inode() {
+        let root = tempfile::tempdir().unwrap();
+        let store = open(&root);
+        let binding = gitlab("https://forge.example.test/org/repo", "11");
+        let layout = store.provisional(&binding).unwrap();
+        let bucket = layout.bucket();
+        let staged = Path::new("staging").join(format!("{bucket}-fixture"));
+        let bare = store.private.child(&staged, true).unwrap();
+        init_empty(&bare, &binding).unwrap();
+        let marker = StoreOwnerMarker {
+            version: 1,
+            bucket: bucket.into(),
+            legacy: false,
+            endpoint_key: binding.endpoint_key().into(),
+            origin_url: binding.endpoint().into(),
+            owner: binding.owner().clone(),
+            volume_identity: store.root.identity().unwrap(),
+            bare_identity: bare.identity().unwrap(),
+        };
+        let pending = Path::new("staging").join(format!("{bucket}.json"));
+        write_json(
+            &store.private,
+            &pending,
+            &PendingPublish {
+                staged,
+                marker: marker.clone(),
+            },
+        )
+        .unwrap();
+        assert!(store.verified_retention_scope().is_err());
+        assert!(!layout.bare_path().exists());
+        let store = open(&root);
+        assert_eq!(store.lookup(&binding).unwrap().unwrap().marker(), &marker);
+        assert!(!store.private.path().join(pending).exists());
     }
 
     #[test]
