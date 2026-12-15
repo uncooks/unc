@@ -239,6 +239,12 @@ pub enum ProviderOperation {
         expected_repository_id: Option<String>,
     },
     CheckBranch {
+        #[serde(
+            default,
+            deserialize_with = "present_repository_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expected_repository_id: Option<String>,
         branch: String,
     },
     PushBranch {
@@ -270,6 +276,12 @@ pub enum ProviderOperation {
         webhook_id: String,
     },
     ListRepoFiles {
+        #[serde(
+            default,
+            deserialize_with = "present_repository_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expected_repository_id: Option<String>,
         r#ref: String,
     },
     FindPullRequests {

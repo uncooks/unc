@@ -98,6 +98,8 @@ export async function createRemoteProvider(
     | "getPullRequestStatus"
     | "findPullRequests"
     | "checkUserPushAccess"
+    | "checkBranch"
+    | "listFiles"
     | "branchRules"
     | "repository"
   >

@@ -9119,6 +9119,8 @@ async fn remote_evidence_rejects_archived_apps_and_replaced_paths() {
     for op in [
         json!({"type":"checkUserPushAccess","userId":"1","login":"a","expectedRepositoryId":"18"}),
         json!({"type":"branch_rules","branch":"main","expectedRepositoryId":"18"}),
+        json!({"type":"checkBranch","branch":"main","expectedRepositoryId":"18"}),
+        json!({"type":"listRepoFiles","ref":"main","expectedRepositoryId":"18"}),
     ] {
         assert_eq!(
             gh(&t, op).await.unwrap_err().class,
@@ -9126,4 +9128,48 @@ async fn remote_evidence_rejects_archived_apps_and_replaced_paths() {
         );
     }
     server.abort();
+}
+
+#[tokio::test]
+async fn bound_editor_trees_resolve_sha_shaped_branch_names() {
+    for provider in [GitProviderKind::Github, GitProviderKind::Gitlab] {
+        let (t, server) = fake(provider, move |e| {
+            let name = "a".repeat(40);
+            let sha = "b".repeat(if provider == GitProviderKind::Gitlab {
+                64
+            } else {
+                40
+            });
+            if e.uri == "/repos/o/r" || e.uri == "/api/v4/projects/g%2Fp" {
+                return response(200, json!({"id":17}));
+            }
+            if e.uri == format!("/repositories/17/git/ref/heads/{name}") {
+                return response(200, json!({"object":{"type":"commit","sha":sha}}));
+            }
+            if e.uri == format!("/api/v4/projects/17/repository/branches/{name}") {
+                return response(200, json!({"commit":{"id":sha}}));
+            }
+            if e.uri
+                .starts_with(&format!("/repositories/17/git/trees/{sha}?"))
+            {
+                return response(200, json!({"tree":[]}));
+            }
+            assert!(
+                e.uri
+                    .starts_with(&format!("/api/v4/projects/17/repository/tree?ref={sha}&")),
+                "{}",
+                e.uri
+            );
+            response(200, json!([]))
+        })
+        .await;
+        let op = json!({"type":"listRepoFiles","ref":"a".repeat(40),"expectedRepositoryId":"17"});
+        let data = match provider {
+            GitProviderKind::Github => gh(&t, op).await,
+            GitProviderKind::Gitlab => gl(&t, op).await,
+        }
+        .unwrap();
+        assert_eq!(data["files"], json!([]));
+        server.abort();
+    }
 }

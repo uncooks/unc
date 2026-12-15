@@ -182,6 +182,50 @@ describe("resetConversation", () => {
     }
   });
 
+  it("keeps a replacement on its inherited local base without provider reads", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { seedReplacementGoalChildFixture } = await import("../helpers/replacement-goal-child");
+      const { scaffold, replacementTaskId: taskId } = await seedReplacementGoalChildFixture(db);
+      const { insertProjectRemote } = await import("@/server/git/project-remotes");
+      const { projectId, accountId } = scaffold;
+      const remote = await db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          accountId,
+          projectId,
+          repoUrl: "https://github.com/o/r",
+          origin: "https://github.com",
+          gitProvider: "github",
+          forgeRepoId: "17",
+          defaultBranch: "main",
+          state: "attached",
+        }),
+      );
+      const [child] = await db
+        .update(tasks)
+        .set({ remoteId: remote.id })
+        .where(eq(tasks.id, taskId))
+        .returning();
+      const { appRouter } = await import("@/server/trpc/router");
+      const caller = appRouter.createCaller(buildCtx(db, scaffold));
+      const setup = await caller.task.repositorySetup({ projectId, taskId });
+      expect(setup).toMatchObject({
+        remoteId: remote.id,
+        baseBranch: child?.baseBranch,
+        local: true,
+        fixed: true,
+      });
+      if (!setup.baseBranch) throw new Error("Missing inherited branch");
+      const scope = { taskId, expectedCardChangeSeq: setup.cardChangeSeq, remoteId: remote.id };
+      expect(await caller.project.listRepoFiles({ projectId, scope })).toEqual({ files: [] });
+      await expect(
+        caller.project.checkBranchExists({ projectId, scope, branch: setup.baseBranch }),
+      ).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("settles an unconsumed replacement assignment and removes its ordinary queued rows", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
