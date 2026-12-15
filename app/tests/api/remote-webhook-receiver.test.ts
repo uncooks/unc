@@ -472,9 +472,9 @@ describe("first-bound Forge routing snapshots", () => {
       })
       .where(eq(projectGitRemotes.id, remoteId));
     const snapshot = { version: 1 as const, authority: null, occurrences: [] };
-    const firstBind = vi.fn<NonNullable<RemoteHookConsumer["firstBind"]>>(async (_tx, delivery) => {
+    const firstBind = vi.fn<NonNullable<RemoteHookConsumer["firstBind"]>>((_tx, delivery) => {
       expect(delivery.automation?.integrationId).toBe("github-installation");
-      return snapshot;
+      return Promise.resolve(snapshot);
     });
     const consume = vi
       .fn<RemoteHookConsumer>()
@@ -485,11 +485,11 @@ describe("first-bound Forge routing snapshots", () => {
           .where(eq(projects.id, owner.projectId));
         throw new Error("simulate transaction rollback");
       })
-      .mockImplementationOnce(async (_tx, delivery) => {
+      .mockImplementationOnce((_tx, delivery) => {
         expect(delivery.automation).toBeNull();
         expect(delivery.input.target.remoteId).toBe(remoteId);
         expect(delivery.input.forgeRouting).toEqual(snapshot);
-        return "admitted";
+        return Promise.resolve("admitted");
       });
     const bound = Object.assign(consume, { firstBind });
     const res = await receiveRemoteWebhook(
@@ -537,13 +537,13 @@ describe("first-bound Forge routing snapshots", () => {
       .fn<NonNullable<RemoteHookConsumer["firstBind"]>>()
       .mockResolvedValue(snapshot);
     let failed = false;
-    const consume = vi.fn<RemoteHookConsumer>(async (_tx, delivery) => {
+    const consume = vi.fn<RemoteHookConsumer>((_tx, delivery) => {
       expect(delivery.input.forgeRouting).toEqual(snapshot);
       if (!failed && delivery.input.target.remoteId === "selected") {
         failed = true;
-        throw new Error("simulate failed target admission");
+        return Promise.reject(new Error("simulate failed target admission"));
       }
-      return "admitted";
+      return Promise.resolve("admitted");
     });
     const bound = Object.assign(consume, { firstBind });
     await receive("push", remoteHookDelivery.fanout, bound);
