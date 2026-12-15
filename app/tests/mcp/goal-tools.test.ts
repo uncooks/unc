@@ -60,7 +60,7 @@ import {
   agents,
   artifacts,
   events,
-  taskDocumentAttachments,
+  taskAttachments,
   findingDecisions,
   goalChildBranchHeads,
   goalDocumentHeads,
@@ -8775,8 +8775,8 @@ describe("collab child creation and setup", () => {
           (
             await db
               .select()
-              .from(taskDocumentAttachments)
-              .where(eq(taskDocumentAttachments.taskId, created.taskDbId))
+              .from(taskAttachments)
+              .where(eq(taskAttachments.taskId, created.taskDbId))
           ).map((attachment) => attachment.documentId),
         ).toEqual([carriedSpec.id]);
         if (!row?.runtimeId) throw new Error("replacement runtime pin missing");
@@ -8869,9 +8869,9 @@ describe("collab child document references", () => {
   async function childAttachments(db: TestDb, taskId: string) {
     return db
       .select()
-      .from(taskDocumentAttachments)
-      .where(eq(taskDocumentAttachments.taskId, taskId))
-      .orderBy(taskDocumentAttachments.documentId);
+      .from(taskAttachments)
+      .where(eq(taskAttachments.taskId, taskId))
+      .orderBy(taskAttachments.documentId);
   }
 
   it("attaches cited collab documents to a linked child with the collab's access", async () => {
@@ -9134,7 +9134,7 @@ describe("collab child document references", () => {
         ),
       ).rejects.toThrow(/is not readable by this task/);
       expect(await db.select({ id: tasks.id }).from(tasks)).toEqual(before);
-      expect(await db.select().from(taskDocumentAttachments)).toEqual([]);
+      expect(await db.select().from(taskAttachments)).toEqual([]);
     } finally {
       vi.restoreAllMocks();
       await destroyTestDatabase(pglite);
@@ -9155,7 +9155,7 @@ describe("collab child document references", () => {
       };
       const created = await callTool(token, "create_child", args, "create-docs");
       expect(created.result?.isError, JSON.stringify(created)).not.toBe(true);
-      const [attachment] = await db.select().from(taskDocumentAttachments);
+      const [attachment] = await db.select().from(taskAttachments);
       expect(attachment?.documentId).toBe(f.library.id);
       if (!attachment) throw new Error("attachment missing");
       await revokeDocumentAttachmentAsHuman(
@@ -9165,7 +9165,7 @@ describe("collab child document references", () => {
       );
       const replayed = await callTool(token, "create_child", args, "create-docs");
       expect(replayed.result?.isError, JSON.stringify(replayed)).not.toBe(true);
-      const rows = await db.select().from(taskDocumentAttachments);
+      const rows = await db.select().from(taskAttachments);
       expect(rows).toHaveLength(1);
       expect(rows[0]?.revokedAt).not.toBeNull();
     } finally {

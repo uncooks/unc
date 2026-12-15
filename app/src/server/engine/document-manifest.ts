@@ -1,3 +1,4 @@
+import { activeDocumentTaskAttachmentSql } from "@/server/db/task-attachment-rows";
 import { McpToolError } from "@/server/engine/delivery";
 import { resolveEffectiveDocumentAttachments } from "@/server/engine/document-effective-attachments";
 import {
@@ -10,7 +11,7 @@ import {
   assertDocumentAuthority,
   loadExactDocumentSnapshotById,
 } from "@/server/engine/document-snapshots";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { AppDb } from "@/server/db/client";
 import {
@@ -18,7 +19,7 @@ import {
   documentRevisions,
   documents,
   projects,
-  taskDocumentAttachments,
+  taskAttachments,
   tasks,
   type FrozenDocumentManifestEntry,
 } from "@/server/db/schema";
@@ -107,12 +108,12 @@ export async function freezeDocumentManifestForAgent(
       goalTaskId: tasks.goalTaskId,
       relatedTaskId: tasks.relatedTaskId,
       attached: sql<boolean>`exists (${tx
-        .select({ id: taskDocumentAttachments.id })
-        .from(taskDocumentAttachments)
+        .select({ id: taskAttachments.id })
+        .from(taskAttachments)
         .where(
           and(
-            eq(taskDocumentAttachments.taskId, tasks.id),
-            isNull(taskDocumentAttachments.revokedAt),
+            eq(taskAttachments.taskId, tasks.id),
+            activeDocumentTaskAttachmentSql(taskAttachments),
           ),
         )})`,
     })
@@ -202,12 +203,12 @@ export async function freezeDocumentRevisionManifestForAgent(
       documentSequence: documents.seq,
       revisionVersion: documentRevisions.version,
     })
-    .from(taskDocumentAttachments)
+    .from(taskAttachments)
     .innerJoin(
       documents,
       and(
-        eq(documents.projectId, taskDocumentAttachments.documentProjectId),
-        eq(documents.id, taskDocumentAttachments.documentId),
+        eq(documents.projectId, taskAttachments.sourceProjectId),
+        eq(documents.id, taskAttachments.documentId),
         eq(documents.state, "live"),
       ),
     )
@@ -222,10 +223,10 @@ export async function freezeDocumentRevisionManifestForAgent(
     )
     .where(
       and(
-        eq(taskDocumentAttachments.taskId, input.taskId),
-        eq(taskDocumentAttachments.documentProjectId, input.documentProjectId),
-        eq(taskDocumentAttachments.documentId, input.documentId),
-        isNull(taskDocumentAttachments.revokedAt),
+        eq(taskAttachments.taskId, input.taskId),
+        eq(taskAttachments.sourceProjectId, input.documentProjectId),
+        eq(taskAttachments.documentId, input.documentId),
+        activeDocumentTaskAttachmentSql(taskAttachments),
       ),
     )
     .limit(1);

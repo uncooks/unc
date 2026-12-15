@@ -3952,7 +3952,7 @@ describe("core Slack human document admission", () => {
         f = await createSlackCoreHarness(db, { fake: { replies } });
         const { createDocumentAsHuman, saveDocumentAsHuman } =
           await import("@/server/engine/documents");
-        const { accounts, taskDocumentAttachments } = await import("@/server/db/schema");
+        const { accounts, taskAttachments } = await import("@/server/db/schema");
         const actor = { projectId: f.scaffold.projectId, userId: f.scaffold.userId };
         const document = await createDocumentAsHuman(db, actor, {
           placement: "library",
@@ -3983,10 +3983,7 @@ describe("core Slack human document admission", () => {
         const [task] = await f.createdTasks();
         if (!task) throw new Error("Missing core mention task");
         expect(
-          await db
-            .select()
-            .from(taskDocumentAttachments)
-            .where(eq(taskDocumentAttachments.taskId, task.id)),
+          await db.select().from(taskAttachments).where(eq(taskAttachments.taskId, task.id)),
         ).toEqual(
           mode === "tenant-disabled"
             ? []
@@ -4026,10 +4023,7 @@ describe("core Slack human document admission", () => {
         await f.inboxPass();
         expect(await f.createdTasks()).toHaveLength(1);
         expect(
-          await db
-            .select()
-            .from(taskDocumentAttachments)
-            .where(eq(taskDocumentAttachments.taskId, task.id)),
+          await db.select().from(taskAttachments).where(eq(taskAttachments.taskId, task.id)),
         ).toHaveLength(1);
       } finally {
         vi.unstubAllEnvs();

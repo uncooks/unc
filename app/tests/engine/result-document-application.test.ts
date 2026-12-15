@@ -65,7 +65,7 @@ import {
   resultInputInvalidationIntents,
   resultItems,
   resultReviews,
-  taskDocumentAttachments,
+  taskAttachments,
 } from "@/server/db/schema";
 import {
   createDocumentProposal,
@@ -866,12 +866,12 @@ describe("native Result document application", () => {
       ref: proposed.result_ref,
     });
     await db
-      .update(taskDocumentAttachments)
+      .update(taskAttachments)
       .set({ revokedAt: new Date(), revokedByUserId: scaffold.userId })
       .where(
         and(
-          eq(taskDocumentAttachments.taskId, scaffold.taskId),
-          eq(taskDocumentAttachments.documentId, created.id),
+          eq(taskAttachments.taskId, scaffold.taskId),
+          eq(taskAttachments.documentId, created.id),
         ),
       );
 
@@ -925,10 +925,12 @@ describe("native Result document application", () => {
       },
     );
     const attachmentId = ulid();
-    await db.insert(taskDocumentAttachments).values({
+    await db.insert(taskAttachments).values({
+      kind: "document",
+      independent: true,
       id: attachmentId,
       accountId: sourceTask.accountId,
-      documentProjectId: sourceTask.projectId,
+      sourceProjectId: sourceTask.projectId,
       documentId: base.id,
       taskProjectId: reader.projectId,
       taskId: reader.taskId,
@@ -952,9 +954,9 @@ describe("native Result document application", () => {
       documentRevisionId: base.revision.id,
     });
     await db
-      .update(taskDocumentAttachments)
+      .update(taskAttachments)
       .set({ revokedAt: new Date(), revokedByUserId: sourceTask.userId })
-      .where(eq(taskDocumentAttachments.id, attachmentId));
+      .where(eq(taskAttachments.id, attachmentId));
 
     await expect(
       acceptResultAttempt(db, {
@@ -1128,10 +1130,12 @@ describe("native Result document application", () => {
       taskSlug: "frozen-reader",
       withWorker: false,
     });
-    await db.insert(taskDocumentAttachments).values({
+    await db.insert(taskAttachments).values({
+      kind: "document",
+      independent: true,
       id: ulid(),
       accountId: scaffold.accountId,
-      documentProjectId: scaffold.projectId,
+      sourceProjectId: scaffold.projectId,
       documentId: base.id,
       taskProjectId: reader.projectId,
       taskId: reader.taskId,

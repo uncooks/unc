@@ -11,7 +11,7 @@ import {
   projects,
   resultAttempts,
   resultItems,
-  taskDocumentAttachments,
+  taskAttachments,
   taskResults,
   tasks,
 } from "@/server/db/schema";
@@ -182,8 +182,8 @@ describe("browser document diff reads", () => {
     });
     const [beforeAttachment] = await db
       .select()
-      .from(taskDocumentAttachments)
-      .where(eq(taskDocumentAttachments.id, attachment.id));
+      .from(taskAttachments)
+      .where(eq(taskAttachments.id, attachment.id));
     const [beforeDocument] = await db
       .select()
       .from(documents)
@@ -208,8 +208,8 @@ describe("browser document diff reads", () => {
 
     const [afterAttachment] = await db
       .select()
-      .from(taskDocumentAttachments)
-      .where(eq(taskDocumentAttachments.id, attachment.id));
+      .from(taskAttachments)
+      .where(eq(taskAttachments.id, attachment.id));
     const [afterDocument] = await db
       .select()
       .from(documents)

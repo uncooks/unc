@@ -1,3 +1,4 @@
+import { activeDocumentTaskAttachmentSql } from "@/server/db/task-attachment-rows";
 import {
   updateTaskPolicy,
   buildMcpSession,
@@ -22,7 +23,7 @@ import {
   resultItems,
   runtimes,
   taskStates,
-  taskDocumentAttachments,
+  taskAttachments,
   pollGuardrailEpisodes,
   memoryKinds,
   memoryStages,
@@ -1381,12 +1382,12 @@ describePostgres("project-then-tasks lock order", () => {
       caller(session).update({ projectId: host.projectId, taskId: host.taskId, content });
     const active = () =>
       seed.db
-        .select({ documentId: taskDocumentAttachments.documentId })
-        .from(taskDocumentAttachments)
+        .select({ documentId: taskAttachments.documentId })
+        .from(taskAttachments)
         .where(
           and(
-            eq(taskDocumentAttachments.taskId, host.taskId),
-            isNull(taskDocumentAttachments.revokedAt),
+            eq(taskAttachments.taskId, host.taskId),
+            activeDocumentTaskAttachmentSql(taskAttachments),
           ),
         );
     await edit(seed, `See [Doc](${document.wire})`);
@@ -2636,7 +2637,7 @@ describePostgres("goal child lock order", () => {
       expect(await deadlockCount(env, [actor, holder, bindingHolder])).toBe(before);
       expect(
         await env.readCommitted(
-          "SELECT a.document_id, a.agent_access FROM task_document_attachments a JOIN tasks t ON t.id = a.task_id WHERE t.project_id=$1",
+          "SELECT a.document_id, a.agent_access FROM task_attachments a JOIN tasks t ON t.id = a.task_id WHERE t.project_id=$1",
           [destination.projectId],
         ),
       ).toEqual([{ document_id: cited.documentId, agent_access: "edit" }]);
