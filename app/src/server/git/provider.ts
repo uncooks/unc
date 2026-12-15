@@ -210,7 +210,7 @@ function credentialOp(op: ProviderOperation): GitCredentialOp {
   }
 }
 
-function providerError(
+export function providerError(
   error: ProviderError,
   provider: GitProviderError["wireProvider"],
   op: ProviderOperation,
@@ -1655,7 +1655,7 @@ const providerDispatchPolicy = defineDispatchPolicy(
   },
 );
 
-async function assertProviderRuntime(tx: Tx, runtime: { id: string }, accountId: string) {
+export async function assertProviderRuntime(tx: Tx, runtime: { id: string }, accountId: string) {
   const runtimePredicate = eq(runtimes.id, runtime.id);
   const [current] = await acquireRowLocks(tx, {
     site: "provider dispatch runtime",

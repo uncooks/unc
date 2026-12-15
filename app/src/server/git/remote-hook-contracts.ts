@@ -1,7 +1,6 @@
 import { z } from "zod";
 import { jsonValueSchema } from "@/lib/json-value";
 import type { AppDb } from "@/server/db/client";
-import type { ProviderDispatchLease } from "@/server/db/provider-dispatch-contract";
 import type { Tx } from "@/server/task-state/tx";
 import type { ResolvedGitCredential } from "./credentials";
 import type { RemoteAnchor, RemoteRef } from "./remote-connection";
@@ -125,7 +124,6 @@ export interface PreparedRemoteHookAdmin {
 export interface RemoteHookDispatchInput {
   fence: RemoteHookDispatchFence;
   operation: RemoteHookOperation;
-  dispatchLease?: ProviderDispatchLease;
 }
 
 export interface RemoteHookOperationResults {

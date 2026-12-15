@@ -41,6 +41,8 @@ import { readPatSnapshot, type PatSnapshotRow } from "./pat-eligibility";
 import { repositoryCoordinates, sameRepositoryUrl } from "./repo-url";
 import { SECRET_NAMES } from "@/server/kbs/secret-names";
 
+import type { RemoteHookRegistrar, RemoteHookTarget } from "./remote-hook-contracts";
+
 export interface RemoteRef {
   accountId: string;
   projectId: string;
@@ -122,7 +124,12 @@ interface Result {
 
 // Owner admission, candidates and sealed generations share a statement snapshot.
 // Retain every bot match until the matched membership and immutable ID are checked.
-async function readRows(db: AppDbOrTx, requests: readonly Request[], withDefaultRules: boolean) {
+async function readRows(
+  db: AppDbOrTx,
+  requests: readonly Request[],
+  withDefaultRules: boolean,
+  frozen?: { integrationId: string; deletionOwned: boolean },
+) {
   const values = sql.join(
     requests.map((r, i) => {
       const setup = "remoteId" in r ? null : repositoryCoordinates(r.repoUrl);
@@ -155,8 +162,8 @@ async function readRows(db: AppDbOrTx, requests: readonly Request[], withDefault
  coalesce(r.repo_url_key,v.url_key) url_key,coalesce(r.forge_repo_id,v.pin) forge_repo_id,
  r.default_branch,r.webhook_bot_denied
  FROM (VALUES ${values}) v(idx,account_id,project_id,remote_id,url,provider,origin,url_key,pin)
- JOIN accounts a ON a.id=v.account_id AND a.deletion_started_at IS NULL
- LEFT JOIN projects owner ON owner.id=v.project_id AND owner.account_id=v.account_id AND owner.canvas_deletion_started_at IS NULL
+ JOIN accounts a ON a.id=v.account_id AND (${frozen?.deletionOwned === true} OR a.deletion_started_at IS NULL)
+ LEFT JOIN projects owner ON owner.id=v.project_id AND owner.account_id=v.account_id AND (${frozen?.deletionOwned === true} OR owner.canvas_deletion_started_at IS NULL)
  LEFT JOIN project_git_remotes r ON r.id=v.remote_id AND r.account_id=v.account_id AND r.project_id=owner.id AND r.state='attached' AND r.forge_repo_id IS NOT NULL
  WHERE (v.project_id IS NULL OR owner.id IS NOT NULL) AND (v.remote_id IS NULL OR r.id IS NOT NULL))
  SELECT t.idx,t.account_id "accountId",t.project_id "projectId",t.remote_id "remoteId",t.repo_url "repoUrl",
@@ -179,7 +186,7 @@ async function readRows(db: AppDbOrTx, requests: readonly Request[], withDefault
  UNION ALL SELECT 'pat',p.id,0,NULL,NULL,p.lifecycle_revision,p.access_revision FROM account_integrations p
  WHERE p.provider='git_pat' AND ${patGranted} AND p.config->>'provider'=t.provider AND p.config->>'origin'=t.origin
  AND p.coverage @> jsonb_build_array(jsonb_build_object('repoUrlKey',t.url_key))
- ) c ON true
+ ) c ON (${frozen?.integrationId ?? null}::text IS NULL OR c.integration_id=${frozen?.integrationId ?? null})
  LEFT JOIN account_integrations i ON i.id=c.integration_id AND i.account_id=t.account_id
  LEFT JOIN secrets s ON s.account_id=t.account_id AND s.scope='account' AND s.scope_id=i.id
  AND s.name=CASE c.kind WHEN 'pat' THEN ${SECRET_NAMES.gitPatToken} WHEN 'gitlab_bot' THEN ${SECRET_NAMES.gitlabBotToken} END
@@ -513,6 +520,72 @@ export async function requireRemoteSelection(
   return { ...result.selection, nowMs: result.nowMs };
 }
 
+/** Native delivery forbids creating or modifying a direct GitHub hook. */
+export async function remoteHasAppDelivery(db: AppDbOrTx, ref: RemoteRef) {
+  const [result] = await resolve(db, [ref], "automation");
+  return result?.selection?.anchor.kind === "github_app";
+}
+
+/**
+ * Validate only the journal's original registrar, even if another integration
+ * would now win. A frozen cleanup may outlive its remote or live project FK.
+ * The caller must lock and validate the owner and any deletion request first.
+ */
+export async function frozenRemoteHookSelection(
+  tx: AppDbOrTx,
+  target: RemoteHookTarget,
+  registrar: RemoteHookRegistrar,
+  liveProjectId: string | null,
+  deletionOwned: boolean,
+) {
+  const repo = repositoryCoordinates(target.repoUrl);
+  if (
+    repo.repoUrl !== target.repoUrl ||
+    repo.origin !== target.origin ||
+    repo.gitProvider !== target.provider ||
+    (liveProjectId !== null && liveProjectId !== target.projectId)
+  )
+    return null;
+  const rows = await readRows(
+    tx,
+    [
+      {
+        accountId: target.accountId,
+        projectId: liveProjectId,
+        repoUrl: target.repoUrl,
+        forgeRepoId: target.forgeRepoId,
+      },
+    ],
+    false,
+    { integrationId: registrar.integrationId, deletionOwned },
+  );
+  let best: ReturnType<typeof eligible> = null;
+  for (const row of rows) {
+    if (
+      row.integrationId !== registrar.integrationId ||
+      row.kind !== (registrar.kind === "git_pat" ? "pat" : "gitlab_bot")
+    )
+      continue;
+    const selection = eligible(
+      row,
+      {
+        accountId: target.accountId,
+        projectId: liveProjectId,
+        remoteId: target.remoteId,
+        repoUrl: target.repoUrl,
+        provider: target.provider,
+        forgeRepoId: target.forgeRepoId,
+        defaultBranch: null,
+      },
+      "webhook_admin",
+    );
+    if (!selection || selection.anchor.forgeRepoId !== target.forgeRepoId) continue;
+    if (!best || (selection.candidate?.specificity ?? 0) > (best.candidate?.specificity ?? 0))
+      best = selection;
+  }
+  return best;
+}
+
 /** An absent API credential is distinct from an absent target or ambiguous authority. */
 export async function remoteBranchRuleSelection(db: AppDbOrTx, ref: RemoteRef) {
   const [result] = await resolve(db, [ref], "automation");
@@ -545,8 +618,10 @@ export async function lockRemoteCoverage(
   tx: Tx,
   accountId: string,
   sessionGate?: () => Promise<void>,
+  deletionOwned = false,
 ) {
-  assertAccountNotDeleting(await lockAccountDeletionAuthority(tx, accountId, "update"));
+  const account = await lockAccountDeletionAuthority(tx, accountId, "update");
+  if (!deletionOwned) assertAccountNotDeleting(account);
   await sessionGate?.();
   await tx.execute(sql`SELECT id FROM account_integrations WHERE account_id=${accountId}
  AND provider IN ('github_app','gitlab_bot','git_pat') ORDER BY id FOR UPDATE NOWAIT`);
@@ -555,6 +630,7 @@ export async function lockRemoteCoverage(
   await tx.execute(sql`SELECT id FROM secrets WHERE account_id=${accountId} AND scope='account'
  AND name IN (${SECRET_NAMES.gitPatToken},${SECRET_NAMES.gitlabBotToken}) FOR SHARE NOWAIT`);
   await tx.execute(sql`SELECT id FROM account_keys WHERE account_id=${accountId} FOR SHARE NOWAIT`);
+  return account;
 }
 
 /** Take owner locks before rechecking read or attachment authority. */

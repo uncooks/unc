@@ -1685,7 +1685,11 @@ export const projectWebhookRegistrations = pgTable(
     remoteId: text("remote_id"),
     forgeRepoId: text("forge_repo_id"),
     callbackUrl: text("callback_url"),
-    credentialWitness: jsonb("credential_witness").$type<RemoteHookCredentialWitness>(),
+    credentialWitness: jsonb("credential_witness").$type<
+      RemoteHookCredentialWitness & {
+        restore?: { claimToken: string; demandGeneration: number; marker: string | null };
+      }
+    >(),
     expectedInstalledGeneration: uuid("expected_installed_generation"),
     manualBlock: jsonb("manual_block").$type<RemoteHookManualBlock>(),
     manualResolution: jsonb("manual_resolution").$type<RemoteHookManualResolution>(),
