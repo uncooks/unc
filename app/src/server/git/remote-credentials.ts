@@ -48,6 +48,7 @@ import {
   recordRepositoryObservationsInTransaction,
   type RepositoryObservation,
 } from "./repository-conflict";
+import type { SetupActor } from "./setup-actor";
 import { assertUserCredentialFence } from "./user-credential-fence";
 
 async function issue(
@@ -91,11 +92,13 @@ function provider(
   db: AppDb,
   anchor: RemoteAnchor,
   onUsed?: (credential: ResolvedGitCredential) => void,
+  setupActor?: SetupActor,
 ) {
   return new RuntimeGitProvider(
     db,
     {
       remote: anchor,
+      setupActor,
       accountId: anchor.accountId,
       projectId: anchor.projectId ?? undefined,
       provider: anchor.provider,
@@ -131,7 +134,7 @@ export async function createRemoteProvider(
   return provider(db, anchor);
 }
 
-/** @public Transient, not a write to the project/branch cache. */
+/** @public Returns a transient repository-scoped branch observation. */
 export async function checkRemoteBranch(db: AppDb, ref: RemoteRef) {
   const { anchor } = await requireRemoteSelection(db, ref);
   if (!anchor.defaultBranch) throw new CoverageChangedError();
@@ -358,7 +361,16 @@ async function wallClockMs(tx: Tx) {
   return rows[0]?.nowMs ?? Infinity;
 }
 
-async function prepareRemoteProbe(db: AppDb, request: SetupRequest, nonWaiting?: true) {
+type AdmitRemoteSetup = (
+  tx: Tx,
+  winner: Pick<RemoteAnchor, "kind" | "integrationId">,
+) => Promise<void>;
+
+async function prepareRemoteProbe(
+  db: AppDb,
+  request: SetupRequest,
+  options: { nonWaiting?: true; admit?: AdmitRemoteSetup; setupActor?: SetupActor } = {},
+) {
   assertRuntimeIoOutsideTransaction("ProviderOp");
   const started = performance.now();
   const { anchor, nowMs } = await requireRemoteSelection(db, request);
@@ -367,10 +379,17 @@ async function prepareRemoteProbe(db: AppDb, request: SetupRequest, nonWaiting?:
   const observationDeadline = nowMs + SETUP_PROOF_TTL_MS;
   let deadline = observationDeadline;
   let credentialUsed: ResolvedGitCredential | undefined;
-  const runtime = provider(db, anchor, (credential) => {
-    credentialUsed = credential;
-    if (credential.expiresAt) deadline = Math.min(deadline, credential.expiresAt.getTime());
-  });
+  const runtime = provider(
+    db,
+    anchor,
+    (credential) => {
+      credentialUsed = credential;
+      if (credential.expiresAt) deadline = Math.min(deadline, credential.expiresAt.getTime());
+    },
+    options.setupActor,
+  );
+  const { admit } = options;
+  if (admit) await db.transaction((tx) => admit(tx, anchor));
   const settle = async (observation: RepositoryObservation | null) => {
     if (!observation) return;
     if (!credentialUsed) throw new CoverageChangedError();
@@ -382,7 +401,7 @@ async function prepareRemoteProbe(db: AppDb, request: SetupRequest, nonWaiting?:
       appGeneration,
       observationDeadline,
       started,
-      nonWaiting,
+      options.nonWaiting,
     );
   };
 
@@ -410,6 +429,7 @@ async function prepareRemoteProbe(db: AppDb, request: SetupRequest, nonWaiting?:
       anchor.forgeRepoId ?? (metadata && !("denied" in metadata) ? metadata.repoId : null);
     if (!expected || !/^[1-9][0-9]{0,19}$/.test(expected))
       throw new ProjectRepositoryMismatchError();
+    if (admit) await db.transaction((tx) => admit(tx, anchor));
     const proof = await runtime.verifyGitPatRepository(expected);
     if ("denied" in proof) {
       if (proof.repositoryObservation)
@@ -465,9 +485,18 @@ async function prepareRemoteProbe(db: AppDb, request: SetupRequest, nonWaiting?:
 }
 
 /** @public Server-owned handle; never reconstruct verification from browser fields. */
-export async function probeRemote(db: AppDb, request: SetupRequest) {
-  const result = await prepareRemoteProbe(db, request);
-  await db.transaction((tx) => confirmRemoteProbe(tx, request, result));
+export async function probeRemote(
+  db: AppDb,
+  request: SetupRequest,
+  admit?: AdmitRemoteSetup,
+  setupActor?: SetupActor,
+) {
+  const result = await prepareRemoteProbe(db, request, { admit, setupActor });
+  const proof = proofs.get(result);
+  if (!proof) throw new CoverageChangedError();
+  await db.transaction((tx) =>
+    confirmRemoteProbe(tx, request, result, admit ? () => admit(tx, proof.anchor) : undefined),
+  );
   return result;
 }
 
@@ -476,6 +505,7 @@ export async function confirmRemoteProbe(
   tx: Tx,
   request: SetupRequest,
   handle: Awaited<ReturnType<typeof probeRemote>>,
+  lockMember?: () => Promise<void>,
   options: { nonWaiting?: true } = {},
 ) {
   const proof = proofs.get(handle);
@@ -489,17 +519,21 @@ export async function confirmRemoteProbe(
   )
     throw new CoverageChangedError();
   const locks = { noWait: options.nonWaiting };
-  // Match observation writers: account, App generation, integration/keys,
-  // then project and remote. A link read never waits for a concurrent writer.
-  assertAccountNotDeleting(
-    await lockAccountDeletionAuthority(tx, anchor.accountId, "update", locks),
+  // Match observation writers: account, setup actor, App generation,
+  // integration/keys, then project and remote.
+  await lockRemoteCoverage(
+    tx,
+    anchor.accountId,
+    async () => {
+      await lockMember?.();
+      if (
+        anchor.kind === "github_app" &&
+        (await lockGithubAppCredentialGeneration(tx, locks)) !== proof.appGeneration
+      )
+        throw new CoverageChangedError();
+    },
+    options.nonWaiting,
   );
-  if (
-    anchor.kind === "github_app" &&
-    (await lockGithubAppCredentialGeneration(tx, locks)) !== proof.appGeneration
-  )
-    throw new CoverageChangedError();
-  await lockRemoteCoverage(tx, anchor.accountId, undefined, options.nonWaiting);
   const [key] = await tx
     .select({ status: accountKeys.status, retire: accountKeys.retireRequestedAt })
     .from(accountKeys)
@@ -555,7 +589,7 @@ export async function recoverRemoteRepository(db: AppDb, ref: RemoteRef & { acto
     );
     if ((await recoveryMembership(tx, accountId, actorUserId, tx)) !== memberId)
       throw new CoverageChangedError();
-    await confirmRemoteProbe(tx, request, handle, { nonWaiting: true });
+    await confirmRemoteProbe(tx, request, handle, undefined, { nonWaiting: true });
     const [remote] = await tx
       .select()
       .from(projectGitRemotes)
@@ -598,11 +632,11 @@ export async function currentHistoricalRepositorySource(
     };
     // Attempt to persist authenticated facts even for a denied proof. The
     // history read must not wait behind a credential or remote writer.
-    const handle = await prepareRemoteProbe(db, request, true);
+    const handle = await prepareRemoteProbe(db, request, { nonWaiting: true });
     const proof = proofs.get(handle);
     if (!proof) return null;
     return await db.transaction(async (tx) => {
-      await confirmRemoteProbe(tx, request, handle, { nonWaiting: true });
+      await confirmRemoteProbe(tx, request, handle, undefined, { nonWaiting: true });
       const current = await readTaskPinnedRepository(tx, target, { lock: "nowait" });
       if (current?.id !== remote.id || (await wallClockMs(tx)) >= proof.deadline) return null;
       return historicalRepositoryCoordinates(current, frozen, proof.observation);
