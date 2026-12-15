@@ -54,7 +54,7 @@ export const wireSecretSchema = sealedEnvelopeSchema;
 export type WireSecret = z.infer<typeof wireSecretSchema>;
 
 /** Wire protocol version; bump when breaking JSON shape. */
-export const RUNTIME_PROTOCOL_VERSION = 35 as const;
+export const RUNTIME_PROTOCOL_VERSION = 36 as const;
 
 /**
  * WebSocket close code for a Handshake refused because another runtime process
@@ -748,6 +748,10 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
   z
     .object({ type: z.literal("validateCredentials"), defaultBranch: z.string().min(1).max(256) })
     .strict(),
+  z.strictObject({
+    type: z.literal("verifyGitPatRepository"),
+    expectedRepositoryId: forgeWireIdSchema.optional(),
+  }),
   z.object({ type: z.literal("checkBranch"), branch: z.string().min(1).max(256) }).strict(),
   pushBranchInputSchema.extend({ type: z.literal("pushBranch") }).strict(),
   z
@@ -1113,6 +1117,29 @@ const providerOperationValueSchemas = {
         .optional(),
     })
     .strict(),
+  verifyGitPatRepository: z.union([
+    z.strictObject({
+      gitProvider: z.enum(["github", "gitlab"]),
+      repoId: forgeWireIdSchema,
+      repoUrl: z.string().min(1).max(4096),
+      owner: z.strictObject({
+        userId: forgeWireIdSchema,
+        login: z.string().min(1).max(256),
+        email: z.string().nullable(),
+      }),
+      expiresAt: z.iso.datetime().nullable(),
+    }),
+    z.strictObject({
+      denied: z.enum([
+        "credential_rejected",
+        "repository_identity_mismatch",
+        "write_denied",
+        "public_write_unverified",
+        "unverified",
+        "transient",
+      ]),
+    }),
+  ]),
   branch_rules: z.object({ requiresSignedCommits: z.boolean().nullable() }).strict(),
   checkBranch: z.object({ exists: z.boolean() }).strict(),
   pushBranch: pushBranchResultSchema,
@@ -1267,6 +1294,9 @@ export const providerOpResultSchemas = {
   resolveTagCommit: providerResultSchema(providerOperationValueSchemas.resolveTagCommit),
   probe: providerResultSchema(providerOperationValueSchemas.probe),
   validateCredentials: providerResultSchema(providerOperationValueSchemas.validateCredentials),
+  verifyGitPatRepository: providerResultSchema(
+    providerOperationValueSchemas.verifyGitPatRepository,
+  ),
   branch_rules: providerResultSchema(providerOperationValueSchemas.branch_rules),
   checkBranch: providerResultSchema(providerOperationValueSchemas.checkBranch),
   pushBranch: providerResultSchema(providerOperationValueSchemas.pushBranch),

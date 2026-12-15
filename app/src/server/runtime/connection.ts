@@ -1,3 +1,4 @@
+import { safeGitPatVerificationAck } from "./git-pat-ack";
 import {
   verifyTrusteeAdmission,
   sameTrusteeIdentity,
@@ -2440,7 +2441,8 @@ export async function sendCommandWithAckLocal(
         ws,
         connectionId: connectionIdBySocket.get(ws),
         activeConnectionSeq: authorityBySocket.get(ws)?.activeConnectionSeq,
-        resolve: (ack) => {
+        resolve: (receivedAck) => {
+          const ack = safeGitPatVerificationAck(dispatchedMessage.command, receivedAck);
           span.setStatus({ code: SpanStatusCode.OK });
           if (ack.error) {
             span.setAttribute("ack.error", ack.error);

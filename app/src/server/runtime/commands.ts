@@ -1,3 +1,4 @@
+import { safeGitPatVerificationAck } from "./git-pat-ack";
 import { z } from "zod";
 import { registerRuntimePolicyError } from "@/server/replica/runtime-policy-errors";
 import {
@@ -129,7 +130,7 @@ export async function sendRuntimeCommand(
       const effectiveDispatchFence =
         dispatchFence ??
         (authority ? sessionDispatchPolicy.fence({ db: getDb(), authority }, null) : undefined);
-      const ack = await sendCommandWithAck(
+      const receivedAck = await sendCommandWithAck(
         runtimeId,
         envelope,
         timeoutMs,
@@ -138,6 +139,7 @@ export async function sendRuntimeCommand(
         beforeDispatch,
         effectiveDispatchFence,
       );
+      const ack = safeGitPatVerificationAck(command, receivedAck);
       if (!ack.accepted) {
         throw new CommandAckRejectedError(
           envelope.commandId,
