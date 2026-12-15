@@ -57,9 +57,10 @@ async function seedBase(db: Awaited<ReturnType<typeof createTestDatabase>>["db"]
     id: projectId,
     slug: `proj-${accountId.slice(0, 8)}`,
     accountId,
-    repoUrl: "https://x/y",
+    repoUrl: "https://github.com/acme/effort-fixture",
     defaultBranch: "main",
     gitProvider: "github",
+    forgeRepoId: "612",
   });
   await seedProjectGitToken(db, { accountId: accountId, projectId: projectId, plaintext: "t" });
   return { accountId, userId, projectId };
