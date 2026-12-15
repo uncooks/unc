@@ -53,6 +53,7 @@ import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { commitSetupTaskEdit } from "@/server/task-state/setup-owner-mutation";
 import { insertProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
 import { readTaskExecutionRepository } from "@/server/git/task-repository";
+import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 
 const baseBranch = vi.hoisted(() => ({
   actual: undefined as
@@ -96,6 +97,10 @@ async function fixture(db: Parameters<typeof scaffoldTask>[0]) {
   await connectTestRuntime(db, runtimeId);
   await db.update(runtimes).set({ status: "connected" }).where(eq(runtimes.id, runtimeId));
   await updateTaskPolicy(db, s.taskId, { baseBranch: "goal-release", kind: "goal" });
+  await seedVerifiedGitCoordinator(db, s, {
+    repoUrl: "https://github.com/o/r",
+    verifiedOwner: { provider: "github", forgeOrigin: "https://github.com", repositoryId: "7" },
+  });
   await seedProjectGitToken(db, {
     accountId: s.accountId,
     projectId: s.projectId,
@@ -645,7 +650,6 @@ describe("first-start durable admission", () => {
       if (!baseBranch.actual) throw new Error("Real branch provision implementation missing");
       vi.mocked(ensureBaseBranchAvailable).mockImplementation(baseBranch.actual);
       const { s, input } = await fixture(db);
-      await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
       expect(isTransientProviderError(error)).toBe(false);
       await executeCanonicalFirstStart(db, input);
       await flushBackgroundWork();
@@ -1000,7 +1004,7 @@ it.each(["startTask", "spawnCoordinator"] as const)(
             ...targetRow.codeTarget,
             repository: {
               ...targetRow.codeTarget.repository,
-              repoUrl: "https://example.com/mismatched.git",
+              repoUrl: "https://github.com/o/mismatched.git",
             },
           },
         })
