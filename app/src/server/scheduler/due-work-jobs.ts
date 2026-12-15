@@ -2,6 +2,7 @@ import { storageMaintenancePlanCases } from "@/server/storage/maintenance";
 import { retainedDocumentApplicationCandidatesQuery } from "@/server/engine/results/document-application-owner";
 import { runtimeEffectDueSql } from "./runtime-probes";
 import { pendingInputCancellationDeadlineSql } from "@/server/engine/pending-input-cancellations";
+import { taskRepositoryLaunchAllowedSql } from "@/server/git/task-repository";
 import {
   runUncCloudCapabilities,
   UNC_CLOUD_SYNC_LEASE_MS,
@@ -836,6 +837,7 @@ export function runtimeDueWorkArmsSql(
       SELECT true FROM tasks routed_task
       WHERE routed_task.auto_start_requested_at IS NOT NULL
         AND routed_task.runtime_id = ${runtimeId}
+        AND ${taskRepositoryLaunchAllowedSql(sql`routed_task.id`)}
         AND (SELECT routed_state.phase = 'setup' FROM task_states routed_state
           WHERE routed_state.task_id = routed_task.id) IS TRUE
         AND (SELECT ${

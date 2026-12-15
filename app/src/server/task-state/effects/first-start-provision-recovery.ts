@@ -1,3 +1,6 @@
+import { TRPCError } from "@trpc/server";
+import { assertSelectedBaseProvisionRecipe } from "@/server/task-state/goal-base-provision-intent";
+import { pinnedRepositoryMatchesSnapshot } from "@/server/git/task-repository";
 import { isJsonObject, jsonValueSchema, type JsonObject } from "@/lib/json-value";
 import { and, eq, inArray, isNull, sql, type SQLWrapper } from "drizzle-orm";
 import { agents, events, taskEffects, taskStates, tasks } from "@/server/db/schema";
@@ -188,20 +191,30 @@ async function validateFrozenProvision(
   const parsed = baseBranchProvisionPayloadSchema.safeParse(provision.payload);
   if (!parsed.success || parsed.data.branch !== provision.target) return "unverified" as const;
   const [owner] = await db
-    .select({ projectId: tasks.projectId, branch: tasks.baseBranch, repo: agents.executionRepo })
+    .select({ task: tasks, repo: agents.executionRepo })
     .from(tasks)
     .innerJoin(agents, and(eq(agents.taskId, tasks.id), eq(agents.id, Number(effect.agentId))))
     .where(eq(tasks.id, effect.taskId))
     .limit(1);
   if (
     !owner ||
-    owner.projectId !== parsed.data.projectId ||
-    owner.branch !== parsed.data.branch ||
+    owner.task.projectId !== parsed.data.projectId ||
+    owner.task.baseBranch !== parsed.data.branch ||
     owner.repo?.kind !== "git" ||
     owner.repo.projectId !== parsed.data.projectId ||
     owner.repo.repoUrl !== parsed.data.repoUrl
   )
     return "unverified" as const;
+  if (parsed.data.bound) {
+    try {
+      const selected = await assertSelectedBaseProvisionRecipe(db, owner.task, parsed.data);
+      if (!pinnedRepositoryMatchesSnapshot(selected, owner.repo)) return "unverified" as const;
+    } catch (error) {
+      // Only a refusal of the pinned selection is evidence of a conflicting owner.
+      if (error instanceof TRPCError) return "unverified" as const;
+      throw error;
+    }
+  } else if (owner.task.remoteId !== null) return "unverified" as const;
   return parsed.data;
 }
 

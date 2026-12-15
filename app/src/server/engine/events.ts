@@ -215,6 +215,7 @@ export function eventToUserSignals(payload: EventPayloadJson): UserSignalTemplat
     case "UserSpawnCoordinator":
     case "ResultAcceptanceRefusalRecorded":
     case "TaskExecutionCommandAccepted":
+    case "GoalBaseProvisionIntent":
       return [];
 
     // Validation passes — refresh the validations slice (plan panel + buttons)
