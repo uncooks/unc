@@ -401,7 +401,10 @@ describe("first-start durable admission", () => {
             {
               id: "claude",
               name: "Claude",
-              models: [{ id: "sonnet", efforts: [] }],
+              models: [
+                { id: "opus", efforts: [] },
+                { id: "sonnet", efforts: [] },
+              ],
             },
           ],
         })
