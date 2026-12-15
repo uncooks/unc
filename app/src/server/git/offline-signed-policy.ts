@@ -360,3 +360,21 @@ export async function offlineSignedPolicy(db: AppDb, input: unknown, run: Run) {
     return { verified: live.tuples.length };
   });
 }
+
+/** Activation revalidates the protected worklist before any bound provider reads. */
+// oxlint-disable-next-line typescript/no-restricted-types -- The activation worklist is external operator input.
+export async function activationPolicyTargets(db: AppDb, input: unknown) {
+  const parsed = transferSchema.safeParse(input);
+  requireEvidence(parsed.success, "invalid transfer baseline", "input");
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`set transaction isolation level repeatable read, read only`);
+    const transfer = parsed.data;
+    const live = await prepare(tx, transfer.entry, false);
+    requireEvidence(
+      isDeepStrictEqual(live.tuples, transfer.tuples) && live.routes === transfer.routes,
+      "transfer inventory changed",
+      "database",
+    );
+    return live.tuples;
+  });
+}
