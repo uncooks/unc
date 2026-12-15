@@ -1,3 +1,4 @@
+import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { offlineBackfill } from "@/server/git/offline-backfill";
 import { digest, originalPatAuthority, originalWebhookRemote } from "@/server/git/legacy-authority";
 import { rotateAppSecrets } from "@/server/app-secrets/rotate";
@@ -1060,7 +1061,7 @@ describePostgres("project remote storage", () => {
     expect(await db.select().from(projectGitRemotes)).toEqual([]);
   });
 
-  async function archivedPr(projectRoot: typeof root) {
+  async function prTask(projectRoot: typeof root) {
     const { db } = first;
     const fixture = await seedProjectFixture(first);
     const { accountId, projectId } = fixture;
@@ -1088,8 +1089,24 @@ describePostgres("project remote storage", () => {
           baseBranch: "main",
           initialHeadSha: fullGitShaSchema.parse("a".repeat(40)),
         },
-        codeTargetPushRefusedAt: new Date(verifiedAt),
       })
+      .where(eq(tasks.id, taskId));
+    const current = { ...projectRoot, webhookId: null, verifiedAt, pat: null };
+    const code = [{ ...secondRoot, taskId, defaultBranch: "main", settled: true }];
+    const manifest = {
+      snapshotId: "backup",
+      snapshotAt: verifiedAt,
+      projects: [{ ...empty, projectId: "one" }, empty, { accountId, projectId, current, code }],
+    };
+    return { taskId, manifest };
+  }
+
+  async function archivedPr(projectRoot: typeof root) {
+    const { db } = first;
+    const { taskId, manifest } = await prTask(projectRoot);
+    await db
+      .update(tasks)
+      .set({ codeTargetPushRefusedAt: new Date(verifiedAt) })
       .where(eq(tasks.id, taskId));
     const cancel = async (recovery: boolean) => {
       const previousLifecycleEventId = await loadBaselineLifecycleEvent(first, taskId);
@@ -1108,18 +1125,57 @@ describePostgres("project remote storage", () => {
         }),
       );
     };
-    const current = { ...projectRoot, webhookId: null, verifiedAt, pat: null };
-    const code = [{ ...secondRoot, taskId, defaultBranch: "main", settled: true }];
-    const manifest = {
-      snapshotId: "backup",
-      snapshotAt: verifiedAt,
-      projects: [{ ...empty, projectId: "one" }, empty, { accountId, projectId, current, code }],
-    };
     await cancel(true);
     const recovery = await readCodeTargetRecoveryClosedOwner(db, taskId);
     if (!recovery) throw new Error("Missing recovery cancellation");
     return { taskId, manifest, cancel, recovery };
   }
+
+  it("binds the successful PR close even when an obsolete event advances the cursor", async () => {
+    const { db } = first;
+    const { taskId, manifest } = await prTask(secondRoot);
+    const previousLifecycleEventId = await loadBaselineLifecycleEvent(first, taskId);
+    const completed = await db.transaction((tx) =>
+      appendAndProjectTaskLifecycle(tx, {
+        taskId,
+        previousLifecycleEventId,
+        dedupeKey: "complete",
+        source: "user",
+        payload: { type: "TaskCompleted", cycle: 1, cause: "user" },
+      }),
+    );
+    expect(completed.applied).toBe(true);
+    const obsolete = await db.transaction((tx) =>
+      appendAndProjectTaskLifecycle(tx, {
+        taskId,
+        previousLifecycleEventId: completed.event.id,
+        dedupeKey: "obsolete",
+        source: "system",
+        payload: { type: "TaskFailed", cycle: 1, cause: "agent_exit" },
+      }),
+    );
+    expect(obsolete.applied).toBe(false);
+    expect(await loadBaselineLifecycleEvent(first, taskId)).toBe(obsolete.event.id);
+
+    const report = await offlineBackfill(db, manifest, dry);
+    const restore = { ...dry, baseline: report.baseline };
+    const apply = { mode: "apply", baseline: report.baseline, cutoverReady: true } as const;
+    const verify = { mode: "verify", baseline: report.baseline } as const;
+    const shiftCompletion = (milliseconds: number) =>
+      first.query(
+        "update events set created_at=created_at + $1 * interval '1 millisecond' where id=$2",
+        [milliseconds, completed.event.id],
+      );
+    await shiftCompletion(1);
+    await expect(offlineBackfill(db, manifest, restore)).rejects.toThrow("baseline");
+    await expect(offlineBackfill(db, manifest, apply)).rejects.toThrow("baseline");
+    await shiftCompletion(-1);
+    expect(await offlineBackfill(db, manifest, restore)).toEqual(report);
+    expect(await offlineBackfill(db, manifest, apply)).toEqual(report);
+    expect(await offlineBackfill(db, manifest, verify)).toEqual(report);
+    await shiftCompletion(1);
+    await expect(offlineBackfill(db, manifest, verify)).rejects.toThrow("baseline");
+  });
 
   it("binds the applied recovery cancellation even when the PR stays attached", async () => {
     const { db } = first;
@@ -1166,6 +1222,10 @@ describePostgres("project remote storage", () => {
   it("blocks retirement only while the applied PR cancellation authorizes recovery", async () => {
     const { db } = first;
     const { taskId, manifest, cancel } = await archivedPr(root);
+    await db
+      .update(tasks)
+      .set(withTaskExecutionPolicy({ deliveryCode: "not_required" }))
+      .where(eq(tasks.id, taskId));
     await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("reopenable PR recovery");
     expect(await db.select().from(projectGitRemotes)).toEqual([]);
     await cancel(false);
@@ -1176,7 +1236,7 @@ describePostgres("project remote storage", () => {
     });
   });
 
-  it("pins only proven Code, keeps PR and checkout branches distinct and retires only settled history", async () => {
+  it("pins proven PR-head Other but not scratch, keeps branches distinct and retires only settled history", async () => {
     const { db } = first;
     await db
       .update(projects)
@@ -1200,7 +1260,14 @@ describePostgres("project remote storage", () => {
     const live = await insertTaskWithBaselineState(first, fixture, { number: 1 });
     const past = await insertTaskWithBaselineState(first, fixture, { number: 2 });
     const scratch = await insertTaskWithBaselineState(first, fixture, { number: 3 });
-    await db.update(tasks).set({ deliveryCode: "not_required" }).where(eq(tasks.id, scratch));
+    await db
+      .update(tasks)
+      .set(withTaskExecutionPolicy({ deliveryCode: "not_required" }))
+      .where(eq(tasks.id, scratch));
+    await db
+      .update(tasks)
+      .set(withTaskExecutionPolicy({ deliveryCode: "not_required" }))
+      .where(eq(tasks.id, live));
     const target = {
       kind: "trigger_pr_head",
       repository: {
@@ -1284,6 +1351,24 @@ describePostgres("project remote storage", () => {
     );
     await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("unsettled");
     await first.query("update task_effects set ambiguous_at=null where id=$1", [effect]);
+    const withoutTargetProof = {
+      ...owner,
+      current,
+      code: code.filter((item) => item.taskId !== live),
+    };
+    await expect(
+      offlineBackfill(db, { ...manifest, projects: [withoutTargetProof, empty] }, dry),
+    ).rejects.toThrow("missing or unexpected task proof");
+    const conflicting = code.map((item) =>
+      item.taskId === live ? { ...item, forgeRepoId: "99" } : item,
+    );
+    await expect(
+      offlineBackfill(
+        db,
+        { ...manifest, projects: [{ ...owner, current, code: conflicting }, empty] },
+        dry,
+      ),
+    ).rejects.toThrow("code target mismatch");
     const reused = structuredClone(manifest);
     for (const p of reused.projects)
       for (const item of p.code) if (item.taskId === past) item.repoUrl = root.repoUrl;

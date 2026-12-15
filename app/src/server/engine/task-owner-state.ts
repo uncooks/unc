@@ -1,4 +1,5 @@
 import { and, eq, sql, type SQL } from "drizzle-orm";
+import { taskLifecycleEventPayloadSchema } from "@/lib/lifecycle-events";
 import type { AppDb } from "@/server/db/client";
 import {
   events,
@@ -175,6 +176,43 @@ export async function readDeliverableReviewOwnerId(
     .where(deliverableAttemptWhere(taskId, cycle))
     .limit(1);
   return row?.id ?? null;
+}
+
+/** An obsolete lifecycle event can advance the cursor past the unique successful close. */
+export async function findSuccessfulFollowupClosedOwner(
+  db: AppDb | Tx,
+  taskId: string,
+  state: { cycle: number; closureCause: string; phaseChangedAt: Date },
+) {
+  const candidates = await db
+    .select({ id: events.id, createdAt: events.createdAt, payload: events.payload })
+    .from(events)
+    .where(
+      and(
+        eq(events.taskId, taskId),
+        eq(events.lifecycleSubjectKind, "task"),
+        eq(events.eventType, "TaskCompleted"),
+        sql`${events.payload}->>'cycle' = ${String(state.cycle)}`,
+      ),
+    );
+  const matches = candidates.flatMap((event) => {
+    const payload = taskLifecycleEventPayloadSchema.safeParse(event.payload);
+    return payload.success &&
+      payload.data.type === "TaskCompleted" &&
+      payload.data.cycle === state.cycle &&
+      payload.data.cause === state.closureCause &&
+      event.createdAt.getTime() === state.phaseChangedAt.getTime()
+      ? [
+          {
+            closedEventId: event.id,
+            closedAt: event.createdAt,
+            cycle: payload.data.cycle,
+            cause: payload.data.cause,
+          },
+        ]
+      : [];
+  });
+  return matches.length === 1 ? matches[0] : null;
 }
 
 export async function hasValidFollowupCycleOwner(

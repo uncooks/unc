@@ -3,6 +3,7 @@ import { z } from "zod";
 import { normalizeBranchName } from "@/lib/git-ref";
 import type { AppDb } from "@/server/db/client";
 import { readCodeTargetRecoveryClosedOwner } from "@/server/engine/code-target-launch";
+import { findSuccessfulFollowupClosedOwner } from "@/server/engine/task-owner-state";
 import { taskCodeTargetSchema, gitPatConfigSchema } from "@/server/db/json-types";
 import {
   agents,
@@ -100,7 +101,8 @@ export async function planPins(tx: Tx, evidence: Evidence, current: Root | null)
       // Follow-up admission matches the close event against this projection.
       cycle: taskStates.cycle,
       closureCause: taskStates.closureCause,
-      phaseChangedAt: sql<string | null>`${taskStates.phaseChangedAt}::text`,
+      phaseChangedAt: taskStates.phaseChangedAt,
+      phaseChangedAtExact: sql<string | null>`${taskStates.phaseChangedAt}::text`,
       lastLifecycleEventId: taskStates.lastLifecycleEventId,
       outstanding: sql<boolean>`exists(select from task_effects e where e.task_id = ${tasks.id} and e.state <> 'succeeded'
      -- task-pause.cancelUnsent terminates pending or leased starts without a send.
@@ -183,9 +185,9 @@ export async function planPins(tx: Tx, evidence: Evidence, current: Root | null)
   }
   if (current) reserve(current, projectId);
   const pins = new Map<string, string>();
-  const recoveryOwners = new Map<
+  const followupOwners = new Map<
     string,
-    Awaited<ReturnType<typeof readCodeTargetRecoveryClosedOwner>>
+    Awaited<ReturnType<typeof findSuccessfulFollowupClosedOwner>>
   >();
   const byAgent = Map.groupBy(executions, (x) => x.taskId);
   const byPush = Map.groupBy(requests, (x) => x.taskId);
@@ -193,11 +195,9 @@ export async function planPins(tx: Tx, evidence: Evidence, current: Root | null)
   for (const task of rows) {
     const { id } = task;
     const proof = proofs.get(id);
-    requireEvidence(
-      (task.delivery === "required") === !!proof,
-      "missing or unexpected task proof",
-      id,
-    );
+    // A trigger-head checkout is Git work even when the deliverable is Other.
+    const needsRepo = task.delivery === "required" || task.codeTarget !== null;
+    requireEvidence(needsRepo === !!proof, "missing or unexpected task proof", id);
     proofs.delete(id);
     const repo = proof ? validateRoot(proof, proof.defaultBranch, id) : null;
     if (task.codeTarget !== null) {
@@ -263,7 +263,22 @@ export async function planPins(tx: Tx, evidence: Evidence, current: Root | null)
       task.phase === "closed" && task.outcome === "abandoned" && task.codeTarget !== null
         ? await readCodeTargetRecoveryClosedOwner(tx, id)
         : null;
-    if (recovery) recoveryOwners.set(id, recovery);
+    if (recovery) followupOwners.set(id, recovery);
+    if (
+      task.codeTarget !== null &&
+      task.phase === "closed" &&
+      task.outcome === "success" &&
+      task.cycle !== null &&
+      task.closureCause !== null &&
+      task.phaseChangedAt !== null
+    ) {
+      const completed = await findSuccessfulFollowupClosedOwner(tx, id, {
+        cycle: task.cycle,
+        closureCause: task.closureCause,
+        phaseChangedAt: task.phaseChangedAt,
+      });
+      if (completed) followupOwners.set(id, completed);
+    }
     if (current?.repoUrlKey === repo.repoUrlKey) {
       pins.set(id, legacyOriginId(evidence));
       continue;
@@ -302,7 +317,7 @@ export async function planPins(tx: Tx, evidence: Evidence, current: Root | null)
     rows.map((row) => ({
       ...row,
       remoteId: pins.get(row.id) ?? null,
-      recoveryOwner: recoveryOwners.get(row.id) ?? null,
+      followupOwner: followupOwners.get(row.id) ?? null,
     })),
     executions,
     requests,
