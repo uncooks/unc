@@ -564,6 +564,45 @@ describe("git push requests", () => {
     }
   });
 
+  it("fences an SSH send after same-path execution replacement at the socket", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const fixture = await setup(db);
+      const started = await startCoordinatorPush(db, { taskId: fixture.taskId, origin: "ssh" });
+      if (!started.started) throw new Error(started.reason);
+      const wire = vi.fn();
+      vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+        await db
+          .update(agents)
+          .set({ turnIncarnationId: crypto.randomUUID() })
+          .where(eq(agents.id, fixture.coordinator.id));
+        await runSendBoundary(args, () => {
+          wire(args[1]);
+        });
+        return {
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck",
+          commandId: "test",
+          accepted: true,
+        };
+      });
+      const row = await driveGitPush(db, started.pushId, {
+        credential: {
+          kind: "ssh",
+          privateKey: (await sealTestSecret(db, fixture.accountId, "ssh-key")).envelope,
+        },
+      });
+      expect(wire).not.toHaveBeenCalled();
+      expect(row).toMatchObject({
+        state: "failed",
+        error: GIT_PUSH_OBSOLETE_REASON,
+        command: null,
+      });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("records late exact SSH results after a deadline without coverage or a reusable artifact URL", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
@@ -2864,6 +2903,7 @@ describe("push credential renewal", () => {
           pushId: row.id,
           renewalId: input.renewalId,
           repoUrl: row.repoUrl,
+          verifiedOwner: row.command?.verifiedOwner,
           gitToken: next.envelope,
           authScheme: next.authScheme,
           credentialExpiresAt: next.expiresAt.toISOString(),
