@@ -1,3 +1,4 @@
+import { agentResourceUsageSchema } from "@/lib/agent-resource-usage";
 import { wireFeedbackRequestSchema } from "@/lib/feedback";
 import { toolchainsErrorTailSchema } from "@/lib/toolchains-error-tail";
 import {
@@ -3418,8 +3419,34 @@ const runtimeSignalOptionsExceptSpawnFailed = [
       spawnIncarnationId: z.uuid().optional(),
       turnEpoch: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
       startedDeliveryId: z.uuid().optional(),
+      rssBytes: agentResourceUsageSchema.shape.rssBytes.optional(),
+      cpuPercent: agentResourceUsageSchema.shape.cpuPercent.unwrap().optional(),
+      resourceRefresh: z.literal(true).optional(),
     })
-    .strict(),
+    .strict()
+    .superRefine((signal, ctx) => {
+      if (signal.cpuPercent !== undefined && signal.rssBytes === undefined) {
+        ctx.addIssue({ code: "custom", path: ["rssBytes"], message: "required with cpuPercent" });
+      }
+      if (!signal.resourceRefresh) return;
+      for (const field of [
+        "rssBytes",
+        "executionGeneration",
+        "spawnIncarnationId",
+        "turnEpoch",
+        "streamEpoch",
+        "stateSequence",
+      ] as const) {
+        if (signal[field] === undefined)
+          ctx.addIssue({ code: "custom", path: [field], message: "required for resourceRefresh" });
+      }
+      if (signal.startedDeliveryId !== undefined)
+        ctx.addIssue({
+          code: "custom",
+          path: ["startedDeliveryId"],
+          message: "not allowed for resourceRefresh",
+        });
+    }),
   z
     .object({
       type: z.literal("InputSent"),

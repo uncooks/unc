@@ -135,6 +135,7 @@ import * as channelLifecycle from "@/server/integrations/outbound/lifecycle";
 import { bindTaskToSlackConversation, seedSlackIntegration } from "../helpers/slack";
 import { applyDormancyPark } from "@/server/task-state/seams/dormancy";
 import { resolveTaskState } from "@/server/task-state/resolve";
+import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { cleanupTaskWorktrees } from "@/server/engine/worktree-cleanup";
 import { actionCredentials, abandonActionCredentials } from "../helpers/action-envelope";
 import { readTaskStatus } from "../helpers/task-lifecycle";
@@ -142,6 +143,7 @@ import { readTaskStatus } from "../helpers/task-lifecycle";
 beforeEach(() => {
   process.env.VITEST = "true";
   vi.mocked(cleanupTaskWorktrees).mockClear();
+  vi.mocked(sendRuntimeCommand).mockClear();
 });
 
 function buildCtx(db: TestDb, s: Awaited<ReturnType<typeof scaffoldTask>>) {
@@ -377,30 +379,131 @@ describe("updateStatus composite abandon action", () => {
     return memoryId;
   }
 
-  it("closes a running task as abandoned and replays the exact command without side effects", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const s = await scaffoldTask(db, { withWorker: false, taskStatus: "running" });
-      const peerId = await createParticipationPeer(db, s.accountId);
-      const caller = taskOrchestrationRouter.createCaller(buildCtx(db, { ...s, userId: peerId }));
-      const credentials = await abandonActionCredentials(db, s.taskId, "abandon-once");
-      await expect(
-        caller.updateStatus({ projectId: s.projectId, id: s.taskId, ...credentials }),
-      ).resolves.toMatchObject({ id: s.taskId });
-      const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
-      expect(state).toMatchObject({ phase: "closed", outcome: "abandoned" });
-      await expectTaskParticipation(db, s.taskId, s.userId, [peerId]);
-      expect(vi.mocked(cleanupTaskWorktrees)).toHaveBeenCalledTimes(1);
+  async function cleanupEffects(db: TestDb, taskId: string) {
+    return db
+      .select()
+      .from(taskEffects)
+      .where(and(eq(taskEffects.taskId, taskId), eq(taskEffects.effectKind, "worktree_cleanup")));
+  }
 
-      await expect(
-        caller.updateStatus({ projectId: s.projectId, id: s.taskId, ...credentials }),
-      ).resolves.toMatchObject({ id: s.taskId });
-      await expectTaskParticipation(db, s.taskId, s.userId, [peerId]);
-      expect(vi.mocked(cleanupTaskWorktrees)).toHaveBeenCalledTimes(1);
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
+  it.each(["before", "after"] as const)(
+    "retires a disconnected owner when its runtime is deleted %s cancellation",
+    async (when) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const s = await scaffoldTask(db, { withWorker: false });
+        const runtimeId = await pinConnectedRuntime(db, s);
+        await db.update(agents).set({ pid: 1234 }).where(eq(agents.id, s.coordinator.id));
+        const removeRuntime = () => db.delete(runtimes).where(eq(runtimes.id, runtimeId));
+        if (when === "before") await removeRuntime();
+        const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
+        await caller.updateStatus({
+          projectId: s.projectId,
+          id: s.taskId,
+          ...(await abandonActionCredentials(db, s.taskId)),
+        });
+        if (when === "after") await removeRuntime();
+        const [effect] = await cleanupEffects(db, s.taskId);
+        if (!effect) throw new Error("Missing cleanup");
+        expect(effect.payload).toMatchObject({
+          runtimeId: when === "before" ? null : runtimeId,
+          worktreePath: "/w1",
+        });
+        await runEffectSweep(db, {
+          lane: "db",
+          localSessions: [],
+          effectIds: [effect.id],
+          limit: 1,
+        });
+        expect(await cleanupEffects(db, s.taskId)).toMatchObject([
+          { state: "dead", lastError: "source_runtime_deleted" },
+        ]);
+        expect(await db.select().from(agents).where(eq(agents.taskId, s.taskId))).toMatchObject([
+          { state: "unknown", pid: null, worktreePath: "/w1" },
+        ]);
+        expect(sendRuntimeCommand).not.toHaveBeenCalled();
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it.each(["task", "goal"] as const)(
+    "closes a running %s and replays without awaiting owner cleanup",
+    async (kind) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const s = await scaffoldTask(db, {
+          withWorker: false,
+          taskStatus: "running",
+          coordinatorState: kind === "task" ? "unknown" : "working",
+        });
+        await pinConnectedRuntime(db, s);
+        await db
+          .update(agents)
+          .set({ turnIncarnationId: crypto.randomUUID() })
+          .where(eq(agents.id, s.coordinator.id));
+        let taskId = s.taskId;
+        if (kind === "goal") {
+          taskId = await createTaskWithLifecycle(db, {
+            task: withTaskExecutionPolicy({
+              deliveryCode: "required",
+              resultRequirement: "required",
+              id: ulid(),
+              projectId: s.projectId,
+              number: 2,
+              kind: "goal",
+              workflowId: s.workflowId,
+              createdBy: s.userId,
+              slug: "parent",
+              title: "Parent",
+              content: "",
+            }),
+            commandId: ulid(),
+            ingress: "browser",
+            receipt: { scope: "project", scopeId: s.projectId },
+          });
+          await installLegacyTaskStatusPreset(db, taskId, "running");
+          await updateTaskPolicy(db, s.taskId, { goalTaskId: taskId, parentTaskId: taskId });
+        }
+        const peerId = await createParticipationPeer(db, s.accountId);
+        const caller = taskOrchestrationRouter.createCaller(buildCtx(db, { ...s, userId: peerId }));
+        const credentials = await abandonActionCredentials(db, taskId, "abandon-once");
+        await expect(
+          caller.updateStatus({ projectId: s.projectId, id: taskId, ...credentials }),
+        ).resolves.toMatchObject({ id: taskId });
+        const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, taskId));
+        expect(state).toMatchObject({ phase: "closed", outcome: "abandoned" });
+        await expectTaskParticipation(db, taskId, s.userId, [peerId]);
+        const pending = await cleanupEffects(db, s.taskId);
+        expect(pending).toMatchObject([{ state: "pending", target: String(s.coordinator.id) }]);
+        expect(await readTaskStatus(db, s.taskId)).toBe("cancelled");
+
+        await expect(
+          caller.updateStatus({ projectId: s.projectId, id: taskId, ...credentials }),
+        ).resolves.toMatchObject({ id: taskId });
+        await expectTaskParticipation(db, taskId, s.userId, [peerId]);
+        expect(cleanupTaskWorktrees).not.toHaveBeenCalled();
+        expect(await cleanupEffects(db, s.taskId)).toEqual(pending);
+        expect(sendRuntimeCommand).not.toHaveBeenCalled();
+        await runEffectSweep(db, {
+          lane: "runtime",
+          effectIds: pending.map((row) => row.id),
+          limit: 1,
+        });
+        expect(await cleanupEffects(db, s.taskId)).toMatchObject([{ state: "succeeded" }]);
+        // An accepted destructive stop also removes the live child's tree.
+        expect(vi.mocked(sendRuntimeCommand).mock.calls.map((call) => call[1])).toMatchObject([
+          kind === "task" ? { type: "RemoveWorktree" } : { type: "StopAgent", keepWorktree: false },
+        ]);
+        expect(await db.select().from(agents).where(eq(agents.taskId, s.taskId))).toMatchObject([
+          { worktreePath: "", state: "unknown" },
+        ]);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
 
   it("rejects an abandon envelope after the task has already closed", async () => {
     const { db, pglite } = await createTestDatabase();
@@ -468,7 +571,7 @@ describe("updateStatus composite abandon action", () => {
           ...credentials,
         }),
       ).resolves.toMatchObject({ id: s.taskId });
-      expect(vi.mocked(cleanupTaskWorktrees)).toHaveBeenCalledTimes(1);
+      expect(cleanupTaskWorktrees).not.toHaveBeenCalled();
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -1163,6 +1266,7 @@ async function pinConnectedRuntime(db: TestDb, s: Awaited<ReturnType<typeof scaf
     .set({ runtimeId, agentConfig: { type: "claude", model: "sonnet" } })
     .where(eq(agents.id, s.coordinator.id));
   await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, s.taskId));
+  return runtimeId;
 }
 
 /** Complete the open cycle by user acceptance, with no provider receipt. Returns the close event id. */

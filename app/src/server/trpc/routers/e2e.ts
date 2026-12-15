@@ -1,3 +1,4 @@
+import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { MAX_RUNTIME_AGENTS } from "@/lib/runtime-limits";
 import { releaseApprovedPlan as releaseApprovedPlanInternal } from "@/server/engine/plan";
 import { e2eFixturesEnabled } from "@/lib/e2e-mode";
@@ -1412,6 +1413,7 @@ export const e2eRouter = router({
           // Preview controls show only for a live process on a connected runtime.
           runtimeId: input.runtimeId,
           pid: 4242,
+          ...clearResourceUsageOnProcessChange({ pid: 4242 }),
         })
         .where(eq(agents.taskId, task.id))
         .returning({ id: agents.id });
@@ -3596,7 +3598,13 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
       }
       const updated = await ctx.db
         .update(agents)
-        .set({ state: "unknown", runtimeId: null, pid: null, worktreePath: "" })
+        .set({
+          state: "unknown",
+          runtimeId: null,
+          pid: null,
+          worktreePath: "",
+          ...clearResourceUsageOnProcessChange({ pid: null }),
+        })
         .where(eq(agents.taskId, input.taskId))
         .returning({ id: agents.id });
       await ctx.db

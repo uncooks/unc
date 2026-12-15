@@ -1798,6 +1798,62 @@ describePostgres("ordered runtime signal receipt interleavings", () => {
     }, 60_000);
   }
 
+  it("keeps a sample from the exact process that is stopping for a task pause", async () => {
+    const f = await fixture("working", false, "running", false, 1234);
+    const taskId = f.scaffold.taskId;
+    const agentId = f.scaffold.coordinator.id;
+    expect(
+      await pauseTaskExecution(session.db, {
+        taskId,
+        userId: f.scaffold.userId,
+        commandId: `pause-with-sample:${ulid()}`,
+      }),
+    ).toMatchObject({ paused: true });
+    const signalId = crypto.randomUUID();
+    const signal = {
+      type: "AgentStateChanged",
+      streamEpoch: f.streamEpoch,
+      stateSequence: 1,
+      agentId: String(agentId),
+      executionGeneration: 0,
+      spawnIncarnationId: f.spawnIncarnationId,
+      turnEpoch: f.turnEpoch,
+      state: { newState: "working" },
+      rssBytes: 512,
+      cpuPercent: 0,
+    } as const;
+    expect(
+      await handleRuntimeSignal(
+        signal,
+        receiptContext({
+          runtimeId: f.runtimeId,
+          connectionId: f.connectionId,
+          signalId,
+          sessionAuthority: f.authority,
+          isSessionAuthoritative: () => true,
+        }),
+      ),
+    ).toMatchObject({ ack: "completed" });
+    const [row] = await session.db.select().from(agents).where(eq(agents.id, agentId));
+    expect(row).toMatchObject({
+      pid: 1234,
+      resourceUsage: { rssBytes: 512, cpuPercent: 0 },
+      runtimeStreamSequence: 1,
+    });
+    const [fact] = await session.db
+      .select()
+      .from(events)
+      .where(
+        and(eq(events.taskId, taskId), eq(events.dedupeKey, `runtime-signal:${signalId}:agent`)),
+      );
+    expect(fact?.eventType).toBe("AgentLifecycleStateChanged");
+    const presentation = await session.db
+      .select()
+      .from(events)
+      .where(and(eq(events.taskId, taskId), eq(events.eventType, "AgentStateChanged")));
+    expect(presentation).toHaveLength(0);
+  });
+
   it("parks a replay behind in-flight nonordered work and commits transcript, usage, and completion once", async () => {
     const f = await fixture();
     const signalId = crypto.randomUUID();

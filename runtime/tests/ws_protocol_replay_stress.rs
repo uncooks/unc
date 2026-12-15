@@ -233,6 +233,9 @@ async fn crash_before_ack_replays_ordered_and_compat_ordered_signals_with_stored
             spawn_incarnation_id: Some(incarnation),
             turn_epoch: Some(1),
             started_delivery_id: None,
+            rss_bytes: None,
+            cpu_percent: None,
+            resource_refresh: None,
         })
         .await
         .expect("ordered signal persisted");

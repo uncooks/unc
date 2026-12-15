@@ -1,4 +1,6 @@
 import { LifecycleCorruptionError } from "@/server/lifecycle/reducer";
+import type { AgentResourceUsage } from "@/lib/agent-resource-usage";
+import { declareTaskEntitySources } from "@/server/task-state/entity-source-declarations";
 import { TaskStateReplayConflictError } from "@/server/task-state/errors";
 import { TaskLocalRuntimeProcessingError } from "./task-local-processing-error";
 import { armRuntimeProcessingFailure } from "./runtime-processing-failure";
@@ -715,6 +717,13 @@ type PersistableRuntimeSignal = Exclude<
 >;
 
 function sanitizeWireSignal(signal: PersistableRuntimeSignal): WireSignal {
+  if (signal.type === "AgentStateChanged") {
+    const presentation = { ...signal };
+    delete presentation.rssBytes;
+    delete presentation.cpuPercent;
+    delete presentation.resourceRefresh;
+    return presentation;
+  }
   if (signal.type !== "Handshake") return signal;
   return { ...signal, admission: { ...signal.admission, admissionToken: "" } };
 }
@@ -1732,6 +1741,88 @@ type OrderedAgentSignal = Extract<
   RuntimeSignal,
   { type: "AgentSpawned" | "SpawnFailed" | "AgentStateChanged" | "AgentExited" }
 >;
+
+type AgentStateChanged = Extract<RuntimeSignal, { type: "AgentStateChanged" }>;
+
+/** An absent sample must not overwrite the latest observation. */
+function changedAgentResourceUsage(
+  signal: AgentStateChanged,
+  stored: AgentResourceUsage | null = null,
+): AgentResourceUsage | undefined {
+  if (signal.rssBytes === undefined) return undefined;
+  const cpuPercent = signal.cpuPercent ?? null;
+  if (stored?.rssBytes === signal.rssBytes && stored.cpuPercent === cpuPercent) return undefined;
+  return { rssBytes: signal.rssBytes, cpuPercent };
+}
+
+async function storeLifecycleResourceUsage(
+  tx: Tx,
+  taskId: string,
+  agentId: number,
+  signal: AgentStateChanged,
+): Promise<void> {
+  const resourceUsage = changedAgentResourceUsage(signal);
+  if (resourceUsage === undefined) return;
+  const [changed] = await tx
+    .update(agents)
+    .set({ resourceUsage })
+    .where(
+      and(
+        eq(agents.id, agentId),
+        eq(agents.taskId, taskId),
+        sql`${agents.resourceUsage} IS DISTINCT FROM ${JSON.stringify(resourceUsage)}::jsonb`,
+      ),
+    )
+    .returning({ id: agents.id });
+  if (changed) await declareTaskEntitySources(tx, taskId, ["agents.status"]);
+}
+
+async function applyAgentResourceRefresh(
+  tx: Tx,
+  db: AppDb,
+  runtimeId: string,
+  signal: AgentStateChanged,
+  ordered: { streamEpoch: string; stateSequence: number },
+): Promise<void> {
+  const agentId = Number(signal.agentId);
+  if (signal.executionGeneration === undefined || signal.spawnIncarnationId === undefined) return;
+  const exactProcess = and(
+    eq(agents.id, agentId),
+    eq(agents.runtimeId, runtimeId),
+    eq(agents.executionGeneration, signal.executionGeneration),
+    eq(agents.turnIncarnationId, signal.spawnIncarnationId),
+    isNotNull(agents.pid),
+  );
+  // The status publisher owns the task row. Lock it first, without entering
+  // lifecycle, then recheck the exact process under the agent lock.
+  const taskId = tx.select({ taskId: agents.taskId }).from(agents).where(exactProcess);
+  const [task] = await tx
+    .select({ id: tasks.id })
+    .from(tasks)
+    .where(eq(tasks.id, sql<string>`(${taskId})`))
+    .for(TASK_ROW_LOCK)
+    .limit(1);
+  if (!task) return;
+  const ownerPredicate = and(eq(agents.taskId, task.id), exactProcess);
+  const [owner] = await tx
+    .select({ resourceUsage: agents.resourceUsage })
+    .from(agents)
+    .where(ownerPredicate)
+    .for("no key update")
+    .limit(1);
+  if (!owner) return;
+  const resourceUsage = changedAgentResourceUsage(signal, owner.resourceUsage);
+  await tx
+    .update(agents)
+    .set({
+      runtimeStreamEpoch: ordered.streamEpoch,
+      runtimeStreamSequence: ordered.stateSequence,
+      ...(resourceUsage === undefined ? {} : { resourceUsage }),
+    })
+    .where(ownerPredicate);
+  if (resourceUsage !== undefined)
+    await productionTaskEntityMutationBoundary(db).publishAgentStatusInTransaction(tx, task.id);
+}
 
 function isOrderedAgentSignal(signal: RuntimeSignal | undefined): signal is OrderedAgentSignal {
   return (
@@ -3300,6 +3391,7 @@ async function handleRuntimeSignalReceipt(
   }
   const receiptIdentity = runtimeSignalReceiptIdentity(signal);
   const orderedSignal = hasOrderedProjectionStateIdentity(signal) ? signal : null;
+  const resourceRefresh = signal.type === "AgentStateChanged" && signal.resourceRefresh;
   if (!orderedSignal && signal.type !== "AgentArtifact") {
     try {
       const wait = startContentionRetry(RUNTIME_SIGNAL_RECEIPT_WAIT_RETRY);
@@ -3530,6 +3622,7 @@ async function handleRuntimeSignalReceipt(
             authority,
             orderedSignal,
           );
+          let superseded: "sequence_superseded" | undefined;
           if (!advance.advanced && !repositoryFactSurvivesSupersession(signal, advance.reason)) {
             // `sequence_superseded` means the fact this frame carries is already
             // recorded at or beyond its sequence — normally because a reconnect's
@@ -3541,6 +3634,7 @@ async function handleRuntimeSignalReceipt(
             if (advance.reason !== "sequence_superseded") {
               throw new OrderedSignalCasLostError(advance.reason);
             }
+            superseded = advance.reason;
             logStateDecision({
               subject: "runtime",
               subjectId: runtimeId,
@@ -3553,6 +3647,12 @@ async function handleRuntimeSignalReceipt(
               streamEpoch: orderedSignal.streamEpoch,
               stateSequence: orderedSignal.stateSequence,
             });
+          }
+          if (resourceRefresh) {
+            if (!superseded)
+              await applyAgentResourceRefresh(tx, db, runtimeId, signal, orderedSignal);
+            acknowledgeRuntimeSignalAtCommit();
+          } else {
             const ownerLocks = await lockRuntimeSignalOwners(
               tx,
               signal,
@@ -3567,27 +3667,10 @@ async function handleRuntimeSignalReceipt(
               ctx,
               defer,
               ownerLocks,
-              advance.reason,
+              superseded,
             );
             await finalizeRuntimeSignalTaskCard(tx, ownerLocks);
-            await recordOrderedRuntimeSignalReceiptCompletion(
-              tx,
-              runtimeId,
-              ctx,
-              snapshot?.receiptCounterInitialized === true,
-            );
-            return "completed" as const;
           }
-          const ownerLocks = await lockRuntimeSignalOwners(
-            tx,
-            signal,
-            runtimeId,
-            canvasPrelock,
-            ctx.ownerTask,
-            authority,
-          );
-          await handleOrderedRuntimeSignalWithOwners(tx, signal, ctx, defer, ownerLocks);
-          await finalizeRuntimeSignalTaskCard(tx, ownerLocks);
           await recordOrderedRuntimeSignalReceiptCompletion(
             tx,
             runtimeId,
@@ -3600,7 +3683,7 @@ async function handleRuntimeSignalReceipt(
       );
       return processed;
     });
-    if (processed === "completed" && signal.type === "AgentStateChanged") {
+    if (processed === "completed" && signal.type === "AgentStateChanged" && !resourceRefresh) {
       const aid = Number.parseInt(signal.agentId, 10);
       if (!Number.isNaN(aid)) {
         const probe = () => maybeProbeClaudeUsage(db, runtimeId, aid, signal, authority);
@@ -4199,6 +4282,19 @@ async function handleRuntimeSignalCore(
           signalId: ctx.signalId,
           payload: lifecyclePayload,
           ownerMutations: decoded.ownerMutations,
+          ...(signal.type === "AgentStateChanged" && signal.rssBytes !== undefined
+            ? {
+                afterOwnerMutations: async (ownerTx: Tx) => {
+                  await storeLifecycleResourceUsage(
+                    ownerTx,
+                    envelope.taskId,
+                    lifecycleAgentId,
+                    signal,
+                  );
+                  return [];
+                },
+              }
+            : {}),
           ...(lifecycleOptions.touchUpdatedAt === false ? { touchUpdatedAt: false } : {}),
         });
         // Presentation events share the lifecycle transaction and signal receipt.
@@ -5724,6 +5820,8 @@ async function handleRuntimeSignalCore(
                   payload,
                   agentAlreadyLocked: true,
                 });
+                if (lifecycle.applied)
+                  await storeLifecycleResourceUsage(tx, owner.taskId, agentId, signal);
                 if (signal.startedDeliveryId !== undefined)
                   await consumeDeliveredInput(tx, {
                     agentId,
@@ -5759,11 +5857,16 @@ async function handleRuntimeSignalCore(
                 lockedOwners.agent.taskId,
                 agentId,
               );
+              const resourceUsage = changedAgentResourceUsage(
+                signal,
+                lockedOwners.agent.resourceUsage,
+              );
               const [advanced] = await receiptTx
                 .update(agents)
                 .set({
                   runtimeStreamEpoch: orderedSignal.streamEpoch,
                   runtimeStreamSequence: orderedSignal.stateSequence,
+                  ...(resourceUsage === undefined ? {} : { resourceUsage }),
                 })
                 .where(eq(agents.id, agentId))
                 .returning();
@@ -5772,6 +5875,11 @@ async function handleRuntimeSignalCore(
                 break;
               }
               lockedOwners.agent = advanced;
+              if (resourceUsage !== undefined)
+                await productionTaskEntityMutationBoundary(getDb()).publishAgentStatusInTransaction(
+                  receiptTx,
+                  advanced.taskId,
+                );
               acknowledgeRuntimeSignalAtCommit();
               if (!collectStatusRowPublication(wireEvent)) {
                 await runRuntimeEffect(async () => {

@@ -1113,6 +1113,9 @@ impl EventAggregator {
             spawn_incarnation_id: None,
             turn_epoch: None,
             started_delivery_id: None,
+            rss_bytes: None,
+            cpu_percent: None,
+            resource_refresh: None,
         }));
     }
 

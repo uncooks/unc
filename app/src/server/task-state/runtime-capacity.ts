@@ -1,3 +1,4 @@
+import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { clearAutoStartCharges } from "@/server/engine/auto-start-budget";
 import { withLockSite } from "@/server/db/error";
 import {
@@ -1167,6 +1168,7 @@ export async function transitionAgentToLive(
         .set({
           ...input.values,
           ...strandedRepairEpisodeValues(input.values),
+          ...clearResourceUsageOnProcessChange(input.values),
           runtimeId: runtime.id,
           state: input.liveState ?? "working",
         })

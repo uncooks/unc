@@ -1063,6 +1063,7 @@ describe("task-entity-frame-reconcile", () => {
                 startRequestedAt: "2026-10-30T09:59:00.000Z",
                 spawnIncarnationId: "spawn-1",
                 spawnTerminal: false,
+                resourceUsage: { rssBytes: 0, cpuPercent: 0 },
               },
             ],
             usage: [usagePatch],
@@ -1079,12 +1080,21 @@ describe("task-entity-frame-reconcile", () => {
         startRequestedAt: new Date("2026-10-30T09:59:00.000Z"),
         spawnIncarnationId: "spawn-1",
         spawnTerminal: false,
+        resourceUsage: { rssBytes: 0, cpuPercent: 0 },
         wireName: "worker",
       });
-      expect(next?.agents[1]?.state).toBe("idle");
-      expect(next?.tokenUsage.map((row) => row.agentId)).toEqual([null, 2, 1]);
-      expect(next?.subagentUsage).toEqual([]);
-      expect(next?.goalChildExecution).toEqual({
+      if (!next) throw new Error("expected applied status patch");
+      const cleared = applyTaskAgentSlicePatch(
+        next,
+        frame(4, 5, {
+          agentPatch: { replace: false, agents: [{ id: 1, resourceUsage: null }], usage: [] },
+        }),
+      );
+      expect(cleared?.agents[0]).toHaveProperty("resourceUsage", null);
+      expect(next.agents[1]?.state).toBe("idle");
+      expect(next.tokenUsage.map((row) => row.agentId)).toEqual([null, 2, 1]);
+      expect(next.subagentUsage).toEqual([]);
+      expect(next.goalChildExecution).toEqual({
         runningMs: 7,
         openSince: [new Date("2026-10-30T09:00:00.000Z")],
       });

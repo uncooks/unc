@@ -1449,6 +1449,8 @@ function wireRuntimeClient(
         ? {
             identity: durableIdentity,
             durable: true,
+            hasResourceSample:
+              msg.signal.type === "AgentStateChanged" && msg.signal.rssBytes !== undefined,
             absorb: (previous) => {
               const chain = supersessionChains.get(previous);
               if (chain) superseded.unshift(...chain.superseded, chain.self);
@@ -1563,7 +1565,12 @@ function wireRuntimeClient(
         for (const owner of taskByAgent.values()) delete owner.agentState;
       }
       if (outcome) receiptCommitted(outcome.ack);
-      if (outcome?.ack !== "none" && outcome && msg.signal.type === "AgentStateChanged") {
+      if (
+        outcome?.ack !== "none" &&
+        outcome &&
+        msg.signal.type === "AgentStateChanged" &&
+        !msg.signal.resourceRefresh
+      ) {
         const cached = taskByAgent.get(Number(msg.signal.agentId));
         const state = msg.signal.state.newState;
         // Advisory only: mutable owner admission must revalidate this hint under lock.
@@ -1818,6 +1825,7 @@ function latestValueDurableIdentity(signal: RuntimeSignal): string | undefined {
     ]);
   if (
     signal.type === "AgentStateChanged" &&
+    !signal.resourceRefresh &&
     signal.state.newState === "working" &&
     signal.startedDeliveryId === undefined
   )

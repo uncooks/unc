@@ -6,6 +6,8 @@ export interface RuntimeSignalCoalescing {
   identity: string;
   /** Keep the latest positive context window alongside a newer count-only frame. */
   positiveWindow?: boolean;
+  /** An ordinary frame without a process sample cannot replace one carrying it. */
+  hasResourceSample?: boolean;
   /**
    * A latest-value durable frame. It fences telemetry like any durable frame,
    * and absorbs a queued same-identity predecessor instead of fencing it.
@@ -94,6 +96,7 @@ export class RuntimeSignalLanes {
       if (!previous.coalescing) break;
       if (previous.coalescing.durable && !coalescing.durable) break;
       if (previous.coalescing.identity !== coalescing.identity) continue;
+      if (previous.coalescing.hasResourceSample && !coalescing.hasResourceSample) break;
       if (previous.coalescing.positiveWindow && !coalescing.positiveWindow) continue;
       if (coalescing.durable) coalescing.absorb?.(previous.coalescing);
       this.queue.splice(index, 1);

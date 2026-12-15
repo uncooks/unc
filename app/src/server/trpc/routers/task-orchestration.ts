@@ -133,7 +133,6 @@ import {
   workflows,
   type ValidationEffort,
 } from "@/server/db/schema";
-import { finalizeCancel } from "@/server/engine/goal-terminal-cascade";
 import { runningTimeFor, stoppedAtFor } from "@/server/db/lifecycle";
 import {
   McpToolError,
@@ -1274,7 +1273,7 @@ async function fenceResetIncarnations(
       for (const agent of opts.agents) {
         await tx
           .update(agents)
-          .set({ executionGeneration: agent.executionGeneration + 1 })
+          .set({ executionGeneration: agent.executionGeneration + 1, resourceUsage: null })
           .where(
             and(
               eq(agents.id, agent.id),
@@ -2285,7 +2284,7 @@ export const taskOrchestrationRouter = router({
         }
         throw error;
       }
-      await finalizeCancel(ctx.db, task, project.repoUrl);
+      // The close commits durable per-owner cleanup; runtime ACKs belong to the sweep.
       const [updated] = await ctx.db
         .select()
         .from(tasks)

@@ -79,11 +79,8 @@ export async function cascadeGoalTerminal(
       const admission = await resolveAdmissionAncestry(db, child.id);
       const linkedAdmission =
         admission && admission.targetProjectIdentity !== goalOwner.projectId ? admission : null;
-      // Re-read rather than trust the snapshot: this loop awaits per-child runtime
-      // teardown (each `cleanupTaskWorktrees` can burn a 30s command timeout) and
-      // the goalie stays ALIVE throughout, so by the time a later child comes up
-      // its status may have moved. The read is only for the event's `from` — the
-      // UPDATE below is the authority.
+      // A child can move while earlier children close. The transition below
+      // checks the current owner again under lock.
       const freshState = await readTaskLifecycleState(db, child.id);
       if (freshState === null || freshState.phase === "closed") continue;
 
@@ -118,7 +115,9 @@ export async function cascadeGoalTerminal(
       });
       if (!won) continue;
       cancelled += 1;
-      await cleanupTaskWorktrees(db, child.id, child.repoUrl);
+      // Browser cancellation awaits this cascade. Each child close already
+      // committed its own cleanup effects, independent of the cascade lease.
+      if (reason !== "cancelled") await cleanupTaskWorktrees(db, child.id, child.repoUrl);
     } catch (err) {
       if (err instanceof GoalCascadeOwnershipChangedError || err instanceof HandoffRefusal)
         continue;
