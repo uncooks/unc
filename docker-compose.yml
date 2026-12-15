@@ -48,6 +48,9 @@ services:
       DATABASE_URL: postgresql://unc:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/unc
       LOCAL_KBS_MASTER_KEY: ${LOCAL_KBS_MASTER_KEY:?set LOCAL_KBS_MASTER_KEY in .env (64 hex chars)}
       APP_SECRETS_KEYRING: ${APP_SECRETS_KEYRING:?set APP_SECRETS_KEYRING in .env (kid:hex64)}
+      # Match the app URL policy for persisted attachment classification.
+      UNC_PUBLIC_URL: ${APP_URL:-http://localhost:3000}
+      UNC_ACCOUNT_SUBDOMAINS: ${UNC_ACCOUNT_SUBDOMAINS:-false}
     depends_on:
       db:
         condition: service_healthy
@@ -90,6 +93,7 @@ services:
       VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
       VAPID_SUBJECT: ${VAPID_SUBJECT:-}
       UNC_PUBLIC_URL: ${APP_URL:-http://localhost:3000}
+      UNC_ACCOUNT_SUBDOMAINS: ${UNC_ACCOUNT_SUBDOMAINS:-false}
       UNC_DEPLOY_MODE: compose
       UNC_CLOUD_ACCESS: ${UNC_CLOUD_ACCESS:-}
       DO_NOT_TRACK: ${DO_NOT_TRACK:-}
