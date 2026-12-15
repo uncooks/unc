@@ -21,7 +21,7 @@ import { TRPCError } from "@trpc/server";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import { ulid } from "ulid";
-import { computeLast4, gitTokenBinding, sealSecret } from "@/lib/sealed-secret";
+import { computeLast4, gitTransportTokenBinding, sealSecret } from "@/lib/sealed-secret";
 import {
   encryptGithubAppSecret,
   encryptAppSecret,
@@ -450,7 +450,12 @@ export const forgeE2eProcedures = {
             scope: "project",
             scopeId: project.id,
             name: SECRET_NAMES.gitToken,
-            envelope: await sealSecret(key.publicKey, key.kid, token, gitTokenBinding(repoUrl)),
+            envelope: await sealSecret(
+              key.publicKey,
+              key.kid,
+              token,
+              gitTransportTokenBinding(repoUrl),
+            ),
             last4: computeLast4(token),
           }),
         );

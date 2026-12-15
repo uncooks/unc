@@ -1,0 +1,29 @@
+/**
+ * Parse a repository selection, retaining the explicit authority port before
+ * URL serialization folds scheme-specific default ports. In particular,
+ * HTTP :80 denotes HTTPS on port 80, not HTTPS on its default port.
+ */
+export function parseGitEndpoint(input: string): { url: URL; port: string | null } {
+  const match = /^(https?):\/\/(\[[^\]]+\]|[^\s:/\\?#@]+)(?::([0-9]+))?(?=\/|$)/i.exec(input);
+  if (!match || /[\u0000-\u0020\u007f\\?#]/.test(input))
+    throw new Error("Expected a credential-free HTTP(S) repository URL");
+  let url: URL;
+  try {
+    url = new URL(input);
+  } catch {
+    throw new Error("Could not parse repository URL. Paste a full https:// link.");
+  }
+  if (url.username || url.password)
+    throw new Error("Expected a credential-free HTTP(S) repository URL");
+  return { url, port: match[3] === undefined ? null : String(Number(match[3])) };
+}
+
+/** HTTPS transport preserves parsed authority and path, including a literal @ in the path. */
+export function effectiveGitEndpoint(input: string): URL {
+  const { url, port } = parseGitEndpoint(input.trim());
+  // Changing protocol on the parsed URL alone loses :80. Setting port after
+  // changing protocol is safe: parseGitEndpoint already checked the raw port.
+  url.protocol = "https:";
+  if (port !== null) url.port = port;
+  return url;
+}

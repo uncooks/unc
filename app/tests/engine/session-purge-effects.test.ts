@@ -5,11 +5,13 @@ import { armLifecycleEffects, preallocateEffectIntents } from "@/server/task-sta
 import { rearmEffect } from "@/server/task-state/effects/rearm";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
+import { authorityForRuntime, isRuntimeConnected } from "@/server/runtime/connection";
 import type { SessionAuthority } from "@/server/runtime/session-authority";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
+import { FIXTURE_GIT_ROUTE } from "../helpers/verified-git-execution";
 
 // Avoid loading the connection's lifecycle graph before its mock is installed.
 vi.mock("@/server/runtime/connection", () => ({
@@ -64,16 +66,47 @@ async function fixture() {
   if (!closure || !f.worker) throw new Error("missing closure fixture");
   const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, f.taskId));
   if (!state) throw new Error("missing state");
+  const sessionOwners = [
+    {
+      agentId: f.coordinator.id,
+      runtimeId: first.runtimeId,
+      executionGeneration: 3,
+      spawnIncarnationId: crypto.randomUUID(),
+      repoUrl: null,
+    },
+    {
+      agentId: f.worker.id,
+      runtimeId: second.runtimeId,
+      executionGeneration: 5,
+      spawnIncarnationId: crypto.randomUUID(),
+      worktreePath: `/worktrees/verified/${f.worker.id}`,
+      ...FIXTURE_GIT_ROUTE,
+    },
+  ];
+  const expectedCommands = new Map(
+    sessionOwners.map((owner) => [
+      owner.runtimeId,
+      {
+        type: "PurgeAgentSession",
+        taskId: f.taskId,
+        agentId: String(owner.agentId),
+        expectedExecutionGeneration: owner.executionGeneration,
+        expectedSpawnIncarnationId: owner.spawnIncarnationId,
+        ...(owner.repoUrl === null
+          ? {}
+          : {
+              repoUrl: owner.repoUrl,
+              worktreePath: owner.worktreePath,
+              verifiedOwner: owner.verifiedOwner,
+            }),
+      },
+    ]),
+  );
   const [intent] = preallocateEffectIntents([
     {
       kind: "task_data_purge",
       target: f.taskId,
-      payload: {
-        sessionOwners: [
-          { agentId: f.coordinator.id, runtimeId: first.runtimeId, repoUrl: null },
-          { agentId: f.worker.id, runtimeId: second.runtimeId, repoUrl: "https://github.com/o/r" },
-        ],
-      },
+      payload: { sessionOwners },
     },
   ]);
   if (!intent) throw new Error("missing intent");
@@ -92,7 +125,7 @@ async function fixture() {
       .where(
         and(eq(taskEffects.taskId, f.taskId), eq(taskEffects.effectKind, "agent_session_purge")),
       );
-  return { ...database, f, parentId: intent.id, sessions, runParent, children };
+  return { ...database, f, parentId: intent.id, sessions, runParent, children, expectedCommands };
 }
 
 describe("runtime-routed session purge children", () => {
@@ -127,7 +160,7 @@ describe("runtime-routed session purge children", () => {
       await destroyTestDatabase(f.pglite);
     }
   });
-  it("a vanished agent row leaves the frozen session address valid", async () => {
+  it("replays the exact frozen session address after the agent row vanishes", async () => {
     const f = await fixture();
     try {
       await f.runParent();
@@ -139,14 +172,35 @@ describe("runtime-routed session purge children", () => {
         .delete(events)
         .where(and(eq(events.taskId, f.f.taskId), eq(events.lifecycleSubjectKind, "agent")));
       await f.db.delete(agents).where(eq(agents.taskId, f.f.taskId));
-      const result = await runEffectSweep(f.db, {
-        lane: "runtime",
-        localSessions: f.sessions,
-        kinds: ["agent_session_purge"],
-        limit: 10,
+      const send = vi.mocked(sendRuntimeCommand);
+      send.mockImplementationOnce(async (...args) => {
+        await acceptRuntimeCommand(...args);
+        throw new Error("Session purge receipt unavailable");
       });
-      expect(result.completed).toBe(2);
-      expect(sendRuntimeCommand).toHaveBeenCalledTimes(2);
+      const sweep = () =>
+        runEffectSweep(f.db, {
+          lane: "runtime",
+          localSessions: f.sessions,
+          kinds: ["agent_session_purge"],
+          limit: 10,
+        });
+      expect((await sweep()).completed).toBe(1);
+      expect(send).toHaveBeenCalledTimes(2);
+      for (const [runtimeId, command] of send.mock.calls)
+        expect(command).toEqual(f.expectedCommands.get(runtimeId));
+      const firstCall = send.mock.calls[0];
+      const retry = (await f.children()).find((child) => child.target === firstCall?.[0]);
+      if (!retry || !firstCall) throw new Error("Missing session purge retry");
+      expect(retry.state).toBe("pending");
+      await rearmEffect(f.db, retry.id, { clearRetryGate: true });
+      expect((await sweep()).completed).toBe(1);
+      expect(send).toHaveBeenCalledTimes(3);
+      const replay = send.mock.calls[2];
+      expect([replay?.[0], replay?.[1], replay?.[4]]).toEqual([
+        firstCall[0],
+        firstCall[1],
+        firstCall[4],
+      ]);
     } finally {
       await destroyTestDatabase(f.pglite);
     }
@@ -164,9 +218,36 @@ describe("runtime-routed session purge children", () => {
           limit: 10,
         });
         expect(result.completed).toBe(1);
-        expect(vi.mocked(sendRuntimeCommand).mock.calls.at(-1)?.[0]).toBe(session.runtimeId);
+        const [runtimeId, command] = vi.mocked(sendRuntimeCommand).mock.calls.at(-1) ?? [];
+        expect(runtimeId).toBe(session.runtimeId);
+        expect(command).toEqual(f.expectedCommands.get(session.runtimeId));
       }
       expect((await f.children()).map((e) => e.state)).toEqual(["succeeded", "succeeded"]);
+    } finally {
+      await destroyTestDatabase(f.pglite);
+    }
+  });
+  it("keeps an existing runtime pending if it disconnects before dispatch", async () => {
+    const f = await fixture();
+    try {
+      await f.runParent();
+      const session = f.sessions[0];
+      if (!session) throw new Error("Missing session fixture");
+      vi.mocked(isRuntimeConnected).mockReturnValueOnce(false);
+      const result = await runEffectSweep(f.db, {
+        lane: "runtime",
+        runtimeId: session.runtimeId,
+        localSessions: [session],
+        kinds: ["agent_session_purge"],
+        limit: 1,
+      });
+      expect(result.claimed).toBe(1);
+      expect(result.completed).toBe(0);
+      expect((await f.children()).find((e) => e.target === session.runtimeId)).toMatchObject({
+        state: "pending",
+        lastError: "Owning runtime unavailable for session purge",
+      });
+      expect(sendRuntimeCommand).not.toHaveBeenCalled();
     } finally {
       await destroyTestDatabase(f.pglite);
     }
@@ -187,6 +268,7 @@ describe("runtime-routed session purge children", () => {
         state: "dead",
         lastError: "source_runtime_deleted",
       });
+      expect(authorityForRuntime).not.toHaveBeenCalled();
       expect(sendRuntimeCommand).not.toHaveBeenCalled();
     } finally {
       await destroyTestDatabase(f.pglite);

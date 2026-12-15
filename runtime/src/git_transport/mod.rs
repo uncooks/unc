@@ -11,9 +11,9 @@
 //! - the proxy comes from the runtime's own environment, never from git
 //!   config, and TLS verification is libgit2's own (`http.sslVerify` is not
 //!   read);
-//! - the credential is released only to the operation's own origin (scheme,
-//!   host, port), only over `https` for tokens and `ssh` for keys, and at most
-//!   once per attempt;
+//! - verified HTTPS uses a no-redirect smart subtransport bound to the exact
+//!   Git route; libgit2's SSH credential callback requires a matching host key
+//!   and hands the private key to libssh2 at most once per attempt;
 //! - an anonymous remote whose URL comes back rewritten (agent-planted
 //!   `url.*.insteadOf` / `pushInsteadOf`) fails the operation;
 //! - a push updates exactly `refs/heads/<branch>`, with the remote's current
@@ -38,6 +38,7 @@ use git2::{
 
 use crate::types::WorktreeCliError;
 
+mod https;
 pub mod ref_heal;
 
 /// Cooperative bounds and observation for a repository preparation operation.
@@ -49,7 +50,7 @@ pub struct OperationControl {
 }
 
 impl OperationControl {
-    fn active(&self) -> bool {
+    pub(crate) fn active(&self) -> bool {
         !self
             .cancelled
             .iter()
@@ -74,7 +75,8 @@ fn transfer_percent(received: usize, objects: usize, indexed: usize, deltas: usi
 }
 
 /// Stable marker for a second credential callback after sending a token.
-const TOKEN_REJECTED_MESSAGE: &str = "authentication failed: the forge rejected the token";
+pub(crate) const TOKEN_REJECTED_MESSAGE: &str =
+    "authentication failed: the forge rejected the token";
 
 /// Non-secret credential callbacks (libssh2 asks for a username first) allowed
 /// per attempt before the callback gives up.
@@ -88,9 +90,167 @@ pub enum Credential {
         auth_scheme: crate::types::GitAuthScheme,
     },
     SshKey(crate::kbs::SecretString),
+    Verified(VerifiedCredential),
+}
+
+pub struct VerifiedCredential {
+    endpoint: String,
+    credential: Box<Credential>,
+    check: AttemptCheck,
+}
+
+enum AttemptCheck {
+    Local,
+    Provider {
+        binding: crate::repo::RepoBinding,
+        read: crate::types::RepoProbeCredential,
+        ca: Option<std::path::PathBuf>,
+        shared_write_token: bool,
+    },
+    Ssh {
+        host: String,
+        fingerprints: Vec<[u8; 32]>,
+        verify_store: crate::repo::VerifyPushStore,
+    },
 }
 
 impl Credential {
+    pub(crate) fn for_repository(
+        binding: &crate::repo::RepoBinding,
+        token: &str,
+        auth: Option<crate::types::GitAuthScheme>,
+        probe: Option<&crate::types::RepoProbeCredential>,
+        ca: Option<&Path>,
+    ) -> Result<Self, WorktreeCliError> {
+        let invalid = || {
+            WorktreeCliError::CommandFailed(
+                "verified Git route requires an authorized repository probe credential".into(),
+            )
+        };
+        let check = if binding.owner().forge_origin == "local" {
+            if !token.is_empty() || probe.is_some() {
+                return Err(invalid());
+            }
+            AttemptCheck::Local
+        } else {
+            let auth = auth
+                .filter(|auth| auth.matches_provider(binding.owner().provider))
+                .ok_or_else(invalid)?;
+            if token.is_empty() {
+                return Err(invalid());
+            }
+            let read = probe
+                .cloned()
+                .unwrap_or_else(|| crate::types::RepoProbeCredential {
+                    git_token: token.into(),
+                    auth_scheme: auth,
+                });
+            if read.git_token.is_empty()
+                || !read.auth_scheme.matches_provider(binding.owner().provider)
+            {
+                return Err(invalid());
+            }
+            let ca = ca.map(Path::to_path_buf);
+            #[cfg(test)]
+            let ca = ca.or_else(|| {
+                (origin_of(binding.endpoint())?.host == "localhost").then(test_forge::test_ca_path)
+            });
+            AttemptCheck::Provider {
+                binding: binding.clone(),
+                read,
+                ca,
+                shared_write_token: probe.is_none(),
+            }
+        };
+        Ok(Self::Verified(VerifiedCredential {
+            endpoint: binding.endpoint().to_owned(),
+            credential: Box::new(Self::from_token(token, auth)),
+            check,
+        }))
+    }
+
+    pub(crate) fn ssh_pinned(
+        endpoint: &str,
+        key: &str,
+        pins: &crate::repo::SshHostPins,
+        verify_store: crate::repo::VerifyPushStore,
+    ) -> Result<Self, WorktreeCliError> {
+        let origin = origin_of(endpoint)
+            .filter(|o| o.scheme == "ssh")
+            .ok_or_else(|| WorktreeCliError::CommandFailed("invalid verified SSH route".into()))?;
+        let port = origin.port.unwrap_or(22);
+        let fingerprints = pins
+            .for_authority(&format!("{}:{port}", origin.host))
+            .ok_or_else(|| {
+                WorktreeCliError::CommandFailed(
+                    "no SSH host-key pins for the verified host and port".into(),
+                )
+            })?;
+        Ok(Self::Verified(VerifiedCredential {
+            endpoint: endpoint.into(),
+            credential: Box::new(Self::SshKey(key.into())),
+            check: AttemptCheck::Ssh {
+                host: origin.host,
+                fingerprints: fingerprints.to_vec(),
+                verify_store,
+            },
+        }))
+    }
+
+    fn verify_attempt(
+        &self,
+        endpoint: &str,
+        deadline: Option<FetchDeadline>,
+        control: Option<&OperationControl>,
+    ) -> Result<(), git2::Error> {
+        let Self::Verified(verified) = self else {
+            return Ok(());
+        };
+        if verified.endpoint != endpoint {
+            return Err(policy_error("Git route does not match verified endpoint"));
+        }
+        let mut budget = Duration::from_secs(10);
+        if let Some(deadline) = deadline {
+            deadline.check_git()?;
+            budget = budget.min(deadline.remaining());
+        }
+        if let Some(control) = control {
+            control.check()?;
+            budget = budget.min(control.deadline.saturating_duration_since(Instant::now()));
+        }
+        match &verified.check {
+            AttemptCheck::Local => {}
+            AttemptCheck::Provider {
+                binding,
+                read,
+                ca,
+                shared_write_token,
+            } => {
+                crate::provider::verify_git_repository(
+                    binding,
+                    read.git_token.clone(),
+                    read.auth_scheme,
+                    ca.as_deref(),
+                    budget,
+                    *shared_write_token,
+                    control,
+                )?;
+            }
+            AttemptCheck::Ssh { verify_store, .. } => {
+                verify_store().map_err(|_| {
+                    policy_error("verified SSH checkout or store no longer matches")
+                })?;
+            }
+        }
+        if let Some(deadline) = deadline {
+            deadline.check_git()?;
+        }
+        if let Some(control) = control {
+            control.check()?;
+        }
+        Ok(())
+    }
+
     /// A project token; empty means a public or local remote.
     pub fn from_token(token: &str, auth_scheme: Option<crate::types::GitAuthScheme>) -> Self {
         if token.is_empty() {
@@ -110,6 +270,7 @@ impl std::fmt::Debug for Credential {
             Credential::None => "Credential::None",
             Credential::Token { .. } => "Credential::Token(<redacted>)",
             Credential::SshKey(_) => "Credential::SshKey(<redacted>)",
+            Credential::Verified(_) => "Credential::Verified(<redacted>)",
         })
     }
 }
@@ -168,6 +329,7 @@ pub fn init_libgit2() {
                 .expect("libgit2 server timeout");
         }
         libgit2_sys::init();
+        https::register();
         // SAFETY: as above; git2 0.21 has no wrapper for this option, which
         // takes a single `int`.
         let status = unsafe {
@@ -362,6 +524,7 @@ fn credential_callback<'a>(
                 secret_requests.set(secret_requests.get() + 1);
                 Cred::userpass_plaintext(auth_scheme.git_username(), token)
             }
+            Credential::Verified(_) => Err(auth_error(class, "unsupported nested Git credential")),
             Credential::SshKey(key) => {
                 if expected.scheme != "ssh" {
                     return Err(auth_error(
@@ -697,17 +860,86 @@ fn anonymous_remote<'r>(repo: &'r Repository, url: &str) -> Result<git2::Remote<
     Ok(remote)
 }
 
-fn certificate_check(
-    cert: &git2::cert::Cert<'_>,
-    _host: &str,
-) -> Result<CertificateCheckStatus, git2::Error> {
-    if cert.as_hostkey().is_some() {
-        // SSH host keys are accepted without known_hosts verification.
-        Ok(CertificateCheckStatus::CertificateOk)
-    } else {
+/// Install route-bound credential and certificate callbacks for one attempt.
+fn transport_callbacks<'a>(
+    url: &'a str,
+    credential: &'a Credential,
+    secret_requests: &'a Cell<u32>,
+    username_requests: &'a Cell<u32>,
+    host_checked: &'a Cell<bool>,
+    deadline: Option<FetchDeadline>,
+    control: Option<&'a OperationControl>,
+) -> RemoteCallbacks<'a> {
+    let (secret, verified) = match credential {
+        Credential::Verified(verified) => (verified.credential.as_ref(), Some(verified)),
+        _ => (credential, None),
+    };
+    let mut credentials =
+        credential_callback(origin_of(url), secret, secret_requests, username_requests);
+    let mut callbacks = RemoteCallbacks::new();
+    callbacks.credentials(move |callback_url, user, allowed| {
+        if let Some(control) = control {
+            control.check()?;
+        }
+        if let Some(deadline) = deadline {
+            deadline.check_git()?;
+        }
+        if let Some(verified) = verified {
+            // HTTP callback formatting can include a default port. Compare parsed URLs
+            // as well as exact strings (the latter admits the derived scp form).
+            if callback_url != verified.endpoint
+                && !matches!((url::Url::parse(callback_url), url::Url::parse(&verified.endpoint)),
+                    (Ok(actual), Ok(expected)) if actual == expected)
+            {
+                return Err(policy_error(
+                    "credentials withheld: Git callback route changed",
+                ));
+            }
+        }
+        if matches!(secret, Credential::SshKey(_)) && !host_checked.get() {
+            return Err(auth_error(
+                ErrorClass::Ssh,
+                "SSH host key has not been verified",
+            ));
+        }
+        credentials(callback_url, user, allowed)
+    });
+    callbacks.certificate_check(move |cert, host| {
+        if let Some(control) = control {
+            control.check()?;
+        }
+        if let Some(deadline) = deadline {
+            deadline.check_git()?;
+        }
+        if let Some(hostkey) = cert.as_hostkey() {
+            host_checked.set(false);
+            if let Some(AttemptCheck::Ssh {
+                host: expected,
+                fingerprints,
+                ..
+            }) = verified.map(|v| &v.check)
+            {
+                if host
+                    .trim_matches(['[', ']'])
+                    .eq_ignore_ascii_case(expected.trim_matches(['[', ']']))
+                    && hostkey
+                        .hash_sha256()
+                        .is_some_and(|hash| fingerprints.contains(hash))
+                {
+                    host_checked.set(true);
+                    return Ok(CertificateCheckStatus::CertificateOk);
+                }
+            }
+            return Err(git2::Error::new(
+                ErrorCode::Certificate,
+                ErrorClass::Ssh,
+                "SSH host key does not match a pin for the verified host and port",
+            ));
+        }
         // x509: libgit2's own verification decides.
         Ok(CertificateCheckStatus::CertificatePassthrough)
-    }
+    });
+    callbacks
 }
 
 /// Refresh an idle local default without discarding local commits or changing
@@ -871,31 +1103,16 @@ fn fetch_once(
     let origin = origin_of(url);
     let secret_requests = Cell::new(0);
     let username_requests = Cell::new(0);
-    let mut callbacks = RemoteCallbacks::new();
-    let mut credentials = credential_callback(
-        origin.clone(),
+    let host_checked = Cell::new(false);
+    let mut callbacks = transport_callbacks(
+        url,
         credential,
         &secret_requests,
         &username_requests,
+        &host_checked,
+        deadline,
+        control,
     );
-    callbacks.credentials(move |url, user, allowed| {
-        if let Some(control) = control {
-            control.check()?;
-        }
-        if let Some(deadline) = deadline {
-            deadline.check_git()?;
-        }
-        credentials(url, user, allowed)
-    });
-    callbacks.certificate_check(move |cert, host| {
-        if let Some(control) = control {
-            control.check()?;
-        }
-        if let Some(deadline) = deadline {
-            deadline.check_git()?;
-        }
-        certificate_check(cert, host)
-    });
     let mut high_water = 0;
     callbacks.transfer_progress(move |stats| {
         if let Some(percent) = transfer_percent(
@@ -929,8 +1146,13 @@ fn fetch_once(
         .prune(FetchPrune::On)
         .download_tags(tags)
         .follow_redirects(RemoteRedirect::Initial);
-    let mut remote = anonymous_remote(repo, url)?;
-    remote.fetch(refspecs, Some(&mut options), Some("unc: fetch"))?;
+    anonymous_remote(repo, url)?;
+    let remote = https::run(url, credential, deadline, control, |transport_url| {
+        let mut remote = anonymous_remote(repo, transport_url)?;
+        credential.verify_attempt(url, deadline, control)?;
+        remote.fetch(refspecs, Some(&mut options), Some("unc: fetch"))?;
+        Ok(remote)
+    })?;
     if let Some(control) = control {
         control.check()?;
     }
@@ -1527,33 +1749,6 @@ fn ensure_mergeable(
     })
 }
 
-/// Push `refs/heads/<branch>` to an explicit SSH URL with an in-memory key.
-/// `repo::push_branch_ssh` derives the production `git@host:path.git` URL.
-#[allow(clippy::too_many_arguments)]
-pub fn push_branch_ssh_url(
-    bare_path: &Path,
-    ssh_url: &str,
-    private_key: &str,
-    branch: &str,
-    pin: Option<PushPin>,
-    expected_remote_head_sha: Option<&str>,
-    already_landed_proof_sha: Option<&str>,
-    policy: RetryPolicy,
-) -> Attempted<String> {
-    let credential = Credential::SshKey(private_key.into());
-    push(
-        bare_path,
-        ssh_url,
-        &credential,
-        branch,
-        pin,
-        expected_remote_head_sha,
-        already_landed_proof_sha,
-        None,
-        policy,
-    )
-}
-
 /// The remote's current `refs/heads/<branch>`, or `None` when the branch does
 /// not exist there. Lists the remote's advertised refs in-process with the
 /// same origin-bound credential as a push; writes no refs.
@@ -1587,19 +1782,16 @@ pub fn remote_branch_head(
         let origin = origin_of(url);
         let secret_requests = Cell::new(0);
         let username_requests = Cell::new(0);
-        let mut callbacks = RemoteCallbacks::new();
-        callbacks.credentials(credential_callback(
-            origin.clone(),
+        let host_checked = Cell::new(false);
+        let mut callbacks = transport_callbacks(
+            url,
             credential,
             &secret_requests,
             &username_requests,
-        ));
-        callbacks.certificate_check(move |cert, host| {
-            if let Some(deadline) = deadline {
-                deadline.check_git()?;
-            }
-            certificate_check(cert, host)
-        });
+            &host_checked,
+            deadline,
+            None,
+        );
         callbacks.sideband_progress(move |_| deadline.is_none_or(FetchDeadline::active));
         callbacks.transfer_progress(move |_| deadline.is_none_or(FetchDeadline::active));
 
@@ -1608,15 +1800,19 @@ pub fn remote_branch_head(
         if let Some(proxy) = proxy.as_deref() {
             proxy_options.url(proxy);
         }
-        let mut remote = anonymous_remote(&repo, url)?;
-        let connection =
-            remote.connect_auth(git2::Direction::Push, Some(callbacks), Some(proxy_options))?;
-        let head = connection
-            .list()?
-            .iter()
-            .find(|head| head.name() == refname)
-            .map(|head| head.oid());
-        Ok(head)
+        anonymous_remote(&repo, url)?;
+        https::run(url, credential, deadline, None, |transport_url| {
+            let mut remote = anonymous_remote(&repo, transport_url)?;
+            credential.verify_attempt(url, deadline, None)?;
+            let connection =
+                remote.connect_auth(git2::Direction::Push, Some(callbacks), Some(proxy_options))?;
+            let head = connection
+                .list()?
+                .iter()
+                .find(|head| head.name() == refname)
+                .map(|head| head.oid());
+            Ok(head)
+        })
     })
 }
 
@@ -1740,7 +1936,7 @@ fn push(
         }
     }
     if let Err(error) = fetched.result {
-        if merge_check_base.is_some() {
+        if merge_check_base.is_some() || matches!(credential, Credential::Verified(_)) {
             return Attempted {
                 result: Err(error),
                 attempts: fetched.attempts,
@@ -1796,19 +1992,16 @@ fn push(
         let secret_requests = Cell::new(0);
         let username_requests = Cell::new(0);
         let rejection: RefCell<Option<String>> = RefCell::new(None);
-        let mut callbacks = RemoteCallbacks::new();
-        callbacks.credentials(credential_callback(
-            origin.clone(),
+        let host_checked = Cell::new(false);
+        let mut callbacks = transport_callbacks(
+            url,
             credential,
             &secret_requests,
             &username_requests,
-        ));
-        callbacks.certificate_check(move |cert, host| {
-            if let Some(deadline) = deadline {
-                deadline.check_git()?;
-            }
-            certificate_check(cert, host)
-        });
+            &host_checked,
+            deadline,
+            None,
+        );
         callbacks.sideband_progress(move |_| deadline.is_none_or(FetchDeadline::active));
         callbacks.transfer_progress(move |_| deadline.is_none_or(FetchDeadline::active));
 
@@ -1909,8 +2102,12 @@ fn push(
             .remote_callbacks(callbacks)
             .proxy_options(proxy_options)
             .follow_redirects(RemoteRedirect::Initial);
-        let mut remote = anonymous_remote(&repo, url)?;
-        remote.push(&[format!("+{local_ref}:{local_ref}")], Some(&mut options))?;
+        anonymous_remote(&repo, url)?;
+        https::run(url, credential, deadline, None, |transport_url| {
+            let mut remote = anonymous_remote(&repo, transport_url)?;
+            credential.verify_attempt(url, deadline, None)?;
+            remote.push(&[format!("+{local_ref}:{local_ref}")], Some(&mut options))
+        })?;
         drop(options);
         if let Some(message) = rejection.borrow_mut().take() {
             return Err(policy_error(&message));

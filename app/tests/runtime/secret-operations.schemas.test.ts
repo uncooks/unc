@@ -388,6 +388,12 @@ function providerCommand(op: ProviderOperation) {
   } as const;
 }
 
+const gitHubOwner = {
+  provider: "github",
+  forgeOrigin: "https://github.com",
+  repositoryId: "42",
+} as const;
+
 describe("secret-consuming runtime operation schemas", () => {
   it("decodes v31 failure diagnostics and FetchRepo warnings without dropping typed facts", () => {
     const error = {
@@ -760,6 +766,7 @@ describe("secret-consuming runtime operation schemas", () => {
           gitConfig: {
             authScheme: token == null ? null : "github_token",
             repoUrl: "https://github.com/o/r",
+            verifiedOwner: gitHubOwner,
             gitToken: token,
             worktree: { type: "Detached", parentBranch: "main" },
           },
@@ -768,6 +775,7 @@ describe("secret-consuming runtime operation schemas", () => {
               authScheme: token == null ? null : "github_token",
               dirName: "linked",
               repoUrl: "https://github.com/o/linked",
+              verifiedOwner: { ...gitHubOwner, repositoryId: "43" },
               defaultBranch: "main",
               gitToken: token,
             },
@@ -791,6 +799,7 @@ describe("secret-consuming runtime operation schemas", () => {
             type,
             agentId: "1",
             repoUrl: "https://github.com/o/r",
+            verifiedOwner: gitHubOwner,
             gitToken: token,
             authScheme: token == null ? null : "github_token",
             ...fields,

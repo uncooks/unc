@@ -36,8 +36,14 @@ import { NO_CREDENTIAL_MESSAGE } from "@/lib/connection-label";
 import { RepoNotReadyError } from "@/server/git/repo-not-ready";
 import { scaffoldTask, seedCoveringUserChat } from "../helpers/fixtures";
 import type { ScaffoldResult } from "../helpers/fixtures";
+import {
+  FIXTURE_GIT_ROUTE,
+  scaffoldVerifiedGitTask,
+  seedVerifiedGitCoordinator,
+} from "../helpers/verified-git-execution";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import type { TestDb } from "../helpers/db";
+import { installTestCodeTarget } from "../helpers/code-target";
 
 vi.mock("@/server/runtime/connection", async (importOriginal) => {
   const { acceptCommandWithAck, checkedCommandWithAckMock } =
@@ -58,7 +64,26 @@ vi.mock("@/server/runtime/commands", async () => {
   );
   return {
     ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand),
+    sendRuntimeCommand: checkedRuntimeCommandMock(async (...args) => {
+      const ack = await acceptRuntimeCommand(...args);
+      const command = args[1];
+      if (command.type !== "ProviderOp" || command.op.type !== "probe") return ack;
+      expect(command).toMatchObject({
+        repoUrl: FIXTURE_GIT_ROUTE.repoUrl,
+        provider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
+      });
+      return {
+        ...ack,
+        result: {
+          ok: true,
+          value: {
+            gitProvider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
+            defaultBranch: "main",
+            repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+          },
+        },
+      };
+    }),
   };
 });
 
@@ -142,6 +167,7 @@ async function setupRestedConversation(
     coordinatorState?: "unknown" | "errored" | "idle";
     terminalStopState?: "pending" | "succeeded" | "none";
     closureCause?: "conversation" | "user";
+    withGit?: boolean;
   },
 ): Promise<ScaffoldResult> {
   const requestedStatus = opts?.taskStatus ?? "completed";
@@ -150,6 +176,7 @@ async function setupRestedConversation(
     taskStatus: requestedStatus === "completed" ? "running" : requestedStatus,
     coordinatorState: opts?.coordinatorState ?? "unknown",
   });
+  if (opts?.withGit) await seedVerifiedGitCoordinator(db, s);
   const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
   await db
     .update(runtimes)
@@ -265,6 +292,23 @@ async function loadCoordinator(db: TestDb, coordinatorId: number) {
   return must((await db.select().from(agents).where(eq(agents.id, coordinatorId)).limit(1))[0]);
 }
 
+async function installVerifiedCodeTarget(
+  db: TestDb,
+  taskId: string,
+  options?: Parameters<typeof installTestCodeTarget>[2],
+) {
+  const { target } = await installTestCodeTarget(db, taskId, options);
+  const codeTarget = {
+    ...target,
+    repository: {
+      ...target.repository,
+      forgeRepoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+    },
+  };
+  await db.update(tasks).set({ codeTarget }).where(eq(tasks.id, taskId));
+  return codeTarget;
+}
+
 async function runtimeWakeEffects(taskId: string) {
   return db
     .select()
@@ -281,7 +325,7 @@ describe("reopenConversationalTaskForAgent", () => {
   ] as const)(
     "reopens a Code %s conversation on a unique branch with a durable fresh-base wake (template=%s)",
     async (kind, template) => {
-      const s = await setupRestedConversation(db);
+      const s = await setupRestedConversation(db, { withGit: true });
       await db
         .update(projects)
         .set({ branchNameTemplate: template })
@@ -888,6 +932,7 @@ describe("reopenConversationalTaskForAgent", () => {
     const s = await setupRestedConversation(db, {
       taskStatus: "running",
       coordinatorState: "errored",
+      withGit: true,
     });
     await db.insert(projectMembers).values({
       id: ulid(),
@@ -899,7 +944,7 @@ describe("reopenConversationalTaskForAgent", () => {
     });
     const coord = await loadCoordinator(db, s.coordinator.id);
     if (!coord.runtimeId) throw new Error("Missing conversation runtime");
-    await installTestCodeTarget(db, s.taskId, { remoteHeadSha: "b".repeat(40), epoch: 3 });
+    await installVerifiedCodeTarget(db, s.taskId, { remoteHeadSha: "b".repeat(40), epoch: 3 });
     const session = registerStubRuntimeSocket(coord.runtimeId, HOST_RUNTIME_CAPABILITIES);
     await connectTestRuntime(db, coord.runtimeId, { session });
     if (path === "coordinator role drift") {
@@ -984,10 +1029,11 @@ describe("reopenConversationalTaskForAgent", () => {
     const s = await setupRestedConversation(db, {
       taskStatus: "running",
       coordinatorState: "errored",
+      withGit: true,
     });
     const coord = await loadCoordinator(db, s.coordinator.id);
     if (!coord.runtimeId) throw new Error("Missing conversation runtime");
-    const { target } = await installTestCodeTarget(db, s.taskId);
+    const target = await installVerifiedCodeTarget(db, s.taskId);
     const capabilities = HOST_RUNTIME_CAPABILITIES;
     const session = registerStubRuntimeSocket(coord.runtimeId, capabilities);
     await connectTestRuntime(db, coord.runtimeId, { session });
@@ -1330,7 +1376,7 @@ describe("maybeReopenCoordinatorForFollowup routes conversational tasks", () => 
 
 describe("finite goal-child follow-up", () => {
   it("reopens a closed child through its fresh wake without changing the local parent namespace", async () => {
-    const s = await setupRestedConversation(db, { closureCause: "user" });
+    const s = await setupRestedConversation(db, { closureCause: "user", withGit: true });
     const { createTaskWithLifecycle } = await import("@/server/task-state/create");
     const { withTaskExecutionPolicy } = await import("@/lib/task-policy");
     const goalId = ulid();
@@ -1404,7 +1450,6 @@ describe("reopenCompletedTaskForAgent refuses conversational tasks", () => {
   });
 });
 
-import { installTestCodeTarget } from "../helpers/code-target";
 import { registerStubRuntimeSocket } from "@/server/runtime/connection";
 import { HOST_RUNTIME_CAPABILITIES } from "@/server/runtime/protocol";
 import { ensureQueuedInputOwner } from "@/server/engine/spawn-repair";
@@ -1436,6 +1481,7 @@ describe("trigger-head recovery Archive and human follow-up", () => {
       const expectedAdoptSha = (initialRefusal ? "a" : "b").repeat(40);
       const s = await setupRestedConversation(db, {
         taskStatus: recovery ? "running" : "completed",
+        withGit: true,
       });
       if (finite)
         await updateTaskPolicy(db, s.taskId, { kind: "regular", deliveryCode: "not_required" });
@@ -1443,7 +1489,7 @@ describe("trigger-head recovery Archive and human follow-up", () => {
       const runtimeId = coordinator.runtimeId;
       if (!runtimeId) throw new Error("Missing conversation runtime");
       registerStubRuntimeSocket(runtimeId, HOST_RUNTIME_CAPABILITIES);
-      await installTestCodeTarget(db, s.taskId, {
+      await installVerifiedCodeTarget(db, s.taskId, {
         refusedAt: recovery && !initialRefusal ? new Date() : null,
         remoteHeadSha: initialRefusal ? null : "b".repeat(40),
         epoch: 3,
@@ -1715,7 +1761,7 @@ describe("trigger-head recovery Archive and human follow-up", () => {
     const { runEffectSweep } = await import("@/server/task-state/effects/dispatcher");
     const { terminalTeardownBackfillKey } =
       await import("@/server/engine/terminal-teardown-backfill");
-    const s = await scaffoldTask(db, { withWorker: false });
+    const s = await scaffoldVerifiedGitTask(db, { withWorker: false });
     const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
     registerStubRuntimeSocket(runtimeId, HOST_RUNTIME_CAPABILITIES);
     await connectTestRuntime(db, runtimeId);
@@ -1742,7 +1788,7 @@ describe("trigger-head recovery Archive and human follow-up", () => {
       )
       .returning({ id: agents.id });
     const tail = String(must(owners.at(-1)).id);
-    await installTestCodeTarget(db, s.taskId, { refusedAt: new Date(), epoch: 3 });
+    await installVerifiedCodeTarget(db, s.taskId, { refusedAt: new Date(), epoch: 3 });
     await db.transaction((tx) =>
       claimTaskCloseTransition(tx, s.taskId, {
         status: "cancelled",
@@ -1826,7 +1872,7 @@ describe("trigger-head recovery Archive and human follow-up", () => {
   it.each(["target human", "ordinary human", "target provider", "target automatic"] as const)(
     "reopens only an exact witnessed human recovery cancellation: %s",
     async (scenario) => {
-      const s = await scaffoldTask(db, {
+      const s = await scaffoldVerifiedGitTask(db, {
         taskStatus: "running",
         withWorker: false,
         coordinatorState: "unknown",
@@ -1847,7 +1893,7 @@ describe("trigger-head recovery Archive and human follow-up", () => {
         })
         .where(eq(agents.id, s.coordinator.id));
       if (scenario !== "ordinary human")
-        await installTestCodeTarget(db, s.taskId, { refusedAt: new Date(), epoch: 3 });
+        await installVerifiedCodeTarget(db, s.taskId, { refusedAt: new Date(), epoch: 3 });
       if (scenario === "target provider" || scenario === "target automatic") {
         const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
         if (!state) throw new Error("Missing lifecycle");

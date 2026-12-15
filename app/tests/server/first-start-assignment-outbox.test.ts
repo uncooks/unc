@@ -1,3 +1,4 @@
+import { importExecutionRepoOwner } from "@/server/engine/execution-repo-owner-import";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { insertFixtureCredential } from "../helpers/fixture-authority";
@@ -13,6 +14,7 @@ import {
   pendingAgentInputs,
   projects,
   runtimes,
+  spawnCredentialWitnesses,
   taskChannels,
   taskLabels,
   taskEffects,
@@ -53,6 +55,8 @@ import { getIntegrationProvider } from "@/server/integrations/routing/registry";
 import { setSlackRoutingClientFactory } from "@/server/integrations/slack/routing-provider";
 import { registerStubRuntimeSocket } from "@/server/runtime/connection";
 import { HOST_RUNTIME_CAPABILITIES } from "@/server/runtime/protocol";
+import { runtimeSpawnAttemptFromEffect } from "@/server/task-state/effects/runtime-spawn";
+import * as launch from "@/server/task-state/effective-launch";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { executeCanonicalFirstStart } from "@/server/task-state/seams/first-start";
 import { and, asc, eq } from "drizzle-orm";
@@ -73,6 +77,11 @@ import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtur
 import { seedSlackIntegration, seedSlackTaskChannel } from "../helpers/slack";
 import { runSlackCoreJobPass } from "../helpers/slack-core";
 import { readTaskStatus } from "../helpers/task-lifecycle";
+import {
+  FIXTURE_GIT_ROUTE,
+  scaffoldVerifiedGitTask,
+  seedVerifiedGitCoordinator,
+} from "../helpers/verified-git-execution";
 type DeliveryMock = (
   db: AppDb,
   opts: {
@@ -99,6 +108,7 @@ vi.mock("@/server/engine/plan", { spy: true });
 vi.mock("@/server/task-state/effects/dispatcher", { spy: true });
 vi.mock("@/server/engine/user-signals", { spy: true });
 vi.mock("@/server/engine/delivery", { spy: true });
+vi.mock("@/server/task-state/effective-launch", { spy: true });
 
 type FailurePoint = "mutation" | "effect" | "delivery";
 
@@ -178,7 +188,105 @@ beforeEach(() => {
 });
 
 describe("canonical first-start assignment outbox", () => {
-  it("reuses the committed effective launch across reconnect and rejects capability drift", async () => {
+  it("does not deliver an assignment after an unproven credential reissue", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const errors = vi.spyOn(console, "error");
+    try {
+      const fixture = await scaffoldVerifiedGitTask(db, {
+        taskStatus: "created",
+        coordinatorState: "unknown",
+        withWorker: false,
+      });
+      const { runtimeId } = await createTestRuntime(db, { accountId: fixture.accountId });
+      const [task] = await db.select().from(tasks).where(eq(tasks.id, fixture.taskId));
+      const [coordinator] = await db
+        .select()
+        .from(agents)
+        .where(eq(agents.id, fixture.coordinator.id));
+      if (!task || !coordinator) throw new Error("Missing first-start fixture");
+      hooks.sweep.mockImplementationOnce(async (sweepDb: AppDb) => {
+        const [effect] = await sweepDb
+          .select()
+          .from(taskEffects)
+          .where(and(eq(taskEffects.taskId, task.id), eq(taskEffects.effectKind, "runtime_spawn")));
+        const payload = effect?.payload;
+        if (!effect || typeof payload !== "object" || payload === null || Array.isArray(payload))
+          throw new Error("Missing original spawn effect");
+        const original = runtimeSpawnAttemptFromEffect(effect);
+        const spawnIncarnationId = randomUUID();
+        await sweepDb.transaction(async (tx) => {
+          await tx
+            .update(agents)
+            .set({ turnIncarnationId: spawnIncarnationId })
+            .where(eq(agents.id, coordinator.id));
+          // A spent root does not authorize an arbitrary incarnation. The
+          // exact lifecycle edge for the new incarnation must also exist.
+          await tx.insert(spawnCredentialWitnesses).values({
+            commandId: original.commandId,
+            rootCommandId: original.commandId,
+            effectId: original.effectId,
+            taskId: original.taskId,
+            agentId: original.agentId,
+            runtimeId: original.runtimeId,
+            generation: original.executionGeneration,
+            incarnation: original.spawnIncarnationId,
+            repoExpiries: [
+              { repoUrl: "https://github.com/o/r", expiresAt: new Date(0).toISOString() },
+            ],
+            reissued: true,
+            kind: "start",
+          });
+          await tx
+            .update(taskEffects)
+            .set({
+              spawnIncarnationId,
+              payload: {
+                ...payload,
+                credentialReissueRoot: original.commandId,
+                credentialReissueRepo: "https://github.com/o/r",
+                restartBudget: "charge",
+              },
+            })
+            .where(eq(taskEffects.id, effect.id));
+        });
+        return { claimed: 1 };
+      });
+      await executeCanonicalFirstStart(db, {
+        task,
+        coordinatorRoleId: fixture.coordinatorRoleId,
+        runtimeId,
+        spawnConfig: coordinator.agentConfig,
+        autoResumeOnQuota: false,
+        action: { commandId: randomUUID() },
+        ingress: "browser",
+        existingAgent: coordinator,
+      });
+      await flushBackgroundWork();
+
+      expect(
+        errors.mock.calls.some(
+          ([label, error]) =>
+            label === "[background] first start spawn and assignment:" &&
+            error instanceof Error &&
+            error.message ===
+              "Runtime spawn effect identity changed before ownership was established",
+        ),
+      ).toBe(true);
+      expect(hooks.deliver).not.toHaveBeenCalled();
+      const pending = await db
+        .select()
+        .from(pendingAgentInputs)
+        .where(eq(pendingAgentInputs.taskId, task.id));
+      expect(pending).toHaveLength(1);
+      expect(pending[0]).toMatchObject({ kind: "task_assignment", dispatchClaimedAt: null });
+    } finally {
+      hooks.sweep.mockReset();
+      errors.mockRestore();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("replays a v35 first-start receipt on reconnect without replacing its launch or assignment", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, {
@@ -186,6 +294,27 @@ describe("canonical first-start assignment outbox", () => {
         withWorker: false,
         coordinatorState: "unknown",
       });
+      const legacyRepo = {
+        kind: "git",
+        projectId: s.projectId,
+        repoUrl: "https://github.com/o/r",
+        gitProvider: "github",
+        defaultBranch: "main",
+        readOnly: false,
+      } as const;
+      const verifiedOwner = {
+        provider: "github",
+        forgeOrigin: "https://github.com",
+        repositoryId: "123",
+      } as const;
+      await db.update(projects).set({ forgeRepoId: "123" }).where(eq(projects.id, s.projectId));
+      await db
+        .update(agents)
+        .set({
+          executionProjectId: s.projectId,
+          executionRepo: { ...legacyRepo, effectiveRepoUrl: legacyRepo.repoUrl, verifiedOwner },
+        })
+        .where(eq(agents.id, s.coordinator.id));
       await db.insert(taskChannels).values({
         taskId: s.taskId,
         provider: "fixture",
@@ -223,7 +352,20 @@ describe("canonical first-start assignment outbox", () => {
         existingAgent: coordinator,
       };
       hooks.deliver.mockRejectedValueOnce(new Error("postcommit launch crash"));
-      await expect(executeCanonicalFirstStart(db, input)).resolves.toMatchObject({ spawned: true });
+      const realLaunch = await vi.importActual<typeof launch>(
+        "@/server/task-state/effective-launch",
+      );
+      vi.mocked(launch.resolveEffectiveFirstStartLaunchSpec).mockImplementationOnce(
+        async (input) => ({
+          ...(await realLaunch.resolveEffectiveFirstStartLaunchSpec(input)),
+          runtimeProtocolVersion: 35,
+        }),
+      );
+      await expect(executeCanonicalFirstStart(db, input)).resolves.toMatchObject({
+        agentId: coordinator.id,
+        spawned: true,
+        replayed: false,
+      });
       await flushBackgroundWork();
       const [storedState] = await db
         .select({ revision: taskStates.lifecycleVersion })
@@ -256,6 +398,7 @@ describe("canonical first-start assignment outbox", () => {
       expect(effect?.payload).toMatchObject({
         effectiveLaunch: {
           version: 1,
+          runtimeProtocolVersion: 35,
           runtimeId,
           handshakeConnectionId: "connection-a",
           handshakeConnectionSeq: 1,
@@ -264,18 +407,80 @@ describe("canonical first-start assignment outbox", () => {
           effort: "medium",
         },
       });
+      const getReceipt = () =>
+        db
+          .select()
+          .from(events)
+          .where(
+            and(
+              eq(events.taskId, s.taskId),
+              eq(events.dedupeKey, `task-first-start:${input.action.commandId}`),
+            ),
+          );
+      const getAssignments = () =>
+        db
+          .select({ id: events.id, payload: events.payload })
+          .from(events)
+          .where(and(eq(events.taskId, s.taskId), eq(events.eventType, "SystemInput")));
+      const receipt = await getReceipt();
+      const assignment = await getAssignments();
+      expect(receipt).toHaveLength(1);
 
       await db
         .update(runtimes)
         .set({ activeConnectionId: "connection-b", activeConnectionSeq: 2 })
         .where(eq(runtimes.id, runtimeId));
+      const bucket = "github.com-o-r";
+      const worktreePath = `/repos/worktrees/${bucket}/${coordinator.id}`;
+      const [parked] = await db
+        .update(agents)
+        .set({
+          executionRepo: legacyRepo,
+          worktreePath,
+          pid: null,
+        })
+        .where(eq(agents.id, coordinator.id))
+        .returning();
+      if (!parked) throw new Error("Missing parked coordinator");
+      // Current forge identity is not part of the retained command receipt.
+      await db.update(projects).set({ forgeRepoId: "456" }).where(eq(projects.id, s.projectId));
       const [startedTask] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
       if (!startedTask) throw new Error("started task missing");
       await expect(
         executeCanonicalFirstStart(db, { ...input, task: startedTask }),
-      ).resolves.toMatchObject({ replayed: true });
+      ).resolves.toMatchObject({ agentId: coordinator.id, replayed: true });
 
       await flushBackgroundWork();
+      expect(await getReceipt()).toEqual(receipt);
+      expect(await getAssignments()).toEqual(assignment);
+      expect(await db.select().from(taskEffects).where(eq(taskEffects.taskId, s.taskId))).toEqual([
+        effect,
+      ]);
+      expect(hooks.sentPayloads).toEqual([assignmentPayload.text]);
+
+      await expect(
+        importExecutionRepoOwner(db, {
+          runtimeId,
+          taskId: s.taskId,
+          agentId: coordinator.id,
+          executionGeneration: parked.executionGeneration,
+          spawnIncarnationId: parked.turnIncarnationId,
+          worktreePath,
+          volume: {
+            bucket,
+            repoUrl: legacyRepo.repoUrl,
+            originUrl: legacyRepo.repoUrl,
+            ...verifiedOwner,
+            worktreePaths: [worktreePath],
+          },
+        }),
+      ).resolves.toBe("imported");
+      await expect(
+        executeCanonicalFirstStart(db, { ...input, task: startedTask }),
+      ).resolves.toMatchObject({ agentId: coordinator.id, replayed: true });
+      await flushBackgroundWork();
+      expect(hooks.sentPayloads).toEqual([assignmentPayload.text]);
+
       await db
         .update(runtimes)
         .set({
@@ -314,7 +519,7 @@ describe("canonical first-start assignment outbox", () => {
     async (failurePoint) => {
       const { db, pglite } = await createTestDatabase();
       try {
-        const s = await scaffoldTask(db, {
+        const s = await scaffoldVerifiedGitTask(db, {
           taskStatus: "created",
           withWorker: false,
           coordinatorState: "unknown",
@@ -515,7 +720,7 @@ describe("canonical first-start assignment outbox", () => {
 it("rolls back first-start admission when worker precreation fails", async () => {
   const { db, pglite } = await createTestDatabase();
   try {
-    const s = await scaffoldTask(db, {
+    const s = await scaffoldVerifiedGitTask(db, {
       taskStatus: "created",
       withWorker: false,
       coordinatorState: "unknown",
@@ -553,7 +758,7 @@ it.each([false, true])(
     const { db, pglite } = await createTestDatabase();
     try {
       registerFixtureProvider();
-      const s = await scaffoldTask(db, {
+      const s = await scaffoldVerifiedGitTask(db, {
         taskStatus: "created",
         withWorker: false,
         coordinatorState: "unknown",
@@ -740,11 +945,16 @@ it.each([
           resultRequirement: "optional",
           requirePlanApproval: false,
         });
+        await db
+          .update(projects)
+          .set({ gitProvider: provider, repoUrl: `https://${host}/acme/api`, forgeRepoId: "7" })
+          .where(eq(projects.id, s.projectId));
+      } else {
+        await seedVerifiedGitCoordinator(db, s, {
+          repoUrl: `https://${host}/acme/api`,
+          verifiedOwner: { provider, forgeOrigin: `https://${host}`, repositoryId: "7" },
+        });
       }
-      await db
-        .update(projects)
-        .set({ gitProvider: provider, repoUrl: `https://${host}/acme/api`, forgeRepoId: "7" })
-        .where(eq(projects.id, s.projectId));
       await db
         .insert(credentialAccounts)
         .values({ id: randomUUID(), providerId: provider, accountId: "1", userId: s.userId });
@@ -900,7 +1110,7 @@ it("rechecks a code target added during prelaunch under the first-start task loc
   const originalPrompt = lifecycle.buildCoordinatorInitialPrompt;
   const prompt = vi.spyOn(lifecycle, "buildCoordinatorInitialPrompt");
   try {
-    const s = await scaffoldTask(db, {
+    const s = await scaffoldVerifiedGitTask(db, {
       taskStatus: "created",
       withWorker: false,
       coordinatorState: "unknown",
@@ -966,7 +1176,7 @@ it.each(["supported", "repointed", "read-only"] as const)(
   async (scenario) => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, {
+      const s = await scaffoldVerifiedGitTask(db, {
         taskStatus: "created",
         withWorker: false,
         coordinatorState: "unknown",
@@ -1071,7 +1281,10 @@ it.each([true, false])(
       });
       await db
         .update(projects)
-        .set({ branchNameTemplate: "{label}/{number}-{channel}-{slug}" })
+        .set({
+          branchNameTemplate: "{label}/{number}-{channel}-{slug}",
+          forgeRepoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+        })
         .where(eq(projects.id, s.projectId));
       if (labeled) {
         const labelId = randomUUID();
@@ -1109,7 +1322,17 @@ it.each([true, false])(
       await flushBackgroundWork();
       const expected = labeled ? "feature-work/7-45-login" : "unc/7-login";
       const started = await db.select().from(agents).where(eq(agents.taskId, taskId));
-      expect(started).toMatchObject([{ wireName: "coordinator", branchName: expected }]);
+      expect(started).toMatchObject([
+        {
+          wireName: "coordinator",
+          branchName: expected,
+          executionRepo: {
+            kind: "git",
+            effectiveRepoUrl: FIXTURE_GIT_ROUTE.repoUrl,
+            verifiedOwner: FIXTURE_GIT_ROUTE.verifiedOwner,
+          },
+        },
+      ]);
       expect(started[0]?.promptSnapshot).toContain("Current branch: " + expected + "\n");
     } finally {
       await destroyTestDatabase(pglite);

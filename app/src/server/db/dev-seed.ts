@@ -4,7 +4,7 @@ import { seedMemoryStageFixtures, seedMemoryApplicationFixture } from "./dev-see
 import { seedIntegrationDeliveryShowcase } from "./dev-seed/integration-delivery";
 import { raiseMemorySeqCounter } from "@/server/engine/memory/seq";
 import { runtimeAuthorityGates } from "./schema";
-import { gitTokenBinding, computeLast4, sealSecret } from "@/lib/sealed-secret";
+import { gitTransportTokenBinding, computeLast4, sealSecret } from "@/lib/sealed-secret";
 
 import { putSealedSecret, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { LocalKbsBroker, brokerFor } from "@/server/kbs/key-broker";
@@ -553,7 +553,12 @@ async function seedProject(
       scope: "project",
       scopeId: projectId,
       name: SECRET_NAMES.gitToken,
-      envelope: await sealSecret(key.publicKey, key.kid, token, gitTokenBinding(spec.repoUrl)),
+      envelope: await sealSecret(
+        key.publicKey,
+        key.kid,
+        token,
+        gitTransportTokenBinding(spec.repoUrl),
+      ),
       last4: computeLast4(token),
     });
   });
