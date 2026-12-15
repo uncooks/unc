@@ -229,16 +229,28 @@ interface SshAdmission {
   expectedRoute?: Pick<SshRoute, "remoteId" | "repoUrl">;
 }
 
+type SshProject = Pick<
+  ProjectRow,
+  "id" | "accountId" | "repoUrl" | "gitProvider" | "defaultBranch" | "forgeRepoId"
+>;
+type SshTask = Pick<TaskRow, "id" | "projectId" | "remoteId">;
+
 /** Router preflight; push admission rechecks the route under the project and task locks. */
 export async function readSshPushRoute(
   db: AppDbOrTx,
-  project: Pick<
-    ProjectRow,
-    "id" | "accountId" | "repoUrl" | "gitProvider" | "defaultBranch" | "forgeRepoId"
-  >,
-  task: Pick<TaskRow, "id" | "projectId" | "remoteId">,
-  lock?: "share" | "nowait",
+  project: SshProject,
+  task: SshTask,
 ): Promise<SshRoute | null> {
+  const route = await readSshPushIdentityRoute(db, project, task);
+  return route && !route.conflicted ? route : null;
+}
+
+async function readSshPushIdentityRoute(
+  db: AppDbOrTx,
+  project: SshProject,
+  task: SshTask,
+  lock?: "share" | "nowait",
+): Promise<(SshRoute & { conflicted: boolean }) | null> {
   if (task.projectId !== project.id) return null;
   if (task.remoteId !== null) {
     const remote = await readTaskPinnedRepository(
@@ -250,9 +262,9 @@ export async function readSshPushRoute(
       },
       { lock },
     );
-    if (!remote || remote.id !== task.remoteId || remote.repositoryConflictRevision !== null)
-      return null;
+    if (!remote || remote.id !== task.remoteId) return null;
     return {
+      conflicted: remote.repositoryConflictRevision !== null,
       remoteId: remote.id,
       origin: remote.origin,
       repoUrl: remote.repoUrl,
@@ -268,6 +280,7 @@ export async function readSshPushRoute(
     .limit(1);
   if (history || !project.repoUrl || !project.gitProvider || !project.defaultBranch) return null;
   return {
+    conflicted: false,
     remoteId: null,
     origin: null,
     repoUrl: project.repoUrl,
@@ -329,6 +342,7 @@ async function sshPushOwnerMatches(
   lock: boolean,
   options: {
     historical?: true;
+    failedSshSettlement?: true;
     sentExecution?: SshPushExecution;
     nonWaiting?: true;
     admission?: SshAdmission;
@@ -378,7 +392,7 @@ async function sshPushOwnerMatches(
     return false;
   if (options.historical) return true;
   if (
-    codeTargetPushBlockedReason(task) ||
+    (!options.failedSshSettlement && codeTargetPushBlockedReason(task)) ||
     (task.codeTarget === null && row.codeTargetEpoch !== null)
   )
     return false;
@@ -389,13 +403,18 @@ async function sshPushOwnerMatches(
     .limit(1);
   const [project] = lock ? await projectQuery.for("share", lockOptions) : await projectQuery;
   if (!project) return false;
-  const route = await readSshPushRoute(
+  const route = await readSshPushIdentityRoute(
     db,
     project,
     task,
     lock && options.nonWaiting ? "nowait" : lock ? "share" : undefined,
   );
-  if (!route || route.gitProvider !== row.gitProvider) return false;
+  if (
+    !route ||
+    route.gitProvider !== row.gitProvider ||
+    (!options.failedSshSettlement && route.conflicted)
+  )
+    return false;
   if (
     route.remoteId === null
       ? route.repoUrl !== row.repoUrl ||
@@ -407,6 +426,8 @@ async function sshPushOwnerMatches(
         !matchesRepositoryRoute({ ...route, origin: route.origin }, row)
   )
     return false;
+  // A refused write still belongs to this checkout even if the current policy blocks another push.
+  if (options.failedSshSettlement) return true;
   const admission = options.admission;
   if (
     admission &&
@@ -704,7 +725,7 @@ export async function gitPushOwnerMatches(
   db: AppDbOrTx,
   row: SshPushRow & Pick<GitPushRequestRow, "origin">,
   lock: boolean,
-  options?: { historical?: true; sentExecution?: SshPushExecution },
+  options?: { historical?: true; failedSshSettlement?: true; sentExecution?: SshPushExecution },
 ): Promise<boolean> {
   if (row.origin === "ssh") return sshPushOwnerMatches(db, row, lock, options);
   if (!(await pushRepositoryMatches(db, row, lock))) return false;
@@ -2251,8 +2272,12 @@ export async function deferUntilGitPushSettles(
  * Call it inside the transaction that writes on its answer: it locks the
  * project and coordinator rows.
  */
-async function isCurrentOwner(db: AppDbOrTx, row: GitPushRequestRow): Promise<boolean> {
-  if (!(await gitPushOwnerMatches(db, row, true))) return false;
+async function isCurrentOwner(
+  db: AppDbOrTx,
+  row: GitPushRequestRow,
+  options?: { failedSshSettlement?: true },
+): Promise<boolean> {
+  if (!(await gitPushOwnerMatches(db, row, true, options))) return false;
   const [newer] = await db
     .select({ id: gitPushRequests.id })
     .from(gitPushRequests)
@@ -2266,6 +2291,12 @@ async function isCurrentOwner(db: AppDbOrTx, row: GitPushRequestRow): Promise<bo
     .orderBy(desc(gitPushRequests.createdAt))
     .limit(1);
   return !newer;
+}
+
+function failedSshSettlement(row: GitPushRequestRow) {
+  return row.origin === "ssh" && row.state === "failed"
+    ? { failedSshSettlement: true as const }
+    : undefined;
 }
 
 /**
@@ -2320,7 +2351,7 @@ async function recordPushFailedEvent(
           dedupeKey: `git-push:${row.id}`,
           publication: "caller",
         });
-        if (restoreDirty && (await isCurrentOwner(ownerTx, row))) {
+        if (restoreDirty && (await isCurrentOwner(ownerTx, row, failedSshSettlement(row)))) {
           await ownerTx.update(tasks).set({ dirty: true }).where(eq(tasks.id, row.taskId));
         }
         return { value: event.inserted ? event.row : null, sources: [] };
@@ -2355,7 +2386,7 @@ export async function applyGitPushOutcome(
   }
   const ssh = row.origin === "ssh";
   const historical = ssh && row.state === "succeeded" ? { historical: true as const } : undefined;
-  if (!(await gitPushOwnerMatches(db, row, false, historical))) {
+  if (!(await gitPushOwnerMatches(db, row, false, historical ?? failedSshSettlement(row)))) {
     await recordPushFailedEvent(db, row, GIT_PUSH_IGNORED_REASON, false);
     return "obsolete";
   }
@@ -2480,7 +2511,7 @@ export async function handleGitPushEffect(
   if (
     applied === "obsolete" &&
     !(row.origin === "ssh"
-      ? await gitPushOwnerMatches(db, row, false)
+      ? await gitPushOwnerMatches(db, row, false, failedSshSettlement(row))
       : await pushRepositoryMatches(db, row, false))
   ) {
     await recordPushFailedEvent(db, row, GIT_PUSH_IGNORED_REASON, false);

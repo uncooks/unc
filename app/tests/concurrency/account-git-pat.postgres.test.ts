@@ -388,87 +388,106 @@ describePostgres("SSH final permission against repository replacement and signed
     expect(sent.filter((command) => command.type === "GitPushSsh")).toHaveLength(prior ? 1 : 0);
   }
 
-  it("denies a held write after a denied refresh and remembers replacement after observer removal", async () => {
-    const f = await sshFixture();
-    const observer = await createObserver(f, true);
-    const original = await readObserver(observer.integrationId);
-    const push = await admit(f);
-    expect(await drive(f, push.pushId)).toMatchObject({
-      state: "running",
-      sendAttempts: 1,
-      command: null,
-    });
-    await signal(f, {
-      type: "PrePushHookStarted",
-      pushId: push.pushId,
-      branch: "b1",
-      timeoutSecs: 60,
-    });
-
-    // The Rust hook is represented by this explicit pause before requesting permission.
-    const hook = makeGate();
-    const challenge = startPermission(f, push.pushId);
-    const finishHook = (async () => {
-      hook.arrive();
-      await hook.released;
-      return challenge.send();
-    })();
-    try {
-      await hook.reached;
-      patReplacement = true;
-      await expect(refreshGitPat(writer.db, { ...observer, ...original })).rejects.toMatchObject({
-        message: "repository_identity_mismatch",
+  it.each(["current", "stale"] as const)(
+    "restores dirty only for a %s checkout after a held write is denied, and retains the veto after observer removal",
+    async (ownership) => {
+      const f = await sshFixture();
+      const observer = await createObserver(f, true);
+      const original = await readObserver(observer.integrationId);
+      const push = await admit(f);
+      expect(await drive(f, push.pushId)).toMatchObject({
+        state: "running",
+        sendAttempts: 1,
+        command: null,
       });
-      await expectConflict(f);
-      const refreshed = await readObserver(observer.integrationId);
-      expect(refreshed.coverage).toEqual(original.coverage);
-      expect(
-        await seed.db
-          .select({ projectId: accountIntegrationProjects.projectId })
-          .from(accountIntegrationProjects)
-          .where(eq(accountIntegrationProjects.accountIntegrationId, observer.integrationId)),
-      ).toEqual([{ projectId: f.projectId }]);
-      hook.release();
-      expect(await finishHook).toMatchObject({ ack: "completed" });
-      expect(physicalPermissions()).toEqual([
-        {
-          type: "SetGitPushSshPermission",
-          pushId: push.pushId,
-          permissionId: challenge.permissionId,
-          allowed: false,
-        },
-      ]);
+      const readDirty = async () => {
+        const [task] = await env.readCommitted<{ dirty: boolean }>(
+          "SELECT dirty FROM tasks WHERE id = $1",
+          [f.taskId],
+        );
+        return task?.dirty;
+      };
+      expect(await readDirty()).toBe(false);
       await signal(f, {
-        type: "GitPushFinished",
+        type: "PrePushHookStarted",
         pushId: push.pushId,
         branch: "b1",
-        error: "SSH push permission refused",
-        errorClass: "permanent",
+        timeoutSecs: 60,
       });
-      const [settled] = await env.readCommitted<{ state: string; head_sha: string | null }>(
-        "SELECT state, head_sha FROM git_push_requests WHERE id = $1",
-        [push.pushId],
-      );
-      expect(settled).toMatchObject({ state: "failed", head_sha: null });
 
-      await removeGitPat(writer.db, { ...refreshed, ...observer });
-      expect(
-        await seed.db
-          .select()
-          .from(accountIntegrations)
-          .where(eq(accountIntegrations.id, observer.integrationId)),
-      ).toEqual([]);
-      await expectConflict(f);
-      resetRuntimeConnectionsForTests();
-      await connectTestRuntime(seed.db, f.runtimeId, {
-        session: registerStubRuntimeSocket(f.runtimeId),
-      });
-      await expectNoSecondPush(f, push);
-    } finally {
-      hook.release();
-      await Promise.allSettled([finishHook]);
-    }
-  });
+      // The Rust hook is represented by this explicit pause before requesting permission.
+      const hook = makeGate();
+      const challenge = startPermission(f, push.pushId);
+      const finishHook = (async () => {
+        hook.arrive();
+        await hook.released;
+        return challenge.send();
+      })();
+      try {
+        await hook.reached;
+        patReplacement = true;
+        await expect(refreshGitPat(writer.db, { ...observer, ...original })).rejects.toMatchObject({
+          message: "repository_identity_mismatch",
+        });
+        await expectConflict(f);
+        const refreshed = await readObserver(observer.integrationId);
+        expect(refreshed.coverage).toEqual(original.coverage);
+        expect(
+          await seed.db
+            .select({ projectId: accountIntegrationProjects.projectId })
+            .from(accountIntegrationProjects)
+            .where(eq(accountIntegrationProjects.accountIntegrationId, observer.integrationId)),
+        ).toEqual([{ projectId: f.projectId }]);
+        hook.release();
+        expect(await finishHook).toMatchObject({ ack: "completed" });
+        expect(physicalPermissions()).toEqual([
+          {
+            type: "SetGitPushSshPermission",
+            pushId: push.pushId,
+            permissionId: challenge.permissionId,
+            allowed: false,
+          },
+        ]);
+        if (ownership === "stale")
+          await writer.db
+            .update(agents)
+            .set({ turnIncarnationId: crypto.randomUUID() })
+            .where(eq(agents.id, f.coordinator.id));
+        expect(
+          await signal(f, {
+            type: "GitPushFinished",
+            pushId: push.pushId,
+            branch: "b1",
+            error: "SSH push permission refused",
+            errorClass: "permanent",
+          }),
+        ).toMatchObject({ ack: "completed" });
+        const [settled] = await env.readCommitted<{ state: string; head_sha: string | null }>(
+          "SELECT state, head_sha FROM git_push_requests WHERE id = $1",
+          [push.pushId],
+        );
+        expect(settled).toMatchObject({ state: "failed", head_sha: null });
+        expect(await readDirty()).toBe(ownership === "current");
+
+        await removeGitPat(writer.db, { ...refreshed, ...observer });
+        expect(
+          await seed.db
+            .select()
+            .from(accountIntegrations)
+            .where(eq(accountIntegrations.id, observer.integrationId)),
+        ).toEqual([]);
+        await expectConflict(f);
+        resetRuntimeConnectionsForTests();
+        await connectTestRuntime(seed.db, f.runtimeId, {
+          session: registerStubRuntimeSocket(f.runtimeId),
+        });
+        await expectNoSecondPush(f, push);
+      } finally {
+        hook.release();
+        await Promise.allSettled([finishHook]);
+      }
+    },
+  );
 
   it("blocks admission from a preexisting ungranted observation at a valid alias", async () => {
     const f = await sshFixture({ pinUrl: "https://github.com/Team/App.git" });
