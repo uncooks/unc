@@ -1,6 +1,8 @@
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { and, eq, like, ne } from "drizzle-orm";
 import { gitTokenBinding } from "@/lib/sealed-secret";
+import { taskCreationPolicy, withTaskExecutionPolicy } from "@/lib/task-policy";
+import { ulid } from "ulid";
 import type { JsonObject } from "@/lib/json-value";
 import { encryptAppSecret } from "@/server/app-secrets";
 import { setTestDb, type AppDb } from "@/server/db/client";
@@ -19,12 +21,17 @@ import {
 import { forgeConnectionKey, forgeSeedSystemKey } from "@/server/integrations/forge/contracts";
 import { prepareForgeRemoteAuthority } from "@/server/integrations/forge/remote-authority";
 import { createForgeRemoteIngress } from "@/server/integrations/forge/remote-ingress";
+import { forgeRoutingEvidenceSchema } from "@/server/integrations/forge/remote-ingress-contracts";
 import { withForgeRemotePublication } from "@/server/integrations/forge/remote-publication";
 import { setForgeRepositoryDefaultProject } from "@/server/integrations/routing/admission";
-import { publishLoopRevision } from "@/server/integrations/routing/loop-publication";
-import { prepareLoopSeed } from "@/server/integrations/routing/metadata-authority";
+import { createLoop, publishLoopRevision } from "@/server/integrations/routing/loop-publication";
+import {
+  prepareLoopCreation,
+  prepareLoopSeed,
+} from "@/server/integrations/routing/metadata-authority";
 import { processIntegrationDelivery } from "@/server/integrations/routing/processor";
 import { ensureRoutingProviders } from "@/server/integrations/routing/providers";
+import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { authorityForRuntime, markRuntimeReady } from "@/server/runtime/connection";
 import {
   controlPlaneToRuntimeMessageSchema,
@@ -36,7 +43,10 @@ import {
   accountIntegrationProjects,
   accountIntegrations,
   accounts,
+  agents,
+  artifacts,
   credentialAccounts,
+  gitPushRequests,
   integrationInbox,
   integrationInboxDeliveries,
   integrationReceipts,
@@ -45,8 +55,10 @@ import {
   projectGitRemotes,
   projectLoops,
   roles,
+  taskChannels,
   taskEffects,
   taskInputMailbox,
+  taskSubscriptions,
   tasks,
   users,
   webhookDeliveries,
@@ -1198,6 +1210,249 @@ describePostgres("remote webhook transport", () => {
       });
       return row;
     }
+
+    async function preparePinnedPrOwner(
+      event: "comment.created" | "pr.updated",
+      artifactSha: string,
+    ) {
+      const row = await remote("project", "b", "shared");
+      await installPat(row);
+      const b = await activate(row, event);
+      const a = await remote("project", "a", "scalar", "github", "101");
+      const [aRemote] = await first.db
+        .select()
+        .from(projectGitRemotes)
+        .where(eq(projectGitRemotes.id, a.target.remoteId));
+      await first.db.transaction((tx) =>
+        setDefaultProjectRemote(tx, must(aRemote, "scalar default")),
+      );
+      await first.db
+        .update(projects)
+        .set({
+          repoUrl: a.target.repoUrl,
+          forgeRepoId: a.target.forgeRepoId,
+          gitProvider: "github",
+          defaultBranch: "main",
+        })
+        .where(eq(projects.id, b.target.projectId));
+      const eventType = `github.${event}`;
+      const revision = await first.db.transaction(async (tx) => {
+        await lockRemoteCoverage(tx, accountId);
+        const frozen = must(await prepareForgeRemoteAuthority(tx, b.ref), "active B authority");
+        return withForgeRemotePublication(tx, frozen, async () => {
+          const definition = {
+            projectId: b.target.projectId,
+            name: `Attach B ${eventType}`,
+            action: "follow_up" as const,
+            runAsUserId: userId,
+            trigger: {
+              provider: "github",
+              eventTypes: [eventType],
+              authorityConfig: { ...frozen.config, repository: { host: "github.com", id: repoId } },
+            },
+            config: {
+              ownerResolver: "task_code",
+              messages: { [eventType]: "B follow-up: {event.text}" },
+              channelReplies: "{event.text}",
+              attachAsChannel: true,
+              afterClose: { mode: "stop" as const, ttlDays: 0 },
+            },
+          };
+          await prepareLoopCreation(tx, definition);
+          return createLoop(tx, definition, userId);
+        });
+      });
+      const taskId = ulid();
+      const artifactId = randomUUID();
+      await first.db.transaction((tx) =>
+        createTaskWithLifecycle(tx, {
+          task: withTaskExecutionPolicy({
+            id: taskId,
+            projectId: b.target.projectId,
+            number: 1,
+            slug: "pinned-b-pr-owner",
+            title: "Existing ordinary B task",
+            kind: "regular",
+            workflowId: b.workflowId,
+            runtimeId,
+            remoteId: b.target.remoteId,
+            baseBranch,
+            createdBy: userId,
+            ...taskCreationPolicy({ product: "code" }),
+          }),
+          commandId: `fixture:b-owner:${taskId}`,
+          ingress: "browser",
+          receipt: { scope: "project", scopeId: b.target.projectId },
+          beforeLifecycleEvent: async (ownerTx, task) => {
+            const [agent] = await ownerTx
+              .insert(agents)
+              .values({
+                taskId,
+                runtimeId,
+                roleId: `${b.target.projectId}-coordinator`,
+                state: "unknown",
+                agentConfig: { type: "claude", model: "sonnet" },
+                worktreePath: "",
+                branchName: headBranch,
+                wireName: "coordinator",
+              })
+              .returning({ id: agents.id });
+            const agentId = must(agent, "B coordinator").id;
+            await ownerTx.insert(artifacts).values({
+              id: artifactId,
+              taskId,
+              agentId,
+              type: "pr",
+              prNumber: 39,
+              prUrl: `${repoUrl}/pull/39`,
+              refData: { headSha: artifactSha, headBranch },
+            });
+            await ownerTx.insert(gitPushRequests).values({
+              id: ulid(),
+              taskId,
+              projectId: task.projectId,
+              runtimeId,
+              coordinatorAgentId: agentId,
+              repoUrl,
+              forgeRepoId: repoId,
+              gitProvider: "github",
+              defaultBranch: baseBranch,
+              branch: headBranch,
+              headSha,
+              origin: "manual",
+              state: "succeeded",
+              timeoutSeconds: 60,
+              deadlineAt: now(),
+              completedAt: now(),
+            });
+          },
+        }),
+      );
+      expect(await first.db.select().from(tasks)).toMatchObject([
+        { id: taskId, remoteId: b.target.remoteId, codeTarget: null, deliveryCode: "required" },
+      ]);
+      expect(await first.db.select().from(taskChannels)).toEqual([]);
+      expect(await first.db.select().from(taskSubscriptions)).toEqual([]);
+      return { b, taskId, artifactId, revisionId: revision.revisionId };
+    }
+
+    async function assertPinnedPrFollowUp(taskId: string, revisionId: string, text: string) {
+      expect(await deliveries()).toMatchObject([
+        { taskId, status: "settled", decision: "followup", selectedRevisionId: revisionId },
+      ]);
+      expect(await first.db.select().from(tasks)).toMatchObject([{ id: taskId, remoteId: "b" }]);
+      expect(await first.db.select().from(taskInputMailbox)).toMatchObject([
+        { taskId, payload: expect.stringContaining(text) },
+      ]);
+    }
+
+    it("attaches a number-only signed B PR comment to an ordinary pinned B owner", async () => {
+      const { b, taskId, revisionId } = await preparePinnedPrOwner("comment.created", headSha);
+      const payload = {
+        ...comment(39, 700, "@unc implement this follow-up"),
+        issue: {
+          number: 39,
+          title: "B pull request",
+          html_url: `${repoUrl}/pull/39`,
+          pull_request: { html_url: `${repoUrl}/pull/39` },
+        },
+      };
+      expect((await signedDirect(b, "b-number-only-comment", payload)).status).toBe(200);
+      await processPending();
+      await assertPinnedPrFollowUp(taskId, revisionId, "this follow-up");
+      expect(await first.db.select().from(taskChannels)).toMatchObject([
+        {
+          taskId,
+          kind: "pr_comment",
+          status: "active",
+          coordinates: {
+            repoId,
+            number: 39,
+            authority: { anchor: { remoteId: b.target.remoteId } },
+          },
+        },
+      ]);
+    });
+
+    it("freezes an ordinary B owner while awaiting live H2 without an earlier H1 push", async () => {
+      const h1 = "e".repeat(40);
+      const { b, taskId, artifactId, revisionId } = await preparePinnedPrOwner("pr.updated", h1);
+      expect(await first.db.select().from(gitPushRequests)).toMatchObject([{ taskId, headSha }]);
+      expect((await signedDirect(b, "b-live-h2", pullRequest(), "pull_request")).status).toBe(200);
+      const [inbox] = await first.db
+        .select()
+        .from(integrationInbox)
+        .where(eq(integrationInbox.eventType, "github.pr.updated"));
+      expect(
+        forgeRoutingEvidenceSchema.parse(must(inbox, "staged PR").accessTarget.frozen),
+      ).toMatchObject({
+        routing: { owner: { taskId, remoteId: b.target.remoteId, headPending: true } },
+      });
+      expect(await first.db.select().from(artifacts)).toMatchObject([
+        { id: artifactId, refData: { headSha: h1 } },
+      ]);
+      const before = operations.length;
+      await processPending();
+      await assertPinnedPrFollowUp(taskId, revisionId, "this PR");
+      expect(operations.slice(before)).toContainEqual({
+        repoUrl,
+        op: { type: "getPullRequestTarget", expectedRepositoryId: repoId, number: 39 },
+      });
+    });
+
+    it("creates once and follows a late holder when two distinct comments were bound before routing", async () => {
+      const row = await remote("a", "ra", "shared");
+      await installApp(["a"]);
+      const a = await activate(row);
+      expect(
+        (
+          await signedNative(
+            "late-holder-first",
+            comment(49, 501, "@unc implement the first comment"),
+          )
+        ).status,
+      ).toBe(200);
+      const [firstDelivery] = await deliveries();
+      expect(
+        (
+          await signedNative(
+            "late-holder-second",
+            comment(49, 502, "@unc implement the second comment"),
+          )
+        ).status,
+      ).toBe(200);
+      const initial = await deliveries();
+      expect(initial).toHaveLength(2);
+      expect(initial.map(({ status }) => status)).toEqual(["pending", "pending"]);
+      expect(await first.db.select().from(tasks)).toEqual([]);
+      const snapshots = await first.db
+        .select()
+        .from(integrationInbox)
+        .where(eq(integrationInbox.eventType, "github.comment.created"));
+      expect(snapshots).toHaveLength(2);
+      for (const inbox of snapshots)
+        expect(
+          forgeRoutingEvidenceSchema.parse(inbox.accessTarget.frozen).routing.owner,
+        ).toBeNull();
+      const original = must(firstDelivery, "first admitted comment");
+      const continuation = must(
+        initial.find(({ id }) => id !== original.id),
+        "second admitted comment",
+      );
+      await processIntegrationDelivery(first.db, original.id);
+      const task = await assertCreated(a);
+      await processIntegrationDelivery(first.db, continuation.id);
+      expect(await first.db.select().from(tasks)).toHaveLength(1);
+      expect((await deliveries()).find(({ id }) => id === continuation.id)).toMatchObject({
+        taskId: task.id,
+        status: "settled",
+        decision: "followup",
+      });
+      expect(await first.db.select().from(taskInputMailbox)).toMatchObject([
+        { taskId: task.id, payload: expect.stringContaining("the second comment") },
+      ]);
+      expect(await aliases()).toMatchObject([{ taskId: task.id }, { taskId: task.id }]);
+    });
 
     it("retries a rolled-back signed PR against the frozen revision and head after switching Git default", async () => {
       const row = await remote("a", "ra", "shared");
