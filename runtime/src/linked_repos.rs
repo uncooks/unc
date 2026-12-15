@@ -434,26 +434,36 @@ fn verify_claims(
     locks: &repo::RepoLockMap,
     held_bucket: Option<&str>,
 ) -> io::Result<()> {
-    for dir in reconciler.claimed_dirs() {
-        let path = reconciler.scratch.path().join(&dir);
-        let exists = checkout_exists(&reconciler.scratch, &dir)?;
+    for (dir, entry) in &reconciler.owned {
+        let path = reconciler.scratch.path().join(dir);
+        let exists = checkout_exists(&reconciler.scratch, dir)?;
         let proof = reconciler.stores.linked_unlink_proof(&path)?;
-        if exists || proof.is_some() {
-            let bucket = reconciler
-                .existing_bucket(&dir)?
-                .ok_or_else(|| invalid("linked checkout has no verified store"))?;
-            let _guard = lock_for_cleanup(locks, Some(&bucket), held_bucket)?;
-            let store = reconciler
-                .stores
-                .lookup_bucket(&bucket)?
-                .ok_or_else(|| invalid("linked checkout has no verified physical Git store"))?;
-            if let Some(proof) = proof {
-                reconciler
-                    .stores
-                    .resume_linked_unlink(&store, &path, &proof)?;
-            } else {
-                reconciler.verify_checkout(&store, &path)?;
+        let Some(bucket) = reconciler.existing_bucket(dir)? else {
+            if exists || proof.is_some() {
+                return Err(invalid("linked checkout has no verified store"));
             }
+            continue;
+        };
+        let _guard = lock_for_cleanup(locks, Some(&bucket), held_bucket)?;
+        let store = reconciler
+            .stores
+            .lookup_bucket(&bucket)?
+            .ok_or_else(|| invalid("linked checkout has no verified physical Git store"))?;
+        if entry
+            .claim
+            .as_ref()
+            .is_some_and(|claim| claim.store != *store.marker())
+        {
+            return Err(invalid(
+                "linked claim conflicts with the verified physical Git store",
+            ));
+        }
+        if let Some(proof) = proof {
+            reconciler
+                .stores
+                .resume_linked_unlink(&store, &path, &proof)?;
+        } else if exists {
+            reconciler.verify_checkout(&store, &path)?;
         }
     }
     Ok(())
