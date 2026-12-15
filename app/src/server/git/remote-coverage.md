@@ -20,24 +20,76 @@ FROM git_push_requests
 WHERE origin = 'ssh' AND state IN ('dispatching', 'awaiting_result', 'running');
 ```
 
-Before migration, capture the affirmative rows in `project_branch_rules` (project, provider, URL and branch). Keep the affected lane closed until every saved affirmative is accounted for against the exact migrated remote and branch, remains readable at admission and both send fences, and cannot be overwritten by a sibling route. Never use a default or unrelated route's rule as a substitute.
+Take compatible database and runtime-volume backups and retain the keyring and
+account custody. Before migration, record the complete affirmative source set:
 
 ```sql
-SELECT project_id, git_provider, repo_url, branch
-FROM project_branch_rules
-WHERE requires_signed_commits
-ORDER BY project_id, branch;
+SELECT p.account_id, r.project_id, r.git_provider, r.repo_url, r.branch,
+       to_char(r.checked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS checked_at
+FROM project_branch_rules r JOIN projects p ON p.id = r.project_id
+WHERE r.requires_signed_commits IS TRUE
+ORDER BY r.project_id, r.branch;
 ```
 
-From `app/`, with the stopped deployment's database and app-secret keyring configured, apply the schema and run the offline cutover with a protected, fresh manifest. Save the baseline from the first preflight and reuse it when resuming an interrupted apply.
+Build a protected `originals.json` array with one record per row: `accountId`,
+`projectId`, `gitProvider`, `repoUrl` (the exact saved string), `branch`,
+`checkedAt` (the UTC string above) and `forgeRepoId` (string). The ID must come from authenticated original repository
+evidence that binds this legacy rule to the same repository at observation, such
+as a retained verified repository snapshot with that immutable ID and route.
+A fresh path lookup alone cannot prove the original ID: a replacement can reuse
+the path. If original evidence is absent, contradictory or ambiguous, do not
+invent an ID or open SSH. Record who validated the evidence and keep the source
+receipts alongside the protected file. An empty source set uses `[]`.
+
+From `app/`, with the stopped deployment's database configured, make the
+files private and capture under the writer hold before applying the schema:
 
 ```sh
+umask 077
+pnpm exec tsx scripts/git-signed-policy-cutover.ts capture originals.json --writers-stopped > capture.json
 pnpm db:migrate
-pnpm exec tsx scripts/git-backfill.ts preflight "$MANIFEST"
-# Set BASELINE to the baseline printed by preflight.
-pnpm exec tsx scripts/git-backfill.ts apply "$MANIFEST" "$BASELINE" --fenced-and-cutover-ready
-pnpm exec tsx scripts/git-backfill.ts verify "$MANIFEST" "$BASELINE"
 ```
+
+Choose one entry path for the database:
+
+- **Legacy conversion (unmoved destination):** configure the app-secret keyring
+  and run these commands with a protected, fresh manifest. Save the first
+  preflight baseline and use it to resume interrupted apply. Set `BASELINE`
+  to the baseline printed by preflight.
+
+  ```sh
+  pnpm exec tsx scripts/git-backfill.ts preflight "$MANIFEST"
+  pnpm exec tsx scripts/git-backfill.ts apply "$MANIFEST" "$BASELINE" --fenced-and-cutover-ready
+  pnpm exec tsx scripts/git-backfill.ts verify "$MANIFEST" "$BASELINE"
+  jq -n --slurpfile capture capture.json --slurpfile manifest "$MANIFEST" \
+    --arg baseline "$BASELINE" \
+    '{kind:"legacy",capture:$capture[0],manifest:$manifest[0],manifestBaseline:$baseline}' > entry.json
+  ```
+
+- **Already attached:** do not run the legacy CLI (it expects an empty
+  destination). Keep all writers stopped; the transfer preflight checks complete
+  attached ownership, original immutable IDs, pins and drained requests and
+  freezes the inventory. Partial conversions must finish under their original
+  legacy baseline, not use this path to pass preflight.
+
+  ```sh
+  jq '{kind:"attached",capture:.}' capture.json > entry.json
+  ```
+
+For either path, run:
+
+```sh
+pnpm exec tsx scripts/git-signed-policy-cutover.ts preflight entry.json --writers-stopped > transfer.json
+pnpm exec tsx scripts/git-signed-policy-cutover.ts apply transfer.json --writers-stopped
+pnpm exec tsx scripts/git-signed-policy-cutover.ts verify transfer.json --writers-stopped
+```
+
+Keep `transfer.json` immutable. Reuse it to resume or verify the exact
+affirmative transfer **before** activation. Do not rerun the legacy verifier
+after transfer; its baseline includes the old remote policy table contents.
+The transfer tools verify each exact tuple, never copy false/unknown, and
+refuse unmatched, ambiguous or changed evidence rather than picking a sibling
+or the current default.
 
 With writers still held, check for missing or invalid pins. Include active repository tasks and any retained writable coordinator checkout that could still request SSH. Settled history without an executable checkout does not need an attached remote. Require no rows; do not enable a legacy scalar lane to work around missing pins.
 
@@ -87,6 +139,38 @@ For each worklist row, an account admin invokes the existing refresh action or m
 | Account PAT | `accountGitPat.refresh`            | `accountId`, `integrationId`, `lifecycleRevision`, `accessRevision` |
 
 Record successful full-scan responses and re-run the inventory. Check the same integration IDs, accounts, provider and access revisions; credential refresh can change lifecycle revisions. For App, require a non-suspended response and a permissions timestamp advanced past the saved value and staged startup. For bot and PAT, require ordinary success, a greater refresh sequence, a post-start health timestamp and no health error. A generic timestamp alone does not prove a complete scan. A denial, suspension, partial result or failure keeps ingress closed until a full successful retry. If denial persists (even if it correctly recorded a replacement), keep ingress closed until the **reconcile-denied-observers** per-route completion and audited retirement workflow is available. Do not remove an inventoried observer or manipulate SQL to pass reconciliation.
+
+### Mandatory post-activation policy release check
+
+Complete activation, including the exact branch-rule refreshes in the hook
+switch, while ingress is still held. For a captured branch whose policy is
+refreshed for the switch, run the server-only
+`refreshTransferredBranchRule(db, ref, { forgeRepoId, branch })` as the final
+activation policy refresh for that tuple, with the exact ref from
+`transfer.json`. This is an operator invocation within the matched app (with
+runtime dispatch available), not a public route or a database update. Save
+only its completed `requiresSignedCommits: false` receipts in protected
+`activation-false-receipts.json` (array, or `[]` if none); do not synthesize
+receipts from cache timestamps. A reservation can advance a timestamp without
+settling. If the completion receipt cannot be obtained, the affected SSH lane
+can only pass with its exact true still retained. Do not use an inventory
+success as a branch-policy receipt.
+
+Drain and freeze writers again after the **last** activation refresh and
+before opening ingress. Run the separate final check using the saved transfer:
+
+```sh
+jq -n --slurpfile transfer transfer.json --slurpfile receipts activation-false-receipts.json \
+  '{transfer:$transfer[0],receipts:$receipts[0]}' > release.json
+pnpm exec tsx scripts/git-signed-policy-cutover.ts release release.json --writers-stopped
+```
+
+This checks unchanged routes, the original exact tuples, and either retained
+true or a newer matching definitive false receipt. Missing, changed, unreadable
+or unproven policy keeps affected SSH held. Do not use pre-activation apply to
+pass an activation check. Keep scheduled writers held between this check and
+the ingress switch. Rollback uses the compatible database and runtime-volume
+backups as a pair; never reopen on mixed protocol/schema versions.
 
 After all required scans are accounted for, recheck pins and active requests and enumerate blocked routes:
 

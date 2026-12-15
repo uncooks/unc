@@ -10,6 +10,9 @@ import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { importExecutionRepoOwner } from "@/server/engine/execution-repo-owner-import";
 import { requestHardDeletion } from "@/server/engine/hard-deletion";
 import { offlineBackfill } from "@/server/git/offline-backfill";
+import { offlineSignedPolicy } from "@/server/git/offline-signed-policy";
+import { refreshTransferredBranchRule } from "@/server/git/remote-branch-rules";
+import { RuntimeGitProvider } from "@/server/git/provider";
 import { digest, originalPatAuthority, originalWebhookRemote } from "@/server/git/legacy-authority";
 import { rotateAppSecrets } from "@/server/app-secrets/rotate";
 import { fullGitShaSchema } from "@/server/db/json-types";
@@ -936,6 +939,168 @@ describePostgres("project remote storage", () => {
     const manifest = { snapshotId: "backup", snapshotAt: verifiedAt, projects: [proof, empty] };
     return { proof, manifest, source, stored, ciphertext, forgeAutomation };
   }
+
+  const legacyAffirmative = {
+    projectId: owner.projectId,
+    repoUrl: "https://github.com/Team/Repo",
+    gitProvider: "github",
+    branch: "release/2026",
+    requiresSignedCommits: true,
+    checkedAt: new Date("2025-01-01T01:02:03.123Z"),
+  } as const;
+  const originalProof = {
+    ...owner,
+    repoUrl: legacyAffirmative.repoUrl,
+    gitProvider: legacyAffirmative.gitProvider,
+    branch: legacyAffirmative.branch,
+    forgeRepoId: "42",
+    checkedAt: "2025-01-01T01:02:03.123000Z",
+  };
+
+  it("transfers exact affirmative policy after legacy conversion without changing its manifest baseline rules", async () => {
+    const { db } = first;
+    const { manifest } = await populated();
+    await db
+      .insert(projectBranchRules)
+      .values([
+        legacyAffirmative,
+        { ...legacyAffirmative, branch: "main", requiresSignedCommits: false },
+        { ...legacyAffirmative, branch: "unknown", requiresSignedCommits: null },
+      ]);
+    const capture = await offlineSignedPolicy(db, [originalProof], "capture");
+    const { baseline } = await offlineBackfill(db, manifest, dry);
+    const entry = { kind: "legacy", capture, manifest, manifestBaseline: baseline };
+    await expect(offlineSignedPolicy(db, entry, "preflight")).rejects.toThrow("missing checkpoint");
+    await offlineBackfill(db, manifest, { mode: "apply", baseline, cutoverReady: true });
+    const verify = { mode: "verify", baseline } as const;
+    await offlineBackfill(db, manifest, verify);
+    const transfer = await offlineSignedPolicy(db, entry, "preflight");
+    const remote = must(await originalWebhookRemote(db, owner), "converted origin");
+    expect(await offlineSignedPolicy(db, transfer, "apply")).toEqual({ verified: 1 });
+    expect(await offlineSignedPolicy(db, transfer, "apply")).toEqual({ verified: 1 });
+    expect(await offlineSignedPolicy(db, transfer, "verify")).toEqual({ verified: 1 });
+    expect(await db.select().from(remoteBranchRules)).toEqual([
+      {
+        projectId: owner.projectId,
+        remoteId: remote.id,
+        forgeRepoId: "42",
+        branch: legacyAffirmative.branch,
+        requiresSignedCommits: true,
+        checkedAt: legacyAffirmative.checkedAt,
+        readError: null,
+      },
+    ]);
+    await expect(offlineBackfill(db, manifest, verify)).rejects.toThrow("baseline");
+
+    const ref = { ...owner, remoteId: remote.id };
+    const branchRead = vi.spyOn(RuntimeGitProvider.prototype, "branchRules");
+    try {
+      branchRead.mockResolvedValueOnce({ requiresSignedCommits: null });
+      expect(await refreshTransferredBranchRule(db, ref, originalProof)).toMatchObject({
+        requiresSignedCommits: null,
+      });
+      await expect(offlineSignedPolicy(db, { transfer, receipts: [] }, "release")).rejects.toThrow(
+        "not definitively superseded",
+      );
+      branchRead.mockResolvedValueOnce({ requiresSignedCommits: false });
+      const receipt = await refreshTransferredBranchRule(db, ref, originalProof);
+      expect(receipt).toMatchObject({
+        ...ref,
+        forgeRepoId: "42",
+        branch: originalProof.branch,
+        requiresSignedCommits: false,
+      });
+      expect(await offlineSignedPolicy(db, { transfer, receipts: [receipt] }, "release")).toEqual({
+        verified: 1,
+      });
+    } finally {
+      branchRead.mockRestore();
+    }
+  });
+
+  it("validates the stopped attached entry and holds SSH on unknown post-activation policy", async () => {
+    const { db } = first;
+    await db.insert(projectBranchRules).values(legacyAffirmative);
+    const [remote, sibling] = await db.transaction(async (tx) => [
+      await insertProjectRemote(tx, repo),
+      await insertProjectRemote(tx, other),
+    ]);
+    const wrongIdentity = await offlineSignedPolicy(
+      db,
+      [{ ...originalProof, forgeRepoId: "43" }],
+      "capture",
+    );
+    await expect(
+      offlineSignedPolicy(db, { kind: "attached", capture: wrongIdentity }, "preflight"),
+    ).rejects.toThrow("original ID");
+    const capture = await offlineSignedPolicy(db, [originalProof], "capture");
+    const partial = {
+      id: "two",
+      repoUrl: "https://github.com/team/missing",
+      gitProvider: "github" as const,
+    };
+    await db.update(projects).set(partial).where(eq(projects.id, partial.id));
+    await expect(
+      offlineSignedPolicy(db, { kind: "attached", capture }, "preflight"),
+    ).rejects.toThrow("unconverted");
+    await db
+      .update(projects)
+      .set({ repoUrl: null, gitProvider: null })
+      .where(eq(projects.id, partial.id));
+    const siblingRule = {
+      projectId: owner.projectId,
+      remoteId: sibling.id,
+      forgeRepoId: "43",
+      branch: originalProof.branch,
+      requiresSignedCommits: false,
+      checkedAt: legacyAffirmative.checkedAt,
+    };
+    await db.insert(remoteBranchRules).values(siblingRule);
+    const entry = { kind: "attached", capture };
+    const transfer = await offlineSignedPolicy(db, entry, "preflight");
+    const holder = await env.session("activation-writer");
+    await holder.db.transaction(async (tx) => {
+      await tx.update(remoteBranchRules).set({ requiresSignedCommits: true });
+      await expect(offlineSignedPolicy(db, transfer, "apply")).rejects.toMatchObject({
+        cause: { code: "55P03" },
+      });
+    });
+    await db.update(remoteBranchRules).set({ requiresSignedCommits: false });
+    await offlineSignedPolicy(db, transfer, "apply");
+    expect(
+      await db.select().from(remoteBranchRules).where(eq(remoteBranchRules.remoteId, sibling.id)),
+    ).toEqual([{ ...siblingRule, readError: null }]);
+    const release = { transfer, receipts: [] };
+    expect(await offlineSignedPolicy(db, release, "release")).toEqual({ verified: 1 });
+
+    // An inventory can match even when a branch observation is unreadable.
+    const stamp = new Date("2025-01-02T00:00:00.000Z");
+    await db
+      .update(remoteBranchRules)
+      .set({ requiresSignedCommits: null, checkedAt: stamp })
+      .where(eq(remoteBranchRules.remoteId, remote.id));
+    const receipt = {
+      ...owner,
+      remoteId: remote.id,
+      forgeRepoId: "42",
+      branch: originalProof.branch,
+      checkedAt: "2025-01-02T00:00:00.000000Z",
+      requiresSignedCommits: false,
+    };
+    await expect(
+      offlineSignedPolicy(db, { transfer, receipts: [receipt] }, "release"),
+    ).rejects.toThrow("not definitively superseded");
+    await db
+      .update(remoteBranchRules)
+      .set({ requiresSignedCommits: false })
+      .where(eq(remoteBranchRules.remoteId, remote.id));
+    await expect(offlineSignedPolicy(db, release, "release")).rejects.toThrow(
+      "not definitively superseded",
+    );
+    expect(await offlineSignedPolicy(db, { transfer, receipts: [receipt] }, "release")).toEqual({
+      verified: 1,
+    });
+  });
 
   it("audits hard deletion of a revoked hook registrar without waking a compatible runtime", async () => {
     const { db } = first;
