@@ -212,7 +212,7 @@ function mkCandidate(
     entry: { repo, agentId, sizeBytes: opts.sizeBytes, hasGitdir: opts.hasGitdir, path },
     decision: "sweep-aged",
     path,
-    repoUrl: "https://github.com/o/r",
+    repository: null,
     expectedOwner: {
       agentId: String(agentId),
       executionGeneration: 0,

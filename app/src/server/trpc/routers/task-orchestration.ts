@@ -318,6 +318,7 @@ import {
   isRuntimeStillConnected,
   runtimeSocketOnAnotherReplica,
 } from "@/server/runtime/connection";
+import { SessionSupersededError } from "@/server/runtime/session-superseded-error";
 import { registerSessionExport, rejectSessionExport } from "@/server/runtime/session-export-waiter";
 import {
   registerExport,
@@ -326,6 +327,10 @@ import {
   getDownloadableExport,
 } from "@/server/engine/session-export-store";
 import { runtimeSessionExportUrls } from "@/server/engine/session-export";
+import {
+  sessionExportCheckout,
+  sessionExportDispatchPolicy,
+} from "@/server/engine/session-export-dispatch";
 import { buildEventsOnlyExport } from "@/server/engine/session-export-fallback";
 import {
   agentConfigSchema,
@@ -5078,17 +5083,6 @@ export const taskOrchestrationRouter = router({
         createdAt: Date.now(),
       };
 
-      // Same derivation `PurgeAgentSession` uses. The agent's own immutable
-      // execution target wins over the project's current repo, and a `scratch`
-      // target means repo-less — which the runtime reads as "scratch workspace
-      // layout", not "fall back to the project repo".
-      const repoUrl =
-        agent.executionRepo?.kind === "git"
-          ? agent.executionRepo.repoUrl
-          : agent.executionRepo?.kind === "scratch"
-            ? null
-            : project.repoUrl;
-
       const manifestBase = {
         exportId,
         taskId: input.taskId,
@@ -5098,6 +5092,12 @@ export const taskOrchestrationRouter = router({
         sessionId: agent.sessionId,
         exportedAt: new Date().toISOString(),
       };
+
+      const checkout = sessionExportCheckout(agent);
+      if (!checkout)
+        return buildEventsOnlyExport(ctx.db, meta, manifestBase, [
+          "The agent's original checkout cannot be verified — this export contains the event feed only.",
+        ]);
 
       if (agent.runtimeId && isRuntimeConnected(agent.runtimeId)) {
         const { eventsUrl, uploadUrl } = await runtimeSessionExportUrls(exportId);
@@ -5109,6 +5109,8 @@ export const taskOrchestrationRouter = router({
         completion.catch(() => undefined);
         const runtimeId = agent.runtimeId;
         try {
+          const authority = authorityForRuntime(runtimeId);
+          if (!authority) throw new SessionSupersededError();
           const relayed = runtimeSocketOnAnotherReplica(runtimeId);
           await sendRuntimeCommand(
             runtimeId,
@@ -5116,12 +5118,33 @@ export const taskOrchestrationRouter = router({
               agentId: String(agent.id),
               adapter,
               sessionId: agent.sessionId,
-              repoUrl,
+              repoUrl: checkout.repository?.repoUrl ?? null,
+              verifiedOwner: checkout.repository?.verifiedOwner,
+              worktreePath: agent.worktreePath || undefined,
               exportId,
               eventsUrl,
               uploadUrl,
               manifest: JSON.stringify(manifestBase),
             }),
+            undefined,
+            authority,
+            undefined,
+            undefined,
+            sessionExportDispatchPolicy.fence(
+              { db: ctx.db, authority },
+              {
+                ...checkout,
+                agentId: agent.id,
+                taskId: input.taskId,
+                projectId: project.id,
+                runtimeId,
+                sessionId: agent.sessionId,
+                adapter,
+                executionGeneration: agent.executionGeneration,
+                spawnIncarnationId: agent.turnIncarnationId,
+                worktreePath: agent.worktreePath,
+              },
+            ),
           );
           if (
             !(await waitForExport(ctx.db, exportId, completion, () =>

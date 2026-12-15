@@ -1045,6 +1045,8 @@ export function exportAgentSessionCommand(args: {
   adapter: RuntimeAdapterType;
   sessionId: string | null;
   repoUrl: string | null;
+  verifiedOwner?: VerifiedRepositoryOwner;
+  worktreePath?: string;
   exportId: string;
   eventsUrl: string;
   uploadUrl: string;
