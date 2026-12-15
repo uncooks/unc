@@ -678,7 +678,9 @@ describe("remote hook jobs", () => {
         webhookCallbackUrl: "https://unc.example/api/webhooks/project",
       };
       const dispatch = {
-        prepare: vi.fn(remoteHookDispatch.prepare),
+        prepare: vi.fn<RemoteHookDispatchApi["prepare"]>((connection, ref) =>
+          remoteHookDispatch.prepare(connection, ref),
+        ),
         send: vi.fn(async () => Promise.reject(new Error("No provider operation expected"))),
       };
       const service = createRemoteHookCleanup({ dispatch, admission: remoteHookDelivery });
