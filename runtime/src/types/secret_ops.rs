@@ -5,11 +5,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::kbs::SecretString;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum GitProviderKind {
     Github,
     Gitlab,
+}
+
+/// Verified forge identity of the repository, independent of the selected Git URL.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VerifiedRepoOwner {
+    pub provider: GitProviderKind,
+    pub forge_origin: String,
+    pub repository_id: String,
 }
 
 /// Authentication selected by the control plane for one forge credential.

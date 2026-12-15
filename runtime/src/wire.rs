@@ -25,7 +25,7 @@ use crate::types::{
 };
 
 /// Protocol version — must match `RUNTIME_PROTOCOL_VERSION` in protocol.ts.
-pub const PROTOCOL_VERSION: u8 = 35;
+pub const PROTOCOL_VERSION: u8 = 36;
 
 pub const REWRAP_BATCH_CT_BUDGET: usize = 512 * 1024;
 pub const REWRAP_ENVELOPE_CT_MAX: usize = 262_156;
@@ -6204,7 +6204,7 @@ mod tests {
     #[test]
     fn deserialize_spawn_agent_command() {
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -6710,7 +6710,7 @@ mod tests {
     #[test]
     fn pty_stream_stop_all_decodes_with_its_execution_fence() {
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -6743,7 +6743,7 @@ mod tests {
     #[test]
     fn spawn_config_without_effort_field_decodes_to_none() {
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -6778,7 +6778,7 @@ mod tests {
     #[test]
     fn spawn_guardrail_policy_and_incarnation_round_trip_contract() {
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "cmd-policy",
             "command": {
@@ -6876,7 +6876,7 @@ mod tests {
             r#"{"commandPrefixes":[["git"],["git"]]}"#.to_string(),
         ] {
             let raw = format!(
-                r#"{{"v":35,"kind":"command","commandId":"bad","command":{{
+                r#"{{"v":{PROTOCOL_VERSION},"kind":"command","commandId":"bad","command":{{
                     "type":"SpawnAgent", "taskId": "1", "executionGeneration": 0,"agentId":"42","adapterType":"claude",
                     "config":{{"model":"haiku","extraArgs":[],"env":{{}},"sealedEnv":{{}},"inactivityIdleSecs":1,"autoCompactTokens":300000,"guardrailPolicy":{policy}}},
                     "mcpConfig":{{"mcpConfigRevision":1,"servers":{{}}}}
@@ -6939,7 +6939,7 @@ mod tests {
     fn deserialize_send_input_command() {
         // Without triggeringEventId — field should default to None.
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "cmd-1",
             "command": {
@@ -6978,7 +6978,7 @@ mod tests {
 
         // With triggeringEventId — field should round-trip correctly.
         let raw_with_id = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "cmd-1b",
             "command": {
@@ -7021,7 +7021,7 @@ mod tests {
         // The generation fence is optional on the wire — an omitted field must
         // deserialize as "unfenced", not fail.
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "cmd-c1",
             "command": {
@@ -7042,7 +7042,7 @@ mod tests {
         }
 
         let raw_fenced = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "cmd-c2",
             "command": {
@@ -7067,7 +7067,7 @@ mod tests {
     #[test]
     fn deserialize_stop_agent_command() {
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "cmd-2",
             "command": {
@@ -7102,7 +7102,7 @@ mod tests {
     #[test]
     fn stop_agent_requires_exact_identity_on_the_wire() {
         let valid = serde_json::json!({
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "cmd-stop-identity",
             "command": {
@@ -7125,7 +7125,7 @@ mod tests {
     #[test]
     fn deserialize_authenticate_cli_command() {
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "cmd-3",
             "command": {
@@ -8318,7 +8318,7 @@ mod tests {
     #[test]
     fn deserialize_interrupt_agent_command() {
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "cmd-5",
             "command": {
@@ -8372,14 +8372,14 @@ mod tests {
         }
 
         let missing_epoch: ControlPlaneMessage = serde_json::from_str(
-            r#"{"v":35,"kind":"command","commandId":"interrupt","command":{"type":"InterruptAgent","agentId":"42","expectedSpawnIncarnationId":"550e8400-e29b-41d4-a716-446655440000"}}"#,
+            r#"{"v":36,"kind":"command","commandId":"interrupt","command":{"type":"InterruptAgent","agentId":"42","expectedSpawnIncarnationId":"550e8400-e29b-41d4-a716-446655440000"}}"#,
         )
         .unwrap();
         assert!(validate_protocol_compatibility(&missing_epoch).is_err());
         assert!(wire_command_to_command(missing_epoch.command).is_err());
 
         let noncanonical: ControlPlaneMessage = serde_json::from_str(
-            r#"{"v":35,"kind":"command","commandId":"interrupt","command":{"type":"InterruptAgent","agentId":"42","expectedSpawnIncarnationId":"550E8400-E29B-41D4-A716-446655440000","expectedTurnEpoch":9}}"#,
+            r#"{"v":36,"kind":"command","commandId":"interrupt","command":{"type":"InterruptAgent","agentId":"42","expectedSpawnIncarnationId":"550E8400-E29B-41D4-A716-446655440000","expectedTurnEpoch":9}}"#,
         )
         .unwrap();
         assert!(validate_protocol_compatibility(&noncanonical)
@@ -8490,7 +8490,7 @@ mod tests {
     #[test]
     fn deserialize_spawn_agent_without_session_id() {
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -8531,7 +8531,7 @@ mod tests {
             "main.lock",
         ] {
             let raw = serde_json::json!({
-                "v": 35, "kind": "command", "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "v": PROTOCOL_VERSION, "kind": "command", "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
                 "command": {"type": "FetchRepo", "agentId": "42", "repoUrl": "https://example.com/repo",
                     "gitToken": null, "authScheme": null, "branch": branch}
             });
@@ -8550,7 +8550,7 @@ mod tests {
     #[test]
     fn bounded_fetch_validates_deadline() {
         for deadline in [0_u64, 1_800_000_000_000, 9_007_199_254_740_992] {
-            let raw = serde_json::json!({"v":35,"kind":"command","commandId":"fetch",
+            let raw = serde_json::json!({"v":PROTOCOL_VERSION,"kind":"command","commandId":"fetch",
                 "command":{"type":"FetchRepo","agentId":"1","repoUrl":"https://forge/repo",
                     "gitToken":null,"authScheme":null,"deadlineMs":deadline}});
             let msg: ControlPlaneMessage = decode_message(&raw.to_string()).unwrap();
@@ -8562,7 +8562,7 @@ mod tests {
     #[test]
     fn deserialize_fetch_repo_command() {
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -8597,7 +8597,7 @@ mod tests {
     #[test]
     fn deserialize_git_push_ssh_command() {
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -8636,7 +8636,7 @@ mod tests {
     #[test]
     fn deserialize_git_push_command() {
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -8882,7 +8882,7 @@ mod tests {
     #[test]
     fn start_preview_tunnel_service_playwright_parses() {
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "cmd-pt-2",
             "command": {
@@ -8911,7 +8911,7 @@ mod tests {
     #[test]
     fn start_preview_tunnel_service_dev_server_explicit_parses() {
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "cmd-pt-3",
             "command": {
@@ -8936,7 +8936,7 @@ mod tests {
     #[test]
     fn stop_preview_tunnel_service_dev_server_parses() {
         let raw = r#"{
-            "v": 35,
+            "v": PROTOCOL_VERSION,
             "kind": "command",
             "commandId": "cmd-pt-4",
             "command": {
