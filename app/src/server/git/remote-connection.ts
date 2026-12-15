@@ -34,6 +34,7 @@ import { freshInstallationPermissions } from "./github-app/capabilities";
 import { hasPushPermissions } from "./github-app/operation-permissions";
 import { readPatSnapshot, type PatSnapshotRow } from "./pat-eligibility";
 import { repositoryCoordinates, sameRepositoryUrl } from "./repo-url";
+import { forgeWireIdSchema } from "./schemas";
 import { SECRET_NAMES } from "@/server/kbs/secret-names";
 
 export interface RemoteRef {
@@ -182,10 +183,10 @@ function eligible(
     if (
       !config.success ||
       !hasPushPermissions(freshInstallationPermissions(config.data.capabilities, row.nowMs)) ||
-      !id.safeParse(row.externalId).success ||
+      !forgeWireIdSchema.safeParse(row.externalId).success ||
       !Number.isSafeInteger(Number(row.externalId)) ||
       !row.matchedId ||
-      !id.safeParse(row.matchedId).success ||
+      !forgeWireIdSchema.safeParse(row.matchedId).success ||
       !Number.isSafeInteger(Number(row.matchedId)) ||
       !row.coverage?.some(
         (entry) =>
@@ -259,7 +260,7 @@ function eligible(
       if (entry.kind === "project") {
         if (
           !entry.projectId ||
-          !id.safeParse(entry.projectId).success ||
+          !forgeWireIdSchema.safeParse(entry.projectId).success ||
           (target.forgeRepoId && entry.projectId !== target.forgeRepoId)
         )
           return null;
@@ -319,7 +320,7 @@ function decide(rows: Row[], purpose: RemoteAnchor["purpose"]): Result | null {
     repo.gitProvider !== provider ||
     repo.origin !== first.origin ||
     repo.repoUrlKey !== first.repoUrlKey ||
-    (forgeRepoId !== null && !id.safeParse(forgeRepoId).success)
+    (forgeRepoId !== null && !forgeWireIdSchema.safeParse(forgeRepoId).success)
   )
     return null;
   const target = { accountId, projectId, remoteId, repoUrl, provider, forgeRepoId, defaultBranch };
