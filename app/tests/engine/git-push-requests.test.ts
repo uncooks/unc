@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { runtimeSignalReceiptIdentity } from "@/server/runtime/signal-receipt-identity";
 import { canonicalVerifiedForgeOrigin } from "@/server/git/verified-repository-owner";
 import { gitTokenBinding } from "@/lib/sealed-secret";
@@ -85,7 +86,12 @@ import {
   tasks,
 } from "@/server/db/schema";
 import type { AppDb } from "@/server/db/client";
-import { RUNTIME_PROTOCOL_VERSION, type RuntimeSignal } from "@/server/runtime/protocol";
+import {
+  RUNTIME_PROTOCOL_VERSION,
+  runtimeCommandBodySchema,
+  type RuntimeCommandBody,
+  type RuntimeSignal,
+} from "@/server/runtime/protocol";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { buildMcpSession, mcpTaskState, scaffoldTask } from "../helpers/fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
@@ -585,7 +591,22 @@ describe("git push requests", () => {
       const started = await startCoordinatorPush(db, { taskId: fixture.taskId, origin: "manual" });
       if (!started.started) throw new Error(started.reason);
       const row = await onlyRow(db);
-      const legacy = { type: "GitPush", pushId: row.id };
+      const credential = await resolveGitCredential(db, {
+        projectId: row.projectId,
+        op: "push",
+        actor: null,
+      });
+      const legacy = {
+        type: "GitPush",
+        pushId: row.id,
+        agentId: String(row.coordinatorAgentId),
+        repoUrl: row.repoUrl,
+        branch: row.branch,
+        prePushHookTimeoutSecs: row.timeoutSeconds,
+        gitToken: credential.envelope,
+        authScheme: credential.authScheme,
+        credentialExpiresAt: credential.expiresAt?.toISOString() ?? null,
+      };
       await db
         .update(gitPushRequests)
         .set({ sendAttempts: 1, command: sql`${JSON.stringify(legacy)}::jsonb` })
@@ -596,8 +617,25 @@ describe("git push requests", () => {
         state: "awaiting_result",
         sendAttempts: 1,
         dispatchInstanceId: null,
-        command: legacy,
       });
+      expect((await onlyRow(db)).command).toEqual(legacy);
+      expect(gitPushCalls()).toHaveLength(0);
+      await signal(fixture.runtimeId, {
+        type: "GitPushFinished",
+        pushId: row.id,
+        branch: row.branch,
+        headSha: HEAD,
+      });
+      const settled = await onlyRow(db);
+      expect(settled).toMatchObject({
+        id: row.id,
+        state: "succeeded",
+        headSha: HEAD,
+        sendAttempts: 1,
+        dispatchInstanceId: null,
+      });
+      expect(settled.command).toEqual(legacy);
+      expect(await branchPushed(db, fixture.taskId)).toHaveLength(1);
       expect(gitPushCalls()).toHaveLength(0);
     } finally {
       await destroyTestDatabase(pglite);
@@ -1813,15 +1851,16 @@ describe("git push requests", () => {
     }
   });
 
-  it("replays byte-identical stored commands after token rotation and settles from the report", async () => {
+  it("replays the same stored command after token rotation and settles from the report", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await setup(db);
-      const bodies = new Map<string, string>();
+      const bodies = new Map<string, RuntimeCommandBody>();
       vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
         const ack = await acceptRuntimeCommand(...args);
         const id = args[4] ?? "";
-        const body = JSON.stringify(args[1]);
+        // The runtime compares parsed wire meaning, not JSON object key order.
+        const body = runtimeCommandBodySchema.parse(JSON.parse(JSON.stringify(args[1])));
         const first = bodies.get(id);
         if (first === undefined) {
           bodies.set(id, body);
@@ -1833,7 +1872,8 @@ describe("git push requests", () => {
             message: "socket closed",
           });
         }
-        if (first !== body) throw new CommandAckRejectedError(id, "command id body collision");
+        if (!isDeepStrictEqual(first, body))
+          throw new CommandAckRejectedError(id, "command id body collision");
         return ack;
       });
       await pushCoordinatorIfDirty(db, s.taskId);
@@ -1860,8 +1900,7 @@ describe("git push requests", () => {
       expect(gitPushCalls()).toHaveLength(2);
       expect(resolver).not.toHaveBeenCalled();
       expect(gitPushCalls().map((call) => call[4])).toEqual([row.id, row.id]);
-      expect(JSON.stringify(gitPushCalls()[0]?.[1])).toBe(JSON.stringify(row.command));
-      expect(JSON.stringify(gitPushCalls()[1]?.[1])).toBe(JSON.stringify(row.command));
+      expect(gitPushCalls().map((call) => call[1])).toEqual([row.command, row.command]);
 
       await signal(s.runtimeId, {
         type: "GitPushFinished",
@@ -1896,7 +1935,7 @@ describe("git push requests", () => {
       expect(resolver).not.toHaveBeenCalled();
       expect(await onlyRow(db)).toMatchObject({
         id: row.id,
-        state: "dispatching",
+        state: "awaiting_result",
         sendAttempts: 1,
         command: null,
       });
@@ -1906,7 +1945,15 @@ describe("git push requests", () => {
         branch: "b1",
         headSha: HEAD,
       });
-      expect(await onlyRow(db)).toMatchObject({ state: "succeeded" });
+      expect(await onlyRow(db)).toMatchObject({
+        id: row.id,
+        state: "succeeded",
+        headSha: HEAD,
+        sendAttempts: 1,
+        command: null,
+      });
+      expect(await branchPushed(db, s.taskId)).toHaveLength(1);
+      expect(sendRuntimeCommand).not.toHaveBeenCalled();
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -3449,9 +3496,7 @@ describe("coverage-backed pushes and fetches", () => {
           expect((await onlyRow(db)).state).not.toBe("running");
         } else {
           expect(acceptedCommands("GitPush")).toHaveLength(1);
-          expect(JSON.stringify(acceptedCommands("GitPush")[0]?.[1])).toBe(
-            JSON.stringify(row.command),
-          );
+          expect(acceptedCommands("GitPush")[0]?.[1]).toEqual(row.command);
         }
       } finally {
         await destroyTestDatabase(pglite);
@@ -3977,10 +4022,10 @@ describe("linked-user push terminal replacement", () => {
           target = child.id;
         }
         let delivered = 0;
-        let frozen = "";
+        let frozen: Extract<RuntimeCommandBody, { type: "GitPush" }> | undefined;
         vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
           if (args[1].type === "GitPush" && args[1].pushId === target) {
-            frozen = JSON.stringify(args[1]);
+            frozen = args[1];
             if (scenario === "changed version")
               await db
                 .update(credentialAccounts)
@@ -3997,7 +4042,8 @@ describe("linked-user push terminal replacement", () => {
         const rows = await db.select().from(gitPushRequests);
         const rejected = rows.find((r) => r.id === target);
         expect(rejected?.state).toBe("failed");
-        expect(JSON.stringify(rejected?.command)).toBe(frozen);
+        expect(frozen).toBeDefined();
+        expect(rejected?.command).toEqual(frozen);
         const fallback = rows.find((r) => r.credentialReissueOf === target);
         expect(fallback).toMatchObject({ credentialReissueReason: "link_changed", command: null });
         if (!fallback) throw new Error("Missing consent fallback");
