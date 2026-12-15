@@ -547,8 +547,14 @@ describe("account Git PAT administration", () => {
     });
     expect(send.mock.calls.map((call) => call[1])).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ repoUrl: alpha, op: { expectedRepositoryId: "42" } }),
-        expect.objectContaining({ repoUrl: beta, op: { expectedRepositoryId: "43" } }),
+        expect.objectContaining({
+          repoUrl: alpha,
+          op: { type: "verifyGitPatRepository", expectedRepositoryId: "42" },
+        }),
+        expect.objectContaining({
+          repoUrl: beta,
+          op: { type: "verifyGitPatRepository", expectedRepositoryId: "43" },
+        }),
       ]),
     );
     expect(await rows()).toMatchObject([
