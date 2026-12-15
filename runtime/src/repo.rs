@@ -1213,11 +1213,39 @@ impl RepoLockMap {
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
+        let bucket = Self::key(repo_url);
+        self.run_with_bucket_lock(bucket, f)
+    }
+
+    /// The bucket is the resolved on-disk leaf, not a Git URL.
+    #[track_caller]
+    pub(crate) fn with_bucket_lock_blocking<'a, F, T>(
+        &'a self,
+        bucket: &str,
+        f: F,
+    ) -> impl std::future::Future<Output = T> + 'a
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        self.run_with_bucket_lock(bucket.to_owned(), f)
+    }
+
+    #[track_caller]
+    fn run_with_bucket_lock<F, T>(
+        &self,
+        bucket: String,
+        f: F,
+    ) -> impl std::future::Future<Output = T> + '_
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
         let caller = std::panic::Location::caller();
         async move {
             let lock = {
                 let mut map = self.inner.lock().await;
-                map.entry(Self::key(repo_url))
+                map.entry(bucket)
                     .or_insert_with(|| Arc::new(Mutex::new(())))
                     .clone()
             };
@@ -1277,9 +1305,36 @@ impl RepoLockMap {
         F: FnOnce() -> Result<T, WorktreeCliError> + Send + 'static,
         T: Send + 'static,
     {
+        self.with_idle_bucket_lock_blocking(&Self::key(repo_url), deadline, f)
+            .await
+    }
+
+    pub(crate) async fn try_acquire_bucket(
+        &self,
+        bucket: &str,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         let lock = {
             let mut map = self.inner.lock().await;
-            map.entry(Self::key(repo_url))
+            map.entry(bucket.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        lock.try_lock_owned().ok()
+    }
+
+    pub(crate) async fn with_idle_bucket_lock_blocking<F, T>(
+        &self,
+        bucket: &str,
+        deadline: git_transport::FetchDeadline,
+        f: F,
+    ) -> Result<T, WorktreeCliError>
+    where
+        F: FnOnce() -> Result<T, WorktreeCliError> + Send + 'static,
+        T: Send + 'static,
+    {
+        let lock = {
+            let mut map = self.inner.lock().await;
+            map.entry(bucket.to_owned())
                 .or_insert_with(|| Arc::new(Mutex::new(())))
                 .clone()
         };

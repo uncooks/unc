@@ -1749,6 +1749,12 @@ impl DurableSignalStore {
             .map_err(|_| redacted_error("durable signal outbox writer failed"))?
     }
 
+    pub(crate) fn agent_has_task(&self, agent_id: &str, task_id: &str) -> bool {
+        read_agent_tasks(&self.agent_tasks)
+            .get(agent_id)
+            .is_some_and(|known| known == task_id)
+    }
+
     /// The live agent → task mapping shared with the writer.
     pub(crate) fn agent_tasks(&self) -> AgentTasks {
         self.agent_tasks.clone()

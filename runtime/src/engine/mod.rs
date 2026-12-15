@@ -8439,20 +8439,25 @@ impl RuntimeEngine {
             Command::InspectGitMergeability {
                 agent_id: _,
                 repo_url,
+                verified_owner,
                 branch,
                 base_branch,
                 expected_head_sha,
             } => {
-                let bare_path = self.existing_bare_repo_for("InspectGitMergeability", &repo_url)?;
+                let selected =
+                    self.select_git_store("InspectGitMergeability", &repo_url, &verified_owner)?;
+                let bucket = selected.bucket().to_owned();
                 let (head, base, mergeable) = self
                     .repo_locks
-                    .with_lock_blocking(&repo_url, move || {
-                        crate::git_transport::inspect_mergeability(
+                    .with_bucket_lock_blocking(&bucket, move || {
+                        let resolved = selected.resolve()?;
+                        let bare_path = resolved.bare().descriptor_path();
+                        Ok::<_, RuntimeError>(crate::git_transport::inspect_mergeability(
                             &bare_path,
                             &branch,
                             &base_branch,
                             &expected_head_sha,
-                        )
+                        )?)
                     })
                     .await?;
                 Ok(Some(
@@ -8462,136 +8467,171 @@ impl RuntimeEngine {
             Command::InspectGitMerge {
                 agent_id: _,
                 repo_url,
+                verified_owner,
                 submitted_sha,
                 accepted_head_sha,
                 merge_sha,
                 canonical_branch_ref,
             } => {
-                let repo_root = self.existing_bare_repo_for("InspectGitMerge", &repo_url)?;
-                crate::blocking::run_blocking(move || {
-                    let submitted_sha = resolve_git_commit(&repo_root, &submitted_sha)?;
-                    let merge_commit_sha = resolve_git_commit(&repo_root, &merge_sha)?;
-                    let parent_shas = git_commit_parents(&repo_root, &merge_commit_sha)?;
-                    let accepted_head_sha = match accepted_head_sha {
-                        Some(sha) => resolve_git_commit(&repo_root, &sha)?,
-                        None => parent_shas.get(1).cloned().ok_or_else(|| {
-                            RuntimeError::Other(
-                                "InspectGitMerge supplied commit has no child-side parent"
-                                    .to_string(),
-                            )
-                        })?,
-                    };
-                    let submitted_is_ancestor =
-                        git_is_ancestor(&repo_root, &submitted_sha, &accepted_head_sha)?;
-                    let accepted_is_ancestor_of_merge =
-                        git_is_ancestor(&repo_root, &accepted_head_sha, &merge_commit_sha)?;
-                    let canonical_head_sha = canonical_branch_ref
-                        .as_deref()
-                        .map(|branch_ref| resolve_git_commit(&repo_root, branch_ref))
-                        .transpose()?;
-                    let merge_is_on_canonical_first_parent = canonical_head_sha
-                        .as_deref()
-                        .map(|head| {
-                            git_is_on_first_parent_history(&repo_root, &merge_commit_sha, head)
-                        })
-                        .transpose()?;
-                    let mut result = serde_json::json!({
-                        "submittedSha": submitted_sha,
-                        "acceptedHeadSha": accepted_head_sha,
-                        "mergeCommitSha": merge_commit_sha,
-                        "parentShas": parent_shas,
-                        "submittedIsAncestor": submitted_is_ancestor,
-                        "acceptedIsAncestorOfMerge": accepted_is_ancestor_of_merge,
-                    });
-                    if let Some(head) = canonical_head_sha {
-                        result["canonicalHeadSha"] = serde_json::json!(head);
-                    }
-                    if let Some(on_first_parent) = merge_is_on_canonical_first_parent {
-                        result["mergeIsOnCanonicalFirstParent"] =
-                            serde_json::json!(on_first_parent);
-                    }
-                    Ok::<_, RuntimeError>(Some(result))
-                })
-                .await
-                .map_err(|error| {
-                    RuntimeError::Other(format!("InspectGitMerge panicked: {error}"))
-                })?
+                let selected =
+                    self.select_git_store("InspectGitMerge", &repo_url, &verified_owner)?;
+                let bucket = selected.bucket().to_owned();
+                self.repo_locks
+                    .with_bucket_lock_blocking(&bucket, move || {
+                        let resolved = selected.resolve()?;
+                        let repo_root = resolved.bare().descriptor_path();
+                        let submitted_sha = resolve_git_commit(&repo_root, &submitted_sha)?;
+                        let merge_commit_sha = resolve_git_commit(&repo_root, &merge_sha)?;
+                        let parent_shas = git_commit_parents(&repo_root, &merge_commit_sha)?;
+                        let accepted_head_sha = match accepted_head_sha {
+                            Some(sha) => resolve_git_commit(&repo_root, &sha)?,
+                            None => parent_shas.get(1).cloned().ok_or_else(|| {
+                                RuntimeError::Other(
+                                    "InspectGitMerge supplied commit has no child-side parent"
+                                        .to_string(),
+                                )
+                            })?,
+                        };
+                        let submitted_is_ancestor =
+                            git_is_ancestor(&repo_root, &submitted_sha, &accepted_head_sha)?;
+                        let accepted_is_ancestor_of_merge =
+                            git_is_ancestor(&repo_root, &accepted_head_sha, &merge_commit_sha)?;
+                        let canonical_head_sha = canonical_branch_ref
+                            .as_deref()
+                            .map(|branch_ref| resolve_git_commit(&repo_root, branch_ref))
+                            .transpose()?;
+                        let merge_is_on_canonical_first_parent = canonical_head_sha
+                            .as_deref()
+                            .map(|head| {
+                                git_is_on_first_parent_history(&repo_root, &merge_commit_sha, head)
+                            })
+                            .transpose()?;
+                        let mut result = serde_json::json!({
+                            "submittedSha": submitted_sha,
+                            "acceptedHeadSha": accepted_head_sha,
+                            "mergeCommitSha": merge_commit_sha,
+                            "parentShas": parent_shas,
+                            "submittedIsAncestor": submitted_is_ancestor,
+                            "acceptedIsAncestorOfMerge": accepted_is_ancestor_of_merge,
+                        });
+                        if let Some(head) = canonical_head_sha {
+                            result["canonicalHeadSha"] = serde_json::json!(head);
+                        }
+                        if let Some(on_first_parent) = merge_is_on_canonical_first_parent {
+                            result["mergeIsOnCanonicalFirstParent"] =
+                                serde_json::json!(on_first_parent);
+                        }
+                        Ok::<_, RuntimeError>(Some(result))
+                    })
+                    .await
             }
             Command::ListBranchCommits {
                 agent_id: _,
                 repo_url,
+                verified_owner,
                 branch,
                 base_branch,
                 known_shas,
             } => {
-                let repo_root = self.existing_bare_repo_for("ListBranchCommits", &repo_url)?;
-                crate::blocking::run_blocking(move || {
-                    let base_refs = base_branch
-                        .as_deref()
-                        .map(|base| crate::worktree::monitor::resolve_base_refs(&repo_root, base))
-                        .unwrap_or_default();
-                    let listing = crate::worktree::monitor::list_branch_commits(
-                        &repo_root,
-                        &branch,
-                        &base_refs,
-                        &known_shas,
-                    )
-                    .map_err(RuntimeError::Other)?;
-                    let commits: Vec<serde_json::Value> = listing
+                let selected =
+                    self.select_git_store("ListBranchCommits", &repo_url, &verified_owner)?;
+                let bucket = selected.bucket().to_owned();
+                self.repo_locks
+                    .with_bucket_lock_blocking(&bucket, move || {
+                        let resolved = selected.resolve()?;
+                        let repo_root = resolved.bare().descriptor_path();
+                        let base_refs = base_branch
+                            .as_deref()
+                            .map(|base| {
+                                crate::worktree::monitor::resolve_base_refs(&repo_root, base)
+                            })
+                            .unwrap_or_default();
+                        let listing = crate::worktree::monitor::list_branch_commits(
+                            &repo_root,
+                            &branch,
+                            &base_refs,
+                            &known_shas,
+                        )
+                        .map_err(RuntimeError::Other)?;
+                        let commits: Vec<serde_json::Value> = listing
                         .commits
                         .into_iter()
                         .map(|(sha, message, key)| {
                             serde_json::json!({ "sha": sha, "message": message, "key": key })
                         })
                         .collect();
-                    let known: Vec<serde_json::Value> = listing
-                        .known
-                        .into_iter()
-                        .map(|(sha, key)| serde_json::json!({ "sha": sha, "key": key }))
-                        .collect();
-                    Ok::<_, RuntimeError>(Some(serde_json::json!({
-                        "resolvedHead": listing.resolved_head,
-                        "commits": commits,
-                        "known": known,
-                        "baseless": listing.baseless,
-                    })))
-                })
-                .await
-                .map_err(|error| {
-                    RuntimeError::Other(format!("ListBranchCommits panicked: {error}"))
-                })?
+                        let known: Vec<serde_json::Value> = listing
+                            .known
+                            .into_iter()
+                            .map(|(sha, key)| serde_json::json!({ "sha": sha, "key": key }))
+                            .collect();
+                        Ok::<_, RuntimeError>(Some(serde_json::json!({
+                            "resolvedHead": listing.resolved_head,
+                            "commits": commits,
+                            "known": known,
+                            "baseless": listing.baseless,
+                        })))
+                    })
+                    .await
             }
             Command::RefreshWorktree {
                 agent_id,
                 repo_url,
+                verified_owner,
                 git_token,
                 auth_scheme,
                 default_branch,
             } => {
-                let (repo_root, worktree_path) = {
+                let selected =
+                    self.select_git_store("RefreshWorktree", &repo_url, &verified_owner)?;
+                let wt_path = selected.worktree_path(&agent_id)?;
+                let lease = self.try_git_workspace_claim(&agent_id, &wt_path).await?;
+                let expected_workspace = {
                     let agents = self.agents.read().await;
                     let handle = agents
                         .get(&agent_id)
                         .ok_or_else(|| RuntimeError::Other(format!("unknown agent: {agent_id}")))?;
-                    (handle.repo_root.clone(), handle.worktree_path.clone())
+                    selected.check_handle(handle, &wt_path)?
                 };
-                let bare_path = repo_root
-                    .ok_or_else(|| RuntimeError::Other(format!("agent {agent_id} has no repo")))?;
-                let wt_path = worktree_path.ok_or_else(|| {
-                    RuntimeError::Other(format!("agent {agent_id} has no worktree"))
-                })?;
-                let remote_ref = format!("origin/{default_branch}");
-                let repo_url_c = repo_url.clone();
+                let transport = repo::RepoTransport::from_binding(
+                    &selected.binding,
+                    &git_token,
+                    auth_scheme,
+                    None,
+                    None,
+                )?;
+                let bucket = selected.bucket().to_owned();
                 self.repo_locks
-                    .with_lock_blocking(&repo_url, move || {
-                        repo::fetch_bare_repo(
-                            &bare_path,
-                            &repo_url_c,
-                            &git_token,
-                            auth_scheme,
-                            crate::git_transport::NETWORK_RETRY,
+                    .with_bucket_lock_blocking(&bucket, move || {
+                        let _lease = lease;
+                        let resolved = selected.resolve()?;
+                        selected.verify_workspace(
+                            &resolved,
+                            &wt_path,
+                            Some(&expected_workspace),
                         )?;
-                        worktree::worktree_reset_detached(&wt_path, &remote_ref)?;
+                        transport.fetch(&resolved.bare().descriptor_path(), None, None)?;
+                        let resolved = selected.resolve()?;
+                        let pinned = selected.verify_workspace(
+                            &resolved,
+                            &wt_path,
+                            Some(&expected_workspace),
+                        )?;
+                        let path = pinned.descriptor_path();
+                        let checkout = git2::Repository::open(&path).map_err(|error| {
+                            RuntimeError::Other(format!("RefreshWorktree: {error}"))
+                        })?;
+                        if !checkout.head_detached().map_err(|error| {
+                            RuntimeError::Other(format!("RefreshWorktree: {error}"))
+                        })? {
+                            return Err(RuntimeError::Other(
+                                "RefreshWorktree requires a detached checkout".into(),
+                            ));
+                        }
+                        worktree::worktree_reset_detached(
+                            &path,
+                            &format!("refs/remotes/origin/{default_branch}"),
+                        )?;
                         Ok::<_, RuntimeError>(())
                     })
                     .await?;
@@ -8614,30 +8654,38 @@ impl RuntimeEngine {
             Command::FetchRepo {
                 agent_id: _,
                 repo_url,
+                verified_owner,
                 git_token,
                 auth_scheme,
                 branch,
                 deadline_ms,
             } => {
-                let bare_path = self.existing_bare_repo_for("FetchRepo", &repo_url)?;
-                let repo_url_c = repo_url.clone();
+                let selected = self.select_git_store("FetchRepo", &repo_url, &verified_owner)?;
+                let transport = repo::RepoTransport::from_binding(
+                    &selected.binding,
+                    &git_token,
+                    auth_scheme,
+                    None,
+                    None,
+                )?;
+                let bucket = selected.bucket().to_owned();
                 let deadline = deadline_ms.map(crate::git_transport::FetchDeadline::from_unix_ms);
                 let fetch = move || {
-                    repo::fetch_bare_with_warnings(
-                        &bare_path,
-                        &repo_url_c,
-                        &git_token,
-                        auth_scheme,
+                    let resolved = selected.resolve()?;
+                    transport.fetch(
+                        &resolved.bare().descriptor_path(),
                         branch.as_deref(),
                         deadline,
                     )
                 };
                 let warnings = if let Some(deadline) = deadline {
                     self.repo_locks
-                        .with_idle_lock_blocking(&repo_url, deadline, fetch)
+                        .with_idle_bucket_lock_blocking(&bucket, deadline, fetch)
                         .await?
                 } else {
-                    self.repo_locks.with_lock_blocking(&repo_url, fetch).await?
+                    self.repo_locks
+                        .with_bucket_lock_blocking(&bucket, fetch)
+                        .await?
                 };
                 Ok((!warnings.is_empty()).then(|| serde_json::json!({ "warnings": warnings })))
             }
@@ -8969,6 +9017,8 @@ impl RuntimeEngine {
                 push_id,
                 renewal_id,
                 repo_url,
+                verified_owner,
+                probe_credential,
                 git_token,
                 auth_scheme,
                 credential_expires_at,
@@ -8977,10 +9027,12 @@ impl RuntimeEngine {
                     &push_id,
                     renewal_id,
                     &repo_url,
+                    &verified_owner,
                     RenewedCredential {
                         token: git_token,
                         auth_scheme,
                         expires_at: credential_expires_at,
+                        probe_credential,
                     },
                 )?;
                 Ok(None)
@@ -8988,6 +9040,8 @@ impl RuntimeEngine {
             Command::GitPush {
                 agent_id,
                 repo_url,
+                verified_owner,
+                probe_credential,
                 git_token,
                 auth_scheme,
                 credential_expires_at,
@@ -8998,27 +9052,42 @@ impl RuntimeEngine {
                 pre_push_hook_timeout_secs,
                 merge_check_base,
             } => {
-                let target = repo::PushTarget::token(&repo_url, &git_token, auth_scheme);
+                let selected = self.select_git_store("GitPush", &repo_url, &verified_owner)?;
+                let target = repo::RepoTransport::from_binding(
+                    &selected.binding,
+                    &git_token,
+                    auth_scheme,
+                    probe_credential.as_ref(),
+                    None,
+                )?;
                 self.start_git_push(
                     "GitPush",
                     GitPushJob {
-                        agent_id: agent_id.to_string(),
+                        agent_id,
                         repo_url,
+                        verified_owner,
+                        selected,
                         branch,
                         push_id,
                         expected_remote_head_sha,
                         already_landed_proof_sha,
                         hook_timeout: Duration::from_secs(u64::from(pre_push_hook_timeout_secs)),
-                        target,
+                        credential: GitPushCredential::Token(target, auth_scheme),
                         merge_check_base,
                         credential_expires_at,
                     },
                 )
+                .await
                 .map(Some)
             }
             Command::GitPushSsh {
                 agent_id,
                 repo_url,
+                verified_owner,
+                task_id,
+                expected_execution_generation,
+                expected_spawn_incarnation_id,
+                worktree_path,
                 ssh_private_key,
                 branch,
                 push_id,
@@ -9031,23 +9100,31 @@ impl RuntimeEngine {
                 // (no ssh-agent, no child process); the background push job
                 // owns it and drops it when the job ends. The pre-push hook
                 // never sees it.
-                let target = repo::PushTarget::ssh(&repo_url, &ssh_private_key)?;
-                drop(ssh_private_key);
+                let selected = self.select_git_store("GitPushSsh", &repo_url, &verified_owner)?;
+                let execution = SshPushExecution {
+                    task_id,
+                    execution_generation: expected_execution_generation,
+                    spawn_incarnation_id: expected_spawn_incarnation_id,
+                    worktree_path: worktree_path.into(),
+                };
                 self.start_git_push(
                     "GitPushSsh",
                     GitPushJob {
-                        agent_id: agent_id.to_string(),
+                        agent_id,
                         repo_url,
+                        verified_owner,
+                        selected,
                         branch,
                         push_id,
                         expected_remote_head_sha,
                         already_landed_proof_sha,
                         hook_timeout: Duration::from_secs(u64::from(pre_push_hook_timeout_secs)),
-                        target,
+                        credential: GitPushCredential::Ssh(execution, ssh_private_key),
                         merge_check_base: None,
                         credential_expires_at: None,
                     },
                 )
+                .await
                 .map(Some)
             }
             Command::QueryStatus { agent_id } => {
@@ -10694,17 +10771,141 @@ impl RuntimeEngine {
         &self,
         push_id: &str,
         repo_url: &str,
+        verified_owner: &crate::types::VerifiedRepoOwner,
     ) -> Result<()> {
         self.push_credential_renewals
-            .renew(push_id, repo_url, &self.signal_tx)
+            .renew(
+                push_id,
+                repo_url,
+                verified_owner,
+                crate::types::GitAuthScheme::GithubToken,
+                &self.signal_tx,
+            )
             .await
             .map(|_| ())
     }
 
-    /// Validate a push, then run it in the background and return the start
-    /// ACK. The job runs the worktree's pre-push hook (if any) and the pinned
-    /// push, and reports through `PrePushHookStarted` and `GitPushFinished`.
-    fn start_git_push(&self, cmd: &str, job: GitPushJob) -> Result<serde_json::Value> {
+    fn select_git_store(
+        &self,
+        operation: &'static str,
+        repo_url: &str,
+        owner: &crate::types::VerifiedRepoOwner,
+    ) -> Result<GitStoreSelection> {
+        let binding = repo_binding_for_command(repo_url, owner)?;
+        let store = self.repo_store()?.clone();
+        let layout = store.provisional(&binding)?;
+        Ok(GitStoreSelection {
+            operation,
+            store,
+            layout,
+            binding,
+        })
+    }
+
+    async fn try_git_workspace_claim(
+        &self,
+        agent_id: &AgentId,
+        path: &std::path::Path,
+    ) -> Result<Arc<WorkspaceClaimLease>> {
+        let keys = self
+            .workspace_claim_keys(Some(agent_id.clone()), path, false)
+            .await?;
+        self.workspace_claims
+            .try_claim(keys, WorkspaceClaimKind::AgentOperation)
+            .map_err(|_| RuntimeError::WorkspaceCleanupInProgress)
+    }
+
+    /// The caller holds the workspace claim. Runtime-owned replacement and
+    /// teardown cannot cross the execution and path checks.
+    async fn git_push_execution_evidence(
+        &self,
+        job: &GitPushJob,
+        path: &std::path::Path,
+    ) -> Result<PushExecutionEvidence> {
+        let ssh = match &job.credential {
+            GitPushCredential::Ssh(execution, _) => Some(execution),
+            GitPushCredential::Token(..) => None,
+        };
+        let stale = || RuntimeError::Other("Git push execution or checkout does not match".into());
+        if let Some(execution) = ssh {
+            if execution.worktree_path != path {
+                return Err(stale());
+            }
+            let store = self.durable_store.read().await.clone().ok_or_else(stale)?;
+            match store.session_execution(job.agent_id.to_string()).await? {
+                Some(known)
+                    if known.key.task_id == execution.task_id
+                        && known.key.generation == execution.execution_generation
+                        && known.key.incarnation == execution.spawn_incarnation_id
+                        && known.cwd.as_deref().map(std::path::Path::new) == Some(path) => {}
+                Some(_) => return Err(stale()),
+                // Parked executions without a session locator need exact
+                // exit-inode evidence below as well as a matching task.
+                None if store.agent_has_task(&job.agent_id.0, &execution.task_id) => {}
+                None => return Err(stale()),
+            }
+        }
+        let agents = self.agents.read().await;
+        let exited = self.exited_agents.read().await;
+        let spawning = self.spawning.read().await;
+        let deferred = self.deferred_spawns.read().await;
+        if spawning.contains_key(&job.agent_id) || deferred.contains_key(&job.agent_id) {
+            return Err(stale());
+        }
+        if let Some(handle) = agents.get(&job.agent_id) {
+            let workspace = job.selected.check_handle(handle, path)?;
+            if let Some(execution) = ssh {
+                let status = handle.status_rx.borrow();
+                if status.execution_generation != Some(execution.execution_generation)
+                    || status.spawn_incarnation_id != Some(execution.spawn_incarnation_id)
+                    || handle.repo_binding.as_ref() != Some(&job.selected.binding)
+                {
+                    return Err(stale());
+                }
+            }
+            return Ok(PushExecutionEvidence::Live(workspace));
+        }
+        if let Some(execution) = ssh {
+            let key = CleanupExecutionKey {
+                agent_id: job.agent_id.clone(),
+                execution_generation: Some(execution.execution_generation),
+                spawn_incarnation_id: Some(execution.spawn_incarnation_id),
+            };
+            let record = exited
+                .get(&key)
+                .filter(|record| {
+                    record.keep_worktree
+                        && !record.worktree_disposition.worktree_settled()
+                        && record.terminal_kind
+                            == crate::ws_client::ExitedAgentTerminalKind::AgentExited
+                })
+                .ok_or_else(stale)?;
+            if exited.keys().any(|other| {
+                other.agent_id == key.agent_id
+                    && other != &key
+                    && other.execution_generation >= key.execution_generation
+            }) {
+                return Err(stale());
+            }
+            let root = self
+                .cleanup_roots
+                .as_ref()
+                .ok_or_else(stale)?
+                .worktrees
+                .clone();
+            let workspace = record.worktree.clone().ok_or_else(stale)?;
+            let bare = record.bare_repo.clone().ok_or_else(stale)?;
+            return Ok(PushExecutionEvidence::Parked {
+                root,
+                workspace,
+                bare,
+            });
+        }
+        Ok(PushExecutionEvidence::Checkout)
+    }
+
+    /// Validate a push, then return the start ACK and run its owned job.
+    async fn start_git_push(&self, cmd: &str, job: GitPushJob) -> Result<serde_json::Value> {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(RuntimeError::Other("runtime is shutting down".into()));
         }
@@ -10718,55 +10919,37 @@ impl RuntimeEngine {
             job.already_landed_proof_sha.as_deref(),
         )
         .map_err(RuntimeError::Other)?;
-        let bare_path = self.existing_bare_repo_for(cmd, &job.repo_url)?;
         if !crate::wire::valid_branch_name(&job.branch) {
             return Err(RuntimeError::Other(format!(
                 "{cmd}: invalid branch name {:?}",
                 job.branch
             )));
         }
-        let repos_dir = self
-            .repos_dir
-            .as_ref()
-            .ok_or_else(|| RuntimeError::Other(format!("--repos-dir required for {cmd}")))?;
-        let no_worktree = || {
-            RuntimeError::Other(format!(
-                "{cmd}: no coordinator worktree on disk for agent {}",
-                job.agent_id
-            ))
-        };
-        if !is_safe_filename(&job.agent_id) {
-            return Err(no_worktree());
-        }
-        let worktree_path = repo::worktree_dir_for(repos_dir, &job.repo_url, &job.agent_id);
-        if !worktree_path.join(".git").exists() {
-            return Err(no_worktree());
-        }
-        let worktree_path = worktree::ensure_within_worktrees_root(repos_dir, &worktree_path)?;
-
-        let key = (bare_path.clone(), job.branch.clone());
+        let key = (job.selected.layout.bare_path(), job.branch.clone());
         let ack = serde_json::json!({ "pushId": job.push_id, "started": true });
+        let branch = job.branch.clone();
+        let busy = || RuntimeError::Other(format!("{cmd}: push already running for {branch}"));
         {
-            let mut in_flight = self
-                .pushes_in_flight
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let in_flight = self.pushes_in_flight.lock().unwrap();
             match in_flight.get(&key) {
                 Some(running) if *running == job.push_id => return Ok(ack),
-                Some(_) => {
-                    return Err(RuntimeError::Other(format!(
-                        "{cmd}: push already running for {}",
-                        job.branch
-                    )))
-                }
-                None => {
-                    in_flight.insert(key.clone(), job.push_id.clone());
-                }
+                Some(_) => return Err(busy()),
+                None => {}
             }
+        }
+
+        let agent_id = job.agent_id.clone();
+        let (job, workspace, lease) = self.admit_git_push(cmd, job).await?;
+        {
+            let mut in_flight = self.pushes_in_flight.lock().unwrap();
+            if in_flight.contains_key(&key) {
+                return Err(busy());
+            }
+            in_flight.insert(key.clone(), job.push_id.clone());
         }
         tracing::info!(
             cmd,
-            agent = %job.agent_id,
+            agent = %agent_id,
             branch = %job.branch,
             push_id = %job.push_id,
             "push started"
@@ -10775,7 +10958,6 @@ impl RuntimeEngine {
         let repo_locks = self.repo_locks.clone();
         let in_flight = self.pushes_in_flight.clone();
         let renewals = self.push_credential_renewals.clone();
-        let repos_dir = repos_dir.clone();
         use tracing::instrument::WithSubscriber;
         tokio::spawn(
             async move {
@@ -10783,21 +10965,24 @@ impl RuntimeEngine {
                 let branch = job.branch.clone();
                 let budget =
                     push_job_overrun_budget(job.hook_timeout, job.merge_check_base.is_some());
-                let result = crate::timing::with_overrun_diagnostic(
-                    "git push job",
-                    &push_id,
-                    budget,
-                    run_git_push_job(
-                        job,
-                        bare_path,
-                        worktree_path,
-                        Some(repos_dir),
-                        &signal_tx,
-                        &repo_locks,
-                        &renewals,
+                let result = crate::blocking::with_operation_lifetime(
+                    lease.clone(),
+                    crate::timing::with_overrun_diagnostic(
+                        "git push job",
+                        &push_id,
+                        budget,
+                        run_git_push_job(
+                            job,
+                            workspace,
+                            lease.clone(),
+                            &signal_tx,
+                            &repo_locks,
+                            &renewals,
+                        ),
                     ),
                 )
                 .await;
+                drop(lease);
                 let (head_sha, attempted_head_sha, error, error_class, merge_conflict) =
                     match result {
                         Ok(head) => (Some(head), None, None, None, false),
@@ -10834,38 +11019,64 @@ impl RuntimeEngine {
         Ok(ack)
     }
 
-    /// Resolve the bare-repo path for a `repo_url` from `--repos-dir`, matching
-    /// the layout produced by [`repo::ensure_bare_clone`]
-    /// (`<repos_dir>/<normalize_repo_name>.git`). Used by the git-push commands
-    /// so a push doesn't depend on a live agent handle. `cmd` names the calling
-    /// command for the error message.
-    fn bare_repo_path_for(&self, cmd: &str, repo_url: &str) -> Result<std::path::PathBuf> {
-        let repos_dir = self
-            .repos_dir
-            .as_ref()
-            .ok_or_else(|| RuntimeError::Other(format!("--repos-dir required for {cmd}")))?;
-        let bare_name = format!("{}.git", repo::normalize_repo_name(repo_url));
-        Ok(repos_dir.join(bare_name))
-    }
-
-    /// [`Self::bare_repo_path_for`] for commands that only read or fetch the
-    /// shared bare clone and so need no live agent handle. Refuses a URL whose
-    /// normalized name is not a safe directory name, and a clone that is not on
-    /// disk, so git never runs against some enclosing repository.
-    fn existing_bare_repo_for(&self, cmd: &str, repo_url: &str) -> Result<std::path::PathBuf> {
-        if repo::repo_dir_name(repo_url).is_none() {
-            return Err(RuntimeError::Other(format!(
-                "{cmd}: invalid repository URL {repo_url:?}"
-            )));
-        }
-        let bare = self.bare_repo_path_for(cmd, repo_url)?;
-        if !bare.is_dir() {
-            return Err(RuntimeError::Other(format!(
-                "{cmd}: no bare clone at {}",
-                bare.display()
-            )));
-        }
-        Ok(bare)
+    async fn admit_git_push(
+        &self,
+        cmd: &str,
+        job: GitPushJob,
+    ) -> Result<(RunningGitPush, PushWorkspace, Arc<WorkspaceClaimLease>)> {
+        let worktree_path = job.selected.worktree_path(&job.agent_id)?;
+        let lease = self
+            .try_git_workspace_claim(&job.agent_id, &worktree_path)
+            .await?;
+        let evidence = self
+            .git_push_execution_evidence(&job, &worktree_path)
+            .await?;
+        let bucket = job.selected.bucket();
+        // Admission performs only local checks and does not wait behind Git.
+        let guard = self
+            .repo_locks
+            .try_acquire_bucket(bucket)
+            .await
+            .ok_or_else(|| crate::types::WorktreeCliError::Transport {
+                message: format!("{cmd}: Git store is busy"),
+                transient: true,
+            })?;
+        let selected = job.selected.clone();
+        let path = worktree_path.clone();
+        let admission_lease = lease.clone();
+        let workspace = blocking_phase(move || {
+            let _guard = guard;
+            let _lease = admission_lease;
+            PushWorkspace::admit(selected, path, evidence)
+        })
+        .await?;
+        let (target, auth_scheme) = match job.credential {
+            GitPushCredential::Token(target, auth_scheme) => (target, auth_scheme),
+            GitPushCredential::Ssh(_, key) => {
+                let witness = workspace.clone();
+                let target = repo::RepoTransport::ssh_verified(
+                    &workspace.selected.binding,
+                    &key,
+                    self.ssh_host_pins()?,
+                    Arc::new(move || witness.verify().map(|_| ())),
+                )?;
+                (target, None)
+            }
+        };
+        let job = RunningGitPush {
+            repo_url: job.repo_url,
+            verified_owner: job.verified_owner,
+            branch: job.branch,
+            push_id: job.push_id,
+            hook_timeout: job.hook_timeout,
+            target,
+            auth_scheme,
+            merge_check_base: job.merge_check_base,
+            credential_expires_at: job.credential_expires_at,
+            expected_remote_head_sha: job.expected_remote_head_sha,
+            already_landed_proof_sha: job.already_landed_proof_sha,
+        };
+        Ok((job, workspace, lease))
     }
 
     /// Returns the latest status snapshot for the given agent.
@@ -12102,15 +12313,197 @@ async fn cleanup_record_roots_match(
     .await
 }
 
-/// One background push: its target, credential, pre-push hook timeout and
-/// optional merge-check base.
+/// A metadata-only selection; never switch buckets once a command has
+/// selected a physical lock or a workspace.
+#[derive(Clone)]
+struct GitStoreSelection {
+    operation: &'static str,
+    store: repo::RepoStore,
+    layout: repo::RepoLayout,
+    binding: repo::RepoBinding,
+}
+
+impl GitStoreSelection {
+    fn bucket(&self) -> &str {
+        self.layout.bucket()
+    }
+
+    fn worktree_path(&self, agent_id: &AgentId) -> std::io::Result<std::path::PathBuf> {
+        self.layout.worktree_path(&agent_id.0)
+    }
+
+    fn resolve(&self) -> std::io::Result<repo::ResolvedRepo> {
+        let resolved = self.store.lookup(&self.binding)?.ok_or_else(|| {
+            std::io::Error::other(format!("{}: no verified bare clone", self.operation))
+        })?;
+        if resolved.layout() != &self.layout {
+            return Err(std::io::Error::other("Git store selection changed"));
+        }
+        Ok(resolved)
+    }
+
+    fn check_handle(
+        &self,
+        handle: &SupervisorHandle,
+        path: &std::path::Path,
+    ) -> Result<crate::safe_remove::PinnedRoot> {
+        let bare = self.layout.bare_path();
+        if handle.repo_root.as_deref() != Some(bare.as_path())
+            || handle.worktree_path.as_deref() != Some(path)
+            || !handle.repo_binding.as_ref().is_some_and(|binding| {
+                binding.endpoint_key() == self.binding.endpoint_key()
+                    && binding.owner() == self.binding.owner()
+            })
+        {
+            return Err(RuntimeError::Other(
+                "Git store does not own this agent's workspace".into(),
+            ));
+        }
+        handle
+            .workspace_root
+            .clone()
+            .ok_or_else(|| RuntimeError::Other("agent has no pinned Git workspace".into()))
+    }
+
+    fn verify_workspace(
+        &self,
+        resolved: &repo::ResolvedRepo,
+        path: &std::path::Path,
+        expected: Option<&crate::safe_remove::PinnedRoot>,
+    ) -> std::io::Result<crate::safe_remove::PinnedRoot> {
+        let pinned = self.store.verify_workspace(resolved, path)?;
+        if let Some(expected) = expected {
+            if pinned.identity()? != expected.identity()? {
+                return Err(std::io::Error::other("Git workspace identity changed"));
+            }
+        }
+        Ok(pinned)
+    }
+}
+
+struct SshPushExecution {
+    task_id: String,
+    execution_generation: u64,
+    spawn_incarnation_id: uuid::Uuid,
+    worktree_path: std::path::PathBuf,
+}
+
+enum GitPushCredential {
+    Token(repo::RepoTransport, Option<crate::types::GitAuthScheme>),
+    Ssh(SshPushExecution, crate::kbs::SecretString),
+}
+
+enum PushExecutionEvidence {
+    Live(crate::safe_remove::PinnedRoot),
+    Parked {
+        root: crate::safe_remove::PinnedRoot,
+        workspace: crate::ws_client::DurableRelativePath,
+        bare: crate::ws_client::DurableRelativePath,
+    },
+    Checkout,
+}
+
+#[derive(Clone)]
+struct PushWorkspace {
+    selected: GitStoreSelection,
+    path: std::path::PathBuf,
+    expected_workspace: crate::safe_remove::PinnedRoot,
+    expected_repo: repo::ResolvedRepo,
+}
+
+impl PushWorkspace {
+    fn admit(
+        selected: GitStoreSelection,
+        path: std::path::PathBuf,
+        evidence: PushExecutionEvidence,
+    ) -> Result<Self> {
+        let resolved = selected.resolve()?;
+        let expected = match &evidence {
+            PushExecutionEvidence::Live(root) => Some(root),
+            _ => None,
+        };
+        let pinned = selected
+            .verify_workspace(&resolved, &path, expected)
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    RuntimeError::Other("no coordinator worktree on disk".into())
+                } else {
+                    error.into()
+                }
+            })?;
+        if let PushExecutionEvidence::Parked {
+            root,
+            workspace,
+            bare,
+        } = evidence
+        {
+            if !RuntimeEngine::durable_root_matches(&root, &workspace)
+                || root.path().join(&workspace.relative) != path
+                || pinned.identity()? != (workspace.target_device, workspace.target_inode)
+                || !RuntimeEngine::durable_root_matches(selected.store.root(), &bare)
+                || std::path::Path::new(&bare.relative) != resolved.layout().bare_relative()
+                || ((bare.target_device != 0 || bare.target_inode != 0)
+                    && resolved.bare().identity()? != (bare.target_device, bare.target_inode))
+            {
+                return Err(RuntimeError::Other(
+                    "parked Git execution no longer owns this workspace".into(),
+                ));
+            }
+        }
+        Ok(Self {
+            selected,
+            path,
+            expected_workspace: pinned,
+            expected_repo: resolved,
+        })
+    }
+
+    fn verify(
+        &self,
+    ) -> std::result::Result<
+        (repo::ResolvedRepo, crate::safe_remove::PinnedRoot),
+        crate::types::WorktreeCliError,
+    > {
+        let resolved = self.selected.resolve()?;
+        if resolved.marker() != self.expected_repo.marker() {
+            return Err(crate::types::WorktreeCliError::CommandFailed(
+                "Git repository owner or directory identity changed".into(),
+            ));
+        }
+        let pinned = self.selected.verify_workspace(
+            &resolved,
+            &self.path,
+            Some(&self.expected_workspace),
+        )?;
+        Ok((resolved, pinned))
+    }
+}
+
+/// A push request before workspace admission.
 struct GitPushJob {
-    agent_id: String,
+    agent_id: AgentId,
     repo_url: String,
+    verified_owner: crate::types::VerifiedRepoOwner,
+    selected: GitStoreSelection,
     branch: String,
     push_id: String,
     hook_timeout: Duration,
-    target: repo::PushTarget,
+    credential: GitPushCredential,
+    merge_check_base: Option<String>,
+    credential_expires_at: Option<String>,
+    expected_remote_head_sha: Option<String>,
+    already_landed_proof_sha: Option<String>,
+}
+
+/// A push that owns its branch reservation and active transport credential.
+struct RunningGitPush {
+    repo_url: String,
+    verified_owner: crate::types::VerifiedRepoOwner,
+    branch: String,
+    push_id: String,
+    hook_timeout: Duration,
+    target: repo::RepoTransport,
+    auth_scheme: Option<crate::types::GitAuthScheme>,
     merge_check_base: Option<String>,
     credential_expires_at: Option<String>,
     expected_remote_head_sha: Option<String>,
@@ -12156,21 +12549,23 @@ fn truncate_push_error(error: String) -> String {
 /// The push repeats the check after its own fetch, since the base can move
 /// while the hook runs.
 async fn run_git_push_job(
-    job: GitPushJob,
-    bare_path: std::path::PathBuf,
-    worktree_path: std::path::PathBuf,
-    repos_dir: Option<std::path::PathBuf>,
+    job: RunningGitPush,
+    workspace: PushWorkspace,
+    lease: Arc<WorkspaceClaimLease>,
     signal_tx: &SignalSender,
     repo_locks: &Arc<RepoLockMap>,
     renewals: &PushCredentialRenewals,
 ) -> Result<String> {
     let mut target = Arc::new(job.target);
+    let bucket = workspace.selected.bucket().to_owned();
     let landed = {
-        let (bare_path, target, branch) = (bare_path.clone(), target.clone(), job.branch.clone());
+        let (witness, target, branch) = (workspace.clone(), target.clone(), job.branch.clone());
         let expected_remote_head_sha = job.expected_remote_head_sha.clone();
         let already_landed_proof_sha = job.already_landed_proof_sha.clone();
         repo_locks
-            .with_lock_blocking(&job.repo_url, move || {
+            .with_bucket_lock_blocking(&bucket, move || {
+                let (resolved, _) = witness.verify()?;
+                let bare_path = resolved.bare().descriptor_path();
                 let head = crate::pre_push_hook::local_head(&bare_path, &branch)?;
                 let remote = repo::remote_branch_head(&bare_path, &target, &branch)?;
                 if remote == Some(head) {
@@ -12196,12 +12591,13 @@ async fn run_git_push_job(
     }
 
     if let Some(base) = job.merge_check_base.clone() {
-        let (bare_path, target, branch) = (bare_path.clone(), target.clone(), job.branch.clone());
+        let (witness, target, branch) = (workspace.clone(), target.clone(), job.branch.clone());
         let expected_remote_head_sha = job.expected_remote_head_sha.clone();
         repo_locks
-            .with_lock_blocking(&job.repo_url, move || {
+            .with_bucket_lock_blocking(&bucket, move || {
+                let (resolved, _) = witness.verify()?;
                 repo::check_mergeable(
-                    &bare_path,
+                    &resolved.bare().descriptor_path(),
                     &target,
                     &branch,
                     &base,
@@ -12212,24 +12608,21 @@ async fn run_git_push_job(
             .map_err(RuntimeError::from)?;
     }
     let check = {
-        let (worktree_path, bare_path, target, branch) = (
-            worktree_path.clone(),
-            bare_path.clone(),
-            target.clone(),
-            job.branch.clone(),
-        );
+        let (witness, target, branch) = (workspace.clone(), target.clone(), job.branch.clone());
         let expected_remote_head_sha = job.expected_remote_head_sha.clone();
-        git_blocking_phase(move || {
-            crate::pre_push_hook::prepare_with_expected(
-                &worktree_path,
-                &bare_path,
-                &target,
-                &branch,
-                expected_remote_head_sha.as_deref(),
-            )
-            .map_err(RuntimeError::from)
-        })
-        .await?
+        repo_locks
+            .with_bucket_lock_blocking(&bucket, move || {
+                let (resolved, _) = witness.verify()?;
+                crate::pre_push_hook::prepare_with_expected(
+                    &witness.expected_workspace.descriptor_path(),
+                    &resolved.bare().descriptor_path(),
+                    &target,
+                    &branch,
+                    expected_remote_head_sha.as_deref(),
+                )
+                .map_err(RuntimeError::from)
+            })
+            .await?
     };
     let pin = match check {
         None => None,
@@ -12241,20 +12634,37 @@ async fn run_git_push_job(
                     timeout_secs: u32::try_from(job.hook_timeout.as_secs()).unwrap_or(u32::MAX),
                 })
                 .await;
+            let witness = workspace.clone();
+            repo_locks
+                .with_bucket_lock_blocking(&bucket, move || witness.verify())
+                .await?;
             let pin = check.pin;
             let (done_tx, done_rx) = tokio::sync::oneshot::channel();
             let (target, branch, timeout) = (target.clone(), job.branch.clone(), job.hook_timeout);
+            let repos = workspace.selected.store.root().path().to_owned();
+            let witness = workspace.clone();
             std::thread::Builder::new()
                 .name("pre-push-hook".into())
                 .spawn(move || {
-                    let result = crate::pre_push_hook::run(
-                        &check,
-                        &worktree_path,
-                        &target.url,
-                        &branch,
-                        timeout,
-                        repos_dir.as_deref(),
-                    );
+                    let _lease = lease;
+                    let result = (|| {
+                        if crate::safe_remove::PinnedRoot::open_absolute_no_follow(&witness.path)?
+                            .identity()?
+                            != witness.expected_workspace.identity()?
+                        {
+                            return Err(crate::types::WorktreeCliError::CommandFailed(
+                                "Git workspace identity changed".into(),
+                            ));
+                        }
+                        crate::pre_push_hook::run(
+                            &check,
+                            &witness.expected_workspace.descriptor_path(),
+                            &target.url,
+                            &branch,
+                            timeout,
+                            Some(&repos),
+                        )
+                    })();
                     let _ = done_tx.send(result);
                 })
                 .map_err(|error| RuntimeError::Other(format!("pre-push hook: thread: {error}")))?;
@@ -12267,19 +12677,35 @@ async fn run_git_push_job(
         }
     };
     if pin.is_some() && job.credential_expires_at.is_some() {
+        let scheme = job.auth_scheme.ok_or_else(|| {
+            RuntimeError::Other("expiring push requires an explicit authentication scheme".into())
+        })?;
         let credential = renewals
-            .renew(&job.push_id, &job.repo_url, signal_tx)
+            .renew(
+                &job.push_id,
+                &job.repo_url,
+                &job.verified_owner,
+                scheme,
+                signal_tx,
+            )
             .await?;
-        target = Arc::new(target.with_token(&credential.token, Some(credential.auth_scheme)));
+        target = Arc::new(repo::RepoTransport::from_binding(
+            &workspace.selected.binding,
+            &credential.token,
+            Some(credential.auth_scheme),
+            credential.probe_credential.as_ref(),
+            None,
+        )?);
     }
     let branch = job.branch.clone();
     let merge_check_base = job.merge_check_base;
     let expected_remote_head_sha = job.expected_remote_head_sha;
     let already_landed_proof_sha = job.already_landed_proof_sha;
     repo_locks
-        .with_lock_blocking(&job.repo_url, move || {
+        .with_bucket_lock_blocking(&bucket, move || {
+            let (resolved, _) = workspace.verify()?;
             repo::push_branch(
-                &bare_path,
+                &resolved.bare().descriptor_path(),
                 &target,
                 &branch,
                 pin,
@@ -26215,6 +26641,39 @@ esac
         );
     }
 
+    fn test_command_owner(repo_url: &str) -> crate::types::VerifiedRepoOwner {
+        crate::types::VerifiedRepoOwner {
+            provider: crate::types::GitProviderKind::Gitlab,
+            forge_origin: url::Url::parse(repo_url)
+                .map(|url| url.origin().ascii_serialization())
+                .unwrap_or_else(|_| "local".into()),
+            repository_id: "1".into(),
+        }
+    }
+
+    fn initialize_command_test_store(
+        engine: &RuntimeEngine,
+        url: &str,
+        source: &std::path::Path,
+    ) -> GitStoreSelection {
+        let selection = engine
+            .select_git_store("test", url, &test_command_owner(url))
+            .unwrap();
+        selection
+            .store
+            .initialize(&selection.layout, &selection.binding, |staged| {
+                let repo = git2::build::RepoBuilder::new()
+                    .bare(true)
+                    .clone(source.to_str().unwrap(), &staged.descriptor_path())
+                    .unwrap();
+                repo.remote_set_url("origin", selection.binding.endpoint())
+                    .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        selection
+    }
+
     #[tokio::test]
     async fn inspect_git_merge_derives_child_parent_and_checks_both_ancestry_edges() {
         fn git(cwd: &std::path::Path, args: &[&str]) -> String {
@@ -26228,12 +26687,11 @@ esac
             String::from_utf8(output.stdout).unwrap().trim().to_string()
         }
 
-        // The commits live in the shared clone at `<repos_dir>/<name>.git`,
-        // and no agent handle is installed: the inspection resolves the clone
-        // from the repo URL alone, as it must for a stopped coordinator.
+        // A stopped coordinator's proof resolves from the verified store.
         let repos = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
         let repo_url = "https://example.com/owner/lineage".to_string();
-        let repo_path = repos.path().join("example.com-owner-lineage.git");
+        let repo_path = source.path().join("source");
         std::fs::create_dir_all(&repo_path).unwrap();
         git(&repo_path, &["init", "-q"]);
         git(repo_path.as_path(), &["config", "user.email", "t@t.c"]);
@@ -26282,11 +26740,13 @@ esac
         let canonical_head = git(repo_path.as_path(), &["rev-parse", "HEAD"]);
 
         let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
+        initialize_command_test_store(&engine, &repo_url, &repo_path);
         let agent_id = AgentId("lineage-agent".to_string());
         let result = engine
             .handle_command(Command::InspectGitMerge {
                 agent_id: agent_id.clone(),
                 repo_url: repo_url.clone(),
+                verified_owner: test_command_owner(&repo_url),
                 submitted_sha: submitted.clone(),
                 accepted_head_sha: None,
                 merge_sha: merged.clone(),
@@ -26304,10 +26764,26 @@ esac
         assert_eq!(result["canonicalHeadSha"], canonical_head);
         assert_eq!(result["mergeIsOnCanonicalFirstParent"], true);
 
+        let mut wrong_owner = test_command_owner(&repo_url);
+        wrong_owner.repository_id = "2".into();
+        assert!(engine
+            .handle_command(Command::InspectGitMerge {
+                agent_id: agent_id.clone(),
+                repo_url: repo_url.clone(),
+                verified_owner: wrong_owner,
+                submitted_sha: submitted.clone(),
+                accepted_head_sha: Some(accepted.clone()),
+                merge_sha: merged.clone(),
+                canonical_branch_ref: None,
+            })
+            .await
+            .is_err());
+
         let not_on_canonical_first_parent = engine
             .handle_command(Command::InspectGitMerge {
                 agent_id: agent_id.clone(),
                 repo_url: repo_url.clone(),
+                verified_owner: test_command_owner(&repo_url),
                 submitted_sha: submitted.clone(),
                 accepted_head_sha: None,
                 merge_sha: unrelated_merge,
@@ -26325,6 +26801,7 @@ esac
             .handle_command(Command::InspectGitMerge {
                 agent_id: agent_id.clone(),
                 repo_url: repo_url.clone(),
+                verified_owner: test_command_owner(&repo_url),
                 submitted_sha: submitted.clone(),
                 accepted_head_sha: Some(canonical_head),
                 merge_sha: merged.clone(),
@@ -26339,6 +26816,7 @@ esac
             .handle_command(Command::InspectGitMerge {
                 agent_id: agent_id.clone(),
                 repo_url: repo_url.clone(),
+                verified_owner: test_command_owner(&repo_url),
                 submitted_sha: "deadbeef".to_string(),
                 accepted_head_sha: Some(accepted),
                 merge_sha: merged.clone(),
@@ -26352,6 +26830,7 @@ esac
             .handle_command(Command::InspectGitMerge {
                 agent_id,
                 repo_url: "https://example.com/owner/never-cloned".to_string(),
+                verified_owner: test_command_owner("https://example.com/owner/never-cloned"),
                 submitted_sha: submitted,
                 accepted_head_sha: None,
                 merge_sha: merged,
@@ -26359,7 +26838,7 @@ esac
             })
             .await
             .expect_err("a repo with no clone on disk refuses");
-        assert!(missing.to_string().contains("no bare clone at"));
+        assert!(missing.to_string().contains("no verified bare clone"));
     }
 
     #[test]
@@ -26444,12 +26923,9 @@ esac
         let repos = tempfile::tempdir().unwrap();
         let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
         let repo_url = origin_str.to_string();
-        let bare = engine.bare_repo_path_for("test", &repo_url).unwrap();
+        let selected = initialize_command_test_store(&engine, &repo_url, &origin);
+        let bare = selected.layout.bare_path();
         let bare_str = bare.to_str().unwrap();
-        git(
-            scratch.path(),
-            &["clone", "-q", "--bare", origin_str, bare_str],
-        );
         let agent_id = AgentId("retired-agent".to_string());
         assert!(engine.agents.read().await.get(&agent_id).is_none());
 
@@ -26464,6 +26940,7 @@ esac
                 branch: None,
                 agent_id: agent_id.clone(),
                 repo_url: repo_url.clone(),
+                verified_owner: test_command_owner(&repo_url),
                 git_token: Default::default(),
                 auth_scheme: None,
             })
@@ -26485,6 +26962,7 @@ esac
             .handle_command(Command::ListBranchCommits {
                 agent_id: agent_id.clone(),
                 repo_url: repo_url.clone(),
+                verified_owner: test_command_owner(&repo_url),
                 branch: "feature".to_string(),
                 base_branch: Some("main".to_string()),
                 known_shas: Vec::new(),
@@ -26503,6 +26981,8 @@ esac
             already_landed_proof_sha: None,
             agent_id: agent_id.clone(),
             repo_url: repo_url.clone(),
+            verified_owner: test_command_owner(&repo_url),
+            probe_credential: None,
             git_token: Default::default(),
             auth_scheme: None,
             credential_expires_at: None,
@@ -26518,10 +26998,10 @@ esac
         assert!(
             no_worktree
                 .to_string()
-                .contains("no coordinator worktree on disk for agent retired-agent"),
+                .contains("no coordinator worktree on disk"),
             "{no_worktree}"
         );
-        let worktree = repo::worktree_dir_for(repos.path(), &repo_url, &agent_id.0);
+        let worktree = selected.worktree_path(&agent_id).unwrap();
         git(
             &bare,
             &[
@@ -26617,12 +27097,13 @@ esac
                 branch: None,
                 agent_id,
                 repo_url: "https://example.com/owner/never-cloned".to_string(),
-                git_token: Default::default(),
-                auth_scheme: None,
+                verified_owner: test_command_owner("https://example.com/owner/never-cloned"),
+                git_token: "unused-test-token".into(),
+                auth_scheme: Some(crate::types::GitAuthScheme::GitlabPrivateToken),
             })
             .await
             .expect_err("fetch with no clone refuses");
-        assert!(missing.to_string().contains("no bare clone at"));
+        assert!(missing.to_string().contains("no verified bare clone"));
     }
 
     #[tokio::test]
@@ -27587,14 +28068,96 @@ mod cleanup_root_tests {
             }
         }
 
+        const PUSH_TEST_REPO: &str = "team/repo";
+
+        fn probe_token(token: &str) -> crate::types::RepoProbeCredential {
+            crate::types::RepoProbeCredential {
+                git_token: token.into(),
+                auth_scheme: crate::types::GitAuthScheme::GitlabPrivateToken,
+            }
+        }
+
+        fn token_target(
+            selected: &GitStoreSelection,
+            token: &str,
+            read: &str,
+        ) -> GitPushCredential {
+            let scheme = Some(crate::types::GitAuthScheme::GitlabPrivateToken);
+            GitPushCredential::Token(
+                repo::RepoTransport::from_binding(
+                    &selected.binding,
+                    token,
+                    scheme,
+                    Some(&probe_token(read)),
+                    None,
+                )
+                .unwrap(),
+                scheme,
+            )
+        }
+
+        async fn push_forge_fixture(
+            options: ForgeOptions,
+        ) -> (
+            RuntimeEngine,
+            tempfile::TempDir,
+            TestForge,
+            GitStoreSelection,
+        ) {
+            crate::blocking::run_blocking(move || {
+                let forge = TestForge::start(options);
+                seed_repo(&forge, PUSH_TEST_REPO);
+                forge.set_repository_identity(1, PUSH_TEST_REPO);
+                let repos = tempfile::tempdir().unwrap();
+                let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_owned()));
+                let selected = initialize_command_test_store(
+                    &engine,
+                    &forge.url(PUSH_TEST_REPO),
+                    &forge.repo_path(PUSH_TEST_REPO),
+                );
+                (engine, repos, forge, selected)
+            })
+            .await
+            .unwrap()
+        }
+
+        async fn renewal_fixture() -> (
+            RuntimeEngine,
+            tempfile::TempDir,
+            TestForge,
+            GitPushJob,
+            std::path::PathBuf,
+            std::path::PathBuf,
+            String,
+        ) {
+            renewal_fixture_with_options(ForgeOptions::default()).await
+        }
+
+        async fn run_fixture_push(engine: &RuntimeEngine, job: GitPushJob) -> Result<String> {
+            let (job, workspace, lease) = engine.admit_git_push("GitPush", job).await?;
+            crate::blocking::with_operation_lifetime(
+                lease.clone(),
+                run_git_push_job(
+                    job,
+                    workspace,
+                    lease,
+                    &engine.signal_tx,
+                    &engine.repo_locks,
+                    &engine.push_credential_renewals,
+                ),
+            )
+            .await
+        }
+
         #[tokio::test]
         async fn push_finished_keeps_transport_and_hook_failure_classes() {
             let _executors = crate::blocking::isolate_test_executors(4, 4);
             use crate::git_transport::test_forge::git;
-            let (engine, repos, forge) = fixture().await;
-            let url = forge.url("repo");
-            let bare = repo::bare_clone_dir_for(repos.path(), &url);
-            let wt = repo::worktree_dir_for(repos.path(), &url, "push-owner");
+            let (engine, _repos, forge, selected) =
+                push_forge_fixture(ForgeOptions::default()).await;
+            let url = forge.url(PUSH_TEST_REPO);
+            let bare = selected.layout.bare_path();
+            let wt = selected.worktree_path(&AgentId::new("push-owner")).unwrap();
             let (b, w) = (bare.clone(), wt.clone());
             crate::blocking::run_blocking(move || {
                 worktree::worktree_add_branch(&b, &w, "feature", "refs/heads/main", true, false)
@@ -27640,8 +28203,10 @@ mod cleanup_root_tests {
                         push_id: format!("classified-{name}"),
                         agent_id: AgentId::new("push-owner"),
                         repo_url: url.clone(),
+                        verified_owner: test_command_owner(&url),
+                        probe_credential: Some(probe_token(TOKEN)),
                         git_token: TOKEN.into(),
-                        auth_scheme: Some(crate::types::GitAuthScheme::GithubToken),
+                        auth_scheme: Some(crate::types::GitAuthScheme::GitlabPrivateToken),
                         credential_expires_at: None,
                         branch: "feature".into(),
                         pre_push_hook_timeout_secs: 60,
@@ -27690,9 +28255,12 @@ mod cleanup_root_tests {
                 let capture = crate::telemetry::capture::Capture::default();
                 let (dispatch, provider, _spans) = capture.subscriber();
                 let mut signals = engine.subscribe_signals();
-                tracing::dispatcher::with_default(&dispatch, || {
-                    engine.start_git_push("GitPush", job).unwrap();
-                });
+                use tracing::instrument::WithSubscriber;
+                engine
+                    .start_git_push("GitPush", job)
+                    .with_subscriber(dispatch)
+                    .await
+                    .unwrap();
                 let error = tokio::time::timeout(Duration::from_secs(30), async {
                     loop {
                         if let Signal::GitPushFinished { error, .. } = signals.recv().await.unwrap()
@@ -27726,7 +28294,9 @@ mod cleanup_root_tests {
             assert!(error.ends_with("[error truncated]"));
         }
 
-        async fn renewal_fixture() -> (
+        async fn renewal_fixture_with_options(
+            options: ForgeOptions,
+        ) -> (
             RuntimeEngine,
             tempfile::TempDir,
             TestForge,
@@ -27736,10 +28306,10 @@ mod cleanup_root_tests {
             String,
         ) {
             use crate::git_transport::test_forge::commit_file;
-            let (engine, repos, forge) = fixture().await;
-            let url = forge.url("repo");
-            let bare = repo::bare_clone_dir_for(repos.path(), &url);
-            let wt = repo::worktree_dir_for(repos.path(), &url, "push-owner");
+            let (engine, repos, forge, selected) = push_forge_fixture(options).await;
+            let url = forge.url(PUSH_TEST_REPO);
+            let bare = selected.layout.bare_path();
+            let wt = selected.worktree_path(&AgentId::new("push-owner")).unwrap();
             let (b, w) = (bare.clone(), wt.clone());
             let head = crate::blocking::run_blocking(move || {
                 worktree::worktree_add_branch(&b, &w, "feature", "refs/heads/main", true, false)
@@ -27751,16 +28321,14 @@ mod cleanup_root_tests {
             let job = GitPushJob {
                 expected_remote_head_sha: None,
                 already_landed_proof_sha: None,
-                agent_id: "push-owner".into(),
+                agent_id: AgentId::new("push-owner"),
                 repo_url: url.clone(),
+                verified_owner: test_command_owner(&url),
+                selected: selected.clone(),
                 branch: "feature".into(),
                 push_id: "renewal-push".into(),
                 hook_timeout: Duration::from_secs(5),
-                target: repo::PushTarget::token(
-                    &url,
-                    TOKEN,
-                    Some(crate::types::GitAuthScheme::GithubToken),
-                ),
+                credential: token_target(&selected, TOKEN, TOKEN),
                 merge_check_base: Some("main".into()),
                 credential_expires_at: Some(
                     (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339(),
@@ -27780,6 +28348,64 @@ mod cleanup_root_tests {
         }
 
         #[tokio::test]
+        async fn git_push_rechecks_route_and_checkout_after_pre_push_hook() {
+            use crate::git_transport::test_forge::git;
+            let _executors = crate::blocking::isolate_test_executors(4, 4);
+            for replace_checkout in [false, true] {
+                let (engine, repos, forge, mut job, bare, wt, _) = renewal_fixture().await;
+                job.credential_expires_at = None;
+                let remote = forge.repo_path(PUSH_TEST_REPO);
+                let before = git(&remote, &["rev-parse", "refs/heads/feature"]);
+                job.expected_remote_head_sha = Some(before.clone());
+                let entered = repos.path().join("hook-entered");
+                let release = repos.path().join("hook-release");
+                renewal_hook(
+                    &wt,
+                    &format!(
+                        "touch '{}'
+while [ ! -f '{}' ]; do sleep 0.01; done",
+                        entered.display(),
+                        release.display(),
+                    ),
+                );
+                let mut signals = engine.subscribe_signals();
+                engine.start_git_push("GitPush", job).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !entered.exists() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                let network_before = forge.authenticated_requests();
+                if replace_checkout {
+                    let old = repos.path().join("original-checkout");
+                    std::fs::rename(&wt, &old).unwrap();
+                    std::fs::create_dir(&wt).unwrap();
+                    // Reciprocal links still validate, but this inode has
+                    // never belonged to the admitted execution.
+                    std::fs::copy(old.join(".git"), wt.join(".git")).unwrap();
+                } else {
+                    forge.set_repository_identity(2, PUSH_TEST_REPO);
+                }
+                std::fs::write(&release, "").unwrap();
+                let (_, head, error) = await_push_finished(&mut signals, "renewal-push").await;
+                assert!(head.is_none());
+                let error = error.expect("a changed route or checkout fails closed");
+                if replace_checkout {
+                    assert!(error.contains("workspace identity changed"), "{error}");
+                } else {
+                    assert_eq!(
+                        git(&bare, &["rev-parse", "refs/remotes/origin/feature"]),
+                        before
+                    );
+                }
+                assert_eq!(forge.authenticated_requests(), network_before);
+                assert_eq!(git(&remote, &["rev-parse", "refs/heads/feature"]), before);
+            }
+        }
+
+        #[tokio::test]
         async fn git_push_renewal_refusal_releases_the_branch_before_terminal_report() {
             let _executors = crate::blocking::isolate_test_executors(4, 4);
             let (engine, _repos, forge, job, bare, wt, head) = renewal_fixture().await;
@@ -27790,19 +28416,17 @@ mod cleanup_root_tests {
                 already_landed_proof_sha: None,
                 agent_id: job.agent_id.clone(),
                 repo_url: job.repo_url.clone(),
+                verified_owner: job.verified_owner.clone(),
+                selected: job.selected.clone(),
                 branch: job.branch.clone(),
                 push_id: "automation-replacement".into(),
                 hook_timeout: job.hook_timeout,
-                target: repo::PushTarget::token(
-                    &job.repo_url,
-                    TOKEN,
-                    Some(crate::types::GitAuthScheme::GithubToken),
-                ),
+                credential: token_target(&job.selected, TOKEN, TOKEN),
                 merge_check_base: job.merge_check_base.clone(),
                 credential_expires_at: None,
             };
             let mut signals = engine.subscribe_signals();
-            engine.start_git_push("GitPush", job).unwrap();
+            engine.start_git_push("GitPush", job).await.unwrap();
             let renewal_id = tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
                     if let Signal::GitPushCredentialRenewalRequested { renewal_id, .. } =
@@ -27836,7 +28460,7 @@ mod cleanup_root_tests {
                 .handle_command(Command::RefuseGitPushCredentialRenewal {
                     push_id: push_id.clone(),
                     renewal_id,
-                    repo_url: forge.url("repo"),
+                    repo_url: forge.url(PUSH_TEST_REPO),
                 })
                 .await
                 .unwrap();
@@ -27863,7 +28487,7 @@ mod cleanup_root_tests {
                     .unwrap(),
                 Some(serde_json::json!({"pushId": push_id, "running": false}))
             );
-            engine.start_git_push("GitPush", replacement).unwrap();
+            engine.start_git_push("GitPush", replacement).await.unwrap();
             tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
                     if let Signal::GitPushFinished {
@@ -27892,12 +28516,8 @@ mod cleanup_root_tests {
             let (engine, _repos, forge, mut job, bare, wt, head) = renewal_fixture().await;
             let initial = "ghs_initial_installation";
             forge.set_token(initial);
-            job.target = repo::PushTarget::token(
-                &job.repo_url,
-                initial,
-                Some(crate::types::GitAuthScheme::GithubToken),
-            );
-            let remote_repo = forge.repo_path("repo");
+            job.credential = token_target(&job.selected, initial, TOKEN);
+            let remote_repo = forge.repo_path(PUSH_TEST_REPO);
             let lease = git(&remote_repo, &["rev-parse", "refs/heads/feature"]);
             job.expected_remote_head_sha = Some(lease.clone());
             let base = git(&remote_repo, &["rev-parse", "refs/heads/main"]);
@@ -27912,7 +28532,7 @@ mod cleanup_root_tests {
             let expired_target = repo::PushTarget::token(
                 &job.repo_url,
                 initial,
-                Some(crate::types::GitAuthScheme::GithubToken),
+                Some(crate::types::GitAuthScheme::GitlabPrivateToken),
             );
             let push_id = job.push_id.clone();
             let mut signals = engine.subscribe_signals();
@@ -27961,6 +28581,7 @@ mod cleanup_root_tests {
                         "renewal emitted while the hook is blocked: {signal:?}"
                     );
                 }
+                forge.set_read_token("new-probe-credential");
                 let final_events_start = forge.events().len();
                 std::fs::write(wt.join(".renewal-hook-release"), "").unwrap();
 
@@ -27986,27 +28607,18 @@ mod cleanup_root_tests {
                     .handle_command(Command::RenewGitPushCredential {
                         push_id: requested_push_id,
                         renewal_id,
-                        repo_url: forge.url("repo"),
+                        repo_url: forge.url(PUSH_TEST_REPO),
+                        verified_owner: test_command_owner(&forge.url(PUSH_TEST_REPO)),
+                        probe_credential: Some(probe_token("new-probe-credential")),
                         git_token: "ghs_renewed_forge_token".into(),
-                        auth_scheme: crate::types::GitAuthScheme::GithubToken,
+                        auth_scheme: crate::types::GitAuthScheme::GitlabPrivateToken,
                         credential_expires_at: None,
                     })
                     .await
                     .unwrap();
                 final_events_start
             };
-            let (result, final_events_start) = tokio::join!(
-                run_git_push_job(
-                    job,
-                    bare.clone(),
-                    wt.clone(),
-                    engine.repos_dir.clone(),
-                    &engine.signal_tx,
-                    &engine.repo_locks,
-                    &engine.push_credential_renewals
-                ),
-                renew
-            );
+            let (result, final_events_start) = tokio::join!(run_fixture_push(&engine, job), renew);
             assert_eq!(result.unwrap(), head);
             assert_eq!(
                 git(&remote_repo, &["rev-parse", "refs/heads/feature"]),
@@ -28050,9 +28662,9 @@ mod cleanup_root_tests {
             for (competing_branch, expected_error) in
                 [("feature", "stale lease"), ("main", "conflict")]
             {
-                let (engine, _repos, forge, job, bare, wt, _) = renewal_fixture().await;
+                let (engine, _repos, forge, job, _bare, wt, _) = renewal_fixture().await;
                 let remote_feature = git(
-                    &forge.repo_path("repo"),
+                    &forge.repo_path(PUSH_TEST_REPO),
                     &["rev-parse", "refs/heads/feature"],
                 );
                 renewal_hook(&wt, "exit 0");
@@ -28065,7 +28677,7 @@ mod cleanup_root_tests {
                         } = signals.recv().await.unwrap()
                         {
                             let competing = commit_file(
-                                &forge.repo_path("repo"),
+                                &forge.repo_path(PUSH_TEST_REPO),
                                 competing_branch,
                                 "README",
                                 "competing head\n",
@@ -28074,9 +28686,11 @@ mod cleanup_root_tests {
                                 .handle_command(Command::RenewGitPushCredential {
                                     push_id,
                                     renewal_id,
-                                    repo_url: forge.url("repo"),
+                                    repo_url: forge.url(PUSH_TEST_REPO),
+                                    verified_owner: test_command_owner(&forge.url(PUSH_TEST_REPO)),
+                                    probe_credential: Some(probe_token(TOKEN)),
                                     git_token: TOKEN.into(),
-                                    auth_scheme: crate::types::GitAuthScheme::GithubToken,
+                                    auth_scheme: crate::types::GitAuthScheme::GitlabPrivateToken,
                                     credential_expires_at: None,
                                 })
                                 .await
@@ -28089,18 +28703,7 @@ mod cleanup_root_tests {
                         }
                     }
                 };
-                let (result, remote) = tokio::join!(
-                    run_git_push_job(
-                        job,
-                        bare,
-                        wt,
-                        engine.repos_dir.clone(),
-                        &engine.signal_tx,
-                        &engine.repo_locks,
-                        &engine.push_credential_renewals
-                    ),
-                    renew
-                );
+                let (result, remote) = tokio::join!(run_fixture_push(&engine, job), renew);
                 let error = result.unwrap_err().to_string();
                 assert!(
                     error.contains(expected_error),
@@ -28108,7 +28711,7 @@ mod cleanup_root_tests {
                 );
                 assert_eq!(
                     git(
-                        &forge.repo_path("repo"),
+                        &forge.repo_path(PUSH_TEST_REPO),
                         &["rev-parse", "refs/heads/feature"]
                     ),
                     remote
@@ -28122,7 +28725,7 @@ mod cleanup_root_tests {
             let _executors = crate::blocking::isolate_test_executors(4, 4);
             let (engine, _repos, forge, job, bare, wt, _) = renewal_fixture().await;
             let remote = git(
-                &forge.repo_path("repo"),
+                &forge.repo_path(PUSH_TEST_REPO),
                 &["rev-parse", "refs/heads/feature"],
             );
             renewal_hook(&wt, "exit 0");
@@ -28140,9 +28743,11 @@ mod cleanup_root_tests {
                             .handle_command(Command::RenewGitPushCredential {
                                 push_id,
                                 renewal_id,
-                                repo_url: forge.url("repo"),
+                                repo_url: forge.url(PUSH_TEST_REPO),
+                                verified_owner: test_command_owner(&forge.url(PUSH_TEST_REPO)),
+                                probe_credential: Some(probe_token(TOKEN)),
                                 git_token: TOKEN.into(),
-                                auth_scheme: crate::types::GitAuthScheme::GithubToken,
+                                auth_scheme: crate::types::GitAuthScheme::GitlabPrivateToken,
                                 credential_expires_at: None,
                             })
                             .await
@@ -28151,22 +28756,11 @@ mod cleanup_root_tests {
                     }
                 }
             };
-            let (result, _) = tokio::join!(
-                run_git_push_job(
-                    job,
-                    bare,
-                    wt,
-                    engine.repos_dir.clone(),
-                    &engine.signal_tx,
-                    &engine.repo_locks,
-                    &engine.push_credential_renewals
-                ),
-                renew
-            );
+            let (result, _) = tokio::join!(run_fixture_push(&engine, job), renew);
             assert!(result.unwrap_err().to_string().contains("moved"));
             assert_eq!(
                 git(
-                    &forge.repo_path("repo"),
+                    &forge.repo_path(PUSH_TEST_REPO),
                     &["rev-parse", "refs/heads/feature"]
                 ),
                 remote
@@ -28207,31 +28801,31 @@ mod cleanup_root_tests {
                 ],
             );
             let url = remote.to_str().unwrap().to_owned();
-            let engine = RuntimeEngine::new();
+            let repos = tempfile::tempdir().unwrap();
+            let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_owned()));
+            let selected = initialize_command_test_store(&engine, &url, &bare);
+            let bare = selected.layout.bare_path();
+            let wt = selected.worktree_path(&AgentId::new("owner")).unwrap();
+            git(&bare, &["worktree", "add", wt.to_str().unwrap(), "feature"]);
             let job = |proof: Option<String>| GitPushJob {
-                agent_id: "owner".into(),
+                agent_id: AgentId::new("owner"),
                 repo_url: url.clone(),
+                verified_owner: test_command_owner(&url),
+                selected: selected.clone(),
                 branch: "feature".into(),
                 push_id: "attack".into(),
                 expected_remote_head_sha: Some(lease.clone()),
                 already_landed_proof_sha: proof,
                 hook_timeout: Duration::from_secs(1),
-                target: repo::PushTarget::token(&url, "", None),
+                credential: GitPushCredential::Token(
+                    repo::RepoTransport::from_binding(&selected.binding, "", None, None, None)
+                        .unwrap(),
+                    None,
+                ),
                 merge_check_base: None,
                 credential_expires_at: None,
             };
-            let wt = dir.path().join("unused-worktree");
-            let run = |job| {
-                run_git_push_job(
-                    job,
-                    bare.clone(),
-                    wt.clone(),
-                    engine.repos_dir.clone(),
-                    &engine.signal_tx,
-                    &engine.repo_locks,
-                    &engine.push_credential_renewals,
-                )
-            };
+            let run = |job| run_fixture_push(&engine, job);
             // A true no-op needs no attempt proof and runs neither hook nor send.
             assert_eq!(run(job(None)).await.unwrap(), lease);
             let external = commit_on(&remote, "feature", "external");
@@ -28259,24 +28853,14 @@ mod cleanup_root_tests {
             use crate::git_transport::test_forge::ForgeOptions;
             let _executors = crate::blocking::isolate_test_executors(4, 4);
             for hook_refusal in [false, true] {
-                let (engine, _repos, forge, mut job, _bare, wt, head) = renewal_fixture().await;
-                let broken = crate::blocking::run_blocking(|| {
-                    TestForge::start(ForgeOptions {
+                let (engine, _repos, forge, mut job, _bare, wt, head) =
+                    renewal_fixture_with_options(ForgeOptions {
                         truncate_push_reply: Some(false),
                         ..Default::default()
                     })
-                })
-                .await
-                .unwrap();
-                std::os::unix::fs::symlink(forge.repo_path("repo"), broken.repo_path("repo"))
-                    .unwrap();
-                job.target = repo::PushTarget::token(
-                    &broken.url("repo"),
-                    TOKEN,
-                    Some(crate::types::GitAuthScheme::GithubToken),
-                );
+                    .await;
                 job.expected_remote_head_sha = Some(crate::git_transport::test_forge::git(
-                    &forge.repo_path("repo"),
+                    &forge.repo_path(PUSH_TEST_REPO),
                     &["rev-parse", "refs/heads/feature"],
                 ));
                 job.credential_expires_at = None;
@@ -28284,7 +28868,7 @@ mod cleanup_root_tests {
                     renewal_hook(&wt, "exit 1");
                 }
                 let mut signals = engine.subscribe_signals();
-                engine.start_git_push("GitPush", job).unwrap();
+                engine.start_git_push("GitPush", job).await.unwrap();
                 let signal = tokio::time::timeout(Duration::from_secs(30), async {
                     loop {
                         if let signal @ Signal::GitPushFinished { .. } =
@@ -28328,7 +28912,7 @@ mod cleanup_root_tests {
             for landed in [false, true] {
                 let (engine, _repos, forge, mut job, bare, wt, head) = renewal_fixture().await;
                 let expected = git(
-                    &forge.repo_path("repo"),
+                    &forge.repo_path(PUSH_TEST_REPO),
                     &["rev-parse", "refs/heads/feature"],
                 );
                 job.expected_remote_head_sha = Some(expected);
@@ -28336,7 +28920,7 @@ mod cleanup_root_tests {
                 renewal_hook(&wt, "touch .remote-head-hook-ran; exit 1");
                 let actual = if landed {
                     git(
-                        &forge.repo_path("repo"),
+                        &forge.repo_path(PUSH_TEST_REPO),
                         &[
                             "fetch",
                             bare.to_str().unwrap(),
@@ -28346,14 +28930,14 @@ mod cleanup_root_tests {
                     head.clone()
                 } else {
                     commit_file(
-                        &forge.repo_path("repo"),
+                        &forge.repo_path(PUSH_TEST_REPO),
                         "feature",
                         "external.txt",
                         "external movement",
                     )
                 };
                 let mut signals = engine.subscribe_signals();
-                engine.start_git_push("GitPush", job).unwrap();
+                engine.start_git_push("GitPush", job).await.unwrap();
                 let (reported_head, error, error_class, conflict) =
                     tokio::time::timeout(Duration::from_secs(10), async {
                         loop {
@@ -28384,7 +28968,7 @@ mod cleanup_root_tests {
                 }
                 assert_eq!(
                     git(
-                        &forge.repo_path("repo"),
+                        &forge.repo_path(PUSH_TEST_REPO),
                         &["rev-parse", "refs/heads/feature"]
                     ),
                     actual
@@ -28398,7 +28982,7 @@ mod cleanup_root_tests {
             let _executors = crate::blocking::isolate_test_executors(4, 4);
             let (engine, _repos, forge, job, bare, wt, head) = renewal_fixture().await;
             git(
-                &forge.repo_path("repo"),
+                &forge.repo_path(PUSH_TEST_REPO),
                 &[
                     "fetch",
                     "-q",
@@ -28407,23 +28991,14 @@ mod cleanup_root_tests {
                 ],
             );
             commit_file(
-                &forge.repo_path("repo"),
+                &forge.repo_path(PUSH_TEST_REPO),
                 "main",
                 "README",
                 "conflicting main\n",
             );
             renewal_hook(&wt, "exit 1");
             let mut signals = engine.subscribe_signals();
-            let result = run_git_push_job(
-                job,
-                bare,
-                wt,
-                engine.repos_dir.clone(),
-                &engine.signal_tx,
-                &engine.repo_locks,
-                &engine.push_credential_renewals,
-            )
-            .await;
+            let result = run_fixture_push(&engine, job).await;
             assert_eq!(result.unwrap(), head);
             assert!(
                 signals.try_recv().is_err(),
@@ -28439,14 +29014,14 @@ mod cleanup_root_tests {
                 let (engine, _repos, forge, mut job, bare, wt, head) = renewal_fixture().await;
                 if explicit_proof {
                     job.expected_remote_head_sha = Some(git(
-                        &forge.repo_path("repo"),
+                        &forge.repo_path(PUSH_TEST_REPO),
                         &["rev-parse", "refs/heads/feature"],
                     ));
                     job.already_landed_proof_sha = Some(head.clone());
                 }
                 if absent {
                     git(
-                        &forge.repo_path("repo"),
+                        &forge.repo_path(PUSH_TEST_REPO),
                         &["update-ref", "-d", "refs/heads/feature"],
                     );
                 }
@@ -28461,7 +29036,7 @@ mod cleanup_root_tests {
                         } = signals.recv().await.unwrap()
                         {
                             git(
-                                &forge.repo_path("repo"),
+                                &forge.repo_path(PUSH_TEST_REPO),
                                 &[
                                     "fetch",
                                     "-q",
@@ -28470,7 +29045,7 @@ mod cleanup_root_tests {
                                 ],
                             );
                             commit_file(
-                                &forge.repo_path("repo"),
+                                &forge.repo_path(PUSH_TEST_REPO),
                                 "main",
                                 "README",
                                 "main conflicts after hook\n",
@@ -28479,9 +29054,11 @@ mod cleanup_root_tests {
                                 .handle_command(Command::RenewGitPushCredential {
                                     push_id,
                                     renewal_id,
-                                    repo_url: forge.url("repo"),
+                                    repo_url: forge.url(PUSH_TEST_REPO),
+                                    verified_owner: test_command_owner(&forge.url(PUSH_TEST_REPO)),
+                                    probe_credential: Some(probe_token(TOKEN)),
                                     git_token: TOKEN.into(),
-                                    auth_scheme: crate::types::GitAuthScheme::GithubToken,
+                                    auth_scheme: crate::types::GitAuthScheme::GitlabPrivateToken,
                                     credential_expires_at: None,
                                 })
                                 .await
@@ -28490,18 +29067,7 @@ mod cleanup_root_tests {
                         }
                     }
                 };
-                let (result, _) = tokio::join!(
-                    run_git_push_job(
-                        job,
-                        bare,
-                        wt,
-                        engine.repos_dir.clone(),
-                        &engine.signal_tx,
-                        &engine.repo_locks,
-                        &engine.push_credential_renewals
-                    ),
-                    renew
-                );
+                let (result, _) = tokio::join!(run_fixture_push(&engine, job), renew);
                 assert_eq!(result.unwrap(), head, "absent lease: {absent}");
             }
         }
@@ -28509,7 +29075,7 @@ mod cleanup_root_tests {
         #[tokio::test]
         async fn already_landed_never_uses_stale_tracking_refs_after_failed_remote_evidence() {
             let _executors = crate::blocking::isolate_test_executors(4, 4);
-            let (engine, _repos, forge, job, bare, wt, head) = renewal_fixture().await;
+            let (engine, _repos, forge, job, bare, _wt, head) = renewal_fixture().await;
             git2::Repository::open_bare(&bare)
                 .unwrap()
                 .reference(
@@ -28521,16 +29087,7 @@ mod cleanup_root_tests {
                 .unwrap();
             // A terminal failure avoids retry sleeps and leaves no fresh evidence.
             forge.set_faults([Fault::Status(403)]);
-            let result = run_git_push_job(
-                job,
-                bare,
-                wt,
-                engine.repos_dir.clone(),
-                &engine.signal_tx,
-                &engine.repo_locks,
-                &engine.push_credential_renewals,
-            )
-            .await;
+            let result = run_fixture_push(&engine, job).await;
             assert!(result.is_err());
         }
 
@@ -28538,10 +29095,11 @@ mod cleanup_root_tests {
         async fn a_conflicting_checked_push_is_refused_before_the_hook() {
             let _executors = crate::blocking::isolate_test_executors(4, 4);
             use crate::git_transport::test_forge::{commit_file, git};
-            let (engine, repos, forge) = fixture().await;
-            let url = forge.url("repo");
-            let bare = repo::bare_clone_dir_for(repos.path(), &url);
-            let wt = repo::worktree_dir_for(repos.path(), &url, "push-owner");
+            let (engine, _repos, forge, selected) =
+                push_forge_fixture(ForgeOptions::default()).await;
+            let url = forge.url(PUSH_TEST_REPO);
+            let bare = selected.layout.bare_path();
+            let wt = selected.worktree_path(&AgentId::new("push-owner")).unwrap();
             let (b, w) = (bare.clone(), wt.clone());
             crate::blocking::run_blocking(move || {
                 worktree::worktree_add_branch(&b, &w, "feature", "refs/heads/main", true, false)
@@ -28549,7 +29107,7 @@ mod cleanup_root_tests {
             })
             .await
             .unwrap();
-            let forge_repo = forge.repo_path("repo");
+            let forge_repo = forge.repo_path(PUSH_TEST_REPO);
             let remote_feature = git(&forge_repo, &["rev-parse", "refs/heads/feature"]);
             commit_file(&forge_repo, "main", "README", "main rewrite\n");
             let conflicting = commit_file(&bare, "feature", "README", "feature rewrite\n");
@@ -28568,8 +29126,10 @@ mod cleanup_root_tests {
                 push_id: push_id.to_string(),
                 agent_id: AgentId::new("push-owner"),
                 repo_url: url.clone(),
+                verified_owner: test_command_owner(&url),
+                probe_credential: Some(probe_token(TOKEN)),
                 git_token: TOKEN.into(),
-                auth_scheme: Some(crate::types::GitAuthScheme::GithubToken),
+                auth_scheme: Some(crate::types::GitAuthScheme::GitlabPrivateToken),
                 credential_expires_at: None,
                 branch: "feature".into(),
                 pre_push_hook_timeout_secs: 60,

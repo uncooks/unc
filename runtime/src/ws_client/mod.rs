@@ -5957,9 +5957,19 @@ mod tests {
         );
         let mut signals = engine.subscribe_signals();
         let waiting_engine = engine.clone();
+        let verified_owner = crate::types::VerifiedRepoOwner {
+            provider: crate::types::GitProviderKind::Github,
+            forge_origin: "https://github.com".into(),
+            repository_id: "42".into(),
+        };
+        let waiting_owner = verified_owner.clone();
         let waiting = tokio::spawn(async move {
             waiting_engine
-                .await_push_credential_for_test("push", "https://github.com/org/repo.git")
+                .await_push_credential_for_test(
+                    "push",
+                    "https://github.com/org/repo.git",
+                    &waiting_owner,
+                )
                 .await
         });
         let Signal::GitPushCredentialRenewalRequested { renewal_id, .. } =
@@ -5969,7 +5979,7 @@ mod tests {
         };
         let text = serde_json::json!({"v":wire::PROTOCOL_VERSION,"kind":"command","commandId":"renew-push","command":{
             "type":"RenewGitPushCredential", "pushId":"push", "renewalId":renewal_id,
-            "repoUrl":"https://github.com/org/repo.git", "authScheme":"github_token", "credentialExpiresAt":null,
+            "repoUrl":"https://github.com/org/repo.git", "verifiedOwner":verified_owner, "authScheme":"github_token", "credentialExpiresAt":null,
             "gitToken":test_kbs::sealed_for("renewed-token", crate::kbs::envelope::SecretBinding::new("git-token", "https://github.com", "")),
         }}).to_string();
         let mut keys = AccountKeyStore::default();
