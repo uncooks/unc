@@ -953,7 +953,8 @@ function wireRuntimeClient(
     if (
       signal.type === "GitPushFinished" ||
       signal.type === "PrePushHookStarted" ||
-      signal.type === "GitPushCredentialRenewalRequested"
+      signal.type === "GitPushCredentialRenewalRequested" ||
+      signal.type === "GitPushSshPermissionRequested"
     )
       return `git-push:${signal.pushId}`;
     if (!TASK_LANE_SIGNALS.has(signal.type) || !("agentId" in signal))
