@@ -121,7 +121,7 @@ Each agent also gets its own `XDG_CACHE_HOME`, which keeps its `playwright-cli` 
 
 ### Old versions
 
-At startup, the runtime uninstalls tool versions that no project or runtime-wide setting has used within their retention period. A version's retention period is the longest **Clear stale tasks** period among the repositories that used it. It is 30 days when no repository did. A repository with **Clear stale tasks** off keeps its versions forever. The runtime never removes a selected version or the default Rust toolchain.
+At startup, the runtime uninstalls tool versions that no project or runtime-wide setting has used within their retention period. A version's retention period is the longest **Clear stale tasks** period among the verified repository stores that used it. It is 30 days when no repository did. A repository with **Clear stale tasks** off keeps its versions forever. A policy cannot shorten retention for another repository at the same URL. Usage without a verified policy stays protected, and the runtime skips collection for deletion when it cannot verify the repository scope. The runtime never removes a selected version or the default Rust toolchain.
 
 The runtime records which versions are in use by scanning worktrees at shutdown. After a crash there is no scan, so it deletes nothing. `~/.local/state/unc-mise/used.json` shows what the last scan saw.
 

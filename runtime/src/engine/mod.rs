@@ -7776,16 +7776,16 @@ impl RuntimeEngine {
                 let state = self.toolchains().ok_or_else(|| {
                     RuntimeError::Other("toolchain configuration unavailable".into())
                 })?;
-                let root = self
-                    .cleanup_roots
-                    .as_ref()
-                    .ok_or_else(|| {
-                        RuntimeError::Other("toolchain retention directory unavailable".into())
-                    })?
-                    .runtime_private
-                    .clone();
+                let roots = self.cleanup_roots.as_ref().ok_or_else(|| {
+                    RuntimeError::Other("toolchain retention directory unavailable".into())
+                })?;
                 let result = state
-                    .apply(root, toolchains, repo_retention_days)
+                    .apply(
+                        roots.runtime_private.clone(),
+                        roots.repos.clone(),
+                        toolchains,
+                        repo_retention_days,
+                    )
                     .await
                     .map_err(RuntimeError::Other)?;
                 Ok(Some(
