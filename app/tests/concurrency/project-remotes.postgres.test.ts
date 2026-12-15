@@ -24,15 +24,19 @@ import {
   accounts,
   projectHookCleanups,
   projectHookReconciles,
+  projectBranchRules,
   projectWebhookRegistrations,
   agents,
   accountIntegrations,
   accountIntegrationProjects,
   projectGitRemotes,
   projects,
+  remoteBranchRules,
   secrets,
   tasks,
   users,
+  webhookDeliveries,
+  webhookInstallationTargets,
 } from "@/server/db/schema";
 import {
   defaultProjectRemote,
@@ -46,6 +50,7 @@ import { readEligibleAccountPats } from "@/server/git/pat-eligibility";
 import { verifiedPatCoverage, patSecretTimestamp } from "@/server/git/pat-storage";
 import { repositoryCoordinates, repositoryIdentityKey } from "@/server/git/repo-url";
 import { getEnvelopeWithIdentity, putSealedSecret, SECRET_NAMES } from "@/server/kbs/secrets-store";
+import { LocalKbsBroker } from "@/server/kbs/key-broker";
 import { APP_SECRET_COLUMNS, appSecretColumnRef } from "@/server/app-secrets/columns";
 import { decryptAppSecret, encryptAppSecret } from "@/server/app-secrets/aead";
 import {
@@ -605,7 +610,16 @@ describePostgres("project remote storage", () => {
       tokenWrite: true,
       principalPush: true,
     };
-    const proof = { ...owner, current: { ...target, webhookId: "17", verifiedAt, pat }, code: [] };
+    const webhook = {
+      callback: { route: "legacy" as const, url: "https://hooks.example/api/webhooks/one" },
+      registrar: { kind: "git_pat" as const },
+      administersHook: true as const,
+    };
+    const proof = {
+      ...owner,
+      current: { ...target, webhookId: "17", webhook, verifiedAt, pat },
+      code: [],
+    };
     const manifest = { snapshotId: "backup", snapshotAt: verifiedAt, projects: [proof, empty] };
     return { proof, manifest, source, stored, ciphertext, forgeAutomation };
   }
@@ -699,6 +713,8 @@ describePostgres("project remote storage", () => {
       webhookEventsVersion: 2,
       webhookCutoverIntegrationId: "app",
       forgeAutomation,
+      webhookCallbackUrl: proof.current.webhook.callback.url,
+      webhookRegistrarKind: "git_pat",
     });
     expect(remote.webhookSecret).not.toEqual(ciphertext);
     const ref = {
@@ -711,6 +727,15 @@ describePostgres("project remote storage", () => {
     const [integration] = await db.select().from(accountIntegrations);
     if (!integration) throw new Error("missing integration");
     const accountIntegrationId = integration.id;
+    expect(remote.webhookIntegrationId).toBe(accountIntegrationId);
+    expect(remote.webhookCredentialWitness).toEqual({
+      kind: "git_pat",
+      integrationId: accountIntegrationId,
+      lifecycleRevision: 0,
+      accessRevision: 0,
+      slot: { secretId: stored.secret.id, updatedAt: stored.stamp, kid: stored.secret.kid },
+    });
+    expect(remote.webhookInstalledGeneration).toMatch(/^[a-f0-9-]{36}$/);
     expect(integration.accessMode).toBe("selected_projects");
     expect(await db.select().from(accountIntegrationProjects)).toEqual([
       { ...owner, accountIntegrationId },
@@ -785,6 +810,8 @@ describePostgres("project remote storage", () => {
     const rotated = await originalWebhookRemote(db, owner);
     expect(rotated?.webhookSecret).toMatch(/^as1\.rotated\./);
     expect(decryptAppSecret(ref, rotated?.webhookSecret ?? "")).toBe("hook-value");
+    expect(rotated?.webhookInstalledGeneration).toBe(remote.webhookInstalledGeneration);
+    expect(rotated?.webhookCredentialWitness).toEqual(remote.webhookCredentialWitness);
     await db.transaction(async (tx) => {
       await putSealedSecret(tx, { accountId: owner.accountId, ...slot, ...replacement });
       await tx.execute(
@@ -793,6 +820,138 @@ describePostgres("project remote storage", () => {
     });
     expect(await verifiedPatCoverage(db, owner.accountId, integration.id)).toHaveLength(1);
     expect(await originalPatAuthority(db, witness)).toBeNull();
+    const active = await db.transaction((tx) =>
+      new LocalKbsBroker(tx).rotateAccountKey(tx, owner.accountId),
+    );
+    const { envelope } = await sealTestSecret(db, owner.accountId, "other-token");
+    expect(envelope.kid).toBe(active.kid);
+    await db
+      .update(secrets)
+      .set({ kid: envelope.kid, ciphertext: `${envelope.enc}.${envelope.ct}` })
+      .where(eq(secrets.id, stored.secret.id));
+    const rewrapped = await getEnvelopeWithIdentity(db, slot);
+    expect(rewrapped?.envelope.kid).not.toBe(remote.webhookCredentialWitness?.slot.kid);
+    expect(await openTestSecret(db, owner.accountId, envelope)).toBe("other-token");
+    expect((await originalWebhookRemote(db, owner))?.webhookCredentialWitness).toEqual(
+      remote.webhookCredentialWitness,
+    );
+  });
+
+  it("blocks installed hooks with missing or mismatched callback and registrar proof", async () => {
+    const { db } = first;
+    const { manifest, proof } = await populated();
+    const check = (webhook: (typeof proof.current)["webhook"] | undefined) =>
+      offlineBackfill(
+        db,
+        { ...manifest, projects: [{ ...proof, current: { ...proof.current, webhook } }, empty] },
+        dry,
+      );
+    await expect(check(undefined)).rejects.toThrow(
+      "missing installed hook callback or registrar proof",
+    );
+    for (const url of [
+      "https://hooks.example/api/webhooks/two",
+      "https://hooks.example/api/webhooks/one/origin",
+      "https://hooks.example/api/webhooks/one?token=forbidden",
+      "https://credential@hooks.example/api/webhooks/one",
+    ])
+      await expect(
+        check({ ...proof.current.webhook, callback: { route: "legacy", url } }),
+      ).rejects.toThrow("legacy hook callback mismatch");
+    await db
+      .update(projects)
+      .set({ webhookIntegrationId: "bot-not-proven" })
+      .where(eq(projects.id, "one"));
+    await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("unproven hook PAT registrar");
+    expect(await db.select().from(projectGitRemotes)).toEqual([]);
+  });
+
+  it("binds a GitLab hook to its recorded bot and exact sealed generation", async () => {
+    const { db } = first;
+    const accountId = owner.accountId;
+    const integrationId = await seedGitlabBot(db, {
+      accountId,
+      memberships: [{ kind: "project", path: "team/app", projectId: "77", accessLevel: 40 }],
+      grants: ["one"],
+    });
+    const slot = await getEnvelopeWithIdentity(
+      db,
+      {
+        scope: "account",
+        scopeId: integrationId,
+        name: SECRET_NAMES.gitlabBotToken,
+      },
+      { exactTimestamp: true },
+    );
+    if (!slot) throw new Error("Missing bot slot");
+    const repoUrl = "https://gitlab.example/team/app";
+    const stampedAt = new Date().toISOString();
+    const current = {
+      repoUrl,
+      gitProvider: "gitlab",
+      origin: "https://gitlab.example",
+      forgeRepoId: "77",
+      webhookId: "17",
+      verifiedAt: stampedAt,
+      webhook: {
+        callback: { route: "legacy", url: "https://hooks.example/api/webhooks/one" },
+        registrar: {
+          kind: "gitlab_bot",
+          integrationId,
+          lifecycleRevision: 0,
+          accessRevision: 0,
+          slot: {
+            secretId: slot.secretId,
+            updatedAt: slot.secretUpdatedAt,
+            kid: slot.envelope.kid,
+          },
+        },
+        administersHook: true,
+      },
+      pat: null,
+    };
+    const manifest = {
+      snapshotId: "bot-backup",
+      snapshotAt: stampedAt,
+      projects: [{ ...owner, current, code: [] }, empty],
+    };
+    await db
+      .update(projects)
+      .set({
+        repoUrl,
+        gitProvider: "gitlab",
+        forgeRepoId: "77",
+        defaultBranch: "main",
+        webhookId: "17",
+        webhookIntegrationId: integrationId,
+        webhookSecret: encryptAppSecret(
+          { table: "projects", column: "webhook_secret_ciphertext", rowId: "one" },
+          "hook-value",
+        ),
+      })
+      .where(eq(projects.id, "one"));
+    await db.update(secrets).set({ accountId: "other" }).where(eq(secrets.id, slot.secretId));
+    await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("unproven hook bot registrar");
+    await db.update(secrets).set({ accountId }).where(eq(secrets.id, slot.secretId));
+    await db.delete(accountIntegrationProjects);
+    await expect(offlineBackfill(db, manifest, dry)).rejects.toThrow("unproven hook bot registrar");
+    await db
+      .insert(accountIntegrationProjects)
+      .values({ ...owner, accountIntegrationId: integrationId });
+    const report = await offlineBackfill(db, manifest, dry);
+    expect(
+      await offlineBackfill(db, manifest, {
+        mode: "apply",
+        baseline: report.baseline,
+        cutoverReady: true,
+      }),
+    ).toEqual(report);
+    expect(await originalWebhookRemote(db, owner)).toMatchObject({
+      webhookIntegrationId: integrationId,
+      webhookRegistrarKind: "gitlab_bot",
+      webhookCredentialWitness: current.webhook.registrar,
+    });
+    expect(await db.select().from(accountIntegrations)).toHaveLength(1);
   });
 
   it("rejects a PAT root incompatible with account refresh and replacement", async () => {
@@ -968,6 +1127,113 @@ describePostgres("project remote storage", () => {
     await expect(offlineBackfill(db, manifest, { mode: "verify", baseline })).rejects.toThrow(
       "installation reconcile",
     );
+  });
+
+  it("preserves historical receipt and branch namespaces and fences unfinished native fan-out", async () => {
+    const { db } = first;
+    const { manifest, proof } = await populated();
+    const projectId = owner.projectId;
+    const event = "push";
+    const [receipt] = await db
+      .insert(webhookDeliveries)
+      .values([
+        {
+          id: "installation",
+          scope: "installation",
+          installationId: "101",
+          deliveryId: "shared",
+          bodySha256: "a".repeat(64),
+          event,
+          status: "done",
+          completedAt: new Date(),
+        },
+        {
+          id: "project",
+          scope: "project",
+          projectId,
+          deliveryId: "shared",
+          bodySha256: "b".repeat(64),
+          event,
+          status: "done",
+          completedAt: new Date(),
+        },
+      ])
+      .returning();
+    if (!receipt) throw new Error("Missing installation receipt");
+    const historicalReceipts = await db
+      .select()
+      .from(webhookDeliveries)
+      .orderBy(webhookDeliveries.id);
+    await db.insert(projectBranchRules).values({
+      projectId,
+      repoUrl: other.repoUrl,
+      gitProvider: "github",
+      branch: "main",
+      requiresSignedCommits: true,
+      checkedAt: new Date(),
+    });
+    const { baseline, inventoryVersion } = await offlineBackfill(db, manifest, dry);
+    expect(inventoryVersion).toBe(2);
+    const apply = { mode: "apply", baseline, cutoverReady: true } as const;
+    await db.update(projectBranchRules).set({ requiresSignedCommits: false });
+    await expect(offlineBackfill(db, manifest, apply)).rejects.toThrow("baseline");
+    await db.update(projectBranchRules).set({ requiresSignedCommits: true });
+    // The branch source is part of the NOWAIT writer fence, not just the dry fingerprint.
+    const holder = await env.session("branch-observation-writer");
+    await holder.db.transaction(async (tx) => {
+      await tx.update(projectBranchRules).set({ requiresSignedCommits: false });
+      await expect(offlineBackfill(db, manifest, apply)).rejects.toMatchObject({
+        cause: { code: "55P03" },
+      });
+    });
+    await db.update(projectBranchRules).set({ requiresSignedCommits: true });
+    await offlineBackfill(db, manifest, apply);
+    expect(await db.select().from(webhookDeliveries).orderBy(webhookDeliveries.id)).toEqual(
+      historicalReceipts,
+    );
+    expect(await db.select().from(remoteBranchRules)).toEqual([]);
+    const migrated = await originalWebhookRemote(db, owner);
+    if (!migrated) throw new Error("Missing original remote");
+    await db.insert(webhookInstallationTargets).values({
+      receiptId: receipt.id,
+      installationId: "101",
+      remoteId: migrated.id,
+      ...owner,
+      target: {
+        ...owner,
+        remoteId: migrated.id,
+        provider: "github",
+        repoUrl: proof.current.repoUrl,
+        origin: proof.current.origin,
+        forgeRepoId: proof.current.forgeRepoId,
+      },
+      source: {
+        kind: "installation",
+        installationId: "101",
+        integrationId: "app",
+        lifecycleRevision: 0,
+        accessRevision: 0,
+      },
+      retryNotBefore: new Date(Date.now() + 3600000),
+    });
+    const verify = { mode: "verify", baseline } as const;
+    await expect(offlineBackfill(db, manifest, verify)).rejects.toThrow(
+      "installation target admission",
+    );
+    await db
+      .update(webhookInstallationTargets)
+      .set({ outcome: "exhausted", completedAt: new Date() });
+    await expect(offlineBackfill(db, manifest, verify)).rejects.toThrow("baseline");
+    await db.delete(webhookInstallationTargets);
+    await db.insert(remoteBranchRules).values({
+      projectId,
+      remoteId: migrated.id,
+      forgeRepoId: proof.current.forgeRepoId,
+      branch: "main",
+      requiresSignedCommits: false,
+      checkedAt: new Date(),
+    });
+    await expect(offlineBackfill(db, manifest, verify)).rejects.toThrow("baseline");
   });
 
   it("binds unchanged GitLab bot slots and GitHub App settings without exposing them", async () => {
