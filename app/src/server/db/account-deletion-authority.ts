@@ -38,13 +38,14 @@ export async function lockAccountDeletionAuthority(
   tx: Tx,
   accountId: string,
   mode: "share" | "update" | "key share" = "share",
+  options: { noWait?: true } = {},
 ): Promise<AccountDeletionAuthority> {
   const [account] = await tx
     .select({ id: accounts.id, deletionStartedAt: accounts.deletionStartedAt })
     .from(accounts)
     .where(eq(accounts.id, accountId))
     .limit(1)
-    .for(mode);
+    .for(mode, { noWait: options.noWait });
   if (!account) throw new Error("Account not found");
   const held = heldAccounts.get(tx) ?? new Set<string>();
   held.add(accountId);
