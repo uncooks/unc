@@ -96,7 +96,6 @@ async function sectionLabels(panel: Locator, titles: readonly string[]) {
   );
 }
 
-/** A wheel over the pane scrolls it: its overflow is reachable, not cut off. */
 async function expectWheelScrolls(page: Page, pane: Locator) {
   const box = await pane.boundingBox();
   if (!box) throw new Error("Pane has no box");
