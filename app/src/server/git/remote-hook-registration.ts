@@ -991,7 +991,7 @@ export function createRemoteHookRegistration(
     const tokenSecret = randomBytes(32).toString("hex");
     const signingSecret = `whsec_${randomBytes(32).toString("base64")}`;
     let hookId: string | null = null;
-    let activation: "disable" | "enable" | null = null;
+    let activating = false;
     try {
       const created = await dispatch.send(db, {
         fence,
@@ -1026,7 +1026,7 @@ export function createRemoteHookRegistration(
       });
       if (ref.provider === "gitlab" && created.pendingActivation) {
         for (const disabled of [true, false]) {
-          activation = disabled ? "disable" : "enable";
+          activating = true;
           await dispatch.send(db, {
             fence,
             operation: {
@@ -1038,7 +1038,7 @@ export function createRemoteHookRegistration(
               ...(disabled ? { disabled } : {}),
             },
           });
-          activation = null;
+          activating = false;
           if (disabled)
             await db.transaction(async (tx) => {
               const live = await currentPrepared(tx, prepared, restore);
@@ -1091,10 +1091,10 @@ export function createRemoteHookRegistration(
     } catch (error) {
       if (!(error instanceof Error)) throw error;
       if (hookId !== null) {
-        // The enable request is reached only after the disabled update succeeded
-        // and its exact attempt and owner were rechecked under lock.
+        // Deferred creation acknowledges disabled events. A definitive refusal
+        // of either update (including its callback read) cannot enable them.
         const provenDisabled =
-          activation === "enable" &&
+          activating &&
           prepared.credentialWitness.kind === "gitlab_bot" &&
           definitiveGitlabHookDenial(error);
         const denied = await compensate(
@@ -1102,7 +1102,7 @@ export function createRemoteHookRegistration(
           fence,
           hookId,
           error,
-          provenDisabled || (activation && botDenied(error, prepared))
+          provenDisabled || (activating && botDenied(error, prepared))
             ? row.webhookCutoverIntegrationId
             : undefined,
           provenDisabled,

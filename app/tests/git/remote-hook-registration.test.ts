@@ -347,7 +347,9 @@ describe("remote hook registration", () => {
   });
 
   it.each([
-    "exact disabled candidate",
+    "callback GET denial",
+    "disabled PUT denial",
+    "enable PUT denial",
     "ambiguous activation",
     "throttled activation",
     "already enabled",
@@ -420,20 +422,21 @@ describe("remote hook registration", () => {
     }
 
     try {
-      send
-        .mockResolvedValueOnce({ id: "disabled-bot-hook", pendingActivation: true })
-        .mockResolvedValueOnce(null)
-        .mockImplementationOnce(({ operation }) => {
-          if (scenario === "ambiguous activation")
-            throw new GitProviderError("Activation response was lost", 403, "ambiguous");
-          if (scenario === "throttled activation")
-            throw new GitProviderRateLimitedError("Activation throttled", 403);
-          if (scenario === "already enabled") {
-            vi.mocked(currentRemoteSelection).mockRejectedValueOnce(new CoverageChangedError());
-            return Promise.resolve(null);
-          }
-          throw forbidden(operation);
-        });
+      const firstUpdate = scenario === "callback GET denial" || scenario === "disabled PUT denial";
+      const fallback = firstUpdate || scenario === "enable PUT denial";
+      send.mockResolvedValueOnce({ id: "disabled-bot-hook", pendingActivation: true });
+      if (!firstUpdate) send.mockResolvedValueOnce(null);
+      send.mockImplementationOnce(({ operation }) => {
+        if (scenario === "ambiguous activation")
+          throw new GitProviderError("Activation response was lost", 403, "ambiguous");
+        if (scenario === "throttled activation")
+          throw new GitProviderRateLimitedError("Activation throttled", 403);
+        if (scenario === "already enabled") {
+          vi.mocked(currentRemoteSelection).mockRejectedValueOnce(new CoverageChangedError());
+          return Promise.resolve(null);
+        }
+        throw forbidden(operation, scenario === "callback GET denial");
+      });
       await db.transaction((tx) => armRemoteHookReconcile(tx, first));
       const [firstClaim] = await reconcile.claim(db, { limit: 1 });
       const begin = must(firstClaim);
@@ -449,8 +452,15 @@ describe("remote hook registration", () => {
       expect(send.mock.calls.map(([call]) => call.operation.type)).toEqual([
         "registerWebhook",
         "updateWebhookEvents",
-        "updateWebhookEvents",
+        ...(firstUpdate ? [] : ["updateWebhookEvents"]),
       ]);
+      const refused = send.mock.calls.at(-1)?.[0].operation;
+      expect(refused).toMatchObject({
+        type: "updateWebhookEvents",
+        webhookId: "disabled-bot-hook",
+      });
+      if (refused?.type === "updateWebhookEvents")
+        expect(refused.disabled === true).toBe(firstUpdate);
       const [journal] = await db.select().from(projectWebhookRegistrations);
       const exact = must(journal);
       const activationDenied = ![
@@ -516,15 +526,15 @@ describe("remote hook registration", () => {
         manualBlock: { code: "credential_unavailable" },
       });
 
-      preferPat = true; // Negative cases can also acquire an eligible PAT independently.
+      preferPat = !fallback; // Negative cases can also acquire an eligible PAT independently.
       const [demand] = await db.select().from(remoteHookReconciles);
       const next = new Date(Math.max(must(must(demand).dueAt).getTime(), Date.now()) + 1);
       const [retry] = await reconcile.claim(db, { now: next, limit: 1 });
       const second = must(retry);
       const calls = send.mock.calls.length;
-      if (scenario === "exact disabled candidate") send.mockResolvedValueOnce({ id: "pat-hook" });
+      if (fallback) send.mockResolvedValueOnce({ id: "pat-hook" });
       await reconcile.complete(second, await reconcile.run(second));
-      if (scenario === "exact disabled candidate") {
+      if (fallback) {
         expect(send.mock.calls.slice(calls)).toMatchObject([
           [{ fence: { credentialWitness: pat }, operation: { type: "registerWebhook" } }],
         ]);

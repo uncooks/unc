@@ -11,6 +11,7 @@ import {
   projects,
   projectWebhookRegistrations,
   remoteHookReconciles,
+  runtimes,
   secrets,
 } from "@/server/db/schema";
 import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
@@ -36,6 +37,7 @@ import {
   createRemoteHookCleanupJob,
   createRemoteHookReconcileJob,
   retryRemoteHookCleanupWithVerifiedRegistrar,
+  remoteHookRuntimeDemand,
 } from "@/server/git/remote-hook-jobs";
 import {
   gateRemoteHookFailure,
@@ -51,6 +53,15 @@ import type {
   RemoteHookOperationResults,
   RemoteHookTarget,
 } from "@/server/git/remote-hook-contracts";
+import { RETRY_GIVE_UP_MS } from "@/server/retry-policy";
+import * as commands from "@/server/runtime/commands";
+import {
+  registerStubRuntimeSocket,
+  resetRuntimeConnectionsForTests,
+} from "@/server/runtime/connection";
+import { REPOSITORY_BOUND_HOOKS_CAPABILITY } from "@/server/runtime/protocol";
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
+import { connectTestRuntime } from "../helpers/runtime-fixtures";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { must } from "../helpers/assert";
 import { provisionTestAccountKeys, sealTestSecret, unverifiedPat } from "../helpers/secrets";
@@ -618,6 +629,195 @@ describe("remote hook jobs", () => {
     },
   );
 
+  async function setupVerifiedPat() {
+    vi.stubEnv("UNC_PUBLIC_URL", "https://unc.example");
+    const { db } = instance;
+    const actual = await vi.importActual<typeof import("@/server/git/remote-connection")>(
+      "@/server/git/remote-connection",
+    );
+    mocks.select.mockImplementation(actual.requireRemoteSelection);
+    const coordinates = repositoryCoordinates(a.repoUrl);
+    await db
+      .update(projectGitRemotes)
+      .set({ repoUrlKey: coordinates.repoUrlKey })
+      .where(eq(projectGitRemotes.id, a.remoteId));
+    await provisionTestAccountKeys(db, a.accountId);
+    const pat = unverifiedPat(a.accountId);
+    const config = { ...pat.config, provider: a.provider, origin: a.origin };
+    await db.insert(accountIntegrations).values({ ...pat, accessMode: "all_projects", config });
+    await putSealedSecret(db, {
+      accountId: a.accountId,
+      scope: "account",
+      scopeId: pat.id,
+      name: SECRET_NAMES.gitPatToken,
+      ...(await sealTestSecret(db, a.accountId, "hook-test-token", gitTokenBinding(a.origin))),
+    });
+    const [slot] = await db
+      .select({ id: secrets.id, updatedAt: patSecretTimestamp() })
+      .from(secrets)
+      .where(eq(secrets.scopeId, pat.id));
+    await db
+      .update(accountIntegrations)
+      .set({
+        config: { ...config, verifiedSecret: must(slot, "PAT slot") },
+        coverage: [
+          {
+            forgeRepoId: a.forgeRepoId,
+            repoUrl: coordinates.repoUrl,
+            repoUrlKey: coordinates.repoUrlKey,
+            verifiedAt: new Date().toISOString(),
+          },
+        ],
+      })
+      .where(eq(accountIntegrations.id, pat.id));
+    const { credentialWitness } = await remoteHookDispatch.prepare(db, a);
+    return { db, pat, credentialWitness };
+  }
+
+  it.each(["compatible", "becomes compatible", "at expiry", "incompatible", "direct reconnect"])(
+    "reconciles the same PAT after App removal: %s",
+    async (scenario) => {
+      const { db, credentialWitness } = await setupVerifiedPat();
+      await db.delete(projectGitRemotes).where(eq(projectGitRemotes.id, b.remoteId));
+      // App cleanup has deleted the installed PAT hook; only the cutover marker remains.
+      await db
+        .update(projectGitRemotes)
+        .set({ webhookCutoverIntegrationId: "app" })
+        .where(eq(projectGitRemotes.id, a.remoteId));
+      await db.insert(integrationChangeEvents).values({
+        accountId: a.accountId,
+        integrationId: "app",
+        provider: "github_app",
+        kind: "removed",
+        lifecycleRevision: 2,
+      });
+      expect(await consumeRemoteHookChanges(db, 10)).toBe(1);
+      const runtimeId = "hosted";
+      const capabilities = [REPOSITORY_BOUND_HOOKS_CAPABILITY];
+      await db.insert(runtimes).values({
+        id: runtimeId,
+        name: runtimeId,
+        accountId: a.accountId,
+        apiKeyHash: "fixture",
+        type: "unc_cloud",
+        status: "idle",
+        capabilities: scenario === "compatible" ? capabilities : [],
+      });
+      const job = createRemoteHookReconcileJob(db, {
+        registration: createRemoteHookRegistration(remoteHookDispatch, remoteHookCleanup),
+        cleanup: remoteHookCleanup,
+      });
+      const reach = (now: Date) =>
+        remoteHookRuntimeDemand(db, a, now, {
+          resolveCleanupWitness: resolveRemoteHookCleanupWitness,
+        });
+      const owned = eq(remoteHookReconciles.remoteId, a.remoteId);
+      async function run(now?: Date) {
+        const [item] = await job.claim(db, { limit: 1, now });
+        const claim = must(item, "restoration claim");
+        expect(claim.row).toMatchObject({ remoteId: a.remoteId, demandGeneration: 1 });
+        await job.complete(claim, await job.run(claim));
+        return must((await db.select().from(remoteHookReconciles).where(owned))[0], "demand");
+      }
+
+      const first = await run();
+      expect(first.retryAttempts).toBe(0);
+      expect(first.retryFirstFailedAt).toEqual(scenario === "compatible" ? null : expect.any(Date));
+      const due = must(first.dueAt, "runtime retry");
+      const later = new Date(due.getTime() + RETRY_GIVE_UP_MS);
+      if (scenario === "incompatible") {
+        expect(await reach(later)).toBe(false);
+        await db
+          .update(remoteHookReconciles)
+          .set({
+            retryFirstFailedAt: new Date(past.getTime() - RETRY_GIVE_UP_MS),
+          })
+          .where(owned);
+        const parked = await run(later);
+        expect(parked.dueAt).toBeNull();
+        expect(parked.retryGaveUpAt).toBeInstanceOf(Date);
+        return;
+      }
+
+      await db.update(runtimes).set({ capabilities }).where(eq(runtimes.id, runtimeId));
+      if (scenario === "becomes compatible") {
+        expect(await run(due)).toMatchObject({ retryFirstFailedAt: null, retryAttempts: 0 });
+      }
+      const transport = checkedSpyOn(commands, "sendRuntimeCommand");
+      try {
+        let resume = later;
+        if (scenario !== "direct reconnect") {
+          expect(await reach(later)).toBe(true);
+          const waiting = await run(later);
+          expect(waiting).toMatchObject({
+            retryFirstFailedAt: null,
+            retryGaveUpAt: null,
+            retryAttempts: 0,
+          });
+          resume = must(waiting.dueAt, "wake demand");
+          expect(await reach(resume)).toBe(true);
+          expect(transport).not.toHaveBeenCalled();
+        }
+        await connectTestRuntime(db, runtimeId, {
+          session: registerStubRuntimeSocket(runtimeId, capabilities),
+        });
+        if (scenario === "direct reconnect") {
+          // Put the local deadline one hour ahead, without aging the PAT or provider.
+          const localStart = new Date(Date.now() - RETRY_GIVE_UP_MS + 3_600_000);
+          await db
+            .update(remoteHookReconciles)
+            .set({ retryFirstFailedAt: localStart })
+            .where(owned);
+          transport.mockImplementationOnce(async (...args) => ({
+            ...(await acceptRuntimeCommand(...args)),
+            result: {
+              ok: false,
+              error: {
+                class: "transient",
+                httpStatus: 503,
+                message: "Repository binding failed",
+                unsent: true,
+              },
+            },
+          }));
+          const failed = await run(due);
+          expect(failed.retryAttempts).toBe(1);
+          const providerStart = must(failed.retryFirstFailedAt, "provider episode");
+          expect(providerStart.getTime()).toBeGreaterThan(localStart.getTime());
+          resume = new Date(localStart.getTime() + RETRY_GIVE_UP_MS + 1);
+          await db.update(runtimes).set({ status: "idle" }).where(eq(runtimes.id, runtimeId));
+          expect(await reach(new Date(providerStart.getTime() + RETRY_GIVE_UP_MS))).toBe(false);
+          expect(await run(must(failed.dueAt, "provider retry"))).toMatchObject({
+            retryAttempts: 1,
+            retryFirstFailedAt: providerStart,
+          });
+          await connectTestRuntime(db, runtimeId);
+        }
+        transport.mockImplementationOnce(async (...args) => ({
+          ...(await acceptRuntimeCommand(...args)),
+          result: { ok: true, value: { id: "restored" } },
+        }));
+        expect(await run(resume)).toMatchObject({
+          dueAt: null,
+          retryFirstFailedAt: null,
+          retryGaveUpAt: null,
+        });
+        const [restored] = await db
+          .select()
+          .from(projectGitRemotes)
+          .where(eq(projectGitRemotes.id, a.remoteId));
+        expect(restored).toMatchObject({
+          webhookId: "restored",
+          webhookCutoverIntegrationId: null,
+          webhookCredentialWitness: credentialWitness,
+        });
+      } finally {
+        transport.mockRestore();
+        resetRuntimeConnectionsForTests();
+      }
+    },
+  );
+
   it.each([
     ["interactive", "untouched"],
     ["interactive", "claimed"],
@@ -627,47 +827,7 @@ describe("remote hook jobs", () => {
   ] as const)(
     "%s registration respects %s App cleanup and preserves the installed callback",
     async (caller, stage) => {
-      vi.stubEnv("UNC_PUBLIC_URL", "https://unc.example");
-      const { db } = instance;
-      const actual = await vi.importActual<typeof import("@/server/git/remote-connection")>(
-        "@/server/git/remote-connection",
-      );
-      mocks.select.mockImplementation(actual.requireRemoteSelection);
-      const coordinates = repositoryCoordinates(a.repoUrl);
-      await db
-        .update(projectGitRemotes)
-        .set({ repoUrlKey: coordinates.repoUrlKey })
-        .where(eq(projectGitRemotes.id, a.remoteId));
-      await provisionTestAccountKeys(db, a.accountId);
-      const pat = unverifiedPat(a.accountId);
-      const config = { ...pat.config, provider: a.provider, origin: a.origin };
-      await db.insert(accountIntegrations).values({ ...pat, accessMode: "all_projects", config });
-      await putSealedSecret(db, {
-        accountId: a.accountId,
-        scope: "account",
-        scopeId: pat.id,
-        name: SECRET_NAMES.gitPatToken,
-        ...(await sealTestSecret(db, a.accountId, "hook-test-token", gitTokenBinding(a.origin))),
-      });
-      const [slot] = await db
-        .select({ id: secrets.id, updatedAt: patSecretTimestamp() })
-        .from(secrets)
-        .where(eq(secrets.scopeId, pat.id));
-      await db
-        .update(accountIntegrations)
-        .set({
-          config: { ...config, verifiedSecret: must(slot, "PAT slot") },
-          coverage: [
-            {
-              forgeRepoId: a.forgeRepoId,
-              repoUrl: coordinates.repoUrl,
-              repoUrlKey: coordinates.repoUrlKey,
-              verifiedAt: new Date().toISOString(),
-            },
-          ],
-        })
-        .where(eq(accountIntegrations.id, pat.id));
-      const { credentialWitness } = await remoteHookDispatch.prepare(db, a);
+      const { db, pat, credentialWitness } = await setupVerifiedPat();
       const originalHook = {
         webhookId: "original-hook",
         webhookSecret: "sealed-original",

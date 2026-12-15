@@ -9246,6 +9246,42 @@ async fn execute_gitlab_hook(t: &Transport, op: Value, deadline_ms: u64) -> Valu
 }
 
 #[tokio::test]
+async fn bound_hooks_gitlab_disabled_update_distinguishes_callback_and_put_denials() {
+    for deny_read in [true, false] {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let history = events.clone();
+        let (t, task) = fake(GitProviderKind::Gitlab, move |e| {
+            history.lock().unwrap().push(e.method.clone());
+            match (e.method.as_str(), e.uri.as_str()) {
+                ("GET", "/api/v4/projects/g%2Fp") => response(200, json!({"id":8})),
+                ("GET", "/api/v4/projects/8/hooks/17") if !deny_read => {
+                    response(200, json!({"id":17,"url":BOUND_HOOK_CALLBACK}))
+                }
+                ("GET" | "PUT", "/api/v4/projects/8/hooks/17") => response(403, json!({})),
+                _ => panic!("unexpected provider request: {} {}", e.method, e.uri),
+            }
+        })
+        .await;
+        let op = json!({
+            "type":"updateWebhookEvents", "expectedRepositoryId":"8", "webhookId":"17",
+            "webhookUrl":BOUND_HOOK_CALLBACK, "secret":"stored-secret", "disabled":true
+        });
+        let result = execute_gitlab_hook(&t, op, 5000).await;
+        let error = &result["error"];
+        assert_eq!(error["class"], "forbidden");
+        assert_eq!(error["httpStatus"], 403);
+        if deny_read {
+            assert_eq!(error["unsent"], true);
+            assert_eq!(*events.lock().unwrap(), ["GET", "GET"]);
+        } else {
+            assert!(error.get("unsent").is_none());
+            assert_eq!(*events.lock().unwrap(), ["GET", "GET", "PUT"]);
+        }
+        task.abort();
+    }
+}
+
+#[tokio::test]
 async fn bound_hooks_certify_only_definite_unsent_and_preserve_manual_marker() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let history = events.clone();

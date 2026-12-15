@@ -37,7 +37,7 @@ import {
   type RemoteHookCleanupWorker,
 } from "./remote-hook-cleanup";
 import { CoverageChangedError } from "./coverage-changed-error";
-import { isRuntimeAbsentError } from "./runtime-required";
+import { isRuntimeAbsentError, RuntimeRequiredError } from "./runtime-required";
 import { lockRemoteCoverage, requireRemoteSelection, type RemoteRef } from "./remote-connection";
 import type {
   RemoteHookCleanupApi,
@@ -694,11 +694,53 @@ function isPending(error: Error): error is Error & { notBefore: Date | null } {
   );
 }
 
-function failureOutcome(error: Error, now: Date): DueWorkOutcome {
+// This local deadline bounds an account with no compatible runtime. It
+// belongs neither to a provider failure nor to an eventual wakeable wait.
+const NO_COMPATIBLE_RUNTIME = "no_compatible_hook_runtime";
+
+function runtimeOnly(row: Reconcile) {
+  return row.retryLastError === NO_COMPATIBLE_RUNTIME && row.retryAttempts === 0;
+}
+
+async function canWakeRuntime(db: AppDb, { row, now }: ClaimItem<Reconcile>) {
+  const [remote] = await db
+    .select({ id: remotes.id })
+    .from(remotes)
+    .where(
+      and(
+        eq(remotes.id, row.remoteId),
+        eq(remotes.projectId, row.projectId),
+        repositoryRuntimeWaitableSql(
+          sql`${remotes.accountId}`,
+          now,
+          REPOSITORY_BOUND_HOOKS_CAPABILITY,
+        ),
+      ),
+    );
+  return !!remote;
+}
+
+async function failureOutcome(
+  db: AppDb,
+  item: ClaimItem<Reconcile>,
+  error: Error,
+): Promise<DueWorkOutcome> {
+  const { row, now } = item;
   if (isPending(error)) return wait(now, error.notBefore);
   if (isRuntimeAbsentError(error)) {
     const external = externalFailureFromError(error);
-    return external ? { retryable: "runtime_unavailable", external } : wait(now);
+    if (!external) return wait(now);
+    if (
+      error instanceof RuntimeRequiredError &&
+      error.mutationUnsent &&
+      external.failure.disposition === "wait" &&
+      !external.admission.firstFailedAt
+    ) {
+      if (await canWakeRuntime(db, item)) return wait(now);
+      if (row.retryAttempts === 0 && (!row.retryFirstFailedAt || runtimeOnly(row)))
+        return { retryable: NO_COMPATIBLE_RUNTIME, external };
+    }
+    return { retryable: "runtime_unavailable", external };
   }
   if (error instanceof CoverageChangedError || error.name === "ExternalAdmissionSupersededError")
     return wait(now);
@@ -720,8 +762,10 @@ async function runReconcile(
   if (
     row.retryFirstFailedAt &&
     row.retryFirstFailedAt.getTime() + RETRY_GIVE_UP_MS <= now.getTime()
-  )
+  ) {
+    if (runtimeOnly(row) && (await canWakeRuntime(db, item))) return { next: now };
     return { retryable: "retry_exhausted_24h" };
+  }
   try {
     const prepared = await prepareReconcile(db, item, cleanup);
     if (!prepared) return { next: null };
@@ -748,7 +792,7 @@ async function runReconcile(
       : { next: null };
   } catch (error) {
     if (!(error instanceof Error)) throw error;
-    return failureOutcome(error, now);
+    return failureOutcome(db, item, error);
   }
 }
 
@@ -783,7 +827,15 @@ async function completeReconcile(
     }
     const at = await dueWorkTime(tx);
     const failed = "retryable" in outcome;
-    const state = { attempts: current.retryAttempts, firstFailedAt: current.retryFirstFailedAt };
+    const leaveRuntimeWait =
+      runtimeOnly(current) &&
+      (!failed ||
+        (outcome.retryable !== NO_COMPATIBLE_RUNTIME &&
+          outcome.retryable !== "retry_exhausted_24h"));
+    const state = {
+      attempts: current.retryAttempts,
+      firstFailedAt: leaveRuntimeWait ? null : current.retryFirstFailedAt,
+    };
     const external = failed ? outcome.external : undefined;
     const next = failed
       ? external &&
@@ -816,7 +868,7 @@ async function completeReconcile(
       )
         await clearExternalFailureCause(tx, success, at);
     const due = failed ? (next?.notBefore ?? null) : outcome.next;
-    const preserve = !failed && outcome.preserveRetry;
+    const preserve = !failed && outcome.preserveRetry && !leaveRuntimeWait;
     await tx
       .update(reconciles)
       .set({
@@ -1037,7 +1089,9 @@ export async function remoteHookRuntimeDemand(
     );
   if (
     !row ||
-    (row.retryFirstFailedAt && row.retryFirstFailedAt.getTime() + RETRY_GIVE_UP_MS <= now.getTime())
+    (!runtimeOnly(row) &&
+      row.retryFirstFailedAt &&
+      row.retryFirstFailedAt.getTime() + RETRY_GIVE_UP_MS <= now.getTime())
   )
     return false;
   const desired = await desiredHook(db, repository, target);
