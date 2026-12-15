@@ -985,28 +985,40 @@ impl SnapshotRuntime {
         self.prune_locked(&config)?;
         Ok(())
     }
-    /// Checkout replacement may displace a registration at another agent's path.
+    /// Checkout replacement may displace a registration at another agent's
+    /// path, but only in the same physical Git store. The caller retains the
+    /// store lock for the replacement.
     pub async fn capture_replaced_checkout(
         self: &Arc<Self>,
         target: &Path,
-        repository: &Path,
+        stores: &crate::repo::RepoStore,
+        store: &crate::repo::ResolvedRepo,
         branch: Option<&str>,
     ) {
-        let repository = repository
-            .canonicalize()
-            .unwrap_or_else(|_| repository.to_owned());
+        let repository = store.layout().bare_path();
         let contexts = self.retained_contexts(|ctx| {
-            ctx.worktree == target
-                || (ctx.repository == repository && branch == Some(ctx.branch.as_str()))
+            ctx.repository == repository
+                && (ctx.worktree == target || branch == Some(ctx.branch.as_str()))
         });
         for ctx in contexts {
-            self.capture_final_snapshot(
-                &ctx.agent_id,
-                Some(ctx.execution_generation),
-                Some(ctx.spawn_incarnation_id),
-                Some(&ctx.worktree),
-            )
-            .await;
+            let stores = stores.clone();
+            let store = store.clone();
+            let context = ctx.clone();
+            let verified = crate::blocking::run_short_blocking(move || {
+                stores.verify_workspace(&store, &context.worktree).is_ok_and(|workspace| {
+                    workspace.identity().is_ok_and(|(dev, ino)| {
+                        dev == context.device && ino == context.inode
+                    })
+                })
+            }).await.unwrap_or(false);
+            if verified {
+                self.capture_final_snapshot(
+                    &ctx.agent_id,
+                    Some(ctx.execution_generation),
+                    Some(ctx.spawn_incarnation_id),
+                    Some(&ctx.worktree),
+                ).await;
+            }
         }
     }
     /// Unqualified removal still uses retained identities, never a fabricated incarnation.

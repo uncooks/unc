@@ -6352,6 +6352,7 @@ impl RuntimeEngine {
                 snapshot: Some(capture.snapshot),
                 commit: Some(capture.commit),
                 source_branch: None,
+                capture_store: capture.store,
             });
         }
         if fs.reuse_capture {
@@ -6359,65 +6360,55 @@ impl RuntimeEngine {
                 "fork reuseCapture requires captureId".into(),
             ));
         }
-        let (src_wt, source_adapter, source_branch) = {
-            let agents_r = self.agents.read().await;
-            let handle = agents_r.get(&fs.agent_id).ok_or_else(|| {
+        let git = git.ok_or_else(|| RuntimeError::Other("fork requires a verified Git store".into()))?;
+        let binding = crate::linked_repos::binding(&git.repo_url, &git.verified_owner)?;
+        let stores = self.repo_store()?.clone();
+        let layout = stores.provisional(&binding)?;
+        let (src_wt, source_branch, source_bare) = {
+            let agents = self.agents.read().await;
+            let handle = agents.get(&fs.agent_id).ok_or_else(|| {
                 RuntimeError::Other(format!("fork source agent not live: {}", fs.agent_id))
             })?;
-            // A fork cuts a branch from the source's HEAD, so a source with
-            // no branch cannot be forked. Rejected here rather than after the
-            // transcript read below: a repo-less source *does* have a
-            // (scratch) worktree path, so the read would fail first with a
-            // confusing "transcript not readable" instead of the real reason.
-            let Some(source_branch) = handle.status_rx.borrow().worktree_name.clone() else {
-                return Err(RuntimeError::Other(format!(
-                    "fork source agent {} has no worktree branch (is it a \
-                     detached-HEAD or repo-less agent? forking cuts a branch, so \
-                     neither can be forked)",
-                    fs.agent_id
-                )));
+            let record = handle.status_rx.borrow();
+            if record.adapter != adapter {
+                return Err(RuntimeError::Other("fork source adapter mismatch".into()));
+            }
+            if !handle.repo_binding.as_ref().is_some_and(|source| {
+                source.endpoint_key() == binding.endpoint_key() && source.owner() == binding.owner()
+            }) {
+                return Err(RuntimeError::Other("fork source is in a different verified Git store".into()));
+            }
+            let branch = record.worktree_name.clone()
+                .ok_or_else(|| RuntimeError::Other("fork source has no worktree branch".into()))?;
+            let path = handle.worktree_path.clone()
+                .ok_or_else(|| RuntimeError::Other("fork source has no worktree path".into()))?;
+            let bare = handle.repo_root.clone()
+                .ok_or_else(|| RuntimeError::Other("fork source has no Git store".into()))?;
+            (path, branch, bare)
+        };
+        let guard = self.repo_locks.acquire_normalized(layout.bucket()).await;
+        let source = fs.clone();
+        let adapter = adapter.to_owned();
+        blocking_phase(move || {
+            let _guard = guard;
+            let resolved = stores.lookup(&binding)?
+                .ok_or_else(|| RuntimeError::Other("fork Git store not available".into()))?;
+            if resolved.layout() != &layout || resolved.layout().bare_path() != source_bare {
+                return Err(RuntimeError::Other("fork source physical Git store changed".into()));
+            }
+            let commit = fork_capture::source_commit(&stores, &resolved, &src_wt, &source.agent_id, &source_branch)?;
+            let snapshot = match adapter.as_str() {
+                "claude" => Some(fork_capture::read_transcript(&src_wt, &source.session_id)?),
+                "codex" => None,
+                _ => return Err(RuntimeError::Other(format!("forking is not supported for adapter {adapter}"))),
             };
-            let path = handle.worktree_path.clone().ok_or_else(|| {
-                RuntimeError::Other(format!(
-                    "fork source agent {} has no worktree path",
-                    fs.agent_id
-                ))
-            })?;
-            let source_adapter = handle.status_rx.borrow().adapter.clone();
-            (path, source_adapter, source_branch)
-        };
-        if source_adapter != adapter {
-            return Err(RuntimeError::Other(format!(
-                "fork adapter mismatch: source uses {source_adapter}, destination uses {adapter}"
-            )));
-        }
-        let snapshot = match adapter {
-            "claude" => {
-                let src_path =
-                    crate::adapter::claude_jsonl::jsonl_path_for(&src_wt, &fs.session_id);
-                let content = blocking_phase(move || {
-                    std::fs::read_to_string(&src_path).map_err(|e| {
-                        RuntimeError::Other(format!(
-                            "fork: source session transcript not readable at {}: {e}",
-                            src_path.display()
-                        ))
-                    })
-                })
-                .await?;
-                Some(content)
-            }
-            "codex" => None,
-            other => {
-                return Err(RuntimeError::Other(format!(
-                    "forking is not supported for adapter {other}"
-                )))
-            }
-        };
-        Ok(PreparedFork {
-            snapshot,
-            commit: None,
-            source_branch: Some(source_branch),
-        })
+            Ok(PreparedFork {
+                snapshot,
+                commit: Some(commit.to_string()),
+                source_branch: None,
+                capture_store: Some(resolved.marker().clone()),
+            })
+        }).await
     }
 
     async fn is_exact_spawn_resend(
@@ -7086,16 +7077,7 @@ impl RuntimeEngine {
                         entry.dir_name
                     )));
                 }
-                // The URL becomes a bare-clone directory name under
-                // `--repos-dir`, exactly as it does for a git spawn.
-                repo::repo_dir_name(&entry.repo_url).ok_or_else(|| {
-                    RuntimeError::Other(format!(
-                        "linked repo url {:?} normalises to {:?}, which is not a usable \
-                         directory name",
-                        entry.repo_url,
-                        repo::normalize_repo_name(&entry.repo_url)
-                    ))
-                })?;
+                crate::linked_repos::binding(&entry.repo_url, &entry.verified_owner)?;
                 if !seen.insert(entry.dir_name.clone()) {
                     return Err(RuntimeError::Other(format!(
                         "duplicate linked repo directory {:?}",
@@ -12056,16 +12038,10 @@ async fn remove_playwright_cache_relative(cache_dir: &std::path::Path, child: &s
     .await;
 }
 
-/// Reconcile the read-only linked-repo checkouts in a repo-less agent's scratch
-/// workspace against `linked`.
-///
-/// Ordering matters: reclaim what left the set FIRST (that is what makes a
-/// revoked project link disappear), then check out what is in it. Every step is
-/// best-effort except for rejected credentials, which fail the spawn so the
-/// control plane can resolve the failed repository's credential.
+/// Revoke unauthorized checkouts before exposing the scratch workspace.
 #[allow(clippy::too_many_arguments)]
 async fn setup_linked_repos(
-    repos_dir: &std::path::Path,
+    stores: &repo::RepoStore,
     scratch: &std::path::Path,
     agent_id: &str,
     linked: &[LinkedRepo],
@@ -12078,41 +12054,63 @@ async fn setup_linked_repos(
     reporter: &SignalSender,
     scope: Option<RuntimeFailureScope>,
 ) -> Result<()> {
-    let root = repos_dir.to_owned();
-    let workspace = scratch.to_owned();
+    use crate::linked_repos::{binding, LinkedRepoReconciler};
+    use crate::types::WorktreeCliError;
+
+    let incoming = linked.iter().map(|entry| {
+        let binding = binding(&entry.repo_url, &entry.verified_owner)?;
+        Ok((entry.dir_name.as_str(), binding))
+    }).collect::<Result<std::collections::BTreeMap<_, _>>>()?;
+    let store_handle = stores.clone();
+    let scratch_path = scratch.to_owned();
     let id = agent_id.to_owned();
-    let entries = linked.to_vec();
-    let operation = filesystem_operation(filesystem_ops, filesystem_notify);
-    let initialized = crate::blocking::run_blocking(move || {
-        let _operation = operation;
-        let mut reconciler = crate::linked_repos::LinkedRepoReconciler::new(&root, &workspace, &id);
-        reconciler.reclaim_stale(&entries);
-        reconciler
-    })
-    .await;
-    let mut reconciler = match initialized {
-        Ok(reconciler) => reconciler,
-        Err(error) => {
-            if !cancel.load(Ordering::SeqCst) {
-                reporter.report_operation_failure_detached(
-                    RuntimeOperation::LinkedRepoReconcile,
-                    scope,
-                    RuntimeFailureCause::Unknown,
-                    format!("linked repository setup worker failed: {error}"),
-                );
+    let mut reconciler = spawn_filesystem_phase(filesystem_ops, filesystem_notify, move || {
+        Ok(LinkedRepoReconciler::new(store_handle, &scratch_path, &id)?)
+    }).await?;
+
+    for dir in reconciler.claimed_dirs() {
+        let (returned, bucket) = spawn_filesystem_phase(filesystem_ops, filesystem_notify, {
+            let dir = dir.clone();
+            move || {
+                let bucket = reconciler.existing_bucket(&dir)?;
+                Ok((reconciler, bucket))
             }
-            return Ok(());
-        }
-    };
-    let mut auth_failure = None;
+        }).await?;
+        reconciler = returned;
+        let guard = if let Some(bucket) = &bucket {
+            Some(repo_locks.acquire_normalized(bucket).await)
+        } else {
+            None
+        };
+        let keep = incoming.get(dir.as_str()).cloned();
+        reconciler = spawn_filesystem_phase(filesystem_ops, filesystem_notify, move || {
+            let _guard = guard;
+            reconciler.reconcile_existing(&dir, bucket.as_deref(), keep.as_ref())?;
+            Ok(reconciler)
+        }).await?;
+    }
+
     for entry in linked.iter().cloned() {
         if cancel.load(Ordering::SeqCst) {
             break;
         }
+        let binding = incoming[entry.dir_name.as_str()].clone();
+        let layout = match stores.provisional(&binding) {
+            Ok(layout) => layout,
+            Err(error) => {
+                reporter.report_operation_failure_detached(
+                    RuntimeOperation::LinkedRepoCheckout,
+                    scope.clone(),
+                    RuntimeFailureCause::Unknown,
+                    error,
+                );
+                continue;
+            }
+        };
         let key = entry.repo_url.clone();
-        let root = repos_dir.to_owned();
+        let bucket = layout.bucket().to_owned();
         let operation = filesystem_operation(filesystem_ops, filesystem_notify);
-        let op_progress = repo_locks.progress(&key).await;
+        let op_progress = repo_locks.progress(&bucket).await;
         let op_rx = op_progress.subscribe();
         let preparation = repo::Preparation {
             control: crate::git_transport::OperationControl {
@@ -12123,104 +12121,82 @@ async fn setup_linked_repos(
             progress: op_progress,
         };
         let checkout_progress = progress_tx.clone();
-        let result = repo_preparation::observe_repo(
-            repo_locks.with_lock_blocking(&key, move || {
+        let checkout = async {
+            let guard = repo_locks.acquire_normalized(&bucket).await;
+            git_blocking_phase(move || {
+                let _guard = guard;
                 let _operation = operation;
-                let mut cleanup_warning = None;
-                let checkout = (|| -> std::result::Result<(), crate::types::WorktreeCliError> {
-                    let Some(path) = reconciler.claim(&entry) else {
-                        return Ok(());
-                    };
-                    let bare = repo::ensure_bare_clone_observed(
-                        &root,
-                        None,
-                        &entry.repo_url,
-                        &entry.git_token,
-                        entry.auth_scheme,
+                let network = (|| -> std::result::Result<_, WorktreeCliError> {
+                    let transport = repo::RepoTransport::from_binding(
+                        &binding, &entry.git_token, entry.auth_scheme, None, None,
+                    )?;
+                    let resolved = repo_preparation::clone_or_resolve(
+                        reconciler.stores(), &layout, &binding, &transport, &preparation,
+                    )?;
+                    transport.fetch_observed(
+                        &resolved.bare().descriptor_path(),
                         crate::git_transport::SPAWN_NETWORK_RETRY,
                         &preparation,
                     )?;
-                    repo::fetch_bare_repo_observed(
-                        &bare,
-                        &entry.repo_url,
-                        &entry.git_token,
-                        entry.auth_scheme,
-                        crate::git_transport::SPAWN_NETWORK_RETRY,
-                        &preparation,
-                    )?;
-                    checkout_progress
-                        .send_replace(Some((repo::SpawnProgressPhase::Launching, None)));
-                    cleanup_warning = worktree::force_clean_worktree(&bare, &path);
-                    let remote = format!("origin/{}", entry.default_branch);
-                    worktree::worktree_add_detached(&bare, &path, &remote)?;
-                    tracing::info!(path = %path.display(), "linked repo checkout ready");
-                    Ok(())
+                    Ok(resolved)
                 })();
-                Ok::<_, crate::types::WorktreeCliError>((reconciler, checkout, cleanup_warning))
-            }),
-            op_rx,
-            progress_tx,
-        )
-        .await;
-        match result {
-            Ok((returned, checkout, cleanup_warning)) => {
-                reconciler = returned;
-                if let Err(error) = checkout {
-                    if error.error_class() == ErrorClass::AuthRejected {
-                        auth_failure = Some(RuntimeError::from(error).with_failed_repo(&key));
-                        break;
+                let resolved = match network {
+                    Ok(resolved) => resolved,
+                    Err(error) => return Ok((reconciler, Err(error))),
+                };
+                checkout_progress.send_replace(Some((repo::SpawnProgressPhase::Launching, None)));
+                let Some((path, exists)) = reconciler.claim(&entry.dir_name, &binding, &resolved)? else {
+                    return Ok((reconciler, Err(WorktreeCliError::CommandFailed(
+                        format!("linked checkout {} is occupied by an unowned directory", entry.dir_name)
+                    ))));
+                };
+                let remote = format!("refs/remotes/origin/{}", entry.default_branch);
+                let result = if exists {
+                    // A detached checkout must stay detached even if the user
+                    // attached its HEAD since the last launch.
+                    let bare = git2::Repository::open_bare(resolved.bare().descriptor_path())?;
+                    match bare.refname_to_id(&remote) {
+                        Ok(sha) => worktree::checkout_review_commit(&path, &sha.to_string()),
+                        Err(_) => Err(WorktreeCliError::CommandFailed(
+                            "linked checkout's default branch was not fetched".into(),
+                        )),
                     }
-                    if !cancel.load(Ordering::SeqCst) {
-                        reporter.report_operation_failure_detached(
-                            RuntimeOperation::LinkedRepoCheckout,
-                            scope.clone(),
-                            worktree_failure_cause(&error),
-                            error,
-                        );
-                    }
-                } else if !cancel.load(Ordering::SeqCst) {
-                    if let Some(error) = cleanup_warning {
-                        reporter.report_operation_failure_detached(
-                            RuntimeOperation::GitSetup,
-                            scope.clone(),
-                            worktree_failure_cause(&error),
-                            error,
-                        );
-                    }
+                } else {
+                    worktree::add_detached_to_absent_path(
+                        &resolved.bare().descriptor_path(), &path, &remote,
+                    )
+                };
+                if path.symlink_metadata().is_ok() {
+                    // Even a failed Git invocation cannot leave a partially
+                    // registered checkout visible to an adapter.
+                    reconciler.verify_checkout(&resolved, &path)?;
                 }
+                Ok((reconciler, result))
+            }).await
+        };
+        let (returned, result) = repo_preparation::observe_repo(checkout, op_rx, progress_tx).await?;
+        reconciler = returned;
+        if let Err(error) = result {
+            if error.error_class() == ErrorClass::AuthRejected {
+                return Err(RuntimeError::from(error).with_failed_repo(&key));
             }
-            Err(error) => {
-                if !cancel.load(Ordering::SeqCst) {
-                    reporter.report_operation_failure_detached(
-                        RuntimeOperation::LinkedRepoReconcile,
-                        scope,
-                        RuntimeFailureCause::Unknown,
-                        format!("linked repository worker failed: {error}"),
-                    );
-                }
-                return Ok(());
+            if !cancel.load(Ordering::SeqCst) {
+                reporter.report_operation_failure_detached(
+                    RuntimeOperation::LinkedRepoCheckout,
+                    scope.clone(),
+                    worktree_failure_cause(&error),
+                    error,
+                );
             }
         }
     }
-    let operation = filesystem_operation(filesystem_ops, filesystem_notify);
-    let failures = crate::blocking::run_blocking(move || {
-        let _operation = operation;
-        reconciler.finish()
-    })
-    .await
-    .unwrap_or_else(|error| vec![format!("linked repository finalizer failed: {error}")]);
-    if !failures.is_empty() && !cancel.load(Ordering::SeqCst) {
-        reporter.report_operation_failure_detached(
-            RuntimeOperation::LinkedRepoReconcile,
-            scope,
-            RuntimeFailureCause::Unknown,
-            failures.join("; "),
-        );
-    }
-    match auth_failure {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
+    let stores = stores.clone();
+    let scratch = scratch.to_owned();
+    spawn_filesystem_phase(filesystem_ops, filesystem_notify, move || {
+        let agents = stores.root().child(std::path::Path::new("agents"), false)?;
+        crate::linked_repos::verify_linked_subtree(&stores, &agents, &scratch)?;
+        Ok(())
+    }).await
 }
 
 /// The slow part of an agent spawn, run asynchronously after the `SpawnAgent`
@@ -13445,7 +13421,7 @@ async fn perform_spawn_inner(
         spawn.working_dir = scratch_workspace.clone();
         SpawnPhase::LinkedRepos.set(&phase);
         setup_linked_repos(
-            repos_dir.as_ref().expect("spawn requires repos dir"),
+            engine.repo_store()?,
             &scratch_workspace,
             &agent_id.0,
             &linked_repos,

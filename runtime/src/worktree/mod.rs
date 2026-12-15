@@ -107,6 +107,22 @@ pub fn worktree_add_detached(
         reclaim_worktree(bare_repo, worktree_path)?;
     }
 
+    add_detached_to_absent_path(bare_repo, worktree_path, remote_ref)
+}
+
+/// Unlike replacement helpers, this path never unlinks an occupied destination.
+pub(crate) fn add_detached_to_absent_path(
+    bare_repo: &Path,
+    worktree_path: &Path,
+    remote_ref: &str,
+) -> Result<(), WorktreeCliError> {
+    match worktree_path.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+        Ok(_) => return Err(WorktreeCliError::CommandFailed(
+            "detached checkout destination is occupied".into(),
+        )),
+    }
     let status = crate::sandbox::git_worktree_command(worktree_path)
         .arg("-C")
         .arg(bare_repo)
