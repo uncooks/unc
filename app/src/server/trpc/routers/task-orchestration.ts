@@ -150,7 +150,6 @@ import {
 } from "@/server/replica/publication-gate";
 import { declareTaskEntitySources } from "@/server/task-state/entity-source-declarations";
 import { prepareAndDeliverPayloadWithUploads } from "@/server/engine/uploads";
-import { validateWireframeReferencesInTransaction } from "@/server/engine/wireframe-ref-ingress";
 import {
   insertTaskEventRow,
   insertTaskEventRowIfAbsent,
@@ -385,6 +384,7 @@ import {
 import {
   attachHumanTextReferencesInTransaction,
   prepareHumanTextReferencesInTransaction,
+  lockPreparedHumanTextReferenceResourcesInTransaction,
   publishHumanTextAttachments,
   reserveHumanTextAttachmentNoticesInTransaction,
   type HumanTextAttachments,
@@ -3217,13 +3217,15 @@ export const taskOrchestrationRouter = router({
           ctx.db.transaction(async (tx) => {
             decisionAttachments = [];
             const prepared = await readAnswer(tx);
+            const authoredMarkdown = [input.answer, input.note].filter(Boolean).join("\n\n");
             await prepareHumanTextReferencesInTransaction(
               tx,
               taskIds.map((taskId) => ({
                 taskId,
                 userId: ctx.session.user.id,
-                markdown: [prepared.answer, input.note ?? null].filter(Boolean).join("\n\n"),
+                markdown: authoredMarkdown,
               })),
+              { extraTaskIds: taskIds },
             );
             // Take the parent prefix before the boundary can lock the child.
             let parentRecipient: {
@@ -3356,13 +3358,21 @@ export const taskOrchestrationRouter = router({
                 { task, coordinator, isGoalie: false },
                 ...(parentRecipient ? [{ ...parentRecipient, isGoalie: true }] : []),
               ];
+              await lockPreparedHumanTextReferenceResourcesInTransaction(
+                ownerTx,
+                recipients.map(({ task }) => ({
+                  userId: ctx.session.user.id,
+                  taskId: task.id,
+                  markdown: authoredMarkdown,
+                })),
+              );
               for (const recipient of recipients) {
                 const attachments = await attachHumanTextReferencesInTransaction(
                   ownerTx,
                   {
                     userId: ctx.session.user.id,
                     taskId: recipient.task.id,
-                    markdown: [answer, note].filter(Boolean).join("\n\n"),
+                    markdown: authoredMarkdown,
                   },
                   { deferNotices: true },
                 );
@@ -3500,11 +3510,6 @@ export const taskOrchestrationRouter = router({
         // replays or proceeds.
         const committed = await withDbRetry(() =>
           ctx.db.transaction(async (tx) => {
-            await prepareHumanTextReferencesInTransaction(tx, {
-              userId: ctx.session.user.id,
-              taskId: input.taskId,
-              markdown: input.text.trim(),
-            });
             const prelock = await prelockFindingOwnerActionRecipients(tx, {
               ...input,
               userId: ctx.session.user.id,
@@ -4004,18 +4009,6 @@ export const taskOrchestrationRouter = router({
           routeMentionsAfterCommit(ctx.db, input.taskId, input.feedback);
           return { ok: true as const, ...resultReview };
         } else {
-          const authorControlledMarkdown = [
-            ...(input.feedback ? [input.feedback] : []),
-            ...input.comments.map((comment) => comment.body),
-          ].join("\n\n");
-          await ctx.db.transaction((tx) =>
-            validateWireframeReferencesInTransaction(tx, {
-              kind: "author_controlled_wireframe_text",
-              markdown: authorControlledMarkdown,
-              taskId: input.taskId,
-              actor: { kind: "human", userId: ctx.session.user.id },
-            }),
-          );
           const state = await resolveTaskState(ctx.db, input.taskId);
           if (state?.deliverableReviewOwner?.kind === "result_attempt") {
             throw new TRPCError({

@@ -412,6 +412,7 @@ export async function applyDirectHumanTaskRefsInTransaction(
     markdown: input.normalizedText,
     selectedWireframeRefs: input.selectedWireframeRefs,
     preparedWireframeCitations: admission?.preparedWireframeCitations,
+    preparedWireframeCitationsOnly: input.bestEffortLocalWireframes,
     participationOrigin: input.origin,
     taskId,
     actor: { kind: "human", userId: input.userId },

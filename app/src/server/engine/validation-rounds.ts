@@ -794,7 +794,7 @@ async function tryReadValidationCancellationOwnerHints(
   };
 }
 
-async function readValidationCancellationOwnerHints(
+export async function readValidationCancellationOwnerHints(
   tx: AppDb | Tx,
   request: ValidationCancellationRequest,
 ): Promise<ValidationCancellationOwnerHints> {
@@ -1006,6 +1006,8 @@ export async function prelockValidationCancellationOwners(
      * as unlocked as a fresh read; the post-lock recheck catches a change.
      */
     hints?: ReadValidationCancellationOwnerHints;
+    /** A root batch already fixed the task set; never acquire a newly discovered owner late. */
+    heldTaskIds?: readonly string[];
   } = {},
 ): Promise<ValidationCancellationPrelock> {
   const {
@@ -1015,6 +1017,8 @@ export async function prelockValidationCancellationOwners(
   } = options.hints?.request === request
     ? options.hints.owners
     : await readValidationCancellationOwnerHints(tx, request);
+  if (options.heldTaskIds && prefixTaskIds.some((id) => !options.heldTaskIds?.includes(id)))
+    throw new ValidationCancellationConflictError("Validation cancellation owner set grew; retry");
   // `noWait` serves a caller whose enclosing transaction may already hold the
   // target task: it must not wait on prefix owners ordered before that task.
   const noWait = options.noWait === true;
@@ -3043,7 +3047,21 @@ export interface ValidationRoundSettlement {
   cancelled: boolean;
 }
 
-/** Discover validator task owners for callers including them in a larger root batch. */
+/** Match the MCP fence's task and task-state prefix before agent or round locks. */
+/**
+ * Lock the tasks owning validators that run live passes of `taskId`'s running
+ * rounds from another task: a goal-requested reviewer lives in the goal. Rows
+ * are task rows by id, then their `task_states`. `cancelRound` arms those
+ * validators' stops on the owner task, and every owner of a goal child locks
+ * the goal before the child, so callers run this before taking the child task.
+ * Returns the locked owner task ids; none are locked when no such pass exists.
+ */
+export async function prelockCancelRoundOwnerTasks(tx: Tx, taskId: string): Promise<string[]> {
+  const ownerTaskIds = await readCancelRoundOwnerTaskIds(tx, taskId);
+  await lockCancelRoundOwnerTasks(tx, ownerTaskIds);
+  return ownerTaskIds;
+}
+
 export async function readCancelRoundOwnerTaskIds(tx: Tx, taskId: string): Promise<string[]> {
   const owners = await tx
     .selectDistinct({ taskId: agents.taskId })
@@ -3061,14 +3079,7 @@ export async function readCancelRoundOwnerTaskIds(tx: Tx, taskId: string): Promi
   return [...new Set(owners.map((owner) => owner.taskId))].sort();
 }
 
-/** Lock cross-task validator owners and states before the task whose rounds may close. */
-export async function prelockCancelRoundOwnerTasks(tx: Tx, taskId: string): Promise<string[]> {
-  const ownerTaskIds = await readCancelRoundOwnerTaskIds(tx, taskId);
-  await lockCancelRoundOwnerTasks(tx, ownerTaskIds);
-  return ownerTaskIds;
-}
-
-async function lockCancelRoundOwnerTasks(tx: Tx, taskIds: readonly string[]): Promise<void> {
+export async function lockCancelRoundOwnerTasks(tx: Tx, taskIds: readonly string[]): Promise<void> {
   if (taskIds.length === 0) return;
   await tx
     .select({ id: tasks.id })

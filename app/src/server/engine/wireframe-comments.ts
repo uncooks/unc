@@ -265,15 +265,21 @@ export async function submitWireframeComments(
   const settled = await boundary.settleForPublication(
     db.transaction(async (tx) => {
       attachments = emptyHumanTextAttachments();
-      await prepareHumanTextReferencesInTransaction(tx, {
-        userId: input.userId,
-        taskId: input.taskId,
-        markdown,
-      });
+      const dedupeKey = `wireframe-comments:${input.commandId}`;
+      const [replayHint] = await tx
+        .select({ id: events.id })
+        .from(events)
+        .where(and(eq(events.taskId, input.taskId), eq(events.dedupeKey, dedupeKey)))
+        .limit(1);
+      if (!replayHint)
+        await prepareHumanTextReferencesInTransaction(tx, {
+          userId: input.userId,
+          taskId: input.taskId,
+          markdown,
+        });
       const owner = await lockTaskAccess(tx, input);
       return boundary.mutateInTransaction(tx, input.taskId, async (tx) => {
         const value = await (async () => {
-          const dedupeKey = `wireframe-comments:${input.commandId}`;
           const [existing] = await tx
             .select()
             .from(events)

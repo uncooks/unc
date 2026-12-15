@@ -348,15 +348,22 @@ export async function submitDocumentDiffComments(
   const settled = await boundary.settleForPublication(
     db.transaction(async (tx) => {
       attachments = emptyHumanTextAttachments();
+      const dedupeKey = `document-diff-comments:${input.commandId}`;
+      const [replayHint] = await tx
+        .select({ id: events.id })
+        .from(events)
+        .where(and(eq(events.taskId, input.taskId), eq(events.dedupeKey, dedupeKey)))
+        .limit(1);
       // Deny hidden hosts before reference errors can surface; acquire project locks before the task lock.
       const [visible] = await taskAccessQuery(tx, input);
       if (!visible) unavailable();
       try {
-        await prepareHumanTextReferencesInTransaction(tx, {
-          userId: input.userId,
-          taskId: input.taskId,
-          markdown,
-        });
+        if (!replayHint)
+          await prepareHumanTextReferencesInTransaction(tx, {
+            userId: input.userId,
+            taskId: input.taskId,
+            markdown,
+          });
       } catch (error) {
         if (error instanceof Error && isMcpToolError(error) && /not found/i.test(error.message))
           unavailable();
@@ -365,7 +372,6 @@ export async function submitDocumentDiffComments(
       const owner = await lockTaskAccess(tx, input);
       return boundary.mutateInTransaction(tx, input.taskId, async (tx) => {
         const value = await (async () => {
-          const dedupeKey = `document-diff-comments:${input.commandId}`;
           const [existing] = await tx
             .select()
             .from(events)
